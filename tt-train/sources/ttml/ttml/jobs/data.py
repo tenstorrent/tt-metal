@@ -15,7 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
 
-from ttml.common.utils import NON_SEQ_ITERABLES
+import numpy as np
+
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg
 
 from ._registry import Registry
 
@@ -103,29 +105,63 @@ class Examples:
     batches_per_epoch: int
 
 
+_UINT32_MAX = 2**32 - 1
+
+
+def _is_indexable(obj: Any) -> bool:
+    return not isinstance(obj, NON_SEQ_ITERABLES) and hasattr(obj, "__len__") and hasattr(obj, "__getitem__")
+
+
+def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
+    if isinstance(seq, np.ndarray):
+        if seq.ndim != 1 or not np.issubdtype(seq.dtype, np.integer):
+            raise TypeError(
+                f"{label} must be a 1-D integer sequence or array, got ndarray(ndim={seq.ndim}, dtype={seq.dtype})"
+            )
+        if seq.size == 0:
+            raise ValueError(f"{label} must be non-empty")
+        if allow_ignore and np.issubdtype(seq.dtype, np.signedinteger):
+            valid = (seq <= _UINT32_MAX) & ((seq >= 0) | (seq == -100))
+        else:
+            valid = (seq >= 0) & (seq <= _UINT32_MAX)
+        if not bool(valid.all()):
+            bad = seq[~valid][0].item()
+            if allow_ignore:
+                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {bad!r}")
+            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {bad!r}")
+        return int(seq.size)
+    if isinstance(seq, NON_SEQ_ITERABLES) or not isinstance(seq, Sequence):
+        raise TypeError(f"{label} must be a sequence of ints, got {type(seq).__name__}")
+    if len(seq) == 0:
+        raise ValueError(f"{label} must be non-empty")
+    for tok in seq:
+        try:
+            num = validate_int_arg(tok, label)
+        except TypeError:
+            if allow_ignore:
+                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}") from None
+            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}") from None
+        if num > _UINT32_MAX or (num < 0 and not (allow_ignore and num == -100)):
+            if allow_ignore:
+                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}")
+            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}")
+    return len(seq)
+
+
 def _validate_example_split(examples: Any, split: str) -> Sequence[Example]:
-    if isinstance(examples, NON_SEQ_ITERABLES) or not isinstance(examples, Sequence):
+    if not _is_indexable(examples):
         raise TypeError(f"{split} examples must be a sequence of mappings, got {type(examples).__name__}")
-    for i, ex in enumerate(examples):
+    for i in range(len(examples)):
+        ex = examples[i]
         if not isinstance(ex, Mapping):
             raise TypeError(f"{split} example[{i}] must be a mapping, got {type(ex).__name__}")
         for key in ("input_ids", "labels"):
             if key not in ex:
                 raise ValueError(f"{split} example[{i}] is missing required key {key!r}")
-            seq = ex[key]
-            if isinstance(seq, NON_SEQ_ITERABLES) or not isinstance(seq, Sequence):
-                raise TypeError(f"{split} example[{i}].{key} must be a sequence of ints, got {type(seq).__name__}")
-        ids, lbs = ex["input_ids"], ex["labels"]
-        if not ids:
-            raise ValueError(f"{split} example[{i}].input_ids must be non-empty")
-        if len(ids) != len(lbs):
-            raise ValueError(f"{split} example[{i}] has {len(ids)} input_ids and {len(lbs)} labels")
-        for tok in ids:
-            if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
-                raise ValueError(f"{split} example[{i}].input_ids must contain non-negative ints, got {tok!r}")
-        for lb in lbs:
-            if isinstance(lb, bool) or not isinstance(lb, int) or (lb < 0 and lb != -100):
-                raise ValueError(f"{split} example[{i}].labels must contain -100 or non-negative ints, got {lb!r}")
+        n_ids = _validate_token_seq(ex["input_ids"], f"{split} example[{i}].input_ids", allow_ignore=False)
+        n_lbs = _validate_token_seq(ex["labels"], f"{split} example[{i}].labels", allow_ignore=True)
+        if n_ids != n_lbs:
+            raise ValueError(f"{split} example[{i}] has {n_ids} input_ids and {n_lbs} labels")
     return examples
 
 

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import sys
 import traceback
 from typing import Any, Mapping, Optional, Sequence
 
@@ -41,14 +42,19 @@ logger = logging.getLogger(__name__)
 
 
 def _clear_exception_frames(exc: Optional[BaseException]) -> None:
-    """Release local references pinned by exited frames of *exc* (and its cause/context chain) before closing devices."""
+    """Release local references pinned by exited frames of *exc* (cause, context, and exception groups)."""
     seen: set[int] = set()
-    cur = exc
-    while cur is not None and id(cur) not in seen:
+    stack: list[BaseException] = [exc] if exc is not None else []
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
         seen.add(id(cur))
         if cur.__traceback__ is not None:
             traceback.clear_frames(cur.__traceback__)
-        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        for nxt in (cur.__cause__, cur.__context__, *getattr(cur, "exceptions", ())):
+            if nxt is not None:
+                stack.append(nxt)
 
 
 class TrainingJob:
@@ -99,6 +105,7 @@ class TrainingJob:
     def setup(self, config: Any) -> None:
         """Check *config*, then open the device and build the run. A config is a YAML mapping or an already-parsed
         strategy settings object. Any failure goes to ``on_setup_error`` and is re-raised."""
+        self._failed_exc = None
         try:
             if self.config is not None:
                 self.cleanup()
@@ -187,6 +194,11 @@ class TrainingJob:
             if failed_exc is not None:
                 _clear_exception_frames(failed_exc)
                 failed_exc = None
+            if mesh_open:
+                active_exc = sys.exc_info()[1]
+                if active_exc is not None:
+                    _clear_exception_frames(active_exc)
+                    active_exc = None
             gc.collect()
             if mesh_open:
                 if mesh is not None and callable(getattr(mesh, "close", None)):

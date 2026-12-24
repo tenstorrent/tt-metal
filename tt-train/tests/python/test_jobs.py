@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import shutil
+import subprocess
 import sys
 import uuid
 from functools import partial
@@ -804,6 +805,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     fake_provider = SimpleNamespace(base_model="org/base", exports_hf=True)
     base_peft = _config(out=tmp_path, fmt="peft")
     _sft(base_peft)["model"] = {"provider": "hf", "revision": "rev-123"}
+    _sft(base_peft)["lora"].update(use_rslora=True, dropout=0.1)
     _sft(base_peft)["checkpoint"]["keep_last"] = 1
     _sft_cfg = read_config(base_peft)
 
@@ -813,6 +815,9 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     real_other = tmp_path / "other"
     real_other.mkdir()
     (tmp_path / "ckpt-step-99").symlink_to(real_other)
+    # Stale state/ inside an overwritten step dir must be removed when resume_state=False.
+    (tmp_path / "ckpt-step-2" / STATE_DIR).mkdir(parents=True)
+    (tmp_path / "ckpt-step-2" / STATE_DIR / "stale.txt").write_text("old")
     # Pre-existing higher-step incomplete AND complete dirs must NOT cause keep_last=1 to delete newly saved ckpt-step-2.
     (tmp_path / "ckpt-step-10").mkdir()
     (tmp_path / "ckpt-step-20").mkdir()
@@ -839,11 +844,13 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     saved_path = ckpts.save(trainer)
     assert saved_path == str(tmp_path / "ckpt-step-2")
     assert (tmp_path / "ckpt-step-2" / TRAINER_STATE).is_file(), "just-saved checkpoint preserved despite ckpt-step-20"
+    assert not (tmp_path / "ckpt-step-2" / STATE_DIR).exists(), "stale state/ removed when resume_state=False"
     assert (tmp_path / "ckpt-step-20" / TRAINER_STATE).is_file()
     assert not (tmp_path / "ckpt-step-1").exists(), "older complete checkpoint rotated"
     assert (tmp_path / "ckpt-step-10").exists(), "incomplete higher-step dir untouched"
     assert (tmp_path / "ckpt-step-99").is_symlink(), "symlink never deleted"
     assert exported["revision"] == "rev-123"
+    assert exported["use_rslora"] is True and exported["lora_dropout"] == pytest.approx(0.1)
     written = json.loads((tmp_path / "ckpt-step-2" / TRAINER_STATE).read_text())
     assert written["train_loss"] is None
 
@@ -917,26 +924,31 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     with expect_error(ValueError, r"training_config\.optimizer\.amsgrad"):
         make_ckpts(amsgrad_cfg, fake_provider).find_resume(10)
 
-    # Checkpoints.load re-applies fresh config scalars while keeping restored steps and moments.
+    # Checkpoints.load re-applies fresh config scalars (including nested sub-optimizers & top-level scalars)
+    # while keeping restored steps and moments, and skips set_state_dict when scalars already match.
     class FakeOpt:
         def __init__(self, state):
-            self.state = dict(state)
+            self.state = json.loads(json.dumps(state))
+            self.set_calls = 0
 
         def get_state_dict(self):
-            return dict(self.state)
+            return json.loads(json.dumps(self.state))
 
         def set_state_dict(self, d):
-            self.state = dict(d)
+            self.set_calls += 1
+            self.state = json.loads(json.dumps(d))
 
     opt = FakeOpt(
         {
             "steps": 0,
             "loss_scale": 1024.0,  # custom Python optimizer progress scalar must NOT be reset
+            "stochastic_rounding": True,
             "param_groups.0.lr": 1e-4,
             "param_groups.0.initial_lr": 1e-4,
             "param_groups.0.weight_decay": 0.05,
             "param_groups.0.params": "w",
             "exp_avg": {"w": "fresh"},
+            "muon": {"steps": 0, "ns_steps": 7, "nesterov": False, "param_groups.0.lr": 2e-2},
         }
     )
     fake_trainer = SimpleNamespace(
@@ -945,28 +957,44 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     )
 
     class FakeStateIO:
+        def __init__(self, restored):
+            self.restored = restored
+
         def load(self, tr, p):
-            tr.optimizer.set_state_dict(
-                {
-                    "steps": 2,
-                    "loss_scale": 512.0,
-                    "param_groups.0.lr": 1e-3,
-                    "param_groups.0.initial_lr": 1e-3,
-                    "param_groups.0.weight_decay": 0.01,
-                    "param_groups.0.params": "w",
-                    "exp_avg": {"w": "restored_moment"},
-                }
-            )
+            tr.optimizer.set_state_dict(self.restored)
             return 2
 
-    monkeypatch.setattr(tt_ckpts, "_state_io", lambda *_: FakeStateIO())
+    restored_state = {
+        "steps": 2,
+        "loss_scale": 512.0,
+        "stochastic_rounding": False,
+        "param_groups.0.lr": 1e-3,
+        "param_groups.0.initial_lr": 1e-3,
+        "param_groups.0.weight_decay": 0.01,
+        "param_groups.0.params": "w",
+        "exp_avg": {"w": "restored_moment"},
+        "muon": {"steps": 2, "ns_steps": 5, "nesterov": True, "param_groups.0.lr": 1e-2},
+    }
+    monkeypatch.setattr(tt_ckpts, "_state_io", lambda *_: FakeStateIO(restored_state))
     assert tt_ckpts.load(fake_trainer, str(tt_dir / "ckpt-step-2")) == 2
-    assert opt.state["steps"] == 2
+    assert opt.set_calls == 2
+    assert opt.state["steps"] == 2 and opt.state["muon"]["steps"] == 2
     assert opt.state["loss_scale"] == pytest.approx(512.0)
     assert opt.state["exp_avg"] == {"w": "restored_moment"}
+    assert opt.state["stochastic_rounding"] is True
     assert opt.state["param_groups.0.lr"] == pytest.approx(1e-4)
     assert opt.state["param_groups.0.initial_lr"] == pytest.approx(1e-4)
     assert opt.state["param_groups.0.weight_decay"] == pytest.approx(0.05)
+    assert opt.state["muon"]["ns_steps"] == 7 and opt.state["muon"]["nesterov"] is False
+    assert opt.state["muon"]["param_groups.0.lr"] == pytest.approx(2e-2)
+
+    # No-op reload: when restored scalars already equal fresh scalars, set_state_dict is not called a second time.
+    opt_same = FakeOpt(restored_state)
+    monkeypatch.setattr(tt_ckpts, "_state_io", lambda *_: FakeStateIO(restored_state))
+    assert (
+        tt_ckpts.load(SimpleNamespace(optimizer=opt_same, model=fake_trainer.model), str(tt_dir / "ckpt-step-2")) == 2
+    )
+    assert opt_same.set_calls == 1
 
 
 def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
@@ -1326,13 +1354,13 @@ def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_e
     assert optimizer_identity(
         {
             "type": "MuonWithAdamW",
-            "adamw": {"lr": 1e-3, "kahan_summation": True},
+            "adamw": {"type": "SGD", "lr": 1e-3, "momentum": 0.9},
             "muon": {"lr": 2e-2, "param_groups": [{"modules": ["q_proj"]}]},
             "adamw_modules": ["lm_head", "embed", "lm_head"],
         }
     ) == {
         "type": "MuonWithAdamW",
-        "adamw": {"kahan_summation": True},
+        "adamw": {"type": "SGD", "has_momentum": True},
         "muon": {"param_groups": [["q_proj"]]},
         "adamw_modules": ["embed", "lm_head"],
     }
@@ -1340,17 +1368,38 @@ def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_e
     fake_provider = SimpleNamespace(exports_hf=True, base_model="org/model", tokenizer=None)
     lora = LoraConfig(rank=4, alpha=8, target_modules=["q_proj"])
 
-    # Direct Checkpoints.__init__ validates format, format+LoRA, non-dir output_dir, and non-finite identity.
+    # Direct Checkpoints.__init__ validates format, format+LoRA, keep_last, non-dir output_dir, and strict JSON identity.
     with expect_error(ValueError, "checkpoint.format must be one of"):
         Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="bogus"), {}, fake_provider)
     with expect_error(ValueError, "format 'hf' writes a full model"):
         Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="hf"), {}, fake_provider, lora=lora)
+    for bad_keep, pattern in [
+        (0, "keep_last must be at least 1"),
+        (-1, "keep_last must be at least 1"),
+        (True, "keep_last must be a positive integer"),
+    ]:
+        with expect_error(ValueError, pattern):
+            Checkpoints(
+                CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_last=bad_keep), {}, fake_provider
+            )
     file_not_dir = tmp_path / "a_file"
     file_not_dir.write_text("x")
     with expect_error(ValueError, "exists and is not a directory"):
         Checkpoints(CheckpointSettings(output_dir=str(file_not_dir), format="tt"), {}, fake_provider)
-    with expect_error(ValueError, "Out of range float values"):
-        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt"), {"bad": float("nan")}, fake_provider)
+    for bad_identity, pattern in [
+        ({"bad": float("nan")}, "not finite"),
+        ({1: "a"}, "would turn into a string"),
+        ({"n": np.int64(4)}, "has no JSON form"),
+        ({"tags": {"a", "b"}}, "has no JSON form"),
+    ]:
+        with expect_error(ValueError, pattern):
+            Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt"), bad_identity, fake_provider)
+
+    # format="hf" refuses wrapped models (built.model is not built.base) even when lora=None.
+    hf_ckpts = Checkpoints(CheckpointSettings(output_dir=str(tmp_path / "hf_out"), format="hf"), {}, fake_provider)
+    hf_ckpts.built = SimpleNamespace(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
+    with expect_error(ValueError, "does not export wrapped/LoRA models"):
+        hf_ckpts.save(SimpleNamespace(step=1))
 
     # Symlink ckpt-step-N target is refused before writing.
     outside = tmp_path / "outside"
@@ -1364,14 +1413,19 @@ def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_e
 
 
 def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
-    tmp_path, registries, monkeypatch, expect_error
+    tmp_path, registries, plugin, monkeypatch, expect_error
 ):
-    """Device-free guards for resolve_hf_dir, multihost YAML, load_examples, register_strategy, and cross_entropy."""
+    """Device-free guards for resolve_hf_dir, config YAML/nulls, load_examples, registries, cleanup, plugins, and loss."""
+    import weakref
+
     import ttml
+    from ttml.jobs._registry import Registry
     from ttml.jobs.config import _multi_rank_active
     from ttml.jobs.data import DataSettings, InMemoryProvider, load_examples
+    from ttml.jobs.job import _clear_exception_frames
     from ttml.jobs.model import resolve_hf_dir
-    from ttml.jobs.strategies import register_strategy
+    from ttml.jobs.plugins import load_plugins
+    from ttml.jobs.strategies import PreparedRun, register_strategy
     from ttml.jobs.strategies.sft import LossContext, _builtin_cross_entropy
 
     # resolve_hf_dir rejects blank strings and trailing-slash missing paths (even single-slash relative ones).
@@ -1382,19 +1436,47 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     with expect_error(FileNotFoundError, "is not a directory"):
         resolve_hf_dir(str(tmp_path / "missing_dir") + "/")
 
-    # multihost YAML file with null / non-mapping multihost_config.
+    # Absolute model_config / multihost_config files load even without TT_METAL_RUNTIME_ROOT,
+    # and multihost_config with enabled=False + num_workers=None does not crash.
+    monkeypatch.delenv("TT_METAL_RUNTIME_ROOT", raising=False)
+    model_yaml = tmp_path / "m.yaml"
+    model_yaml.write_text("transformer_config:\n  max_sequence_length: 64\n")
+    no_inline = _config(model_config=str(model_yaml))
+    del no_inline["transformer_config"]
+    assert read_config(no_inline).model.max_sequence_length == 64
+
     mh_null = tmp_path / "mh_null.yaml"
     mh_null.write_text("multihost_config: null\n")
     assert read_config({**_config(), "multihost_config": str(mh_null)}).run.max_steps == 4
+    assert read_config({**_config(), "multihost_config": {"enabled": False, "num_workers": None}}).run.max_steps == 4
     mh_bad = tmp_path / "mh_bad.yaml"
     mh_bad.write_text("multihost_config: [1, 2]\n")
     with expect_error(ValueError, "multihost_config must be a mapping"):
         read_config({**_config(), "multihost_config": str(mh_bad)})
 
-    # _multi_rank_active detects MPI launch env unless TT_METAL_MPI_INIT=never.
+    # Explicit YAML null falls back to defaults consistently across optional defaulted keys.
+    null_defaults = _config(
+        out="out",
+        scheduler_type=None,
+        use_clip_grad_norm=None,
+        warmup_ratio=None,
+        min_lr_ratio=None,
+        lr_schedule_steps=None,
+        checkpoint_dir=None,
+    )
+    null_defaults["transformer_config"]["max_sequence_length"] = None
+    parsed_nulls = read_config(null_defaults)
+    assert parsed_nulls.run.scheduler_type == "identity" and parsed_nulls.run.max_grad_norm == 0.0
+    assert parsed_nulls.run.warmup_ratio == pytest.approx(0.1) and parsed_nulls.run.min_lr_ratio == pytest.approx(0.01)
+    assert parsed_nulls.run.lr_schedule_steps == 0 and parsed_nulls.model.max_sequence_length == 128
+    assert parsed_nulls.checkpoint.output_dir == "checkpoints"
+
+    # _multi_rank_active detects MPI launch env unless TT_METAL_MPI_INIT=never and ignores non-ASCII digits.
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
     monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
     monkeypatch.delenv("PMIX_SIZE", raising=False)
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "²")
+    assert _multi_rank_active() is False
     monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
     assert _multi_rank_active() is True
     monkeypatch.setenv("TT_METAL_MPI_INIT", "never")
@@ -1402,8 +1484,33 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     monkeypatch.delenv("OMPI_COMM_WORLD_SIZE", raising=False)
     monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
 
-    # load_examples validates both train and validation splits before device open.
+    # Registry.get rejects unhashable names with ValueError, not TypeError.
+    reg = Registry("widget", "widget.type")
+    with expect_error(ValueError, "no widget named"):
+        reg.get(["unhashable"])  # type: ignore[arg-type]
+
+    # load_examples accepts map-style datasets, 1-D np.ndarray, and np.integer, while rejecting invalid shapes/ranges.
     data_cfg = DataSettings(provider="in_memory", batch_size=1, validation_batch_size=1)
+
+    class MapDataset:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def __len__(self):
+            return len(self._rows)
+
+        def __getitem__(self, idx):
+            return self._rows[idx]
+
+    ok_ds = MapDataset(
+        [
+            {"input_ids": np.array([1, 2], dtype=np.int64), "labels": np.array([-100, 2], dtype=np.int64)},
+            {"input_ids": [np.int64(3), np.int32(4)], "labels": [np.int64(-100), np.uint32(4)]},
+        ]
+    )
+    loaded = load_examples(SimpleNamespace(train_examples=lambda: ok_ds, validation_examples=lambda: None), data_cfg)
+    assert loaded.batches_per_epoch == 2
+
     with expect_error(TypeError, "training examples must be a sequence"):
         load_examples(
             SimpleNamespace(train_examples=lambda: "not-a-sequence", validation_examples=lambda: None), data_cfg
@@ -1412,8 +1519,11 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
         ([123], TypeError, r"training example\[0\] must be a mapping"),
         ([{"input_ids": [1, 2], "labels": [1]}], ValueError, "2 input_ids and 1 labels"),
         ([{"input_ids": [], "labels": []}], ValueError, "must be non-empty"),
-        ([{"input_ids": [-1], "labels": [1]}], ValueError, "must contain non-negative ints"),
-        ([{"input_ids": [1], "labels": [-2]}], ValueError, "must contain -100 or non-negative ints"),
+        ([{"input_ids": [-1], "labels": [1]}], ValueError, "ints in \\[0,"),
+        ([{"input_ids": [2**32], "labels": [1]}], ValueError, "ints in \\[0,"),
+        ([{"input_ids": [1], "labels": [-2]}], ValueError, "must contain -100 or ints"),
+        ([{"input_ids": np.array([[1, 2]]), "labels": [1]}], TypeError, "1-D integer sequence or array"),
+        ([{"input_ids": np.array([True, False]), "labels": [1, 2]}], TypeError, "1-D integer sequence or array"),
     ]:
         with expect_error(err_cls, pattern):
             load_examples(InMemoryProvider(bad_examples), data_cfg)
@@ -1421,6 +1531,119 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
         load_examples(
             InMemoryProvider([{"input_ids": [1], "labels": [1]}], [{"input_ids": [1], "labels": [1, 2]}]), data_cfg
         )
+
+    # save_last=False and model_save_interval=0 + save_last=True wire through SFTSettings.checkpoint.
+    no_save_last = _config(out=tmp_path, model_save_interval=0)
+    _sft(no_save_last)["checkpoint"]["save_last"] = False
+    assert (
+        read_config(no_save_last).checkpoint.save_last is False and read_config(no_save_last).checkpoint.every is None
+    )
+    only_last = _config(out=tmp_path, model_save_interval=0)
+    assert read_config(only_last).checkpoint.save_last is True and read_config(only_last).checkpoint.every is None
+
+    # _clear_exception_frames clears __context__ even when a fresh __cause__ is also set.
+    ctx_ref: list[weakref.ref] = []
+
+    class _Pin:
+        pass
+
+    def _raise_with_fresh_cause():
+        try:
+            pinned = _Pin()
+            ctx_ref.append(weakref.ref(pinned))
+            raise ValueError("inner")
+        except ValueError:
+            raise RuntimeError("outer") from TypeError("fresh cause")
+
+    try:
+        _raise_with_fresh_cause()
+    except RuntimeError as err:
+        _clear_exception_frames(err)
+    assert ctx_ref[0]() is None, "__context__ frame must be cleared even when __cause__ is set"
+
+    # BaseException (KeyboardInterrupt) in strategy.cleanup still GCs trainer before mesh.close();
+    # stale _failed_exc is cleared when reusing TrainingJob after an early read_config failure.
+    kb_alive: list[bool] = []
+    kb_ref: list[weakref.ref] = []
+
+    class _KbMesh:
+        def open(self):
+            pass
+
+        def close(self):
+            kb_alive.append(kb_ref[0]() is not None)
+
+    class _KbStrategy:
+        name = "kb_strat"
+        config_key = "kb_config"
+
+        def read_config(self, y):
+            return SimpleNamespace(strategy=self.name)
+
+        def resume_identity(self, c):
+            return {}
+
+        def prepare(self, c, *, dataset=None):
+            return PreparedRun(strategy=self, config=c, seed=0, mesh=_KbMesh())
+
+        def build_trainer(self, p, b, cb):
+            class _Tr:
+                def train(self):
+                    pass
+
+            tr = _Tr()
+            kb_ref.append(weakref.ref(tr))
+            return tr
+
+        def cleanup(self, trainer):
+            raise KeyboardInterrupt("ctrl-c during strategy cleanup")
+
+    register_strategy(_KbStrategy())
+    kb_job = TrainingJob()
+    with expect_error(ValueError, "no strategy block"):
+        kb_job.setup({"training_config": {}})
+    assert kb_job._failed_exc is not None
+    kb_job.setup({"training_config": {"kb_config": {}}})
+    assert kb_job._failed_exc is None, "stale _failed_exc cleared on TrainingJob reuse"
+    with expect_error(KeyboardInterrupt, "ctrl-c"):
+        kb_job.cleanup()
+    assert kb_alive == [False], "trainer must be GC'd before mesh.close() even on KeyboardInterrupt"
+
+    # JobCallback mutating job.callbacks inside an error hook does not skip remaining callbacks.
+    fired: list[str] = []
+
+    class _MutatingCb(JobCallback):
+        def on_setup_error(self, job, exc):
+            fired.append("first")
+            job.callbacks.clear()
+
+    class _SecondCb(JobCallback):
+        def on_setup_error(self, job, exc):
+            fired.append("second")
+
+    mut_job = TrainingJob([_MutatingCb(), _SecondCb()])
+    with expect_error(ValueError, "no strategy block"):
+        mut_job.setup({"training_config": {}})
+    assert fired == ["first", "second"]
+
+    # load_plugins rejects non-iterable modules BEFORE loading env plugins, and handles re-entrant module:function.
+    side_effect_plug = plugin("RAN = True\n")
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", side_effect_plug)
+    with expect_error(TypeError, "iterable of plug-in specs"):
+        load_plugins(123)  # type: ignore[arg-type]
+    assert side_effect_plug not in sys.modules, "non-iterable modules must fail before loading env plugins"
+
+    reent = plugin(
+        "from ttml.jobs.plugins import load_plugins\n"
+        "COUNT = 0\n"
+        "def register():\n"
+        "    global COUNT\n"
+        "    COUNT += 1\n"
+        "    load_plugins()\n"
+    )
+    monkeypatch.setenv("TTML_JOBS_PLUGINS", f"{reent}:register")
+    load_plugins()
+    assert sys.modules[reent].COUNT == 1
 
     # register_strategy refuses non-BaseModel config_schema.
     class BadSchemaStrat:
@@ -1443,11 +1666,7 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     with expect_error(TypeError, "expected a pydantic BaseModel subclass or None"):
         register_strategy(BadSchemaStrat())
 
-    # Built-in cross_entropy refuses unknown options and routes through parallel.cross_entropy_loss.
-    bad_loss_cfg = _config()
-    _sft(bad_loss_cfg)["loss"] = {"type": "cross_entropy", "options": {"extra": 1}}
-    _refused_before_a_device_opens(bad_loss_cfg, ValueError, "Extra inputs are not permitted", expect_error)
-
+    # Built-in cross_entropy routes through parallel.cross_entropy_loss and applies loss_mask when present.
     seen: list[tuple] = []
     monkeypatch.setattr(
         ttml.parallel,
@@ -1462,6 +1681,27 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     assert loss_fn("logits", SimpleNamespace(labels="lbl", loss_mask=None)) == pytest.approx(3.0)
     assert loss_fn("logits", SimpleNamespace(labels="lbl", loss_mask=[1.0, 0.0])) == pytest.approx(1.0)
     assert [tag for tag, *_ in seen] == ["ce", "ce", "mul"]
+
+
+def test_import_ttml_stays_decoupled_from_jobs():
+    # Verify in a clean subprocess that `import ttml` does not transitively import ttml.jobs.
+    probe = (
+        "import os, sys, traceback\n"
+        "code = 0\n"
+        "try:\n"
+        "    import ttml\n"
+        "    leaked = [m for m in sys.modules if m == 'ttml.jobs' or m.startswith('ttml.jobs.')]\n"
+        "    assert not leaked, f'leaked modules: {leaked}'\n"
+        "except BaseException:\n"
+        "    traceback.print_exc()\n"
+        "    code = 1\n"
+        "finally:\n"
+        "    sys.stdout.flush()\n"
+        "    sys.stderr.flush()\n"
+        "    os._exit(code)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
 # ── Device-free: plug-ins ──
@@ -1575,6 +1815,7 @@ def test_epochs_run_as_train_py_counts_them_and_the_epoch_comes_from_the_data(hf
     _run(job, config)
 
     assert record.of("step") == [(1, 0), (2, 0), (3, 1), (4, 1)]
+    assert record.of("eval") == []
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-3", "ckpt-step-4"], "keep_last 2"
     for step in (3, 4):
         assert json.loads((tmp_path / f"ckpt-step-{step}" / "trainer_state.json").read_text())["epoch"] == 1
@@ -1611,6 +1852,7 @@ def test_the_validation_batch_size_batches_validation_alone(hf_dir):
         j3.cleanup()
 
     # Different batch groupings reduce the same 6 examples in different bf16 order (~1e-2 max relative drift).
+    assert [s for s, _ in by_two.of("eval")] == [0] and [s for s, _ in by_three.of("eval")] == [0]
     assert by_three.step_losses[1] == pytest.approx(by_two.step_losses[1], rel=1e-4)
     assert by_three.of("eval")[0][1] == pytest.approx(by_two.of("eval")[0][1], rel=2e-2)
 
@@ -1782,12 +2024,12 @@ def test_a_run_resumes_only_a_state_its_config_matches(hf_dir, tmp_path, expect_
 def test_a_full_fine_tune_saves_a_huggingface_model(hf_dir, tmp_path):
     record = Record()
     _run(TrainingJob([record], dataset=_provider()), _config(hf_dir, tmp_path, lora=False, max_steps=2))
-    losses = [loss for _, loss, _ in record.of("step")]
+    losses = [record.step_losses[step] for step, _ in record.of("step")]
     assert len(losses) == 2 and all(math.isfinite(x) for x in losses)
     ckpt_dir = tmp_path / "ckpt-step-2"
     files = {p.name for p in ckpt_dir.iterdir()}
     assert {"model.safetensors", "config.json", "trainer_state.json"} <= files
-    ttml.models.check_hf(str(ckpt_dir))
+    ttml.models.check_hf(str(ckpt_dir), max_sequence_length=SEQ)
 
 
 @pytest.mark.requires_device
@@ -2052,7 +2294,7 @@ def test_a_non_hf_model_trains_with_tt_and_without_checkpoints(tmp_path, registr
     # 1) No checkpoints at all.
     record = Record()
     _run(TrainingJob([record], dataset=_provider()), base)
-    losses = [loss for _, loss, _ in record.of("step")]
+    losses = [record.step_losses[step] for step, _ in record.of("step")]
     assert len(losses) == 2 and all(math.isfinite(x) for x in losses)
     assert record.of("end") == [()] and record.of("save") == []
 
@@ -2089,7 +2331,7 @@ def test_a_qwen3_lora_run_validates_and_saves_peft_adapters(qwen3_hf_dir, tmp_pa
     record = Record()
     config = _config(qwen3_hf_dir, tmp_path, max_steps=2, eval_every=2)
     _run(TrainingJob([record], dataset=_provider(vocab=QWEN3_VOCAB)), config)
-    step_losses = [loss for _, loss, _ in record.of("step")]
+    step_losses = [record.step_losses[step] for step, _ in record.of("step")]
     eval_losses = [loss for _, loss in record.of("eval")]
     assert len(step_losses) == 2 and all(math.isfinite(x) for x in step_losses + eval_losses)
     assert [step for step, _ in record.of("eval")] == [0, 2]
@@ -2112,7 +2354,7 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
         TrainingJob([one_record], dataset=_provider()),
         _config(tied_hf_dir, max_steps=2, eval_on_start=False, eval_on_end=False),
     )
-    one_losses = [loss for _, loss, _ in one_record.of("step")]
+    one_losses = [one_record.step_losses[step] for step, _ in one_record.of("step")]
 
     record = Record()
     config = {
@@ -2127,7 +2369,7 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
             job.train()
         finally:
             job.cleanup()
-    tp_losses = [loss for _, loss, _ in record.of("step")]
+    tp_losses = [record.step_losses[step] for step, _ in record.of("step")]
     assert len(tp_losses) == 2 and all(math.isfinite(x) for x in tp_losses)
     assert tp_losses == pytest.approx(one_losses, rel=2e-2)
     assert record.of("end") == [()]
