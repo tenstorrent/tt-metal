@@ -47,6 +47,8 @@ pub mod hardshrink;
 pub mod hardtanh;
 pub mod heaviside;
 pub mod hyperbolic;
+pub mod i0;
+pub mod i1;
 pub mod identity;
 pub mod inverse_hyperbolic;
 pub mod inverse_trigonometry;
