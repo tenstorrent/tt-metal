@@ -375,7 +375,11 @@ def test_glm54_mtp_warm_seed(mesh_device, device_params):
     """Read the physical warm prefix independently of the following forward, including the ring wrap."""
     from types import SimpleNamespace
 
-    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+        declared_seq_shard_factor,
+        init_kvpe_cache,
+        init_mla_kv_cache,
+    )
 
     config = SimpleNamespace(
         num_hidden_layers=1,
@@ -416,6 +420,8 @@ def test_glm54_mtp_warm_seed(mesh_device, device_params):
 
     ref = Seed()
     _seed(ref, config, mesh_device, caches, prefix)
+    for storage in (caches.kvpe.storage, caches.index):
+        assert declared_seq_shard_factor(storage) == MESH[0] * MESH[1]
     for name in ref.labels:
         start = prefix - (127 if name.endswith("window") else CHUNK + 1)
         actual = output_check.read_glm54_cache(

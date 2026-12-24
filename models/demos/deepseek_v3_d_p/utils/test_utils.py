@@ -622,5 +622,10 @@ def write_scaled_fp8_cache_from_host(tt_kvpe_cache, cache_host, mesh_device, mes
     packed = tt_kvpe_cache.pack(latent, rope)
     ttnn.deallocate(latent)
     ttnn.deallocate(rope)
-    ttnn.copy(packed, tt_kvpe_cache.storage)
+    # The staging mapper splits dimensions 2 and 1. Prefix gathering needs both mesh axes
+    # declared on dimension 2, as allocated. A device copy propagates the source topology.
+    storage = tt_kvpe_cache.storage
+    topology = storage.tensor_topology()
+    ttnn.copy(packed, storage)
+    storage.update_tensor_topology(topology)
     ttnn.deallocate(packed)
