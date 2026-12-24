@@ -23,8 +23,13 @@ def history_stride(capacity):
 
 
 def history_shard(mesh, slots, stride, width, dtype):
-    """One DRAM page per pair, striped across both mesh axes in row-major order."""
-    shard = ttnn.zeros((slots, 1, stride, width), dtype=dtype, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    """Rows or native key tiles striped across both mesh axes in row-major chip order."""
+    shard = ttnn.zeros(
+        (slots, 1, stride, width),
+        dtype=dtype,
+        device=mesh,
+        layout=ttnn.TILE_LAYOUT if dtype == ttnn.bfloat8_b else ttnn.ROW_MAJOR_LAYOUT,
+    )
     # A replicated allocation may describe the mesh with a single flat
     # axis. Both the distribution and its placements must use the 8x4 mesh.
     rows, cols = mesh.shape
@@ -83,6 +88,6 @@ class SlotStorage:
             stride = history_stride(self.max_seq_len // 2)
             self._histories[layer] = (
                 history_shard(self.mesh, self.slots, stride, KV_ROW_BYTES, ttnn.uint8),
-                history_shard(self.mesh, self.slots, stride, 128, ttnn.bfloat16),
+                history_shard(self.mesh, self.slots, stride, 128, ttnn.bfloat8_b),
             )
         return self._histories[layer]

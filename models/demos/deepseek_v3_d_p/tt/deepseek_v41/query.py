@@ -37,15 +37,12 @@ class TtV41Query(LightweightModule):
             ttnn.typecast(x, ttnn.bfloat8_b), self.wq_kv, dtype=ttnn.bfloat16, compute_kernel_config=self.compute
         )
         # Keep full norm precision until each consumer's rounding boundary.
-        latent = self.norm(ttnn.typecast(fused[..., : self.rank], ttnn.float32))
+        latent = self.norm(fused[..., : self.rank], dtype=ttnn.bfloat16 if self.index_owner else ttnn.bfloat8_b)
         kv = rope.forward(self.kv_norm(fused[..., self.rank :]))
         index_latent = None
         if self.index_owner:
-            latent = ttnn.typecast(latent, ttnn.bfloat16)
             index_latent = ttnn.typecast(latent, ttnn.bfloat8_b)
             latent = ttnn.multiply(latent, self.scale, dtype=ttnn.bfloat8_b)
-        else:
-            latent = ttnn.typecast(latent, ttnn.bfloat8_b)
         if self.banked:
             q = ttnn.experimental.deepseek_prefill.banked_projection(latent, self.wq_b)
             q = rope.forward(q, input_heads_per_group=self.heads, row_major_output=row_major_output)

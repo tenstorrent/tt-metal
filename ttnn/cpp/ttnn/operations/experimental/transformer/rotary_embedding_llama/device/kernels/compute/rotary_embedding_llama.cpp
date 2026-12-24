@@ -14,6 +14,12 @@
 #elif defined(INDEXED_PACK_HEADS)
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
+#ifdef INDEXED_ROUND_BFP4
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/common/kernels/round_bfp.hpp"
+#ifdef TRISC_MATH
+#include "llk_math_eltwise_unary_sfpu_params.h"
+#endif
+#endif
 #ifdef INDEXED_RM_INPUT
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #endif
@@ -243,7 +249,7 @@ void kernel_main() {
 #elif defined(INDEXED_PACK_HEADS)
                 // Preserve the BF16 rounding point before typecast, including the rotated tail.
                 // Each half of DEST holds at least four tiles with either accumulator precision.
-                static_assert(row_Wt == 16 && Wt == 2);
+                static_assert(row_Wt % 4 == 0 && Wt == 2);
                 if constexpr (!tail_offset) {
                     prefix_dfb_obj.wait_front(prefix_Wt);
                 }
@@ -251,6 +257,9 @@ void kernel_main() {
                 rows_dfb_obj.reserve_back(row_Wt);
                 pack_reconfig_data_format(out_dfb, rows_dfb);
                 copy_init(prefix_dfb);
+#ifdef INDEXED_ROUND_BFP4
+                MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+#endif
                 constexpr uint32_t block = 4;
                 for (uint32_t base = 0; base < row_Wt; base += block) {
                     tile_regs_acquire();
@@ -261,6 +270,10 @@ void kernel_main() {
                         } else {
                             copy_tile(out_dfb, tile - prefix_Wt, i);
                         }
+#ifdef INDEXED_ROUND_BFP4
+                        MATH((_llk_math_eltwise_unary_sfpu_params_(
+                            ckernel::sfpu::ckv_round_bfp_face<3>, i, VectorMode::RC)));
+#endif
                     }
                     tile_regs_commit();
                     tile_regs_wait();

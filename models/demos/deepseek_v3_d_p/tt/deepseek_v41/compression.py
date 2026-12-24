@@ -71,7 +71,7 @@ class HistoryProjection:
         values = ttnn.matmul(x, self.wkv, dtype=ttnn.float32, compute_kernel_config=self.compute)
         if self.ratio == 2:
             values = _pool(values[..., :512], values[..., 512:])
-        latent = ttnn.typecast(self.norm(values), ttnn.bfloat16)
+        latent = self.norm(values, dtype=ttnn.bfloat16)
         keys = self.index_norm(ttnn.matmul(latent, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=self.compute))
         rope = angles(positions, stride=self.ratio)
         return rope.forward(latent), rope.forward(keys)

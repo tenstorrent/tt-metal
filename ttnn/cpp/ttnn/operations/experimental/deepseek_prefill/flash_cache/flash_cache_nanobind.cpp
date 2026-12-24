@@ -54,6 +54,18 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("capacity"),
         nb::kw_only(),
         nb::arg("rank_bound") = false);
+    ttnn::bind_function<"stage_flash_index_keys", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Decode served E4M3 key rows and their FP32 scales into striped persistent and active BFP8_B tiles. "
+        "The device record selects the slot and live interval on every replay.",
+        &stage_flash_index_keys,
+        nb::arg("record").noconvert(),
+        nb::arg("values").noconvert(),
+        nb::arg("scales").noconvert(),
+        nb::arg("storage").noconvert(),
+        nb::arg("shard").noconvert(),
+        nb::arg("rank_length").noconvert(),
+        nb::arg("capacity"));
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Compose the window and 512 pairs from 512, 1024 or 2048 ranked indices returned by topk_large_indices over "

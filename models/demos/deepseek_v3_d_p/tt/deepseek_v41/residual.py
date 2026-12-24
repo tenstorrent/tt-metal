@@ -78,8 +78,8 @@ class FlashResidual:
             prepared = x, mixes
 
         if prepared is None:
-            collapsed = mhc_collapse(ttnn.typecast(streams, ttnn.float32), pre, self.attention.n)
-            x = self.attn_norm(ttnn.typecast(collapsed, ttnn.bfloat16))
+            collapsed = mhc_collapse(streams, pre, self.attention.n)
+            x = self.attn_norm(collapsed)
             coefficients = self.attention.hc_mixes(streams)
         else:
             x, mixes = prepared
@@ -91,10 +91,7 @@ class FlashResidual:
         pre, post, comb = coefficients
         if following is None or following.engram is not None:
             # Terminal KV consumes pre directly. Engram must run before collapse and projection.
-            streams = ttnn.experimental.deepseek_prefill.mhc_post_mix(
-                ttnn.typecast(streams, ttnn.float32), ttnn.typecast(h, ttnn.float32), post, comb
-            )
-            streams = ttnn.typecast(streams, ttnn.bfloat16)
+            streams = ttnn.experimental.deepseek_prefill.mhc_post_mix(streams, h, post, comb)
             return streams, pre, None
 
         streams, x, mixes = following.attention.post_norm(streams, h, coefficients, following.attn_norm.weight)
@@ -115,5 +112,9 @@ class TerminalKV:
         self.projection = HistoryProjection(mesh, checkpoint, role, text_config)
 
     def __call__(self, streams, pre, angles, positions):
-        x = self.norm(ttnn.typecast(mhc_collapse(ttnn.typecast(streams, ttnn.float32), pre, self.n), ttnn.bfloat16))
+        collapsed = mhc_collapse(streams, pre, self.n)
+        # Checkpoint fixtures can feed FP32 streams directly. Serving already emits BF16.
+        if collapsed.dtype != ttnn.bfloat16:
+            collapsed = ttnn.typecast(collapsed, ttnn.bfloat16)
+        x = self.norm(collapsed)
         return self.projection(x, angles, positions)

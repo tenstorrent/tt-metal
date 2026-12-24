@@ -30,11 +30,73 @@ struct FlashProgram {
     uint32_t result;
     bool single_core = false;
     bool preserve_sharding = false;
+    bool packed_index_keys = false;
 };
 
 struct FlashBuffers {
     std::vector<Tensor> tensors;
 };
+
+ProgramDescriptor index_key_program(
+    const FlashProgram& spec, const FlashBuffers& buffers, uint32_t chip, const CoreRangeSet& cores) {
+    ProgramDescriptor desc;
+    constexpr uint32_t workers = 32;
+    auto dataflow = [&](const char* path, bool writer, std::initializer_list<uint32_t> ids) {
+        KernelDescriptor kernel;
+        kernel.kernel_source =
+            std::string("ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/flash_cache/device/kernels/dataflow/") +
+            path;
+        kernel.core_ranges = cores;
+        kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        if (writer) {
+            kernel.config = WriterConfigDescriptor{};
+        } else {
+            kernel.config = ReaderConfigDescriptor{};
+        }
+        kernel.compile_time_args = spec.constants;
+        for (auto id : ids) {
+            TensorAccessorArgs(buffers.tensors[id].mesh_tensor()).append_to(kernel.compile_time_args);
+        }
+        for (uint32_t worker = 0; worker < workers; ++worker) {
+            KernelDescriptor::RTArgList args;
+            for (auto id : ids) {
+                args.push_back(buffers.tensors[id].mesh_tensor());
+            }
+            args.push_back(chip);
+            args.push_back(worker);
+            kernel.emplace_runtime_args({worker % 8, worker / 8}, args);
+        }
+        desc.kernels.push_back(std::move(kernel));
+    };
+    dataflow("read_index_keys.cpp", false, {0, 1, 2});
+    dataflow("write_index_keys.cpp", true, {3, 4, 5});
+    KernelDescriptor compute;
+    compute.kernel_source =
+        "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/flash_cache/device/kernels/compute/pack_index_key.cpp";
+    compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute.core_ranges = cores;
+    std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+    modes[0] = UnpackToDestMode::UnpackToDestFp32;
+    compute.config = ComputeConfigDescriptor{
+        .math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true, .unpack_to_dest_mode = std::move(modes)};
+    desc.kernels.push_back(std::move(compute));
+    auto cb = [&](uint8_t index, tt::DataFormat format, uint32_t bytes) {
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = bytes,
+            .core_ranges = cores,
+            .format_descriptors = {
+                {CBFormatDescriptor{.buffer_index = index, .data_format = format, .page_size = bytes}}}});
+    };
+    cb(0, tt::DataFormat::Fp8_e4m3, 1024);
+    cb(1, tt::DataFormat::Float32, 4096);
+    cb(2, tt::DataFormat::Float32, 4096);
+    cb(3, tt::DataFormat::Bfp8_b, 1088);
+    cb(4, tt::DataFormat::UInt32, 64);
+    cb(5, tt::DataFormat::UInt32, 64);
+    cb(6, tt::DataFormat::UInt32, 2048 + 64);
+    cb(7, tt::DataFormat::UInt32, 1088 + 64);
+    return desc;
+}
 
 struct FlashFactory {
     using tensor_return_value_t = Tensor;
@@ -44,6 +106,9 @@ struct FlashFactory {
         const uint32_t chip = coord.value()[0] * 4 + coord.value()[1];
         const CoreCoord last = spec.single_core ? CoreCoord{0, 0} : CoreCoord{7, 3};
         const CoreRangeSet cores({CoreRange({0, 0}, last)});
+        if (spec.packed_index_keys) {
+            return index_key_program(spec, buffers, chip, cores);
+        }
         KernelDescriptor reader;
         reader.kernel_source =
             "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/flash_cache/device/kernels/dataflow/" + spec.kernel;
@@ -120,13 +185,16 @@ void check(const Tensor& t, DataType dtype, std::initializer_list<uint32_t> dime
 
 Tensor run(const FlashProgram& spec, const Tensor& record, std::vector<Tensor> buffers) {
     check(record, u32, {1, 1, 1, 3});
-    for (const auto& t : buffers) {
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        const auto& t = buffers[i];
+        const auto layout = spec.packed_index_keys && (i == 3 || i == 4) ? Layout::TILE : Layout::ROW_MAJOR;
         TT_FATAL(
             t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.device() == record.device(),
             "Flash cache buffers must be allocated on one mesh");
         TT_FATAL(
-            t.layout() == Layout::ROW_MAJOR && t.memory_config() == ttnn::DRAM_MEMORY_CONFIG,
-            "Flash cache requires interleaved row-major DRAM");
+            t.layout() == layout && t.memory_config() == ttnn::DRAM_MEMORY_CONFIG,
+            "Flash cache requires interleaved DRAM with layout {}",
+            layout);
     }
     return ttnn::device_operation::launch<FlashDeviceOperation>(spec, FlashBuffers{std::move(buffers)});
 }
@@ -213,6 +281,42 @@ Tensor stage_flash_history(
          .preserve_sharding = true},
         record,
         {record, values, storage, shard, prefix});
+}
+
+Tensor stage_flash_index_keys(
+    const Tensor& record,
+    const Tensor& values,
+    const Tensor& scales,
+    const Tensor& storage,
+    const Tensor& shard,
+    const Tensor& rank_length,
+    uint32_t capacity) {
+    constexpr auto packed = DataType::BFLOAT8_B;
+    TT_FATAL(capacity >= chunk / 2 && capacity <= (1u << 24) && capacity % 32 == 0, "Invalid pair capacity");
+    const uint32_t stride = flash_pairs::stride(capacity);
+    TT_FATAL(storage.logical_shape().rank() == 4, "Expected rank-four key storage");
+    const uint32_t slots = storage.logical_shape()[0];
+    TT_FATAL(slots && slots <= UINT32_MAX / stride, "Invalid key slot count");
+    check(values, DataType::FP8_E4M3, {1, 1, chunk / 2, 128});
+    check(scales, DataType::FLOAT32, {1, 1, chunk / 2, 1});
+    check(storage, packed, {slots, 1, stride, 128});
+    check(shard, packed, {1, 1, stride, 128});
+    for (const auto* tensor : {&storage, &shard}) {
+        const auto& tile = tensor->tensor_spec().tile();
+        TT_FATAL(
+            tile == tt::tt_metal::Tile() && !tile.get_transpose_within_face() && !tile.get_transpose_of_faces(),
+            "Expected standard untransposed 32 by 32 BFP8_B key tiles");
+    }
+    check(rank_length, u32, {1, 1, 1, 1});
+    return run(
+        {.kernel = "pack_index_key.cpp",
+         .constants = {slots, capacity},
+         .scratch = 0,
+         .result = 4,
+         .preserve_sharding = true,
+         .packed_index_keys = true},
+        record,
+        {record, values, scales, storage, shard, rank_length});
 }
 
 Tensor compose_flash_indices(

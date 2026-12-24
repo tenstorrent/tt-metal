@@ -1026,6 +1026,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
                                               "compute/layernorm.cpp");
 
     auto compute_hw = to_compute_hardware_config(compute_kernel_config);
+    if (rms_norm && operation_attributes.dtype == DataType::BFLOAT8_B && device->arch() != tt::ARCH::QUASAR) {
+        compute_hw.config_1xx->bfp_pack_precision_mode = tt::tt_metal::Precision::Precise;
+    }
 
     m2::KernelSpec compute{
         .unique_id = COMPUTE,
@@ -1069,6 +1072,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     }
     if (rms_norm) {
         compute.compiler_options.defines.emplace("RMSNORM", "1");
+        // Match the FP32 -> BF16 typecast SFPU rounding before the final pack.
+        if (fp32_dest_acc_en && operation_attributes.dtype == DataType::BFLOAT16 &&
+            device->arch() != tt::ARCH::QUASAR) {
+            compute.compiler_options.defines.emplace("RMS_ROUND_BF16", "1");
+        }
     }
     if (input_is_row_major) {
         compute.compiler_options.defines.emplace("TILIZE_IN", "1");
