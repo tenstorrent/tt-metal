@@ -67,6 +67,7 @@ using internal::drisc_service::DeviceCommand;
 using internal::drisc_service::DeviceControlPage;
 using internal::drisc_service::DeviceSeat;
 using internal::drisc_service::DriscCore;
+using internal::drisc_service::free_tile_noc;
 using internal::drisc_service::IssuePath;
 using internal::drisc_service::max_list_copies;
 using internal::drisc_service::max_mpfe_weight;
@@ -1853,6 +1854,25 @@ TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
         EXPECT_ANY_THROW(seat.drain(drain_timeout)) << "noc=" << noc;
     }
     EXPECT_ANY_THROW(client.drain(drain_timeout));
+}
+
+// Only the NoC1 seat writes on NoC0, and only on a unicast VC.
+TEST_F(DriscService, RejectsBadNoc0WriteVc) {
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
+    constexpr uint32_t first_multicast_vc = 4;
+    for (const auto& [vc_noc, vc] : {std::pair{0u, 0u}, std::pair{free_tile_noc, first_multicast_vc}}) {
+        const auto page = [&](uint32_t /*bank*/, uint32_t noc) -> std::optional<DeviceControlPage> {
+            DeviceControlPage page{page_addr + noc * abi::CONTROL_PAGE_SIZE, abi::noc_xy(tensix.x, tensix.y)};
+            if (noc == vc_noc) {
+                page.noc0_write_vc = vc;
+            }
+            return page;
+        };
+        EXPECT_ANY_THROW(
+            Client(device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Shared, MpfeWeights{}, page))
+            << "noc=" << vc_noc << " vc=" << vc;
+    }
 }
 
 // Every layout reaches 1 and 8 receivers intact, through rings that hold a few blocks and wrap many times. The ring is

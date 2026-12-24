@@ -18,7 +18,7 @@ enum PipeSubState : uint8_t {
     PIPE_SUB_RESIZE = 1,
     PIPE_SUB_DRAIN = 2,
     PIPE_SUB_WAIT_SIG = 3,
-    PIPE_SUB_REFUSED = 4,  // not runnable; stays in the cursor, sending nothing, until the client detaches
+    PIPE_SUB_REFUSED = 4,  // not runnable; sends nothing, and only a detach is sure to clear it
 };
 
 enum StreamMode : uint8_t {

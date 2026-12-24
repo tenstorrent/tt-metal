@@ -132,6 +132,7 @@ uint32_t scratch_watermark;
 // before this one.
 __attribute__((noinline, optimize("Os"))) void publish_control_page(const Client& client) {
     while (!noc_nonposted_writes_sent_since(noc_index, scratch_watermark));
+    static_assert(l1::SCRATCH + abi::CONTROL_PAGE_WORDS * sizeof(uint32_t) <= l1::stream_sent_scratch_addr());
     volatile uint32_t* scratch = reinterpret_cast<volatile uint32_t*>(l1::SCRATCH);
     scratch[0] = client.completed;
     scratch[1] = command_block->header.heartbeat;
