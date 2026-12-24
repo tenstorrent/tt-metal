@@ -11,8 +11,10 @@
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
-* Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
-  is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
+* The SC1 and SC4 shared-window trunks can export MLA, index and window caches in pass order.
+  Keep the runtime with its cache. Rebuilding it loses window history unless a snapshot
+  is restored. A rewind past overwritten rows also requires a snapshot at the new start.
+  Packed forwards remain unsupported.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 from functools import cached_property
+from itertools import groupby
 from pathlib import Path
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
@@ -123,6 +126,36 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 
         return pass_schedule(self.config_builder())
+
+    def validate_migration_placement(self, split: list[tuple[int, int]], layout, mesh_shape: tuple) -> None:
+        """Check the whole split on every rank before opening devices or gathering cache addresses."""
+        schedule = self.pipeline_schedule()
+        # SC4 places the prelude, each whole loop pass and the coda on separate stages.
+        sc4 = []
+        for _, group in groupby(enumerate(schedule.passes), key=lambda item: item[1][1]):
+            positions = list(group)
+            sc4.append((positions[0][0], len(positions)))
+        if not layout.is_single_host or tuple(mesh_shape) != (8, 4) or split not in ([(0, len(schedule))], sc4):
+            raise ValueError("GLM-5.4 migration requires the complete SC1 or SC4 trunk on single-host 8x4 stages")
+
+    def cache_kind(self, config_id: int) -> str:
+        return "window" if config_id == 2 else super().cache_kind(config_id)
+
+    def cache_layer_rows(self, config_id: int, num_layers: int) -> dict[int, int]:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+
+        if config_id not in (0, 1, 2):
+            return {}
+        layers = migration_layers(self.load_hf_config())
+        if num_layers != len(layers.mla) + len(layers.window):
+            raise ValueError("GLM-5.4 migration requires the entire trunk")
+        return {p: p for p in (layers.mla, layers.index, layers.window)[config_id]}
+
+    def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
+
+        config = self.load_hf_config()
+        return 0, config.loop_window_size if pass_schedule(config).passes[layer_idx][1] == 2 else real_len
 
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""

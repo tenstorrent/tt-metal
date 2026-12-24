@@ -13,10 +13,8 @@ Contracts kept here, because the runner, the producer and the runtime must agree
 
 * A rank holds whole loop passes: a pass's gate reads the pass input, and the next pass needs every layer's KV and
   top-k of this one. So no rank starts strictly inside a loop pass (``valid_starts``).
-* Each pass acknowledges its position. Extra rows (MTP) follow the last pass.
-* KV migration: a looped model publishes no KV chunk table (``builds_kv_chunk_table``). Its decode KV handoff is not
-  defined yet (GLM-5.4 Q2.3), and no table could tell a layer's own KV from a rank's copy of it (G2's bank A) or
-  describe a pass-2 cache's window ring.
+* Each pass acknowledges its position. The same position identifies its exported state.
+* Extra rows (MTP) follow the last pass.
 """
 
 from __future__ import annotations
@@ -24,17 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-def builds_kv_chunk_table(pass_schedule, *, migration_requested: bool, model_name: str) -> bool:
-    """Whether the runner builds a KV chunk table: always for a plain model (``pass_schedule`` None), never for a looped
-    one, which then refuses a run that asks for KV migration (publish or file export) rather than skip it silently."""
-    if pass_schedule is None:
-        return True
-    if migration_requested:
-        raise RuntimeError(
-            f"{model_name}: KV migration of a looped model is not supported (its decode KV handoff is deferred); "
-            "run with PREFILL_ENABLE_MIGRATION=0 PREFILL_MIGRATION_EXPORT_TO_FILE=0"
-        )
-    return False
+def builds_kv_chunk_table(pass_schedule, *, migration_requested: bool) -> bool:
+    """Plain models also build a local verification table. Loop state is exported only on request."""
+    return pass_schedule is None or migration_requested
 
 
 @dataclass(frozen=True)

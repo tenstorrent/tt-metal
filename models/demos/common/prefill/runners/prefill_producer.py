@@ -907,6 +907,12 @@ def _read_slot_kv_and_check_pcc(
     elif ADAPTER.name == "gpt_oss_d_p":
         check = functools.partial(_read_slot_kv_and_check_pcc_gpt_oss, num_ranks=num_ranks)
     else:
+        # MLA goldens are indexed by physical layer. Repeated passes can hold different state.
+        if PASS_SCHEDULE is not None and any(i != layer for i, (layer, _) in enumerate(PASS_SCHEDULE.passes)):
+            raise ValueError(
+                f"{ADAPTER.name}: MLA golden KV checks require physical layer IDs. "
+                "Use PREFILL_PRODUCER_CHECK_PCC=0 and --verify-migration=dst-bytes."
+            )
         return _read_slot_kv_and_check_pcc_mla(table, device_map, slot_id, real_len, trace_dir, error_bars)
     if error_bars is not None:
         raise ValueError(f"{error_bars.path}: KV error bars are scored only on the MLA KVPE cache, not {ADAPTER.name}")

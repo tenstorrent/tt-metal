@@ -187,6 +187,7 @@ def build_and_serialize_kv_chunk_table(
     index_layer_ids=None,
     kda=None,
     kvpe_alias_rows=None,
+    window_snapshot=None,
 ) -> str:
     """Build the MLA block-cyclic KV chunk address table and serialize it to ``path`` for the
     inference server's SET_TABLE. Returns the path on success.
@@ -213,6 +214,9 @@ def build_and_serialize_kv_chunk_table(
     ``index_kv_cache`` (sparse/DSA models only): when given, a single MERGED table describes BOTH
     caches — config 0 = the KVPE cache, config 1 = the index-key cache — sharing one device-group
     side table. None (dense models) → the usual single-config table over the KVPE cache alone.
+
+    ``window_snapshot`` adds GLM-5.4's saved window as config 02. Pass the window layout,
+    pass positions and gathered owner. The MLA and index row maps use that same pass-position axis.
 
     ``dflash_spec`` with ``kind == "mla"`` (:func:`dflash_mla_spec`): the MLA (DFlash2) drafter's single latent
     cache, published as ONE block-cyclic config named :data:`DFLASH_LATENT_CONFIG_NAME` on rows
@@ -250,6 +254,16 @@ def build_and_serialize_kv_chunk_table(
     KV dedup is read from the KVPE cache's declared topology (is_tp_deduped_kv_cache), so the table cannot
     disagree with the allocation. ``tp_axis`` is the dflash head-count geometry, not the dedup switch."""
 
+    if window_snapshot is not None and (
+        index_kv_cache is None
+        or layer_rows is None
+        or index_layer_ids is None
+        or kvpe_alias_rows is not None
+        or kda is not None
+        or dflash_caches is not None
+        or dflash_spec is not None
+    ):
+        raise ValueError("The GLM-5.4 window requires exactly the MLA and index caches with pass-position maps")
     primary_cache = kvpe_cache.storage
     # One tagged list of every cache this rank owns, merged into ONE table downstream. The tag routes
     # each cache to its populate path: "kvpe" / "index" are block-cyclic MLA caches named positionally
@@ -282,6 +296,7 @@ def build_and_serialize_kv_chunk_table(
             dflash_first_layer=dflash_first_layer,
             kvpe_layer_rows=layer_rows,
             kvpe_alias_rows=kvpe_alias_rows,
+            window_snapshot=window_snapshot,
         )
     assert kvpe_alias_rows is None, "kvpe_alias_rows is wired into the merged (DSA) table only"
 
@@ -337,6 +352,7 @@ def _build_and_serialize_merged_kv_chunk_table(
     dflash_first_layer=0,
     kvpe_layer_rows=None,
     kvpe_alias_rows=None,
+    window_snapshot=None,
 ) -> str:
     """Build ONE KvChunkAddressTable over every cache this rank owns and serialize it to ``path``.
     ``caches`` is a tagged list of ``(kind, payload)``: ``("kvpe", tensor)`` / ``("index", tensor)`` for
@@ -612,6 +628,19 @@ def _build_and_serialize_merged_kv_chunk_table(
             max(index_layer_ids) < global_layers
         ), f"index_layer_ids reaches layer {max(index_layer_ids)} but the table spans {global_layers} layers"
         configs[index_config_name].num_layers = global_layers
+    if window_snapshot is not None:
+        window, window_ids, window_stage = window_snapshot
+        window_name = config_name(len(configs), len(configs) + 1)
+        cfg = disagg.KvChunkAddressTableConfig()
+        cfg.num_layers = configs[kvpe_config_name].num_layers
+        cfg.num_slots = num_users
+        cfg.max_sequence_length = window.window
+        # Each saved token is one snapshot entry, including the DRAM page alignment.
+        cfg.chunk_n_tokens = 1
+        # Saved rows use the same scaled FP8 allocation as MLA, checked on the window owner.
+        cfg.chunk_size_bytes = configs[kvpe_config_name].chunk_size_bytes // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
+        cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
+        configs[window_name] = cfg
     table = disagg.KvChunkAddressTable(configs)
 
     for name, cache, head_idx in entries:
@@ -706,5 +735,8 @@ def _build_and_serialize_merged_kv_chunk_table(
             stage_layout=spec.layout(kind),
             layer_rows=spec.layer_rows,
         )
+
+    if window_snapshot is not None:
+        window.populate_snapshot(table, table.config_id_of(window_name), window_ids, window_stage, sp_axis)
 
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

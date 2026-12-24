@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers, pass_schedule
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -62,6 +63,95 @@ class TtGlm54Runtime(TtPrefillRuntime):
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
+
+    def kv_migration_stages(self, kv_caches: MlaKvCaches, first_layer_idx=None, num_my_layers=None):
+        from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
+        from models.demos.common.prefill.runners.migration import KvCacheStage, get_num_dram_banks
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+        c = self.config
+        schedule = pass_schedule(self.hf_config)
+        first = 0 if first_layer_idx is None else first_layer_idx
+        count = len(schedule) if num_my_layers is None else num_my_layers
+        part = schedule.rank_slice(first, count)
+        if (
+            c.mtp_levels
+            or c.dflash_enabled
+            or count != self.model.num_layer_passes
+            or (part.first_layer, part.num_layers) != (c.first_layer_idx, c.num_layers)
+        ):
+            raise ValueError("GLM-5.4 migration requires the complete trunk without MTP or a drafter")
+
+        storage = kv_caches.kvpe.storage
+        window = self.model.sliding_window_cache
+        if kv_caches.kvpe.format != MlaKvCacheFormat.SCALED_FP8:
+            raise ValueError("GLM-5.4 migration requires scaled FP8")
+        if (window is not None) != (2 in part.loop_passes):
+            raise ValueError("GLM-5.4 migration requires saved windows on the pass-2 stage")
+        if window is not None and (
+            window.saved_kv.dtype != storage.dtype
+            or window.saved_kv.buffer_aligned_page_size() != storage.buffer_aligned_page_size()
+            or window.layout != self._window_layout()
+        ):
+            raise ValueError("Saved window geometry must match the scaled FP8 MLA allocation")
+
+        if part.loop_passes == (2,):
+            # G2's Bank A is a copy. Its empty ranges start just past G1 in each dense cache.
+            end = part.first_layer + part.num_layers
+            stages = [KvCacheStage(0, end, 0), KvCacheStage(0, full_indexer_rank(self.hf_config, end), 0)]
+        else:
+            if kv_caches.index is None:
+                raise ValueError("GLM-5.4 migration requires the index cache on every MLA owner")
+            check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
+            stages = super().kv_migration_stages(kv_caches)
+        stages.append(
+            KvCacheStage(window.saved_kv.buffer_address(), 0, window.layout.layers)
+            if window is not None
+            else KvCacheStage(0, 0, 0)
+        )
+        return stages
+
+    def _window_layout(self):
+        from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
+
+        c = self.config
+        return SlidingWindowLayout.from_config(
+            self.hf_config, c.num_users, c.chunk_size, c.mesh_shape[0] * c.mesh_shape[1]
+        )
+
+    def build_kv_chunk_table(
+        self, kv_caches: MlaKvCaches, path: str, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None
+    ) -> str:
+        from models.demos.common.prefill.runners.migration import allgather_kv_stage_layouts
+        from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table
+
+        if stage_layouts is None:
+            stages = self.kv_migration_stages(kv_caches, first_layer_idx, num_my_layers)
+            stage_layouts = allgather_kv_stage_layouts(self.mesh_device, stages, self.config.mesh_shape)
+        mla, index, windows = stage_layouts
+        layers = migration_layers(self.hf_config)
+        owners = [s for s in windows if s["count"]]
+        if len(owners) != 1 or owners[0]["first_layer"] != 0 or owners[0]["count"] != len(layers.window):
+            raise ValueError("Expected exactly one owner of all GLM-5.4 window snapshots")
+        return build_and_serialize_kv_chunk_table(
+            mesh_device=self.mesh_device,
+            kvpe_cache=kv_caches.kvpe,
+            index_kv_cache=kv_caches.index,
+            seq_len=self.config.max_seq_len,
+            num_layers=self.config.num_layers,
+            mesh_shape=self.config.mesh_shape,
+            sp_axis=self.config.sp_axis,
+            tp_axis=self.config.tp_axis,
+            num_users=self.config.num_users,
+            cache_num_users=self.config.cache_num_users,
+            chunk_size_global=self.config.chunk_size,
+            path=path,
+            stage_layouts=[mla, index],
+            layer_rows=layers.mla,
+            index_layer_ids=layers.index,
+            window_snapshot=(self._window_layout(), layers.window, owners[0]),
+        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""
