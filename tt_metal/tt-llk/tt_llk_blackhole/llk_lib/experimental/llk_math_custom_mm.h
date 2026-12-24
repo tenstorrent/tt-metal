@@ -252,6 +252,35 @@ inline bool custom_mm_fp32_dest_acc_enabled()
     return (cfg_read(ALU_ACC_CTRL_Fp32_enabled_ADDR32) & ALU_ACC_CTRL_Fp32_enabled_MASK) != 0;
 }
 
+// HiFi2 ADDR_MOD_4, the step from fidelity phase 0 to phase 1: SrcA and SrcB back to the tile start, next phase, and
+// DEST back to the tile start or, with phase1_scratch, from +24 on to the tile's phase-1 scratch rows (+256) with CR
+// left at the tile start. phase1_scratch is a runtime value in a kernel (it depends on the ALU_ACC_CTRL read and on
+// ct_dim), and SETC16 encodes the address mode as an immediate, so each branch sets compile-time fields.
+inline void custom_mm_set_hifi2_phase1_addrmod(const bool phase1_scratch)
+{
+    constexpr std::int16_t scratch_incr = static_cast<std::int16_t>(CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET - 24);
+    if (phase1_scratch)
+    {
+        addr_mod_t {
+            .srca     = {.incr = 0, .clr = 1, .cr = 0},
+            .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+            .dest     = {.incr = scratch_incr, .clr = 0, .cr = 0},
+            .fidelity = {.incr = 1, .clr = 0},
+        }
+            .set(ADDR_MOD_4);
+    }
+    else
+    {
+        addr_mod_t {
+            .srca     = {.incr = 0, .clr = 1, .cr = 0},
+            .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+            .dest     = {.incr = 0, .clr = 0, .cr = 1},
+            .fidelity = {.incr = 1, .clr = 0},
+        }
+            .set(ADDR_MOD_4);
+    }
+}
+
 // HiFi2: rewrites ADDR_MOD_2 to 5 of custom_mm_configure_addrmod (ADDR_MOD_0, 1, 6 and 7 stay). Compared to LoFi,
 // ADDR_MOD_2 and 3 also clear the fidelity phase, 4 steps it (end of phase 0: SrcA and SrcB to 0; DEST back to the
 // tile start, or on 16-bit DenseSplitAcc scratch mode 232 rows on from +24 to the tile's phase-1 scratch rows at +256
@@ -277,30 +306,7 @@ inline void custom_mm_configure_hifi2_addrmod(const bool phase1_scratch = false)
     }
         .set(ADDR_MOD_3); // Next inner dimension, resets everything, back to fidelity phase 0
 
-    constexpr std::int16_t scratch_incr = static_cast<std::int16_t>(CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET - 24);
-    // phase1_scratch is a runtime value in a kernel (it depends on the ALU_ACC_CTRL read and on ct_dim), and SETC16
-    // encodes the address mode as an immediate, so each branch sets compile-time fields.
-    if (phase1_scratch)
-    {
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1, .cr = 0},
-            .srcb     = {.incr = 0, .clr = 1, .cr = 0},
-            .dest     = {.incr = scratch_incr, .clr = 0, .cr = 0},
-            .fidelity = {.incr = 1, .clr = 0},
-        }
-            .set(ADDR_MOD_4); // Back to the start of the tile in SrcA and SrcB, next fidelity phase; DEST from +24 on to
-                              // the phase-1 scratch rows (+256) with CR left at the tile start
-    }
-    else
-    {
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1, .cr = 0},
-            .srcb     = {.incr = 0, .clr = 1, .cr = 0},
-            .dest     = {.incr = 0, .clr = 0, .cr = 1},
-            .fidelity = {.incr = 1, .clr = 0},
-        }
-            .set(ADDR_MOD_4); // Back to the start of the tile in SrcA, SrcB and DEST, next fidelity phase
-    }
+    custom_mm_set_hifi2_phase1_addrmod(phase1_scratch);
 
     addr_mod_t {
         .srca     = {.incr = 0, .clr = 1, .cr = 0},
@@ -311,6 +317,17 @@ inline void custom_mm_configure_hifi2_addrmod(const bool phase1_scratch = false)
         .set(ADDR_MOD_5); // Last MVMUL before the finalize adds: tile start, phase 0, SrcB counter at 32
 }
 
+// Zero the phase-1 scratch faces of the ct_dim DenseSplitAcc tiles from dst_index (16 rows a face, from row 256).
+inline void custom_mm_hifi2_clear_scratch(const std::uint32_t dst_index, const std::uint32_t ct_dim)
+{
+    constexpr std::uint32_t face_rows     = 16;
+    const std::uint32_t scratch_face_base = CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET / face_rows + dst_index * 2;
+    for (std::uint32_t f = 0; f < ct_dim * 2; f++)
+    {
+        TT_ZEROACC(p_zeroacc::CLR_16, 0, 0, ADDR_MOD_7, scratch_face_base + f);
+    }
+}
+
 // HiFi2 MOP: the replay holds both phases' MVMULs (8) and the finalize of custom_mm_configure_mop. The first finalize
 // MOVD2B uses the zero-step ADDR_MOD_7, as the last MVMUL (ADDR_MOD_5) already moved the SrcB counter to 32.
 //
@@ -318,7 +335,8 @@ inline void custom_mm_configure_hifi2_addrmod(const bool phase1_scratch = false)
 // upper half of the 512-row SyncHalf bank (+256..+287 from each tile), eliminating the 5-cycle DEST block-read stall
 // between fidelity phases. Per output face, finalize moves the phase-0 split partial (+8) to SrcB and the phase-1 main
 // partial (+256) to SrcA for an ELWADD onto the phase-0 main partial, then moves the phase-1 split partial (+264) to
-// SrcB and zeros SrcA for the closing ELWADD issued by the call, before ZEROACC clears the scratch faces.
+// SrcB and zeros SrcA for the closing ELWADD issued by the call. The call clears its scratch faces with ZEROACC before
+// the first MVMUL and again after the finalize (see _llk_math_custom_mm_).
 // Contract: assumes no live caller data occupies rows 256..256 + ct_dim*32 - 1 of the acquired DEST bank during the
 // matmul (true when DEST is acquired for the matmul at dst_index = 0, as in tt-llk tests and Blaze matmul ops).
 inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim, const bool phase1_scratch = false)
@@ -466,9 +484,11 @@ inline void _llk_math_custom_mm_init_(
  * @tparam fidelity: Must match the init.
  * @note Call @ref _llk_math_custom_mm_init_ first, and again after any other math op (a copy init leaves the Src
  *       zero flag at keep).
- * @note In 16-bit DEST DenseSplitAcc HiFi2 with ct_dim in 2..8 and dst_index + ct_dim <= 8, fidelity phase 1 uses
- *       rows 256 + dst_index*32 .. 256 + (dst_index + ct_dim)*32 - 1 of the acquired DEST bank as scratch and clears
- *       them on finalize; callers must not hold live data in those upper-half rows during the matmul.
+ * @note In 16-bit DEST DenseSplitAcc HiFi2 with ct_dim in 2..8 and dst_index + ct_dim <= 8, a finalizing call runs
+ *       fidelity phase 1 on rows 256 + dst_index*32 .. 256 + (dst_index + ct_dim)*32 - 1 of the acquired DEST bank as
+ *       scratch, clearing them before and after use; callers must not hold live data in those upper-half rows during
+ *       the matmul, but may leave dead data there. finalize = false calls keep phase 1 on the output rows, so no
+ *       partials carry over between calls in the scratch rows.
  * @note Callers that know the DEST sync mode should also assert @ref custom_mm_fits_dest.
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_.
  */
@@ -491,13 +511,29 @@ inline void _llk_math_custom_mm_(
     bool run_phase1_scratch  = false;
     if constexpr (fidelity == MathFidelity::HiFi2 && layout == CustomMmDestLayout::DenseSplitAcc)
     {
+        // Scratch rows never carry partials from one call to the next, so a call cannot pick up what an earlier op
+        // left there: a finalize = false call keeps phase 1 on the output rows, and a finalizing call clears its
+        // scratch before the first MVMUL. Its phase-1 partials then hold only this call's k-tiles, and the finalize
+        // adds them to the output rows, which hold all calls' phase-0 partials and earlier calls' phase-1 ones.
         init_phase1_scratch = custom_mm_hifi2_dense_phase1_scratch(layout, custom_mm_fp32_dest_acc_enabled(), ct_dim);
-        run_phase1_scratch  = init_phase1_scratch && (dst_index + ct_dim <= CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES);
+        run_phase1_scratch  = finalize && init_phase1_scratch && (dst_index + ct_dim <= CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES);
         if (init_phase1_scratch && !run_phase1_scratch)
         {
             TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-            custom_mm_configure_hifi2_addrmod<layout>(false);
-            custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim, false);
+            if constexpr (finalize)
+            {
+                custom_mm_configure_hifi2_addrmod<layout>(false);
+                custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim, false);
+            }
+            else
+            {
+                // Without the finalize only the MOP runs, whose MVMULs both schedules share; only ADDR_MOD_4 differs.
+                custom_mm_set_hifi2_phase1_addrmod(false);
+            }
+        }
+        if (run_phase1_scratch)
+        {
+            custom_mm_hifi2_clear_scratch(dst_index, ct_dim);
         }
     }
 
@@ -540,11 +576,7 @@ inline void _llk_math_custom_mm_(
             TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
 
             // Clear the upper-half scratch faces so subsequent ops in the same acquire_dst see zeroed DEST rows.
-            const std::uint32_t scratch_face_base = 16 + dst_index * 2;
-            for (std::uint32_t f = 0; f < ct_dim * 2; f++)
-            {
-                TT_ZEROACC(p_zeroacc::CLR_16, 0, 0, ADDR_MOD_7, scratch_face_base + f);
-            }
+            custom_mm_hifi2_clear_scratch(dst_index, ct_dim);
         }
         else
         {
@@ -572,8 +604,15 @@ inline void _llk_math_custom_mm_(
         if (init_phase1_scratch && !run_phase1_scratch)
         {
             TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
-            custom_mm_configure_hifi2_addrmod<layout>(true);
-            custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim, true);
+            if constexpr (finalize)
+            {
+                custom_mm_configure_hifi2_addrmod<layout>(true);
+                custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim, true);
+            }
+            else
+            {
+                custom_mm_set_hifi2_phase1_addrmod(true);
+            }
         }
     }
 }

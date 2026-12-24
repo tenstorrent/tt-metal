@@ -527,10 +527,42 @@ HIFI2_PERF_CASES = [
         id=f"{name}-m{M}-k{kt}-ct{ct}-{fidelity.name}-{layout.name}",
     )
     for name, M, kt, ct, out_format, dest_acc, layout in (
-        ("kda", 1, 224, 2, DataFormat.Float32, DestAccumulation.Yes, CustomMmDestLayout.DefaultSplitAcc),
-        ("kda", 8, 224, 2, DataFormat.Float32, DestAccumulation.Yes, CustomMmDestLayout.DefaultSplitAcc),
-        ("lmh", 8, 112, 5, DataFormat.Float16_b, DestAccumulation.No, CustomMmDestLayout.DenseSplitAcc),
-        ("lmh", 1, 112, 5, DataFormat.Float16_b, DestAccumulation.No, CustomMmDestLayout.DenseSplitAcc),
+        (
+            "kda",
+            1,
+            224,
+            2,
+            DataFormat.Float32,
+            DestAccumulation.Yes,
+            CustomMmDestLayout.DefaultSplitAcc,
+        ),
+        (
+            "kda",
+            8,
+            224,
+            2,
+            DataFormat.Float32,
+            DestAccumulation.Yes,
+            CustomMmDestLayout.DefaultSplitAcc,
+        ),
+        (
+            "lmh",
+            8,
+            112,
+            5,
+            DataFormat.Float16_b,
+            DestAccumulation.No,
+            CustomMmDestLayout.DenseSplitAcc,
+        ),
+        (
+            "lmh",
+            1,
+            112,
+            5,
+            DataFormat.Float16_b,
+            DestAccumulation.No,
+            CustomMmDestLayout.DenseSplitAcc,
+        ),
     )
     for fidelity in (MathFidelity.LoFi, MathFidelity.HiFi2)
 ]

@@ -56,6 +56,7 @@
 #include "ckernel.h"
 #include "counters.h"
 #include "experimental/llk_custom_mm_common.h"
+#include "hal/sync.h"
 #include "llk_defs.h"
 #include "params.h"
 #include "perf.h"
@@ -90,6 +91,24 @@ static_assert(!read_transposed || num_calls == 1, "read_transposed needs a singl
 
 // CUSTOM_MM_CLEAR_SRC: the inits' SrcB clear (power only); the unpack and math inits must agree on it.
 constexpr bool clear_src = CUSTOM_MM_CLEAR_SRC;
+
+// CUSTOM_MM_LEAD_DST_INDEX (functional only, 0 when not defined): the DEST tile index of a lead call. In the same
+// DEST section and with the same init, a finalized full-K call first writes the same product to tiles
+// [lead, lead + CT_DIM), the packer packs them to result tiles [CT_DIM, 2 * CT_DIM) while math waits, and only then do
+// the dst_index 0 calls run, onto DEST that still holds the lead result. The packer then packs the dst_index 0 result
+// to tiles [0, CT_DIM) and the untouched neighbours lead - 1 and lead + CT_DIM to tiles 2 * CT_DIM and 2 * CT_DIM + 1,
+// which must read zero.
+#ifdef CUSTOM_MM_LEAD_DST_INDEX
+constexpr std::uint32_t lead_dst_index = CUSTOM_MM_LEAD_DST_INDEX;
+#else
+constexpr std::uint32_t lead_dst_index = 0;
+#endif
+constexpr bool lead_call = lead_dst_index != 0;
+static_assert(!lead_call || lead_dst_index > CT_DIM, "the lead call's tiles and neighbours must not overlap tiles [0, CT_DIM)");
+static_assert(!lead_call || !read_transposed, "the lead call reads the k-major in1 layout");
+// Mailbox messages of the lead handshake
+constexpr std::uint32_t LEAD_TILES_READY  = 0x4c454101; // 'LEA' | 0x01
+constexpr std::uint32_t LEAD_TILES_PACKED = 0x4c454102; // 'LEA' | 0x02
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -159,6 +178,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
+                if constexpr (lead_call)
+                {
+                    _llk_unpack_AB_custom_mm_<read_transposed>(
+                        L1_ADDRESS(buffer_B[0]),
+                        L1_ADDRESS(buffer_A[0]),
+                        0 /* tile_index_a */,
+                        0 /* tile_index_b */,
+                        in1_tile_size,
+                        in0_k_tile_size,
+                        KT_DIM,
+                        CT_DIM);
+                }
                 for (std::uint32_t call = 0; call < num_calls; call++)
                 {
                     _llk_unpack_AB_custom_mm_<read_transposed>(
@@ -235,6 +266,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_math_wait_for_dest_available_<dest_sync>();
                 }
+                if constexpr (lead_call)
+                {
+                    _llk_math_custom_mm_<dest_layout, split_acc, MATH_FIDELITY>(in0_face_r_dim, lead_dst_index, KT_DIM, CT_DIM, num_faces_B);
+                    // Hand the lead tiles to the packer and wait until they are packed: they are dead from here on,
+                    // but stay in DEST.
+                    hal::sync::wait::thread_idle();
+                    hal::sync::mailbox::write<hal::sync::Riscv::Pack>(LEAD_TILES_READY);
+                    const std::uint32_t lead_packed = hal::sync::mailbox::read<hal::sync::Riscv::Pack>();
+                    LLK_ASSERT(lead_packed == LEAD_TILES_PACKED, "custom_mm test: unexpected lead message from the pack thread");
+                }
                 for (std::uint32_t call = 0; call < num_calls; call++)
                 {
 #ifndef LLK_PROFILER
@@ -306,6 +347,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
+                if constexpr (lead_call)
+                {
+                    const std::uint32_t lead_ready = hal::sync::mailbox::read<hal::sync::Riscv::Math>();
+                    LLK_ASSERT(lead_ready == LEAD_TILES_READY, "custom_mm test: unexpected lead message from the math thread");
+                    for (std::uint32_t i = 0; i < CT_DIM; i++)
+                    {
+                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(lead_dst_index + i, L1_ADDRESS(buffer_Res[CT_DIM + i]));
+                    }
+                    hal::sync::wait::thread_idle();
+                    hal::sync::mailbox::write<hal::sync::Riscv::Math>(LEAD_TILES_PACKED);
+                }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
                     _llk_packer_wait_for_math_done_();
@@ -313,6 +365,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t i = 0; i < CT_DIM; i++)
                 {
                     _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(i, L1_ADDRESS(buffer_Res[i]));
+                }
+                if constexpr (lead_call)
+                {
+                    _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(lead_dst_index - 1, L1_ADDRESS(buffer_Res[2 * CT_DIM]));
+                    _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(lead_dst_index + CT_DIM, L1_ADDRESS(buffer_Res[2 * CT_DIM + 1]));
                 }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
