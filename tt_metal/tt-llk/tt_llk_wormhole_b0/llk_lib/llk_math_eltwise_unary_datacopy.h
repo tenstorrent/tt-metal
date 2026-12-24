@@ -39,6 +39,21 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
             IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format));
 }
 
+// A ROW broadcast into an FP32 Dst moves with MOVB2D, which takes the Dst datum width from the SrcA format: only TF32
+// addresses 32-bit datums. The copy therefore reads SrcA as TF32 (ALU_FORMAT_SPEC_REG_SrcA_override) for a float with
+// an 8-bit exponent. UInt16 has its own override in the copy.
+template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest>
+inline bool eltwise_unary_b2d_row_needs_tf32_srca(const std::uint32_t dst_format)
+{
+    if (!is_fp32_dest_acc_en || acc_to_dest || bcast_type != BroadcastType::ROW || dst_format == 255) // 255: unset
+    {
+        return false;
+    }
+    const std::uint32_t fmt = masked_data_format(dst_format);
+    return fmt == to_underlying(DataFormat::Float16_b) || fmt == to_underlying(DataFormat::Tf32) || fmt == to_underlying(DataFormat::Float32) ||
+           fmt == to_underlying(DataFormat::Bfp8_b) || fmt == to_underlying(DataFormat::Bfp4_b) || fmt == to_underlying(DataFormat::Bfp2_b);
+}
+
 /**
  * @brief Copy a tile into the destination register, optionally broadcasting source B.
  *
@@ -271,6 +286,18 @@ inline void _llk_math_eltwise_unary_datacopy_(
                 TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, 0);
                 ckernel_template::run();
                 TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, 0);
+            }
+            else if (eltwise_unary_b2d_row_needs_tf32_srca<src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest>(dst_format))
+            {
+                // The FPU reads the override as an instruction enters it: drain MATH before setting it and before
+                // restoring the baseline (_llk_math_hw_configure_: no override, SrcA_val 0).
+                constexpr std::uint32_t srca_fmt_mask = ALU_FORMAT_SPEC_REG_SrcA_val_MASK | ALU_FORMAT_SPEC_REG_SrcA_override_MASK;
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+                cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, srca_fmt_mask>(
+                    (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcA_val_SHAMT) | (1u << ALU_FORMAT_SPEC_REG_SrcA_override_SHAMT));
+                ckernel_template::run();
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+                cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, srca_fmt_mask>(0);
             }
             else
             {
