@@ -28,6 +28,8 @@ ttnn::Tensor sparse_sdpa_impl(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     bool stage_history) {
+    auto* device = q.device();
+    TT_FATAL(device != nullptr, "sparse_sdpa: q must be an allocated device tensor");
     const uint32_t k_dim = q.logical_shape()[3];  // head dim, from the tensor
     const float resolved_scale = scale.value_or(1.0f / std::sqrt(static_cast<float>(k_dim)));
 
@@ -42,7 +44,7 @@ ttnn::Tensor sparse_sdpa_impl(
         "sparse_sdpa: block_cyclic_cache_tp_sharded requires block_cyclic_sp_axis / block_cyclic_chunk_local");
     std::optional<ttnn::prim::BlockCyclicLayout> block_cyclic = std::nullopt;
     if (block_cyclic_sp_axis.has_value()) {
-        const auto mesh_shape = q.device()->get_view().shape();
+        const auto mesh_shape = device->get_view().shape();
         const uint32_t sp_axis = block_cyclic_sp_axis.value();
         TT_FATAL(
             sp_axis < mesh_shape.dims(),
@@ -79,9 +81,9 @@ ttnn::Tensor sparse_sdpa_impl(
 
     // fp8 q/kv must be tilized through a 32-bit dest accumulator, so default fp32_dest_acc_en on for fp8.
     const bool any_fp8 = (kv.dtype() == ttnn::DataType::FP8_E4M3) || (q.dtype() == ttnn::DataType::FP8_E4M3);
-    ttnn::verify_numerical_configuration(q.device()->arch(), compute_kernel_config);
+    ttnn::verify_numerical_configuration(device->arch(), compute_kernel_config);
     auto kernel_config = init_device_compute_kernel_config(
-        q.device()->arch(),
+        device->arch(),
         compute_kernel_config,
         /*default_fidelity=*/tt::tt_metal::MathFidelity::HiFi2,
         /*default_approx_mode=*/true,
