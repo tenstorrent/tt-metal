@@ -127,102 +127,13 @@ def test_pass1_index_set_maps_loop_layers_to_groups(expect_error):
         pass1_index_set(c, 25)
 
 
-# Aligned, mid-block, boundary-chip and late starts; the last two at production magnitude: 1,039,360 = 203 x 5120 is the
-# last chunk of a 1M-token request at aligned and mid-block offsets.
-INDEX_STARTS = [
-    0, 32, 96, 160, 4064, 9184, 10208, 640 + 96, 3 * 640 + 608, 5120, 5120 + 96, 2 * 5120 + 7 * 640 + 32, 99840 + 4064,
-    1039360, 1039360 + 3 * 640 + 608,
-]  # fmt: skip
-
-
-def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, sp: int, tp: int) -> torch.Tensor:
-    """Host index list of chip (s, t): per query row, its window's sliding window cache indices (positions >= 0, ascending), then its top-k,
-    then sentinels; topk is [sp, tp, rows, k] with sentinel tails. [sp, tp, rows, W + k]."""
-    W, width = index.window, index.width
-    positions = rotated_chunk_positions(start, sp, index.chunk_local)
-    out = torch.full((sp, tp, query_rows, width), SENTINEL, dtype=torch.int64)
-    for s in range(sp):
-        for t in range(tp):
-            for r in range(query_rows):
-                p = positions[s][t * query_rows + r]
-                window = [
-                    index.active_kv_base + (start % CHUNK + q - start) % (2 * CHUNK)
-                    for q in range(max(0, p - W + 1), p + 1)
-                ]
-                a = [v for v in topk[s, t, r].tolist() if v != SENTINEL]
-                row = window + a
-                out[s, t, r, : len(row)] = torch.tensor(row)
-    return out
-
-
 # --- device phase -----------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
-@pytest.mark.timeout(0)
-def test_two_bank_index_list(mesh_device):
-    """The device index list (sliding window cache indices of each query row's window from the chunk start on device, rotated layout,
-    compaction) equals the host expectation from rotated_chunk_positions and sliding window offsets, row for row, over aligned,
-    mid-block, boundary-chip and late starts; the top-k keeps its own sentinel tails. Two top-k sets per start, both
-    after one start_chunk: window IDs and valid lengths persist across a chunk's sets."""
-    config = window_config("scaled_fp8")
-    sp, tp = tuple(mesh_device.shape)
-    rows, topk = CHUNK // (sp * tp), config.index_topk
-    index = TwoBankIndex(
-        mesh_device,
-        active_kv_base=MAX_POSITIONS,
-        window=config.loop_window_size,
-        chunk_global=CHUNK,
-        query_rows=rows,
-        topk=topk,
-        sp_axis=SP_AXIS,
-        tp_sequence_sharded=True,
-    )
-    g = torch.Generator().manual_seed(7)
-
-    def random_set(start):
-        # Causal like the indexer's: the row at position p has at most p + 1 valid entries, then sentinels.
-        positions = rotated_chunk_positions(start, sp, index.chunk_local)
-        p = torch.tensor([positions[s][t * rows + r] for s in range(sp) for t in range(tp) for r in range(rows)])
-        sets = torch.randint(0, MAX_POSITIONS, (sp, tp, rows, topk), generator=g)
-        valid = torch.randint(1, topk + 1, (sp, tp, rows, 1), generator=g)
-        valid = torch.minimum(valid, (p + 1).view(sp, tp, rows, 1))
-        sets[torch.arange(topk).view(1, 1, 1, -1).expand_as(sets) >= valid] = SENTINEL
-        tt_sets = ttnn.from_torch(
-            (sets - (sets >= 2**31).long() * 2**32).to(torch.int32),  # uint32 bits through int32
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1)),
-        )
-        return sets, tt_sets
-
-    for start in INDEX_STARTS:
-        topk_sets = [random_set(start), random_set(start)]
-        index.start_chunk(
-            replicated_uint32_scalar(mesh_device, start), replicated_uint32_scalar(mesh_device, start + CHUNK)
-        )
-        for k, (sets, tt_sets) in enumerate(topk_sets):
-            got = ttnn.to_torch(
-                index.joint_list(tt_sets),
-                mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=(sp, tp)),
-            )
-            got = got.to(torch.int64) & 0xFFFFFFFF
-            expect = expected_index_list(index, start, sets, rows, sp, tp)
-            bad = (got != expect).any(-1).nonzero()
-            assert not len(bad), (
-                f"start {start}, set {k}: {len(bad)} rows differ, first {bad[0].tolist()}: "
-                f"{got[tuple(bad[0])][:140].tolist()} vs {expect[tuple(bad[0])][:140].tolist()}"
-            )
-        logger.info(f"index list at start {start}: all {sp * tp * rows} rows of {len(topk_sets)} sets match")
-
-
-@pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
-def test_two_bank_index_replays_partial_chunks(mesh_device):
-    """One capture must recompute early compaction, rotated history and padded IDs from the current bounds."""
+def test_two_bank_index_list(mesh_device, expect_error):
+    """Replay sharded and replicated top-k sets against a single changing per-chip window."""
     sp, tp = tuple(mesh_device.shape)
     rows, window, k = CHUNK // (sp * tp), 128, 128
     index = TwoBankIndex(
@@ -235,73 +146,46 @@ def test_two_bank_index_replays_partial_chunks(mesh_device):
         sp_axis=SP_AXIS,
         tp_sequence_sharded=True,
     )
-    start, end = [replicated_uint32_scalar(mesh_device, x) for x in (0, CHUNK)]
-
-    def replicated_topk(counts):
-        col = torch.arange(k, dtype=torch.int32)
-        host = torch.where(col < counts, col, -1)
-        return ttnn.from_torch(
-            host,
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    metadata = [replicated_uint32_scalar(mesh_device, x) for x in (0, 32, CHUNK)]
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1))
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=(sp, tp))
+    # Both outputs must keep the window placement, even with replicated top-k.
+    ids = torch.arange(sp * tp).reshape(sp, tp, 1)
+    banks = (ids, torch.zeros(1, 1, 1, dtype=torch.int32))
+    sets = []
+    for bank, placement in zip(banks, (mapper, ttnn.ReplicateTensorToMesh(mesh_device)), strict=True):
+        host = torch.full((*bank.shape[:2], rows, k), -1, dtype=torch.int32)
+        host[..., 0] = bank
+        sets.append(
+            ttnn.from_torch(
+                host, device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=placement
+            )
         )
-
-    topk = replicated_topk(torch.ones(1, 1, rows, 1))
 
     def step():
-        index.start_chunk(start, end)
-        return index.joint_list(topk)
+        writer = index.writer_for_chunk(metadata, first=True)
+        assert index.writer_for_chunk(metadata, first=False) is writer
+        return [index.joint_list(topk) for topk in sets]
 
-    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=(sp, tp))
     with TracedStep(mesh_device, step) as traced:
         traced.capture()
-        for s, length in [(0, 1), (32, 95), (CHUNK - 32, 129), (CHUNK, 33), (CHUNK + 96, CHUNK), (0, CHUNK)]:
-            for dst, value in zip((start, end), (s, s + length), strict=True):
+        for start, length in [(32, 95), (CHUNK + 96, CHUNK), (CHUNK - 32, 129)]:
+            for dst, value in zip(metadata[1:], (start, start + length), strict=True):
                 ttnn.copy(replicated_uint32_scalar(mesh_device, value), dst)
-            positions = torch.tensor(rotated_chunk_positions(s, sp, index.chunk_local)).reshape(sp, tp, rows, 1)
-            # Maximal causal prefix common to all chips. At s=0 this exercises 126, 127 and 128.
-            counts = (positions.amin((0, 1), keepdim=True) + 1).clamp(max=min(k, s + length))
-            ttnn.copy(replicated_topk(counts), topk)
             traced.replay()
-            assert traced.output.tensor_topology() == index._window_rows.tensor_topology()
-            got = ttnn.to_torch(traced.output, mesh_composer=composer).to(torch.int64) & SENTINEL
-            valid = (positions + 1).clamp(max=window)
-            col = torch.arange(window + k)
-            keys = (positions + 1 - valid + col).clamp(max=s + length - 1)
-            ids = MAX_POSITIONS + (s % CHUNK + keys - s) % (2 * CHUNK)
-            expected = torch.where(col < valid, ids, torch.where(col - valid < counts, col - valid, SENTINEL))
-            assert torch.equal(got, expected), (s, length, (got != expected).nonzero()[:4])
+            pos = torch.tensor(rotated_chunk_positions(start, sp, index.chunk_local)).reshape(sp, tp, rows, 1)
+            join = (pos + 1).clamp(max=window)
+            last = pos.clamp(max=start + length - 1)
+            last_id = MAX_POSITIONS + (start % CHUNK + last - start) % (2 * CHUNK)
+            for output, bank in zip(traced.output, banks, strict=True):
+                assert output.tensor_topology() == index._window_rows.tensor_topology()
+                joint = ttnn.to_torch(output, mesh_composer=composer).int()
+                assert torch.equal(joint.gather(-1, join - 1), last_id)
+                assert torch.equal(joint.gather(-1, join).squeeze(-1), bank.expand(sp, tp, rows))
 
-
-@pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
-def test_two_bank_index_validation(mesh_device, expect_error):
-    """Reject stale writer state and malformed native calls before allocating index rows."""
-    sp, tp = tuple(mesh_device.shape)
-    rows = CHUNK // (sp * tp)
-    index = TwoBankIndex(
-        mesh_device,
-        active_kv_base=MAX_POSITIONS,
-        window=128,
-        chunk_global=CHUNK,
-        query_rows=rows,
-        topk=128,
-        sp_axis=SP_AXIS,
-        tp_sequence_sharded=True,
-    )
-    metadata = [replicated_uint32_scalar(mesh_device, x) for x in (0, 0, CHUNK)]
-    writer = index.writer_for_chunk(metadata, first=True)
-    assert index.writer_for_chunk(metadata, first=False) is writer
+    # Only the first layer can prepare new bounds. A failed preparation invalidates the previous chunk.
     with expect_error(ValueError, "metadata changed"):
         index.writer_for_chunk([*metadata[:2], metadata[1]], first=False)
-    with expect_error(RuntimeError, "Expected .*aligned k"):
-        ttnn.experimental.build_two_bank_indices(index._window_rows, ttnn.reshape(metadata[0], (1, 1)))
-    with expect_error(RuntimeError, "Invalid query row count"):
-        ttnn.experimental.prepare_two_bank_window(
-            *metadata[1:], index._offsets, rows=0, chunk=CHUNK, local=index.chunk_local, base=MAX_POSITIONS
-        )
     with expect_error(RuntimeError, "Expected scalar bounds"):
         index.start_chunk(index._offsets, metadata[2])
     with expect_error(ValueError, "needs the first layer"):

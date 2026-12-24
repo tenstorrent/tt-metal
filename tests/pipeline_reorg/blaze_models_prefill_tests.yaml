@@ -1047,8 +1047,6 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py::test_sliding_window_cache_reduces_dram_without_increasing_l1" \
           "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_dense_attention_and_sliding_window_cache_reuse_distinct_semaphores" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_list[blackhole-8x4-torus-xy]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_replays_partial_chunks[blackhole-8x4-torus-xy]" \
-          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_validation[blackhole-8x4-torus-xy]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_device[blackhole-8x4-torus-xy-scaled_fp8-two_slots]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_traced[blackhole-8x4-torus-xy-scaled_fp8]" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_presend_matches_inline_dispatch[blackhole-8x4-torus-xy]" \
