@@ -38,7 +38,7 @@ constexpr uint32_t cb_pool_table = 5;
 constexpr uint32_t TILE_BYTES = 2048;  // bf16 tile bytes (pooling, zero, and table tiles)
 constexpr uint32_t BLOCK_TOKENS = 64;
 constexpr uint32_t TILE_ROWS_PER_GROUP = 64;  // 32 blocks x 2 tile rows each
-constexpr uint32_t ROWS_PER_BATCH = 4;
+constexpr uint32_t ROWS_PER_BATCH = 8;
 constexpr uint32_t BATCHES_IN_CB = 3;
 
 struct PoolUnit {
@@ -47,7 +47,7 @@ struct PoolUnit {
     uint32_t group;
 };
 
-template <uint32_t NUM_HEADS, uint32_t SHARD_ROW_TILES, uint32_t SHARD_BLOCK_TILES>
+template <uint32_t NUM_HEADS, uint32_t SHARD_ROW_TILES, uint32_t SHARD_BLOCK_TILES, uint32_t KV_DIFF_DTYPE>
 struct PoolLayout {
     static constexpr uint32_t FULL_GROUPS = (SHARD_ROW_TILES / TILE_ROWS_PER_GROUP < SHARD_BLOCK_TILES)
                                                 ? SHARD_ROW_TILES / TILE_ROWS_PER_GROUP
@@ -58,6 +58,46 @@ struct PoolLayout {
     static constexpr uint32_t NUM_UNITS = NUM_FULL_UNITS + NUM_PARTIAL_UNITS;
     static constexpr uint32_t FULL_GROUPS_OR_1 = FULL_GROUPS ? FULL_GROUPS : 1;
     static constexpr uint32_t PARTIAL_GROUPS_OR_1 = PARTIAL_GROUPS ? PARTIAL_GROUPS : 1;
+    static constexpr uint32_t PART_ROWS =
+        (PARTIAL_GROUPS > 0) ? (SHARD_ROW_TILES - FULL_GROUPS * TILE_ROWS_PER_GROUP) : 0u;
+
+    static constexpr uint32_t div_up_ct(uint32_t a, uint32_t b) { return (a + b - 1u) / b; }
+
+    static constexpr uint32_t calc_group_load(uint32_t n_full, uint32_t n_part, uint32_t n_cores, uint32_t tile_bytes) {
+        const uint32_t max_f = div_up_ct(n_full, n_cores);
+        const uint32_t rem_f = n_full % n_cores;
+        const uint32_t light = (rem_f > 0u) ? (n_cores - rem_f) : n_cores;
+        uint32_t heavy_rows = max_f * TILE_ROWS_PER_GROUP;
+        uint32_t light_rows = (n_full / n_cores) * TILE_ROWS_PER_GROUP;
+        if (n_part > 0u) {
+            if (rem_f > 0u && light > 0u && n_part <= light * 2u) {
+                light_rows += div_up_ct(n_part, light) * PART_ROWS;
+            } else {
+                heavy_rows += (n_part / n_cores) * PART_ROWS;
+                light_rows += div_up_ct(n_part, n_cores) * PART_ROWS;
+            }
+        }
+        return ((heavy_rows > light_rows) ? heavy_rows : light_rows) * tile_bytes;
+    }
+
+    static constexpr uint32_t best_q_cores(uint32_t num_cores) {
+        if (num_cores <= 1u) {
+            return num_cores;
+        }
+        uint32_t best_qc = 1u;
+        uint32_t best_cost = 0xFFFFFFFFu;
+        for (uint32_t qc = 1u; qc < num_cores; ++qc) {
+            const uint32_t q_cost = calc_group_load(NUM_HEADS * FULL_GROUPS, NUM_HEADS * PARTIAL_GROUPS, qc, 2048u);
+            const uint32_t kv_cost =
+                calc_group_load(2u * NUM_HEADS * FULL_GROUPS, 2u * NUM_HEADS * PARTIAL_GROUPS, num_cores - qc, 1088u);
+            const uint32_t cost = (q_cost > kv_cost) ? q_cost : kv_cost;
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_qc = qc;
+            }
+        }
+        return best_qc;
+    }
 
     static PoolUnit decode_full(uint32_t u) {
         return {
@@ -73,37 +113,75 @@ struct PoolLayout {
             FULL_GROUPS + u % PARTIAL_GROUPS_OR_1};
     }
 
-    // Water-fill full and partial units across cores so cores with fewer full units absorb partial units first.
-    static void assign(
-        uint32_t core_index,
-        uint32_t num_cores,
+    static void assign_group(
+        uint32_t local_idx,
+        uint32_t group_cores,
+        uint32_t n_full,
+        uint32_t n_part,
+        uint32_t full_off,
+        uint32_t part_off,
         uint32_t& f_start,
         uint32_t& f_count,
         uint32_t& p_start,
         uint32_t& p_count) {
-        const uint32_t base_f = NUM_FULL_UNITS / num_cores;
-        const uint32_t rem_f = NUM_FULL_UNITS % num_cores;
-        f_start = core_index * base_f + (core_index < rem_f ? core_index : rem_f);
-        f_count = base_f + (core_index < rem_f ? 1u : 0u);
+        const uint32_t base_f = n_full / group_cores;
+        const uint32_t rem_f = n_full % group_cores;
+        f_start = full_off + local_idx * base_f + (local_idx < rem_f ? local_idx : rem_f);
+        f_count = base_f + (local_idx < rem_f ? 1u : 0u);
 
-        const uint32_t light_cores = num_cores - rem_f;
-        if (NUM_PARTIAL_UNITS > 0 && rem_f > 0 && light_cores > 0 && NUM_PARTIAL_UNITS <= light_cores * 2u) {
-            if (core_index < rem_f) {
-                p_start = 0;
-                p_count = 0;
+        const uint32_t light_cores = group_cores - rem_f;
+        if (n_part > 0u && rem_f > 0u && light_cores > 0u && n_part <= light_cores * 2u) {
+            if (local_idx < rem_f) {
+                p_start = 0u;
+                p_count = 0u;
             } else {
-                const uint32_t li = core_index - rem_f;
-                const uint32_t base_p = NUM_PARTIAL_UNITS / light_cores;
-                const uint32_t rem_p = NUM_PARTIAL_UNITS % light_cores;
-                p_start = li * base_p + (li < rem_p ? li : rem_p);
+                const uint32_t li = local_idx - rem_f;
+                const uint32_t base_p = n_part / light_cores;
+                const uint32_t rem_p = n_part % light_cores;
+                p_start = part_off + li * base_p + (li < rem_p ? li : rem_p);
                 p_count = base_p + (li < rem_p ? 1u : 0u);
             }
         } else {
-            const uint32_t r = (core_index >= rem_f) ? (core_index - rem_f) : (core_index + num_cores - rem_f);
-            const uint32_t base_p = NUM_PARTIAL_UNITS / num_cores;
-            const uint32_t rem_p = NUM_PARTIAL_UNITS % num_cores;
-            p_start = r * base_p + (r < rem_p ? r : rem_p);
+            const uint32_t r = (local_idx >= rem_f) ? (local_idx - rem_f) : (local_idx + group_cores - rem_f);
+            const uint32_t base_p = n_part / group_cores;
+            const uint32_t rem_p = n_part % group_cores;
+            p_start = part_off + r * base_p + (r < rem_p ? r : rem_p);
             p_count = base_p + (r < rem_p ? 1u : 0u);
+        }
+    }
+
+    // Water-fill full and partial units across cores; when KV_DIFF_DTYPE == 1, partition Q (bf16) and K/V (bf8)
+    // proportionally by tile byte weight so every core has equal DRAM bytes and zero dtype switches.
+    template <uint32_t NUM_CORES>
+    static void assign(
+        uint32_t core_index,
+        uint32_t& f_start,
+        uint32_t& f_count,
+        uint32_t& p_start,
+        uint32_t& p_count) {
+        if constexpr (KV_DIFF_DTYPE != 0 && NUM_CORES >= 2u) {
+            constexpr uint32_t Q_CORES = best_q_cores(NUM_CORES);
+            constexpr uint32_t KV_CORES = NUM_CORES - Q_CORES;
+            constexpr uint32_t N_Q_FULL = NUM_HEADS * FULL_GROUPS;
+            constexpr uint32_t N_Q_PART = NUM_HEADS * PARTIAL_GROUPS;
+            if (core_index < Q_CORES) {
+                assign_group(core_index, Q_CORES, N_Q_FULL, N_Q_PART, 0u, 0u, f_start, f_count, p_start, p_count);
+            } else {
+                assign_group(
+                    core_index - Q_CORES,
+                    KV_CORES,
+                    2u * N_Q_FULL,
+                    2u * N_Q_PART,
+                    N_Q_FULL,
+                    N_Q_PART,
+                    f_start,
+                    f_count,
+                    p_start,
+                    p_count);
+            }
+        } else {
+            assign_group(
+                core_index, NUM_CORES, NUM_FULL_UNITS, NUM_PARTIAL_UNITS, 0u, 0u, f_start, f_count, p_start, p_count);
         }
     }
 };
@@ -155,12 +233,12 @@ void kernel_main() {
     constexpr auto v_in_args = TensorAccessorArgs<k_in_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t NUM_CORES = GRID_X * GRID_Y;
-    using Layout = PoolLayout<NUM_HEADS, SHARD_ROW_TILES, SHARD_BLOCK_TILES>;
+    using Layout = PoolLayout<NUM_HEADS, SHARD_ROW_TILES, SHARD_BLOCK_TILES, KV_DIFF_DTYPE>;
     static_assert(Layout::NUM_UNITS == NUM_UNITS, "host unit count must match the kernel layout");
 
     const uint32_t core_index = static_cast<uint32_t>(get_absolute_logical_y()) * GRID_X + get_absolute_logical_x();
     uint32_t f_start = 0, f_count = 0, p_start = 0, p_count = 0;
-    Layout::assign(core_index, NUM_CORES, f_start, f_count, p_start, p_count);
+    Layout::template assign<NUM_CORES>(core_index, f_start, f_count, p_start, p_count);
     if (f_count + p_count == 0) {
         return;
     }
@@ -272,6 +350,8 @@ void kernel_main() {
             }
         };
 
+        const bool unit_all_full = (active_end_row * 32u <= valid_end) && ((active_end_row & 1u) == 0u);
+        const uint32_t dim_stagger = core_index % HEAD_DIM_TILES;
         for (uint32_t batch_row = first_row; batch_row < active_end_row; batch_row += ROWS_PER_BATCH) {
             const uint32_t rows_in_batch = min_u(ROWS_PER_BATCH, active_end_row - batch_row);
             unit_data_cb.reserve_back(2u * DATA_PAGES_PER_BATCH);
@@ -284,11 +364,22 @@ void kernel_main() {
             }
             const uint32_t trid = pending ? (3u - pending_trid) : 1u;
 
-            for (uint32_t row_in_batch = 0; row_in_batch < rows_in_batch; ++row_in_batch) {
+            // Core-staggered issue order spreads simultaneous DRAM reads evenly across all 8 channels/banks
+            // while writing to the exact same destination L1 offsets expected by sol_pool_compute.
+            const uint32_t row_stagger = (core_index >> 2) % rows_in_batch;
+            for (uint32_t ri = 0; ri < rows_in_batch; ++ri) {
+                uint32_t row_in_batch = ri + row_stagger;
+                if (row_in_batch >= rows_in_batch) {
+                    row_in_batch -= rows_in_batch;
+                }
                 const uint32_t tile_row = batch_row + row_in_batch;
                 const uint32_t page_base = (head_row_base + tile_row) * HEAD_DIM_TILES;
                 const uint32_t row_dst_base = data_slot + row_in_batch * HEAD_DIM_TILES * DATA_TILE_BYTES;
-                for (uint32_t dim_tile = 0; dim_tile < HEAD_DIM_TILES; ++dim_tile) {
+                for (uint32_t di = 0; di < HEAD_DIM_TILES; ++di) {
+                    uint32_t dim_tile = di + dim_stagger;
+                    if (dim_tile >= HEAD_DIM_TILES) {
+                        dim_tile -= HEAD_DIM_TILES;
+                    }
                     read_page(page_base + dim_tile, row_dst_base + dim_tile * DATA_TILE_BYTES, trid);
                 }
             }
@@ -298,18 +389,20 @@ void kernel_main() {
             }
 
             // Only emit custom pool tiles for partial blocks (at most 2 tile rows in the entire shard).
-            for (uint32_t row_in_batch = 0; row_in_batch < rows_in_batch; ++row_in_batch) {
-                const uint32_t tile_row = batch_row + row_in_batch;
-                const uint32_t block = tile_row >> 1;
-                const uint32_t block_len = min_u(BLOCK_TOKENS, valid_end - block * BLOCK_TOKENS);
-                const uint32_t valid_cols = min_u(32u, valid_end - 32u * tile_row);
-                if (block_len < BLOCK_TOKENS || valid_cols < 32u) {
-                    pool_tiles_cb.reserve_back(1);
-                    const uint32_t pt_addr = pool_tiles_cb.get_write_ptr();
-                    noc.async_write_zeros(CoreLocalMem<uint32_t>(pt_addr), TILE_BYTES);
-                    noc.write_zeros_l1_barrier();
-                    write_row(pt_addr, block & 31u, valid_cols, RECIP_BF16[block_len]);
-                    pool_tiles_cb.push_back(1);
+            if (!unit_all_full) {
+                for (uint32_t row_in_batch = 0; row_in_batch < rows_in_batch; ++row_in_batch) {
+                    const uint32_t tile_row = batch_row + row_in_batch;
+                    const uint32_t block = tile_row >> 1;
+                    const uint32_t block_len = min_u(BLOCK_TOKENS, valid_end - block * BLOCK_TOKENS);
+                    const uint32_t valid_cols = min_u(32u, valid_end - 32u * tile_row);
+                    if (block_len < BLOCK_TOKENS || valid_cols < 32u) {
+                        pool_tiles_cb.reserve_back(1);
+                        const uint32_t pt_addr = pool_tiles_cb.get_write_ptr();
+                        noc.async_write_zeros(CoreLocalMem<uint32_t>(pt_addr), TILE_BYTES);
+                        noc.write_zeros_l1_barrier();
+                        write_row(pt_addr, block & 31u, valid_cols, RECIP_BF16[block_len]);
+                        pool_tiles_cb.push_back(1);
+                    }
                 }
             }
 
