@@ -36,6 +36,12 @@ class FlashResidual:
             weights = checkpoint.load(*names)
             return TtMHCWrap(mesh, cfg, *(weights[name] for name in names))
 
+        def norm(step):
+            key = prefix + f"{step}_norm.weight"
+            return TtLocalRmsNorm(mesh, weight=checkpoint.load(key)[key].bfloat16(), norm_eps=cfg.norm_eps)
+
+        self.attn_norm = norm("attn")
+        self.ffn_norm = norm("ffn")
         self.attention = mix("attn")
         self.ffn = mix("ffn")
         self.engram = None
@@ -46,20 +52,40 @@ class FlashResidual:
                 mesh, wkv=w[keys[0]], q_weight=w[keys[1]], k_weight=w[keys[2]], norm_eps=cfg.norm_eps
             )
 
-    def __call__(self, streams, pre, *, rows, attention, ffn):
+    def __call__(self, streams, pre, *, rows, attention, ffn, prepared, following):
+        """Both callbacks consume normalized BF16 rows. Only FP32 streams and pre cross an Engram barrier."""
         if (rows is None) != (self.engram is None):
             raise ValueError("Supply Engram rows exactly at the two configured layers")
         if self.engram is not None:
+            if prepared is not None:
+                raise ValueError("Engram must update the streams before preparing attention")
             if tuple(rows.shape) != (1, 1, 160, 6144) or rows.dtype != ttnn.bfloat8_b:
                 raise ValueError("Expected 160 local tokens with 24 block-float embedding rows each")
             local = ttnn.reshape(ttnn.typecast(rows, ttnn.bfloat16), (160, 6144))
             streams, pre = self.engram(local, streams, pre)
 
-        def run(wrap, x, carry, sublayer):
-            return wrap.forward_with_pre(x, carry, lambda h: ttnn.typecast(sublayer(h), ttnn.float32))
+        # On entry and after Engram, the incoming pre has not yet been consumed.
+        if prepared is None:
+            collapsed = mhc_collapse(streams, pre, self.attention.n)
+            x = self.attn_norm(ttnn.typecast(collapsed, ttnn.bfloat16))
+            coefficients = self.attention.hc_mixes(streams)
+        else:
+            x, mixes = prepared
+            coefficients = self.attention.split_sinkhorn(mixes)
 
-        streams, pre = run(self.attention, streams, pre, attention)
-        return run(self.ffn, streams, pre, ffn)
+        streams, x, mixes = self.ffn.post_norm(streams, attention(x), coefficients, self.ffn_norm.weight)
+        coefficients = self.ffn.split_sinkhorn(mixes)
+        h = ffn(x)
+        pre, post, comb = coefficients
+        if following is None or following.engram is not None:
+            # Terminal KV consumes pre directly. Engram must run before collapse and projection.
+            streams = ttnn.experimental.deepseek_prefill.mhc_post_mix(
+                streams, ttnn.typecast(h, ttnn.float32), post, comb
+            )
+            return streams, pre, None
+
+        streams, x, mixes = following.attention.post_norm(streams, h, coefficients, following.attn_norm.weight)
+        return streams, pre, (x, mixes)
 
 
 class TerminalKV:

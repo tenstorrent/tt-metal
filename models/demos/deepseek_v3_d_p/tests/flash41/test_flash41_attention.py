@@ -18,6 +18,7 @@ from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, ga
 from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
@@ -123,6 +124,8 @@ def test_layer_zero_attention(mesh_device):
         weights.load("embed.weight")["embed.weight"], device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
     )
     angle = FlashAngles(mesh, len(tokens), theta=10000)
+    name = "layers.0.attn_norm.weight"
+    norm = TtLocalRmsNorm(mesh, weight=weights.load(name)[name].bfloat16(), norm_eps=weights.text["rms_norm_eps"])
     op = FlashAttention(mesh, weights, 0, storage)
     start = 51200
     cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
@@ -141,7 +144,7 @@ def test_layer_zero_attention(mesh_device):
     def forward():
         local, positions, _ = stage(ids, meta)
         x = ttnn.embedding(local, embedding, layout=ttnn.TILE_LAYOUT)
-        return op(ttnn.unsqueeze_to_4D(x), angle(positions), meta)
+        return op(norm(ttnn.unsqueeze_to_4D(x)), angle(positions), meta)
 
     for _ in range(2):
         forward()
@@ -245,8 +248,8 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
             )
         with safe_open(d / f"layer_{layer:02}.safetensors", framework="pt") as f:
             x = ttnn.from_torch(
-                f.get_tensor("attn_in").reshape(1, 1, 5120, -1),
-                dtype=ttnn.float32,
+                f.get_tensor("attn_norm").reshape(1, 1, 5120, -1),
+                dtype=ttnn.bfloat16,
                 layout=ttnn.TILE_LAYOUT,
                 device=mesh,
                 mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
