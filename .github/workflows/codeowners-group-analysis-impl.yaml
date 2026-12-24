@@ -47,7 +47,7 @@ jobs:
       actions: read
       contents: read
       issues: write # error comment when a request is rejected
-      pull-requests: read
+      pull-requests: write # the same writes, on a pull request
     outputs:
       should-run: ${{ steps.validate.outputs.should-run }}
       pr-number: ${{ steps.validate.outputs.pr-number }}
@@ -316,7 +316,7 @@ jobs:
     permissions:
       contents: read
       issues: write # reactions
-      pull-requests: read
+      pull-requests: write # the same writes, on a pull request
     outputs:
       should-run: ${{ steps.req.outputs.should-run }}
       is-bypass-command: ${{ steps.req.outputs.is-bypass-command }}
@@ -1159,7 +1159,7 @@ jobs:
     permissions:
       contents: read
       issues: write # summary and reply comments
-      pull-requests: read
+      pull-requests: write # the same writes, on a pull request
     steps:
       # An empty answer of the shared workflow is an error, never "no members".
       - name: Check the team member list
@@ -1617,7 +1617,10 @@ jobs:
               echo "$DELIM"
             } >> $GITHUB_OUTPUT
 
+      # A failed write must not stop the Slack ping. The last step of this job reports it.
       - name: Post comment to PR
+        id: post-comment
+        continue-on-error: true
         if: needs.find-teams.outputs.pr-exists == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1671,7 +1674,7 @@ jobs:
           if [ "$CREATE_NEW" = "true" ]; then
             # Create new comment
             echo "Creating new comment..."
-            curl -s -X POST \
+            curl -sS --fail-with-body -X POST \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github.v3+json" \
               -H "Content-Type: application/json" \
@@ -1682,7 +1685,7 @@ jobs:
             if [ "$CREATE_NEW" = "false" ]; then
               echo "No existing CodeOwners analysis found. Creating new summary comment..."
               # Create new comment for bare commands and ping commands
-              curl -s -X POST \
+              curl -sS --fail-with-body -X POST \
                 -H "Authorization: Bearer ${GH_TOKEN}" \
                 -H "Accept: application/vnd.github.v3+json" \
                 -H "Content-Type: application/json" \
@@ -1695,7 +1698,7 @@ jobs:
           else
             # Edit existing comment
             echo "Updating existing comment (ID: $EXISTING_COMMENT_ID)..."
-            curl -s -X PATCH \
+            curl -sS --fail-with-body -X PATCH \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github.v3+json" \
               -H "Content-Type: application/json" \
@@ -1722,7 +1725,7 @@ jobs:
             jq -n --arg body "$ACK_COMMENT" '{"body": $body}' > "$ACK_JSON_FILE"
 
             # Post acknowledgment comment
-            curl -s -X POST \
+            curl -sS --fail-with-body -X POST \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github.v3+json" \
               -H "Content-Type: application/json" \
@@ -2810,8 +2813,13 @@ jobs:
           REVIEWS_OUTCOME: ${{ needs.find-teams.outputs.get-reviews-outcome }}
           FILES_OUTCOME: ${{ needs.find-teams.outputs.get-files-outcome }}
           ANALYZE_OUTCOME: ${{ needs.find-teams.outputs.analyze-outcome }}
+          POST_OUTCOME: ${{ steps.post-comment.outcome }}
         run: |
           FAILED=0
+          if [ "$POST_OUTCOME" = "failure" ]; then
+            echo "::error::The summary comment could not be posted or updated on the PR"
+            FAILED=1
+          fi
           for pair in "get-reviews:$REVIEWS_OUTCOME" "get-files:$FILES_OUTCOME" "analyze:$ANALYZE_OUTCOME"; do
             if [ "${pair#*:}" = "failure" ]; then
               echo "::error::Step ${pair%%:*} failed; the summary may be incomplete"
@@ -2838,6 +2846,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write # reactions and reply comments
+      pull-requests: write # the same writes, on a pull request
     steps:
       - name: Reply on the PR
         env:
