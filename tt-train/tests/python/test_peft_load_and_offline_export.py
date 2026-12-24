@@ -17,7 +17,6 @@ import ml_dtypes
 import numpy as np
 import pytest
 
-import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
 from dcp_test_helpers import make_fake_dcp_entry, make_fake_tensor_info
@@ -767,7 +766,9 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         l1_b: b1,
     }
     monkeypatch.setattr(dcp, "read_index", lambda _d: per_layer_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, per_layer_arrays[n]) for n in names])
+    monkeypatch.setattr(
+        dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, per_layer_arrays[n]) for n in names]
+    )
     qual_targets = ["model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
     qual_out = export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "qual_out", "base", qual_targets, 8.0)
     assert json.loads((qual_out / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))["target_modules"] == sorted(
@@ -794,7 +795,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
     )
     deep_arrays = {deep_a: np.ones((RANK, 64), dtype=np.float32), deep_b: np.full((64, RANK), 0.5, dtype=np.float32)}
     monkeypatch.setattr(dcp, "read_index", lambda _d: deep_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, deep_arrays[n]) for n in names])
+    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, deep_arrays[n]) for n in names])
     deep_out = export_peft_from_checkpoint(
         tmp_path / "ckpt", _small_llama_spec(root="Wrapper/backbone"), tmp_path / "deep_out", "base", ["o_proj"], 8.0
     )
@@ -813,7 +814,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
     )
     shared_arrays = {l0_a: np.ones((RANK, 64), dtype=np.float32), l0_b: np.ones((128, RANK), dtype=np.float32)}
     monkeypatch.setattr(dcp, "read_index", lambda _d: shared_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, shared_arrays[n]) for n in names])
+    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, shared_arrays[n]) for n in names])
     with expect_error(ValueError, "per_projection=False"):
         export_peft_from_checkpoint(
             tmp_path / "ckpt", spec, tmp_path / "shared_refused", "base", ["q_proj", "k_proj", "v_proj"], 8.0
@@ -860,7 +861,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
     )
     full_arrays = {full_a: np.ones((5, 64), dtype=np.float32), full_b: np.full((64, 5), 0.5, dtype=np.float32)}
     monkeypatch.setattr(dcp, "read_index", lambda _d: full_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index: [(n, full_arrays[n]) for n in names])
+    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, full_arrays[n]) for n in names])
     rs_out = export_peft_from_checkpoint(
         tmp_path / "ckpt", spec, tmp_path / "full_rslora", "base", ["o_proj"], 10.0, use_rslora=True
     )
@@ -881,15 +882,24 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
                 tmp_path / "ckpt", spec, tmp_path / f"huge_{use_rs}", "base", ["o_proj"], 8.0, use_rslora=use_rs
             )
 
+    # Non-float (I32) LoRA checkpoint entries are refused instead of lossily cast to float32.
+    i32_idx = SimpleNamespace(
+        trainable_only=True,
+        entries={
+            "model/Llama/blocks/0/attention/out_linear/lora_A": make_fake_dcp_entry(
+                "model/Llama/blocks/0/attention/out_linear/lora_A", (1, 1, RANK, 64), dtype="I32"
+            ),
+            "model/Llama/blocks/0/attention/out_linear/lora_B": make_fake_dcp_entry(
+                "model/Llama/blocks/0/attention/out_linear/lora_B", (1, 1, 64, RANK), dtype="I32"
+            ),
+        },
+    )
+    monkeypatch.setattr(dcp, "read_index", lambda _d: i32_idx)
+    with expect_error(ValueError, "supports BF16, F32 parameters, not I32"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "i32_out", "base", ["o_proj"], 8.0)
+
 
 # ── Device: load_peft and export_peft_from_checkpoint round-trips ──
-
-
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
 @pytest.mark.requires_device

@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import validate_finite_float, validate_positive_int
+from ttml.common.utils import STORED_FLOAT_DTYPES, validate_finite_float, validate_positive_int
 from ttml.formats import (
     FormatSpec,
     cast_for_export,
@@ -140,7 +140,9 @@ def export_peft(
     for layer in layers:
         if layer.a not in infos or layer.b not in infos:
             raise ValueError(f"{layer.a}/{layer.b}: LoRA parameters missing from dcp.inspect_model")
-        validate_lora_layer_metadata(layer, infos[layer.a], infos[layer.b])
+        validate_lora_layer_metadata(
+            layer, infos[layer.a], infos[layer.b], allowed_dtypes=STORED_FLOAT_DTYPES, caller="export_peft"
+        )
 
     config = adapter_config(layers, base_model_name_or_path, use_rslora, lora_dropout, revision, spec=spec)
     arrays = dict(dcp.canonical_parameters(model, names=[name for layer in layers for name in (layer.a, layer.b)]))
@@ -237,7 +239,13 @@ def export_peft_from_checkpoint(
             )
         scaling = _scaling(alpha, rank, use_rslora, what=f"{b_name}.rank")
         layer = LoraLayer(name, b_name, rule, adapted, shared, rank, scaling)
-        validate_lora_layer_metadata(layer, entries[name], entries[b_name])
+        validate_lora_layer_metadata(
+            layer,
+            entries[name],
+            entries[b_name],
+            allowed_dtypes=STORED_FLOAT_DTYPES,
+            caller="export_peft_from_checkpoint",
+        )
         seen.update(matched)
         layers.append(layer)
     if not layers:
@@ -254,6 +262,11 @@ def export_peft_from_checkpoint(
         raise ValueError(f"target_modules names {unknown}, which no adapter in the checkpoint adapts")
     config = adapter_config(layers, base_model_name_or_path, use_rslora, lora_dropout, revision, spec=spec)
     arrays = dict(
-        dcp.iter_canonical(str(ckpt_dir), names=[name for layer in layers for name in (layer.a, layer.b)], index=index)
+        dcp.iter_canonical(
+            str(ckpt_dir),
+            names=[name for layer in layers for name in (layer.a, layer.b)],
+            role="param",
+            index=index,
+        )
     )
     return _write_adapter_validated(layers, arrays, config, out_path, resolved_out, written)
