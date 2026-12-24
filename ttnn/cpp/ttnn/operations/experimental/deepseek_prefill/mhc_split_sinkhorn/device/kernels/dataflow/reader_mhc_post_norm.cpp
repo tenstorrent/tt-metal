@@ -11,10 +11,14 @@ void kernel_main() {
     constexpr uint32_t cols = get_compile_time_arg_val(0);
     constexpr auto fp = TensorAccessorArgs<2>();
     constexpr auto bf = TensorAccessorArgs<fp.next_compile_time_args_offset()>();
-    const auto x = TensorAccessor(fp, get_arg_val<uint32_t>(0));
+    constexpr auto stream_args = TensorAccessorArgs<bf.next_compile_time_args_offset()>();
+    const auto x = TensorAccessor(stream_args, get_arg_val<uint32_t>(0));
     const auto h = TensorAccessor(bf, get_arg_val<uint32_t>(1));
     const auto fn = TensorAccessor(fp, get_arg_val<uint32_t>(4));
-    const auto scale = TensorAccessor(bf, get_arg_val<uint32_t>(5));
+    constexpr auto gamma_args = TensorAccessorArgs<stream_args.next_compile_time_args_offset()>();
+    const auto scale = TensorAccessor(gamma_args, get_arg_val<uint32_t>(5));
+    constexpr bool fp32_gamma = get_named_compile_time_arg_val("bf16_streams");
+    const uint32_t stream_bytes = get_tile_size(streams);
     const uint32_t row = get_arg_val<uint32_t>(6);
     const uint32_t start = get_arg_val<uint32_t>(7) * block_width;
     const uint32_t count = get_arg_val<uint32_t>(8);
@@ -43,7 +47,8 @@ void kernel_main() {
         noc_async_read_set_trid(1 + c);
         noc_async_read(h.get_noc_addr(value_row * cols + start + c), h_base + 2048 * c, 2048);
         for (uint32_t i = 0; i < n; ++i) {
-            noc_async_read(x.get_noc_addr((row * n + i) * cols + start + c), x_base + 4096 * (n * c + i), 4096);
+            noc_async_read(
+                x.get_noc_addr((row * n + i) * cols + start + c), x_base + stream_bytes * (n * c + i), stream_bytes);
         }
     };
     constexpr uint32_t window = 2;
@@ -98,19 +103,27 @@ void kernel_main() {
     const uint32_t scratch = get_write_ptr(gamma_raw);
     for (uint32_t c = 0; c < count; ++c) {
         for (uint32_t face = 0; face < 2; ++face) {
-            noc_async_read(scale.get_noc_addr(start + c, 512 * face), scratch + 128 * c + 64 * face, 32);
+            noc_async_read(
+                scale.get_noc_addr(start + c, (fp32_gamma ? 1024 : 512) * face),
+                scratch + 128 * c + 64 * face,
+                fp32_gamma ? 64 : 32);
         }
     }
     noc_async_read_barrier();
     cb_reserve_back(norm_scale, 1);
-    const auto* src = reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(scratch);
     auto* dst = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(norm_scale));
     for (uint32_t c = 0; c < count; ++c) {
         for (uint32_t g = 0; g < 4; ++g) {
             const uint32_t v = 4 * c + g;
             for (uint32_t lane = 0; lane < 32; ++lane) {
                 const uint32_t idx = (v / 8) * 256 + (4 * ((v % 8) / 2) + lane / 8) * 16 + 2 * (lane % 8) + v % 2;
-                dst[idx] = uint32_t(src[64 * c + 32 * (g / 2) + 2 * (lane % 8) + g % 2]) << 16;
+                const auto face = scratch + 128 * c + 64 * (g / 2);
+                const auto col = 2 * (lane % 8) + g % 2;
+                if constexpr (fp32_gamma) {
+                    dst[idx] = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(face)[col];
+                } else {
+                    dst[idx] = uint32_t(reinterpret_cast<const volatile tt_l1_ptr uint16_t*>(face)[col]) << 16;
+                }
             }
         }
     }

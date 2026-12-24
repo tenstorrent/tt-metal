@@ -155,10 +155,13 @@ void kernel_main() {
     cb_reserve_back(cb_acc, 3);
     tile_regs_acquire();
     for (uint32_t c = 0; c < block; ++c) {
-        // The FP32 stream and repeated weights share an unpack format.
         reconfig_data_format_srca(cb_h);
         copy_init(cb_h);
         copy_tile(cb_h, c, 3);
+        if constexpr (get_named_compile_time_arg_val("bf16_streams")) {
+            reconfig_data_format_srca(cb_w);
+        }
+        copy_init(cb_w);
         copy_tile(cb_w, c, 5);
         reconfig_data_format_srca(cb_k);
         copy_init(cb_k);

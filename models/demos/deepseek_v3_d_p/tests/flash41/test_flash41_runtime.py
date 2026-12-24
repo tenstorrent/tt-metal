@@ -33,8 +33,7 @@ def test_flash_moe_config(monkeypatch, tmp_path):
         routed_scaling_factor=1.5,
     )
     weights = SimpleNamespace()
-    monkeypatch.setattr(shared_experts, "expert_cache", lambda *args: tmp_path)
-    block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, None).ffn
+    block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, tmp_path).ffn
     adapter = get_adapter("deepseek_v41_flash_d_p")
     assert adapter.model_config is FlashConfig
     assert block.adapter is adapter
@@ -107,12 +106,11 @@ def test_stage_order(monkeypatch):
 
     def history(layer, meta, kv, keys):
         assert layer == 20
-        assert kv == (("bfp4", 20), 160, 512)
+        assert kv == (20, 160, 512)
         assert keys == (20, 160, 128)
         events.append(("history", layer))
 
     stage.served = SimpleNamespace(window=lambda i, meta, ring: events.append(("snapshot", ring)), history=history)
-    monkeypatch.setattr(S, "bfp4_round_trip", lambda x: ("bfp4", x))
     monkeypatch.setattr(S, "gather_projection", lambda x, rows, width: (x, rows, width))
     stage(None, None, on_ready=lambda *ids: events.append(("ack", *ids)))
     assert events == [(op, i) for i in range(20) for op in ("attention", "experts", "snapshot", "ack")] + [
@@ -411,7 +409,8 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
         runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
         assert served is cache and rank == 0 and first
         assert runtime.checkpoint is checkpoint
-        assert runtime.dispatch_from == R.FlashConfig.sparse_kv_full_layers_from == 25 * 5120
+        assert runtime.dispatch_from is None
+        assert runtime._delivery_modes() == (False,)
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
@@ -484,41 +483,12 @@ def test_native_cache_comparison(expect_error):
                     final_digest(raw.numpy().tobytes(), kind == "index_k", key)
 
 
-def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
+def test_frozen_expert_cache_requires_matching_revision(tmp_path, expect_error):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import expert_cache as experts
 
-    def build(weights, local, mesh, dtype, cache, prefix):
-        for i in range(local):
-            for proj in ("gate", "up", "down"):
-                (cache / f"{prefix}.local_{i}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin").write_bytes(b"data")
-
-        last = cache / f"{prefix}.local_{local - 1}_down_dtype_BFLOAT4_B_layout_TILE.tensorbin"
-        if missing == "partial":
-            last.unlink()
-        elif missing == "empty":
-            last.write_bytes(b"")
-        elif missing:
-            last.rename(cache / f"{prefix}.local_{local - 1}_down_dtype_{missing}.tensorbin")
-
-    monkeypatch.setattr(experts.TtRoutedExpert, "build_ttnn_cache", build)
-    a, b = (SimpleNamespace(identity={"revision": r}) for r in ("a", "b"))
-    mesh = SimpleNamespace(shape=(8, 4))
-    for missing in ("partial", "empty", "BFLOAT8_B_layout_TILE", "BFLOAT4_B_layout_ROW_MAJOR"):
-        with expect_error(ValueError, "Missing or empty routed expert file"):
-            experts.pack_experts(a, tmp_path, 0, mesh)
-        assert not list(tmp_path.iterdir())
-
-    missing = None
-    root = experts.pack_experts(a, tmp_path, 0, mesh)
-    assert experts.expert_cache(a, tmp_path, 0) == root
-    with expect_error(ValueError, "incompatible Flash"):
-        experts.pack_experts(b, tmp_path, 0, mesh)
-    target = next(root.glob("*.tensorbin"))
-    replacement = tmp_path / "replacement"
-    replacement.write_bytes(b"bad!")
-    replacement.replace(target)
-    with expect_error(ValueError, "incompatible Flash"):
-        experts.expert_cache(a, tmp_path, 0)
+    checkpoint = SimpleNamespace(identity={"revision": "wrong"})
+    with expect_error(ValueError, "Unexpected Flash checkpoint revision"):
+        experts.expert_cache(checkpoint, tmp_path, 0)
 
 
 @pytest.mark.parametrize("partial_slot,start,end", [(0, 1792, 1905), (1, 1280, 1801)])
@@ -635,7 +605,7 @@ def test_private_slot_storage(monkeypatch, expect_error):
     assert len(allocations) == len(set(exports) | private | scratch) == 45
     assert workspace.block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
-    assert HistoryScratch(large).block_max is None
+    assert HistoryScratch(large).block_max is not None
 
 
 @pytest.mark.parametrize("links", [1, 2])
@@ -662,16 +632,18 @@ def test_history_links_and_maxima(monkeypatch, links):
     ccl.get_sparse_kv_dispatch_planner.assert_called_once_with(links)
     scratch.gather()
     assert gather.call_args.kwargs["num_links"] == links
-    assert scratch.block_max is None
+    assert scratch.block_max is not None
     scratch.dispatching = True
     assert tuple(scratch.block_max.shape) == (1, 1, 160, 16416)
     ring_score.RingScore(mesh, num_links=scratch.num_links)(
-        None, scratch.key_shard, None, None, block_max=scratch.block_max
+        SimpleNamespace(dtype=R.ttnn.bfloat4_b), scratch.key_shard, None, None, block_max=scratch.block_max
     )
     assert score.call_args.kwargs["num_links"] == links
-    assert score.call_args.kwargs["block_max_output"] is scratch.dispatch_max
+    assert score.call_args.kwargs["topology"] == R.ttnn.Topology.Linear
+    assert score.call_args.kwargs["block_max_from_length"] == 262144
+    assert score.call_args.kwargs["block_max_output"] is scratch.block_max
     scratch.dispatching = False
-    assert scratch.block_max is None
+    assert scratch.block_max is not None
     small = H.HistoryScratch(SimpleNamespace(mesh=mesh, max_seq_len=10240), dispatch_from=0, num_links=links)
     assert small.dispatching and small.block_max is None
 
@@ -766,7 +738,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
     def stage(*args, dispatch_from, num_links):
         assert dispatch_from == (cutoff if True in modes else None)
         assert num_links == config.num_links
-        scratch.dispatch_max = maxima if dispatch_from is not None else None
+        scratch.block_max = maxima if capacity // 2 >= 262144 else None
         return SimpleNamespace(scratch=scratch)
 
     monkeypatch.setattr(R.ttnn.experimental, "is_sparse_kv_dispatch_supported", lambda *args: supported)
@@ -777,7 +749,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
     seen = []
     monkeypatch.setattr(runtime, "_run", lambda count: seen.append((scratch.dispatching, scratch.block_max)))
     runtime.compile(cache)
-    assert seen == [(mode, maxima if mode else None) for mode in modes for _ in range(2)]
+    assert seen == [(mode, scratch.block_max) for mode in modes for _ in range(2)]
     if overlap:
         scratch.enable_overlap.assert_called_once_with(overlap)
     else:
@@ -786,7 +758,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
         dispatch = True in modes and max(starts) >= cutoff
         assert runtime._use_dispatch(starts) == dispatch
         runtime._set_delivery(dispatch)
-        assert scratch.block_max is (maxima if dispatch else None)
+        assert scratch.block_max is (maxima if capacity // 2 >= 262144 else None)
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -804,6 +776,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     runtime.stage = SimpleNamespace(served=cache, scratch=scratch)
     scratch.mesh = mesh
     scratch.rank_length = "rank length"
+    scratch.block_max = "1M maxima"
     scratch.num_links = 1
     scratch.prefix, scratch.kv_shard, scratch.kv_gather = "prefix", "shard", "gather"
     resources = SimpleNamespace(
@@ -823,10 +796,14 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     monkeypatch.setattr(H, "get_tt_ccl", lambda _: ccl)
     scratch.enable_overlap("auto")
 
-    def rank(scores, rank_length, **options):
-        assert rank_length == "rank length"
+    def rank(scores, **options):
+        assert options.pop("valid_length_tensor") == "rank length"
+        assert options.pop("two_level_cutover") == 262144
+        assert options.pop("k") == 512
         assert active == [41]
-        assert options == dict(subdevice_id=0, sub_core_grids="bottom", dram_read_noc=R.ttnn.NOC.NOC_0)
+        assert options == dict(
+            block_max_tensor="1M maxima", subdevice_id=0, sub_core_grids="bottom", dram_read_noc=R.ttnn.NOC.NOC_0
+        )
         return "ranked"
 
     def gather(shard, **options):
@@ -844,7 +821,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
             assert not active
             return
         for _ in range(count * 3):
-            assert scratch.rank_and_gather(None) == "ranked"
+            assert scratch.rank_and_gather(SimpleNamespace(shape=(1, 1, 160, 522240))) == "ranked"
             assert not active
 
     def begin(mesh, cq_id):
@@ -858,7 +835,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
 
     region = SimpleNamespace(total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=100, num_banks=8)
     monkeypatch.setattr(runtime, "_run", run)
-    monkeypatch.setattr(H, "rank_pairs", rank)
+    monkeypatch.setattr(R.ttnn.experimental, "topk_large_indices", rank)
     monkeypatch.setattr(R.ttnn.experimental, "high_bw_all_gather", gather)
     monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
     monkeypatch.setattr(R.ttnn, "begin_trace_capture", begin)
@@ -903,3 +880,11 @@ def test_dispatch_warmup_acks(monkeypatch):
     assert runtime.warmup_ack_count() == 40
     assert calls == [(False, service), (True, None), "sync", (False, service), (True, service)]
     runtime.release_trace()
+
+
+@pytest.mark.parametrize("plan", [{}, {"weights_nk": False}])
+def test_frozen_expert_orientation(plan, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import check_expert_layout
+
+    with expect_error(ValueError, "weights_nk=True"):
+        check_expert_layout(plan, R.ttnn.bfloat4_b)

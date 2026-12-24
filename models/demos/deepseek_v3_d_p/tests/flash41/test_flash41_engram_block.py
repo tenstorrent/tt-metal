@@ -130,7 +130,7 @@ def _check_packed_projection(device, block, rows, x, params, kv):
         inputs,
         ttnn.to_device(plain, device),
         dtype=ttnn.bfloat16,
-        compute_kernel_config=projection_compute_config(weight_dtype=ttnn.bfloat8_b),
+        compute_kernel_config=projection_compute_config(ttnn.MathFidelity.HiFi2),
         program_config=program,
     )
     assert torch.equal(actual, ttnn.to_torch(control))

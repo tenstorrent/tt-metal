@@ -5,9 +5,9 @@
 #pragma once
 
 // Shared by the three kernels of a two-level program. A two-level program selects each row's top k from the caller's
-// maxima of 32-key blocks first, then from the keys of the 2048 selected blocks only:
-//   stage 2: top-2048 of the row's maxima -> selected block ids (compute), ascending block table (writer);
-//   stage 3: the selected blocks gathered into one 65,536-key candidate row (reader), its exact top-2048
+// maxima of 32-key blocks first, then from the keys of the K' (chunk_keys: 2048, or 512 for k <= 512) selected blocks:
+//   stage 2: top-K' of the row's maxima -> selected block ids (compute), ascending block table (writer);
+//   stage 3: the selected blocks gathered into one K' x 32-key candidate row (reader), its exact top-K'
 //            (compute), candidate positions mapped back to keys (writer).
 // (Stage 1, the block maxima, is the caller's: indexer_score writes them.) The program decides once, from the search
 // length, whether its rows run this way or the single-level way. The two-level code compiles only into programs built
@@ -18,8 +18,15 @@
 namespace topk_two_level {
 
 // Keys per compute chunk (stage 2's maxima, stage 3's candidates): the internal k, which stage 2 also selects blocks
-// by.
-constexpr uint32_t chunk_keys = 2048;
+// by. 2048, or 512 for k <= 512 (narrow selection: 512 blocks, 16,384 candidates); a program's kernels get it as
+// TOPK_TWO_LEVEL_CHUNK_KEYS, the host passes it to the *_for geometry below.
+#ifndef TOPK_TWO_LEVEL_CHUNK_KEYS
+#define TOPK_TWO_LEVEL_CHUNK_KEYS 2048
+#endif
+constexpr uint32_t wide_chunk_keys = 2048;
+constexpr uint32_t narrow_chunk_keys = 512;
+constexpr uint32_t chunk_keys = TOPK_TWO_LEVEL_CHUNK_KEYS;
+static_assert(chunk_keys == wide_chunk_keys || chunk_keys == narrow_chunk_keys);
 constexpr uint32_t block_keys = 32;
 constexpr uint32_t block_bytes = block_keys * sizeof(uint16_t);
 constexpr uint32_t selected_blocks = chunk_keys;
@@ -27,9 +34,11 @@ constexpr uint32_t candidate_keys = selected_blocks * block_keys;
 constexpr uint32_t sentinel = 0xFFFFFFFFu;
 // The physical widths a two-level program takes: rows longer than the candidate set, whose stage 3 is a real cut and
 // runs on the long-row split body, up to rows whose stage 2 is one fused segment of maxima.
-constexpr uint32_t min_width = candidate_keys + block_keys;
 constexpr uint32_t max_stage2_chunks = 32;
-constexpr uint32_t max_width = max_stage2_chunks * chunk_keys * block_keys;
+constexpr uint32_t min_width_for(uint32_t keys) { return keys * block_keys + block_keys; }
+constexpr uint32_t max_width_for(uint32_t keys) { return max_stage2_chunks * keys * block_keys; }
+constexpr uint32_t min_width = min_width_for(chunk_keys);
+constexpr uint32_t max_width = max_width_for(chunk_keys);
 
 // The reader-to-compute mailbox of a two-level program: the single-level bounds (whole row, split half), then
 // the mode and the search length.
@@ -87,14 +96,20 @@ struct CompileArgs {
 // The writer's stage-2 block flags: a byte per block, scanned four 32-bit words at a time.
 constexpr uint32_t flag_words(uint32_t search_len) { return div_up(div_up(search_len, block_keys), 16) * 4; }
 
-// The block table goes from the writer to the reader a candidate chunk's blocks at a time: 2048 keys, 64 blocks.
-constexpr uint32_t table_page_entries = chunk_keys / block_keys;
-constexpr uint32_t table_page_bytes = table_page_entries * sizeof(uint32_t);
+// The block table goes from the writer to the reader a candidate chunk's blocks at a time: 2048 keys, 64 blocks (512
+// keys, 16 blocks). Either way a table is 32 pages.
+constexpr uint32_t table_page_entries_for(uint32_t keys) { return keys / block_keys; }
+constexpr uint32_t table_page_bytes_for(uint32_t keys) { return table_page_entries_for(keys) * sizeof(uint32_t); }
+constexpr uint32_t table_page_entries = table_page_entries_for(chunk_keys);
+constexpr uint32_t table_page_bytes = table_page_bytes_for(chunk_keys);
 constexpr uint32_t table_pages = selected_blocks / table_page_entries;
 // The reader's gather staging (see its two_level_gather): a chunk stages at most one span of up to 32 blocks (2 KB) per
 // two of its slots.
 constexpr uint32_t gather_span_blocks = 32;
-constexpr uint32_t staging_bytes = table_page_entries / 2 * gather_span_blocks * block_bytes;
+constexpr uint32_t staging_bytes_for(uint32_t keys) {
+    return table_page_entries_for(keys) / 2 * gather_span_blocks * block_bytes;
+}
+constexpr uint32_t staging_bytes = staging_bytes_for(chunk_keys);
 
 // What the reader sends the compute (a page in the header CB) and the writer (a page in its mailbox) next. A split pair
 // runs its split row first, so the row's chain of hand-offs stays off the end of the program:
@@ -149,7 +164,9 @@ inline __attribute__((always_inline)) uint32_t two_level_map_slices(
         const uint32_t tile_col = dst_slice >> 2;
         const uint32_t face_col = dst_slice & 0x1;
         const uint32_t face_row_offset = (dst_slice & 0x2) ? source_slices_per_row / 2 : 0;
-        const uint32_t src_slice = (2 * tile_col) + face_col + face_row_offset;
+        // A K' 512 row (one tile of two faces, 32 slices) is untilized in rank order.
+        const uint32_t src_slice =
+            source_slices_per_row == 32 ? dst_slice : (2 * tile_col) + face_col + face_row_offset;
         const auto* ranked = reinterpret_cast<const volatile uint32_t*>(src + src_slice * slice_bytes);
         auto* out = reinterpret_cast<volatile uint32_t*>(dst + dst_slice * slice_bytes);
         for (uint32_t i = 0; i < slice_entries; i += batch) {

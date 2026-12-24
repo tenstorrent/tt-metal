@@ -12,7 +12,6 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 
 from .attention import FlashAttention
-from .bfp4 import bfp4_round_trip
 from .front import FlashFront
 from .history import HistoryScratch, PairSource, gather_projection
 from .residual import FlashResidual, TerminalKV
@@ -94,7 +93,7 @@ class FlashStage:
         kv, keys = self.head(streams, pre, self.compressed, positions)
         # No attention layer consumes a terminal prefix. Publish the current
         # compute chunk directly, including any carried half-block.
-        kv = gather_projection(bfp4_round_trip(kv), 160, 512)
+        kv = gather_projection(kv, 160, 512)
         keys = gather_projection(keys, 160, 128)
         self.served.history(KV_HEAD, metadata, kv, keys)
         if on_ready is not None:

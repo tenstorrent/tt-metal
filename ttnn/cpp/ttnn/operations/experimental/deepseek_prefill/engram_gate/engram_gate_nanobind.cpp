@@ -12,7 +12,7 @@ void bind_experimental_engram_gate_operation(nb::module_& mod) {
         R"doc(
             Compute four DeepSeek Flash Engram gates per token on Blackhole.
             All tensors are interleaved DRAM with ordinary 32x32 tiles.
-            streams is FP32 [1,1,160,20480] and projected is BF16 [1,1,160,25600].
+            streams is BF16 or FP32 [1,1,160,20480] and projected is BF16 [1,1,160,25600].
             Each has four consecutive 5120-channel streams or keys. The trailing
             value in projected is ignored. weight is FP32 [1,1,32,20480], the
             product of the query and key weights repeated on all 32 rows.

@@ -179,3 +179,21 @@ def test_flat_layout_options():
     b = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, x_bf16=True, h_bf16=True)
     assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1]
     assert b != a and b == weights_py.flat_layout(a, x_bf16=True, h_bf16=True)
+    dj = weights_py.flat_layout(a, weights_nk=True, x_min_piece_bytes=8192, down_banks_nearest=False)
+    assert list(dj.key()) != list(a.key()) and weights_py.flat_layout(dj) == dj
+
+
+@pytest.mark.parametrize("units", [False, True], ids=["pairs", "units"])
+def test_checkpoint_tiles_preserve_k_axis(units):
+    # A distinct value at every coordinate distinguishes a tile transpose from a tile permutation.
+    h, i = 256, 384 if units else 128
+    lay = _layout(1, h, i, banks=4, nd=4, np_=0 if units else 1, nu=3 if units else 0)
+    gate = torch.arange(h * i).reshape(i, h)
+    weights = [(gate, gate + h * i, torch.arange(h * i).reshape(h, i))]
+    kn = weights_py.flat_weight_regions(
+        [(g.T.contiguous(), u.T.contiguous(), d.T.contiguous()) for g, u, d in weights], lay
+    )
+    nk = weights_py.flat_weight_regions(weights, lay, nk=True)
+    for kn_regions, nk_regions in zip(kn, nk):
+        assert torch.equal(torch.stack(kn_regions).transpose(-1, -2), torch.stack(nk_regions))
+    assert not weights_py.same_packing(lay, dict(lay, weights_nk=True))

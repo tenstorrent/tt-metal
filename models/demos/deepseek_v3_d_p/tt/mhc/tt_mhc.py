@@ -40,10 +40,10 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 W = 32  # one tile wide; the packed Sinkhorn state requires n*n <= W
 
 
-def _compute_kernel_config():
-    """HiFi4 + fp32 accumulation -- the Sinkhorn is iterative and fp32-sensitive."""
+def _compute_kernel_config(fidelity=ttnn.MathFidelity.HiFi4):
+    """mHC projection fidelity; the Sinkhorn kernel configures its own math."""
     kwargs = dict(
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=False,
@@ -202,6 +202,7 @@ class TtMHCWrap(LightweightModule):
         tp_axis: int | None = None,
         num_links: int | None = None,
         topology=ttnn.Topology.Linear,
+        projection_fidelity=ttnn.MathFidelity.HiFi4,
     ):
         # the fused parametrization op is fp32-only; reject here rather than fail deep in hc_pre
         assert dtype == ttnn.float32, f"TtMHCWrap is fp32-only (fused op requires FLOAT32), got {dtype}"
@@ -211,7 +212,7 @@ class TtMHCWrap(LightweightModule):
         self.iters = int(cfg.sinkhorn_iters)
         self.eps = float(cfg.eps)
         self.norm_eps = float(cfg.norm_eps)
-        self.ckc = _compute_kernel_config()
+        self.ckc = _compute_kernel_config(projection_fidelity)
         # tp_axis is None on a single device, where nothing is sharded and no reduction is needed.
         # fn_T is sharded along mesh axis 1 below, so that is the only TP axis supported.
         assert tp_axis in (None, 1), f"tp_axis must be None or 1 (fn_T is sharded along mesh axis 1), got {tp_axis}"
@@ -284,7 +285,7 @@ class TtMHCWrap(LightweightModule):
             fused_activation=None,
             fuse_batch=True,
         )
-        raw = ttnn.matmul(x, self.fn_T, compute_kernel_config=self.ckc, program_config=program)
+        raw = ttnn.matmul(x, self.fn_T, dtype=ttnn.float32, compute_kernel_config=self.ckc, program_config=program)
 
         # Split each row of tiles into independent groups of at most 32 tiles so
         # x^2 stays in L1. A group spans exactly one tile row, preserving tile order.
@@ -312,7 +313,7 @@ class TtMHCWrap(LightweightModule):
     def post_norm(self, streams, h, coefficients, norm_weight):
         """Finish the preceding Flash sublayer and prepare this wrapper's inputs.
 
-        The preceding (pre, post, comb) updates the four FP32 streams with BF16 h
+        The preceding (pre, post, comb) updates the four BF16 or FP32 streams with BF16 h
         and collapses them with pre. Return those updated streams, the normalized
         BF16 collapse and this wrapper's projected logits for split_sinkhorn.
         """

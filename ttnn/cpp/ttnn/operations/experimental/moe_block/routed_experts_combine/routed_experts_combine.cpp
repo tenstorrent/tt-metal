@@ -47,7 +47,9 @@ tt::tt_metal::TensorSpec rm_spec(const ttnn::Shape& shape, DataType dt, const Me
 }
 
 fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m, const fre::FlatLayoutOptions& layout) {
-    TT_FATAL(!layout.x_bf16, "routed_experts_combine requires BFP8 input from sparse_dispatch_2d");
+    TT_FATAL(
+        res.config().dispatch_bf16 || !layout.x_bf16,
+        "routed_experts_combine requires BFP8 input from sparse_dispatch_2d");
     const auto& dims = res.dims();
     const uint32_t N = res.topology().num_chips();
     TT_FATAL(dims.num_experts % N == 0, "routed_experts_combine: {} experts over {} chips", dims.num_experts, N);
@@ -60,7 +62,7 @@ fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m,
         res.dtypes().routed_weights == DataType::BFLOAT8_B,
         1,
         layout);
-    cfg.x_packed = true;  // The first arena plan precedes the combine handoff configuration.
+    cfg.x_packed = !res.config().dispatch_bf16;  // The first arena plan precedes the combine handoff configuration.
     cfg.activation = routed_activation_code(dims.routed_expert_activation);  // (the model's, from the resources)
     cfg.down_fp32 = true;
     return cfg;
@@ -287,6 +289,9 @@ ttnn::Tensor routed_experts_combine(
     const CombineConfig& combine) {
     ZoneScopedN("routed_experts_combine: entry");
     using namespace routed_experts_combine_detail;
+    TT_FATAL(
+        dispatched.storage.dtype() == (resources.config().dispatch_bf16 ? DataType::BFLOAT16 : DataType::UINT32),
+        "routed_experts_combine: dispatched row format differs from the block configuration");
     const uint32_t rows_cap = table.logical_shape()[-2] * 32;
     const auto& st = state(resources, rows_cap, max_tokens_per_expert, layout, combine);
     auto& mesh = resources.mesh_device();

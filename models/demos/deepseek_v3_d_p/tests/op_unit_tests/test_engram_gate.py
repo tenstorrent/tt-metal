@@ -22,7 +22,8 @@ def _oracle(streams, projected, weight, eps):
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole Engram gate")
 @pytest.mark.parametrize("device_params", [dict(trace_region_size=2 << 20)], indirect=True)
-def test_engram_gate_native(device, expect_error):
+@pytest.mark.parametrize("stream_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_engram_gate_native(device, expect_error, stream_dtype):
     """Four independent streams, changed addresses, a second epsilon and trace replay."""
     device.enable_program_cache()
     torch.manual_seed(32)
@@ -36,7 +37,7 @@ def test_engram_gate_native(device, expect_error):
         )
 
     def sample():
-        streams = torch.randn(1, 1, 160, 20480)
+        streams = torch.randn(1, 1, 160, 20480).to(stream_dtype)
         projected = torch.randn(1, 1, 160, 25600, dtype=torch.bfloat16)
         streams[:, :, 0] = 0
         streams[:, :, 1] *= 1e-4

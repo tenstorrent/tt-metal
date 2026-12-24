@@ -35,6 +35,10 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // Quantize checkpoint [N,K] tiles along K and transpose B in the weight matmuls.
+    bool weights_nk = false;
+    uint32_t x_min_piece_bytes = 0;
+    bool down_banks_nearest = true;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }

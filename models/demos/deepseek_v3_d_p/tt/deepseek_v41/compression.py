@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local Flash compression and index projection, including the terminal KV head."""
 
+import torch
+
 import ttnn
 
 from .norm import TtLocalRmsNorm
@@ -52,23 +54,24 @@ class HistoryProjection:
             return weights[prefix + name + ".weight"].bfloat16()
 
         def norm(name):
-            return TtLocalRmsNorm(mesh, weight=weight(name), norm_eps=text_config["rms_norm_eps"])
+            return TtLocalRmsNorm(mesh, weight=weight(name).float(), norm_eps=text_config["rms_norm_eps"])
 
-        self.wkv = upload_projection(mesh, weight("compressor.wkv"))
-        self.wgate = upload_projection(mesh, weight("compressor.wgate")) if self.ratio == 2 else None
+        projection = weight("compressor.wkv")
+        if self.ratio == 2:
+            projection = torch.cat((projection, weight("compressor.wgate")))
+        self.wkv = upload_projection(mesh, projection)
         self.wk = upload_projection(mesh, weight("indexer.wk"))
         self.norm = norm("compressor.norm")
         self.index_norm = norm("indexer.k_norm")
-        self.compute = projection_compute_config()
+        self.compute = projection_compute_config(ttnn.MathFidelity.HiFi2)
 
     def __call__(self, x, angles, positions):
         if tuple(x.shape) != (1, 1, 160, 5120) or x.dtype != ttnn.bfloat16:
             raise ValueError("Expected local BF16 normalized input [1, 1, 160, 5120]")
         values = ttnn.matmul(x, self.wkv, dtype=ttnn.float32, compute_kernel_config=self.compute)
-        if self.wgate is not None:
-            gates = ttnn.matmul(x, self.wgate, dtype=ttnn.float32, compute_kernel_config=self.compute)
-            values = _pool(values, gates)
-        latent = self.norm(ttnn.typecast(values, ttnn.bfloat16))
+        if self.ratio == 2:
+            values = _pool(values[..., :512], values[..., 512:])
+        latent = ttnn.typecast(self.norm(values), ttnn.bfloat16)
         keys = self.index_norm(ttnn.matmul(latent, self.wk, dtype=ttnn.bfloat16, compute_kernel_config=self.compute))
         rope = angles(positions, stride=self.ratio)
         return rope.forward(latent), rope.forward(keys)

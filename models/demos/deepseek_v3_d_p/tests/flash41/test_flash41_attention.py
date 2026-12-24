@@ -71,10 +71,22 @@ def test_query_head_order_and_rotation(device):
 
     # The RMS of each one-hot row is 1/8, so the learned scale restores the input.
     wq, expected = projection(2, 512)
-    query = TtV41Query(device, wq_a=eye, q_norm=torch.full((64,), 1 / 8), wq_b=wq, norm_eps=1e-20)
-    latent, q = query(upload(x), rope)
+    query = TtV41Query(
+        device,
+        wq_a=eye,
+        q_norm=torch.full((64,), 1 / 8),
+        wq_b=wq,
+        wkv=wq[:512],
+        kv_norm=torch.ones(512),
+        norm_eps=1e-20,
+        index_owner=True,
+    )
+    latent, q, _ = query(upload(x), rope)
     assert torch.equal(ttnn.to_torch(latent), x)
-    assert torch.equal(ttnn.to_torch(q), expected)
+    scaled = ttnn.to_torch(
+        ttnn.from_torch(x.float() * 512**-0.5, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    ).amax()
+    assert torch.equal(ttnn.to_torch(q), (expected.float() * scaled).bfloat16())
 
     wi, expected = projection(32, 128)
     scores = torch.randint(-127, 128, (32, 64), generator=rng).float()
@@ -167,11 +179,10 @@ def test_layer_zero_attention(mesh_device):
     name = "layers.0.attn_norm.weight"
     norm = TtLocalRmsNorm(mesh, weight=weights.load(name)[name].bfloat16(), norm_eps=weights.text["rms_norm_eps"])
     op = FlashAttention(mesh, weights, 0, storage)
-    assert op.query.wq_a.dtype == op.query.wq_b.dtype == ttnn.bfloat8_b
+    assert op.query.wq_kv.dtype == op.query.wq_b.dtype == ttnn.bfloat8_b
     assert op.query.compute.math_fidelity == ttnn.MathFidelity.HiFi2
     assert op.query.compute.fp32_dest_acc_en
-    assert op.kv.wkv.dtype == ttnn.bfloat16
-    assert op.sdpa_compute.math_fidelity == op.kv.compute.math_fidelity == ttnn.MathFidelity.HiFi4
+    assert op.sdpa_compute.math_fidelity == ttnn.MathFidelity.HiFi2
     assert op.output.wo_a.dtype == op.output.wo_b.dtype == ttnn.bfloat8_b
     assert op.output.compute.math_fidelity == ttnn.MathFidelity.HiFi2
     assert op.output.compute.fp32_dest_acc_en
