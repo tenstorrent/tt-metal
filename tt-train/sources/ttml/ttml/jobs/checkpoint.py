@@ -653,7 +653,7 @@ class Checkpoints:
         state = {
             "step": step,
             "epoch": getattr(trainer, "epoch", None),
-            "train_loss": _finite_or_none(metrics.get("train_loss")),
+            "train_loss": _finite_or_none(measured_at(metrics, step, "train_loss")),
             "val_loss": _finite_or_none(measured_at(metrics, step, "val_loss")),  # None when this step wasn't validated
             "metrics": {k: (_finite_or_none(v) if isinstance(v, float) else v) for k, v in metrics.items()},
             "format": settings.format,
