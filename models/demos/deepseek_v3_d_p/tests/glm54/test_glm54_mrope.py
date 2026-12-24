@@ -14,9 +14,10 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image, frequenc
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImageGrid, ImagePositions, chunk_tables
+from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, get_cos_sin_matrix
+from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, get_cos_sin_matrix, rope_inv_freq
 
 
 def _case(start, size, sp, images):
@@ -37,16 +38,20 @@ def _case(start, size, sp, images):
 def test_host_rotated_tables(start):
     images = [ImageGrid(95, 2, 6), ImageGrid(5119, 3, 4), ImageGrid(6250, 10, 9)]
     current, phases = _case(start, 5120, 8, images)
-    for table, want in zip(chunk_tables(start, 5120, 8, current), (phases.real, phases.imag)):
+    for table, want in zip(
+        chunk_tables(start, 5120, 8, current, rope_inv_freq(glm_5_4_hf_config())), (phases.real, phases.imag)
+    ):
         torch.testing.assert_close(table.view(5120, 64).float(), want.repeat_interleave(2, dim=1), rtol=0, atol=0.004)
 
 
-def test_fresh_text_matches_original_indexed_tables():
+@pytest.mark.parametrize("start", [0, 5216, 1044480])
+def test_fresh_text_matches_original_indexed_tables(start):
     size, sp = 5120, 8
-    start = size + 96
-    cfg = glm_5_4_hf_config(3 * size)
+    cfg = glm_5_4_hf_config(start + size)
     physical = torch.tensor(rotated_chunk_positions(start, sp, size // sp)).flatten()
-    for table, original in zip(chunk_tables(start, size, sp, ImagePositions()), get_cos_sin_matrix(cfg)):
+    for table, original in zip(
+        chunk_tables(start, size, sp, ImagePositions(), rope_inv_freq(cfg)), get_cos_sin_matrix(cfg)
+    ):
         assert torch.equal(table, original[:, :, physical].bfloat16())
 
 
@@ -54,14 +59,42 @@ def test_fresh_text_matches_original_indexed_tables():
     "positions",
     [
         ImagePositions(offset=-33),
+        ImagePositions(offset=1),
+        ImagePositions(offset=-32, grids=(ImageGrid(31, 2, 4),)),
         ImagePositions(grids=(ImageGrid(24, 2, 4),)),
         ImagePositions(grids=(ImageGrid(32, 2, 4), ImageGrid(39, 1, 2))),
     ],
-    ids=["negative_text_position", "completed_grid", "overlap"],
+    ids=["negative_text_position", "positive_shift", "negative_image_origin", "completed_grid", "overlap"],
 )
 def test_invalid_chunk_positions(positions, expect_error):
     with expect_error(ValueError, "Invalid incoming image offset|Overlapping, unordered or out-of-chunk"):
-        chunk_tables(32, 64, 2, positions)
+        positions.validate(32, 96)
+
+
+@pytest.mark.parametrize(
+    "slot, start, end, message",
+    [
+        (2, 0, 64, "Slot outside"),
+        (0, None, None, "require host"),
+        (0, 0, None, "require host"),
+        (0, 1, 65, "Invalid MRoPE"),
+        (0, 0, 65, "Invalid MRoPE"),
+        (0, 96, 129, "exceeds"),
+        (0, 0, 48, "out-of-chunk"),
+    ],
+)
+def test_runtime_rejects_invalid_image_before_writing(slot, start, end, message, expect_error):
+    runtime = object.__new__(TtGlm54Runtime)
+    runtime.config = SimpleNamespace(num_users=2, chunk_size=64, forward_chunks=1, max_seq_len=128)
+    runtime.model = SimpleNamespace(
+        receives_loop_handoff=False,
+        rope_setup=RotarySetup(glm_5_4_hf_config(128), SimpleNamespace(shape=(2, 1))),
+        indexed_rope={},
+    )
+    runtime._image_tables = None
+    positions = ImagePositions(grids=(ImageGrid(48, 4, 8),))
+    with expect_error(ValueError, message):
+        runtime.prefill_chunk(None, None, slot, start, end, image_positions=positions)
 
 
 @pytest.mark.parametrize(
@@ -75,7 +108,7 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
     sp, tp = mesh_device.shape
     size = 5120
     setup = RotarySetup(glm_5_4_hf_config(3 * size), mesh_device, sp_axis=0)
-    tables = ChunkRotaryTables(mesh_device, 0, size, setup.get_rope_tensors_indexed(3 * size, size))
+    tables = ChunkRotaryTables(setup, size, setup.get_rope_tensors_indexed(3 * size, size, tail_slack=True))
     offset = ttnn.from_torch(
         torch.zeros(1, 1, 1, 1, dtype=torch.int32),
         dtype=ttnn.uint32,
@@ -116,13 +149,16 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
         entries = mesh_device.num_program_cache_entries()
         for start, images in [
             (96, [ImageGrid(620, 24, 16)]),
+            (0, []),
+            (5120, []),
             (5120, [ImageGrid(5119, 16, 24)]),
             (10240, [ImageGrid(5119, 16, 24)]),
+            (15328, [ImageGrid(15329, 2, 4)]),
             (0, []),
         ]:
             current, phases = _case(start, size, sp, images)
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[[[start]]]]), dtype=ttnn.uint32), offset)
-            tables.stage(start, current)
+            tables.stage(start, min(start + size, 3 * size), current)
             eager = [read(tensor) for tensor in run()]
             ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
             expected = apply_rotary_emb(x[..., :64].transpose(1, 2), phases).transpose(1, 2)

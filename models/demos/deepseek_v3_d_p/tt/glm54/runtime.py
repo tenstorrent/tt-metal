@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImagePositions
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -43,6 +44,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
     def __init__(self, mesh_device, hf_config, state_dict: dict, config: TtGlm54RuntimeConfig):
         # The loop handoff, built at compile(): the stage's handoff shape and cache layers, the sending stage's
         # persistent buffers (traced), the receiving stage's persistent inbound buffers.
+        self._image_tables = None
         self._loop_handoff = None
         self._loop_kv_layers = None
         self._loop_sender = None
@@ -172,9 +174,22 @@ class TtGlm54Runtime(TtPrefillRuntime):
         return [*segments, *(ttnn.zeros_like(b) for b in self._loop_sender.segments())], md
 
     def prefill_chunk(
-        self, input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, loop_handoff=None, **kwargs
+        self,
+        input_tensor,
+        kv_caches,
+        slot_id,
+        actual_start,
+        actual_end,
+        *args,
+        loop_handoff=None,
+        image_positions: ImagePositions | None = None,
+        **kwargs,
     ):
         """``TtPrefillRuntime.prefill_chunk``, plus the loop handoff.
+
+        image_positions: signed offset from completed images and full merged grids intersecting
+            real rows. Supply the same host (slot, start, end) used to build the trace metadata.
+            KV addresses stay physical. Omit this for unshifted text, including device-only replay.
 
         loop_handoff: exactly when receives_loop_handoff (G2): the received loop handoff segments, ``[KVPE rows, top-k
             set 0, ...]`` (loop_handoff_segments order). The rows are written into this stage's copy of pass 1's KVPE
@@ -187,6 +202,19 @@ class TtGlm54Runtime(TtPrefillRuntime):
             f"loop_handoff must be passed exactly when this stage runs the loop only in passes >= 2 "
             f"(receives_loop_handoff={self.receives_loop_handoff})"
         )
+        if image_positions is not None or self._image_tables is not None:
+            cfg = self.config
+            if cfg.forward_chunks != 1:
+                raise ValueError("Image positions require single-chunk prefill")
+            if slot_id is not None and (type(slot_id) is not int or not 0 <= slot_id < cfg.num_users):
+                raise ValueError("Slot outside the configured cache")
+            if image_positions is not None and not all(type(v) is int for v in (slot_id, actual_start, actual_end)):
+                raise ValueError("Image positions require host slot and chunk bounds")
+            if actual_end is not None and actual_end > cfg.max_seq_len:
+                raise ValueError("Chunk end exceeds the per-user cache")
+            if self._image_tables is None:
+                self._image_tables = ChunkRotaryTables(self.model.rope_setup, cfg.chunk_size, self.model.indexed_rope)
+            self._image_tables.stage(actual_start, actual_end, image_positions)
         if self.config.use_trace:
             if loop_handoff is not None:
                 if self._extras_are_caller_filled:

@@ -277,9 +277,8 @@ class _Stage:
             dtype=ttnn.bfloat8_b,
             tp_axis=TP_AXIS,
         )
-        self.rope = RotarySetup(self.config, mesh_device, sp_axis=SP_AXIS, is_balanced=False).get_rope_tensors_indexed(
-            self.capacity, CHUNK
-        )
+        self.rope_setup = RotarySetup(self.config, mesh_device, sp_axis=SP_AXIS, is_balanced=False)
+        self.rope = self.rope_setup.get_rope_tensors_indexed(self.capacity, CHUNK)
         self.shard_dims = [None, None]
         self.shard_dims[TP_AXIS], self.shard_dims[SP_AXIS] = -1, -2
 
@@ -420,10 +419,10 @@ def test_two_bank_device(mesh_device, window_format, schedule):
     image = ImageGrid(CHUNK - 96, 16, 24)
     tables = None
     if schedule == "images":
-        tables = ChunkRotaryTables(mesh_device, SP_AXIS, CHUNK, stage.rope)
+        tables = ChunkRotaryTables(stage.rope_setup, CHUNK, stage.rope)
     for slot, start, end in SCHEDULES[schedule]:
         if tables is not None:
-            tables.stage(start, ImagePositions(grids=(image,) if slot == 0 else ()))
+            tables.stage(start, end, ImagePositions(grids=(image,)) if slot == 0 else None)
         sets = stage.pass1_chunk(slot, start, end)
         for k, s in enumerate(sets):
             set_rows[(slot, k)].append(stage.indices(s, start)[: end - start])

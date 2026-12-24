@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
+from functools import cached_property
 from typing import NamedTuple, Optional
 
 import torch
@@ -71,6 +72,12 @@ def get_cos_sin_matrix(hf_config, interleave: bool = True, num_positions: int | 
     Tables are always pure rotations (unit modulus): the YaRN mscale amplitude is applied elsewhere (the
     attention softmax scale), never in cos/sin.
     """
+    length = num_positions if num_positions is not None else hf_config.max_seq_len
+    return _text_tables(rope_inv_freq(hf_config), length, interleave)
+
+
+def rope_inv_freq(hf_config) -> torch.Tensor:
+    """FP32 inverse frequencies, including any YaRN blend and learned LeRoPE scale."""
     rope_scaling = hf_config.rope_scaling
     # Built for its YaRN-blended inverse frequencies alone (one position; mscale does not enter them).
     inv_freq = DeepseekV3YarnRotaryEmbedding(
@@ -87,8 +94,15 @@ def get_cos_sin_matrix(hf_config, interleave: bool = True, num_positions: int | 
     if alpha is not None:
         inv_freq = inv_freq * alpha.exp()
 
-    num_positions = num_positions if num_positions is not None else hf_config.max_seq_len
-    freqs = torch.outer(torch.arange(num_positions, dtype=torch.float32), inv_freq)  # [positions, dim // 2]
+    return inv_freq
+
+
+def _text_tables(inv_freq: torch.Tensor, length: int, interleave: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    return cos_sin_from_angles(torch.outer(torch.arange(length, dtype=torch.float32), inv_freq), interleave)
+
+
+def cos_sin_from_angles(freqs: torch.Tensor, interleave: bool = True) -> tuple[torch.Tensor, torch.Tensor]:
+    """Expand FP32 [rows, pairs] angles to the two [1, 1, rows, channels] rotation tables."""
     cos, sin = freqs.cos(), freqs.sin()
     if interleave:
         cos = torch.stack((cos, cos), dim=-1).flatten(-2)  # [t1,t1,t2,t2,..]
@@ -388,6 +402,10 @@ class RotarySetup:
         self.sp_factor = mesh_device.shape[sp_axis]
         self.use_nope = bool(getattr(hf_config, "mla_use_nope", False))  # Kimi-K3 path: no rope
 
+    @cached_property
+    def inv_freq(self) -> torch.Tensor:
+        return rope_inv_freq(self.hf_config)
+
     def make_ssmax_terms_buffer(self, chunk_size_global: int) -> Optional[ttnn.Tensor]:
         """Allocate SSMax position terms. Refresh the buffer before each read."""
         if not has_ssmax(self.hf_config):
@@ -414,14 +432,11 @@ class RotarySetup:
         """
         if self.use_nope:
             return {}  # Kimi-K3 path
-        cos_matrix_torch, sin_matrix_torch = get_cos_sin_matrix(self.hf_config, interleave=True)
-
         assert (
             seq_len <= self.hf_config.max_seq_len
         ), f"seq_len {seq_len} must be less than or equal to max_seq_len {self.hf_config.max_seq_len}"
-        cos_matrix_torch = cos_matrix_torch[..., :seq_len, :]
-        sin_matrix_torch = sin_matrix_torch[..., :seq_len, :]
 
+        cos_matrix_torch, sin_matrix_torch = _text_tables(self.inv_freq, seq_len)
         if self.is_balanced:
             chunk_order = create_balanced_chunk_order(self.sp_factor)
             cos_matrix_torch = reorder_tensor_chunks(cos_matrix_torch, chunk_order, seq_dim=2)
@@ -501,9 +516,7 @@ class RotarySetup:
         chunk_local = chunk_size_global // sp
         table_seq_len = cache_seq_len_global + (chunk_size_global if tail_slack else 0)
 
-        cos_matrix_torch, sin_matrix_torch = get_cos_sin_matrix(self.hf_config, num_positions=table_seq_len)
-        cos_matrix_torch = cos_matrix_torch[..., :table_seq_len, :]
-        sin_matrix_torch = sin_matrix_torch[..., :table_seq_len, :]
+        cos_matrix_torch, sin_matrix_torch = _text_tables(self.inv_freq, table_seq_len)
 
         # Block-cyclic reorder keyed by the per-chip chunk so a plain SP shard hands device c the
         # rope values for every global position it carries, in local-cache-row order.
