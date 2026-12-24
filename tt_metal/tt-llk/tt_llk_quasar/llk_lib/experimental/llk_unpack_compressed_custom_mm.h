@@ -60,6 +60,9 @@ inline void _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_()
  * @brief Turns the UNPACR0 ARG FIFO on in mode 1 (L1 address and format per instruction), or back off.
  *
  * @tparam ENABLE: true to turn the ARG FIFO on, false to turn it off.
+ * @note The RISC-V does not have to wait for the enable to land before it pushes entries. The FIFO takes a store
+ *       whether it is on or off, and the UNPACR0_TILEs that take the entries are behind the enable in the instruction
+ *       stream.
  */
 template <bool ENABLE>
 inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
