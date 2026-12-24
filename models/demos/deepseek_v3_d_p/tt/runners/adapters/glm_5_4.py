@@ -51,7 +51,9 @@ class GLM54Adapter(GLM53Adapter):
         override = self._release_path or os.environ.get("PREFILL_HF_MODEL")
         config = {}
         if override:
-            config = json.loads((Path(override) / "config.json").read_text())
+            config_path = Path(override) / "config.json"
+            if config_path.is_file():
+                config = json.loads(config_path.read_text())
             if config.get("model_type") == "glm_loop":
                 self._release_path = override
         elif not os.environ.get("GLM53_HF_MODEL"):
