@@ -1113,6 +1113,35 @@ AgPrice price_ag(
             as.push_back(h);
         }
     }
+    // PLAN2 (DESIGN.md 2.118): the searches again on a grid one column narrower (below: a candidate with no fused
+    // price), each orientation, also one-chunk, planned with these when the thread budget holds every search on a
+    // thread of its own (a Galaxy host): the same args, so the same plans; else searched below where needed
+    const bool rule = ring != nullptr && geo != nullptr &&
+                      fused_ag_loops(2, hw::dt_tile_bytes(epi.idt, 32), ring).no_shared;
+    auto narrow = [&](bool tr, bool one) {
+        Plan2DArgs x = a;
+        x.tr = tr;
+        x.tr_only = x.tr;
+        x.one_chunk = one;
+        x.grid = {a.grid.first - 1, a.grid.second};
+        return x;
+    };
+    const size_t nspec = tr_ok ? 4 : 2, n_first = as.size();
+    const bool redo_ahead = rule && a.grid.first > 1 &&
+                            (n_first + nspec) * a.ibws.size() + 1 <= plan_pool::thread_budget();
+    if (redo_ahead) {
+        for (const bool tr : {false, true}) {
+            for (const bool one : {false, true}) {
+                if (tr && !tr_ok) {
+                    continue;
+                }
+                as.push_back(narrow(tr, one));
+            }
+        }
+    }
+    auto ahead_of = [&](const Plan2DArgs& x) {  // (the index of x's plan among the searches ahead)
+        return n_first + (x.tr ? 2 : 0) + (x.one_chunk ? 1 : 0);
+    };
     double t_full = INF;
     auto ps = plan_2d_multi(w, epi, S, as, [&] {
         try {
@@ -1563,12 +1592,22 @@ AgPrice price_ag(
             }
         }
     }
-    const bool rule = ring != nullptr && geo != nullptr && fused_ag_loops(2, tb, ring).no_shared;
     if (rule && !redo.empty() && a.grid.first > 1) {
         for (auto& x : redo) {
             x.grid = {a.grid.first - 1, a.grid.second};
         }
-        auto pn = plan_2d_multi(w, epi, S, redo);
+        // (PLAN2: planned ahead above, or searched here)
+        auto plans_of = [&](const std::vector<Plan2DArgs>& xs) {
+            if (!redo_ahead) {
+                return plan_2d_multi(w, epi, S, xs);
+            }
+            std::vector<std::optional<Plan2D>> r;
+            for (const auto& x : xs) {
+                r.push_back(ps[ahead_of(x)]);
+            }
+            return r;
+        };
+        auto pn = plans_of(redo);
         std::vector<Plan2DArgs> one;
         for (size_t i = 0; i < redo.size(); ++i) {
             if (pn[i] && !redo[i].one_chunk && pn[i]->chunks.size() > 1) {
@@ -1577,7 +1616,7 @@ AgPrice price_ag(
                 one.push_back(x);
             }
         }
-        for (auto& q : plan_2d_multi(w, epi, S, one)) {
+        for (auto& q : plans_of(one)) {
             pn.push_back(std::move(q));
         }
         for (const bool mc : mcs) {
