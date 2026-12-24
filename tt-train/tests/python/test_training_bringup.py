@@ -53,13 +53,17 @@ def fp32_dir(hf_dir, tmp_path_factory):
 
 @pytest.fixture
 def registries():
-    """The presets as the test found them, afterwards."""
+    """The presets and model providers as the test found them, afterwards."""
     presets = importlib.import_module("ttml.jobs.presets")
+    model_mod = importlib.import_module("ttml.jobs.model")
     presets._load_builtins()
-    saved = dict(presets._PRESETS)
+    saved_presets = dict(presets._PRESETS)
+    saved_providers = dict(model_mod._MODEL_PROVIDERS._factories)
     yield
     presets._PRESETS.clear()
-    presets._PRESETS.update(saved)
+    presets._PRESETS.update(saved_presets)
+    model_mod._MODEL_PROVIDERS._factories.clear()
+    model_mod._MODEL_PROVIDERS._factories.update(saved_providers)
 
 
 def _by_name(checks) -> dict:
@@ -294,3 +298,188 @@ def test_a_parameter_left_at_its_initial_value_fails_the_build(hf_dir, no_norm, 
         "it builds with every parameter loaded"
     ]
     assert check.ok is False and "Llama/ln_fc/gamma" in check.detail
+
+
+def _register_custom_provider(name: str):
+    """Register an external ModelProvider that accepts a custom HF model_type unknown to ttml.models.check_hf."""
+    from dataclasses import replace
+
+    from ttml.jobs import register_model_provider
+    from ttml.jobs.model import HfModelProvider
+
+    class CustomBringupProvider(HfModelProvider):
+        def __init__(self, settings, mesh):
+            # Pretend the checkpoint's custom model_type maps onto Llama underneath (real bring-ups build their own
+            # AbstractModuleBase + hf_spec). Strip custom options before delegating to HfModelProvider.
+            self.custom_options = dict(settings.options)
+            super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
+
+    register_model_provider(name, CustomBringupProvider)
+    return CustomBringupProvider
+
+
+def test_an_external_model_provider_passes_bringup_checks_without_device(hf_dir, tmp_path, registries):
+    """A bring-up package whose model_type is unknown to ttml.models.check_hf registers a ModelProvider and a Preset
+    pinning sft_config.model.provider; check_bringup validates it via --preset, --model-provider, or preset lookup."""
+    custom_dir = tmp_path / "custom_arch"
+    shutil.copytree(hf_dir, custom_dir)
+    cfg = json.loads((custom_dir / "config.json").read_text())
+    cfg["model_type"] = "custom_bringup_arch"
+    (custom_dir / "config.json").write_text(json.dumps(cfg))
+
+    # Built-in hf provider refuses the unknown model_type.
+    hf_checks = _by_name(check_bringup(custom_dir))
+    assert hf_checks["check_hf takes the checkpoint"].ok is False
+    assert "custom_bringup_arch" in hf_checks["check_hf takes the checkpoint"].detail
+
+    _register_custom_provider("custom_bringup")
+    register_preset(
+        {
+            "preset": {
+                "name": "custom/p150-lora",
+                "models": ["my-org/custom-model"],
+                "hf_config": {"model_type": "custom_bringup_arch", "hidden_size": cfg["hidden_size"]},
+                "device_type": "p150",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"provider": "custom_bringup", "options": {"tag": "v1"}}}},
+        }
+    )
+
+    # Auto-resolved from covering preset, explicit --preset, and explicit --model-provider all pass.
+    for kwargs in (
+        {"model_name": "my-org/custom-model"},
+        {"model_name": "my-org/custom-model", "preset": "custom/p150-lora"},
+        {"model_provider": "custom_bringup", "model_options": {"tag": "v1"}},
+    ):
+        checks = _by_name(check_bringup(custom_dir, max_sequence_length=32, **kwargs))
+        failed = {k: v.detail for k, v in checks.items() if v.ok is False}
+        assert not failed, (kwargs, failed)
+        assert checks["check_hf takes the checkpoint"].ok
+        assert checks["the layout reads every tensor"].ok
+        assert checks["its presets apply to a job"].ok
+
+    # Unknown preset fails cleanly.
+    bad = _by_name(check_bringup(custom_dir, preset="custom/does-not-exist"))
+    assert bad["the preset exists"].ok is False
+
+    # CLI flags --model-provider, --model-options, and --preset all parse and pass.
+    assert main([str(custom_dir), "--model-name", "my-org/custom-model", "--preset", "custom/p150-lora"]) == 0
+    assert main([str(custom_dir), "--model-provider", "custom_bringup", "--model-options", '{"tag": "v1"}']) == 0
+
+
+def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_dir, monkeypatch):
+    """Host-only test of --check-reuse: verifies two jobs run on one TrainingJob instance with release_metal_env()
+    between them and after the second run, and that a failing second run reports FAIL."""
+    import ttml
+
+    from ttml.jobs.bringup import _AbortStep
+
+    events: list[str] = []
+
+    class FakeJob:
+        def __init__(self, callbacks=(), dataset=None):
+            self.callbacks = list(callbacks)
+            self.dataset = dataset
+            self.run_index = 0
+
+        def setup(self, config):
+            self.run_index += 1
+            events.append(f"setup:{self.run_index}:{config['training_config']['sft_config']['model']['provider']}")
+
+        def train(self):
+            events.append(f"train:{self.run_index}")
+            try:
+                for cb in self.callbacks:
+                    cb.on_after_forward(self, None, 1.25)
+                for cb in self.callbacks:
+                    cb.on_step_end(self, 1, 1.25, 1e-4)
+            except BaseException as exc:
+                for cb in self.callbacks:
+                    cb.on_train_error(self, exc)
+                raise
+
+        def cleanup(self):
+            events.append(f"cleanup:{self.run_index}")
+
+    monkeypatch.setattr("ttml.jobs.job.TrainingJob", FakeJob)
+    monkeypatch.setattr(ttml.core.distributed, "release_metal_env", lambda: events.append("release"))
+
+    checks = _by_name(check_bringup(hf_dir, max_sequence_length=32, check_reuse=True))
+    reuse = checks["back-to-back TrainingJob runs release the device cleanly"]
+    assert reuse.ok is True, reuse.detail
+    assert "2 jobs (1 aborted mid-step, 1 finished with loss 1.2500)" in reuse.detail
+    assert events == [
+        "setup:1:hf",
+        "train:1",
+        "cleanup:1",
+        "release",
+        "setup:2:hf",
+        "train:2",
+        "cleanup:2",
+        "release",
+    ]
+
+    # A second run that fails (e.g. leaked device state) is reported as FAIL and still cleans up.
+    events.clear()
+
+    class FailingSecondJob(FakeJob):
+        def train(self):
+            if self.run_index == 2:
+                raise RuntimeError("leaked tensor from first job")
+            return super().train()
+
+    monkeypatch.setattr("ttml.jobs.job.TrainingJob", FailingSecondJob)
+    bad = _by_name(check_bringup(hf_dir, max_sequence_length=32, check_reuse=True))
+    reuse_bad = bad["back-to-back TrainingJob runs release the device cleanly"]
+    assert reuse_bad.ok is False and "leaked tensor from first job" in reuse_bad.detail
+    assert events[-2:] == ["cleanup:2", "release"]
+    assert _AbortStep.__name__ == "_AbortStep"
+
+
+@pytest.mark.requires_device
+def test_external_provider_device_and_back_to_back_reuse_checks(hf_dir, tmp_path, registries, release_metal_env):
+    """On a device, an external ModelProvider passes both --device checks and --check-reuse (two back-to-back
+    TrainingJob runs with an aborted first job and release_metal_env() between them)."""
+    release_metal_env()
+    custom_dir = tmp_path / "custom_arch_dev"
+    shutil.copytree(hf_dir, custom_dir)
+    cfg = json.loads((custom_dir / "config.json").read_text())
+    cfg["model_type"] = "custom_bringup_arch"
+    (custom_dir / "config.json").write_text(json.dumps(cfg))
+
+    _register_custom_provider("custom_bringup_dev")
+    register_preset(
+        {
+            "preset": {
+                "name": "custom-dev/p150-lora",
+                "models": ["my-org/custom-dev"],
+                "hf_config": {"model_type": "custom_bringup_arch", "hidden_size": cfg["hidden_size"]},
+                "device_type": "p150",
+                "method": "lora",
+                "limits": {"max_sequence_length": 32, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"provider": "custom_bringup_dev"}}},
+        }
+    )
+
+    checks = _by_name(
+        check_bringup(
+            custom_dir,
+            model_name="my-org/custom-dev",
+            preset="custom-dev/p150-lora",
+            max_sequence_length=32,
+            on_device=True,
+            check_reuse=True,
+        )
+    )
+    failed = {name: check.detail for name, check in checks.items() if check.ok is False}
+    assert not failed, failed
+    assert checks["it builds with every parameter loaded"].ok
+    assert checks["its HF export gives back the checkpoint"].ok
+    assert checks["a PEFT adapter exported from it loads back"].ok
+    assert checks["back-to-back TrainingJob runs release the device cleanly"].ok
+    assert "2 jobs (1 aborted mid-step" in checks["back-to-back TrainingJob runs release the device cleanly"].detail
