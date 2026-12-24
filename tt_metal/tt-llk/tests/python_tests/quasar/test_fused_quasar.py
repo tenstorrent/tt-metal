@@ -8,13 +8,56 @@ import pytest
 from conftest import skip_for_blackhole, skip_for_coverage, skip_for_wormhole
 from fuser.config_parser import FUSER_CONFIG_DIR
 from fuser.sweep import collect_fuser_cases
+from helpers.llk_params import MathOperation
 from helpers.test_variant_parameters import SFPU_OP_TYPES
 
 yaml_files = sorted(FUSER_CONFIG_DIR.glob("*.yaml"))
 yaml_files += sorted((FUSER_CONFIG_DIR / "quasar").glob("*.yaml"))
 case_configs = collect_fuser_cases(yaml_files)
-# The Quasar SFPU cases, which test_fuser_op_types runs a second time.
-sfpu_case_names = [name for name in case_configs if name.startswith("quasar/sfpu_")]
+
+# The ops with no op type. A build with SFPU_OP_TYPES does not run a named kernel in place of an op type
+# (sfpu_operations_quasar.h), so a case with one of these ops does not build.
+OPS_WITHOUT_OP_TYPE = {
+    MathOperation.AltComplexRotate90,
+    MathOperation.Ema,
+    MathOperation.GeluDerivative,
+    MathOperation.GeluTanh,
+    MathOperation.QuickGelu,
+    MathOperation.Rand,
+    MathOperation.RemainderUint32,
+    MathOperation.SfpuGegluTanh,
+    MathOperation.SfpuIntSumAdd,
+    MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
+    MathOperation.SfpuNextafter,
+    MathOperation.SfpuNextafterBf16,
+    MathOperation.SfpuRemainderUint32,
+    MathOperation.SfpuReshuffleRows,
+    MathOperation.SfpuXlogy,
+    MathOperation.SumIntCol,
+    MathOperation.SumIntRow,
+    MathOperation.TiledProd,
+}
+
+
+def _has_op_types(config) -> bool:
+    # Identity has a float op type only: on an integer Dest the build stops at an LLK_ASSERT.
+    return not any(
+        node.sfpu.operation in OPS_WITHOUT_OP_TYPE
+        or (
+            node.sfpu.operation == MathOperation.Identity
+            and node.dest_format.is_integer()
+        )
+        for operation in config.pipeline
+        for _, node in operation._get_sfpu_nodes()
+    )
+
+
+# The Quasar SFPU cases that test_fuser_op_types runs a second time: those whose ops all have an op type.
+sfpu_case_names = [
+    name
+    for name, config in case_configs.items()
+    if name.startswith("quasar/sfpu_") and _has_op_types(config)
+]
 
 
 @skip_for_blackhole
@@ -32,7 +75,7 @@ def test_fuser(
 
 
 # test_fuser runs the SFPU ops through the named kernels (calculate_*). This is the same test on the Quasar SFPU
-# cases, built with SFPU_OP_TYPES: every op that has an op type runs through it (sfpu_operations_quasar.h).
+# cases, built with SFPU_OP_TYPES: every op runs through its op type (sfpu_operations_quasar.h).
 @skip_for_blackhole
 @skip_for_wormhole
 @skip_for_coverage
