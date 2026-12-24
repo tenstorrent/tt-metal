@@ -11,6 +11,8 @@
 #include "cmath_common.h"
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -59,6 +61,25 @@ inline void _init_reciprocal_() {
         sfpi::vConstFloatPrgm0 = 2.0f;
     }
 }
+
+// Reciprocal math policy; the LUT is ~1 ULP in bf16, so Newton-Raphson refines only fp32 without APPROXIMATION_MODE.
+template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST>
+struct RecipMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() { _init_reciprocal_<APPROXIMATION_MODE>(); }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat val) {
+        constexpr int max_iter = (!EN_32BIT_DEST || APPROXIMATION_MODE) ? 0 : 2;
+        return _sfpu_reciprocal_<max_iter>(val);
+    }
+};
+
+// Math of op::Recip on Dest and SrcS: Newton-Raphson on the F32 layout only.
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Recip<APPROXIMATION_MODE>, LAYOUT> {
+    using type = RecipMath<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
 
 /**
  * @brief Compute the reciprocal (1/x) in-place over a Dest tile.

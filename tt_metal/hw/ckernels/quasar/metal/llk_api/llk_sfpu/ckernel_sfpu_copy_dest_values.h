@@ -9,6 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_sfpu_common.h"
@@ -16,6 +17,19 @@
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Copy math policy: the value as loaded, shared by Dest and SrcS. */
+template <typename VALUE>
+struct CopyDestValueMath {
+    using value_type = VALUE;
+    sfpi_inline static VALUE apply(VALUE value) { return value; }
+};
+
+/** @brief Math of op::CopyDestValue on Dest and SrcS: the vector type LAYOUT loads and stores with no conversion. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::CopyDestValue, LAYOUT> {
+    using type = CopyDestValueMath<layout_value_t<LAYOUT>>;
+};
 
 /**
  * @brief Copy one Dest tile onto another, bit-exact, using SFPLOAD/SFPSTORE.

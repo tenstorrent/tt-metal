@@ -7,6 +7,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ckernel.h"
 #include "ckernel_defs.h"
 #include "sfpi.h"
 #include "ckernel_sfpu_ops.h"
@@ -37,17 +38,151 @@ template <typename MATH>
 inline constexpr bool is_single_instruction_math<MATH, std::void_t<decltype(MATH::single_instruction)>> =
     MATH::single_instruction;
 
+// MATH::init_takes_values: a separate init programs the constants of the math from run-time values, which init() of
+// an op type cannot pass. False when the math policy does not declare it.
+template <typename MATH, typename = void>
+inline constexpr bool init_takes_values = false;
+template <typename MATH>
+inline constexpr bool init_takes_values<MATH, std::void_t<decltype(MATH::init_takes_values)>> = MATH::init_takes_values;
+
+// Argument count and result type of a plain function.
 template <typename FUNCTION>
 struct function_arity;
 template <typename RESULT, typename... ARGS>
-struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof...(ARGS)> {};
+struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof...(ARGS)> {
+    using result_type = RESULT;
+
+    // True when VALUES are one per argument, a float where the argument is a float and nowhere else.
+    template <typename... VALUES>
+    static constexpr bool takes() {
+        if constexpr (sizeof...(VALUES) == sizeof...(ARGS)) {
+            return ((std::is_floating_point_v<VALUES> == std::is_floating_point_v<ARGS>) && ...);
+        } else {
+            return false;
+        }
+    }
+};
+
+// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
+template <typename MATH, typename = void>
+inline constexpr bool has_setup = false;
+template <typename MATH>
+inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
+
+struct NoSetup {};
+
+// True when VALUES can be the run-time values of MATH: the arguments of MATH::setup, so a float is never converted
+// to an fp32 bit pattern by value, nor the reverse. Not checked here: no values (setup() rejects a missing one
+// itself), and a MATH with no setup() (math_setup rejects its values).
+template <typename MATH, typename... VALUES>
+constexpr bool setup_takes() {
+    if constexpr (sizeof...(VALUES) == 0 || !has_setup<MATH>) {
+        return true;
+    } else {
+        return function_arity<decltype(&MATH::setup)>::template takes<VALUES...>();
+    }
+}
+
+// Type of the setup value: what MATH::setup returns, or NoSetup.
+template <typename MATH, typename = void>
+struct math_setup_type {
+    using type = NoSetup;
+};
+template <typename MATH>
+struct math_setup_type<MATH, std::void_t<decltype(&MATH::setup)>> {
+    using type = typename function_arity<decltype(&MATH::setup)>::result_type;
+};
+template <typename MATH>
+using math_setup_t = typename math_setup_type<MATH>::type;
+
+// MATH::arity: the input count a math policy declares. False when it leaves the count to be deduced from apply.
+template <typename MATH, typename = void>
+inline constexpr bool has_arity = false;
+template <typename MATH>
+inline constexpr bool has_arity<MATH, std::void_t<decltype(MATH::arity)>> = true;
+
+// True when &MATH::apply names one function: apply is neither a template nor overloaded.
+template <typename MATH, typename = void>
+inline constexpr bool has_plain_apply = false;
+template <typename MATH>
+inline constexpr bool has_plain_apply<MATH, std::void_t<decltype(&MATH::apply)>> = true;
+
+// Input count deduced from the arguments of a plain MATH::apply, without the setup value.
+template <typename MATH, bool PLAIN = has_plain_apply<MATH>>
+struct math_arity_deduced {
+    static_assert(PLAIN, "MATH::apply is a template or has two forms: declare static constexpr int arity in MATH");
+    static constexpr int value = 0;
+};
+template <typename MATH>
+struct math_arity_deduced<MATH, true>
+    : std::integral_constant<int, function_arity<decltype(&MATH::apply)>::value - (has_setup<MATH> ? 1 : 0)> {};
+
+// Input count: MATH::arity when declared; &MATH::apply is named only when it is not.
+template <typename MATH, bool DECLARED = has_arity<MATH>>
+struct math_arity_of : math_arity_deduced<MATH> {};
+template <typename MATH>
+struct math_arity_of<MATH, true> : std::integral_constant<int, MATH::arity> {};
+
+// MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
+template <typename MATH, typename = void>
+inline constexpr bool has_init_op = false;
+template <typename MATH>
+inline constexpr bool has_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
+
+// MATH::apply on one row; a policy with setup() takes its value as the first argument.
+template <typename MATH, typename Setup, typename... Values>
+sfpi_inline auto math_apply([[maybe_unused]] const Setup& setup, Values... values) {
+    if constexpr (has_setup<MATH>) {
+        return MATH::apply(setup, values...);
+    } else {
+        return MATH::apply(values...);
+    }
+}
+
+// True when MATH::apply(args...) is a valid call.
+template <typename AlwaysVoid, typename MATH, typename... Args>
+inline constexpr bool can_apply = false;
+template <typename MATH, typename... Args>
+inline constexpr bool can_apply<std::void_t<decltype(MATH::apply(std::declval<Args>()...))>, MATH, Args...> = true;
+
+// The operand form of MATH::apply: apply([setup,] inputs..., output, index) loads and stores the row itself.
+template <typename MATH, typename Output, typename... Inputs>
+inline constexpr bool has_operand_apply =
+    has_setup<MATH> ? can_apply<void, MATH, const math_setup_t<MATH>&, const Inputs&..., const Output&, int>
+                    : can_apply<void, MATH, const Inputs&..., const Output&, int>;
+
+// math_for<OP, LAYOUT>::out_layout when the specialization declares it, else LAYOUT.
+template <typename MATH_FOR, sfpi::DataLayout LAYOUT, typename = void>
+inline constexpr sfpi::DataLayout out_layout_of = LAYOUT;
+template <typename MATH_FOR, sfpi::DataLayout LAYOUT>
+inline constexpr sfpi::DataLayout out_layout_of<MATH_FOR, LAYOUT, std::void_t<decltype(MATH_FOR::out_layout)>> =
+    MATH_FOR::out_layout;
+
+// math_for<OP, LAYOUT>::out_is_word when the specialization declares it: an I32 result that is a raw word, not an
+// Int32 value.
+template <typename MATH_FOR, typename = void>
+inline constexpr bool out_is_word_of = false;
+template <typename MATH_FOR>
+inline constexpr bool out_is_word_of<MATH_FOR, std::void_t<decltype(MATH_FOR::out_is_word)>> = MATH_FOR::out_is_word;
 
 }  // namespace detail
 
 /** @brief SFPI vector type a register @p LAYOUT loads into and stores from. */
 template <sfpi::DataLayout LAYOUT>
-using layout_value_t =
-    std::conditional_t<LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32, sfpi::vInt, sfpi::vFloat>;
+using layout_value_t = std::conditional_t<
+    LAYOUT == sfpi::DataLayout::I32 || LAYOUT == sfpi::DataLayout::SM32,
+    sfpi::vInt,
+    std::conditional_t<
+        LAYOUT == sfpi::DataLayout::SM16 || LAYOUT == sfpi::DataLayout::SM8,
+        sfpi::vSMag,
+        std::conditional_t<
+            LAYOUT == sfpi::DataLayout::U16 || LAYOUT == sfpi::DataLayout::U8,
+            sfpi::vUInt,
+            sfpi::vFloat>>>;
+
+/** @brief SFPLOAD/SFPSTORE layout of a math layout: SM32 tiles are loaded and stored as I32 (raw). */
+template <sfpi::DataLayout LAYOUT>
+inline constexpr sfpi::DataLayout register_layout = LAYOUT == sfpi::DataLayout::SM32 ? sfpi::DataLayout::I32 : LAYOUT;
 
 /**
  * @brief SFPLOAD/SFPSTORE layout of SrcS for tiles unpacked from L1 in a format. MX formats exist only in L1 and
@@ -83,14 +218,38 @@ struct math_for;
 template <typename OP, sfpi::DataLayout LAYOUT>
 using math_for_t = typename math_for<OP, LAYOUT>::type;
 
+/** @brief The math of an op on a layout it does not take: math_for<OP, LAYOUT>::type = NoMath rejects that layout. */
+struct NoMath {
+    using value_type = void;
+    static constexpr int arity = 0;
+};
+
 /** @brief True when the math of @p OP on @p LAYOUT computes on the vector type LAYOUT loads into. */
 template <typename OP, sfpi::DataLayout LAYOUT>
 inline constexpr bool op_takes_layout =
     std::is_same_v<typename math_for_t<OP, LAYOUT>::value_type, layout_value_t<LAYOUT>>;
 
-/** @brief Number of inputs of a math policy: the arguments MATH::apply takes. */
+/** @brief Result layout of @p OP on @p LAYOUT: math_for<OP, LAYOUT>::out_layout when declared, else LAYOUT. */
+template <typename OP, sfpi::DataLayout LAYOUT>
+inline constexpr sfpi::DataLayout op_out_layout = detail::out_layout_of<math_for<OP, LAYOUT>, LAYOUT>;
+
+/** @brief Number of inputs of a math policy: MATH::arity when declared, else the argument count of MATH::apply. */
 template <typename MATH>
-inline constexpr int math_arity = detail::function_arity<decltype(&MATH::apply)>::value;
+inline constexpr int math_arity = detail::math_arity_of<MATH>::value;
+
+/** @brief MATH::setup(params...), or an empty value when MATH has no setup(). Take it once before the rows. */
+template <typename MATH, typename... Params>
+sfpi_inline auto math_setup(const Params... params) {
+    if constexpr (detail::has_setup<MATH>) {
+        static_assert(
+            detail::setup_takes<MATH, Params...>(),
+            "the run-time values of this op: one per parameter of MATH::setup, a float only where it takes a float");
+        return MATH::setup(params...);
+    } else {
+        static_assert(sizeof...(Params) == 0, "run-time values reach a math policy through its setup()");
+        return detail::NoSetup{};
+    }
+}
 
 /**
  * @brief Load/store policy between a register LAYOUT and a VALUE vector type.
@@ -100,6 +259,7 @@ inline constexpr int math_arity = detail::function_arity<decltype(&MATH::apply)>
 template <sfpi::DataLayout LAYOUT, typename VALUE, int STORE_ADDR_MODE = sfpi::SFPSTORE_ADDR_MODE_NOINC>
 struct SfpiFormat {
     using value_type = VALUE;
+    static constexpr sfpi::DataLayout layout = LAYOUT;
 
     template <SfpuReg REG>
     sfpi_inline static value_type load(int index) {
@@ -112,6 +272,12 @@ struct SfpiFormat {
             REG == SfpuReg::Dest || STORE_ADDR_MODE == sfpi::SFPSTORE_ADDR_MODE_NOINC,
             "SrcS requires no-increment addressing");
         detail::sfpu_operand_access<REG>(index).template mode<LAYOUT>(STORE_ADDR_MODE) = value;
+    }
+
+    // A store that never advances Dest, whatever STORE_ADDR_MODE is: for every store of a row but its last.
+    template <SfpuReg REG>
+    sfpi_inline static void store_noinc(int index, value_type value) {
+        detail::sfpu_operand_access<REG>(index).template mode<LAYOUT>(sfpi::SFPSTORE_ADDR_MODE_NOINC) = value;
     }
 };
 
@@ -135,31 +301,41 @@ public:
         FORMAT::template store<REG>(base_offset_ + index, value);
     }
 
+    // For a row that stores more than once: every store but the last, so an advancing format steps Dest once.
+    sfpi_inline void store_noinc(int index, value_type value) const {
+        FORMAT::template store_noinc<REG>(base_offset_ + index, value);
+    }
+
 private:
     int base_offset_;
 };
 
 /**
- * @brief output[d] = MATH::apply(inputs[d]...) for d < ITERATIONS, for any number of inputs. Each operand names its
- *        own register file, Dest or SrcS.
- *
- * @tparam MATH: Math policy with a static apply() taking one argument per input.
- * @tparam ITERATIONS: Number of SFPI steps to walk.
- * @param output: Operand the results are stored to.
- * @param inputs: One operand per MATH::apply argument, in argument order.
+ * @brief output[d] = MATH::apply(inputs[d]...) for d < ITERATIONS, any number of inputs; operands are Dest or SrcS.
+ *        Operand form, apply([setup,] inputs..., output, index): the math loads and stores the row itself.
  */
-template <typename MATH, int ITERATIONS, typename Output, typename... Inputs>
-sfpi_inline void calculate_operands(const Output& output, const Inputs&... inputs) {
+template <typename MATH, int ITERATIONS, typename Setup, typename Output, typename... Inputs>
+sfpi_inline void calculate_operands(const Setup& setup, const Output& output, const Inputs&... inputs) {
     static_assert(ITERATIONS > 0, "An SFPU op requires at least one SFPI access");
-    static_assert(sizeof...(Inputs) == math_arity<MATH>, "MATH::apply takes one argument per input operand");
-    static_assert(
-        std::is_same_v<
-            decltype(MATH::apply(std::declval<typename Inputs::value_type>()...)),
-            typename Output::value_type>,
-        "MATH::apply must map the input operands' value types to the output operand's value type");
+    static_assert(sizeof...(Inputs) == math_arity<MATH>, "MATH takes one input operand per input");
+    if constexpr (detail::has_operand_apply<MATH, Output, Inputs...>) {
+        static_assert(
+            std::is_void_v<decltype(detail::math_apply<MATH>(setup, inputs..., output, 0))>,
+            "the operand form of MATH::apply stores its result itself and returns nothing");
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        output.store(d, MATH::apply(inputs.load(d)...));
+        for (int d = 0; d < ITERATIONS; d++) {
+            detail::math_apply<MATH>(setup, inputs..., output, d);
+        }
+    } else {
+        static_assert(
+            std::is_same_v<
+                decltype(detail::math_apply<MATH>(setup, std::declval<typename Inputs::value_type>()...)),
+                typename Output::value_type>,
+            "MATH::apply must map the input operands' value types to the output operand's value type");
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            output.store(d, detail::math_apply<MATH>(setup, inputs.load(d)...));
+        }
     }
 }
 

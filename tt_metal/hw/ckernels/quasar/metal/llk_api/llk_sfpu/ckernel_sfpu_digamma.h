@@ -4,11 +4,16 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_log.h"
 #include "cmath_common.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 #include <array>
 #include <limits>
@@ -79,6 +84,132 @@ constexpr float DIGAMMA_B4[2] = {5.1246479492e+03f, 5.1240000000e+03f};
 constexpr float DIGAMMA_B5[2] = {4.1351390839e+01f, 4.1343750000e+01f};
 
 #endif
+
+/**
+ * @brief Digamma math policy, shared by Dest and SrcS: the row of calculate_digamma.
+ *
+ * @tparam IS_FP32: without INP_FLOAT32, false takes the fp16-exact coefficients and the cubic log of a 16-bit result.
+ */
+template <bool IS_FP32>
+struct DigammaMath {
+    using value_type = sfpi::vFloat;
+
+    // The coefficients the row reads from the program registers.
+    static void init_op() {
+#ifdef INP_FLOAT32
+        sfpi::vConstFloatPrgm0 = DIGAMMA_LUT[0];
+        sfpi::vConstFloatPrgm1 = DIGAMMA_LUT[1];
+        sfpi::vConstFloatPrgm2 = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1];
+        sfpi::vConstFloatPrgm3 = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE];
+#else
+        sfpi::vConstFloatPrgm0 = DIGAMMA_A1;
+        sfpi::vConstFloatPrgm1 = DIGAMMA_A2;
+        sfpi::vConstFloatPrgm2 = DIGAMMA_B1;
+#endif
+    }
+
+#ifdef INP_FLOAT32
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        // Rational fit on [0.01, 51.005); the last steps add a1, a0, b0 from the program constants.
+        sfpi::vFloat numer = sfpi::vConstFloatPrgm3 * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE - 1];  // Prgm3 = a10
+        sfpi::vFloat denom = DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1 + DIGAMMA_DEN_DEGREE];
+#pragma GCC unroll 8
+        for (int i = DIGAMMA_DEN_DEGREE - 1; i >= 2; i--) {
+            numer = numer * x + DIGAMMA_LUT[i];
+            denom = denom * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 1 + i];
+        }
+        denom = denom * x + DIGAMMA_LUT[DIGAMMA_NUM_DEGREE + 2];
+        numer = numer * x + sfpi::vConstFloatPrgm1;
+        denom = denom * x + sfpi::vConstFloatPrgm2;
+        numer = numer * x + sfpi::vConstFloatPrgm0;
+        // numer / denom: the LUT reciprocal, one Newton step, and a second folded into the product.
+        sfpi::vFloat y = sfpi::approx_recip(denom);
+        y = y * (1.0f - denom * y) + y;
+        sfpi::vFloat q = numer * y;
+        sfpi::vFloat result = q * (1.0f - denom * y) + q;
+
+        // Large x: digamma(x) = ln(x) - 1/(2x) - 1/(12x^2) + 1/(120x^4) - ..., truncation 2e-13 at
+        // 51.005, with an fp32 log.
+        v_if(x >= DIGAMMA_ASYMPTOTIC_LO) {
+            sfpi::vFloat log_x = digamma_log_fp32(x);
+            sfpi::vFloat inv_x = sfpi::approx_recip(x);
+            inv_x = inv_x * (1.0f - x * inv_x) + inv_x;
+            sfpi::vFloat inv_x2 = inv_x * inv_x;
+            sfpi::vFloat bern = sfpi::vFloat(0.0833333333f) - inv_x2 * sfpi::vFloat(0.0083333333f);
+            result = log_x - inv_x * sfpi::vFloat(0.5f) - inv_x2 * bern;
+            // The log polynomial is finite at +inf: return x for exponent 128 (+inf, or a +NaN that passes the
+            // compare).
+            v_if(sfpi::exexp(x) >= 128) { result = x; }
+            v_endif;
+        }
+        v_endif;
+
+        return result;
+    }
+#else
+    static constexpr int W = IS_FP32 ? 0 : 1;
+
+    // a0, a3 and b3, kept in registers across the rows.
+    struct Setup {
+        sfpi::vFloat a0;
+        sfpi::vFloat a3;
+        sfpi::vFloat b3;
+    };
+
+    sfpi_inline static Setup setup() { return {DIGAMMA_A0[W], DIGAMMA_A3, DIGAMMA_B3}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
+        // Horner; the last denominator step goes first so the reciprocal does not wait on it.
+        sfpi::vFloat numer = DIGAMMA_A6[W];
+        sfpi::vFloat denom = DIGAMMA_B5[W];
+        numer = numer * x + DIGAMMA_A5[W];
+        denom = denom * x + DIGAMMA_B4[W];
+        numer = numer * x + DIGAMMA_A4[W];
+        denom = denom * x + setup.b3;
+        numer = numer * x + setup.a3;
+        denom = denom * x + DIGAMMA_B2;
+        numer = numer * x + sfpi::vConstFloatPrgm1;
+        denom = denom * x + sfpi::vConstFloatPrgm2;
+        numer = numer * x + sfpi::vConstFloatPrgm0;
+        denom = denom * x + 1.0f;
+        numer = numer * x + setup.a0;
+        // numer / denom with one Newton step folded into the product: q + q * (1 - denom * y), y the LUT reciprocal.
+        // denom >= 1 on [0, 102]; lanes above 102 are overwritten below, so the step needs no NaN guard.
+        sfpi::vFloat y = sfpi::approx_recip(denom);
+        sfpi::vFloat q = numer * y;
+        sfpi::vFloat result = q * (1.0f - denom * y) + q;
+
+        // Large x: digamma(x) = ln(x - 1/2) + 1/(24x^2) - ..., 4e-6 at x = 102, far below half a bf16
+        // ulp of ln(x) >= 4.6.
+        v_if(x > 102.0f) {
+            sfpi::vFloat xs = x - 0.5f;
+            if constexpr (IS_FP32) {
+                result = _calculate_log_body_no_init_<false /*HANDLE_ZERO*/>(xs);
+            } else {
+                // The shared log body's cubic with fp16-exact coefficients (one SFPLOADI each).
+                sfpi::vFloat m = sfpi::setexp(xs, DIGAMMA_EXP_BIAS);
+                sfpi::vFloat series =
+                    m * (m * (m * 1.4172363281e-01f - 8.6914062500e-01f) + 2.3105468750e+00f) - 1.5830078125e+00f;
+                sfpi::vFloat e =
+                    sfpi::convert<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(sfpi::exexp(xs)), sfpi::RoundMode::Nearest);
+                result = e * DIGAMMA_LN2_FP16 + series;
+            }
+            // The log is finite at +inf: return xs (+inf).
+            v_if(xs >= std::numeric_limits<float>::infinity()) { result = xs; }
+            v_endif;
+        }
+        v_endif;
+
+        return result;
+    }
+#endif
+};
+
+/** @brief Math of op::Digamma on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Digamma, LAYOUT> {
+    using type = DigammaMath<LAYOUT == sfpi::DataLayout::F32>;
+};
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_digamma() {
@@ -175,6 +306,31 @@ inline void calculate_digamma() {
     }
 #endif
 }
+
+/** @brief Dest digamma op type: its own row loop, which is not unrolled; the shared Dest loop is. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<DigammaMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<DigammaMath<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { DigammaMath<IS_FP32>::init_op(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Math = DigammaMath<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<Math>();
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 void digamma_init() {
