@@ -1776,17 +1776,13 @@ void sol_process_pooled_chunk(
         CircularBuffer(cb_qkt_im).wait_front(kQkCap);
 
         // 1a. Batched S_tilde[0..n_pg-1] = Q[pg0+lg] @ KC^T with ONE format reconfig,
-        //     c0 outer / lg inner (skipping redundant init when cw repeats), and ONE PACK_DONE barrier.
+        //     c0 outer / lg inner (at most 2 matmul/pack inits), and ONE PACK_DONE barrier.
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
-        uint32_t prev_cw = 0u;
         for (uint32_t c0 = 0; c0 < active_t; c0 += max_stilde_cols) {
             const uint32_t cw = (active_t - c0 < max_stilde_cols) ? (active_t - c0) : max_stilde_cols;
             const bool is_last_c0 = (c0 + cw >= active_t);
-            if (cw != prev_cw) {
-                sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
-                configure_row_pack_width(cb_qkt_im, cw);
-                prev_cw = cw;
-            }
+            sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+            configure_row_pack_width(cb_qkt_im, cw);
             for (uint32_t lg = 0; lg < n_pg; ++lg) {
                 const uint32_t g = pg0 + lg;
                 tile_regs_acquire();
@@ -1812,7 +1808,7 @@ void sol_process_pooled_chunk(
         }
 
         // 1b. Batched proxy_scores[0..n_pg-1] = q_avg_row[g] @ S_tilde[lg] with ONE PACK_DONE barrier,
-        //     ONE format reconfig, ONE HiFi2 sol_mm_init_fid, and immediate per-slot push for NCRISC overlap.
+        //     ONE format reconfig, ONE HiFi2 sol_mm_init_fid, and ONE pack config.
         UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
         UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
@@ -1852,7 +1848,7 @@ void sol_process_pooled_chunk(
         }
 
         if (sub_has_approx_mask != 0u) {
-            const bool bias_blocked = configure_row_pack_width(cb_qkt_im, active_t);
+            configure_single_tile_pack(cb_qkt_im);
             unary_bcast_init<BroadcastType::ROW>(cb_pooled_bias);
             PACK((llk_pack_reconfig_l1_acc(1)));
             uint8_t ap_slots[proxy_group_slots];
@@ -1876,12 +1872,8 @@ void sol_process_pooled_chunk(
                 tile_regs_wait();
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     const uint32_t out_base = (lg * Sq_chunk_t + r) * active_t;
-                    if (bias_blocked) {
-                        sdpa_pack_tile_ooo(0, cb_qkt_im, out_base);
-                    } else {
-                        for (uint32_t j = 0; j < active_t; ++j) {
-                            sdpa_pack_tile_ooo(j, cb_qkt_im, out_base + j);
-                        }
+                    for (uint32_t j = 0; j < active_t; ++j) {
+                        sdpa_pack_tile_ooo(j, cb_qkt_im, out_base + j);
                     }
                 }
                 tile_regs_release();

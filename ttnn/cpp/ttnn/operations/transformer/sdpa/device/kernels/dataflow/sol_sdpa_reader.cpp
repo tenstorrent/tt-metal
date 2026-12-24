@@ -58,16 +58,6 @@ FORCE_INLINE Bf16Threshold make_bf16_threshold(uint32_t tau_bits) {
     return {lo, static_cast<uint32_t>(0x7F81 - lo)};
 }
 
-FORCE_INLINE uint32_t range_mask_in_word(uint32_t lo, uint32_t hi, uint32_t w_base) {
-    if (lo > hi || hi < w_base || lo >= w_base + 32u) {
-        return 0u;
-    }
-    const uint32_t l = (lo > w_base) ? (lo - w_base) : 0u;
-    const uint32_t r = (hi < w_base + 31u) ? (hi - w_base) : 31u;
-    const uint32_t hi_mask = (r == 31u) ? 0xFFFFFFFFu : ((1u << (r + 1u)) - 1u);
-    return hi_mask & (~0u << l);
-}
-
 // Deterministic batch iterator over 128-bit union_exact_bits (must match sol_sdpa_streaming.hpp verbatim).
 template <uint32_t kMaxExactBlocks>
 FORCE_INLINE uint32_t sol_next_exact_batch(
@@ -184,9 +174,9 @@ __attribute__((noinline)) void issue_v_reads_noinline(
 }
 
 // Route one resident slot g from cb_proxy_scores row 0 (active_t tiles).
-// Single compact leaf -O2 function using precomputed chunk/band bitmasks and branchless unified 16-bit o_xor check.
+// Compact -Os leaf function using precomputed chunk/band bitmasks and branchless unified 16-bit o_xor check.
 template <bool kTrackDensity>
-SOL_SDPA_HOT bool route_slot_from_proxy(
+__attribute__((noinline)) bool route_slot_from_proxy(
     uint32_t proxy_base_addr,
     uint32_t active_t,
     const uint32_t (&chunk_valid_bits)[4],
@@ -234,9 +224,12 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
         if (valid_w == 0u) {
             continue;
         }
+        const uint32_t w_base = ti << 5;
         uint32_t forced_w = chunk_forced_bits[ti];
-        if (has_band) {
-            forced_w |= range_mask_in_word(band_lo, band_hi, ti << 5);
+        if (has_band && band_hi >= w_base && band_lo < w_base + 32u) {
+            const uint32_t l = (band_lo > w_base) ? (band_lo - w_base) : 0u;
+            const uint32_t r = (band_hi < w_base + 31u) ? (band_hi - w_base) : 31u;
+            forced_w |= (0xFFFFFFFFu >> (31u - r)) & (0xFFFFFFFFu << l);
         }
         forced_w &= valid_w;
         uint32_t bits_w = forced_w;
@@ -278,10 +271,9 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
     return has_approx;
 }
 
-// Write ONLY row 0 of active_t tiles in cb_pooled_bias (compute reads row 0 via unary_bcast<ROW>).
-// Compact 4-entry LUT path for all_full chunks (handles full and partial-width tiles alike).
+// Reserve, write ONLY row 0 of active_t tiles in cb_pooled_bias (4-entry LUT for all_full), and push.
+template <uint32_t cb_pb_id, uint32_t C_t>
 __attribute__((noinline)) void write_pooled_bias_row0(
-    uint32_t dst_addr,
     uint32_t active_t,
     uint32_t active_blocks,
     bool all_full,
@@ -289,11 +281,14 @@ __attribute__((noinline)) void write_pooled_bias_row0(
     const uint16_t* chunk_len_bias,
     const uint32_t (&slot_bits)[4],
     uint32_t neg_bf16) {
-    if (all_full) {
-        const uint32_t lut[4] = {0u, neg_bf16, neg_bf16 << 16, neg_bf16 | (neg_bf16 << 16)};
-        for (uint32_t ti = 0u; ti < active_t; ++ti) {
-            volatile tt_l1_ptr uint32_t* tile =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
+    CircularBuffer cb_pb(cb_pb_id);
+    cb_pb.reserve_back(C_t);
+    const uint32_t dst_addr = cb_pb.get_write_ptr();
+    const uint32_t lut[4] = {0u, neg_bf16, neg_bf16 << 16, neg_bf16 | (neg_bf16 << 16)};
+    for (uint32_t ti = 0u; ti < active_t; ++ti) {
+        volatile tt_l1_ptr uint32_t* tile =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
+        if (all_full) {
             uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
             for (uint32_t half = 0u; half < 2u; ++half) {
                 volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
@@ -302,11 +297,7 @@ __attribute__((noinline)) void write_pooled_bias_row0(
                     m >>= 2;
                 }
             }
-        }
-    } else {
-        for (uint32_t ti = 0u; ti < active_t; ++ti) {
-            volatile tt_l1_ptr uint32_t* tile =
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
+        } else {
             const uint32_t bits_w = slot_bits[ti];
             const uint32_t base_t = ti * 32u;
             for (uint32_t w = 0u; w < 2u * kFaceRowWords; ++w) {
@@ -329,6 +320,7 @@ __attribute__((noinline)) void write_pooled_bias_row0(
         (void)*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
             dst_addr + (active_t - 1u) * kBf16TileBytes + (kFaceWords + kFaceRowWords - 1u) * sizeof(uint32_t));
     }
+    cb_pb.push_back(C_t);
 }
 
 struct McastSender {
@@ -901,9 +893,7 @@ void kernel_main() {
                                 sub_has_approx_mask |= (1u << lg);
                                 // Overlap first 2 pooled-bias writes with Compute's remaining Step 1b slots.
                                 if (cb_pb.pages_reservable_at_back(C_t)) {
-                                    cb_pb.reserve_back(C_t);
-                                    write_pooled_bias_row0(
-                                        cb_pb.get_write_ptr(),
+                                    write_pooled_bias_row0<cb_pooled_bias, C_t>(
                                         active_t,
                                         active_blocks,
                                         chunk_all_full,
@@ -911,7 +901,6 @@ void kernel_main() {
                                         chunk_len_bias,
                                         slot_exact_bits[g],
                                         neg_bf16);
-                                    cb_pb.push_back(C_t);
                                     pb_pushed_mask |= (1u << lg);
                                 }
                             }
@@ -991,9 +980,7 @@ void kernel_main() {
                                 if (((pb_rem_mask >> lg) & 1u) == 0u) {
                                     continue;
                                 }
-                                cb_pb.reserve_back(C_t);
-                                write_pooled_bias_row0(
-                                    cb_pb.get_write_ptr(),
+                                write_pooled_bias_row0<cb_pooled_bias, C_t>(
                                     active_t,
                                     active_blocks,
                                     chunk_all_full,
@@ -1001,7 +988,6 @@ void kernel_main() {
                                     chunk_len_bias,
                                     slot_exact_bits[pg0 + lg],
                                     neg_bf16);
-                                cb_pb.push_back(C_t);
                             }
                         }
                     }
