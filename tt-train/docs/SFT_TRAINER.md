@@ -89,11 +89,11 @@ SFTTrainer(
     compute_loss_func=None,
     loss_composer=None,
     attention_mask=None,
+    checkpoint_saver=None,
+    checkpoint_loader=None,
     *,
     lr_lambda=None,
     precision=None,
-    checkpoint_saver=None,
-    checkpoint_loader=None,
 )
 ```
 
@@ -110,10 +110,10 @@ SFTTrainer(
 | `compute_loss_func` | `Callable \| None` | Custom `(logits, batch) -> loss` replacing the default masked cross-entropy. |
 | `loss_composer` | `Any \| None` | Mesh composer for multi-device loss aggregation. Defaults to `concat_mesh_to_tensor_composer(device, 0)` which works for both single-device and DDP. Pass a custom composer to override. |
 | `attention_mask` | `Any \| None` | Attention mask passed as the second argument to `model(input_ids, mask)`. `None` (default) lets the model generate a causal mask on the fly. |
+| `checkpoint_saver` | `Callable[[SFTTrainer, str], str \| os.PathLike \| None] \| None` | Custom checkpoint writer called when saving at `save_interval` / `save_on_end` (see [Checkpoints](#checkpoints)). |
+| `checkpoint_loader` | `Callable[[SFTTrainer, str], int] \| None` | Custom checkpoint reader called by `load_checkpoint(path)`, returning the restored step (see [Checkpoints](#checkpoints)). |
 | `lr_lambda` | `Callable[[int], float] \| None` | Keyword argument. Custom `step -> factor` schedule: every step, each param group's LR is set to `factor` times its initial LR, so param groups keep their ratios. Overrides the default linear-warmup-then-constant. |
 | `precision` | `dict \| None` | Keyword argument. The YAML's `training_config.precision` block as a dict (`master_dtype`, `reduce_dtype`; see [Precision](#precision)). Applied after the LoRA wrapping and before the optimizer is built from a dict or the default. `None` (default) means no block. Raises `ValueError` together with a ready optimizer instance, whose state is already sized. |
-| `checkpoint_saver` | `Callable[[SFTTrainer, str], Any] \| None` | Keyword argument. Custom checkpoint writer called when saving at `save_interval` / `save_on_end` (e.g. `DcpCheckpointing.save` or `Checkpoints.save`). |
-| `checkpoint_loader` | `Callable[[SFTTrainer, str], int] \| None` | Keyword argument. Custom checkpoint reader called by `load_checkpoint(path)`, returning the restored step. |
 
 ### Methods
 

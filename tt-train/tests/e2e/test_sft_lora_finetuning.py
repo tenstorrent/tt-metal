@@ -40,28 +40,26 @@ def _ttml_logits(model, ids: np.ndarray) -> np.ndarray:
     tokens = ttml.autograd.Tensor.from_numpy(
         ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
     )
-    was_training = getattr(model, "training", True)
-    model.eval()
     try:
-        with ttml.common.utils.no_grad():
+        with ttml.common.utils.run_mode(model, ttml.modules.RunMode.EVAL), ttml.common.utils.no_grad():
             logits = model(tokens, None).to_numpy(ttnn.DataType.FLOAT32)
     finally:
-        if was_training:
-            model.train()
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-    return logits.reshape(SEQ, -1)
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+    return logits.reshape(ids.shape[-1], -1)
 
 
-def _hf_logits(model_dir, ids, adapter_dir=None) -> np.ndarray:
-    model = transformers.AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32)
-    if adapter_dir is not None:
-        model = peft.PeftModel.from_pretrained(model, adapter_dir).merge_and_unload()
+def _hf_base_and_merged_logits(model_dir, ids, adapter_dir) -> tuple[np.ndarray, np.ndarray]:
+    tensor_ids = torch.from_numpy(ids)
+    model = transformers.AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32).eval()
     with torch.no_grad():
-        return model.eval()(torch.from_numpy(ids)).logits[0].numpy()
+        base = model(tensor_ids).logits[0].numpy()
+        merged = peft.PeftModel.from_pretrained(model, adapter_dir).merge_and_unload().eval()
+        after = merged(tensor_ids).logits[0].numpy()
+    return base, after
 
 
-@pytest.mark.timeout(900)
-@pytest.mark.requires_device
+@pytest.mark.timeout(780)
+@pytest.mark.skipif(not Path("/dev/tenstorrent").exists(), reason="requires Tenstorrent device")
 def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     from ttml.jobs import JobCallback, TrainingJob
     from ttml.jobs.__main__ import load_config
@@ -75,6 +73,7 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_dir)
     text = " ".join(f"Review: a {w} film\nOutput:" for w in ("fine", "dull", "moving", "tedious") * 8)
     ids = np.array([tokenizer(text)["input_ids"][:SEQ]])
+    assert ids.shape == (1, SEQ), f"expected {SEQ} prompt tokens, got {ids.shape}"
 
     captured: dict[str, np.ndarray] = {}
 
@@ -85,23 +84,27 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
         def on_train_end(self, trainer):
             captured["trained"] = _ttml_logits(trainer.model, ids)
 
+    ttml.core.distributed.release_metal_env()
     job = TrainingJob([_CaptureLogits()])
     try:
         job.setup(config)
         job.train()
     finally:
         job.cleanup()
+        ttml.core.distributed.release_metal_env()
 
     every, steps = training["model_save_interval"], training["max_steps"]
     states = [json.loads((tmp_path / f"ckpt-step-{s}" / "trainer_state.json").read_text()) for s in (every, steps)]
     assert all(s["val_loss"] is not None and math.isfinite(s["val_loss"]) for s in states), states
-    assert states[1]["val_loss"] < states[0]["val_loss"], "the validation loss falls"
+    assert (
+        states[1]["val_loss"] < states[0]["val_loss"]
+    ), f"val_loss did not fall: step {every}={states[0]['val_loss']:.4f}, step {steps}={states[1]['val_loss']:.4f}"
     adapter = tmp_path / f"ckpt-step-{steps}"
     assert json.loads((adapter / "dataset_metadata.json").read_text()) == {"dataset_loader": "SST2"}
 
     moved = captured["trained"] - captured["base"]
-    hf_base = _hf_logits(model_dir, ids)
-    expected = _hf_logits(model_dir, ids, adapter) - hf_base
+    hf_base, hf_merged = _hf_base_and_merged_logits(model_dir, ids, adapter)
+    expected = hf_merged - hf_base
     vocab = expected.shape[-1]
     assert np.isfinite(moved[:, :vocab]).all() and np.isfinite(expected).all()
     denom = float(np.linalg.norm(expected))
