@@ -330,21 +330,27 @@ registered from its plug-in (see [Plug-ins](#plug-ins)):
 `ttml.jobs.bringup` checks a package on a checkpoint of its model:
 
 ```bash
-python -m ttml.jobs.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device
+python -m ttml.jobs.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model --device --check-reuse
 ```
 
-With no device: the plug-ins load; `check_hf` takes the checkpoint; the spec reads every tensor of the checkpoint (one
-nothing reads would be dropped from every export); the tensor-parallel split of each preset that uses one; each preset
-covering the model applies to a job, and its `hf_config` is the checkpoint's (without `--model-name`, the presets are
-the ones whose `hf_config` the checkpoint has). With `--device`, on one chip:
+Pass `--model-provider <name>` (or `--preset <name>`, which supplies the preset's `device_config` and
+`sft_config.model.provider` for multi-chip or external-provider models). With no device: the plug-ins load; the model
+provider takes the checkpoint; the spec reads every tensor of the checkpoint (one nothing reads would be dropped from
+every export); the tensor-parallel split of each preset that uses one; each preset covering the model applies to a job,
+and its `hf_config` is the checkpoint's (without `--model-name`, the presets are the ones whose `hf_config` the
+checkpoint has). With `--device`, on one chip (or the mesh of `--preset`):
 
 - the model builds with every parameter loaded;
 - its logits match `transformers'` (when `transformers` has the architecture);
 - its HF export gives back the checkpoint bit for bit (a checkpoint shipped in float32 or float16 comes back rounded to
   the bfloat16 the model holds);
-- a PEFT adapter exported from it loads back into it;
+- a PEFT adapter exported from it loads back into it (skipped on FSDP presets);
 - with that adapter, its logits match `peft`'s on the `transformers` model (when `peft` is installed): an adapter PEFT
   reads as another projection, or at another scale, round-trips but fails here.
+
+With `--check-reuse`, two back-to-back `TrainingJob` runs execute on one instance (one aborted mid-step, one finishing
+a step) with `ttml.core.distributed.release_metal_env()` between them, verifying the provider leaks no device state in
+a long-lived training server worker.
 
 `--logits-tolerance` (0.03) bounds both logits checks. The `transformers` model is held in float32 in host memory: 4
 bytes a parameter. A bring-up's own CI then runs each of its presets at its limits on its hardware, as

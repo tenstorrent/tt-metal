@@ -63,6 +63,7 @@ class BuiltModel:
     base: Any
     hf_spec: Optional[Any] = None
     hf_source_dir: Optional[str] = None
+    loaded: Optional[Any] = None
 
 
 class ModelProvider(Protocol):
@@ -295,7 +296,7 @@ class HfModelProvider:
             fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None,
             fsdp_lazy_init=self.mesh.lazy_parameter_init,
         )
-        return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
+        return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory, loaded=built.loaded)
 
 
 register_model_provider("hf", HfModelProvider)

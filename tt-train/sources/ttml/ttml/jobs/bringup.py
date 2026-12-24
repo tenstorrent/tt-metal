@@ -9,15 +9,19 @@ A bring-up delivers, from a package outside ttml: the model on ttml modules, its
 (``ttml.jobs.register_preset``), and any components of its own (a model or dataset provider, a loss, an optimizer), all
 registered from its plug-in. ``check_bringup`` checks them on a checkpoint of the model, and reports each check:
 
-- with no device: the plug-ins load; ``check_hf`` takes the checkpoint (its config, every tensor the ``hf_spec`` names
-  with the shape the config implies, the LoRA targets); every tensor of the checkpoint is read by the spec (one that
-  isn't would be dropped from every export); the tensor-parallel split of each preset that uses one; and each preset
-  that covers the model applies to a job, and covers the checkpoint itself when it has an ``hf_config``;
-- on a device (``on_device=True``): the model builds with every parameter loaded; its logits match ``transformers``'
-  (when ``transformers`` has the architecture); its HF export gives back the checkpoint, bit for bit (rounded to the
-  dtype the model holds, for a checkpoint shipped in float32 or float16); a PEFT adapter exported from it loads back
-  into it; and with that adapter, its logits match ``peft``'s on the ``transformers`` model (when ``peft`` is
-  installed). The ``transformers`` model is held in float32 in host memory: 4 bytes a parameter.
+- with no device: the plug-ins load; the model provider (``hf`` by default, or one registered via
+  ``ttml.jobs.register_model_provider``) takes the checkpoint (its config, every tensor the ``hf_spec`` names with the
+  shape the config implies, the LoRA targets); every tensor of the checkpoint is read by the spec (one that isn't would
+  be dropped from every export); the tensor-parallel split of each preset that uses one; and each preset that covers
+  the model applies to a job, and covers the checkpoint itself when it has an ``hf_config``;
+- on a device (``on_device=True``): the model builds on its mesh (one chip by default, or the mesh of ``preset``) with
+  every parameter loaded; its logits match ``transformers``' (when ``transformers`` has the architecture); its HF export
+  gives back the checkpoint, bit for bit (rounded to the dtype the model holds, for a checkpoint shipped in float32 or
+  float16); a PEFT adapter exported from it loads back into it; and with that adapter, its logits match ``peft``'s on
+  the ``transformers`` model (when ``peft`` is installed). The ``transformers`` model is held in float32 in host
+  memory: 4 bytes a parameter;
+- worker reuse (``check_reuse=True``): runs two back-to-back ``TrainingJob`` runs on one instance (one aborted mid-step
+  and one completing a step) with ``release_metal_env()`` between them, verifying the provider leaks no device state.
 
     python -m ttml.jobs.bringup <hf_dir> --plugin my_bringup.ttml_plugin --model-name my-org/my-model [--device]
 
@@ -29,12 +33,14 @@ from __future__ import annotations
 
 import argparse
 import gc
+import json
+import math
 import os
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -95,7 +101,15 @@ def _unread_tensors(hf_dir: str, hf_spec: Any) -> list[str]:
         return sorted(checkpoint.names - read - ignored)
 
 
-def _logits(model: Any, ids: np.ndarray) -> np.ndarray:
+def _provider_hf_spec(provider: Any) -> Any:
+    """The provider's declarative ``HfSpec`` with no device, or None when it exports no HF form."""
+    if not getattr(provider, "exports_hf", False):
+        return None
+    raw = getattr(provider, "hf_spec", None)
+    return raw(None) if callable(raw) else raw
+
+
+def _logits(model: Any, ids: np.ndarray, mesh: Any) -> np.ndarray:
     """The ttml model's float32 ``[seq, vocab]`` logits for one sequence *ids* (a causal LM's forward)."""
     import ttnn
     import ttml
@@ -106,9 +120,48 @@ def _logits(model: Any, ids: np.ndarray) -> np.ndarray:
     )
     with ttml.common.utils.no_grad():
         logits = model(tokens, build_causal_mask(ids.size, device=True))
-    values = logits.to_numpy(ttnn.DataType.FLOAT32)
+    if math.prod(mesh.mesh.shape) > 1:
+        from ttml.sharding import Sharding
+
+        values = Sharding.from_tensor(logits).gather(logits).astype(np.float32, copy=False)
+    else:
+        values = logits.to_numpy(ttnn.DataType.FLOAT32)
     ttml.autograd.AutoContext.get_instance().reset_graph()
     return values.reshape(ids.size, -1)
+
+
+def _resolve_provider_defaults(
+    covering: Sequence[Any],
+    selected_preset: Any,
+    model_provider: Optional[str],
+    model_options: Optional[Mapping[str, Any]],
+    model_type: Optional[str],
+) -> tuple[str, dict[str, Any], Optional[str], Optional[str], Optional[str]]:
+    """Resolve ``(provider, options, model_type, runner_type, embedding_placement)`` from explicit args and presets."""
+    transformer = (selected_preset.config.get("transformer_config") or {}) if selected_preset is not None else {}
+    resolved_type = model_type if model_type is not None else transformer.get("model_type")
+    runner_type = transformer.get("runner_type")
+    embedding_placement = transformer.get("embedding_placement")
+
+    if model_provider is not None:
+        resolved_provider = model_provider
+    elif selected_preset is not None and selected_preset.model_provider is not None:
+        resolved_provider = selected_preset.model_provider
+    else:
+        preset_providers = {p.model_provider for p in covering if p.model_provider is not None}
+        resolved_provider = next(iter(preset_providers)) if len(preset_providers) == 1 else "hf"
+
+    if model_options is not None:
+        resolved_options = dict(model_options)
+    elif selected_preset is not None and selected_preset.model_options:
+        resolved_options = dict(selected_preset.model_options)
+    else:
+        matching_opts = [dict(p.model_options) for p in covering if p.model_provider == resolved_provider]
+        resolved_options = (
+            matching_opts[0] if matching_opts and all(o == matching_opts[0] for o in matching_opts) else {}
+        )
+
+    return resolved_provider, resolved_options, resolved_type, runner_type, embedding_placement
 
 
 def check_bringup(
@@ -116,25 +169,29 @@ def check_bringup(
     *,
     model_name: Optional[str] = None,
     model_type: Optional[str] = None,
+    model_provider: Optional[str] = None,
+    model_options: Optional[Mapping[str, Any]] = None,
+    preset: Optional[str] = None,
     plugins: Iterable[str] = (),
     max_sequence_length: int = 128,
     lora_targets: Sequence[str] = ("q_proj", "v_proj"),
     on_device: bool = False,
+    check_reuse: bool = False,
     logits_tolerance: float = 3e-2,
 ) -> list[Check]:
     """Check the model in the HF checkpoint *hf_dir*, as a bring-up's plug-ins (*plugins*, loaded first) build it with
-    the registered implementation *model_type* (by default the checkpoint's). *model_name* is the name its presets
-    cover (by default *hf_dir*, which a preset covers by its ``hf_config``). Returns every check; ``ok`` is False for a
-    failed one, None for one that didn't apply. ``on_device`` adds the checks that build the model on a one-device
-    mesh."""
-    from ttml.models import check_hf
+    *model_provider* (by default the preset's ``sft_config.model.provider`` or ``hf``) and implementation *model_type*
+    (by default the checkpoint's). *model_name* is the name its presets cover (by default *hf_dir*, which a preset
+    covers by its ``hf_config``). *preset*, when given, selects the preset whose ``device_config`` and model settings
+    the device and reuse checks run on (for multi-chip models). Returns every check; ``ok`` is False for a failed one,
+    None for one that didn't apply. ``on_device`` adds the checks that build the model on its mesh; ``check_reuse``
+    adds a back-to-back ``TrainingJob`` lifecycle check with ``release_metal_env()`` between jobs."""
     from ttml.modules import LoraConfig
-    from ttml.parallel import TPStrategy
 
     from .config import _whole, read_device
     from .device import plan_mesh
-    from .model import ModelSettings, _placement_overrides
-    from .presets import apply_preset, presets
+    from .model import ModelSettings, build_model_provider, check_model_options
+    from .presets import apply_preset, get_preset, presets
 
     seq_len = _whole(max_sequence_length, "max_sequence_length", 32)
     if seq_len % 32:
@@ -146,58 +203,94 @@ def check_bringup(
     checks: list[Check] = []
     if not _run(checks, "the plug-ins load", lambda: ", ".join(load_plugins(plugins)) or "none"):
         return checks
-    spec_holder: dict[str, Any] = {}
+
+    selected_preset = None
+    if preset is not None:
+        selected_holder: dict[str, Any] = {}
+        if not _run(checks, "the preset exists", lambda: (selected_holder.setdefault("p", get_preset(preset))).name):
+            return checks
+        selected_preset = selected_holder["p"]
+
+    covering = [p for p in presets() if p.covers(model_name)]
+    if selected_preset is not None and selected_preset not in covering:
+        covering = [selected_preset, *covering]
+
+    provider_name, provider_options, resolved_type, runner_type, embedding_placement = _resolve_provider_defaults(
+        covering, selected_preset, model_provider, model_options, model_type
+    )
+    raw_device_config = (
+        dict(selected_preset.config.get("device_config") or {})
+        if selected_preset is not None
+        else {"mesh_shape": [1, 1]}
+    )
+
+    state_holder: dict[str, Any] = {}
 
     def checkpoint() -> str:
-        spec = check_hf(
-            hf_dir,
+        device_cfg = read_device({"training_config": {}, "device_config": raw_device_config})
+        mesh = plan_mesh(device_cfg)
+        lora = None if mesh.fsdp else LoraConfig(target_modules=list(lora_targets))
+        settings = ModelSettings(
+            provider=provider_name,
+            name=hf_dir,
             max_sequence_length=max_sequence_length,
-            lora=LoraConfig(target_modules=list(lora_targets)),
-            model_type=model_type,
+            options=dict(provider_options),
+            model_type=resolved_type,
+            runner_type=runner_type,
+            lora=lora,
+            embedding_placement=embedding_placement,
         )
-        spec_holder["spec"] = spec
-        return f"model_type {spec.model_type}, {len(spec.hf_spec.ttml_names)} parameters, LoRA on {list(lora_targets)}"
+        check_model_options(settings)
+        provider = build_model_provider(settings, mesh)
+        hf_spec = _provider_hf_spec(provider)
+        state_holder.update(provider=provider, hf_spec=hf_spec, settings=settings, mesh=mesh, device_cfg=device_cfg)
+        n_params = f"{len(hf_spec.ttml_names)} parameters" if hf_spec is not None else "no HF spec"
+        who = (
+            f"model_type {provider.spec.model_type}"
+            if hasattr(provider, "spec") and hasattr(provider.spec, "model_type")
+            else f"provider {provider_name!r}"
+        )
+        lora_desc = f", LoRA on {list(lora_targets)}" if lora is not None else ", full fine-tune (FSDP)"
+        return f"{who}, {n_params}{lora_desc}"
 
     if not _run(checks, "check_hf takes the checkpoint", checkpoint):
         return checks
-    spec = spec_holder["spec"]
+    hf_spec = state_holder["hf_spec"]
+    base_settings: ModelSettings = state_holder["settings"]
+    mesh = state_holder["mesh"]
 
     def every_tensor_read() -> str:
-        if unread := _unread_tensors(hf_dir, spec.hf_spec):
+        if hf_spec is None:
+            raise _NotApplicable("the model provider exports no HF spec")
+        if unread := _unread_tensors(hf_dir, hf_spec):
             raise AssertionError(f"no parameter reads {unread}: every export would drop them")
         return "every tensor of the checkpoint has a parameter"
 
     _run(checks, "the layout reads every tensor", every_tensor_read)
-    covering = [preset for preset in presets() if preset.covers(model_name)]
 
     def tensor_parallel() -> str:
-        plans = []
-        for preset in covering:
-            if preset.config.get("device_config", {}).get("enable_tp"):
-                plans.append(plan_mesh(read_device({"training_config": {}, **preset.config})))
-        if not plans:
+        tp_presets = [p for p in covering if p.config.get("device_config", {}).get("enable_tp")]
+        if not tp_presets:
             raise _NotApplicable("no preset of the model uses tensor parallel")
-        seen_sizes: set[int] = set()
-        for plan in plans:
-            if plan.tp_size in seen_sizes:
-                continue
-            seen_sizes.add(plan.tp_size)
-            overrides = _placement_overrides(
-                ModelSettings(
-                    provider="hf", name=hf_dir, max_sequence_length=max_sequence_length, model_type=model_type
-                ),
-                plan,
-                hf_dir,
-            )
-            check_hf(
-                hf_dir,
+        sizes = set()
+        for p in tp_presets:
+            tp_device = read_device({"training_config": {}, "device_config": dict(p.config["device_config"])})
+            tp_mesh = plan_mesh(tp_device)
+            p_tf = p.config.get("transformer_config") or {}
+            p_settings = ModelSettings(
+                provider=p.model_provider or provider_name,
+                name=hf_dir,
                 max_sequence_length=max_sequence_length,
-                tp_strategy=TPStrategy.TENSOR,
-                tp_size=plan.tp_size,
-                model_type=model_type,
-                **overrides,
+                options=dict(p.model_options) if p.model_options else dict(provider_options),
+                model_type=p_tf.get("model_type", resolved_type),
+                runner_type=p_tf.get("runner_type", runner_type),
+                lora=None,
+                embedding_placement=p_tf.get("embedding_placement", embedding_placement),
             )
-        return f"splits over {sorted(seen_sizes)} devices"
+            check_model_options(p_settings)
+            build_model_provider(p_settings, tp_mesh)
+            sizes.add(tp_mesh.tp_size)
+        return f"splits over {sorted(sizes)} devices"
 
     _run(checks, "the presets' tensor-parallel splits", tensor_parallel)
 
@@ -206,12 +299,14 @@ def check_bringup(
             raise _NotApplicable(f"no preset covers {model_name}")
         from .config import read_config
 
-        for preset in covering:
-            sft: dict = {"data": {"provider": "sst2"}}
-            if preset.method == "lora":
+        for p in covering:
+            sft: dict[str, Any] = {"data": {"provider": "sst2"}}
+            if p.model_provider is None and provider_name != "hf":
+                sft["model"] = {"provider": provider_name, "options": dict(provider_options)}
+            if p.method == "lora":
                 sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(lora_targets)}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
-            for source in dict.fromkeys([model_name, hf_dir] if preset.hf_config else [model_name]):
+            for source in dict.fromkeys([model_name, hf_dir] if p.hf_config else [model_name]):
                 job = {
                     "training_config": {
                         "model_source": source,
@@ -220,14 +315,16 @@ def check_bringup(
                         "optimizer": {"type": "AdamW", "lr": 1e-4},
                         "sft_config": sft,
                     },
-                    "transformer_config": {"max_sequence_length": preset.limits.max_sequence_length},
+                    "transformer_config": {"max_sequence_length": p.limits.max_sequence_length},
                 }
-                read_config(apply_preset(preset, job))
-        return ", ".join(preset.name for preset in covering)
+                read_config(apply_preset(p, job))
+        return ", ".join(p.name for p in covering)
 
     _run(checks, "its presets apply to a job", presets_apply)
     if on_device:
-        checks += _device_checks(hf_dir, model_type, max_sequence_length, lora_targets, logits_tolerance)
+        checks += _device_checks(hf_dir, base_settings, mesh, lora_targets, logits_tolerance)
+    if check_reuse:
+        checks += _reuse_checks(hf_dir, base_settings, raw_device_config, mesh, lora_targets)
     return checks
 
 
@@ -253,15 +350,20 @@ def _off(got: np.ndarray, expected: np.ndarray) -> float:
 
 
 def _device_checks(
-    hf_dir: str, model_type: Optional[str], max_sequence_length: int, lora_targets: Sequence[str], tolerance: float
+    hf_dir: str,
+    base_settings: Any,
+    mesh: Any,
+    lora_targets: Sequence[str],
+    tolerance: float,
 ) -> list[Check]:
     import ttml
     from ttml.distributed_checkpointing import assign_canonical, canonical_parameters
     from ttml.formats import hf
     from ttml.formats.hf import HfCheckpoint
     from ttml.formats.peft import export_peft, load_peft, lora_layers
-    from ttml.models import from_hf
     from ttml.modules import LoraConfig
+
+    from .model import build_model_provider
 
     checks: list[Check] = []
     # The transformers model both logits checks compare with: loaded once, in float32 on the host.
@@ -284,26 +386,30 @@ def _device_checks(
             raise _NotApplicable(reference["error"])
         return reference["model"], reference["ids"], reference["logits"]
 
-    ttml.open_device_mesh((1, 1))
+    mesh.open()
     built_holder: dict[str, Any] = {}
     adapted_holder: dict[str, Any] = {}
     try:
 
         def builds() -> str:
-            built = from_hf(hf_dir, max_sequence_length=max_sequence_length, model_type=model_type)
-            if built.loaded.left_at_init:
-                raise AssertionError(f"left at their initial values: {list(built.loaded.left_at_init)}")
+            provider = build_model_provider(replace(base_settings, lora=None), mesh)
+            built = provider.build()
+            loaded = getattr(built, "loaded", None)
+            if loaded is not None and loaded.left_at_init:
+                raise AssertionError(f"left at their initial values: {list(loaded.left_at_init)}")
             built_holder["built"] = built
-            return f"{len(built.loaded.loaded)} parameters loaded, none left at their initial value"
+            n_loaded = len(loaded.loaded) if loaded is not None else len(built.base.parameters())
+            return f"{n_loaded} parameters loaded, none left at their initial value"
 
         if not _run(checks, "it builds with every parameter loaded", builds):
             return checks
         built = built_holder["built"]
         built.model.eval()
+        has_hf_spec = built.hf_spec is not None
 
         def logits() -> str:
             _, ids, expected = transformers_model()
-            error = _off(_logits(built.model, ids), expected)
+            error = _off(_logits(built.model, ids, mesh), expected)
             if not (error <= tolerance):
                 raise AssertionError(f"the logits are {error:.2%} off transformers' (tolerance {tolerance:.0%})")
             return f"{error:.2%} off transformers'"
@@ -311,16 +417,19 @@ def _device_checks(
         _run(checks, "its logits match transformers'", logits)
 
         def round_trip() -> str:
+            if built.hf_spec is None:
+                raise _NotApplicable("the model provider exports no HF spec")
+            source_dir = built.hf_source_dir or hf_dir
             with tempfile.TemporaryDirectory() as out:
-                hf.export(built.base, out, hf_source_dir=hf_dir, spec=built.hf_spec)
+                hf.export(built.base, out, hf_source_dir=source_dir, spec=built.hf_spec)
                 canon = built.hf_spec.canonical_name
                 differ: list[str] = []
                 cast: set[str] = set()
                 with (
                     HfCheckpoint(out, canonical_name=canon) as written_ckpt,
-                    HfCheckpoint(hf_dir, canonical_name=canon) as source_ckpt,
+                    HfCheckpoint(source_dir, canonical_name=canon) as source_ckpt,
                 ):
-                    ignored = _ignored_checkpoint_keys(hf_dir, built.hf_spec, source_ckpt.names)
+                    ignored = _ignored_checkpoint_keys(source_dir, built.hf_spec, source_ckpt.names)
                     expected_names = source_ckpt.names - ignored
                     written_names = written_ckpt.names
                     if missing := sorted(expected_names - written_names):
@@ -354,8 +463,13 @@ def _device_checks(
             def peft_round_trip() -> str:
                 from safetensors.numpy import load_file
 
+                if mesh.fsdp:
+                    raise _NotApplicable("LoRA under FSDP isn't supported yet")
+                if not has_hf_spec:
+                    raise _NotApplicable("the model provider exports no HF spec")
                 lora = LoraConfig(rank=4, alpha=8, target_modules=list(lora_targets))
-                adapted = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
+                lora_provider = build_model_provider(replace(base_settings, lora=lora), mesh)
+                adapted = lora_provider.build()
                 # Adapters that move the logits clearly, so that peft's logits tell a wrong mapping: A ~ N(0, 1/in) and
                 # B ~ N(0, 1/(4 rank)), which keep the scale of what they take. Unadapted rows of fused lora_B stay 0.
                 rng = np.random.default_rng(0)
@@ -379,13 +493,13 @@ def _device_checks(
                 except _NotApplicable:
                     pass
                 else:
-                    adapted_holder["logits"] = _logits(adapted.model, ids)
+                    adapted_holder["logits"] = _logits(adapted.model, ids, mesh)
                 adapted_holder["exported"] = True
                 del adapted
                 gc.collect()
                 # What PEFT holds of the adapters, loaded into a fresh model and exported from it again.
                 with tempfile.TemporaryDirectory() as second:
-                    fresh = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
+                    fresh = lora_provider.build()
                     try:
                         load_peft(fresh.model, fresh.hf_spec, adapter_dir, base_model_name_or_path=hf_dir)
                         export_peft(fresh.model, fresh.hf_spec, second, base_model_name_or_path=hf_dir)
@@ -439,7 +553,136 @@ def _device_checks(
         except Exception:  # noqa: BLE001 -- always close the mesh
             pass
         gc.collect()
-        ttml.close_device_mesh()
+        mesh.close()
+    return checks
+
+
+class _AbortStep(Exception):
+    """Sentinel raised inside ``on_after_forward`` to test mid-step failure recovery."""
+
+
+def _synthetic_dataset(hf_dir: str, max_sequence_length: int, count: int) -> Any:
+    """Small in-memory tokenized examples sized to the checkpoint's vocab, needing no tokenizer or hub download."""
+    from .data import InMemoryProvider
+
+    vocab_size = 256
+    config_path = Path(hf_dir) / "config.json"
+    if config_path.is_file():
+        try:
+            raw_vocab = json.loads(config_path.read_text(encoding="utf-8")).get("vocab_size")
+            if isinstance(raw_vocab, int) and raw_vocab >= 8:
+                vocab_size = raw_vocab
+        except (OSError, ValueError):
+            pass
+    prompt_len = max(1, max_sequence_length // 2)
+    examples = []
+    for row in range(count):
+        ids = [(row + idx + 1) % vocab_size for idx in range(max_sequence_length)]
+        labels = [-100] * prompt_len + [(row + idx + 2) % vocab_size for idx in range(prompt_len, max_sequence_length)]
+        examples.append({"input_ids": ids, "labels": labels})
+    return InMemoryProvider(examples)
+
+
+def _reuse_checks(
+    hf_dir: str,
+    base_settings: Any,
+    raw_device_config: Mapping[str, Any],
+    mesh: Any,
+    lora_targets: Sequence[str],
+) -> list[Check]:
+    """Run two back-to-back ``TrainingJob`` runs on one instance (one aborted mid-step, one completing a step) with
+    ``release_metal_env()`` between them, matching how a long-lived training server worker reuses chips across jobs."""
+    import ttml
+
+    from .callbacks import JobCallback
+    from .job import TrainingJob
+
+    checks: list[Check] = []
+
+    def back_to_back() -> str:
+        class _Probe(JobCallback):
+            def __init__(self) -> None:
+                self.abort_on_forward = False
+                self.train_errors = 0
+                self.losses: list[float] = []
+
+            def on_after_forward(self, trainer: Any, batch: Any, loss: float) -> None:
+                if self.abort_on_forward:
+                    raise _AbortStep("simulated mid-step cancellation")
+
+            def on_step_end(self, trainer: Any, step: int, loss: float, lr: float) -> None:
+                self.losses.append(float(loss))
+
+            def on_train_error(self, trainer: Any, exception: BaseException) -> None:
+                self.train_errors += 1
+
+        batch_size = max(1, mesh.dp_size)
+        sft: dict[str, Any] = {
+            "model": {"provider": base_settings.provider, "options": dict(base_settings.options)},
+            "data": {"provider": "sst2"},
+            "eval_on_start": False,
+            "eval_on_end": False,
+        }
+        if not mesh.fsdp:
+            sft["lora"] = {"r": 4, "alpha": 8, "target_modules": list(lora_targets)}
+        transformer: dict[str, Any] = {"max_sequence_length": base_settings.max_sequence_length}
+        if base_settings.model_type is not None:
+            transformer["model_type"] = base_settings.model_type
+        if base_settings.runner_type is not None:
+            transformer["runner_type"] = base_settings.runner_type
+        if base_settings.embedding_placement is not None:
+            transformer["embedding_placement"] = base_settings.embedding_placement
+        config = {
+            "training_config": {
+                "model_source": hf_dir,
+                "seed": 0,
+                "batch_size": batch_size,
+                "validation_batch_size": batch_size,
+                "max_steps": 1,
+                "eval_every": 0,
+                "optimizer": {"type": "AdamW", "lr": 1e-4},
+                "sft_config": sft,
+            },
+            "transformer_config": transformer,
+            "device_config": dict(raw_device_config),
+        }
+        dataset = _synthetic_dataset(hf_dir, base_settings.max_sequence_length, max(4, 2 * batch_size))
+        probe = _Probe()
+        job = TrainingJob(callbacks=[probe], dataset=dataset)
+
+        def release() -> None:
+            job.cleanup()
+            gc.collect()
+            ttml.core.distributed.release_metal_env()
+
+        # Job 1: aborted mid-step; must fire on_train_error and release the device cleanly.
+        probe.abort_on_forward = True
+        try:
+            job.setup(config)
+            try:
+                job.train()
+            except _AbortStep:
+                pass
+            else:
+                raise AssertionError("the first job did not abort in on_after_forward")
+            if probe.train_errors != 1:
+                raise AssertionError(f"expected 1 on_train_error callback, got {probe.train_errors}")
+        finally:
+            release()
+
+        # Job 2: clean 1-step run on the same TrainingJob instance after release_metal_env().
+        probe.abort_on_forward = False
+        probe.losses.clear()
+        try:
+            job.setup(config)
+            job.train()
+        finally:
+            release()
+        if len(probe.losses) != 1 or not math.isfinite(probe.losses[0]):
+            raise AssertionError(f"expected one finite step loss on the second job, got {probe.losses!r}")
+        return f"2 jobs (1 aborted mid-step, 1 finished with loss {probe.losses[0]:.4f}) released the device cleanly"
+
+    _run(checks, "back-to-back TrainingJob runs release the device cleanly", back_to_back)
     return checks
 
 
@@ -457,6 +700,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--model-type", default=None, help="the registered implementation (by default the checkpoint's)"
     )
+    parser.add_argument(
+        "--model-provider",
+        default=None,
+        help="the registered model provider (by default the preset's sft_config.model.provider, or 'hf')",
+    )
+    parser.add_argument(
+        "--model-options",
+        default=None,
+        help="JSON object of sft_config.model.options for --model-provider (by default the preset's)",
+    )
+    parser.add_argument(
+        "--preset",
+        default=None,
+        help="a registered preset whose device_config and model settings the device and reuse checks run on",
+    )
     parser.add_argument("--plugin", action="append", default=[], metavar="MODULE", help="a plug-in to load first")
     parser.add_argument("--max-sequence-length", type=int, default=128)
     parser.add_argument("--lora-targets", default="q_proj,v_proj", help="comma-separated HF projection names")
@@ -467,20 +725,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "in float32 in host memory: 4 bytes a parameter)",
     )
     parser.add_argument(
+        "--check-reuse",
+        action="store_true",
+        help="also run two back-to-back TrainingJob runs (one aborted mid-step, one completing a step) with "
+        "release_metal_env() between them, verifying the provider leaks no device state",
+    )
+    parser.add_argument(
         "--logits-tolerance",
         type=float,
         default=0.03,
         help="the largest relative error of its logits against transformers' and peft's (default 0.03)",
     )
     args = parser.parse_args(argv)
+    model_options = None
+    if args.model_options is not None:
+        try:
+            parsed = json.loads(args.model_options)
+        except json.JSONDecodeError as error:
+            parser.error(f"--model-options must be a valid JSON object: {error}")
+        if not isinstance(parsed, dict):
+            parser.error("--model-options must be a JSON object")
+        model_options = parsed
     checks = check_bringup(
         args.hf_dir,
         model_name=args.model_name,
         model_type=args.model_type,
+        model_provider=args.model_provider,
+        model_options=model_options,
+        preset=args.preset,
         plugins=args.plugin,
         max_sequence_length=args.max_sequence_length,
         lora_targets=[t.strip() for t in args.lora_targets.split(",") if t.strip()],
         on_device=args.device,
+        check_reuse=args.check_reuse,
         logits_tolerance=args.logits_tolerance,
     )
     print(report(checks), flush=True)
