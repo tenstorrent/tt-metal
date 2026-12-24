@@ -151,25 +151,6 @@ def test_packed_real_row_mask_rotated_partial_ahead_of_full():
             assert packed_routed_pad_rows(chunks, SP, S) == C - n
 
 
-def test_packed_padding_masks_a_partial_chunk_ahead_of_a_full_one(monkeypatch):
-    """Every chip's last row real (a partial chunk ahead of a full one) still yields the row mask: the eager forward
-    must mask those pad rows as the traced one does. Every row real yields no padding at all."""
-    from models.demos.deepseek_v3_d_p.tt.moe import tt_moe_gate_prefill
-
-    monkeypatch.setattr(tt_moe_gate_prefill, "padding_config_tensor", lambda _, config, sp_axis: config)
-    chunks = [PrefillChunk(0, 0, 896), PrefillChunk(1, 0, C)]
-    padding = tt_moe_gate_prefill.packed_padding(None, chunks, SP, S, sp_axis=0)
-    assert padding is not None and padding.row_mask == packed_real_row_mask(chunks, SP, S)
-    assert padding.config == [[r, 0] for r in packed_real_rows(chunks, SP, S)] == [[2 * S, 0]] * SP
-    assert tt_moe_gate_prefill.packed_padding(None, [PrefillChunk(0, 0, C)] * 2, SP, S, sp_axis=0) is None
-    trailing = tt_moe_gate_prefill.packed_padding(
-        None, [PrefillChunk(0, 0, C), PrefillChunk(1, 0, 896)], SP, S, sp_axis=0
-    )
-    assert trailing.row_mask is None and trailing.config == [
-        [r, 0] for r in packed_real_rows([PrefillChunk(0, 0, C), PrefillChunk(1, 0, 896)], SP, S)
-    ]
-
-
 def test_packed_real_row_mask_random():
     gen = torch.Generator().manual_seed(1)
     lengths = [0, 1, 33, S, C // 2, C - 1, C]

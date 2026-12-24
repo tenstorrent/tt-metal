@@ -123,9 +123,13 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import record_deterministic_failure
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
-from models.demos.minimax_m3.tt.moe import shared_overlap
-from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env
+from models.demos.minimax_m3.utils.fabric_env import (
+    ccl_topology_from_env,
+    fabric_config_from_env,
+    set_moe_fabric_config,
+)
 from models.demos.minimax_m3.utils.general_utils import msa_topk_window
 from models.demos.minimax_m3.utils.model_variant import select_variant
 
@@ -725,7 +729,7 @@ def main():
     # match the production runner (1d, linear). 1d_ring / 2d_torus_xy need the torus_xy mesh graph
     # descriptor (the wrapper scripts pick it); measurements in PR #55668.
     ccl_topology = ccl_topology_from_env()
-    ttnn.set_fabric_config(fabric_config_from_env())
+    set_moe_fabric_config(fabric_config_from_env())
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(rows, cols), l1_small_size=L1_SMALL_SIZE)
     print(
         f"[prefill-pcc] mesh opened {tuple(mesh.shape)} ndev={mesh.get_num_devices()} "
@@ -880,7 +884,7 @@ def main():
                 print(f"[prefill-pcc]   {_fmt_result(r)}", flush=True)
         print("[prefill-pcc] DONE", flush=True)
     finally:
-        shared_overlap.release_all()
+        release_blocks(mesh)
         ttnn.close_mesh_device(mesh)
     ok = all(r["status"] == "ok" for r in results)
     return 0 if ok and (results or clean_exit) else 1

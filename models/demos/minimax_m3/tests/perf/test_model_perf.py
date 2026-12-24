@@ -35,7 +35,7 @@ from loguru import logger
 from tracy import signpost
 
 import ttnn
-from models.demos.minimax_m3.tt.moe import shared_overlap
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 
 _THIS = "models/demos/minimax_m3/tests/perf/test_model_perf.py"
 
@@ -73,6 +73,11 @@ def _build_random_model(mesh, layers, experts, seq):
         sd[pf + "self_attn.k_norm.weight"] = torch.zeros(hd, dtype=torch.bfloat16)
         sd[pf + "block_sparse_moe.gate.weight"] = rn(E, H)
         sd[pf + "block_sparse_moe.e_score_correction_bias"] = torch.zeros(E, dtype=torch.bfloat16)
+        shared = pf + "block_sparse_moe.shared_experts."
+        shared_width = cfg.shared_intermediate_size
+        sd[shared + "gate_proj.weight"] = rn(shared_width, H)
+        sd[shared + "up_proj.weight"] = rn(shared_width, H)
+        sd[shared + "down_proj.weight"] = rn(H, shared_width)
         for e in range(E):
             ep = pf + f"block_sparse_moe.experts.{e}."
             sd[ep + "w1.weight"], sd[ep + "w3.weight"], sd[ep + "w2.weight"] = rn(I, H), rn(I, H), rn(H, I)
@@ -122,9 +127,8 @@ def _build_real_model(mesh, seq):
 
 @pytest.mark.timeout(0)  # real-weights load (~45 min over NFS) exceeds the default 300s
 def test_model_fwd():
-    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
-
-    fabric_payload_size = 6144  # M3 hidden_size (max fabric packet payload)
+    from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
+    from models.demos.minimax_m3.utils.fabric_env import set_moe_fabric_config
 
     seq = int(os.getenv("PERF_SEQ", "512"))
     layers = int(os.getenv("PERF_LAYERS", "4"))
@@ -132,17 +136,13 @@ def test_model_fwd():
     real = os.getenv("REAL", "0") == "1"
     torch.manual_seed(0)
 
-    ttnn.set_fabric_config(
-        ttnn.FabricConfig.FABRIC_1D,
-        ttnn.FabricReliabilityMode.RELAXED_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        create_fabric_router_config(max_payload_size=fabric_payload_size),
-    )
+    set_moe_fabric_config()
     trace_region = int(os.getenv("TRACE_REGION", "300000000"))  # bump for 62-layer real run
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(4, 8), trace_region_size=trace_region)
+    mesh = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(4, 8),
+        trace_region_size=trace_region,
+        l1_small_size=L1_SMALL_SIZE,
+    )
     try:
         model, cfg = _build_real_model(mesh, seq) if real else _build_random_model(mesh, layers, experts, seq)
         logger.info(
@@ -198,7 +198,7 @@ def test_model_fwd():
             f"  prefill throughput: {total_tokens / wall:,.0f} tokens/s"
         )
     finally:
-        shared_overlap.release_all()
+        release_blocks()
         ttnn.close_mesh_device(mesh)
 
 

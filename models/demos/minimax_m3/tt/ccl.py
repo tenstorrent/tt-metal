@@ -9,7 +9,7 @@ import ttnn
 # two global semaphores there and otherwise falls back to general L1 with a warning, which fragmented L1
 # enough on 8x4 for a later op's circular buffers to collide (deepseek_v3_d_p/tests/test_mla.py). Same size
 # the DeepSeek/GLM/Kimi adapters reserve.
-L1_SMALL_SIZE = 1152
+L1_SMALL_SIZE = 4096  # high_bw_all_gather (1152 B) + MoEBlock words_slab (2304 B) + headroom
 
 
 class CCLManager:

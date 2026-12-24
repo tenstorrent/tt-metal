@@ -50,7 +50,7 @@ Selection:
 - **Sequence-parallel prefill** (SP=8) over the mesh rows, **tensor-parallel** (TP=4) over the columns, **expert-parallel** (EP=32) MoE.
 - **Dense attention:** `ring_joint` SDPA (first-chunk + block-cyclic SP-sharded KV-cache read).
 - **Sparse attention (MSA):** `indexer_score_msa` → top-k blocks → `sparse_sdpa_msa` (per-core L1 block cache, auto-sized), token-level causal mask, per-device causality via mesh-coord `cluster_axis`. On-device indexed RoPE (whole-cache block-cyclic cos/sin built once).
-- **MoE:** DeepSeek EP dispatch/combine + the fused `unified_routed_expert_ffn` kernel with M3's clamped swigluoai activation (`RoutedExpertActivation.SwiGluOai`).
+- **MoE:** Shared C++ `MoEBlock` (`ttnn.experimental.moe_block` via `TtMoEBlockFfn`: `moe_head` -> `sparse_dispatch_2d` -> `routed_experts_combine` -> `moe_tail`) with M3's clamped swigluoai activation.
 - **KV cache:** SP-sharded, block-cyclic; chunked prefill reads the accumulated prefix on-device.
 
 All ttnn C++ ops and fabric mesh descriptors this model uses are upstreamed and consumed from `main`; this directory is Python only.
@@ -144,8 +144,12 @@ default, and set either way with `=1` / `=0`:
   fp32 accumulation, and o_proj takes the bf16 attention output instead of a bf8 cast.
 - `M3_PRECISE_NORMS`: every RMSNorm computes its statistics in fp32.
 
-Off, they run ttnn's default configs. The residual adds are bf16 either way. The routed experts keep their kernels'
-own configs (`unified_routed_expert_moe` is fixed at LoFi with bf16 accumulation).
+Off, they run ttnn's default configs, and the shared expert HiFi2. The residual adds are bf16 either way.
+
+The MoE block's experts also take any of `LoFi`, `HiFi2`, `HiFi3`, `HiFi4`:
+
+- `M3_EXPERT_FIDELITY`: the routed experts (default: LoFi with `EXPERT_DTYPE=bf4`, HiFi2 with `bf8`).
+- `M3_SHARED_EXPERT_FIDELITY`: the shared expert (default: HiFi3 with `M3_PRECISE_MATMULS`, else HiFi2).
 
 ### MiniMax-M3.1 and quantized checkpoints (MXFP8 / NVFP4)
 
@@ -202,8 +206,6 @@ which the runner's `PREFILL_PRODUCER_MULTI_TURN_PROB` mode (off by default) exer
 | `PREFILL_MEDIA_MAX_REFS` | `0` | Common prefill runner knob: most media refs per forward in the first rank's H2D metadata; every rank and the engine must use the same value. Above `0` the first rank fetches each forward's image embeddings and splices them over the image positions after the token embedding (`tt/tt_prefill_runtime.py`). |
 | `PREFILL_MEDIA_STORE_MASTER`, `PREFILL_MEDIA_STORE_*` | unset | Only with `PREFILL_MEDIA_MAX_REFS > 0`, first rank: the media embedding store to read image embeddings from; setting the master turns it on (the rest is listed in `models/common/multimedia_store/config.py`). |
 | `PREFILL_MEDIA_STUB_EMBEDDINGS` | unset | Only with `PREFILL_MEDIA_MAX_REFS > 0` and no store: `1` = build each image's rows from its stub key (`models/demos/common/prefill/media/stub_reader.py`), for tests and the producer's synthetic images. With neither, the adapter refuses to start. |
-| `M3_MOE_FUSE_SHARED_RS` | `1` | MoE layers: `1` = the shared expert's un-reduced partial is added to the routed output before the MoE's TP reduce-scatter, saving its own collective (mathematically equivalent, the RS is linear; not bit-identical, the added bf16 add rounds before the collective); `0` = it runs its own reduce-scatter / all-reduce. |
-| `M3_MOE_HYBRID_THRESHOLD` | `128` on Blackhole with bf4 experts, else off | MoE routed experts (`tt/moe/tt_minimax_moe.py`): experts with at most this many tokens run `moe_fused_swiglu`, the rest `unified_routed_expert_moe`; `0` = every expert on `unified_routed_expert_moe` (`moe_fused_swiglu` does not fit L1 with bf8 experts). |
 | `M3_EMBED_SHARD_VOCAB` | `1` | Embedding table sharding (`tt/parallel_embedding.py`): `1` = 2D vocab + hidden; `0` = 1D hidden only. Each layout has its own cache entry. |
 | `M3_INDEX_CACHE_BF16` | unset | `1` = cache the MSA `index_k` in bf16 instead of the K/V cache dtype (bf8), keeping the indexer's hard top-16 block selection stable across chunks. |
 | `M3_PROFILE_ZONES` | `0` | `1` = emit the Tracy zone signposts (`utils/profiler_utils.py`); read at import, the profiler harness sets it. |
@@ -215,7 +217,7 @@ which the runner's `PREFILL_PRODUCER_MULTI_TURN_PROB` mode (off by default) exer
 | Variable | Default | Effect |
 |---|---|---|
 | `TT_MESH_GRAPH_DESC_PATH` | script-picked | Mesh graph descriptor. `FABRIC_1D` runs on `single_bh_galaxy_mesh_graph_descriptor.textproto`; ring / torus fabrics need `single_bh_galaxy_torus_xy_graph_descriptor.textproto` (the scripts pick it). |
-| `M3_FABRIC` | `1d` | Fabric for both harnesses and their wrapper scripts: `1d`, `1d_ring`, `2d`, `2d_torus_xy` (`utils/fabric_env.py`; same names as the runner's `PREFILL_FABRIC_MODE`). The MSA `high_bw_all_gather` rings by itself on a ring/torus fabric (measurements in PR #55668). |
+| `M3_FABRIC` | `2d` | Fabric for both harnesses and their wrapper scripts: `1d`, `1d_ring`, `2d`, `2d_torus_xy` (`utils/fabric_env.py`; same names as the runner's `PREFILL_FABRIC_MODE`). The MSA `high_bw_all_gather` rings by itself on a ring/torus fabric (measurements in PR #55668). |
 | `M3_CCL_TOPOLOGY` | `linear` | Topology of the legacy CCLs (`all_gather_async`, `reduce_scatter_minimal_async`) in both harnesses: `linear` or `ring`. `ring` needs a ring/torus fabric. |
 
 **KV-PCC / perf harness** (`tests/galaxy_prefill_kv_pcc.py`, driven by `scripts/run_prefill_perf.sh`)
@@ -270,8 +272,8 @@ Multi-galaxy pipeline-parallel prefill (2 / 4 galaxies) — running, KV-cache ac
 
 ```
 tt/attention/     dense SP (ring_joint) + sparse MSA (indexer + sparse_sdpa_msa), RoPE, KV-cache
-tt/moe/   EP MoE (TtMiniMaxMoE + fused swigluoai routed expert), activation
-tt/               dense_mlp, layer, model, rms_norm, topk, mlp, weight_cache, tt_prefill_runtime
+tt/moe/   activation (clamped swigluoai for dense MLP); MoE layers run MoEBlock via tt/mlp.py
+tt/               dense_mlp, layer, model, rms_norm, mlp, weight_cache, tt_prefill_runtime
 tt/vision/        vision encoder (ViT tower + projector), its input checks, RoPE tables and program configs; loader.py reads its weights from the checkpoint
 multimodal/       media module (media.py), the stored value's format (format.py) and the vision encoder's entry point (encoder.py)
 reference/        torch reference model + sparse GQA prefill

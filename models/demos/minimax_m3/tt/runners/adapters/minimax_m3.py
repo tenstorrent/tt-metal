@@ -78,6 +78,17 @@ def model_dims(text_config: dict) -> SimpleNamespace:
         HEAD_DIM=text_config["head_dim"],
         ROTARY_DIM=text_config["rotary_dim"],
         VOCAB_SIZE=text_config["vocab_size"],
+        NUM_ROUTED_EXPERTS=text_config["num_local_experts"],
+        NUM_EXPERTS_PER_TOKEN=text_config["num_experts_per_tok"],
+        NUM_SHARED_EXPERTS=text_config["n_shared_experts"],
+        MOE_INTERMEDIATE_SIZE=text_config["intermediate_size"],
+        SHARED_EXPERT_INTERMEDIATE_SIZE=text_config["shared_intermediate_size"],
+        ROUTE_SCALE=text_config["routed_scaling_factor"],
+        SCORE_FUNC=text_config["scoring_func"],
+        NUM_EXPERT_GROUPS=1,
+        ROUTED_EXPERT_ACTIVATION=text_config["hidden_act"],
+        SWIGLU_ALPHA=text_config["swiglu_alpha"],
+        SWIGLU_LIMIT=text_config["swiglu_limit"],
     )
 
 
@@ -124,7 +135,18 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
     # high_bw_all_gather (MSA cache read) parks its semaphores in L1_SMALL; 0 makes it fall back to general
     # L1 with a warning and an L1-fragmentation risk. Same value as tt/ccl.py L1_SMALL_SIZE (kept literal so
     # importing the adapter stays cheap).
-    l1_small_size = 1152
+    l1_small_size = 4096
+    moe_impl = "block"
+
+    def fabric_payload_size(self) -> int:
+        from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload, moe_block_split_rows
+
+        return moe_block_fabric_payload(self.model_config.EMB_SIZE, moe_block_split_rows(self.model_config))
+
+    def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
+        from models.demos.minimax_m3.utils.checkpoint import load_moe_nonrouted_weights
+
+        return load_moe_nonrouted_weights(layer_idx, _model_path())
 
     # TtPrefillRuntime.prefill_forward runs PREFILL_FORWARD_TOKENS_BUDGET / PREFILL_CHUNK_SIZE chunks per forward.
     supports_packed_forward = True

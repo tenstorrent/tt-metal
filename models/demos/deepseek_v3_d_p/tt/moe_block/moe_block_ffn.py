@@ -96,11 +96,18 @@ class MoEBlockFfnOptions:
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
-        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis)."""
+        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
+    routed_weights_dtype: the routed experts' weights, bfloat4_b or bfloat8_b; None: bfloat4_b.
+    routed_fidelity: the routed experts' matmul fidelity (any ttnn.MathFidelity); None: LoFi for bfloat4_b weights,
+        HiFi2 for bfloat8_b.
+    shared_fidelity: the shared expert's (any ttnn.MathFidelity); None: the MoEDtypes default (HiFi2)."""
 
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    routed_weights_dtype: Optional[ttnn.DataType] = None
+    routed_fidelity: Optional[ttnn.MathFidelity] = None
+    shared_fidelity: Optional[ttnn.MathFidelity] = None
 
 
 @dataclass
@@ -175,12 +182,15 @@ def host_weights(mesh, dims, layer_idx: int, adapter, hf_config=None, sp_axis: i
 _CACHE_LISTINGS: dict = {}  # cache dir -> {tensor name: tensorbin}: one directory listing a dir, not one glob a file
 
 
-def _cached_tensorbin(cache, name: str) -> Path:
+_ROUTED_DTYPE_TAG = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}
+
+
+def _cached_tensorbin(cache, name: str, dtype: ttnn.DataType = ttnn.bfloat4_b) -> Path:
     """The tensorbin TtMoe's as_tensor wrote for cache_file_name `name` (`{name}_dtype_{dtype}_layout_{layout}`): the
-    bfp4 TILE name first (one stat), else a lookup in the directory's listing - a K3 layer reads 168 of them from a
-    directory of tens of thousands of entries, which a glob a file lists in full each time."""
+    expected dtype TILE name first (one stat), else a lookup in the directory's listing."""
+    tag = _ROUTED_DTYPE_TAG[dtype]
     cache = Path(cache)
-    direct = cache / f"{name}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+    direct = cache / f"{name}_dtype_{tag}_layout_TILE.tensorbin"
     if direct.is_file():
         return direct
     for refresh in (False, True):
@@ -192,21 +202,21 @@ def _cached_tensorbin(cache, name: str) -> Path:
                     if e.name.endswith(".tensorbin") and "_dtype_" in e.name:
                         listing.setdefault(e.name.split("_dtype_", 1)[0], []).append(e.name)
             _CACHE_LISTINGS[cache] = listing
-        hits = sorted(listing.get(name, []))
+        hits = sorted(h for h in listing.get(name, []) if f"_dtype_{tag}_" in h)
         if hits:
             return cache / hits[0]
-    raise AssertionError(f"MoE block: no {name} in {cache}")
+    raise AssertionError(f"MoE block: no {name} ({tag}) in {cache}")
 
 
-def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None):
-    """TtMoe's cached routed experts of a layer straight to DRAM (bfp4 as stored, interleaved): flat_gather's sources,
-    s = le * 3 + (0 gate, 1 up, 2 down) - each [1, 1, in, out] a chip (W^T: the flat op's orientation). experts: the
-    local experts to load (default all epc), s counted from the first."""
+def device_sources(mesh, layer_idx: int, epc: int, cache, experts=None, dtype: ttnn.DataType = ttnn.bfloat4_b):
+    """TtMoe's cached routed experts of a layer straight to DRAM (bfp4/bfp8 as stored, interleaved): flat_gather's
+    sources, s = le * 3 + (0 gate, 1 up, 2 down) - each [1, 1, in, out] a chip (W^T: the flat op's orientation)."""
+    tag = _ROUTED_DTYPE_TAG[dtype]
     srcs = []
     for le in range(epc) if experts is None else experts:
         for proj in ("gate", "up", "down"):
-            path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}")
-            assert "BFLOAT4_B" in path.name, f"flat_gather copies bfp4 faces: {path.name}"
+            path = _cached_tensorbin(cache, f"layer_{layer_idx}.routed_expert.local_{le}_{proj}", dtype=dtype)
+            assert tag in path.name, f"flat_gather copies {tag} faces: {path.name}"
             # (straight to the device, as TtMoe loads its cache - no host tensor of all 32 chips in Python)
             t = ttnn.load_tensor(str(path), device=mesh)
             if t.memory_config().buffer_type != ttnn.BufferType.DRAM or t.memory_config().is_sharded():
@@ -227,8 +237,10 @@ class TtMoEBlockFfn:
         cache_path=None,
         state_dict=None,
         options: Optional[MoEBlockFfnOptions] = None,
+        cache_layer_idx: Optional[int] = None,
     ):
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
+        self.cache_layer_idx = self.layer_idx if cache_layer_idx is None else int(cache_layer_idx)
         self.options = options or MoEBlockFfnOptions()
         self.cache = Path(cache_path) if cache_path is not None else None
         # (a TtPrefillBlock state dict holding the MoE's host weights - gate_weights, shared_expert_weights,
@@ -269,6 +281,12 @@ class TtMoEBlockFfn:
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
             cfg.words_slab_bytes = self.words_slab
             dtypes = moe_block_utils.MoEDtypes()
+            if opts.routed_weights_dtype is not None:
+                dtypes.routed_weights = opts.routed_weights_dtype
+            if opts.routed_fidelity is not None:
+                dtypes.routed_fidelity = opts.routed_fidelity
+            if opts.shared_fidelity is not None:
+                dtypes.shared_fidelity = opts.shared_fidelity
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -314,6 +332,11 @@ class TtMoEBlockFfn:
         frozen = lambda v: tuple(frozen(x) for x in v) if isinstance(v, (list, tuple)) else v  # noqa: E731
         return tuple((k, frozen(flat.get(k))) for k in cls._ROUTED_PACKING)
 
+    def _routed_dtype(self) -> ttnn.DataType:
+        dt = self.options.routed_weights_dtype or ttnn.bfloat4_b
+        assert dt in _ROUTED_DTYPE_TAG, f"MoE block: unsupported routed_weights_dtype {dt} (bfp4 or bfp8)"
+        return dt
+
     @staticmethod
     def _routed_layout(block) -> dict:
         """Use the streaming plan already fitted to the combine arena, including its weight layout."""
@@ -338,7 +361,7 @@ class TtMoEBlockFfn:
             lay.k_step_tiles,
             str(block.dtypes.shared_weights),
         )
-        return head, self._routed_key(self._routed_layout(block))
+        return head, (str(self._routed_dtype()), self._routed_key(self._routed_layout(block)))
 
     def _routed(self, block, sources=None):
         """This layer's flat expert tensors (gidx, w_gu, w_d), laid out on the device from TtMoe's bfp4 cache - or from
@@ -364,10 +387,10 @@ class TtMoEBlockFfn:
             logger.info(
                 f"MoE block gather: face maps in {time.time() - t0:.0f} s, {len(batches)} batches of {per} experts"
             )
+        w_dtype = self._routed_dtype()
         shapes = fw.flat_weight_shapes(Hr, I, epc, lay)
         dst = {
-            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], ttnn.bfloat4_b, self.mesh)
-            for n in ("w_gu", "w_d")
+            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], w_dtype, self.mesh) for n in ("w_gu", "w_d")
         }
         if sources is not None:
             cache = "host weights"  # (the log's label: no TtMoe cache, no checkpoint looked up)
@@ -390,7 +413,7 @@ class TtMoEBlockFfn:
             srcs = (
                 sources(range(e0, e1))
                 if sources is not None
-                else device_sources(self.mesh, self.layer_idx, epc, cache, experts=range(e0, e1))
+                else device_sources(self.mesh, self.cache_layer_idx, epc, cache, experts=range(e0, e1), dtype=w_dtype)
             )
             t2 = time.time()
             for n, (rows, fm) in sub.items():
@@ -438,7 +461,7 @@ class TtMoEBlockFfn:
                 srcs.append(
                     ttnn.from_torch(
                         x,
-                        dtype=ttnn.bfloat4_b,
+                        dtype=self._routed_dtype(),
                         layout=ttnn.TILE_LAYOUT,
                         device=self.mesh,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,

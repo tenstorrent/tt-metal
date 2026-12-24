@@ -37,8 +37,8 @@ _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export TT_METAL_HOME="${TT_METAL_HOME:-$(cd "$_SCRIPT_DIR/../../../.." && pwd)}"
 
 # 1d_ring / 2d_torus_* refuse the plain mesh descriptor on Blackhole (topology_mapper.cpp,
-# ring_requires_torus), so those fabrics select the torus-XY descriptor; 1d keeps the plain mesh.
-export M3_FABRIC="${M3_FABRIC:-1d}"
+# ring_requires_torus), so those fabrics select the torus-XY descriptor; 2d keeps the plain mesh.
+export M3_FABRIC="${M3_FABRIC:-2d}"
 _DESC_DEFAULT="$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
 case "$M3_FABRIC" in
   1d_ring|2d_torus_*) _DESC_DEFAULT="$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto" ;;

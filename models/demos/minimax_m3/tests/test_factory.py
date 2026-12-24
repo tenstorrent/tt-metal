@@ -81,7 +81,7 @@ class TestFactory:
         }
 
 
-def parametrize_mesh_with_fabric(mesh_shapes=None, linear_fabric=False):
+def parametrize_mesh_with_fabric(mesh_shapes=None, linear_fabric=False, moe_fabric=False):
     """Universal mesh + fabric parametrization for minimax_m3 tests.
 
     Generates a paired ``(mesh_device, device_params)`` parametrize. Each
@@ -145,7 +145,19 @@ def parametrize_mesh_with_fabric(mesh_shapes=None, linear_fabric=False):
         # Multi-device fabric: default is FABRIC_1D_RING (torus), but a plain-MESH
         # Galaxy (no wrap-around links) can only do FABRIC_1D — pass linear_fabric=True
         # there (and use ttnn.Topology.Linear in the CCLManager). See galaxy_mesh_smoke.py.
-        multidev_fabric = ttnn.FabricConfig.FABRIC_1D if linear_fabric else ttnn.FabricConfig.FABRIC_1D_RING
+        use_2d = moe_fabric or (linear_fabric and any(s[0] > 1 and s[1] > 1 for s in mesh_shapes))
+        if use_2d:
+            from ..utils.fabric_env import make_moe_fabric_router_config
+
+            multidev_fabric = ttnn.FabricConfig.FABRIC_2D
+            router_cfg, _ = make_moe_fabric_router_config()
+            extra_multi = {
+                "fabric_router_config": router_cfg,
+                "reliability_mode": ttnn.FabricReliabilityMode.RELAXED_INIT,
+            }
+        else:
+            multidev_fabric = ttnn.FabricConfig.FABRIC_1D if linear_fabric else ttnn.FabricConfig.FABRIC_1D_RING
+            extra_multi = {}
         params = [
             pytest.param(
                 shape,
@@ -153,6 +165,7 @@ def parametrize_mesh_with_fabric(mesh_shapes=None, linear_fabric=False):
                     "fabric_config": (None if shape == (1, 1) else multidev_fabric),
                     "trace_region_size": 100000000,
                     "l1_small_size": L1_SMALL_SIZE,
+                    **(extra_multi if shape != (1, 1) else {}),
                 },
                 id=f"{shape[0]}x{shape[1]}",
             )

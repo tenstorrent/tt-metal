@@ -92,9 +92,13 @@ os.environ.setdefault("TT_METAL_DEVICE_PROFILER", "1")
 from loguru import logger  # noqa: E402
 
 import ttnn  # noqa: E402
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks  # noqa: E402
 from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE  # noqa: E402
-from models.demos.minimax_m3.tt.moe import shared_overlap  # noqa: E402
-from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env  # noqa: E402
+from models.demos.minimax_m3.utils.fabric_env import (  # noqa: E402
+    ccl_topology_from_env,
+    fabric_config_from_env,
+    set_moe_fabric_config,
+)
 
 
 def _raise_nproc_limit():
@@ -292,7 +296,7 @@ def main():
     # 2d / 2d_torus_xy are wired through but not yet validated on a carved sub-mesh (torus also needs the
     # matching *_torus_xy mesh graph descriptor). M3_CCL_TOPOLOGY=Ring puts the legacy CCLs on the ring
     # (measured in PR #55668); high_bw_all_gather derives its own from the fabric.
-    ttnn.set_fabric_config(fabric_config)
+    set_moe_fabric_config(fabric_config)
     galaxy = ttnn.open_mesh_device(ttnn.MeshShape(8, 4), l1_small_size=L1_SMALL_SIZE)
     print(
         f"[zone-prof] galaxy opened {tuple(galaxy.shape)} ndev={galaxy.get_num_devices()} fabric={fabric_config} "
@@ -437,7 +441,7 @@ def main():
     finally:
         # Sub-mesh first: closing the parent runs a final profiler read on the parent's command queue,
         # and MeshDevice::close then refuses to close a mesh whose child still holds an in-use queue.
-        shared_overlap.release_all()
+        release_blocks()
         for sub in galaxy.get_submeshes():
             ttnn.close_mesh_device(sub)
         ttnn.close_mesh_device(galaxy)

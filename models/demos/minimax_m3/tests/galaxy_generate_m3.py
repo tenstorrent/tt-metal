@@ -28,7 +28,9 @@ import sys
 import torch
 
 import ttnn
-from models.demos.minimax_m3.tt.moe import shared_overlap
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
+from models.demos.minimax_m3.utils.fabric_env import set_moe_fabric_config
 
 NUM_GEN = int(os.getenv("NUM_GEN", "6"))
 TARGET_LEN = 5120  # 8 * 640 — divisible by SP=8 and by 32 (tile)
@@ -62,8 +64,8 @@ def main():
         f"[sp-gen] mesh=({rows},{cols}) TP={tp} SP={sp} EP=32 | expert_dtype={expert_dtype} | gen={NUM_GEN}", flush=True
     )
 
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(rows, cols))
+    set_moe_fabric_config()
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(rows, cols), l1_small_size=L1_SMALL_SIZE)
     try:
         model_args = ModelArgs(mesh_device=mesh)
         hf_config = model_args.hf_config
@@ -193,7 +195,7 @@ def main():
         print(f"[sp-gen] text={tok.decode(gen)!r}", flush=True)
         print("[sp-gen] DONE", flush=True)
     finally:
-        shared_overlap.release_all()
+        release_blocks(mesh)
         ttnn.close_mesh_device(mesh)
 
 

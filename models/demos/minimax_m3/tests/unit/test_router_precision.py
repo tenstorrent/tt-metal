@@ -12,7 +12,6 @@ with the fp32 rule.
 """
 
 import json
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -167,32 +166,3 @@ def test_bias_cache_name_never_matches_the_bf16_entry(tmp_path):
     assert not cache_file_exists(str(router / ROUTER_BIAS_CACHE_NAME))
     (router / f"{ROUTER_BIAS_CACHE_NAME}_dtype_FLOAT32_layout_TILE.tensorbin").write_bytes(b"")
     assert cache_file_exists(str(router / ROUTER_BIAS_CACHE_NAME))
-
-
-def test_weight_cache_requires_centered_router_bias(tmp_path):
-    import ttnn
-    from models.demos.minimax_m3.tt.weight_cache import weight_cache_is_complete
-
-    cfg = SimpleNamespace(moe_layer_freq=[1], sparse_attention_config=None)
-    base = "model.layers.0"
-    for rel in (
-        "input_layernorm/weight",
-        "post_attention_layernorm/weight",
-        "self_attn/wqkv",
-        "self_attn/o_proj",
-        "self_attn/q_norm",
-        "self_attn/k_norm",
-        "mlp/router/weight",
-        "mlp/router/e_score_correction_bias",
-        "mlp/shared_expert/gate_proj",
-        "mlp/experts_ep/layer_0.gate.weight",
-        "mlp/experts_ep/layer_0.routed_expert.local_0_gate_dtype_BFLOAT4_B",
-    ):
-        _touch(tmp_path, f"{base}/{rel}")
-
-    def complete():
-        return weight_cache_is_complete(tmp_path, cfg, 1, ttnn.bfloat4_b, is_first_rank=False, is_last_rank=False)
-
-    assert not complete(), "a cache with only the stale bf16 bias must not count as complete"
-    _touch(tmp_path, f"{base}/mlp/router/{ROUTER_BIAS_CACHE_NAME}")
-    assert complete()

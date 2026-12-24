@@ -17,14 +17,17 @@ import ttnn
 from models.demos.minimax_m3.tt import dense_mlp, layer, rms_norm
 from models.demos.minimax_m3.tt.attention import msa, operations
 from models.demos.minimax_m3.tt.compute_configs import (
+    EXPERT_FIDELITY_ENV,
     PRECISE_MATMULS_ENV,
     PRECISE_NORMS_ENV,
+    SHARED_EXPERT_FIDELITY_ENV,
     matmul_compute_config,
     precise_matmuls,
     precise_norms,
     rms_norm_compute_config,
+    routed_expert_fidelity,
+    shared_expert_fidelity,
 )
-from models.demos.minimax_m3.tt.moe.shared_overlap import cb_tiles, dest_tiles
 from models.demos.minimax_m3.utils.model_variant import load_config
 
 BH = ttnn.device.Arch.BLACKHOLE
@@ -99,6 +102,24 @@ def test_switches_default_to_the_variant(monkeypatch, expect_error, tmp_path):
     monkeypatch.setenv(PRECISE_MATMULS_ENV, "on")
     with expect_error(ValueError, "must be 0 or 1"):
         precise_matmuls()
+
+
+def test_expert_fidelities(monkeypatch, expect_error):
+    """Any fidelity by name; unset: the shared expert follows M3_PRECISE_MATMULS, the routed experts the block."""
+    for var in (EXPERT_FIDELITY_ENV, SHARED_EXPERT_FIDELITY_ENV):
+        monkeypatch.delenv(var, raising=False)
+    for precise, shared in (("1", ttnn.MathFidelity.HiFi3), ("0", None)):
+        monkeypatch.setenv(PRECISE_MATMULS_ENV, precise)
+        assert (routed_expert_fidelity(), shared_expert_fidelity()) == (None, shared)
+        for name in ("LoFi", "HiFi2", "HiFi3", "HiFi4"):
+            monkeypatch.setenv(EXPERT_FIDELITY_ENV, name)
+            monkeypatch.setenv(SHARED_EXPERT_FIDELITY_ENV, name.lower())
+            assert routed_expert_fidelity() == shared_expert_fidelity() == getattr(ttnn.MathFidelity, name)
+        monkeypatch.delenv(EXPERT_FIDELITY_ENV)
+        monkeypatch.delenv(SHARED_EXPERT_FIDELITY_ENV)
+    monkeypatch.setenv(EXPERT_FIDELITY_ENV, "HiFi5")
+    with expect_error(ValueError, "must be LoFi"):
+        routed_expert_fidelity()
 
 
 @pytest.mark.parametrize("arch", [BH, WH], ids=["bh", "wh"])
@@ -202,32 +223,15 @@ def _dense_mlp(monkeypatch):
         mesh_device=_Dev(), gate_proj=_T("g"), up_proj=_T("u"), down_proj=_T("d"), swiglu_cfg=None, hidden_size=6144
     )
     monkeypatch.setattr(dense_mlp, "swiglu", lambda g, u, cfg: _T("act"))
-    monkeypatch.setattr(dense_mlp, "apply_swiglu_fused", lambda g, u, cfg, sub_core_grids: _T("act"))
     return mlp
 
 
-@pytest.mark.parametrize("sub_device", [False, True], ids=["full_grid", "sub_device"])
-def test_dense_mlp_and_shared_expert(monkeypatch, sub_device):
-    """Both paths, including the sub-device one whose program_config would otherwise drop the default to LoFi."""
+def test_dense_mlp_precision(monkeypatch):
     calls = _recorder(monkeypatch, "linear")
-    mlp = _dense_mlp(monkeypatch)
-    if sub_device:
-        monkeypatch.setattr(dense_mlp, "shared_expert_program_configs", lambda *a: ("pg", "pu", "pd"))
-        mlp.partial(_T("x"), sub_device=("sd", "cores"), keep_alive=[])
-        assert [c[2]["program_config"] for c in calls] == ["pg", "pu", "pd"]
-    else:
-        mlp.partial(_T("x"))
+    _dense_mlp(monkeypatch).partial(_T("x"))
     assert len(calls) == 3
     for _, _, kw in calls:
         assert kw["compute_kernel_config"] is matmul_compute_config(_Dev()) and kw["dtype"] == ttnn.bfloat16
-
-
-def test_shared_expert_blocks_follow_dest():
-    """fp32 DEST holds 4 tiles at half-sync and its partials block is a separate buffer of 2 bf16 tiles per tile;
-    bf16 DEST holds 8 and its partials share the output block."""
-    assert (dest_tiles(True), dest_tiles(False)) == (4, 8)
-    assert cb_tiles(4, 2, 3, 8, fp32_dest=True) == 2 * (2 + 3) * 4 + 3 * 2 * 3
-    assert cb_tiles(4, 2, 3, 8, fp32_dest=False) == 2 * (2 + 3) * 4 + 2 * 3
 
 
 def _norm(distributed):

@@ -62,6 +62,15 @@ class DecoderLayer:
             mesh_config=mesh_config,
             ccl_manager=ccl_manager,
         )
+        self.sharded_residual = use_sharded_residual() and mesh_config is not None and mesh_config.tp > 1
+        self.gather_before_norm = self.sharded_residual and gather_before_norm()
+        self.mesh_config = mesh_config
+        self.ccl_manager = ccl_manager
+        # Per-layer MLP from the config's moe_layer_freq: 0 = plain dense SwiGLU MLP (mlp.{gate,up,down}_proj),
+        # 1 = MoE (block_sparse_moe.*). Both variants: layers 0-2 dense, 3-59 MoE.
+        self.is_dense = is_dense_mlp_layer(hf_config, layer_idx)
+        # MoE layers run MoEBlock directly on the TP-sharded [1, 1, S/SP, H/TP] post-norm hidden states
+        # (moe_head handles its own gather), so post_attention_layernorm stays distributed with no full-H all-gather.
         self.post_attention_layernorm = RMSNorm(
             mesh_device,
             hf_config,
@@ -69,22 +78,8 @@ class DecoderLayer:
             tensor_cache_path=get_cache_file_name(tensor_cache_path, "post_attention_layernorm"),
             mesh_config=mesh_config,
             ccl_manager=ccl_manager,
+            is_distributed=True if (not self.is_dense and self.sharded_residual) else None,
         )
-        # Residual-stream layout (see tt/residual.py). Sharded => the residual carries emb/tp and each
-        # norm output is all-gathered ONCE to full emb for the column-parallel consumers below it
-        # (q/k/v/index_q/index_k for attention; router + shared expert + dispatch for the MoE). That
-        # single shared gather per norm is where the layout's value lives — if each consumer gathered
-        # for itself the change would be pointless.
-        self.sharded_residual = use_sharded_residual() and mesh_config is not None and mesh_config.tp > 1
-        # Where that gather sits: after the (distributed, 3-op) norm, or before a single-pass norm on
-        # full emb. Same one gather either way — see tt/residual.py::DEFAULT_NORM_MODE for the op-count
-        # vs DRAM-traffic trade the two make.
-        self.gather_before_norm = self.sharded_residual and gather_before_norm()
-        self.mesh_config = mesh_config
-        self.ccl_manager = ccl_manager
-        # Per-layer MLP from the config's moe_layer_freq: 0 = plain dense SwiGLU MLP (mlp.{gate,up,down}_proj),
-        # 1 = MoE (block_sparse_moe.*). Both variants: layers 0-2 dense, 3-59 MoE.
-        self.is_dense = is_dense_mlp_layer(hf_config, layer_idx)
         if self.is_dense:
             self.mlp = DenseMLP(
                 mesh_device,
@@ -101,6 +96,7 @@ class DecoderLayer:
                 # MiniMax-M3 names the MoE block 'block_sparse_moe'.
                 substate(state_dict, "block_sparse_moe"),
                 ccl_manager,
+                layer_idx=layer_idx,
                 dtype=dtype,
                 tensor_cache_path=get_cache_file_name(tensor_cache_path, "mlp"),
                 mesh_config=mesh_config,
@@ -222,22 +218,17 @@ class DecoderLayer:
                 hidden_states = add_residual(residual, hidden_states)
             residual.deallocate(True)
             residual = hidden_states
-            # The ONE pre-MLP all-gather (sharded residual only). Its full-emb output is consumed by the
-            # router, the shared expert AND the MoE dispatch — tt/mlp.py forwards this single tensor to
-            # all three, and TtMiniMaxMoE's own pre_dispatch_allgather stays skipped because x already
-            # arrives full width. That sharing is what makes the shared expert stop paying its own.
-            hidden_states_post_norm = self._norm_to_full_emb(
-                self.post_attention_layernorm, hidden_states, "post_attn_norm"
-            )
-
-            with zone("mlp", COARSE):
-                # The chunks' real rows drive the MoE gate/dispatch padding config. The dense layers (0-2)
-                # have no router or dispatch, so DenseMLP takes no such argument.
-                hidden_states = (
-                    self.mlp(hidden_states_post_norm)
-                    if self.is_dense
-                    else self.mlp(hidden_states_post_norm, chunks=chunks)
+            if self.is_dense:
+                hidden_states_post_norm = self._norm_to_full_emb(
+                    self.post_attention_layernorm, hidden_states, "post_attn_norm"
                 )
+                with zone("mlp", COARSE):
+                    hidden_states = self.mlp(hidden_states_post_norm)
+            else:
+                with zone("post_attn_norm", FINE):
+                    hidden_states_post_norm = self.post_attention_layernorm(hidden_states)
+                with zone("mlp", COARSE):
+                    hidden_states = self.mlp(hidden_states_post_norm, chunks=chunks)
             hidden_states_post_norm.deallocate(True)
 
             # Both MLPs close with a reduce-scatter under a sharded residual (emb/tp, matching

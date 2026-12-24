@@ -48,7 +48,7 @@ SCHEDULE = [
 
 
 @pytest.mark.timeout(2400)  # two 5-layer real-weight builds + compiles + per-slot read-backs
-@parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)], linear_fabric=True)
+@parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)], moe_fabric=True)
 def test_prefill_runtime_packed(mesh_device, device_params, reset_seeds):
     if not os.getenv("HF_MODEL"):
         pytest.skip("needs real MiniMax-M3 weights (HF_MODEL + a warm TT_CACHE_PATH tilized cache)")

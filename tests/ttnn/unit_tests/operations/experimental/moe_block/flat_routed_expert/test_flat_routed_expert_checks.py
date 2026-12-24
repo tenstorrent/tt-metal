@@ -233,7 +233,7 @@ def _inputs(case):
     return x, c_, r_, gids, list(zip(offs, counts))
 
 
-def _setup(case, device, layout=None):
+def _setup(case, device, layout=None, wdtype="bf4"):
     """(op, device inputs, host inputs, weight sets). layout: FlatLayoutOptions fields (None: the defaults)."""
     md = cases.MODELS[case.model]
     x, c_, r_, gids, spans = _inputs(case)
@@ -247,6 +247,7 @@ def _setup(case, device, layout=None):
         gids=[gids],
         n_global=md["E"],
         act=md["act"],
+        wdtype=wdtype,
         pin=1,
         layout=layout,
     )
@@ -327,6 +328,38 @@ def _check_accuracy(case, device, layout=None):
         assert ok, f"{case.id}: expert {e} ({c} rows at {o}): pcc {pcc}"
     logger.info(f"ACCURACY {case.id}: worst expert pcc {worst[0]:.5f} (expert {worst[1]})")
     op.close()
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
+@pytest.mark.parametrize("wdtype", ["bf4", "bf8"])
+def test_flat_expert_fidelity(device, wdtype):
+    """MiniMax-M3's experts at every fidelity, down in fp32 DEST as in the MoE block: the error against the same
+    quantized weights (NRMSE, logged). bfp8 weights need HiFi2 or higher."""
+    _skip_unless_supported(device)
+    case = FlatCase("m3", "8x4", 5120, "uniform")
+    act = cases.MODELS[case.model]["act"]
+    op, args, (x, spans), wsets = _setup(case, device, wdtype=wdtype)
+    dtype = weights_py.W_DTYPES[wdtype]
+    wq = [[ttnn.to_torch(ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT)).float() for w in s] for s in wsets]
+    ref = []
+    for e, (o, c) in enumerate(spans):
+        wg, wu, wd = wq[e % cases.N_W]
+        xe = x[o : o + c].to(torch.bfloat16).float()
+        ref.append(weights_py.act_ref(xe @ wg, xe @ wu, act) @ wd)
+    ref = torch.cat(ref)
+    nrmse = {}
+    for fidelity in (ttnn.MathFidelity.LoFi, ttnn.MathFidelity.HiFi2, ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4):
+        kw = dict(down_fp32=True, math_fidelity=fidelity.value)
+        y = ttnn.to_torch(op(*args, **kw)).float()
+        got = torch.cat([y[o : o + c] for o, c in spans])
+        nrmse[fidelity] = ((got - ref).norm() / ref.norm()).item()
+        ok, pcc = comp_pcc(ref, got, PCC)
+        logger.info(f"FIDELITY m3 {wdtype} {fidelity.name}: pcc {pcc:.6f}, nrmse {nrmse[fidelity]:.5f}")
+        assert ok, f"m3 {wdtype} {fidelity.name}: pcc {pcc}"
+    op.close()
+    if wdtype == "bf8":
+        assert nrmse[ttnn.MathFidelity.HiFi2] < nrmse[ttnn.MathFidelity.LoFi], nrmse
 
 
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)

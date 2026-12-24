@@ -1,59 +1,95 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""MoE MLP for MiniMax-M3: host top-k router + always-on shared expert + expert-parallel routed experts.
+"""MoE MLP for MiniMax-M3 / M3.1 on the shared C++ MoEBlock (ttnn.experimental.moe_block).
 
-Expert-parallel only (the deployment path): the routed experts run TtMiniMaxMoE (the DeepSeek EP
-dispatch/combine reused verbatim + the fused unified_routed_expert_ffn kernel with M3's clamped
-swigluoai activation) across the mesh. Needs multi-device + fabric. The single-device / non-EP
-expert backends were removed in the prefill cleanup; this mirrors deepseek_v3_d_p's EP-only MoE.
+Consumes post-norm TP-sharded hidden states ``[1, 1, S/SP, H/TP]`` (bf16 TILE, DRAM) and returns
+``[1, 1, S/SP, H/TP]`` (routed + always-on shared expert):
+    moe_head (router + shared expert + dispatch x gather)
+    -> sparse_dispatch_2d
+    -> routed_experts_combine (flat routed experts + streaming combine)
+    -> moe_tail (combine rows back to TP-sharded residual)
 """
 
+from pathlib import Path
+from types import SimpleNamespace
+
 import ttnn
-from models.demos.minimax_m3.utils.checkpoint import ROUTED_EXPERT_SWIGLU
-from models.demos.minimax_m3.utils.general_utils import get_cache_file_name
-from models.demos.minimax_m3.utils.profiler_utils import FINE, zone
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
+from models.demos.minimax_m3.utils.checkpoint import (
+    ROUTED_EXPERT_SWIGLU,
+    centered_correction_bias,
+    load_moe_nonrouted_weights,
+)
 from models.demos.minimax_m3.utils.substate import substate
 
-from .attention.operations import assert_sharded_residual_unpadded
-from .dense_mlp import DenseMLP
-from .moe.shared_overlap import fuse_shared_rs_enabled
+from .compute_configs import routed_expert_fidelity, shared_expert_fidelity
 from .residual import use_sharded_residual
-from .topk import TopKRouter
 
 
-def _make_cache_subdir(tensor_cache_path, name):
-    """Create (if needed) and return a Path subdir of the layer's weight cache for EP / composite
-    expert weights (they do `path / cache_name`). Returns None when no cache path is configured.
+class _MiniMaxMoEAdapter:
+    """Minimal adapter object for TtMoEBlockFfn (dims from hf_config, non-routed weights from checkpoint)."""
 
-    Raises a clear, actionable error if the cache dir is not writable — typically the shared weight
-    cache is owned by another user (read-only), so building a NOT-yet-cached set of weights (e.g. the
-    composite MoE on its first run) fails. The fix is to point TT_CACHE_PATH at a directory you own."""
-    if not tensor_cache_path:
-        return None
-    from pathlib import Path
+    moe_impl = "block"
 
-    d = Path(str(tensor_cache_path)) / name
-    try:
-        d.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        raise PermissionError(
-            f"Cannot create weight-cache dir {d}: {e}. The cache directory is not writable (often "
-            f"because it is owned by another user). Set TT_CACHE_PATH to a directory you own to "
-            f"populate the cache there — optionally seed it from the existing cache first with "
-            f"`cp -a --reflink=auto '<existing tensor_cache_...>' \"$TT_CACHE_PATH\"/` to avoid "
-            f"re-tilizing the shared weights."
-        ) from e
-    return d
+    def __init__(self, hf_config):
+        self.model_config = SimpleNamespace(
+            EMB_SIZE=hf_config.hidden_size,
+            NUM_ROUTED_EXPERTS=hf_config.num_local_experts,
+            NUM_EXPERTS_PER_TOKEN=hf_config.num_experts_per_tok,
+            NUM_SHARED_EXPERTS=hf_config.n_shared_experts,
+            MOE_INTERMEDIATE_SIZE=hf_config.intermediate_size,
+            SHARED_EXPERT_INTERMEDIATE_SIZE=hf_config.shared_intermediate_size,
+            ROUTE_SCALE=hf_config.routed_scaling_factor,
+            SCORE_FUNC=hf_config.scoring_func,
+            NUM_EXPERT_GROUPS=1,
+            ROUTED_EXPERT_ACTIVATION=hf_config.hidden_act,
+            SWIGLU_ALPHA=hf_config.swiglu_alpha,
+            SWIGLU_LIMIT=hf_config.swiglu_limit,
+        )
+
+    def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
+        return load_moe_nonrouted_weights(layer_idx)
 
 
-def _ep_cache_dir(tensor_cache_path):
-    """Cache dir for the DeepSeek-style EP sub-modules (gate / routed_expert)."""
-    return _make_cache_subdir(tensor_cache_path, "experts_ep")
+def _convert_state_dict(state_dict: dict, num_experts: int) -> dict:
+    """Convert MiniMax block_sparse_moe state dict to TtMoEBlockFfn's host_sd format."""
+    gate = dict(substate(state_dict, "gate"))
+    if "e_score_correction_bias" in state_dict:
+        gate["e_score_correction_bias"] = centered_correction_bias(state_dict["e_score_correction_bias"])
+    shared = substate(state_dict, "shared_experts")
+    experts = substate(state_dict, "experts")
+    routed = [
+        {
+            "gate_proj": experts[f"{e}.w1.weight"],
+            "up_proj": experts[f"{e}.w3.weight"],
+            "down_proj": experts[f"{e}.w2.weight"],
+        }
+        for e in range(num_experts)
+    ]
+    return {
+        "gate_weights": gate,
+        "shared_expert_weights": {
+            "gate_proj": shared["gate_proj.weight"],
+            "up_proj": shared["up_proj.weight"],
+            "down_proj": shared["down_proj.weight"],
+        },
+        "routed_expert_weights": routed,
+    }
+
+
+def _needs_chunk_metadata(chunks, total_tokens: int) -> bool:
+    """True when chunks carry padding, packing (F > 1), or a mid-slab rotated start."""
+    if not chunks:
+        return False
+    if len(chunks) > 1:
+        return True
+    c = chunks[0]
+    return (c.actual_end - c.actual_start) != total_tokens or (c.actual_start % total_tokens) != 0
 
 
 class MLP:
-    """Router + shared expert + expert-parallel routed experts (EP MoE)."""
+    """MiniMax-M3 MoE layer backed by TtMoEBlockFfn (ttnn.experimental.moe_block)."""
 
     def __init__(
         self,
@@ -61,235 +97,61 @@ class MLP:
         hf_config,
         state_dict,
         ccl_manager,
+        layer_idx: int = 0,
         dtype=ttnn.bfloat16,
         tensor_cache_path=None,
         mesh_config=None,
         expert_weight_dtype=ttnn.bfloat4_b,
-        use_ep_moe=False,
+        use_ep_moe=True,
         ep_seq_len_per_chip=1024,
-        overlap_shared_expert=True,
+        overlap_shared_expert=False,
+        expert_fidelity=None,  # ttnn.MathFidelity of the routed experts (None: compute_configs.routed_expert_fidelity)
+        shared_fidelity=None,  # ... of the shared expert (None: compute_configs.shared_expert_fidelity)
     ):
+        del ccl_manager, dtype, ep_seq_len_per_chip, overlap_shared_expert
         self.mesh_device = mesh_device
         self.mesh_config = mesh_config
-        self.ccl = ccl_manager
-        # Residual-stream layout (tt/residual.py). Sharded => this block CONSUMES full emb (the layer's
-        # single pre-MLP all-gather, shared with the router and the shared expert) and RETURNS emb/tp:
-        # the routed side stops at its reduce-scatter, the shared expert reduce-scatters instead of
-        # all-reducing, and the two are added in emb/tp. That removes two of the three all-gathers this
-        # block pays under the replicated layout.
-        self.sharded_residual = use_sharded_residual() and mesh_config is not None and mesh_config.tp > 1
-        # Split state dict. MiniMax's SparseMoeBlock has `gate.weight` (no bias) plus a sibling
-        # `e_score_correction_bias` buffer; experts live under `experts.*`.
-        router_state_dict = dict(substate(state_dict, "gate"))
-        if state_dict and "e_score_correction_bias" in state_dict:
-            router_state_dict["e_score_correction_bias"] = state_dict["e_score_correction_bias"]
-        experts_state_dict = substate(state_dict, "experts")
-
-        self.router = TopKRouter(
-            mesh_device,
-            hf_config,
-            router_state_dict,
-            tensor_cache_path=get_cache_file_name(tensor_cache_path, "router"),
-            # Tokens per device per forward — lets the router size the fused gate's wide bias at init.
-            num_tokens=ep_seq_len_per_chip,
-            mesh_config=mesh_config,
-        )
-
-        # Cache-only loading: an empty state_dict means "load every tilized weight from the on-disk
-        # cache" (the source bf16 was skipped). Conditional submodules must then be built from the
-        # cache rather than skipped, so key their construction off the model config / cache, not off
-        # substate presence (which is empty in this mode). See tt/weight_cache.py.
-        cache_only = not state_dict
-
-        # Always-on shared expert (block_sparse_moe.shared_experts.{gate,up,down}_proj), a plain
-        # clamped-swigluoai FFN at shared_intermediate_size. Its output is ADDED to the routed-expert
-        # output (the routed side already carries routed_scaling_factor from the router). Reuses DenseMLP.
-        # n_shared_experts is 1 (check_supported_config) -> build it from cache in cache-only mode.
-        assert hf_config.n_shared_experts == 1, f"n_shared_experts={hf_config.n_shared_experts}: exactly one is built"
-        shared_state_dict = substate(state_dict, "shared_experts")
-        self.shared_expert = (
-            DenseMLP(
-                mesh_device,
-                hf_config,
-                shared_state_dict,
-                mesh_config=mesh_config,
-                ccl_manager=ccl_manager,
-                tensor_cache_path=get_cache_file_name(tensor_cache_path, "shared_expert"),
-            )
-            if (shared_state_dict or cache_only)
-            else None
-        )
-
-        # Expert-parallel routed experts (TtMiniMaxMoE): expert-parallel, host gate. Bundles its own
-        # gate, so we bypass self.router for routing inside it. Needs multi-device + fabric.
-        self.use_ep_moe = use_ep_moe and mesh_device.get_num_devices() > 1
-        if not self.use_ep_moe:
+        self.sharded_residual = use_sharded_residual() and (mesh_config is None or mesh_config.tp > 1)
+        if not (use_ep_moe and mesh_device.get_num_devices() > 1):
+            raise NotImplementedError("MiniMax-M3 MoE requires multi-device MoEBlock (use_ep_moe=True).")
+        if not self.sharded_residual:
+            raise NotImplementedError("MiniMax-M3 MoEBlock requires sharded residual (M3_SHARDED_RESIDUAL=1).")
+        if expert_weight_dtype not in (ttnn.bfloat4_b, ttnn.bfloat8_b):
             raise NotImplementedError(
-                "MiniMax-M3 MoE is expert-parallel only (use_ep_moe=True + multi-device). The "
-                "single-device / non-EP expert backends were removed in the prefill cleanup."
+                f"MiniMax-M3 MoEBlock supports bfloat4_b or bfloat8_b routed experts (got {expert_weight_dtype})."
             )
-
-        from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import compute_constants, extract_mesh_config
-
-        from .moe.tt_minimax_moe import TtMiniMaxMoE
-
-        mc = extract_mesh_config(mesh_device)
-        dgs, ndg = mc.dispatch_group_size, mc.num_dispatch_groups
-        E = hf_config.num_local_experts
-        # Size the dispatch buffer for the worst case (all top-k picks of every column token on one
-        # chip) so dispatch can never drop rows; TtMiniMaxMoE relies on that to run combine with
-        # init_zeros=False. compute_constants' base capacity is dgs*seq, hence factor = top-k.
-        # DRAM cost vs the previous factor 2 (+2*dgs*seq = 16384 rows x emb 6144 per chip): the bf16
-        # ROW_MAJOR dispatch buffer grows ~192 MiB, and the fused routed-expert op allocates a fresh
-        # bfp8 TILE output of the same row count (~102 MiB) while the dispatch buffer is still alive,
-        # so the peak growth during experts_mm is ~294 MiB per chip. Combine output is seq*topk rows
-        # and does not scale with this factor.
-        topk = hf_config.num_experts_per_tok
-        experts_per_chip, metadata_len, max_buf, max_tok = compute_constants(
-            ep_seq_len_per_chip, E, topk, mesh_device.get_num_devices(), dgs, topk
-        )
-        assert max_buf >= dgs * ep_seq_len_per_chip * topk, "dispatch buffer below worst case; rows could drop"
-        # MiniMax experts: w1=gate, w3=up, w2=down (direct map, no transpose). None in cache-only mode —
-        # TtRoutedExpert then loads the tilized per-expert weights straight from the cache.
-        routed_w = (
-            None
-            if cache_only
-            else [
-                {
-                    "gate_proj": experts_state_dict[f"{e}.w1.weight"],
-                    "up_proj": experts_state_dict[f"{e}.w3.weight"],
-                    "down_proj": experts_state_dict[f"{e}.w2.weight"],
-                }
-                for e in range(E)
-            ]
-        )
-        # The MoE's closing TP reduce-scatter. Routed through MeshConfig so it uses
-        # reduce_scatter_minimal_async with the same ping-pong + barrier semaphores as every other M3
-        # collective, instead of the plain `ttnn.reduce_scatter` prim (which carries no barrier
-        # semaphore), so every M3 collective goes through one managed path.
-        # Contract: reduce over the TP axis, scatter on the last dim.
-        # dim is resolved from the tensor's rank rather than passed as -1: MeshConfig.reduce_scatter
-        # forwards straight to reduce_scatter_minimal_async, which (unlike the ttnn.reduce_scatter
-        # wrapper it replaces) does not normalize a negative dim.
-        moe_reduce_scatter = None
-        if mesh_config is not None and ccl_manager is not None and mesh_config.tp > 1:
-            # Same guard attention's apply_reduce_scatter runs: a non-tile-aligned hidden/tp would land
-            # output-dim padding inside one TP column's residual slice after the scatter.
-            assert_sharded_residual_unpadded(mesh_config, hf_config.hidden_size)
-            moe_reduce_scatter = lambda t: mesh_config.reduce_scatter(  # noqa: E731
-                t, ccl_manager, dim=len(t.shape) - 1, axis=mesh_config.tp_axis
-            )
-
-        # Shared-expert schedule (tt/moe/shared_overlap.py), both on by default: overlap_shared runs it on its
-        # own sub-device while dispatch runs (TtPrefillRuntimeConfig.overlap_shared_expert); fuse_shared_rs
-        # folds its TP collective into the routed reduce-scatter.
-        self.overlap_shared = overlap_shared_expert and self.shared_expert is not None
-        self.fuse_shared_rs = fuse_shared_rs_enabled() and self.shared_expert is not None
-
-        # Routed experts: DeepSeek EP dispatch/combine + the fused unified_routed_expert_moe kernel with the
-        # clamped swigluoai activation, whose alpha / limit are baked into the kernel. See TtMiniMaxMoE.
+        assert hf_config.n_shared_experts == 1, f"n_shared_experts={hf_config.n_shared_experts}: expected 1"
         assert (hf_config.swiglu_alpha, hf_config.swiglu_limit) == ROUTED_EXPERT_SWIGLU, (
-            f"config swiglu alpha/limit {(hf_config.swiglu_alpha, hf_config.swiglu_limit)} != the routed-expert "
+            f"config swiglu alpha/limit {(hf_config.swiglu_alpha, hf_config.swiglu_limit)} != "
             f"kernel's {ROUTED_EXPERT_SWIGLU}"
         )
-        assert hf_config.scoring_func == "sigmoid", f"scoring_func={hf_config.scoring_func!r}: the gate is sigmoid-only"
-        self.experts = TtMiniMaxMoE(
+        assert hf_config.scoring_func == "sigmoid", f"scoring_func={hf_config.scoring_func!r}: expected sigmoid"
+
+        sp_axis = mesh_config.sp_axis if mesh_config is not None else 0
+        self.sp_factor = int(tuple(mesh_device.shape)[sp_axis])
+        adapter = _MiniMaxMoEAdapter(hf_config)
+        block_sd = _convert_state_dict(state_dict, hf_config.num_local_experts) if state_dict else None
+        routed_cache = (Path(str(tensor_cache_path)) / "experts_ep") if tensor_cache_path else None
+        self.ffn = TtMoEBlockFfn(
             mesh_device=mesh_device,
-            dispatch_group_size=dgs,
-            num_dispatch_groups=ndg,
-            experts_per_chip=experts_per_chip,
-            num_routed_experts=E,
-            num_experts_per_tok=hf_config.num_experts_per_tok,
-            metadata_len=metadata_len,
-            max_dispatched_tokens_per_expert=max_tok,
-            max_dispatch_buffer_token_size=max_buf,
-            seq_len_per_chip=ep_seq_len_per_chip,
-            emb_dim=hf_config.hidden_size,
-            hidden_dim=hf_config.intermediate_size,
-            gate_weights=router_state_dict,
-            routed_expert_weights=routed_w,
-            num_links=ccl_manager.num_links,
-            routed_expert_weights_dtype=expert_weight_dtype,
-            weight_cache_path=_ep_cache_dir(tensor_cache_path),
-            # The model's routed_scaling_factor: the internal gate applies it to the top-k weights whenever
-            # gate_fallback_mode selects it over the caller-supplied topk.
-            route_scale=hf_config.routed_scaling_factor,
-            reduce_scatter_fn=moe_reduce_scatter,
-            overlap_shared_expert=self.overlap_shared,
+            model_cfg=adapter,
+            layer_idx=layer_idx,
+            hf_config=hf_config,
+            cache_path=routed_cache,
+            state_dict=block_sd,
+            options=MoEBlockFfnOptions(
+                sp_axis=sp_axis,
+                routed_weights_dtype=expert_weight_dtype,
+                routed_fidelity=expert_fidelity if expert_fidelity is not None else routed_expert_fidelity(),
+                shared_fidelity=shared_fidelity if shared_fidelity is not None else shared_expert_fidelity(),
+            ),
+            # MiniMax per-layer cache dirs (model.layers.{L}/mlp/experts_ep) store files prefixed with layer_0.*
+            cache_layer_idx=0,
         )
-        self.ep_num_links = ccl_manager.num_links
 
     def __call__(self, hidden_states, chunks=None):
-        """Forward (prefill): shared expert + expert-parallel routed experts.
-
-        chunks: the forward's PrefillChunks (common/prefill/prefill_chunk.py), or None for all rows real. Their real-token
-        ranges drive the padding config below (see TopKRouter.build_padding_config); a wrong range silently
-        drops real tokens.
-
-        hidden_states: per-device [1,1,S,H] at FULL emb (the prompts/seq-shards live in the mesh rows).
-        Under a sharded residual that full width comes from the layer's single pre-MLP all-gather, and
-        all three consumers here — the router, the shared expert and the EP dispatch — read that one
-        tensor. The EP dispatch reads rows via cluster_axis=0; the router runs per-row (each row routes
-        its own tokens).
-
-        Returns emb/tp under a sharded residual (routed reduce-scatter + shared reduce-scatter, added),
-        or full emb under the replicated one (the routed output is all-gathered back and the shared
-        expert all-reduced), matching the layer residual either way.
-
-        With overlap_shared / fuse_shared_rs the shared expert runs inside the MoE, right after dispatch is
-        enqueued (concurrently with it under overlap_shared), and its TP collective runs after the MoE or,
-        under fuse_shared_rs, is folded into the routed reduce-scatter. The output contract is the same.
-        """
-        scheduled = self.overlap_shared or self.fuse_shared_rs
-        shared_out = None
-        if self.shared_expert is not None and not scheduled:
-            with zone("shared_expert"):
-                shared_out = self.shared_expert(hidden_states)
-
-        Hfull = hidden_states.shape[-1]
-        # ONE padding config per forward, shared by the gate and the EP dispatch. Built (and memoized) by
-        # the router; None when every row is real. Both consumers must see the SAME tensor — the gate
-        # sentinel-marks the padded rows and dispatch shortens its token loop to match. See tt/topk.py.
-        padding_config = self.router.build_padding_config(chunks)
-        with zone("router_topk"):
-            idx, wts = self.router(hidden_states, padding_config=padding_config)  # per-row top-k
-        x3d = ttnn.squeeze(hidden_states, dim=0)  # [1,1,S,H] -> [1,S,H] per device
-        if scheduled:
-
-            def shared_fn(sub_device, keep_alive):
-                return self.shared_expert.partial(hidden_states, sub_device=sub_device, keep_alive=keep_alive)
-
-            out, shared_partial = self.experts(
-                x3d,
-                topk_indices=idx,
-                topk_weights=wts,
-                padding_config=padding_config,
-                shared_fn=shared_fn,
-                overlap=self.overlap_shared,
-                fuse_shared=self.fuse_shared_rs,
-            )
-            if shared_partial is not None:
-                with zone("shared_expert"):
-                    shared_out = self.shared_expert.reduce(shared_partial)
-        else:
-            out = self.experts(
-                x3d, topk_indices=idx, topk_weights=wts, padding_config=padding_config
-            )  # -> [1,S,H/tp] reduce-scattered
-        out = ttnn.unsqueeze(out, dim=0)  # -> [1,1,S,H/tp]
-        if not self.sharded_residual and self.mesh_device.shape[1] > 1 and out.shape[-1] < Hfull:
-            # TP all-gather (reduce-scattered emb -> full emb). Use the MANAGED all_gather_async
-            # (mesh_config.allgather, semaphore/barrier-managed — the path DeepSeek's MoE uses) instead of
-            # the raw ttnn.all_gather: the raw op left a stale tile-face on a non-device-0 TP column's
-            # slice under the full-model footprint -> ~1e38 garbage -> token-0 (token-0 hunt 2026-06-29).
-            with zone("tp_allgather"):
-                if self.mesh_config is not None and self.ccl is not None:
-                    out = self.mesh_config.allgather(out, self.ccl, axis=1, dim=3)
-                else:
-                    out = ttnn.all_gather(
-                        out, dim=-1, cluster_axis=1, num_links=self.ep_num_links, topology=ttnn.Topology.Linear
-                    )
-        if shared_out is not None:
-            with zone("add_shared", FINE):
-                out = ttnn.add(out, shared_out)
-            shared_out.deallocate(True)
-        return out
+        """Forward: hidden_states [1, 1, S/SP, H/TP] -> [1, 1, S/SP, H/TP] (routed + shared)."""
+        total_tokens = int(hidden_states.shape[-2]) * self.sp_factor
+        if _needs_chunk_metadata(chunks, total_tokens):
+            return self.ffn(hidden_states, chunks=chunks, forward_chunks=len(chunks))
+        return self.ffn(hidden_states)

@@ -75,7 +75,15 @@ struct MoEDtypes {
     tt::tt_metal::DataType routed_weights = tt::tt_metal::DataType::BFLOAT4_B;
     tt::tt_metal::DataType shared_weights = tt::tt_metal::DataType::BFLOAT8_B;
     tt::tt_metal::MathFidelity shared_fidelity = tt::tt_metal::MathFidelity::HiFi2;
+    // the routed experts' matmuls; nullopt: by their weights (resolved_routed_fidelity)
+    std::optional<tt::tt_metal::MathFidelity> routed_fidelity;
 
+    // LoFi is exact for bfp4 weights; bfp8 weights need HiFi2 (LoFi drops their low mantissa bits).
+    tt::tt_metal::MathFidelity resolved_routed_fidelity() const {
+        return routed_fidelity.value_or(
+            routed_weights == tt::tt_metal::DataType::BFLOAT8_B ? tt::tt_metal::MathFidelity::HiFi2
+                                                                : tt::tt_metal::MathFidelity::LoFi);
+    }
     bool operator==(const MoEDtypes&) const = default;
 };
 

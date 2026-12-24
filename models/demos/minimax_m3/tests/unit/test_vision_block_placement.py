@@ -188,16 +188,16 @@ MEASURED_SHARDED_CB_BYTES_2304 = dict(fc1=786432, fc2=434176)
 SHARDED_MLP_MARGINS_2304 = dict(fc1=322176, gelu=912000, fc2=428672)
 # The least margin of any op at any size of L1_PATCHES, in a bank of PROOF_L1_BANK_BYTES: (bytes, op).
 LEAST_MARGIN = {
-    ("l1", (11, 10)): (112128, "qkv"),
-    ("l1", (12, 10)): (181760, "qkv"),
-    ("l1", (13, 10)): (126464, "fc1"),
-    ("l1_interleaved", (11, 10)): (108032, "fc1"),
-    ("l1_interleaved", (12, 10)): (108032, "fc1"),
-    ("l1_interleaved", (13, 10)): (126464, "fc1"),
+    ("l1", (11, 10)): (109184, "qkv"),
+    ("l1", (12, 10)): (178816, "qkv"),
+    ("l1", (13, 10)): (123520, "fc1"),
+    ("l1_interleaved", (11, 10)): (105088, "fc1"),
+    ("l1_interleaved", (12, 10)): (105088, "fc1"),
+    ("l1_interleaved", (13, 10)): (123520, "fc1"),
 }
 # With L1_MAX_ROWS lifted, on 12x10 with "l1": the patch counts above 2304 that the rule would keep in L1, those where
 # an op's circular buffers would overlap a tensor, and the least margin as (bytes, op, patches).
-UNCAPPED_12X10 = dict(l1_patches=((2308, 3200),), overlap_patches=((3076, 3200),), least=(-39424, "fc1", 3172))
+UNCAPPED_12X10 = dict(l1_patches=((2308, 3200),), overlap_patches=((3076, 3200),), least=(-42368, "fc1", 3172))
 # The message of the RuntimeError that tt-metal raises when an op's circular buffers would overlap an L1 tensor.
 CLASH_MESSAGE = (
     "TT_THROW @ tt_metal/impl/program/program.cpp:2618: tt::exception\ninfo:\nStatically allocated circular buffers in"
@@ -735,7 +735,7 @@ def test_vision_block_placement_proven_linears(monkeypatch):
         assert block_placement(wide.blocks[0], 2304, "l1") is L1_INTERLEAVED_PLACEMENT
         margins = [m for m in _walk(recorder.forward(wide, 2304), PROOF_L1_BANK_BYTES)[0] if m[2] is not None]
     role, _, margin = min(margins, key=lambda m: m[2])
-    assert (role, margin) == ("fc1", 46592) and margin < PROOF_L1_FOREIGN_BYTES, (role, margin)
+    assert (role, margin) == ("fc1", 43648) and margin < PROOF_L1_FOREIGN_BYTES, (role, margin)
 
 
 @pytest.mark.parametrize("activations", ["l1", "l1_interleaved"])

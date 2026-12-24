@@ -36,7 +36,7 @@ SLOT_RESUMED, SLOT_ONE_PASS, SLOT_UNROTATED = 0, 1, 2
 
 
 @pytest.mark.timeout(1800)  # 5-layer real-weight build + 6 chunks + 3 slot read-backs exceed the default 300s
-@parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)], linear_fabric=True)
+@parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)], moe_fabric=True)
 @pytest.mark.parametrize("chunk_size,turn2_len", [(5120, 4000), (1024, 800)], ids=["chunk5120", "chunk1024"])
 def test_prefill_runtime_multiturn_resume(mesh_device, device_params, chunk_size, turn2_len, reset_seeds):
     if not os.getenv("HF_MODEL"):
