@@ -23,8 +23,11 @@ pub mod abs;
 pub mod activations;
 pub mod add1;
 pub mod cast_fp32_to_fp16a;
+pub mod clamp;
 pub mod comp;
 pub mod fill;
+pub mod hardshrink;
+pub mod hardtanh;
 pub mod heaviside;
 pub mod identity;
 pub mod isinf_isnan;
@@ -34,10 +37,12 @@ pub mod relu;
 pub mod rounding_ops;
 pub mod sign;
 pub mod signbit;
+pub mod softshrink;
 pub mod square;
 pub mod threshold;
 pub mod trigonometry;
 pub mod unary_comp;
+pub mod unary_max_min;
 pub mod unary_shift;
 
 /// LReg `lreg` takes vector `index` past the row counter (sfpi's `dst_reg[index]`), converted from the format the
