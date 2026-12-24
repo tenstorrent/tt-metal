@@ -140,14 +140,72 @@ def test_a_local_directory_is_covered_by_the_values_of_its_config(registry, tmp_
         (lambda p: p["preset"].update(hf_config={}), "preset.hf_config: Dictionary should have at least 1 item"),
         (lambda p: p.update(data={"provider": "sst2"}), "data is the job's"),
         (lambda p: p["training_config"].update(batch_size=8), r"\['batch_size'\] are the job's"),
+        (
+            lambda p: p["training_config"].update(sft_config={"data": {"provider": "sst2"}}),
+            r"of training_config.sft_config, a preset sets \['model'\] only; \['data'\] are the job's",
+        ),
+        (
+            lambda p: p["training_config"].update(sft_config={"model": {"revision": "main"}}),
+            r"of training_config.sft_config.model, a preset sets \['provider', 'options'\] only; \['revision'\] are the job's",
+        ),
+        (
+            lambda p: p["training_config"].update(sft_config={"model": {"provider": "  "}}),
+            "training_config.sft_config.model.provider must be a non-empty string",
+        ),
     ],
-    ids=["no limits", "method", "an empty hf_config", "a job's block", "a job's key"],
+    ids=[
+        "no limits",
+        "method",
+        "an empty hf_config",
+        "a job's block",
+        "a job's key",
+        "sft data",
+        "model revision",
+        "blank provider",
+    ],
 )
 def test_a_preset_that_sets_more_or_less_than_a_preset_does_is_refused(registry, change, message, expect_error):
     preset = yaml.safe_load(yaml.safe_dump(PRESET))
     change(preset)
     with expect_error(ValueError, message):
         register_preset(preset)
+
+
+def test_a_preset_can_pin_model_provider_options_and_embedding_placement(registry, expect_error):
+    """A bring-up's preset can route default jobs to its registered ModelProvider and pin embedding_placement,
+    preserving job-level model fields like revision and refusing explicit clashes."""
+    preset_dict = yaml.safe_load(yaml.safe_dump(PRESET))
+    preset_dict["preset"]["name"] = "test/plugin-provider-lora"
+    preset_dict["device_config"] = {"mesh_shape": [1, 2], "enable_tp": True}
+    preset_dict["transformer_config"]["embedding_placement"] = "vocab_parallel"
+    preset_dict["training_config"]["sft_config"] = {
+        "model": {"provider": "my_bringup_provider", "options": {"variant": "fast"}}
+    }
+    preset = register_preset(preset_dict)
+    assert preset.model_provider == "my_bringup_provider"
+    assert preset.model_options == {"variant": "fast"}
+
+    settings = read_config(apply_preset(preset, _job()))
+    assert settings.model.provider == "my_bringup_provider"
+    assert settings.model.options == {"variant": "fast"}
+    assert settings.model.embedding_placement == "vocab_parallel"
+
+    job_with_rev = _job()
+    job_with_rev["training_config"]["sft_config"]["model"] = {"revision": "v1", "provider": None, "options": {}}
+    settings_rev = read_config(apply_preset(preset, job_with_rev))
+    assert settings_rev.model.revision == "v1"
+    assert settings_rev.model.provider == "my_bringup_provider"
+    assert settings_rev.model.options == {"variant": "fast"}
+
+    job_clash_provider = _job()
+    job_clash_provider["training_config"]["sft_config"]["model"] = {"provider": "hf"}
+    with expect_error(ValueError, r"sets training_config.sft_config.model \['provider'\]: the job may not"):
+        apply_preset(preset, job_clash_provider)
+
+    job_clash_opts = _job()
+    job_clash_opts["training_config"]["sft_config"]["model"] = {"options": {"variant": "other"}}
+    with expect_error(ValueError, r"sets training_config.sft_config.model \['options'\]: the job may not"):
+        apply_preset(preset, job_clash_opts)
 
 
 def test_a_name_is_registered_once_and_an_unknown_one_lists_them(registry, tmp_path, expect_error):

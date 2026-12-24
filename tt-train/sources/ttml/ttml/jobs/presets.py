@@ -6,9 +6,11 @@
 was tested at.
 
 A preset holds what depends on the model, the hardware and the method, and not on the job: the mesh and its
-parallelism (``device_config``), the implementation and the runner (``transformer_config``'s ``model_type`` and
-``runner_type``) and the precision (``training_config.precision``). A job (the data, the hyperparameters, the run
-length, validation and checkpoints) is laid over it. ``tt-train/configs/training_presets/llama_3_1_8b/p150_lora.yaml``:
+parallelism (``device_config``), the implementation, runner and TP embedding placement (``transformer_config``'s
+``model_type``, ``runner_type`` and ``embedding_placement``), the precision (``training_config.precision``), and
+optionally the model provider that builds the model (``training_config.sft_config.model``'s ``provider`` and
+``options``). A job (the data, the hyperparameters, the run length, validation and checkpoints) is laid over it.
+``tt-train/configs/training_presets/llama_3_1_8b/p150_lora.yaml``:
 
     preset:
       name: llama-3.1-8b/p150-lora
@@ -60,9 +62,11 @@ logger = logging.getLogger(__name__)
 # What a preset may set, by block: the rest of the config is the job's.
 PRESET_KEYS = {
     "device_config": None,  # all of it
-    "transformer_config": ("model_type", "runner_type"),
-    "training_config": ("precision",),
+    "transformer_config": ("model_type", "runner_type", "embedding_placement"),
+    "training_config": ("precision", "sft_config"),
 }
+_PRESET_SFT_KEYS = ("model",)
+_PRESET_SFT_MODEL_KEYS = ("provider", "options")
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
@@ -111,6 +115,18 @@ class Preset:
     source: str
     description: Optional[str] = None
     hf_config: Optional[Mapping[str, Any]] = None
+
+    @property
+    def model_provider(self) -> Optional[str]:
+        """The ``sft_config.model.provider`` this preset pins, or None when the job picks it."""
+        sft = (self.config.get("training_config") or {}).get("sft_config") or {}
+        return (sft.get("model") or {}).get("provider")
+
+    @property
+    def model_options(self) -> Mapping[str, Any]:
+        """The ``sft_config.model.options`` this preset pins (empty mapping when unset)."""
+        sft = (self.config.get("training_config") or {}).get("sft_config") or {}
+        return (sft.get("model") or {}).get("options") or {}
 
     def covers(self, model: str) -> bool:
         """Whether the preset trains *model*: a name in ``models``, or a local HuggingFace directory whose
@@ -164,6 +180,8 @@ class Preset:
             allowed = PRESET_KEYS[block]
             if allowed is not None and (extra := sorted(set(value) - set(allowed))):
                 raise ValueError(f"{source}: of {block}, a preset sets {list(allowed)} only; {extra} are the job's")
+            if block == "training_config" and "sft_config" in value:
+                _validate_preset_sft_config(value["sft_config"], source)
         probe = {"training_config": dict(config.get("training_config") or {})}
         if "device_config" in config:
             probe["device_config"] = dict(config["device_config"])
@@ -278,6 +296,69 @@ def method_of(config: Mapping[str, Any]) -> str:
     return "lora" if sft.get("lora") is not None else "full"
 
 
+def _validate_preset_sft_config(raw: Any, source: str) -> None:
+    """Validate ``training_config.sft_config`` inside a preset: only ``model.{provider, options}`` may be pinned."""
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{source}: training_config.sft_config must be a mapping")
+    if extra := sorted(set(raw) - set(_PRESET_SFT_KEYS)):
+        raise ValueError(
+            f"{source}: of training_config.sft_config, a preset sets {list(_PRESET_SFT_KEYS)} only; {extra} are the job's"
+        )
+    if "model" not in raw:
+        return
+    model = raw["model"]
+    if not isinstance(model, Mapping):
+        raise ValueError(f"{source}: training_config.sft_config.model must be a mapping")
+    if extra := sorted(set(model) - set(_PRESET_SFT_MODEL_KEYS)):
+        raise ValueError(
+            f"{source}: of training_config.sft_config.model, a preset sets {list(_PRESET_SFT_MODEL_KEYS)} only; "
+            f"{extra} are the job's"
+        )
+    if "provider" in model and (not isinstance(model["provider"], str) or not model["provider"].strip()):
+        raise ValueError(f"{source}: training_config.sft_config.model.provider must be a non-empty string")
+    if "options" in model and not isinstance(model["options"], Mapping):
+        raise ValueError(f"{source}: training_config.sft_config.model.options must be a mapping")
+
+
+def _merge_preset_sft_model(preset_name: str, held_training: dict[str, Any], preset_sft: Mapping[str, Any]) -> None:
+    """Merge a preset's ``training_config.sft_config.model`` keys into *held_training*, preserving job keys such as
+    ``revision`` and refusing a job that explicitly sets a key the preset pins."""
+    preset_model = preset_sft.get("model")
+    if not preset_model:
+        return
+    raw_sft = held_training.get("sft_config")
+    if raw_sft is None:
+        held_sft: dict[str, Any] = {}
+        held_training["sft_config"] = held_sft
+    elif isinstance(raw_sft, Mapping):
+        held_sft = dict(raw_sft)
+        held_training["sft_config"] = held_sft
+    else:
+        raise ValueError(f"training_config.sft_config must be a mapping, got {raw_sft!r}")
+    raw_model = held_sft.get("model")
+    if raw_model is None:
+        held_model: dict[str, Any] = {}
+        held_sft["model"] = held_model
+    elif isinstance(raw_model, Mapping):
+        held_model = dict(raw_model)
+        held_sft["model"] = held_model
+    else:
+        raise ValueError(f"training_config.sft_config.model must be a mapping, got {raw_model!r}")
+    clash = []
+    for key in preset_model:
+        if key not in held_model:
+            continue
+        val = held_model[key]
+        if val is None or (key == "options" and isinstance(val, Mapping) and not val):
+            continue
+        clash.append(key)
+    if clash:
+        raise ValueError(
+            f"the preset {preset_name!r} sets training_config.sft_config.model {sorted(clash)}: the job may not"
+        )
+    held_model.update(copy.deepcopy(dict(preset_model)))
+
+
 def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     """The config of *job* laid over *preset* (a ``Preset`` or a registered name), checked with no device: the job
     may not set what the preset sets, and its model, method and size must be ones the preset was run at."""
@@ -313,6 +394,13 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
             config[block] = held
         else:
             raise ValueError(f"{block} must be a mapping, got {raw_held!r}")
+        if block == "training_config" and "sft_config" in fragment:
+            other = {k: v for k, v in fragment.items() if k != "sft_config"}
+            if clash := sorted(set(held) & set(other)):
+                raise ValueError(f"the preset {preset.name!r} sets {block} {clash}: the job may not")
+            held.update(copy.deepcopy(other))
+            _merge_preset_sft_model(preset.name, held, fragment["sft_config"])
+            continue
         clash = sorted(held if keys is None else set(held) & set(fragment))
         if clash:
             raise ValueError(f"the preset {preset.name!r} sets {block} {clash}: the job may not")

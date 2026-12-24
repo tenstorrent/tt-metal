@@ -248,8 +248,10 @@ python -m ttml.jobs --list-presets
 python -m ttml.jobs --preset llama-3.1-8b/p150-lora job.yaml
 ```
 
-A preset sets `device_config`, `transformer_config.model_type` and `runner_type`, and `training_config.precision`,
-and nothing else. `ttml.jobs.apply_preset(name, job)` lays a job over it with no device, before anything is
+A preset sets `device_config`, `transformer_config` (`model_type`, `runner_type`, `embedding_placement`),
+`training_config.precision`, and optionally `training_config.sft_config.model` (`provider` and `options`, so a
+brought-up model's preset routes default jobs to its registered `ModelProvider`), and nothing else.
+`ttml.jobs.apply_preset(name, job)` lays a job over it with no device, before anything is
 downloaded, and refuses a job that sets what the preset sets, whose `model_source` the preset doesn't cover, whose
 method isn't the preset's, or that is longer or wider than its limits. `find_presets(model, device_type, method)` finds
 the presets for a deployment, which is how a training server picks one.
