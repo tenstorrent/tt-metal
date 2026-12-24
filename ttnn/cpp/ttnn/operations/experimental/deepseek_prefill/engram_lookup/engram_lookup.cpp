@@ -384,9 +384,15 @@ struct Lookup {
     struct Factory {
         using tensor_return_value_t = std::vector<Tensor>;
         static WorkloadDescriptor create_workload_descriptor(
-            const Config& c, const Buffers& t, tensor_return_value_t&, const MeshCoordinateRangeSet&) {
+            const Config& c, const Buffers& t, tensor_return_value_t&, const MeshCoordinateRangeSet& tensor_coords) {
             const Plan plan(c, t);
             auto* mesh = t.ids.device();
+            // Both exchange waves count responses from every chip. SC1 uses a single-host Galaxy.
+            const auto coords = tensor_coords.coords();
+            TT_FATAL(
+                coords.size() == chips &&
+                    std::all_of(coords.begin(), coords.end(), [&](const auto& c) { return mesh->is_local(c); }),
+                "Engram requires all 32 coordinates of a single-host Galaxy");
             WorkloadDescriptor w;
             const TensorSpec spec(
                 Shape({1, 1, chips * region, packet / 4}),

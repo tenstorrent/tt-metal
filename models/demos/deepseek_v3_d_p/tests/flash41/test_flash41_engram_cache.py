@@ -4,6 +4,7 @@
 """Recover an Engram cache from synthetic safetensors after interrupted writes."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -285,3 +286,22 @@ def test_engram_adoption(tmp_path, engram_checkpoint, monkeypatch, expect_error,
     else:
         assert tables.prepare(ck, tmp_path, 1, adopt=source.parent) == artifact.verify()
         assert artifact.path.samefile(source)
+
+
+@pytest.mark.parametrize("renamed", [False, True], ids=["torn-append", "unpublished-rename"])
+def test_engram_recover_legacy_manifest(tmp_path, engram_checkpoint, monkeypatch, renamed):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    target = tables.engram_artifact(engram_checkpoint, tmp_path, 1)
+    rows = 64 if renamed else 32
+    partial = replace(target, path=target.path.with_suffix(".partial"), shape=(rows, 272))
+    partial.path.write_bytes(bytes([7]) * (rows * 272))
+    partial.publish()  # Previous-format progress has file generation only.
+    if renamed:
+        partial.path.replace(target.path)
+    else:
+        with partial.path.open("ab") as out:
+            out.write(bytes([7]))
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(7))
+    assert tables.prepare(engram_checkpoint, tmp_path, 1) == target.verify()
+    assert target.path.read_bytes() == bytes([7]) * (64 * 272)
