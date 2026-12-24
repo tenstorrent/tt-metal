@@ -650,7 +650,62 @@ def test_where_TSS_int_types(scalars, input_shapes, device):
 
     tt_result = ttnn.to_torch(ttnn_result)
 
-    assert torch.equal(tt_result, torch_result)
+    # torch.equal promotes an int64 golden to a float32 result, which would hide a scalar rounded through float32.
+    assert tt_result.dtype == torch.int32, f"expected an int32 result, got {tt_result.dtype}"
+    assert torch.equal(tt_result, torch_result.to(torch.int32))
+
+
+@pytest.mark.parametrize("scalar", [16777217, -16777217, 123456789, 2147483647, -2147483648])
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_int32_scalar_branch_not_rounded_to_float32(device, variant, scalar):
+    shape = (64, 64)
+    condition = torch.tensor([[0, 1] * (shape[-1] // 2)] * shape[0], dtype=torch.int32)
+    values = torch.randint(-(2**31), 2**31 - 1, shape, dtype=torch.int32)
+
+    ttnn_condition = ttnn.from_torch(condition, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_values = ttnn.from_torch(values, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    scalar_tensor = torch.full(shape, scalar, dtype=torch.int32)
+    if variant == "TTS":
+        tt_result = ttnn.to_torch(ttnn.where(ttnn_condition, ttnn_values, scalar))
+        golden = torch.where(condition.bool(), values, scalar_tensor)
+    else:
+        tt_result = ttnn.to_torch(ttnn.where(ttnn_condition, scalar, ttnn_values))
+        golden = torch.where(condition.bool(), scalar_tensor, values)
+
+    assert tt_result.dtype == torch.int32, f"expected an int32 result, got {tt_result.dtype}"
+    assert torch.equal(tt_result, golden)
+
+
+@pytest.mark.parametrize("scalar", [16777217, 2147483647, 2147483648, 3294967295, 4294967295])
+@pytest.mark.parametrize("variant", ["TTS", "TST"])
+def test_where_uint32_scalar_branch_not_rounded_to_float32(device, variant, scalar):
+    shape = (64, 64)
+    condition = torch.tensor([[0, 1] * (shape[-1] // 2)] * shape[0], dtype=torch.int64)
+    values = torch.randint(0, 2**32, shape, dtype=torch.int64)
+
+    ttnn_condition = ttnn.from_torch(
+        condition.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    ttnn_values = ttnn.from_torch(values.to(torch.int32), dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    scalar_tensor = torch.full(shape, scalar, dtype=torch.int64)
+    if variant == "TTS":
+        ttnn_result = ttnn.where(ttnn_condition, ttnn_values, scalar)
+        golden = torch.where(condition.bool(), values, scalar_tensor)
+    else:
+        ttnn_result = ttnn.where(ttnn_condition, scalar, ttnn_values)
+        golden = torch.where(condition.bool(), scalar_tensor, values)
+
+    assert ttnn_result.dtype == ttnn.uint32, f"expected a uint32 result, got {ttnn_result.dtype}"
+    tt_result = ttnn.to_torch(ttnn_result, dtype=torch.int64) % 2**32
+    assert torch.equal(tt_result, golden)
+
+
+def test_where_int32_rejects_scalar_above_int32_max(device, expect_error):
+    condition = torch.ones((32, 32), dtype=torch.int32)
+    ttnn_condition = ttnn.from_torch(condition, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    with expect_error(RuntimeError, "cannot represent the scalar 2147483648"):
+        ttnn.where(ttnn_condition, ttnn_condition, 2147483648)
 
 
 @pytest.mark.parametrize(
