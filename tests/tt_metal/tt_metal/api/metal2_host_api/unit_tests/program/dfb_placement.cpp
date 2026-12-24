@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -11,11 +12,13 @@
 #include <gmock/gmock.h>
 #include <tt-metalium/workload/mesh_workload.hpp>
 
+#include "distributed/mesh_workload_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/dfb_placement_test_helpers.hpp"
+#include "metal2_host_api/test_helpers/fabric_mock_fixture.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
 
 namespace tt::tt_metal::experimental {
@@ -35,6 +38,9 @@ using Architectures = ::testing::Types<
     std::integral_constant<tt::ARCH, tt::ARCH::QUASAR>,
     std::integral_constant<tt::ARCH, tt::ARCH::BLACKHOLE>>;
 TYPED_TEST_SUITE(DFBPlacementOverrideTest, Architectures);
+
+class DFBPlacementMeshWorkloadTest : public test_helpers::FabricMockMeshFixture<tt::tt_fabric::FabricConfig::DISABLED> {
+};
 
 TYPED_TEST(DFBPlacementOverrideTest, CPU_DFBPlacementSeparatesSlotsWithMatchingMetadata) {
     // Shared endpoint kernels use separate slots even when disjoint DFBs have matching metadata.
@@ -282,6 +288,27 @@ TYPED_TEST(DFBPlacementOverrideTest, CPU_DFBPlacementIncludedNodeMask) {
     test_helpers::FinalizeMockDFBConfig(program);
     const auto* group = program.impl().kernels_on_core({0, 0}, test_helpers::TensixIndexForTest(program));
     EXPECT_EQ(group->launch_msg.view().kernel_config().local_cb_mask(), 1u);
+}
+
+TEST_F(DFBPlacementMeshWorkloadTest, CPU_DFBPlacementMasksOnlyOwnProgramDFBs) {
+    // Programs of one workload use the same node with 2, 1 and 0 DFBs. Each launch mask has only its program's slots.
+    distributed::MeshDevice& mesh_device = fixture_mesh_device();
+    const std::vector<std::pair<distributed::MeshCoordinate, uint32_t>> dfb_counts = {
+        {{0, 0}, 2}, {{0, 1}, 1}, {{1, 0}, 0}};
+    distributed::MeshWorkload workload;
+    for (const auto& [device, count] : dfb_counts) {
+        workload.add_program(
+            distributed::MeshCoordinateRange(device),
+            Program(mesh_device, test_helpers::MakeDFBPlacementSpec(tt::ARCH::WORMHOLE_B0, count)));
+    }
+    workload.impl().compile(&mesh_device);
+
+    for (const auto& [device, count] : dfb_counts) {
+        Program& program = workload.get_programs().at(distributed::MeshCoordinateRange(device));
+        const auto* group = program.impl().kernels_on_core({0, 0}, test_helpers::TensixIndexForTest(program));
+        ASSERT_NE(group, nullptr);
+        EXPECT_EQ(group->launch_msg.view().kernel_config().local_cb_mask(), (1u << count) - 1) << count << " DFBs";
+    }
 }
 
 TYPED_TEST(DFBPlacementOverrideTest, CPU_DFBPlacementPreservesGroupsWhenUnset) {
