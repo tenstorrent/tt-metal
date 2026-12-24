@@ -292,6 +292,55 @@ def test_packed_requests(monkeypatch, expect_error, traced, cutoff):
 
 
 @pytest.mark.parametrize("width", [1, 2])
+@pytest.mark.parametrize("failure", ["eager", "trace", "fence"])
+def test_failed_replacement_requires_fresh_prefix(monkeypatch, expect_error, width, failure):
+    from models.demos.common.prefill.prefill_chunk import PrefillChunk
+
+    cache = SimpleNamespace(state=SlotState(3, 10240))
+    for slot in range(3):
+        cache.state.commit(PrefillChunk(slot, 0, 128))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=failure == "trace", forward_chunks=width))
+    runtime.stage = SimpleNamespace(served=cache)
+    runtime.records = [object() for _ in range(width)]
+    runtime.ids = object()
+    monkeypatch.setattr(R, "fill_record", lambda *args: None)
+    monkeypatch.setattr(runtime, "_stage_input", lambda *args: None)
+
+    submitted = [PrefillChunk(0, 0, 64), PrefillChunk(1, 128, 192)][:width]
+    writes = []
+    inject = True
+
+    def execute(*args, **kwargs):
+        writes.append(submitted[0].slot_id)
+        if inject and failure != "fence":
+            raise RuntimeError("partial device write")
+
+    def fence(mesh):
+        if inject:
+            raise RuntimeError("partial device write")
+
+    monkeypatch.setattr(runtime, "_run", execute)
+    runtime.traces[width, False] = SimpleNamespace(replay=execute)
+    monkeypatch.setattr(R.ttnn, "synchronize_device", fence)
+    with expect_error(RuntimeError, "partial device write"):
+        runtime.prefill_forward(runtime.ids, cache, submitted)
+    assert writes == [0]
+
+    inject = False
+    for index in range(width):
+        continuation = submitted.copy()
+        continuation[index] = PrefillChunk(index, 128, 192)
+        with expect_error(ValueError, "Missing window history"):
+            runtime.prefill_forward(runtime.ids, cache, continuation)
+    assert writes == [0]
+    cache.state.validate(PrefillChunk(2, 128, 192))
+    restarted = [PrefillChunk(slot, 0, 64) for slot in range(width)]
+    runtime.prefill_forward(runtime.ids, cache, restarted)
+    runtime.prefill_forward(runtime.ids, cache, [PrefillChunk(slot, 64, 128) for slot in range(width)])
+    assert cache.state.ends == [128, 128, 128]
+
+
+@pytest.mark.parametrize("width", [1, 2])
 def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
     from contextlib import nullcontext
     from dataclasses import replace

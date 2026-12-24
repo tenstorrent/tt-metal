@@ -276,22 +276,28 @@ class FlashRuntime:
                 self.sink.layers_completed(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end)
 
         self._set_delivery(dispatch)
-        if trace:
-            program = self.traces[len(real), dispatch]
-            if self.overlap is None:
-                program.replay()
+        try:
+            if trace:
+                program = self.traces[len(real), dispatch]
+                if self.overlap is None:
+                    program.replay()
+                else:
+                    try:
+                        program.replay(sync=False)
+                    except BaseException:
+                        # A failed segment can leave the overlap manager loaded.
+                        self.mesh_device.clear_loaded_sub_device_manager()
+                        self.overlap.ccl.reset_sparse_mla_overlap_semaphores()
+                        raise
             else:
-                try:
-                    program.replay(sync=False)
-                except BaseException:
-                    # A failed segment can leave the overlap manager loaded.
-                    self.mesh_device.clear_loaded_sub_device_manager()
-                    self.overlap.ccl.reset_sparse_mla_overlap_semaphores()
-                    raise
-        else:
-            eager_sink = notify if width == 1 and self.sink is not None else None
-            self._run(len(real), service=service, on_layer_complete=eager_sink)
-        ttnn.synchronize_device(self.mesh_device)
+                eager_sink = notify if width == 1 and self.sink is not None else None
+                self._run(len(real), service=service, on_layer_complete=eager_sink)
+            ttnn.synchronize_device(self.mesh_device)
+        except BaseException:
+            # Eager execution, trace replay or its fence may fail after any subset of writes.
+            for c in real:
+                state.invalidate(c.slot_id)
+            raise
         for c in real:
             state.commit(c)
         # The full forward is already fenced. Deliver in layer-major order without another sync.

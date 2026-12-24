@@ -36,6 +36,10 @@ class SlotState:
         if start and not self.oldest[slot] <= start <= self.retained[slot]:
             raise ValueError("Missing window history for this slot. Rebuild the prefix from zero.")
 
+    def invalidate(self, slot):
+        """An interrupted in-place write can only be recovered by starting the slot at zero."""
+        self.ends[slot] = self.retained[slot] = self.oldest[slot] = 0
+
     def commit(self, chunk):
         slot = chunk.slot_id
         end = chunk.actual_end // 64 * 64
