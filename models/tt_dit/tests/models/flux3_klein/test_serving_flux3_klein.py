@@ -32,7 +32,7 @@ from ....pipelines.flux3_klein.pipeline_flux3_klein import (
     prepare_reference,
     reference_bucket,
 )
-from ....utils.test import ring_params_8k
+from ....utils.test import ring_params_4k
 
 _FILLER = [
     "a",
@@ -93,7 +93,7 @@ def _reference(side: int) -> Image.Image:
 
 
 @pytest.mark.timeout(5400)
-@pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
+@pytest.mark.parametrize("device_params", [{**ring_params_4k, "l1_small_size": 65536}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("model", ["distilled"])
 @pytest.mark.parametrize("sizes", [(1024,), SIZES], ids=["1024", "all_sizes"])

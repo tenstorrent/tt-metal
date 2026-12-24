@@ -7,7 +7,6 @@ import math
 import torch
 
 import ttnn
-from models.common.utility_functions import is_blackhole
 
 from ..parallel.manager import CCLOp
 from ..utils.matmul import (
@@ -497,7 +496,7 @@ class ColParallelLinear(Module):
                 force_transpose=force_transpose,
                 transpose_core_grid=transpose_core_grid,
                 num_workers_per_link=num_workers_per_link,
-                num_buffers_per_channel=48 if not is_blackhole() else 24,
+                num_buffers_per_channel=48,
                 chunks=self.chunks if self.chunks is not None else 1,
                 # Op's N is per-device, so pass per-device widths (each global width is % TP == 0).
                 chunk_sizes=(

@@ -13,13 +13,13 @@ import ttnn
 
 from ....pipelines.flux3_klein.dbcache_flux3_klein import flux3_klein_dbcache_config
 from ....pipelines.flux3_klein.pipeline_flux3_klein import SIZES, Flux3KleinPipeline, Flux3KleinRequest
-from ....utils.test import ring_params_8k
+from ....utils.test import ring_params_4k
 
 PROMPT = "A man in a red jacket walks a golden retriever along a snowy forest path at sunrise, photorealistic"
 
 
 @pytest.mark.timeout(3600)
-@pytest.mark.parametrize("device_params", [{**ring_params_8k, "l1_small_size": 65536}], indirect=True)
+@pytest.mark.parametrize("device_params", [{**ring_params_4k, "l1_small_size": 65536}], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
 @pytest.mark.parametrize("model", ["distilled"])
 @pytest.mark.parametrize("dbcache", [False, True], ids=["no_cache", "dbcache"])
