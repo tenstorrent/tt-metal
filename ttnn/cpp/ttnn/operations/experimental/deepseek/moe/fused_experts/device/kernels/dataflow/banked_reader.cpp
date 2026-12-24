@@ -109,6 +109,18 @@ void kernel_main() {
     uint32_t pf_gu = 0;
     uint32_t pf_dn = 0;
 #endif
+#if defined(FE_DEBUG_NO_WEIGHT_READS)
+    // Profiling aid (TT_FUSED_EXPERTS_DEBUG_NO_WEIGHT_READS=1): the routed experts' chunks are pushed without reading
+    // them. Their CB is zeroed here once, so the output is the shared expert's alone.
+    if (role == 1u) {
+        const auto& cbi = get_local_cb_interface(cb_w);
+        volatile tt_l1_ptr uint32_t* words =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbi.fifo_limit - cbi.fifo_size);
+        for (uint32_t i = 0; i < cbi.fifo_size / 4u; ++i) {
+            words[i] = 0;
+        }
+    }
+#endif
     // A helper's landed partials so far, per wave (cumulative: a wave runs only in the iterations with enough hits).
     uint32_t wave_target[kFeMaxHelperWaves] = {};
 
@@ -166,6 +178,9 @@ void kernel_main() {
                         invalidate_l1_cache();
                         have_ids = true;
                     }
+#if defined(FE_DEBUG_NO_WEIGHT_READS)
+                    return;
+#endif
                     const uint32_t h = n / kRoutedGuChunks;
                     const uint32_t t0 = gu_first + (n % kRoutedGuChunks) * kRoutedChunk;
                     const auto w = TensorAccessor(gu_args, ids[kHitGateUpAddrs + h]);
@@ -195,6 +210,9 @@ void kernel_main() {
                     }
                     return;
                 }
+#if defined(FE_DEBUG_NO_WEIGHT_READS)
+                return;
+#endif
                 n -= kSharedDnChunks;
                 const uint32_t h = n / kRoutedDnChunks;
                 const auto w = TensorAccessor(dn_args, ids[kHitDownAddrs + h]);
