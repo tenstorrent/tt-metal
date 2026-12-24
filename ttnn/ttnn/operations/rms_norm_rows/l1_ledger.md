@@ -6,7 +6,7 @@ fp32_dest_acc_en is always on (the only supported corner), so intermediates that
 | CB | Capacity (pages) | Live set | Axis accounting | Page format | Producer | Consumer | Lifetime | Shares with / why not |
 |----|------------------|----------|-----------------|-------------|----------|----------|----------|-----------------------|
 | cb_x | block_rows*block_cols | block_rows*block_cols (read by A, then again by C1) | {row: spans → block_rows, col: spans → block_cols} | Float16_b (input bf16, never through DEST) | reader | compute | load..C1 | cannot alias cb_xg: concurrent during C1 (read x[i], write xg[i]) and different format |
-| cb_gamma | block_cols | block_cols | {row: streams (reused by every row), col: spans → block_cols} | Float16_b (dataflow payload) | reader | compute | load..C1 | could alias cb_sq_partial region by lifetime? no — both live during A..C1 |
+| cb_gamma | block_cols | block_cols | {row: streams (reused by every row), col: spans → block_cols} | Float16_b (dataflow payload) | writer (GAMMA_FETCH_RISC=writer_shared; column peers remote-write their share) | compute | load..C1 | could alias cb_sq_partial region by lifetime? no — both live during A..C1 |
 | cb_sq_partial | block_rows | block_rows (writer sends all rows in one exchange) | {row: spans → block_rows, col: reduced away} | Float32 (DEST accumulation result) | compute | writer | A..exchange | disjoint from cb_rstd lifetime but cb_rstd starts while sends may still be in flight on a slow writer; kept separate (8 KB) |
 | cb_gather | block_rows*n | block_rows*n | {row: spans → block_rows, col: spans peers → n} | Float32 (raw partial sums) | reader (local push; data remote-written) | compute | exchange..B | remote-addressed: must sit at the same address on every core; never aliased |
 | cb_aux_zero | 1 (constant zero tile for TileSum odd pair) | 1 | {row: none, col: none} | Float32 (matches gather format; avoids srcB reconfig) | reader | compute | B | constant — 4 KB, not worth aliasing |
@@ -44,10 +44,10 @@ Scales with `block_rows*block_cols` (6 KB/tile: x + xg), with `block_rows*n` (ga
 |--------|----------------|-------|
 | x | 1 read | 7.21 MB |
 | out | 1 write | 7.21 MB |
-| gamma | row-0 fetch, once per row-group per tile: 20 x 176 x 64 B | 0.23 MB |
+| gamma | row-0 fetch, once per tile (writer_shared): 176 x 64 B DRAM; forwarded to 19 column peers over NoC (≈ 0.21 MB NoC) | 0.01 MB |
 | partial exchange (NoC only) | 120 cores x 6 tiles x 4 KB | 2.9 MB on NoC, 0 DRAM |
 
-DRAM SOL at 512 GB/s: (7.21 + 7.21 + 0.23) MB / 512 B/ns ≈ 28.6 us.
+DRAM SOL at 512 GB/s: (7.21 + 7.21 + 0.01) MB / 512 B/ns ≈ 28.2 us.
 
 Cheapest-traffic split considered: rows x hidden with the block resident (this one) — x and out cross DRAM exactly once; the only
 non-minimal term is gamma, cut to row-0 fetches. The alternative with less NoC traffic (R5 root-reduce + mcast) is a deferred regime row.

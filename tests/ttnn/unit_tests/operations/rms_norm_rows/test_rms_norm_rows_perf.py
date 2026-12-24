@@ -12,11 +12,27 @@ import ttnn
 from eval.metrics import compute_metrics_torch
 from ttnn.operations.rms_norm_rows import rms_norm_rows
 
-SHAPES = {"perf640x5632": (1, 1, 640, 5632), "r1280x5632": (1, 1, 1280, 5632), "r640x7168": (1, 1, 640, 7168)}
+SHAPES = {
+    "perf640x5632": (1, 1, 640, 5632),
+    "r1280x5632": (1, 1, 1280, 5632),
+    "r640x7168": (1, 1, 640, 7168),
+    "r32x5632": (1, 1, 32, 5632),
+    "r640x1408": (1, 1, 640, 1408),
+}
 
 
 @pytest.mark.parametrize("name", ["perf640x5632"])
 def test_rms_norm_rows_perf(device, name):
+    _run(device, name)
+
+
+# Guard set: one representative per kernel path / split shape (run alone: --profile on this test).
+@pytest.mark.parametrize("name", ["r1280x5632", "r32x5632", "r640x1408"])
+def test_rms_norm_rows_guard(device, name):
+    _run(device, name)
+
+
+def _run(device, name):
     shape = SHAPES[name]
     torch.manual_seed(0)
     x = torch.randn(shape).to(torch.bfloat16)

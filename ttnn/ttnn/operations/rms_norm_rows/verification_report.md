@@ -31,3 +31,7 @@
 - Shapes whose one-resident-block footprint exceeds the 1.1 MB L1 budget (far beyond INPUTS, e.g. R*W of tens of MB) raise RuntimeError; multi-block per core (regime R3) would lift it. No INPUTS cell is affected.
 - The −0.08% ratio bias comes from tf32 truncation in srcA/srcB of the final multiply; harmless for PCC 0.9999, could be removed by an SFPU fp32 multiply at extra math cost.
 - Golden runner infrastructure: see changelog (shared-build worktree).
+
+## After Refinements 1–2 (generated/solo_golden/rms_norm_rows/final)
+
+supported_pass 9, supported_fail 0, xfail_expected 0, drift 0. Perf case 42.4 us median (Phase 0 43.2 us); 1280x5632 75.0 us (83.5 us).

@@ -16,3 +16,11 @@
 - Measured on 640x5632 (device kernel ns, one run each): reader_after 43,310 (= Phase 0), reader_first 45,330, writer 44,741 / 45,783. Parked at reader_after: measured null.
 - Finding: moving gamma to the writer speeds up the x reads (RD-x max 30.0 → 18.5 us) but the write phase stretches to ~20 us, because all cores now finish reading together and write at once, and the writer's exchange waits behind the slow 32 B gamma reads (p50 15.6 us on NoC1). The tiny gamma reads are expensive wherever they go (20 cores per hidden block hit the same pages).
 - Golden: acceptance dir green; no SUPPORTED change.
+
+## Refinement 2 — Balance and widen the DRAM read and write streams (perf) [x]
+
+- Correction to Refinement 1's record: that commit left `GAMMA_FETCH_RISC = "writer"` in the descriptor, not `reader_after`; this commit sets it deliberately (below).
+- New knobs: `READER_NOC` / `WRITER_NOC` (kernel NoC selection), `GAMMA_FETCH_RISC = "writer_shared"` (+ `SEM_GAMMA`): each core fetches gamma tiles c ≡ row_group (mod num_row_groups) of its hidden block and writes them into the same cb_gamma slot of its column peers; gamma DRAM requests 7,040 → 352 on 640x5632.
+- Measured (device kernel ns): stagger off 45,208 vs on 44,909 (null); NoC swap 73,561 (worse); writer_shared 41,873 / 42,436 / 42,432 vs reader_after 43,310 / 43,874 / 43,345 on the flagged shape (−2.5%, noise band); 1280x5632 74,953 vs 83,527 (−10%); 32x5632 12,384 vs 12,387; 640x1408 13,293 vs 13,616.
+- Kept writer_shared (no regression anywhere, a 10% win where gamma is re-read 40x). Bottleneck: read and write phases each DRAM-bound at ~350–400 GB/s and serialized by the combine.
+- Golden 9/9 supported_pass (generated/solo_golden/rms_norm_rows/final); unit-test dir 14/14.

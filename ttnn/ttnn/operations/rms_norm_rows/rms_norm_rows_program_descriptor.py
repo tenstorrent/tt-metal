@@ -30,19 +30,21 @@ CB_XG = 6  # x * gamma, unrounded (fp32)
 CB_OUT = 7  # output tiles streamed to the writer
 
 SEM_GATHER = 0  # counts peer partials landed in CB_GATHER
+SEM_GAMMA = 1  # counts column peers whose gamma rows landed in CB_GAMMA (writer_shared mode)
 
 # ---- knobs (single source of truth) ----
 OUT_DEPTH_ROWS = 2  # cb_out depth in block rows: writer drains row i while compute packs row i+1
 L1_BUDGET_BYTES = 1_100_000  # per-core CB budget for the one-resident-block regime
-BANK_STAGGER = 1
+BANK_STAGGER = 1  # rotate each core's start column within a row so cores don't hit the same DRAM bank
+# NoC per data-movement kernel (reader on NCRISC, writer on BRISC).
+READER_NOC = ttnn.NOC.NOC_0
+WRITER_NOC = ttnn.NOC.NOC_1
 # Which data-movement kernel fetches gamma (the single producer of cb_gamma):
-#   "writer" (at kernel start, overlapping the x reads), "reader_first" (ahead of x), "reader_after" (after x).
-GAMMA_FETCH_RISC = "writer"
-_GAMMA_READER_MODE = {
-    "writer": 0,
-    "reader_first": 1,
-    "reader_after": 2,
-}  # rotate each core's start column within a row so cores don't hit the same DRAM bank
+#   "writer" (at kernel start, overlapping the x reads), "reader_first" (ahead of x), "reader_after" (after x),
+#   "writer_shared" (writer, each gamma tile fetched once per hidden-block column and forwarded to the column peers).
+GAMMA_FETCH_RISC = "writer_shared"
+_GAMMA_READER_MODE = {"writer": 0, "reader_first": 1, "reader_after": 2, "writer_shared": 0}
+_GAMMA_WRITER_MODE = {"writer": 1, "reader_first": 0, "reader_after": 0, "writer_shared": 2}
 
 
 @dataclass(frozen=True)
@@ -143,7 +145,6 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
     face_row_bytes = 16 * gamma.element_size()
     face_bytes = 16 * 16 * gamma.element_size()
 
-    gamma_on_writer = int(GAMMA_FETCH_RISC == "writer")
     reader_ct = [CB_X, CB_GATHER, CB_AUX_ZERO, n, tensor_col_tiles, SEM_GATHER]
     reader_ct += [CB_GAMMA, face_bytes, face_row_bytes, _GAMMA_READER_MODE[GAMMA_FETCH_RISC]]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
@@ -161,7 +162,7 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         face_bytes,
         face_row_bytes,
     ]
-    writer_ct.append(gamma_on_writer)
+    writer_ct += [_GAMMA_WRITER_MODE[GAMMA_FETCH_RISC], SEM_GAMMA]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     writer_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
 
@@ -201,16 +202,26 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         for p in range(n):
             v = virt[g * n + p]
             peers.extend([v.x, v.y])
-        writer_rt[core.x][core.y] = [
-            output_tensor.buffer_address(),
-            row_start,
-            col_start,
-            rows,
-            cols,
-            j,
-            stagger,
-            gamma.buffer_address(),
-        ] + peers
+        col_peers = []
+        for q in range(split.num_row_groups):
+            v = virt[q * n + j]
+            col_peers.extend([v.x, v.y])
+        writer_rt[core.x][core.y] = (
+            [
+                output_tensor.buffer_address(),
+                row_start,
+                col_start,
+                rows,
+                cols,
+                j,
+                stagger,
+                gamma.buffer_address(),
+                g,
+                split.num_row_groups,
+            ]
+            + peers
+            + col_peers
+        )
         compute_rt[core.x][core.y] = [rows, cols]
 
     reader = ttnn.KernelDescriptor(
@@ -218,14 +229,14 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         core_ranges=core_ranges,
         compile_time_args=reader_ct,
         runtime_args=reader_rt,
-        config=ttnn.ReaderConfigDescriptor(),
+        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=READER_NOC),
     )
     writer = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "rms_norm_rows_writer.cpp"),
         core_ranges=core_ranges,
         compile_time_args=writer_ct,
         runtime_args=writer_rt,
-        config=ttnn.WriterConfigDescriptor(),
+        config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=WRITER_NOC),
     )
     compute = ttnn.KernelDescriptor(
         kernel_source=str(KERNEL_DIR / "rms_norm_rows_compute.cpp"),
@@ -234,5 +245,8 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         runtime_args=compute_rt,
         config=compute_kernel_config,
     )
-    semaphores = [ttnn.SemaphoreDescriptor(id=SEM_GATHER, core_ranges=core_ranges, initial_value=0)]
+    semaphores = [
+        ttnn.SemaphoreDescriptor(id=SEM_GATHER, core_ranges=core_ranges, initial_value=0),
+        ttnn.SemaphoreDescriptor(id=SEM_GAMMA, core_ranges=core_ranges, initial_value=0),
+    ]
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=semaphores, cbs=cbs)
