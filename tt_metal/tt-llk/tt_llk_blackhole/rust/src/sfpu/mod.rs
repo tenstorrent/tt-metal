@@ -26,6 +26,8 @@ pub mod cast_fp32_to_fp16a;
 pub mod comp;
 pub mod fill;
 pub mod identity;
+pub mod isinf_isnan;
+pub mod logical_not;
 pub mod negative;
 pub mod relu;
 pub mod square;

@@ -585,3 +585,14 @@ pub const SFPLZ_CC_NONE: u32 = 0;
 pub const SFPLZ_CC_NE0: u32 = 2;
 pub const SFPLZ_NOSGN: u32 = 4;
 pub const SFPLZ_CC_COMP: u32 = 8;
+
+/// SFPEXEXP: the exponent less its bias of 127, or as the float holds it; and the lane flags it sets (none by
+/// default): the lanes whose result is negative, or with `CC_COMP` beside it the others.
+pub const SFPEXEXP_DEBIAS: u32 = 0;
+pub const SFPEXEXP_NODEBIAS: u32 = 1;
+pub const SFPEXEXP_CC_SGN: u32 = 2;
+pub const SFPEXEXP_CC_COMP: u32 = 8;
+
+/// SFPEXMAN: the mantissa with the hidden one above its 23 bits, or the 23 bits alone.
+pub const SFPEXMAN_PAD8: u32 = 0;
+pub const SFPEXMAN_PAD9: u32 = 1;
