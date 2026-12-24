@@ -102,6 +102,8 @@ ALWI void reduce_tile(
  * to its OWN DST slot: data tile (start_itile + i) -> DST[start_idst + i]. Loop form of reduce_tile (NOT a
  * cross-block accumulation into one slot -- for that, loop reduce_tile at a fixed idst). Pair with
  * reduce_init. DST must be acquired.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
+ * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Template | reduce_type   | SUM / AVG / MAX                                 | PoolType   | | True |
  * | Template | reduce_dim    | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR        | ReduceDim  | | True |
@@ -130,6 +132,7 @@ ALWI void reduce_block(
     static_assert(is_legal_tile_shape(DS), "reduce_block: illegal data tile shape.");
     static_assert(is_legal_tile_shape(SS), "reduce_block: illegal scaler tile shape.");
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ntiles>(), "reduce_block: block exceeds one Dest section");
+    LLK_ASSERT(ntiles == 1 || detail::contiguous(data), "reduce_block: contiguous data only");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         reduce_tile<reduce_type, reduce_dim>(data, scaler, start_itile + i, itile_scaler, start_idst + i);
     }

@@ -38,6 +38,9 @@ namespace experimental {
  * (stride_tiles). Tile i of the operand is entry_idx + i * stride_tiles. DataflowBuffer::front/back fill all three
  * (bd_base = ring base, so one init covers the whole ring); a raw L1 address is {addr, 0, 1}. entry_idx counts tiles,
  * not DFB entries: front/back scale the entry cursor by the tiles one entry holds (see tile_words).
+ * A block form (an op over more than one tile) needs stride_tiles == 1 (LLK_ASSERT): a thread of a STRIDED ring shared
+ * by several threads takes one tile per wait and pop with the tile forms. On an ALL ring the stride is 1 and a
+ * multi-tile op reads one producer's region.
  *
  * | Param Type | Name         | Description                                             | Type        | Valid Range | Required |
  * |------------|--------------|---------------------------------------------------------|-------------|-------------|----------|

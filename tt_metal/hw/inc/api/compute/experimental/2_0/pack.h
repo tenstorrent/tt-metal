@@ -102,6 +102,8 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
  * Id-free block pack of a ct_dim x rt_dim block (loop form of pack_tile): DST[ifrom_dst + i] -> output tile
  * start_out_tile + i, i < ct_dim * rt_dim. Quasar: the block must fit one Dest section (static_assert). No tails: the
  * block divides the full dim, so every block op covers the same tile count.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
+ * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Param Type | Name                | Description                                  | Type       | Valid Range | Required |
  * |------------|---------------------|----------------------------------------------|------------|-------------|----------|
@@ -114,6 +116,7 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
 template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void pack_block(LLKOperand<Format, Shape> out, std::uint32_t ifrom_dst, std::uint32_t start_out_tile = 0) {
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "pack_block: block exceeds Dest");
+    LLK_ASSERT(ct_dim * rt_dim == 1 || detail::contiguous(out), "pack_block: contiguous out only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         experimental::pack_tile(out, start_out_tile + i, ifrom_dst + i);
     }

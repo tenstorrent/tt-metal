@@ -82,6 +82,7 @@ ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uin
 template <bool direct, std::uint32_t ntiles, DataFormat Format, TensorShape Shape>
 ALWI void copy_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst) {
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ntiles>(), "copy: block exceeds the Dest section");
+    LLK_ASSERT(ntiles == 1 || contiguous(src), "copy block: contiguous src only");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         copy_tile<direct>(src, start_itile + i, start_idst + i);
     }
@@ -197,7 +198,9 @@ ALWI void copy_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t 
 /**
  * Id-free block datacopy, Src path, of a ct_dim x rt_dim block: source tile start_in_tile_index + i lands in DST
  * slot start_dst_tile_index + i. Loop form of copy_src_to_dest_tile. Requires copy_src_to_dest_init. Quasar: the
- * block must fit one Dest section (static_assert). No tails: the block divides the full dim, so every block op covers
+ * block must fit one Dest section (static_assert). A block of more than one tile needs adjacent tiles (stride_tiles
+ * == 1, asserted): on a STRIDED ring shared by several threads use the tile form, one tile per wait and pop, or bind
+ * the side BLOCKED. No tails: the block divides the full dim, so every block op covers
  * the same tile count.
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
@@ -222,6 +225,8 @@ ALWI void copy_src_to_dest_block(
  * the full dim, so every block op covers the same tile count. The copy itself does not borrow: the caller must wrap
  * the block in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
  * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
+ * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|

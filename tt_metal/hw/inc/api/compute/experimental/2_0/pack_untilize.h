@@ -91,6 +91,7 @@ ALWI void pack_untilize_block(
         "pack_untilize_block: block_rt_dim > 1 is not supported (no in/out row stride; would re-read "
         "and overwrite the first row).");
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_src_to_dest_block: contiguous out only");
+    LLK_ASSERT(block_ct_dim == 1 || contiguous(in), "pack_untilize_block: contiguous in only");
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
         tile_regs_acquire();
         for (std::uint32_t c = 0; c < block_ct_dim; ++c) {
@@ -150,7 +151,8 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
 /**
  * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads from
  * in.l1_address (unpack base; offset per column tile by InShape's stride) and writes the block's first row-major
- * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only.
+ * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only. A block of more than
+ * one tile needs adjacent in tiles (stride_tiles == 1, asserted).
  * Contiguous out (stride 1, asserted): bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives
  * stride_tiles > 1.
  *
