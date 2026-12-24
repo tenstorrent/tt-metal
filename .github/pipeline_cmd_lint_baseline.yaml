@@ -14,7 +14,6 @@ agentic_research_model_tests.yaml:
   - Gemma4 31B QB2 decoder, GPQA subset and serving
 blackhole_e2e_tests.yaml:
   - Disaggregated prefill accuracy tests
-  - Disaggregated prefill perf tests
   - Disaggregated prefill accuracy & weight cache tests
 blaze_models_prefill_tests.yaml:
   - Ring joint SDPA perf + ring MLA chunked 55k@5k perf, accuracy, determinism

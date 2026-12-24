@@ -231,7 +231,7 @@ def _cabling(cabling: dict) -> list[str]:
     lines = [
         "",
         "  CABLING FOUND (QSFP ports linked inside this host: described, not judged)",
-        f"    built-in links (board traces, linking boards)   {d.get('builtin')} of {d.get('builtin_total')} linked",
+        f"    built-in links (board traces, CC links)   {d.get('builtin')} of {d.get('builtin_total')} linked",
     ]
     for ports, role in QSFP_GROUPS:
         states = [_qsfp_state(lanes.get(str(p), {}), len(UBB_ETH_PORTS["QSFP_DD", p])) for p in ports]
@@ -265,11 +265,11 @@ def _worst_links(fec: dict | None) -> list[str]:
     lines = [
         "",
         "  WORST LINKS (by uncorrected FEC errors)",
-        f"    {'link':<34} {'uncorr/s':>9} {'crc/s':>8} {'uncorr total':>13} {'retrains':>9}  ERR_STAT",
+        f"    {'link':<44} {'uncorr/s':>9} {'crc/s':>8} {'uncorr total':>13} {'retrains':>9}  ERR_STAT",
     ]
     for w in worst:
         lines.append(
-            f"    {w.get('link', ''):<34} {rate(w.get('uncorr_per_s')):>9} {rate(w.get('crc_per_s')):>8} "
+            f"    {w.get('link', ''):<44} {rate(w.get('uncorr_per_s')):>9} {rate(w.get('crc_per_s')):>8} "
             f"{w.get('uncorr_total') or 0:>13,} {w.get('retrains') or 0:>9}  0x{w.get('err_stat') or 0:x}"
         )
     return lines

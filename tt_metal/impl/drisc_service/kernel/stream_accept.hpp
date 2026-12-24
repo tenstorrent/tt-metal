@@ -34,65 +34,40 @@ __attribute__((noinline, optimize("Os"))) void finish_pipe_stream(StreamState& s
 FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart) {
     const uint32_t s_noc = (noc_index == 0) ? 0u : t.stream_noc;
-    volatile uint32_t* const cb = noc_cmd_buf_base(s_noc, write_reg_cmd_buf);
-    if (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY) {
+    if (!noc_cmd_buf_ready(s_noc, write_reg_cmd_buf)) {
         return false;
     }
     const uint32_t rbytes = t.scatter_blk_bytes;
     const uint32_t count = t.stream_fan;
     const uint32_t cur_rows = t.krow_rows;
-    if (rbytes != last_pwrite_len[s_noc]) {
-        cb[cmd_buf_reg(NOC_AT_LEN_BE)] = rbytes;
-        last_pwrite_len[s_noc] = rbytes;
-    }
     const uint32_t row_stride = (cur_rows > 1u) ? (count * rbytes) : 0u;
     uint32_t src_k = t.l1_addr;
     const uint32_t dst_base = static_cast<uint32_t>(t.dst.local_addr);
-    uint32_t posted_issued = noc_posted_writes_num_issued[s_noc];
     const uint16_t* const xys = krow_scatter_xy[trid] + t.stream_recv;
+    // Each packet writes only the registers that change; rewriting them all slows KRowMajor.
+    NOC_CMD_BUF_WRITE_REG(s_noc, write_reg_cmd_buf, NOC_AT_LEN_BE, rbytes);
     for (uint32_t k = 0u; k < count; ++k) {
-        if (k != 0u) {
-            while (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
-        }
-        cb[cmd_buf_reg(NOC_RET_ADDR_COORDINATE)] = xys[k];
         uint32_t src = src_k;
         uint32_t dst = dst_base;
         for (uint32_t j = 0u; j < cur_rows; ++j) {
-            if (j != 0u) {
-                while (cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
+            if (j == 0u) {
+                noc_posted_write_packet<CQ_NOC_WAIT, CQ_NOC_SNDl>(src, xys[k], dst, rbytes, s_noc);
+            } else {
+                noc_posted_write_packet<CQ_NOC_WAIT, CQ_NOC_SnDl>(src, xys[k], dst, rbytes, s_noc);
             }
-            cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = src;
-            cb[cmd_buf_reg(NOC_RET_ADDR_LO)] = dst;
-            cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
-            ++posted_issued;
             src += row_stride;
             dst += rbytes;
         }
         src_k += rbytes;
     }
-    noc_posted_writes_num_issued[s_noc] = posted_issued;
+    const uint32_t posted_issued = noc_posted_writes_num_issued[s_noc];
     t.posted_sent_target = posted_issued;
     if (t.stream_blocks != 0u) {
-        volatile uint32_t* const at_cb = noc_cmd_buf_base(s_noc, write_at_cmd_buf);
         uint32_t sent_addr = t.stream_sent_l1_addr;
-        while (at_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
-        at_cb[cmd_buf_reg(NOC_AT_LEN_BE)] = NOC_AT_INS(NOC_AT_INS_INCR_GET) | NOC_AT_WRAP(31) |
-                                            NOC_AT_IND_32((sent_addr >> 2) & 0x3) | NOC_AT_IND_32_SRC(0);
-        if (t.stream_blocks != last_sent_delta[s_noc]) {
-            at_cb[cmd_buf_reg(NOC_AT_DATA)] = t.stream_blocks;
-            last_sent_delta[s_noc] = t.stream_blocks;
-        }
         for (uint32_t m = 0u; m < count; ++m) {
-            if (m != 0u) {
-                while (at_cb[cmd_buf_reg(NOC_CMD_CTRL)] != NOC_CTRL_STATUS_READY);
-            }
-            at_cb[cmd_buf_reg(NOC_TARG_ADDR_LO)] = sent_addr;
-            at_cb[cmd_buf_reg(NOC_TARG_ADDR_COORDINATE)] = xys[m];
-            at_cb[cmd_buf_reg(NOC_CMD_CTRL)] = NOC_CTRL_SEND_REQ;
+            noc_inc_sent_credit(xys[m], sent_addr, t.stream_blocks, s_noc);
             sent_addr += credit_slot_bytes;
         }
-        noc_nonposted_atomics_acked[s_noc] += count;
-        last_sent_addr[s_noc] = ~0u;
     }
     if (wait_posted_depart) {
         if constexpr (noc_index == 0) {
@@ -644,14 +619,14 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
 __attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(
     Transaction& t, TransactionRing& txn_ring) {
     if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
-        if (noc_try_posted_write_packet_niu<1>(t.l1_addr, t.dst, t.payload_bytes) == 0) {
+        if (noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes, 1) == 0) {
             return false;
         }
     } else {
         while (txn_ring.write_issued_bytes() < t.payload_bytes) {
             const uint32_t done = txn_ring.write_issued_bytes();
             const uint32_t n =
-                noc_try_posted_write_packet_niu<1>(t.l1_addr + done, t.dst.at_offset(done), t.payload_bytes - done);
+                noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), t.payload_bytes - done, 1);
             if (n == 0) {
                 break;
             }
@@ -663,7 +638,7 @@ __attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(
     }
     t.posted_sent_target = noc_posted_writes_num_issued[1];
     if (t.stream_blocks != 0u) {
-        noc_inc_sent_credit_niu<1>(static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks);
+        noc_inc_sent_credit(static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 1);
     }
     txn_ring.mark_write_issued();
     return true;

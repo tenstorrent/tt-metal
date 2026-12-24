@@ -8,7 +8,7 @@ Pipeline (HF names in parentheses), all per image token unless noted:
     non-causal SDPA within each image -> proj (+bias) -> residual -> RMSNorm -> clamped SwiGLU
     (gate/up/down with bias, limit 10) -> residual] -> post_layernorm (RMSNorm) -> downsample
     (Conv2d 2x2 stride 2 over each 2x2 merge block == matmul over 4 consecutive rows) -> merger
-    (proj -> LayerNorm -> GELU -> clamped SwiGLU 10240 -> down) -> [N/4, 4096].
+    (proj -> LayerNorm -> GELU -> clamped SwiGLU 10240 -> down) -> [N/4, out_hidden_size] (4096 in GLM-5.3-Flash).
 
 Token order: the HF image processor emits patches block-major over 2x2 merge blocks, so a merge group
 is 4 consecutive rows and the RoPE position ids follow the same order (``vision_position_ids``).
@@ -18,7 +18,7 @@ with std ~3; on smooth images the fp32 HF model itself is chaotic under 1e-3 pix
 rounding the *pixels* to bf16 costs 1e-3 of PCC on textured images). Hence: pixel patches and all
 activations in fp32 (``act_dtype``; matmul outputs, norms, rope and the SwiGLU products), only the
 flash SDPA runs on bf16 q/k/v (the kernel accepts nothing else; a 1024-key chunk makes a 448x448
-image a single softmax pass). Weights are bf16 by default (1.13 GB, the design's budget) with
+image a single softmax pass). Weights are bf16 by default (1.13 GB at out_hidden_size 4096, the design's budget) with
 bfp8_b optional (-0.002..0.004 PCC). ``act_dtype=bfloat16`` is the all-bf16 variant (same accuracy
 as HF run in bf16). Weights are uploaded once; no torch inside ``forward``.
 
@@ -148,6 +148,53 @@ def load_vision_weights(snapshot: Path | None = None, headers=None) -> dict[str,
             t = dequantize_weight_tensor(t, raw[k.replace(".weight", ".weight_scale_inv")], FP8_BLOCK)
         out[name] = t
     return out
+
+
+def synthetic_vision_weights(cfg: GLM53VisionConfig, seed: int = 0) -> dict[str, torch.Tensor]:
+    """Seeded bf16 tower weights named as ``load_vision_weights`` returns them, shaped by ``cfg``: N(0, 0.02),
+    norm weights 1 + N(0, 0.02)."""
+    h, i, o, p = cfg.hidden_size, cfg.intermediate_size, cfg.out_hidden_size, cfg.projection_intermediate_size
+    m = cfg.spatial_merge_size
+    shapes = {
+        "patch_embed.proj.weight": (h, cfg.in_channels, cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+        "patch_embed.proj.bias": (h,),
+    }
+    block = {
+        "norm1.weight": (h,),
+        "norm2.weight": (h,),
+        "attn.qkv.weight": (3 * h, h),
+        "attn.qkv.bias": (3 * h,),
+        "attn.q_norm.weight": (cfg.head_dim,),
+        "attn.k_norm.weight": (cfg.head_dim,),
+        "attn.proj.weight": (h, h),
+        "attn.proj.bias": (h,),
+        "mlp.gate_proj.weight": (i, h),
+        "mlp.gate_proj.bias": (i,),
+        "mlp.up_proj.weight": (i, h),
+        "mlp.up_proj.bias": (i,),
+        "mlp.down_proj.weight": (h, i),
+        "mlp.down_proj.bias": (h,),
+    }
+    for b in range(cfg.depth):
+        shapes |= {f"blocks.{b}.{k}": s for k, s in block.items()}
+    shapes |= {
+        "post_layernorm.weight": (h,),
+        "downsample.weight": (o, h, m, m),
+        "downsample.bias": (o,),
+        "merger.proj.weight": (o, o),
+        "merger.post_projection_norm.weight": (o,),
+        "merger.post_projection_norm.bias": (o,),
+        "merger.gate_proj.weight": (p, o),
+        "merger.up_proj.weight": (p, o),
+        "merger.down_proj.weight": (o, p),
+    }
+    g = torch.Generator().manual_seed(seed)
+
+    def init(name, shape):
+        t = 0.02 * torch.randn(shape, generator=g)
+        return (t + 1 if "norm" in name and name.endswith(".weight") else t).to(torch.bfloat16)
+
+    return {k: init(k, s) for k, s in shapes.items()}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -559,7 +606,7 @@ class TtVisionTower(LightweightModule):
         # downsample: Conv2d(hidden -> out, 2x2, stride 2) over a [2, 2, hidden] merge block whose 4
         # patches are consecutive rows (i, j) -> row 2i + j, so W[o, c, i, j] -> W2d[o, (2i + j) * hidden + c]
         ds = w["downsample.weight"].float().permute(0, 2, 3, 1).reshape(cfg.out_hidden_size, cfg.merged_dim)
-        self.w_down = _upload(device, ds.t(), weight_dtype)  # [4096, 4096]
+        self.w_down = _upload(device, ds.t(), weight_dtype)  # [merged_dim, out_hidden_size]
         self.b_down = _bias(device, w["downsample.bias"], act_dtype)
         self.w_mproj = _upload(device, w["merger.proj.weight"].t().float(), weight_dtype)
         self.ln_w = _row(device, w["merger.post_projection_norm.weight"], act_dtype)
@@ -654,8 +701,8 @@ class TtVisionTower(LightweightModule):
         return self.merge(x)
 
     def image_embeddings(self, inputs: VisionInputs, out: ttnn.Tensor) -> list[torch.Tensor]:
-        """Host boundary: split the padded device output into per-image ``[256, 4096]`` tensors (chip 0's on a mesh:
-        every chip runs the same inputs)."""
+        """Host boundary: split the padded device output into per-image ``[tokens, out_hidden_size]`` tensors (chip 0's
+        on a mesh: every chip runs the same inputs)."""
         t = first_shard_to_torch(out).reshape(-1, self.cfg.out_hidden_size)[: inputs.num_tokens]
         return list(torch.split(t, inputs.split_sizes))
 
@@ -668,6 +715,7 @@ __all__ = [
     "VisionInputs",
     "first_shard_to_torch",
     "load_vision_weights",
+    "synthetic_vision_weights",
     "vision_position_ids",
     "vision_rope_cos_sin",
     "vision_seq_lens",

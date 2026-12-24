@@ -35,6 +35,10 @@ class SysmemBuffer;
 #endif
 }  // namespace tt::umd
 
+namespace tt::tt_metal {
+class IDevice;
+}  // namespace tt::tt_metal
+
 namespace tt::tt_metal::internal::drisc_service {
 
 // Most clients one seat serves at once.
@@ -152,7 +156,8 @@ DeviceCommand bank_copy_command(
 // Runs `count` bank_copy_command()s listed in `seat`'s bank.
 DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint32_t count);
 
-tt::umd::Cluster& metal_umd_cluster();
+// The UMD cluster of `device`'s own metal context.
+tt::umd::Cluster& umd_cluster(const IDevice& device);
 
 // One client's attachment to the service on one seat, made by a Client. Attaching launches the kernel when none runs;
 // destruction detaches. If the process dies first, the KMD detaches on its behalf and the OS drops its seat lock. Not
@@ -258,7 +263,7 @@ public:
         std::vector<uint32_t> banks,
         IssuePath issue_path = IssuePath::Window,
         MpfeWeights mpfe_weights = {},
-        std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)> device_page = {});
+        const std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)>& device_page = {});
     ~Client();
 
     Client(const Client&) = delete;

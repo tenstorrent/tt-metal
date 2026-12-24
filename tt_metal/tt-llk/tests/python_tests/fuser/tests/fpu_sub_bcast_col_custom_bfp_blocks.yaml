@@ -1,0 +1,34 @@
+# Block float source A across longer unpack blocks: four Bfp8_b tiles per unpack call, for each
+# tile shape the operation supports, so every source A tile past the second is read from its own
+# L1 address too.
+
+supported_archs: ["wormhole", "blackhole"]
+
+operands:
+  - name: "a"
+    tile_dims: all
+    dims: [64, 128]
+    format: "Bfp8_b"
+  - name: "b"
+    tile_dims: all
+    dims: [64, 128]
+    format: "Float16_b"
+  - name: "out"
+    tile_dims: all
+    dims: [64, 128]
+    format: "Float16_b"
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_tiles: [1, 4]
+        in0: "a"
+        in1: "b"
+        operation: "SubBcastColCustom"
+        unpacker: "SubBcastColCustomUnpacker"
+        broadcast_type: "COL"
+        math_fidelity: "LoFi"
+    pack:
+      - output: "out"
+        block_tiles: [1, 4]
+        packer: "Packer"

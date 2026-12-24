@@ -44,8 +44,7 @@ void load_command(uint32_t slot) {
     carve.off = 0;
     const abi::CommandKind kind = abi::command_kind(carve.cmd);
     if (kind == abi::CMD_STREAM) {
-        load_stream_desc(
-            streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr), static_cast<uint32_t>(carve.cmd.dst_addr));
+        load_stream_desc(streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr));
         carve.state = CARVE_STREAM_NEXT;
     } else if (kind != abi::CMD_BATCH) {
         carve.state = CARVE_SINGLE;
@@ -368,11 +367,19 @@ __attribute__((noinline, optimize("Os"))) bool issue_noc0_write(
     return true;
 }
 
-// Issues writes for reading transactions in ring order up to the first whose read has not landed, then publishes the
-// done_count of each client in done_changed (what a done_count guarantees: abi::ControlPage). A detaching client's NoC
+// Publishes the done_count of each client in done_changed (what a done_count guarantees: abi::ControlPage), then issues
+// writes for reading transactions in ring order up to the first whose read has not landed. A detaching client's NoC
 // writes are dropped: its host memory may already be unpinned.
 FORCE_INLINE void issue_writes(
     TransactionRing& txn_ring, const BounceArena& bounce_arena, DmaInFlight& dma, uint32_t done_changed) {
+    // Before the data writes: after them, a publish would wait for their packets to leave write_cmd_buf.
+    for (uint32_t s = 0; done_changed != 0; s++, done_changed >>= 1) {
+        const Client& client = clients[s];
+        if ((done_changed & 1) == 0 || client.state != SLOT_ATTACHED) {
+            continue;
+        }
+        publish_control_page(client);
+    }
     uint32_t hw_dma_reads = ~0u;
     bool krow_issued = false;
     while (txn_ring.has_reading()) {
@@ -442,14 +449,14 @@ FORCE_INLINE void issue_writes(
                 }
             }
             if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
-                const uint32_t n = noc_try_posted_write_packet_niu<0>(t.l1_addr, t.dst, t.payload_bytes);
+                const uint32_t n = noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes, 0);
                 if (n == 0) {
                     break;
                 }
                 t.posted_sent_target = noc_posted_writes_num_issued[0];
                 if (t.stream_blocks != 0u) {
-                    noc_inc_sent_credit_niu<0>(
-                        static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks);
+                    noc_inc_sent_credit(
+                        static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 0);
                 }
                 txn_ring.mark_write_issued();
                 continue;
@@ -458,7 +465,7 @@ FORCE_INLINE void issue_writes(
             uint32_t done = txn_ring.write_issued_bytes();
             while (done < total_len) {
                 const uint32_t n =
-                    noc_try_posted_write_packet_niu<0>(t.l1_addr + done, t.dst.at_offset(done), total_len - done);
+                    noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), total_len - done, 0);
                 if (n == 0) {
                     break;
                 }
@@ -470,8 +477,8 @@ FORCE_INLINE void issue_writes(
             }
             t.posted_sent_target = noc_posted_writes_num_issued[0];
             if (t.stream_blocks != 0u) {
-                noc_inc_sent_credit_niu<0>(
-                    static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks);
+                noc_inc_sent_credit(
+                    static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 0);
             }
             txn_ring.mark_write_issued();
             continue;
@@ -505,13 +512,6 @@ FORCE_INLINE void issue_writes(
             break;
         }
         txn_ring.mark_write_issued();
-    }
-    for (uint32_t s = 0; done_changed != 0; s++, done_changed >>= 1) {
-        const Client& client = clients[s];
-        if ((done_changed & 1) == 0 || client.state != SLOT_ATTACHED) {
-            continue;
-        }
-        publish_control_page(client);
     }
 }
 

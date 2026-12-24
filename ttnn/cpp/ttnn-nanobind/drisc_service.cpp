@@ -19,6 +19,7 @@
 #include <nanobind/stl/vector.h>
 
 #include <internal/drisc_service/client.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace ttnn::drisc_service {
 
@@ -38,6 +39,7 @@ void py_module(nb::module_& mod) {
         A client of the DRISC service whose seats Tensix cores drive, detached when destroyed.
 
         Args:
+            mesh_device (ttnn.MeshDevice): the mesh that owns the chip.
             chip_id (int): the chip.
             banks (list[int]): the DRAM banks; the client takes both seats of each.
             control_page (Callable[[int, int], tuple[int, int, int]]): gives a (bank, noc) seat's control page in
@@ -47,6 +49,7 @@ void py_module(nb::module_& mod) {
         .def(
             "__init__",
             [](ds::Client* self,
+               const tt::tt_metal::distributed::MeshDevice& mesh_device,
                uint32_t chip_id,
                const std::vector<uint32_t>& banks,
                const std::function<std::tuple<uint64_t, uint32_t, uint32_t>(uint32_t, uint32_t)>& control_page,
@@ -55,7 +58,7 @@ void py_module(nb::module_& mod) {
                     throw nb::value_error("noc0_write_vcs takes one VC per bank");
                 }
                 new (self) ds::Client(
-                    ds::metal_umd_cluster(),
+                    ds::umd_cluster(mesh_device),
                     static_cast<tt::ChipId>(chip_id),
                     banks,
                     ds::IssuePath::Shared,
@@ -70,6 +73,7 @@ void py_module(nb::module_& mod) {
                         return page;
                     });
             },
+            nb::arg("mesh_device"),
             nb::arg("chip_id"),
             nb::arg("banks"),
             nb::arg("control_page"),

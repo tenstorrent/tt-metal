@@ -146,3 +146,24 @@ def test_fill_non_default_tile_height_sharded_keeps_neighbors(device, tile_shape
     assert torch.equal(ttnn.to_torch(out), torch.full(shape, 7.0, dtype=tdt))
     for g, tg in guards:
         assert torch.equal(ttnn.to_torch(tg), g), "a neighboring tensor was overwritten"
+
+
+# full_like on a TILE tensor runs fill; on ROW_MAJOR it builds the tensor on the host.
+@pytest.mark.parametrize(
+    "op, layout",
+    [(ttnn.fill, ttnn.TILE_LAYOUT), (ttnn.fill, ttnn.ROW_MAJOR_LAYOUT), (ttnn.full_like, ttnn.TILE_LAYOUT)],
+    ids=["fill-tile", "fill-row_major", "full_like-tile"],
+)
+@pytest.mark.parametrize(
+    "fill_value, expected",
+    [(0.1, 0.10009765625), (0.3, 0.30078125), (1 / 3, 0.333984375)],
+    ids=["0.1", "0.3", "1/3"],
+)
+def test_fill_bfloat16_rounds_value(device, op, layout, fill_value, expected):
+    # The value is rounded to nearest bfloat16, as torch and ttnn.full do, not truncated.
+    shape = (1, 1, 32, 32)
+    x = ttnn.from_torch(torch.zeros(shape, dtype=torch.bfloat16), layout=layout, device=device)
+
+    out = ttnn.to_torch(op(x, fill_value))
+
+    assert torch.equal(out, torch.full(shape, expected, dtype=torch.bfloat16))

@@ -228,16 +228,10 @@ Tensor normalize_hw(const Tensor& y, const std::optional<MemoryConfig>& output_m
 // Ref: https://pytorch.org/docs/stable/generated/torch.clamp.html#torch.clamp
 Tensor clip(
     const Tensor& input_a,
-    std::optional<float> min,
-    std::optional<float> max,
+    std::optional<std::variant<float, std::int32_t>> min,
+    std::optional<std::variant<float, std::int32_t>> max,
     const std::optional<MemoryConfig>& output_mem_config) {
-    // Convert float optionals to variant optionals
-    std::optional<std::variant<float, std::int32_t>> min_variant =
-        min ? std::make_optional<std::variant<float, std::int32_t>>(std::in_place_type<float>, *min) : std::nullopt;
-    std::optional<std::variant<float, std::int32_t>> max_variant =
-        max ? std::make_optional<std::variant<float, std::int32_t>>(std::in_place_type<float>, *max) : std::nullopt;
-
-    return clamp(input_a, min_variant, max_variant, output_mem_config);
+    return clamp(input_a, min, max, output_mem_config);
 }
 
 Tensor clip(
@@ -260,25 +254,27 @@ Tensor clamp(
         "Either 'min' value or 'max' value can be None. Please provide at least one value");
     Tensor a = input_a;
 
-    // Check if we have any int32_t scalars (both will be int32_t or null)
-    bool has_int32_scalar = (min.has_value() && std::holds_alternative<std::int32_t>(min.value())) ||
-                            (max.has_value() && std::holds_alternative<std::int32_t>(max.value()));
+    // The int32 path needs an int32 input and every given bound an int32; anything else runs in float.
+    const auto is_int32 = [](const auto& v) { return !v.has_value() || std::holds_alternative<std::int32_t>(*v); };
+    const bool int32_scalars = input_a.dtype() == DataType::INT32 && is_int32(min) && is_int32(max);
 
     // Convert input tensor to float32 only if input is INT32 and scalars are float (not int32)
-    if (input_a.dtype() == DataType::INT32 && !has_int32_scalar) {
+    if (input_a.dtype() == DataType::INT32 && !int32_scalars) {
         a = ttnn::typecast(a, DataType::FLOAT32, output_mem_config);
     }
 
-    if (has_int32_scalar) {
-        // All scalars are int32_t (or null)
-        std::int32_t min_val = min.has_value() ? std::get<std::int32_t>(min.value()) : -16775716;
+    if (int32_scalars) {
+        // A missing bound is the end of the int32 range.
+        std::int32_t min_val =
+            min.has_value() ? std::get<std::int32_t>(*min) : std::numeric_limits<std::int32_t>::min();
         std::int32_t max_val =
-            max.has_value() ? std::get<std::int32_t>(max.value())
-                            : 16775716;  // max_val and min_val will be updated once unary infra supports int32 scalar.
+            max.has_value() ? std::get<std::int32_t>(*max) : std::numeric_limits<std::int32_t>::max();
         return ttnn::clamp_tss(a, min_val, max_val, output_mem_config, output_tensor);
-    }  // All scalars are float (or null)
-    float min_val = min.has_value() ? std::get<float>(min.value()) : std::numeric_limits<float>::lowest();
-    float max_val = max.has_value() ? std::get<float>(max.value()) : std::numeric_limits<float>::max();
+    }
+    // A missing bound is an infinity, so +-inf inputs pass through as torch.clamp leaves them.
+    const auto as_float = [](const auto& v) { return std::visit([](auto x) { return static_cast<float>(x); }, *v); };
+    float min_val = min.has_value() ? as_float(min) : -std::numeric_limits<float>::infinity();
+    float max_val = max.has_value() ? as_float(max) : std::numeric_limits<float>::infinity();
     return ttnn::clamp_tss(a, min_val, max_val, output_mem_config, output_tensor);
 }
 

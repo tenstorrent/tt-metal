@@ -444,11 +444,11 @@ OpConfig::OpConfig(
     }
 }
 
-// ADD/SUB/RSUB only reach the SFPU when the caller asked for the accurate path
-// (fast_and_approximate_mode = false), so the bf16 narrowing is always RNE, matching what
+// With 16-bit operands, ADD/SUB/RSUB only reach the SFPU when the caller asked for the accurate
+// path (fast_and_approximate_mode = false), so the bf16 narrowing is always RNE, matching what
 // mul_binary_tile/div_binary_tile do. The LLK guards this on !is_fp32_dest_acc_en, and
-// binary_ng always enables fp32 dest accumulation for FLOAT32 operands, so the fp32 route
-// that already used the SFPU is unaffected.
+// binary_ng always enables fp32 dest accumulation for FLOAT32 operands, so the routes with a
+// FLOAT32 operand are unaffected.
 constexpr auto kRneDstRoundingMode = "ckernel::DstRoundingMode::NearestEven";
 
 const char* where_data_format(DataType dtype, bool fp32_dest_acc_en) {

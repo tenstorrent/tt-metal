@@ -145,6 +145,13 @@ class MoE(AbstractModuleBase):
         self.n_limited_groups = config.n_limited_groups
         self.score_func = config.score_func
         self.route_scale = config.route_scale
+        self.expert_activation = str(getattr(config, "routed_expert_activation", "silu")).lower()
+        if self.expert_activation not in ("silu", "swigluoai"):
+            raise ValueError(
+                f"routed_expert_activation={self.expert_activation!r} is not supported: use 'silu' or 'swigluoai'."
+            )
+        self.swiglu_alpha = float(getattr(config, "swiglu_alpha", 1.702))
+        self.swiglu_limit = float(getattr(config, "swiglu_limit", 7.0))
 
         # Router gate
         self.gate = LinearLayer(config.dim, config.n_routed_experts, has_bias=False)
@@ -197,6 +204,11 @@ class MoE(AbstractModuleBase):
                 self.w_down.append(down)
             self.experts = ModuleList([])
         else:
+            if self.expert_activation != "silu":
+                raise ValueError(
+                    f"routed_expert_activation={self.expert_activation!r} needs moe_type 'sparse_ep': the dense "
+                    "experts run SiLU only."
+                )
             self.w_gate = []
             self.w_up = []
             self.w_down = []

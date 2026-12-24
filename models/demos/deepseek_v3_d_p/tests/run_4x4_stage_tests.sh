@@ -15,7 +15,7 @@
 #   models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh [--half top|bottom] [-- <extra pytest args>]
 #   models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh -- path/to/test_x.py -k "4x4 and foo"
 #
-# With no test paths after --, runs the MoE-stack suite below (plus any options given).
+# With no test paths after --, runs the RMSNorm and dense FFN suite below (plus any options given).
 set -euo pipefail
 
 HALF=top
@@ -72,12 +72,8 @@ if $has_paths; then
   if [[ -n "$user_k" ]]; then set -- "$@" -k "$user_k"; fi
 else
   set -- "$@" \
-    "$T/op_unit_tests/test_ttnn_dispatch_combine.py::test_ttnn_dispatch_combine" \
-    "$T/op_unit_tests/test_combine_fabric2d.py::test_combine_fabric2d" \
     "$T/pcc/test_rmsnorm.py" \
-    "$T/pcc/test_shared_expert.py::test_shared_expert_pcc" \
     "$T/pcc/test_ffn.py::test_ffn_pcc" \
-    "$T/pcc/test_moe_gate_prefill2d.py::test_forward_pass" \
     -k "4x4 and not ($RING_RING_ROWS)${user_k:+ and ($user_k)}"
 fi
 

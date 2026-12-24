@@ -34,6 +34,10 @@ namespace tt::tt_metal::internal {
 class ServiceCoreManager;
 }  // namespace tt::tt_metal::internal
 
+namespace tt::tt_metal::experimental::blaze {
+class NamedArgNamespaceCache;
+}  // namespace tt::tt_metal::experimental::blaze
+
 namespace tt::tt_metal {
 struct ProfilerStateManager;
 
@@ -157,6 +161,7 @@ public:
     std::unique_ptr<NOCDebugState>& noc_debug_state() { return noc_debug_state_; }
 
     BuildEnvManager& build_env_manager() { return *build_env_manager_; }
+    experimental::blaze::NamedArgNamespaceCache& named_arg_namespace_cache() { return *named_arg_namespace_cache_; }
 
     void initialize_device_manager(
         const std::vector<ChipId>& device_ids,
@@ -288,6 +293,8 @@ private:
     // Declared before the other components so it is destroyed after them: their teardown may still read build envs.
     // Not reset by teardown(); build envs persist across re-initialization of this context.
     std::unique_ptr<BuildEnvManager> build_env_manager_;
+    // Not reset by teardown() either: the maps do not depend on device state.
+    std::unique_ptr<experimental::blaze::NamedArgNamespaceCache> named_arg_namespace_cache_;
 
     std::unique_ptr<internal::ServiceCoreManager> service_core_manager_;
     std::unique_ptr<dispatch_core_manager> dispatch_core_manager_;

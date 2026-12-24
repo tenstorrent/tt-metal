@@ -419,7 +419,7 @@ void launch(Device& device, const Seat& seat, abi::L1CommandBlock block) {
 // receivers would, checking every block before returning its credits.
 class StreamPipe {
 public:
-    static constexpr uint64_t l1_base = MEM_L1_SIZE / 2;
+    static constexpr uint64_t l1_base = MEM_L1_SIZE / 4;
     static constexpr uint64_t page_addr = l1_base;  // control page, on receiver 0
     static constexpr uint64_t sent_addr = l1_base + abi::CONTROL_PAGE_SIZE;
     static constexpr uint64_t ring_addr = sent_addr + abi::CONTROL_PAGE_SIZE;
@@ -1162,27 +1162,15 @@ TEST_F(DriscService, RejectsBadArguments) {
     EXPECT_THROW(client.emplace(device().umd, chip_id, std::vector<uint32_t>{0, device().num_banks()}), std::exception);
     EXPECT_THROW(
         client.emplace(
-            device().umd,
-            chip_id,
-            std::vector<uint32_t>{0},
-            IssuePath::Window,
-            MpfeWeights{max_mpfe_weight + 1, 0, 0}),
+            device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{max_mpfe_weight + 1, 0, 0}),
         std::exception);
     EXPECT_THROW(
         client.emplace(
-            device().umd,
-            chip_id,
-            std::vector<uint32_t>{0},
-            IssuePath::Window,
-            MpfeWeights{0, max_mpfe_weight + 1, 0}),
+            device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{0, max_mpfe_weight + 1, 0}),
         std::exception);
     EXPECT_THROW(
         client.emplace(
-            device().umd,
-            chip_id,
-            std::vector<uint32_t>{0},
-            IssuePath::Window,
-            MpfeWeights{0, 0, max_mpfe_weight + 1}),
+            device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{0, 0, max_mpfe_weight + 1}),
         std::exception);
     EXPECT_FALSE(client.has_value());
     EXPECT_EQ(states(), before) << "a refused client changed a seat's state";
@@ -1732,8 +1720,8 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     // {3, 2, 4} on those two banks. The earliest client that set a weight owns the seat's weights; a {0, 0, 0} client
     // never does.
     const uint32_t mirrored_bank = last_bank();
-    const std::vector<uint32_t> second_banks = (mirrored_bank != 0) ? std::vector<uint32_t>{0, mirrored_bank}
-                                                                    : std::vector<uint32_t>{0};
+    const std::vector<uint32_t> second_banks =
+        (mirrored_bank != 0) ? std::vector<uint32_t>{0, mirrored_bank} : std::vector<uint32_t>{0};
     std::optional<Client> unweighted;
     unweighted.emplace(device().umd, chip_id, second_banks, IssuePath::Window, MpfeWeights{0, 0, 0});
     std::optional<Client> first;
@@ -1854,11 +1842,14 @@ TEST_F(DriscService, StreamsReachEveryReceiver) {
         uint32_t ring_bytes;
         std::array<StreamPipe::Stream, 2> streams;
     };
-    const std::array<Case, 6> cases = {{
+    const std::array<Case, 7> cases = {{
         {"contig", 20 * 1024 + 64, {{{Layout::contig, 4096, 40}, {Layout::contig, 6144, 20}}}},
         {"contig, block split into chunks",
          100 * 1024,
          {{{Layout::contig, 40 * 1024, 7}, {Layout::contig, 48 * 1024, 5}}}},
+        {"contig, largest block",
+         abi::STREAM_MAX_BLOCK_BYTES,
+         {{{Layout::contig, abi::STREAM_MAX_BLOCK_BYTES, 1}, {Layout::contig, 512 * 1024, 1}}}},
         {"streaming", 20 * 1024 + 64, {{{Layout::streaming, 4096, 40}, {Layout::streaming, 6144, 20}}}},
         {"row-major", 20 * 1024 + 64, {{{Layout::krow, 4096, 40, 1024}, {Layout::krow, 6144, 20, 512}}}},
         {"row-major, row split across chunks",
@@ -1997,6 +1988,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
         uint32_t receivers;
         abi::StreamDesc desc;
         abi::StreamRefusal reason;
+        uint32_t ring = ring_bytes;
     };
     const std::vector<Case> cases = {
         {"no flags", 1, with([](abi::StreamDesc& d) { d.pipe_flags = 0; }), abi::STREAM_REFUSED_FLAGS},
@@ -2010,6 +2002,11 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
          1,
          with([](abi::StreamDesc& d) { d.block_bytes = ring_bytes + 4096; }),
          abi::STREAM_REFUSED_BLOCK_BYTES},
+        {"block above the largest",
+         1,
+         with([](abi::StreamDesc& d) { d.block_bytes = abi::STREAM_MAX_BLOCK_BYTES + 16 * 1024; }),
+         abi::STREAM_REFUSED_BLOCK_BYTES,
+         abi::STREAM_MAX_BLOCK_BYTES + 64 * 1024},
         {"unaligned block",
          1,
          with([](abi::StreamDesc& d) { d.block_bytes = 4096 + 8; }),
@@ -2029,7 +2026,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
             std::optional<Client> client;
             attach(client, {StreamPipe::dram_bank});
             Exerciser copies(device(), *client, 0, 0xBAD + noc);
-            StreamPipe pipe(device(), noc, c.receivers, ring_bytes);
+            StreamPipe pipe(device(), noc, c.receivers, c.ring);
             EXPECT_EQ(pipe.refused(), 0u);
             pipe.issue(c.desc);
             const uint32_t expected = (pipe.slot() << abi::STREAM_REFUSED_SLOT_SHIFT) | c.reason;

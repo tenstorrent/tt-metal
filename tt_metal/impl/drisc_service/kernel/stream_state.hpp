@@ -88,7 +88,7 @@ struct alignas(256) StreamState {
             };
         };
         union {
-            uint16_t blk_off_16[abi::STREAM_MAX_RECV];
+            uint16_t blk_off_16[abi::STREAM_MAX_RECV];  // offset in the current block, in 16 B units
             uint16_t krow_plan_boff_step[2];
         };
         uint8_t next_r;
@@ -98,6 +98,7 @@ struct alignas(256) StreamState {
     } pipe;
 };
 static_assert(sizeof(StreamState) == 256, "StreamState must be power-of-two sized for shift indexing");
+static_assert((abi::STREAM_MAX_BLOCK_BYTES - abi::LOCAL_SIZE_ALIGN) >> 4 <= 0xFFFF, "blk_off_16 must hold any offset");
 
 StreamState streams[abi::MAX_CLIENTS];
 
@@ -182,7 +183,7 @@ __attribute__((noinline, optimize("Os"))) abi::StreamRefusal check_stream_blocks
     const StreamState& st, uint32_t ring_bytes) {
     constexpr uint32_t align_mask = abi::LOCAL_SIZE_ALIGN - 1;
     const uint32_t blk = st.desc.block_bytes;
-    if (blk == 0u || (blk & align_mask) != 0u || blk > ring_bytes) {
+    if (blk == 0u || (blk & align_mask) != 0u || blk > ring_bytes || blk > abi::STREAM_MAX_BLOCK_BYTES) {
         return abi::STREAM_REFUSED_BLOCK_BYTES;
     }
     if (st.desc.total_blocks > abi::STREAM_MAX_BLOCKS) {
@@ -197,8 +198,7 @@ __attribute__((noinline, optimize("Os"))) abi::StreamRefusal check_stream_blocks
     return abi::STREAM_ACCEPTED;
 }
 
-__attribute__((noinline, optimize("Os"))) void load_stream_desc(
-    StreamState& st, uint32_t slot, uint32_t desc_addr, uint32_t init_seq) {
+__attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st, uint32_t slot, uint32_t desc_addr) {
     const volatile abi::StreamDesc* src =
         reinterpret_cast<const volatile abi::StreamDesc*>(desc_addr != 0u ? desc_addr : l1::stream_desc_addr(slot, 0));
     st.desc.dram_src_base = src->dram_src_base;

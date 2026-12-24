@@ -267,7 +267,7 @@ const tt::llrt::RunTimeOptions& runtime_options() {
 
 metal_SocDescriptor soc_descriptor(tt::umd::Cluster& cluster, ChipId chip) {
     const tt::umd::SocDescriptor& soc = cluster.get_soc_descriptor(chip);
-    TT_FATAL(soc.arch == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
+    TT_FATAL(soc.get_arch() == tt::ARCH::BLACKHOLE, "drisc_service: chip {} is not Blackhole", chip);
     std::string dram_metadata_yaml_path =
         get_soc_description_file(tt::ARCH::BLACKHOLE, tt::TargetDevice::Silicon, runtime_options());
     return metal_SocDescriptor(
@@ -805,7 +805,9 @@ DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint
         abi::make_batch_command(abi::NocEndpoint{list_addr, seat.bank_noc_xy_addr}, count));
 }
 
-tt::umd::Cluster& metal_umd_cluster() { return *tt::tt_metal::MetalContext::instance().get_cluster().get_driver(); }
+tt::umd::Cluster& umd_cluster(const IDevice& device) {
+    return *MetalContext::instance(extract_context_id(&device)).get_cluster().get_driver();
+}
 
 Client::Client(
     tt::umd::Cluster& cluster,
@@ -813,7 +815,7 @@ Client::Client(
     std::vector<uint32_t> banks,
     IssuePath issue_path,
     MpfeWeights mpfe_weights,
-    std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)> device_page) :
+    const std::function<std::optional<DeviceControlPage>(uint32_t bank, uint32_t noc)>& device_page) :
     cluster_(&cluster),
     chip_(chip),
     banks_(std::move(banks)),
