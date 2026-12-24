@@ -200,23 +200,23 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
         assert_same_adapter_dir(rep_out, live_out)
 
-        _, fresh_lora, fresh_spec = _build()
+        fresh_model, fresh_lora, fresh_spec = _build()
         load_peft(fresh_lora, fresh_spec, live_out, base_model_name_or_path="base")
         assert_same_tensors(dict(dcp.canonical_parameters(fresh_lora, names=list(saved))), saved)
 
-        # Forward + backward + sync_gradients step on the 2x2 FSDP x TP LoRA model.
+        # Forward + backward + sync_gradients step on the load_peft-restored 2x2 FSDP x TP LoRA model.
         ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
-        logits = lora(
+        logits = fresh_lora(
             ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
             build_causal_mask(SEQ_LEN, device=True),
         )
         loss = ttml.ops.unary.mean(logits)
         loss.backward(False)
-        ttml.sync_gradients(lora.parameters())
-        assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in model.blocks)
+        ttml.sync_gradients(fresh_lora.parameters())
+        assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in fresh_model.blocks)
         device = ttml.autograd.AutoContext.get_instance().get_device()
         composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
-        params = lora.parameters()
+        params = fresh_lora.parameters()
         for layer in layers:
             for name in (layer.a, layer.b):
                 assert params[name].is_grad_initialized(), f"{name}: missing grad"
