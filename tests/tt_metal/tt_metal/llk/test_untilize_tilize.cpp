@@ -1202,7 +1202,7 @@ static void run_quasar_tilize_untilize_test(
     }
     KernelSpec::CompilerOptions::Defines compute_defines;
     if (narrow_row) {
-        compute_defines.emplace("NARROW_ROW", "1");
+        compute_defines.emplace("DST_UNTILIZE_NARROW_ROW", "1");
     }
     KernelSpec compute_spec{
         .unique_id = COMPUTE,

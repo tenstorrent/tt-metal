@@ -157,8 +157,8 @@ constexpr bool _llk_pack_untilize_is_strided_(const TensorShape& tensor_shape)
 /**
  * @brief Initializes the packer for pack untilize.
  *
- * Sets up the cfg registers with tile and tensor shape parameters which inform how TT_OP_PACR_UNTILIZE (32x32 tiles)
- * or TT_OP_PACR_STRIDE (every other tile shape) reads the data, then programs the MOP.
+ * Sets up the cfg registers with tile and tensor shape parameters which inform how TT_OP_PACR_UNTILIZE (full 32x32
+ * tiles) or TT_OP_PACR_STRIDE (every other tile shape, and a narrow row of any tile) reads the data, then programs the MOP.
  *
  * @tparam FULL_CT_DIM: Number of tiles per block in c_dim * number of blocks = full c_dim size of the tensor.
  * @tparam BLOCK_CT_DIM: c_dim of tiles in each block. The block is packed from one Dest section, so its padded rows

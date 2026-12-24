@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 from dataclasses import dataclass
 from typing import List
 
@@ -27,6 +28,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -46,6 +48,7 @@ from helpers.tile_constants import (
 )
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
+from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 
 PACK_UNTILIZE_TILE_SIZES = [
     (32, 32),
@@ -319,6 +322,47 @@ PERF_NARROW_ROW_COMBINATIONS = generate_pack_untilize_combinations(
 )
 
 
+# Sentinel byte the narrow-row result region is filled with before the run; clear_result_buffer's default, which the
+# --bit-exact-runs re-runs also use.
+NARROW_ROW_RESULT_SENTINEL = 0xA5
+# Output rows of guard past the result region. A pack that runs past the narrow output by up to one face row can land
+# there instead of in the result region: with one row of 2x32 tiles the narrow output is two rows, the region four,
+# and the next 4-row group starts at row four.
+NARROW_ROW_GUARD_ROWS = 16
+
+
+class NarrowRowStimuli(StimuliConfig):
+    """StimuliConfig that fills the result region and a guard past it with a sentinel once the inputs are written.
+
+    The result region is sized for full tiles and a narrow row writes only its first part, so everything from the end
+    of the narrow output to the end of the guard must still hold the sentinel after the run.
+    """
+
+    def __init__(self, *args, guard_bytes: int, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.guard_bytes = guard_bytes
+
+    @property
+    def checked_num_bytes(self) -> int:
+        return self.result_buffer_num_bytes + self.guard_bytes
+
+    def write(self, location: str = "0,0"):
+        super().write(location)
+        write_to_device(
+            location,
+            self.buf_res_addr,
+            bytes([NARROW_ROW_RESULT_SENTINEL]) * self.checked_num_bytes,
+        )
+
+    def read_past(self, location: str, num_bytes: int) -> bytes:
+        """L1 bytes from num_bytes into the result region to the end of the guard."""
+        return read_from_device(
+            location,
+            self.buf_res_addr + num_bytes,
+            num_bytes=self.checked_num_bytes - num_bytes,
+        )
+
+
 def narrow_row_golden(untilized, input_dimensions, tile_dimensions):
     """Keep the first face column of every tile in each untilized row."""
     rows, columns = input_dimensions
@@ -380,6 +424,15 @@ def test_pack_untilize_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    stimuli_cls = StimuliConfig
+    if narrow_row:
+        output_row_bytes = formats.output_format.num_bytes_per_tile(
+            full_ct_dim * FACE_C_DIM
+        )
+        stimuli_cls = functools.partial(
+            NarrowRowStimuli, guard_bytes=NARROW_ROW_GUARD_ROWS * output_row_bytes
+        )
+
     test_config_kwargs = {
         "test_name": "sources/quasar/pack_untilize_quasar_test.cpp",
         "formats": formats,
@@ -404,7 +457,7 @@ def test_pack_untilize_quasar(
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
         ],
-        "variant_stimuli": StimuliConfig(
+        "variant_stimuli": stimuli_cls(
             src_A,
             formats.input_format,
             src_B,
@@ -433,8 +486,22 @@ def test_pack_untilize_quasar(
 
     res_from_L1 = configuration.run().result
     if narrow_row:
-        # The result buffer is sized for full tiles; a narrow row writes only its first len(golden) datums.
+        # The result buffer is sized for full tiles; a narrow row writes only its first len(golden) datums,
+        # and the rest of the buffer and the guard past it must keep the sentinel NarrowRowStimuli wrote.
         res_from_L1 = res_from_L1[: len(golden_tensor)]
+        narrow_bytes = formats.output_format.num_bytes_per_tile(len(golden_tensor))
+        past_narrow = configuration.variant_stimuli.read_past(
+            TestConfig.TENSIX_LOCATION, narrow_bytes
+        )
+        overwritten = [
+            offset
+            for offset, byte in enumerate(past_narrow, start=narrow_bytes)
+            if byte != NARROW_ROW_RESULT_SENTINEL
+        ]
+        assert not overwritten, (
+            f"narrow row wrote {len(overwritten)} of the {len(past_narrow)} bytes past its "
+            f"{narrow_bytes}-byte output, first at result byte {overwritten[0]}"
+        )
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
 

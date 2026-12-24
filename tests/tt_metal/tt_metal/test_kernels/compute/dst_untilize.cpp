@@ -10,9 +10,11 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
-// NARROW_ROW packs only the first face column of each tile: FACE_C_DIM datums per tile in each output row.
-#ifndef NARROW_ROW
-#define NARROW_ROW 0
+// DST_UNTILIZE_NARROW_ROW packs only the first face column of each tile: FACE_C_DIM datums per tile in each output row.
+// The define is not called NARROW_ROW because the JIT emits kernel defines ahead of the compute headers, where it
+// would replace the NARROW_ROW template parameter of the Quasar pack untilize LLK.
+#ifndef DST_UNTILIZE_NARROW_ROW
+#define DST_UNTILIZE_NARROW_ROW 0
 #endif
 
 // Helper constexpr function to compute num_blocks_per_col
@@ -37,7 +39,7 @@ void kernel_main() {
     constexpr uint32_t num_blocks_per_col = compute_num_blocks_per_col(per_core_block_tile_cnt);
     constexpr uint32_t block_ct_dim = per_core_block_tile_cnt / num_blocks_per_col;
     constexpr uint32_t full_ct_dim = per_core_block_tile_cnt;
-    constexpr bool narrow_row = NARROW_ROW;
+    constexpr bool narrow_row = DST_UNTILIZE_NARROW_ROW;
     constexpr uint32_t row_num_datums = narrow_row ? FACE_C_DIM : TILE_C_DIM;
 
     compute_kernel_hw_startup(dfb::in, dfb::out);
