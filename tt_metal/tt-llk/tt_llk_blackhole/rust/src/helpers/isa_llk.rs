@@ -579,6 +579,64 @@ impl SfpLoadMacro {
 }
 instruction!(SfpLoadMacro);
 
+/// SFPSETSGN: the sign is `dest`'s own (isa.rs names the other source, `SETSGN_IMM`).
+pub const SETSGN_FROM_DEST: u32 = 0;
+
+/// SFPCAST: a sign-magnitude integer to FP32, rounded to nearest even or stochastically; the absolute value of a
+/// two's complement integer; a two's complement integer to sign-magnitude, or back.
+pub const SFPCAST_SM32_TO_FP32_RNE: u32 = 0;
+pub const SFPCAST_SM32_TO_FP32_RNS: u32 = 1;
+pub const SFPCAST_INT32_ABS: u32 = 2;
+pub const SFPCAST_INT32_SM32: u32 = 3;
+
+// SFPLOADMACRO's configuration ----------------------------------------------------------------------------------------
+//
+// Besides its load, an SFPLOADMACRO schedules up to four instructions, one on each sub-unit of the SFPU (simple, MAD,
+// round, store), as the one of four programmed sequences it names says. A sequence takes its instructions from four
+// instruction templates, and one control word says how the sequences store and how their delays are counted.
+
+/// As the destination LReg of an SFPU instruction (plus the template's index, 0 to 3): the instruction is not
+/// executed, and its word becomes that instruction template.
+pub const MACRO_TEMPLATE0: u32 = 12;
+
+/// SFPCONFIG's destinations for a sequence (plus the sequence's index, 0 to 3) and for the control word.
+pub const SFPCONFIG_DEST_MACRO_SEQ0: u32 = 4;
+pub const SFPCONFIG_DEST_MACRO_CTRL: u32 = 8;
+
+/// What a sequence runs on a sub-unit: nothing, an SFPNOP, an SFPSTORE (the store sub-unit's), or an instruction
+/// template (plus the template's index).
+pub const MACRO_RUN_NOTHING: u32 = 0;
+pub const MACRO_RUN_NOP: u32 = 2;
+pub const MACRO_RUN_STORE: u32 = 3;
+pub const MACRO_RUN_TEMPLATE0: u32 = 4;
+
+/// How the SFPLOADMACRO's LReg enters a scheduled instruction. With neither flag it is the instruction's `src` (the
+/// hardware's VC) and its destination. `MACRO_LREG16` sends the result to LReg 16 instead, a register only a load
+/// macro reaches; on the store sub-unit it makes LReg 16 the one stored. `MACRO_LREG_AS_VB` makes the LReg the
+/// instruction's other operand (the hardware's VB); on the store sub-unit it leaves the stored LReg as the template
+/// has it (LReg 0 for `MACRO_RUN_STORE`).
+pub const MACRO_LREG16: u32 = 0x40;
+pub const MACRO_LREG_AS_VB: u32 = 0x80;
+
+/// A sequence's byte for one sub-unit: what it runs (`MACRO_RUN_*`), the flags above, and `delay` (0 to 7), which
+/// is how long it waits past the cycle after the SFPLOADMACRO, in cycles or in SFPU instructions issued (the
+/// control word says which).
+pub const fn macro_step(run: u32, delay: u32, flags: u32) -> u32 {
+    flags | delay << 3 | run
+}
+
+/// A sequence, from its four sub-units' bytes.
+pub const fn macro_sequence(simple: u32, mad: u32, round: u32, store: u32) -> u32 {
+    simple | mad << 8 | round << 16 | store << 24
+}
+
+/// The control word: the format of the sequences' stores (an `SfpFormat`), the sequences that store in their
+/// SFPLOADMACRO's format instead (a bit each, sequence 0's the lowest), and the sub-units whose delays count SFPU
+/// instructions issued rather than cycles (a bit each, the simple sub-unit's the lowest).
+pub const fn macro_ctrl(store_format: u32, store_as_loaded: u32, count_instructions: u32) -> u32 {
+    store_format | store_as_loaded << 4 | count_instructions << 8
+}
+
 /// SFPLZ: the lane flags stay as they are, or are set where `src` is not zero (`CC_NE0`); `CC_COMP` then inverts
 /// them. `NOSGN` leaves `src`'s sign bit out of the count.
 pub const SFPLZ_CC_NONE: u32 = 0;
