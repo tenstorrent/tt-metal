@@ -499,13 +499,16 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
-# Fast-dispatch GPT-OSS layer, trace-prefetch, chunked-prefill, B=4/paged-KV, and host budget unit tests on Quasar ttsim.
+# Fast-dispatch GPT-OSS layer, MXFP4/8 prefetcher, trace-prefetch, chunked-prefill, B=4/paged-KV, and host budget unit tests on Quasar ttsim.
 # Unsets setup-ttsim's TT_METAL_SLOW_DISPATCH_MODE so TensorPrefetcherManager and Metal Trace capture run.
 - name: "ttnn quasar gpt-oss layer unit tests"
   cmd: >-
     env -u TT_METAL_SLOW_DISPATCH_MODE TT_METAL_DISABLE_FDS=1 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2"
     pytest --timeout 600 -v -n 0
     models/experimental/ops/quasar/tests/gpt_oss_ops/test_prefetch_chunk_sizing.py
+    models/experimental/ops/quasar/tests/gpt_oss_ops/test_mxfp4_expert_shapes.py::test_mxfp4_120b_tp8_with_prefetcher
+    models/experimental/ops/quasar/tests/gpt_oss_ops/test_mxfp4_expert_shapes.py::test_mxfp4_native_nd_shard_cache_skips_relayout
+    models/experimental/ops/quasar/tests/gpt_oss_ops/test_mxfp4_expert_shapes.py::test_mxfp4_sparse_matmul_experts
     models/experimental/ops/quasar/gpt_oss/tests/unit/test_saturn_prefetch_and_budget.py
     models/experimental/ops/quasar/gpt_oss/tests/unit/test_zero_sync_prefetch.py
     models/experimental/ops/quasar/gpt_oss/tests/unit/test_chunked_prefill.py
