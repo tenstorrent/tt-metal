@@ -187,7 +187,7 @@ inline constexpr bool has_required_addrgen_traits_v =
  * | noc_x_end   | Physical x coordinate of the end core                  | uint32_t  | WH: 0-9, BH: 0-16  | True     |
  * | noc_y_end   | Physical y coordinate of the end core                  | uint32_t  | WH: 0-11, BH: 0-11 | True     |
  * | addr        | L1 memory write address local to the destination core. | uint32_t  | 0..1MB             | True     |
- * | noc         | Which NOC to use for the transaction                   | uint8_t   | 0 or 1             | False    |
+ * | noc         | Which NOC to use for the transaction                   | uint8_t   | 0 to NUM_NOCS - 1  | False    |
  */
 // clang-format on
 FORCE_INLINE
@@ -212,7 +212,7 @@ uint64_t get_noc_multicast_addr(
  * | noc_x    | Physical x coordinate of core        | uint32_t  | WH: 0-9, BH: 0-16  | True     |
  * | noc_y    | Physical y coordinate of core        | uint32_t  | WH: 0-11, BH: 0-11 | True     |
  * | addr     | Address in local L1 memory           | uint32_t  | 0..1MB             | True     |
- * | noc      | Which NOC to use for the transaction | uint8_t   | 0 or 1             | False    |
+ * | noc      | Which NOC to use for the transaction | uint8_t   | 0 to NUM_NOCS - 1  | False    |
  */
 // clang-format on
 FORCE_INLINE
@@ -425,7 +425,7 @@ struct InterleavedPow2AddrGenFast {
  * | id                           | Unique id for the bank unit to be read | uint32_t  | Any uint32_t number            | True     |
  * | addrgen                      | Address generator object               | AddrGen   | N/A                            | True     |
  * | offset                       | Custom address offset                  | uint32_t  | 0..1MB                         | False    |
- * | noc                          | Which NOC to use for the transaction   | uint8_t   | 0 or 1                         | False    |
+ * | noc                          | Which NOC to use for the transaction   | uint8_t   | 0 to NUM_NOCS - 1              | False    |
  * | AddrGen (template parameter) | Address generator class                | typename  | Any AddrGen class in this file | True     |
  */
 // clang-format on
@@ -526,7 +526,7 @@ FORCE_INLINE uint64_t get_noc_addr(
  * |--------------------------|-----------------------------------------|-----------|--------------------------------------------------------|----------|
  * | bank_id                  | DRAM/L1 bank id                         | uint32_t  | Refer to relevant yaml in "tt_metal/soc_descriptors"   | True     |
  * | bank_address_offset      | DRAM/L1 bank address offset             | uint32_t  | 0..1MB                                                 | True     |
- * | noc                      | Which NOC to use for the transaction    | uint8_t   | 0 or 1                                                 | False    |
+ * | noc                      | Which NOC to use for the transaction    | uint8_t   | 0 to NUM_NOCS - 1                                      | False    |
  * | DRAM (template argument) | Signifies if address is from DRAM or L1 | bool      | True or False                                          | True     |
  */
 // clang-format on
