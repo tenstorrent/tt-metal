@@ -30,7 +30,7 @@ inline void calculate_sign(const uint /*exponent_size_8*/) {
         sfpi::vFloat res = sfpi::copysgn(sfpi::vFloat(1.0f), v);
         // SFPSETCC is unspecified for -0.0 (VectorUnit.md), so a bare compare can miss it.
         v_if(sfpi::abs(v) == 0.0F) { res = 0.0f; }
-        v_endif;
+        v_endif
         sfpi::dst_reg[0] = res;
         sfpi::dst_reg++;
     }

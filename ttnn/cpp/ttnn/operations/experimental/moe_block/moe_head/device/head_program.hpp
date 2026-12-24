@@ -118,7 +118,7 @@ struct HeadBuffers {
     std::array<tt::tt_metal::Buffer*, kHeadMaxSources> buffers{};
     std::array<uint32_t, kHeadMaxSources> addresses{};
     // row blocks (the head's row blocks k): k, this call's block of its split, its split (chunk_splits)
-    uint32_t row_blocks = 1, block = 0, split = 0;
+    uint32_t row_blocks = 1, active_blocks = 1, block = 0, split = 0;
     // row blocks in one program (merged, k > 1): the call runs every block of its split - x and y hold them
     // all, block l's at l x stride a bank (B) further; the block words' address (kernels/row_block.hpp)
     bool merged = false;
@@ -162,6 +162,8 @@ struct HeadTensorShapes {
     uint32_t slots_rows, slot_words;                            // uint32 ROW_MAJOR [rows, slot_words]
     std::array<std::pair<uint32_t, uint32_t>, 5> plan_outputs;  // uint32 ROW_MAJOR
     uint32_t arena_bytes;
+
+    bool operator==(const HeadTensorShapes&) const = default;
 };
 HeadTensorShapes head_tensor_shapes(const HeadModel& model);
 

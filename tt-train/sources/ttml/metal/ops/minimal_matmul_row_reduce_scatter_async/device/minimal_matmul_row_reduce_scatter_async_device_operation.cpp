@@ -190,21 +190,31 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
         attrs.semaphores.size());
     const ttnn::CoreCoord device_grid = x.device()->compute_with_storage_grid_size();
     const ttnn::CoreRange all_cores({0, 0}, {device_grid.x - 1, device_grid.y - 1});
-    for (const auto& sem : attrs.semaphores) {
-        TT_FATAL(
-            sem.device() == x.device(),
-            "{}: multi_device_global_semaphore must belong to the input's mesh device",
-            kOp);
+    const auto check_semaphore = [&](const ttnn::GlobalSemaphore& sem, const char* name) {
+        TT_FATAL(sem.device() == x.device(), "{}: {} must belong to the input's mesh device", kOp, name);
         TT_FATAL(
             std::get<0>(sem.attribute_values()).contains(all_cores),
-            "multi_device_global_semaphore must be created on the whole compute grid {}",
+            "{}: {} must be created on the whole compute grid {}",
+            kOp,
+            name,
             all_cores.str());
+    };
+    for (const auto& sem : attrs.semaphores) {
+        check_semaphore(sem, "multi_device_global_semaphore");
     }
     // One counter per direction: the same semaphore twice would let one direction's sums satisfy the other's wait.
     TT_FATAL(
         attrs.semaphores[0].address() != attrs.semaphores[1].address(),
         "{}: multi_device_global_semaphore lists the same semaphore twice",
         kOp);
+    if (attrs.barrier_semaphore.has_value()) {
+        const auto& barrier = attrs.barrier_semaphore.value();
+        check_semaphore(barrier, "barrier_semaphore");
+        TT_FATAL(
+            barrier.address() != attrs.semaphores[0].address() && barrier.address() != attrs.semaphores[1].address(),
+            "{}: barrier_semaphore must not be one of multi_device_global_semaphore",
+            kOp);
+    }
     TT_FATAL(attrs.cluster_axis.has_value(), "cluster_axis must be set: it names the ring the rows are scattered over");
     check_programs_cover_their_rings(tensor_args, attrs.cluster_axis.value(), attrs.ring_size);
 }
@@ -212,6 +222,10 @@ void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cach
 void MinimalMatmulRowReduceScatterAsyncDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
     validate_on_program_cache_hit(attrs, tensor_args);
+    TT_FATAL(
+        !attrs.barrier_semaphore.has_value() || attrs.num_directions == 2 || attrs.ring_size == 2,
+        "{}: barrier_semaphore needs both ring directions on a ring of more than 2 devices",
+        kOp);
     const auto& x = tensor_args.input_tensor;
     const auto& w = tensor_args.weight_tensor;
     const auto& buffer = tensor_args.persistent_buffer;
@@ -389,7 +403,8 @@ ttnn::Tensor ttml_minimal_matmul_row_reduce_scatter_async(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config,
     bool transpose_a,
     bool transpose_b,
-    bool bidirectional) {
+    bool bidirectional,
+    const std::optional<ttnn::GlobalSemaphore>& barrier_semaphore) {
     using OperationType =
         ttml::metal::ops::minimal_matmul_row_reduce_scatter_async::MinimalMatmulRowReduceScatterAsyncDeviceOperation;
     // The ring size and the link count below come from the input's mesh and cluster_axis, before validation runs.
@@ -427,7 +442,8 @@ ttnn::Tensor ttml_minimal_matmul_row_reduce_scatter_async(
             .num_directions = num_directions,
             .semaphores = multi_device_global_semaphore,
             .transpose_a = transpose_a,
-            .transpose_b = transpose_b},
+            .transpose_b = transpose_b,
+            .barrier_semaphore = barrier_semaphore},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor, .weight_tensor = weight_tensor, .persistent_buffer = persistent_buffer});
 }

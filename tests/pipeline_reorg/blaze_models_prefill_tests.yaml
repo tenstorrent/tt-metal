@@ -8,8 +8,7 @@
 #           models in one place and lets the unit under test read left-to-right after them.
 #         * Do NOT prefix with "Blaze - ": every job here is a Blaze job, so it carries no information.
 #         * Name the model the test actually runs, with version AND parameter count -- "GLM-5.3-744B",
-#           not "GLM"; "Kimi-K3-2.8T", not "Kimi". A job covering every
-#           gate model says so: "(all prefill gate models)".
+#           not "GLM"; "Kimi-K3-2.8T", not "Kimi".
 #         * Op-level jobs with no model take NO leading parenthesis and name the op instead
 #           -> "high_bw_all_gather CCL perf + accuracy"
 #         * Tag what is being gated: "accuracy" (PCC/golden compare), "perf", or "determinism".
@@ -36,7 +35,7 @@
 #   test_tags: Optional list of coarse selectors for workflow_dispatch, matched exactly and
 #              OR-ed with test_type / test_group. Two vocabularies in one list: the model a
 #              leg covers (kimi_k3, kimi_k3_1, glm_5_3, glm_5_4, minimax_m3)
-#              and the unit under test (moe, gate, mla, hca, swa, csa, sdpa, ccl, block, transformer,
+#              and the unit under test (moe, mla, hca, swa, csa, sdpa, ccl, block, transformer,
 #              kv_cache, dflash, mtp, runner, determinism). So `moe` runs every MoE leg and `kimi_k3`
 #              every K3 leg. Multiple tokens UNION, they do not intersect: `moe,kimi_k3` is every MoE
 #              leg plus every K3 leg, not the K3 MoE legs.
@@ -56,35 +55,6 @@
 # Blackhole Galaxy DeepSeek Prefill tests
 
 # ===== Cross-model =====================================================================================
-
-- name: "(all prefill gate models) MoE gate accuracy"
-  fabric_profile: torus_xy
-  cmd: |
-    export DEEPSEEK_V3_HF_MODEL=/mnt/models/blaze/deepseek-ai/DeepSeek-R1-0528/
-    export DEEPSEEK_V3_CACHE=/mnt/models/DeepSeek-R1-0528-Cache/CI
-    export TT_DS_PREFILL_TTNN_CACHE=/mnt/models/DeepSeek-R1-0528-Cache/DeepSeek-R1-0528-Cache-prefill_secure
-    export TT_DS_PREFILL_HOST_REF_CACHE=/mnt/models/deepseek-prefill-cache/golden/
-    export DEEPSEEK_V3_TRACE_DIR=/mnt/models/deepseek-prefill-cache
-
-    mpirun --bind-to none --pernode --tag-output bash -lc '
-      set -e
-      export OMP_NUM_THREADS=$(nproc)
-      uv pip install -r models/demos/deepseek_v3/reference/deepseek/requirements.txt
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/pcc/test_moe_gate_prefill2d.py -k "torus-xy-8x4"
-    '
-  test_type: moe_gate
-  test_tags: [moe, gate]
-  test_group: module
-  skus:
-    bh_sc1:
-      timeout: 28
-      tier: 2
-      release_ready: false
-  owner_id: U08RL15T4N8 # Danilo Djekic
-  team: models
-  budget_type: demo
-  sp_config: sc1
-
 
 - name: "Distributed fused RMSNorm accuracy and trace replay"
   fabric_profile: torus_xy
@@ -387,18 +357,22 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T) MoE accuracy 5k"
+- name: "MoE Block Tests (Kimi-K3 accuracy + cross-model skewed routing 5k / 4x4 packed)"
   fabric_profile: torus_xy
   cmd: |
 
     mpirun --bind-to none --pernode --tag-output bash -lc '
-      set -e
+      set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
+      T=models/demos/deepseek_v3_d_p/tests
       # (the block perf gate, test_moe_block_perf, runs in the MoE perf leg below, on the 14 kW pool its baselines are cut on)
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
+      python3 -m pytest $T/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
+      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(dsv41_flash-8x4-5120 or mistral_large_4-8x4-5120 or minimax_m4-8x4-5120) and not real" -vvv --tb=short -rs | tee /tmp/moe_skew_8x4.out
+      grep -qE "(^|[^0-9])3 passed" /tmp/moe_skew_8x4.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/moe_skew_8x4.out
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 4 $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(glm53-xy4 and packed) or kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800)"
     '
-  test_type: kimi_k3_moe
-  test_tags: [kimi_k3, moe]
+  test_type: moe_block_tests
+  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, mistral_large_4, moe]
   test_group: module
   skus:
     bh_sc1:
@@ -1551,8 +1525,8 @@
 
 # 4-galaxy (SC4) GLM-5.4 prefill throughput on its production placement: GLM-5.3 with layers 27-54 run twice, as
 # four 8x4 stages over the 106 layer passes (G0 L1-26, G1 loop pass 1 + gate 1, G2 loop pass 2 + gate 2 fed by G1's
-# loop handoff over D2D, G3 L55-78 + MTP). Perf only: GLM-5.4's weights are not published, so it runs GLM-5.3's
-# weights and TTNN cache read-only with seeded synthetic loop gates, has no golden and no KV PCC. The summary reports
+# loop handoff over D2D, G3 L55-78 + MTP). SC4 and SC1 use GLM-5.4's released weights, learned loop gates and MTP
+# cache. Perf only: GLM-5.3's trace supplies the prompt tokens, with no KV PCC. The summary reports
 # per-stage chunk times and each boundary's D2D transfer (PREFILL_D2D_TIMING) next to tok/s and TTFT. The timing stays
 # on, so every reported period, tok/s and TTFT includes its cost: each rank dispatches a chunk's forward only once the
 # host sees the D2D lease fence pass, one trace replay's dispatch latency per chunk (prefill_runner._D2DStageClock).

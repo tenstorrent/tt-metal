@@ -222,6 +222,7 @@ struct SharedExpertArgs {
     bool gate_up_holds_dest = false;
     // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
     bool whole_k_families = false;
+    bool chunk_aligned = false;
 };
 
 struct SharedExpertSizing {

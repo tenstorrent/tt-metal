@@ -314,7 +314,7 @@ On slow dispatch, to run another specific test, the equivalent would be:
 2. Run with the slow dispatch mode:
    ```
    export TT_METAL_SLOW_DISPATCH_MODE=1
-   ./build/test/tt_metal/unit_tests/unit_tests_api --gtest_filter="MeshDeviceSingleCardBufferFixture.TestL1BuffersAllocatedTopDown"
+   ./build/test/tt_metal/unit_tests_api --gtest_filter="UnitMeshFixture.TestL1BuffersAllocatedTopDown"
    ```
 
 We have split our tests into the two dispatch modes for less pollution of state
@@ -519,14 +519,7 @@ make clean
 make html
 ```
 
-You can optionally build and view the ttnn sweeps results with:
-
-```
-make ttnn_sweeps/check_directory
-make ttnn_sweeps
-```
-
-then turn on the server to view.
+Then turn on the server to view.
 
 ```
 make server

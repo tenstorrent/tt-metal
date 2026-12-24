@@ -216,6 +216,6 @@ The `llk-perf-accept-regression` label lets one PR merge with an LLK perf regres
 
 Anyone with triage access can add the label, but the gates check who added it. If the check fails, the gate treats the regression as usual, and the job log gives the reason. `.github/scripts/llk-perf-regression-accepted.sh` does the check. It reads the approvers file from main, so a PR cannot add its own approver.
 
-The label applies only to the code it was given for. When the PR gets a new push, `llk-perf-accept-regression-reset.yaml` removes the label and comments on the PR. After you add the label, re-run the PR gate workflow; do not push to get a new run.
+The label applies only to the code it was given for: the gates accept it only if it was added after the head commit was pushed. After a new push, add it again. After you add the label, re-run the PR gate workflow; do not push to get a new run.
 
 The merge gate run of the PR uploads its measurement as the merge baseline, so the PRs after it compare against the slower numbers.

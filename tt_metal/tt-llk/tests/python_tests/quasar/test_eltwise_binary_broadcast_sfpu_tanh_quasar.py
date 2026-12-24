@@ -83,11 +83,11 @@ def _tanh_recordings(math_elf) -> list:
 
 @pytest.mark.quasar
 @parametrize(
-    broadcast_type=[BroadcastType.Row, BroadcastType.Scalar],
+    broadcast_type=[BroadcastType.Row, BroadcastType.Column, BroadcastType.Scalar],
     approx_mode=[ApproximationMode.No, ApproximationMode.Yes],
 )
 def test_eltwise_binary_broadcast_sfpu_tanh_quasar(broadcast_type, approx_mode):
-    """A HiFi3 Float32 Elwmul broadcast, then for each of two tiles the multiply followed by tanh, both on the math thread.
+    """A HiFi3 Float32 Elwmul broadcast (row, column or scalar), then for each of two tiles the multiply followed by tanh, both on the math thread.
 
     tanh records its body into bank-0 replay slots 0 to 2 on every call. The broadcast multiply replays its non-accumulating
     first phase from replay slots of its own, so the second tile is computed correctly only if the schedule does not sit on the

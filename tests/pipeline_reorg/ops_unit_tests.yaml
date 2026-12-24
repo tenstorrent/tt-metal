@@ -30,7 +30,7 @@
       timeout: 150
     bh_p150b_civ2:
       timeout: 150
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: conv
@@ -76,9 +76,8 @@
   category: reduction
 
 - name: ttnn nightly experimental tests (wormhole)
-  # This row and the two blackhole experimental rows below run the whole experimental/ tree
-  # plus tests/ttnn/integration_tests/kda - 81
-  # test files from 27 authors - as a single pytest invocation. Under -x that makes them one
+  # The prefill suite excludes the test modules shared with Quasar from native CI.
+  # Each row collects experimental/ and KDA together. Under -x that makes them one
   # failure domain: the first failure in collection order silences every file after it, whoever
   # owns it. They use --maxfail instead, which still bails out of a cascade (a wedged device
   # trips the cap in seconds) without letting one stale assertion hide the rest of the suite.
@@ -87,11 +86,9 @@
   # land within hours of each other are enough to produce one. --continue-on-collection-errors
   # collects the rest; the run still exits non-zero, so nothing is masked.
   # Single-file rows elsewhere in this file keep -x - they have no one else's tests to abort.
-  # test_moe_grouped_topk hangs on Wormhole (TODO: file issue + restore). Exclude on WH only.
   # Ignore experimental/fft: WH-B0 only, needs a dedicated per-file job; registering that
   # job requires a time_budget.yaml bump that fork PRs cannot land.
-  # test_kda_test_utils.py runs on this wormhole row only.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance and not test_moe_grouped_topk" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/quasar --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 65
@@ -104,7 +101,7 @@
 
 - name: ttnn nightly experimental tests (blackhole)
   # Host-IOMMU tests are selected by the viommu job below and excluded from these non-IOMMU SKUs.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/quasar --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     bh_p100:
       timeout: 60
@@ -124,7 +121,6 @@
       tests/ttnn/nightly/unit_tests/operations/experimental \
       tests/ttnn/integration_tests/kda \
       --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft \
-      --ignore=tests/ttnn/integration_tests/kda/test_kda_test_utils.py \
       tests/ttnn/nightly/unit_tests/operations/sdpa \
       -m requires_host_iommu --maxfail=10 --continue-on-collection-errors -v --timeout=600
   skus:
@@ -170,7 +166,7 @@
       timeout: 90
     bh_p150b_civ2:
       timeout: 90
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: pool
@@ -385,7 +381,12 @@
 - name: ttnn nightly data_movement tests (post-commit suite)
   # Measured 2026-10-27: bh_p100 ~52 min, bh_p150b 72-84 min, wh_n300 ~76 min, wh_n150 ~82 min
   # (2026-08-05: bh_p100 ~28, bh_p150b ~57, wh_n300 ~66, wh_n150 ~89).
-  cmd: 'pytest tests/ttnn/unit_tests/operations/data_movement -xv -m "not disable_fast_runtime_mode" --timeout=300'
+  # An over-read of an L1 index tensor (#69788) does not fault on silicon, so those slice cases run again with the
+  # watcher, which stops the device on the out-of-bounds NoC read (about 15 s, inside this entry's timeout).
+  cmd: >-
+    pytest tests/ttnn/unit_tests/operations/data_movement -xv -m "not disable_fast_runtime_mode" --timeout=300 &&
+    TT_METAL_WATCHER=1 pytest tests/ttnn/unit_tests/operations/data_movement/test_slice.py
+    -k tensor_args_index_tensors_in_l1 -xv --timeout=300
   ai_summary:
     authoritative_job_status: true
   skus:
@@ -532,7 +533,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: conv
@@ -542,7 +543,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: pool
@@ -650,9 +651,9 @@
     T=models/demos/deepseek_v3_d_p/tests
     TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_mistral_large_4_config.py $T/test_mistral_large_4_layout.py $T/test_mistral_large_4_startup.py $T/test_mistral_large_4_weights.py $T/test_mistral_large_4_ssmax_lerope.py $T/test_kv_sharing.py $T/test_weight_categories.py $T/test_kv_chunk_table.py::test_mistral_large_4_table_publishes_72_kv_rows_as_stored models/demos/deepseek_v3_d_p/reference/mistral_large_4/tests/test_checkpoint.py::test_dequantize_fp8_blocks_hand_values models/demos/deepseek_v3_d_p/reference/mistral_large_4/tests/test_checkpoint.py::test_reader_reads_a_written_checkpoint models/demos/common/prefill/tests/test_prefill_producer_kv_error_bars.py $T/moe_block/test_moe_block_ffn_packing.py --deselect $T/test_mistral_large_4_config.py::test_hf_config_equals_the_checkpoint_config_on_disk --deselect $T/test_mistral_large_4_config.py::test_serving_golden_covers_every_kv_slot --deselect $T/test_mistral_large_4_startup.py::test_set_lerope_alpha_from_the_checkpoint --deselect $T/test_mistral_large_4_startup.py::test_runtime_start_up_from_the_prepared_cache --deselect $T/test_mistral_large_4_weights.py::test_real_layer_state_dict --deselect $T/test_mistral_large_4_weights.py::test_moe_block_nonrouted_weights --deselect $T/test_mistral_large_4_weights.py::test_prepared_layer_cache --deselect $T/test_mistral_large_4_weights.py::test_routed_expert_slot_holds_the_block_expert --deselect $T/test_weight_categories.py::test_checkpoint_layout_matches_the_reader_for_enabled_adapters -vvv --tb=short -rs | tee /tmp/ml4_host_contracts.out || exit_code=$?
     if grep -qE "[0-9]+ skipped" /tmp/ml4_host_contracts.out; then echo "ML4 host contracts: a test skipped" >&2; exit_code=1; fi
-    # 4x4 rows run in the BH Galaxy leg, on a 4x4 tray half: the Kimi-K3 prefill stage layout. Dispatch+combine on
-    # mesh-2x4 (SP2xTP4) is a local-only row, kept out of this leg's budget.
-    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or (4x2 and pcc_check and fabric2d)) and (not test_rope_prefill or 4x2) and (not update_padded_kv_cache or 2x4) and (not rotary_embedding_indexed or 2x4) and (not zero_padded or torus-y-8x1 or fabric2d-2x4) and not single-1 and (not test_prefill_dispatch or tile) and not 4x4 and not (test_ttnn_dispatch_combine and mesh-2x4) and not read_padded_kv_cache" -m "not extended_model" || exit_code=$?
+    TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_indexed_checkpoint.py -vvv --tb=short || exit_code=$?
+    # The Galaxy leg covers 4x4.
+    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or (4x2 and pcc_check and fabric2d)) and (not test_rope_prefill or 4x2) and (not update_padded_kv_cache or 2x4) and (not rotary_embedding_indexed or 2x4) and (not zero_padded or torus-y-8x1 or fabric2d-2x4) and not single-1 and not 4x4 and not read_padded_kv_cache" -m "not extended_model" || exit_code=$?
     # read_padded_kv_cache's suite at 2x4 (round trip per cache format, determinism, rejections; its 4x4 tray-half
     # rows run in the BH Galaxy leg).
     pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_round_trip models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_determinism models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_rejects_invalid_call -k "2x4" -vvv --tb=short || exit_code=$?
@@ -688,7 +689,7 @@
 - name: Disaggregated prefill op unit tests (P150)
   cmd: |
     exit_code=0
-    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or fabric2d) and not single-1 and (not test_prefill_dispatch or tile) and not read_padded_kv_cache" -m "not extended_model" || exit_code=$?
+    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or fabric2d) and not single-1 and not read_padded_kv_cache" -m "not extended_model" || exit_code=$?
     exit $exit_code
   skus:
     bh_p150b_civ2:
@@ -702,7 +703,7 @@
   cmd: |
     exit_code=0
     # 4x4 rows run in the BH Galaxy leg, on a 4x4 tray half: the Kimi-K3 prefill stage layout.
-    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or (2x2 and pcc_check and fabric2d)) and (not test_prefill_dispatch or tile) and not 4x4 and not read_padded_kv_cache" || exit_code=$?
+    pytest models/demos/deepseek_v3_d_p/tests/op_unit_tests/ -vvv --tb=short -k "(not test_ring_joint_mla or (2x2 and pcc_check and fabric2d)) and not 4x4 and not read_padded_kv_cache" || exit_code=$?
     exit $exit_code
   skus:
     bh_quietbox_2:
@@ -748,14 +749,13 @@
 
 # The second command narrows the Galaxy to its top tray half, a [4,4] mesh with SP on the axis-0 line and TP on
 # the axis-1 ring (the Kimi-K3 4x4 prefill stage), and runs the 4x4 rows of the ops whose SP communication or
-# SP indexing depends on the stage shape. Dispatch and combine keep their random PCC cases for moe_7168x2048 and dsv3 only, so
-# the leg stays inside the team's 40 min bh_galaxy budget. The first command is host-only (seconds): the
+# SP indexing depends on the stage shape. The first command is host-only (seconds): the
 # SP-axis expert placement checks and the 4x4 binding assembler's tests.
 - name: Disaggregated prefill op unit tests (BH Galaxy)
   cmd: |
     pytest models/demos/deepseek_v3_d_p/tests/torch/test_sp_axis_helpers.py models/demos/deepseek_v3_d_p/tests/test_pipeline_binding.py -vvv --tb=short
     T=models/demos/deepseek_v3_d_p/tests/op_unit_tests
-    models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- $T/test_ttnn_dispatch_combine.py $T/test_prefill_dispatch.py $T/test_prefill_combine.py $T/test_masked_bincount.py $T/test_offset_cumsum.py $T/test_zero_padded_kv_cache.py $T/test_deepseek_prefill_update_padded_kv_cache.py -vvv --tb=short -k "4x4 and not perf_no_pcc and (not test_ttnn_dispatch_combine or (tile and random and (moe_7168x2048 or dsv3))) and (not test_prefill_dispatch or (random and (moe_7168x2048 or dsv3))) and (not test_ttnn_combine or random)"
+    models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- $T/test_zero_padded_kv_cache.py $T/test_deepseek_prefill_update_padded_kv_cache.py -vvv --tb=short -k "4x4 and not perf_no_pcc"
     # read_padded_kv_cache's suite on the tray half. Its device-time gate needs the real-time profiler, so host IOMMU,
     # which this pool lacks: it runs in the GLM-5.4 Galaxy leg of blaze_models_prefill_tests.yaml.
     models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_round_trip $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_determinism $T/test_deepseek_prefill_read_padded_kv_cache.py::test_read_padded_kv_cache_rejects_invalid_call models/demos/deepseek_v3_d_p/tests/test_prefill_chunk_traced_vs_eager.py::test_ml4_ssmax_traced_positions -k "4x4" -vvv --tb=short

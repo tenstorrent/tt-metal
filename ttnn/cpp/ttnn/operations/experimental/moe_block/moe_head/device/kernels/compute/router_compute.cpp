@@ -173,7 +173,7 @@ void process_row_block(const RouterComputeArgs& args) {
         // every thread the same; an all-padding tile: every CB and word as ever, no sums, scores, top-K, rows or route
         // words - its route words are zero)
         const bool live = !padded_chunk || ((read_tile_value(cb_ready, 0, 0) >> iteration) & 1);
-        if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+        if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
             cb_pop_front(cb_ready, 1);
         }
         PACK(({
@@ -359,7 +359,7 @@ void process_row_block(const RouterComputeArgs& args) {
                 }
                 tile_regs_commit();
             }  // (live)
-            if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+            if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
                 cb_pop_front(
                     cb_scores, expert_tiles);  // (copied into DEST: the next iteration's scores reuse the pages)
             }
@@ -404,7 +404,7 @@ void process_row_block(const RouterComputeArgs& args) {
                     volatile uint32_t* pack_done = reinterpret_cast<volatile uint32_t*>(args.math_sync_address);
                     while (*pack_done == 0) {
                     }
-                    if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+                    if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
                         *pack_done = 0;  // (re-arm: PACK sets it again only after the next iteration's top-K)
                     }
                     if (live) {
@@ -445,7 +445,7 @@ void process_row_block(const RouterComputeArgs& args) {
             }));
         }
         // (the cb_best page read by every share of the rows: the next iteration packs it again)
-        if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+        if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
             cb_wait_front(cb_best, 1);
             cb_pop_front(cb_best, 1);
         }
@@ -459,7 +459,7 @@ void kernel_main() {
     // (once, bf16 sources as the logits matmul had: every reconfiguration after this is an explicit *_init /
     // reconfig_data_format call)
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_pack_to_unpack, cb_pack_to_unpack, cb_logits);
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args);
         row_block::end(block);

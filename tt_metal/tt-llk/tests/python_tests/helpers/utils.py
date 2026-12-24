@@ -335,33 +335,24 @@ def calculate_pcc(golden, input):
     golden = mask_invalid(golden)
     input = mask_invalid(input)
 
-    # Convert bfloat16 to float32 for correlation calculation
-    if golden.dtype == torch.bfloat16:
-        golden = golden.type(torch.float32)
-        input = input.type(torch.float32)
-
     # A constant tensor has zero standard deviation, so the correlation is undefined:
-    # corrcoef divides by zero and its NaN comes back as a masked constant. When only
-    # one side is constant it cannot follow the other side's variation at all, so
-    # there is no correlation. When both are constant there is no variation to
-    # disagree about; how far apart the two values are is the tolerance check's job.
+    # corrcoef would divide by zero. When only one side is constant it cannot follow
+    # the other side's variation at all, so there is no correlation. When both are
+    # constant there is no variation to disagree about; how far apart the two values
+    # are is the tolerance check's job.
     if golden_constant != input_constant:
         return 0.0
     if golden_constant:
         return 1.0
 
-    # Calculate correlation
-    pcc_result = np.min(
-        np.ma.corrcoef(
-            np.ma.masked_invalid(torch.squeeze(golden).detach().numpy()).flatten(),
-            np.ma.masked_invalid(torch.squeeze(input).detach().numpy()).flatten(),
-        )
-    )
-
-    if isinstance(pcc_result, np.ma.core.MaskedConstant):
+    # NaN/Inf lanes are zeroed above; float64 keeps the sums accurate.
+    stacked = torch.stack([golden.flatten(), input.flatten()]).to(torch.float64)
+    corr = torch.corrcoef(stacked)
+    # NaN only if a side's float64 variance is 0 (int64 lanes past 2**53 lose it) or
+    # overflows (|x| past ~1e154). Fails open to 1.0, like the both-constant case.
+    if torch.isnan(corr).any():
         return 1.0
-
-    return pcc_result
+    return corr[0, 1].item()
 
 
 def _bfp_block_aware_compare(

@@ -20,6 +20,9 @@
 // That is fine because everything here is elementwise - the order of the elements inside a tile does not matter, and
 // they come back out in the same order.
 //
+// Narrow rows (rows_per_tile r > 1): token t is slice t % r of sums tile t / r. A row tile's other slices are zero,
+// so the sums tiles are zeroed once and every row accumulates.
+//
 // combine_snap (snap_step_bits != 0, the step q a power of two): the sums are int32 counts of q. Each product v becomes
 // round(v / q) (ties away from zero) as a sign-magnitude int32 on the SFPU (snap_to_sign_magnitude_count_tile), and the
 // packer accumulates cb_acc (an Int32 CB) in INT32, which adds sign-magnitude. Integer adds are exact, so a token's sum
@@ -132,6 +135,9 @@ void kernel_main() {
     constexpr uint32_t cb_acc = get_named_compile_time_arg_val(combine_names::kAccumulatorCb);
     constexpr uint32_t cb_out = get_named_compile_time_arg_val(combine_names::kOutputCb);
     constexpr uint32_t tiles_per_row = get_named_compile_time_arg_val(combine_names::kRowTiles);
+    constexpr uint32_t rows_per_tile = get_named_compile_time_arg_val(combine_names::kRowsPerTile);
+    constexpr bool narrow = rows_per_tile > 1;
+    static_assert(!narrow || tiles_per_row == 1, "narrow rows: one tile a row");
     constexpr uint32_t max_tokens = get_named_compile_time_arg_val(combine_names::kMaxTokensPerAccumulator);
     constexpr uint32_t cb_w = get_named_compile_time_arg_val(combine_names::kWeightCb);
     // (fp32 bits of the snap step q, a power of two; 0: off - fp32 sums)
@@ -155,6 +161,20 @@ void kernel_main() {
         return;
     }
     const uint32_t n_tokens = first_page & ~kMetaActive;
+    auto sums_tile = [&](uint32_t token) { return token / rows_per_tile * tiles_per_row; };
+    const uint32_t n_sums_tiles = (n_tokens + rows_per_tile - 1) / rows_per_tile * tiles_per_row;
+    if constexpr (narrow) {
+        cb_reserve_back(cb_acc, n_sums_tiles);
+        fill_tile_init();
+        for (uint32_t i = 0; i < n_sums_tiles; ++i) {
+            tile_regs_acquire();
+            fill_tile(0, 0.0f);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile<true>(0, cb_acc, i);
+            tile_regs_release();
+        }
+    }
     // The accumulating setup, once: the multiply's init and the snap's SFPU init hold for every row and DEST chunk -
     // the broadcast multiply uses ADDR_MOD 0-3 and its own unpack / math MOPs, the SFPU init sets only ADDR_MOD 7, the
     // SFPU config and the RWC counters, so neither undoes the other. Only an early write-out changes the setup, and it
@@ -170,7 +190,9 @@ void kernel_main() {
     for (uint32_t i = 0; i < max_tokens; ++i) {
         rows_seen[i] = 0;
     }
-    cb_reserve_back(cb_acc, n_tokens * tiles_per_row);
+    if constexpr (!narrow) {
+        cb_reserve_back(cb_acc, n_sums_tiles);
+    }
 
     // The unpack -> math -> pack pipeline runs in one of two setups. Accumulating (the row loop below): the unpacker
     // reads a row and its gate weight, the packer adds their product onto the token's sum in cb_acc (L1 accumulate
@@ -203,12 +225,12 @@ void kernel_main() {
     auto output = [&](uint32_t token) {
         cb_reserve_back(cb_out, tiles_per_row);
         // (cb_acc is reserved once at the start and pushed only at the call's end: its read pointer stays at token 0's
-        // slot, so a token's sum is token * tiles_per_row tiles from it, before and after the push)
+        // slot, so a token's sum is sums_tile(token) tiles from it, before and after the push)
         for (uint32_t first = 0; first < tiles_per_row; first += kDestTiles) {
             const uint32_t count = chunk_tiles<tiles_per_row>(first);
             tile_regs_acquire();
             for (uint32_t j = 0; j < count; ++j) {
-                copy_tile(cb_acc, token * tiles_per_row + first + j, j);
+                copy_tile(cb_acc, sums_tile(token) + first + j, j);
             }
             if constexpr (snap) {  // the int32 counts back to fp32: count x q
                 for (uint32_t j = 0; j < count; ++j) {
@@ -256,7 +278,7 @@ void kernel_main() {
         cb_wait_front(cb_row, tiles_per_row);
         cb_wait_front(cb_w, 1);
         // (a packer config write waits for the packs in flight: only when the value changes, not every row)
-        if (const uint32_t want = rows_seen[token] ? 1 : 0; want != l1_acc) {
+        if (const uint32_t want = (narrow || rows_seen[token]) ? 1 : 0; want != l1_acc) {
             pack_reconfig_l1_acc(want);
             l1_acc = want;
         }
@@ -274,7 +296,7 @@ void kernel_main() {
             tile_regs_commit();
             tile_regs_wait();
             for (uint32_t j = 0; j < count; ++j) {
-                pack_tile<true>(j, cb_acc, token * tiles_per_row + first + j);
+                pack_tile<true>(j, cb_acc, sums_tile(token) + first + j);
             }
             tile_regs_release();
         }
@@ -304,8 +326,8 @@ void kernel_main() {
     // some rows but fewer than top_k breaks the router's invariant (ASSERT with the watcher); without it, its partial
     // sum is still written rather than dropped. When every token finished early, nothing is written here.
     pack_reconfig_l1_acc(0);
-    cb_push_back(cb_acc, n_tokens * tiles_per_row);
-    cb_wait_front(cb_acc, n_tokens * tiles_per_row);
+    cb_push_back(cb_acc, n_sums_tiles);
+    cb_wait_front(cb_acc, n_sums_tiles);
     begin_output();
     for (uint32_t token = 0; token < n_tokens; ++token) {
         ASSERT(rows_seen[token] == 0 || rows_seen[token] == top_k);

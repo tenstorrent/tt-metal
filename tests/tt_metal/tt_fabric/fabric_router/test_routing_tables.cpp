@@ -264,6 +264,7 @@ void expect_every_requested_intermesh_connection_resolved(const ControlPlane& co
 // Two-tray 4x4 rank groups and four-tray split-host 4x4 layouts are both handled here; split-host is
 // selected when the mesh spans multiple hosts or uses trays {1,2,3,4}.
 TEST_F(ControlPlaneFixture, TestGalaxyLayoutCheck) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY, ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         fabric_config_for_active_mgd(), tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
@@ -278,6 +279,7 @@ TEST_F(ControlPlaneFixture, TestGalaxyLayoutCheck) {
 // Zero-link tolerance (#56762) on two quads with no links between them (disconnected_sc36_quads_mapping.yaml):
 // init succeeds and the RELAXED connection resolves zero both ways.
 TEST_F(ControlPlaneFixture, TestDisconnectedQuadsZeroIntermeshResolved) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         fabric_config_for_active_mgd(), tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
@@ -302,6 +304,7 @@ TEST_F(ControlPlaneFixture, TestDisconnectedQuadsZeroIntermeshResolved) {
 // Each mesh in the llama line MGD resolves to its own declared config: 4x8 RING,LINE -> FABRIC_2D_TORUS_Y,
 // 4x2 LINE,LINE -> FABRIC_2D.
 TEST_F(ControlPlaneFixture, TestLlamaLinePerMeshFabricConfig) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         fabric_config_for_active_mgd(), tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
@@ -328,6 +331,7 @@ TEST_F(ControlPlaneFixture, TestLlamaLinePerMeshFabricConfig) {
 // mesh 0 deviates from its dim_types default. init_control_plane gathers these configs before building the
 // MeshGraph; without that gather a rank would apply its own mesh's config to every mesh and throw.
 TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigDiffersPerRank) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     // Set this rank's own mesh inline: mesh 1 stays FABRIC_2D_TORUS_Y, every other mesh -> FABRIC_2D.
     const auto owned_mesh_id = tt::tt_metal::MetalContext::instance().rtoptions().get_fabric_mesh_id();
@@ -350,6 +354,7 @@ TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigDiffersPerRank) {
 // MGD_DEFAULT ("FROM MGD"): each mesh takes its own dim_types config, resolved identically on every rank (4x8 ->
 // FABRIC_2D_TORUS_Y, 4x2 -> FABRIC_2D). Companion to TestPerMeshHeterogeneousConfigDiffersPerRank.
 TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigFromMgd) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         tt::tt_fabric::FabricConfig::MGD_DEFAULT,
@@ -375,6 +380,7 @@ TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigFromMgd) {
 // host_rank 0 asks for FABRIC_2D_TORUS_Y while its other ranks ask for FABRIC_2D;
 // validate_fabric_config_compatibility() fatals identically on every rank ("FabricConfig must match...").
 TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigRejectsDivergentConfigWithinMesh) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     const auto mesh_id = rtoptions.get_fabric_mesh_id();
@@ -395,6 +401,7 @@ TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigRejectsDivergentConfig
 // every rank. Here all ranks agree on fabric_config (FABRIC_2D) but one rank uses a different reliability_mode, and
 // validate_fabric_config_compatibility() must reject it. reliability_mode stands in for all such uniform fields.
 TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigRejectsDivergentReliabilityMode) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     const auto mesh_id = rtoptions.get_fabric_mesh_id();
@@ -414,6 +421,7 @@ TEST_F(ControlPlaneFixture, TestPerMeshHeterogeneousConfigRejectsDivergentReliab
 
 // Galaxy corner folding: mesh endpoints (first/last logical chips) must map to tray-corner ASICs.
 TEST_F(ControlPlaneFixture, TestGalaxyCornerPins) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY, ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
     tt::tt_metal::MetalContext::instance().set_fabric_config(
         fabric_config_for_active_mgd(), tt::tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
@@ -505,6 +513,7 @@ TEST(MeshGraphValidation, Test2x2StageRingPortReservationByTorusOrigin) {
 }
 
 TEST_F(ControlPlaneFixture, TestT3kControlPlaneInit) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     // Reset MetalContext's control plane to ensure it doesn't interfere with the test's custom control plane
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
 
@@ -530,6 +539,7 @@ TEST_F(ControlPlaneFixture, TestT3kControlPlaneInit) {
 }
 
 TEST_F(ControlPlaneFixture, TestT3kFabricRoutes) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto";
@@ -550,6 +560,7 @@ TEST_F(ControlPlaneFixture, TestT3kFabricRoutes) {
 }
 
 TEST_F(ControlPlaneFixture, TestT3k1x8FabricRoutes) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_1x8_mesh_graph_descriptor.textproto";
@@ -578,6 +589,7 @@ TEST_F(ControlPlaneFixture, TestT3k1x8FabricRoutes) {
 }
 
 TEST_F(ControlPlaneFixture, TestSingleGalaxy1x32ControlPlaneInit) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path galaxy_6u_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/galaxy_1x32_mesh_graph_descriptor.textproto";
@@ -587,6 +599,7 @@ TEST_F(ControlPlaneFixture, TestSingleGalaxy1x32ControlPlaneInit) {
 }
 
 TEST_F(ControlPlaneFixture, TestSingleGalaxy1x32FabricRoutes) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path galaxy_6u_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/galaxy_1x32_mesh_graph_descriptor.textproto";
@@ -672,6 +685,7 @@ TEST_P(T3kCustomMeshGraphControlPlaneFixture, TestT3kMeshGraphInit) {
 }
 
 TEST_P(T3kCustomMeshGraphControlPlaneFixture, TestT3kControlPlaneInit) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     auto [mesh_graph_desc_path, mesh_graph_eth_coords] = GetParam();
 
     // Reset MetalContext's control plane to ensure it doesn't interfere with the test's custom control plane
@@ -731,6 +745,7 @@ TEST_P(T3kCustomMeshGraphControlPlaneFixture, TestT3kControlPlaneInit) {
 }
 
 TEST_P(T3kCustomMeshGraphControlPlaneFixture, TestT3kFabricRoutes) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     std::srand(std::time(nullptr));  // Seed the RNG
     auto [mesh_graph_desc_path, mesh_graph_eth_coords] = GetParam();
     const std::filesystem::path t3k_mesh_graph_desc_path =
@@ -757,6 +772,7 @@ TEST_P(T3kCustomMeshGraphControlPlaneFixture, TestT3kFabricRoutes) {
 }
 
 TEST_F(ControlPlaneFixture, TestT3kDisjointFabricRoutes) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     auto [mesh_graph_desc_path, mesh_graph_eth_coords] = t3k_disjoint_mesh_descriptor_chip_mappings[0];
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) / mesh_graph_desc_path;
@@ -814,6 +830,7 @@ TEST_F(ControlPlaneFixture, TestMgdDefaultResolvesToDimTypes) {
 }
 
 TEST_F(ControlPlaneFixture, TestSingleGalaxyControlPlaneInit) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path single_galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/single_galaxy_mesh_graph_descriptor.textproto";
@@ -882,6 +899,7 @@ TEST_F(ControlPlaneFixture, TestSingleGalaxyControlPlaneInit) {
 
 // Checks that auto-discovery still reports all 32 chips on a galaxy that only wraps on Y.
 TEST_F(ControlPlaneFixture, ProbeWormholeSingleGalaxyAutoDiscoveryFullCoverage) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
     auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
     const auto& hal = tt::tt_metal::MetalContext::instance().hal();
@@ -918,6 +936,7 @@ TEST_F(ControlPlaneFixture, ProbeWormholeSingleGalaxyAutoDiscoveryFullCoverage) 
 }
 
 TEST_F(ControlPlaneFixture, TestSingleGalaxyMeshAPIs) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
     auto user_meshes = control_plane.get_user_physical_mesh_ids();
     EXPECT_EQ(user_meshes.size(), 1);
@@ -1165,6 +1184,7 @@ TEST(MeshGraphValidation, TestSingleGalaxyMesh) {
 }
 
 TEST(RoutingTableValidation, TestSingleGalaxyMesh) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     using namespace single_galaxy_constants;
     // Testing XY dimension order routing, if algorithm changes we can remove this test
     const std::filesystem::path mesh_graph_desc_path =
@@ -1239,6 +1259,7 @@ TEST(MeshGraphValidation, TestSingleGalaxyTorusXY) {
 }
 
 TEST(RoutingTableValidation, TestSingleGalaxyTorusXY) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     using namespace single_galaxy_constants;
     // Testing XY dimension order routing, if algorithm changes we can remove this test
     const std::filesystem::path mesh_graph_desc_path =
@@ -1325,6 +1346,7 @@ TEST(MeshGraphValidation, TestSingleGalaxyTorusX) {
 }
 
 TEST(RoutingTableValidation, TestSingleGalaxyTorusX) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     using namespace single_galaxy_constants;
     // Testing XY dimension order routing, if algorithm changes we can remove this test
     const std::filesystem::path mesh_graph_desc_path =
@@ -1412,6 +1434,7 @@ TEST(MeshGraphValidation, TestSingleGalaxyTorusY) {
 }
 
 TEST(RoutingTableValidation, TestSingleGalaxyTorusY) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     using namespace single_galaxy_constants;
     // Testing XY dimension order routing, if algorithm changes we can remove this test
     const std::filesystem::path mesh_graph_desc_path =
@@ -1442,6 +1465,7 @@ TEST(RoutingTableValidation, TestSingleGalaxyTorusY) {
 }
 
 TEST(RoutingTableValidation, TestSingleGalaxyTorusXYTieBreakBalancesRings) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     using namespace single_galaxy_constants;
     // Ties (destination halfway around a ring) are split by source parity, so all-to-all traffic loads every link of
     // an axis equally
@@ -1580,6 +1604,7 @@ TEST(MeshGraphValidation, TestP150X8BlackHoleMeshGraph) {
 }
 
 TEST_F(ControlPlaneFixture, TestP150X8BlackHoleControlPlaneInit) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X8);
     const std::filesystem::path p150_x8_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/p150_x8_mesh_graph_descriptor.textproto";
@@ -1587,6 +1612,7 @@ TEST_F(ControlPlaneFixture, TestP150X8BlackHoleControlPlaneInit) {
 }
 
 TEST_F(ControlPlaneFixture, TestP150X8BlackHoleFabricRoutes) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X8);
     const std::filesystem::path p150_x8_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/p150_x8_mesh_graph_descriptor.textproto";
@@ -1649,6 +1675,7 @@ TEST(MeshGraphValidation, TestFabricConfigInvalidMeshToTorus) {
 }
 
 TEST_F(ControlPlaneFixture, TestSerializeEthCoordinatesToFile) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto";
@@ -2501,6 +2528,7 @@ void validate_sp5_blitz_decode_pipeline_stages(
 }  // namespace
 
 TEST_F(ControlPlaneFixture, TestBlitzDecodePipelineBuilder) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::BLACKHOLE_GALAXY);
     tt::tt_metal::MetalContext::instance().set_default_fabric_topology();
 
     tt::tt_metal::MetalContext::instance().set_fabric_config(
