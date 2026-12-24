@@ -959,10 +959,10 @@ def open_stages():
     """This rank's mesh (the demo fixtures': a 2D fabric and a trace region) and its TP stage submeshes."""
     import ttnn
 
-    from models.experimental.glm53.tests.conftest import MESH_SHAPE, open_galaxy
+    from models.experimental.glm53.tests.conftest import FABRIC, MESH_SHAPE, open_galaxy
     from models.experimental.glm53.tests.decode.test_full_model_decode_demo import TP
 
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    ttnn.set_fabric_config(FABRIC)
     mesh = open_galaxy()
     rows, cols = MESH_SHAPE
     if TP == 4:

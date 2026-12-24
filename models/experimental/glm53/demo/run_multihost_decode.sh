@@ -53,6 +53,8 @@
 #
 #   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --serve
 #
+# GLM53_FABRIC=ring: the 8-chip columns as rings (the torus-Y descriptor) instead of lines; not with --split.
+#
 # The demo's settings pass through the environment (GLM53_TP, GLM53_DECODE_LAYERS, GLM53_LAYERS_PER_STAGE,
 # GLM53_STAGES_PER_RANK, GLM53_MAX_NEW_TOKENS, ...): tt-run forwards only TT_* variables to a remote rank (and an
 # -x in --mpi-args reaches only rank 0's app context), so every GLM53_* / GLM_* one set here goes on the ranks'
@@ -87,6 +89,15 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
     done
   }
   [ $split = 0 ] || [ $pmoe = 0 ] || { echo "--pmoe needs whole Galaxies (not --split)" >&2; exit 2; }
+  case "${GLM53_FABRIC:-line}" in
+    line) bindings=dual_wh_galaxy_8x4_two_mesh_rank_bindings.yaml ;;
+    ring)
+      bindings=dual_wh_galaxy_8x4_two_mesh_torus_y_rank_bindings.yaml
+      # at O3 the ring + inter-mesh router is 60 bytes too big for the ethernet cores' 16 KB of code
+      export TT_METAL_FABRIC_OPT_LEVEL=${TT_METAL_FABRIC_OPT_LEVEL:-O2} ;;
+    *) echo "GLM53_FABRIC must be line or ring" >&2; exit 2 ;;
+  esac
+  [ $split = 0 ] || [ "${GLM53_FABRIC:-line}" = line ] || { echo "GLM53_FABRIC=ring needs whole Galaxies (not --split)" >&2; exit 2; }
   if [ $split = 1 ]; then
     export GLM53_MESH_SHAPE=8x2 GLM53_DECODE_LAYERS=${GLM53_DECODE_LAYERS:-64}
     export GLM53_LAYERS_PER_STAGE=${GLM53_LAYERS_PER_STAGE:-16}
@@ -147,7 +158,7 @@ REMOTE
   echo "rank 0: $HOST0, rank 1: $HOST1 (ssh $SSH1), MPI interface: $MPI_IFACE; $layout"
   rankfile=$(mktemp /tmp/glm53_multihost.XXXXXX.rankfile)
   printf 'rank 0=%s slot=0\nrank 1=%s slot=0\n' "$HOST0" "$HOST1" > "$rankfile"
-  exec tt-run --rank-binding $CFG/dual_wh_galaxy_8x4_two_mesh_rank_bindings.yaml \
+  exec tt-run --rank-binding $CFG/$bindings \
     --mpi-args "--host $HOST0,$SSH1 --map-by rankfile:file=$rankfile \
       --mca btl self,tcp --mca btl_tcp_if_include $MPI_IFACE \
       --bind-to none --tag-output" \
