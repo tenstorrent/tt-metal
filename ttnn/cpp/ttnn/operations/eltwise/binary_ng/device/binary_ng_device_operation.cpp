@@ -77,11 +77,13 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         // EXP/ADD/LOG route, all of them overflow exactly where the fused kernels do not.
         case LOGADDEXP:
         case LOGADDEXP2:
+        // hypot is a fused SFPU kernel that scales both operands before squaring them, in fp32 whatever the
+        // destination; the FPU route's squares flush below 2^-63 and overflow from 2^64.
+        case HYPOT:
         // ldexp is a fused SFPU kernel templated on the destination precision too. On the FPU route EXP2 forms 2**b
         // on its own, which is 0 below b = -126 and saturated from 128 even where a * 2**b is a normal value.
         case LDEXP: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
-        case BIAS_GELU:
-        case HYPOT: return (a == FLOAT32 && b == FLOAT32);
+        case BIAS_GELU: return (a == FLOAT32 && b == FLOAT32);
         case EQ:
         case NE:
         case GT:
