@@ -46,6 +46,7 @@ from helpers.test_variant_parameters import (
     MATH_FIDELITY,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    TILE_COUNT,
 )
 from helpers.tile_constants import calculate_tile_size_bytes
 from helpers.tile_shape import construct_tile_shape
@@ -80,6 +81,9 @@ CT_KT_ROWS = [
     (5, 3, 4),
     (2, 4, 2),
 ]
+# Where in0 starts in its L1 buffer, in tiles, for the shapes above. The kernel takes that index as an
+# argument, and the DeepSeek test covers index 0.
+IN0_START_TILE = 3
 
 # The shapes (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the Blackhole
 # test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same width.
@@ -121,6 +125,7 @@ def run_compressed_custom_mm(
     in0_rows,
     assignment,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
+    in0_start_tile=0,
 ):
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(TTSIM_SKIP_REASON)
@@ -134,15 +139,21 @@ def run_compressed_custom_mm(
     in0_tile_shape = construct_tile_shape(tile_dimensions)
     in1_tile_shape = construct_tile_shape([TILE_DIM, TILE_DIM])
 
+    # The in0 buffer has in0_start_tile tiles in front of in0. They hold other values, so a kernel
+    # that does not start at the index it is given fails the check.
+    in0_buffer_tiles = in0_start_tile + kt_dim
+    in0_buffer_dimensions = [in0_rows, in0_buffer_tiles * TILE_DIM]
+
     src_A, _, src_B, _ = generate_stimuli(
         stimuli_format_A=FORMATS.input_format,
-        input_dimensions_A=in0_dimensions,
+        input_dimensions_A=in0_buffer_dimensions,
         stimuli_format_B=FORMATS.input_format,  # Float16_b here, packed to MX below
         input_dimensions_B=in1_dimensions,
         spec_A=spec,
         spec_B=spec,
     )
-    in0 = src_A.reshape(in0_dimensions).to(torch_format)
+    in0_buffer = src_A.reshape(in0_buffer_dimensions).to(torch_format)
+    in0 = in0_buffer[:, in0_start_tile * TILE_DIM :]
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
     in1_stream, metadata, in1_dequant = pack_compressed_in1(
@@ -161,8 +172,8 @@ def run_compressed_custom_mm(
         input_B_format=DataFormat.Float16_b,
     ).reshape(in0_rows, ct_dim * TILE_DIM)
 
-    # in0 in L1 is kt_dim tiles of two M x 16 faces, the layout the Blackhole custom_mm tests use.
-    in0_faces = pack_in0_faces(in0, kt_dim, FORMATS.input_format)
+    # An in0 tile in L1 is two M x 16 faces, the layout the Blackhole custom_mm tests use.
+    in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
 
     configuration = TestConfig(
         "sources/quasar/compressed_custom_mm_quasar_test.cpp",
@@ -173,6 +184,8 @@ def run_compressed_custom_mm(
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
+            # The tiles of the in0 buffer: in0 is the last kt_dim of them.
+            TILE_COUNT(tile_cnt=in0_buffer_tiles),
             IN_FACE_DIMS(
                 in0_face_r_dim=in0_tile_shape.face_r_dim,
                 in0_face_c_dim=in0_tile_shape.face_c_dim,
@@ -191,7 +204,7 @@ def run_compressed_custom_mm(
         variant_stimuli=StimuliConfig(
             buffer_A=in0_faces,
             stimuli_A_format=FORMATS.input_format,
-            tile_count_A=kt_dim,
+            tile_count_A=in0_buffer_tiles,
             # An empty stream has nothing to write, and the op reads nothing from its reserved tile.
             buffer_B=in1_stream or None,
             stimuli_B_format=_RESERVATION_FORMAT,
@@ -237,7 +250,9 @@ def run_compressed_custom_mm(
 def test_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
-    run_compressed_custom_mm(ct_dim, kt_dim, in0_rows, assignment)
+    run_compressed_custom_mm(
+        ct_dim, kt_dim, in0_rows, assignment, in0_start_tile=IN0_START_TILE
+    )
 
 
 @pytest.mark.quasar

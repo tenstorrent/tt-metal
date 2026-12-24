@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Buffers, all written to L1 already packed by the Python test:
-//   buffer_A: in0, kt_dim tiles of two M x 16 faces
+//   buffer_A: TILE_CNT tiles of two M x 16 faces, in0 is the last kt_dim of them
 //   buffer_B: the compressed in1 stream
 //   buffer_C: the metadata, one word per in1 tile
 //   buffer_Res: ct_dim output tiles of two M x 16 faces
@@ -45,9 +45,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
+    // buffer_A holds TILE_CNT in0 tiles and the op multiplies the last KT_DIM of them, so that in0 does not always
+    // start at tile 0 of its buffer descriptor.
+    const std::uint32_t start_l1_tile_idx_0 = params.TILE_CNT - params.KT_DIM;
+
     _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
     // The metadata address is a byte address, not L1_ADDRESS(): the RISC-V reads it.
-    _llk_unpack_compressed_custom_mm_(L1_ADDRESS(params.buffer_B[0]), params.buffer_C[0], params.KT_DIM, params.CT_DIM);
+    _llk_unpack_compressed_custom_mm_(L1_ADDRESS(params.buffer_B[0]), params.buffer_C[0], params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
     _llk_unpack_compressed_custom_mm_uninit_();
 }
 
