@@ -327,9 +327,11 @@ _stage_mesh = pytest.mark.parametrize(
 )
 
 
-@_stage_mesh
-@pytest.mark.timeout(0)
-def test_glm54_stages_on_device(mesh_device, device_params, num_links):
+def _upload(mesh_device, host: ttnn.Tensor) -> ttnn.Tensor:
+    return ttnn.to_device(host, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+
+def _stage_inputs(mesh_device):
     if not is_blackhole():
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
     t0 = time.perf_counter()
@@ -338,6 +340,13 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     weights = glm54_tier1_weights(config)
     tokens = torch.randint(0, config.vocab_size, (SEQ,), generator=torch.Generator().manual_seed(TOKEN_SEED)).tolist()
     _stage("weights generated", t0)
+    return t0, config, weights, tokens
+
+
+@_stage_mesh
+@pytest.mark.timeout(0)
+def test_glm54_stages_on_device(mesh_device, device_params, num_links):
+    t0, config, weights, tokens = _stage_inputs(mesh_device)
     failures = []
 
     # ---------------- eager ----------------
@@ -489,9 +498,6 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     traced, traced_acks, traced_caches = {}, {}, {}
     feed = {}  # chunk -> the next stage's inputs
 
-    def _upload(host: ttnn.Tensor) -> ttnn.Tensor:
-        return ttnn.to_device(host, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-
     def run_traced(name, step):
         rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=True, names=[name])
         rig.sinks[name].layers.clear()  # acks of the warm-up and capture passes
@@ -521,7 +527,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
 
     def g1_step(r, cache, c, start, end, rep):
         x1, kvpe_rows, *sets = r.prefill_chunk(
-            _upload(feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+            _upload(mesh_device, feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
         )
         if c == 0 and rep == 0:  # before chunk 1's rows reach the cache
             shadow = init_mla_kv_cache(
@@ -546,18 +552,20 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     def g2_step(r, cache, c, start, end, rep):
         x1, *handoff = feed[c]
         x2 = r.prefill_chunk(
-            _upload(x1),
+            _upload(mesh_device, x1),
             cache,
             None,
             None,
             None,
             metadata_msg=_record(r, 0, start, end),
-            loop_handoff=[_upload(t) for t in handoff],
+            loop_handoff=[_upload(mesh_device, t) for t in handoff],
         )
         return [x2]
 
     def g3_step(r, cache, c, start, end, rep):
-        r.prefill_chunk(_upload(feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end))
+        r.prefill_chunk(
+            _upload(mesh_device, feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+        )
         return []  # the last stage's output is its cache
 
     def undivided_step(r, cache, c, start, end, rep):
@@ -612,13 +620,7 @@ def _check_rotations(rt, start, end, phases):
 @pytest.mark.timeout(0)
 def test_glm54_image_stages(mesh_device, device_params, num_links):
     """One capture per stage. The two requests share table addresses but own separate physical KV rows."""
-    if not is_blackhole():
-        pytest.skip("GLM DSA ops are Blackhole-only")
-    t0 = time.perf_counter()
-    mesh_device.enable_program_cache()
-    config = glm54_reduced_config(SEQ)
-    weights = glm54_tier1_weights(config)
-    tokens = torch.randint(0, config.vocab_size, (SEQ,), generator=torch.Generator().manual_seed(TOKEN_SEED)).tolist()
+    t0, config, weights, tokens = _stage_inputs(mesh_device)
     a, other = ImageGrid(5024, 16, 24), ImageGrid(5024, 12, 32)
     tail = 2 * CHUNK + 287
     phases = {}
@@ -646,6 +648,7 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
         rt, cache = rig.rt[name], rig.caches[name]
         nxt = {}
         for rep in range(2):
+            baseline = not rig.use_trace and rep == 0
             outputs = {}
             for tag, slot, start, grid in schedule:
                 end = min(start + CHUNK, tail)
@@ -661,9 +664,7 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                 if name == "G0":
                     x = rt.make_chunk_input(tokens[start:end] + [0] * (start + CHUNK - end))
                 else:
-                    x, *extra = [
-                        ttnn.to_device(t, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for t in feed[tag]
-                    ]
+                    x, *extra = [_upload(mesh_device, t) for t in feed[tag]]
                     if extra:
                         kwargs["loop_handoff"] = extra
                 out = rt.prefill_chunk(x, cache, *record, image_positions=positions, **kwargs)
@@ -679,12 +680,12 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                     rows = _host(mesh_device, segments[0])[: end - start].clone()
                     assert torch.isfinite(rows).all()
                     outputs[tag] = rows
-                    if tag in expected:
+                    if baseline:
+                        expected[tag] = rows
+                    else:
                         assert_equal(
                             expected[tag], rows, bitwise=True, name=f"{name} {tag} trace={rig.use_trace} rep={rep}"
                         )
-                    else:
-                        expected[tag] = rows
                 if tag in ("alone2", "b", "a2", "other1", "fresh"):
                     snapshot = _cache_bits(cache, rt.model)
                     if tag == "b":
@@ -696,28 +697,19 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                     if tag in ("a2", "other1", "fresh"):
                         assert _same(b_cache, _slot_bits(snapshot, 1)), name
                         key = f"cache.{tag}"
-                        if key in expected:
-                            assert _same(expected[key], snapshot), (name, tag, rig.use_trace, rep)
-                        else:
+                        if baseline:
                             expected[key] = snapshot
+                        else:
+                            assert _same(expected[key], snapshot), (name, tag, rig.use_trace, rep)
             if outputs:
-                for tag, baseline in (
-                    ("b", "text"),
-                    ("fresh", "text"),
-                    ("a0", "alone0"),
-                    ("a1", "alone1"),
-                    ("a2", "alone2"),
-                ):
-                    assert_equal(outputs[baseline], outputs[tag], bitwise=True, name=f"{name} {tag} vs {baseline}")
-                assert_equal(
-                    outputs["a0"][: a.start], outputs["text"][: a.start], bitwise=True, name=f"{name} text prefix"
-                )
-                assert_equal(
-                    outputs["other0"][: a.start],
-                    outputs["text"][: a.start],
-                    bitwise=True,
-                    name=f"{name} new grid prefix",
-                )
+                for tag in ("b", "fresh"):
+                    assert_equal(outputs["text"], outputs[tag], bitwise=True, name=f"{name} {tag} vs text")
+                for i in range(3):
+                    assert_equal(outputs[f"alone{i}"], outputs[f"a{i}"], bitwise=True, name=f"{name} chunk {i}")
+                for tag in ("a0", "other0"):
+                    assert_equal(
+                        outputs["text"][: a.start], outputs[tag][: a.start], bitwise=True, name=f"{name} {tag} prefix"
+                    )
                 assert not torch.equal(outputs["a0"][a.start :], outputs["text"][a.start :])
                 assert not torch.equal(outputs["a1"][:320], outputs["other1"][:320])
             _stage(f"{name} image schedule trace={rig.use_trace} rep={rep}", t0, mesh_device)

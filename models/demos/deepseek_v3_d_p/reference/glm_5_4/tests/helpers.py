@@ -6,8 +6,10 @@
 import torch
 
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 
+MULTI_IMAGE = (32, [Image(6, 12, 2, 3), Image(15, 27, 3, 4)])
 TINY_EXPERTS = 16  # > top-8 of GLMConfig, so routing selects
 
 
@@ -83,3 +85,13 @@ def tiny_gate_weights(config, loop_pass: int, *, per_channel: bool = False) -> d
         "proj_weight": _lin(g, width, h),
         "proj_bias": (0.5 * torch.randn(width, generator=g)).to(torch.bfloat16),
     }
+
+
+def tiny_stack_inputs(seq: int, *, index_topk: int = 8, per_channel: bool = False, mrope: bool = False) -> tuple:
+    config = tiny_glm54_config(seq_len=seq, index_topk=index_topk)
+    if mrope:
+        config.qk_rope_head_dim, config.index_head_dim = 64, 128
+    layers = [tiny_layer_weights(config, i) for i in range(config.num_hidden_layers)]
+    gates = [tiny_gate_weights(config, k, per_channel=per_channel) for k in (1, 2)]
+    x = torch.randn(1, seq, config.hidden_size, generator=torch.Generator().manual_seed(11)).to(torch.bfloat16)
+    return config, layers, gates, x

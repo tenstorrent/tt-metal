@@ -13,6 +13,8 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.utils import apply_
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image, frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import replicated_uint32_scalar
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImageGrid, ImagePositions, chunk_tables
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
@@ -55,44 +57,31 @@ def test_fresh_text_matches_original_indexed_tables(start):
         assert torch.equal(table, original[:, :, physical].bfloat16())
 
 
-@pytest.mark.parametrize(
-    "positions",
-    [
-        ImagePositions(offset=-33),
-        ImagePositions(offset=1),
-        ImagePositions(offset=-32, grids=(ImageGrid(31, 2, 4),)),
-        ImagePositions(grids=(ImageGrid(24, 2, 4),)),
-        ImagePositions(grids=(ImageGrid(32, 2, 4), ImageGrid(39, 1, 2))),
-    ],
-    ids=["negative_text_position", "positive_shift", "negative_image_origin", "completed_grid", "overlap"],
-)
-def test_invalid_chunk_positions(positions, expect_error):
-    with expect_error(ValueError, "Invalid incoming image offset|Overlapping, unordered or out-of-chunk"):
-        positions.validate(32, 96)
+_IMAGE = ImagePositions(grids=(ImageGrid(48, 4, 8),))
 
 
 @pytest.mark.parametrize(
-    "slot, start, end, message",
+    "slot, start, end, positions, message",
     [
-        (2, 0, 64, "Slot outside"),
-        (0, None, None, "require host"),
-        (0, 0, None, "require host"),
-        (0, 1, 65, "Invalid MRoPE"),
-        (0, 0, 65, "Invalid MRoPE"),
-        (0, 96, 129, "exceeds"),
-        (0, 0, 48, "out-of-chunk"),
+        (2, 0, 64, _IMAGE, "Slot outside"),
+        (0, None, None, _IMAGE, "require host"),
+        (0, 0, None, _IMAGE, "require host"),
+        (0, 1, 65, _IMAGE, "Invalid MRoPE"),
+        (0, 0, 65, _IMAGE, "Invalid MRoPE"),
+        (0, 96, 129, _IMAGE, "exceeds"),
+        (0, 0, 48, _IMAGE, "out-of-chunk"),
+        (0, 32, 96, ImagePositions(-33), "Invalid incoming"),
+        (0, 32, 96, ImagePositions(1), "Invalid incoming"),
+        (0, 32, 96, ImagePositions(-32, (ImageGrid(31, 2, 4),)), "Invalid incoming"),
+        (0, 32, 96, ImagePositions(grids=(ImageGrid(24, 2, 4),)), "out-of-chunk"),
+        (0, 32, 96, ImagePositions(grids=(ImageGrid(32, 2, 4), ImageGrid(39, 1, 2))), "Overlapping"),
     ],
 )
-def test_runtime_rejects_invalid_image_before_writing(slot, start, end, message, expect_error):
+def test_runtime_rejects_invalid_image_before_writing(slot, start, end, positions, message, expect_error):
     runtime = object.__new__(TtGlm54Runtime)
     runtime.config = SimpleNamespace(num_users=2, chunk_size=64, forward_chunks=1, max_seq_len=128)
-    runtime.model = SimpleNamespace(
-        receives_loop_handoff=False,
-        rope_setup=RotarySetup(glm_5_4_hf_config(128), SimpleNamespace(shape=(2, 1))),
-        indexed_rope={},
-    )
+    runtime.model = SimpleNamespace(receives_loop_handoff=False)  # Any access to device tables must fail.
     runtime._image_tables = None
-    positions = ImagePositions(grids=(ImageGrid(48, 4, 8),))
     with expect_error(ValueError, message):
         runtime.prefill_chunk(None, None, slot, start, end, image_positions=positions)
     assert runtime._image_tables is None
@@ -110,12 +99,7 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
     size = 5120
     setup = RotarySetup(glm_5_4_hf_config(3 * size), mesh_device, sp_axis=0)
     tables = ChunkRotaryTables(setup, size, setup.get_rope_tensors_indexed(3 * size, size, tail_slack=True))
-    offset = ttnn.from_torch(
-        torch.zeros(1, 1, 1, 1, dtype=torch.int32),
-        dtype=ttnn.uint32,
-        device=mesh_device,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+    offset = replicated_uint32_scalar(mesh_device, 0)
     metadata = (None, offset, None)
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(2, None))
     x = torch.randn(1, 2, size, 128, generator=torch.Generator().manual_seed(45)).bfloat16()
@@ -139,14 +123,8 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
         rows = ttnn.to_torch(tensor, mesh_composer=composer)
         return rows.transpose(0, 1).reshape(1, 2, size, -1)
 
-    warm = run()
-    ttnn.synchronize_device(mesh_device)
-    for tensor in warm:
-        ttnn.deallocate(tensor)
-    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    captured = run()
-    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-    try:
+    with TracedStep(mesh_device, run) as trace:
+        trace.capture()
         entries = mesh_device.num_program_cache_entries()
         for start, images in [
             (96, [ImageGrid(620, 24, 16)]),
@@ -161,16 +139,12 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[[[start]]]]), dtype=ttnn.uint32), offset)
             tables.stage(start, current)
             eager = [read(tensor) for tensor in run()]
-            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+            trace.replay()
             expected = apply_rotary_emb(x[..., :64].transpose(1, 2), phases).transpose(1, 2)
             for i, actual in enumerate(eager):
-                assert torch.equal(actual, read(captured[i]))
+                assert torch.equal(actual, read(trace.output[i]))
                 torch.testing.assert_close(actual[..., :64].float(), expected.float(), rtol=0.02, atol=0.025)
                 if i:
                     assert torch.equal(actual[..., 64:], x[..., 64:])
             assert mesh_device.num_program_cache_entries() == entries
-    finally:
-        ttnn.release_trace(mesh_device, tid)
-        for tensor in captured:
-            ttnn.deallocate(tensor)
-        ttnn.deallocate(offset)
+    ttnn.deallocate(offset)

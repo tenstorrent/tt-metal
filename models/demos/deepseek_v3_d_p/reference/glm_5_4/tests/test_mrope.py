@@ -16,17 +16,12 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLARef
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.utils import apply_rotary_emb
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import PAIR_AXES, Image, frequencies, position_ids
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
-    tiny_gate_weights,
-    tiny_glm54_config,
-    tiny_layer_weights,
-)
-from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import MULTI_IMAGE, tiny_stack_inputs
 
 CASES = {
     "text": (24, []),
     "rect": (24, [Image(10, 16, 2, 3)]),
-    "multi": (32, [Image(6, 12, 2, 3), Image(15, 27, 3, 4)]),
+    "multi": MULTI_IMAGE,
     "wide": (24, [Image(4, 16, 2, 6)]),
     "tall": (24, [Image(4, 16, 3, 4)]),
     "split": (5137, [Image(5119, 5131, 3, 4)]),
@@ -125,35 +120,22 @@ def _pair_angles():
 
 @pytest.mark.parametrize("bad", [torch.empty(31, 32, dtype=torch.complex64), torch.empty(32, 32)])
 def test_invalid_frequencies(bad, expect_error):
-    cfg, layers, _, _ = inputs()
+    cfg, layers, _, _ = tiny_stack_inputs(32, mrope=True)
     with expect_error(ValueError, "rotary_freqs must be complex64 with shape"):
         SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=32, rotary_freqs=bad)
 
 
-def inputs(topk=8):
-    cfg = tiny_glm54_config(seq_len=32, index_topk=topk)
-    cfg.qk_rope_head_dim, cfg.index_head_dim = 64, 128
-    layers = [tiny_layer_weights(cfg, i) for i in range(4)]
-    gates = [tiny_gate_weights(cfg, i) for i in (1, 2)]
-    x = torch.randn(1, 32, cfg.hidden_size, generator=torch.Generator().manual_seed(11)).bfloat16()
-    return cfg, layers, gates, x
-
-
-def test_text_identity():
-    args = inputs()
+def test_sparse_loop_text_identity_and_image_positions():
+    args = tiny_stack_inputs(32, mrope=True)
     original = glm54_stack_reference(*args, chunk_size=8)
     text = glm54_stack_reference(*args, rotary_freqs=frequencies(position_ids(32, [])[0]), chunk_size=8)
     assert torch.equal(original.output, text.output)
     for name, expected in original.checkpoints.items():
         assert torch.equal(expected, text.checkpoints[name]), name
 
-
-def test_sparse_loop_uses_image_positions():
-    args = inputs()
     phases = frequencies(position_ids(*CASES["multi"])[0])
     actual = glm54_stack_reference(*args, rotary_freqs=phases, chunk_size=8)
-    baseline = glm54_stack_reference(*args, chunk_size=8)
-    a, b = actual.checkpoints, baseline.checkpoints
+    a, b = actual.checkpoints, original.checkpoints
     assert torch.equal(a["L1.pass1.topk"], a["L2.pass1.topk"])
     assert not torch.equal(a["L1.pass1.topk"].sort(-1).values, b["L1.pass1.topk"].sort(-1).values)
     for name in ["L1.pass1.kvpe", "L1.pass2.kvpe"]:
@@ -162,24 +144,9 @@ def test_sparse_loop_uses_image_positions():
     assert torch.isfinite(actual.output).all()
 
 
-def test_two_pass_chunk_equivalence_dense_selection():
-    # Eliminate top-k cutoff ties for this numerical comparison.
-    args = inputs(topk=32)
-    phases = frequencies(position_ids(*CASES["multi"])[0])
-    single = glm54_stack_reference(*args, rotary_freqs=phases)
-    chunks = glm54_stack_reference(*args, rotary_freqs=phases, chunk_size=8)
-    for key in ("output", "gate1.out", "L1.pass2.kvpe", "L2.pass2.kvpe", "gate2.out"):
-
-        def read(result):
-            return result.output if key == "output" else result.checkpoints[key]
-
-        _, failures = check(key, read(single), read(chunks), BARS["ref.chunked_vs_single"])
-        assert not failures, failures
-
-
 @torch.no_grad()
 def test_projected_mla_and_sparse_indexer_against_pair_angles():
-    cfg, layers, _, x = inputs()
+    cfg, layers, _, x = tiny_stack_inputs(32, mrope=True)
     phases = frequencies(position_ids(*CASES["multi"])[0])
     ref = SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=32, rotary_freqs=phases)
     mla, idx = ref._mla, ref._mla.indexer

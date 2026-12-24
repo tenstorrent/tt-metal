@@ -18,10 +18,12 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4 import (
     pass1_indices,
     two_bank_sparse_mla,
 )
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
-    tiny_gate_weights,
+    MULTI_IMAGE,
     tiny_glm54_config,
     tiny_layer_weights,
+    tiny_stack_inputs,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import (
     GLM54_ASSUMPTIONS,
@@ -177,11 +179,8 @@ def test_pass2_window_carry_chunked_equals_single_shot(window, chunk, expect_err
 # --- looped stack ---------------------------------------------------------------------------------------------
 
 
-def _stack(seq, chunk, per_channel=False, index_topk=8):
-    config = tiny_glm54_config(seq_len=seq, index_topk=index_topk)
-    layers = [tiny_layer_weights(config, i) for i in range(config.num_hidden_layers)]
-    gates = [tiny_gate_weights(config, k, per_channel=per_channel) for k in (1, 2)]
-    x = torch.randn(1, seq, config.hidden_size, generator=torch.Generator().manual_seed(11)).to(torch.bfloat16)
+def _stack(seq, chunk, per_channel=False):
+    config, layers, gates, x = tiny_stack_inputs(seq, per_channel=per_channel)
     return config, gates, glm54_stack_reference(config, layers, gates, x, chunk_size=chunk)
 
 
@@ -231,11 +230,14 @@ def test_looped_stack_sparse_chunked_first_chunk_exact_and_deterministic():
         assert torch.equal(got, want), name
 
 
-def test_looped_stack_dense_selection_chunked_matches_single_shot():
+@pytest.mark.parametrize("seq,images", [(24, []), MULTI_IMAGE], ids=["text", "multi_image"])
+def test_looped_stack_dense_selection_chunked_matches_single_shot(seq, images):
     # index_topk >= seq selects every causal key, so no selection can flip: chunked differs from single-shot by
     # bf16 branch rounding only (measured 0.99987 at the output).
-    _, _, single = _stack(24, None, index_topk=24)
-    _, _, chunked = _stack(24, 8, index_topk=24)
+    args = tiny_stack_inputs(seq, index_topk=seq, mrope=bool(images))
+    phases = frequencies(position_ids(seq, images)[0]) if images else None
+    single = glm54_stack_reference(*args, rotary_freqs=phases)
+    chunked = glm54_stack_reference(*args, chunk_size=8, rotary_freqs=phases)
     failures = check("output", single.output, chunked.output, BARS["ref.chunked_vs_single"])[1]
     for name in ("gate1.out", "L1.pass2.kvpe", "L2.pass2.kvpe", "gate2.out"):
         failures += check(name, single.checkpoints[name], chunked.checkpoints[name], BARS["ref.chunked_vs_single"])[1]
