@@ -703,19 +703,20 @@ def _configure_mtp_media_rows(monkeypatch):
 
 
 def test_mtp_media_rows_record_carries_the_refs_past_every_rank(monkeypatch):
-    """With PREFILL_MTP_MEDIA_ROWS=1 the D2D record ends in the forward's refs: a later rank decodes the metadata it
-    was sent and a middle rank sends the same words on. Its D2H ack and a sentinel leave the refs out."""
+    """With PREFILL_MTP_MEDIA_ROWS=1 the D2D record ends in the forward's refs: a later rank decodes the record it
+    receives and a middle rank sends the same words on. Its D2H ack and a sentinel leave the refs out."""
     meta = _configure_mtp_media_rows(monkeypatch)
     monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda t: [t])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda t: t)
     record = runner._metadata_record_words(meta)
     assert record.numel() * 4 == metadata_size_bytes(1) + 4 + media_refs_size_bytes(2)
-    received = runner._decode_metadata(record, with_provided_levels=True, with_media=True)
+    monkeypatch.setattr(runner, "_d2d_drain_op", lambda inbound, sockets: ("activation", record))
+    sockets = runner.SocketBuffers(metadata=None)
+    _, _, received = runner._d2d_recv(None, sockets)
     assert received == meta and torch.equal(runner._metadata_record_words(received), record)
 
     monkeypatch.setattr(runner, "_device_record", lambda words, dev: words)
     later_rank = SimpleNamespace(config=SimpleNamespace(is_first_rank=False), mesh_device=None)
-    sockets = runner.SocketBuffers(metadata=None)
     assert runner._ack_metadata(later_rank, sockets, received, d2h_service=object()).flatten().tolist() == [3, 0, C, 1]
 
     sentinel = {**runner._meta_from_words(sentinel_words(SHUTDOWN_WORD, 1)), "provided_levels": 0}

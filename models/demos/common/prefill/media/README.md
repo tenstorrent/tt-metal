@@ -228,8 +228,8 @@ records (except with `PREFILL_MTP_MEDIA_ROWS=1`, below), D2H acks and indices re
    `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
    variables (`models/common/multimedia_store/config.py`) on the first rank's host, and with `PREFILL_MTP_MEDIA_ROWS=1`
-   on the last rank's host too, with its own `PREFILL_MEDIA_STORE_SEGMENT`. `PREFILL_MEDIA_STORE_BYTES` is
-   the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
+   on the last rank's host too, with its own `PREFILL_MEDIA_STORE_SEGMENT` (it always reads in pull mode).
+   `PREFILL_MEDIA_STORE_BYTES` is the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
    every value from another host). It bounds how many values the host holds at once: a MiniMax-M3 value is at most
    6.75 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi images. Set the real size per
    deployment. Values read from another host also need a read buffer on top of the segment: it grows to the distinct

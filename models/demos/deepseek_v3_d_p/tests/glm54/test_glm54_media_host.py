@@ -393,6 +393,28 @@ def test_a_chunk_whose_rows_cannot_be_served_fails_alone(monkeypatch):
     sink.chunk_failed.assert_called_once_with(1, 0, 32)
 
 
+def test_a_later_rank_splices_the_served_rows_into_the_mtp_union(monkeypatch):
+    monkeypatch.setattr(glm54_transformer, "splice_media", lambda emb, buffers: "spliced")
+    union = Mock(window_len=32, num_levels=1, num_mtp_tokens=32, parts=["trunk", "lookahead"])
+    model = _transformer(
+        is_first_rank=False,
+        embed=SimpleNamespace(emb_dim=8),
+        media_embedding_reader=StubEmbeddingReader(media_format, 8),
+        chunk_failure_sink=Mock(),
+        media_failures=Counter(),
+        mesh_device=SimpleNamespace(shape=(2, 4)),
+        sp_axis=0,
+        _media_buffers=Mock(),
+        _media_rows=32,
+        _mtp_media_buffers=Mock(),
+    )
+    trunk = SimpleNamespace(shape=(1, 1, 32, 8))
+    assert model._splice_media(trunk, [PrefillChunk(0, 0, 32)], [REF], union=union, provided_levels=1) == "spliced"
+    assert union.replace_part.call_args_list == [((0, "spliced"),), ((1, "spliced"),)]
+    assert model._media_buffers.refill.call_args.args[0].is_img.sum() == REF.num_tokens
+    assert not model.media_failures
+
+
 @pytest.mark.parametrize(
     "fetch_batch, counted",
     [
