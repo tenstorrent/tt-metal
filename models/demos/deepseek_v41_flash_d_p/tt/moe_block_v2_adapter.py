@@ -123,6 +123,35 @@ def same_replicas(rc_a, rep_a, rc_b, rep_b) -> bool:
         return False
 
 
+def size_dram_alias(chunk, mesh_shape, epc, rc, topk, environ=None):
+    """DSV41_RFP2_SIZE_ALIAS=1 (the DSV41_RFP2_FINAL_SIZES sizes) / DSV41_RFP2_LANE_ALIAS=1 (the lane; both default off): -> (rows
+    capacity floor, DRAM share group) for this block's MoEBlockConfig, or None. Every P size's blocks join the main size's group with the
+    main size's routed-rows floor, so the per-call DRAM scratch the C++ pool shares (the combine's y, the head's dispatch buffer xbuf:
+    moe_block_resources.cpp shareable_dram_scratch) has one spec, and one copy serves every size (written by a call before that call
+    reads it; blocks of different sizes never run at once: one P chunk at a time on CQ0). The main block joins as soon as any size
+    aliases. The floor is the main chunk's worst case with this block's replica slots rc (DSV41_RFP_P_DRAM_SHARE's formula). ~27
+    MiB/bank for the 3072 size [E: 44.9 for a 5120 block (s16_on4) scaled by the rows]"""
+    env = os.environ if environ is None else environ
+    sizes = sorted({int(x) for x in env.get("PONE_P_SIZES", "").split(",") if x.strip()})
+    added = {int(x) for x in env.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()}
+    if len(sizes) < 2 or not added:
+        return None
+    main, lane = sizes[-1], sizes[0]
+    size_on = env.get("DSV41_RFP2_SIZE_ALIAS", "0") == "1"
+    lane_on_ = env.get("DSV41_RFP2_LANE_ALIAS", "0") == "1"
+    c = int(chunk)
+    joins = (
+        (c in added and size_on) or (c == lane and c not in added and lane_on_) or (c == main and (size_on or lane_on_))
+    )
+    if not joins:
+        return None
+    rows, cols = (int(v) for v in mesh_shape)
+    chips = rows * cols
+    e, tpc, k = int(epc) + int(rc), main // chips, int(topk)
+    floor = -(-chips * tpc * min(k, e) // 32) * 32 + 32 * e
+    return floor, main
+
+
 def head_share_on(chunk, environ=None) -> bool:
     """DSV41_RFP2_SIZE_HEAD_SHARE=1 (default off) and ``chunk`` is a DSV41_RFP2_FINAL_SIZES size; or DSV41_RFP2_LANE_HEAD_SHARE=1 (default
     off, separate) and ``chunk`` is the 1024 lane (the smallest of PONE_P_SIZES when it names more than one size): the lane plans
@@ -418,6 +447,14 @@ class TtMoEBlockV2Layer:
                 epc, tpc, k = self.epc + R, int(self.chunk) // chips, int(self.cfg.topk_experts)
                 cfg.rows_capacity_floor = -(-chips * tpc * min(k, epc) // 32) * 32 + 32 * epc
                 cfg.dram_share_group = int(self.chunk)
+            alias = size_dram_alias(self.chunk, tuple(self.mesh.shape), self.epc, self.rc, int(self.cfg.topk_experts))
+            if (
+                alias is not None
+            ):  # (DSV41_RFP2_SIZE_ALIAS / LANE_ALIAS: the per-call DRAM scratch of every P size, one copy)
+                cfg.rows_capacity_floor, cfg.dram_share_group = alias
+                logger.info(
+                    f"MOE_BLOCK_V2 chunk={self.chunk}: DRAM scratch group {alias[1]}, rows capacity floor {alias[0]} (DSV41_RFP2_SIZE_ALIAS)"
+                )
             slab = added_size_words_slab(self.chunk, mesh=self.mesh)
             if (
                 slab is not None

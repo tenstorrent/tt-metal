@@ -133,3 +133,27 @@ def test_lane_words_slab(env, monkeypatch, expect_error):
     env.setenv("DSV41_RFP2_LANE_WORDS_SLAB", "1500")
     with expect_error(ValueError, "DSV41_RFP2_LANE_WORDS_SLAB"):
         MBA.added_size_words_slab(1024)
+
+
+def test_size_dram_alias(env):
+    """DSV41_RFP2_SIZE_ALIAS / LANE_ALIAS: the main block and the aliased sizes' blocks get the same DRAM share group (the main chunk)
+    and the same routed-rows floor (the main chunk's worst case), so the C++ pool's y / xbuf specs match and one copy serves them
+    """
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MBA
+
+    shape, epc, rc, k = (4, 8), 8, 2, 6
+    env.setenv("PONE_P_SIZES", "5120,1024,3072")
+    env.setenv("DSV41_RFP2_FINAL_SIZES", "3072")
+    assert all(MBA.size_dram_alias(c, shape, epc, rc, k) is None for c in (5120, 3072, 1024))  # (off)
+    env.setenv("DSV41_RFP2_SIZE_ALIAS", "1")
+    main = MBA.size_dram_alias(5120, shape, epc, rc, k)
+    # (32 chips, 160 tokens a chip at 5120, top-6 of 10 slots: ceil32(32 x 160 x 6) + 32 x 10)
+    assert main == (-(-32 * 160 * 6 // 32) * 32 + 320, 5120)
+    assert MBA.size_dram_alias(3072, shape, epc, rc, k) == main  # (the 3072 block: the main block's spec)
+    assert MBA.size_dram_alias(1024, shape, epc, rc, k) is None  # (the lane: its own switch)
+    env.setenv("DSV41_RFP2_LANE_ALIAS", "1")
+    assert MBA.size_dram_alias(1024, shape, epc, rc, k) == main
+    env.setenv("DSV41_RFP2_SIZE_ALIAS", "0")
+    assert MBA.size_dram_alias(3072, shape, epc, rc, k) is None and MBA.size_dram_alias(5120, shape, epc, rc, k) == main
+    env.delenv("DSV41_RFP2_FINAL_SIZES")
+    assert MBA.size_dram_alias(1024, shape, epc, rc, k) is None  # (only with the third size)
