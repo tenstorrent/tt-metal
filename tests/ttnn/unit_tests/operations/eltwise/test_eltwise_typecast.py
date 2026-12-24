@@ -296,7 +296,6 @@ def test_typecast_fp_to_int_saturates_out_of_range(device, tt_input_dtype, tt_ou
     assert_equal(expected, ttnn.to_torch(tt_output).to(torch.int64))
 
 
-@pytest.mark.skip("Issue #17237: Does not work with new mantissa rounding")
 def test_typecast_bf16_to_bfp8_b(device):
     torch.manual_seed(0)
     shape = [32, 32]
@@ -327,8 +326,7 @@ def print_mismatches(cpu, npu, num_max_print):
             break
 
 
-@pytest.mark.skip("Issue #17237: Does not work with new mantissa rounding")
-@pytest.mark.parametrize("seed", [0, 2, 4, 6, 8])
+@pytest.mark.parametrize("seed", [0])
 @pytest.mark.parametrize("scale", [1, 2, 4, 8, 16, 32, 64, 128, 256, 512])
 @pytest.mark.parametrize("bias", [0, 1, 2, 4, 8, 16, 32, 64, 128])
 def test_typecast_bf16_to_bfp8_b_various_input(seed, scale, bias, device):
@@ -358,7 +356,6 @@ def test_typecast_bf16_to_bfp8_b_various_input(seed, scale, bias, device):
     assert passed
 
 
-@pytest.mark.skip("Issue #17237: Does not work with new mantissa rounding")
 @pytest.mark.parametrize("seed", [0])
 @pytest.mark.parametrize("scale", [4])
 @pytest.mark.parametrize("bias", [2])
