@@ -58,17 +58,22 @@ constexpr bool custom_mm_split_acc(const CustomMmDestLayout layout)
 // Phase-1 DEST row offset for DenseSplitAcc HiFi2 in a 16-bit DEST bank (512 rows = 16 Dense tiles). When at most 8
 // Dense tiles occupy the lower half of the bank (rows 0..255), rows 256..511 are free scratch space for fidelity
 // phase 1, avoiding the 5-cycle DEST block-read scoreboard stall between phases.
-// Contract: DenseSplitAcc HiFi2 scratch mode assumes no live caller data occupies rows 256..256 + ct_dim*32 - 1 of the
-// acquired DEST bank during the matmul (finalize clears those scratch faces with ZEROACC before returning).
+// Opt-in (hifi2_dest_scratch of the math init and call): the caller reserves rows 256..256 + ct_dim*32 - 1 of the
+// acquired DEST bank for the matmul (no live data there during a finalizing call; dead data is fine, as the call clears
+// those faces with ZEROACC before its first MVMUL and again after its finalize).
 constexpr std::uint32_t CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET    = 256;
 constexpr std::uint32_t CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES = CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET / custom_mm_tile_rows(CustomMmDestLayout::DenseSplitAcc);
 
-// Whether DenseSplitAcc HiFi2 separates its fidelity phase-1 partials into the upper half of a 16-bit DEST bank
-// (+256 rows from each output tile). Evaluated once per init or call, never per tile.
-constexpr bool custom_mm_hifi2_dense_phase1_scratch(const CustomMmDestLayout layout, const bool fp32_dest, const std::uint32_t ct_dim)
+// Whether an opted-in (hifi2_dest_scratch) DenseSplitAcc HiFi2 init separates its fidelity phase-1 partials into the
+// upper half of the 16-bit DEST bank (+256 rows from each output tile). Evaluated once per init or call, never per tile.
+constexpr bool custom_mm_hifi2_dense_phase1_scratch(const CustomMmDestLayout layout, const std::uint32_t ct_dim)
 {
-    return layout == CustomMmDestLayout::DenseSplitAcc && !fp32_dest && ct_dim >= 2 && ct_dim <= CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES;
+    return layout == CustomMmDestLayout::DenseSplitAcc && ct_dim >= 2 && ct_dim <= CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES;
 }
+
+// MVMULs of one output tile per fidelity phase (2 output faces x 2 k-faces), and of both HiFi2 phases.
+constexpr std::uint32_t CUSTOM_MM_MVMULS_PER_PHASE = 4;
+constexpr std::uint32_t CUSTOM_MM_HIFI2_NUM_MVMULS = 2 * CUSTOM_MM_MVMULS_PER_PHASE;
 
 // Faces in a narrow in1 tile: [32, 16], or [16, 32] with transpose. A full in1 tile has MAX_NUM_FACES.
 constexpr std::uint32_t CUSTOM_MM_NARROW_IN1_NUM_FACES = MAX_NUM_FACES / 2;
@@ -118,9 +123,9 @@ constexpr std::uint32_t custom_mm_replay_buf_len(
     }
     if (hifi2 && phase1_rows)
     {
-        return 8 + custom_mm_hifi2_face_finalize_len(operandB_face_r_dim);
+        return CUSTOM_MM_HIFI2_NUM_MVMULS + custom_mm_hifi2_face_finalize_len(operandB_face_r_dim);
     }
-    return (operandB_face_r_dim == 8 ? 11 : 9) + (hifi2 ? 4 : 0);
+    return (operandB_face_r_dim == 8 ? 11 : 9) + (hifi2 ? CUSTOM_MM_HIFI2_NUM_MVMULS - CUSTOM_MM_MVMULS_PER_PHASE : 0);
 }
 
 // Widest ct_dim the unpack MOP covers: the full unpack and 8 reuses, two more runs of 8 reuses, then 9 reuses ending

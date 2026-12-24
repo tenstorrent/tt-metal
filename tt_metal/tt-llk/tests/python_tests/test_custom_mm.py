@@ -151,7 +151,27 @@ class CUSTOM_MM_LEAD_DST_INDEX(TemplateParameter):
         return f"#define CUSTOM_MM_LEAD_DST_INDEX {self.lead_dst_index}"
 
 
-# With a lead call the result holds the dst_index 0 tiles, the lead tiles and two untouched neighbour tiles.
+@dataclass
+class CUSTOM_MM_DST_INDEX(TemplateParameter):
+    """The DEST tile index of the main calls (see custom_mm_test.cpp). Functional only, passed only when set and
+    compile-only, so it adds no perf-report column."""
+
+    main_dst_index: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define CUSTOM_MM_DST_INDEX {self.main_dst_index}"
+
+
+@dataclass
+class CUSTOM_MM_LEAD_LIVE(TemplateParameter):
+    """Keep the lead tiles live: the packer packs them after the main calls instead of before them, so the main calls
+    must leave them intact. Functional only, passed only when set and compile-only."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define CUSTOM_MM_LEAD_LIVE"
+
+
+# With a lead call the result holds the main tiles, the lead tiles and two untouched neighbour tiles.
 LEAD_NEIGHBOUR_TILES = 2
 
 
@@ -224,6 +244,8 @@ def _build_custom_mm(
     loop_factor=1,
     math_fidelity=MathFidelity.LoFi,
     lead_dst_index=0,
+    lead_live=False,
+    dst_index=0,
 ):
     """Build (but do not run) one custom_mm variant; return it with its (M, N) golden.
 
@@ -329,7 +351,9 @@ def _build_custom_mm(
                 [compile_only(CUSTOM_MM_LEAD_DST_INDEX(lead_dst_index))]
                 if lead_dst_index
                 else []
-            ),
+            )
+            + ([compile_only(CUSTOM_MM_LEAD_LIVE())] if lead_live else [])
+            + ([compile_only(CUSTOM_MM_DST_INDEX(dst_index))] if dst_index else []),
             runtimes=[
                 # in0 has 2 faces; in1/result have 4/2, or 2/1 for 16-wide tiles.
                 NUM_FACES(
@@ -402,6 +426,9 @@ def _run_custom_mm(
     loop_factor=1,
     math_fidelity=MathFidelity.LoFi,
     lead_dst_index=0,
+    lead_live=False,
+    dst_index=0,
+    dest_sync=DestSync.Half,
 ):
     """Run custom_mm functionally, or collect performance data when ``is_perf`` is true.
 
@@ -409,7 +436,8 @@ def _run_custom_mm(
     require ``perf_report``, use ``run_types``/``loop_factor``, skip checking, and return
     ``None``. ``operands`` optionally supplies ``(A, B)`` instead of seeded operands.
     ``lead_dst_index`` adds the lead call of custom_mm_test.cpp: its tiles must match the same golden and its two
-    untouched neighbour tiles must read zero.
+    untouched neighbour tiles must read zero; ``lead_live`` keeps them live across the main calls. ``dst_index`` is
+    the main calls' first DEST tile.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -432,11 +460,14 @@ def _run_custom_mm(
         transpose=transpose,
         read_transposed=read_transposed,
         clear_src=clear_src,
+        dest_sync=dest_sync,
         is_perf=is_perf,
         run_types=run_types,
         loop_factor=loop_factor,
         math_fidelity=math_fidelity,
         lead_dst_index=lead_dst_index,
+        lead_live=lead_live,
+        dst_index=dst_index,
     )
     if is_perf:
         configuration.run(perf_report)
@@ -1191,6 +1222,58 @@ def test_custom_mm_hifi2_scratch_after_lead_call(M, kt, ct, lead, num_calls):
         layout=CustomMmDestLayout.DenseSplitAcc,
         math_fidelity=MathFidelity.HiFi2,
         lead_dst_index=lead,
+    )
+
+
+# The scratch path away from dst_index 0 (ZEROACC face base 16 + 2 * dst_index, scratch rows 256 + 32 * dst_index on),
+# at the dst_index + ct_dim == 8 boundary, at ct_dim 8 (the whole upper half), and in SyncFull. A dead lead call
+# (packed before the main calls) leaves its result in the main calls' scratch rows. A live one (packed after them)
+# must come through intact: in SyncFull a lead at tile 24 leaves the math DEST offset at row 768, in the other half
+# of DEST, so a scratch clear that ran before the main call set its own offset would clear the lead tiles instead.
+HIFI2_SCRATCH_PLACEMENT_CASES = [
+    pytest.param(
+        M,
+        kt,
+        ct,
+        dst_index,
+        lead,
+        lead_live,
+        dest_sync,
+        id=f"m{M}-k{kt}-ct{ct}-dst{dst_index}-lead{lead}{'live' if lead_live else ''}-sync{dest_sync.name}",
+    )
+    for M, kt, ct, dst_index, lead, lead_live, dest_sync in (
+        (8, 2, 3, 5, 0, False, DestSync.Half),
+        (1, 9, 2, 3, 0, False, DestSync.Half),
+        (8, 2, 8, 0, 0, False, DestSync.Half),
+        (1, 9, 8, 0, 0, False, DestSync.Half),
+        (8, 2, 3, 5, 12, False, DestSync.Half),
+        (8, 2, 5, 0, 0, False, DestSync.Full),
+        (8, 2, 2, 0, 24, True, DestSync.Full),
+        (1, 9, 5, 0, 24, True, DestSync.Full),
+    )
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "M,kt,ct,dst_index,lead,lead_live,dest_sync", HIFI2_SCRATCH_PLACEMENT_CASES
+)
+def test_custom_mm_hifi2_scratch_placement(
+    M, kt, ct, dst_index, lead, lead_live, dest_sync
+):
+    """Scratch rows follow dst_index, start from zero, and leave tiles outside them intact."""
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+        lead_dst_index=lead,
+        lead_live=lead_live,
+        dst_index=dst_index,
+        dest_sync=dest_sync,
     )
 
 

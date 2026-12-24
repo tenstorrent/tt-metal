@@ -83,7 +83,8 @@ inline __attribute__((always_inline)) void custom_mm_zero_srca()
 // fidelity: LoFi, or HiFi2 with [32, 32] in1 and a SplitAcc layout. HiFi2 runs the four MVMULs of each output tile a
 //           second time at fidelity phase 1, which multiplies the next 5 mantissa bits of in1 (SrcA) by the same in0
 //           (SrcB) bits into the same DEST rows, so a 7-bit block float in1 is multiplied whole. SrcA and SrcB are not
-//           unpacked again; only the multiplies repeat.
+//           unpacked again; only the multiplies repeat. 16-bit DEST DenseSplitAcc HiFi2 can opt in to running phase 1
+//           on upper-half scratch rows (hifi2_dest_scratch), which the caller then reserves.
 // throttle: not supported
 
 /**
@@ -247,18 +248,39 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
     hal::mop::program(hal::mop::loop(1 /*outer*/, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 
-inline bool custom_mm_fp32_dest_acc_enabled()
+// The fidelity and hifi2_dest_scratch the last _llk_math_custom_mm_init_ programmed, which every _llk_math_custom_mm_
+// must pass. Only written through LLK_ASSERT_BLOCK and read inside LLK_ASSERT (see llk_assert_fp32_dest_acc_en).
+#ifdef ENABLE_LLK_ASSERT
+inline std::uint32_t llk_assert_custom_mm_math_mode = 0xff;
+#else
+extern std::uint32_t llk_assert_custom_mm_math_mode;
+#endif
+
+constexpr std::uint32_t custom_mm_math_mode(const MathFidelity fidelity, const bool hifi2_dest_scratch)
 {
-    return (cfg_read(ALU_ACC_CTRL_Fp32_enabled_ADDR32) & ALU_ACC_CTRL_Fp32_enabled_MASK) != 0;
+    return static_cast<std::uint32_t>(fidelity) | (hifi2_dest_scratch ? 0x100 : 0);
+}
+
+// Compile-time checks shared by the math init and call.
+template <CustomMmDestLayout layout, MathFidelity fidelity, bool hifi2_dest_scratch>
+constexpr void custom_mm_check_fidelity()
+{
+    static_assert(fidelity == MathFidelity::LoFi || fidelity == MathFidelity::HiFi2, "custom_mm: only LoFi and HiFi2 are supported");
+    static_assert(fidelity == MathFidelity::LoFi || custom_mm_split_acc(layout), "custom_mm: HiFi2 needs a SplitAcc layout");
+    static_assert(
+        !hifi2_dest_scratch || (fidelity == MathFidelity::HiFi2 && layout == CustomMmDestLayout::DenseSplitAcc),
+        "custom_mm: hifi2_dest_scratch needs HiFi2 and DenseSplitAcc");
 }
 
 // HiFi2 ADDR_MOD_4, the step from fidelity phase 0 to phase 1: SrcA and SrcB back to the tile start, next phase, and
 // DEST back to the tile start or, with phase1_scratch, from +24 on to the tile's phase-1 scratch rows (+256) with CR
-// left at the tile start. phase1_scratch is a runtime value in a kernel (it depends on the ALU_ACC_CTRL read and on
-// ct_dim), and SETC16 encodes the address mode as an immediate, so each branch sets compile-time fields.
+// left at the tile start. phase1_scratch is a runtime value in a kernel (it depends on ct_dim), and SETC16 encodes the
+// address mode as an immediate, so each branch sets compile-time fields.
 inline void custom_mm_set_hifi2_phase1_addrmod(const bool phase1_scratch)
 {
-    constexpr std::int16_t scratch_incr = static_cast<std::int16_t>(CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET - 24);
+    // DEST row of the last phase-0 MVMUL (F1 @ F3): face 1 plus the split accumulator offset.
+    constexpr std::uint32_t last_phase0_dest_row = FACE_R_DIM + FACE_R_DIM / 2;
+    constexpr std::int16_t scratch_incr          = static_cast<std::int16_t>(CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET - last_phase0_dest_row);
     if (phase1_scratch)
     {
         addr_mod_t {
@@ -317,28 +339,31 @@ inline void custom_mm_configure_hifi2_addrmod(const bool phase1_scratch = false)
         .set(ADDR_MOD_5); // Last MVMUL before the finalize adds: tile start, phase 0, SrcB counter at 32
 }
 
-// Zero the phase-1 scratch faces of the ct_dim DenseSplitAcc tiles from dst_index (16 rows a face, from row 256).
+// Zero the phase-1 scratch faces of the ct_dim DenseSplitAcc tiles from dst_index (FACE_R_DIM rows a face, from row
+// 256). The face index is relative to the DEST half that the math DEST offset addresses (hal::ZeroScope::Face), so call
+// it only after set_dst_write_addr(dst_index) of this call.
 inline void custom_mm_hifi2_clear_scratch(const std::uint32_t dst_index, const std::uint32_t ct_dim)
 {
-    constexpr std::uint32_t face_rows     = 16;
-    const std::uint32_t scratch_face_base = CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET / face_rows + dst_index * 2;
-    for (std::uint32_t f = 0; f < ct_dim * 2; f++)
+    constexpr std::uint32_t faces_per_tile = custom_mm_tile_rows(CustomMmDestLayout::DenseSplitAcc) / FACE_R_DIM;
+    const std::uint32_t scratch_face_base  = CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET / FACE_R_DIM + dst_index * faces_per_tile;
+    for (std::uint32_t f = 0; f < ct_dim * faces_per_tile; f++)
     {
         TT_ZEROACC(p_zeroacc::CLR_16, 0, 0, ADDR_MOD_7, scratch_face_base + f);
     }
 }
 
-// HiFi2 MOP: the replay holds both phases' MVMULs (8) and the finalize of custom_mm_configure_mop. The first finalize
-// MOVD2B uses the zero-step ADDR_MOD_7, as the last MVMUL (ADDR_MOD_5) already moved the SrcB counter to 32.
+// HiFi2 MOP: the replay holds both phases' MVMULs (CUSTOM_MM_HIFI2_NUM_MVMULS) and the finalize of
+// custom_mm_configure_mop. The first finalize MOVD2B uses the zero-step ADDR_MOD_7, as the last MVMUL (ADDR_MOD_5)
+// already moved the SrcB counter to 32.
 //
-// DenseSplitAcc 16-bit scratch mode (custom_mm_hifi2_dense_phase1_scratch, ct_dim in 2..8): phase 1 accumulates in the
-// upper half of the 512-row SyncHalf bank (+256..+287 from each tile), eliminating the 5-cycle DEST block-read stall
-// between fidelity phases. Per output face, finalize moves the phase-0 split partial (+8) to SrcB and the phase-1 main
-// partial (+256) to SrcA for an ELWADD onto the phase-0 main partial, then moves the phase-1 split partial (+264) to
-// SrcB and zeros SrcA for the closing ELWADD issued by the call. The call clears its scratch faces with ZEROACC before
-// the first MVMUL and again after the finalize (see _llk_math_custom_mm_).
-// Contract: assumes no live caller data occupies rows 256..256 + ct_dim*32 - 1 of the acquired DEST bank during the
-// matmul (true when DEST is acquired for the matmul at dst_index = 0, as in tt-llk tests and Blaze matmul ops).
+// DenseSplitAcc 16-bit scratch mode (hifi2_dest_scratch, and custom_mm_hifi2_dense_phase1_scratch: ct_dim in 2..8):
+// phase 1 accumulates in the upper half of the 512-row SyncHalf bank (+256..+287 from each tile), eliminating the
+// 5-cycle DEST block-read stall between fidelity phases. Per output face, finalize moves the phase-0 split partial (+8)
+// to SrcB and the phase-1 main partial (+256) to SrcA for an ELWADD onto the phase-0 main partial, then moves the
+// phase-1 split partial (+264) to SrcB and zeros SrcA for the closing ELWADD issued by the call. The call clears its
+// scratch faces with ZEROACC before the first MVMUL and again after the finalize (see _llk_math_custom_mm_).
+// Contract (the hifi2_dest_scratch opt-in): no live caller data occupies rows 256 + dst_index*32 .. 256 +
+// (dst_index + ct_dim)*32 - 1 of the acquired DEST bank during a finalizing call; dead data is fine.
 inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim, const bool phase1_scratch = false)
 {
     load_replay_buf(
@@ -392,8 +417,8 @@ inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_di
             }
         });
 
-    // Seven MVMULs from the replay buffer, then the eighth, which ends the tile or the inner dimension
-    const std::uint32_t mvmul_base      = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, 7, 0, 0);
+    // All but the last MVMUL from the replay buffer, then the last, which ends the tile or the inner dimension
+    const std::uint32_t mvmul_base      = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, CUSTOM_MM_HIFI2_NUM_MVMULS - 1, 0, 0);
     const std::uint32_t mvmul_end_tile  = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
     const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
 
@@ -417,30 +442,27 @@ inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_di
  * @param in1_num_faces: Faces in an in1 (SrcA) tile: 4 for [32, 32], 2 for [32, 16] ([16, 32] with transpose),
  *                       which gives [M, 16] output tiles.
  * @tparam fidelity: LoFi or HiFi2; HiFi2 needs a SplitAcc layout and 4-face in1. Pass the same to @ref _llk_math_custom_mm_.
+ * @tparam hifi2_dest_scratch: HiFi2 DenseSplitAcc with 16-bit DEST only: run fidelity phase 1 on scratch rows in the
+ *                             upper half of the DEST bank when ct_dim is 2 to 8 (see @ref _llk_math_custom_mm_ for the
+ *                             rows the caller reserves). Pass the same to @ref _llk_math_custom_mm_.
  * @note Establishes the operand-driven default Src zero-substitution state, which @ref _llk_math_custom_mm_ asserts
- *       under LLK asserts. Re-run this init after any math op that leaves the flag at keep (a copy init does) or
- *       changes the FP32 DEST accumulation mode.
+ *       under LLK asserts. Re-run this init after any math op that leaves the flag at keep (a copy init does).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_init_, giving it the same face count.
  */
-template <bool transpose, CustomMmDestLayout layout, bool clear_src, MathFidelity fidelity = MathFidelity::LoFi>
+template <bool transpose, CustomMmDestLayout layout, bool clear_src, MathFidelity fidelity = MathFidelity::LoFi, bool hifi2_dest_scratch = false>
 inline void _llk_math_custom_mm_init_(
     const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim = 1, const std::uint32_t in1_num_faces = TILE_NUM_FACES)
 {
     LLK_ASSERT(ct_dim >= 1 && ct_dim <= CUSTOM_MM_MAX_CT_DIM, "custom_mm: ct_dim must be 1 to 34");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
-    static_assert(fidelity == MathFidelity::LoFi || fidelity == MathFidelity::HiFi2, "custom_mm: only LoFi and HiFi2 are supported");
-    static_assert(fidelity == MathFidelity::LoFi || custom_mm_split_acc(layout), "custom_mm: HiFi2 needs a SplitAcc layout");
+    custom_mm_check_fidelity<layout, fidelity, hifi2_dest_scratch>();
+    LLK_ASSERT(!hifi2_dest_scratch || !llk_assert_fp32_dest_acc_en, "custom_mm: hifi2_dest_scratch needs a 16-bit DEST");
+    LLK_ASSERT_BLOCK(llk_assert_custom_mm_math_mode = custom_mm_math_mode(fidelity, hifi2_dest_scratch));
     custom_mm_configure_addrmod<transpose, layout>();
     if constexpr (fidelity == MathFidelity::HiFi2)
     {
         LLK_ASSERT(!custom_mm_narrow(in1_num_faces), "custom_mm: HiFi2 needs a 4-face in1");
-        bool phase1_scratch = false;
-        if constexpr (layout == CustomMmDestLayout::DenseSplitAcc)
-        {
-            // Drain preceding Tensix config writes (e.g. _llk_math_hw_configure_) before reading ALU_ACC_CTRL via MMIO.
-            tensix_sync();
-            phase1_scratch = custom_mm_hifi2_dense_phase1_scratch(layout, custom_mm_fp32_dest_acc_enabled(), ct_dim);
-        }
+        const bool phase1_scratch = hifi2_dest_scratch && custom_mm_hifi2_dense_phase1_scratch(layout, ct_dim);
         custom_mm_configure_hifi2_addrmod<layout>(phase1_scratch);
         custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim, phase1_scratch);
     }
@@ -482,17 +504,26 @@ inline void _llk_math_custom_mm_init_(
  * @param ct_dim: Number of output column tiles; must match the init, whose MOP bakes it in.
  * @param in1_num_faces: Faces in an in1 tile, 4 or 2; must match the init.
  * @tparam fidelity: Must match the init.
+ * @tparam hifi2_dest_scratch: Must match the init.
  * @note Call @ref _llk_math_custom_mm_init_ first, and again after any other math op (a copy init leaves the Src
  *       zero flag at keep).
- * @note In 16-bit DEST DenseSplitAcc HiFi2 with ct_dim in 2..8 and dst_index + ct_dim <= 8, a finalizing call runs
- *       fidelity phase 1 on rows 256 + dst_index*32 .. 256 + (dst_index + ct_dim)*32 - 1 of the acquired DEST bank as
- *       scratch, clearing them before and after use; callers must not hold live data in those upper-half rows during
- *       the matmul, but may leave dead data there. finalize = false calls keep phase 1 on the output rows, so no
- *       partials carry over between calls in the scratch rows.
+ * @note With hifi2_dest_scratch (16-bit DEST DenseSplitAcc HiFi2), ct_dim in 2..8 and dst_index + ct_dim <= 8, a
+ *       finalizing call runs fidelity phase 1 on rows 256 + dst_index*32 .. 256 + (dst_index + ct_dim)*32 - 1 of the
+ *       acquired DEST bank as scratch, clearing them before and after use; callers must not hold live data in those
+ *       upper-half rows during the call, but may leave dead data there. finalize = false calls, and calls with
+ *       dst_index + ct_dim > 8, keep phase 1 on the output rows, so no partials carry over between calls in the
+ *       scratch rows. Such a call switches the init's scratch schedule to the shared-rows one on entry and back on
+ *       exit, each switch behind a math drain, so a K split into finalize = false calls pays two switches per call;
+ *       the opt-in pays off for full-K finalizing calls. Without hifi2_dest_scratch every call keeps phase 1 on the
+ *       output rows.
  * @note Callers that know the DEST sync mode should also assert @ref custom_mm_fits_dest.
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_.
  */
-template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool finalize = custom_mm_split_acc(layout), MathFidelity fidelity = MathFidelity::LoFi>
+template <
+    CustomMmDestLayout layout = CustomMmDestLayout::Default,
+    bool finalize             = custom_mm_split_acc(layout),
+    MathFidelity fidelity     = MathFidelity::LoFi,
+    bool hifi2_dest_scratch   = false>
 inline void _llk_math_custom_mm_(
     const std::uint32_t operandB_face_r_dim,
     const std::uint32_t dst_index,
@@ -506,16 +537,21 @@ inline void _llk_math_custom_mm_(
         "this call left it at keep, so denormal Src operands would not be flushed");
     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
+    custom_mm_check_fidelity<layout, fidelity, hifi2_dest_scratch>();
+    LLK_ASSERT(fidelity == MathFidelity::LoFi || !custom_mm_narrow(in1_num_faces), "custom_mm: HiFi2 needs a 4-face in1");
+    LLK_ASSERT(
+        llk_assert_custom_mm_math_mode == custom_mm_math_mode(fidelity, hifi2_dest_scratch),
+        "custom_mm: fidelity and hifi2_dest_scratch must match the init, whose replay and MOP they select");
 
     bool init_phase1_scratch = false;
     bool run_phase1_scratch  = false;
-    if constexpr (fidelity == MathFidelity::HiFi2 && layout == CustomMmDestLayout::DenseSplitAcc)
+    if constexpr (hifi2_dest_scratch)
     {
         // Scratch rows never carry partials from one call to the next, so a call cannot pick up what an earlier op
         // left there: a finalize = false call keeps phase 1 on the output rows, and a finalizing call clears its
         // scratch before the first MVMUL. Its phase-1 partials then hold only this call's k-tiles, and the finalize
         // adds them to the output rows, which hold all calls' phase-0 partials and earlier calls' phase-1 ones.
-        init_phase1_scratch = custom_mm_hifi2_dense_phase1_scratch(layout, custom_mm_fp32_dest_acc_enabled(), ct_dim);
+        init_phase1_scratch = custom_mm_hifi2_dense_phase1_scratch(layout, ct_dim);
         run_phase1_scratch  = finalize && init_phase1_scratch && (dst_index + ct_dim <= CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES);
         if (init_phase1_scratch && !run_phase1_scratch)
         {
@@ -531,10 +567,6 @@ inline void _llk_math_custom_mm_(
                 custom_mm_set_hifi2_phase1_addrmod(false);
             }
         }
-        if (run_phase1_scratch)
-        {
-            custom_mm_hifi2_clear_scratch(dst_index, ct_dim);
-        }
     }
 
     const std::uint32_t replay_buf_len = custom_mm_replay_buf_len(operandB_face_r_dim, in1_num_faces, fidelity == MathFidelity::HiFi2, run_phase1_scratch);
@@ -542,6 +574,16 @@ inline void _llk_math_custom_mm_(
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
     constexpr DstTileShape dst_tile_shape = tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
     hal_lib::set_dst_write_addr<dst_tile_shape, UnpackDestination::SrcRegs>(dst_index);
+
+    if constexpr (hifi2_dest_scratch)
+    {
+        if (run_phase1_scratch)
+        {
+            // After set_dst_write_addr: a Face ZEROACC picks its DEST half from the math DEST offset, and before it
+            // that offset is whatever the previous math op left, possibly in the other half.
+            custom_mm_hifi2_clear_scratch(dst_index, ct_dim);
+        }
+    }
 
     // Run mop kt_dim - 1 times, the last inner dim is handled separately to choose whether to run finalization or not
     for (std::uint32_t i = 0; i < kt_dim - 1; i++)
@@ -557,19 +599,19 @@ inline void _llk_math_custom_mm_(
 
         if (run_phase1_scratch)
         {
-            // The 8 MVMULs, then the replayed finalize of each output face and its closing ELWADD, which moves on to
-            // the next face (ADDR_MOD_6), the next tile (ADDR_MOD_2) or, on the last tile, ends the block (ADDR_MOD_3)
-            const std::uint32_t face_start = ckernel::math::replay_buf_offset + 8;
+            // The HiFi2 MVMULs, then the replayed finalize of each output face and its closing ELWADD, which moves on
+            // to the next face (ADDR_MOD_6), the next tile (ADDR_MOD_2) or, on the last tile, ends the block (ADDR_MOD_3)
+            const std::uint32_t face_start = ckernel::math::replay_buf_offset + CUSTOM_MM_HIFI2_NUM_MVMULS;
             const std::uint32_t face_len   = custom_mm_hifi2_face_finalize_len(operandB_face_r_dim);
             for (std::uint32_t i = 0; i < ct_dim - 1; i++)
             {
-                TT_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
+                TT_REPLAY(ckernel::math::replay_buf_offset, CUSTOM_MM_HIFI2_NUM_MVMULS, 0, 0);
                 TT_REPLAY(face_start, face_len, 0, 0);
                 TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
                 TT_REPLAY(face_start, face_len, 0, 0);
                 TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
             }
-            TT_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
+            TT_REPLAY(ckernel::math::replay_buf_offset, CUSTOM_MM_HIFI2_NUM_MVMULS, 0, 0);
             TT_REPLAY(face_start, face_len, 0, 0);
             TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
             TT_REPLAY(face_start, face_len, 0, 0);
@@ -599,7 +641,7 @@ inline void _llk_math_custom_mm_(
         hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
     }
 
-    if constexpr (fidelity == MathFidelity::HiFi2 && layout == CustomMmDestLayout::DenseSplitAcc)
+    if constexpr (hifi2_dest_scratch)
     {
         if (init_phase1_scratch && !run_phase1_scratch)
         {
