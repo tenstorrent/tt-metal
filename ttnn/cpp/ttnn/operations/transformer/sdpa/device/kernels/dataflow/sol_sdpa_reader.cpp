@@ -174,19 +174,19 @@ __attribute__((noinline)) void issue_v_reads_noinline(
 }
 
 // Route one resident slot g from cb_proxy_scores row 0 (active_t tiles).
-// Compact -Os leaf function using precomputed chunk/band bitmasks and branchless unified 16-bit o_xor check.
-template <bool kTrackDensity>
-__attribute__((noinline)) bool route_slot_from_proxy(
+// Compact -O2 leaf function using precomputed chunk/band bitmasks and branchless unified 16-bit o_xor check.
+template <bool kTrackDensity, int32_t kBand>
+SOL_SDPA_HOT bool route_slot_from_proxy(
     uint32_t proxy_base_addr,
     uint32_t active_t,
+    uint32_t active_blocks,
     const uint32_t (&chunk_valid_bits)[4],
     const uint32_t (&chunk_forced_bits)[4],
     uint32_t chunk_valid_count,
     bool slot_live_q,
     bool slot_force_all,
     const Bf16Threshold& thresh,
-    uint32_t band_lo,
-    uint32_t band_hi,
+    int32_t qg_rel,
     uint32_t (&slot_bits)[4],
     uint32_t (&union_bits)[4],
     uint32_t& kept_cells,
@@ -211,6 +211,18 @@ __attribute__((noinline)) bool route_slot_from_proxy(
             kept_cells += chunk_valid_count;
         }
         return false;
+    }
+
+    uint32_t band_lo = active_blocks;
+    uint32_t band_hi = 0u;
+    if constexpr (kBand >= 0) {
+        const int32_t lo_r = qg_rel - kBand;
+        const int32_t hi_r = qg_rel + kBand;
+        const int32_t ab_m1 = static_cast<int32_t>(active_blocks) - 1;
+        if (hi_r >= 0 && lo_r <= ab_m1) {
+            band_lo = (lo_r > 0) ? static_cast<uint32_t>(lo_r) : 0u;
+            band_hi = (hi_r < ab_m1) ? static_cast<uint32_t>(hi_r) : (active_blocks - 1u);
+        }
     }
 
     bool has_approx = false;
@@ -275,7 +287,6 @@ __attribute__((noinline)) bool route_slot_from_proxy(
 template <uint32_t cb_pb_id, uint32_t C_t>
 __attribute__((noinline)) void write_pooled_bias_row0(
     uint32_t active_t,
-    uint32_t active_blocks,
     bool all_full,
     const uint32_t (&chunk_valid_bits)[4],
     const uint16_t* chunk_len_bias,
@@ -288,30 +299,19 @@ __attribute__((noinline)) void write_pooled_bias_row0(
     for (uint32_t ti = 0u; ti < active_t; ++ti) {
         volatile tt_l1_ptr uint32_t* tile =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr + ti * kBf16TileBytes);
-        if (all_full) {
-            uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
-            for (uint32_t half = 0u; half < 2u; ++half) {
-                volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
-                for (uint32_t w = 0u; w < kFaceRowWords; ++w) {
+        uint32_t m = slot_bits[ti] | ~chunk_valid_bits[ti];
+        uint32_t t0 = ti << 5;
+        for (uint32_t half = 0u; half < 2u; ++half) {
+            volatile tt_l1_ptr uint32_t* p = tile + (half ? kFaceWords : 0u);
+            for (uint32_t w = 0u; w < kFaceRowWords; ++w, t0 += 2u) {
+                if (all_full) {
                     p[w] = lut[m & 3u];
-                    m >>= 2;
+                } else {
+                    const uint32_t lo = (m & 1u) ? neg_bf16 : static_cast<uint32_t>(chunk_len_bias[t0]);
+                    const uint32_t hi = (m & 2u) ? neg_bf16 : static_cast<uint32_t>(chunk_len_bias[t0 + 1u]);
+                    p[w] = lo | (hi << 16);
                 }
-            }
-        } else {
-            const uint32_t bits_w = slot_bits[ti];
-            const uint32_t base_t = ti * 32u;
-            for (uint32_t w = 0u; w < 2u * kFaceRowWords; ++w) {
-                const uint32_t c0 = 2u * w;
-                const uint32_t c1 = c0 + 1u;
-                const uint32_t t0 = base_t + c0;
-                const uint32_t t1 = base_t + c1;
-                const uint32_t lo = (t0 >= active_blocks || ((bits_w >> c0) & 1u) != 0u)
-                                        ? neg_bf16
-                                        : static_cast<uint32_t>(chunk_len_bias[t0]);
-                const uint32_t hi = (t1 >= active_blocks || ((bits_w >> c1) & 1u) != 0u)
-                                        ? neg_bf16
-                                        : static_cast<uint32_t>(chunk_len_bias[t1]);
-                tile[w < kFaceRowWords ? w : (kFaceWords + w - kFaceRowWords)] = lo | (hi << 16);
+                m >>= 2;
             }
         }
     }
@@ -639,7 +639,7 @@ void kernel_main() {
     auto read_clk = []() -> uint32_t {
         return *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     };
-    uint64_t prof_ring_wait = 0, prof_kc_vc = 0, prof_route = 0, prof_res_k = 0, prof_fetch_k = 0, prof_res_v = 0,
+    uint32_t prof_ring_wait = 0, prof_kc_vc = 0, prof_route = 0, prof_res_k = 0, prof_fetch_k = 0, prof_res_v = 0,
              prof_fetch_v = 0, prof_batches = 0, prof_blocks = 0;
 #endif
 
@@ -664,8 +664,8 @@ void kernel_main() {
 
             // Precompute per-slot Q metadata and load Q blocks into cb_q_in once for this pass.
             uint32_t slot_q_global_blk[kMaxResidentSlots];
-            bool slot_live_q[kMaxResidentSlots];
-            bool slot_force_all[kMaxResidentSlots];
+            uint32_t live_q_mask = 0u;
+            uint32_t force_all_mask = 0u;
             Bf16Threshold slot_thresh[kMaxResidentSlots];
 
             for (uint32_t g = 0; g < n_res; ++g) {
@@ -673,14 +673,18 @@ void kernel_main() {
                 slot_q_global_blk[g] = my_ring_id * nb + qb;
                 const uint32_t q_len =
                     sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, my_ring_id, qb);
-                slot_live_q[g] = (q_len > 0u);
+                if (q_len > 0u) {
+                    live_q_mask |= (1u << g);
+                }
                 const bool is_sink_q =
                     dense_prefix_queries && block_overlaps_sink(my_ring_id * shard_tokens + qb * kBlockTokens, q_len);
                 bool em_q = false;
                 if constexpr (has_exact_block_mask) {
                     em_q = (exact_mask_l1[my_ring_id * nb_pad + qb] != 0u);
                 }
-                slot_force_all[g] = is_sink_q || em_q;
+                if (is_sink_q || em_q) {
+                    force_all_mask |= (1u << g);
+                }
                 slot_thresh[g] = make_bf16_threshold(thresh_bits_l1[qb]);
 
                 const Slice q_slice(0, h, qb * Sq_chunk_t, qb * Sq_chunk_t + Sq_chunk_t, 0, DHt);
@@ -857,33 +861,19 @@ void kernel_main() {
 
                         for (uint32_t lg = 0; lg < n_pg; ++lg) {
                             const uint32_t g = pg0 + lg;
-                            uint32_t band_lo = active_blocks;
-                            uint32_t band_hi = 0u;
-                            if constexpr (band >= 0) {
-                                const int32_t qg = static_cast<int32_t>(slot_q_global_blk[g]);
-                                const int32_t lo_g = qg - band;
-                                const int32_t hi_g = qg + band;
-                                const int32_t c0 = static_cast<int32_t>(chunk_global_blk0);
-                                const int32_t c1 = c0 + static_cast<int32_t>(active_blocks) - 1;
-                                if (hi_g >= c0 && lo_g <= c1) {
-                                    band_lo = (lo_g > c0) ? static_cast<uint32_t>(lo_g - c0) : 0u;
-                                    band_hi = (hi_g < c1) ? static_cast<uint32_t>(hi_g - c0) : (active_blocks - 1u);
-                                }
-                            }
-
                             cb_ps.wait_front(C_t);
                             invalidate_l1_cache();
-                            const bool has_approx = route_slot_from_proxy<has_density_stats>(
+                            const bool has_approx = route_slot_from_proxy<has_density_stats, band>(
                                 cb_ps.get_read_ptr(),
                                 active_t,
+                                active_blocks,
                                 chunk_valid_bits,
                                 chunk_forced_bits,
                                 chunk_valid_count,
-                                slot_live_q[g],
-                                slot_force_all[g],
+                                ((live_q_mask >> g) & 1u) != 0u,
+                                ((force_all_mask >> g) & 1u) != 0u,
                                 slot_thresh[g],
-                                band_lo,
-                                band_hi,
+                                static_cast<int32_t>(slot_q_global_blk[g]) - static_cast<int32_t>(chunk_global_blk0),
                                 slot_exact_bits[g],
                                 union_exact_bits,
                                 kept_cells,
@@ -895,7 +885,6 @@ void kernel_main() {
                                 if (cb_pb.pages_reservable_at_back(C_t)) {
                                     write_pooled_bias_row0<cb_pooled_bias, C_t>(
                                         active_t,
-                                        active_blocks,
                                         chunk_all_full,
                                         chunk_valid_bits,
                                         chunk_len_bias,
@@ -982,7 +971,6 @@ void kernel_main() {
                                 }
                                 write_pooled_bias_row0<cb_pooled_bias, C_t>(
                                     active_t,
-                                    active_blocks,
                                     chunk_all_full,
                                     chunk_valid_bits,
                                     chunk_len_bias,
