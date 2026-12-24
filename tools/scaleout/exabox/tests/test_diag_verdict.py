@@ -122,6 +122,11 @@ CASES = {
         check("post_reset_state_stable", WARN, parts=[CHIP], cause="PCIE/LINK", data={"recovered": True}),
         "again does not answer before a reset, reseat the CC connection to UBB2",
     ),
+    "F36": (
+        check("eth_bandwidth", data={"missing_links": [{"bdf": "0000:41:00.0", "expected": 10, "got": 6}]}),
+        "--eth-expected-links 0",
+    ),
+    "F37": (check("gddr_full", data={"timed_out": True}, parts=[CHIP]), "capture tt-triage while it hangs"),
 }
 
 
@@ -148,6 +153,15 @@ def _emitted(sources: list[str]) -> set[str]:
 
 
 class TestRows(unittest.TestCase):
+    def test_a_timeout_outside_the_device_steps_is_not_a_hung_step(self):
+        from diag.verdict import row_of
+
+        for name in ("eth_status_read", "qsfp_collect", "sys_triage", "triage"):
+            with self.subTest(name):
+                self.assertNotEqual(
+                    row_of({"name": name, "status": FAIL, "details": "x", "data": {"timed_out": True}})[0], "F37"
+                )
+
     def test_every_row_has_a_case(self):
         self.assertEqual(set(CASES), set(ROWS))
 

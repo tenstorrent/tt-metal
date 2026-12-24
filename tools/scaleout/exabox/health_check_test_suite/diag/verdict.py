@@ -29,6 +29,7 @@ from .device_tests import (
     DIDT_RUNNERS,
     ETH_BANDWIDTH,
     ETH_DATA_INTEGRITY,
+    ETH_LINK_UP,
     GDDR_ACT_ALL,
     GDDR_ACT_C3,
     GDDR_FAST,
@@ -36,6 +37,8 @@ from .device_tests import (
     NOC_INTEGRITY,
     PCIE_READ,
     PCIE_WRITE,
+    PYTESTS,
+    TESTS,
 )
 from .end_open import END_FABRIC
 from .eth_status import ETH_STATUS
@@ -143,6 +146,16 @@ _VMIN = f"raise that chip's vdd_min to {VMIN_RAISED_MV} mV and retest"
 def _recovered(c: dict) -> bool:
     """A post-reset check that found a chip unreadable before the reset loop and readable after it."""
     return bool((c.get("data") or {}).get("recovered"))
+
+
+def _missing_links(c: dict) -> bool:
+    """An ETH test that failed its link count: chips came up with fewer links than the run expected."""
+    return bool((c.get("data") or {}).get("missing_links"))
+
+
+def _timed_out(c: dict) -> bool:
+    """A device step stopped at its time limit: it hung, so what it reports is a hang, not a data error."""
+    return bool((c.get("data") or {}).get("timed_out"))
 
 
 def _power_fail(c: dict) -> bool:
@@ -404,6 +417,25 @@ ROWS: dict[str, Row] = {
         f"re-run; if that chip again does not answer before a reset, {_PCIE}",
         _recovered,
         "the chip did not answer at the first snapshot and answered after every glx_reset: not a chip lost on reset",
+    ),
+    "F36": Row(
+        "Ethernet links missing",
+        _tests(ETH_LINK_UP, ETH_BANDWIDTH, ETH_DATA_INTEGRITY),
+        "",
+        "if the eth_links_up snapshot check passed, the missing links are QSFP ports: cable them, or run with "
+        "--eth-expected-links 0 on a partly cabled system; else see that check's down ports",
+        _missing_links,
+        "chips came up with fewer Ethernet links than the run expects, so the test measured no link's bandwidth",
+    ),
+    "F37": Row(
+        "test step hung",
+        _tests(*TESTS, *PYTESTS),
+        "",
+        "reset the boards (tt-smi -glx_reset) and re-run the step; if it hangs again, capture tt-triage while it "
+        "hangs, before any reset",
+        _timed_out,
+        "the step stopped making progress and was killed at its time limit: a hang, not a data error; the steps "
+        "after it ran on boards that may still be wedged",
     ),
 }
 

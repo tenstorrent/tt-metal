@@ -342,6 +342,28 @@ check does. A run that passed and failed nothing (no match, all skipped, suite
 setup or conftest failed) is `not run: <reason>` with the counts, a FAIL (nothing was tested). The verdict names no part for it.
 A test that started and never ended counts as failed.
 
+Every gtest and pytest step has a wall-clock limit, far above a healthy run: 30 min (`STEP_TIMEOUT_S`), 90 min for
+`gddr_act_all` (above its own 60 min pytest timeout, so a slow screen still fails through pytest and writes its report),
+and 90 min for the DramDeployment gtests at the default 32 MB and one loop, plus 3 min for each further 32 MB loop of
+`--gddr-mbytes` (or `DRAM_TEST_MBYTES`, read and clamped as the test reads and clamps it) times `DRAM_TEST_LOOPS`. The
+limit covers the whole step, including a process that keeps logging or closes its output without exiting. A process
+wedged on a chip (a bus error on a PCIe read, a completion that never arrives) never ends by itself, and pytest's own
+`--timeout` needs a live interpreter, so without the limit one stuck step held the rest of the run and its report. Each
+step runs in a process group of its own; past its limit the group gets SIGTERM, then SIGKILL, so a child that holds the
+chips goes with it. The step is a FAIL with `rc=124`, `timeout after N s` in `details` and `data.timed_out`; the
+testcase it was in counts as failed, and the run goes on to the next step. Its details also say the chips are likely
+still wedged: the steps after it ran on the same boards without a reset and are suspect. A process still there after
+SIGKILL is stuck in the kernel: the check says so. A SIGTERM, SIGINT or SIGHUP to the suite (its own timeout, a cancel,
+a Ctrl-C, a dropped session), or an error in the suite while a step runs, stops the running step's group first: SIGTERM,
+then SIGKILL after 4 s. A signal the suite ignores (under nohup) is left alone. What the step prints while it is stopped
+still goes to its log. The verdict reports a timed-out step as F37 (test step hung, reset and re-run, capture tt-triage
+if it hangs again), not as the GDDR, ETH or NoC data fault its name would map to.
+
+A step whose log says tt-metal could not place its mesh on the live ETH links (`SAT placement: …`, ports down or a chip
+missing) never reached the chips. Unless something in it passed, it is a FAIL graded `not run:`, whatever it counted as
+failed or however it exited, and reports no fault row of its own (no GDDR or PCIe repair): the ETH link checks name the
+links that are down.
+
 `weekly`/`full` add `eth_data_integrity` (DRAM data sent over every link, compared
 on the far side) and `noc_integrity` (the same over each chip's NOC). `pcie_read` /
 `pcie_write` run `mem_bench` and record GB/s in `data.gbps` (an error or a missing
@@ -1006,7 +1028,10 @@ FAIL, INCOMPLETE (an unread HSC or an unfinished phase is never a PASS), KNOWN-D
 
 A lost chip or tray gets its cause from its tray's HSC reads, else PCIE/LINK (a whole tray) or CHIP/BOARD (some chips). Repeated drops
 of the same chips say `dropped N times`, a loss beside a tray's HSC trip takes that feed's repair, and the final line counts the FAILs per cause.
-A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33 (a WARN for every part, a power brick included). A bus-bar hang with no chip named (the whole box stalled together) is F34. A chip that read all ones over PCIe at the first snapshot and answered in every post-reset snapshot is F35 (cause PCIE/LINK, UNKNOWN when the error names no chip), not F06: F06 is a chip that answered before the reset and not after.
+A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33 (a WARN for every part, a power brick included). A bus-bar hang with no chip named (the whole box stalled together) is F34. A chip that read all ones over PCIe at the first snapshot and answered in every post-reset snapshot is F35 (cause PCIE/LINK, UNKNOWN when the error names no chip), not F06: F06 is a chip that answered before the reset and not after. An ETH test (eth_link_up, eth_bandwidth,
+eth_data_integrity) that failed its link count, chips up with fewer links than `ETH_TEST_EXPECTED_LINKS`, is F36, not
+F30: it measured no link's bandwidth. On a box without its QSFP cables (a single debug Galaxy) every chip misses its
+QSFP links; the eth_links_up snapshot check, which leaves QSFP ports out, says whether an internal link is down too.
 
 Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19) and F23 (GDDR address alias; graded as F21).
 
