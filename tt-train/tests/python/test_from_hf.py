@@ -58,7 +58,7 @@ def _pop_safetensors(directory) -> dict[str, np.ndarray]:
 
 
 def test_models_import_stays_decoupled_from_formats():
-    # Verify in a clean subprocess because this test module imports hf_io_test_helpers (which imports dcp).
+    # Verify in a clean subprocess so prior tests in the pytest session cannot already have imported ttml.formats / dcp.
     # Exit via os._exit so _ttml's atexit hook never tries to open the cluster while the parent holds a device.
     probe = (
         "import os, sys, traceback\n"
@@ -194,11 +194,24 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
         (head_rows, kv_rows, kv_rows), (True, False, True)
     )
 
-    # Passing an HfModelSpec alongside extra options, or a directory without max_sequence_length, is refused.
-    with expect_error(ValueError, "not both"):
-        from_hf(spec, max_sequence_length=64)
+    # Passing an HfModelSpec alongside any extra option, or a directory without max_sequence_length, is refused.
+    for extra in (
+        {"max_sequence_length": 64},
+        {"tp_strategy": TPStrategy.NONE},
+        {"lora": LoraConfig(target_modules=["q_proj"])},
+        {"model_type": "llama"},
+        {"attention_dropout": 0.1},
+    ):
+        with expect_error(ValueError, "not both"):
+            from_hf(spec, **extra)
     with expect_error(TypeError, "requires max_sequence_length"):
         from_hf(tmp_path)
+
+    # Numpy integer scalars are normalized to plain Python int so configs stay JSON-serializable.
+    np_spec = check_hf(tmp_path, max_sequence_length=np.int64(64))
+    assert type(np_spec.config.max_position_embeddings) is int
+    np_cfg = LlamaConfig(hidden_size=128, num_attention_heads=4, num_key_value_heads=2, intermediate_size=np.int64(128))
+    assert type(np_cfg.intermediate_size) is int
 
     # Pre-set target_blocks or empty/invalid target_modules on LoraConfig are refused by check_hf.
     with expect_error(ValueError, "not lora.target_blocks"):
@@ -466,7 +479,7 @@ def test_from_hf_builds_a_llama_with_lora_that_starts_as_the_base(tmp_path):
     assert isinstance(built.model, LoraModel) and isinstance(built.base, Llama)
     assert set(built.hf_spec.ttml_names) == {n for n in built.base.parameters() if not n.endswith(("lora_A", "lora_B"))}
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
-    assert trainable and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
+    assert len(trainable) == 4 and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
     plain = from_hf(tmp_path, max_sequence_length=64)
     plain_logits = ttml_causal_logits(plain.model, ids, 64, plain.base.config.vocab_size)
     lora_logits = ttml_causal_logits(built.model, ids, 64, built.base.config.vocab_size)
@@ -484,7 +497,7 @@ def test_from_hf_builds_a_qwen3_with_lora_that_starts_as_the_base(tmp_path):
     assert isinstance(built.model, LoraModel) and isinstance(built.base, Qwen3)
     assert built.loaded.left_at_init == ()
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
-    assert trainable and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
+    assert len(trainable) == 4 and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
     plain = from_hf(tmp_path, max_sequence_length=32)
     plain_logits = ttml_causal_logits(plain.model, ids, 32, plain.base.config.vocab_size)
     lora_logits = ttml_causal_logits(built.model, ids, 32, built.base.config.vocab_size)
@@ -511,7 +524,8 @@ def test_from_hf_builds_tensor_parallel_llama_with_lora(tmp_path):
         (head_rows, kv_rows, kv_rows), (True, False, False)
     )
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
-    assert trainable and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
+    assert len(trainable) == 8 and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
+    assert any("qkv_linear" in n for n in trainable) and any("w2" in n for n in trainable)
 
     device = ttml.autograd.AutoContext.get_instance().get_device()
     composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 3)

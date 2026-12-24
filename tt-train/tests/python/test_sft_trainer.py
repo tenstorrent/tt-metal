@@ -151,6 +151,10 @@ def test_sft_collate_fn_option_guards(expect_error):
     examples = [{"input_ids": [1, 2, 3], "labels": [2, 3, 4]}]
     with expect_error(ValueError, "examples must be non-empty"):
         sft_collate_fn([], 32, 0)
+    with expect_error(ValueError, "3 input_ids and 5 labels"):
+        sft_collate_fn([{"input_ids": [1, 2, 3], "labels": [2, 3, 4, 5, 6]}], 32, 0, pad_to_max_seq_len=True)
+    with expect_error(ValueError, "at least one token"):
+        sft_collate_fn([{"input_ids": [], "labels": []}], 32, 0)
     with expect_error(ValueError, "max_seq_len must be positive"):
         sft_collate_fn(examples, 0, 0)
     with expect_error(TypeError, "positional"):

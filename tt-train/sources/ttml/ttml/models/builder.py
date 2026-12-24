@@ -99,7 +99,7 @@ def _resolve_spec(
     from ttml.parallel import TPStrategy
 
     overrides = overrides or {}
-    validate_positive_int(max_sequence_length, what="max_sequence_length")
+    max_sequence_length = validate_positive_int(max_sequence_length, what="max_sequence_length")
     if "max_position_embeddings" in overrides:
         raise ValueError("pass max_sequence_length instead of max_position_embeddings")
     if tp_strategy is not None and not isinstance(tp_strategy, TPStrategy):
@@ -216,7 +216,7 @@ def from_hf(
     base = spec.model_cls(spec.config)
     live_hf_spec = spec.model_cls.hf_spec(spec.config, base.parameters())
     loaded = hf_format.load(base, spec.hf_dir, spec=live_hf_spec)
-    lora_config = _build_lora_config(live_hf_spec, spec.lora) if spec.lora is not None else None
+    lora_config = _build_lora_config(live_hf_spec, spec.lora) if spec.lora is not None else spec.lora_config
     spec = replace(spec, hf_spec=live_hf_spec, lora_config=lora_config)
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)

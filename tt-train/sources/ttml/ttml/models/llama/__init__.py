@@ -118,7 +118,9 @@ class LlamaConfig:
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
         if self.intermediate_size is not None:
-            validate_positive_int(self.intermediate_size, what="intermediate_size")
+            object.__setattr__(
+                self, "intermediate_size", validate_positive_int(self.intermediate_size, what="intermediate_size")
+            )
             if self.intermediate_size % ttnn.TILE_SIZE != 0:
                 raise ValueError(
                     f"Intermediate size ({self.intermediate_size}) must be a multiple of {ttnn.TILE_SIZE} "
