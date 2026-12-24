@@ -15,15 +15,16 @@
 using namespace ckernel;
 
 /**
- * @brief Sets the L1 destination offset that carries untilize past each completed row of tiles.
+ * @brief Sets the L1 destination offset for 32x32 blocks whose L1 tile index exceeds the 11-bit Dst Z counter range.
  *
- * The Z counter walks tiles across a single row of tiles, but it does not advance between rows. To untilize more than
- * one row of tiles, program this register to account for the offset of every row already completed. The offset is
- * in units of 16 datums (one face row), so it is the number of face rows in a row of tiles.
+ * The Dst Z counter carries only 11 bits (@ref ckernel::trisc::FACE_SEL_IDX_LIMIT), so larger L1 tile offsets go
+ * through this register. The offset is in units of 16 datums (one face row), so it is the number of face rows in a
+ * row of tiles.
  *
  * @param tensor_shape: Tile shape info: num faces, face row/col dim, etc.
  * @param l1_base_idx: L1 offset of the first tile of the current block, in tile widths (see @ref _llk_pack_untilize_).
- * @note @ref _llk_pack_untilize_ calls this once per block of 32x32 tiles, before the MOP that writes that block.
+ * @note @ref _llk_pack_untilize_ calls this only for the large-offset fallback, before the MOP that writes the block,
+ *       and restores the register to 0 after that MOP.
  */
 inline void _llk_pack_untilize_set_dst_offset_(const TensorShape& tensor_shape, const std::uint32_t l1_base_idx)
 {
@@ -175,6 +176,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
 
     if (!_llk_pack_untilize_is_strided_(tensor_shape))
     {
+        LLK_ASSERT(BLOCK_CT_DIM <= ckernel::DEST_NUM_TILES_FP16, "32x32 untilize block must fit in the Dst Z counter headroom of one bank");
         ckernel::pack::pack_untilize_stride_cfg_u pk_cfg = {};
 
         pk_cfg.f.src_z_stride    = tensor_shape.total_num_faces() * tensor_shape.face_r_dim; // inc MATH DEST REG ptr by 64 16-datum rows
@@ -183,6 +185,8 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
 
         cfg[THCON_PACKER0_REG1_PACK_UNTILIZE_SRC_Z_STRIDE_ADDR32] = pk_cfg.val[0];
         cfg[THCON_PACKER0_REG1_PACK_STRIDE_OFFSET_0_ADDR32]       = pk_cfg.val[1];
+        // Keep UNTILIZE_DST_ADDR_OFFSET at 0 so calls within the 11-bit Dst Z counter range avoid per-call cfg writes.
+        cfg[THCON_PACKER0_REG0_UNTILIZE_DST_ADDR_OFFSET_ADDR32] = 0;
 
         _llk_pack_untilize_mop_config_<BLOCK_CT_DIM>(buf_desc_id);
         return;
@@ -242,14 +246,31 @@ inline void _llk_pack_untilize_(const std::uint32_t dest_idx, const std::uint32_
         // relative to the current bank), dest_register_offset is always 0 and no offset is added.
         const std::uint32_t dest_bank1_offset_idx =
             (dest_register_offset == ckernel::trisc::DEST_REGISTER_HALF_SIZE) ? ckernel::DEST_NUM_TILES_FP16_HALF : ckernel::DEST_NUM_TILES_FP16_HALF >> 1;
-        const std::uint32_t dest_reg_offset_idx = (dest_register_offset == 0) ? 0 : dest_bank1_offset_idx;
-        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, dest_reg_offset_idx + dest_idx);
+        const std::uint32_t src_tile_idx = ((dest_register_offset == 0) ? 0 : dest_bank1_offset_idx) + dest_idx;
+        // Init and the last PACR_UNTILIZE of every MOP run reset both Src and Dst Z counters to 0.
+        if (src_tile_idx != 0)
+        {
+            TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, src_tile_idx);
+        }
 
-        // The dst Z counter only walks tiles within the row; the L1 position goes through the dst address offset register,
-        // because SET_DST_TILE_FACE_ROW_IDX under FACE_SEL passes only 11 bits to the counter.
-        _llk_pack_untilize_set_dst_offset_(tensor_shape, l1_tile_idx);
-        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, 0);
-        ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+        // PACR_UNTILIZE steps L1 by Dst_Z_Cntr * dst_z_stride (= num_faces_c_dim). For any l1_tile_idx within the
+        // 11-bit FACE_SEL counter range (leaving headroom for max BLOCK_CT_DIM <= 16 tiles in one bank), pass it
+        // through SET_DST_TILE_FACE_ROW_IDX and avoid per-call UNTILIZE_DST_ADDR_OFFSET cfg writes.
+        constexpr std::uint32_t MAX_DIRECT_L1_TILE_IDX = ckernel::trisc::FACE_SEL_IDX_LIMIT - ckernel::DEST_NUM_TILES_FP16;
+        if (__builtin_expect(l1_tile_idx <= MAX_DIRECT_L1_TILE_IDX, 1))
+        {
+            if (l1_tile_idx != 0)
+            {
+                TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, l1_tile_idx);
+            }
+            ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+        }
+        else
+        {
+            _llk_pack_untilize_set_dst_offset_(tensor_shape, l1_tile_idx);
+            ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            cfg_rmw(THCON_PACKER0_REG0_UNTILIZE_DST_ADDR_OFFSET_RMW, 0);
+        }
         return;
     }
 

@@ -397,6 +397,32 @@ inline void _set_packer_dest_registers_()
     }
 }
 
+// Fast SyncHalf bank toggle for Packer 0/1 after _llk_pack_dest_init_ has zeroed bytes 0 and 2 of SRC_ADDR_OFFSET:
+// dest_register_offset only alternates between 0 and 0x100 (32-bit Dest) or 0x200 (16-bit Dest), so only byte 1 changes.
+template <std::uint32_t PACK_SEL>
+inline void _set_packer_dest_registers_synchalf_byte1_()
+{
+    // Byte-1 write is only exact when each bank offset is a multiple of 0x100 and fits in 16 bits.
+    constexpr std::uint32_t SRC_ADDR_OFFSET_BYTE1_SHIFT = 8;
+    constexpr std::uint32_t SRC_ADDR_OFFSET_BYTE1_MASK  = 0xFF;
+    static_assert(
+        (DEST_REGISTER_HALF_SIZE & ((1u << SRC_ADDR_OFFSET_BYTE1_SHIFT) - 1)) == 0 && DEST_REGISTER_HALF_SIZE < (1u << 16),
+        "SyncHalf bank offsets must be multiples of 0x100 below 0x10000 for the byte-1 SRC_ADDR_OFFSET update");
+    static_assert(
+        ((DEST_REGISTER_HALF_SIZE >> 1) & ((1u << SRC_ADDR_OFFSET_BYTE1_SHIFT) - 1)) == 0,
+        "32-bit Dest bank offset must be a multiple of 0x100 for the byte-1 SRC_ADDR_OFFSET update");
+
+    const std::uint32_t byte1 = _get_dest_buffer_base_() >> SRC_ADDR_OFFSET_BYTE1_SHIFT;
+    if constexpr (PACK_SEL == p_pacr::PACK0)
+    {
+        TT_RMWCIB1(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_ADDR32, SRC_ADDR_OFFSET_BYTE1_MASK, byte1);
+    }
+    else
+    {
+        TT_RMWCIB1(THCON_PACKER1_REG0_SRC_ADDR_OFFSET_ADDR32, SRC_ADDR_OFFSET_BYTE1_MASK, byte1);
+    }
+}
+
 // SrcS register tile geometry (HW-defined for Quasar SrcS).
 // A 32x32 tile is produced/consumed across SLICE_COUNT SrcS slices, where one slice
 // holds XDIM * YDIM * ZDIM datums. YDIM halves in 32-bit element mode because the

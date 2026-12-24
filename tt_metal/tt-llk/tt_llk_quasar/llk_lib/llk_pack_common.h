@@ -292,6 +292,8 @@ inline void _llk_packer_set_math_semaphore_()
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
+ * @note In SyncHalf only byte 1 of SRC_ADDR_OFFSET is rewritten (1 RMWCIB); this relies on
+ *       @ref _llk_pack_dest_init_ having zeroed bytes 0 and 2.
  * @note Kept noinline to save TRISC2 .text space.
  */
 template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
@@ -316,7 +318,7 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     if constexpr (DST == DstSync::SyncHalf)
     {
         _update_dest_register_offset_<EN_32BIT_DEST>();
-        _set_packer_dest_registers_<PACK_SEL, DST>();
+        _set_packer_dest_registers_synchalf_byte1_<PACK_SEL>();
     }
 }
 

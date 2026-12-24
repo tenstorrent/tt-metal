@@ -273,6 +273,21 @@ PACK_UNTILIZE_FLAT_NAMES = (
 ALL_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     PACK_UNTILIZE_FORMATS
 )
+# Output L1 tile index of the last row of tiles (8 * 256 = 2048) exceeds the 11-bit Dst Z counter range,
+# which takes the UNTILIZE_DST_ADDR_OFFSET fallback in _llk_pack_untilize_ for 32x32 tiles.
+PACK_UNTILIZE_LARGE_L1_OFFSET_COMBINATIONS = [
+    combination
+    for combination in generate_pack_untilize_combinations(PACK_UNTILIZE_FORMATS)
+    if combination[0].input_format == DataFormat.Float16_b
+    and combination[0].output_format == DataFormat.Float16_b
+    and combination[1] == DestAccumulation.No
+    and combination[2] == DestSync.Half
+    and combination[4] == (32, 32)
+][:1]
+ALL_PACK_UNTILIZE_COMBINATIONS += [
+    (fmt, dest_acc, dest_sync, [288, 256], tile_dims)
+    for fmt, dest_acc, dest_sync, _, tile_dims in PACK_UNTILIZE_LARGE_L1_OFFSET_COMBINATIONS
+]
 PERF_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     PACK_UNTILIZE_FORMATS,
     is_perf=True,
