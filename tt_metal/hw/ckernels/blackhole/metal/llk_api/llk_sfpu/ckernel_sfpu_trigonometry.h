@@ -662,7 +662,8 @@ inline void calculate_acos() {
 // Constants of _sfpu_quarter_exp_abs_ that calculate_cosh keeps in LRegs across its row loop (sfpi 8.7.0 does not
 // hoist a literal out of a loop: each fp32 literal is an SFPLOADI pair per row). On an fp32 Dest they are
 // EXP_FP32_NEG_LN2_LO, EXP_FP32_P1 and EXP_FP32_C2 of ckernel_sfpu_exp.h; on a 16-bit Dest the two below. The
-// rest stay literals in the row, placed where the row needs a word between two dependent SFPMADs anyway.
+// rest are loaded in the row (on an fp32 Dest EXP_FP32_P0 and EXP_FP32_C3 of ckernel_sfpu_exp.h among them),
+// placed where the row needs a word between two dependent SFPMADs anyway.
 constexpr float COSH_BF16_C0 = 0.038877178f;
 constexpr float COSH_BF16_C1 = 0.168174848f;
 
@@ -672,7 +673,7 @@ constexpr float COSH_BF16_C1 = 0.168174848f;
 // coefficients, on a 16-bit Dest the two leading polynomial coefficients (k2 is not read).
 //
 // Statement order is instruction order (sfpi 8.7.0). An SFPMAD result can be read two instructions later, so each
-// statement that does not depend on the SFPMAD before it (the |x| copy, a literal, the exponent bias, the overflow
+// statement that does not depend on the SFPMAD before it (the |x| copy, a constant, the exponent bias, the overflow
 // value) sits between two SFPMADs that do.
 template <bool is_fp32_dest_acc_en, typename K0, typename K1, typename K2>
 sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x, K0 k0, K1 k1, K2 k2) {
@@ -698,10 +699,10 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x, K0 k0, K1 k1, K2
         r = r * f + c3;
     } else {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)_hi
-        r = 1.37805939e-3f;
+        r = EXP_FP32_P0;
         f = j * k0 + f;  // f = f - j * ln(2)_lo
 
-        sfpi::vFloat c3 = 1.66664720e-1f;
+        sfpi::vFloat c3 = EXP_FP32_C3;
         r = r * f + k1;
         i += 125;
         r = r * f + k2;
