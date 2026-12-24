@@ -362,7 +362,7 @@ def _check_paired_keys_trace_replay(shape):
         result = score()
         ttnn.end_trace_capture(mesh, trace)
         concat = ttnn.ConcatMeshToTensor(mesh, dim=2)
-        for offset, stop in ((64, 64 + tokens), (0, 127)):
+        for offset, stop in ((64, 64 + tokens), (0, 127), (0, 63)):
             ttnn.copy_host_to_device_tensor(scalar(offset), start)
             ttnn.copy_host_to_device_tensor(scalar(stop), end)
             ttnn.copy_host_to_device_tensor(poison, maxima)
@@ -375,6 +375,11 @@ def _check_paired_keys_trace_replay(shape):
             expected = values[:committed].expand(rows, -1)
             assert_equal(expected[visible], got[visible], name="visible pair scores", bitwise=True)
             blocks = ttnn.to_torch(maxima, mesh_composer=concat)
+            if committed:
+                masked = expected.masked_fill(~visible, float("-inf"))
+                expected_max = masked.reshape(rows, committed // 32, 32).amax(dim=-1)
+                actual_max = blocks[0, 0, :rows, : committed // 32]
+                torch.testing.assert_close(actual_max, expected_max, atol=0, rtol=0)
             assert (blocks[..., committed // 32 :] == -123).all(), "an incomplete or stale block was published"
     finally:
         if trace is not None:
