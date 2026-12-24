@@ -8,11 +8,12 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
-
 import ttnn
+
 from models.tt_dit.layers import audio_ops
 from models.tt_dit.layers.audio_pack import (
     PackedResample,
+    _packed_resample_weight,
     conv1d_same,
     downsample2x_ref,
     kaiser_taps,
@@ -96,31 +97,37 @@ def test_packed_downsample_matches_interior(channels, pack):
     assert torch.allclose(out[..., edge:-edge], ref[..., edge:-edge], atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize(("k_in", "k_out", "up"), [(4, 8, True), (8, 4, False)])
-def test_unsharded_packed_resample_replicates_edge_rows(monkeypatch, k_in, k_out, up):
+@pytest.mark.parametrize("up", [True, False], ids=["up", "down"])
+@pytest.mark.parametrize(("channels", "pack"), BANDS)
+def test_unsharded_packed_resample_matches_unpacked_to_the_ends(monkeypatch, channels, pack, up):
+    """Whole clip, both clip ends included, through ``PackedResample.forward`` with a host conv."""
+    k_in, k_out = (pack, 2 * pack) if up else (2 * pack, pack)
+    taps = kaiser_taps()
+    weight = _packed_resample_weight(taps, channels, k_in, k_out, up)
+
+    def host_conv(*, input_tensor, padding, **_):
+        x = input_tensor[:, :, 0, 0, :].transpose(1, 2).double()
+        return F.conv1d(x, weight.double(), padding=padding[0]).transpose(1, 2)[:, :, None, None, :]
+
     monkeypatch.setattr(audio_ops, "get_conv3d_config", Mock())
     monkeypatch.setattr(audio_ops.Conv1dViaConv3d, "_alloc_weight_bias", Mock())
-    conv_args = Mock(return_value=(None, None, None, None, 8 * k_out))
+    conv_args = Mock(return_value=(None, None, None, None, channels * k_out))
     monkeypatch.setattr(audio_ops.Conv1dViaConv3d, "_conv_args", conv_args)
+    monkeypatch.setattr(audio_ops, "conv3d_maybe_split", host_conv)
     monkeypatch.setattr(ttnn, "init_device_compute_kernel_config", Mock())
     monkeypatch.setattr(ttnn, "ROW_MAJOR_LAYOUT", torch.strided)
     monkeypatch.setattr(ttnn, "reshape", torch.reshape)
     monkeypatch.setattr(ttnn, "concat", torch.cat)
-    monkeypatch.setattr(ttnn, "slice", lambda x, starts, ends: x[:, starts[1] : ends[1], :])
-    conv = Mock(side_effect=lambda **kwargs: kwargs["input_tensor"])
-    monkeypatch.setattr(audio_ops, "conv3d_maybe_split", conv)
+    monkeypatch.setattr(ttnn, "slice", lambda x, starts, ends: x[:, starts[1] : ends[1], starts[2] : ends[2]])
 
     resample = PackedResample(
-        8, k_in=k_in, k_out=k_out, up=up, mesh_device=Mock(), parallel_config=ParallelFactor(1, 0)
+        channels, k_in=k_in, k_out=k_out, up=up, mesh_device=Mock(), parallel_config=ParallelFactor(1, 0)
     )
-    x = torch.arange(8 * k_in * 5, dtype=torch.float32).reshape(1, 5, 8 * k_in)
-    resample(x)
-
-    args = conv.call_args.kwargs
-    assert args["padding"] == (0, 0, 0)
-    pad = resample.q_half
-    expected = F.pad(x.transpose(1, 2), (pad, pad), mode="replicate").transpose(1, 2)
-    torch.testing.assert_close(args["input_tensor"][:, :, 0, 0, :], expected)
+    torch.manual_seed(3)
+    x = torch.randn(1, channels, 32 * k_in, dtype=torch.float64)
+    out = resample(_pack(x, k_in).transpose(1, 2))
+    ref = (upsample2x_ref if up else downsample2x_ref)(taps, channels)(x)
+    torch.testing.assert_close(_unpack(out.transpose(1, 2), k_out, channels), ref, atol=1e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize(("channels", "pack"), BANDS)

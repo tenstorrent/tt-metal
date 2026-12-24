@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
-
 import ttnn
 
 from .audio_ops import Conv1dViaConv3d, SnakeBeta, _make_kaiser_sinc_kernel_1d
@@ -142,6 +141,7 @@ class PackedResample(Conv1dViaConv3d):
         self._taps = taps
         self.q_half = probe.shape[-1] // 2
         self.halo_padding_mode = "replicate"
+        self.samples_per_row = k_in
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         taps = state.pop("filter", None)
