@@ -99,13 +99,14 @@ def test_sparse_sdpa_two_source_exact(device):
         check(run(b, stage=stage), expected_b)
         assert device.num_program_cache_entries() == expected_programs
 
-    trace = ttnn.begin_trace_capture(device, cq_id=0)
-    try:
-        out_a, out_b = run(a, stage=True), run(b, stage=True)
-        plain_b = run(b)
-    finally:
-        ttnn.end_trace_capture(device, trace, cq_id=0)
-    try:
+    with ExitStack() as cleanup:
+        trace = ttnn.begin_trace_capture(device, cq_id=0)
+        cleanup.callback(ttnn.release_trace, device, trace)
+        try:
+            out_a, out_b = run(a, stage=True), run(b, stage=True)
+            plain_b = run(b)
+        finally:
+            ttnn.end_trace_capture(device, trace, cq_id=0)
         for data, expected in ((updated, expected_updated), (kv, expected_b)):
             for source, dest in zip(data.tensor_split((split,), dim=2), b[:2], strict=True):
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(source, dtype=ttnn.bfloat16), dest)
@@ -113,14 +114,13 @@ def test_sparse_sdpa_two_source_exact(device):
             check(out_a, expected_a)
             check(out_b, expected)
             check(plain_b, expected)
-    finally:
-        ttnn.release_trace(device, trace)
 
 
 @run_for_blackhole()
 @pytest.mark.parametrize(
     "case,message",
     [
+        pytest.param("zero-chunk", "k_chunk_size must be a positive multiple of 32", id="zero-chunk"),
         pytest.param("staged-64", "stage_history requires 512-wide history rows", id="staged-64"),
         pytest.param("width", "history must have shape", id="width"),
         pytest.param("empty-history", "history must have shape", id="empty-history"),
@@ -177,6 +177,8 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
         return
     elif case == "host-history":
         history = ttnn.from_device(window)
+    elif case == "zero-chunk":
+        options["k_chunk_size"] = 0
     elif case == "staged-64":
         options["stage_history"] = True
     with expect_error(RuntimeError, message):

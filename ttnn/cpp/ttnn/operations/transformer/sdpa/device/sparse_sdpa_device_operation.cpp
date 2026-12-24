@@ -228,13 +228,6 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const uint32_t TOPK = is[3];
     TT_FATAL(S > 0 && TOPK > 0, "S/TOPK must be > 0");
 
-    // k_chunk_size: multiple of the tile width (it tiles the key axis), divides TOPK
-    constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
-    TT_FATAL(
-        attrs.k_chunk_size >= tile_w && attrs.k_chunk_size % tile_w == 0,
-        "k_chunk_size must be a multiple of {} (got {})",
-        tile_w,
-        attrs.k_chunk_size);
     TT_FATAL(TOPK % attrs.k_chunk_size == 0, "k_chunk_size must divide TOPK");
     TT_FATAL(attrs.scale > 0.0f, "scale must be > 0");
 
@@ -355,6 +348,13 @@ Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     const std::optional<Tensor>& history,
     bool stage_history) {
+    // Cache hashing selects a plan using TOPK / k_chunk_size before miss validation.
+    constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
+    TT_FATAL(
+        k_chunk_size >= tile_w && k_chunk_size % tile_w == 0,
+        "k_chunk_size must be a positive multiple of {} (got {})",
+        tile_w,
+        k_chunk_size);
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
