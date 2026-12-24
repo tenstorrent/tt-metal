@@ -31,8 +31,8 @@ constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_B_REPLAY_IDX = COMPRESSED_MM_UN
 
 // ARG FIFO mode in which every entry holds the L1 address and the format for one unpack instruction.
 constexpr std::uint32_t COMPRESSED_MM_ARG_FIFO_MODE = 1;
-// Number of pushes the ARG FIFO holds. The execute loop never has more than this waiting.
-constexpr std::uint32_t COMPRESSED_MM_ARG_FIFO_DEPTH = 8;
+// Number of weight tiles whose metadata words the execute loop loads before it uses the first of them.
+constexpr std::uint32_t COMPRESSED_MM_GROUP = 8;
 
 // Byte offsets in the ARG mailbox of an unpacker. A store at offset 16 * n pushes 4 - n entries, so the store at the
 // first offset pushes exactly one. A load from the second one returns 1 when the ARG FIFO is empty.
@@ -190,12 +190,13 @@ inline void _llk_unpack_compressed_custom_mm_(
         unpack_src_a(entry);
     };
 
-    // Tiles are taken in groups of COMPRESSED_MM_ARG_FIFO_DEPTH:
-    //   - The metadata words of a group are loaded back to back before any of them is used. That is faster than
-    //     loading and using one word at a time, where every tile waits for its load from L1.
-    //   - A group pushes at most COMPRESSED_MM_ARG_FIFO_DEPTH entries, so the ARG FIFO only has to be empty when the
-    //     group starts.
-    constexpr std::uint32_t GROUP = COMPRESSED_MM_ARG_FIFO_DEPTH;
+    // Tiles are taken in groups of COMPRESSED_MM_GROUP: the metadata words of a group are loaded back to back before
+    // any of them is used. That is faster than loading and using one word at a time, where every tile waits for its
+    // load from L1.
+    //
+    // Nothing here waits for space in the ARG FIFO: the hardware holds a store into a full FIFO until the unpacker
+    // has taken an entry.
+    constexpr std::uint32_t GROUP = COMPRESSED_MM_GROUP;
 
     std::uint32_t i = 0;
     for (; i + GROUP <= num_tiles; i += GROUP)
@@ -205,19 +206,14 @@ inline void _llk_unpack_compressed_custom_mm_(
         {
             entries[j] = meta[i + j];
         }
-        _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
         for (std::uint32_t j = 0; j < GROUP; j++)
         {
             unpack_tile(entries[j]);
         }
     }
-    if (i < num_tiles)
+    for (; i < num_tiles; i++)
     {
-        _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
-        for (; i < num_tiles; i++)
-        {
-            unpack_tile(meta[i]);
-        }
+        unpack_tile(meta[i]);
     }
 }
 
