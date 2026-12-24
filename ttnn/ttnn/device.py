@@ -36,6 +36,11 @@ class DispatchCoreConfig(_DispatchCoreConfig):
         axis: Optional[DispatchCoreAxis] = None,
         fabric_tensix_config=None,
     ):
+        """Dispatch core config for the process-default context: unset fields are resolved against it.
+
+        For a mesh opened in a MetalEnv, pass ``dispatch_core_type`` and ``dispatch_core_axis`` to
+        ``ttnn.open_mesh_device(env=env)`` instead, and read the resolved values from ``mesh.dispatch_core_config``.
+        """
         resolved_config = ttnn._ttnn.device.create_dispatch_core_config(
             type=type, axis=axis, fabric_tensix_config=fabric_tensix_config
         )

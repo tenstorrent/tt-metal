@@ -5,6 +5,7 @@
 #pragma once
 
 #include <tt-metalium/discovery/metal_device_properties.hpp>
+#include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 namespace tt::tt_metal {
@@ -29,6 +30,9 @@ MetalDeviceProperties get_device_properties(
 /// @return Hardware properties common to every device in `mesh_device`. Meshes are homogeneous, so this always
 /// succeeds; should heterogeneous meshes ever be supported, it throws for them rather than picking one device.
 MetalDeviceProperties get_device_properties(const distributed::MeshDevice& mesh_device);
+
+/// @return Dispatch configuration `mesh_device` was opened with, with its type and axis resolved.
+DispatchCoreConfig get_dispatch_core_config(const distributed::MeshDevice& mesh_device);
 
 }  // namespace experimental
 
