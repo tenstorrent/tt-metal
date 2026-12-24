@@ -37,6 +37,7 @@ from helpers.llk_params import (
 from helpers.param_config import parametrize, runtime
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.target_config import TestTargetConfig
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
@@ -97,6 +98,13 @@ _BFP_CODE_TO_MX = {
 # Float16_b tiles of the output shape (2 * M * 16 datums).
 _RESERVATION_FORMAT = DataFormat.Float16_b
 
+# Quasar ttsim does not model the unpacker ARG FIFO. It stops at the config write that turns the FIFO
+# on, which is the first thing the unpack init does, so the op cannot run there.
+TTSIM_SKIP_REASON = (
+    "Quasar ttsim does not implement the unpacker ARG FIFO "
+    "(UnimplementedFunctionality: tensix_cfg_wr32: THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO)."
+)
+
 
 def _reserved_tiles(num_bytes, tile_dimensions):
     tile_size = calculate_tile_size_bytes(
@@ -112,6 +120,9 @@ def run_compressed_custom_mm(
     assignment,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
 ):
+    if TestTargetConfig().runs_on_ttsim():
+        pytest.skip(TTSIM_SKIP_REASON)
+
     torch_format = format_dict[FORMATS.output_format]
 
     in0_dimensions = [in0_rows, kt_dim * TILE_DIM]
