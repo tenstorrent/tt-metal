@@ -298,7 +298,7 @@ def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
     return q_dev, w_dev, k_local, k_gathered
 
 
-def _check_paired_keys_trace_replay(shape):
+def _check_paired_keys_trace_replay(shape, expect_error):
     """A query sees only completed pairs across striped K, including after a shorter replay."""
     from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 
@@ -336,26 +336,35 @@ def _check_paired_keys_trace_replay(shape):
         )
         maxima = ttnn.to_device(poison, mesh)
 
-        def score():
-            return ttnn.experimental.ring_indexer_score_dsa(
-                q,
-                gathered,
-                w,
-                local,
-                semaphores,
-                cluster_axis=None,
-                topology=ttnn.Topology.Ring,
-                num_links=2,
-                ag_sub_device_id=subdevice,
-                key_compression_ratio=2,
-                block_cyclic_chunk_local=64,
-                chunk_start_idx_tensor=start,
-                valid_end_tensor=end,
-                program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=320),
-                block_max_output=maxima,
-            )
+        options = dict(
+            cluster_axis=None,
+            topology=ttnn.Topology.Ring,
+            num_links=2,
+            ag_sub_device_id=subdevice,
+            key_compression_ratio=2,
+            block_cyclic_chunk_local=64,
+            chunk_start_idx_tensor=start,
+            valid_end_tensor=end,
+            program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=320),
+            block_max_output=maxima,
+        )
 
-        warm = score()
+        def score(**changes):
+            return ttnn.experimental.ring_indexer_score_dsa(q, gathered, w, local, semaphores, **(options | changes))
+
+        for change in (
+            {"cluster_axis": 0},
+            {"block_cyclic_chunk_local": None},
+            {"chunk_start_idx_tensor": None},
+            {"valid_end_tensor": None},
+        ):
+            with expect_error(RuntimeError, "ratio 2 requires a full-mesh block-cyclic ring"):
+                score(**change)
+
+        # The capture must rebind both metadata addresses on the warmed program-cache hit.
+        warm_start = ttnn.to_device(scalar(0), mesh)
+        warm_end = ttnn.to_device(scalar(127), mesh)
+        warm = score(chunk_start_idx_tensor=warm_start, valid_end_tensor=warm_end)
         ttnn.synchronize_device(mesh, sub_device_ids=stall)
         ttnn.deallocate(warm)
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
