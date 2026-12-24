@@ -531,6 +531,10 @@ def _plant_mish_large_negatives(src_A: torch.Tensor) -> torch.Tensor:
 # 65536 fp32 inputs).
 TANHSHRINK_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 13}
 
+# Largest ULP error of cumprod against the golden (measured 1 and 6 over the sweep). The per-format tolerance
+# alone passes a carry seeded one bf16 step off 1.0; that is thousands of fp32 ULP.
+CUMPROD_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 6}
+
 # Tanhshrink inputs at the |x| = 1 path switch, around the fp32 clamp at |x| = 9, huge and infinite.
 TANHSHRINK_SPECIAL_VALUES = (
     1.0,
@@ -838,6 +842,23 @@ def prepare_cumsum_inputs(
     return (-1.0 + 2.0 * u).to(format_dict[input_format])
 
 
+def prepare_cumprod_inputs(
+    src_A: torch.Tensor,
+    input_format: DataFormat,
+) -> torch.Tensor:
+    """
+    Map the uniform [0, 1] stimulus onto +-[0.8, 1.2] for the column-wise cumulative product.
+
+    A column product chains up to 32 multiplies, so |x| in [0.8, 1.2] keeps every partial
+    product within [0.8**32, 1.2**32] ~ [8e-4, 3e2] - finite in Float16 and clear of the
+    subnormal magnitudes the SFPU MAD datapath flushes to zero. The lower half of the
+    stimulus is negated so the chain sees sign flips as well as growth and decay.
+    """
+    u = src_A.to(torch.float32)  # uniform [0, 1] from the uniform stimuli spec
+    magnitude = 0.8 + 0.8 * (u % 0.5)
+    return torch.where(u < 0.5, -magnitude, magnitude).to(format_dict[input_format])
+
+
 def prepare_ema_inputs(
     src_A: torch.Tensor,
     input_format: DataFormat,
@@ -850,7 +871,7 @@ def prepare_ema_inputs(
 # Ops whose result depends on where in the tile a datum sits, so L1 has to hold a real tilized tile.
 # Every other op in this suite is element-wise and cannot tell a tilized buffer from a row-major one,
 # which is why the suite has always written the latter.
-LAYOUT_SENSITIVE_OPS = (MathOperation.Cumsum, MathOperation.Ema)
+LAYOUT_SENSITIVE_OPS = (MathOperation.Cumsum, MathOperation.Cumprod, MathOperation.Ema)
 
 _INT32_SMAG_MAX = 2**31 - 1
 # Must exceed every |scalar| so negative inputs straddle a negative scalar.
@@ -894,6 +915,8 @@ def prepare_unary_inputs(
         return prepare_square_inputs(src_A, src_B, input_format, output_format)
     if mathop == MathOperation.Cumsum:
         return prepare_cumsum_inputs(src_A, input_format)
+    if mathop == MathOperation.Cumprod:
+        return prepare_cumprod_inputs(src_A, input_format)
     if mathop == MathOperation.Ema:
         return prepare_ema_inputs(src_A, input_format)
     if mathop in TRIGONOMETRY_OPS:
@@ -1906,6 +1929,7 @@ _APPROX_MATHOPS = (
 _QSR_EXTRA_MATHOPS = (
     MathOperation.Relu,
     MathOperation.Cumsum,
+    MathOperation.Cumprod,
     MathOperation.Ema,
     MathOperation.Dropout,
     MathOperation.Log10,
@@ -1977,6 +2001,8 @@ OP_CONFIGS = [
     # cross-tile carry (first=false) needs the shared C++ source to thread
     # `first = (i == 0)` through its tile loop, so it is a follow-on.
     OpConfig(MathOperation.Cumsum, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
+    # The cumsum walk with a product step: carry seeded 1.0 per tile (first=true).
+    OpConfig(MathOperation.Cumprod, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     # Whole-tile like cumsum, carry zeroed per tile. Like ema_tile, the result lands one Dest tile after the
     # input (EMA_OUTPUT_TILE_DELTA = 1), so each input tile takes two Dest tiles.
     OpConfig(MathOperation.Ema, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
@@ -2715,6 +2741,14 @@ def run_eltwise_unary_sfpu_quasar(
         assert (
             worst <= budget
         ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Cumprod and formats.output_format in CUMPROD_MAX_ULP:
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        budget = CUMPROD_MAX_ULP[formats.output_format]
+        assert (
+            worst <= budget
+        ), f"cumprod is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive
