@@ -36,7 +36,8 @@ struct FmodMath {
     };
 
     // init_fmod programs the divisor and its reciprocal into vConstFloatPrgm0/1.
-    static constexpr bool init_takes_values = true;
+    static constexpr int init_values = 2;
+    static void init(const std::uint32_t value, const std::uint32_t recip) { init_fmod<false>(value, recip); }
     sfpi_inline static Setup setup() { return {sfpi::abs(sfpi::vConstFloatPrgm0), sfpi::abs(sfpi::vConstFloatPrgm1)}; }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat val) {

@@ -36,7 +36,6 @@ OPS_WITHOUT_OP_TYPE = {
     MathOperation.SumIntCol,
     MathOperation.SumIntRow,
     MathOperation.TiledProd,
-    MathOperation.UnaryPowerIterative,
 }
 
 

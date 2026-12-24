@@ -16,6 +16,7 @@ from helpers.llk_params import (
 )
 from helpers.param_config import parametrize, resolve_quasar_sfpu_variant, runtime
 from helpers.perf.core import create_test_or_perf_config
+from helpers.sfpu_op_types import op_types_templates, op_types_twin
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
@@ -159,6 +160,7 @@ def _run_typecast_tiles(
                 TYPECAST_FORMATS(
                     input_format=variant.sfpu_src, output_format=variant.sfpu_dst
                 ),
+                *op_types_templates(),
             ],
             "runtimes": [
                 TILE_COUNT(tile_cnt),
@@ -287,3 +289,30 @@ def test_eltwise_unary_typecast_uint16_to_uint8_wide_range_quasar(dest_acc):
         f"{len(mismatches)} UInt16->UInt8 mismatches; first (input, expected, got): "
         f"{[(hex(v), g, r) for v, g, r in mismatches[:16]]}"
     )
+
+
+# The same tests built with SFPU_OP_TYPES: every pair runs through its Dest op type. The pairs that have none
+# (typecast_has_dest_op_type in sfpu_operations_quasar.h) do not build and are left out. All four are in a 32-bit
+# Dest: a bf16 source, an 8-bit result of a 16-bit source, and Float32 to UInt16.
+_NO_OP_TYPE_PAIRS_32BIT_DEST = [
+    (DataFormat.Float16_b, DataFormat.Int32),
+    (DataFormat.Float16_b, DataFormat.UInt8),
+    (DataFormat.UInt16, DataFormat.UInt8),
+    (DataFormat.Float32, DataFormat.UInt16),
+]
+
+
+def _typecast_has_op_type(formats, dest_acc=DestAccumulation.Yes, **_) -> bool:
+    return (
+        dest_acc != DestAccumulation.Yes
+        or (formats.input_format, formats.output_format)
+        not in _NO_OP_TYPE_PAIRS_32BIT_DEST
+    )
+
+
+test_eltwise_unary_typecast_op_types_quasar = op_types_twin(
+    test_eltwise_unary_typecast_quasar, keep=_typecast_has_op_type
+)
+test_eltwise_unary_typecast_int32_op_types_quasar = op_types_twin(
+    test_eltwise_unary_typecast_int32_quasar, keep=_typecast_has_op_type
+)

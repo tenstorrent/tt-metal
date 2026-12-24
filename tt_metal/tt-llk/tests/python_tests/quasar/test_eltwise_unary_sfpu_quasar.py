@@ -3187,6 +3187,16 @@ def _int32_twos_complement_cases() -> List[Int32TwosComplementCase]:
             _int32_straddle(0, 1000000, -1000000),
             lambda x: max(x, 0),
         ),
+        # ~x is negative for every x >= 0, which the fuser's sign-magnitude Int32 cannot check.
+        # INT_MAX is left out: its result is INT_MIN.
+        Int32TwosComplementCase(
+            "bitwise_not",
+            MathOperation.BitwiseNot,
+            tuple(
+                v for v in _int32_straddle(0, 123456789, -123456789) if v != _INT32_MAX
+            ),
+            lambda x: ~x,
+        ),
     ]
     for t in _RELU_MIN_INT32_THRESHOLDS:
         cases.append(
@@ -4869,7 +4879,8 @@ def test_dropout_reseed_quasar(dropout_variant):
 # The tests above run the named kernels (calculate_*), exp and square excepted. These are the same tests built with
 # SFPU_OP_TYPES, which runs every op through its op type and never through a named kernel: a case whose op has no
 # op type on its Dest family does not build or stops at an LLK_ASSERT, so a twin leaves such cases out (keep=).
-# The tests with no twin run ops that have no op type, or are the SFPU_COMPUTE_API_KERNELS test.
+# The tests with no twin run ops that have no op type, or are the SFPU_COMPUTE_API_KERNELS test; the typecast
+# pairs have their twins in test_eltwise_unary_typecast_quasar.py.
 test_eltwise_unary_sfpu_dest_depth_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_dest_depth_quasar
 )
@@ -4895,10 +4906,16 @@ test_eltwise_unary_sfpu_qsr_extra_op_types_quasar = op_types_twin(
 test_unary_max_min_scalar_op_types_quasar = op_types_twin(
     test_unary_max_min_scalar_quasar
 )
-# Relu, relu_min, relu_max and clamp have a float op type only.
+# Relu, relu_max and clamp have a float op type only.
 test_eltwise_unary_sfpu_int32_twos_complement_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_int32_twos_complement_quasar,
-    keep=lambda int32_case, **_: int32_case.mathop in [MathOperation.Neg, *COMP_OPS],
+    keep=lambda int32_case, **_: int32_case.mathop
+    in [
+        MathOperation.Neg,
+        MathOperation.BitwiseNot,
+        MathOperation.ReluMin,
+        *COMP_OPS,
+    ],
 )
 test_eltwise_unary_sfpu_heaviside_edges_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_heaviside_edges_quasar
@@ -4922,6 +4939,9 @@ test_eltwise_unary_sfpu_signbit_fpu_route_op_types_quasar = op_types_twin(
 )
 test_eltwise_unary_sfpu_overwrite_op_types_quasar = op_types_twin(
     test_eltwise_unary_sfpu_overwrite_quasar
+)
+test_eltwise_unary_sfpu_power_iterative_op_types_quasar = op_types_twin(
+    test_eltwise_unary_sfpu_power_iterative_quasar
 )
 
 

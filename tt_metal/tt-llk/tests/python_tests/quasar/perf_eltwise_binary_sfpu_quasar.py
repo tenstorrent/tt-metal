@@ -5,14 +5,14 @@ import pytest
 import quasar.test_eltwise_binary_sfpu_quasar as _func
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
-    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
     ApproximationMode,
     MathOperation,
 )
 from helpers.param_config import parametrize
 
 _PERF_AXES = dict(
-    run_types=PERF_RUN_TYPES_QUASAR,
+    run_types=PERF_RUN_TYPES_QUASAR_4_TRISC,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
 )

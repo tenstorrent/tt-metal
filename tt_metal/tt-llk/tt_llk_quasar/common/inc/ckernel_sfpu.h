@@ -41,6 +41,14 @@ inline void _sfpu_configure_addrmod_()
         .dest = {.incr = 0},
     }
         .set(ADDR_MOD_7);
+
+    // The shared Dest loop stores through ADDR_MOD_6: Dest += SFP_ROWS per row. An op init may reprogram it.
+    addr_mod_t {
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = SFP_ROWS},
+    }
+        .set(ADDR_MOD_6);
 }
 
 /**

@@ -26,7 +26,6 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
-#include "sfpu_stub.h"
 
 // A run of TILE_CNT tiles is TILE_CNT / tiles_per_block operand sets, each staged into its own Dest section.
 inline std::uint32_t binary_sfpu_tiles_per_block(const std::uint32_t src0_tile_idx, const std::uint32_t src1_tile_idx, const std::uint32_t dst_tile_idx)
@@ -130,7 +129,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _perf_unpack_loop_set_valid<true /*set_a*/, is_fp32_dest_acc_en>(num_passes * tiles_per_block);
             }
         }
-        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::SFPU_ISOLATE)
         {
             for (std::uint32_t pass = 0; pass < num_passes; ++pass)
             {
@@ -179,20 +178,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_common.h"
 #include "llk_math_eltwise_binary_broadcast.h"
 #include "llk_math_eltwise_unary_datacopy.h"
-#include "llk_math_eltwise_unary_sfpu.h"
-#include "llk_sfpu_common.h"
 #include "params.h"
-#include "sfpu_operations_quasar.h"
 
 using namespace ckernel;
 using namespace ckernel::math;
-using namespace ckernel::sfpu;
 
+// The math thread only stages the operand tiles in Dest (FPU datacopy); the SFPU op runs on the SFPU thread.
 void run_kernel(RUNTIME_PARAMETERS params)
 {
-    static_assert(
-        VECTOR_MODE == VectorMode::RC || (test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) && BCAST_DIM == BroadcastType::NONE),
-        "VECTOR_MODE other than RC is swept only for non-broadcast max/min");
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
@@ -204,15 +197,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t SRC0_TILE_IDX   = params.SRC0_TILE_IDX;
     const std::uint32_t SRC1_TILE_IDX   = params.SRC1_TILE_IDX;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
-    const std::uint32_t ZERO_POINT      = params.ZERO_POINT;
 #endif
     const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
     const std::uint32_t num_passes      = LOOP_FACTOR * (TILE_CNT / tiles_per_block);
-    // Each block stages both operands from buffer_A into Dest, as laid out by the test.
-    LLK_ASSERT(tiles_per_block == 2 || tiles_per_block == 4, "Binary SFPU expects 2 or 4 staged tiles per block");
-    LLK_ASSERT(TILE_CNT % tiles_per_block == 0, "Binary SFPU expects whole blocks of staged tiles");
-    const DataFormat math_format = static_cast<DataFormat>(formats.math);
-    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -223,30 +210,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // FPU datacopy (when present) and SFPU execute sequentially on this
-            // thread. Keep them on one Dest bank instead of creating a dvalid
-            // chain whose producer would also wait for inactive UNPACK/PACK.
+            // The FPU datacopy (when present) runs alone: no chain whose
+            // producer would also wait for inactive UNPACK/SFPU/PACK.
             set_up_zero_dest_dvalid_handshake_for_math();
-            set_up_zero_dest_dvalid_handshake_for_sfpu();
         }
-
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-
-        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
         if constexpr (!unpack_to_dest)
         {
+            const DataFormat math_format = static_cast<DataFormat>(formats.math);
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+            const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
             _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
-        // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
-        // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
-        // the INIT zone before the measured TILE_LOOP.
-        _llk_math_eltwise_sfpu_init_();
-        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(ZERO_POINT);
 #ifdef ELTWISE_BCAST_HIFI_INIT
-        // A HiFi3 Float32 Elwmul broadcast init after the SFPU init, as a flow with one init per op has it. Unpack-to-Dest stages the operands, so no FPU
-        // datacopy MOP shares bank 0 with it. The multiply is not issued, so the SFPU calculate must replay the body its own init recorded, which the broadcast
-        // schedule has to leave alone.
+        // A HiFi3 Float32 Elwmul broadcast init next to the SFPU init (the SFPU thread runs that one), as a flow with one init per op has it. Unpack-to-Dest
+        // stages the operands, so no FPU datacopy MOP shares bank 0 with it. The multiply is not issued, so the SFPU calculate must replay the body its own
+        // init recorded, which the broadcast schedule has to leave alone.
         static_assert(unpack_to_dest, "the FPU datacopy path would share its MOP with the broadcast init");
         _llk_math_eltwise_binary_broadcast_init_<EltwiseBinaryType::ELWMUL, ELTWISE_BCAST_HIFI_INIT, MathFidelity::HiFi3>(
             DataFormat::Float32, DataFormat::Float32, ckernel::DEFAULT_TENSOR_SHAPE);
@@ -262,7 +241,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _perf_math_loop_clear_valid<true /*clear_a*/, is_fp32_dest_acc_en>(num_passes * tiles_per_block);
             }
         }
-        else if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && !unpack_to_dest))
         {
             for (std::uint32_t pass = 0; pass < num_passes; ++pass)
             {
@@ -282,6 +261,92 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                     _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
                 }
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    // The SFPU op runs on the SFPU thread: lend it the section, then hand the section to PACK.
+                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::SFPU>();
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::SFPU>();
+                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                }
+            }
+            // Drain FPU and MOP queues before PACK takes over.
+            wait_fpu_idle();
+            wait_mop_idle();
+        }
+        PROFILER_SYNC();
+    }
+}
+
+#endif // LLK_TRISC_MATH
+
+#ifdef LLK_TRISC_ISOLATE_SFPU
+
+#include "cfg_defines.h"
+#include "cmath_common.h"
+#include "llk_dest_borrow.h"
+#include "llk_math_common.h"
+#include "llk_math_eltwise_unary_sfpu.h"
+#include "llk_sfpu_common.h"
+#include "params.h"
+#include "sfpu_operations_quasar.h"
+
+using namespace ckernel;
+using namespace ckernel::math;
+using namespace ckernel::sfpu;
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+    static_assert(
+        VECTOR_MODE == VectorMode::RC || (test_utils::quasar_binary_op_is_max_min(SFPU_BINARY_OPERATION) && BCAST_DIM == BroadcastType::NONE),
+        "VECTOR_MODE other than RC is swept only for non-broadcast max/min");
+#if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
+    const FormatConfig& formats = params.formats;
+#endif
+#ifndef SPEED_OF_LIGHT
+    const std::uint32_t TILE_CNT      = params.TILE_CNT;
+    const std::uint32_t SRC0_TILE_IDX = params.SRC0_TILE_IDX;
+    const std::uint32_t SRC1_TILE_IDX = params.SRC1_TILE_IDX;
+    const std::uint32_t DST_TILE_IDX  = params.DST_TILE_IDX;
+    const std::uint32_t ZERO_POINT    = params.ZERO_POINT;
+#endif
+    const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
+    const std::uint32_t num_passes      = LOOP_FACTOR * (TILE_CNT / tiles_per_block);
+    // Each block stages both operands from buffer_A into Dest, as laid out by the test.
+    LLK_ASSERT(tiles_per_block == 2 || tiles_per_block == 4, "Binary SFPU expects 2 or 4 staged tiles per block");
+    LLK_ASSERT(TILE_CNT % tiles_per_block == 0, "Binary SFPU expects whole blocks of staged tiles");
+    const DataFormat math_format = static_cast<DataFormat>(formats.math);
+
+    {
+        START_PERF_MEASURE("INIT")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
+        {
+            // The SFPU op runs alone: no chain whose producer and consumer are inactive.
+            set_up_zero_dest_dvalid_handshake_for_sfpu();
+        }
+
+        if constexpr (unpack_to_dest)
+        {
+            // No FPU stage: the math thread configures nothing, so the Dest formats are set here.
+            _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+        }
+
+        _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
+
+        _llk_math_eltwise_sfpu_init_();
+        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(ZERO_POINT);
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::SFPU_ISOLATE)
+        {
+            for (std::uint32_t pass = 0; pass < num_passes; ++pass)
+            {
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    // The math thread owns the Dest section and lends it for the op.
+                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::SFPU>();
+                }
                 test_utils::call_binary_sfpu_operation_quasar<
                     SFPU_BINARY_OPERATION,
                     dest_sync,
@@ -295,19 +360,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     VECTOR_MODE>(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX, math_format);
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    _llk_tile_regs_return_<DstClient::MATH, DstClient::SFPU>();
                 }
             }
-            // Drain SFPU, FPU, and MOP queues before PACK takes over.
+            // Drain the SFPU queue before PACK takes over.
             wait_sfpu_idle();
-            wait_fpu_idle();
-            wait_mop_idle();
         }
         PROFILER_SYNC();
     }
 }
 
-#endif // LLK_TRISC_MATH
+#endif // LLK_TRISC_ISOLATE_SFPU
 
 #ifdef LLK_TRISC_PACK
 

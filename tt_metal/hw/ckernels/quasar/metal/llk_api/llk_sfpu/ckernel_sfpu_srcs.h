@@ -279,7 +279,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT,
     static void run(const std::uint32_t dst_index, const Params... params);
 };
 
-/** @brief The @ref SfpuSrcsDestOp of an op tag; the result is stored with @ref op_out_layout of the op. */
+/** @brief The @ref SfpuSrcsDestOp of an op tag; the result is stored with @ref srcs_out_layout of the op. */
 template <typename OP, sfpi::DataLayout LAYOUT, sfpi::DataLayout DEST_LAYOUT>
 using srcs_dest_op_t = SfpuSrcsDestOp<math_for_t<OP, LAYOUT>, LAYOUT, DEST_LAYOUT, srcs_out_layout<OP, LAYOUT>>;
 

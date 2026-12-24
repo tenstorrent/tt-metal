@@ -422,7 +422,7 @@ struct QuantMath {
 
     // The init leaves: vConstFloatPrgm0 = RNE_MAGIC + zp_hi, vConstIntPrgm1 = bits(t) + QUANT_CLAMP_HI,
     // vConstFloatPrgm2 = requant's input zero point or dequant's negated zero point (quant leaves it free).
-    static constexpr bool init_takes_values = true;
+    static constexpr int init_values = OP == QuantVariant::Requant ? 2 : 1;
 
     // Programs one constant; nothing may issue the cycle after SFPCONFIG.
     template <typename Const, typename Value>
@@ -532,7 +532,7 @@ struct QuantMath {
 };
 
 // Math of op::Quant<TO>: F32 operand and scale, Int32 result in TO; a SrcS use must state SM32.
-// Call QuantMath::init first: init() takes no values, so it cannot program the zero point.
+// QuantMath::init programs the zero point; SfpuOp::init(values) calls it.
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Quant<TO>, LAYOUT> {
     using type = std::conditional_t<
