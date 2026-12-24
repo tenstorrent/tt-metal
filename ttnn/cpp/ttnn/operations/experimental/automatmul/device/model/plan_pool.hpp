@@ -9,7 +9,8 @@
 // - PlanPool: process-wide, created on first use and kept (the workers' thread-local memos stay warm for the next calls);
 //   a forked child makes its own. Tasks run in submission order; no task waits on another, so any number of planning
 //   threads may share it.
-// - plan_threads(): AMM_PLAN_THREADS, else half the cores, at most 8.
+// - plan_threads(): AMM_PLAN_THREADS, else half the cores, at most 8. thread_budget(): the threads of a collective's
+//   parallel searches in all (AMM_PLAN_THREADS, else half the cores, at most 32), shared out with CapScope.
 // - PlanScopes: the calling thread's thread-local planning scopes (the fabric bit, the clock model, the BANDS scope), set
 //   again on a worker for the duration of a task.
 // - par_for(n, fn): fn(i) for every i in [0, n) on the pool and the calling thread; returns once every fn has returned;
@@ -21,7 +22,8 @@
 //   walk's best, so a stop only leaves candidates to the walk). take(i) returns a worker's price, else prices i on the
 //   calling thread (while a worker holds i, the calling thread prices the next free candidate meanwhile);
 //   wait_or_skip(i) waits for a worker's price of i or leaves i to the caller unpriced.
-// - Nested: a pool task (and the collectives' searches on the caller, NestedScope) plans on its own thread only.
+// - Nested: a pool task (and the collectives' searches on the caller, NestedScope) plans on its own thread only; a
+//   collective's search under CapScope(k) on at most k (its own and k - 1 workers).
 
 #pragma once
 
@@ -53,6 +55,25 @@ struct NestedScope {
     ~NestedScope() { --t_nested; }
     NestedScope(const NestedScope&) = delete;
     NestedScope& operator=(const NestedScope&) = delete;
+};
+// a share of the threads instead (the collectives' parallel searches, CapScope(k)): plan_threads() is at most k there,
+// also inside a pool task
+inline thread_local unsigned t_cap = 0;
+struct CapScope {
+    explicit CapScope(unsigned k) : nested_(t_nested), cap_(t_cap) {
+        t_nested = 0;
+        t_cap = k;
+    }
+    ~CapScope() {
+        t_nested = nested_;
+        t_cap = cap_;
+    }
+    CapScope(const CapScope&) = delete;
+    CapScope& operator=(const CapScope&) = delete;
+
+private:
+    int nested_;
+    unsigned cap_;
 };
 
 class PlanPool {
@@ -107,10 +128,20 @@ inline unsigned plan_threads() {
     if (t_nested > 0) {
         return 1;
     }
+    unsigned n = std::max(1U, std::min(8U, std::thread::hardware_concurrency() / 2));
     if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
-        return unsigned(std::clamp(std::atoi(e), 1, 16));
+        n = unsigned(std::clamp(std::atoi(e), 1, 16));
     }
-    return std::max(1U, std::min(8U, std::thread::hardware_concurrency() / 2));
+    return t_cap > 0 ? std::min(n, t_cap) : n;
+}
+
+// the threads one planning call may keep busy in all (the collectives' parallel searches, each with its own
+// speculation, and the planner beside them): AMM_PLAN_THREADS (1..64), else half the cores, at most 32
+inline unsigned thread_budget() {
+    if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
+        return unsigned(std::clamp(std::atoi(e), 1, 64));
+    }
+    return std::max(1U, std::min(32U, std::thread::hardware_concurrency() / 2));
 }
 
 struct PlanScopes {

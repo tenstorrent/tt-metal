@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <optional>
 #include <atomic>
 #include <cstdlib>
 #include <stdexcept>
@@ -577,8 +578,16 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
         }
     };
     std::atomic<size_t> next{0};
+    unsigned k_job = 1;  // PLAN2: each search's threads (its own and k_job - 1 workers for its speculation), set below
     auto work = [&] {
-        const plan_pool::NestedScope nested;  // PLAN2: each search on its own thread (the searches are the parallel work)
+        // PLAN2: each search on its own thread (the searches are the parallel work), or on k_job (CapScope)
+        std::optional<plan_pool::NestedScope> nested;
+        std::optional<plan_pool::CapScope> cap;
+        if (k_job > 1) {
+            cap.emplace(k_job);
+        } else {
+            nested.emplace();
+        }
         const FabricScope fab_scope(true);
         const clk::ModelScope clk_scope(mdl);
         const CclRoomScope room_scope(room);
@@ -593,21 +602,35 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
     // planning runs in the user's process during op dispatch: at most half the cores (and 16); env AMM_PLAN_THREADS=<n>
     // overrides (1: the calling thread only). The plans do not depend on the count (each search is independent and the
     // choice runs in a fixed order; checked at 1 / 2 / 4 / 8 / 14 threads)
-    unsigned nth = std::max(1U, std::min<unsigned>(16U, std::thread::hardware_concurrency() / 2));
-    if (const char* e = std::getenv("AMM_PLAN_THREADS"); e != nullptr && *e) {
-        nth = unsigned(std::clamp(std::atoi(e), 1, 16));
-    }
+    // PLAN2 (DESIGN.md 2.118): AMM_PLAN_THREADS, else half the cores and at most 32 (plan_pool::thread_budget), the
+    // searches on at most 16 of them (as before)
+    const unsigned budget = plan_pool::thread_budget();
+    const unsigned nth = std::min(16U, budget);
     // PLAN2 (DESIGN.md 2.118): the workers are the planner's pool (plan_pool.hpp: kept between calls, so their
     // thread-local memos stay warm), not threads started per call; the same count and the same jobs
     const size_t m = std::min<size_t>(nth, jobs.size() + (alongside ? 1 : 0));
-    // (alongside: the caller's own work (price_ag: the split path's plan), on the calling thread, also on its own thread
-    // only: the searches are the parallel work, and its own speculation took workers from them in a long-lived process)
+    // PLAN2: the budget's threads beyond the m searches: first the alongside work's planner (price_ag: the split path's
+    // plan, on the calling thread: its own speculation, up to its default count), then the searches' own speculation
+    // (cost2d's uneven chains), shared evenly. Nested (inside a pool task) every search runs on its own thread only.
+    // (Plans do not depend on the counts: every speculation is exact at any thread count.)
+    const unsigned spare = plan_pool::t_nested == 0 && budget > m ? budget - unsigned(m) : 0U;
+    const unsigned n_al = alongside ? std::min(plan_pool::plan_threads(), 1U + spare) : 0U;
+    k_job = m > 0 ? 1U + (spare - (n_al > 0 ? n_al - 1U : 0U)) / unsigned(m) : 1U;
     std::function<void()> along;
     if (alongside) {
         along = [&] {
-            const plan_pool::NestedScope nested;
+            std::optional<plan_pool::NestedScope> nested;
+            std::optional<plan_pool::CapScope> cap;
+            if (n_al > 1) {
+                cap.emplace(n_al);
+            } else {
+                nested.emplace();
+            }
             alongside();
         };
+    }
+    if (m > 1) {  // (the pool holds a worker for every search and every speculation worker at once)
+        (void)plan_pool::PlanPool::get(unsigned(m - 1) + (n_al > 0 ? n_al - 1U : 0U) + unsigned(m) * (k_job - 1U));
     }
     plan_pool::par_tasks(unsigned(m > 0 ? m - 1 : 0), work, along);
     std::vector<std::optional<Plan2D>> out(as.size());
