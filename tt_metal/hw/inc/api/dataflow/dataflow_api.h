@@ -1143,10 +1143,10 @@ FORCE_INLINE void noc_async_write_with_state(
  * \a noc_async_write_set_pcie_state always sets up non-posted writes. \a noc_async_write_with_state and
  * \a noc_async_write_one_packet_with_state never write MID.
  *
- * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so no preceding barrier is required. On
- * Wormhole and Quasar, it does nothing. It never waits for the writes themselves, so it does not make their source
- * buffers safe to reuse: wait for the writes first, on the same \a noc (see \a noc_async_writes_flushed and
- * \a noc_async_posted_writes_flushed for what each one waits for).
+ * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so it can follow the last write directly,
+ * with no barrier first. On Wormhole and Quasar, it does nothing. It does not wait for the writes either, so it does
+ * not make their source buffers safe to reuse: before reusing them, wait for the writes on the same \a noc (see
+ * \a noc_async_writes_flushed and \a noc_async_posted_writes_flushed for what each one waits for).
  *
  * Return value: None
  *
