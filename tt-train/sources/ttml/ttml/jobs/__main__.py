@@ -21,17 +21,13 @@ import sys
 from collections.abc import Mapping
 from typing import Optional, Sequence
 
-<<<<<<< HEAD
-from . import JobCallback, TrainingJob, load_plugins
+from . import JobCallback, TrainingJob, apply_preset, load_plugins, presets
 from .config import _load_yaml_file
 
 
 def _step_label(trainer, step) -> str:
     total = getattr(getattr(trainer, "config", None), "max_steps", None)
     return f"step {step}/{total}" if total is not None else f"step {step}"
-=======
-from . import JobCallback, TrainingJob, apply_preset, load_plugins, presets
->>>>>>> c0dea405a68 ([tt-train] ttml.training: presets, how to train a model on a kind of hardware with a method)
 
 
 class Progress(JobCallback):

@@ -1,5 +1,5 @@
-# A training preset (ttml.training.presets): the mesh, runner and precision, and the limits it was run at.
-# A job lays its data, hyperparameters and run over it: python -m ttml.training --preset llama-3.1-8b/p150-lora job.yaml
+# A training preset (ttml.jobs.presets): the mesh, runner and precision, and the limits it was run at.
+# A job lays its data, hyperparameters and run over it: python -m ttml.jobs --preset llama-3.1-8b/p150-lora job.yaml
 preset:
   name: llama-3.1-8b/p150-lora
   models: [meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B]

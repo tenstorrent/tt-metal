@@ -15,6 +15,7 @@ p150, p300 and p300x2). Without it, nothing runs. Each preset runs in a process 
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -57,7 +58,14 @@ def _job(preset) -> dict:
     }
 
 
-@pytest.mark.skipif(not PRESETS, reason="no built-in preset for TT_TRAINING_DEVICE_TYPE")
+def test_device_type_env_names_known_presets():
+    if DEVICE_TYPES and not PRESETS:
+        known = sorted({p.device_type for p in presets()})
+        pytest.fail(f"TT_TRAINING_DEVICE_TYPE={DEVICE_TYPES!r} matched no built-in preset (known: {known})")
+
+
+@pytest.mark.requires_device
+@pytest.mark.skipif(not DEVICE_TYPES, reason="TT_TRAINING_DEVICE_TYPE is not set")
 @pytest.mark.parametrize("preset", PRESETS, ids=[preset.name for preset in PRESETS])
 def test_a_preset_trains_at_its_limits(preset, tmp_path):
     hf_dir = resolve_hf_dir(preset.models[0])  # what the run reads; downloaded once
@@ -71,7 +79,8 @@ def test_a_preset_trains_at_its_limits(preset, tmp_path):
         timeout=1800,
     )
     assert run.returncode == 0, f"{preset.name} failed:\n{run.stdout[-3000:]}\n{run.stderr[-3000:]}"
-    losses = [float(loss) for loss in re.findall(r"validation loss ([0-9.]+)", run.stdout)]
+    losses = [float(loss) for loss in re.findall(r"validation loss (\S+)", run.stdout)]
     print(f"{preset.name}: validation loss {losses}")
-    assert len(losses) == 2, "validated before the first step and after the last"
+    assert len(losses) == 2, f"validated before the first step and after the last; stdout:\n{run.stdout[-2000:]}"
+    assert all(math.isfinite(x) for x in losses), f"{preset.name}: non-finite validation loss {losses}"
     assert losses[1] < losses[0], f"{preset.name}: the validation loss falls"
