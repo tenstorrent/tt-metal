@@ -144,22 +144,72 @@ pub fn set_prgm_uint16(prgm: u32, value: u32) {
     push(SfpConfig { imm: 0, dest: prgm, mode: CONFIG_FROM_LREG0 });
 }
 
-/// LReg `lreg` takes the integer `value` (two's complement, as 32 bits) in every lane, the way sfpi loads an integer
-/// constant into a general LReg: one SFPLOADI when the value is not zero and fits 16 bits, unsigned or sign-extended.
-/// The rest sfpi loads by the 32-bit pattern, as it does a float (`load_float`): zero is a copy of its constant LReg,
-/// a value whose low half is zero is one SFPLOADI of the high half (the BF16 form), and anything else is the low
-/// half and then the high half.
-///
-/// With `load_float`, this does not follow sfpi's one SFPLOADI for a pattern exact as FP16 (two here).
+/// The FP32 bit patterns of the constant LRegs other than the zero: 0.8373, 1 and -1.
+const BITS_0P8373: u32 = 0x3f56_594b;
+const BITS_ONE: u32 = 0x3f80_0000;
+const BITS_NEG_ONE: u32 = 0xbf80_0000;
+
+/// The constant LReg whose bit pattern `value` is within SFPIADD's signed 12-bit immediate of, and that immediate.
+/// (Not the zero: a pattern that near to it is a 16-bit integer.)
+const fn near_const_lreg(value: u32) -> Option<(u32, u32)> {
+    /// `distance` as SFPIADD's immediate, if it is in -2048..=2047.
+    const fn iadd_imm(distance: u32) -> Option<u32> {
+        if distance.wrapping_add(0x800) < 0x1000 { Some(distance & 0xfff) } else { None }
+    }
+    if let Some(imm) = iadd_imm(value.wrapping_sub(BITS_0P8373)) {
+        Some((LREG_0P8373, imm))
+    } else if let Some(imm) = iadd_imm(value.wrapping_sub(BITS_ONE)) {
+        Some((LREG_ONE, imm))
+    } else if let Some(imm) = iadd_imm(value.wrapping_sub(BITS_NEG_ONE)) {
+        Some((LREG_NEG_ONE, imm))
+    } else {
+        None
+    }
+}
+
+/// LReg `lreg` takes the 32-bit pattern `value` in every lane, the way sfpi loads an integer constant into a general
+/// LReg (it picks by the bit pattern alone, so a float constant's too): a copy of the constant LReg that holds the
+/// pattern if one does; one SFPLOADI when the pattern is a 16-bit integer, unsigned or sign-extended, or has a zero
+/// low half (it is exact as BF16), or is exact as FP16; a constant LReg plus an immediate when one is near enough;
+/// else the low half and then the high half.
 #[inline(always)]
 pub fn load_int(lreg: u32, value: u32) {
-    if value != 0 && value <= 0xffff {
+    let exponent = (value >> 23) & 0xff;
+    if let Some(constant) = const_lreg(value) {
+        push(SfpMov { src: constant, dest: lreg, mode: MOV_ALL_LANES });
+    } else if value >> 16 == 0 {
         push(SfpLoadI { lreg, format: ImmFormat::UInt16, imm: value });
-    } else if value >= 0xffff_8000 {
+    } else if value >> 15 == 0x1_ffff {
         push(SfpLoadI { lreg, format: ImmFormat::Int16, imm: value & 0xffff });
+    } else if value & 0xffff == 0 {
+        push(SfpLoadI { lreg, format: ImmFormat::Bf16, imm: value >> 16 });
+    } else if value & 0x1fff == 0 && exponent >= 113 && exponent <= 142 {
+        // As FP16: the sign, the exponent with FP16's bias (15 for FP32's 127), and the mantissa's ten bits.
+        let fp16 = ((value >> 16) & 0x8000) | ((exponent - 112) << 10) | ((value >> 13) & 0x3ff);
+        push(SfpLoadI { lreg, format: ImmFormat::Fp16, imm: fp16 });
+    } else if let Some((constant, imm)) = near_const_lreg(value) {
+        // An integer add that leaves the lane flags alone.
+        push(SfpIAdd { imm, src: constant, dest: lreg, mode: IADD_IMM | IADD_CC_NONE });
     } else {
-        load_float(lreg, value);
+        push(SfpLoadI { lreg, format: ImmFormat::UInt16, imm: value & 0xffff });
+        push(SfpLoadI { lreg, format: ImmFormat::High16, imm: value >> 16 });
     }
+}
+
+/// Programmable constant `prgm` takes the 32-bit pattern `value` (sfpi's `vConstIntPrgm0 = value`). LReg 0 is used
+/// on the way.
+#[inline(always)]
+pub fn set_prgm_int(prgm: u32, value: u32) {
+    load_int(0, value);
+    push(SfpConfig { imm: 0, dest: prgm, mode: CONFIG_FROM_LREG0 });
+}
+
+/// SFPLOADMACRO sequence `index` (0 to 3) takes `sequence` (a `macro_sequence`). LReg 0 is used on the way.
+#[inline(always)]
+pub fn set_macro_sequence(index: u32, sequence: u32) {
+    push(SfpLoadI { lreg: 0, format: ImmFormat::Low16, imm: sequence & 0xffff });
+    push(SfpLoadI { lreg: 0, format: ImmFormat::High16, imm: sequence >> 16 });
+    push(SfpConfig { imm: 0, dest: SFPCONFIG_DEST_MACRO_SEQ0 + index, mode: CONFIG_FROM_LREG0 });
 }
 
 /// LReg `$lreg` takes the 32-bit pattern `$bits` in every lane, from the code stream: the low half, then the high

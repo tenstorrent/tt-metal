@@ -83,10 +83,10 @@ fn lanes_below(threshold: i32) {
 /// C++ kernel has a loop for each sign of the threshold (ThresholdSign), and each leaves the subtract operands of one
 /// sign only.
 ///
-/// The threshold is a constant to the C++ compiler, and this issues what the compiler makes of each value. Two cases
-/// are not followed: a threshold whose bits are exact as FP16 (see `load_int`), and the three non-zero thresholds
-/// whose bits a constant LReg holds as a float (1.0, -1.0 and 0.8373). The compiled kernel reads those three in place
-/// and keeps the difference in LReg 1; here they are copied to LReg 1.
+/// The threshold is a constant to the C++ compiler, and this issues what the compiler makes of each value
+/// (`load_int`). One case is not followed: the three non-zero thresholds whose bits a constant LReg holds as a float
+/// (1.0, -1.0 and 0.8373). The compiled kernel reads those three in place and keeps the difference in LReg 1; here
+/// they are copied to LReg 1.
 pub fn relu_min_int(iterations: u32, threshold: u32) {
     let signed = threshold as i32;
     if signed < 0 {
