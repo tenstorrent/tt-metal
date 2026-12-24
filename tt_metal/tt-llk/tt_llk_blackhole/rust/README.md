@@ -25,9 +25,10 @@ was found on the way, [what the compilers refused](#what-the-compilers-refused),
 | `src/helpers/isa_llk.rs` | The 18 instructions the LLK issues that tt-lab's `isa.rs` has no struct for |
 | `src/kernels/` | Unpack (`unpack_a`, `unpack_tilize`), math (`math_eltwise_unary_datacopy`, `math_eltwise_unary_sfpu`), pack (`pack`), and the three `*_common` modules |
 | `src/sfpu/` | The SFPU operations: `abs`, `negative`, `fill`, `square`, `threshold`, `relu`, `activations` |
-| `rules.py`, `build.sh`, `asm_to_inc.sh`, `cfg_defines.awk` | The build |
+| `rules.py`, `build.sh`, `asm_to_inc.sh`, `cfg_defines.awk`, `sfpu_ops.awk` | The build |
 | `riscv32im-tt-bh-trisc-none-elf.json` | The rustc target for a Blackhole TRISC |
 | `tests/sources/rust/*.rs` | The two test crates, and `helpers/mod.rs` with the harness's conventions |
+| `tests/sources/rust/sfpu_ops/<SfpuType>.rs` | One file per ported SFPU operation: how the SFPU test calls its kernel (the Rust form of its branches in `sfpu_operations.h`) |
 | `tests/sources/eltwise_unary_{datacopy,sfpu}_test.cpp` | The harness's entry points: they hand the variant's configuration to Rust |
 
 About 2,800 lines of Rust kernels and helpers, 430 of them the LLK's instruction structs, and 700 lines of tests.
@@ -88,8 +89,8 @@ These pieces are not used, each for a stated reason:
 The harness hard-codes `riscv-tt-elf-g++` and compiles each test with one command per TRISC, feeding
 `#include <sources/X.cpp>` and `trisc.cpp` on stdin. It has no hook for another compiler.
 
-`build.sh` compiles each test crate three times, once per TRISC (`--cfg trisc="unpack" | "math" | "pack"`), as a
-static library to RISC-V assembly. `asm_to_inc.sh` wraps the assembly as a C++ top-level `__asm__(R"(...)")` block
+`build.sh` compiles each test crate once per TRISC (`--cfg trisc="unpack" | "math" | "pack"`), as a static library
+to RISC-V assembly; the SFPU test's math thread is compiled once per ported operation instead (see below). `asm_to_inc.sh` wraps the assembly as a C++ top-level `__asm__(R"(...)")` block
 in `tests/sources/rust/gen/<test>_<trisc>.inc`, less the directives that describe LLVM's own translation unit
 (GNU as takes LLVM's assembly as it is, with a warning about a second stack note). The test's `.cpp` includes
 that file, fills a `#[repr(C)]` configuration struct from the harness's generated headers and run-time arguments,
@@ -98,14 +99,19 @@ and calls two or three `extern "C"` Rust functions inside the harness's own zone
 Consequences:
 
 - **Template arguments become run-time arguments.** The C++ kernels take Dst sync mode, FP32 Dst, unpack-to-Dst and
-  the like as template arguments, known when a variant is compiled. The Rust is compiled once, before variants
-  exist, so one build serves every variant and the kernels branch on these at run time.
+  the like as template arguments, known when a variant is compiled. The Rust is compiled before variants exist, so
+  one build serves every variant of a test and the kernels branch on these at run time.
+- **One math build per SFPU operation.** The exception is the operation itself. A build with every operation's
+  kernel in it would not fit a TRISC's 16 KB of code, and the harness links without `--gc-sections`. So the SFPU
+  test's math thread is compiled once per file of `tests/sources/rust/sfpu_ops/`, and the test's `.cpp` includes
+  each build's assembly inside a branch on the variant's `SFPU_UNARY_OPERATION`, in a function that is never
+  called: the C++ compiler keeps the assembly of the branch the variant's constants select and drops the rest.
+  Which operations have a build is found with `__has_include`, so adding an operation adds files and changes none.
+  A variant whose operation has no port carries no Rust at all.
 - **A launch is all Rust or all C++.** The three threads decide from the same compile-time constants and run-time
-  arguments. In the SFPU test the Rust path is taken when the operation is one of the eight, the math format is a
-  float format, one call covers the whole tile (`ITERATIONS == 32`, `VectorMode::None`), and the build is a plain
-  functional one (no profiler, no speed-of-light, no `MM_THROTTLE`, no transpose of faces).
-- **Rust code is linked into C++-path variants too.** The harness links without `--gc-sections`, so a variant that
-  takes the C++ path still carries the Rust code.
+  arguments. In the SFPU test the Rust path is taken when the operation has a port, the math format is a float
+  format, and the build is a plain functional one (no profiler, no speed-of-light, no `MM_THROTTLE`, no transpose
+  of faces). The frame runs an operation over the whole tile or per face (`VectorMode` R, C and RC).
 
 ## What we found
 
@@ -337,8 +343,9 @@ Not covered yet:
 - **The other kernels.** Of the unpack, math and pack kernels, only the forms the two tests use are ported; each
   module's header comment says which. Eight of the 111 operations `test_eltwise_unary_sfpu.py` sweeps are ported,
   on float data only.
-- **The other build kinds of the SFPU test.** Perf and profiler builds, speed-of-light builds, `MM_THROTTLE`, vector
-  modes other than `None`, partial-tile iteration counts, integer data and transpose of faces take the C++ kernels.
+- **The other build kinds of the SFPU test.** Perf and profiler builds, speed-of-light builds, `MM_THROTTLE`,
+  integer data and transpose of faces take the C++ kernels. The per-face vector modes are in the Rust frame, but no
+  ported operation has a launch in one yet.
 - **Instruction gathering.** The Rust path has not run on a card with gathering on
   (`TT_METAL_ENABLE_GATHERING=1`). Only the host-only compile-and-scan test covers it.
 - **Speed.** One early measurement of the datacopy test with the perf harness, on an earlier build of these

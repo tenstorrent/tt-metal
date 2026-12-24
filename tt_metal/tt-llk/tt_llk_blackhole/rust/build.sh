@@ -11,8 +11,11 @@
 # asm block. So the harness needs no Rust toolchain and no change, but this script must run before pytest whenever
 # the Rust sources change.
 #
-#   build.sh [<test crate root .rs> ...]      every test of rules.py, or the ones named
-#   build.sh --check                          the Rust's formatting
+#   build.sh            every test of rules.py
+#   build.sh --check    the Rust's formatting
+#
+# The SFPU test's math thread is built once per ported operation: the operations are the files of
+# tests/sources/rust/sfpu_ops, one per SfpuType enumerator.
 #
 # It needs two things, both public:
 #
@@ -44,34 +47,16 @@ rust_path=${RUST_PATH:-$HOME/rust-1.100.1}
     exit 1
 }
 
-targets=()
-names=()
-if [[ ${1:-} == --check ]]; then
-    targets=(:check)
-elif (($# == 0)); then
-    targets=(:build)
-else
-    for crate in "$@"; do
-        name=$(basename "$crate" .rs)
-        names+=("$name")
-        targets+=("_out/tests/${name}_unpack.inc" "_out/tests/${name}_math.inc" "_out/tests/${name}_pack.inc")
-    done
-fi
+target=:build
+[[ ${1:-} == --check ]] && target=:check
+sfpu_ops=$(cd "$tests_dir/sfpu_ops" && ls ./*.rs | sed 's|^\./||; s|\.rs$||' | paste -sd, -)
 
 cd "$here"
-python3 "$tt_lab/make.py" --env "TT_LAB_PATH=$tt_lab" --env "RUST_PATH=$rust_path" "${targets[@]}"
+python3 "$tt_lab/make.py" --env "TT_LAB_PATH=$tt_lab" --env "RUST_PATH=$rust_path" --env "SFPU_OPS=$sfpu_ops" "$target"
 
-[[ ${targets[0]} == :check ]] && exit 0
-if ((${#names[@]} == 0)); then
-    incs=(_out/tests/*.inc)
-else
-    incs=()
-    for name in "${names[@]}"; do
-        incs+=("_out/tests/${name}_unpack.inc" "_out/tests/${name}_math.inc" "_out/tests/${name}_pack.inc")
-    done
-fi
+[[ $target == :check ]] && exit 0
 mkdir -p "$tests_dir/gen"
-for inc in "${incs[@]}"; do
+for inc in _out/tests/*.inc; do
     cmp -s "$inc" "$tests_dir/gen/$(basename "$inc")" || cp "$inc" "$tests_dir/gen/"
 done
 echo "build.sh: tests/sources/rust/gen/ is up to date"

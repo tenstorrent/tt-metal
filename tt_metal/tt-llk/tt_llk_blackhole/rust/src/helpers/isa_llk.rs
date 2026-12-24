@@ -428,3 +428,153 @@ sfp_imm12!(
     SfpGt,
     0x97
 );
+sfp_imm12!(
+    /// SFPDIVP2: add the immediate (or `src`) to `dest`'s exponent: a multiply by a power of two.
+    SfpDivP2,
+    0x76
+);
+sfp_imm12!(
+    /// SFPEXEXP: `dest` takes `src`'s exponent, as an integer (biased or not, by the mode).
+    SfpExExp,
+    0x77
+);
+sfp_imm12!(
+    /// SFPEXMAN: `dest` takes `src`'s mantissa, as an integer (with the hidden bit or padded, by the mode).
+    SfpExMan,
+    0x78
+);
+sfp_imm12!(
+    /// SFPOR: bitwise or.
+    SfpOr,
+    0x7f
+);
+sfp_imm12!(
+    /// SFPNOT: bitwise not.
+    SfpNot,
+    0x80
+);
+sfp_imm12!(
+    /// SFPLZ: count `src`'s leading zeros (and set the lane flags, by the mode).
+    SfpLz,
+    0x81
+);
+sfp_imm12!(
+    /// SFPSETMAN: `dest` takes `src` with its mantissa replaced (the immediate's, or `dest`'s).
+    SfpSetMan,
+    0x83
+);
+sfp_imm12!(
+    /// SFPPUSHC: push the lane flags and enables onto the flag stack.
+    SfpPushC,
+    0x87
+);
+sfp_imm12!(
+    /// SFPPOPC: pop the flag stack (or read its top, by the mode).
+    SfpPopC,
+    0x88
+);
+sfp_imm12!(
+    /// SFPCOMPC: complement the lane flags within what the flag stack's top enables (an `else`).
+    SfpCompC,
+    0x8b
+);
+sfp_imm12!(
+    /// SFPXOR: bitwise exclusive or.
+    SfpXor,
+    0x8d
+);
+
+/// SFPCAST: `dest` takes `src` converted between FP32 and a sign-magnitude integer (which way, and how rounded, by
+/// the mode).
+#[derive(Clone, Copy)]
+pub struct SfpCast {
+    pub src: u32,
+    pub dest: u32,
+    pub mode: u32,
+}
+
+impl SfpCast {
+    pub const fn word(self) -> u32 {
+        op(0x90, (self.src << 8) + (self.dest << 4) + self.mode)
+    }
+}
+instruction!(SfpCast);
+
+/// SFPMULI: `dest` times a BF16 immediate.
+#[derive(Clone, Copy)]
+pub struct SfpMulI {
+    pub imm: u32,
+    pub dest: u32,
+    pub mode: u32,
+}
+
+impl SfpMulI {
+    pub const fn word(self) -> u32 {
+        op(0x74, (self.imm << 8) + (self.dest << 4) + self.mode)
+    }
+}
+instruction!(SfpMulI);
+
+/// SFPMUL24: `dest` takes the low or the high 23 bits (by the mode) of the product of `a`'s and `b`'s low 23 bits.
+#[derive(Clone, Copy)]
+pub struct SfpMul24 {
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub dest: u32,
+    pub mode: u32,
+}
+
+impl SfpMul24 {
+    pub const fn word(self) -> u32 {
+        op(0x98, (self.a << 16) + (self.b << 12) + (self.c << 8) + (self.dest << 4) + self.mode)
+    }
+}
+instruction!(SfpMul24);
+
+/// SFPLUT: the piecewise-linear lookup on LReg 3, with its coefficients in LReg 0 to 2; the result goes to `lreg`.
+#[derive(Clone, Copy)]
+pub struct SfpLut {
+    pub lreg: u32,
+    pub mode: u32,
+    pub dst_addr: u32,
+}
+
+impl SfpLut {
+    pub const fn word(self) -> u32 {
+        op(0x73, (self.lreg << 20) + (self.mode << 16) + self.dst_addr)
+    }
+}
+instruction!(SfpLut);
+
+/// SFPLUTFP32: the FP32 lookup on LReg 3, with its coefficients in LReg 0 to 2 and 4 to 6 (the table's shape by the
+/// mode); the result goes to `dest`.
+#[derive(Clone, Copy)]
+pub struct SfpLutFp32 {
+    pub dest: u32,
+    pub mode: u32,
+}
+
+impl SfpLutFp32 {
+    pub const fn word(self) -> u32 {
+        op(0x95, (self.dest << 4) + self.mode)
+    }
+}
+instruction!(SfpLutFp32);
+
+/// SFPLOADMACRO: an SFPLOAD that also starts one of the programmed instruction sequences (`lreg` holds the sequence
+/// in its upper bits and the LReg in its lower two).
+#[derive(Clone, Copy)]
+pub struct SfpLoadMacro {
+    pub lreg: u32,
+    pub format: u32,
+    pub addr_mod: u32,
+    pub dst_addr: u32,
+}
+
+impl SfpLoadMacro {
+    pub const fn word(self) -> u32 {
+        op(0x93, (self.lreg << 20) + (self.format << 16) + (self.addr_mod << 13) + self.dst_addr)
+    }
+}
+instruction!(SfpLoadMacro);

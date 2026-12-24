@@ -6,10 +6,14 @@
 # The build of the Blackhole LLK tests written in Rust, for tt-lab's make.py (https://github.com/tenstorrent/tt-lab).
 # build.sh runs it and puts the results where the tests' C++ sources include them.
 def rules(ctx):
-    # The tests: crate roots in tests/sources/rust, each compiled once per TRISC.
+    # The tests: crate roots in tests/sources/rust, each compiled once per TRISC. The SFPU test's math thread is
+    # compiled once per ported operation instead: one build with every operation in it would not fit a TRISC's
+    # 16 KB of code. The operations are the files of tests/sources/rust/sfpu_ops, which build.sh lists in SFPU_OPS.
     tests = ["eltwise_unary_datacopy_test", "eltwise_unary_sfpu_test"]
     tests_dir = "../../tests/sources/rust"
     triscs = ["unpack", "math", "pack"]
+    sfpu_test = "eltwise_unary_sfpu_test"
+    sfpu_ops = [op for op in ctx.env.get("SFPU_OPS", "").split(",") if op]
 
     # tt-lab's checkout at TT_LAB_PATH. The kernels take their instruction encodings from its src/fw/isa.rs, the file
     # of the commit below: one that differs is refused, since the kernels were checked against that one. To move to
@@ -35,7 +39,8 @@ def rules(ctx):
     # target (a JSON file) and its core, compiled from rust-src, need -Z options a stable rustc keeps for Rust's own
     # builds; RUSTC_BOOTSTRAP=1 lets it take them. The source uses no unstable features.
     rust_path = ctx.env.get("RUST_PATH", ctx.path.expanduser("~/rust-1.100.1"))
-    rustc = ["/usr/bin/env", "RUSTC_BOOTSTRAP=1", f"{rust_path}/bin/rustc"]
+    rustc_env = ["/usr/bin/env", "RUSTC_BOOTSTRAP=1"]
+    rustc = f"{rust_path}/bin/rustc"
     library = f"{rust_path}/lib/rustlib/src/rust/library"
     rust_target = "riscv32im-tt-bh-trisc-none-elf.json"
     # For size: a TRISC has 16 KB of code. With the inliner's threshold of -O2, though: isa.rs's encoders are written
@@ -69,10 +74,12 @@ def rules(ctx):
         return [a for c in names for a in ("--cfg", c)]
 
     # One rustc call building OUTPUT (`emit`: a library, or assembly), its dep-info as OUTPUT.d cut to its first rule,
-    # the one make.py reads.
-    def rust(output, inputs, args, emit):
+    # the one make.py reads. `env`: NAME=value settings the crate reads with env!().
+    def rust(output, inputs, args, emit, env=()):
         argv = [
-            *rustc,
+            *rustc_env,
+            *env,
+            rustc,
             *args,
             "--out-dir",
             output.rsplit("/", 1)[0],
@@ -147,44 +154,83 @@ def rules(ctx):
 
     # One compile per test and TRISC: the crate picks the thread's code by cfg(trisc). As a static library only the
     # functions the C++ side names are roots, so only what that thread reaches is emitted. The assembly then becomes
-    # a C++ top-level asm block (asm_to_inc.sh), which the test's .cpp includes.
+    # a C++ asm block (asm_to_inc.sh), which the test's .cpp includes. A math build of the SFPU test is of one
+    # operation: the crate includes the operation's file of sfpu_ops, named by LLK_RS_SFPU_OP.
     incs = []
-    for name in tests:
+
+    def crate_inc(name, trisc, op):
         crate = f"{tests_dir}/{name}.rs"
+        build = f"{trisc}_{op}" if op else trisc
+        asm = f"_out/tests/{name}/{build}/{name}_{build}.s"
+        rust(
+            asm,
+            [
+                crate,
+                rust_target,
+                core,
+                builtins,
+                isa,
+                cfg_defines,
+                *([f"{tests_dir}/sfpu_ops/{op}.rs"] if op else []),
+            ],
+            [
+                *rust_opts,
+                "--crate-name",
+                f"{name}_{build}",
+                "--crate-type",
+                "staticlib",
+                *cfgs([f'trisc="{trisc}"']),
+                "-D",
+                "warnings",
+                "--extern",
+                f"noprelude:core={core}",
+                "--extern",
+                f"noprelude,nounused:compiler_builtins={builtins}",
+                crate,
+            ],
+            "asm",
+            env=[f"LLK_RS_SFPU_OP={op}"] if op else [],
+        )
+        inc = f"_out/tests/{name}_{build}.inc"
+        what = f"{trisc}, operation {op}" if op else trisc
+        ctx.rule(
+            inc,
+            [asm, "asm_to_inc.sh"],
+            cmd=["/bin/sh", "asm_to_inc.sh", asm, f"{name}.rs", what, inc],
+        )
+        incs.append(inc)
+
+    for name in tests:
         for trisc in triscs:
-            asm = f"_out/tests/{name}/{trisc}/{name}_{trisc}.s"
-            rust(
-                asm,
-                [crate, rust_target, core, builtins, isa, cfg_defines],
-                [
-                    *rust_opts,
-                    "--crate-name",
-                    f"{name}_{trisc}",
-                    "--crate-type",
-                    "staticlib",
-                    *cfgs([f'trisc="{trisc}"']),
-                    "-D",
-                    "warnings",
-                    "--extern",
-                    f"noprelude:core={core}",
-                    "--extern",
-                    f"noprelude,nounused:compiler_builtins={builtins}",
-                    crate,
-                ],
-                "asm",
-            )
-            inc = f"_out/tests/{name}_{trisc}.inc"
-            ctx.rule(
-                inc,
-                [asm, "asm_to_inc.sh"],
-                cmd=["/bin/sh", "asm_to_inc.sh", asm, f"{name}.rs", trisc, inc],
-            )
-            incs.append(inc)
+            if name == sfpu_test and trisc == "math":
+                for op in sfpu_ops:
+                    crate_inc(name, trisc, op)
+            else:
+                crate_inc(name, trisc, None)
+
+    # With what the SFPU test's .cpp picks the math build of its variant's operation: one block per SfpuType.
+    sfpu_types_h = "../../../hw/ckernels/blackhole/metal/llk_api/llk_sfpu_types.h"
+    for out in ["ops", "math"]:
+        inc = f"_out/tests/{sfpu_test}_{out}.inc"
+        ctx.rule(
+            inc,
+            ["sfpu_ops.awk", sfpu_types_h],
+            cmd=[
+                "/bin/sh",
+                "-c",
+                f"awk -v out={out} -f sfpu_ops.awk {sfpu_types_h} > {inc}",
+            ],
+        )
+        incs.append(inc)
     ctx.rule(":build", incs)
 
     # The Rust's formatting: the toolchain's rustfmt with tt-lab's rustfmt.toml, from the crate roots (rustfmt follows
-    # their modules, isa.rs included). The depfile lists the files it read.
-    roots = " ".join(f"{tests_dir}/{name}.rs" for name in tests)
+    # their modules, isa.rs included) and the operations' files, which the SFPU test includes. The depfile lists the
+    # files it read.
+    roots = (
+        " ".join(f"{tests_dir}/{name}.rs" for name in tests)
+        + f" {tests_dir}/sfpu_ops/*.rs"
+    )
     ctx.rule(
         "_out/rustfmt.stamp",
         [f"{tt_lab}/rustfmt.toml", isa, *[f"{tests_dir}/{name}.rs" for name in tests]],
