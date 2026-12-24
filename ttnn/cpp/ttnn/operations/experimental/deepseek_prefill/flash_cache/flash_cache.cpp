@@ -221,7 +221,8 @@ Tensor compose_flash_indices(
     const Tensor& ranked,
     const Tensor& indices,
     uint32_t slots,
-    bool striped) {
+    bool striped,
+    bool native_ties) {
     TT_FATAL(slots && scores.logical_shape().rank() == 4, "Expected slots and rank-four scores");
     const uint32_t width = scores.logical_shape()[-1];
     TT_FATAL(width >= chunk / 2 && width % 32 == 0, "Expected aligned pair scores");
@@ -229,7 +230,8 @@ Tensor compose_flash_indices(
     // Ring scores have no trailing guard. The record bounds the visible prefix for either layout.
     TT_FATAL(ranked.logical_shape().rank() == 4, "Expected rank-four indices");
     const uint32_t k = ranked.logical_shape()[-1];
-    TT_FATAL(k == 1024 || k == 2048, "Expected 1024 or 2048 ranked indices");
+    TT_FATAL(k == 512 || k == 1024 || k == 2048, "Expected 512, 1024 or 2048 ranked indices");
+    TT_FATAL(!native_ties || k == 512, "Native cutoff ties require exactly 512 ranked IDs");
     check(scores, bf16, {1, 1, 160, width});
     TT_FATAL(width <= (1u << 24), "Flash pair positions must fit in 24 bits");
     check(ranked, u32, {1, 1, 160, k});
@@ -238,7 +240,10 @@ Tensor compose_flash_indices(
     // Two 1024-index buffers, output, histogram, score block and alignment.
     constexpr uint32_t scratch = (2 * 1024 + 640 + 256) * 4 + 512 + 64;
     return run(
-        {"compose_indices.cpp", {width, slots * depth, k, striped ? width / 32 : 0, output_width}, scratch, 3},
+        {"compose_indices.cpp",
+         {width, slots * depth, k, striped ? width / 32 : 0, output_width, native_ties},
+         scratch,
+         3},
         record,
         {record, scores, ranked, indices});
 }

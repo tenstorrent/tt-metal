@@ -23,7 +23,7 @@ case "$1" in
         g++ -Ittnn/cpp -std=c++20 -O2 -Wall -Wextra -Werror "$tests/flash41/select_pairs_host.cpp" -o "$out/select_pairs"
         "$out/select_pairs"
         # Stage tests need their own mode, prompt and results directory.
-        files=()
+        files=(tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d.py::test_bf16_dispatch_replay)
         for file in "$tests/flash41"/test_flash41_*.py; do
             case "${file##*/}" in
                 test_flash41_engram_cache.py|test_flash41_sc1.py|test_flash41_schedule.py|test_flash41_metrics.py|test_flash41_scenarios.py) ;;

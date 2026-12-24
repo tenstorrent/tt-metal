@@ -8,7 +8,6 @@ import ttnn
 from .output import TtV41Output
 from .projection import projection_compute_config
 from .query import TtV41Query
-from .window_kv import TtV41WindowKV
 
 
 class Window:
@@ -52,22 +51,22 @@ class FlashAttention:
         state = checkpoint.load(*(prefix + k for k in names))
         sink, a, q_norm, b, wkv, kv_norm, wo_a, wo_b = [state[prefix + k] for k in names]
         eps = 1e-20
-        self.query = TtV41Query(mesh, wq_a=a, q_norm=q_norm, wq_b=b, norm_eps=eps, local_rows=160)
-        self.kv = TtV41WindowKV(mesh, wkv=wkv, kv_norm=kv_norm, norm_eps=eps)
+        self.query = TtV41Query(
+            mesh, wq_a=a, q_norm=q_norm, wq_b=b, wkv=wkv, kv_norm=kv_norm, norm_eps=eps, index_owner=owner
+        )
         self.output = TtV41Output(mesh, wo_a=wo_a, wo_b=wo_b, o_groups=8, local_rows=160)
-        self.sdpa_compute = projection_compute_config()
+        self.sdpa_compute = projection_compute_config(ttnn.MathFidelity.HiFi2)
+        self.grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))})
         self.window = Window(storage, layer)
-        self.scale = 512**-0.5
         self.sink = ttnn.from_torch(
-            sink.float().reshape(1, 1, 1, -1) / self.scale,
+            sink.float().reshape(1, 1, 1, -1),
             dtype=ttnn.bfloat16,
             device=mesh,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
     def __call__(self, norm, rope, metadata, *, angles=None, positions=None):
-        latent, q = self.query(norm, rope, row_major_output=True)
-        kv = self.kv(norm, rope)
+        latent, q, kv = self.query(norm, rope, row_major_output=True)
         table, indices = self.window(kv, metadata)
         if self.owner:
             self.pairs.update(norm, latent, rope, metadata, angles, positions)
@@ -75,7 +74,8 @@ class FlashAttention:
             kv_format=(
                 ttnn.transformer.SparseKVFormat.BF16 if self.pairs is None else ttnn.transformer.SparseKVFormat.ROW_BFP4
             ),
-            scale=self.scale,
+            scale=1.0,
+            sub_core_grids=self.grid,
             k_chunk_size=128,
             attention_sink=self.sink,
             compute_kernel_config=self.sdpa_compute,
@@ -90,8 +90,7 @@ class FlashAttention:
                 self.pairs.history.active_kv,
                 self.pairs.selected,
                 512,
-                # Compact dispatch groups repeated picks into reusable blocks.
-                stage_history=self.pairs.history.scratch.dispatching,
+                stage_history=True,
                 **options,
             )
         return self.output(result, rope)

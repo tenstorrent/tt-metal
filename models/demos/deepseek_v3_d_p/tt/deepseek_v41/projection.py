@@ -15,9 +15,9 @@ def upload_projection(device, weight: torch.Tensor, *, dtype=ttnn.bfloat16) -> t
     return ttnn.from_torch(weight.mT.contiguous(), dtype=dtype, device=device, layout=ttnn.TILE_LAYOUT)
 
 
-def projection_compute_config(*, weight_dtype=ttnn.bfloat16):
+def projection_compute_config(fidelity=ttnn.MathFidelity.HiFi4):
     return ttnn.types.BlackholeComputeKernelConfig(
-        math_fidelity=ttnn.MathFidelity.HiFi2 if weight_dtype == ttnn.bfloat8_b else ttnn.MathFidelity.HiFi4,
+        math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=False,

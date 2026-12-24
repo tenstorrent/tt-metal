@@ -99,7 +99,10 @@ struct PacketPlan {
     uint32_t pieces, half_tiles;  // One fabric packet per piece, half_tiles per piece.
 };
 
-constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
+// Raw BF16 has no reserved bit pattern. Append one full NoC beat so each
+// of the four independently ordered streams has a distinct completion word.
+inline constexpr uint32_t kCompletionBytes = 64;
+constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload, bool bf16 = false) {
     if (row_bytes % kHalfTileBytes != 0) {
         return {};
     }
@@ -107,6 +110,14 @@ constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
     const auto supported = [](uint32_t n) { return n >= kMinHalfTiles && n <= kMaxHalfTiles; };
     if (!supported(halves) && !(halves % 2 == 0 && supported(halves / 2))) {
         return {};
+    }
+    if (bf16) {
+        // The largest supported row plus its trailer fits one Blackhole NoC burst.
+        const auto fits = [&](uint32_t n) { return n + kCompletionBytes <= payload; };
+        if (fits(row_bytes)) {
+            return {1, halves};
+        }
+        return halves % 2 == 0 && fits(row_bytes / 2) ? PacketPlan{2, halves / 2} : PacketPlan{};
     }
     if (wire_bytes(halves) <= payload) {
         return {1, halves};
@@ -130,6 +141,9 @@ constexpr bool valid_packet_boundaries() {
     return true;
 }
 static_assert(valid_packet_boundaries());
+// Flash transports 6144 BF16 values over two packets at the smaller fabric payload.
+static_assert(packet_plan(12288, 12352, true).pieces == 1);
+static_assert(packet_plan(12288, 6208, true).pieces == 2 && packet_plan(12288, 6207, true).pieces == 0);
 
 // Each wave needs one landing page per source chip on every worker.
 // Reuse the arena across passes without changing global slot numbers.
@@ -140,18 +154,28 @@ constexpr uint32_t rows_per_pass(uint32_t chips, uint32_t remaining) {
 }
 
 struct Plan {
-    uint32_t chips, waves, pieces, piece_tiles;
+    uint32_t chips, waves, pieces, piece_tiles, page_bytes;
+    bool bf16;
+    // For BF16 one page is a raw piece plus its completion trailer. For BFP8 one page is a tile.
+    constexpr uint32_t piece_pages() const { return bf16 ? 1 : piece_tiles; }
+    constexpr uint32_t piece_stride() const { return piece_pages() * page_bytes; }
     constexpr uint32_t pages() const { return chips * waves; }
-    constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_tiles * kBfpTile; }
-    constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_tiles * kBfpTile; }
+    constexpr uint32_t incoming_bytes() const { return pages() * pieces * piece_stride(); }
+    constexpr uint32_t encoded_bytes() const { return waves * pieces * piece_stride(); }
     // Only the packed pages must survive for forwarding. Double-buffer the input
     // so the next DRAM read can overlap conversion of the current piece.
     constexpr uint32_t input_bytes() const { return (waves * pieces == 1 ? 1 : 2) * piece_tiles * kTileBytes; }
 };
 
 // Every worker participates in every wave, including a partially filled last wave.
-constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet) {
-    return {chips, (rows + relay::kWorkers - 1) / relay::kWorkers, packet.pieces, tiles(packet.half_tiles)};
+constexpr Plan plan(uint32_t chips, uint32_t rows, PacketPlan packet, bool bf16 = false) {
+    return {
+        chips,
+        (rows + relay::kWorkers - 1) / relay::kWorkers,
+        packet.pieces,
+        tiles(packet.half_tiles),
+        bf16 ? packet.half_tiles * kHalfTileBytes + kCompletionBytes : kBfpTile,
+        bf16};
 }
 }  // namespace codec
 

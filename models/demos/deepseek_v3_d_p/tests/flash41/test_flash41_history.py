@@ -177,7 +177,7 @@ def test_engram_residual(mesh_device, layers):
                 following=following,
             )
             assert (prepared is not None) == (layers[i] == 1)
-            assert streams.dtype == pre.dtype == ttnn.float32
+            assert streams.dtype == ttnn.bfloat16 and pre.dtype == ttnn.float32
             observed.extend((streams, pre))
         return observed
 

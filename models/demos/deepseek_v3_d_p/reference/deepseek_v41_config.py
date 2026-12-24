@@ -12,9 +12,9 @@ class FlashConfig:
     INDEX_HEAD_DIM = 128
     HC_MULT = 4
 
-    # Dispatch counts cached tokens at chunk start, before pair compression.
+    # Gather encoded history across the full mesh at every context length.
     sparse_mla_overlap_profile = "auto"
-    sparse_kv_full_layers_from = 128000
+    sparse_kv_full_layers_from = None
     VOCAB_SIZE = 129280
 
     NUM_ROUTED_EXPERTS = 384

@@ -12,7 +12,8 @@ void kernel_main() {
     constexpr uint32_t blocks = get_compile_time_arg_val(1);
     constexpr auto fp = TensorAccessorArgs<2>();
     constexpr auto bf = TensorAccessorArgs<fp.next_compile_time_args_offset()>();
-    const auto x = TensorAccessor(fp, get_arg_val<uint32_t>(0));
+    constexpr auto stream_args = TensorAccessorArgs<bf.next_compile_time_args_offset()>();
+    const auto x = TensorAccessor(stream_args, get_arg_val<uint32_t>(0));
     const auto y = TensorAccessor(bf, get_arg_val<uint32_t>(1));
     const auto logits = TensorAccessor(fp, get_arg_val<uint32_t>(2));
     const uint32_t row = get_arg_val<uint32_t>(3);
@@ -23,13 +24,16 @@ void kernel_main() {
         const uint32_t xy = get_arg_val<uint32_t>(6 + index);
         return get_noc_addr(xy >> 16, xy & 0xffff, addr);
     };
+    const uint32_t stream_bytes = get_tile_size(updated);
     // updated is immutable after publication. Both this writer and the
     // matmul read the same pages, and neither advances the read pointer.
     for (uint32_t c = 0; c < count; ++c) {
         cb_wait_front(updated, n * (c + 1));
         for (uint32_t i = 0; i < n; ++i) {
             noc_async_write(
-                get_read_ptr(updated) + 4096 * (n * c + i), x.get_noc_addr((row * n + i) * cols + start + c), 4096);
+                get_read_ptr(updated) + stream_bytes * (n * c + i),
+                x.get_noc_addr((row * n + i) * cols + start + c),
+                stream_bytes);
         }
     }
 

@@ -14,6 +14,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/experimental/topk_xl.h"
+#include "topk_segment_move.h"
 #include "api/compute/pack.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/reconfig_data_format.h"
@@ -140,7 +141,7 @@ FORCE_INLINE void sfpu_segment(
         }
         topk_xl_split_indices<K>(block * (max_fused_chunks * K));
         if (later) {
-            topk_large_indices_move_segment_result_at_split<K>();
+            fork_topk_large_indices_move_segment_result_at_split<K>();
         }
     };
     topk_xl_split_pack_row<K>(seg_chunks, mirror, epilogue, first_chunk);
@@ -461,7 +462,7 @@ FORCE_INLINE void reduce_split_segmented_row(
     bool final_ascending,
     bool emit_indices,
     bool keep_fused) {
-    static_assert(K == 2048, "the segmented body is K = 2048's");
+    static_assert(K == 2048 || K == 512);
     constexpr uint32_t accumulator_tiles = 2 * tiles_per_sequence<K>;
     constexpr uint32_t accumulator_slot = 0;
     constexpr uint32_t segment_slot = accumulator_tiles;
@@ -572,7 +573,7 @@ FORCE_INLINE uint32_t two_level_next_item() {
     return code;
 }
 
-void kernel_main() {
+FORCE_INLINE void compute_topk() {
     const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::compute_num_rows);
     constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
     constexpr bool split_whole_rows = get_named_compile_time_arg_val("split_whole_rows") != 0;
@@ -683,11 +684,11 @@ void kernel_main() {
     // The physical width decides which split body a program needs, so only that one is built. A shorter
     // valid_length can still drop the row below a segment at runtime; the segmented body handles that as a
     // single segment, it just cannot prefetch, which is why prefetch is off for these programs.
-    constexpr bool split_segments = K == 2048 && body_mode == ComputeBodyMode::FusedSegmented && has_acc_cb;
+    constexpr bool split_segments =
+        (K == 2048 || K == 512) && body_mode == ComputeBodyMode::FusedSegmented && has_acc_cb;
     constexpr bool segmented_split = split_segments && long_rows;
     // Shorter rows run on one thread: the set-up costs more than the overlap saves.
     constexpr uint32_t min_split_chunks = K == 2048 ? 2 : 3;
-    static_assert(!tl_args::two_level || min_split_chunks == 2, "the two-level fallback handles exactly one chunk");
     static_assert(!tl_args::two_level || segmented_split, "a two-level program's rows are long: segmented split body");
 
     const uint32_t num_whole_rows = has_split ? num_rows - 1 : num_rows;
@@ -884,7 +885,7 @@ void kernel_main() {
         }
         if (half_on_both_threads) {
             // Nothing more to reduce.
-        } else if constexpr (tl_args::two_level) {
+        } else if constexpr (tl_args::two_level && K == 2048) {
             // Only a single chunk can reach this fallback. Do not instantiate a second
             // segmented reduction just to sort it. A half may start in a later block.
             ASSERT(row_chunks == 1);
@@ -931,5 +932,12 @@ void kernel_main() {
     }
     if (receives_survivor || sends_survivor) {
         settle_next_program(input_cb);
+    }
+}
+
+void kernel_main() {
+    compute_topk();
+    if constexpr (tl_args::two_level && get_compile_time_arg_val(2) == 512) {
+        PACK((ckernel::sfpu::_init_sfpu_config_reg()));
     }
 }

@@ -69,7 +69,7 @@ class TtV41Output(LightweightModule):
         grouped = wo_a.unflatten(0, (o_groups, -1))[None]
         self.wo_a = upload_banked_projection(device, grouped) if packed else upload_projection(device, grouped)
         self.wo_b = upload_projection(device, wo_b, dtype=dtype)
-        self.compute = projection_compute_config(weight_dtype=dtype)
+        self.compute = projection_compute_config(ttnn.MathFidelity.HiFi2 if packed else ttnn.MathFidelity.HiFi4)
 
     def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> ttnn.Tensor:
         """Project [1, heads, tokens, 512] SDPA output to [1, 1, tokens, hidden]."""

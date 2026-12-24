@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flash residual stream order and the KV-only final block."""
 
+import torch
+
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap, mhc_collapse
@@ -34,11 +36,17 @@ class FlashResidual:
         def mix(step):
             names = [prefix + f"hc_{step}_{k}" for k in ("fn", "base", "scale")]
             weights = checkpoint.load(*names)
-            return TtMHCWrap(mesh, cfg, *(weights[name] for name in names))
+            fn, base, scale = (weights[name] for name in names)
+            # Round the FP32 projection coefficients to nine mantissa bits (nearest even).
+            # The checkpoint stores [24, 4H]; upload the rounded values as FP32.
+            bits = fn.float().contiguous().view(torch.int32)
+            rounded = ((bits + (1 << 13) - 1 + ((bits >> 14) & 1)) >> 14) << 14
+            fn = torch.where(torch.isfinite(fn), rounded.view(torch.float32), fn)
+            return TtMHCWrap(mesh, cfg, fn, base, scale, projection_fidelity=ttnn.MathFidelity.HiFi2)
 
         def norm(step):
             key = prefix + f"{step}_norm.weight"
-            return TtLocalRmsNorm(mesh, weight=checkpoint.load(key)[key].bfloat16(), norm_eps=cfg.norm_eps)
+            return TtLocalRmsNorm(mesh, weight=checkpoint.load(key)[key].float(), norm_eps=cfg.norm_eps)
 
         self.attn_norm = norm("attn")
         self.ffn_norm = norm("ffn")
@@ -53,7 +61,9 @@ class FlashResidual:
             )
 
     def __call__(self, streams, pre, *, rows, attention, ffn, prepared, following):
-        """Both callbacks consume normalized BF16 rows. Only FP32 streams and pre cross an Engram barrier."""
+        """The sublayers consume BF16 rows; BF16 streams and FP32 pre cross an Engram barrier."""
+        if streams.dtype != ttnn.bfloat16:
+            streams = ttnn.typecast(streams, ttnn.bfloat16)
         if (rows is None) != (self.engram is None):
             raise ValueError("Supply Engram rows exactly at the two configured layers")
         if self.engram is not None:
@@ -68,7 +78,7 @@ class FlashResidual:
             prepared = x, mixes
 
         if prepared is None:
-            collapsed = mhc_collapse(streams, pre, self.attention.n)
+            collapsed = mhc_collapse(ttnn.typecast(streams, ttnn.float32), pre, self.attention.n)
             x = self.attn_norm(ttnn.typecast(collapsed, ttnn.bfloat16))
             coefficients = self.attention.hc_mixes(streams)
         else:
@@ -82,8 +92,9 @@ class FlashResidual:
         if following is None or following.engram is not None:
             # Terminal KV consumes pre directly. Engram must run before collapse and projection.
             streams = ttnn.experimental.deepseek_prefill.mhc_post_mix(
-                streams, ttnn.typecast(h, ttnn.float32), post, comb
+                ttnn.typecast(streams, ttnn.float32), ttnn.typecast(h, ttnn.float32), post, comb
             )
+            streams = ttnn.typecast(streams, ttnn.bfloat16)
             return streams, pre, None
 
         streams, x, mixes = following.attention.post_norm(streams, h, coefficients, following.attn_norm.weight)
@@ -99,10 +110,10 @@ class TerminalKV:
         name = f"layers.{role.layer_id}.attn_norm.weight"
         self.n = text_config["hc_mult"]
         self.norm = TtLocalRmsNorm(
-            mesh, weight=checkpoint.load(name)[name].bfloat16(), norm_eps=text_config["rms_norm_eps"]
+            mesh, weight=checkpoint.load(name)[name].float(), norm_eps=text_config["rms_norm_eps"]
         )
         self.projection = HistoryProjection(mesh, checkpoint, role, text_config)
 
     def __call__(self, streams, pre, angles, positions):
-        x = self.norm(ttnn.typecast(mhc_collapse(streams, pre, self.n), ttnn.bfloat16))
+        x = self.norm(ttnn.typecast(mhc_collapse(ttnn.typecast(streams, ttnn.float32), pre, self.n), ttnn.bfloat16))
         return self.projection(x, angles, positions)

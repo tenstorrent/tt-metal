@@ -56,8 +56,10 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("rank_bound") = false);
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Compose the window and 512 pairs from 1024 or 2048 ranked indices returned by topk_large_indices over finite "
-        "scores. With striped=True, translate absolute winners to chip-major KV addresses at the score width. "
+        "Compose the window and 512 pairs from 512, 1024 or 2048 ranked indices returned by topk_large_indices over "
+        "finite "
+        "scores. native_ties=True retains the native 512 winners on cutoff ties. With striped=True, translate absolute "
+        "winners to chip-major KV addresses at the score width. "
         "An unstriped 512-column output instead receives just the absolute pair IDs for sparse_kv_plan. "
         "Before dispatch or replay, validate the device record [slot, start, end] against score capacity and "
         "the allocated window count slots (0 <= slot < slots). The slot is used directly as an offset.",
@@ -67,7 +69,8 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("ranked").noconvert(),
         nb::arg("indices").noconvert(),
         nb::arg("slots"),
-        nb::arg("striped") = false);
+        nb::arg("striped") = false,
+        nb::arg("native_ties") = false);
     ttnn::bind_function<"attach_flash_window", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Prepend the current slot's local window to sparse_kv_plan compact IDs, retaining masked entries. "

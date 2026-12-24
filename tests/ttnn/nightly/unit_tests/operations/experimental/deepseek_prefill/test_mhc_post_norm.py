@@ -158,3 +158,27 @@ def test_mhc_post_norm_validation(device, expect_error):
     for eps in (0.0, -1.0, float("nan"), float("inf")):
         with expect_error(RuntimeError, "mhc_post_norm"):
             op(*tensors, norm_eps=eps)
+
+
+@pytest.mark.parametrize("engram", [False, True], ids=["mix", "engram"])
+def test_bf16_streams(device, engram):
+    x, h, post, comb, pre, fn, gamma = _inputs(160, 5120, 41, engram=engram)
+    streams = x.bfloat16()
+    gamma = gamma.float() + 0.0003
+    x4 = streams.float().unflatten(-1, (4, 5120))
+    base = x4 if engram else torch.einsum("...ij,...ic->...jc", comb.unflatten(-1, (4, 4)), x4)
+    raw = (base + post.unsqueeze(-1) * h[..., -5120:].float().unsqueeze(-2)).flatten(-2)
+    # Blackhole packs nearest, ties away. The fused projection/collapse see the
+    # rounded storage values; the sum of squares is accumulated from raw FP32.
+    stored = ((raw.contiguous().view(torch.int32) + 0x8000) & -65536).view(torch.float32)
+    collapsed = torch.einsum("...j,...jc->...c", pre, stored.unflatten(-1, (4, 5120))).bfloat16()
+    norm = F.rms_norm(collapsed.float(), (5120,), gamma.flatten(), EPS).bfloat16()
+    mix = (stored @ fn) * torch.rsqrt(raw.square().mean(-1, keepdim=True) + EPS)
+    args = _upload((streams, h, post, comb, pre, fn, gamma), device)
+    result = ttnn.experimental.deepseek_prefill.mhc_post_norm(*args, norm_eps=EPS)
+    for actual, expected, dtype, limit in zip(
+        result, (stored, norm, mix), (ttnn.bfloat16, ttnn.bfloat16, ttnn.float32), (0.004, 0.012, 0.025), strict=True
+    ):
+        assert actual.dtype == dtype
+        error = (ttnn.to_torch(actual).float() - expected.float()).norm() / expected.float().norm()
+        assert error <= limit, error

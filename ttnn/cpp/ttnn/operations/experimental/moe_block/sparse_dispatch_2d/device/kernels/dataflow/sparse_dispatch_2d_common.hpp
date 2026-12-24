@@ -70,7 +70,8 @@ FORCE_INLINE uint32_t poll_counter() {
 
 // Each packet arrives through four independently ordered 16-byte NoC streams.
 // The final bytes are BFP8_b mantissas. The packer always encodes zero
-// magnitude with a clear sign, so 0x80 cannot occur in a complete packet.
+// magnitude with a clear sign, so 0x80 cannot occur in a complete BFP8 packet.
+// BF16 packets append a zero-filled beat because raw BF16 permits every bit pattern.
 constexpr uint32_t kEmptyWord = 0x80808080u;
 constexpr uint32_t kNocStreams = 4;
 constexpr uint32_t kStreamBytes = 16;

@@ -18,22 +18,24 @@ constexpr uint32_t C = get_named_compile_time_arg_val(sparse_dispatch_2d_names::
 constexpr uint32_t S = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerChip);
 namespace relay = lay::relay;
 namespace codec = lay::codec;
+constexpr bool bf16 = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kDispatchBf16) != 0;
 constexpr auto packet = codec::packet_plan(
     get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes),
-    get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPayloadBytes));
-constexpr uint32_t pass_rows = codec::rows_per_pass(R * C, S);
+    get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPayloadBytes),
+    bf16);
+constexpr uint32_t pass_rows = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kPassRows);
 constexpr uint32_t passes = (S + pass_rows - 1) / pass_rows;
 constexpr uint32_t total_waves = (S + relay::kWorkers - 1) / relay::kWorkers;
-constexpr auto geometry = codec::plan(R * C, pass_rows, packet);
+constexpr auto geometry = codec::plan(R * C, pass_rows, packet, bf16);
 constexpr uint32_t waves = geometry.waves;
 constexpr uint32_t pieces = geometry.pieces;
 constexpr uint32_t piece_size = packet.half_tiles * codec::kHalfTileBytes;
-constexpr uint32_t wire = codec::wire_bytes(packet.half_tiles);
+constexpr uint32_t wire = bf16 ? geometry.piece_stride() : codec::wire_bytes(packet.half_tiles);
 constexpr uint32_t packed_bytes = pieces * wire;
 static_assert(pieces * piece_size == get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowBytes));
 constexpr uint32_t piece_tiles = geometry.piece_tiles;
-constexpr uint32_t landing_stride = piece_tiles * codec::kBfpTile;
+constexpr uint32_t landing_stride = geometry.piece_stride();
 constexpr uint32_t worker_pages = geometry.pages();
-constexpr uint32_t incoming_tiles = worker_pages * pieces * piece_tiles;
+constexpr uint32_t incoming_tiles = worker_pages * pieces * geometry.piece_pages();
 static_assert(pieces && waves);
 }  // namespace sparse_dispatch

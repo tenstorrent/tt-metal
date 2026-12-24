@@ -81,7 +81,8 @@ void bind_topk_large_indices(nb::module_& mod) {
                 (as ``ring_indexer_score_dsa``'s block_max_output writes them). With it the program selects in two
                 levels: the top 2048 blocks by their maxima, then the exact top k among the keys of those blocks. The
                 result has the same values as single-level selection; which of several tied keys is returned may
-                differ. Needs k in (1024, 2048] and a last dimension in [65568, 2097152] that is a multiple of 32.
+                differ. For k=512, selects 512 blocks and accepts widths [16416, 524288]. For k in (1024, 2048],
+                accepts widths [65568, 2097152]. Widths must be multiples of 32.
                 Only the first ceil(search_length/32) entries of each row are read.
             two_level_cutover: optional int (default 0), with block_max_tensor: rows whose search length is below it
                 run single-level. Decided on device, so a traced replay follows it. An empty row always runs

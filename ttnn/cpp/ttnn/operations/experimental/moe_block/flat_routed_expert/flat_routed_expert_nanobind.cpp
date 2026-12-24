@@ -47,6 +47,7 @@ nb::list cores(const std::vector<CoreCoord>& cs) {
 // The plan's layout facts the weight preparation and callers' checks need.
 nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     nb::dict d;
+    d["weights_nk"] = p.weights_nk;
     d["gate_up_weight_slots"] = p.gate_up_weight_slots;
     d["gate_up_pairs_per_core"] = p.gate_up_pairs_per_core;
     d["row_tiles_per_sub_block"] = p.row_tiles_per_sub_block;
@@ -104,19 +105,42 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
+            weights_nk (bool): the weights laid out from nn.Linear's [N, K] matrices.
+            x_min_piece_bytes (int): minimum bytes per cut-through piece, falling back to a single whole block.
+                Zero preserves the default scheduling.
+            down_banks_nearest (bool): place down weights on the core's nearest banks (default).
+                False places core d's block k on bank (d + k) % banks.
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16) {
-                new (self) FlatLayoutOptions{.arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16};
+            [](FlatLayoutOptions* self,
+               int32_t arena_bytes,
+               bool x_bf16,
+               bool h_bf16,
+               bool weights_nk,
+               uint32_t x_min_piece_bytes,
+               bool down_banks_nearest) {
+                new (self) FlatLayoutOptions{
+                    .arena_bytes = arena_bytes,
+                    .x_bf16 = x_bf16,
+                    .h_bf16 = h_bf16,
+                    .weights_nk = weights_nk,
+                    .x_min_piece_bytes = x_min_piece_bytes,
+                    .down_banks_nearest = down_banks_nearest};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
-            nb::arg("h_bf16") = false)
+            nb::arg("h_bf16") = false,
+            nb::arg("weights_nk") = false,
+            nb::arg("x_min_piece_bytes") = 0,
+            nb::arg("down_banks_nearest") = true)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
+        .def_rw("weights_nk", &FlatLayoutOptions::weights_nk)
+        .def_rw("x_min_piece_bytes", &FlatLayoutOptions::x_min_piece_bytes)
+        .def_rw("down_banks_nearest", &FlatLayoutOptions::down_banks_nearest)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });

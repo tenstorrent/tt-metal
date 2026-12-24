@@ -16,7 +16,8 @@ void kernel_main() {
 
     moe_block_args::load();
     const auto input = TensorAccessor(input_args, moe_block_args::arg(arg::kInput), piece_size * pieces);
-    const auto out = TensorAccessor(out_args, moe_block_args::arg(arg::kOut), packed_bytes);
+    const auto out =
+        TensorAccessor(out_args, moe_block_args::arg(arg::kOut), bf16 ? pieces * piece_size : packed_bytes);
     const uint32_t first = moe_block_args::arg(arg::kWorker);
     const uint32_t home = moe_block_args::arg(arg::kHome);
     const uint32_t ports = moe_block_args::arg(arg::kPorts);
@@ -45,7 +46,7 @@ void kernel_main() {
         noc_async_atomic_barrier();
 
         const auto publish = [&](uint32_t i) {
-            cb_wait_front(cb_encoded, (i + 1) * pieces * piece_tiles);
+            cb_wait_front(cb_encoded, (i + 1) * pieces * geometry.piece_pages());
             noc_semaphore_inc(wave_counter(i), 1);
         };
 
@@ -54,25 +55,37 @@ void kernel_main() {
         for (uint32_t i = 0; i < active_waves; i++) {
             const uint32_t row = first + relay::kWorkers * i;
             for (uint32_t part = 0; part < pieces; ++part) {
-                cb_reserve_back(cb_input, piece_tiles);
+                const uint32_t cb = bf16 ? cb_encoded : cb_input;
+                cb_reserve_back(cb, geometry.piece_pages());
+                const uint32_t dst = get_write_ptr(cb);
                 if (row_offset + row < S) {
-                    noc_async_read(
-                        input.get_noc_addr(row_offset + row, part * piece_size), get_write_ptr(cb_input), piece_size);
+                    noc_async_read(input.get_noc_addr(row_offset + row, part * piece_size), dst, piece_size);
                 }
                 if (i != 0 && part == 0) {
                     publish(i - 1);
                 }
                 noc_async_read_barrier();
-                cb_push_back(cb_input, piece_tiles);
+                if constexpr (bf16) {
+                    // These words travel after all data on their respective NoC streams.
+                    auto* trailer = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst + piece_size);
+                    for (uint32_t j = 0; j < codec::kCompletionBytes / sizeof(uint32_t); ++j) {
+                        trailer[j] = 0;
+                    }
+                }
+                cb_push_back(cb, geometry.piece_pages());
             }
         }
         publish(active_waves - 1);
         noc_async_atomic_barrier();
 
+        constexpr uint32_t stored_piece_bytes = bf16 ? piece_size : wire;
         auto store = [&](uint32_t addr, uint32_t slot) {
             for (uint32_t part = 0; part < pieces; ++part) {
                 noc_async_write(
-                    addr + part * landing_stride, out.get_noc_addr(row_offset + slot, part * wire, dir), wire, dir);
+                    addr + part * landing_stride,
+                    out.get_noc_addr(row_offset + slot, part * stored_piece_bytes, dir),
+                    stored_piece_bytes,
+                    dir);
             }
         };
         for (uint32_t wave = 0; wave < active_waves; ++wave) {
@@ -111,7 +124,7 @@ void kernel_main() {
         }
         noc_async_write_barrier(dir);
         if (pass + 1 < passes) {
-            cb_pop_front(cb_encoded, waves * pieces * piece_tiles);
+            cb_pop_front(cb_encoded, waves * pieces * geometry.piece_pages());
         }
     }
 }

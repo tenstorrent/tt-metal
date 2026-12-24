@@ -53,7 +53,10 @@ struct EngramGateDeviceOperation {
                 rows,
                 width);
         };
-        check(in.streams, DataType::FLOAT32, 160, 20480);
+        TT_FATAL(
+            in.streams.dtype() == DataType::BFLOAT16 || in.streams.dtype() == DataType::FLOAT32,
+            "engram_gate expects BF16 or FP32 residual streams");
+        check(in.streams, in.streams.dtype(), 160, 20480);
         check(in.projected, DataType::BFLOAT16, 160, 25600);
         check(in.weight, DataType::FLOAT32, 32, 20480);
         auto* device = in.streams.device();
@@ -85,7 +88,7 @@ ProgramDescriptor GateFactory::create_descriptor(
             .format_descriptors = {
                 {CBFormatDescriptor{.buffer_index = id, .data_format = format, .page_size = bytes}}}});
     };
-    cb(cb_h, block);
+    cb(cb_h, block, datatype_to_dataformat_converter(in.streams.dtype()));
     cb(cb_k, block, tt::DataFormat::Float16_b);
     cb(cb_w, block);
     cb(cb_acc, 3);
@@ -115,6 +118,7 @@ ProgramDescriptor GateFactory::create_descriptor(
     writer.emplace_common_runtime_args({out.mesh_tensor()});
     compute.kernel_source = dir + "compute.cpp";
     compute.compile_time_args = {std::bit_cast<uint32_t>(args.eps)};
+    compute.named_compile_time_args = {{"bf16_streams", in.streams.dtype() == DataType::BFLOAT16}};
     std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     for (uint32_t id : {cb_h, cb_k, cb_w, cb_soa, cb_part}) {
         modes[id] = UnpackToDestMode::UnpackToDestFp32;

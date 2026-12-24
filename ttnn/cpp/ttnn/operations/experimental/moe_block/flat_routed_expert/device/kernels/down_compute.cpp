@@ -27,6 +27,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 namespace {
+constexpr bool weights_nk = get_named_compile_time_arg_val("weights_nk") != 0;
 
 constexpr uint32_t weight_cb = tt::CBIndex::c_1;
 constexpr uint32_t h_cb = tt::CBIndex::c_2;
@@ -93,7 +94,7 @@ void compute_schedule() {
     uint32_t configured_row_batch = batch_two_rows ? 2u : 1u;
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
     matmul_block_init<use_row_mop>(
-        h_cb, weight_cb, false, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
+        h_cb, weight_cb, weights_nk, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
     if constexpr (row_major_y) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
@@ -133,11 +134,11 @@ void compute_schedule() {
                 const bool last_pass = first_column + width == columns;
                 if constexpr (columns > pass_columns) {
                     matmul_block_init<use_row_mop>(
-                        h_cb, weight_cb, false, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
+                        h_cb, weight_cb, weights_nk, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
                 } else if constexpr (batch_two_rows) {
                     if (row_batch != configured_row_batch) {
                         matmul_block_init<use_row_mop>(
-                            h_cb, weight_cb, false, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
+                            h_cb, weight_cb, weights_nk, width, row_batch, row_batch > 1 ? 1u : in0_block_k_tiles);
                         configured_row_batch = row_batch;
                     }
                 }
@@ -151,7 +152,7 @@ void compute_schedule() {
                         in0_idx,
                         in1_idx,
                         0,
-                        false,
+                        weights_nk,
                         width,
                         row_batch,
                         row_batch > 1 ? 1u : in0_block_k_tiles,

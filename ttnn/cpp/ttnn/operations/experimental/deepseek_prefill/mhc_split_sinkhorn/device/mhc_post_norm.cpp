@@ -77,7 +77,10 @@ struct MhcPostNormDeviceOperation {
                     h,
                     w);
             };
-        check(x, "streams", rows, 4 * width);
+        TT_FATAL(
+            x.dtype() == DataType::FLOAT32 || x.dtype() == DataType::BFLOAT16,
+            "mhc_post_norm expects FP32 or BF16 streams");
+        check(x, "streams", rows, 4 * width, x.dtype());
         check(in.h, "h", rows, in.comb ? width : 5 * width, DataType::BFLOAT16);
         check(in.post, "post", rows, 4);
         if (in.comb) {
@@ -85,7 +88,12 @@ struct MhcPostNormDeviceOperation {
         }
         check(in.next_pre, "next_pre", rows, 4);
         check(in.fn_t, "fn_t", 4 * width, 24);
-        check(in.norm_weight, "norm_weight", 1, width, DataType::BFLOAT16);
+        check(
+            in.norm_weight,
+            "norm_weight",
+            1,
+            width,
+            x.dtype() == DataType::BFLOAT16 ? DataType::FLOAT32 : DataType::BFLOAT16);
         TT_FATAL(x.device()->arch() == tt::ARCH::BLACKHOLE, "mhc_post_norm requires Blackhole");
     }
 
@@ -158,7 +166,9 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
             .format_descriptors = {
                 {CBFormatDescriptor{.buffer_index = id, .data_format = format, .page_size = page}}}});
     };
-    cb(streams, n * block_width);
+    const bool bf16_streams = in.streams.dtype() == DataType::BFLOAT16;
+    const auto stream_format = bf16_streams ? tt::DataFormat::Float16_b : tt::DataFormat::Float32;
+    cb(streams, n * block_width, stream_format);
     cb(sublayer, block_width, tt::DataFormat::Float16_b);
     cb(raw, engram ? 2 : 3);
     cb(coefficients, engram ? 1 : 2 * cf);
@@ -172,7 +182,7 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     cb(gathered, blocks);
     cb(broadcast, 1);
     cb(inverse, 1);
-    cb(updated, n * block_width);
+    cb(updated, n * block_width, stream_format);
     cb(normalized, block_width, tt::DataFormat::Float16_b);
     cb(mixes, 1);
     for (uint32_t id : {partials_ready, inverse_ready}) {
@@ -187,7 +197,8 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
         kd->core_ranges = cores;
         kd->compile_time_args = {cols, blocks};
     }
-    reader.named_compile_time_args = compute.named_compile_time_args = {{"engram", engram}};
+    reader.named_compile_time_args =
+        compute.named_compile_time_args = {{"engram", engram}, {"bf16_streams", bf16_streams}};
     reader.named_compile_time_args.emplace_back("weight_rows", share ? rows : 1);
     if (share) {
         desc.semaphores.push_back(SemaphoreDescriptor{
@@ -197,11 +208,13 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     reader.config = ReaderConfigDescriptor{};
     writer.kernel_source = dir + "dataflow/writer_mhc_post_norm.cpp";
     writer.config = WriterConfigDescriptor{};
-    // All operands are interleaved DRAM. Reuse one accessor per physical page size.
+    // The first two descriptors address FP32 and BF16 operands. Streams and gamma follow their own specs.
     for (auto* kd : {&reader, &writer}) {
-        TensorAccessorArgs(in.streams.mesh_tensor()).append_to(kd->compile_time_args);
+        TensorAccessorArgs(in.fn_t.mesh_tensor()).append_to(kd->compile_time_args);
         TensorAccessorArgs(in.h.mesh_tensor()).append_to(kd->compile_time_args);
+        TensorAccessorArgs(in.streams.mesh_tensor()).append_to(kd->compile_time_args);
     }
+    TensorAccessorArgs(in.norm_weight.mesh_tensor()).append_to(reader.compile_time_args);
     compute.kernel_source = dir + "compute/mhc_post_norm.cpp";
     compute.compile_time_args.push_back(std::bit_cast<uint32_t>(params.norm_eps));
     std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
@@ -209,7 +222,7 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
         modes[id] = UnpackToDestMode::UnpackToDestFp32;
     }
     compute.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
+        .math_fidelity = bf16_streams ? MathFidelity::HiFi2 : MathFidelity::HiFi4,
         .fp32_dest_acc_en = true,
         .dst_full_sync_en = true,
         .unpack_to_dest_mode = std::move(modes),

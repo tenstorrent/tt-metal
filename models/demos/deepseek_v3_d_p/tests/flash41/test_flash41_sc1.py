@@ -560,7 +560,7 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
     def observe(index):
         dispatch = any(start >= 1280 for _, start, _ in forwards[index])
         assert runtime.stage.scratch.dispatching == dispatch
-        assert (runtime.stage.scratch.block_max is not None) == dispatch
+        assert (runtime.stage.scratch.block_max is not None) == (cache.max_seq_len // 2 >= 262144)
         for slot, _, end in forwards[index]:
             ends[slot] = end
         assert cache.state.ends == [end // 64 * 64 for end in ends]

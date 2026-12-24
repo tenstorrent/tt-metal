@@ -19,7 +19,13 @@ sfpi_inline void store_update(const vFloat (&acc)[N]) {
     }
 #pragma GCC unroll 4
     for (int k = 0; k < N; ++k) {
-        dst_reg[T * (CF + k) + V] = acc[k];
+        if constexpr (get_named_compile_time_arg_val("bf16_streams")) {
+            // Collapse consumes the same BF16 streams as the projection. The stream
+            // sum of squares above uses the FP32 FMA results, as in the stats kernel.
+            dst_reg[T * (CF + k) + V] = as<vFloat>((as<vInt>(acc[k]) + 0x8000) & 0xffff0000);
+        } else {
+            dst_reg[T * (CF + k) + V] = acc[k];
+        }
     }
     dst_reg[T * (CF + N) + V] = s;
 }

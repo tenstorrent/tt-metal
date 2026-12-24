@@ -103,6 +103,9 @@ void mix_and_collapse(uint32_t count) {
             }
             STATS_SFPU(stats_sfpu::mix_half<1>);
         }
+        if constexpr (get_named_compile_time_arg_val("bf16_streams")) {
+            reconfig_data_format_srca(pre);
+        }
         copy_init(pre);
         copy_tile(pre, 0, 0);
         STATS_SFPU(stats_sfpu::collapse);
@@ -115,6 +118,9 @@ void mix_and_collapse(uint32_t count) {
         }
         cb_push_back(updated, n);
 
+        if constexpr (get_named_compile_time_arg_val("bf16_streams")) {
+            pack_reconfig_data_format(squares);
+        }
         pack_tile<true>(cf + n, squares, c);
         pack_reconfig_data_format(collapsed);
         pack_tile<true>(1, collapsed, c);
