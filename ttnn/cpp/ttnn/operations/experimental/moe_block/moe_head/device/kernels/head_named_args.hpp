@@ -24,7 +24,8 @@
 namespace moe_head_named_args {
 
 // ---- row blocks (row_block.hpp; every kernel) ----
-inline constexpr const char* kRowBlocks = "row_blocks";  // the call's row blocks, a kernel_main loop's count
+inline constexpr const char* kRowBlocks = "row_blocks";                        // physical capacity
+inline constexpr const char* kActiveBlocks = "active_blocks";                  // kernel loop bound
 inline constexpr const char* kRowBlockBarrierArg = "row_block_barrier_arg";    // the barrier table's first common arg
 inline constexpr const char* kRowBlockBarrierLead = "row_block_barrier_lead";  // 1: this kernel leads its cores
 inline constexpr const char* kRowBlockBarrierCoordinator = "row_block_barrier_coordinator";  // 1: the coordinator

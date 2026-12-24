@@ -5,14 +5,14 @@
 // Row blocks of the MoE head: the kernels' loop over a call's rows, a block of rows at a time.
 //
 // Why: a call whose rows do not fit the head's L1 at once runs as k blocks of rows, one after another, in one launch
-// (the head's planner picks k - plan_moe_head, HeadFit.row_blocks). k is the
-// named compile-time arg "row_blocks" of every kernel. The owner-order outputs keep the block layout - block b's owned
+// (the head's planner picks k - plan_moe_head, HeadFit.row_blocks). "row_blocks" is the layout capacity.
+// "active_blocks" limits the loop to a prefix. The owner-order outputs keep the block layout - block b's owned
 // tokens after block b - 1's - which the tail takes as its own (MoEHeadOutputs.row_blocks).
 //
 // Every MoE head kernel's kernel_main has this shape (the helpers below):
 //
 //     moe_block_args::load();                    // this core's args from the DRAM table
-//     for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+//     for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
 //         row_block::begin(block);              // the block index the shared headers read (row_block::index())
 //         ...this kernel's work for one row block...
 //         row_block::end(block);                // the chip barrier before the next block; after the last, the reset
@@ -29,13 +29,13 @@
 // Everything else (CB layouts, slot rings, counters) carries on from block to block as from one row chunk to the next:
 // the kernels apply their chunk-boundary rules at a block boundary too, and count ring slots across the blocks.
 //
-// The barrier between two blocks (BLOCKS > 1, row_block::end). Every RISC of every core finishes block b: its NoC
-// traffic flushed (data movement) or its Tensix pipeline idle (compute), then it marks its done word. Each core has one
-// lead (its NCRISC, else its BRISC): the lead waits for its core's RISCs, counts in on the coordinator core and waits
-// for the go (phase A: no core still runs block b, nothing of block b is in flight). The lead then resets its core's
-// program semaphores to 0 and counts in again (phase B: every core reset); after the second go every RISC runs block
-// b + 1. That is plain synchronization with public APIs: semaphores and NoC atomics, nothing of the launch state is
-// touched.
+// The barrier between two blocks (ACTIVE_BLOCKS > 1, row_block::end). Every RISC of every core finishes block b: its
+// NoC traffic flushed (data movement) or its Tensix pipeline idle (compute), then it marks its done word. Each core has
+// one lead (its NCRISC, else its BRISC): the lead waits for its core's RISCs, counts in on the coordinator core and
+// waits for the go (phase A: no core still runs block b, nothing of block b is in flight). The lead then resets its
+// core's program semaphores to 0 and counts in again (phase B: every core reset); after the second go every RISC runs
+// block b + 1. That is plain synchronization with public APIs: semaphores and NoC atomics, nothing of the launch state
+// is touched.
 //
 // The words: persistent, zero, the same L1 address on every core (the host's "blocks" words, 16 B apart): RISC r's
 // done word at 16 r (BRISC 0, NCRISC 1, TRISC 2 .. 4), the go word at 80, the coordinator's count at 96 (one
@@ -63,8 +63,12 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
 
 namespace row_block {
-constexpr uint32_t BLOCKS = get_named_compile_time_arg_val(moe_head_named_args::kRowBlocks);
-static_assert(BLOCKS >= 1, "row blocks: at least one");
+// Keep the full geometry for buffer strides and CB protocols. All RISCs use the
+// same active prefix for loop termination, final planning and the barrier reset.
+constexpr uint32_t TOTAL_BLOCKS = get_named_compile_time_arg_val(moe_head_named_args::kRowBlocks);
+constexpr uint32_t ACTIVE_BLOCKS = get_named_compile_time_arg_val(moe_head_named_args::kActiveBlocks);
+static_assert(ACTIVE_BLOCKS <= TOTAL_BLOCKS);
+static_assert(ACTIVE_BLOCKS >= 1, "row blocks: at least one");
 // (the host's row block values - head_workload.cpp; 0 with one block)
 namespace names = moe_head_named_args;
 constexpr uint32_t kBarrierArg = get_named_compile_time_arg_val(names::kRowBlockBarrierArg);
@@ -80,7 +84,7 @@ constexpr bool kBarrierLead = get_named_compile_time_arg_val(names::kRowBlockBar
 constexpr bool kBarrierCoordinator = get_named_compile_time_arg_val(names::kRowBlockBarrierCoordinator) != 0;
 inline uint32_t g_current_block = 0;  // (set by begin(): the shared headers read it through index() / is_last())
 inline __attribute__((always_inline)) uint32_t index() { return g_current_block; }
-inline __attribute__((always_inline)) bool is_last() { return g_current_block + 1 == BLOCKS; }
+inline __attribute__((always_inline)) bool is_last() { return g_current_block + 1 == ACTIVE_BLOCKS; }
 
 // (this RISC's done word: STRIDE x its index)
 #if defined(COMPILE_FOR_BRISC)
@@ -99,7 +103,7 @@ constexpr uint32_t STRIDE = moe_head_row_block_words::kStride;                  
 constexpr uint32_t GO_WORD = moe_head_row_block_words::kGoWord, COUNT_WORD = moe_head_row_block_words::kCountWord;
 static_assert(WORDS == 6, "the done words of the 5 RISCs, then the go word");
 
-// The barrier's table (BLOCKS > 1): the common args from kBarrierArg, read once - at the first block's
+// The barrier's table (TOTAL_BLOCKS > 1): the common args from kBarrierArg, read once - at the first block's
 // begin() - into g_barrier_args; the roles / release lists past [2] are read in place (a view of the table).
 struct BarrierArgs {
     uint32_t words_address = 0;  // [0] the block words' address
@@ -190,7 +194,7 @@ __attribute__((noinline)) inline void chip_phase(uint32_t value) {
 }
 #endif
 
-// (BLOCKS > 1, the first block's begin) the barrier's table, once
+// (ACTIVE_BLOCKS > 1, the first block's begin) the barrier's table, once
 __attribute__((noinline)) inline void read_barrier_args() {
     const volatile tt_l1_ptr uint32_t* table =
         reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(get_common_arg_addr(kBarrierArg));
@@ -235,7 +239,7 @@ __attribute__((noinline)) inline void between(uint32_t block) {
 // after the last block: the words back to 0 for the next launch (the lead, once its core's RISCs are done)
 __attribute__((noinline)) inline void after_last() {
     finish();
-    const uint32_t last_phase = 2 * BLOCKS - 1;
+    const uint32_t last_phase = 2 * ACTIVE_BLOCKS - 1;
     *word(STRIDE * MY_RISC) = last_phase;
 #if !defined(COMPILE_FOR_TRISC)
     if constexpr (kBarrierLead) {
@@ -256,7 +260,7 @@ __attribute__((noinline)) inline void after_last() {
 // At the top of each block: the block the shared headers see (and, at the first of several, the barrier's table).
 inline __attribute__((always_inline)) void begin(uint32_t block) {
     g_current_block = block;
-    if constexpr (BLOCKS > 1) {
+    if constexpr (TOTAL_BLOCKS > 1) {
         if (block == 0) {
             read_barrier_args();
         }
@@ -266,8 +270,8 @@ inline __attribute__((always_inline)) void begin(uint32_t block) {
 // At the end of each block: the chip barrier before the next block, or after the last block the barrier words' reset
 // (nothing with one block).
 inline __attribute__((always_inline)) void end([[maybe_unused]] uint32_t block) {
-    if constexpr (BLOCKS > 1) {
-        if (block + 1 < BLOCKS) {
+    if constexpr (TOTAL_BLOCKS > 1) {
+        if (block + 1 < ACTIVE_BLOCKS) {
             between(block);
         } else {
             after_last();
