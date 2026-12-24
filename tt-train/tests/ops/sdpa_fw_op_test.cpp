@@ -53,6 +53,7 @@
 
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
+using ttml::metal::SDPAForwardPlacement;
 
 class SDPAForwardTest : public ::testing::Test {
 protected:
@@ -806,7 +807,7 @@ void run_sdpa_test(
             .heads_per_item = picked.heads_per_item,
             .max_pieces = config.program_config.max_pieces,  // same schedule too: the merge order is part of
             .num_cores = config.program_config.num_cores,    // the numerics the two runs must share
-            .causal_pairs = config.program_config.causal_pairs};
+            .placement = config.program_config.placement};
         // Pinning the knobs does not pin the cut: item_fixed_us() counts the gate's reads, so the gated
         // run's items are dearer and the fair share they are cut against moves with the gate. Both runs
         // keep the same chunking, but one may cut an item the other leaves whole, and then the two fold
@@ -814,7 +815,7 @@ void run_sdpa_test(
         const bool same_schedule = same_units(gated_plan.schedule, plan_of(pinned, /* has_gate */ false).schedule);
         EXPECT_TRUE(same_schedule)
             << "The gated and ungated runs of " << config.test_name
-            << " schedule different units, so their merge orders differ. Pin max_pieces = 1 on this config, "
+            << " schedule different units, so their merge orders differ. Pin placement NeverCut on this config, "
                "or pick knobs whose two schedules agree.";
         auto ungated = ttml::metal::sdpa_fw(
             query,
@@ -1666,8 +1667,7 @@ TEST_F(SDPAForwardTest, GateTest_ProgramCacheHitReadsNewGate) {
 // =============================================================================
 
 // The knob rows below are program configs: SDPAForwardProgramConfig's first five fields are these, in this
-// order, so there is nothing for a separate struct to say. (causal_pairs is the sixth and defaults false;
-// the rows that want it set it by name.)
+// order, so there is nothing for a separate struct to say. (placement is the sixth and defaults to Pick.)
 using ChunkKnobs = ttml::metal::SDPAForwardProgramConfig;
 
 // One Q row with a wide K step, many Q rows with one K tile, square, and both rectangles.
@@ -1811,10 +1811,10 @@ void run_split_vs_unsplit(SDPATestConfig base, const ChunkKnobs& knobs) {
     if (!base.seed.has_value()) {
         base.seed = ttml::autograd::ctx().get_generator()();
     }
-    auto arm = [&](uint32_t max_pieces, const char* tag) {
+    auto arm = [&](ttml::metal::SDPAForwardPlacement placement, const char* tag) {
         SDPATestConfig config = base;
         config.program_config = knobs;
-        config.program_config.max_pieces = max_pieces;
+        config.program_config.placement = placement;
         config.test_name = base.test_name + tag;
         return config;
     };
@@ -1822,8 +1822,8 @@ void run_split_vs_unsplit(SDPATestConfig base, const ChunkKnobs& knobs) {
     base.value_min = 0.0F;
     base.value_max = 0.25F;
     base.value_key_ramp = 0.75F;
-    SDPATestConfig split = arm(knobs.max_pieces, "_split");
-    SDPATestConfig unsplit = arm(1U, "_unsplit");
+    SDPATestConfig split = arm(knobs.placement, "_split");
+    SDPATestConfig unsplit = arm(SDPAForwardPlacement::NeverCut, "_unsplit");
     // The two arms see the same inputs, so the composite and the float reference would be built twice for
     // the same answer; the split arm's are the ones the checks below use. The uncut arm is here to be the
     // thing the split arm is compared against, so it runs the kernel only. That also keeps run_sdpa_test's
@@ -1875,16 +1875,17 @@ void run_chunk_knob_sweep(SDPATestConfig base, const std::vector<ChunkKnobs>& sw
         SDPATestConfig config = base;
         config.program_config = knobs;
         config.test_name = fmt::format(
-            "{}_q{}_k{}_h{}_p{}_c{}",
+            "{}_q{}_k{}_h{}_p{}_c{}{}",
             base.test_name,
             knobs.q_chunk_size,
             knobs.k_chunk_size,
             knobs.heads_per_item,
             knobs.max_pieces,
-            knobs.num_cores);
+            knobs.num_cores,
+            knobs.placement == SDPAForwardPlacement::NeverCut ? "_nevercut" : "");
         SCOPED_TRACE(config.test_name);
         const auto row_schedule = host_schedule(config);
-        if (knobs.max_pieces > 1U) {
+        if (knobs.placement == SDPAForwardPlacement::Pick && knobs.max_pieces > 1U) {
             // A row that asks for pieces is there to run split units; one that schedules none would pass
             // for the wrong reason on any grid.
             ASSERT_GT(row_schedule.num_slots, 0U) << config.test_name << " schedules no split units";
@@ -2155,7 +2156,7 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_Sweep) {
     // The uncut row against the references and the default pick's output. The four-piece and 32-core rows
     // are the blocking test's two configs on the same inputs with looser checks, so they are not repeated
     // here; what this adds is the uncut chunking, which no split-vs-unsplit arm checks against a reference.
-    run_chunk_knob_sweep(kSplitUnitsBase, {{64, 128, 1, 1, 0}});
+    run_chunk_knob_sweep(kSplitUnitsBase, {{64, 128, 1, 0, 0, SDPAForwardPlacement::NeverCut}});
 }
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_Backward) {
@@ -2200,7 +2201,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitUnits_Backward) {
         return Grads{core::to_xtensor(dQ.value()), core::to_xtensor(dK.value()), core::to_xtensor(dV.value())};
     };
     const Grads split = grads_of({});
-    const Grads unsplit = grads_of({.max_pieces = 1U});
+    const Grads unsplit = grads_of({.placement = SDPAForwardPlacement::NeverCut});
     // The gradients inherit the forward's output and logsumexp gaps (relative, the unshared steps' truncation)
     // and add the backward kernel's own rounding of them; the bound is the forward's mean bound on the mean.
     const float mean_rel_tol = 1e-3F + 4.8828125e-4F * static_cast<float>(terms.partials + terms.extra_unsplit_steps);
@@ -2246,33 +2247,6 @@ TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_ManyPieces
         .mask_type = ttml::metal::AttentionMaskType::Causal,
         .test_name = "ChunkKnobs_SplitUnits_ManyPieces"};
     run_split_vs_unsplit(base, {128, 32, 1, 16, 0});
-}
-
-TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_ChunkKnobs_SplitUnits_TwoMergers) {
-    SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
-    // Two mergers on one core, so one of them waits on the core's second semaphore: one head of dim 32,
-    // S=768, one-row chunks of three K/V tiles on 31 cores (the host Schedule test holds the same
-    // schedule).
-    const SDPATestConfig base{
-        .batch_size = 1U,
-        .sequence_length = 768U,
-        .query_dim = 32U,
-        .key_value_dim = 32U,
-        .num_query_heads = 1U,
-        .num_key_heads = 1U,
-        .mask_type = ttml::metal::AttentionMaskType::Causal,
-        .test_name = "ChunkKnobs_SplitUnits_TwoMergers"};
-    const ChunkKnobs knobs{32, 96, 1, 4, 31};
-    SDPATestConfig split = base;
-    split.program_config = knobs;
-    uint32_t highest_sem_idx = 0;
-    for (const auto& units : host_schedule(split).per_core) {
-        for (const auto& unit : units) {
-            highest_sem_idx = std::max(highest_sem_idx, unit.sem_idx);
-        }
-    }
-    ASSERT_EQ(highest_sem_idx, 1U) << "the shape must put two mergers on one core";
-    run_split_vs_unsplit(base, knobs);
 }
 
 // Splits with stacked heads, a different value dim and the gate; the gate is applied by the merger only.
@@ -2356,7 +2330,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_DefaultPick) {
         EXPECT_EQ(picked_few.Sq_chunk_t, 4U);
         EXPECT_GT(schedule_for({}, few_seqs, picked_few, kCores).num_slots, 0U) << "the pick must let the cut engage";
         EXPECT_EQ(picked_few.Sk_chunk_t, picked.Sk_chunk_t) << "the K/V step does not depend on the core count";
-        const auto picked_few_uncut = resolve_chunks({.max_pieces = 1U}, few_seqs, kBudget, kCores);
+        const auto picked_few_uncut =
+            resolve_chunks({.placement = SDPAForwardPlacement::NeverCut}, few_seqs, kBudget, kCores);
         EXPECT_EQ(picked_few_uncut.Sq_chunk_t, 2U);
         EXPECT_GE(num_work_items(few_seqs, picked_few_uncut), kCores);
 
@@ -2483,32 +2458,17 @@ std::vector<uint32_t> divisors(uint32_t n) {
     return d;
 }
 
-uint32_t most_mergers_on_a_core(const ttml::metal::ops::sdpa_fw::device::SDPAForwardSchedule& s) {
-    using namespace ttml::metal::ops::sdpa_fw::device;
-    uint32_t most = 0;
-    for (const auto& units : s.per_core) {
-        uint32_t n = 0;
-        for (const auto& u : units) {
-            n += u.role == UnitRole::Merger ? 1U : 0U;
-        }
-        most = std::max(most, n);
-    }
-    return most;
-}
-
 // The work-list layout the three kernels decode, pinned at compile time. check_schedule below encodes
 // every unit a schedule produced, which only ever exercises the field values those schedules reach: no
-// schedule here fills the item, step or slot fields, and none puts more than two mergers on a core, so
-// sem_idx 2 and 3 are never encoded. encode_unit and decode_unit are constexpr, so each field can be
-// round-tripped at its maximum instead.
+// schedule here fills the item, step or slot fields. encode_unit and decode_unit are constexpr, so each
+// field can be round-tripped at its maximum instead.
 constexpr bool unit_round_trips(const sdpa_items::WorkUnitFields& u) {
     const sdpa_items::UnitWords w = sdpa_items::encode_unit(u);
     const sdpa_items::WorkUnitFields d = sdpa_items::decode_unit(w.w0, w.w1, w.w2);
-    const bool whole = u.role == sdpa_items::kUnitWhole;
-    return d.item == u.item && d.role == u.role && d.num_partials == u.num_partials && d.sem_idx == u.sem_idx &&
-           d.slot == u.slot && d.merger_x == u.merger_x && d.merger_y == u.merger_y &&
-           d.num_items == (whole ? u.num_items : 1U) && d.step_begin == (whole ? 0U : u.step_begin) &&
-           d.step_end == (whole ? 0U : u.step_end);
+    const bool whole = u.role == sdpa_items::UnitRole::Whole;
+    return d.item == u.item && d.role == u.role && d.num_partials == u.num_partials && d.slot == u.slot &&
+           d.merger_x == u.merger_x && d.merger_y == u.merger_y && d.num_items == (whole ? u.num_items : 1U) &&
+           d.step_begin == (whole ? 0U : u.step_begin) && d.step_end == (whole ? 0U : u.step_end);
 }
 
 constexpr uint32_t kItemMax = sdpa_items::unit_field_max(sdpa_items::kUnitItemBits);
@@ -2518,38 +2478,33 @@ constexpr uint32_t kSlotMax = sdpa_items::unit_field_max(sdpa_items::kUnitSlotBi
 constexpr uint32_t kNocMax = sdpa_items::unit_field_max(sdpa_items::kUnitNocBits);
 
 // A whole run at the top of every field it uses.
-static_assert(unit_round_trips(
-    sdpa_items::WorkUnitFields{.item = kItemMax, .role = sdpa_items::kUnitWhole, .num_items = 0xFFFFFFFFU}));
-// A sender and a merger at the top of theirs, on each of the four semaphores a core can hold -- including
-// sem_idx 2 and 3, which no schedule in this file reaches.
+static_assert(unit_round_trips(sdpa_items::WorkUnitFields{
+    .item = kItemMax, .role = sdpa_items::UnitRole::Whole, .num_items = 0xFFFFFFFFU}));
+// A sender and a merger at the top of theirs.
 static_assert(unit_round_trips(sdpa_items::WorkUnitFields{
     .item = kItemMax,
-    .role = sdpa_items::kUnitSender,
+    .role = sdpa_items::UnitRole::Sender,
     .step_begin = kStepMax,
     .step_end = kStepMax,
-    .sem_idx = 0U,
     .slot = kSlotMax,
     .merger_x = kNocMax,
     .merger_y = kNocMax}));
-static_assert(unit_round_trips(
-    sdpa_items::WorkUnitFields{.role = sdpa_items::kUnitMerger, .num_partials = kPartialsMax, .sem_idx = 2U}));
-static_assert(unit_round_trips(
-    sdpa_items::WorkUnitFields{.role = sdpa_items::kUnitMerger, .num_partials = kPartialsMax, .sem_idx = 3U}));
+static_assert(unit_round_trips(sdpa_items::WorkUnitFields{
+    .role = sdpa_items::UnitRole::Merger, .num_partials = kPartialsMax}));
 // Every field at its maximum at once must still survive the three words.
 static_assert(unit_round_trips(sdpa_items::WorkUnitFields{
     .item = kItemMax,
-    .role = sdpa_items::kUnitMerger,
+    .role = sdpa_items::UnitRole::Merger,
     .step_begin = kStepMax,
     .step_end = kStepMax,
     .num_partials = kPartialsMax,
-    .sem_idx = sdpa_items::kMaxMergersPerCore - 1U,
     .slot = kSlotMax,
     .merger_x = kNocMax,
     .merger_y = kNocMax}));
 
 // What every schedule must satisfy for the kernels to compute each item exactly once and for the senders
-// and mergers to find each other: full coverage, consecutive slots per item, matching semaphores, and
-// senders before whole items before mergers on every core.
+// and mergers to find each other: full coverage, consecutive slots per item, senders pointed at their
+// merger's core, at most one merger per core, and senders before whole items before mergers on every core.
 void check_schedule(
     const SDPAForwardShape& shape,
     const SDPAForwardChunks& chunks,
@@ -2569,7 +2524,6 @@ void check_schedule(
     struct Cut {
         std::vector<std::pair<uint32_t, uint32_t>> ranges;  // step ranges of every piece
         std::vector<uint32_t> sender_slots;
-        std::vector<uint32_t> sender_sems;
         std::vector<uint32_t> sender_merger_cores;
         std::optional<WorkUnit> merger;
         uint32_t merger_core = 0;
@@ -2579,7 +2533,7 @@ void check_schedule(
     for (uint32_t core = 0; core < schedule.per_core.size(); ++core) {
         auto rank = [](UnitRole role) { return role == UnitRole::Sender ? 0 : role == UnitRole::Whole ? 1 : 2; };
         int last_rank = 0;
-        std::set<uint32_t> sems_on_core;
+        uint32_t mergers_on_core = 0;
         for (const WorkUnit& unit : schedule.per_core[core]) {
             EXPECT_GE(rank(unit.role), last_rank) << "core " << core << ": senders, then whole items, then mergers";
             last_rank = rank(unit.role);
@@ -2598,12 +2552,10 @@ void check_schedule(
                 EXPECT_TRUE(slots.insert(unit.slot).second) << "slot " << unit.slot << " used twice";
                 EXPECT_LT(unit.slot, schedule.num_slots);
                 cut.sender_slots.push_back(unit.slot);
-                cut.sender_sems.push_back(unit.sem_idx);
                 cut.sender_merger_cores.push_back(unit.merger_core);
             } else {
                 EXPECT_FALSE(cut.merger.has_value()) << "item " << unit.item << " has two mergers";
-                EXPECT_TRUE(sems_on_core.insert(unit.sem_idx).second) << "core " << core << " reuses a semaphore";
-                EXPECT_LT(unit.sem_idx, kMaxMergersPerCore);
+                EXPECT_EQ(++mergers_on_core, 1U) << "core " << core << " holds two mergers on one semaphore";
                 cut.merger = unit;
                 cut.merger_core = core;
             }
@@ -2641,8 +2593,6 @@ void check_schedule(
         std::sort(c.sender_slots.begin(), c.sender_slots.end());
         for (uint32_t k = 0; k < c.sender_slots.size(); ++k) {
             EXPECT_EQ(c.sender_slots[k], c.merger->slot + k) << "item " << item << ": slots must follow the merger's";
-            EXPECT_EQ(c.sender_sems[k], c.merger->sem_idx)
-                << "item " << item << ": a sender bumps its merger's semaphore";
             EXPECT_EQ(c.sender_merger_cores[k], c.merger_core)
                 << "item " << item << ": a sender targets its merger's core";
         }
@@ -2677,7 +2627,7 @@ uint32_t count_role(const SDPAForwardSchedule& schedule, UnitRole role) {
 
 TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
     // The scheduler is pure, so its invariants are checked on the host for the cases the device tests can
-    // not reach: many pieces per item, two mergers on one core, the runtime-arg fallback.
+    // not reach: many pieces per item, cuts that crowd the cores, the runtime-arg fallback.
     using namespace ttml::metal::ops::sdpa_fw::device;
     constexpr uint32_t kCores = 120U;
 
@@ -2685,7 +2635,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
     const SDPAForwardShape tinyllama = causal_shape(1U, 32U, 4U, 64U, 2U);
     const SDPAForwardChunks sq4sk8{.Sq_chunk_t = 4U, .Sk_chunk_t = 8U, .heads_per_item = 1U};
     const SDPAForwardChunks sq4sk1{.Sq_chunk_t = 4U, .Sk_chunk_t = 1U, .heads_per_item = 1U};
-    const SDPAForwardSchedule uncut = make_schedule(tinyllama, sq4sk8, kCores, kDefaultMaxPieces);
+    const SDPAForwardSchedule uncut = make_schedule(tinyllama, sq4sk8, kCores);
     EXPECT_EQ(uncut.num_slots, 0U);
     EXPECT_EQ(count_role(uncut, UnitRole::Sender), 0U);
     EXPECT_EQ(uncut.per_core.size(), kCores);
@@ -2694,7 +2644,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
     // Two heads, S=2048: the late items are cut. Only items heavier than a core's fair share are cut, so the
     // scratch slots (one per sender) stay under the core count: that bounds the scratch the program owns.
     const SDPAForwardShape two_heads = causal_shape(1U, 2U, 2U, 64U, 2U);
-    const SDPAForwardSchedule cut = make_schedule(two_heads, sq4sk8, kCores, kDefaultMaxPieces);
+    const SDPAForwardSchedule cut = make_schedule(two_heads, sq4sk8, kCores);
     EXPECT_GT(cut.num_slots, 0U);
     EXPECT_LT(cut.num_slots, kCores);
     EXPECT_EQ(count_role(cut, UnitRole::Sender), cut.num_slots);
@@ -2706,32 +2656,32 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
     // 128 items on 80 cores); on the full grid the cut wins.
     const SDPAForwardShape tp4 = causal_shape(1U, 8U, 2U, 64U, 4U);
     const SDPAForwardChunks sq4sk4{.Sq_chunk_t = 4U, .Sk_chunk_t = 4U, .heads_per_item = 1U};
-    const SDPAForwardSchedule crowded = make_schedule(tp4, sq4sk4, 80U, kDefaultMaxPieces);
+    const SDPAForwardSchedule crowded = make_schedule(tp4, sq4sk4, 80U);
     EXPECT_EQ(crowded.num_slots, 0U) << "cutting at 1.6 items per core loses; the schedule must not cut";
     EXPECT_GT(crowded.predicted_us, 0.0);
     check_schedule(tp4, sq4sk4, crowded, kDefaultMaxPieces);
-    const SDPAForwardSchedule roomy = make_schedule(tp4, sq4sk4, kCores, kDefaultMaxPieces);
+    const SDPAForwardSchedule roomy = make_schedule(tp4, sq4sk4, kCores);
     EXPECT_GT(roomy.num_slots, 0U);
-    EXPECT_LT(roomy.predicted_us, make_schedule(tp4, sq4sk4, kCores, 1U).predicted_us);
+    EXPECT_LT(roomy.predicted_us, make_schedule(tp4, sq4sk4, kCores, SDPAForwardPlacement::NeverCut).predicted_us);
     check_schedule(tp4, sq4sk4, roomy, kDefaultMaxPieces);
 
     // Equal items on as many cores: the fair share is an item's cost up to a rounding, and a tie must not
     // cut every item in two (3 heads, S=128, one-chunk items of 4 steps on 3 cores).
     const SDPAForwardShape equal_items = causal_shape(1U, 3U, 3U, 4U, 1U);
-    const SDPAForwardSchedule tie = make_schedule(equal_items, sq4sk1, 3U, kDefaultMaxPieces);
+    const SDPAForwardSchedule tie = make_schedule(equal_items, sq4sk1, 3U);
     EXPECT_EQ(tie.num_slots, 0U) << "equal items on as many cores must not be cut";
     EXPECT_EQ(tie.per_core.size(), 3U);
     check_schedule(equal_items, sq4sk1, tie, kDefaultMaxPieces);
 
-    // max_pieces = 1 never cuts.
-    const SDPAForwardSchedule one_piece = make_schedule(two_heads, sq4sk8, kCores, 1U);
+    // NeverCut never cuts.
+    const SDPAForwardSchedule one_piece = make_schedule(two_heads, sq4sk8, kCores, SDPAForwardPlacement::NeverCut);
     EXPECT_EQ(one_piece.num_slots, 0U);
     check_schedule(two_heads, sq4sk8, one_piece, 1U);
 
     // One head with one K tile per step: items of up to 64 steps cut into many pieces, more partials than
     // any device test reaches.
     const SDPAForwardShape one_head = causal_shape(1U, 1U, 1U, 64U, 2U);
-    const SDPAForwardSchedule many = make_schedule(one_head, sq4sk1, kCores, 16U);
+    const SDPAForwardSchedule many = make_schedule(one_head, sq4sk1, kCores, SDPAForwardPlacement::Pick, 16U);
     uint32_t most_partials = 0;
     for (const auto& units : many.per_core) {
         for (const auto& unit : units) {
@@ -2750,32 +2700,22 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
     // diagonal and only the merger may own them.)
     const SDPAForwardShape one_item = causal_shape(1U, 1U, 1U, 1024U, 1U);
     const SDPAForwardChunks whole_seq{.Sq_chunk_t = 512U, .Sk_chunk_t = 1U, .heads_per_item = 1U};
-    const SDPAForwardSchedule most = make_schedule(one_item, whole_seq, kCores, kMaxPieces);
+    const SDPAForwardSchedule most = make_schedule(one_item, whole_seq, kCores, SDPAForwardPlacement::Pick, kMaxPieces);
     EXPECT_EQ(most.num_slots, kMaxPieces - 1U);
     EXPECT_EQ(count_role(most, UnitRole::Sender), kMaxPieces - 1U);
     EXPECT_EQ(count_role(most, UnitRole::Merger), 1U);
     check_schedule(one_item, whole_seq, most, kMaxPieces);
 
-    // Two mergers on one core, so the second waits on the core's next semaphore: one head, S=768, one-row
-    // chunks of three K/V tiles, on 31 cores. Their senders carry the merger's semaphore index.
+    // Cuts that crowd the cores (one head, S=768, one-row chunks of three K/V tiles, on 31 cores): the
+    // mergers still land one per core, which check_schedule asserts.
     const SDPAForwardShape one_head_short = causal_shape(1U, 1U, 1U, 24U, 1U);
     const SDPAForwardChunks sq1sk3{.Sq_chunk_t = 1U, .Sk_chunk_t = 3U, .heads_per_item = 1U};
-    const SDPAForwardSchedule two_mergers = make_schedule(one_head_short, sq1sk3, 31U, kDefaultMaxPieces);
-    uint32_t highest_sem_idx = 0;
-    for (const auto& units : two_mergers.per_core) {
-        for (const auto& unit : units) {
-            if (unit.role == UnitRole::Merger) {
-                highest_sem_idx = std::max(highest_sem_idx, unit.sem_idx);
-            }
-        }
-    }
-    const uint32_t mergers_on_a_core = most_mergers_on_a_core(two_mergers);
-    EXPECT_GE(mergers_on_a_core, 2U) << "the shape must put two mergers on one core";
-    EXPECT_EQ(highest_sem_idx + 1U, mergers_on_a_core) << "a core's mergers take its semaphores in turn";
-    check_schedule(one_head_short, sq1sk3, two_mergers, kDefaultMaxPieces);
+    const SDPAForwardSchedule crowded_cuts = make_schedule(one_head_short, sq1sk3, 31U);
+    EXPECT_GT(count_role(crowded_cuts, UnitRole::Merger), 1U);
+    check_schedule(one_head_short, sq1sk3, crowded_cuts, kDefaultMaxPieces);
 
     // More cores than items with no cuts allowed: one core per item.
-    const SDPAForwardSchedule few_items = make_schedule(two_heads, sq4sk8, kCores, 1U);
+    const SDPAForwardSchedule few_items = make_schedule(two_heads, sq4sk8, kCores, SDPAForwardPlacement::NeverCut);
     EXPECT_EQ(few_items.per_core.size(), num_work_items(two_heads, sq4sk8));
 
     // Longest-first scatters equal-cost items across the cores, so with far more items than the runtime
@@ -2783,7 +2723,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Schedule) {
     // number of K/V steps within one pair, folded into a few runs.
     const SDPAForwardShape many_items = causal_shape(2U, 32U, 32U, 256U, 2U);
     const SDPAForwardChunks sq1sk8{.Sq_chunk_t = 1U, .Sk_chunk_t = 8U, .heads_per_item = 1U};
-    const SDPAForwardSchedule paired = make_schedule(many_items, sq1sk8, kCores, kDefaultMaxPieces);
+    const SDPAForwardSchedule paired = make_schedule(many_items, sq1sk8, kCores);
     const uint32_t total = num_work_items(many_items, sq1sk8);
     ASSERT_EQ(paired.per_core.size(), kCores);
     EXPECT_EQ(paired.num_slots, 0U);
@@ -2920,12 +2860,13 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_WideHeadsKeepPairs) {
             const SDPAForwardSchedule picked = schedule_for(config, shape, chunks, cores);
             EXPECT_EQ(picked.num_slots, 0U);
             check_schedule(shape, chunks, picked, 1U);
-            const SDPAForwardSchedule pairs = make_schedule(shape, chunks, cores, 1U, /* causal_pairs */ true);
+            const SDPAForwardSchedule pairs = make_schedule(shape, chunks, cores, SDPAForwardPlacement::Pairs);
             EXPECT_EQ(items_per_core(picked), items_per_core(pairs)) << "an uncut D = 256 schedule is main's pairs";
             // The same shape at D = 128 goes longest first.
             const SDPAForwardShape narrow = causal_shape(1U, heads, heads == 6U ? 1U : heads, St, 4U);
-            const SDPAForwardSchedule lpt = make_schedule(narrow, chunks, cores, kDefaultMaxPieces);
-            EXPECT_NE(items_per_core(lpt), items_per_core(make_schedule(narrow, chunks, cores, 1U, true)));
+            const SDPAForwardSchedule lpt = make_schedule(narrow, chunks, cores);
+            EXPECT_NE(
+                items_per_core(lpt), items_per_core(make_schedule(narrow, chunks, cores, SDPAForwardPlacement::Pairs)));
         }
         // Qwen3.8 TP4 at 1k still cuts.
         const SDPAForwardShape short_shape = causal_shape(1U, 6U, 1U, 32U, 8U);
@@ -3067,6 +3008,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Rejected) {
     EXPECT_THAT([&] { run(0U, 2U * S); }, ThrowsMessage<std::exception>(HasSubstr("k_chunk_size (512)")));
     EXPECT_THAT([&] { run(0U, 0U, 2U); }, ThrowsMessage<std::exception>(HasSubstr("heads_per_item (2)")));
     EXPECT_THAT([&] { run_cfg({.max_pieces = 64U}); }, ThrowsMessage<std::exception>(HasSubstr("max_pieces (64)")));
+    EXPECT_THAT([&] { run_cfg({.max_pieces = 1U}); }, ThrowsMessage<std::exception>(HasSubstr("max_pieces (1)")));
     EXPECT_THAT(
         [&] { run_cfg({.num_cores = 100000U}); }, ThrowsMessage<std::exception>(HasSubstr("num_cores (100000)")));
 
@@ -3113,11 +3055,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_Rejected) {
             [&] { check_chunks({.q_chunk_size = S}, wide, budget, kGridCores); },
             ThrowsMessage<std::exception>(HasSubstr("SDPA forward circular buffers need")));
         EXPECT_NO_THROW(check_chunks({.k_chunk_size = 32U}, wide, budget, kGridCores));
-        // main's placement never cuts, so it refuses a max_pieces above one.
-        EXPECT_THAT(
-            [&] { check_chunks({.max_pieces = 2U, .causal_pairs = true}, wide, budget, kGridCores); },
-            ThrowsMessage<std::exception>(HasSubstr("causal_pairs never cuts")));
-        EXPECT_NO_THROW(check_chunks({.causal_pairs = true}, wide, budget, kGridCores));
+        EXPECT_NO_THROW(check_chunks({.placement = SDPAForwardPlacement::Pairs}, wide, budget, kGridCores));
         // The work list numbers items in a 20-bit field: one tile-row of one head is the most items.
         SDPAForwardShape too_many = wide;
         too_many.batch = 1U;
@@ -3163,8 +3101,10 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ProgramCacheMissAndHit) {
         return run_causal_split(cfg, in);
     };
     const metal::SDPAForwardProgramConfig a{.q_chunk_size = 64U, .k_chunk_size = 128U};
-    const metal::SDPAForwardProgramConfig a_unsplit{.q_chunk_size = 64U, .k_chunk_size = 128U, .max_pieces = 1U};
-    const metal::SDPAForwardProgramConfig b{.q_chunk_size = 128U, .k_chunk_size = 256U, .max_pieces = 1U};
+    const metal::SDPAForwardProgramConfig a_unsplit{
+        .q_chunk_size = 64U, .k_chunk_size = 128U, .placement = SDPAForwardPlacement::NeverCut};
+    const metal::SDPAForwardProgramConfig b{
+        .q_chunk_size = 128U, .k_chunk_size = 256U, .placement = SDPAForwardPlacement::NeverCut};
     SDPATestConfig split_config = shape_config;
     split_config.program_config = a;
     const auto split_schedule = host_schedule(split_config);
@@ -3265,7 +3205,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ChangeProgramHash) {
     p_changed.program_config.max_pieces = 2U;
     EXPECT_NE(ttsl::hash::hash_objects_with_default_seed(base), ttsl::hash::hash_objects_with_default_seed(p_changed));
     Params pairs_changed = base;
-    pairs_changed.program_config.causal_pairs = true;
+    pairs_changed.program_config.placement = SDPAForwardPlacement::Pairs;
     EXPECT_NE(
         ttsl::hash::hash_objects_with_default_seed(base), ttsl::hash::hash_objects_with_default_seed(pairs_changed));
     Params c_changed = base;
@@ -3529,8 +3469,6 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
     const std::vector<uint32_t> cores_choices{1, 2, 3, 4, 5, 7, 8, 13, 16, 31, 32, 64, 100, 110, 120, 130};
     const std::vector<uint32_t> pieces_choices{1, 2, 3, 4, 5, 8, 16, 63};
     uint32_t cut_schedules = 0;
-    uint32_t most_mergers = 0;
-    std::string most_mergers_case;
     uint32_t cut_rated_slower_than_fewer_cores = 0;
     for (int it = 0; it < 4000; ++it) {
         const uint32_t batch = pick({1, 2, 3});
@@ -3563,11 +3501,16 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
             .Sk_chunk_t = pick(divisors(St)),
             .heads_per_item = pick(divisors(group))};
         const uint32_t cores = pick(cores_choices);
-        uint32_t max_pieces = pick(pieces_choices);
-        const bool causal_pairs = max_pieces == 1U && (rng() % 3U) == 0U;
+        // A draw of one piece is an uncut placement, a third of those main's pairs; max_pieces stays 1 for
+        // check_schedule's bound and make_schedule ignores it.
+        const uint32_t max_pieces = pick(pieces_choices);
+        const SDPAForwardPlacement placement = max_pieces > 1U      ? SDPAForwardPlacement::Pick
+                                               : (rng() % 3U) == 0U ? SDPAForwardPlacement::Pairs
+                                                                    : SDPAForwardPlacement::NeverCut;
+        const uint32_t knob_pieces = placement == SDPAForwardPlacement::Pick ? max_pieces : 0U;
         const std::string trace = fmt::format(
             "it {}: B={} Hq={} Hkv={} St={} qWt={} vWt={} mask={} gate={} lse={} Sq={} Sk={} h={} cores={} pieces={} "
-            "pairs={}",
+            "placement={}",
             it,
             batch,
             q_heads,
@@ -3583,68 +3526,60 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
             chunks.heads_per_item,
             cores,
             max_pieces,
-            causal_pairs);
+            static_cast<int>(placement));
         SCOPED_TRACE(trace);
         SDPAForwardSchedule s;
-        ASSERT_NO_THROW(s = make_schedule(shape, chunks, cores, max_pieces, causal_pairs));
+        ASSERT_NO_THROW(s = make_schedule(shape, chunks, cores, placement, max_pieces));
         ASSERT_FALSE(s.per_core.empty());
         EXPECT_LE(s.per_core.size(), cores);
         EXPECT_FALSE(s.per_core.back().empty()) << "idle trailing cores must be dropped";
         EXPECT_GT(s.predicted_us, 0.0);
         check_schedule(shape, chunks, s, max_pieces);
-        EXPECT_LE(most_mergers_on_a_core(s), kMaxMergersPerCore);
-        EXPECT_EQ(
-            schedule_signature(s), schedule_signature(make_schedule(shape, chunks, cores, max_pieces, causal_pairs)))
+        EXPECT_EQ(schedule_signature(s), schedule_signature(make_schedule(shape, chunks, cores, placement, max_pieces)))
             << "make_schedule is not deterministic";
-        if (shape.mask_type != ttml::metal::AttentionMaskType::Causal || causal_pairs) {
-            EXPECT_EQ(s.num_slots, 0U) << "only causal items without causal_pairs may be cut";
+        if (shape.mask_type != ttml::metal::AttentionMaskType::Causal || placement != SDPAForwardPlacement::Pick) {
+            EXPECT_EQ(s.num_slots, 0U) << "only causal items under Pick may be cut";
         }
         if (s.num_slots > 0U) {
             ++cut_schedules;
             // The cut schedule was kept because the model rated it faster than the same items uncut on the
-            // same core count. It may still be rated slower than the schedule make_schedule builds at
-            // max_pieces = 1, and that is not a bug: with max_pieces = 1 the uncut items run on
+            // same core count. It may still be rated slower than the schedule make_schedule builds under
+            // NeverCut, and that is not a bug: under NeverCut the uncut items run on
             // min(cores, items) cores, so the model hands each of them a larger share of the DRAM
             // bandwidth (dram_us divides by the core count) than the cut schedule's cores get. The two
             // ratings are not on the same scale, which is why make_schedule compares the cut against an
             // uncut schedule on its own core count instead of against this one. There is no assertion to
             // make: on the shapes where it happens the comparison itself is meaningless. It is counted and
             // printed instead, so a change in how often it happens shows up.
-            const SDPAForwardSchedule uncut = make_schedule(shape, chunks, cores, 1U, false);
+            const SDPAForwardSchedule uncut = make_schedule(shape, chunks, cores, SDPAForwardPlacement::NeverCut);
             if (s.predicted_us > uncut.predicted_us) {
                 ++cut_rated_slower_than_fewer_cores;
             }
-            if (most_mergers_on_a_core(s) > most_mergers) {
-                most_mergers = most_mergers_on_a_core(s);
-                most_mergers_case = trace;
-            }
         }
         // What schedule_for adds over make_schedule is the translation of a config into its arguments, so
-        // that is what is checked here: passing the config's own max_pieces and cores straight to
+        // that is what is checked here: passing the config's own placement, pieces and cores straight to
         // make_schedule reproduces the call schedule_for makes and could never disagree.
         constexpr uint32_t kGrid = 130U;
         const ttml::metal::SDPAForwardProgramConfig all_cores{
-            .max_pieces = max_pieces, .num_cores = 0U, .causal_pairs = causal_pairs};
+            .max_pieces = knob_pieces, .num_cores = 0U, .placement = placement};
         EXPECT_EQ(
             schedule_signature(schedule_for(all_cores, shape, chunks, kGrid)),
-            schedule_signature(make_schedule(shape, chunks, kGrid, max_pieces, causal_pairs)))
+            schedule_signature(make_schedule(shape, chunks, kGrid, placement, max_pieces)))
             << "num_cores 0 must mean the whole grid";
         const ttml::metal::SDPAForwardProgramConfig over_grid{
-            .max_pieces = max_pieces, .num_cores = kGrid + 7U, .causal_pairs = causal_pairs};
+            .max_pieces = knob_pieces, .num_cores = kGrid + 7U, .placement = placement};
         EXPECT_EQ(
             schedule_signature(schedule_for(over_grid, shape, chunks, kGrid)),
             schedule_signature(schedule_for(all_cores, shape, chunks, kGrid)))
             << "num_cores above the grid must cap at it";
-        if (!causal_pairs) {
-            const ttml::metal::SDPAForwardProgramConfig defaulted{.max_pieces = 0U, .num_cores = cores};
-            EXPECT_EQ(
-                schedule_signature(schedule_for(defaulted, shape, chunks, kGrid)),
-                schedule_signature(make_schedule(shape, chunks, std::min(cores, kGrid), kDefaultMaxPieces, false)))
-                << "max_pieces 0 must mean kDefaultMaxPieces";
-        }
+        const ttml::metal::SDPAForwardProgramConfig defaulted{.max_pieces = 0U, .num_cores = cores};
+        EXPECT_EQ(
+            schedule_signature(schedule_for(defaulted, shape, chunks, kGrid)),
+            schedule_signature(make_schedule(shape, chunks, std::min(cores, kGrid), SDPAForwardPlacement::Pick)))
+            << "max_pieces 0 must mean kDefaultMaxPieces";
         const ttml::metal::SDPAForwardProgramConfig paired{
-            .max_pieces = 1U, .num_cores = cores, .causal_pairs = true};
-        EXPECT_EQ(schedule_for(paired, shape, chunks, kGrid).num_slots, 0U) << "causal_pairs must never cut";
+            .num_cores = cores, .placement = SDPAForwardPlacement::Pairs};
+        EXPECT_EQ(schedule_for(paired, shape, chunks, kGrid).num_slots, 0U) << "Pairs must never cut";
         SDPAForwardChunks no_split = chunks;
         no_split.allow_split = false;
         const ttml::metal::SDPAForwardProgramConfig greedy{.max_pieces = kMaxPieces, .num_cores = cores};
@@ -3652,11 +3587,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_ScheduleFuzz) {
             << "a chunking whose partials do not fit L1 must never cut, whatever max_pieces says";
     }
     fmt::print(
-        "schedule fuzz: {} cut schedules; most mergers on a core {} ({}); cut rated slower than the fewer-core uncut "
-        "schedule {} times\n",
+        "schedule fuzz: {} cut schedules; cut rated slower than the fewer-core uncut schedule {} times\n",
         cut_schedules,
-        most_mergers,
-        most_mergers_case,
         cut_rated_slower_than_fewer_cores);
     EXPECT_GT(cut_schedules, 100U) << "the fuzz must reach the cut path";
 }
@@ -3706,9 +3638,11 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_PickFuzz) {
             .heads_per_item = (rng() % 2U) ? pick(group_divs) : 0U,
             .max_pieces = few_item_causal ? pick({0, 2, 4, 8, 63}) : pick({0, 0, 1, 2, 4, 8, 63}),
             .num_cores = few_item_causal ? 0U : pick({0, 0, 1, 3, 16, 64, 120}),
-            .causal_pairs = !few_item_causal && (rng() % 4U) == 0U};
-        if (config.causal_pairs && config.max_pieces > 1U) {
-            config.max_pieces = 1U;
+            .placement =
+                !few_item_causal && (rng() % 4U) == 0U ? SDPAForwardPlacement::Pairs : SDPAForwardPlacement::Pick};
+        if (config.max_pieces == 1U) {  // one piece is the uncut placement
+            config.max_pieces = 0U;
+            config.placement = SDPAForwardPlacement::NeverCut;
         }
         const uint32_t grid = few_item_causal ? pick({110, 120, 130}) : pick(grid_choices);
         if (config.num_cores > grid) {
@@ -3717,7 +3651,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_PickFuzz) {
         const uint64_t budget = budgets[rng() % budgets.size()];
         const std::string trace = fmt::format(
             "it {}: B={} Hq={} Hkv={} St={} qWt={} vWt={} mask={} gate={} lse={} q={} k={} h={} pieces={} cores={} "
-            "pairs={} grid={} budget={}",
+            "placement={} grid={} budget={}",
             it,
             shape.batch,
             shape.q_heads,
@@ -3733,7 +3667,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_PickFuzz) {
             config.heads_per_item,
             config.max_pieces,
             config.num_cores,
-            config.causal_pairs,
+            static_cast<int>(config.placement),
             grid,
             budget);
         SCOPED_TRACE(trace);
@@ -3808,11 +3742,7 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitEdge_OneTileEverything) 
     const ChunkKnobs knobs{32, 32, 1, 8, 0};
     SDPATestConfig split = base;
     split.program_config = knobs;
-    const auto schedule = host_schedule(split);
-    fmt::print(
-        "SplitEdge_OneTileEverything: {} slots, most mergers on a core {}\n",
-        schedule.num_slots,
-        most_mergers_on_a_core(schedule));
+    fmt::print("SplitEdge_OneTileEverything: {} slots\n", host_schedule(split).num_slots);
     run_split_vs_unsplit(base, knobs);
 }
 
@@ -4152,7 +4082,8 @@ TEST_F(SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitNoProgramCache) {
         return run_causal_split(cfg, in);
     };
     const metal::SDPAForwardProgramConfig split{.q_chunk_size = 64U, .k_chunk_size = 128U, .max_pieces = 4U};
-    const metal::SDPAForwardProgramConfig unsplit{.q_chunk_size = 64U, .k_chunk_size = 128U, .max_pieces = 1U};
+    const metal::SDPAForwardProgramConfig unsplit{
+        .q_chunk_size = 64U, .k_chunk_size = 128U, .placement = SDPAForwardPlacement::NeverCut};
     const SDPATestConfig split_config{
         .batch_size = 1U,
         .sequence_length = 1024U,
@@ -4229,8 +4160,8 @@ TEST_F(Mesh1x2SDPAForwardTest, SDPAForwardTest_ChunkKnobs_SplitOnTwoChips) {
     for (const Row& row : {
              Row{"TwoChips_pinned",
                  {.q_chunk_size = 64U, .k_chunk_size = 128U, .max_pieces = 4U},
-                 {.q_chunk_size = 64U, .k_chunk_size = 128U, .max_pieces = 1U}},
-             Row{"TwoChips_default", {}, {.max_pieces = 1U}},
+                 {.q_chunk_size = 64U, .k_chunk_size = 128U, .placement = SDPAForwardPlacement::NeverCut}},
+             Row{"TwoChips_default", {}, {.placement = SDPAForwardPlacement::NeverCut}},
          }) {
         SCOPED_TRACE(row.name);
         per_chip.program_config = row.split;

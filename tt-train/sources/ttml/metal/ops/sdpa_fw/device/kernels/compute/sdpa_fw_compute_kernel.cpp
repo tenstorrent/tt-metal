@@ -198,7 +198,7 @@ FORCE_INLINE void process_q_chunk(
     uint32_t item,
     uint32_t k_begin,
     uint32_t k_end,
-    [[maybe_unused]] uint32_t role,  // role and num_partials only matter to split units
+    [[maybe_unused]] sdpa_items::UnitRole role,  // role and num_partials only matter to split units
     [[maybe_unused]] uint32_t num_partials) {
     cb_wait_front(cb_query, q_tiles);
 
@@ -473,7 +473,7 @@ void kernel_main() {
 #endif
 
     // One call site: process_q_chunk is force-inlined and carries most of the kernel text.
-    for_each_work_unit(/* arg_idx */ 0, [](const WorkUnit& unit) {
+    for_each_work_unit(/* arg_idx */ 0, [](const WorkUnitFields& unit) {
         for (uint32_t item = unit.item; item < unit.item + unit.num_items; ++item) {
             const uint32_t first_row_tile = sdpa_items::first_row_tile_of(item, q_num_chunks, Sq_chunk_t);
             const bool whole = (unit.role == kUnitWhole);

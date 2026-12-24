@@ -15,7 +15,7 @@ namespace ttml::metal::ops::sdpa_fw::device {
 
 struct SDPAForwardProgramFactory {
     // The program alone, for callers that build their own workload (ring SDPA). It cannot own the partials
-    // scratch, so it throws when the schedule splits items; those callers pin max_pieces = 1.
+    // scratch, so it throws when the schedule splits items; those callers pin a placement that never cuts.
     static tt::tt_metal::ProgramDescriptor create_descriptor(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,

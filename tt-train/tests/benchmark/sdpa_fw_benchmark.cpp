@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // SDPA forward on the consumer shapes: the program factory's pick against the same pick never cut
-// (max_pieces = 1, longest first or main's pairs where the pairs apply), plus any config given on the
+// (placement NeverCut, longest first or main's pairs where the pairs apply), plus any config given on the
 // command line. Prints host microseconds per launch (the timed loop sits between two device syncs), the
 // cost model's rating, the speedup over the uncut row, the DRAM the first launch allocates (outputs,
 // logsumexp and, for a schedule that cuts, the split units' scratch) and the schedule's sender / merger
@@ -11,7 +11,7 @@
 // default to compare.
 //
 // Usage: sdpa_fw_benchmark [scenario-name-substring] [shape=B,Hq,Hkv,S,D[,causal|none|arbitrary[,gate]] ...]
-//        [q_chunk_size,k_chunk_size,heads_per_item[,max_pieces[,num_cores]] ...]
+//        [q_chunk_size,k_chunk_size,heads_per_item[,max_pieces[,num_cores]] ...]  (max_pieces 1 = NeverCut)
 //        Every scenario measures the two rows of kDefaultRows, then the configs given on the command line.
 // Env:   TTML_SDPA_BENCH_WARMUP (default 2), TTML_SDPA_BENCH_MEASURE (default 10)
 
@@ -114,7 +114,7 @@ std::string reason_of(const std::exception& e) {
 // speedup and output are measured against. The gap between the two is what the senders and mergers add.
 const std::vector<std::pair<const char*, ttml::metal::SDPAForwardProgramConfig>> kDefaultRows = {
     {"pick", {}},
-    {"pick, never cut", {.max_pieces = 1U}},
+    {"pick, never cut", {.placement = ttml::metal::SDPAForwardPlacement::NeverCut}},
 };
 
 struct Row {
@@ -237,7 +237,7 @@ void run_scenario(
             cfg.heads_per_item,
             cfg.max_pieces,
             cfg.num_cores,
-            cfg.causal_pairs ? " pairs" : "");
+            cfg.placement == metal::SDPAForwardPlacement::NeverCut ? " never cut" : "");
         try {
             rows.push_back(measure(label, cfg));
         } catch (const std::exception& e) {
@@ -364,6 +364,10 @@ int main(int argc, char** argv) {
                 &cfg.heads_per_item,
                 &cfg.max_pieces,
                 &cfg.num_cores) >= 3) {
+            if (cfg.max_pieces == 1U) {
+                cfg.max_pieces = 0U;
+                cfg.placement = ttml::metal::SDPAForwardPlacement::NeverCut;
+            }
             extra_configs.push_back(cfg);
         } else {
             filter = argv[i];

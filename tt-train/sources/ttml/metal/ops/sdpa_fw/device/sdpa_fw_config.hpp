@@ -127,22 +127,16 @@ uint64_t l1_bytes(const SDPAForwardCbTiles& tiles);
 // of units: a run of whole items, or one K/V step range of one item that is sent to / merged on a core.
 using UnitRole = sdpa_items::UnitRole;
 
-struct WorkUnit {
-    uint32_t item = 0;
-    UnitRole role = UnitRole::Whole;
-    uint32_t num_items = 1;   // Whole: run length
-    uint32_t step_begin = 0;  // Sender / Merger
-    uint32_t step_end = 0;
-    uint32_t num_partials = 0;  // Merger
-    uint32_t sem_idx = 0;       // Merger: semaphore on its core the senders bump
-    uint32_t slot = 0;          // Sender: scratch slot; Merger: first of its partials' slots
-    uint32_t merger_core = 0;   // Sender: logical core index of its merger
+// The unit's words as the kernels decode them, plus a sender's merger as a logical core index; merger_x/y
+// stay 0 here and are filled from merger_core when the words are encoded.
+struct WorkUnit : sdpa_items::WorkUnitFields {
+    uint32_t merger_core = 0;
 };
 using CoreUnits = std::vector<WorkUnit>;
 constexpr uint32_t kWordsPerUnit = 3U;
 
-// Runtime-arg words of one unit (layout in metal/common/sdpa_item_math.hpp); merger_noc_x/y = the merger core's NoC
-// coordinates (senders only). Throws when a field does not fit its width.
+// Runtime-arg words of one unit (layout in metal/common/sdpa_item_math.hpp) with merger_x/y = merger_noc_x/y,
+// the merger core's NoC coordinates (senders only). Throws when a field does not fit its width.
 void append_unit_words(
     std::vector<uint32_t>& words, const WorkUnit& unit, uint32_t merger_noc_x, uint32_t merger_noc_y);
 
@@ -151,7 +145,6 @@ uint32_t num_work_items(const SDPAForwardShape& shape, const SDPAForwardChunks& 
 uint32_t num_kv_steps(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks, uint32_t item);
 
 constexpr uint32_t kMaxPieces = sdpa_items::unit_field_max(sdpa_items::kUnitPartialsBits);  // 63
-constexpr uint32_t kMaxMergersPerCore = sdpa_items::kMaxMergersPerCore;
 constexpr uint32_t kDefaultMaxPieces = 4U;
 
 uint32_t partial_tiles_per_row(const SDPAForwardShape& shape);  // a sender's row: max, sum, output tiles
@@ -162,31 +155,31 @@ struct SDPAForwardSchedule {
     double predicted_us = 0.0;  // the cost model's makespan: the busiest core's units, merges after their partials
 };
 
-// Work for num_cores cores. Causal: items heavier than a core's fair share are cut into up to
-// max_pieces step ranges (senders + one merger), then all pieces go longest first to the least loaded
-// core; every core runs its senders first, then its whole items, then its mergers, so a merger never
-// waits for a piece behind another merger. The cut schedule is kept only when the cost model predicts it
+// Work for num_cores cores. Causal under Pick: items heavier than a core's fair share are cut into up to
+// max_pieces (2 to kMaxPieces) step ranges (senders + one merger), then all pieces go longest first to the
+// least loaded core, at most one merger per core; every core runs its senders first, then its whole items,
+// then its merger. The cut schedule is kept only when the cost model predicts it
 // faster than the same items uncut (with items at one to two per core the mergers land on cores the whole
 // items already fill, and cutting loses). At D >= 256 the uncut schedule is main's heavy/light pairs
 // instead of longest first, where they apply (kPairsFromQkTiles). Everything else: contiguous blocks.
 // When the lists would not fit the runtime args, tries one piece per item, then heavy/light chunk pairs,
-// then contiguous blocks.
-// causal_pairs skips longest first: causal items go straight to the heavy/light chunk pairs (main's
-// placement), or to contiguous blocks when the pairs do not apply; max_pieces is then 1.
+// then contiguous blocks. NeverCut builds the uncut schedule only. Pairs skips longest first: causal items
+// go straight to the heavy/light chunk pairs (main's placement), or to contiguous blocks when the pairs do
+// not apply. max_pieces counts under Pick only.
 SDPAForwardSchedule make_schedule(
     const SDPAForwardShape& shape,
     const SDPAForwardChunks& chunks,
     uint32_t num_cores,
-    uint32_t max_pieces,
-    bool causal_pairs = false);
+    SDPAForwardPlacement placement = SDPAForwardPlacement::Pick,
+    uint32_t max_pieces = kDefaultMaxPieces);
 
-// 1 with causal_pairs, else the knob (0 = kDefaultMaxPieces).
+// The pieces a causal item may be cut into: the knob (0 = kDefaultMaxPieces) under Pick, else 1.
 uint32_t effective_max_pieces(const SDPAForwardProgramConfig& config);
 bool may_split(const SDPAForwardProgramConfig& config, const SDPAForwardShape& shape);
 uint32_t effective_num_cores(const SDPAForwardProgramConfig& config, uint32_t grid_cores);
 
 // make_schedule for config on a grid of grid_cores, on all of the config's cores (the idle ones are dropped);
-// one piece when chunks.allow_split is false. What the program factory builds; the tests and the benchmark
+// Pick runs as NeverCut when chunks.allow_split is false. What the program factory builds; the tests and the benchmark
 // reproduce it.
 SDPAForwardSchedule schedule_for(
     const SDPAForwardProgramConfig& config,

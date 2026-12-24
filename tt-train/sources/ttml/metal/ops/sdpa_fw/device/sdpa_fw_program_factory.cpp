@@ -237,7 +237,7 @@ tt::tt_metal::ProgramDescriptor describe_program(
         partial_tiles_per_row(shape));
 
     // Split units: the partials travel through DRAM scratch, one slot per sender, fp32, and the merger
-    // waits on one of its core's semaphores until every sender has bumped it. The cached workload owns the
+    // waits on its core's merger semaphore until every sender has bumped it. The cached workload owns the
     // scratch, num_slots * rows * (vWt + 2) fp32 tiles with at most one slot per core; a schedule that cuts
     // nothing owns none.
     if (split_units) {
@@ -256,14 +256,11 @@ tt::tt_metal::ProgramDescriptor describe_program(
                         tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM))),
             device);
     }
-    // The mergers' semaphores, one per merger a core may hold, ids 0..kMaxMergersPerCore-1; the kernels take
-    // their ids at fixed compile-arg positions, so a program without split units passes zeros there.
-    std::vector<uint32_t> semaphore_ids(kMaxMergersPerCore, 0U);
+    // The merger semaphore, one per core (a core holds at most one merger). The reader and the writer take its
+    // id at a fixed compile-arg position, which a program without split units fills with an unused 0.
+    constexpr uint32_t merger_semaphore_id = 0U;
     if (split_units) {
-        for (uint32_t i = 0; i < kMaxMergersPerCore; ++i) {
-            desc.semaphores.push_back(make_semaphore_descriptor(i, all_cores));
-            semaphore_ids[i] = i;
-        }
+        desc.semaphores.push_back(make_semaphore_descriptor(merger_semaphore_id, all_cores));
     }
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -353,17 +350,17 @@ tt::tt_metal::ProgramDescriptor describe_program(
 
     // Reader compile-time arguments
     std::vector<uint32_t> reader_compile_args = {
-        shape.qWt,        // num tile in inner dim in query/key (d_qk/TILE_W)
-        shape.vWt,        // num tile in inner dim in value (d_v/TILE_W)
-        shape.St,         // num tile in query seq len dim (Sq/TILE_H)
-        shape.q_heads,    // number of heads in query
-        heads_per_group,  // number of heads per group
-        Sk_chunk_t,       // K/V tiles per inner-loop step
-        Sq_chunk_t,       // query tile-rows per Q chunk
-        heads_per_item,   // Q heads stacked in one item
-        shape.Kt,         // num tile in key/value seq len dim (Sk/TILE_H)
+        shape.qWt,            // num tile in inner dim in query/key (d_qk/TILE_W)
+        shape.vWt,            // num tile in inner dim in value (d_v/TILE_W)
+        shape.St,             // num tile in query seq len dim (Sq/TILE_H)
+        shape.q_heads,        // number of heads in query
+        heads_per_group,      // number of heads per group
+        Sk_chunk_t,           // K/V tiles per inner-loop step
+        Sq_chunk_t,           // query tile-rows per Q chunk
+        heads_per_item,       // Q heads stacked in one item
+        shape.Kt,             // num tile in key/value seq len dim (Sk/TILE_H)
+        merger_semaphore_id,  // split units: a merger waits on it
     };
-    reader_compile_args.insert(reader_compile_args.end(), semaphore_ids.begin(), semaphore_ids.end());
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(key_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(value_buffer).append_to(reader_compile_args);
@@ -376,13 +373,13 @@ tt::tt_metal::ProgramDescriptor describe_program(
         all_cores, /* reader_compile_args */ reader_compile_args, defines, kReaderKernelPath));
 
     std::vector<uint32_t> writer_compile_args = {
-        shape.vWt,       // num tile in inner dim in output/value (d_v/TILE_W)
-        shape.St,        // num tile in query seq len dim (Sq/TILE_H)
-        shape.q_heads,   // number of heads in query
-        Sq_chunk_t,      // query tile-rows per Q chunk
-        heads_per_item,  // Q heads stacked in one item
+        shape.vWt,            // num tile in inner dim in output/value (d_v/TILE_W)
+        shape.St,             // num tile in query seq len dim (Sq/TILE_H)
+        shape.q_heads,        // number of heads in query
+        Sq_chunk_t,           // query tile-rows per Q chunk
+        heads_per_item,       // Q heads stacked in one item
+        merger_semaphore_id,  // split units: a sender bumps it on its merger's core
     };
-    writer_compile_args.insert(writer_compile_args.end(), semaphore_ids.begin(), semaphore_ids.end());
     tt::tt_metal::TensorAccessorArgs(output_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(intermediates_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(scratch_buffer).append_to(writer_compile_args);
@@ -465,7 +462,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     auto desc = describe_program(args, tensor_args, output, scratch);
     TT_FATAL(
         !scratch.has_value(),
-        "sdpa_fw: create_descriptor cannot own the partials scratch of a split schedule; pin max_pieces = 1 or "
+        "sdpa_fw: create_descriptor cannot own the partials scratch of a split schedule; pin placement NeverCut or "
         "build the op through create_workload_descriptor");
     return desc;
 }

@@ -44,7 +44,7 @@ CoreUnits whole_units_of(const ttml::metal::CoreItemRuns& runs) {
     CoreUnits units;
     units.reserve(runs.size());
     for (const ttml::metal::ItemRun& run : runs) {
-        units.push_back(WorkUnit{.item = run.first_item, .role = UnitRole::Whole, .num_items = run.num_items});
+        units.push_back(WorkUnit{{.item = run.first_item, .role = UnitRole::Whole, .num_items = run.num_items}});
     }
     return units;
 }
@@ -244,21 +244,13 @@ void append_unit_words(
     using namespace sdpa_items;
     TT_FATAL(
         unit.item <= unit_field_max(kUnitItemBits) && unit.num_partials <= unit_field_max(kUnitPartialsBits) &&
-            unit.sem_idx < kMaxMergersPerCore && unit.step_end <= unit_field_max(kUnitStepBits) &&
-            unit.slot <= unit_field_max(kUnitSlotBits) && merger_noc_x <= unit_field_max(kUnitNocBits) &&
-            merger_noc_y <= unit_field_max(kUnitNocBits),
+            unit.step_end <= unit_field_max(kUnitStepBits) && unit.slot <= unit_field_max(kUnitSlotBits) &&
+            merger_noc_x <= unit_field_max(kUnitNocBits) && merger_noc_y <= unit_field_max(kUnitNocBits),
         "work unit does not fit its words");
-    const UnitWords w = encode_unit(WorkUnitFields{
-        .item = unit.item,
-        .role = static_cast<uint32_t>(unit.role),
-        .num_items = unit.num_items,
-        .step_begin = unit.step_begin,
-        .step_end = unit.step_end,
-        .num_partials = unit.num_partials,
-        .sem_idx = unit.sem_idx,
-        .slot = unit.slot,
-        .merger_x = merger_noc_x,
-        .merger_y = merger_noc_y});
+    WorkUnitFields fields = unit;
+    fields.merger_x = merger_noc_x;
+    fields.merger_y = merger_noc_y;
+    const UnitWords w = encode_unit(fields);
     words.push_back(w.w0);
     words.push_back(w.w1);
     words.push_back(w.w2);
@@ -269,7 +261,7 @@ uint32_t partial_tiles_per_row(const SDPAForwardShape& shape) {
 }
 
 uint32_t effective_max_pieces(const SDPAForwardProgramConfig& config) {
-    if (config.causal_pairs) {
+    if (config.placement != SDPAForwardPlacement::Pick) {
         return 1U;
     }
     return config.max_pieces == 0U ? kDefaultMaxPieces : config.max_pieces;
@@ -373,7 +365,7 @@ SDPAForwardSchedule schedule_pieces(
         const uint32_t merger_begin = n > 1U ? std::min(steps - steps / n, below_band) : 0U;
         const uint32_t senders = n > 1U ? std::min(n - 1U, merger_begin / kMinStepsPerPiece) : 0U;
         if (senders == 0U) {
-            pieces.push_back({WorkUnit{.item = item, .role = UnitRole::Whole, .num_items = 1U}, cost});
+            pieces.push_back({WorkUnit{{.item = item, .role = UnitRole::Whole, .num_items = 1U}}, cost});
             continue;
         }
         n = senders + 1U;
@@ -384,9 +376,12 @@ SDPAForwardSchedule schedule_pieces(
         for (uint32_t k = 0; k < n; ++k) {
             const bool is_merger = k + 1U == n;
             const uint32_t end = is_merger ? steps : begin + base + (k < extra ? 1U : 0U);
-            WorkUnit unit{.item = item, .step_begin = begin, .step_end = end};
-            unit.role = is_merger ? UnitRole::Merger : UnitRole::Sender;
-            unit.num_partials = is_merger ? n - 1U : 0U;
+            const WorkUnit unit{
+                {.item = item,
+                 .role = is_merger ? UnitRole::Merger : UnitRole::Sender,
+                 .step_begin = begin,
+                 .step_end = end,
+                 .num_partials = is_merger ? n - 1U : 0U}};
             pieces.push_back({unit, unit_us(shape, chunks, unit, step, fixed, num_cores)});
             begin = end;
         }
@@ -394,7 +389,7 @@ SDPAForwardSchedule schedule_pieces(
 
     // Longest first, in two passes. Senders and whole items go to the least loaded core. Then each merger
     // goes where it ends earliest given its own steps, when its senders' partials are ready and the core's
-    // load, at most kMaxMergersPerCore per core (one semaphore each). The kernels run a core's senders
+    // load, at most one per core (its core's one merger semaphore). The kernels run a core's senders
     // first, in this assignment order, which is what fixes when each partial is ready; then the whole items;
     // then the mergers, in their assignment order. So the placement sees the loads the kernels will see.
     const double merge = merge_us(shape, chunks, num_cores);
@@ -424,7 +419,7 @@ SDPAForwardSchedule schedule_pieces(
             finish[p] = sender_load[best];
         }
     }
-    std::vector<uint32_t> mergers(num_cores, 0U);
+    std::vector<bool> has_merger(num_cores, false);
     std::vector<uint32_t> cut_of_piece(pieces.size(), 0U);
     for (uint32_t c = 0; c < cuts.size(); ++c) {
         for (uint32_t k = 0; k < cuts[c].n; ++k) {
@@ -445,7 +440,7 @@ SDPAForwardSchedule schedule_pieces(
         uint32_t best = num_cores;
         double best_end = 0.0;
         for (uint32_t core = 0; core < num_cores; ++core) {
-            if (mergers[core] >= kMaxMergersPerCore) {
+            if (has_merger[core]) {
                 continue;
             }
             const double end = std::max(loads[core] + own, ready) + piece.unit.num_partials * merge;
@@ -454,24 +449,22 @@ SDPAForwardSchedule schedule_pieces(
                 best_end = end;
             }
         }
-        TT_FATAL(best < num_cores, "sdpa schedule: no core can take another merger");
+        // Every cut item is heavier than a core's fair share, so there are fewer cuts than cores.
+        TT_FATAL(best < num_cores, "sdpa schedule: every core already holds a merger");
         piece.core = best;
         seq[p] = next_seq++;
         loads[best] = best_end;
-        ++mergers[best];
+        has_merger[best] = true;
     }
 
-    // Scratch slots (consecutive per item) and semaphores (per merger on its core).
+    // Scratch slots, consecutive per item.
     SDPAForwardSchedule schedule;
-    std::vector<uint32_t> sem_on_core(num_cores, 0U);
     for (const Cut& cut : cuts) {
         Piece& merger = pieces[cut.first_piece + cut.n - 1U];
         merger.unit.slot = schedule.num_slots;
-        merger.unit.sem_idx = sem_on_core[merger.core]++;
         for (uint32_t k = 0; k + 1U < cut.n; ++k) {
             Piece& sender = pieces[cut.first_piece + k];
             sender.unit.slot = schedule.num_slots + k;
-            sender.unit.sem_idx = merger.unit.sem_idx;
             sender.unit.merger_core = merger.core;
         }
         schedule.num_slots += cut.n - 1U;
@@ -564,18 +557,23 @@ SDPAForwardSchedule make_schedule(
     const SDPAForwardShape& shape,
     const SDPAForwardChunks& chunks,
     uint32_t num_cores,
-    uint32_t max_pieces,
-    bool causal_pairs) {
+    SDPAForwardPlacement placement,
+    uint32_t max_pieces) {
     const uint32_t total_items = num_work_items(shape, chunks);
     TT_FATAL(num_cores > 0, "make_schedule: num_cores must be > 0");
-    TT_FATAL(!causal_pairs || max_pieces == 1U, "make_schedule: causal_pairs never cuts, max_pieces must be 1");
+    TT_FATAL(
+        placement != SDPAForwardPlacement::Pick || (max_pieces >= 2U && max_pieces <= kMaxPieces),
+        "make_schedule: Pick cuts into 2 to {} pieces, not {}",
+        kMaxPieces,
+        max_pieces);
+    const bool cut = placement == SDPAForwardPlacement::Pick;
     SDPAForwardSchedule schedule;
-    if (shape.mask_type == AttentionMaskType::Causal && !causal_pairs) {
+    if (shape.mask_type == AttentionMaskType::Causal && placement != SDPAForwardPlacement::Pairs) {
         // The cut schedule is kept only when the model rates it faster than the items uncut: the cut test
         // alone (an item heavier than the fair share) says nothing about where the mergers land. Both are
         // modelled on the same core count, which is how the model's DRAM share was calibrated; uncut items
         // can not keep more cores busy than there are items, and the idle cores are dropped below.
-        const uint32_t uncut_cores = max_pieces > 1U ? num_cores : std::min(num_cores, total_items);
+        const uint32_t uncut_cores = cut ? num_cores : std::min(num_cores, total_items);
         schedule = schedule_pieces(shape, chunks, uncut_cores, 1U);
         if (shape.qWt >= kPairsFromQkTiles) {
             std::vector<CoreUnits> pairs = paired_units(shape, chunks, num_cores);
@@ -584,12 +582,12 @@ SDPAForwardSchedule make_schedule(
                 schedule = SDPAForwardSchedule{.per_core = std::move(pairs), .predicted_us = pairs_us};
             }
         }
-        if (max_pieces > 1U) {
-            SDPAForwardSchedule cut = schedule_pieces(shape, chunks, num_cores, max_pieces);
+        if (cut) {
+            SDPAForwardSchedule pieces = schedule_pieces(shape, chunks, num_cores, max_pieces);
             // A cut run that finds nothing to cut is longest first again; it must not displace the pairs.
-            if (!cut.per_core.empty() && cut.num_slots > 0U &&
-                (schedule.per_core.empty() || cut.predicted_us < schedule.predicted_us)) {
-                schedule = std::move(cut);
+            if (!pieces.per_core.empty() && pieces.num_slots > 0U &&
+                (schedule.per_core.empty() || pieces.predicted_us < schedule.predicted_us)) {
+                schedule = std::move(pieces);
             }
         }
     }
@@ -622,12 +620,11 @@ SDPAForwardSchedule schedule_for(
     uint32_t grid_cores) {
     // All of the config's cores, even when the items (or their pieces) can not fill them: make_schedule drops
     // the idle trailing cores, and rating every chunking on one core count is what lets the pick compare them.
+    const SDPAForwardPlacement placement = config.placement == SDPAForwardPlacement::Pick && !chunks.allow_split
+                                               ? SDPAForwardPlacement::NeverCut
+                                               : config.placement;
     return make_schedule(
-        shape,
-        chunks,
-        effective_num_cores(config, grid_cores),
-        chunks.allow_split ? effective_max_pieces(config) : 1U,
-        config.causal_pairs);
+        shape, chunks, effective_num_cores(config, grid_cores), placement, effective_max_pieces(config));
 }
 
 namespace {
@@ -671,7 +668,7 @@ void check_l1(
 
 }  // namespace
 
-// Split units (and their CBs) only exist for causal masks with max_pieces > 1.
+// Split units (and their CBs) only exist for causal masks under Pick.
 bool may_split(const SDPAForwardProgramConfig& config, const SDPAForwardShape& shape) {
     return shape.mask_type == AttentionMaskType::Causal && effective_max_pieces(config) > 1U;
 }
@@ -681,11 +678,12 @@ void check_chunks(
     const SDPAForwardShape& shape,
     uint64_t l1_budget_bytes,
     uint32_t grid_cores) {
-    TT_FATAL(config.max_pieces <= kMaxPieces, "max_pieces ({}) must be at most {}", config.max_pieces, kMaxPieces);
     TT_FATAL(
-        !config.causal_pairs || config.max_pieces <= 1U,
-        "causal_pairs never cuts the items: max_pieces ({}) must be 0 or 1",
-        config.max_pieces);
+        config.max_pieces != 1U && config.max_pieces <= kMaxPieces,
+        "max_pieces ({}) must be 0 (= {}) or 2 to {}; placement NeverCut is the pick without cuts",
+        config.max_pieces,
+        kDefaultMaxPieces,
+        kMaxPieces);
     TT_FATAL(
         config.num_cores <= grid_cores,
         "num_cores ({}) must be at most the compute grid ({})",

@@ -14,7 +14,7 @@
 // How the SDPA programs (forward and backward) share their work units out to cores. A unit is a work
 // item (forward: one Q chunk of a head stack, sdpa_item_math.hpp) or a causal light/heavy pair (backward:
 // one row pair). Each core gets runs of consecutive units, and every split below is shared; only when to
-// pair is the op's own. The forward pairs an uncut causal schedule at wide heads, or always with causal_pairs
+// pair is the op's own. The forward pairs an uncut causal schedule at wide heads, or always with placement Pairs
 // (ring SDPA), when the pairs cover the cores (make_schedule in sdpa_fw_config.cpp); the backward pairs
 // whenever there are more rows than cores, on min(cores, pairs) cores (its program factories). The forward's scheduler
 // carries richer units (sender / merger step ranges), so it wraps these runs as whole units

@@ -35,8 +35,7 @@ SDPAForwardProgramConfig ring_chunking(uint32_t seq_len) {
         .q_chunk_size = tt::constants::TILE_HEIGHT,
         .k_chunk_size = Sk_chunk_t * tt::constants::TILE_HEIGHT,
         .heads_per_item = 1U,
-        .max_pieces = 1U,
-        .causal_pairs = true};
+        .placement = SDPAForwardPlacement::Pairs};
 }
 
 namespace {

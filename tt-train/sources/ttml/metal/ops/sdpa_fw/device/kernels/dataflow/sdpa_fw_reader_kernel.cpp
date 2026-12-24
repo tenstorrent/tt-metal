@@ -43,13 +43,13 @@ void kernel_main() {
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(6);       // query tile-rows per Q chunk
     constexpr uint32_t heads_per_item = get_compile_time_arg_val(7);   // Q heads stacked in one item
     constexpr uint32_t Kt = get_compile_time_arg_val(8);               // (key/value S / TILE_H); equals Ht when causal
-    // 9..12: the four semaphore ids a merger waits on (sem_idx picks one)
+    [[maybe_unused]] constexpr uint32_t merger_sem_id = get_compile_time_arg_val(9);  // a merger waits on it
     constexpr uint32_t q_num_chunks = Ht / Sq_chunk_t;
     constexpr uint32_t rows = Sq_chunk_t * heads_per_item;
     constexpr uint32_t k_tiles = Sk_chunk_t * qWt;                             // K tiles of one step
     constexpr uint32_t v_tiles = Sk_chunk_t * vWt;                             // V tiles of one step
     [[maybe_unused]] constexpr uint32_t mask_tiles = Sq_chunk_t * Sk_chunk_t;  // arbitrary mask tiles of one step
-    constexpr auto query_args = TensorAccessorArgs<13>();
+    constexpr auto query_args = TensorAccessorArgs<10>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto mask_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
@@ -151,7 +151,7 @@ void kernel_main() {
 #endif
     };
 
-    for_each_work_unit(work_list_arg_idx, [&](const WorkUnit& unit) {
+    for_each_work_unit(work_list_arg_idx, [&](const WorkUnitFields& unit) {
         if (unit.role == kUnitWhole) {
             for (uint32_t item = unit.item; item < unit.item + unit.num_items; ++item) {
                 const uint32_t first_row_tile = sdpa_items::first_row_tile_of(item, q_num_chunks, Sq_chunk_t);
@@ -165,8 +165,8 @@ void kernel_main() {
         if (unit.role == kUnitMerger) {
             read_gate(unit.item);  // only needed by finalize, so it goes out before the wait
             // The senders bump this core's semaphore once each after their partial landed in scratch.
-            volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-                work_unit_semaphore_addr</* first_sem_arg */ 9>(unit.sem_idx));
+            volatile tt_l1_ptr uint32_t* sem =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(merger_sem_id));
             noc_semaphore_wait_min(sem, unit.num_partials);
             noc_semaphore_set(sem, 0);
             // Partial rows come in kPartialRowsPerBatch at a time, one barrier each; cb_partial_in holds

@@ -28,13 +28,13 @@ void kernel_main() {
     constexpr uint32_t q_heads = get_compile_time_arg_val(2);         // num of heads in query
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(3);      // query tile-rows per Q chunk
     constexpr uint32_t heads_per_item = get_compile_time_arg_val(4);  // Q heads stacked in one item
-    // 5..8: the four semaphore ids (a sender bumps its merger's)
+    [[maybe_unused]] constexpr uint32_t merger_sem_id = get_compile_time_arg_val(5);  // a sender bumps its merger's
     constexpr uint32_t q_num_chunks = Ht / Sq_chunk_t;
     constexpr uint32_t rows = Sq_chunk_t * heads_per_item;  // tile-rows of one item
 
     const uint32_t tile_bytes = get_tile_size(cb_output);
 
-    constexpr auto output_args = TensorAccessorArgs<9>();
+    constexpr auto output_args = TensorAccessorArgs<6>();
     const auto output_addr_generator = TensorAccessor(output_args, output_addr);
 
     [[maybe_unused]] constexpr auto intermediates_args =
@@ -113,11 +113,11 @@ void kernel_main() {
 #endif
     };
 
-    for_each_work_unit(work_list_arg_idx, [&](const WorkUnit& unit) {
+    for_each_work_unit(work_list_arg_idx, [&](const WorkUnitFields& unit) {
 #ifdef SPLIT_UNITS
         if (unit.role == kUnitSender) {
             // The partial state goes to its scratch slot; once it has landed, the merger's semaphore is bumped.
-            const uint32_t merger_sem = work_unit_semaphore_addr</* first_sem_arg */ 5>(unit.sem_idx);
+            const uint32_t merger_sem = get_semaphore(merger_sem_id);
             for (uint32_t r = 0; r < rows; r += kPartialRowsPerBatch) {
                 write_tiles_by_row(
                     cb_partial_out,
