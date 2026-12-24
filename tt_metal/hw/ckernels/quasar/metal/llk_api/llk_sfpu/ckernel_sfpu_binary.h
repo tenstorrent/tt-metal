@@ -363,13 +363,15 @@ inline void calculate_sfpu_binary_div(
  * @tparam APPROXIMATION_MODE: forwarded to the op-specific init
  * @tparam BINOP: selects which op's init to run
  */
-template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP>
+template <[[maybe_unused]] bool APPROXIMATION_MODE, BinaryOp BINOP, bool is_fp32_dest_acc_en = true>
 inline void sfpu_binary_init() {
     if constexpr (BINOP == BinaryOp::DIV) {
         // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so the Newton constant is
         // needed in every mode, not just the non-approximate one.
         _init_reciprocal_</*APPROXIMATION_MODE=*/false>();
     } else if constexpr (BINOP == BinaryOp::XLOGY) {
+        // Quasar's XLOGY body always runs the fp32 log polynomial, so keep its constants fp32
+        // regardless of Dest mode; the template arg exists only so the shared 3-arg call compiles.
         log_init<APPROXIMATION_MODE, false /*FAST_APPROX*/, true /*is_fp32_dest_acc_en*/>();
     }
 }
