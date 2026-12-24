@@ -196,6 +196,26 @@ def test_nc_reduction_into_output_with_the_padded_height(device, op, padded_chan
     assert_equal(ttnn.to_torch(plain_output), ttnn.to_torch(output))
 
 
+@pytest.mark.parametrize("input_padded_shape", [None, [2, 2, 64, 96]], ids=["plain_input", "padded_input"])
+def test_fast_reduce_nc_into_output_with_more_padding_than_the_input(device, input_padded_shape):
+    torch.manual_seed(0)
+    x = torch.randn([2, 2, 64, 64]).bfloat16()
+    tensor = _plain(device, x) if input_padded_shape is None else _padded(device, x, input_padded_shape)
+    output = _padded_output(device, [2, 1, 64, 64], [2, 1, 96, 96], ttnn.bfloat16)
+    ttnn.experimental.fast_reduce_nc(tensor, dims=[1], output=output)
+    expected = ttnn.experimental.fast_reduce_nc(_plain(device, x), dims=[1])
+    assert_equal(ttnn.to_torch(expected), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("op", ["cumsum", "cumprod"])
+def test_accumulation_into_output_with_whole_padding_tiles(device, op):
+    torch.manual_seed(0)
+    x = torch.randn([1, 1, 64, 96]).bfloat16()
+    output = _padded_output(device, [1, 1, 64, 96], [1, 1, 64, 128], ttnn.bfloat16)
+    getattr(ttnn, op)(_padded(device, x, [1, 1, 96, 96]), dim=-1, out=output)
+    assert_equal(ttnn.to_torch(getattr(ttnn, op)(_plain(device, x), dim=-1)), ttnn.to_torch(output))
+
+
 def test_topk_rejects_a_signal_before_the_copy_into_padded_indices(device, expect_error):
     x = _plain(device, torch.randn([1, 1, 32, 64]).bfloat16())
     outputs = (
