@@ -46,11 +46,11 @@ Op tile space: `(row: tensor_row_tiles = R/32, col: tensor_col_tiles = W/32)`. L
 | Axis | Character (+ reason) | Extent knob | Phase 0 value | Knob source | Core-assignment | Later unlock |
 |------|---------------------|-------------|---------------|-------------|-----------------|--------------|
 | row (tile-rows / tokens) | independent — each token row normalizes alone | `block_rows` | core's whole share `ceil(Ht / num_row_groups)` (2 for 640) | host `_choose_split()` → RT arg | row-group `g` = core_linear // num_col_blocks | knob-turn (sub-blocking a core's rows into several combine rounds = scheme change, see regimes) |
-| col (hidden) | dependent — sum of squares reduces over it; also reuse-shared for gamma (gamma does not vary along row) | `block_cols` | `ceil(Wt / num_col_blocks)` (16 for 5632 on 11 cols) | host `_choose_split()` → RT arg | col-block `j` = core_linear % num_col_blocks; cross-core combine inside each row-group | knob-turn |
+| col (hidden) | dependent — sum of squares reduces over it; also reuse-shared for gamma (gamma does not vary along row) | `block_cols` | `ceil(Wt / num_col_blocks)` (30 for 5632, n=6) | host `_choose_split()` → RT arg | col-block `j` = core_linear % num_col_blocks; cross-core combine inside each row-group | knob-turn |
 
 The block of a core = `block_rows x block_cols` tiles, held resident in L1 for one pipeline pass (one combine round). Phase 0: one block per core.
 
-Split selection (host, `_choose_split`): for every `num_col_blocks` candidate n in `1..min(Wt, num_cores)`: `block_cols = ceil(Wt/n)`, `n' = ceil(Wt/block_cols)`, `num_row_groups_max = num_cores // n'`, `block_rows = ceil(Ht / min(Ht, num_row_groups_max))`, `num_row_groups = ceil(Ht/block_rows)`. Pick the minimum `block_rows*block_cols` (busiest-core tiles), tie-break smaller `n'` (smaller combine fan-in). Grid = `device.compute_with_storage_grid_size()`; cores enumerated row-major so for 640x5632 on 11x10 each row-group is one physical grid row.
+Split selection (host, `_choose_split`): for every `num_col_blocks` candidate n in `1..min(Wt, num_cores)`: `block_cols = ceil(Wt/n)`, `n' = ceil(Wt/block_cols)`, `num_row_groups_max = num_cores // n'`, `block_rows = ceil(Ht / min(Ht, num_row_groups_max))`, `num_row_groups = ceil(Ht/block_rows)`. Pick the minimum `block_rows*block_cols + block_rows*n'` (busiest core's x+out tiles plus its exchange tiles), tie-break smaller `n'`. Grid = `device.compute_with_storage_grid_size()`; cores enumerated row-major. Measured board (Blackhole 12x10): 640x5632 → 20 row-groups x 6 col-blocks, block 1x30, 120 cores; 1280x5632 → 40x3, block 1x59.
 
 ### Buffer-depth knobs
 
@@ -181,3 +181,11 @@ Helpers considered and rejected for the exchange: `ttnn.Mcast` / `McastArgs` (ke
 | tf32 truncation of fp32 partials in TileSum add (Fast) and of xg/rstd in the last FPU mul | srcA/srcB are 19-bit | relative error ~5e-4 on rstd and xg, below the single bf16 rounding of out (2^-9); precision test checks |
 | Bank alignment: every core starts on the same DRAM bank | `block_cols*j` and `Wt*rows` are multiples of 8 | reader/writer start each row at column `core_linear % block_cols` and wrap |
 | gamma partial fetch | only row 0 of faces 0/1 is valid in cb_gamma | only used as ROW-broadcast srcB |
+
+## Perf baseline (Phase 0)
+
+| Case | Measured device ns | SOL ns | Gap |
+|------|--------------------|--------|-----|
+| 640x5632 bf16, HiFi4, fp32 acc (perf_focus) | 43,183 (120 cores, 1350 MHz) | ≈28,400 (14.5 MB DRAM / 512 GB/s) | 1.52x |
+
+Per-stage (p50 / max ns): RD-x 16,210 / 30,039; RD-gamma 6,089 / 10,200 (serial after x); WR-exchange 863 / 2,810; CO-rstd 1,276; CO-normalize ~3,200; writes end at 43,000.

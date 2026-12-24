@@ -36,18 +36,18 @@ fp32_dest_acc_en is always on (the only supported corner), so intermediates that
        + 2048*out_depth_rows*block_cols`        # cb_out
 
 Scales with `block_rows*block_cols` (6 KB/tile: x + xg), with `block_rows*n` (gather), with `block_cols` (gamma, out).
-640x5632 on 11x10 (block 2x16, n=11): 64+32+8+88+4+8+128+64 = 396 KB. 1280x5632: 690 KB.
+640x5632 on 12x10 (block 1x30, n=6): 60+60+4+24+4+4+120+120 = 396 KB. 1280x5632 (block 1x59, n=3): ≈ 780 KB.
 
-## Data-movement budget (640x5632, 11x10 grid)
+## Data-movement budget (640x5632, 12x10 grid, 20 x 6 split)
 
 | Tensor | DRAM crossings | Bytes |
 |--------|----------------|-------|
 | x | 1 read | 7.21 MB |
 | out | 1 write | 7.21 MB |
-| gamma | row-0 fetch, once per row-group per tile: 10 x 176 x 64 B | 0.11 MB |
-| partial exchange (NoC only) | 110 cores x 22 tiles x 4 KB | 9.7 MB on NoC (within grid rows), 0 DRAM |
+| gamma | row-0 fetch, once per row-group per tile: 20 x 176 x 64 B | 0.23 MB |
+| partial exchange (NoC only) | 120 cores x 6 tiles x 4 KB | 2.9 MB on NoC, 0 DRAM |
 
-DRAM SOL at 512 GB/s: (7.21 + 7.21 + 0.11) MB / 512 B/ns ≈ 28.4 us.
+DRAM SOL at 512 GB/s: (7.21 + 7.21 + 0.23) MB / 512 B/ns ≈ 28.6 us.
 
 Cheapest-traffic split considered: rows x hidden with the block resident (this one) — x and out cross DRAM exactly once; the only
 non-minimal term is gamma, cut to row-0 fetches. The alternative with less NoC traffic (R5 root-reduce + mcast) is a deferred regime row.
