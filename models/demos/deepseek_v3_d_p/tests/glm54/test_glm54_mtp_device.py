@@ -205,7 +205,7 @@ def _compare_chunk(ref, config, mesh, caches, start, end, mtp):
             metrics, errors = check(f"{name}[{lo}:{end}] {cols}", want[:, cols], got[:, cols], bar)
             print(name, lo, end, cols, metrics)
             failures.extend(errors)
-    assert not failures, failures[:10]
+    return failures
 
 
 @pytest.mark.parametrize(
@@ -283,6 +283,8 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
             )
             if s.kind == "layer"
         ]
+        # Finish the request and persist the rank verdict even if an intermediate comparison misses.
+        failures = []
         start = prefix
         for count in splits:
             end = start + count
@@ -301,7 +303,7 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
                     got = host.reshape(CHUNK, config.hidden_size)[order]
                     metrics, errors = check(name, expected, got, TRUNK)
                     print(name, start, end, metrics)
-                    assert not errors, errors
+                    failures.extend(errors)
                     seen.append(name)
 
                 rt._on_layer_hidden = tap
@@ -309,12 +311,15 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
             if not traced and k:
                 assert len(seen) == 106
             if case != "heldout":
-                _compare_chunk(ref, config, mesh, caches, start, end, k)
+                failures.extend(_compare_chunk(ref, config, mesh, caches, start, end, k))
             start = end
+        if failures:
+            print(f"{len(failures)} intermediate checks failed", failures[:10])
         if k:
             monkeypatch.setenv("PREFILL_GLM54_GOLDEN_ID", golden_id)
             monkeypatch.setenv("PREFILL_GLM54_REPORT_DIR", str(tmp_path))
             output_check.check_glm54(0, rt, caches, mesh, config, {0: n}, 0)
+        assert not failures, failures[:10]
     finally:
         rt.release_trace()
         rt.model.release_sub_device_managers()
