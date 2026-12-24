@@ -547,7 +547,7 @@ __attribute__((noinline, optimize("Os"))) void ack_holds() {
 }
 
 // Attach slot s if its request is an ATTACH the kernel has not answered yet, from a client that has not left.
-// The host zeroed the doorbell and filled the control page and mpfe_weights before writing the request.
+// The host zeroed the doorbell and filled the control page, mpfe_weights and pacing before the request.
 __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     volatile abi::ClientSlot& slot = command_block->slots[s];
     const uint32_t request = slot.request;

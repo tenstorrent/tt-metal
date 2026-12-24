@@ -38,6 +38,9 @@ void py_module(nb::module_& mod) {
     nb::class_<ds::Client>(mod, "Client", R"doc(
         A client of the DRISC service whose seats Tensix cores drive, detached when destroyed.
 
+        The DRISCs write to its control pages for as long as it is attached: call ``detach`` before freeing them or
+        closing the device.
+
         Args:
             mesh_device (ttnn.MeshDevice): the mesh that owns the chip.
             chip_id (int): the chip.

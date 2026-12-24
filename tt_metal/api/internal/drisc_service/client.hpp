@@ -115,8 +115,9 @@ class SeatClientImpl;
 // the doorbell at the addresses in the seat's DeviceSeat, and the kernel writes its counts to this page, in the
 // issuer's memory: device_page_bytes, 16 B aligned, or the Client throws.
 //
-// Before the Client is destroyed, stop the issuer and wait until done_count reaches its doorbell. The destructor can
-// check neither, and a late command would land in a slot another client may hold by then. If the issuer cannot be
+// Before the Client is destroyed, stop the issuer and wait until done_count reaches its doorbell, or on a paced seat
+// lower run, raise holds and wait for holds_acked. The kernel writes to the page until the detach. The destructor
+// can check neither, and a late command would land in a slot another client may hold by then. If the issuer cannot be
 // drained, stop it first and then destroy the Client: the kernel drops the unfinished commands. The pipe of a dropped
 // stream is no longer usable, as its saved credits don't match what its receivers got: create a new one.
 //
@@ -167,7 +168,8 @@ struct DeviceSeat {
 
 // A command's words, for a device seat's queue.
 using DeviceCommand = std::array<uint32_t, 6>;
-// From `seat`'s bank to Tensix L1, virtual coordinates. Throws when the source runs past the bank.
+// From `seat`'s bank to Tensix L1, virtual coordinates. Throws when size is 0, an address or the size is not 64 B
+// aligned, or the source runs past the bank.
 DeviceCommand bank_copy_command(
     const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size);
 // Runs `count` bank_copy_command()s listed in `seat`'s bank. Throws when count is 0 or above max_list_copies, or the
