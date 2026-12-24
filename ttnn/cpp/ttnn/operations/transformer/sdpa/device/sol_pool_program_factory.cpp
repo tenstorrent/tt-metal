@@ -5,6 +5,7 @@
 #include "ttnn/operations/transformer/sdpa/device/sol_pool_program_factory.hpp"
 
 #include <cstdint>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -23,8 +24,7 @@ namespace ttnn::prim {
 namespace sol_pool_detail {
 
 constexpr uint32_t kReaderKernelIndex = 0;
-constexpr uint32_t kWriterKernelIndex = 1;
-constexpr uint32_t kComputeKernelIndex = 2;
+constexpr uint32_t kReaderAltKernelIndex = 1;
 
 // Reader common runtime arg indices: 0 q_in, 1 k_in, 2 v_in, 3 shard_idx, 4 logical_n (or logical_n_tensor addr).
 constexpr uint32_t kReaderLogicalNCommonArgIdx = 4;
@@ -51,12 +51,13 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     using tt::tt_metal::ComputeConfigDescriptor;
     using tt::tt_metal::CoreRange;
     using tt::tt_metal::CoreRangeSet;
+    using tt::tt_metal::DataMovementConfigDescriptor;
+    using tt::tt_metal::DataMovementProcessor;
     using tt::tt_metal::KernelDescriptor;
     using tt::tt_metal::MathFidelity;
+    using tt::tt_metal::NOC;
     using tt::tt_metal::ProgramDescriptor;
-    using tt::tt_metal::ReaderConfigDescriptor;
     using tt::tt_metal::TensorAccessorArgs;
-    using tt::tt_metal::WriterConfigDescriptor;
 
     const auto& input_q = tensor_args.input_q;
     const auto& input_k = tensor_args.input_k;
@@ -133,21 +134,30 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
         args.pack_kvc ? 1u : 0u,                      // 10 PACK_KVC
     };
 
-    // Reader kernel
+    // Dual-NoC alternating-row split: even rows read on NOC_0 / write on NOC_1, odd rows read on NOC_1 / write on NOC_0.
+    // Saturates both NoC rings symmetrically across all 8 DRAM banks without sharing a NoC between reader and writer.
+    const bool dual_noc = (grid_size.y >= 2);
+    std::set<CoreRange> even_ranges, odd_ranges;
+    if (dual_noc) {
+        for (uint32_t y = 0; y < grid_size.y; ++y) {
+            CoreRange row({0, y}, {grid_size.x - 1, y});
+            if ((y & 1u) == 0u) {
+                even_ranges.insert(row);
+            } else {
+                odd_ranges.insert(row);
+            }
+        }
+    }
+    const CoreRangeSet even_set = dual_noc ? CoreRangeSet(even_ranges) : core_grid_set;
+    const CoreRangeSet odd_set(odd_ranges);
+
+    // Reader kernel(s)
     std::vector<uint32_t> reader_ct_args = base_ct_args;
     TensorAccessorArgs(input_q.mesh_tensor()).append_to(reader_ct_args);
     TensorAccessorArgs(input_k.mesh_tensor()).append_to(reader_ct_args);
     TensorAccessorArgs(input_v.mesh_tensor()).append_to(reader_ct_args);
     TensorAccessorArgs(has_logical_n_tensor ? tensor_args.logical_n_tensor->mesh_tensor() : input_q.mesh_tensor())
         .append_to(reader_ct_args);
-
-    KernelDescriptor reader_kernel{};
-    reader_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_pool_reader.cpp";
-    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel.core_ranges = core_grid_set;
-    reader_kernel.compile_time_args = std::move(reader_ct_args);
-    reader_kernel.config = ReaderConfigDescriptor{};
 
     KernelDescriptor::RTArgList reader_common_args;
     reader_common_args.push_back(input_q.mesh_tensor());
@@ -159,21 +169,24 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     } else {
         reader_common_args.push_back(static_cast<uint32_t>(args.logical_n));
     }
+
+    KernelDescriptor reader_kernel{};
+    reader_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_pool_reader.cpp";
+    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_kernel.core_ranges = even_set;
+    reader_kernel.compile_time_args = reader_ct_args;
+    reader_kernel.config = DataMovementConfigDescriptor{
+        .processor = DataMovementProcessor::RISCV_1,
+        .noc = NOC::NOC_0,
+    };
     reader_kernel.emplace_common_runtime_args(reader_common_args);
 
-    // Writer kernel
+    // Writer kernel(s)
     std::vector<uint32_t> writer_ct_args = base_ct_args;
     TensorAccessorArgs(q_bar.mesh_tensor()).append_to(writer_ct_args);
     TensorAccessorArgs(kc_local.mesh_tensor()).append_to(writer_ct_args);
     TensorAccessorArgs(vc_local.mesh_tensor()).append_to(writer_ct_args);
-
-    KernelDescriptor writer_kernel{};
-    writer_kernel.kernel_source =
-        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_pool_writer.cpp";
-    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel.core_ranges = core_grid_set;
-    writer_kernel.compile_time_args = std::move(writer_ct_args);
-    writer_kernel.config = WriterConfigDescriptor{};
 
     KernelDescriptor::RTArgList writer_common_args;
     writer_common_args.push_back(q_bar.mesh_tensor());
@@ -183,6 +196,17 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     } else {
         writer_common_args.push_back(vc_local.mesh_tensor());
     }
+
+    KernelDescriptor writer_kernel{};
+    writer_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_pool_writer.cpp";
+    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_kernel.core_ranges = even_set;
+    writer_kernel.compile_time_args = writer_ct_args;
+    writer_kernel.config = DataMovementConfigDescriptor{
+        .processor = DataMovementProcessor::RISCV_0,
+        .noc = NOC::NOC_1,
+    };
     writer_kernel.emplace_common_runtime_args(writer_common_args);
 
     // Compute kernel: HiFi2 + FP32 DST accumulation is bit-exact for BF16/BFP8_b inputs (2x FPU throughput vs HiFi4).
@@ -199,9 +223,37 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
         .math_approx_mode = false,
     };
 
-    static_assert(kReaderKernelIndex == 0 && kWriterKernelIndex == 1 && kComputeKernelIndex == 2);
+    // Kernel index order: 0 = reader (NOC_0), [1 = reader_alt (NOC_1) when dual_noc], writer(s), compute.
     desc.kernels.push_back(std::move(reader_kernel));
+    if (dual_noc) {
+        KernelDescriptor reader_alt{};
+        reader_alt.kernel_source =
+            "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_pool_reader.cpp";
+        reader_alt.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        reader_alt.core_ranges = odd_set;
+        reader_alt.compile_time_args = std::move(reader_ct_args);
+        reader_alt.config = DataMovementConfigDescriptor{
+            .processor = DataMovementProcessor::RISCV_1,
+            .noc = NOC::NOC_1,
+        };
+        reader_alt.emplace_common_runtime_args(reader_common_args);
+        desc.kernels.push_back(std::move(reader_alt));
+    }
     desc.kernels.push_back(std::move(writer_kernel));
+    if (dual_noc) {
+        KernelDescriptor writer_alt{};
+        writer_alt.kernel_source =
+            "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_pool_writer.cpp";
+        writer_alt.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        writer_alt.core_ranges = odd_set;
+        writer_alt.compile_time_args = std::move(writer_ct_args);
+        writer_alt.config = DataMovementConfigDescriptor{
+            .processor = DataMovementProcessor::RISCV_0,
+            .noc = NOC::NOC_0,
+        };
+        writer_alt.emplace_common_runtime_args(writer_common_args);
+        desc.kernels.push_back(std::move(writer_alt));
+    }
     desc.kernels.push_back(std::move(compute_kernel));
 
     return desc;
@@ -241,10 +293,18 @@ void SolPoolMeshWorkloadFactory::override_runtime_arguments(
 
     if (!tensor_args.logical_n_tensor.has_value()) {
         const uint32_t logical_n = static_cast<uint32_t>(args.logical_n);
+        const CoreCoord grid_size =
+            args.compute_grid_size.value_or(tensor_args.input_q.device()->compute_with_storage_grid_size());
+        const bool dual_noc = (grid_size.y >= 2);
         for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
             (void)coordinate_range;
             auto& reader_common = tt::tt_metal::GetCommonRuntimeArgs(program, sol_pool_detail::kReaderKernelIndex);
             reader_common[sol_pool_detail::kReaderLogicalNCommonArgIdx] = logical_n;
+            if (dual_noc) {
+                auto& reader_alt_common =
+                    tt::tt_metal::GetCommonRuntimeArgs(program, sol_pool_detail::kReaderAltKernelIndex);
+                reader_alt_common[sol_pool_detail::kReaderLogicalNCommonArgIdx] = logical_n;
+            }
         }
     }
 }
