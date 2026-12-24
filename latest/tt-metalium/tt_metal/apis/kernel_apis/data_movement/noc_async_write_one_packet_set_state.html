@@ -312,6 +312,7 @@
 <dd>
 <p>Sets the stateful registers for an asynchronous write for a single packet with size &lt;= NOC_MAX_BURST_SIZE (i.e. maximum packet size) to a specified destination node located at NOC coordinates (x,y) at a local address (encoded as a uint64_t using <em>get_noc_addr</em> function). This function is used to set up the state for <em>noc_async_write_one_packet_with_state</em>, which will issue the actual write request. <em>noc_async_write</em> can be used instead if the state preservation is not needed. Also, see <em>noc_async_write_barrier</em>.</p>
 <p>The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.</p>
+<p>If dst_noc_addr is PCIe-routed, call <em>noc_async_write_clear_pcie_state</em> after the last write of the batch. On architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set otherwise, and would misroute the next ordinary write on write_cmd_buf.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">

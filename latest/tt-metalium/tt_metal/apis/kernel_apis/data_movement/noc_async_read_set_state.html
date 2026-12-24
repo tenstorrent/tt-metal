@@ -312,6 +312,7 @@
 <dd>
 <p>Sets the stateful registers for an asynchronous read from a specified source node located at NOC coordinates (x,y) at a local address (encoded as a uint64_t using <em>get_noc_addr</em> function). This function is used to set up the state for <em>noc_async_read_with_state</em>, which will issue the actual read request. <em>noc_async_read</em> can be used instead if the state preservation is not needed. Also, see <em>noc_async_read_barrier</em>.</p>
 <p>The source node can be either a DRAM bank, a Tensix core or a PCIe controller.</p>
+<p>If src_noc_addr is PCIe-routed, call <em>noc_async_read_clear_pcie_state</em> after the last read of the batch. On architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would misroute the next ordinary read on read_cmd_buf.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">

@@ -21,6 +21,7 @@ Data Movement APIs
   noc_async_write_one_packet_set_state
   noc_async_write_one_packet_with_state
   noc_async_write_multicast_one_packet
+  noc_async_write_one_packet_with_trid_with_state
   noc_async_write_page
   noc_async_write_shard
 
@@ -35,6 +36,7 @@ Data Movement APIs
   noc_async_read_barrier_with_trid
   noc_async_write_barrier_with_trid
   noc_async_writes_flushed
+  noc_async_write_flushed_with_trid
   noc_async_posted_writes_flushed
 
   get_semaphore
