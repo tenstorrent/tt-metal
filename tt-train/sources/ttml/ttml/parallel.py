@@ -72,10 +72,17 @@ def fuse_sequence_parallel(model: AbstractModuleBase) -> list[str]:
     separate collective where the fused ops cannot run: on an axis of more than 2 devices that is not a ring, or with
     rows or features that are not whole tiles per device.
 
-    Call it after ``ttml.fsdp.fully_shard``: a weight FSDP leaves sharded in the forward (``fused_linear``) is
-    gathered inside the matmul instead, and one matmul cannot gather both operands.
+    Call it after ``ttml.fsdp.fully_shard``: on a layer where FSDP also marked the weight for ``fused_linear``, SP
+    takes precedence and the weight returns to FSDP's pre-forward gather. Non-SP linears (e.g. ``LinearLayer`` or
+    ``replicate_input=False``) stay FSDP-fused.
     """
     from ttml.modules.linear import ColumnParallelLinear, RowParallelLinear
+
+    fsdp_states = [
+        (prefix, mod._fsdp_state)
+        for prefix, mod in model.named_modules()
+        if getattr(mod, "_fsdp_state", None) is not None
+    ]
 
     fused = []
     for name, layer in model.named_modules():
@@ -84,8 +91,17 @@ def fuse_sequence_parallel(model: AbstractModuleBase) -> list[str]:
             and layer.sequence_parallel
             and ttml.mesh().shape[layer.cluster_axis] > 1
             and getattr(layer, "replicate_input", True)
-            and not getattr(layer.weight, "_fsdp_fused_forward", False)
         ):
+            if getattr(layer.weight, "_fsdp_fused_forward", False):
+                layer.weight._fsdp_fused_forward = False
+                weight_name = f"{name}.weight" if name else "weight"
+                for prefix, state in fsdp_states:
+                    if prefix and not weight_name.startswith(f"{prefix}."):
+                        continue
+                    rel = weight_name[len(prefix) + 1 :] if prefix else weight_name
+                    if rel in state.fused_linear:
+                        state.fused_linear.remove(rel)
+                        break
             layer.fused_sequence_parallel = True
             fused.append(name)
     return fused

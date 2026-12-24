@@ -269,21 +269,43 @@ or, in code, on the built model (after `ttml.fsdp.fully_shard`, if FSDP is used)
 fused = ttml.parallel.fuse_sequence_parallel(model)  # the names of the layers it marked
 ```
 
-- `ColumnParallelLinear` calls `ttml.ops.linear.all_gather_linear`. The forward gathers the input's rows inside the matmul (`all_gather_minimal_matmul_outer_dim_async`). The backward sums the input gradient over the axis and scatters it along the rows inside its matmul (`minimal_matmul_row_reduce_scatter_async`).
-- `RowParallelLinear` calls `ttml.ops.linear.reduce_scatter_linear`. The forward sums the partial products and scatters them along the rows inside the matmul. The backward gathers the output gradient inside the input gradient's matmul.
+A layer is marked when all of these hold; any other layer keeps its separate
+collectives as usual:
 
-A layer is marked when it is a `ColumnParallelLinear` or a `RowParallelLinear` itself (not a LoRA linear) with
-`sequence_parallel`, on a TP axis of more than one device. Two kinds of layers are left as they are:
+- it is a `ColumnParallelLinear` or a `RowParallelLinear` (not a LoRA linear)
+  with `sequence_parallel=True`,
+- the TP axis has more than one device,
+- for `ColumnParallelLinear`, `replicate_input=True` (a layer whose caller
+  already gathers its input has no collective of its own).
 
-- a layer whose weight FSDP gathers inside the matmul (`fused_linear`, see
-  [FSDP](FSDP.md#gathering-linear-weights-inside-the-matmul-fused_linear)): one matmul gathers one operand;
-- a column-parallel layer whose caller gathers its input (`replicate_input=False`).
+When both `fsdp_fused_linear` and `sp_fused_linear` are enabled, SP fusion
+takes precedence on sequence-parallel layers, returning their weights to
+FSDP's pre-forward gather while non-SP linears stay FSDP-fused.
 
-A marked layer still runs the separate collectives where the fused ops cannot run: on a TP axis of more than 2 devices
-that is not a ring, or with rows or features that are not whole tiles per device.
+In the forward and backward, each layer swaps its collective + linear for one
+fused op:
 
-**Cost.** A fused column-parallel layer keeps the gathered input in a buffer until its backward has run, as the
-unfused layer keeps the gathered activation.
+- `ColumnParallelLinear` calls `ttml.ops.linear.all_gather_linear`:
+  forward gathers the sequence-sharded input inside the matmul
+  (`all_gather_minimal_matmul_outer_dim_async`), and backward sums and
+  scatters the input gradient along the sequence inside its matmul
+  (`minimal_matmul_row_reduce_scatter_async`).
+- `RowParallelLinear` calls `ttml.ops.linear.reduce_scatter_linear`:
+  forward sums and scatters the partial outputs along the sequence inside the
+  matmul (`minimal_matmul_row_reduce_scatter_async`), and backward gathers the
+  output gradient inside the input gradient's matmul
+  (`all_gather_minimal_matmul_outer_dim_async`).
+
+A marked layer falls back to the separate collectives when the fused ops cannot
+run: on a TP axis of more than 2 devices that is not a ring, when the TP axis
+spans multiple hosts, or when the rows or features are not whole tiles per
+device. On a 4x8 Blackhole Galaxy, use
+`tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto` so the 8-device TP
+axis is wired as a ring.
+
+**Cost.** A fused column-parallel layer keeps the gathered input in a buffer
+until its backward has run, just as the unfused layer keeps the gathered
+activation.
 
 ---
 

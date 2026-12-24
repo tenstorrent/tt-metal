@@ -26,7 +26,8 @@ from ttml.common.utils import no_grad
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, RowParallelLinear
 from ttml.parallel import SEQUENCE_DIM
 
-from tp_block import assert_close_on_every_device, device_slices, seeded
+from tensor_helpers import assert_relative_error
+from tp_block import device_slices
 
 
 pytestmark = pytest.mark.requires_device
@@ -48,7 +49,13 @@ def sp_mesh(request, fresh_device_mesh):
     with fresh_device_mesh(shape, ("dp", "tp"), what="fused sequence-parallel linear tests", require_mgd=True) as mesh:
         # On more than 2 devices the fused ops need a ring. On a line the layers run the unfused collective, and every
         # test here would compare it with itself.
-        assert mesh.axis_size("tp") == 2 or _tp_dim_type() == "RING"
+        tp_axis = mesh.axis_index("tp")
+        tp_size = mesh.axis_size("tp")
+        assert tp_size == 2 or _tp_dim_type() == "RING"
+        assert ttml.core.distributed.supports_matmul_reduce_scatter(
+            SEQUENCE // tp_size, FEATURES, tp_axis, rows_are_sharded=True
+        )
+        assert ttml.core.distributed.supports_matmul_reduce_scatter(SEQUENCE, FEATURES, tp_axis, rows_are_sharded=False)
         yield mesh
 
 
@@ -65,12 +72,8 @@ class _SPBlock(AbstractModuleBase):
 
     def __init__(self, has_bias: bool = True, frozen_weights: bool = False, frozen_up: bool = False) -> None:
         super().__init__()
-        self.up = ColumnParallelLinear(
-            FEATURES, HIDDEN, has_bias=has_bias, weight_init=seeded(1), bias_init=seeded(2), sequence_parallel=True
-        )
-        self.down = RowParallelLinear(
-            HIDDEN, FEATURES, has_bias=has_bias, weight_init=seeded(3), bias_init=seeded(4), sequence_parallel=True
-        )
+        self.up = ColumnParallelLinear(FEATURES, HIDDEN, has_bias=has_bias, sequence_parallel=True)
+        self.down = RowParallelLinear(HIDDEN, FEATURES, has_bias=has_bias, sequence_parallel=True)
         if frozen_weights:
             self.up.weight.tensor.set_requires_grad(False)
             self.down.weight.tensor.set_requires_grad(False)
@@ -83,10 +86,18 @@ class _SPBlock(AbstractModuleBase):
 
 
 def _block(fused: bool, **kwargs) -> _SPBlock:
+    ttml.manual_seed(7)
     model = _SPBlock(**kwargs)
     if fused:
         assert ttml.parallel.fuse_sequence_parallel(model) == ["up", "down"]
     return model
+
+
+def _assert_close_devices(actual: List[np.ndarray], expected: List[np.ndarray], what: str) -> None:
+    assert len(actual) == len(expected), what
+    for device, (a, e) in enumerate(zip(actual, expected)):
+        assert a.shape == e.shape, f"{what}, device {device}"
+        assert_relative_error(a, e, TOLERANCE, f"{what}, device {device}")
 
 
 def _input(batch: int = 1, seed: int = 0):
@@ -123,7 +134,7 @@ def _assert_fused_steps_match(batch: int = 1, input_grad: bool = True, **block) 
     actual = _steps(_block(fused=True, **block), batch, input_grad)
     assert set(actual) == set(expected)
     for name in expected:
-        assert_close_on_every_device(actual[name], expected[name], name, TOLERANCE)
+        _assert_close_devices(actual[name], expected[name], name)
 
 
 class TestFusedSequenceParallelLinear:
@@ -146,7 +157,7 @@ class TestFusedSequenceParallelLinear:
             with no_grad():
                 return device_slices(model(_input()).get_value())
 
-        assert_close_on_every_device(output(fused=True), output(fused=False), "output", TOLERANCE)
+        _assert_close_devices(output(fused=True), output(fused=False), "output")
 
     @pytest.mark.parametrize(
         "batch, has_bias", [(1, True), (1, False), (2, True)], ids=["batch1-bias", "batch1-no_bias", "batch2-bias"]
@@ -167,6 +178,20 @@ class TestFusedSequenceParallelLinear:
 def test_steps_match_the_unfused_layers_on_two_axes(sp_mesh):
     """The ``tp`` axis next to a second real axis: one ring of 2 per ``dp`` row."""
     _assert_fused_steps_match()
+
+
+def test_line_mesh_falls_back_to_unfused_collectives(fresh_device_mesh, mgd_path, monkeypatch):
+    """On a 1x4 line MGD the gate refuses the fused ops and the marked layers fall back cleanly."""
+    monkeypatch.setenv("TT_MESH_GRAPH_DESC_PATH", mgd_path("bh_1_4_line_line.textproto"))
+    with fresh_device_mesh((1, 4), ("dp", "tp"), what="1x4 line SP fallback", require_mgd=True) as mesh:
+        tp_axis = mesh.axis_index("tp")
+        assert not ttml.core.distributed.supports_matmul_reduce_scatter(
+            SEQUENCE // 4, FEATURES, tp_axis, rows_are_sharded=True
+        )
+        assert not ttml.core.distributed.supports_matmul_reduce_scatter(
+            SEQUENCE, FEATURES, tp_axis, rows_are_sharded=False
+        )
+        _assert_fused_steps_match()
 
 
 if __name__ == "__main__":

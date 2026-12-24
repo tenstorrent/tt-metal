@@ -316,6 +316,16 @@ def _relative_error(actual: dict, expected: dict) -> float:
     return float(np.sqrt(error / sum(np.sum(e**2) for e in expected.values())))
 
 
+def _assert_close_runs(reference, actual_run, tol: float) -> None:
+    for stage, expected, actual in zip(STAGES, reference, actual_run):
+        assert actual.keys() == expected.keys(), stage
+        for name, e in expected.items():
+            scale = np.linalg.norm(e)
+            assert scale > 0 or stage == "weights", f"{stage} of {name}: all zero, agreement would prove nothing"
+            error = np.linalg.norm(actual[name] - e)
+            assert error <= tol * scale, f"{stage} of {name}: relative error {error / scale:.3g}"
+
+
 class TestFSDPxTP:
     @pytest.mark.parametrize("block, wrap_inner", FSDP_TP_RUNS)
     def test_training_matches_the_block_without_fsdp(self, fsdp_tp_mesh, block, wrap_inner):
@@ -341,13 +351,23 @@ class TestFSDPxTP:
         # A second forward on stale shards repeats step 1's gradients; this is the error they would score at step 2.
         stale = _relative_error(reference[1], reference[2])
         assert stale > 10 * tol, f"step 1's gradients are within {stale:.3g} of step 2's: a stale gather passes"
-        for stage, expected, actual in zip(STAGES, reference, sharded):
-            assert actual.keys() == expected.keys(), stage
-            for name, e in expected.items():
-                scale = np.linalg.norm(e)
-                assert scale > 0 or stage == "weights", f"{stage} of {name}: all zero, agreement would prove nothing"
-                error = np.linalg.norm(actual[name] - e)
-                assert error <= tol * scale, f"{stage} of {name}: relative error {error / scale:.3g}"
+        _assert_close_runs(reference, sharded, tol)
+
+    @pytest.mark.parametrize("block", ["sequence_parallel_llama", "sequence_parallel_llama_memory_efficient"])
+    def test_fused_sequence_parallel_under_fsdp_matches_unfused(self, fsdp_tp_mesh, block):
+        make, _, _ = BLOCKS[block]
+        shape, mapper = (fsdp_tp_mesh.axis_size("fsdp"), 1, DIM, DIM), fsdp_tp_mesh.axis_mapper("fsdp", tdim=0)
+        x, weighting = _input(shape, mapper, scale=1.0), _input(shape, mapper, seed=1, scale=1.0)
+        runs = []
+        for fuse_sp in (False, True):
+            ttml.common.utils.set_seed(0)
+            model = make()
+            ttml.fsdp.fully_shard(model)
+            if fuse_sp:
+                assert ttml.parallel.fuse_sequence_parallel(model)
+            runs.append(_train(model, x, weighting))
+
+        _assert_close_runs(runs[0], runs[1], tol=0.02)
 
     @pytest.mark.parametrize("case", FSDP_TP_CASES)
     def test_sync_reduces_exactly(self, fsdp_tp_mesh, case):
