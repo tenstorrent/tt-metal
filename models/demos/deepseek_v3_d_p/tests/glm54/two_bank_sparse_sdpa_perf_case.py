@@ -578,7 +578,7 @@ class TwoBankSparseSdpaPerfCase:
         self.reset_saved_kv()
         extent = None
         if not initial:
-            extent = index.active_kv_metadata(self.metadata)
+            extent = index.start_chunk(*self.metadata[1:3])
             # The benchmark may omit layers between groups. Only a shared receiver
             # inherits the first layer's prefix and prepared window directly.
             free(self.forward(first, writer_metadata=extent, prepare_next=True))
@@ -603,7 +603,7 @@ class TwoBankSparseSdpaPerfCase:
                 presend=role not in ("boundary", "shared_last"),
                 prepare_next=role != "shared_last",
                 window_prepared=not initial,
-                writer_metadata=index.active_kv_metadata(self.metadata) if initial else extent,
+                writer_metadata=index.start_chunk(*self.metadata[1:3]) if initial else extent,
             )
 
         if role == "full":
@@ -658,7 +658,6 @@ class TwoBankSparseSdpaPerfCase:
             patch.object(mla, "_kv_send", recording_send),
             patch.object(index, "joint_for", recording_joint_for),
             patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk,
-            patch.object(index, "active_kv_metadata", wraps=index.active_kv_metadata) as writer,
             patch.object(
                 ttnn.experimental,
                 "transfer_sliding_window_kv_cache",
@@ -672,7 +671,6 @@ class TwoBankSparseSdpaPerfCase:
         expected = [(local, mode.RESTORE)] if role == "first_full" else []
         expected.append((local, mode.SAVE if role == "shared_last" else mode.SAVE_RESTORE))
         assert [(call.kwargs["layer"], call.kwargs["mode"]) for call in transfer.call_args_list] == expected, role
-        assert writer.call_count == int(role == "first_full"), role
         assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
         print(f"production path {role} (layer {layer}): sends {parts}, joint list built {built}")
         assert (parts, built) == want, f"{role}: got {(parts, built)}, expected {want}"

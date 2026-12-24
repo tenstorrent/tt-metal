@@ -183,7 +183,12 @@ class TtGlm54LoopMLA(ttMLA):
         if not window_prepared:
             self._sliding_window_cache.restore(metadata, local_layer)
         if writer_metadata is None:
-            writer_metadata = index.active_kv_metadata(metadata)
+            # Standalone calls prepare at the first layer. The transformer prepares before entering MLA.
+            if self.layer_idx == self.config.loop_first_layer:
+                index.start_chunk(metadata[1], metadata[2])
+            writer_metadata = index.writer_metadata
+            if writer_metadata is None:
+                raise ValueError("pass 2 needs the first layer to prepare the window")
         self._sliding_window_cache.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
@@ -192,8 +197,6 @@ class TtGlm54LoopMLA(ttMLA):
         # chunk and the pass-1 top-k set. The loop's first layer starts the chunk (dropping the held joint list); a
         # layer whose top-k set has no held joint list builds it (and drops the planner's cached plan and any pass-1
         # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
-        if self.layer_idx == self.config.loop_first_layer:
-            index.start_chunk(metadata[1], metadata[2])
         joint, built = index.joint_for(index_set, indices)
         if built:
             self._dispatch.invalidate()

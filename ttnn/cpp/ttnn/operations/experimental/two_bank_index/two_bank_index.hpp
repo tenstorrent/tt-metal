@@ -1,0 +1,18 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+#include <array>
+#include "ttnn/tensor/tensor.hpp"
+
+namespace ttnn::experimental {
+std::array<Tensor, 3> prepare_two_bank_window(
+    const Tensor& start,
+    const Tensor& end,
+    const Tensor& offsets,
+    const Tensor& source,
+    uint32_t chunk,
+    uint32_t local,
+    uint32_t base,
+    uint32_t window);
+}  // namespace ttnn::experimental
