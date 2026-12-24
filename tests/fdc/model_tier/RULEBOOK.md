@@ -6,8 +6,8 @@ under one load pattern: average (default), hot-chip or hot-ubb.
 | item | value |
 |---|---|
 | branch | `mbezulj/fdc-model-soak` (from `main` @ `d5fc245c609`, 2026-12-24 12:09 CET) |
-| runner | `tests/models/fdc_model_tier/fdc_model_runner.py` |
-| shipped config | `tests/models/fdc_model_tier/config.json` |
+| runner | `tests/fdc/model_tier/fdc_model_runner.py` |
+| shipped config | `tests/fdc/model_tier/config.json` |
 | model code | imported from `models/`, never edited there |
 | weights | random init, seeded. No checkpoint, no weight cache, no Weka |
 | scope | single galaxy only. Hardware gates and matmul ND are in the exabox health check, not here |
@@ -81,7 +81,7 @@ source python_env/bin/activate
 tmux new -A -s fdc
 cd /data/<user>/<checkout> && source python_env/bin/activate
 export TT_METAL_HOME=$PWD PYTHONPATH=$PWD
-FDC=tests/models/fdc_model_tier
+FDC=tests/fdc/model_tier
 LOG=/data/<user>/logs/fdc-$(hostname -s)-$(date +%Y%m%d-%H%M).log
 ```
 
@@ -219,7 +219,7 @@ python $FDC/fdc_model_runner.py --mode smoke --stage 4x4-subtorus 2>&1 | tee $LO
 # on the laptop (plugin cache); newest skill version
 GS=$(ls -d ~/.claude/plugins/cache/galaxy-skills/galaxy-skills/*/skills/galaxy-sbatch/galaxy-sbatch.sh | sort -V | tail -1)
 C=/data/<user>/<checkout>
-FR='export TT_METAL_HOME=$PWD PYTHONPATH=$PWD; python tests/models/fdc_model_tier/fdc_model_runner.py'
+FR='export TT_METAL_HOME=$PWD PYTHONPATH=$PWD; python tests/fdc/model_tier/fdc_model_runner.py'
 bash $GS submit --any --exclude bh-glx-110-a01u02 --pty --time 00:30:00 --cd $C --venv $C/python_env -- "$FR --co"
 bash $GS submit --any --exclude bh-glx-110-a01u02 --pty --time 02:00:00 --cd $C --venv $C/python_env -- "$FR --mode smoke"
 bash $GS submit --any --exclude bh-glx-110-a01u02 --pty --time 02:00:00 --cd $C --venv $C/python_env -- "$FR --load hot-chip --hot-chip 0,0"

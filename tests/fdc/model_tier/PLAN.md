@@ -2,9 +2,9 @@
 
 - Workstream: Galaxy Field Diagnostic Coverage, model tier ("FDC model tier").
 - Base: tenstorrent/tt-metal main @ `d5fc245c609` (2026-12-24 12:09 CET). Branch `mbezulj/fdc-model-soak`.
-- Location: `tests/models/fdc_model_tier/` (Q11).
+- Location: `tests/fdc/model_tier/` (Q11).
 - Rule: close to zero changes under `models/`. Main's model code is imported, never edited. POC code that is not on
-  main is copied into `tests/models/fdc_model_tier/`.
+  main is copied into `tests/fdc/model_tier/`.
 - Companion docs: `RULEBOOK.md` (rules), `MOCKUP.md` (example run).
 - Status: plan; Q1-Q11 decided (section 10). Nothing here is built.
 - Code citations are `path:line @ sha`; sha `1d91c72bf83` unless stated. `(unverified)` = not checked in code.
@@ -281,7 +281,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 ## 6. Architecture
 
 ```
-tests/models/fdc_model_tier/
+tests/fdc/model_tier/
 fdc_model_runner.py            CLI, chip snapshot, run dir, collect gate, reset, per-step pytest launch, exit code
  |-- config.json               shipped defaults; strict loader, all errors at once, before device work
  |-- load_plan.py              CPU only: placement, UBB map, physical pick, bias vector, hot experts, expected
@@ -304,7 +304,7 @@ fdc_model_runner.py            CLI, chip snapshot, run dir, collect gate, reset,
 CLI:
 
 ```
-python tests/models/fdc_model_tier/fdc_model_runner.py \
+python tests/fdc/model_tier/fdc_model_runner.py \
   [--config PATH] [--mode collect|smoke|soak] [--only KEYS] [--skip KEYS] [--list] [--co] \
   [--load average|hot-chip|hot-ubb] [--hot-chip R,C | --hot-asic TRAY,ASIC] [--hot-ubb U | --hot-tray TRAY] \
   [--stage 8x4|4x4|4x4-subtorus] [--half top|bottom] [--out DIR]
@@ -356,22 +356,22 @@ python tests/models/fdc_model_tier/fdc_model_runner.py \
 ```
 
 - Fixtures: root `conftest.py:316,567` gives `device_params`, `mesh_device`. `variant` and `config_only`
-  (`models/demos/deepseek_v3_d_p/tests/conftest.py:405,869`) do not reach `tests/models/`; the test builds its config itself.
+  (`models/demos/deepseek_v3_d_p/tests/conftest.py:405,869`) do not reach `tests/fdc/`; the test builds its config itself.
 - Model test helpers (`synthetic.py`, `glm_synthetic_weights.py`, `test_mla.py` prefix pattern) are imported as
   namespace packages (`models`, `models/demos/deepseek_v3_d_p/tests` have no `__init__.py` @ `d5fc245c609`). A move
   upstream breaks the import; the collect gate catches it.
 
 | File (repo-relative) | Add / change | What |
 |---|---|---|
-| `tests/models/fdc_model_tier/fdc_model_runner.py` | add | CLI as above; flow of `tests/didt/didt_runner.py` |
-| `.../fdc_model_tier/config.json` | add | shipped defaults; `tests.<key>.id` filled in milestone 4 |
-| `.../fdc_model_tier/load_plan.py` | add | placement, UBB map, physical pick, bias, hot sets, expected shares; torch + stdlib |
-| `.../fdc_model_tier/status.py` | add | fork of `tests/didt/runner/status.py` (78 lines) + `load`, `metrics` (Q1) |
-| `.../fdc_model_tier/steer.py`, `inject.py` | add | copies of the POC code the tests need (not on main) |
-| `.../fdc_model_tier/test_fdc_model_layers.py` | add | random init, bias override, indexer control, prefix, trace, checks |
-| `.../fdc_model_tier/tests/test_load_plan.py` | add | pins table 3.4, UBB formula, physical pick, bias values |
-| `.../fdc_model_tier/tests/test_config.py`, `test_runner.py` | add | config errors, step order, verdicts from saved logs |
-| `.../fdc_model_tier/{PLAN,RULEBOOK,MOCKUP}.md` | add | this phase |
+| `tests/fdc/model_tier/fdc_model_runner.py` | add | CLI as above; flow of `tests/didt/didt_runner.py` |
+| `.../model_tier/config.json` | add | shipped defaults; `tests.<key>.id` filled in milestone 4 |
+| `.../model_tier/load_plan.py` | add | placement, UBB map, physical pick, bias, hot sets, expected shares; torch + stdlib |
+| `.../model_tier/status.py` | add | fork of `tests/didt/runner/status.py` (78 lines) + `load`, `metrics` (Q1) |
+| `.../model_tier/steer.py`, `inject.py` | add | copies of the POC code the tests need (not on main) |
+| `.../model_tier/test_fdc_model_layers.py` | add | random init, bias override, indexer control, prefix, trace, checks |
+| `.../model_tier/tests/test_load_plan.py` | add | pins table 3.4, UBB formula, physical pick, bias values |
+| `.../model_tier/tests/test_config.py`, `test_runner.py` | add | config errors, step order, verdicts from saved logs |
+| `.../model_tier/{PLAN,RULEBOOK,MOCKUP}.md` | add | this phase |
 | anything under `models/` | none | rule: close to zero changes there |
 | `tests/didt/` | none | `status.py` is forked, not changed |
 
@@ -474,7 +474,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 
 | # | Question | Decision |
 |---|---|---|
-| Q1 | reuse `tests/didt/runner/status.py` or fork | fork into `tests/models/fdc_model_tier/status.py`; `chips`, `checks`, `devices`, `steps` imported as is |
+| Q1 | reuse `tests/didt/runner/status.py` or fork | fork into `tests/fdc/model_tier/status.py`; `chips`, `checks`, `devices`, `steps` imported as is |
 | Q2 | thresholds `pcc_min` 0.99, `hot_share_min` 0.99, `avg_max_over_mean` 1.5 | keep; retune after milestone 6 |
 | Q3 | prefix or lowered cutoff | prefix 527,360, cache 532,480 rows, production cutoffs, all stages (section 3.7) |
 | Q4 | soak traced or eager | traced; milestone 5 checks counts after a replay |
@@ -484,7 +484,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 | Q8 | which page | a new page |
 | Q9 | PCC reference with a long prefix | no CPU reference with a prefix; bit-exact over consecutive device iterations |
 | Q10 | random-init placement | code's placement kept (`sp_axis` rule, section 3.2); device check in milestone 5 |
-| Q11 | where the files live | `tests/models/fdc_model_tier/` |
+| Q11 | where the files live | `tests/fdc/model_tier/` |
 
 No open questions. Unverified items are marked `(unverified)` / `(to verify)` and closed by the milestones.
 

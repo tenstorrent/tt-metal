@@ -10,8 +10,8 @@
 > - Chip identities (BDF, asic_id) are made up but follow the real format and the measured UBB map of one galaxy.
 
 Galaxy Field Diagnostic Coverage, model tier: 4 model-layer tests x 3 modes (collect, smoke, soak) on one BH galaxy.
-Script dir: `tests/models/fdc_model_tier/`. Below, `R` stands for
-`python tests/models/fdc_model_tier/fdc_model_runner.py`, run from the repo root with
+Script dir: `tests/fdc/model_tier/`. Below, `R` stands for
+`python tests/fdc/model_tier/fdc_model_runner.py`, run from the repo root with
 `python_env` active, inside tmux (or in an sbatch job).
 
 The chip map this mockup uses (8x4 mesh, one galaxy; tray 1 is fixed, trays 2/3 swap per galaxy):
@@ -33,8 +33,8 @@ row 7       T2A1   T2A5   T4A5   T4A1         U2 rows 0-3 cols 2-3 (tray 3 here)
 
 ```
 $ R --list
-config  tests/models/fdc_model_tier/config.json  sha256 e3eff9c0cf44  ok
-T = tests/models/fdc_model_tier/test_fdc_model_layers.py
+config  tests/fdc/model_tier/config.json  sha256 e3eff9c0cf44  ok
+T = tests/fdc/model_tier/test_fdc_model_layers.py
 
 step key              mode     duration  timeout  node id
 glm-5.3-l6:collect    collect  -           300 s  T::<node id TBD: glm-5.3-l6>
@@ -63,7 +63,7 @@ Chip snapshot from sysfs; no device opened. Seconds to about a minute.
 ```
 $ R --mode collect
 fdc_model_runner  host bh-glx-999-z01u01  commit d5fc245c609  2026-12-22 08:50:02 CET
-config   tests/models/fdc_model_tier/config.json  sha256 e3eff9c0cf44
+config   tests/fdc/model_tier/config.json  sha256 e3eff9c0cf44
          version 1, 4 tests, 3 modes, thresholds ok                                    ok
 mode     collect   load average (seed 1234)   stage 8x4 (32 chips, chunk 5120)
 run dir  generated/fdc_model/LOG_2026_12_22_07_50_bh-glx-999-z01u01_d5fc245c609
@@ -111,7 +111,7 @@ exit 0
 ```
 $ R
 fdc_model_runner  host bh-glx-999-z01u01  commit d5fc245c609  2026-12-22 09:00:04 CET
-config   tests/models/fdc_model_tier/config.json  sha256 e3eff9c0cf44  ok
+config   tests/fdc/model_tier/config.json  sha256 e3eff9c0cf44  ok
 mode     smoke (duration 300 s, timeout 1200 s, determinism_reps 3)
 load     average (seed 1234)   stage 8x4 (32 chips, chunk 5120)
 run dir  generated/fdc_model/LOG_2026_12_22_08_00_bh-glx-999-z01u01_d5fc245c609
@@ -474,7 +474,7 @@ reference with a prefix): the field is left out.
   "commit": "d5fc245c609",
   "run_dir": "generated/fdc_model/LOG_2026_12_22_09_30_bh-glx-999-z01u01_d5fc245c609",
   "config": {
-    "path": "tests/models/fdc_model_tier/config.json",
+    "path": "tests/fdc/model_tier/config.json",
     "sha256": "e3eff9c0cf44dd3f89e7d15f17362f25244caf9c4dabb4817253edc618187993"
   },
   "chips": [
