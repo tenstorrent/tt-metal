@@ -3,11 +3,10 @@
 
 """Report traced and untraced host times for the GLM-5.4 window and joint list.
 
-Use a seeded median top-k on an 8x4 mesh with 51,200 cached tokens and a 5,120-token chunk.
+Use a sorted causal top-k on an 8x4 mesh with 51,200 cached tokens and a 5,120-token chunk.
 These measurements have no performance targets.
 """
 
-import numpy as np
 import pytest
 import torch
 
@@ -17,13 +16,13 @@ from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import replicated_uint32_scalar
-from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import synthetic_topk, two_bank_mesh_params
+from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import two_bank_mesh_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
-from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
+from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, time_traced
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -70,13 +69,22 @@ def index_inputs(request, mesh_device):
     )
     start = replicated_uint32_scalar(mesh_device, WARM_CACHE_TOKENS)
     end = replicated_uint32_scalar(mesh_device, _ACTIVE_KV_BASE)
-    yield index, start, end
-    free([start, end])
+    metadata = (replicated_uint32_scalar(mesh_device, 0), start, end)
+    yield index, metadata
+    free(metadata)
 
 
-def _report_index_build(device_params, mesh_device, name, step):
+def _report_index_build(device_params, mesh_device, name, step, output):
     """Report host times and check traced output against eager output."""
-    untraced, traced, pcc = measure_host(mesh_device, step, check_output=assert_equal)
+    # The step overwrites a persistent buffer. Snapshot it outside the timed section.
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape))
+    untraced, _ = time_untraced(step, lambda: ttnn.synchronize_device(mesh_device))
+    eager = ttnn.to_torch(output, mesh_composer=composer)
+    with TracedStep(mesh_device, step, compile_runs=0) as capture:
+        capture.capture()
+        traced = time_traced(capture)
+        assert_equal(eager, ttnn.to_torch(output, mesh_composer=composer), name=name)
+
     case = INDEX_CASE[name]
     label = f"{case} two-bank {BOX.name} {INDEX_SCENARIO}"
     results = report_timings(
@@ -92,36 +100,41 @@ def _report_index_build(device_params, mesh_device, name, step):
             "cache_tokens": _ACTIVE_KV_BASE - CHUNK_TOKENS,
             "fabric": device_params["fabric_config"].name,
             "fabric_payload_bytes": model_fabric_payload("glm_5_4"),
-            "trace_pcc": pcc,
         },
     )
-    gate(label, results, trace_pcc=pcc)
+    gate(label, results)
 
 
 def test_glm54_two_bank_joint_list_perf(mesh_device, device_params, index_inputs):
     """Time the joint list build once per top-k group, with the window already prepared."""
-    index, start, end = index_inputs
+    index, metadata = index_inputs
     sp, tp = tuple(mesh_device.shape)
-    host = synthetic_topk(WARM_CACHE_TOKENS, sp, tp, index.query_rows, index.width - index.window, "median", seed=17)
+    host = torch.arange(index.topk, dtype=torch.int32) + torch.arange(CHUNK_TOKENS, dtype=torch.int32).reshape(
+        sp, tp, index.query_rows, 1
+    )
     topk = ttnn.from_torch(
-        torch.from_numpy(host.view(np.int32)),
+        host,
         device=mesh_device,
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1)),
     )
-    index.start_chunk(start, end)
-    _report_index_build(device_params, mesh_device, "joint_list", lambda: index.joint_list(topk))
+    index.start_chunk(metadata)
+
+    def step():
+        index.drop_joint()
+        index.joint_for(0, topk)
+
+    _report_index_build(device_params, mesh_device, "joint_list", step, index._joint_buffer)
     free(topk)
 
 
 def test_glm54_two_bank_start_chunk_perf(mesh_device, device_params, index_inputs):
     """Time the window setup that runs once per chunk."""
-    index, start, end = index_inputs
+    index, metadata = index_inputs
 
     def step():
-        index.start_chunk(start, end)
-        return index._window_rows
+        index.start_chunk(metadata)
 
-    _report_index_build(device_params, mesh_device, "start_chunk", step)
+    _report_index_build(device_params, mesh_device, "start_chunk", step, index._window_outputs[0])
