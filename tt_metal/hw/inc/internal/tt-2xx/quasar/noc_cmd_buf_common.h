@@ -282,7 +282,8 @@ inline __attribute__((always_inline)) void noc_clear_packet_tags(uint32_t /* noc
 
 inline __attribute__((always_inline)) void noc_cmd_buf_restore_state(
     uint32_t noc, uint32_t cmd_buf, const NocCmdBufState* state) {
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CMD_CTRL, state->ctrl);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_COORDINATE, state->ret_addr_coord);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, state->targ_addr_lo);
@@ -638,11 +639,16 @@ inline __attribute__((always_inline)) void noc_issue_transaction() {
 }
 
 inline __attribute__((always_inline)) void ncrisc_noc_full_sync() {
-    while (!ncrisc_noc_reads_flushed(0));
-    while (!ncrisc_noc_nonposted_writes_sent(0));
-    while (!ncrisc_noc_nonposted_writes_flushed(0));
-    while (!ncrisc_noc_nonposted_atomics_flushed(0));
-    while (!ncrisc_noc_posted_writes_sent(0));
+    while (!ncrisc_noc_reads_flushed(0)) {
+    }
+    while (!ncrisc_noc_nonposted_writes_sent(0)) {
+    }
+    while (!ncrisc_noc_nonposted_writes_flushed(0)) {
+    }
+    while (!ncrisc_noc_nonposted_atomics_flushed(0)) {
+    }
+    while (!ncrisc_noc_posted_writes_sent(0)) {
+    }
 }
 
 template <bool write, bool posted>

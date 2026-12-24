@@ -2,9 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The packed-SwiGLU metal ops and their autograd wrapper, mirroring tests/python/test_swiglu_packed.py so
-// that the merge gate, which runs only ttml_tests, covers them. `packed` is [.., R, 2*I] = [gate | up];
-// the ops read the two column halves in place:
+// The packed-SwiGLU metal ops and their autograd wrapper. tests/python/test_swiglu_packed.py only checks the
+// Python bindings. `packed` is [.., R, 2*I] = [gate | up]; the ops read the two column halves in place:
 //     h        = silu(gate) * up
 //     dL/dgate = dL/dh * up * silu'(gate),   silu'(x) = s * (1 + x * (1 - s)),  s = sigmoid(x)
 //     dL/dup   = dL/dh * silu(gate)
@@ -32,6 +31,7 @@
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
 #include "test_utils/bf16_ulp.hpp"
+#include "test_utils/device_tensors.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "tt-metalium/data_formats/bfloat16.hpp"
@@ -50,7 +50,7 @@ using ttml::test_utils::expect_within_bf16_ulp;
 using ttml::test_utils::two_core_group_units;
 using ttml::test_utils::zeros_on_device;
 
-// Forward: the bounds of the python suite, whose observed worst case is 1.24 ULP.
+// Forward: the observed worst case is 1.24 ULP, so this leaves about 2x headroom.
 constexpr double kMaxUlp = 2.5;
 constexpr double kMaxUlpP99 = 2.5;
 // Backward: both gradients are rounded to bf16 once from fp32, so every element is within 1 ULP (measured
@@ -169,23 +169,6 @@ constexpr std::array<GradAndUp, 9> kEveryGatePairs{{
     {0.5F, kBf16Max},
 }};
 
-// float64 correctly rounded to BF16: round to odd into float32, then to nearest even, overflowing to infinity.
-float round_to_bf16(double value) {
-    if (std::isnan(value)) {
-        return std::numeric_limits<float>::quiet_NaN();
-    }
-    auto bits = std::bit_cast<uint32_t>(static_cast<float>(value));
-    const double back = static_cast<double>(std::bit_cast<float>(bits));
-    if (std::isfinite(value) && back != value) {
-        if (std::abs(back) > std::abs(value)) {
-            --bits;
-        }
-        bits |= 1U;
-    }
-    bits += 0x7FFFU + ((bits >> 16U) & 1U);
-    return std::bit_cast<float>(bits & 0xFFFF0000U);
-}
-
 struct GateGrads {
     double dgate;
     double dup;
@@ -210,25 +193,10 @@ GateGrads every_gate_reference(double gate, double dh, double up) {
     return {dh * up * (s * (1.0 + gate * s_minus)), dh * gate * s};
 }
 
-// Whether `got` is `expected` rounded to BF16 within kMaxUlpBackward: the infinity of an overflow, zero for a result
-// below the smallest normal, which BF16 DEST flushes, and NaN and +inf as one class, as in ttnn's
-// test_silu_bw_exhaustive_bfloat16: a BF16 DEST stores a NaN as +inf.
+// Whether `got` is `expected` as a bf16 DEST stores it, within kMaxUlpBackward (see matches_bf16_dest), as in ttnn's
+// test_silu_bw_exhaustive_bfloat16.
 bool matches_every_gate_reference(float got, double expected) {
-    constexpr float kInf = std::numeric_limits<float>::infinity();
-    const float rounded = std::isnan(expected) ? kInf : round_to_bf16(expected);
-    if (std::isnan(got)) {
-        return rounded == kInf;
-    }
-    if (std::isinf(rounded)) {
-        return got == rounded;
-    }
-    if (!std::isfinite(got)) {
-        return false;
-    }
-    if (got == 0.0F && std::abs(expected) < static_cast<double>(kSmallestNormal)) {
-        return true;
-    }
-    return std::abs(static_cast<double>(got) - expected) / ttml::test_utils::bf16_spacing(expected) <= kMaxUlpBackward;
+    return ttml::test_utils::matches_bf16_dest(got, expected, kMaxUlpBackward);
 }
 
 }  // namespace
@@ -287,13 +255,7 @@ TEST_F(SwigluPackedOpTest, Backward_EveryBf16Gate) {
         }
     }
     auto* device = &autograd::ctx().get_device();
-    // Tilized on the host, which keeps every bit pattern.
-    const auto packed = ttnn::Tensor::from_vector(
-        packed_host,
-        tt::tt_metal::TensorSpec(
-            ttnn::Shape({1U, 1U, rows, 2U * kInner}),
-            tt::tt_metal::TensorLayout(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::DRAM_MEMORY_CONFIG)),
-        device);
+    const auto packed = ttml::test_utils::from_bf16_bits(packed_host, ttnn::Shape({1U, 1U, rows, 2U * kInner}));
     const auto dL_dh = core::from_vector(dh_host, ttnn::Shape({1U, 1U, rows, kInner}), device);
     const auto got = core::to_vector(metal::swiglu_packed_bw(packed, dL_dh));
     const auto packed_stored = core::to_vector(packed);

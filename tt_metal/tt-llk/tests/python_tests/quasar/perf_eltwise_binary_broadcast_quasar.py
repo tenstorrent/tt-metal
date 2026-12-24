@@ -4,7 +4,6 @@
 import pytest
 from helpers.constraints import (
     get_perf_math_operations,
-    get_valid_dest_accumulation_modes,
 )
 from helpers.llk_params import (
     PERF_LOOP_FACTOR_QUASAR,
@@ -15,6 +14,7 @@ from quasar.test_eltwise_binary_broadcast_quasar import (
     BINARY_BROADCAST_PERF_FORMATS,
     BROADCAST_TYPES,
     binary_broadcast_acc_to_dest_modes,
+    binary_broadcast_dest_acc_modes,
     binary_broadcast_input_dimensions,
     binary_broadcast_math_fidelities,
     binary_broadcast_tile_dimensions,
@@ -28,7 +28,7 @@ from quasar.test_eltwise_binary_broadcast_quasar import (
 @pytest.mark.quasar
 @parametrize(
     formats=BINARY_BROADCAST_PERF_FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=binary_broadcast_dest_acc_modes,
     mathop=get_perf_math_operations,
     broadcast_type=BROADCAST_TYPES,
     math_fidelity=lambda formats, mathop: binary_broadcast_math_fidelities(

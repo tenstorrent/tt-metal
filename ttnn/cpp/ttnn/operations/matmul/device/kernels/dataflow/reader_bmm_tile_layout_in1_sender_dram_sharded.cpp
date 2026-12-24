@@ -14,19 +14,6 @@
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
-#ifdef ARCH_QUASAR
-// Quasar emulator self-loopback workaround: a NoC transfer whose source and destination are both this
-// core's L1 (a write-back whose storage core is this core) is done with the shared RISC copy helper, which also issues
-// the fence that orders the uncached-alias stores ahead of the semaphore / credit that publishes them. The helper takes
-// uncached-alias addresses (what the DFB getters hand out on Quasar DM); a LocalTensorAccessor base is the
-// plain (cached) L1 address, so normalise both operands first.
-#include "ttnn/operations/kernel_helper_functions/local_l1_copy.hpp"
-#include "internal/local_mem/address_access.h"
-FORCE_INLINE uint32_t l1_uncached(uint32_t addr) {
-    return addr >= MEM_L1_UNCACHED_BASE ? addr : MEM_L1_UNCACHED_BASE + (addr - MEM_L1_BASE);
-}
-#endif
-
 void kernel_main() {
     // RUNTIME ARGS
     const bool is_worker_core = get_arg(args::is_worker_core) == 1;
@@ -261,7 +248,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_shard_to_write_back; ++i) {
         uint32_t l1_read_addr_out = dfb_out.get_read_ptr() + l1_read_addr_out_offset;
         // Raw address needed: the shard sits at the same L1 address on every core, so this core's base is the
-        // remote write address on the storage core (and a local_l1_copy operand on Quasar).
+        // remote write address on the storage core.
         uint32_t l1_write_addr_out_reshard =
             static_cast<uint32_t>(local_mem::detail::AddressAccess::address(out_shard.local_mem()));
 
@@ -276,10 +263,6 @@ void kernel_main() {
 
         const UnicastEndpoint dst_ep;
         uint32_t reshard_dest_local_addr = l1_write_addr_out_reshard;
-#ifdef ARCH_QUASAR
-        // The storage core for this shard is this core: copy with the RISC (see local_l1_copy).
-        const bool reshard_is_local = noc.is_local_bank(in0_mcast_sender_noc_x, in0_mcast_sender_noc_y);
-#endif
 
         for (uint32_t h = 0; h < per_core_M; ++h) {
             // Compute packs subblocks, while tensor shards store complete tile rows.
@@ -300,21 +283,14 @@ void kernel_main() {
                     const uint32_t remaining = per_core_N_reshard_bytes - written;
                     bytes = subblock_bytes < remaining ? subblock_bytes : remaining;
                 }
-#ifdef ARCH_QUASAR
-                if (reshard_is_local) {
-                    local_l1_copy(l1_uncached(reshard_dest_local_addr + written), l1_uncached(source), bytes);
-                } else
-#endif
-                {
-                    noc.async_write(
-                        CoreLocalMem<uint32_t>(source),
-                        dst_ep,
-                        bytes,
-                        {},
-                        {.noc_x = in0_mcast_sender_noc_x,
-                         .noc_y = in0_mcast_sender_noc_y,
-                         .addr = reshard_dest_local_addr + written});
-                }
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(source),
+                    dst_ep,
+                    bytes,
+                    {},
+                    {.noc_x = in0_mcast_sender_noc_x,
+                     .noc_y = in0_mcast_sender_noc_y,
+                     .addr = reshard_dest_local_addr + written});
                 written += bytes;
             }
             l1_read_addr_out += out_tensor_stride_w_bytes;

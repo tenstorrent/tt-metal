@@ -184,6 +184,7 @@ inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";
 inline constexpr const char* kRouterXReadyFlagId = "router_x_ready_flag_id";
 inline constexpr const char* kRouterWReadyFlagId = "router_w_ready_flag_id";
 inline constexpr const char* kRouterXSentFlagId = "router_x_sent_flag_id";
+inline constexpr const char* kXLoadedFlagId = "x_loaded_flag_id";
 inline constexpr const char* kXReadLocalFlagId = "x_read_local_flag_id";
 inline constexpr const char* kDispatchPrepUnitCb = "dispatch_prep_unit_cb";
 inline constexpr const char* kDispatchPrepOutCb = "dispatch_prep_out_cb";

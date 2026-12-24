@@ -374,6 +374,21 @@ uint32_t pack_two_uint16_into_uint32(std::pair<uint16_t, uint16_t> two_uint16s);
 // UINT8 and 32-bit integers truncate, integer types saturate.
 uint32_t pack_scalar_into_uint32(DataType dtype, float value);
 
+// Whether an interleaved TILE tensor's padded shape differs from the default one for its logical shape, as after
+// tilize_with_val_padding to a larger padded shape. Copies that walk its tiles in order onto a layout with the
+// default padding, such as a sharded one, then misplace every tile row after the first. Only 32x32 tiles count, since
+// the rebuild takes no other tile.
+bool has_non_default_tile_padding(const ttnn::Tensor& tensor);
+
+// Whether such a tensor has a whole padding tile before a data tile in page order. When all of them come last, as
+// with only extra tile rows in a single-batch tensor or extra entries in its outermost dim, the pages of the default
+// tile grid are a prefix of its pages and copying that prefix in order is already right.
+bool padding_tiles_precede_data(const ttnn::Tensor& tensor);
+
+// Rebuilds a tensor with non-default tile padding on the default tile grid of its logical shape; other tensors are
+// returned as they are.
+ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor);
+
 // transpose and permute take an INT32 pad value as the int32's bit pattern carried in the float, which is how the
 // INT32 max/min reductions pass their sentinels. Converts a numeric pad value, as a Python caller gives it, to that
 // form; other dtypes pass through.

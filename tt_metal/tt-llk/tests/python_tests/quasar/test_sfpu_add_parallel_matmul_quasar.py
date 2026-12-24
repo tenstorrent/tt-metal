@@ -9,6 +9,8 @@ TRISC3: UNP_S x2 -> SrcS -> add -> PACK1 -> buffer_Res.
 Both outputs verified after a single configuration.run().
 """
 
+import os
+
 import pytest
 import torch
 from helpers.data_format_inference import data_formats
@@ -62,6 +64,7 @@ from helpers.test_variant_parameters import (
     OVERLAPPED_WORKLOAD,
     SFPU_IMPL,
     SRCS_FORCED_AHEAD_NOPS,
+    SRCS_TTI_THREE_PAIRS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
@@ -190,9 +193,10 @@ def _repeated_run_combinations(format_filter):
 
 
 # Back-to-back run() calls with no idle wait between them: the split read-bank release and the
-# two-slice prologue carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
-# input cover the 16-bit and 32-bit slice layouts. Face transpose stays off (Transpose.No): these ids
-# test the SrcS bank and L1 index state across runs, not the B-unpack transpose.
+# prologue (up to three slices) carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
+# input cover the 16-bit and 32-bit slice layouts of the default add; the raw TTI add runs in the tti_three_pairs ids.
+# Face transpose stays off (Transpose.No): these ids test the SrcS bank and L1 index state across runs, not the
+# B-unpack transpose.
 CONSECUTIVE_RUNS_COMBINATIONS = _repeated_run_combinations(
     lambda fmt: fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
     and fmt.output_format == fmt.input_format
@@ -208,6 +212,20 @@ FORCED_AHEAD_COMBINATIONS = _repeated_run_combinations(
     or (
         fmt.input_format == DataFormat.MxFp8P
         and fmt.output_format == DataFormat.Float16_b
+    )
+)
+
+
+# 16-bit SrcS inputs, for the raw TTI add run with the three-pair unpack order.
+TTI_THREE_PAIRS_COMBINATIONS = _repeated_run_combinations(
+    lambda fmt: fmt.input_format
+    in (DataFormat.Float16, DataFormat.Float16_b, DataFormat.MxFp8P)
+    and (
+        fmt.output_format == fmt.input_format
+        or (
+            fmt.input_format == DataFormat.MxFp8P
+            and fmt.output_format == DataFormat.Float16_b
+        )
     )
 )
 
@@ -388,8 +406,12 @@ def test_sfpu_add_parallel_matmul_quasar(
             UNPACK_TRANS_FACES(unpack_transpose_faces),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
-            # The SrcS add op type picks its own impl (raw TTI for float, SFPI for Int32); there is no SFPLOADMACRO variant.
-            SFPU_IMPL(SfpuImpl.Sfpi),
+            # The float add runs the SFPLOADMACRO variant; the raw TTI add runs under DISABLE_SFPLOADMACRO.
+            SFPU_IMPL(
+                SfpuImpl.Tti
+                if os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1"
+                else SfpuImpl.LoadMacro
+            ),
         ]
         + list(extra_templates),
         "runtimes": [
@@ -477,4 +499,37 @@ def test_sfpu_add_parallel_matmul_quasar_forced_ahead(
         unpack_transpose_faces,
         loop_factor=3,
         extra_templates=[SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops)],
+    )
+
+
+# The raw TTI add keeps two unpack pairs in flight on a 16-bit layout (the SFPLOADMACRO add runs three). Result-checked
+# run of the raw TTI add with three pairs, unforced (0 SFPNOPs) and with the SFPU thread held before each load phase.
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, TTI_THREE_PAIRS_COMBINATIONS),
+    forced_ahead_nops=[0, 32, 256],
+)
+def test_sfpu_add_parallel_matmul_quasar_tti_three_pairs(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+    unpack_transpose_faces,
+    forced_ahead_nops,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        unpack_transpose_faces,
+        loop_factor=3,
+        extra_templates=[
+            SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops),
+            SRCS_TTI_THREE_PAIRS(),
+        ],
     )

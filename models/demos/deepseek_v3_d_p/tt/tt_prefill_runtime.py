@@ -31,8 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtD
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import TtDFlashMlaDrafter
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import load_drafter_state_dict
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, SSMaxPositionTable, has_ssmax, write_chunk_metadata
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, PackedPadding, real_row_mask_host
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import MTPUnionEmbedding
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
@@ -58,7 +57,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import per_rank_cache_dumps
-from models.demos.minimax_m3.tt.packed_rows import packed_real_row_mask, packed_real_rows
 
 
 def _same_buffer(a: Optional[ttnn.Tensor], b: Optional[ttnn.Tensor]) -> bool:
@@ -291,8 +289,7 @@ class TtPrefillRuntime:
         self._trace_pos_start = 0
         self._trace_pos_end = 0
         # Traced packed forward (forward_chunks > 1): one ChunkMetadata per chunk position, and the MoE
-        # padding (PackedPadding: padding config and per-row real mask), all persistent and refreshed before every
-        # replay (_stage_packed).
+        # block metadata, refreshed in place before every replay.
         self._packed_metadata = None
         self._packed_padding = None
         # A packed forward's D2H layer acks: one persistent 12 B (slot, start, end) record per chunk position,
@@ -482,13 +479,8 @@ class TtPrefillRuntime:
         """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
         return self.config.max_seq_len
 
-    def _build_mtp_predictor(self) -> None:
-        """Build this rank's ``TtMTPPredictor``. Last rank only.
-
-        Cache-only, with an empty state_dict; the weights have their own tree,
-        ``$TT_GLM53_MTP_TTNN_CACHE``.
-        """
-        k = self.config.mtp_levels
+    def _mtp_config_and_cache(self, k: int):
+        """Resolve this model's MTP geometry and mesh-specific tensorbin directory."""
         path = os.environ.get("GLM53_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
         mtp_cfg = (
             MTPConfig.from_pretrained(path, num_levels=k)
@@ -504,6 +496,13 @@ class TtPrefillRuntime:
         mtp_root = Path(os.environ.get(MTP_CACHE_ENV) or eff.parent.parent.parent / "glm53_mtp_ttnn_cache")
         mtp_cache_path = mtp_root / eff.parent.name / eff.name
 
+        return mtp_cfg, mtp_cache_path
+
+    def _build_mtp_predictor(self) -> None:
+        """Build this rank's MTP predictor from its prepared cache. Last rank only."""
+        k = self.config.mtp_levels
+        mtp_cfg, mtp_cache_path = self._mtp_config_and_cache(k)
+        eff = Path(self.config.weight_cache_path)
         num_devices = self.config.mesh_shape[0] * self.config.mesh_shape[1]
         experts_per_chip = self.config.model_cfg.NUM_ROUTED_EXPERTS // num_devices
         mtp_cached = mtp_cache_path.is_dir()
@@ -528,9 +527,8 @@ class TtPrefillRuntime:
             if not self._can_build_missing_cache():
                 raise RuntimeError(
                     f"MTP weight cache incomplete at {mtp_cache_path}. Building it here would dequantise "
-                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate it "
-                    "once with tests/mtp_prefill/test_mtp_transformer_chunks.py, point "
-                    f"{MTP_CACHE_ENV} at a populated tree."
+                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate "
+                    "the model's MTP cache offline before serving."
                 )
             logger.warning(
                 f"MTP weight cache incomplete at {mtp_cache_path}; building it from {self.config.hf_model_path}"
@@ -1942,33 +1940,12 @@ class TtPrefillRuntime:
         """D2H ack records a packed forward sends per non-empty chunk on this rank (layer_ack_layers)."""
         return self.layer_ack_layers(0, self.config.num_layers)[1]
 
-    def _packed_padding_rows(self, rows: tuple) -> torch.Tensor:
-        return torch.tensor([[r, 0] for r in rows], dtype=torch.int32)
-
-    def _write_sp_sharded(self, host: torch.Tensor, dtype, layout, dst: ttnn.Tensor) -> None:
-        """Copy ``host`` (SP chips stacked on dim 0) into the persistent ``dst`` in place, sharded over the SP axis."""
-        src = ttnn.from_torch(
-            host,
-            dtype=dtype,
-            layout=layout,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                self.mesh_device, dims=mesh_shard_dims(0, self.config.sp_axis), mesh_shape=self.mesh_device.shape
-            ),
-        )
-        # copy_host_to_device_tensor replaces the destination's declared topology; keep the original.
-        topology = dst.tensor_topology()
-        ttnn.copy_host_to_device_tensor(src, dst)
-        dst.update_tensor_topology(topology)
-
     def _write_packed_padding(self, chunks: list) -> None:
-        """Refresh the persistent PackedPadding in place for ``chunks``: the padding config (one leading real-row count
-        per SP chip, right padding) and the per-row real mask, which the traced forward always applies so it also
-        masks a partial chunk's pad rows ahead of a non-empty chunk."""
-        cfg = self.config
-        chunk_local = cfg.chunk_size // cfg.sp_factor
+        """Stage the MoE block metadata. Dense stages have no MoE padding."""
         padding = self._packed_padding
-        if not isinstance(padding, PackedPadding):  # (the MoE block's: the forward's metadata words, MoEBlockPacking)
-            # (the warm pass stages only empty chunks, which have no words: every row real, as PackedPadding starts)
+        if padding is not None:
+            cfg = self.config
+            # Empty warm-up chunks have no metadata words. Warm up with all rows real.
             real = chunks if any(not c.is_empty for c in chunks) else [PrefillChunk(0, 0, cfg.chunk_size)] * len(chunks)
             words = forward_metadata_words(real, cfg.forward_chunks)
             host = ttnn.from_torch(
@@ -1978,18 +1955,6 @@ class TtPrefillRuntime:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
             ttnn.copy_host_to_device_tensor(host, padding.forward_metadata)
-            return
-        self._write_sp_sharded(
-            self._packed_padding_rows(packed_real_rows(chunks, cfg.sp_factor, chunk_local)),
-            ttnn.uint32,
-            ttnn.ROW_MAJOR_LAYOUT,
-            padding.config,
-        )
-        padding.row_mask = packed_real_row_mask(chunks, cfg.sp_factor, chunk_local)
-        if padding.real_rows is not None:  # built by the warm pass's first MoE layer; None on a model without MoE
-            k = padding.real_rows.shape[-1]
-            host = real_row_mask_host(padding.row_mask, k)
-            self._write_sp_sharded(host, ttnn.uint16, ttnn.TILE_LAYOUT, padding.real_rows)
 
     def _stage_packed(
         self,
@@ -2059,25 +2024,6 @@ class TtPrefillRuntime:
             geometry.write(start, end, p, full=generate)
         return "generate" if generate else "provided"
 
-    def _packed_padding_tensors(self, rows_per_chip: int) -> PackedPadding:
-        """TtMoe's persistent PackedPadding. Every row real until the first _stage_packed; the first MoE layer of the
-        warm pass builds the mask's device tensor (real_rows) from row_mask; _write_packed_padding refreshes both in
-        place from then on."""
-        cfg = self.config
-        return PackedPadding(
-            config=ttnn.from_torch(
-                self._packed_padding_rows((rows_per_chip,) * cfg.sp_factor),
-                device=self.mesh_device,
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ShardTensor2dMesh(
-                    self.mesh_device, dims=mesh_shard_dims(0, self.config.sp_axis), mesh_shape=self.mesh_device.shape
-                ),
-            ),
-            row_mask=((1,) * rows_per_chip,) * cfg.sp_factor,
-        )
-
     def _prepare_trace_packed(self, kv_caches: MlaKvCaches) -> None:
         """Packed counterpart of _prepare_trace: persistent token input, one ChunkMetadata per chunk position,
         the persistent MoE padding config and the controller; then a warm pass with every position in the
@@ -2125,7 +2071,6 @@ class TtPrefillRuntime:
         self._packed_metadata = [
             ChunkMetadata(self._meta1_dev(cfg.num_users), self._meta1_dev(0), self._meta1_dev(chunk)) for _ in range(n)
         ]
-        rows_per_chip = n * chunk // cfg.sp_factor
         if getattr(self.model, "moe_is_block", False):
             # The MoE block reads the forward's metadata words itself (MoEBlockPacking): a persistent record of its own
             # (not the socket record a pipeline rank forwards), which _write_packed_padding fills for every replay.
@@ -2134,7 +2079,7 @@ class TtPrefillRuntime:
             moe_words = self._meta_words_dev((0,) * (metadata_size_bytes(n) // 4))
             self._packed_padding = MoEBlockPacking(forward_metadata=moe_words)
         else:
-            self._packed_padding = self._packed_padding_tensors(rows_per_chip)
+            self._packed_padding = None
         controller = SubDeviceTraceController(self.mesh_device)
         self.model.set_trace_controller(controller)
         self._controller = controller
@@ -2199,11 +2144,7 @@ class TtPrefillRuntime:
             model_input,
             kv_caches.kvpe,  # unwrap the engine-owned container to the primary MLA cache (mirrors prefill_chunk)
             index_kv_cache=kv_caches.index,
-            # FULL chunk on purpose: downstream (TtMoe.forward) uses actual_isl only as the
-            # padding-config GUARD on this path — a static capture-time "padding awareness is ON" —
-            # while the real per-chunk bound is read on-device from `metadata` (actual_start/
-            # actual_end). Passing the true partial ISL here would bake one chunk's value into the
-            # capture; passing None would capture a program with no padding-aware path at all.
+            # The MoE block reads the actual chunk bounds from device metadata on replay.
             actual_isl=self.config.chunk_size,
             on_layer_complete=self._on_layer_complete,
             d2h_service=self._trace_d2h_service,

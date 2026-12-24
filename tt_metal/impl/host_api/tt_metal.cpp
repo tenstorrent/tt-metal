@@ -87,84 +87,6 @@ struct TraceDescriptor;
 
 namespace {
 
-struct DataMovementConfigStatus {
-    bool riscv0_in_use;
-    bool riscv1_in_use;
-    bool noc0_in_use;
-    bool noc1_in_use;
-};
-
-DataMovementConfigStatus CheckDataMovementConfig(
-    const HalProgrammableCoreType& programmable_core, Program& program, const CoreRangeSet& core_ranges) {
-    DataMovementConfigStatus data_movement_config_status{
-        .riscv0_in_use = false, .riscv1_in_use = false, .noc0_in_use = false, .noc1_in_use = false};
-
-    auto set_global_and_local_noc_usage =
-        [&](const std::shared_ptr<Kernel>& kernel, bool& local_noc0_usage, bool& local_noc1_usage) {
-            int noc_value;
-            switch (programmable_core) {
-                case HalProgrammableCoreType::TENSIX:
-                    noc_value = enchantum::to_underlying(std::get<DataMovementConfig>(kernel->config()).noc);
-                    break;
-                case HalProgrammableCoreType::ACTIVE_ETH:
-                case HalProgrammableCoreType::IDLE_ETH:
-                    noc_value = enchantum::to_underlying(std::get<EthernetConfig>(kernel->config()).noc);
-                    break;
-                default:
-                    TT_THROW(
-                        "Checking NoC and DataMovementProcessor is unsupported for programmable core {}",
-                        enchantum::to_string(programmable_core));
-            }
-            local_noc0_usage = noc_value == 0;
-            local_noc1_usage = noc_value == 1;
-            data_movement_config_status.noc0_in_use = local_noc0_usage;
-            data_movement_config_status.noc1_in_use = local_noc1_usage;
-        };
-
-    const auto& hal = MetalContext::instance(program.impl().get_context_id()).hal();
-    for (const auto& core_range : core_ranges.ranges()) {
-        for (auto x = core_range.start_coord.x; x <= core_range.end_coord.x; x++) {
-            for (auto y = core_range.start_coord.y; y <= core_range.end_coord.y; y++) {
-                const KernelGroup* kernel_group = program.impl().kernels_on_core(
-                    CoreCoord(x, y), hal.get_programmable_core_type_index(programmable_core));
-                if (kernel_group != nullptr) {
-                    bool local_noc0_in_use = false;
-                    bool local_noc1_in_use = false;
-                    bool has_dm0 = false;
-                    bool has_dm1 = false;
-                    for (auto kernel_id : kernel_group->kernel_ids) {
-                        const auto kernel = program.impl().get_kernel(kernel_id);
-                        if (kernel->get_kernel_processor_class() == HalProcessorClassType::DM) {
-                            switch (kernel->get_kernel_processor_type(0)) {
-                                case 0:
-                                    has_dm0 = true;
-                                    data_movement_config_status.riscv0_in_use = true;
-                                    set_global_and_local_noc_usage(kernel, local_noc0_in_use, local_noc1_in_use);
-                                    break;
-                                case 1:
-                                    has_dm1 = true;
-                                    data_movement_config_status.riscv1_in_use = true;
-                                    set_global_and_local_noc_usage(kernel, local_noc0_in_use, local_noc1_in_use);
-                                    break;
-                                default: TT_THROW("Unknown DataMovementProcessor type"); break;
-                            }
-                        }
-                    }
-                    if (has_dm0 and has_dm1) {
-                        TT_FATAL(
-                            local_noc0_in_use and local_noc1_in_use,
-                            "Illegal NOC usage: data movement kernels on logical core {} cannot use the same NOC, "
-                            "doing so results in hangs!",
-                            CoreCoord(x, y).str());
-                    }
-                }
-            }
-        }
-    }
-
-    return data_movement_config_status;
-}
-
 void ValidateLegacyRuntimeArgsAPI(const Program& program, std::string_view api_name) {
     TT_FATAL(
         !program.impl().has_metal2_registry(),
@@ -587,31 +509,6 @@ KernelHandle CreateDataMovementKernel(
     const KernelSource& kernel_src,
     const CoreRangeSet& core_range_set,
     const DataMovementConfig& config) {
-    const DataMovementConfigStatus& data_movement_config_status =
-        CheckDataMovementConfig(HalProgrammableCoreType::TENSIX, program, core_range_set);
-    const bool are_both_riscv_in_use =
-        data_movement_config_status.riscv0_in_use && data_movement_config_status.riscv1_in_use;
-    const bool are_both_noc_in_use = data_movement_config_status.noc0_in_use && data_movement_config_status.noc1_in_use;
-
-    std::string kernel_name;
-    if (kernel_src.source_type_ == KernelSource::FILE_PATH) {
-        kernel_name = kernel_src.source_;
-    } else {
-        TT_FATAL(kernel_src.source_type_ == KernelSource::SOURCE_CODE, "Unsupported kernel source type!");
-        kernel_name = "kernel";
-    }
-
-    TT_FATAL(
-        !(are_both_riscv_in_use),
-        "DataMovementKernel creation failure: Cannot create data movement kernel for {} across specified "
-        "cores because both data movement processors are in use!",
-        kernel_name);
-    TT_FATAL(
-        !(are_both_noc_in_use),
-        "DataMovementKernel creation failure: Cannot create data movement kernels for {} across specified "
-        "cores because both NOCs are in use!",
-        kernel_name);
-
     TT_FATAL(
         config.processor == DataMovementProcessor::RISCV_0 || config.processor == DataMovementProcessor::RISCV_1,
         "DataMovementKernel creation failure: Data movement kernels can only be created on DM0 or DM1 processors.");
@@ -643,11 +540,6 @@ KernelHandle CreateEthernetKernel(
     const EthernetConfig& config) {
     HalProgrammableCoreType eth_core_type =
         config.eth_mode == Eth::IDLE ? HalProgrammableCoreType::IDLE_ETH : HalProgrammableCoreType::ACTIVE_ETH;
-    const DataMovementConfigStatus& data_movement_config_status =
-        CheckDataMovementConfig(eth_core_type, program, core_range_set);
-    const bool are_both_riscv_in_use =
-        data_movement_config_status.riscv0_in_use && data_movement_config_status.riscv1_in_use;
-    const bool are_both_noc_in_use = data_movement_config_status.noc0_in_use && data_movement_config_status.noc1_in_use;
 
     TT_FATAL(
         config.processor == DataMovementProcessor::RISCV_0 || config.processor == DataMovementProcessor::RISCV_1,
@@ -678,16 +570,6 @@ KernelHandle CreateEthernetKernel(
         kernel->name(),
         enchantum::to_string(config.processor),
         metal_context.hal().get_num_risc_processors(eth_core_type));
-    TT_FATAL(
-        !(are_both_riscv_in_use),
-        "EthernetKernel creation failure: Cannot create data movement kernel for {} across specified "
-        "cores because both data movement processors are in use!",
-        kernel->name());
-    TT_FATAL(
-        !(are_both_noc_in_use),
-        "EthernetKernel creation failure: Cannot create data movement kernels for {} across specified "
-        "cores because both NOCs are in use!",
-        kernel->name());
 
     //
     // Valid configurations for Blackhole ERISC

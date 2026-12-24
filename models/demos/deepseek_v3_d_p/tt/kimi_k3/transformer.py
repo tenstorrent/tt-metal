@@ -42,7 +42,6 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import TtAttnResResidual
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import mark_layer_cached
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import packed_padding
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
@@ -344,8 +343,6 @@ class TtKimiK3Transformer(LightweightModule):
             if layer_state and not (kv_only_last_layer and is_last):
                 mark_layer_cached(weight_cache_path, layer_idx)
 
-        # The MoE layers' implementation (tt/moe_impl.py; one for the whole model): the MoE block takes a packed forward's
-        # padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed; TtPrefillRuntime's traced path).
         self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in self.layers)
         self.norm = None
         if is_last_rank and build_tail and not kv_only_last_layer:
@@ -769,7 +766,7 @@ class TtKimiK3Transformer(LightweightModule):
             Empty leaves the embedding unchanged. A traced packed forward takes none: with ``traced_media`` it
             splices what the runtime staged into those buffers before the replay (TtKimiK3Runtime.prefill_forward).
         metadata / padding_config: the traced form. One ``(slot, actual_start, actual_end)`` device triple per
-            chunk position replaces ``chunks`` (then None), and the runtime's persistent PackedPadding replaces the
+            chunk position replaces ``chunks`` (then None), and the runtime's persistent MoEBlockPacking replaces the
             one built from the chunks. No host acks. Without ``active_chunks`` every position runs (an empty one points
             at a scratch slot and its ack record names no chunk).
         active_chunks: traced form only. The first ``active_chunks`` positions hold the forward's real chunks and the
@@ -791,8 +788,10 @@ class TtKimiK3Transformer(LightweightModule):
             raise ValueError("Kimi-K3 has no DSA indexer; index_kv_cache must be None")
         if index_kv_cache is None and self.has_indexer and self.schedule.num_mla_layers:
             raise ValueError("Kimi-K3.1's DSA layers write and read an indexer key cache; pass index_kv_cache")
-        if traced and (padding_config is None or on_layer_complete is not None):
-            raise ValueError("a traced packed forward takes the persistent padding_config and no host acks")
+        if traced and self.moe_is_block and padding_config is None:
+            raise ValueError("A traced packed MoE forward requires the persistent padding_config")
+        if traced and on_layer_complete is not None:
+            raise ValueError("A traced packed forward cannot use host acks")
         if active_chunks is not None and not (traced and 1 <= active_chunks <= n):
             raise ValueError(f"active_chunks={active_chunks} needs the traced form and 1..{n}")
         if d2h_service is not None and on_layer_complete is not None:
@@ -828,22 +827,15 @@ class TtKimiK3Transformer(LightweightModule):
             f"rank starting at layer {self.first_layer_idx} opened with {residual.num_sealed} sealed snapshots, "
             f"expected {self.inbound_planes - 1}"
         )
-        rows = hidden.shape[2] // n
-        sp_factor = tuple(self.mesh_device.shape)[self.sp_axis]
         if traced:
             active = n if active_chunks is None else active_chunks
             empty = [k >= active for k in range(n)]
         else:
             empty = [c.is_empty for c in chunks]
-        if not traced:
-            # One MoE padding for every layer of the forward: the MoE block's planner reads the chunks themselves
-            # (MoEBlockPacking); TtMoe's PackedPadding is None when every row is real.
-            if self.moe_is_block:
-                from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
+        if not traced and self.moe_is_block:
+            from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
 
-                padding_config = MoEBlockPacking(chunks=list(chunks))
-            else:
-                padding_config = packed_padding(self.mesh_device, chunks, sp_factor, rows, sp_axis=self.sp_axis)
+            padding_config = MoEBlockPacking(chunks=list(chunks))
 
         # Each chunk's KDA scalars, built once per forward like the single-chunk path builds them once per
         # chunk: borrowed from its metadata when traced, uploaded from its host ints when eager.
@@ -902,8 +894,6 @@ class TtKimiK3Transformer(LightweightModule):
         finally:
             for scalar in owned:
                 ttnn.deallocate(scalar)
-            if not traced and padding_config is not None:
-                padding_config.deallocate()
 
         if self.kv_only_last_layer:
             residual.discard()

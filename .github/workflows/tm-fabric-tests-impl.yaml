@@ -220,9 +220,10 @@ jobs:
           redis-ccache-storage: ${{ contains(matrix.test-group.sku, 'wh_llmbox') && format('redis://{0}:{1}@{2}:{3}{4}', vars.REDIS_CCACHE_USER, secrets.REDIS_CCACHE_PASSWORD, vars.REDIS_CCACHE_HOST, vars.REDIS_CCACHE_PORT, vars.REDIS_CCACHE_IS_READONLY == 'true' && '|read-only=true' || '') || '' }}
 
       # Coverage: Run the smi-reset + system-health loop before every BH leg
-      # to ensure the links are online.
+      # to ensure the links are online. Not on bh_galaxy: tt-smi -r is not a
+      # Galaxy reset, and its legs check their own links.
       - name: Ensure BH links online
-        if: ${{ startsWith(matrix.test-group.sku, 'bh_') }}
+        if: ${{ startsWith(matrix.test-group.sku, 'bh_') && matrix.test-group.sku != 'bh_galaxy' }}
         uses: ./docker-job/.github/actions/ensure-bh-links-online
         timeout-minutes: 10
 

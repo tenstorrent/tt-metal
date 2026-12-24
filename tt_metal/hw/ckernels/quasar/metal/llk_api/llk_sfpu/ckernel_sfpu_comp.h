@@ -261,7 +261,7 @@ inline void calculate_zero_comp() {
 
             traits::template store<false /*INCR*/>(default_result);
             v_if(_zero_comp_pred_<COMP_MODE>(bits, neg_zero)) { traits::store(taken_result); }
-            v_endif;
+            v_endif
         }
     }
 }
@@ -280,30 +280,30 @@ inline __attribute__((always_inline)) sfpi::vInt _int32_scalar_comp_(sfpi::vInt 
     sfpi::vInt result = 0;
     if constexpr (COMP_MODE == SfpuType::unary_eq) {
         v_if(x <= s && x >= s) { result = 1; }
-        v_endif;
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_ne) {
         v_if(x < s || x > s) { result = 1; }
-        v_endif;
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_gt) {
         v_if(x >= 0 && s < 0) { result = 1; }
         v_elseif(x < 0 && s >= 0) { result = 0; }
         v_elseif(x > s) { result = 1; }
-        v_endif;
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_ge) {
         v_if(x >= 0 && s < 0) { result = 1; }
         v_elseif(x < 0 && s >= 0) { result = 0; }
         v_elseif(x >= s) { result = 1; }
-        v_endif;
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_lt) {
         v_if(x >= 0 && s < 0) { result = 0; }
         v_elseif(x < 0 && s >= 0) { result = 1; }
         v_elseif(x < s) { result = 1; }
-        v_endif;
+        v_endif
     } else {  // unary_le
         v_if(x >= 0 && s < 0) { result = 0; }
         v_elseif(x < 0 && s >= 0) { result = 1; }
         v_elseif(x <= s) { result = 1; }
-        v_endif;
+        v_endif
     }
     return result;
 }

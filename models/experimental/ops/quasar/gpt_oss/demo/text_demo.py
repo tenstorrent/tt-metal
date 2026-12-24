@@ -25,7 +25,7 @@ from loguru import logger
 
 import ttnn
 from models.common.sampling import SamplingParams
-from models.common.utility_functions import is_blackhole
+from models.common.utility_functions import is_blackhole, is_quasar
 from models.experimental.ops.quasar.gpt_oss.tests.test_factory import TestFactory, parametrize_mesh_with_fabric
 
 # Import GPT-OSS components using our refactored patterns
@@ -540,12 +540,15 @@ def test_gpt_oss_demo(
             enable_decode_trace = False
             enable_prefill_trace = False
 
-    # The prefetch switches wait for their sparsity masks with a host synchronize and may read a weight back to
-    # the host, neither of which a trace region allows.
-    if (prefetch.sparse_matmul_prefetch_enabled() or prefetch.experimental_matmul_prefetch_enabled()) and (
-        enable_decode_trace or enable_prefill_trace
+    # Without zero-sync op-signal ordering, prefetch waits for sparsity masks with a host synchronize,
+    # which trace capture rejects. With zero_sync_enabled() (PR #68015 signals + persistent mask slots),
+    # traced decode is supported over prefetcher pipes.
+    if (
+        (prefetch.sparse_matmul_prefetch_enabled() or prefetch.experimental_matmul_prefetch_enabled())
+        and not prefetch.zero_sync_enabled()
+        and (enable_decode_trace or enable_prefill_trace)
     ):
-        logger.info("Prefetch switches are set: running without device trace capture, which they do not support")
+        logger.info("Prefetch zero-sync disabled: running without device trace capture")
         enable_decode_trace = False
         enable_prefill_trace = False
 
@@ -555,9 +558,10 @@ def test_gpt_oss_demo(
     # On single-row meshes (T3K, LoudBox), cap max_seq_len at 64k for seqlen-sweep so steps >64k are skipped
     actual_max_seq_len = min(max_seq_len, 64 * 1024) if (is_seqlen_sweep and mesh_shape[0] == 1) else max_seq_len
     if mesh_shape[0] == 1:
-        if batch_size > 1:
+        if batch_size > 1 and not (is_quasar() and batch_size <= ttnn.TILE_SIZE):
             pytest.skip(
-                f"Batch size = 128 demo skipped for mesh shape f{mesh_shape}. Only single user demo is supported for single row meshes."
+                f"Batch size = {batch_size} demo skipped for mesh shape {mesh_shape}. "
+                "Single-row meshes support batch_size == 1 (or up to 32 on Quasar)."
             )
         elif max_seq_len > 64 * 1024 and not is_seqlen_sweep:
             # Seqlen sweep uses actual_max_seq_len (capped at 64k) for execution; skip only non-sweep tests

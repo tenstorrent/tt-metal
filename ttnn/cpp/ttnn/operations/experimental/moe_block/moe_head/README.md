@@ -53,7 +53,7 @@ Design notes:
 
 `moe_head(..., actual_start=s, actual_end=e)`: main's chunked-prefill metadata scalars as they are (one-element uint32
 DRAM tensors, replicated: the chunk's first real token's absolute position, one past its last). The chunk is in main's
-KV-pad-aware rotated layout over the SP rows (`deepseek_prefill/moe_padding_config`): an SP row's real rows are a
+KV-pad-aware rotated layout over the SP rows: an SP row's real rows are a
 prefix of its rows, their count main's closed form (boundary slab / row / offset, two runs on the boundary row); TP chip
 `p` owns the row's tokens `p S ..`, so its real tokens are that count less `p S`, clamped to `[0, S]`. With `s` chunk
 aligned it is the natural order: the first `e - s` tokens real. The router kernels read both on device every call

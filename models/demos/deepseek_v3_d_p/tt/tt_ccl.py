@@ -198,14 +198,6 @@ class TT_CCL:
         self.sparse_kv_dispatch_planner = None  # SparseKvDispatchPlanner, created on first use
         self.layer_shared = {}  # objects a model variant's layers share on this mesh; see get_layer_shared
 
-        # The routed expert / combine_fabric2d overlap's fwd_arrived, final_arrived and expert_go, then its channel
-        # counters, shared by every MoE layer; one set per combine axis. Created on first use; see
-        # get_combine_overlap_semaphores.
-        self.combine_overlap_semaphores = {}
-        # combine_fabric2d's DRAM forwarding buffer, one per shape; see get_combine_forwarding_buffer.
-        self.combine_forwarding_buffers = {}
-        # dispatch_fabric2d's forwarding and staging buffers, one pair per shape; see get_dispatch_fabric2d_buffers.
-        self.dispatch_fabric2d_buffers = {}
         # ready/data_valid pair for the model's serial high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
         # ttnn.experimental.all_to_all_matmul's ready_semaphore; see get_all_to_all_matmul_semaphore.
@@ -296,82 +288,6 @@ class TT_CCL:
             # Every chip must have zeroed its copy before any neighbour bumps it.
             ttnn.synchronize_device(self.mesh_device)
         return self.indexer_fused_semaphore
-
-    def get_combine_overlap_semaphores(self, combine_axis: int):
-        """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for
-        hybrid_routed_expert_moe overlapped with combine along mesh axis ``combine_axis`` (the MoE's SP axis).
-
-        Neighbouring chips bump these across launches, so they must outlive every program: one set for the mesh
-        and combine axis, shared by all MoE layers, which run one after another and each leave the counts as they
-        found them. On every worker core, so the address is uniform across the mesh and covers both ops' rows.
-
-        The channel counter count depends on the length of the combine axis, and the op requires exactly that many:
-        a set sized for axis 0 of an 8x4 mesh (19) is refused by a combine along axis 1 (4).
-
-        The channel counters are here rather than inside the op for a second reason: the routed expert's L1
-        arena takes every free byte before combine is built, so nothing can be allocated there at all.
-        """
-        semaphores = self.combine_overlap_semaphores.get(combine_axis)
-        if semaphores is None:
-            channels = ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe_channel_semaphore_count(
-                self.mesh_device, combine_axis=combine_axis
-            )
-            semaphores = tuple(
-                ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0) for _ in range(3 + channels)
-            )
-            # Every chip must have zeroed its copies before any neighbour bumps them.
-            ttnn.synchronize_device(self.mesh_device)
-            self.combine_overlap_semaphores[combine_axis] = semaphores
-        return semaphores
-
-    def get_combine_forwarding_buffer(
-        self, emb_dim, experts_per_chip, num_experts_per_tok, seq_len_per_chip, num_links, fwd_vc_pages, combine_axis=0
-    ):
-        """combine_fabric2d's DRAM forwarding buffer, for hybrid_routed_expert_moe overlapped with combine and for
-        the standalone combine_fabric2d alike: both size it from emb_dim, num_links, fwd_vc_pages and the ring.
-
-        One per shape, shared by every MoE layer, which run one after another. Call it before the first forward:
-        left to the op, it is allocated while that forward's dispatch buffer and outputs are live and stays pinned
-        there, splitting the DRAM each later layer's dispatch buffer needs in one piece.
-        """
-        key = (emb_dim, experts_per_chip, num_experts_per_tok, seq_len_per_chip, num_links, fwd_vc_pages, combine_axis)
-        buffer = self.combine_forwarding_buffers.get(key)
-        if buffer is None:
-            buffer = ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe_forwarding_buffer(
-                self.mesh_device,
-                emb_dim=emb_dim,
-                experts_per_chip=experts_per_chip,
-                num_experts_per_tok=num_experts_per_tok,
-                seq_len_per_chip=seq_len_per_chip,
-                combine_axis=combine_axis,
-                combine_num_links=num_links,
-                combine_fwd_vc_pages=fwd_vc_pages,
-            )
-            self.combine_forwarding_buffers[key] = buffer
-        return buffer
-
-    def get_dispatch_fabric2d_buffers(self, emb_dim, seq_len_per_chip, num_links, fwd_vc_pages, cluster_axis=0):
-        """dispatch_fabric2d's DRAM forwarding and staging buffers, as (forwarding, staging).
-
-        One pair per shape, shared by every MoE layer, which run one after another. Get it at model init: left to
-        the op, the pair is allocated at the first dispatch's cache miss in the middle of a forward and every cached
-        program keeps its own copy, which is how a model that fits runs out of DRAM.
-        """
-        key = (emb_dim, seq_len_per_chip, num_links, cluster_axis, fwd_vc_pages)
-        buffers = self.dispatch_fabric2d_buffers.get(key)
-        if buffers is None:
-            buffers = tuple(
-                ttnn.experimental.deepseek_prefill.dispatch_fabric2d_buffers(
-                    self.mesh_device,
-                    emb_dim=emb_dim,
-                    seq_len_per_chip=seq_len_per_chip,
-                    cluster_axis=cluster_axis,
-                    num_links=num_links,
-                    fwd_vc_pages=fwd_vc_pages,
-                )
-            )
-            self.dispatch_fabric2d_buffers[key] = buffers
-        return buffers
 
     def get_sparse_mla_overlap_resources(self, profile: str) -> SparseMlaOverlapResources:
         """Create or return the sparse-MLA overlap profile: KV gather on the top worker row, top-k on the rest.

@@ -445,7 +445,7 @@ class TorchMoe(nn.Module):
         routed_input = self.latent_projections.to_latent(x) if self.use_latent_moe else x
 
         # Step 2: Dispatch tokens to expert buffers
-        dispatched_buffer, metadata = self.dispatch_module(routed_input, weights, indices, expert_offsets)
+        dispatched_buffer, metadata = self.dispatch_module(routed_input, indices, expert_offsets)
 
         # Step 3: Run routed experts on dispatch buffer slices.
         # dispatched_buffer is 4D: (num_dispatch_groups, dispatch_group_size,

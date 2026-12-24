@@ -15,9 +15,13 @@ from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TILE_CNT_COLUMN
 from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
     PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
     UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
+    UNPACK_REDUCE_COL_TILIZEA_STRIDED_REINIT_PER_BLOCK,
 )
 from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
     test_unpack_reduce_col_tilizeA_strided_quasar as run_unpack_reduce_col_tilizeA_strided,
+)
+from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
+    unpack_reduce_col_tilizeA_strided_math_fidelity,
 )
 
 
@@ -28,6 +32,8 @@ from quasar.test_unpack_reduce_col_tilizeA_strided_quasar import (
         UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
         PERF_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS,
     ),
+    math_fidelity=unpack_reduce_col_tilizeA_strided_math_fidelity,
+    reinit_per_block=UNPACK_REDUCE_COL_TILIZEA_STRIDED_REINIT_PER_BLOCK,
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],
@@ -40,6 +46,8 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar(
     input_dimensions,
     pool_type,
     tile_dimensions,
+    math_fidelity,
+    reinit_per_block,
     run_types,
     loop_factor,
     is_perf,
@@ -51,6 +59,8 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar(
         input_dimensions,
         pool_type,
         tile_dimensions,
+        math_fidelity,
+        reinit_per_block,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,
@@ -106,6 +116,8 @@ def test_perf_unpack_reduce_col_tilizeA_strided_quasar_math_isolate_alone(
         input_dimensions,
         pool_type,
         tile_dimensions,
+        unpack_reduce_col_tilizeA_strided_math_fidelity(pool_type, formats),
+        False,  # reinit_per_block
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,

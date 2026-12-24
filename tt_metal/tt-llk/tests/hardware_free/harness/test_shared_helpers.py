@@ -5,8 +5,11 @@
 import numpy as np
 import pytest
 import torch
+from helpers import constraints
+from helpers.chip_architecture import ChipArchitecture
 from helpers.constraints import (
     get_valid_dest_accumulation_modes,
+    get_valid_dest_accumulation_modes_unpack_to_dest,
     is_valid_quasar_dest_mode_conversion,
 )
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -27,15 +30,56 @@ def test_fp32_bits(value, bits):
 @pytest.mark.parametrize(
     "in_fmt, out_fmt",
     [
-        (DataFormat.Float32, DataFormat.Float32),
-        (DataFormat.Float32, DataFormat.Float16_b),
         (DataFormat.Int32, DataFormat.Int32),
         (DataFormat.UInt32, DataFormat.UInt8),
     ],
 )
-def test_get_valid_dest_accumulation_modes_32bit_input(in_fmt, out_fmt):
+def test_get_valid_dest_accumulation_modes_32bit_int_input(in_fmt, out_fmt):
     formats = InputOutputFormat(in_fmt, out_fmt)
     assert get_valid_dest_accumulation_modes(formats) == [DestAccumulation.Yes]
+
+
+@pytest.mark.parametrize(
+    "arch, out_fmt, modes",
+    [
+        (
+            ChipArchitecture.WORMHOLE,
+            DataFormat.Float16_b,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (
+            ChipArchitecture.WORMHOLE,
+            DataFormat.Float32,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (
+            ChipArchitecture.BLACKHOLE,
+            DataFormat.Float16,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (
+            ChipArchitecture.QUASAR,
+            DataFormat.Float16_b,
+            [DestAccumulation.No, DestAccumulation.Yes],
+        ),
+        (ChipArchitecture.QUASAR, DataFormat.Float32, [DestAccumulation.Yes]),
+    ],
+)
+def test_get_valid_dest_accumulation_modes_float32_input(
+    monkeypatch, arch, out_fmt, modes
+):
+    # The unpacker converts Float32 to a 16-bit Src format, so a 16-bit Dest is valid.
+    # Quasar still needs a 32-bit Dest for a 32-bit output.
+    monkeypatch.setattr(constraints, "get_chip_architecture", lambda: arch)
+    formats = InputOutputFormat(DataFormat.Float32, out_fmt)
+    assert get_valid_dest_accumulation_modes(formats) == modes
+
+
+def test_get_valid_dest_accumulation_modes_unpack_to_dest_float32_input():
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b)
+    assert get_valid_dest_accumulation_modes_unpack_to_dest(formats) == [
+        DestAccumulation.Yes
+    ]
 
 
 def test_quasar_dest_sync_modes():
@@ -150,6 +194,62 @@ def test_calculate_pcc_varying_tensors_unchanged():
     golden = torch.linspace(-4.0, 4.0, _PCC_NUM_ELEMENTS)
     assert calculate_pcc(golden, golden * 2.0 + 1.0) == pytest.approx(1.0)
     assert calculate_pcc(golden, -golden) == pytest.approx(-1.0)
+
+
+@pytest.mark.parametrize("dtype", _PCC_DTYPES + [torch.int32], ids=str)
+@pytest.mark.parametrize("num_elements", [1024, 8192])
+def test_calculate_pcc_matches_masked_numpy_corrcoef(dtype, num_elements):
+    """Same value as np.ma.corrcoef on masked arrays of the zeroed inputs."""
+    gen = torch.Generator().manual_seed(num_elements)
+    golden = torch.randn(num_elements, generator=gen) * 100
+    input = golden + 10 * torch.randn(num_elements, generator=gen)
+    golden, input = golden.to(dtype), input.to(dtype)
+    if dtype.is_floating_point:
+        golden[::7] = float("nan")
+        golden[::13] = float("-inf")
+        input[::11] = float("inf")
+        input[3::17] = float("nan")
+
+    def zeroed(x):
+        x = x.double().numpy().copy()
+        x[~np.isfinite(x)] = 0
+        return np.ma.masked_invalid(x)
+
+    expected = np.min(np.ma.corrcoef(zeroed(golden), zeroed(input)))
+    assert calculate_pcc(golden, input) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "golden, input, expected",
+    [
+        ([], [], 1.0),
+        ([float("nan")] * 4, [float("nan")] * 4, 1.0),
+        ([float("nan")] * 4, [1.0, 2.0, 3.0, 4.0], 0.0),
+        ([float("inf")] * 4, [1.0, 2.0, 3.0, 4.0], 0.0),
+        ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 1.0),
+        ([1.0, float("nan"), 3.0], [1.0, float("nan"), 3.0], 1.0),
+        ([1.0, 2.0, float("nan"), 4.0], [1.0, float("inf"), 3.0, float("-inf")], None),
+        # Not computable in float64 (true r = 0.5), falls back to 1.0.
+        ([1e200, -1e200, 3e200], [1.0, 2.0, 3.0], 1.0),
+    ],
+    ids=[
+        "empty",
+        "all_nan",
+        "one_all_nan",
+        "one_all_inf",
+        "equal",
+        "equal_with_nan",
+        "masked_lanes",
+        "variance_overflow",
+    ],
+)
+def test_calculate_pcc_edge_cases(golden, input, expected):
+    golden = torch.tensor(golden, dtype=torch.float64)
+    input = torch.tensor(input, dtype=torch.float64)
+    if expected is None:
+        # Zeroed lanes: [1, 2, 0, 4] vs [1, 0, 3, 0].
+        expected = np.corrcoef([1.0, 2.0, 0.0, 4.0], [1.0, 0.0, 3.0, 0.0])[0, 1]
+    assert calculate_pcc(golden, input) == pytest.approx(expected, abs=1e-12)
 
 
 def _bf16_steps_around_one(n=_PCC_NUM_ELEMENTS):

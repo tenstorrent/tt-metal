@@ -864,18 +864,20 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
         (use_welford
              ? "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/welford_groupnorm_metal2.cpp"
              : "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/groupnorm.cpp");
+
+    const KernelBuildOptLevel compute_opt_level = groupnorm_compute_opt_level(device->arch());
+
     KernelSpec compute_sender_spec{
         .unique_id = COMPUTE_SENDER,
         .source = compute_kernel_path,
-        // A compute kernel with no explicit level built at O3 under the legacy API.
-        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = compute_opt_level},
         .compile_time_args = make_compute_compile_time_args(true),
         .hw_config = to_compute_hardware_config(compute_kernel_config),
     };
     KernelSpec compute_receiver_spec{
         .unique_id = COMPUTE_RECEIVER,
         .source = compute_kernel_path,
-        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = {.defines = eltwise_binary_defines, .opt_level = compute_opt_level},
         .compile_time_args = make_compute_compile_time_args(false),
         .hw_config = to_compute_hardware_config(compute_kernel_config),
     };
