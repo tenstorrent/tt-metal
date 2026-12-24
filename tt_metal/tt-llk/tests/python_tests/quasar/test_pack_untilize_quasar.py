@@ -11,17 +11,20 @@ from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import UntilizeGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
+    DestSync,
     PerfRunType,
 )
 from helpers.param_config import (
     flat_axes,
     generate_perf_input_dimensions,
+    generate_reduced_input_dimensions,
     generate_unary_input_dimensions,
     input_output_formats,
     parametrize,
     quasar_dest_sync_modes,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -31,22 +34,65 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    PACK_TILE_SHAPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
     generate_input_dim,
 )
 from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
     MX_SUPPORTED_TILE_SIZES,
+    SUPPORTED_TILE_SIZES,
     is_mx_unsupported_tile_dims,
 )
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
-PACK_UNTILIZE_TILE_SIZES = [
-    (32, 32),
-    (1, 32),
-    (2, 32),
+PACK_UNTILIZE_FORMATS = input_output_formats(
+    [
+        DataFormat.Float16_b,
+        DataFormat.Int8,
+        DataFormat.Int16,
+        DataFormat.Int32,
+        DataFormat.MxFp4,
+        DataFormat.MxInt8,
+        DataFormat.MxInt4,
+        DataFormat.MxInt2,
+    ],
+) + [InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16)]
+# Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
+_PACK_UNTILIZE_FLOAT32_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+
+# Full format and dimension sweep: the 32-column shapes with 1, 2 or a full tile of rows.
+# Every other supported tile shape runs the reduced sweep below.
+PACK_UNTILIZE_FULL_SWEEP_ROWS = (1, 2, DEFAULT_TILE_R_DIM)
+PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES = [
+    (rows, cols)
+    for rows, cols in SUPPORTED_TILE_SIZES
+    if cols == DEFAULT_TILE_C_DIM and rows in PACK_UNTILIZE_FULL_SWEEP_ROWS
+]
+
+# Reduced sweep: one float, one narrow-integer and one Int8 to Int32 pair, Float32 (unpack to Dest,
+# which runs on 16x16 only among these shapes, see MX_SUPPORTED_TILE_SIZES), Half dest sync, and
+# the reduced input dimensions. The pairs are looked up in the format lists above, so a pair
+# dropped from them fails at import.
+_PACK_UNTILIZE_FORMATS_BY_PAIR = {
+    (fmt.input_format, fmt.output_format): fmt
+    for fmt in PACK_UNTILIZE_FORMATS + _PACK_UNTILIZE_FLOAT32_FORMATS
+}
+PACK_UNTILIZE_REDUCED_SWEEP_FORMATS = [
+    _PACK_UNTILIZE_FORMATS_BY_PAIR[pair]
+    for pair in (
+        (DataFormat.Float16_b, DataFormat.Float16_b),
+        (DataFormat.Int8, DataFormat.Int8),
+        (DataFormat.Int8, DataFormat.Int32),
+        (DataFormat.Float32, DataFormat.Float32),
+    )
 ]
 
 # Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
@@ -90,12 +136,33 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     return StimuliSpec.uniform(low=-bound, high=bound)
 
 
+# Tiles per side of the block the perf sweep times.
+PACK_UNTILIZE_BLOCK_TILES = 2
+
+
+def pack_untilize_block_dimensions(tile_shape):
+    return [
+        PACK_UNTILIZE_BLOCK_TILES * tile_shape.total_row_dim(),
+        PACK_UNTILIZE_BLOCK_TILES * tile_shape.total_col_dim(),
+    ]
+
+
 def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
     # Besides the dest-full row and column, time the 2x2-tile block models untilize.
-    # The functional sweep already runs it (generate_unary_input_dimensions).
+    # The functional sweeps run it too: generate_unary_input_dimensions for the full-sweep shapes,
+    # pack_untilize_reduced_input_dimensions for the others.
     return generate_perf_input_dimensions(
         dest_acc, dest_sync, tile_shape, use_largest_fallback=True
-    ) + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
+    ) + [pack_untilize_block_dimensions(tile_shape)]
+
+
+def pack_untilize_reduced_input_dimensions(dest_acc, dest_sync, tile_shape):
+    # The perf sweep times the 2x2-tile block, so the reduced functional sweep checks it too.
+    dimensions = generate_reduced_input_dimensions(
+        dest_acc, dest_sync=dest_sync, tile_shape=tile_shape
+    )
+    block = pack_untilize_block_dimensions(tile_shape)
+    return dimensions if block in dimensions else dimensions + [block]
 
 
 def generate_pack_untilize_combinations(
@@ -151,11 +218,17 @@ def generate_pack_untilize_combinations(
                 continue
             for dest_sync in dest_sync_modes:
                 tile_sizes = (
-                    select_perf_tile_sizes(PACK_UNTILIZE_TILE_SIZES)
+                    select_perf_tile_sizes(SUPPORTED_TILE_SIZES)
                     if is_perf
-                    else PACK_UNTILIZE_TILE_SIZES
+                    else SUPPORTED_TILE_SIZES
                 )
                 for tile_dims in tile_sizes:
+                    reduced = tile_dims not in PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES
+                    if reduced and (
+                        fmt not in PACK_UNTILIZE_REDUCED_SWEEP_FORMATS
+                        or dest_sync != DestSync.Half
+                    ):
+                        continue
                     if is_mx_unsupported_tile_dims(in_fmt, out_fmt, tile_dims):
                         continue
                     if (
@@ -169,9 +242,11 @@ def generate_pack_untilize_combinations(
                             dest_acc, dest_sync, tile_shape
                         )
                         if is_perf
-                        else generate_unary_input_dimensions(
-                            dest_acc, dest_sync=dest_sync, tile_shape=tile_shape
-                        )
+                        else (
+                            pack_untilize_reduced_input_dimensions
+                            if reduced
+                            else generate_unary_input_dimensions
+                        )(dest_acc, dest_sync=dest_sync, tile_shape=tile_shape)
                     )
                     for dimensions in dimensions_list:
                         combinations.append(
@@ -187,18 +262,6 @@ def generate_pack_untilize_combinations(
     return combinations
 
 
-PACK_UNTILIZE_FORMATS = input_output_formats(
-    [
-        DataFormat.Float16_b,
-        DataFormat.Int8,
-        DataFormat.Int16,
-        DataFormat.Int32,
-        DataFormat.MxFp4,
-        DataFormat.MxInt8,
-        DataFormat.MxInt4,
-        DataFormat.MxInt2,
-    ],
-) + [InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16)]
 # Column names of the tuples ``generate_pack_untilize_combinations`` returns.
 PACK_UNTILIZE_FLAT_NAMES = (
     "formats",
@@ -214,11 +277,6 @@ PERF_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     PACK_UNTILIZE_FORMATS,
     is_perf=True,
 )
-# Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
-_PACK_UNTILIZE_FLOAT32_FORMATS = [
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-]
 PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
     _PACK_UNTILIZE_FLOAT32_FORMATS, is_perf=True
 )
@@ -250,6 +308,7 @@ def test_pack_untilize_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    pack_shape_at_compile_time=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -279,17 +338,30 @@ def test_pack_untilize_quasar(
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
+    templates = [
+        LOOP_FACTOR(loop_factor),
+        generate_input_dim(
+            input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
+        ),
+        DEST_SYNC(dest_sync),
+        UNPACKER_ENGINE_SEL(),
+    ]
+    if is_perf or pack_shape_at_compile_time:
+        templates.append(
+            compile_only(
+                PACK_TILE_SHAPE(
+                    tile_shape.face_r_dim,
+                    tile_shape.face_c_dim,
+                    tile_shape.num_faces_r_dim,
+                    tile_shape.num_faces_c_dim,
+                )
+            )
+        )
+
     test_config_kwargs = {
         "test_name": "sources/quasar/pack_untilize_quasar_test.cpp",
         "formats": formats,
-        "templates": [
-            LOOP_FACTOR(loop_factor),
-            generate_input_dim(
-                input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
-            ),
-            DEST_SYNC(dest_sync),
-            UNPACKER_ENGINE_SEL(),
-        ],
+        "templates": templates,
         "runtimes": [
             TEST_FACE_DIMS(tile_shape.face_r_dim),
             NUM_FACES(num_faces),
@@ -351,4 +423,39 @@ def test_pack_untilize_float32_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+# The perf builds time the pack kernel with the tile shape compiled in; these rows check its results.
+# One row per supported tile shape: the block of the Float16_b, 16-bit Dest, SyncHalf rows.
+PACK_UNTILIZE_COMPILE_TIME_SHAPE_COMBINATIONS = [
+    (
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        DestSync.Half,
+        pack_untilize_block_dimensions(construct_tile_shape(tile_dims)),
+        tile_dims,
+    )
+    for tile_dims in SUPPORTED_TILE_SIZES
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        PACK_UNTILIZE_FLAT_NAMES, PACK_UNTILIZE_COMPILE_TIME_SHAPE_COMBINATIONS
+    ),
+)
+def test_pack_untilize_compile_time_shape_quasar(
+    formats, dest_acc, dest_sync, input_dimensions, tile_dimensions
+):
+    test_pack_untilize_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        pack_shape_at_compile_time=True,
     )

@@ -123,7 +123,7 @@ def run_pack_untilize_semaphore_sync(
     formats=SEMAPHORE_SYNC_FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     dest_sync=[DestSync.Half, DestSync.Full],
-    tile_dimensions=[(1, 32), (2, 32), (8, 32)],
+    tile_dimensions=[(1, 32), (2, 32), (4, 32), (8, 32), (16, 16), (16, 32), (32, 16)],
     rows_per_section=[1, 2],
 )
 def test_pack_untilize_semaphore_sync_strided_quasar(
@@ -134,13 +134,13 @@ def test_pack_untilize_semaphore_sync_strided_quasar(
     )
 
 
-# The face_r_dim >= 8 strided branch packs one tile per call, so only 1x32 and 2x32 tiles take multi-tile rows.
+# Multi-tile rows on the single-row-group strided tile shapes (1x32, 2x32, 4x32).
 @pytest.mark.quasar
 @parametrize(
     formats=SEMAPHORE_SYNC_FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     dest_sync=[DestSync.Half],
-    tile_dimensions=[(1, 32), (2, 32)],
+    tile_dimensions=[(1, 32), (2, 32), (4, 32)],
     rows_per_section=[2],
     block_ct_dim=[2],
 )

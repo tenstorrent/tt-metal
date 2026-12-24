@@ -265,6 +265,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_pack_untilize.h"
 #include "params.h"
 
+#ifdef PACK_TILE_SHAPE_COMPILE_TIME
+// As production's get_output_tensor_shape: compile-time values, and each API call builds its own copy.
+inline ckernel::TensorShape pack_tile_shape()
+{
+    return {PACK_TILE_FACE_R_DIM, PACK_TILE_FACE_C_DIM, PACK_TILE_NUM_FACES_R_DIM, PACK_TILE_NUM_FACES_C_DIM};
+}
+
+// Unpack and math read the shape from the test parameters, and perf runs check no results, so the two must agree.
+#ifdef SPEED_OF_LIGHT
+static_assert(
+    ckernel::make_tensor_shape(PACK_TILE_FACE_R_DIM, PACK_TILE_FACE_C_DIM, PACK_TILE_NUM_FACES_R_DIM, PACK_TILE_NUM_FACES_C_DIM) ==
+        ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A),
+    "the pack tile shape must equal the tile shape the unpack and math threads read");
+#endif
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -273,7 +289,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
+#ifndef PACK_TILE_SHAPE_COMPILE_TIME
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+#elif !defined(SPEED_OF_LIGHT)
+    // A SPEED_OF_LIGHT build checks this at compile time. It runs before the INIT zone, so it is not timed.
+    LLK_ASSERT(pack_tile_shape() == TENSOR_SHAPE_FROM_PARAMS(params), "the pack tile shape must equal the tile shape the unpack and math threads read");
+#endif
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
@@ -281,6 +302,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("INIT")
+#ifdef PACK_TILE_SHAPE_COMPILE_TIME
+        const ckernel::TensorShape tensor_shape = pack_tile_shape();
+#endif
         // Match WH/BH PACK_ISOLATE: no math↔pack handshake;
         // pack from whatever is in dest.
         // Explicitly clear wait_mask — CFG can persist across run-types in the same session.
@@ -308,6 +332,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
+#ifdef PACK_TILE_SHAPE_COMPILE_TIME
+        const ckernel::TensorShape tensor_shape = pack_tile_shape();
+#endif
         // _llk_pack_untilize_ packs one block ct_dim of tiles (one tile row) at a time.
         const std::uint32_t y_stride_external = FULL_CT_DIM * tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
 
