@@ -76,7 +76,7 @@ def test_a_job_is_laid_over_the_preset(registry):
     settings = read_config(config)
     assert list(settings.device.mesh_shape) == [1, 2] and settings.device.enable_ddp
     assert settings.model.runner_type == "memory_efficient" and settings.precision == {"master_dtype": "float32"}
-    assert settings.data.batch_size == 8 and settings.model.lora.r == 4, "the job's own"
+    assert settings.data.batch_size == 8 and settings.model.lora.rank == 4, "the job's own"
 
 
 @pytest.mark.parametrize(
