@@ -25,6 +25,9 @@ pub mod add1;
 pub mod cast_fp32_to_fp16a;
 pub mod clamp;
 pub mod comp;
+pub mod exp2;
+pub mod expm1;
+pub mod expm1_cw;
 pub mod fill;
 pub mod gelu_tanh;
 pub mod hardshrink;
@@ -118,3 +121,14 @@ pub fn load_int(lreg: u32, value: u32) {
         load_float(lreg, value);
     }
 }
+
+/// LReg `$lreg` takes the 32-bit pattern `$bits` in every lane, from the code stream: the low half, then the high
+/// half. This is sfpi's load of a constant that no single SFPLOADI gives (`load_float`'s last form), for a pattern
+/// known at compile time.
+macro_rules! load_bits {
+    ($lreg:expr, $bits:expr) => {
+        tti!(SfpLoadI { lreg: $lreg, format: ImmFormat::UInt16, imm: $bits & 0xffff });
+        tti!(SfpLoadI { lreg: $lreg, format: ImmFormat::High16, imm: $bits >> 16 });
+    };
+}
+pub(crate) use load_bits;

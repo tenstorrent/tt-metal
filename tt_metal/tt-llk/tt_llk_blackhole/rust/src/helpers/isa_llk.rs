@@ -668,3 +668,16 @@ pub const SFPDIVP2_ADD: u32 = 1;
 
 /// SFPSETMAN: the mantissa is the immediate's, its 12 bits the top of the 23, rather than `dest`'s.
 pub const SFPSETMAN_IMM: u32 = 1;
+
+/// SFPSHFT: `dest` shifted by the amount in `src`, zeros filling in: the mode with none of `SFPSHFT_ARG_IMM`,
+/// `SFPSHFT_ARITHMETIC` and `SFPSHFT_ARG_IMM_USE_VC`.
+pub const SFPSHFT_BY_LREG: u32 = 0;
+
+/// SFP_STOCH_RND: FP32 to a sign-magnitude integer whose magnitude is held to 7 or to 15 bits (isa.rs names the
+/// conversions to FP16 and BF16 precision).
+pub const STOCH_FP32_TO_SMAG8: u32 = 3;
+pub const STOCH_FP32_TO_SMAG16: u32 = 7;
+
+/// SFPPUSHC and SFPPOPC: a plain push of the lane flags and enables, and a plain pop.
+pub const SFPPUSHC_PUSH: u32 = 0;
+pub const SFPPOPC_POP: u32 = 0;
