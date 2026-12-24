@@ -187,10 +187,94 @@ def test_the_command_line_lists_the_presets(capsys):
     assert "llama-3.1-8b/p150-lora: lora on p150, meta-llama/Llama-3.1-8B-Instruct, meta-llama/Llama-3.1-8B;" in out
 
 
+def test_preset_validation_null_blocks_and_config_json_guards(registry, tmp_path, expect_error):
+    """Edge cases: null YAML blocks, validation_batch_size limit, model_config clash, strict types, config.json."""
+    preset = register_preset(
+        {
+            **PRESET,
+            "preset": {
+                **PRESET["preset"],
+                "name": "test/guarded",
+                "hf_config": {"model_type": "llama", "tie_word_embeddings": False},
+            },
+        }
+    )
+
+    # Null device_config / transformer_config / batch_size=None (with smaller limits to test default handling).
+    base_job = _job("org/model", length=64, batch_size=4)
+    with_nulls = {**base_job, "device_config": None, "transformer_config": None}
+    merged = apply_preset(preset, with_nulls)
+    assert merged["device_config"] == PRESET["device_config"]
+    assert merged["transformer_config"]["runner_type"] == "memory_efficient"
+
+    # validation_batch_size exceeding max_tokens_per_device is refused.
+    big_val = _job("org/model", length=256, batch_size=2)
+    big_val["training_config"]["validation_batch_size"] = 10  # ceil(10/2)*256 = 1280 > 1024
+    with expect_error(ValueError, "validation_batch_size"):
+        apply_preset(preset, big_val)
+
+    # training_config.model_config clashes with preset transformer_config.
+    with_model_cfg = _job("org/model", length=64, batch_size=2)
+    del with_model_cfg["transformer_config"]
+    with_model_cfg["training_config"]["model_config"] = "m.yaml"
+    with expect_error(ValueError, "training_config.model_config"):
+        apply_preset(preset, with_model_cfg)
+
+    # Non-object config.json and bool/int mismatch in hf_config.
+    bad_json_dir = tmp_path / "list_cfg"
+    bad_json_dir.mkdir()
+    (bad_json_dir / "config.json").write_text("[1, 2]\n")
+    assert not preset.covers(str(bad_json_dir))
+    int_bool_dir = tmp_path / "int_bool"
+    int_bool_dir.mkdir()
+    (int_bool_dir / "config.json").write_text(json.dumps({"model_type": "llama", "tie_word_embeddings": 0}))
+    assert not preset.covers(str(int_bool_dir))
+
+    # Strict schema checks: bool in Limits, max_tokens_per_device < max_sequence_length, blank name, FSDP+LoRA.
+    for bad_preset, pat in [
+        (
+            {
+                **PRESET,
+                "preset": {
+                    **PRESET["preset"],
+                    "name": "test/bad1",
+                    "limits": {"max_sequence_length": 256, "max_tokens_per_device": True},
+                },
+            },
+            "max_tokens_per_device",
+        ),
+        (
+            {
+                **PRESET,
+                "preset": {
+                    **PRESET["preset"],
+                    "name": "test/bad2",
+                    "limits": {"max_sequence_length": 256, "max_tokens_per_device": 128},
+                },
+            },
+            "must be at least max_sequence_length",
+        ),
+        (
+            {**PRESET, "preset": {**PRESET["preset"], "name": "   "}},
+            "preset.name",
+        ),
+        (
+            {
+                **PRESET,
+                "preset": {**PRESET["preset"], "name": "test/bad_fsdp"},
+                "device_config": {"mesh_shape": [1, 2], "enable_fsdp": True},
+            },
+            "LoRA under FSDP",
+        ),
+    ]:
+        with expect_error(ValueError, pat):
+            register_preset(bad_preset)
+
+
 @pytest.mark.requires_device
 def test_the_command_line_runs_a_job_over_a_plugins_preset(registry, tmp_path, monkeypatch, release_metal_env, capsys):
     """A bring-up's plug-in registers a preset for its model; the job names it with --preset."""
-    from test_llama_safetensors_loader import hf_llama
+    from llama_safetensors_helpers import hf_llama
 
     from ttml.jobs.__main__ import main
 

@@ -46,13 +46,14 @@ import json
 import logging
 import math
 import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
-from ._block import Block
+from ._block import Block, NonEmptyStr, StrictInt
 
 logger = logging.getLogger(__name__)
 
@@ -64,21 +65,34 @@ PRESET_KEYS = {
 }
 
 
+def _strict_equal(a: Any, b: Any) -> bool:
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
 class Limits(Block):
     """The largest job a preset was run at: its sequence length, and its tokens per data-parallel device a step
     (``training_config.batch_size`` over those devices, times the sequence length)."""
 
-    max_sequence_length: int = Field(gt=0, multiple_of=32)
-    max_tokens_per_device: int = Field(gt=0)
+    max_sequence_length: StrictInt = Field(gt=0, multiple_of=32)
+    max_tokens_per_device: StrictInt = Field(gt=0)
+
+    @model_validator(mode="after")
+    def _tokens_fit_one_sequence(self) -> "Limits":
+        if self.max_tokens_per_device < self.max_sequence_length:
+            raise ValueError(
+                f"max_tokens_per_device ({self.max_tokens_per_device}) must be at least "
+                f"max_sequence_length ({self.max_sequence_length})"
+            )
+        return self
 
 
 class PresetHeader(Block):
     """A preset's ``preset`` block."""
 
-    name: str = Field(min_length=1)
-    models: list[str] = Field(min_length=1)
+    name: NonEmptyStr
+    models: list[NonEmptyStr] = Field(min_length=1)
     hf_config: Optional[dict[str, Any]] = Field(default=None, min_length=1)
-    device_type: str = Field(min_length=1)
+    device_type: NonEmptyStr
     method: Literal["lora", "full"]
     limits: Limits
     description: Optional[str] = None
@@ -106,26 +120,34 @@ class Preset:
 
     def _not_covered(self, model: Any) -> Optional[str]:
         """None when the preset covers *model*; else the end of a refusal saying why ("" when the name says it)."""
-        if model in self.models:
+        if not isinstance(model, str):
+            return ""
+        stripped = model.strip()
+        if stripped in self.models:
             return None
-        if self.hf_config is None or not isinstance(model, str) or not Path(model).is_dir():
+        expanded = Path(stripped).expanduser() if stripped else None
+        if self.hf_config is None or expanded is None or not expanded.is_dir():
             return ""
         try:
-            config = json.loads((Path(model) / "config.json").read_text())
+            config = json.loads((expanded / "config.json").read_text(encoding="utf-8"))
         except FileNotFoundError:
             return ": it has no config.json"
         except (OSError, ValueError) as error:
             return f": its config.json can't be read ({error})"
+        if not isinstance(config, dict):
+            return ": its config.json is not a JSON object"
         wrong = [
             f"{key} {config[key]!r}, not {value!r}" if key in config else f"no {key}"
             for key, value in self.hf_config.items()
-            if key not in config or config[key] != value
+            if key not in config or not _strict_equal(config[key], value)
         ]
         return f": its config.json has {'; '.join(wrong)}" if wrong else None
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], source: str) -> "Preset":
         """A preset from its YAML's content; ``ValueError`` naming what's wrong and *source*."""
+        from .config import read_device, read_precision, read_transformer
+
         if not isinstance(raw, Mapping) or "preset" not in raw:
             raise ValueError(f"{source}: a preset needs a preset block (name, models, device_type, method, limits)")
         try:
@@ -142,6 +164,21 @@ class Preset:
             allowed = PRESET_KEYS[block]
             if allowed is not None and (extra := sorted(set(value) - set(allowed))):
                 raise ValueError(f"{source}: of {block}, a preset sets {list(allowed)} only; {extra} are the job's")
+        probe = {"training_config": dict(config.get("training_config") or {})}
+        if "device_config" in config:
+            probe["device_config"] = dict(config["device_config"])
+        if "transformer_config" in config:
+            probe["transformer_config"] = dict(config["transformer_config"])
+        try:
+            device = read_device(probe)
+            if "transformer_config" in config:
+                read_transformer(probe)
+            if "precision" in probe["training_config"]:
+                read_precision(probe)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"{source}: {error}") from None
+        if device.enable_fsdp and header.method == "lora":
+            raise ValueError(f"{source}: LoRA under FSDP isn't supported yet")
         return cls(
             name=header.name,
             models=tuple(header.models),
@@ -157,6 +194,7 @@ class Preset:
 
 _PRESETS: dict[str, Preset] = {}
 _builtins_loaded = False
+_lock = threading.RLock()
 
 
 def builtin_presets_dir() -> Optional[Path]:
@@ -164,52 +202,65 @@ def builtin_presets_dir() -> Optional[Path]:
     candidates = []
     if root := os.environ.get("TT_METAL_RUNTIME_ROOT"):
         candidates.append(Path(root) / "tt-train" / "configs" / "training_presets")
-    candidates.append(Path(__file__).resolve().parents[4] / "configs" / "training_presets")  # tt-train/
+    resolved = Path(__file__).resolve()
+    if len(resolved.parents) > 4:
+        candidates.append(resolved.parents[4] / "configs" / "training_presets")  # tt-train/
     return next((path for path in candidates if path.is_dir()), None)
 
 
 def _load_builtins() -> None:
     global _builtins_loaded
-    if _builtins_loaded:
-        return
-    _builtins_loaded = True
-    directory = builtin_presets_dir()
-    if directory is None:
-        logger.warning("no tt-train/configs/training_presets found: only registered presets are available")
-        return
-    for path in sorted(directory.rglob("*.yaml")):
-        register_preset(path)
+    with _lock:
+        if _builtins_loaded:
+            return
+        directory = builtin_presets_dir()
+        if directory is None:
+            _builtins_loaded = True
+            logger.warning("no tt-train/configs/training_presets found: only registered presets are available")
+            return
+        for path in sorted(directory.rglob("*.yaml")):
+            _register_preset(path, load_builtins=False)
+        _builtins_loaded = True
+
+
+def _register_preset(source: str | os.PathLike | Mapping[str, Any], *, load_builtins: bool) -> Preset:
+    with _lock:
+        if load_builtins:
+            _load_builtins()
+        if isinstance(source, Mapping):
+            preset = Preset.from_mapping(source, "a preset mapping")
+        else:
+            import yaml
+
+            path = Path(source)
+            preset = Preset.from_mapping(yaml.safe_load(path.read_text(encoding="utf-8")), str(path))
+        if preset.name in _PRESETS:
+            raise ValueError(f"a preset named {preset.name!r} is already registered ({_PRESETS[preset.name].source})")
+        _PRESETS[preset.name] = preset
+        return preset
 
 
 def register_preset(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
     """Register the preset in the YAML file *source*, or in the mapping *source*, and return it. A name is
     registered once: registering it again raises ``ValueError``."""
-    if isinstance(source, Mapping):
-        preset = Preset.from_mapping(source, "a preset mapping")
-    else:
-        import yaml
-
-        path = Path(source)
-        preset = Preset.from_mapping(yaml.safe_load(path.read_text()), str(path))
-    if preset.name in _PRESETS:
-        raise ValueError(f"a preset named {preset.name!r} is already registered ({_PRESETS[preset.name].source})")
-    _PRESETS[preset.name] = preset
-    return preset
+    return _register_preset(source, load_builtins=True)
 
 
 def presets() -> list[Preset]:
     """Every registered preset, the built-in ones included, by name."""
-    _load_builtins()
-    return [_PRESETS[name] for name in sorted(_PRESETS)]
+    with _lock:
+        _load_builtins()
+        return [_PRESETS[name] for name in sorted(_PRESETS)]
 
 
 def get_preset(name: str) -> Preset:
     """The preset registered as *name*; ``ValueError`` naming the registered ones when there is none."""
-    _load_builtins()
-    try:
-        return _PRESETS[name]
-    except KeyError:
-        raise ValueError(f"no preset named {name!r}; registered: {sorted(_PRESETS)}") from None
+    with _lock:
+        _load_builtins()
+        if isinstance(name, str) and name in _PRESETS:
+            return _PRESETS[name]
+        registered = sorted(_PRESETS)
+    raise ValueError(f"no preset named {name!r}; registered: {registered}")
 
 
 def find_presets(model: str, device_type: str, method: str) -> list[Preset]:
@@ -220,23 +271,48 @@ def find_presets(model: str, device_type: str, method: str) -> list[Preset]:
 
 def method_of(config: Mapping[str, Any]) -> str:
     """``lora`` when the config's ``sft_config`` sets LoRA, else ``full``."""
-    sft = (config.get("training_config") or {}).get("sft_config") or {}
-    return "lora" if sft.get("lora") else "full"
+    training = config.get("training_config")
+    sft = training.get("sft_config") if isinstance(training, Mapping) else None
+    if not isinstance(sft, Mapping):
+        return "full"
+    return "lora" if sft.get("lora") is not None else "full"
 
 
 def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     """The config of *job* laid over *preset* (a ``Preset`` or a registered name), checked with no device: the job
     may not set what the preset sets, and its model, method and size must be ones the preset was run at."""
-    from .config import read_device, read_transformer
+    from .config import DEFAULT_BATCH_SIZE, _get_or, _whole, read_device, read_transformer
     from .device import plan_mesh
 
+    if not isinstance(job, Mapping):
+        raise ValueError(f"the job config must be a mapping, got {job!r}")
     preset = get_preset(preset) if isinstance(preset, str) else preset
     config = copy.deepcopy(dict(job))
+    raw_training = config.get("training_config")
+    if raw_training is not None and not isinstance(raw_training, Mapping):
+        raise ValueError(f"training_config must be a mapping, got {raw_training!r}")
+    if (
+        isinstance(raw_training, Mapping)
+        and raw_training.get("model_config") is not None
+        and preset.config.get("transformer_config") is not None
+    ):
+        raise ValueError(
+            f"the preset {preset.name!r} sets transformer_config: a job using it may not also set "
+            "training_config.model_config (use inline transformer_config instead)"
+        )
     for block, keys in PRESET_KEYS.items():
         fragment = preset.config.get(block)
         if fragment is None:
             continue
-        held = config.setdefault(block, {})
+        raw_held = config.get(block)
+        if raw_held is None:
+            held: dict[str, Any] = {}
+            config[block] = held
+        elif isinstance(raw_held, Mapping):
+            held = dict(raw_held)
+            config[block] = held
+        else:
+            raise ValueError(f"{block} must be a mapping, got {raw_held!r}")
         clash = sorted(held if keys is None else set(held) & set(fragment))
         if clash:
             raise ValueError(f"the preset {preset.name!r} sets {block} {clash}: the job may not")
@@ -259,11 +335,19 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
             f"transformer_config.max_sequence_length {length} is past {name}'s {limits.max_sequence_length}"
         )
     devices = plan_mesh(read_device(config)).dp_size
-    batch = training.get("batch_size", 64)
+    batch = _whole(_get_or(training, "batch_size", DEFAULT_BATCH_SIZE), "training_config.batch_size", 1)
     tokens = math.ceil(batch / devices) * length
     if tokens > limits.max_tokens_per_device:
         raise ValueError(
             f"training_config.batch_size {batch} over {devices} data-parallel device(s), times "
             f"{length} tokens, is {tokens} tokens a device: past {name}'s {limits.max_tokens_per_device}"
         )
+    if (raw_val_batch := training.get("validation_batch_size")) is not None:
+        val_batch = _whole(raw_val_batch, "training_config.validation_batch_size", 1)
+        val_tokens = math.ceil(val_batch / devices) * length
+        if val_tokens > limits.max_tokens_per_device:
+            raise ValueError(
+                f"training_config.validation_batch_size {val_batch} over {devices} data-parallel device(s), times "
+                f"{length} tokens, is {val_tokens} tokens a device: past {name}'s {limits.max_tokens_per_device}"
+            )
     return config
