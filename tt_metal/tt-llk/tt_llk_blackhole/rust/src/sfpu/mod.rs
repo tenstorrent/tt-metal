@@ -59,6 +59,7 @@ pub mod log1p;
 pub mod logical_not;
 pub mod mish;
 pub mod negative;
+pub mod polygamma;
 pub mod prelu;
 pub mod quick_gelu;
 pub mod rand;
