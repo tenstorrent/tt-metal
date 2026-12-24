@@ -98,13 +98,6 @@ void MoETailDeviceOperation::validate_on_program_cache_miss(
             attributes.kind == TailKind::Owner || (args.arrival && args.staging && args.ready),
             "moe_tail: the all-to-all's persistent words are missing");
     }
-    if (attributes.kind == TailKind::Owner) {
-        TT_FATAL(args.shared_expert->device() == args.y_own.device(), "moe_tail: owner operands must share a mesh");
-        if (args.output) {
-            check_dram_interleaved(*args.output, "output", Layout::TILE);
-            TT_FATAL(args.output->device() == args.y_own.device(), "moe_tail: owner output must share the input mesh");
-        }
-    }
     if (args.output.has_value()) {
         TT_FATAL(
             args.output->tensor_spec() == compute_output_specs(attributes, args),

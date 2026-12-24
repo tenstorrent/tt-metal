@@ -44,6 +44,78 @@ uint32_t rows_of(const MoEBlockResources& resources, uint32_t row_blocks) {
     return rows / row_blocks;
 }
 
+// Owner kernels address every chip, use fixed-size tiles and read the span from DRAM bank zero.
+void validate_owner_buffers(
+    const MoEBlockResources& resources,
+    const Tensor& rows,
+    const Tensor& shared,
+    const std::optional<Tensor>& output,
+    const std::optional<Tensor>& metadata,
+    const std::optional<Tensor>& start,
+    const std::optional<Tensor>& end) {
+    const auto& mesh = resources.mesh_device();
+    const auto on_mesh = [&](const Tensor& t) {
+        return t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.device() == &mesh &&
+               t.device_storage().get_coords().size() == mesh.num_devices();
+    };
+    const auto check_operand = [&](const Tensor& t, Layout layout) {
+        const ttnn::Shape shape{1, 1, 160, 5120};
+        TT_FATAL(
+            on_mesh(t) && t.dtype() == DataType::BFLOAT16 && t.layout() == layout && t.logical_shape() == shape &&
+                t.padded_shape() == shape && t.memory_config() == ttnn::DRAM_MEMORY_CONFIG,
+            "moe_tail: invalid owner operand shape, storage or mesh");
+        if (layout == Layout::TILE) {
+            const auto& tile = t.tensor_spec().tile();
+            TT_FATAL(
+                tile == tt::tt_metal::Tile{} && !tile.get_transpose_of_faces() && !tile.get_transpose_within_face(),
+                "moe_tail: owner operands require standard 32x32 tiles");
+        }
+    };
+    check_operand(rows, Layout::ROW_MAJOR);
+    check_operand(shared, Layout::TILE);
+    const auto check_span = [&](const std::optional<Tensor>& control, uint32_t words) {
+        if (!control) {
+            return;
+        }
+        const ttnn::Shape shape{1, 1, 1, words};
+        TT_FATAL(
+            on_mesh(*control) && control->dtype() == DataType::UINT32 && control->layout() == Layout::ROW_MAJOR &&
+                control->logical_shape() == shape && control->padded_shape() == shape &&
+                control->memory_config() == ttnn::DRAM_MEMORY_CONFIG,
+            "moe_tail: owner span requires uint32 row-major DRAM words on the resources mesh");
+        const auto& topology = control->tensor_topology();
+        const auto& placements = topology.placements();
+        TT_FATAL(
+            topology.distribution_shape().mesh_size() == mesh.num_devices() &&
+                placements.size() == topology.distribution_shape().dims() &&
+                std::all_of(
+                    placements.begin(),
+                    placements.end(),
+                    [](const auto& placement) {
+                        return std::holds_alternative<tt::tt_metal::distributed::MeshMapperConfig::Replicate>(
+                            placement);
+                    }),
+            "moe_tail: owner span must be replicated on the resources mesh");
+    };
+    check_span(metadata, 3);
+    check_span(start, 1);
+    check_span(end, 1);
+    if (output) {
+        check_operand(*output, Layout::TILE);
+        const auto* out = output->buffer();
+        for (const Tensor* input :
+             {&rows, &shared, metadata ? &*metadata : nullptr, start ? &*start : nullptr, end ? &*end : nullptr}) {
+            if (input) {
+                const auto* buf = input->buffer();
+                TT_FATAL(
+                    out->address() + out->aligned_size_per_bank() <= buf->address() ||
+                        buf->address() + buf->aligned_size_per_bank() <= out->address(),
+                    "moe_tail: owner output must not overlap its inputs");
+            }
+        }
+    }
+}
+
 const EnginePlanPtr& engine_plan(MoEBlockResources& resources, uint32_t w_tile_bytes, uint32_t row_blocks) {
     const auto& dims = resources.dims();
     const uint32_t tp_size = resources.topology().C;
@@ -118,13 +190,6 @@ Tensor moe_tail_with_output_layout(
     const auto& dims = resources.dims();
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (the head's MoEHeadOutputs.row_blocks)", row_blocks);
     TT_FATAL(y_own.logical_shape()[-2] % row_blocks == 0, "moe_tail: y_own's rows over {} row blocks", row_blocks);
-    MoETailParams params{
-        .plan_key = resources.plan_key(),
-        .math_fidelity = math_fidelity,
-        .row_blocks = row_blocks,
-        .output_memory_config = output.has_value() ? output->memory_config() : ttnn::DRAM_MEMORY_CONFIG,
-    };
-    MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};
     // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine computes every row)
     TT_FATAL(
         !metadata.has_value() || (!actual_start.has_value() && !actual_end.has_value()),
@@ -139,7 +204,15 @@ Tensor moe_tail_with_output_layout(
                 config.chunk_tokens == 5120 && config.pad_tokens == 0 && config.splits() == 1 &&
                 config.forward_chunks == 1 && row_blocks == 1,
             "moe_tail: owner_output requires the single-block, single-chunk 8x4 Flash shared-expert geometry");
+        validate_owner_buffers(resources, y_own, *shared_expert, output, metadata, actual_start, actual_end);
     }
+    MoETailParams params{
+        .plan_key = resources.plan_key(),
+        .math_fidelity = math_fidelity,
+        .row_blocks = row_blocks,
+        .output_memory_config = output.has_value() ? output->memory_config() : ttnn::DRAM_MEMORY_CONFIG,
+    };
+    MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};
     if (!dims.latent_dim.has_value() && (actual_start.has_value() || metadata.has_value())) {
         TT_FATAL(
             std::max<uint32_t>(1, config.forward_chunks) == 1 || metadata.has_value(),
