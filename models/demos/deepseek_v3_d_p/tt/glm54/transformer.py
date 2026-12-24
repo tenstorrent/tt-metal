@@ -15,13 +15,15 @@
 * media (first rank, eager): image rows read from the media embedding store replace the token embeddings at the
   chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
   embeds with DeepSeek's ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144
-  (``glm53_flash/multimodal``). With ``mtp_media_rows`` (single rank) they replace MTP's too, in its union's trunk and
-  lookahead rows.
+  (``glm53_flash/multimodal``). With ``mtp_media_rows`` they replace MTP's too, in its union's trunk and lookahead
+  rows: on a single rank, or on a pipeline's last rank, which reads them itself and keeps the token embeddings where
+  they cannot be served.
 """
 
 from __future__ import annotations
 
 import functools
+import time
 from collections import Counter
 from typing import Optional
 
@@ -31,6 +33,7 @@ from loguru import logger
 from tracy import signpost
 
 import ttnn
+from models.common.multimedia_store.reader import Missing, StoreUnavailable
 from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
 from models.demos.common.prefill.media.plan import plan_media_splice, plan_media_splice_at
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
@@ -54,6 +57,8 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import MTPUnionEmbedding
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.glm53_flash.multimodal import format as media_format
+
+MTP_STORE_RETRY_S = 60
 
 
 def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple]) -> list:
@@ -161,12 +166,13 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
         # Media (first rank): the runtime arms media_refs_hook for one forward, whose image rows are read from
         # media_embedding_reader; a chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
-        # With mtp_media_rows (single rank), MTP's union takes them too.
+        # With mtp_media_rows (last rank), MTP's union takes them too; a non-first rank splices only that union.
         self.media_embedding_reader = None
         self.media_refs_hook = None
         self.chunk_failure_sink = None
         self.mtp_media_rows = False
         self.media_failures = Counter()
+        self._mtp_store_down_until = 0.0  # time.monotonic() before which MTP skips the store after an outage
         self._media_buffers: Optional[MediaSpliceBuffers] = None
         self._media_rows = 0  # rows per chip the splice's buffers were built for
         self._mtp_media_buffers: Optional[MediaSpliceBuffers] = None
@@ -369,23 +375,26 @@ class TtGlm54Transformer(TtPrefillTransformer):
         """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
         embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. With
         ``input_is_embedded`` (MTP's union trunk) it splices that embedding, which the splice never writes, and with
-        ``mtp_media_rows`` the union too."""
+        ``mtp_media_rows`` the union too. On a non-first rank (``mtp_media_rows``) it splices the union only."""
         media_refs, self.media_refs_hook = self.media_refs_hook, None
         if media_refs:
             self._check_media()
             chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
-            if not kwargs.get("input_is_embedded"):
-                token_ids = ttnn.unsqueeze_to_4D(self.embed(token_ids))
             mtp = {}
             if kwargs.get("mtp_union") is not None and self.mtp_media_rows:
                 mtp = {"union": kwargs["mtp_union"], "provided_levels": kwargs.get("provided_levels", 0)}
-            token_ids = self._splice_media(token_ids, [chunk], media_refs, **mtp)
-            kwargs["input_is_embedded"] = True
+            if self.is_first_rank:
+                if not kwargs.get("input_is_embedded"):
+                    token_ids = ttnn.unsqueeze_to_4D(self.embed(token_ids))
+                token_ids = self._splice_media(token_ids, [chunk], media_refs, **mtp)
+                kwargs["input_is_embedded"] = True
+            elif mtp:
+                self._splice_media(mtp["union"].trunk, [chunk], media_refs, **mtp)
         return super().forward(token_ids, *args, **kwargs)
 
     def _check_media(self) -> None:
-        if not self.is_first_rank:
-            raise ValueError("media is spliced on the first rank only")
+        if not (self.is_first_rank or self.mtp_media_rows):
+            raise ValueError("media is spliced on the first rank only, or into a last rank's MTP union")
         if self.is_balanced:
             # plan_media_splice places rows by the block-cyclic chunk layout; a balanced layout reorders positions.
             raise ValueError("a media splice needs the block-cyclic layout; is_balanced=True does not take media")
@@ -393,7 +402,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
     def _splice_media(self, hidden, chunks, media_refs, rows_of=None, union=None, provided_levels=0):
         """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
         positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``media_embedding_reader``, and a
-        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed).
+        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed), or
+        on a non-first rank, which splices MTP's input only, keeps them without failing (_fetch_mtp_rows).
         With MTP's ``union`` of the chunk (``hidden`` its trunk), the result becomes its trunk and its lookahead rows
         take the image rows too (mtp_lookahead_media_positions)."""
         rows = hidden.shape[2]
@@ -403,13 +413,13 @@ class TtGlm54Transformer(TtPrefillTransformer):
         if rows_of is None:
             if self.media_embedding_reader is None:
                 raise ValueError("media refs need a media_embedding_reader")
-            media_refs, rows_of, failed = fetch_media(
-                self.media_embedding_reader,
-                media_refs,
-                image_rows(media_format, self.embed.emb_dim),
-                self.chunk_failure_sink,
-                self.media_failures,
-            )
+            decode = image_rows(media_format, self.embed.emb_dim)
+            if self.is_first_rank:
+                media_refs, rows_of, failed = fetch_media(
+                    self.media_embedding_reader, media_refs, decode, self.chunk_failure_sink, self.media_failures
+                )
+            else:
+                media_refs, rows_of = self._fetch_mtp_rows(chunks[0], media_refs, decode)
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
             plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows // len(chunks), by_position=True)
@@ -429,6 +439,25 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 union.replace_part(1, splice_media(union.parts[1], self._mtp_media_buffers))
         report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
         return hidden
+
+    def _fetch_mtp_rows(self, chunk: PrefillChunk, media_refs, decode) -> tuple:
+        """fetch_media's refs and rows_of for MTP's input alone, which only drafts: when any row cannot be served, no
+        ref (the token embeddings stay), counted in media_failures and logged; the chunk does not fail. After the store is
+        unavailable, MTP skips it for MTP_STORE_RETRY_S."""
+        if time.monotonic() < self._mtp_store_down_until:
+            self.media_failures["mtp_skipped"] += 1
+            return [], None
+        try:
+            return fetch_media(self.media_embedding_reader, media_refs, decode, failures=self.media_failures)[:2]
+        except (Missing, StoreUnavailable, ValueError) as e:
+            if isinstance(e, StoreUnavailable):
+                self._mtp_store_down_until = time.monotonic() + MTP_STORE_RETRY_S
+            self.media_failures[f"mtp_{type(e).__name__}"] += 1
+            logger.warning(
+                f"prefill: MTP keeps the token embeddings at the image positions of slot {chunk.slot_id} chunk "
+                f"[{chunk.actual_start}, {chunk.actual_end}): {e!r}; media failures so far: {dict(self.media_failures)}"
+            )
+            return [], None
 
     def _new_media_buffers(self, s_total: int) -> MediaSpliceBuffers:
         shape = tuple(self.mesh_device.shape)

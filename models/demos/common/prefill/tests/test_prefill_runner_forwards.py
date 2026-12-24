@@ -17,6 +17,7 @@ from models.demos.common.prefill.prefill_chunk import (
     MediaRef,
     PrefillChunk,
     forward_metadata_words,
+    media_refs_size_bytes,
     metadata_size_bytes,
     pack_forward_metadata,
     pad_chunks,
@@ -691,6 +692,56 @@ def test_mtp_record_carries_one_provided_levels_word_per_chunk(monkeypatch, forw
     assert sentinel == (0 if forward_chunks == 1 else (0,) * forward_chunks)
 
 
+def _configure_mtp_media_rows(monkeypatch):
+    _configure_mtp(monkeypatch, 1, levels=1)
+    monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(1))
+    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
+    monkeypatch.setattr(runner, "D2D_REFS_BYTES", media_refs_size_bytes(2))
+    monkeypatch.setattr(runner, "USE_TRACE", False)
+    monkeypatch.setattr(runner, "PER_CHUNK_FORWARDS", False)
+    return {**runner._meta_from_words([3, 0, C]), "provided_levels": 1, "media_refs": MEDIA_REFS[1] + MEDIA_REFS[0]}
+
+
+def test_mtp_media_rows_record_carries_the_refs_past_every_rank(monkeypatch):
+    """With PREFILL_MTP_MEDIA_ROWS=1 the D2D record ends in the forward's refs: a later rank decodes the metadata it
+    was sent and a middle rank sends the same words on. Its D2H ack and a sentinel leave the refs out."""
+    meta = _configure_mtp_media_rows(monkeypatch)
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda t: [t])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda t: t)
+    record = runner._metadata_record_words(meta)
+    assert record.numel() * 4 == metadata_size_bytes(1) + 4 + media_refs_size_bytes(2)
+    received = runner._decode_metadata(record, with_provided_levels=True, with_media=True)
+    assert received == meta and torch.equal(runner._metadata_record_words(received), record)
+
+    monkeypatch.setattr(runner, "_device_record", lambda words, dev: words)
+    later_rank = SimpleNamespace(config=SimpleNamespace(is_first_rank=False), mesh_device=None)
+    sockets = runner.SocketBuffers(metadata=None)
+    assert runner._ack_metadata(later_rank, sockets, received, d2h_service=object()).flatten().tolist() == [3, 0, C, 1]
+
+    sentinel = {**runner._meta_from_words(sentinel_words(SHUTDOWN_WORD, 1)), "provided_levels": 0}
+    words = runner._metadata_record_words(sentinel)
+    assert words.numel() == record.numel()
+    assert "media_refs" not in runner._decode_metadata(words, with_provided_levels=True, with_media=True)
+
+
+@pytest.mark.parametrize("is_last_rank", [True, False])
+def test_only_the_last_rank_gets_the_forwarded_refs_for_mtp(monkeypatch, is_last_rank):
+    meta = _configure_mtp_media_rows(monkeypatch)
+    monkeypatch.setattr(runner, "_d2d_send", lambda *a, **kw: None)
+    monkeypatch.setattr(runner.ttnn, "deallocate", lambda t: None)
+    seen = []
+
+    class _LaterRank(_PackedRuntime):
+        def prefill_chunk(self, inp, kv, **kw):
+            seen.append({k: v for k, v in kw.items() if "media" in k})
+
+    runtime = _LaterRank()
+    runtime.config = SimpleNamespace(is_first_rank=False, is_last_rank=is_last_rank, use_trace=False)
+    sockets = runner.SocketBuffers(metadata=None)
+    runner._compute_and_send(runtime, None, 1, 0, _Tensor(), meta, runner.D2DBoundary(), sockets)
+    assert seen == [{"mtp_media_refs": meta["media_refs"]} if is_last_rank else {}]
+
+
 def test_chunk_provided_levels_reads_each_chunks_own_block(monkeypatch):
     """Each chunk's provided levels come from its own lookahead block on the chip holding its last position."""
     import torch
@@ -839,22 +890,26 @@ def test_ranks_with_different_host_rdma_seats_stop_before_launch(monkeypatch, ex
         runner._assert_ranks_agree_on_config(1, 2)
 
 
-def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_error):
+@pytest.mark.parametrize("name, rank0_value, rank1_value", [("MEDIA_MAX_REFS", 8, 0), ("MTP_MEDIA_ROWS", True, False)])
+def test_ranks_with_different_media_settings_stop_the_run(monkeypatch, expect_error, name, rank0_value, rank1_value):
     monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="minimax_m3", default_sparse_kv_cache_format=None))
-    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 8)
+    monkeypatch.setattr(runner, name, rank0_value)
     rank0 = []
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
     runner._assert_ranks_agree_on_config(0, 2)
-    monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
+    monkeypatch.setattr(runner, name, rank1_value)
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
     with expect_error(RuntimeError, "DIFFERENT prefill configs"):
         runner._assert_ranks_agree_on_config(1, 2)
 
 
-def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
+def test_media_needs_its_stages_on_one_host(monkeypatch, expect_error):
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 4)
-    runner._check_media_first_stage_hosts(StageLayout((1, 2)))
+    runner._check_media_stage_hosts(StageLayout((1, 2)))
     with expect_error(RuntimeError, "needs the first stage on one host, not 2"):
-        runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+        runner._check_media_stage_hosts(StageLayout((2, 1)))
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
-    runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+    runner._check_media_stage_hosts(StageLayout((2, 1)))
+    monkeypatch.setattr(runner, "MTP_MEDIA_ROWS", True)
+    with expect_error(RuntimeError, "needs the last stage on one host, not 2"):
+        runner._check_media_stage_hosts(StageLayout((1, 2)))

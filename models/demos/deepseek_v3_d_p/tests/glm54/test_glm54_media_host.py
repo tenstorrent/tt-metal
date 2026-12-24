@@ -10,11 +10,13 @@ import runpy
 import sys
 import types
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from models.common.multimedia_store.reader import Missing, StoreUnavailable
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
@@ -30,40 +32,18 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTran
 from models.demos.glm53_flash.multimodal import format as media_format
 
 REF = MediaRef(0, 4, 6, stub_media_key(2, 0))
+LATER_LAST_RANK = {"is_first_rank": False, "is_last_rank": True, "mtp_media_rows": True}
 
 
 def _params(**overrides):
-    return SimpleNamespace(**{"is_first_rank": True, "media_max_refs": 4, **overrides})
+    return SimpleNamespace(
+        **{"is_first_rank": True, "is_last_rank": True, "media_max_refs": 4, "mtp_media_rows": False, **overrides}
+    )
 
 
 def test_only_glm54_takes_media():
     assert GLM54Adapter.supports_media and GLM54Adapter.supports_mtp_media_rows
     assert not GLM53Adapter.supports_media and not GLM53Adapter.supports_mtp_media_rows
-
-
-def _runner_globals(monkeypatch, **env):
-    from models.demos.common.prefill.runners import prefill_runner
-
-    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
-    monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)  # the runner sets its default
-    env = {
-        "PREFILL_MODEL": "glm_5_4",
-        "PREFILL_MTP_LEVELS": "1",
-        "PREFILL_MEDIA_MAX_REFS": "4",
-        "PREFILL_USE_TRACE": "0",
-        "PREFILL_MTP_MEDIA_ROWS": "1",
-        **env,
-    }
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    return runpy.run_path(prefill_runner.__file__)
-
-
-def test_runner_takes_mtp_media_rows_only_with_mtp_and_media(monkeypatch, expect_error):
-    assert _runner_globals(monkeypatch)["MTP_MEDIA_ROWS"]
-    for off in ("PREFILL_MTP_LEVELS", "PREFILL_MEDIA_MAX_REFS"):
-        with expect_error(AssertionError, "PREFILL_MTP_MEDIA_ROWS=1 needs"):
-            _runner_globals(monkeypatch, **{off: "0"})
 
 
 def _runner_globals(monkeypatch, **env):
@@ -76,6 +56,8 @@ def _runner_globals(monkeypatch, **env):
         "PREFILL_MODEL": "glm_5_4",
         "PREFILL_MTP_LEVELS": "1",
         "PREFILL_MEDIA_MAX_REFS": "4",
+        "PREFILL_USE_TRACE": "0",
+        "PREFILL_MTP_MEDIA_ROWS": "1",
         **env,
     }
     for key, value in env.items():
@@ -84,8 +66,22 @@ def _runner_globals(monkeypatch, **env):
 
 
 def test_runner_starts_glm54_with_media_and_mtp(monkeypatch):
-    runner = _runner_globals(monkeypatch)
+    runner = _runner_globals(monkeypatch, PREFILL_MTP_MEDIA_ROWS="0")
     assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (1, 4)
+
+
+def test_runner_takes_mtp_media_rows_only_with_mtp_and_media(monkeypatch, expect_error):
+    assert _runner_globals(monkeypatch)["MTP_MEDIA_ROWS"]
+    for off in ("PREFILL_MTP_LEVELS", "PREFILL_MEDIA_MAX_REFS"):
+        with expect_error(AssertionError, "PREFILL_MTP_MEDIA_ROWS=1 needs"):
+            _runner_globals(monkeypatch, **{off: "0"})
+
+
+def test_only_mtp_media_rows_grows_the_d2d_record_not_its_ack(monkeypatch):
+    off, on = _runner_globals(monkeypatch, PREFILL_MTP_MEDIA_ROWS="0"), _runner_globals(monkeypatch)
+    assert off["D2D_METADATA_SIZE_BYTES"] == 16  # the chunk record and one provided-levels word
+    assert on["D2D_METADATA_SIZE_BYTES"] == 16 + 4 + 4 * 44  # n_refs and 4 refs
+    assert off["_layer_ack_record_bytes"](1) == on["_layer_ack_record_bytes"](1) == 16
 
 
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL"])
@@ -97,8 +93,16 @@ def test_released_checkpoint_refuses_media(monkeypatch, tmp_path, expect_error, 
         GLM54Adapter()._new_runtime(mesh_device=None, hf_config=None, params=_params(), runtime_config=None)
 
 
-@pytest.mark.parametrize("params", [_params(media_max_refs=0), _params(is_first_rank=False)])
-def test_no_reader_without_media_or_off_the_first_rank(monkeypatch, params):
+@pytest.mark.parametrize(
+    "params",
+    [
+        _params(media_max_refs=0),
+        _params(is_first_rank=False),
+        _params(**{**LATER_LAST_RANK, "is_last_rank": False}),
+        _params(**{**LATER_LAST_RANK, "media_max_refs": 0}),
+    ],
+)
+def test_no_reader_without_media_or_off_the_first_and_mtp_last_rank(monkeypatch, params):
     monkeypatch.setenv("PREFILL_MEDIA_STORE_MASTER", "master:50051")  # never read: no reader is opened
     assert glm_5_4._open_media_reader(SimpleNamespace(hidden_size=64), params) is None
 
@@ -120,6 +124,19 @@ def test_reader_is_mooncake_then_the_stub_then_refused(monkeypatch, expect_error
     monkeypatch.delenv("PREFILL_MEDIA_STUB_EMBEDDINGS")
     with expect_error(ValueError, "PREFILL_MEDIA_STORE_MASTER"):
         glm_5_4._open_media_reader(SimpleNamespace(hidden_size=64), _params())
+
+
+def test_last_rank_reads_in_pull_mode_with_mtp_media_rows(monkeypatch):
+    from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+    fake = types.ModuleType("models.common.multimedia_store.mooncake_store")
+    fake.MooncakeEmbeddingReader = SimpleNamespace(open=lambda cfg: cfg)
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    push = MediaEmbeddingStoreConfig("master:50051", "host:12345", 1 << 30, "http://master:8080/metadata")
+    monkeypatch.setattr(MediaEmbeddingStoreConfig, "from_env", classmethod(lambda cls: push))
+    hf_config = SimpleNamespace(hidden_size=64)
+    assert glm_5_4._open_media_reader(hf_config, _params(mtp_media_rows=True)) == push
+    assert glm_5_4._open_media_reader(hf_config, _params(**LATER_LAST_RANK)) == replace(push, segment_bytes=0)
 
 
 @pytest.mark.parametrize("release, max_refs", [(False, 4), (True, 0)])
@@ -170,21 +187,25 @@ def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match
         _runtime(**config).prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
 
 
-@pytest.mark.parametrize(
-    "override", [{"is_first_rank": False}, {"is_last_rank": False}, {"use_trace": True}, {"mtp_levels": 0}]
-)
-def test_runtime_refuses_mtp_media_rows_off_an_eager_single_rank_with_mtp(expect_error, override):
-    config = {"mtp_media_rows": True, "mtp_levels": 1, "is_first_rank": True, "is_last_rank": True, "use_trace": False}
-    with expect_error(ValueError, "eager single-rank runtime with MTP only"):
+@pytest.mark.parametrize("override", [{"use_trace": True}, {"mtp_levels": 0}])
+def test_runtime_refuses_mtp_media_rows_off_an_eager_runtime_with_mtp(expect_error, override):
+    config = {"mtp_media_rows": True, "mtp_levels": 1, "use_trace": False}
+    with expect_error(ValueError, "eager runtime with MTP only"):
         TtGlm54Runtime(None, None, {}, SimpleNamespace(**{**config, **override}))
+
+
+@pytest.mark.parametrize("override", [{"is_first_rank": True}, {"is_last_rank": False}, {"mtp_media_rows": False}])
+def test_runtime_takes_mtp_media_refs_on_a_later_last_rank_only(expect_error, override):
+    with expect_error(ValueError, "mtp_media_refs go to a pipeline's last rank"):
+        _runtime(**{**LATER_LAST_RANK, **override}).prefill_chunk(None, None, 0, 0, 32, mtp_media_refs=[REF])
 
 
 @pytest.mark.parametrize(
     "config, warms",
     [
         ({"reader": False}, False),
-        ({"is_first_rank": False}, False),
         ({"use_trace": True}, False),
+        (LATER_LAST_RANK, True),
         ({"mtp_levels": 1}, True),
         ({}, True),
     ],
@@ -229,9 +250,12 @@ def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing
     assert released == [runtime, runtime]
 
 
-@pytest.mark.parametrize("mtp_levels", [0, 1])
-def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_levels):
-    runtime = _runtime(mtp_levels=mtp_levels)
+@pytest.mark.parametrize(
+    "config, keyword",
+    [({}, "media_refs"), ({"mtp_levels": 1}, "media_refs"), ({**LATER_LAST_RANK, "mtp_levels": 1}, "mtp_media_refs")],
+)
+def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, config, keyword):
+    runtime = _runtime(**config)
     seen = []
 
     def forward(self, *args, **kwargs):
@@ -240,13 +264,22 @@ def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_le
 
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", forward)
     with expect_error(RuntimeError, "device"):
-        runtime.prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
+        runtime.prefill_chunk(None, None, 0, 0, 32, **{keyword: [REF]})
     assert seen == [(REF,)] and runtime.model.media_refs_hook is None
 
 
 def _transformer(**attrs):
     model = object.__new__(TtGlm54Transformer)
-    model.__dict__.update({"is_first_rank": True, "is_balanced": False, "media_refs_hook": (REF,), **attrs})
+    model.__dict__.update(
+        {
+            "is_first_rank": True,
+            "is_balanced": False,
+            "mtp_media_rows": False,
+            "media_refs_hook": (REF,),
+            "_mtp_store_down_until": 0.0,
+            **attrs,
+        }
+    )
     return model
 
 
@@ -279,6 +312,17 @@ def test_transformer_splices_the_mtp_union_only_with_mtp_media_rows(monkeypatch,
     model._splice_media = lambda emb, chunks, refs, **mtp: spliced.append(mtp)
     model.forward("trunk", actual_start=0, actual_end=32, input_is_embedded=True, mtp_union="union", provided_levels=1)
     assert spliced == [{"union": "union", "provided_levels": 1} if mtp_media_rows else {}]
+
+
+def test_a_later_rank_splices_only_the_mtp_union(monkeypatch):
+    layers, spliced = {}, []
+    monkeypatch.setattr(TtPrefillTransformer, "forward", lambda self, h, **kwargs: layers.update(h=h, **kwargs))
+    model = _transformer(is_first_rank=False, mtp_media_rows=True)
+    model._splice_media = lambda emb, chunks, refs, **mtp: spliced.append((emb, chunks, refs, mtp))
+    union = SimpleNamespace(trunk="union trunk")
+    model.forward("activation", actual_start=0, actual_end=32, mtp_union=union, provided_levels=1)
+    assert spliced == [("union trunk", [PrefillChunk(0, 0, 32)], (REF,), {"union": union, "provided_levels": 1})]
+    assert layers["h"] == "activation" and "input_is_embedded" not in layers
 
 
 @pytest.mark.parametrize(
@@ -347,3 +391,28 @@ def test_a_chunk_whose_rows_cannot_be_served_fails_alone(monkeypatch):
     model._splice_media(SimpleNamespace(shape=(1, 1, 32, hidden)), chunks, [REF, bad])
     assert planned == [[REF]]
     sink.chunk_failed.assert_called_once_with(1, 0, 32)
+
+
+@pytest.mark.parametrize(
+    "fetch_batch, counted",
+    [
+        (lambda requests: [Missing("gone")], {"mtp_Missing": 2}),
+        (Mock(side_effect=StoreUnavailable("down")), {"batch_failed": 1, "mtp_StoreUnavailable": 1, "mtp_skipped": 1}),
+    ],
+)
+def test_a_later_rank_keeps_the_token_embeddings_when_rows_cannot_be_served(fetch_batch, counted):
+    sink, union = Mock(), Mock()
+    model = _transformer(
+        is_first_rank=False,
+        embed=SimpleNamespace(emb_dim=8),
+        media_embedding_reader=SimpleNamespace(fetch_batch=fetch_batch),
+        chunk_failure_sink=sink,
+        media_failures=Counter(),
+        _media_buffers=None,
+    )
+    trunk = SimpleNamespace(shape=(1, 1, 32, 8))
+    for _ in range(2):  # an outage skips the store on the next chunk
+        assert model._splice_media(trunk, [PrefillChunk(0, 0, 32)], [REF], union=union) is trunk
+    union.replace_part.assert_not_called()
+    sink.chunk_failed.assert_not_called()
+    assert model.media_failures == counted

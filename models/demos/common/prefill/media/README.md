@@ -119,8 +119,8 @@ names: a new model's `format.py` must provide them with the same meaning, even i
 
 With `PREFILL_MEDIA_MAX_REFS` = K > 0 (the same on every rank and in the engine; adapters get it as
 `PrefillRunParams.media_max_refs`), the first rank's H2D metadata continues after the chunk records with a ref count
-and up to K `MediaRef(chunk_index, start_pos, end_pos, media_key)` records (layout in `prefill_chunk.py`). The D2D,
-D2H and indices records keep their sizes.
+and up to K `MediaRef(chunk_index, start_pos, end_pos, media_key)` records (layout in `prefill_chunk.py`). The D2D
+records (except with `PREFILL_MTP_MEDIA_ROWS=1`, below), D2H acks and indices records keep their sizes.
 
 - **Validate.** The runner decodes the refs and checks them with `validate_media_refs`: each overlaps a non-empty
   chunk of the forward, and they come in chunk order, then position order, without overlaps. A runtime may rely on
@@ -139,9 +139,13 @@ D2H and indices records keep their sizes.
   embeddings at the media positions: its union is built from the token ids (on a pipeline's last rank, from the ids
   the first rank forwards). Every first rank's input is then the union's trunk, already embedded, so the splice must
   write a new tensor: on a single rank the MTP layer reads that trunk after the layers. With `PREFILL_MTP_MEDIA_ROWS=1`
-  (eager, single rank, `supports_mtp_media_rows`) the union takes the image rows too: its trunk is the spliced
-  embedding, and a lookahead row takes its position's image row when a ref of the chunk covers it (an image starting at
-  or past the chunk's end keeps its token embedding).
+  (eager, `supports_mtp_media_rows`, the same on every rank) the union takes the image rows too: its trunk is the
+  spliced embedding, and a lookahead row takes its position's image row when a ref of the chunk covers it (an image
+  starting at or past the chunk's end keeps its token embedding). In a pipeline, every D2D record then carries the
+  forward's refs after its provided-levels words (`n_refs`, then K records, as on H2D); middle ranks pass them on, and
+  the last rank, on one host, gets them as `mtp_media_refs=` and reads the rows itself (Mooncake in pull mode, or the
+  stub reader). When a row cannot be served, MTP keeps the token embeddings for that forward and nothing fails, since
+  MTP only drafts. D2H acks leave the refs out.
   GLM-5.4 runs MTP at one chunk per forward (`PREFILL_FORWARD_TOKENS_BUDGET` = `PREFILL_CHUNK_SIZE`), and refuses
   media refs with its released checkpoint until its own vision tower is wired in.
 
@@ -223,7 +227,8 @@ D2H and indices records keep their sizes.
    (`models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py`), `KimiMediaSplice.stage`, and `supports_traced_media` on
    `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
-   variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
+   variables (`models/common/multimedia_store/config.py`) on the first rank's host, and with `PREFILL_MTP_MEDIA_ROWS=1`
+   on the last rank's host too, with its own `PREFILL_MEDIA_STORE_SEGMENT`. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
    every value from another host). It bounds how many values the host holds at once: a MiniMax-M3 value is at most
    6.75 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi images. Set the real size per

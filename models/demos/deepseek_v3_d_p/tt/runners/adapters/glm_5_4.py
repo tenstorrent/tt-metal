@@ -14,9 +14,10 @@
   positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
 * Media (``supports_media``): the first rank splices image rows from the media embedding store over the token
   embeddings (``TtGlm54Transformer.forward``), eagerly. The MTP layer keeps the image positions' token embeddings, or
-  takes the image rows too on a single rank with PREFILL_MTP_MEDIA_ROWS=1 (``supports_mtp_media_rows``). The rows are
-  GLM-5.3-Flash's vision tower at 6144 on synthetic weights (``glm53_flash/multimodal``), and the image token is
-  Flash's, so the released checkpoint takes no media until GLM-5.4's own vision tower is wired in.
+  takes the image rows too with PREFILL_MTP_MEDIA_ROWS=1 (``supports_mtp_media_rows``; a pipeline's last rank reads
+  them itself, in pull mode). The rows are GLM-5.3-Flash's vision tower at 6144 on synthetic weights
+  (``glm53_flash/multimodal``), and the image token is Flash's, so the released checkpoint takes no media until
+  GLM-5.4's own vision tower is wired in.
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
 
@@ -219,10 +221,11 @@ class GLM54Adapter(GLM53Adapter):
 
 
 def _open_media_reader(hf_config, params):
-    """The first rank's media embedding reader, or None when this run takes no media: with PREFILL_MEDIA_MAX_REFS > 0
-    on the first rank, the Mooncake reader when PREFILL_MEDIA_STORE_MASTER is set, else the stub reader with
-    PREFILL_MEDIA_STUB_EMBEDDINGS=1, else refuse (as KimiK3Adapter's)."""
-    if not (params.is_first_rank and params.media_max_refs):
+    """The media embedding reader of the first rank, or of the last rank with PREFILL_MTP_MEDIA_ROWS=1, or None when
+    this rank takes no media: with PREFILL_MEDIA_MAX_REFS > 0, the Mooncake reader when PREFILL_MEDIA_STORE_MASTER is
+    set (a later rank's in pull mode, holding no values), else the stub reader with PREFILL_MEDIA_STUB_EMBEDDINGS=1,
+    else refuse (as KimiK3Adapter's)."""
+    if not (params.media_max_refs and (params.is_first_rank or params.is_last_rank and params.mtp_media_rows)):
         return None
     from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
 
@@ -230,6 +233,8 @@ def _open_media_reader(hf_config, params):
     if media_store_config is not None:  # imports Mooncake only when the store is on
         from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
 
+        if not params.is_first_rank:
+            media_store_config = replace(media_store_config, segment_bytes=0)
         return MooncakeEmbeddingReader.open(media_store_config)
     if os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
         from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
