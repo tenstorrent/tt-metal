@@ -97,10 +97,10 @@ inline void calculate_fmod() {
 
     // Rows are rotated: row d is finished and stored while row d + 1 starts, and the last row after the loop.
     sfpi::vFloat v;
-    _fmod_row_<true>(v, s, recip_val);
+    _fmod_row_<true /*FIRST_ROW*/>(v, s, recip_val);
 #pragma GCC unroll 0
     for (int d = 1; d < ITERATIONS; d++) {
-        _fmod_row_<false>(v, s, recip_val);
+        _fmod_row_<false /*FIRST_ROW*/>(v, s, recip_val);
     }
     sfpi::vFloat distance = sfpi::abs(v) - s;
     _fmod_zero_at_divisor_(v, distance);
