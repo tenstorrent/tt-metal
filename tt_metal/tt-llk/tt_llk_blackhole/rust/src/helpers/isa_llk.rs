@@ -661,3 +661,10 @@ pub const SFPSHFT_NONE: u32 = 0;
 
 /// SFP_STOCH_RND: FP32's magnitude to an integer of 0 to 255 (isa.rs names the two conversions to floats).
 pub const STOCH_FP32_TO_UINT8: u32 = 2;
+
+/// SFPDIVP2: the immediate is added to `src`'s exponent, which wraps (an infinity or a NaN stays as it is), rather
+/// than replacing it.
+pub const SFPDIVP2_ADD: u32 = 1;
+
+/// SFPSETMAN: the mantissa is the immediate's, its 12 bits the top of the 23, rather than `dest`'s.
+pub const SFPSETMAN_IMM: u32 = 1;

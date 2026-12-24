@@ -32,6 +32,8 @@ pub mod hardtanh;
 pub mod heaviside;
 pub mod identity;
 pub mod isinf_isnan;
+pub mod log;
+pub mod log1p;
 pub mod logical_not;
 pub mod negative;
 pub mod quick_gelu;
