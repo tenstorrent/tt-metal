@@ -1811,48 +1811,31 @@ void sol_process_pooled_chunk(
             CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
         }
 
-        // 1b. Batched proxy_scores[0..n_pg-1] = q_avg_row[g] @ S_tilde[lg] with multi-slot DEST batching
-        //     (kDst / active_t slots per acquire), ONE format reconfig, ONE HiFi2 init, and outlined pack.
+        // 1b. Batched proxy_scores[0..n_pg-1] = q_avg_row[g] @ S_tilde[lg] with ONE PACK_DONE barrier,
+        //     ONE format reconfig, ONE HiFi2 sol_mm_init_fid, and immediate per-slot push for NCRISC overlap.
         UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
         UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
         sol_mm_init_fid<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
         configure_single_tile_pack(cb_proxy_scores);
 
-        const uint32_t slot_batch = kDst / active_t;
-        for (uint32_t lg0 = 0; lg0 < n_pg; lg0 += slot_batch) {
-            const uint32_t nb_lg = (n_pg - lg0 < slot_batch) ? (n_pg - lg0) : slot_batch;
+        for (uint32_t lg = 0; lg < n_pg; ++lg) {
+            const uint32_t g = pg0 + lg;
+            CircularBuffer(cb_proxy_scores).reserve_back(C_t);
+            const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
+            const uint32_t s_base = lg * Sq_chunk_t * active_t;
             tile_regs_acquire();
-            for (uint32_t s = 0; s < nb_lg; ++s) {
-                const uint32_t lg = lg0 + s;
-                const uint32_t g = pg0 + lg;
-                const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
-                const uint32_t s_base = lg * Sq_chunk_t * active_t;
-                const uint32_t dst_base = s * active_t;
-                for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
-                    sol_matmul_block_fid<MathFidelity::HiFi2>(
-                        cb_q_avg_row,
-                        cb_qkt_im,
-                        q_avg_base + k,
-                        s_base + k * active_t,
-                        dst_base,
-                        false,
-                        active_t,
-                        1,
-                        Sq_chunk_t);
-                }
+            for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
+                sol_matmul_block_fid<MathFidelity::HiFi2>(
+                    cb_q_avg_row, cb_qkt_im, q_avg_base + k, s_base + k * active_t, 0, false, active_t, 1, Sq_chunk_t);
             }
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t s = 0; s < nb_lg; ++s) {
-                CircularBuffer(cb_proxy_scores).reserve_back(C_t);
-                const uint32_t dst_base = s * active_t;
-                for (uint32_t t = 0; t < active_t; ++t) {
-                    sdpa_pack_tile_ooo(dst_base + t, cb_proxy_scores, t);
-                }
-                CircularBuffer(cb_proxy_scores).push_back(C_t);
+            for (uint32_t t = 0; t < active_t; ++t) {
+                sdpa_pack_tile_ooo(t, cb_proxy_scores, t);
             }
             tile_regs_release();
+            CircularBuffer(cb_proxy_scores).push_back(C_t);
         }
 
         // Step 3: Approximate Softmax on this sub-group (reuses S_tilde in cb_qkt_im!).
@@ -1895,6 +1878,7 @@ void sol_process_pooled_chunk(
                 ++n_ap;
             }
 
+            const uint32_t slot_batch = kDst / active_t;
             for (uint32_t b0 = 0; b0 < n_ap; b0 += slot_batch) {
                 const uint32_t nb_b = (n_ap - b0 < slot_batch) ? (n_ap - b0) : slot_batch;
                 tile_regs_acquire();
