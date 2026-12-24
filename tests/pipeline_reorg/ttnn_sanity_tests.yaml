@@ -401,7 +401,7 @@
 - name: "DRISC data mover service bindings"
   cmd: TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0 pytest --timeout 60 tests/ttnn/unit_tests/base_functionality/test_drisc_service.py -xv
   skus:
-    bh_p150b_civ2_viommu:
+    bh_p150b_civ2:
       timeout: 2
   team: ttnn
   budget_type: sanity
