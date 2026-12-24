@@ -126,9 +126,9 @@ class DcpCheckpointing:
 
     def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:
         """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
-        target, loader, header = _coordinator.current_group().phase(
-            "preparing the checkpoint", lambda: self._prepare_save(trainer, directory)
-        )
+        group = _coordinator.current_group()
+        target, loader, header = group.phase("preparing the checkpoint", lambda: self._prepare_save(trainer, directory))
+        group.agree("trainer.step", _coordinator.state_hash(header["step"]), shown=header["step"])
         dcp.save(
             target,
             model=trainer.model,
