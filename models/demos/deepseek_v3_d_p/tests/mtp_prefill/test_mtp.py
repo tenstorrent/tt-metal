@@ -71,7 +71,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_lm_head import TtLMHead
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, mesh_cache_key
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
+from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, packed_index_plane, unrotate_cache_layer
 from models.demos.deepseek_v3_d_p.utils.transformer_helpers import load_host_tail_weights
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc, comp_pcc
 
@@ -309,7 +309,14 @@ def _mtp_device_weights(
 
 
 def _mtp_device_caches(
-    config, mesh_device, seq_len: int, num_cache_slots: int, chunk_size: int | None = None, sp_axis: int = 0
+    config,
+    mesh_device,
+    seq_len: int,
+    num_cache_slots: int,
+    chunk_size: int | None = None,
+    sp_axis: int = 0,
+    *,
+    cache_format: MlaKvCacheFormat = MlaKvCacheFormat.BF16_RM,
 ):
     """``(kvpe_cache, rope_tensors, index_kv_cache)`` for a stack of ``num_cache_slots`` MTP levels.
     ``chunk_size`` makes ``seq_len`` a cache that chunked forwards fill, roped as the transformer does."""
@@ -317,7 +324,7 @@ def _mtp_device_caches(
     # KV dedup: both caches are striped across SP*TP, exactly like the runner allocates them. The
     # sparse indexer always dedups, so an SP-only index cache has no TP axis for it to gather over.
     kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BF16_RM,
+        cache_format=cache_format,
         hf_config=config,
         mesh_device=mesh_device,
         seq_len=seq_len,
@@ -1214,6 +1221,8 @@ def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis,
     table, h0, ids = component_inputs(config.hidden_size)
 
     def run(depth, kv_only):
+        # The release cache-only path stores mixed FP8, FP32 scale and BF16 RoPE fields.
+        cache_format = MlaKvCacheFormat.SCALED_FP8 if kv_only else MlaKvCacheFormat.BF16_RM
         predictor = TtMTPPredictor(
             mesh_device,
             config,
@@ -1224,6 +1233,7 @@ def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis,
             num_levels=levels,
             decode_levels=depth,
             kv_only_last_level=kv_only,
+            sparse_kv_cache_format=cache_format,
             layer_idx=mtp_cfg.mtp_layer_idx,
             tp_axis=1 - sp_axis,
             num_links=num_links,
@@ -1234,7 +1244,9 @@ def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis,
             cache_name_prefix=MTP_CACHE_PREFIX,
             layer_num=levels,
         )
-        kv, rope, index = _mtp_device_caches(config, mesh_device, CHUNK, levels, sp_axis=sp_axis)
+        kv, rope, index = _mtp_device_caches(
+            config, mesh_device, CHUNK, levels, sp_axis=sp_axis, cache_format=cache_format
+        )
 
         def embed(k, _):
             return _to_device(table[ids[k + 1 : k + 1 + CHUNK]][None], mesh_device, sp_axis)
@@ -1278,17 +1290,19 @@ def test_glm54_mtp_predictor_pcc(mesh_device, device_params, num_links, sp_axis,
                     _assert_level_pcc(
                         ref["kvpe"][k, :CHUNK, part], kv.unpack_host(raw[k])[:, part], threshold, 0, f"KV L{k+1}"
                     )
-            return raw, keys[slot]
+            if kv_only:
+                assert kv.storage.dtype == ttnn.fp8_e4m3
+                return raw.contiguous().view(torch.uint8), packed_index_plane(index, tuple(mesh_device.shape), slot)
         finally:
             # The sparse MLA manager belongs to this mesh. A multi-turn predictor may still share it.
             finish_transformer(predictor.module.layer)
 
     run(levels, False)
     if levels == 1:
-        single = run(1, True)
-        shared = run(4, True)
-        for a, b in zip(single, shared):
-            assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
+        single_kv, single_index = run(1, True)
+        shared_kv, shared_index = run(4, True)
+        assert torch.equal(single_kv, shared_kv)
+        assert torch.equal(single_index, shared_index)
 
 
 def test_glm53_multiturn_reference_tracks_router_bias(tmp_path, monkeypatch):

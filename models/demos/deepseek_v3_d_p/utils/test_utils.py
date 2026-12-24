@@ -94,6 +94,23 @@ def gather_cache_natural(tt_cache, mesh_device, tp_shard_kv: bool = False, sp_ax
     return cache.to(torch.float32), stripes
 
 
+def packed_index_plane(index: ttnn.Tensor, mesh_shape: tuple[int, int], plane: int) -> torch.Tensor:
+    """Snapshot one plane of a short tiled index cache, including each BFP8_B tile's shared exponents."""
+    assert index.dtype == ttnn.bfloat8_b and index.layout == ttnn.TILE_LAYOUT
+    assert 0 <= plane < index.shape[0]
+    # to_torch decodes BFP8_B. The host buffer exposes the original bytes in tile order.
+    host = index.cpu().host_buffer()
+    shards = []
+    for row in range(mesh_shape[0]):
+        for col in range(mesh_shape[1]):
+            shard = host.get_shard(ttnn.MeshCoordinate(row, col))
+            assert shard is not None
+            data = torch.from_dlpack(shard)
+            assert data.dtype == torch.uint8 and data.numel() > 0
+            shards.append(data.view(index.shape[0], -1)[plane])
+    return torch.stack(shards)
+
+
 def tp_stripe_major_cache(linear_chip_order: torch.Tensor, sp: int, tp: int) -> torch.Tensor:
     """[seq, D] in linear chip order -> [tp, seq/tp, D]: a dims[sp]=2, dims[tp]=1 mapper then puts rank
     s*tp+t on chip (s, t). Inverse of gather_cache_natural(tp_shard_kv=True)."""

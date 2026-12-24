@@ -57,6 +57,12 @@ bash scripts/run_safe_pytest.sh --run-all "$tests/mtp_prefill/test_mtp.py::test_
 bash scripts/run_safe_pytest.sh --run-all "$tests/glm54/test_glm54_mtp_device.py" -vv -rs
 ```
 
+The `sharing` case runs the first 5,120 tokens twice on fresh traced runtimes, with one
+physical level and either one or four logical levels. It checks the 107 and 110 completion
+records respectively. The physical KVPE rows and the BFP8_B index plane must match byte for
+byte, including the tile exponents on all 32 chips. The D=4 run also checks the FP64 reference
+selected by `PREFILL_GLM54_GOLDEN_5120`.
+
 On a configured SC1 runner the following commands run a single request per launch. Use the
 normal host file, runtime environment and device lock for that host. Leave the trace and
 registry paths visible to every process.

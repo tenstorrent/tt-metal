@@ -3,8 +3,10 @@
 
 """Single-request GLM-5.4 release prefill. The CPU products are generated before taking the mesh."""
 
+import gc
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapte
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor, prepare_prefill_mtp_tokens
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.test_utils import (
+    packed_index_plane,
     preload_cache,
     tp_stripe_major_cache,
     write_scaled_fp8_cache_from_host,
@@ -150,6 +153,36 @@ def _snapshot(caches, mesh, slot):
     return result
 
 
+def _stored_history(caches, mesh, config):
+    # Slot zero, one physical MTP plane after the trunk in each allocation.
+    trunk = config.num_hidden_layers
+    indexers = config.indexer_types[:trunk].count("full")
+    assert caches.kvpe.storage.shape[0] == SLOTS * (trunk + 1)
+    assert caches.index.shape[0] == SLOTS * (indexers + 1)
+    kv = output_check._striped_interval(caches.kvpe.storage, mesh, trunk, 0, CHUNK, CHUNK, 0)
+    return kv.contiguous().view(torch.uint8), packed_index_plane(caches.index, MESH, indexers)
+
+
+def _single_decode_level(mesh, ids, params):
+    """Capture the K=1, D=1 control on its own runtime and allocation before building D=4."""
+    adapter = GLM54Adapter()
+    config = adapter.config_builder(max_seq=params.max_seq_len)
+    kwargs = dict(mesh_device=mesh, hf_config=config, params=replace(params, mtp_decode_levels=1))
+    rt = adapter.build_runtime(**kwargs)
+    caches = adapter.allocate_kv_cache(**kwargs)
+    try:
+        assert rt.config.mtp_ack_levels == 1
+        rt.compile(caches)
+        sink = _Completions()
+        rt.set_layer_completion_sink(sink)
+        rt.capture_trace(caches)
+        _run_chunk(rt, mesh, caches, sink, ids, 0, 0, CHUNK)
+        return _stored_history(caches, mesh, config)
+    finally:
+        rt.release_trace()
+        rt.model.release_sub_device_managers()
+
+
 def _replay(rt, mesh, caches, sink, ids):
     def run(slot, start, end, stream):
         _run_chunk(rt, mesh, caches, sink, stream, slot, start, end)
@@ -212,6 +245,7 @@ def _compare_chunk(ref, config, mesh, caches, start, end, mtp):
     "case,traced",
     [
         ("replay", True),
+        ("sharing", True),
         ("trunk", False),
         ("heldout", True),
         ("mid15k", False),
@@ -260,6 +294,9 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
         mtp_decode_levels=4 * k,
         loop_passes=(1, 2),
     )
+    if case == "sharing":
+        single_kv, single_index = _single_decode_level(mesh, ids, params)
+        gc.collect()
     kwargs = dict(mesh_device=mesh, hf_config=config, params=params)
     rt = adapter.build_runtime(**kwargs)
     caches = adapter.allocate_kv_cache(**kwargs)
@@ -315,6 +352,11 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
             start = end
         if failures:
             print(f"{len(failures)} intermediate checks failed", failures[:10])
+        if case == "sharing":
+            assert rt.config.mtp_ack_levels == 4
+            shared_kv, shared_index = _stored_history(caches, mesh, config)
+            assert torch.equal(single_kv, shared_kv)
+            assert torch.equal(single_index, shared_index)
         if k:
             monkeypatch.setenv("PREFILL_GLM54_GOLDEN_ID", golden_id)
             monkeypatch.setenv("PREFILL_GLM54_REPORT_DIR", str(tmp_path))

@@ -181,3 +181,21 @@ def test_boundary_and_long_request_coverage():
         [5120],
         [5120],
     ]
+
+
+def test_packed_index_plane_retains_shared_exponents():
+    import ttnn
+    from models.demos.deepseek_v3_d_p.utils.test_utils import packed_index_plane
+
+    def cache(value):
+        rows = torch.zeros((2, 1, 32, 32))
+        rows[1].fill_(value)
+        return ttnn.from_torch(rows, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+
+    a, b = cache(1), cache(2)
+    assert torch.equal(packed_index_plane(a, (1, 1), 0), packed_index_plane(b, (1, 1), 0))
+    left, right = (packed_index_plane(t, (1, 1), 1) for t in (a, b))
+    # Doubling these powers of two changes all 64 shared exponents and leaves all mantissas intact.
+    assert left.shape == right.shape == (1, 1088)
+    assert torch.all(left[:, :64] != right[:, :64])
+    assert torch.equal(left[:, 64:], right[:, 64:])
