@@ -33,7 +33,9 @@ from ttml.common.utils import tt_metal_version, validate_non_empty_str
 from ttml.trainers import DcpCheckpointing, TrainerCallback
 
 if TYPE_CHECKING:
-    from .model import BuiltModel, LoraSettings, ModelProvider
+    from ttml.modules import LoraConfig
+
+    from .model import BuiltModel, ModelProvider
 
 logger = logging.getLogger(__name__)
 
@@ -77,25 +79,50 @@ class CheckpointSettings:
         return self.format == "tt" or self.resume_state
 
 
+_MISSING = object()
+_CHECKPOINT_FORMATS = frozenset({"peft", "hf", "tt"})
+
+
 def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
     """Canonical structural optimizer fields that govern which state tensors exist on disk."""
-    identity: dict[str, Any] = {"type": optimizer.get("type")}
+    opt_type = optimizer.get("type")
+    identity: dict[str, Any] = {"type": opt_type}
     for flag in ("amsgrad", "kahan_summation"):
         if bool(optimizer.get(flag, False)):
             identity[flag] = True
-    if optimizer.get("type") in ("SGD", "SGDComposite") and bool(optimizer.get("momentum", 0.0)):
+    is_sgd = opt_type in ("SGD", "SGDComposite")
+    top_momentum = bool(optimizer.get("momentum", 0.0)) if is_sgd else False
+    if top_momentum:
         identity["has_momentum"] = True
     raw_groups = optimizer.get("param_groups")
     if isinstance(raw_groups, list) and raw_groups:
-        identity["param_groups"] = [g.get("modules") if isinstance(g, Mapping) else g for g in raw_groups]
-    if optimizer.get("type") == "MuonWithAdamW":
-        if optimizer.get("adamw_modules") is not None:
-            identity["adamw_modules"] = optimizer["adamw_modules"]
-        if isinstance(optimizer.get("adamw"), Mapping):
-            nested = optimizer_identity({"type": "AdamW", **optimizer["adamw"]})
-            nested.pop("type", None)
-            if nested:
-                identity["adamw"] = nested
+        if is_sgd:
+            identity["param_groups"] = [
+                {
+                    "modules": g.get("modules"),
+                    "has_momentum": bool(g.get("momentum", optimizer.get("momentum", 0.0))),
+                }
+                if isinstance(g, Mapping)
+                else g
+                for g in raw_groups
+            ]
+        else:
+            identity["param_groups"] = [g.get("modules") if isinstance(g, Mapping) else g for g in raw_groups]
+    if opt_type == "MuonWithAdamW":
+        adamw_modules = optimizer.get("adamw_modules")
+        if adamw_modules is not None:
+            identity["adamw_modules"] = (
+                sorted(set(adamw_modules))
+                if isinstance(adamw_modules, (list, tuple, set, frozenset))
+                and all(isinstance(m, str) for m in adamw_modules)
+                else adamw_modules
+            )
+        for subkey, sub_type in (("adamw", "AdamW"), ("muon", "MuonComposite")):
+            if isinstance(optimizer.get(subkey), Mapping):
+                nested = optimizer_identity({"type": sub_type, **optimizer[subkey]})
+                nested.pop("type", None)
+                if nested:
+                    identity[subkey] = nested
     return identity
 
 
@@ -104,7 +131,8 @@ def precision_identity(precision: Optional[Mapping[str, Any]]) -> Optional[dict[
         return None
     from ttml.common.utils import _precision_block_as_yaml
 
-    normalized = _precision_block_as_yaml(precision)
+    raw = _precision_block_as_yaml(precision)
+    normalized = {k: v for k, v in raw.items() if v is not None} if raw else {}
     return normalized or None
 
 
@@ -119,9 +147,26 @@ def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
     if isinstance(saved, dict) and isinstance(now, dict):
         found = []
         for key in sorted(set(saved) | set(now)):
-            found += _differences(saved.get(key), now.get(key), f"{field}.{key}" if field else key)
+            sub = f"{field}.{key}" if field else key
+            s_val = saved.get(key, _MISSING)
+            n_val = now.get(key, _MISSING)
+            if s_val is _MISSING:
+                found.append(f"{sub}: missing when it was saved, {n_val!r} now")
+            elif n_val is _MISSING:
+                found.append(f"{sub}: {s_val!r} when it was saved, missing now")
+            else:
+                found += _differences(s_val, n_val, sub)
         return found
-    return [] if saved == now else [f"{field}: {saved!r} when it was saved, {now!r} now"]
+    if isinstance(saved, list) and isinstance(now, list):
+        if len(saved) != len(now):
+            return [f"{field}: {saved!r} when it was saved, {now!r} now"]
+        found = []
+        for idx, (s_item, n_item) in enumerate(zip(saved, now)):
+            found += _differences(s_item, n_item, f"{field}[{idx}]")
+        return found
+    if isinstance(saved, bool) != isinstance(now, bool) or saved != now:
+        return [f"{field}: {saved!r} when it was saved, {now!r} now"]
+    return []
 
 
 def _finite_or_none(value: Optional[float]) -> Optional[float]:
@@ -236,19 +281,28 @@ class Checkpoints:
         identity: Mapping[str, Any],
         model: "ModelProvider",
         *,
-        lora: Optional["LoraSettings"] = None,
+        lora: Optional["LoraConfig"] = None,
         revision: Optional[str] = None,
         provider_name: Optional[str] = None,
     ) -> None:
         self.settings = settings
         self.output_dir = Path(settings.output_dir)
-        # As the header stores it: JSON.
-        self.identity = json.loads(json.dumps(dict(identity), default=str))
+        if (self.output_dir.exists() or self.output_dir.is_symlink()) and not self.output_dir.is_dir():
+            raise ValueError(f"checkpoint output_dir {str(self.output_dir)!r} exists and is not a directory")
+        # As the header stores it: strict finite JSON validated up front before opening a device.
+        self.identity = dcp.check_json(IDENTITY, json.loads(json.dumps(dict(identity), default=str, allow_nan=False)))
         self.lora = lora
         self.revision = revision
         fmt = settings.format
+        if fmt not in _CHECKPOINT_FORMATS:
+            raise ValueError(f"checkpoint.format must be one of {sorted(_CHECKPOINT_FORMATS)}, got {fmt!r}")
         if fmt == "peft" and lora is None:
             raise ValueError("checkpoint.format 'peft' writes a LoRA adapter, so Checkpoints needs lora settings")
+        if fmt == "hf" and lora is not None:
+            raise ValueError(
+                "checkpoint.format 'hf' writes a full model, and a LoRA run's adapters are not merged into it: "
+                "use 'peft' for the adapter or 'tt' for the dcp state"
+            )
         if fmt in ("peft", "hf") and not getattr(model, "exports_hf", False):
             who = provider_name or type(model).__name__
             raise ValueError(
@@ -344,6 +398,8 @@ class Checkpoints:
             raise RuntimeError(f"Checkpoints.built must be set before saving {settings.format!r} checkpoints")
         step = int(trainer.step)
         directory = self.output_dir / f"{STEP_PREFIX}{step}"
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError(f"checkpoint target {str(directory)!r} exists and is a file or symlink")
         if settings.format == "peft":
             export_peft(
                 built.model,
@@ -352,11 +408,13 @@ class Checkpoints:
                 base_model_name_or_path=self.base_model,
                 revision=self.revision,
                 use_rslora=self.lora.use_rslora,
-                lora_dropout=self.lora.dropout,
+                lora_dropout=self.lora.lora_dropout,
             )
         elif settings.format == "hf":
+            if built.model is not built.base:
+                raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
-        else:  # "tt": the dcp state below is the whole checkpoint
+        elif settings.format == "tt":  # the dcp state below is the whole checkpoint
             directory.mkdir(parents=True, exist_ok=True)
         if settings.saves_state:
             self._state_io(trainer).save(trainer, directory / STATE_DIR)

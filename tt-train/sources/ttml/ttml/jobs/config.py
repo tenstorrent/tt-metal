@@ -41,6 +41,7 @@ still before a device opens.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
@@ -158,14 +159,16 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
 # ── Reading the shared blocks ──
 
 
-def _whole(value: Any, field: str, minimum: int) -> int:
-    """*value* as an exact integer of at least *minimum*; ``ValueError`` naming *field* otherwise."""
+def _whole(value: Any, field: str, minimum: int, *, maximum: Optional[int] = None) -> int:
+    """*value* as an exact integer of at least *minimum* (and at most *maximum* when given); ``ValueError`` otherwise."""
     try:
         num = validate_int_arg(value, field)
     except TypeError:
         raise ValueError(f"{field} must be a whole number of at least {minimum}, got {value!r}") from None
     if num < minimum:
         raise ValueError(f"{field} must be a whole number of at least {minimum}, got {value!r}")
+    if maximum is not None and num > maximum:
+        raise ValueError(f"{field} must be at most {maximum}, got {value!r}")
     return num
 
 
@@ -230,7 +233,7 @@ def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: b
         )
         if clip
         else 0.0,
-        seed=_whole(DEFAULT_SEED if seed is None else seed, f"{tc}.seed", 0),
+        seed=_whole(DEFAULT_SEED if seed is None else seed, f"{tc}.seed", 0, maximum=2**32 - 1),
         eval_interval=_whole(DEFAULT_EVAL_EVERY if eval_every is None else eval_every, f"{tc}.eval_every", 0),
         eval_on_start=eval_on_start,
         eval_on_end=eval_on_end,
@@ -329,13 +332,22 @@ def _parse_multihost_entry(value: Any, where: str) -> bool:
     from ttml.common.config import MultiHostConfig, load_config
 
     if isinstance(value, Mapping):
-        return MultiHostConfig({"multihost_config": dict(value)}).enabled
-    if isinstance(value, str) and value.strip():
+        mh_dict: Mapping[str, Any] = value
+    elif isinstance(value, str) and value.strip():
         loaded = load_config(value) or {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{where} file {value!r} must contain a YAML mapping, got {type(loaded).__name__}")
-        return MultiHostConfig(dict(loaded)).enabled
-    raise ValueError(f"{where} must be a mapping or file path, got {value!r}")
+        raw_mh = loaded.get("multihost_config")
+        if raw_mh is None:
+            return False
+        if not isinstance(raw_mh, Mapping):
+            raise ValueError(f"{where} file {value!r} multihost_config must be a mapping, got {raw_mh!r}")
+        mh_dict = raw_mh
+    else:
+        raise ValueError(f"{where} must be a mapping or file path, got {value!r}")
+    if "enabled" in mh_dict and not isinstance(mh_dict["enabled"], bool):
+        raise ValueError(f"{where}.enabled must be true or false, got {mh_dict['enabled']!r}")
+    return MultiHostConfig({"multihost_config": dict(mh_dict)}).enabled
 
 
 def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
@@ -352,7 +364,19 @@ def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
 def _multi_rank_active() -> bool:
     import ttnn
 
-    return bool(ttnn.distributed_context_is_initialized() and int(ttnn.distributed_context_get_size()) > 1)
+    if ttnn.distributed_context_is_initialized():
+        size = (
+            int(ttnn.distributed_context_world_size())
+            if hasattr(ttnn, "distributed_context_world_size")
+            else int(ttnn.distributed_context_get_size())
+        )
+        return size > 1
+    if os.environ.get("TT_METAL_MPI_INIT") != "never":
+        for var in ("OMPI_COMM_WORLD_SIZE", "PMIX_SIZE"):
+            raw = os.environ.get(var)
+            if raw is not None and raw.strip().isdigit() and int(raw.strip()) > 1:
+                return True
+    return False
 
 
 def read_device(yaml_config: Mapping[str, Any]) -> Any:
@@ -394,6 +418,7 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     if not isinstance(shape, (list, tuple)) or len(shape) != 2:
         raise ValueError(f"device_config.mesh_shape must be two sizes, got {shape!r}")
     dims = [_whole(size, "device_config.mesh_shape", 1) for size in shape]
+    device.mesh_shape = dims
     total = dims[0] * dims[1]
     if total > 1 and not (device.enable_ddp or device.enable_tp):
         raise ValueError(
@@ -412,14 +437,15 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
             raise ValueError(
                 f"device_config.device_ids has {len(ids)} device(s), expected {total} for mesh_shape {dims}"
             )
+        device.device_ids = ids
     build_mesh(device)
     return device
 
 
 def read_config(yaml_config: Mapping[str, Any]) -> Any:
     """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` selects a
-    registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in). If no
-    registered strategy matches yet, plug-ins are loaded once so plug-in strategies work in standalone calls."""
+    registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in). Plug-ins
+    are loaded once before dispatching so plug-in strategies work in standalone calls."""
     from .plugins import load_plugins
     from .strategies import strategy_config_keys, strategy_for_block
 
@@ -428,10 +454,9 @@ def read_config(yaml_config: Mapping[str, Any]) -> Any:
     yaml_config = dict(yaml_config)
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
-    strategy = strategy_for_block(block)
-    if strategy is None and block:
+    if block:
         load_plugins()
-        strategy = strategy_for_block(block)
+    strategy = strategy_for_block(block)
     if strategy is not None:
         parsed = strategy.read_config(yaml_config)
         if getattr(parsed, "strategy", None) != strategy.name:

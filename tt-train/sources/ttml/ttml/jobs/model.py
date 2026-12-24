@@ -20,24 +20,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol
 
-from pydantic import Field
-
-from ._block import Block, FiniteFloat, NonEmptyStr, StrictBool, StrictInt
 from .config import RUNNERS
 from .device import MeshPlan
 from ._registry import Registry
 
-
-class LoraSettings(Block):
-    """LoRA adapters on the projections named in ``target_modules`` (e.g. ``q_proj``, ``v_proj``, ...)."""
-
-    r: StrictInt = Field(gt=0)
-    alpha: FiniteFloat = Field(gt=0)
-    dropout: FiniteFloat = Field(default=0.0, ge=0.0, lt=1.0)
-    target_modules: list[NonEmptyStr] = Field(min_length=1)
-    use_rslora: StrictBool = False
+if TYPE_CHECKING:
+    from ttml.modules import LoraConfig
 
 
 @dataclass(frozen=True)
@@ -54,7 +44,7 @@ class ModelSettings:
     options: Mapping[str, Any] = field(default_factory=dict)
     model_type: Optional[str] = None
     runner_type: Optional[str] = None
-    lora: Optional[LoraSettings] = None
+    lora: Optional["LoraConfig"] = None
     embedding_placement: Optional[str] = None
 
 
@@ -122,6 +112,8 @@ def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
     """A local HuggingFace directory as is (expanding ``~``); a hub id (``org/name``) downloaded at *revision*
     (weights, config and tokenizer files only). A name that is a path (or an existing local file) rather than a
     directory is refused instead of looked up on the hub, and so is a revision of a local directory."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("training_config.model_source must be a non-empty directory path or hub id")
     stripped = name.strip()
     expanded = Path(stripped).expanduser()
     if expanded.is_dir():
@@ -131,7 +123,13 @@ def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
                 f"training_config.model_source {name!r} is a local directory"
             )
         return str(expanded)
-    if expanded.exists() or expanded.is_symlink() or stripped.startswith(("/", ".", "~")) or stripped.count("/") > 1:
+    if (
+        expanded.exists()
+        or expanded.is_symlink()
+        or stripped.startswith(("/", ".", "~"))
+        or stripped.endswith("/")
+        or stripped.count("/") > 1
+    ):
         raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
     from huggingface_hub import snapshot_download
 
@@ -207,7 +205,6 @@ class HfModelProvider:
 
     def __init__(self, settings: ModelSettings, mesh: MeshPlan) -> None:
         from ttml.models import check_hf
-        from ttml.modules import LoraConfig
 
         if not isinstance(settings.name, str) or not settings.name.strip():
             raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
@@ -216,18 +213,7 @@ class HfModelProvider:
         self.settings, self.mesh = settings, mesh
         self.directory = resolve_hf_dir(settings.name, settings.revision)
         self.overrides = {**runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}
-        lora = settings.lora
-        self.lora = (
-            LoraConfig(
-                rank=lora.r,
-                alpha=lora.alpha,
-                target_modules=list(lora.target_modules),
-                use_rslora=lora.use_rslora,
-                lora_dropout=lora.dropout,
-            )
-            if lora
-            else None
-        )
+        self.lora = settings.lora
         self.spec = check_hf(
             self.directory,
             max_sequence_length=settings.max_sequence_length,
@@ -238,7 +224,7 @@ class HfModelProvider:
             **self.overrides,
         )
         self.tokenizer = hf_tokenizer(self.directory)
-        self.base_model = settings.name
+        self.base_model = settings.name.strip()
 
     def build(self) -> BuiltModel:
         from ttml.models import from_hf

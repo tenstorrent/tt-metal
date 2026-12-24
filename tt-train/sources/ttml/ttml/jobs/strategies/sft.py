@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Optional, Seq
 
 from pydantic import Field
 
-from .._block import Block, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt, read_block
+from .._block import Block, FiniteFloat, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt, read_block
 from .._registry import Registry
 from ..checkpoint import Checkpoints, CheckpointSettings, optimizer_identity, precision_identity
 from ..config import (
@@ -51,10 +51,12 @@ from ..config import (
 )
 from ..data import DataSettings, build_dataset_provider, check_dataset_options, load_examples
 from ..device import plan_mesh
-from ..model import LoraSettings, ModelSettings, build_model_provider, check_model_options
+from ..model import ModelSettings, build_model_provider, check_model_options
 from . import PreparedRun, register_strategy
 
 if TYPE_CHECKING:
+    from ttml.modules import LoraConfig
+
     from ..data import Examples
     from ..device import MeshPlan
     from ..model import BuiltModel
@@ -62,6 +64,16 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BLOCK = "training_config.sft_config"
+
+
+class _LoraBlock(Block):
+    """YAML schema for ``sft_config.lora``; converted to :class:`ttml.modules.LoraConfig` in :func:`read_sft`."""
+
+    r: StrictInt = Field(gt=0)
+    alpha: FiniteFloat = Field(gt=0)
+    dropout: FiniteFloat = Field(default=0.0, ge=0.0, lt=1.0)
+    target_modules: list[NonEmptyStr] = Field(min_length=1)
+    use_rslora: StrictBool = False
 
 
 class ModelSource(Block):
@@ -104,7 +116,7 @@ class SFTBlock(Block):
     """``training_config.sft_config``, as written."""
 
     model: ModelSource = Field(default_factory=ModelSource)
-    lora: Optional[LoraSettings] = None
+    lora: Optional[_LoraBlock] = None
     data: DataSource
     loss: Optional[LossSettings] = None
     eval_on_start: StrictBool = True
@@ -182,6 +194,17 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             keep_last=block.checkpoint.keep_last,
             base_model_name_or_path=block.checkpoint.base_model_name_or_path,
         )
+    lora_cfg: Optional[LoraConfig] = None
+    if block.lora is not None:
+        from ttml.modules import LoraConfig
+
+        lora_cfg = LoraConfig(
+            rank=block.lora.r,
+            alpha=block.lora.alpha,
+            target_modules=list(block.lora.target_modules),
+            use_rslora=block.lora.use_rslora,
+            lora_dropout=block.lora.dropout,
+        )
     return SFTSettings(
         model=ModelSettings(
             provider=block.model.provider,
@@ -191,7 +214,7 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
             options=dict(block.model.options),
             model_type=transformer.model_type,
             runner_type=transformer.runner_type,
-            lora=block.lora,
+            lora=lora_cfg,
             embedding_placement=transformer.embedding_placement,
         ),
         device=read_device(yaml_config),
@@ -210,6 +233,18 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
     )
 
 
+def _lora_identity(lora: Optional[LoraConfig]) -> Optional[dict[str, Any]]:
+    if lora is None:
+        return None
+    return {
+        "r": lora.rank,
+        "alpha": lora.alpha,
+        "dropout": lora.lora_dropout,
+        "target_modules": list(lora.target_modules),
+        "use_rslora": lora.use_rslora,
+    }
+
+
 def sft_resume_identity(config: SFTSettings) -> dict[str, Any]:
     """What a run resuming an SFT DCP state must share with the run that saved it."""
     model, data = config.model, config.data
@@ -222,7 +257,7 @@ def sft_resume_identity(config: SFTSettings) -> dict[str, Any]:
             "precision": precision_identity(config.precision),
             "sft_config": {
                 "model": {"provider": model.provider, "revision": model.revision, "options": dict(model.options)},
-                "lora": model.lora.model_dump() if model.lora is not None else None,
+                "lora": _lora_identity(model.lora),
                 "data": {"provider": data.provider, "options": dict(data.options), "shuffle": data.shuffle},
             },
         },

@@ -43,7 +43,6 @@ from .device import MeshPlan
 from .job import TrainingJob
 from .model import (
     BuiltModel,
-    LoraSettings,
     ModelProvider,
     ModelSettings,
     build_model_provider,
@@ -63,7 +62,6 @@ __all__ = [
     "InMemoryProvider",
     "JobCallback",
     "JobStrategy",
-    "LoraSettings",
     "LossContext",
     "LossSettings",
     "MeshPlan",

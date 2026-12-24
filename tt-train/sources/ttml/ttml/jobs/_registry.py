@@ -81,7 +81,3 @@ class Registry(Generic[Factory]):
             raise ValueError(f"{where} must be a mapping, got {options!r}")
         if schema is not None:
             read_block(schema, options, where)
-
-    def __contains__(self, name: object) -> bool:
-        with self._lock:
-            return name in self._factories
