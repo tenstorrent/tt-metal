@@ -487,9 +487,14 @@ class WindowTables:
         if self.geo.n < 2 or not cheap_snapshot():
             return None
         if self._snap_send is None:
-            from .snapshot_send import SnapshotSend
+            from .snapshot_send import SnapshotSend, share_across_sizes, shared_instance
 
-            self._snap_send = SnapshotSend(self.mesh)
+            # (DSV41_RFP2_FINAL_SIZES: one SnapshotSend a mesh for every P size's window tables: its 4 L1_SMALL semaphores once)
+            self._snap_send = (
+                shared_instance("snap", self.mesh, 0, lambda: SnapshotSend(self.mesh))
+                if share_across_sizes()
+                else SnapshotSend(self.mesh)
+            )
         return self._snap_send
 
     def shared_ring(self, layer: int) -> "WindowRing":

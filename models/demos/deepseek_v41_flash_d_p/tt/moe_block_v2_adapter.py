@@ -72,21 +72,31 @@ def added_size_words_slab(chunk, environ=None, mesh=None):
     and the lane, built before the added sizes: p7_inproc.size_build_order), rounded up to 16 B. DSV4.1's own use is not measured yet;
     the only figure in the tree is another model's (Kimi-K3: 1904 of 2304 B at 8x4 chunk 5120, moe_block_main/tt/moe_impl.py).
     A word set the slab cannot hold gets its own L1_SMALL tensor (the block logs it); the headroom check in pone_wire.build_backend then
-    stops the boot if L1_SMALL is short. -> bytes, or None: the config's default (always for the main size and the lane)
+    stops the boot if L1_SMALL is short. -> bytes, or None: the config's default (the main size always; the lane unless the next switch)
+    DSV41_RFP2_LANE_WORDS_SLAB (default unset, same values; only with DSV41_RFP2_FINAL_SIZES): the 1024 lane's slab too ("auto": the
+    main block's use; the lane's own use at B=8 is 1520 of 2304 B [M mp2_b8]): ~700 B a bank of L1_SMALL back for the third size.
     """
     env = os.environ if environ is None else environ
-    v = env.get("DSV41_RFP2_SIZE_WORDS_SLAB", "").strip()
     added = {int(x) for x in env.get("DSV41_RFP2_FINAL_SIZES", "").split(",") if x.strip()}
-    if not v or int(chunk) not in added:
+    if not added:
+        return None
+    sizes = sorted({int(x) for x in env.get("PONE_P_SIZES", "").split(",") if x.strip()})
+    lane = sizes[0] if len(sizes) > 1 else None
+    if int(chunk) in added:
+        name = "DSV41_RFP2_SIZE_WORDS_SLAB"
+    elif lane is not None and int(chunk) == lane:
+        name = "DSV41_RFP2_LANE_WORDS_SLAB"
+    else:
+        return None
+    v = env.get(name, "").strip()
+    if not v:
         return None
     if v == "auto":
-        used = [u for c, (u, _cap) in words_slabs(mesh).items() if c not in added and u > 0]
+        used = [u for c, (u, _cap) in words_slabs(mesh).items() if c not in added and c != int(chunk) and u > 0]
         return -(-max(used) // 16) * 16 if used else None
     b = int(v)
     if b <= 0 or b % 16:
-        raise ValueError(
-            f"DSV41_RFP2_SIZE_WORDS_SLAB={v!r}: a positive multiple of 16 B (the words rows' alignment), or auto"
-        )
+        raise ValueError(f"{name}={v!r}: a positive multiple of 16 B (the words rows' alignment), or auto")
     return b
 
 

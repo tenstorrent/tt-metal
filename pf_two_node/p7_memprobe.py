@@ -39,6 +39,24 @@ def dram(md):
     )
 
 
+def l1_small(md):
+    """the L1_SMALL bank's allocated / free bytes (per bank), or None where it cannot be read"""
+    try:
+        import ttnn
+
+        mv = ttnn.get_memory_view(md, ttnn.BufferType.L1_SMALL)
+        return dict(alloc=int(mv.total_bytes_allocated_per_bank), free=int(mv.total_bytes_free_per_bank))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def l1_small_need(lane_delta, lane_slab, size_slab, reserve):
+    """DSV41_RFP2_FINAL_SIZES: the L1_SMALL a bank an added P size needs before it builds [C]: what the lane's build took (lane_delta [M],
+    with the shared snapshot sends already shared), its words slab swapped for the added size's, plus what the serving warm still takes
+    after P (reserve). -> bytes"""
+    return int(lane_delta) - int(lane_slab) + int(size_slab) + int(reserve)
+
+
 def _is_tensor(x):
     return type(x).__name__ == "Tensor" and type(x).__module__.startswith("ttnn")
 

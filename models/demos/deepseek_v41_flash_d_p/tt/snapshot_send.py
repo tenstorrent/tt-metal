@@ -495,6 +495,31 @@ def tree(R: int, C: int, owner: tuple, wrap_x: bool, wrap_y: bool) -> dict:
     return par
 
 
+def share_across_sizes() -> bool:
+    """DSV41_RFP2_FINAL_SIZES set (a third P size; default off): one SnapshotSend a mesh and one SnapshotSendML a (mesh, layer count) for
+    every P size, not one per size's window tables / model. Each holds 4 L1_SMALL global semaphores (16 B a bank each) that every call
+    returns to 0 (SnapshotSend's home kernel ends with an atomic add of -1 per received block, snapshot_send.py _HOME_KERNEL's last loop;
+    SnapshotSendML's with -seen[b], snapshot_send_ml.py _HOME_ML), and one P chunk runs at a time on CQ0: a call of one size never overlaps
+    a call of another (the same argument that lets consecutive calls of one size share them). Their programs are cached by the ring /
+    slab geometry and their ML tables by the rings' addresses, so each size keeps its own. The 3072 size's L1_SMALL OOM (szi_b8 [M])
+    was its own SnapshotSendML's semaphores."""
+    import os
+
+    return bool(os.environ.get("DSV41_RFP2_FINAL_SIZES", "").strip())
+
+
+_SHARED: dict = {}  # (kind, id(mesh), n) -> (mesh, instance): share_across_sizes
+
+
+def shared_instance(kind: str, mesh, n: int, make):
+    """the one ``make()`` for (kind, mesh, n), alive as long as the mesh object (share_across_sizes)"""
+    k = (kind, id(mesh), int(n))
+    hit = _SHARED.get(k)
+    if hit is None or hit[0] is not mesh:
+        hit = _SHARED[k] = (mesh, make())
+    return hit[1]
+
+
 class SnapshotSend:
     """The window snapshot write of every layer on one mesh (module docstring). ``__call__(ring, slab, page0,
     blocks)``: ring [1, 1, 192, 512] bf16 ROW_MAJOR (the layer's ring; each chip its own), slab the served snapshot

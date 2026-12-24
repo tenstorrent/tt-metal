@@ -460,3 +460,15 @@ def _as_i32(t: torch.Tensor) -> torch.Tensor:
     """uint32 words (addresses up to 2^32) as int32 bit patterns for ttnn.from_torch(dtype=uint32)"""
     t = t.to(torch.int64) & 0xFFFFFFFF
     return torch.where(t >= 2**31, t - 2**32, t).to(torch.int32)
+
+
+def ml_for(mesh, nl: int, cls=None) -> "SnapshotSendML":
+    """a P model's multi-layer snapshot send: a new SnapshotSendML (default), or with DSV41_RFP2_FINAL_SIZES the one of (mesh, nl) every
+    P size shares (snapshot_send.share_across_sizes: its semaphores return to 0 after each call, _HOME_ML's -seen[b] add, and P runs one
+    chunk at a time)"""
+    from .snapshot_send import share_across_sizes, shared_instance
+
+    cls = SnapshotSendML if cls is None else cls
+    if share_across_sizes():
+        return shared_instance("snap_ml", mesh, int(nl), lambda: cls(mesh, int(nl)))
+    return cls(mesh, int(nl))

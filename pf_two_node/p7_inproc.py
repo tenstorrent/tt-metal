@@ -252,10 +252,14 @@ class PInProc:
             probe
         ):  # (the main size's buffers and the module caches before any sibling: what a size adds is measured against them)
             MP.breakdown(self._size_roots(), collect=base)
+        l1 = {"before_sizes": MP.l1_small(self.md)}
         for c in size_build_order(multi_size_sizes(self.chunk), os.environ):
             if c == self.chunk:
                 continue
+            if c in added:
+                self._check_l1_small(c, l1)
             m0 = MP.dram(self.md)
+            l1_0 = MP.l1_small(self.md)
             try:
                 self.runtime.add_size(c)
                 params = dataclasses.replace(self._params, chunk_size=int(c))
@@ -272,6 +276,11 @@ class PInProc:
                 ) from e
             self.kvs[c] = kv
             self.mem_stages[f"size_{c}"] = MP.dram(self.md)
+            l1_1 = MP.l1_small(self.md)
+            if l1_0 is not None and l1_1 is not None:
+                l1[c] = dict(after=l1_1, delta=l1_1["alloc"] - l1_0["alloc"])
+                if added:
+                    self.log(f"P7 P size {c}: L1_SMALL a bank {l1[c]}")
             if (
                 probe
             ):  # (P7_MEMPROBE: the tensors this size added, by kind and name [C]; the allocator delta above is [M])
@@ -279,6 +288,40 @@ class PInProc:
                 self.log(f"P7 P size {c} breakdown {MP.dumps(bd)}")
             self.log(
                 f"P7 P size {c}: lane + KV slots + warm-up, DRAM {MP.dumps(dict(before=m0, after=self.mem_stages[f'size_{c}']))}"
+            )
+
+    def _check_l1_small(self, c, l1):
+        """DSV41_RFP2_FINAL_SIZES: before the added size ``c`` allocates anything, its L1_SMALL need against the mesh's free L1_SMALL (the
+        need from the lane's measured build, l1 = {size: dict(after, delta)}); raises with the numbers instead of an OOM deep in a layer.
+        No lane measured or no view: logged, not checked."""
+        from pf_two_node import p7_memprobe as MP
+
+        cur = MP.l1_small(self.md)
+        lanes = [k for k in l1 if isinstance(k, int) and k not in set(_final_sizes(os.environ))]
+        if cur is None or not lanes:
+            self.log(f"P7 P size {c}: L1_SMALL not checked (view {cur}, measured sizes {lanes})")
+            return
+        lane = min(lanes)
+        try:
+            from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MBA
+
+            slabs = MBA.words_slabs(self.md)
+            lane_slab = slabs.get(lane, (0, 2304))[1]
+            size_slab = MBA.added_size_words_slab(c, mesh=self.md) or 2304
+        except Exception as e:  # noqa: BLE001
+            slabs, lane_slab, size_slab = {"unreadable": type(e).__name__}, 2304, 2304
+        reserve = int(os.environ.get("DSV41_RFP2_L1_SMALL_RESERVE", "") or 512)
+        need = MP.l1_small_need(l1[lane]["delta"], lane_slab, size_slab, reserve)
+        msg = (
+            f"P7 P size {c}: L1_SMALL a bank before its build: free {cur['free']} B (allocated {cur['alloc']}); the lane {lane} took "
+            f"{l1[lane]['delta']} B (its words slab {lane_slab} B); size {c} needs ~{l1[lane]['delta'] - lane_slab + size_slab} B (words slab "
+            f"{size_slab} B) + {reserve} B for the serving warm (DSV41_RFP2_L1_SMALL_RESERVE) = {need} B; slabs {slabs}"
+        )
+        self.log(msg)
+        if cur["free"] < need:
+            raise RuntimeError(
+                f"DSV41_RFP2_FINAL_SIZES: {msg}: short by {need - cur['free']} B. Boot without the flag, trim the size's words slab "
+                "(DSV41_RFP2_SIZE_WORDS_SLAB), or open the mesh with more L1_SMALL"
             )
 
     def _size_roots(self):

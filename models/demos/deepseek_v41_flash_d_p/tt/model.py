@@ -2294,7 +2294,6 @@ class TtDS41Model:
         if not pend:
             return
         self._snap_ml = []
-        from .snapshot_send_ml import SnapshotSendML
 
         groups: list = []
         for e in pend:
@@ -2311,7 +2310,10 @@ class TtDS41Model:
                 from .p_trace_set import capturing
 
                 if not capturing():  # (its semaphores and table: never born inside a trace capture)
-                    ml = self._snap_ml_send = SnapshotSendML(self.mesh, len(self.layers))
+                    from .snapshot_send_ml import ml_for
+
+                    # (DSV41_RFP2_FINAL_SIZES: one SnapshotSendML a (mesh, layer count) for every P size: its 4 L1_SMALL semaphores once)
+                    ml = self._snap_ml_send = ml_for(self.mesh, len(self.layers))
             if len(es) > 1 and ml is not None:
                 send, _, slab, _, blocks, iv = es[0]
                 rrp, cp = (iv[0], iv[1]) if iv is not None else send.packed(blocks)
