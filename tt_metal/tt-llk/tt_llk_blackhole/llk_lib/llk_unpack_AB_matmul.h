@@ -369,8 +369,8 @@ inline void _llk_unpack_AB_matmul_(
 
     namespace sync = hal::sync;
 
-    const hal::cfg::StateBank bank = hal::cfg::state_bank();
-    const bool reuse_a             = ct_dim >= rt_dim;
+    const bool reuse_a                         = ct_dim >= rt_dim;
+    volatile std::uint32_t tt_reg_ptr *cfg_ptr = ckernel::get_cfg_pointer();
 
     if (reuse_a)
     {
@@ -407,13 +407,15 @@ inline void _llk_unpack_AB_matmul_(
             }
             address_a += step_a;
 
-            // Wait for free context
-            hal_lib::wait_for_next_context(2);
+            while (hal::sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>() >= 2)
+            {
+            }
 
-            // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
-            _llk_unpack_configure_addresses_(cur_address_b, cur_address_a, bank);
+            cfg_ptr[THCON_SEC0_REG3_Base_address_ADDR32 + unp_cfg_context] = cur_address_b;
+            cfg_ptr[THCON_SEC1_REG3_Base_address_ADDR32 + unp_cfg_context] = cur_address_a;
 
-            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire
+            asm volatile(
+                "sw zero, %1(%0)" ::"r"(ckernel::pc_buf_base), "i"((ckernel::PC_BUF_SEMAPHORE_BASE + hal::to_underlying(hal_lib::UNPACK_SYNC_SEM)) * 4));
 
             // Stall unpacker until pending CFG writes from Trisc have completed
             sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
@@ -481,13 +483,15 @@ inline void _llk_unpack_AB_matmul_(
             }
             address_b += step_b;
 
-            // Wait for free context
-            hal_lib::wait_for_next_context(2);
+            while (hal::sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>() >= 2)
+            {
+            }
 
-            // Validate and configure addresses (note: address_b goes to SEC0, address_a to SEC1 for matmul)
-            _llk_unpack_configure_addresses_(cur_address_b, cur_address_a, bank);
+            cfg_ptr[THCON_SEC0_REG3_Base_address_ADDR32 + unp_cfg_context] = cur_address_b;
+            cfg_ptr[THCON_SEC1_REG3_Base_address_ADDR32 + unp_cfg_context] = cur_address_a;
 
-            sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire
+            asm volatile(
+                "sw zero, %1(%0)" ::"r"(ckernel::pc_buf_base), "i"((ckernel::PC_BUF_SEMAPHORE_BASE + hal::to_underlying(hal_lib::UNPACK_SYNC_SEM)) * 4));
 
             // Stall unpacker until pending CFG writes from Trisc have completed
             sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
