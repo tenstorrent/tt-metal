@@ -348,7 +348,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // The pack side of the semaphore scheme starts at bank 0 as well. Like the math side it is startup work of a
     // kernel and not in INIT.
-    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+    _llk_pack_dest_init_<dest_sync>();
     {
         START_PERF_MEASURE("INIT")
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
@@ -367,7 +367,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 _llk_packer_wait_for_math_done_();
                 _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * ct_dim_per_block /*start_l1_tile_idx*/, output_shape);
-                _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }
         }
         PROFILER_SYNC();

@@ -141,7 +141,7 @@ inline void llk_packer_wait_for_math_done() { _llk_packer_wait_for_math_done_();
  */
 template <bool EN_32BIT_DEST>
 inline void llk_pack_dest_section_done() {
-    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, DST_SYNC_MODE, EN_32BIT_DEST>();
+    _llk_pack_dest_semaphore_section_done_<DST_SYNC_MODE, EN_32BIT_DEST>();
 }
 
 /**
@@ -160,7 +160,7 @@ inline void llk_pack_dest_section_done() {
 inline void llk_pack_dest_init() {
     // Zeroes the bank offset and writes it to the packer in both sync modes, so a SyncFull program never inherits a
     // SyncHalf predecessor's bank.
-    _llk_pack_dest_init_<p_pacr::PACK0, DST_SYNC_MODE>();
+    _llk_pack_dest_init_<DST_SYNC_MODE>();
 }
 
 /**

@@ -58,7 +58,7 @@ def pack_dest_init(
         return "set_up_zero_dest_dvalid_handshake_for_pack();\n"
     if operation.stage_id != 1:
         return ""
-    code = f"_llk_pack_dest_init_<p_pacr::PACK0, {operation.dest_sync.cpp_enum_value}>();\n"
+    code = f"_llk_pack_dest_init_<{operation.dest_sync.cpp_enum_value}>();\n"
     if config.uses_unpack_to_dest_sync:
         code = "set_up_zero_dest_dvalid_handshake_for_pack();\n" + code
     return code
@@ -76,7 +76,7 @@ def packer_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -
         if operation.dest_sync == DestSync.Half:
             code += (
                 f"_update_dest_register_offset_<{config.dest_acc.cpp_enum_value}>();\n"
-                f"_set_packer_dest_registers_<p_pacr::PACK0, {operation.dest_sync.cpp_enum_value}>();\n"
+                f"_set_packer_dest_registers_<{operation.dest_sync.cpp_enum_value}>();\n"
             )
         return code
     if config.skip_sync:
@@ -85,7 +85,7 @@ def packer_dest_section_done(config: "GlobalConfig", operation: "L1Operation") -
     dest_acc = config.dest_acc.cpp_enum_value
     if config.quasar_use_dvalid:
         return f"_llk_pack_dest_dvalid_section_done_<{dest_sync}, {dest_acc}>();\n"
-    return f"_llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, {dest_sync}, {dest_acc}>();\n"
+    return f"_llk_pack_dest_semaphore_section_done_<{dest_sync}, {dest_acc}>();\n"
 
 
 def packer_sync_with_unpacker(config: "GlobalConfig", operation: "L1Operation") -> str:

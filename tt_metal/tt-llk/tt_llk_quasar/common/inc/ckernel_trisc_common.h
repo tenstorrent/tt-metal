@@ -377,24 +377,16 @@ inline void t6_semaphore_init(const std::uint8_t index, const std::uint8_t min_v
  * (DEST_REGISTER_HALF_SIZE for 16-bit dest, DEST_REGISTER_HALF_SIZE/2 for 32-bit dest).
  * In SyncFull mode, always reads from offset 0.
  */
-template <std::uint32_t PACK_SEL, ckernel::DstSync DST>
+template <ckernel::DstSync DST>
 inline void _set_packer_dest_registers_()
 {
     static_assert(DST == ckernel::DstSync::SyncHalf || DST == ckernel::DstSync::SyncFull);
     std::uint32_t dest_buffer_base_offset = (DST == ckernel::DstSync::SyncFull) ? 0 : _get_dest_buffer_base_();
 
-    // Masked write of just SRC_ADDR_OFFSET. On PACKER1 this cfg word (ADDR32 65) also holds the
-    // INSTRN_LOOP_COUNT/COUNT auto-loop bits programmed by _llk_pack_srcs_config_ (llk_srcs.h); a
-    // full-word write would zero them (per-tile in SyncHalf, once the SrcS->Packer1 path is wired).
-    // PACKER0's word has no such siblings today, but keep it masked for symmetry.
-    if constexpr (PACK_SEL == p_pacr::PACK0)
-    {
-        cfg_rmw(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_RMW, dest_buffer_base_offset);
-    }
-    else
-    {
-        cfg_rmw(THCON_PACKER1_REG0_SRC_ADDR_OFFSET_RMW, dest_buffer_base_offset);
-    }
+    // Only Packer 0 reads Dest (Packer 1 reads SrcS). Use cfg_rmw (RMWCIB goes through the Tensix instruction queue) rather
+    // than a direct cfg[] store: the store would reach the cfg before PACRs already issued for this section have run,
+    // and they would read the next bank.
+    cfg_rmw(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_RMW, dest_buffer_base_offset);
 }
 
 // SrcS register tile geometry (HW-defined for Quasar SrcS).

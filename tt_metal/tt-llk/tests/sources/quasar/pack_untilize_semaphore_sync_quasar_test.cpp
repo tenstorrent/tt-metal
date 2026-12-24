@@ -126,7 +126,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+    _llk_pack_dest_init_<dest_sync>();
 
     if (_llk_pack_untilize_is_strided_(tensor_shape))
     {
@@ -149,7 +149,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             const std::uint32_t dest_idx = block_rt * BLOCK_CT_DIM;
             _llk_pack_untilize_(dest_idx, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
         }
-        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+        _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
     }
 }
 
