@@ -646,11 +646,11 @@ def test_hypot_block_float(device, dtype, rtol):
     assert ((result - golden).abs() <= rtol * golden).all(), "hypot block float: beyond one mantissa step"
 
 
-def test_hypot_mixed_dtype_rejected(device):
+def test_hypot_mixed_dtype_rejected(device, expect_error):
     """HYPOT takes same-dtype pairs only, so every accepted pair reaches the fused kernel."""
     tt_a = to_tt_tensor(torch.ones((32, 32), dtype=torch.bfloat16), device)
     tt_b = to_tt_tensor(torch.ones((32, 32)), device, dtype=ttnn.float32)
-    with pytest.raises(RuntimeError, match="Mixed dtype is not supported"):
+    with expect_error(RuntimeError, "Mixed dtype is not supported"):
         ttnn.hypot(tt_a, tt_b)
 
 
