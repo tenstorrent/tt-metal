@@ -15,6 +15,7 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
@@ -104,12 +105,7 @@ def test_layer_zero_attention(mesh_device):
 
     for _ in range(2):
         forward()
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        out = forward()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+    with recorded_call(mesh, forward) as (trace, out):
         for slot, lo, hi in ((1, 0, 5120), (1, 32, 241), (0, start, len(tokens))):
             for src, dst in zip(request(slot, lo, hi), (ids, meta), strict=True):
                 ttnn.copy_host_to_device_tensor(src, dst)
@@ -132,8 +128,6 @@ def test_layer_zero_attention(mesh_device):
             relative = (gold - got).norm() / gold.norm()
             print(f"Layer zero attention PCC {pcc.item()} relative L2 {relative.item()}")
             assert pcc >= 0.99 and relative <= 0.15
-    finally:
-        ttnn.release_trace(mesh, trace)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)

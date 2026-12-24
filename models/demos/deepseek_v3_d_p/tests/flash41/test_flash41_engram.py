@@ -14,6 +14,7 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.ngram import EngramHasher, bucket_primes, hash_multipliers
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, ServingInput, build_payload
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
@@ -149,14 +150,6 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
         if trace is not None:
             return elapsed
 
-    def capture():
-        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-        try:
-            run()
-        finally:
-            ttnn.end_trace_capture(mesh, trace, cq_id=0)
-        return trace
-
     check(first, 0)
     check(first, 1)
 
@@ -217,17 +210,13 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
         patch.setattr(hasher, "pad_id", 3)
         patch.setattr(lookup, "pad_id", 3)
         check(first, 41)
-        delayed = capture()
-        try:
+        with recorded_call(mesh, run) as (delayed, _):
             # Two 500M-cycle waits exceed half a second on Blackhole.
             assert check(first, 42, delayed) > 0.5
             check(first, 43, delayed)
-        finally:
-            ttnn.release_trace(mesh, delayed)
 
     check(first, 44)
-    trace = capture()
-    try:
+    with recorded_call(mesh, run) as (trace, _):
         check(first, 45, trace)
         # Slot 1 retains through 224 but computes only through 192. The next
         # request must hash that pending page with its original three predecessors.
@@ -236,5 +225,3 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
             check(PrefillChunk(*bounds), seed + 2, trace)
         for _ in range(10):
             check(first, 0, trace)
-    finally:
-        ttnn.release_trace(mesh, trace)

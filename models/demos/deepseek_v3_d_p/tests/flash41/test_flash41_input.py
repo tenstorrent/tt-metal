@@ -16,6 +16,7 @@ from models.demos.deepseek_v3_d_p.tests.flash41.payload import (
     build_payload,
     read_shards,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
 
@@ -56,24 +57,17 @@ def _exercise(mesh, requests):
     for _ in range(2):
         stage(ids, meta)
         _check(stage, meta, first, tokens, reference)
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        stage(ids, meta)
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    with recorded_call(mesh, stage, ids, meta) as (trace, _):
 
-    def replay(chunk, seed):
-        new_ids, new_meta, values = build_payload(mesh, chunk, seed)
-        ttnn.copy_host_to_device_tensor(new_ids, ids)
-        ttnn.copy_host_to_device_tensor(new_meta, meta)
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        _check(stage, meta, chunk, values, reference)
+        def replay(chunk, seed):
+            new_ids, new_meta, values = build_payload(mesh, chunk, seed)
+            ttnn.copy_host_to_device_tensor(new_ids, ids)
+            ttnn.copy_host_to_device_tensor(new_meta, meta)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            _check(stage, meta, chunk, values, reference)
 
-    try:
         for seed, chunk in enumerate(requests):
             replay(chunk, seed)
-    finally:
-        ttnn.release_trace(mesh, trace)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)

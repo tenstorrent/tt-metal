@@ -12,6 +12,7 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.compression import HistoryProjection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.residual import FlashResidual, TerminalKV
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
@@ -85,12 +86,7 @@ def test_history_projection(mesh_device):
         ttnn.copy_host_to_device_tensor(position(0), positions)
         for _ in range(2):
             op(*args, angles, positions)
-        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-        try:
-            outputs = op(*args, angles, positions)
-        finally:
-            ttnn.end_trace_capture(mesh, trace, cq_id=0)
-        try:
+        with recorded_call(mesh, op, *args, angles, positions) as (trace, outputs):
             ttnn.copy_host_to_device_tensor(position(51200), positions)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             for tensor, target in zip(outputs, expected, strict=True):
@@ -103,8 +99,6 @@ def test_history_projection(mesh_device):
                 error = (got - target).norm() / target.norm()
                 print(f"[SC1] layer {layer} width {width} PCC {pcc.item()} relative L2 {error.item()}", flush=True)
                 assert pcc >= 0.97 and error <= 0.25
-        finally:
-            ttnn.release_trace(mesh, trace)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -168,12 +162,7 @@ def test_engram_residual(mesh_device, layers):
 
     for _ in range(2):
         forward()
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        outputs = forward()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+    with recorded_call(mesh, forward) as (trace, outputs):
         prior = []
         for iteration in range(2):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
@@ -190,5 +179,3 @@ def test_engram_residual(mesh_device, layers):
                     f"[SC1] layer {layers[i // 4]} residual output {i % 4}, relative L2 {relative.item()}", flush=True
                 )
                 assert relative <= 0.05
-    finally:
-        ttnn.release_trace(mesh, trace)

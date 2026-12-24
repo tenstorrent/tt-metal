@@ -15,6 +15,7 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CHUNK, build_payload, gather_rows, read_shards
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.front import FlashFront
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
 
@@ -52,13 +53,7 @@ def test_flash_front(mesh_device):
     replace(0, 10 * CHUNK, len(tokens))
     for _ in range(2):
         front(ids, meta)
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        streams, pre, positions, rows = front(ids, meta)
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-
-    try:
+    with recorded_call(mesh, front, ids, meta) as (trace, (streams, pre, positions, rows)):
         for end in (31, 2536):
             replace(1, 0, end)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
@@ -88,5 +83,3 @@ def test_flash_front(mesh_device):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh)
         verify()
-    finally:
-        ttnn.release_trace(mesh, trace)

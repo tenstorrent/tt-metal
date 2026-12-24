@@ -9,6 +9,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, INDEX_ALIASES
 from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, decode_record
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH
 
@@ -100,12 +101,7 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
     ttnn.synchronize_device(mesh)
     check_first(0, 0, 64)
     check_second(0, 0, 64)
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        second()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+    with recorded_call(mesh, second) as (trace, _):
 
         def replay(slot, start, end):
             ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
@@ -126,5 +122,3 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
         assert terminal(0, 32, 192) == resumed
         assert terminal(1, 5056, 5376) == other
         check_first(0, 0, 64)
-    finally:
-        ttnn.release_trace(mesh, trace)

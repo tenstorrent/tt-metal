@@ -53,6 +53,27 @@ def test_flash_moe_config(monkeypatch, tmp_path):
         assert getattr(dims, field) == getattr(block.dims, field)
 
 
+@pytest.mark.parametrize("failure", ["record", "end", "replay"])
+def test_component_trace_released_on_failure(monkeypatch, expect_error, failure):
+    from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
+
+    events = []
+
+    def event(name):
+        events.append(name)
+        if name == failure:
+            raise RuntimeError(f"failed to {name}")
+
+    monkeypatch.setattr(R.ttnn, "begin_trace_capture", lambda mesh, cq_id: 42)
+    monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda mesh, trace, cq_id: event("end"))
+    monkeypatch.setattr(R.ttnn, "release_trace", lambda mesh, trace: events.append(("release", trace)))
+    with expect_error(RuntimeError, f"failed to {failure}"):
+        with recorded_call(None, event, "record"):
+            event("replay")
+    previous = ["record", "end", "replay"] if failure == "replay" else ["record", "end"]
+    assert events == [*previous, ("release", 42)]
+
+
 def test_stage_order(monkeypatch):
     events = []
     stage = S.FlashStage.__new__(S.FlashStage)

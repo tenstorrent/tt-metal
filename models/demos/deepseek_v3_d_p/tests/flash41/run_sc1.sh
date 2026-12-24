@@ -54,14 +54,7 @@ free -h
     python3 "$tests/flash41/check_reference.py"
 )
 scripts/run_safe_pytest.sh --run-all "$item" -vv -s --durations=0 --junitxml="$out/result.xml"
-python3 - "$out/result.xml" <<'PY'
-import sys
-from xml.etree import ElementTree
-
-cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
-if len(cases) != 1 or any(c.find(tag) is not None for c in cases for tag in ("skipped", "failure", "error")):
-    raise SystemExit("Expected exactly one passing Flash SC1 item")
-PY
+python3 "$tests/flash41/check_junit.py" "$out/result.xml" --count 1
 if [[ $1 == capacity ]]; then
     test -s "$out/workload.json"
 fi

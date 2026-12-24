@@ -16,6 +16,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import LOCAL, MESH, expert_cache
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
@@ -131,12 +132,7 @@ def test_shared_flash_experts(mesh_device):
     corr = torch.corrcoef(torch.stack([baseline.flatten(), target.flatten()]))[0, 1]
     print(f"[SC1] shared expert PCC {corr.item()} relative L2 {error.item()}", flush=True)
     assert corr >= 0.95 and error <= 0.32
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        out = run()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+    with recorded_call(mesh, run) as (trace, out):
         for end in (5120, 640, 64, 0, 5120):
             ttnn.copy_host_to_device_tensor(bounds(end), span)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
@@ -148,5 +144,3 @@ def test_shared_flash_experts(mesh_device):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh)
         assert torch.equal(gather_rows(out).float(), baseline)
-    finally:
-        ttnn.release_trace(mesh, trace)

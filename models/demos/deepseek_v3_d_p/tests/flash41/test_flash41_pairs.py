@@ -8,6 +8,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows, read_shards
+from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, rank_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
@@ -307,12 +308,7 @@ def test_two_level_pair_ids(mesh_device):
 
     for _ in range(2):
         run()
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        run()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+    with recorded_call(mesh, run) as (trace, _):
         for start, end in ((0, 5120), (131072, 136192), (260096, 265119), (0, 31)):
             ttnn.copy_host_to_device_tensor(_rank_length(mesh, end), bound)
             record, rows = _pair_inputs(mesh, start, end)
@@ -331,8 +327,6 @@ def test_two_level_pair_ids(mesh_device):
             padding = got[end // 64 * 64 - start :]
             assert (padding[:, 0] == DEPTH + start % DEPTH).all()
             assert (padding[:, 1:] == 2**32 - 1).all()
-    finally:
-        ttnn.release_trace(mesh, trace)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -376,12 +370,7 @@ def test_ring_two_level_pair_ids(mesh_device):
 
     for _ in range(2):
         run()
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-    try:
-        run()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+    with recorded_call(mesh, run) as (trace, _):
         for start, end in cases:
             ttnn.copy_host_to_device_tensor(_rank_length(mesh, end), bound)
             record, rows = _pair_inputs(mesh, start, end)
@@ -394,5 +383,3 @@ def test_ring_two_level_pair_ids(mesh_device):
             live = got[: end // 64 * 64 - start]
             assert (live[:, 1:] > live[:, :-1]).all()
             assert (live[:, -1] < (torch.arange(len(live)) + start + 1) // 2).all()
-    finally:
-        ttnn.release_trace(mesh, trace)

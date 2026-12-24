@@ -34,7 +34,9 @@ case "$1" in
         done
         scripts/run_safe_pytest.sh --run-all "${files[@]}" \
             "$tests/pcc/test_mhc.py::test_v41_pre_handoff" "$tests/pcc/test_mhc.py::test_v41_checkpoint_handoff" \
-            "$tests/pcc/test_mhc.py::test_v41_trace_handoff" "$tests/perf/test_mhc_handoff.py::test_mhc_performance" -vv
+            "$tests/pcc/test_mhc.py::test_v41_trace_handoff" "$tests/perf/test_mhc_handoff.py::test_mhc_performance" -vv \
+            --junitxml="$out/components.xml"
+        python3 "$tests/flash41/check_junit.py" "$out/components.xml"
         ;;
     comparison)
         export FLASH_SC1_PRECHECK=1

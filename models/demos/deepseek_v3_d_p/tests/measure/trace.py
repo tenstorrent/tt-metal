@@ -8,12 +8,27 @@ scratch. Leaving the `with` ends an open capture, syncs, releases and frees `out
 cleanup error never replaces the error in flight."""
 
 import time
+from contextlib import contextmanager
 
 from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
+
+
+@contextmanager
+def recorded_call(mesh, fn, *args):
+    """Record one call on queue zero and own its trace until the replay checks finish."""
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        try:
+            output = fn(*args)
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        yield trace, output
+    finally:
+        ttnn.release_trace(mesh, trace)
 
 
 def drain(mesh_device) -> None:
