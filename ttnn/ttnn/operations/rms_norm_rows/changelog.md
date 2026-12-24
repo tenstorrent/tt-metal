@@ -53,3 +53,19 @@ Ranked: overlap loss, then writes headroom, then exchange. Writes-alone per-core
 **Whole op**: 640x5632 42,432 → **36,104** ns (37,134 / 36,104 / 35,441; 36,035 after cleanup), −14.9%. Guard: 1280x5632 74,973 → 73,132; 32x5632 12,374 → 12,086; 640x1408 13,157 → 12,038. No regression. Golden 9/9, unit-test dir 14/14.
 
 ### Helper bypasses — none
+
+## Perf 2
+
+**Round reference** (before any experiment): 640x5632, instrumented op after Perf 1: **36,035 ns** (median of 37,134 / 36,104 / 35,441 / 36,035 / 35,981).
+
+**Breakdown** (one fresh run per ablation, temporary `RMS_ABLATE` switches): full 35,981; no compute 35,906; no x reads 27,719; no output writes 26,904; no exchange payload 38,790; reads alone 22,399; writes alone 24,458; sync-only floor 6,926.
+
+| Part | Alone − floor (ns) | Part SOL (ns) | Gap | Headroom (ns) |
+|------|-------------------|---------------|-----|---------------|
+| x reads | 15,473 | 14,100 | 1.10 | ~1,400 |
+| output writes (split NoC0/NoC1) | 17,532 | 14,100 | 1.24 | ~3,400 |
+| compute | removal −75 | — | — | off the critical path |
+| exchange payload | removal +2,800 | — | — | not on the critical path |
+| overlap loss | full − writes alone = 11,523 | | | |
+
+Per-stage (full run): RD-x p50 12.9 / max 24.9 us (read tail; early cores' NoC0 output writes compete with late cores' reads); WR-exchange max 11.2 us; per-core tail after the reads ≈ 10 us (exchange + rstd 1.3 + normalize 2.2 + row writes). Ranked: read tail / overlap loss, then the per-core tail, then writes.
