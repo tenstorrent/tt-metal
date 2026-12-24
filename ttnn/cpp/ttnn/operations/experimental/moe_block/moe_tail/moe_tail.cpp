@@ -86,6 +86,34 @@ Tensor moe_tail(
     const std::optional<Tensor>& actual_end,
     const std::optional<Tensor>& metadata,
     uint32_t split) {
+    return moe_tail_with_output_layout(
+        y_own,
+        shared_expert,
+        resources,
+        row_blocks,
+        w_up,
+        math_fidelity,
+        output,
+        actual_start,
+        actual_end,
+        metadata,
+        split,
+        false);
+}
+
+Tensor moe_tail_with_output_layout(
+    const Tensor& y_own,
+    const std::optional<Tensor>& shared_expert,
+    MoEBlockResources& resources,
+    uint32_t row_blocks,
+    const std::optional<Tensor>& w_up,
+    tt::tt_metal::MathFidelity math_fidelity,
+    const std::optional<Tensor>& output,
+    const std::optional<Tensor>& actual_start,
+    const std::optional<Tensor>& actual_end,
+    const std::optional<Tensor>& metadata,
+    uint32_t split,
+    bool owner_output) {
     ZoneScopedN("moe_tail: entry");
     const auto& dims = resources.dims();
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (the head's MoEHeadOutputs.row_blocks)", row_blocks);
@@ -104,6 +132,14 @@ Tensor moe_tail(
     TT_FATAL(actual_start.has_value() == actual_end.has_value(), "moe_tail: actual_start and actual_end together");
     const auto& config = resources.config();
     TT_FATAL(split < config.splits(), "moe_tail: split {} of {}", split, config.splits());
+    if (owner_output) {
+        TT_FATAL(
+            !dims.latent_dim && shared_expert && dims.shared_expert_hidden_dim && dims.emb_dim == 5120 &&
+                config.sp_axis == 0 && resources.topology().R == 8 && resources.topology().C == 4 &&
+                config.chunk_tokens == 5120 && config.pad_tokens == 0 && config.splits() == 1 &&
+                config.forward_chunks == 1 && row_blocks == 1,
+            "moe_tail: owner_output requires the single-block, single-chunk 8x4 Flash shared-expert geometry");
+    }
     if (!dims.latent_dim.has_value() && (actual_start.has_value() || metadata.has_value())) {
         TT_FATAL(
             std::max<uint32_t>(1, config.forward_chunks) == 1 || metadata.has_value(),
@@ -133,8 +169,12 @@ Tensor moe_tail(
             "moe_tail/all_to_all_plan/b" + std::to_string(row_blocks),
             [&] { return make_tail_all_to_all_plan(resources, rows_of(resources, row_blocks), dims.emb_dim); });
         const auto& geometry = plan->geometry;
-        params.kind = TailKind::AllToAll;
         params.all_to_all_plan = plan;
+        if (owner_output) {
+            params.kind = TailKind::Owner;
+            return ttnn::prim::moe_block_tail(params, inputs);
+        }
+        params.kind = TailKind::AllToAll;
         // (the fence's arrival and ready words; the z-ready words are a per-call CB on the ports)
         inputs.arrival = resources.persistent_words("moe_tail/all_to_all_arrival", plan->port_union, 4);
         inputs.ready = resources.persistent_words("moe_tail/all_to_all_ready", plan->port_union, 4);
