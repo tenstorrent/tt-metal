@@ -409,8 +409,8 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
         runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
         assert served is cache and rank == 0 and first
         assert runtime.checkpoint is checkpoint
-        assert runtime.dispatch_from is None
-        assert runtime._delivery_modes() == (False,)
+        assert runtime.dispatch_from == 517120
+        assert runtime._delivery_modes() == (False, True)
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
@@ -711,6 +711,8 @@ def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
 @pytest.mark.parametrize(
     "cutoff,capacity,supported,override,modes,overlap",
     [
+        (517120, 522240, True, None, (False, True), "auto"),
+        (517120, 517120, True, None, (False,), "auto"),
         (128000, 133120, True, None, (False, True), "auto"),
         (128000, 128000, True, None, (False,), "auto"),
         (128000, 1049600, False, "off", (False,), None),
@@ -754,7 +756,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
         scratch.enable_overlap.assert_called_once_with(overlap)
     else:
         scratch.enable_overlap.assert_not_called()
-    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [0]):
+    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [517119], [517120], [0]):
         dispatch = True in modes and max(starts) >= cutoff
         assert runtime._use_dispatch(starts) == dispatch
         runtime._set_delivery(dispatch)
@@ -807,6 +809,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         return "ranked"
 
     def gather(shard, **options):
+        assert not scratch.dispatching
         assert active == [41] and shard == "shard"
         assert options["subdevice_id"] == 1 and options["sub_core_grids"] == "top"
         assert options["ready_semaphore"] == "ready" and options["data_valid_semaphore"] == "valid"
@@ -817,11 +820,9 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
             raise KeyboardInterrupt("second packed chunk")
 
     def run(count, *, service):
-        if scratch.dispatching:
-            assert not active
-            return
         for _ in range(count * 3):
-            assert scratch.rank_and_gather(SimpleNamespace(shape=(1, 1, 160, 522240))) == "ranked"
+            scores = SimpleNamespace(shape=(1, 1, 160, 522240))
+            assert scratch.rank_history(scores, gather=not scratch.dispatching) == "ranked"
             assert not active
 
     def begin(mesh, cq_id):
@@ -849,7 +850,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("reset", []), ("remove", [])]
     else:
         runtime.capture_trace(cache)
-        assert [program.num_segments for program in runtime.traces.values()] == [7, 13, 1, 1]
+        assert [program.num_segments for program in runtime.traces.values()] == [7, 13, 7, 13]
         for program in runtime.traces.values():
             program.replay(sync=False)
         assert replayed == list(owners)

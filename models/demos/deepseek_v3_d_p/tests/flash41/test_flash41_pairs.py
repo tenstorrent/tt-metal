@@ -123,7 +123,7 @@ def _check_pair_history(mesh, cache, dispatch):
         assert declared_seq_shard_factor(cache.active_keys) == 32
         select_pairs(meta, scores, ends, positions, cache.scratch.rank_length, indices, 2)
         logits = score(q, cache.active_keys, weights, meta)
-        ranked = cache.scratch.rank_and_gather(logits)
+        ranked = cache.scratch.rank_history(logits, gather=True)
         ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, logits, ranked, selected, 2, striped=True)
         if dispatch:
             cache.scratch.dispatch(meta, logits, ranked, compact_ids, 2)
@@ -441,7 +441,7 @@ def _check_native_narrow_pair_winners(mesh, scratch=None):
             return rank_pairs(scores, bound, block_max=block_max)
         scratch.block_max, scratch.rank_length = block_max, bound
         ttnn.copy_host_to_device_tensor(_rank_length(mesh, 2 * (length - 1024)), scratch.prefix)
-        return scratch.rank_and_gather(scores)
+        return scratch.rank_history(scores, gather=True)
 
     short_rank = rank(short)
     host_rank = ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(short_rank))[0]).long().reshape(160, 512)
