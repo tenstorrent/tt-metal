@@ -84,30 +84,28 @@ def _import(spec: str) -> Callable[[], object]:
     return load
 
 
-def _named(modules: Iterable[str], entry_points: bool, environment: bool) -> Iterator[tuple[str, str, Callable]]:
+def _named(modules: Iterable[str]) -> Iterator[tuple[str, str, Callable]]:
     if isinstance(modules, NON_SEQ_ITERABLES) or not isinstance(modules, Iterable):
         raise TypeError(f"modules must be an iterable of plug-in specs, not {type(modules).__name__}")
-    if entry_points:
-        for entry_point in metadata.entry_points(group=ENTRY_POINT_GROUP):
-            dist = getattr(entry_point, "dist", None)
-            source = f"entry point {entry_point.name!r}" + (f" of {dist.name}" if dist is not None else "")
+    for entry_point in metadata.entry_points(group=ENTRY_POINT_GROUP):
+        dist = getattr(entry_point, "dist", None)
+        source = f"entry point {entry_point.name!r}" + (f" of {dist.name}" if dist is not None else "")
+        try:
+            spec = _normalize_spec(entry_point.value)
+        except (TypeError, ValueError) as error:
+            raise PluginError(
+                f"the ttml.jobs plug-in {entry_point.value!r} ({source}) failed to load: {error}"
+            ) from error
+        yield spec, source, entry_point.load
+    for raw in os.environ.get(ENVIRONMENT_VARIABLE, "").split(","):
+        if raw.strip():
             try:
-                spec = _normalize_spec(entry_point.value)
+                spec = _normalize_spec(raw)
             except (TypeError, ValueError) as error:
                 raise PluginError(
-                    f"the ttml.jobs plug-in {entry_point.value!r} ({source}) failed to load: {error}"
+                    f"the ttml.jobs plug-in {raw!r} (${ENVIRONMENT_VARIABLE}) failed to load: {error}"
                 ) from error
-            yield spec, source, entry_point.load
-    if environment:
-        for raw in os.environ.get(ENVIRONMENT_VARIABLE, "").split(","):
-            if raw.strip():
-                try:
-                    spec = _normalize_spec(raw)
-                except (TypeError, ValueError) as error:
-                    raise PluginError(
-                        f"the ttml.jobs plug-in {raw!r} (${ENVIRONMENT_VARIABLE}) failed to load: {error}"
-                    ) from error
-                yield spec, f"${ENVIRONMENT_VARIABLE}", _import(spec)
+            yield spec, f"${ENVIRONMENT_VARIABLE}", _import(spec)
     for raw in modules:
         try:
             spec = _normalize_spec(raw)
@@ -116,13 +114,13 @@ def _named(modules: Iterable[str], entry_points: bool, environment: bool) -> Ite
         yield spec, "named by the caller", _import(spec)
 
 
-def load_plugins(modules: Iterable[str] = (), *, entry_points: bool = True, environment: bool = True) -> list[str]:
+def load_plugins(modules: Iterable[str] = ()) -> list[str]:
     """Load the plug-ins not loaded yet: the installed packages' entry points, ``$TTML_JOBS_PLUGINS``, and
     *modules* (``module`` or ``module:function``). A module registers its components when imported; a function is
     called with no arguments. Returns every plug-in loaded so far. Raises ``PluginError`` naming the plug-in that
     failed; the ones before it stay loaded."""
     with _lock:
-        for spec, source, load in _named(modules, entry_points, environment):
+        for spec, source, load in _named(modules):
             if spec in _loaded or spec in _in_progress:
                 continue
             _in_progress.add(spec)
@@ -138,12 +136,6 @@ def load_plugins(modules: Iterable[str] = (), *, entry_points: bool = True, envi
                 _in_progress.discard(spec)
             _loaded[spec] = source
         return list(_loaded)
-
-
-def loaded_plugins() -> dict[str, str]:
-    """The plug-ins loaded so far, with where each was named."""
-    with _lock:
-        return dict(_loaded)
 
 
 def registered_components() -> dict[str, list[str]]:

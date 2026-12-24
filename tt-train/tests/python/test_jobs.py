@@ -285,9 +285,15 @@ def test_the_config_is_checked_field_by_field(expect_error):
     null_save = read_config(_config(out="out", model_save_interval=None))
     assert null_save.checkpoint.every is None
 
-    # Unknown top-level and device_config keys, null/non-mapping blocks, and non-bool device flags are refused.
+    # Unknown top-level, training_config, and device_config keys, null/non-mapping blocks, and non-bool device flags.
     with expect_error(ValueError, "unknown top-level config key"):
         read_config({**_config(), "device_confg": {"mesh_shape": [1, 2]}})
+    with expect_error(ValueError, "unknown training_config key"):
+        read_config(_config(eval_interval=10))
+    with expect_error(ValueError, "ttml.jobs doesn't run GRPO yet"):
+        cfg_both = _config()
+        cfg_both["training_config"]["grpo_config"] = {}
+        read_config(cfg_both)
     with expect_error(ValueError, "unknown device_config key"):
         read_config({**_config(), "device_config": {"enable_dp": True}})
     with expect_error(ValueError, "device_config.enable_tp must be true or false"):
@@ -665,10 +671,23 @@ def test_parallelism_ttml_jobs_does_not_run_is_refused_before_a_device_opens(hf_
 
 
 def test_active_multi_rank_world_is_refused_before_a_device_opens(monkeypatch, expect_error):
-    config_mod = importlib.import_module("ttml.jobs.config")
-    monkeypatch.setattr(config_mod, "_multi_rank_active", lambda: True)
+    # Initialized multi-rank ttnn distributed context is refused.
+    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
+    monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 2)
     with expect_error(ValueError, "multi-rank distributed context"):
         read_config(_config())
+
+    # Uninitialized context still detects MPI launch env unless TT_METAL_MPI_INIT=never, and ignores non-ASCII digits.
+    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
+    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
+    monkeypatch.delenv("PMIX_SIZE", raising=False)
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "²")
+    assert read_config(_config()).run.max_steps == 4
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
+    with expect_error(ValueError, "multi-rank distributed context"):
+        read_config(_config())
+    monkeypatch.setenv("TT_METAL_MPI_INIT", "never")
+    assert read_config(_config()).run.max_steps == 4
 
 
 @pytest.mark.parametrize(
@@ -687,8 +706,74 @@ def test_a_batch_the_data_parallel_devices_cannot_split_is_refused_before_a_devi
     _refused_before_a_device_opens(config, ValueError, message, expect_error)
 
 
-def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeypatch, expect_error):
-    """train() requires setup(), runs once; failed resume leaves trainer unset and closes mesh on cleanup()."""
+def _make_stub_strategy(
+    name: str,
+    config_key: str,
+    *,
+    events: list[str],
+    trainer_factory,
+    resume_path: str | None = None,
+    weakref_box: list | None = None,
+    alive_at_close: list[bool] | None = None,
+):
+    """Reusable minimal JobStrategy + MeshPlan stub for device-free lifecycle and GC tests."""
+    import weakref
+
+    from ttml.jobs import BuiltModel, PreparedRun
+
+    class _StubMesh:
+        def open(self):
+            events.append("open_mesh")
+
+        def close(self):
+            if alive_at_close is not None and weakref_box:
+                alive_at_close.append(weakref_box[-1]() is not None)
+            events.append("close_mesh")
+
+    class _StubProvider:
+        tokenizer = None
+
+        def build(self):
+            return BuiltModel(model="stub_model", base="stub_model")
+
+    class _StubStrategy:
+        def __init__(self) -> None:
+            self.name = name
+            self.config_key = config_key
+
+        def read_config(self, yaml_config):
+            return SimpleNamespace(strategy=self.name, raw=yaml_config["training_config"][self.config_key])
+
+        def resume_identity(self, config):
+            return {"strategy": self.name}
+
+        def prepare(self, config, *, dataset=None):
+            events.append("prepare")
+            return PreparedRun(
+                strategy=self,
+                config=config,
+                seed=0,
+                mesh=_StubMesh(),
+                model_provider=_StubProvider(),
+                total_steps=3,
+                resume_path=resume_path,
+            )
+
+        def build_trainer(self, prepared, built, callbacks):
+            events.append("build_trainer")
+            tr = trainer_factory(prepared, built, callbacks)
+            if weakref_box is not None:
+                weakref_box.append(weakref.ref(tr))
+            return tr
+
+    return _StubStrategy()
+
+
+def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(registries, expect_error):
+    """train() requires setup(), runs once; failed resume leaves trainer unset and closes mesh on cleanup();
+    callbacks are fault-isolated and mutation-safe."""
+    from ttml.jobs import register_strategy
+
     job = TrainingJob()
     with expect_error(RuntimeError, r"TrainingJob\.setup\(config\) must succeed before train\(\)"):
         job.train()
@@ -700,102 +785,146 @@ def test_lifecycle_guards_mid_setup_cleanup_and_callback_fault_isolation(monkeyp
         def on_train_error(self, trainer, exception):
             raise RuntimeError("broken train callback must not mask original error")
 
-    record = Record()
-    plain = TrainerCallback()
-    closed = []
-    job_mod = importlib.import_module("ttml.jobs.job")
-    monkeypatch.setattr(job_mod, "close_mesh", lambda: closed.append(True))
+    events: list[str] = []
+    trainer_refs: list = []
+    alive_at_close: list[bool] = []
 
-    class FakeMesh:
-        tensor_parallel = False
-        data_parallel = False
-        tp_strategy = None
-        tp_size = 1
-        dp_size = 1
-
-        def check_batch(self, *_):
-            pass
-
-        def open(self):
-            pass
-
-    class FakeModelProvider:
-        tokenizer = None
-        base_model = "fake/model"
-        exports_hf = False
-
-        def build(self):
-            return SimpleNamespace(
-                model=SimpleNamespace(parameters=lambda: {}), base=None, hf_spec=None, hf_source_dir=None
-            )
-
-    class FailingTrainer:
+    class _FailingResumeTrainer:
         step = 0
 
         def load_checkpoint(self, path):
             raise RuntimeError("corrupt checkpoint chunk")
 
-    sft_mod = importlib.import_module("ttml.jobs.strategies.sft")
-    monkeypatch.setattr(sft_mod, "plan_mesh", lambda *_: FakeMesh())
-    monkeypatch.setattr(sft_mod, "build_model_provider", lambda *_: FakeModelProvider())
-    monkeypatch.setattr(sft_mod.Checkpoints, "find_resume", lambda *_: "/fake/ckpt-step-2")
-    monkeypatch.setattr(sft_mod, "build_trainer", lambda *_: FailingTrainer())
+    register_strategy(
+        _make_stub_strategy(
+            "fail_resume",
+            "fail_resume_config",
+            events=events,
+            trainer_factory=lambda *_: _FailingResumeTrainer(),
+            resume_path="/fake/ckpt-step-2",
+            weakref_box=trainer_refs,
+            alive_at_close=alive_at_close,
+        )
+    )
 
-    job = TrainingJob([BrokenCb(), plain, record], dataset=_provider())
-    try:
-        with expect_error(RuntimeError, "corrupt checkpoint chunk"):
-            job.setup(_config(out="out", fmt="tt"))
-        assert record.events == [("setup_error", "RuntimeError")]
-        assert job.trainer is None, "failed load_checkpoint must not expose a half-restored trainer"
-        with expect_error(RuntimeError, r"TrainingJob\.setup\(config\) must succeed before train\(\)"):
-            job.train()
-    finally:
-        job.cleanup()
-    assert closed == [True], "cleanup closes the mesh opened before the failure"
+    record = Record()
+    job = TrainingJob([BrokenCb(), TrainerCallback(), record])
+    # Unwind through `finally: job.cleanup()` BEFORE catching, matching real caller unwinding.
+    with expect_error(RuntimeError, "corrupt checkpoint chunk"):
+        try:
+            job.setup({"training_config": {"fail_resume_config": {}}})
+        finally:
+            job.cleanup()
+    assert record.events == [("setup_error", "RuntimeError")]
+    assert job.trainer is None, "failed load_checkpoint must not expose a half-restored trainer"
+    assert alive_at_close == [False], "trainer must be GC'd before mesh.close() runs"
+    assert events == ["prepare", "open_mesh", "build_trainer", "close_mesh"]
+    with expect_error(RuntimeError, r"TrainingJob\.setup\(config\) must succeed before train\(\)"):
+        job.train()
 
-    # Happy-path trainer: second train() raises, consecutive setup() cleans up implicitly, and on_train_error isolates.
-    class OkThenFailTrainer:
+    # Happy-path + consecutive setup() auto-cleanup + on_train_error isolation + train() once-per-setup.
+    events.clear()
+    fail_next = [False]
+
+    class _RunTrainer:
         step = 0
 
-        def __init__(self, fail: bool = False) -> None:
+        def __init__(self, fail: bool) -> None:
             self.fail = fail
-            self.runs = 0
 
         def train(self) -> None:
-            self.runs += 1
             if self.fail:
-                raise RuntimeError("boom in train")
+                pinned_local = self
+                raise RuntimeError(f"boom in train {type(pinned_local).__name__}")
 
-    monkeypatch.setattr(sft_mod.Checkpoints, "find_resume", lambda *_: None)
-    monkeypatch.setattr(sft_mod, "build_trainer", lambda *_: OkThenFailTrainer())
+    reuse_refs: list = []
+    reuse_alive: list[bool] = []
+    register_strategy(
+        _make_stub_strategy(
+            "lifecycle_ok",
+            "lifecycle_ok_config",
+            events=events,
+            trainer_factory=lambda *_: _RunTrainer(fail_next[0]),
+            weakref_box=reuse_refs,
+            alive_at_close=reuse_alive,
+        )
+    )
     record2 = Record()
-    job2 = TrainingJob([BrokenCb(), plain, record2], dataset=_provider())
+    job2 = TrainingJob([BrokenCb(), TrainerCallback(), record2])
+    retained_err = None
     try:
-        job2.setup(_config())
+        job2.setup({"training_config": {"lifecycle_ok_config": {}}})
         job2.train()
         with expect_error(RuntimeError, r"train\(\) runs once per setup\(\)"):
             job2.train()
-        # Consecutive setup() without cleanup() closes the previous mesh first.
-        monkeypatch.setattr(sft_mod, "build_trainer", lambda *_: OkThenFailTrainer(fail=True))
-        job2.setup(_config())
-        assert len(closed) == 2
-        with expect_error(RuntimeError, "boom in train"):
+        # Consecutive setup() closes the previous mesh first.
+        fail_next[0] = True
+        job2.setup({"training_config": {"lifecycle_ok_config": {}}})
+        assert events.count("close_mesh") == 1
+        try:
             job2.train()
-        assert ("train_error", "boom in train") in record2.events
+        except RuntimeError as err:
+            retained_err = err  # retained outside except so sys.exc_info()[1] is None during reuse setup()
+        assert ("train_error", "boom in train _RunTrainer") in record2.events
+        # Reusing TrainingJob via setup() after a train() failure must still clear _failed_exc before mesh.close().
+        fail_next[0] = False
+        job2.setup({"training_config": {"lifecycle_ok_config": {}}})
+        assert reuse_alive[-1] is False, "setup() auto-cleanup must clear prior _failed_exc frames before mesh.close()"
+        assert job2._failed_exc is None
     finally:
         job2.cleanup()
-    assert len(closed) == 3
+    del retained_err
+    assert events.count("close_mesh") == 3
+
+    # JobCallback mutating job.callbacks inside an error hook does not skip remaining callbacks.
+    fired: list[str] = []
+
+    class _MutatingCb(JobCallback):
+        def on_setup_error(self, job, exc):
+            fired.append("first")
+            job.callbacks.clear()
+
+    class _SecondCb(JobCallback):
+        def on_setup_error(self, job, exc):
+            fired.append("second")
+
+    mut_job = TrainingJob([_MutatingCb(), _SecondCb()])
+    with expect_error(ValueError, "no strategy block"):
+        mut_job.setup({"training_config": {}})
+    assert fired == ["first", "second"]
 
 
-def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeypatch, expect_error):
-    """Device-free checks on Checkpoints: symlink/Unicode safety, keep_last protection, resume identity, revision,
-    atomic JSON, and optimizer hyperparameter re-application on resume."""
-    from ttml.jobs.checkpoint import Checkpoints, IDENTITY, STATE_DIR, TRAINER_STATE, resume_identity
+def _write_minimal_dcp_state(state_dir, user_header: dict) -> None:
+    """Write a real minimal DCP index.json + header.json on disk (host-only, no mocks)."""
+    from ttml.distributed_checkpointing import _index
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _index.write_index(
+        str(state_dir),
+        dcp.Index(checkpoint_id=state_dir.name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
+    )
+    _index.write_header(
+        str(state_dir),
+        {
+            "format": _index.FORMAT,
+            "version": _index.VERSION,
+            "checkpoint_id": state_dir.name,
+            "user": user_header,
+            "train_state": {},
+        },
+    )
+
+
+def test_checkpoints_rotation_and_find_resume_guards(tmp_path, monkeypatch, expect_error):
+    """Device-free checks on Checkpoints: symlink/Unicode safety, keep_last protection, stale state cleanup,
+    committed-only latest_state, and real-filesystem DCP header resume validation."""
+    from ttml.jobs.checkpoint import Checkpoints, IDENTITY, STATE_DIR, TRAINER_STATE
+    from ttml.jobs.strategies.sft import sft_resume_identity
 
     def make_ckpts(cfg, provider):
         return Checkpoints(
             cfg.checkpoint,
-            resume_identity(cfg),
+            sft_resume_identity(cfg),
             provider,
             lora=cfg.model.lora,
             revision=cfg.model.revision,
@@ -854,51 +983,62 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     written = json.loads((tmp_path / "ckpt-step-2" / TRAINER_STATE).read_text())
     assert written["train_loss"] is None
 
-    # find_resume: skips incomplete newer state, refuses missing identity key, precision/amsgrad mismatch, and ignores
-    # pre-existing state when resume_state=False.
+    # find_resume: uses real DCP index/header files on disk; skips uncommitted state/ (missing trainer_state.json)
+    # and incomplete state/ (missing index.json).
     assert ckpts.find_resume(10) is None  # peft with resume_state=False
 
     tt_dir = tmp_path / "tt_runs"
     tt_cfg = read_config(_config(out=tt_dir, fmt="tt"))
     tt_ckpts = make_ckpts(tt_cfg, fake_provider)
-    (tt_dir / "ckpt-step-4" / STATE_DIR).mkdir(parents=True)  # incomplete (no index.json)
+    # Step 6: DCP state complete, but trainer_state.json missing (e.g. export failed) -> must NOT resume from it.
+    _write_minimal_dcp_state(tt_dir / "ckpt-step-6" / STATE_DIR, {"step": 6, IDENTITY: tt_ckpts.identity})
+    # Step 4: trainer_state.json present, but DCP state incomplete (no index.json) -> skipped.
+    (tt_dir / "ckpt-step-4" / STATE_DIR).mkdir(parents=True)
     (tt_dir / "ckpt-step-4" / TRAINER_STATE).write_text("{}\n")
-    (tt_dir / "ckpt-step-2" / STATE_DIR).mkdir(parents=True)
+    # Step 2: both state/ and trainer_state.json present -> selected.
+    _write_minimal_dcp_state(tt_dir / "ckpt-step-2" / STATE_DIR, {"step": 2, IDENTITY: tt_ckpts.identity})
     (tt_dir / "ckpt-step-2" / TRAINER_STATE).write_text("{}\n")
-    monkeypatch.setattr(dcp, "is_complete", lambda p: p.endswith("ckpt-step-2/state"))
     assert tt_ckpts.latest_state() == str(tt_dir / "ckpt-step-2")
-    assert not tt_ckpts._is_complete_checkpoint(tt_dir / "ckpt-step-4")
-    assert tt_ckpts._is_complete_checkpoint(tt_dir / "ckpt-step-2")
+    assert tt_ckpts.find_resume(10) == str(tt_dir / "ckpt-step-2")
 
-    monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2})
+    # _state_io() caches DcpCheckpointing across calls and bases trainable_only on self.lora.
+    io1 = tt_ckpts._state_io(SimpleNamespace())
+    io2 = tt_ckpts._state_io(SimpleNamespace())
+    assert io1 is io2 and io1.trainable_only is True
+
+    # Missing identity key and malformed step in header fail cleanly pre-device.
+    _write_minimal_dcp_state(tt_dir / "ckpt-step-2" / STATE_DIR, {"step": 2})
     with expect_error(ValueError, "no ttml.jobs run saved it"):
         tt_ckpts.find_resume(10)
-
-    # Malformed step in header fails cleanly pre-device.
     for bad_step in (None, True, -1):
-        monkeypatch.setattr(dcp, "read_header", lambda p, s=bad_step: {"step": s, IDENTITY: tt_ckpts.identity})
+        _write_minimal_dcp_state(tt_dir / "ckpt-step-2" / STATE_DIR, {"step": bad_step, IDENTITY: tt_ckpts.identity})
         with expect_error(ValueError, "invalid 'step'"):
             tt_ckpts.find_resume(10)
 
-    # Canonical resume_identity: defaults (amsgrad=False, precision={}) match omitted; SGD momentum toggle is refused.
-    monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: tt_ckpts.identity})
-    default_equivalent = read_config(
-        {
-            **_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-4, "amsgrad": False}),
-            "training_config": {
-                **_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-4, "amsgrad": False})[
-                    "training_config"
-                ],
-                "precision": {},
-            },
-        }
-    )
-    assert make_ckpts(default_equivalent, fake_provider).find_resume(10) == str(tt_dir / "ckpt-step-2")
+    # Canonical identity: defaults (amsgrad=False, precision={}) match omitted; grad_accum, SGD momentum, precision,
+    # and amsgrad mismatches are refused.
+    _write_minimal_dcp_state(tt_dir / "ckpt-step-2" / STATE_DIR, {"step": 2, IDENTITY: tt_ckpts.identity})
+    default_eq_raw = _config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-4, "amsgrad": False})
+    default_eq_raw["training_config"]["precision"] = {}
+    assert make_ckpts(read_config(default_eq_raw), fake_provider).find_resume(10) == str(tt_dir / "ckpt-step-2")
+
+    accum_cfg = read_config(_config(out=tt_dir, fmt="tt", gradient_accumulation_steps=2))
+    with expect_error(ValueError, r"training_config\.gradient_accumulation_steps"):
+        make_ckpts(accum_cfg, fake_provider).find_resume(10)
+
+    prec_raw = _config(out=tt_dir, fmt="tt")
+    prec_raw["training_config"]["precision"] = {"master_dtype": "float32"}
+    with expect_error(ValueError, r"training_config\.precision"):
+        make_ckpts(read_config(prec_raw), fake_provider).find_resume(10)
+
+    amsgrad_cfg = read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-3, "amsgrad": True}))
+    with expect_error(ValueError, r"training_config\.optimizer\.amsgrad"):
+        make_ckpts(amsgrad_cfg, fake_provider).find_resume(10)
 
     sgd_plain = make_ckpts(
         read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "SGD", "lr": 1e-3})), fake_provider
     )
-    monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: sgd_plain.identity})
+    _write_minimal_dcp_state(tt_dir / "ckpt-step-2" / STATE_DIR, {"step": 2, IDENTITY: sgd_plain.identity})
     sgd_mom = make_ckpts(
         read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "SGD", "lr": 1e-3, "momentum": 0.9})),
         fake_provider,
@@ -906,26 +1046,21 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     with expect_error(ValueError, r"training_config\.optimizer\.has_momentum"):
         sgd_mom.find_resume(10)
 
-    # Restore header to tt_ckpts.identity for precision/amsgrad mismatch checks.
-    monkeypatch.setattr(dcp, "read_header", lambda p: {"step": 2, IDENTITY: tt_ckpts.identity})
-    prec_cfg = read_config(
-        {
-            **_config(out=tt_dir, fmt="tt"),
-            "training_config": {
-                **_config(out=tt_dir, fmt="tt")["training_config"],
-                "precision": {"master_dtype": "float32"},
-            },
-        }
+
+def test_checkpoints_load_reapplies_allowlisted_hparams_and_preserves_progress(tmp_path, monkeypatch):
+    """Checkpoints.load re-applies allowlisted mutable scalars (incl. nested sub-optimizers) while preserving
+    restored steps, param_groups.0.steps, loss_scale, and moments, and skips set_state_dict on no-op reloads."""
+    from ttml.jobs.checkpoint import Checkpoints
+    from ttml.jobs.strategies.sft import sft_resume_identity
+
+    tt_cfg = read_config(_config(out=tmp_path, fmt="tt"))
+    tt_ckpts = Checkpoints(
+        tt_cfg.checkpoint,
+        sft_resume_identity(tt_cfg),
+        SimpleNamespace(exports_hf=True, base_model="org/model", tokenizer=None),
+        lora=tt_cfg.model.lora,
     )
-    with expect_error(ValueError, r"training_config\.precision"):
-        make_ckpts(prec_cfg, fake_provider).find_resume(10)
 
-    amsgrad_cfg = read_config(_config(out=tt_dir, fmt="tt", optimizer={"type": "AdamW", "lr": 1e-3, "amsgrad": True}))
-    with expect_error(ValueError, r"training_config\.optimizer\.amsgrad"):
-        make_ckpts(amsgrad_cfg, fake_provider).find_resume(10)
-
-    # Checkpoints.load re-applies fresh config scalars (including nested sub-optimizers & top-level scalars)
-    # while keeping restored steps and moments, and skips set_state_dict when scalars already match.
     class FakeOpt:
         def __init__(self, state):
             self.state = json.loads(json.dumps(state))
@@ -941,8 +1076,9 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     opt = FakeOpt(
         {
             "steps": 0,
-            "loss_scale": 1024.0,  # custom Python optimizer progress scalar must NOT be reset
+            "loss_scale": 1024.0,
             "stochastic_rounding": True,
+            "param_groups.0.steps": 0,  # per-group progress counter in custom optimizers must NOT be reset
             "param_groups.0.lr": 1e-4,
             "param_groups.0.initial_lr": 1e-4,
             "param_groups.0.weight_decay": 0.05,
@@ -951,10 +1087,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
             "muon": {"steps": 0, "ns_steps": 7, "nesterov": False, "param_groups.0.lr": 2e-2},
         }
     )
-    fake_trainer = SimpleNamespace(
-        optimizer=opt,
-        model=SimpleNamespace(parameters=lambda: {}),
-    )
+    fake_trainer = SimpleNamespace(optimizer=opt, model=SimpleNamespace(parameters=lambda: {}))
 
     class FakeStateIO:
         def __init__(self, restored):
@@ -968,6 +1101,7 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
         "steps": 2,
         "loss_scale": 512.0,
         "stochastic_rounding": False,
+        "param_groups.0.steps": 2,
         "param_groups.0.lr": 1e-3,
         "param_groups.0.initial_lr": 1e-3,
         "param_groups.0.weight_decay": 0.01,
@@ -976,9 +1110,10 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
         "muon": {"steps": 2, "ns_steps": 5, "nesterov": True, "param_groups.0.lr": 1e-2},
     }
     monkeypatch.setattr(tt_ckpts, "_state_io", lambda *_: FakeStateIO(restored_state))
-    assert tt_ckpts.load(fake_trainer, str(tt_dir / "ckpt-step-2")) == 2
+    assert tt_ckpts.load(fake_trainer, str(tmp_path / "ckpt-step-2")) == 2
     assert opt.set_calls == 2
     assert opt.state["steps"] == 2 and opt.state["muon"]["steps"] == 2
+    assert opt.state["param_groups.0.steps"] == 2, "per-group progress counter preserved on resume"
     assert opt.state["loss_scale"] == pytest.approx(512.0)
     assert opt.state["exp_avg"] == {"w": "restored_moment"}
     assert opt.state["stochastic_rounding"] is True
@@ -988,21 +1123,24 @@ def test_checkpoints_rotation_resume_guards_and_hparam_reapply(tmp_path, monkeyp
     assert opt.state["muon"]["ns_steps"] == 7 and opt.state["muon"]["nesterov"] is False
     assert opt.state["muon"]["param_groups.0.lr"] == pytest.approx(2e-2)
 
-    # No-op reload: when restored scalars already equal fresh scalars, set_state_dict is not called a second time.
     opt_same = FakeOpt(restored_state)
     monkeypatch.setattr(tt_ckpts, "_state_io", lambda *_: FakeStateIO(restored_state))
     assert (
-        tt_ckpts.load(SimpleNamespace(optimizer=opt_same, model=fake_trainer.model), str(tt_dir / "ckpt-step-2")) == 2
+        tt_ckpts.load(SimpleNamespace(optimizer=opt_same, model=fake_trainer.model), str(tmp_path / "ckpt-step-2")) == 2
     )
     assert opt_same.set_calls == 1
 
 
 def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
+    from ttml.jobs import register_dataset_provider
+    from ttml.jobs._block import Block
+    from ttml.jobs._registry import Registry
+    from ttml.jobs.checkpoint import Checkpoints
     from ttml.jobs.data import DataSettings, load_examples
     from ttml.jobs.device import plan_mesh
-    from ttml.jobs.model import HfModelProvider, ModelSettings, runner_overrides
-    from ttml.jobs._registry import Registry
-    from ttml.jobs.strategies.sft import _pad_token_id
+    from ttml.jobs.model import HfModelProvider, ModelSettings
+    from ttml.jobs.strategies import get_strategy
+    from ttml.jobs.strategies.sft import _pad_token_id, sft_resume_identity
 
     # InMemoryProvider & load_examples guards.
     with expect_error(TypeError, "sequence of examples"):
@@ -1016,7 +1154,7 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
             InMemoryProvider(_examples(2, seed=0)), DataSettings("in_memory", batch_size=4, validation_batch_size=2)
         )
 
-    # Registry guards.
+    # Registry guards (including unhashable lookup, non-BaseModel Options, and non-Mapping options).
     reg: Registry = Registry("widget", "cfg.widget")
     with expect_error(ValueError, "non-empty name"):
         reg.register("   ", lambda: None)
@@ -1025,38 +1163,9 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     reg.register("w", lambda: None)
     with expect_error(ValueError, "already registered"):
         reg.register("w", lambda: None)
+    with expect_error(ValueError, "no widget named"):
+        reg.get(["unhashable"])  # type: ignore[arg-type]
 
-    # HfModelProvider refuses options; runner_overrides validates runner_type; _pad_token_id handles None ids.
-    settings = read_config(_config(hf_dir))
-    bad_model = ModelSettings("hf", str(hf_dir), SEQ, options={"extra": 1})
-    with expect_error(ValueError, "takes no model.options"):
-        HfModelProvider(bad_model, plan_mesh(settings.device))
-    with expect_error(ValueError, "runner_type 'bogus'"):
-        runner_overrides(ModelSettings("hf", str(hf_dir), SEQ, runner_type="bogus"))
-    assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=None)) == 0
-    assert _pad_token_id(SimpleNamespace()) == 0
-    assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=7)) == 7
-    with expect_error(ValueError, "must be non-negative"):
-        _pad_token_id(SimpleNamespace(pad_token_id=-1, eos_token_id=None))
-    assert set(registered_components()) == {
-        "strategies",
-        "model_providers",
-        "dataset_providers",
-        "losses",
-        "optimizers",
-    }
-    assert "cross_entropy" in registered_components()["losses"]
-    assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.strategies.sft").register_loss
-    assert ttml.jobs.loss_names is importlib.import_module("ttml.jobs.strategies.sft").loss_names
-
-    # Built-in cross_entropy validates empty options pre-device with clean "(it takes no fields)" phrasing.
-    bad_ce = _config()
-    _sft(bad_ce)["loss"] = {"type": "cross_entropy", "options": {"bogus": 1}}
-    _refused_before_a_device_opens(
-        bad_ce, ValueError, r"loss\.options\.bogus: Extra inputs are not permitted \(it takes no fields\)", expect_error
-    )
-
-    # Registry fails closed on non-BaseModel Options and non-Mapping options.
     def bad_opt_factory():
         return None
 
@@ -1067,174 +1176,153 @@ def test_provider_registry_and_helper_guards(hf_dir, registries, expect_error):
     with expect_error(ValueError, "must be a mapping"):
         reg.validate_options("w", "not-a-mapping", "cfg.options")
 
-    # Checkpoints defensive guards: peft needs lora & base_model, hf allows base_model=None, tt rejects blank base_model.
-    from ttml.jobs.checkpoint import Checkpoints, _RunLosses, resume_identity
-    from ttml.jobs.strategies import get_strategy
+    # Provider Options schemas are validated before build_model_provider touches disk/network.
+    class _StrictOpts(Block):
+        tag: str
 
+    class _OptModelProvider:
+        Options = _StrictOpts
+
+        def __init__(self, settings, mesh):
+            raise AssertionError("options validation must run before __init__")
+
+    class _OptDataProvider:
+        Options = _StrictOpts
+
+        def __init__(self, options, tokenizer, max_len):
+            raise AssertionError("options validation must run before __init__")
+
+    register_model_provider("strict_model", _OptModelProvider)
+    register_dataset_provider("strict_data", _OptDataProvider)
+    bad_m_cfg = _config()
+    _sft(bad_m_cfg)["model"] = {"provider": "strict_model", "options": {"wrong": 1}}
+    _refused_before_a_device_opens(bad_m_cfg, ValueError, r"model\.options\.wrong: Extra inputs", expect_error)
+    bad_d_cfg = _config()
+    _sft(bad_d_cfg)["model"] = {"provider": "strict_model", "options": {"tag": "ok"}}
+    _sft(bad_d_cfg)["data"] = {"provider": "strict_data", "options": {"wrong": 1}}
+    job_no_ds = TrainingJob()
+    try:
+        with expect_error(ValueError, r"data\.options\.wrong: Extra inputs"):
+            job_no_ds.setup(bad_d_cfg)
+        assert not job_no_ds._mesh_open
+    finally:
+        job_no_ds.cleanup()
+
+    # HfModelProvider refuses options; _pad_token_id handles None and uint32 bounds.
+    settings = read_config(_config(hf_dir))
+    bad_model = ModelSettings("hf", str(hf_dir), SEQ, options={"extra": 1})
+    with expect_error(ValueError, "takes no model.options"):
+        HfModelProvider(bad_model, plan_mesh(settings.device))
+    assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=None)) == 0
+    assert _pad_token_id(SimpleNamespace()) == 0
+    assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=7)) == 7
+    with expect_error(ValueError, r"must be in \[0,"):
+        _pad_token_id(SimpleNamespace(pad_token_id=-1, eos_token_id=None))
+    with expect_error(ValueError, r"must be in \[0,"):
+        _pad_token_id(SimpleNamespace(pad_token_id=2**32, eos_token_id=None))
+
+    assert set(registered_components()) == {
+        "strategies",
+        "model_providers",
+        "dataset_providers",
+        "losses",
+        "optimizers",
+    }
+    assert "cross_entropy" in registered_components()["losses"]
+    assert ttml.jobs.register_loss is importlib.import_module("ttml.jobs.strategies.sft").register_loss
+
+    # Built-in cross_entropy validates empty options pre-device with clean "(it takes no fields)" phrasing.
+    bad_ce = _config()
+    _sft(bad_ce)["loss"] = {"type": "cross_entropy", "options": {"bogus": 1}}
+    _refused_before_a_device_opens(
+        bad_ce, ValueError, r"loss\.options\.bogus: Extra inputs are not permitted \(it takes no fields\)", expect_error
+    )
+
+    # Checkpoints defensive guards: peft needs lora & base_model, hf allows base_model=None, tt rejects blank base_model.
     with expect_error(ValueError, "no strategy named"):
         get_strategy(["unhashable"])
-    with expect_error(ValueError, "no strategy named None"):
-        resume_identity(object())
 
     peft_cfg = read_config(_config(out="out", fmt="peft"))
     no_base_hf = SimpleNamespace(exports_hf=True, base_model=None)
     with expect_error(ValueError, "needs lora settings"):
-        Checkpoints(peft_cfg.checkpoint, resume_identity(peft_cfg), no_base_hf, lora=None, provider_name="my_store")
+        Checkpoints(peft_cfg.checkpoint, sft_resume_identity(peft_cfg), no_base_hf, lora=None, provider_name="my_store")
     with expect_error(ValueError, "base_model_name_or_path"):
         Checkpoints(
             peft_cfg.checkpoint,
-            resume_identity(peft_cfg),
+            sft_resume_identity(peft_cfg),
             no_base_hf,
             lora=peft_cfg.model.lora,
             provider_name="my_store",
         )
     hf_cfg = read_config(_config(out="out", lora=False, fmt="hf"))
-    assert Checkpoints(hf_cfg.checkpoint, resume_identity(hf_cfg), no_base_hf).base_model is None
+    assert Checkpoints(hf_cfg.checkpoint, sft_resume_identity(hf_cfg), no_base_hf).base_model is None
     tt_cfg = read_config(_config(out="out", fmt="tt"))
     with expect_error(ValueError, "non-empty string"):
-        Checkpoints(tt_cfg.checkpoint, resume_identity(tt_cfg), SimpleNamespace(exports_hf=False, base_model="   "))
+        Checkpoints(tt_cfg.checkpoint, sft_resume_identity(tt_cfg), SimpleNamespace(exports_hf=False, base_model="   "))
     valid_hf = SimpleNamespace(exports_hf=True, base_model="org/base")
-    unbuilt = Checkpoints(peft_cfg.checkpoint, resume_identity(peft_cfg), valid_hf, lora=peft_cfg.model.lora)
+    unbuilt = Checkpoints(peft_cfg.checkpoint, sft_resume_identity(peft_cfg), valid_hf, lora=peft_cfg.model.lora)
     with expect_error(RuntimeError, r"Checkpoints\.built must be set"):
         unbuilt.save(SimpleNamespace(step=1))
 
-    losses_cb = _RunLosses()
-    losses_cb.on_step_end(None, 1, {"loss": 1.25})
-    losses_cb.on_eval_end(None, 1, {"val_loss": 0.75})
-    assert losses_cb.train_loss == pytest.approx(1.25) and losses_cb.eval_loss == pytest.approx(0.75)
 
-
-def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, plugin, monkeypatch, expect_error):
-    """A specialized fused fwd+loss strategy with dynamic Pydantic parameters plugs into TrainingJob with no fake
-    MeshPlan/ModelProvider shims, custom cleanup, stepless resume, and plugin auto-discovery in read_config()."""
-    from ttml.jobs import Block, PreparedRun, read_block, register_strategy, strategy_config_keys, strategy_names
+def test_custom_strategy_plugs_into_training_job_and_autoloads(registries, plugin, monkeypatch, expect_error):
+    """A custom strategy registers cleanly, runs through TrainingJob, and auto-loads via $TTML_JOBS_PLUGINS."""
+    from ttml.jobs import register_strategy
+    from ttml.jobs.strategies import strategy_config_keys, strategy_names
 
     events: list[str] = []
 
-    class FusedParams(Block):
-        chunk_size: int = 128
-        fuse_lm_head: bool = True
-
-    class FusedTrainer:
-        model = "fused_model_and_loss"
-
+    class _CustomTrainer:
         def load_checkpoint(self, path):
             events.append(f"load:{path}")
             return 2
 
         def train(self):
-            events.append("fused_step_train")
+            events.append("train")
 
-    class FusedStrategy:
-        name = "fused_sft"
-        config_key = "fused_sft_config"
-        config_schema = FusedParams
-
-        def read_config(self, yaml_config):
-            params = read_block(FusedParams, yaml_config["training_config"][self.config_key], "fused_sft_config")
-            return SimpleNamespace(strategy=self.name, params=params)
-
-        def resume_identity(self, config):
-            return {"strategy": self.name, "chunk_size": config.params.chunk_size}
-
-        def prepare(self, config, *, dataset=None):
-            events.append(f"prepare:{config.params.chunk_size}")
-            # mesh=None and model_provider=None: fused trainer owns its own model+loss build and teardown.
-            return PreparedRun(strategy=self, config=config, seed=0, total_steps=3, resume_path="/fake/ckpt-step-2")
-
-        def build_trainer(self, prepared, built, callbacks):
-            assert built is None
-            events.append("build_trainer")
-            return FusedTrainer()
-
-        def cleanup(self, trainer):
-            events.append(f"strategy_cleanup:{trainer.model if trainer is not None else None}")
-
-    register_strategy(FusedStrategy())
-    assert "fused_sft" in strategy_names() and "fused_sft_config" in strategy_config_keys()
-    assert "chunk_size" in FusedStrategy.config_schema.model_json_schema()["properties"]
+    strat = _make_stub_strategy(
+        "custom_sft",
+        "custom_sft_config",
+        events=events,
+        trainer_factory=lambda *_: _CustomTrainer(),
+        resume_path="/fake/ckpt-step-2",
+    )
+    register_strategy(strat)
+    assert "custom_sft" in strategy_names() and "custom_sft_config" in strategy_config_keys()
 
     with expect_error(ValueError, "already registered"):
-        register_strategy(FusedStrategy())
+        register_strategy(strat)
     with expect_error(ValueError, "more than one strategy block"):
-        read_config({"training_config": {"sft_config": {}, "fused_sft_config": {}}})
-    with expect_error(ValueError, "fused_sft_config.bad_param: Extra inputs are not permitted"):
-        read_config({"training_config": {"fused_sft_config": {"bad_param": 1}}})
+        read_config({"training_config": {"sft_config": {}, "custom_sft_config": {}}})
 
-    # Strategy whose read_config forgets .strategy fails cleanly in read_config().
-    class BadStrategy(FusedStrategy):
+    class _BadStrategy:
         name = "bad_strat"
         config_key = "bad_strat_config"
 
         def read_config(self, yaml_config):
             return SimpleNamespace()
 
-    register_strategy(BadStrategy())
+        def resume_identity(self, c):
+            return {}
+
+        def prepare(self, c, *, dataset=None):
+            raise AssertionError
+
+        def build_trainer(self, p, b, cb):
+            raise AssertionError
+
+    register_strategy(_BadStrategy())
     with expect_error(ValueError, r"must return settings with \.strategy == 'bad_strat'"):
         read_config({"training_config": {"bad_strat_config": {}}})
 
     job = TrainingJob()
     try:
-        job.setup({"training_config": {"fused_sft_config": {"chunk_size": 256}}})
-        assert job.total_steps == 3 and job.model == "fused_model_and_loss"
+        job.setup({"training_config": {"custom_sft_config": {}}})
+        assert job.total_steps == 3 and job.model == "stub_model"
         job.train()
     finally:
         job.cleanup()
-    assert events == [
-        "prepare:256",
-        "build_trainer",
-        "load:/fake/ckpt-step-2",
-        "fused_step_train",
-        "strategy_cleanup:fused_model_and_loss",
-    ]
-
-    # Verify trainer is freed BEFORE mesh.close() runs, and failed load_checkpoint still passes trainer to cleanup().
-    import weakref
-
-    trainer_alive_at_close: list[bool] = []
-    trainer_ref_box: list[weakref.ref] = []
-
-    class TrackingMesh:
-        def open(self):
-            events.append("open_tracking_mesh")
-
-        def close(self):
-            trainer_alive_at_close.append(trainer_ref_box[0]() is not None)
-            events.append("close_tracking_mesh")
-
-    class FailResumeStrategy(FusedStrategy):
-        name = "fail_resume_sft"
-        config_key = "fail_resume_config"
-
-        def prepare(self, config, *, dataset=None):
-            return PreparedRun(strategy=self, config=config, seed=0, mesh=TrackingMesh(), resume_path="/bad/ckpt")
-
-        def build_trainer(self, prepared, built, callbacks):
-            class FailingResumeTrainer(FusedTrainer):
-                def load_checkpoint(self, path):
-                    raise RuntimeError("corrupt fused state")
-
-            tr = FailingResumeTrainer()
-            trainer_ref_box.append(weakref.ref(tr))
-            return tr
-
-        def cleanup(self, trainer):
-            super().cleanup(trainer)
-            raise RuntimeError("cleanup boom must not pin trainer frame in LogRecord.exc_info")
-
-    register_strategy(FailResumeStrategy())
-    events.clear()
-    job2 = TrainingJob()
-    # Unwind through `finally: job2.cleanup()` BEFORE catching, matching real caller unwinding where the
-    # active traceback still references setup()'s inner frames.
-    with expect_error(RuntimeError, "corrupt fused state"):
-        try:
-            job2.setup({"training_config": {"fail_resume_config": {}}})
-        finally:
-            job2.cleanup()
-    assert job2.trainer is None
-    assert trainer_alive_at_close == [False], "trainer must be GC'd before mesh.close() runs"
-    assert events == ["open_tracking_mesh", "strategy_cleanup:fused_model_and_loss", "close_tracking_mesh"]
+    assert events == ["prepare", "open_mesh", "build_trainer", "load:/fake/ckpt-step-2", "train", "close_mesh"]
 
     # Standalone read_config() auto-loads plug-in strategies via $TTML_JOBS_PLUGINS, but not on empty training_config.
     plug = plugin(
@@ -1243,7 +1331,6 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
         "class AutoStrat:\n"
         "    name = 'auto_strat'\n"
         "    config_key = 'auto_strat_config'\n"
-        "    config_schema = None\n"
         "    def read_config(self, y): return SimpleNamespace(strategy='auto_strat')\n"
         "    def resume_identity(self, c): return {}\n"
         "    def prepare(self, c, *, dataset=None): raise AssertionError\n"
@@ -1260,7 +1347,8 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
 
 def test_non_hf_model_provider_allows_omitted_model_source_and_tt_or_no_checkpoints(tmp_path, registries, expect_error):
     """Non-HF providers (exports_hf=False, base_model=None) can omit model_source and use format='tt' or no checkpoints."""
-    from ttml.jobs.checkpoint import Checkpoints, resume_identity
+    from ttml.jobs.checkpoint import Checkpoints
+    from ttml.jobs.strategies.sft import sft_resume_identity
 
     class CustomNonHfProvider:
         tokenizer = None
@@ -1301,7 +1389,7 @@ def test_non_hf_model_provider_allows_omitted_model_source_and_tt_or_no_checkpoi
         }
     )
     provider = CustomNonHfProvider(tt_cfg.model, None)
-    ckpts = Checkpoints(tt_cfg.checkpoint, resume_identity(tt_cfg), provider, provider_name="custom_non_hf")
+    ckpts = Checkpoints(tt_cfg.checkpoint, sft_resume_identity(tt_cfg), provider, provider_name="custom_non_hf")
     assert ckpts.base_model == "custom_non_hf"
 
     hf_cfg = read_config(
@@ -1315,7 +1403,7 @@ def test_non_hf_model_provider_allows_omitted_model_source_and_tt_or_no_checkpoi
         }
     )
     with expect_error(ValueError, "save 'tt' checkpoints"):
-        Checkpoints(hf_cfg.checkpoint, resume_identity(hf_cfg), provider, provider_name="custom_non_hf")
+        Checkpoints(hf_cfg.checkpoint, sft_resume_identity(hf_cfg), provider, provider_name="custom_non_hf")
 
 
 def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_error):
@@ -1339,7 +1427,7 @@ def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_e
     assert _differences({"flag": True}, {"flag": 1}) == ["flag: True when it was saved, 1 now"]
     assert _differences({"xs": [1, 2]}, {"xs": [1, 3]}) == ["xs[1]: 2 when it was saved, 3 now"]
 
-    # optimizer_identity covers kahan_summation, param_groups, SGD momentum, and MuonWithAdamW.muon.
+    # optimizer_identity covers kahan_summation, param_groups, SGD momentum, and MuonWithAdamW defaults.
     assert optimizer_identity({"type": "AdamW", "lr": 1e-3, "kahan_summation": True}) == {
         "type": "AdamW",
         "kahan_summation": True,
@@ -1364,18 +1452,28 @@ def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_e
         "muon": {"param_groups": [["q_proj"]]},
         "adamw_modules": ["embed", "lm_head"],
     }
+    # MuonWithAdamW supplies default momentum=0.95 to muon sub-optimizer (muon_optimizer.py:85).
+    assert optimizer_identity({"type": "MuonWithAdamW", "muon": {"type": "SGD"}}) == optimizer_identity(
+        {"type": "MuonWithAdamW", "muon": {"type": "SGD", "momentum": 0.95}}
+    )
+    assert optimizer_identity({"type": "MuonWithAdamW", "muon": {"type": "SGD"}}) != optimizer_identity(
+        {"type": "MuonWithAdamW", "muon": {"type": "SGD", "momentum": 0.0}}
+    )
 
     fake_provider = SimpleNamespace(exports_hf=True, base_model="org/model", tokenizer=None)
     lora = LoraConfig(rank=4, alpha=8, target_modules=["q_proj"])
 
-    # Direct Checkpoints.__init__ validates format, format+LoRA, keep_last, non-dir output_dir, and strict JSON identity.
+    # Direct Checkpoints.__init__ validates output_dir, format, format+LoRA, keep_last, and strict JSON identity.
+    for bad_dir in ("", "   "):
+        with expect_error(ValueError, "non-empty"):
+            Checkpoints(CheckpointSettings(output_dir=bad_dir, format="tt"), {}, fake_provider)
     with expect_error(ValueError, "checkpoint.format must be one of"):
         Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="bogus"), {}, fake_provider)
     with expect_error(ValueError, "format 'hf' writes a full model"):
         Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="hf"), {}, fake_provider, lora=lora)
     for bad_keep, pattern in [
-        (0, "keep_last must be at least 1"),
-        (-1, "keep_last must be at least 1"),
+        (0, "keep_last must be positive"),
+        (-1, "keep_last must be positive"),
         (True, "keep_last must be a positive integer"),
     ]:
         with expect_error(ValueError, pattern):
@@ -1412,23 +1510,10 @@ def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_e
         ckpts.save(SimpleNamespace(step=1))
 
 
-def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
-    tmp_path, registries, plugin, monkeypatch, expect_error
-):
-    """Device-free guards for resolve_hf_dir, config YAML/nulls, load_examples, registries, cleanup, plugins, and loss."""
-    import weakref
-
-    import ttml
-    from ttml.jobs._registry import Registry
-    from ttml.jobs.config import _multi_rank_active
-    from ttml.jobs.data import DataSettings, InMemoryProvider, load_examples
-    from ttml.jobs.job import _clear_exception_frames
+def test_resolve_hf_dir_yaml_env_expansion_and_null_defaults(tmp_path, monkeypatch, expect_error):
+    """resolve_hf_dir guards, absolute YAML loading with ${VAR} expansion & no TT_METAL_RUNTIME_ROOT, and null defaults."""
     from ttml.jobs.model import resolve_hf_dir
-    from ttml.jobs.plugins import load_plugins
-    from ttml.jobs.strategies import PreparedRun, register_strategy
-    from ttml.jobs.strategies.sft import LossContext, _builtin_cross_entropy
 
-    # resolve_hf_dir rejects blank strings and trailing-slash missing paths (even single-slash relative ones).
     with expect_error(ValueError, "must be a non-empty"):
         resolve_hf_dir("   ")
     with expect_error(FileNotFoundError, "is not a directory"):
@@ -1436,11 +1521,10 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     with expect_error(FileNotFoundError, "is not a directory"):
         resolve_hf_dir(str(tmp_path / "missing_dir") + "/")
 
-    # Absolute model_config / multihost_config files load even without TT_METAL_RUNTIME_ROOT,
-    # and multihost_config with enabled=False + num_workers=None does not crash.
     monkeypatch.delenv("TT_METAL_RUNTIME_ROOT", raising=False)
+    monkeypatch.setenv("TEST_JOBS_SEQ", "64")
     model_yaml = tmp_path / "m.yaml"
-    model_yaml.write_text("transformer_config:\n  max_sequence_length: 64\n")
+    model_yaml.write_text("transformer_config:\n  max_sequence_length: ${TEST_JOBS_SEQ}\n")
     no_inline = _config(model_config=str(model_yaml))
     del no_inline["transformer_config"]
     assert read_config(no_inline).model.max_sequence_length == 64
@@ -1471,25 +1555,20 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     assert parsed_nulls.run.lr_schedule_steps == 0 and parsed_nulls.model.max_sequence_length == 128
     assert parsed_nulls.checkpoint.output_dir == "checkpoints"
 
-    # _multi_rank_active detects MPI launch env unless TT_METAL_MPI_INIT=never and ignores non-ASCII digits.
-    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
-    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
-    monkeypatch.delenv("PMIX_SIZE", raising=False)
-    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "²")
-    assert _multi_rank_active() is False
-    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
-    assert _multi_rank_active() is True
-    monkeypatch.setenv("TT_METAL_MPI_INIT", "never")
-    assert _multi_rank_active() is False
-    monkeypatch.delenv("OMPI_COMM_WORLD_SIZE", raising=False)
-    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
+    # save_last=False and model_save_interval=0 + save_last=True wire through SFTSettings.checkpoint.
+    no_save_last = _config(out=tmp_path, model_save_interval=0)
+    _sft(no_save_last)["checkpoint"]["save_last"] = False
+    assert (
+        read_config(no_save_last).checkpoint.save_last is False and read_config(no_save_last).checkpoint.every is None
+    )
+    only_last = _config(out=tmp_path, model_save_interval=0)
+    assert read_config(only_last).checkpoint.save_last is True and read_config(only_last).checkpoint.every is None
 
-    # Registry.get rejects unhashable names with ValueError, not TypeError.
-    reg = Registry("widget", "widget.type")
-    with expect_error(ValueError, "no widget named"):
-        reg.get(["unhashable"])  # type: ignore[arg-type]
 
-    # load_examples accepts map-style datasets, 1-D np.ndarray, and np.integer, while rejecting invalid shapes/ranges.
+def test_load_examples_accepts_arrays_and_rejects_bad_rows(expect_error):
+    """load_examples accepts map-style datasets, 1-D np.ndarray, and np.integer, while rejecting invalid shapes/ranges."""
+    from ttml.jobs.data import DataSettings, load_examples
+
     data_cfg = DataSettings(provider="in_memory", batch_size=1, validation_batch_size=1)
 
     class MapDataset:
@@ -1532,16 +1611,14 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
             InMemoryProvider([{"input_ids": [1], "labels": [1]}], [{"input_ids": [1], "labels": [1, 2]}]), data_cfg
         )
 
-    # save_last=False and model_save_interval=0 + save_last=True wire through SFTSettings.checkpoint.
-    no_save_last = _config(out=tmp_path, model_save_interval=0)
-    _sft(no_save_last)["checkpoint"]["save_last"] = False
-    assert (
-        read_config(no_save_last).checkpoint.save_last is False and read_config(no_save_last).checkpoint.every is None
-    )
-    only_last = _config(out=tmp_path, model_save_interval=0)
-    assert read_config(only_last).checkpoint.save_last is True and read_config(only_last).checkpoint.every is None
 
-    # _clear_exception_frames clears __context__ even when a fresh __cause__ is also set.
+def test_clear_exception_frames_and_reentrant_plugin_guards(plugin, monkeypatch, expect_error):
+    """_clear_exception_frames clears __context__ alongside __cause__; load_plugins validates modules early and
+    handles re-entrant module:function registration."""
+    import weakref
+
+    from ttml.jobs.job import _clear_exception_frames
+
     ctx_ref: list[weakref.ref] = []
 
     class _Pin:
@@ -1561,121 +1638,6 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
         _clear_exception_frames(err)
     assert ctx_ref[0]() is None, "__context__ frame must be cleared even when __cause__ is set"
 
-    # BaseException (KeyboardInterrupt) in strategy.cleanup still GCs trainer before mesh.close();
-    # stale _failed_exc is cleared when reusing TrainingJob after an early read_config failure.
-    kb_alive: list[bool] = []
-    kb_ref: list[weakref.ref] = []
-
-    class _KbMesh:
-        def open(self):
-            pass
-
-        def close(self):
-            kb_alive.append(kb_ref[0]() is not None)
-
-    class _KbStrategy:
-        name = "kb_strat"
-        config_key = "kb_config"
-
-        def read_config(self, y):
-            return SimpleNamespace(strategy=self.name)
-
-        def resume_identity(self, c):
-            return {}
-
-        def prepare(self, c, *, dataset=None):
-            return PreparedRun(strategy=self, config=c, seed=0, mesh=_KbMesh())
-
-        def build_trainer(self, p, b, cb):
-            class _Tr:
-                def train(self):
-                    pass
-
-            tr = _Tr()
-            kb_ref.append(weakref.ref(tr))
-            return tr
-
-        def cleanup(self, trainer):
-            raise KeyboardInterrupt("ctrl-c during strategy cleanup")
-
-    register_strategy(_KbStrategy())
-    kb_job = TrainingJob()
-    with expect_error(ValueError, "no strategy block"):
-        kb_job.setup({"training_config": {}})
-    assert kb_job._failed_exc is not None
-    kb_job.setup({"training_config": {"kb_config": {}}})
-    assert kb_job._failed_exc is None, "stale _failed_exc cleared on TrainingJob reuse"
-    with expect_error(KeyboardInterrupt, "ctrl-c"):
-        kb_job.cleanup()
-    assert kb_alive == [False], "trainer must be GC'd before mesh.close() even on KeyboardInterrupt"
-
-    # Reusing TrainingJob via setup() after a train() failure (with the exception retained outside except)
-    # must still clear _failed_exc's frames inside auto-cleanup BEFORE mesh.close().
-    reuse_alive: list[bool] = []
-    reuse_ref: list[weakref.ref] = []
-
-    class _ReuseMesh:
-        def open(self):
-            pass
-
-        def close(self):
-            reuse_alive.append(reuse_ref[-1]() is not None)
-
-    class _ReuseStrategy:
-        name = "reuse_fail_strat"
-        config_key = "reuse_fail_config"
-
-        def read_config(self, y):
-            return SimpleNamespace(strategy=self.name)
-
-        def resume_identity(self, c):
-            return {}
-
-        def prepare(self, c, *, dataset=None):
-            return PreparedRun(strategy=self, config=c, seed=0, mesh=_ReuseMesh())
-
-        def build_trainer(self, p, b, cb):
-            class _FailTrain:
-                def train(self):
-                    pinned_local = self
-                    raise RuntimeError(f"boom {type(pinned_local).__name__}")
-
-            tr = _FailTrain()
-            reuse_ref.append(weakref.ref(tr))
-            return tr
-
-    register_strategy(_ReuseStrategy())
-    reuse_job = TrainingJob()
-    reuse_job.setup({"training_config": {"reuse_fail_config": {}}})
-    retained_err = None
-    try:
-        reuse_job.train()
-    except RuntimeError as err:
-        retained_err = err  # retained outside except so sys.exc_info()[1] is None during reuse setup()
-    assert retained_err is not None
-    reuse_job.setup({"training_config": {"reuse_fail_config": {}}})
-    assert reuse_alive == [False], "setup() auto-cleanup must clear prior _failed_exc frames before mesh.close()"
-    reuse_job.cleanup()
-    assert retained_err is not None
-
-    # JobCallback mutating job.callbacks inside an error hook does not skip remaining callbacks.
-    fired: list[str] = []
-
-    class _MutatingCb(JobCallback):
-        def on_setup_error(self, job, exc):
-            fired.append("first")
-            job.callbacks.clear()
-
-    class _SecondCb(JobCallback):
-        def on_setup_error(self, job, exc):
-            fired.append("second")
-
-    mut_job = TrainingJob([_MutatingCb(), _SecondCb()])
-    with expect_error(ValueError, "no strategy block"):
-        mut_job.setup({"training_config": {}})
-    assert fired == ["first", "second"]
-
-    # load_plugins rejects non-iterable modules BEFORE loading env plugins, and handles re-entrant module:function.
     side_effect_plug = plugin("RAN = True\n")
     monkeypatch.setenv("TTML_JOBS_PLUGINS", side_effect_plug)
     with expect_error(TypeError, "iterable of plug-in specs"):
@@ -1693,43 +1655,6 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
     monkeypatch.setenv("TTML_JOBS_PLUGINS", f"{reent}:register")
     load_plugins()
     assert sys.modules[reent].COUNT == 1
-
-    # register_strategy refuses non-BaseModel config_schema.
-    class BadSchemaStrat:
-        name = "bad_schema_strat"
-        config_key = "bad_schema_config"
-        config_schema = dict
-
-        def read_config(self, y):
-            ...
-
-        def resume_identity(self, c):
-            ...
-
-        def prepare(self, c, *, dataset=None):
-            ...
-
-        def build_trainer(self, p, b, cb):
-            ...
-
-    with expect_error(TypeError, "expected a pydantic BaseModel subclass or None"):
-        register_strategy(BadSchemaStrat())
-
-    # Built-in cross_entropy routes through parallel.cross_entropy_loss and applies loss_mask when present.
-    seen: list[tuple] = []
-    monkeypatch.setattr(
-        ttml.parallel,
-        "cross_entropy_loss",
-        lambda logits, labels, red: (seen.append(("ce", logits, labels)), [2.0, 4.0])[1],
-    )
-    monkeypatch.setattr(
-        ttml.ops.binary, "mul", lambda a, b: (seen.append(("mul", b)), [x * y for x, y in zip(a, b)])[1]
-    )
-    monkeypatch.setattr(ttml.ops.unary, "mean", lambda xs: sum(xs) / len(xs))
-    loss_fn = _builtin_cross_entropy({}, LossContext(model=None, tokenizer=None, config=None))
-    assert loss_fn("logits", SimpleNamespace(labels="lbl", loss_mask=None)) == pytest.approx(3.0)
-    assert loss_fn("logits", SimpleNamespace(labels="lbl", loss_mask=[1.0, 0.0])) == pytest.approx(1.0)
-    assert [tag for tag, *_ in seen] == ["ce", "ce", "mul"]
 
 
 def test_import_ttml_stays_decoupled_from_jobs():
@@ -1783,7 +1708,6 @@ def test_plugins_load_from_the_caller_the_environment_and_installed_packages(plu
     assert {by_caller, f"{by_environment}:register", f"{installed}:register"} <= set(loaded)
     assert {"by_caller", "by_environment", "installed"} <= set(dataset_provider_names())
     assert load_plugins([by_caller, f"{by_environment}:register"]) == loaded, "each loads once"
-    assert plugins.loaded_plugins()[f"{installed}:register"] == "entry point 'bringup'"
 
     with expect_error(TypeError, "iterable of plug-in specs"):
         load_plugins("bare.module.string")  # type: ignore[arg-type]
@@ -1941,36 +1865,38 @@ def test_one_training_job_runs_one_config_after_another(hf_dir):
     assert record.events.count(("end",)) == 2
 
 
-def _canonical(model) -> dict[str, bytes]:
-    return {name: array.tobytes() for name, array in dcp.canonical_parameters(model)}
+class _KeepWeights(JobCallback):
+    def __init__(self, into: dict[str, bytes]) -> None:
+        self.into = into
+
+    def on_train_end(self, trainer):
+        from sft_test_helpers import canonical_param_bytes
+
+        self.into.update(canonical_param_bytes(trainer.model))
 
 
 @pytest.mark.requires_device
 @pytest.mark.parametrize("accumulation", [1, 2])
 def test_a_run_is_the_trainer_built_by_hand(hf_dir, accumulation):
-    """Full fine-tuning: the run and SFTTrainer's on the same pieces end on the same weights."""
+    """Full fine-tuning (including built-in loss: cross_entropy): matches a hand-built SFTTrainer bit-for-bit."""
+    from sft_test_helpers import canonical_param_bytes
     from ttml.common.utils import set_seed
     from ttml.datasets import InMemoryDataloader, sft_collate_fn
     from ttml.models import from_hf
     from ttml.trainers import SFTConfig, SFTTrainer
 
-    final = {}
-
-    class Keep(JobCallback):
-        def on_train_end(self, trainer):
-            final.update(_canonical(trainer.model))
-
-    _run(
-        TrainingJob([Keep()], dataset=_provider()),
-        _config(
-            hf_dir,
-            lora=False,
-            max_steps=2,
-            eval_on_start=False,
-            eval_on_end=False,
-            gradient_accumulation_steps=accumulation,
-        ),
+    final: dict[str, bytes] = {}
+    job_cfg = _config(
+        hf_dir,
+        lora=False,
+        max_steps=2,
+        eval_on_start=False,
+        eval_on_end=False,
+        gradient_accumulation_steps=accumulation,
     )
+    if accumulation == 1:
+        _sft(job_cfg)["loss"] = {"type": "cross_entropy"}
+    _run(TrainingJob([_KeepWeights(final)], dataset=_provider()), job_cfg)
 
     ttml.open_device_mesh((1, 1))
     try:
@@ -1998,42 +1924,43 @@ def test_a_run_is_the_trainer_built_by_hand(hf_dir, accumulation):
             lr_lambda=lambda step: 1.0,
         )
         trainer.train()
-        assert _canonical(built.model) == final
+        assert canonical_param_bytes(built.model) == final
     finally:
         ttml.autograd.AutoContext.get_instance().reset_graph()
         ttml.close_device_mesh()
 
 
 @pytest.mark.requires_device
-@pytest.mark.parametrize("fmt", ["peft", "tt"], ids=["peft_with_resume_state", "tt"])
-def test_a_run_resumes_from_its_last_state(hf_dir, tmp_path, fmt):
-    straight = {}
-
-    class Keep(JobCallback):
-        def __init__(self, into):
-            self.into = into
-
-        def on_train_end(self, trainer):
-            self.into.update(_canonical(trainer.model))
+@pytest.mark.parametrize(
+    "fmt,lora",
+    [("peft", True), ("tt", True), ("hf", False)],
+    ids=["peft_with_resume_state", "tt_lora", "hf_full_with_resume_state"],
+)
+def test_a_run_resumes_from_its_last_state(hf_dir, tmp_path, fmt, lora):
+    straight: dict[str, bytes] = {}
 
     def config(out, steps):
-        c = _config(hf_dir, out, fmt=fmt, max_steps=steps, eval_on_start=False, eval_on_end=False)
+        c = _config(hf_dir, out, lora=lora, fmt=fmt, max_steps=steps, eval_on_start=False, eval_on_end=False)
         if fmt != "tt":  # a tt checkpoint is the state
             _sft(c)["checkpoint"]["resume_state"] = True
         return c
 
-    _run(TrainingJob([Keep(straight)], dataset=_provider()), config(tmp_path / "straight", 4))
+    _run(TrainingJob([_KeepWeights(straight)], dataset=_provider()), config(tmp_path / "straight", 4))
     _run(TrainingJob(dataset=_provider()), config(tmp_path / "resumed", 2))
-    resumed = {}
-    job = TrainingJob([Keep(resumed)], dataset=_provider())
+    resumed: dict[str, bytes] = {}
+    job = TrainingJob([_KeepWeights(resumed)], dataset=_provider())
     try:
         job.setup(config(tmp_path / "resumed", 4))
         assert job.trainer.step == 2, "picked up the step-2 state"
         job.train()
+        assert job.trainer.step == 4
     finally:
         job.cleanup()
-    lora = {name for name in straight if name.endswith(("lora_A", "lora_B"))}
-    assert lora and {n: straight[n] for n in lora} == {n: resumed[n] for n in lora}
+    if lora:
+        keys = {name for name in straight if name.endswith(("lora_A", "lora_B"))}
+        assert keys and {n: straight[n] for n in keys} == {n: resumed[n] for n in keys}
+    else:
+        assert straight == resumed
 
 
 @pytest.mark.requires_device
@@ -2106,7 +2033,8 @@ def test_the_precision_block_sets_the_dtype_the_weights_train_in(hf_dir, precisi
     config = _config(hf_dir, lora=False, max_steps=1, eval_on_start=False, eval_on_end=False)
     if precision is not None:
         config["training_config"]["precision"] = precision
-    job = TrainingJob(dataset=_provider())
+    record = Record()
+    job = TrainingJob([record], dataset=_provider())
     try:
         job.setup(config)
         stored = {t.dtype() for t in job.model.parameters().values() if t.get_requires_grad()}
@@ -2114,6 +2042,7 @@ def test_the_precision_block_sets_the_dtype_the_weights_train_in(hf_dir, precisi
         job.train()
     finally:
         job.cleanup()
+    assert len(record.step_losses) == 1 and math.isfinite(record.step_losses[1])
 
 
 @pytest.mark.requires_device
@@ -2122,23 +2051,18 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
     runners = {"default": ttml.models.RunnerType.Default, "memory_efficient": ttml.models.RunnerType.MemoryEfficient}
     losses: dict[str, list[float]] = {}
 
-    class Losses(JobCallback):
-        def __init__(self, into: list) -> None:
-            self.into = into
-
-        def on_step_end(self, trainer, step, loss, lr):
-            self.into.append(loss)
-
     for runner, expected in runners.items():
         config = _config(hf_dir, lora=False, max_steps=3, eval_on_start=False, eval_on_end=False)
         config["transformer_config"]["runner_type"] = runner
-        job = TrainingJob([Losses(losses.setdefault(runner, []))], dataset=_provider())
+        rec = Record()
+        job = TrainingJob([rec], dataset=_provider())
         try:
             job.setup(config)
             assert job.built.base.config.runner_type == expected
             job.train()
         finally:
             job.cleanup()
+        losses[runner] = [rec.step_losses[step] for step, _ in rec.of("step")]
     assert len(losses["memory_efficient"]) == 3
     # Recomputed forward/backward uses bf16 activations across 3 steps; allow up to 1e-2 relative drift.
     assert losses["memory_efficient"] == pytest.approx(losses["default"], rel=1e-2)
@@ -2297,8 +2221,8 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
 def test_a_non_hf_model_trains_with_tt_and_without_checkpoints(tmp_path, registries):
     """A custom non-HF ModelProvider (exports_hf=False, hf_spec=None, no model_source) trains with format='tt'
     (saving and resuming DCP state only) and with no checkpoints."""
+    from sft_test_helpers import tiny_llama
     from ttml.jobs import BuiltModel
-    from ttml.models.llama import Llama, LlamaConfig
 
     class RandomLlamaProvider:
         tokenizer = None
@@ -2309,16 +2233,7 @@ def test_a_non_hf_model_trains_with_tt_and_without_checkpoints(tmp_path, registr
             self.seq = settings.max_sequence_length
 
         def build(self):
-            cfg = LlamaConfig(
-                vocab_size=128,
-                hidden_size=64,
-                intermediate_size=128,
-                num_hidden_layers=1,
-                num_attention_heads=2,
-                num_key_value_heads=2,
-                max_position_embeddings=self.seq,
-            )
-            model = Llama(cfg)
+            model = tiny_llama(num_hidden_layers=1, vocab_size=128, seq_len=self.seq)
             return BuiltModel(model=model, base=model, hf_spec=None, hf_source_dir=None)
 
     register_model_provider("random_llama", RandomLlamaProvider)
@@ -2420,6 +2335,7 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
             job.cleanup()
     tp_losses = [record.step_losses[step] for step, _ in record.of("step")]
     assert len(tp_losses) == 2 and all(math.isfinite(x) for x in tp_losses)
+    # 2-chip TP all-reduce bf16 reduction order across 2 steps; allow up to 2e-2 relative drift.
     assert tp_losses == pytest.approx(one_losses, rel=2e-2)
     assert record.of("end") == [()]
     assert (tmp_path / "ckpt-step-2" / "adapter_model.safetensors").is_file()

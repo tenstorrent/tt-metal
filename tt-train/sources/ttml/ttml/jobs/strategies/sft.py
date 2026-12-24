@@ -32,7 +32,13 @@ from pydantic import Field
 
 from .._block import Block, FiniteFloat, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt, read_block
 from .._registry import Registry
-from ..checkpoint import Checkpoints, CheckpointSettings, optimizer_identity, precision_identity
+from ..checkpoint import (
+    Checkpoints,
+    CheckpointSettings,
+    optimizer_identity,
+    precision_identity,
+    validate_checkpoint_format,
+)
 from ..config import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_CHECKPOINT_DIR,
@@ -144,11 +150,41 @@ def _block(raw: Mapping[str, Any]) -> SFTBlock:
     return read_block(SFTBlock, raw, BLOCK)
 
 
+_SFT_TRAINING_KEYS = frozenset(
+    {
+        "model_source",
+        "model_config",
+        "multihost_config",
+        "seed",
+        "batch_size",
+        "validation_batch_size",
+        "max_steps",
+        "num_epochs",
+        "gradient_accumulation_steps",
+        "eval_every",
+        "model_save_interval",
+        "checkpoint_dir",
+        "optimizer",
+        "precision",
+        "use_clip_grad_norm",
+        "clip_grad_norm_max_norm",
+        "scheduler_type",
+        "warmup_steps",
+        "warmup_ratio",
+        "min_lr_ratio",
+        "lr_schedule_steps",
+        "sft_config",
+    }
+)
+
+
 def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
     """The SFT run *yaml_config* describes, checked with no device: the shared blocks (``ttml.jobs.config``) and
     ``sft_config``."""
     yaml_config = dict(yaml_config)
     raw = training_block(yaml_config)
+    if unknown := sorted(set(raw) - _SFT_TRAINING_KEYS):
+        raise ValueError(f"unknown training_config key(s): {unknown}; expected subset of {sorted(_SFT_TRAINING_KEYS)}")
     block = _block(raw["sft_config"])
     source = raw.get("model_source")
     if block.model.provider == "hf":
@@ -168,13 +204,12 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
     )
 
     transformer = read_transformer(yaml_config)
-    fmt = block.checkpoint.format if block.checkpoint is not None else None
-    if fmt == "peft" and block.lora is None:
-        raise ValueError(f"{BLOCK}.checkpoint.format 'peft' writes a LoRA adapter, so it needs {BLOCK}.lora")
-    if fmt == "hf" and block.lora is not None:
-        raise ValueError(
-            f"{BLOCK}.checkpoint.format 'hf' writes a full model, and a LoRA run's adapters are not merged into it: "
-            "use 'peft' for the adapter or 'tt' for the dcp state"
+    if block.checkpoint is not None:
+        validate_checkpoint_format(
+            block.checkpoint.format,
+            has_lora=block.lora is not None,
+            where=f"{BLOCK}.checkpoint",
+            lora_where=f"{BLOCK}.lora",
         )
     checkpoint = None
     if block.checkpoint is not None:
@@ -254,6 +289,7 @@ def sft_resume_identity(config: SFTSettings) -> dict[str, Any]:
             "model_source": model.name,
             "seed": config.run.seed,
             "batch_size": data.batch_size,
+            "gradient_accumulation_steps": config.run.gradient_accumulation_steps,
             "optimizer": optimizer_identity(config.optimizer),
             "precision": precision_identity(config.precision),
             "sft_config": {
@@ -296,9 +332,7 @@ def _builtin_cross_entropy(options: dict, context: LossContext) -> Callable:
 
     def loss(logits, batch):
         per_token = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)
-        if batch.loss_mask is not None:
-            per_token = ttml.ops.binary.mul(per_token, batch.loss_mask)
-        return ttml.ops.unary.mean(per_token)
+        return ttml.ops.unary.mean(ttml.ops.binary.mul(per_token, batch.loss_mask))
 
     return loss
 
@@ -328,8 +362,8 @@ def _pad_token_id(tokenizer: Any) -> int:
     from ttml.common.utils import validate_int_arg
 
     pad_int = validate_int_arg(pad, "pad_token_id")
-    if pad_int < 0:
-        raise ValueError(f"tokenizer pad/eos token id must be non-negative, got {pad_int}")
+    if pad_int < 0 or pad_int > 2**32 - 1:
+        raise ValueError(f"tokenizer pad/eos token id must be in [0, {2**32 - 1}], got {pad_int}")
     return pad_int
 
 
@@ -406,7 +440,6 @@ class SFTStrategy:
 
     name = "sft"
     config_key = "sft_config"
-    config_schema = SFTBlock
 
     def read_config(self, yaml_config: Mapping[str, Any]) -> SFTSettings:
         return read_sft(yaml_config)

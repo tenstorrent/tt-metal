@@ -135,12 +135,15 @@ def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
     if len(seq) == 0:
         raise ValueError(f"{label} must be non-empty")
     for tok in seq:
-        try:
-            num = validate_int_arg(tok, label)
-        except TypeError:
-            if allow_ignore:
-                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}") from None
-            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}") from None
+        if type(tok) is int:
+            num = tok
+        else:
+            try:
+                num = validate_int_arg(tok, label)
+            except TypeError:
+                if allow_ignore:
+                    raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}") from None
+                raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}") from None
         if num > _UINT32_MAX or (num < 0 and not (allow_ignore and num == -100)):
             if allow_ignore:
                 raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}")

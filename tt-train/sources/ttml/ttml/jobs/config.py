@@ -200,13 +200,13 @@ def _get_or(mapping: Mapping[str, Any], key: str, default: Any) -> Any:
 
 
 def _load_yaml_file(path: str) -> Any:
-    """Load YAML from *path*; reads absolute or existing paths directly without requiring ``TT_METAL_RUNTIME_ROOT``."""
+    """Load YAML from *path* with ``${VAR}`` expansion; reads absolute or existing paths without ``TT_METAL_RUNTIME_ROOT``."""
     expanded = os.path.expandvars(os.path.expanduser(path))
     if os.path.isabs(expanded) or os.path.exists(expanded):
         import yaml
 
         with open(expanded, encoding="utf-8") as handle:
-            return yaml.safe_load(handle)
+            return yaml.safe_load(os.path.expandvars(handle.read()))
     from ttml.common.config import load_config
 
     return load_config(path)
@@ -380,12 +380,7 @@ def _multi_rank_active() -> bool:
     import ttnn
 
     if ttnn.distributed_context_is_initialized():
-        size = (
-            int(ttnn.distributed_context_world_size())
-            if hasattr(ttnn, "distributed_context_world_size")
-            else int(ttnn.distributed_context_get_size())
-        )
-        return size > 1
+        return int(ttnn.distributed_context_get_size()) > 1
     if os.environ.get("TT_METAL_MPI_INIT") != "never":
         for var in ("OMPI_COMM_WORLD_SIZE", "PMIX_SIZE"):
             raw = os.environ.get(var)
@@ -459,7 +454,7 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
     return device
 
 
-def read_config(yaml_config: Mapping[str, Any]) -> Any:
+def read_config(yaml_config: Mapping[str, Any], *, _load_plugins: bool = True) -> Any:
     """The settings of the run *yaml_config* describes, checked with no device. Its ``training_config`` selects a
     registered :class:`~ttml.jobs.strategies.JobStrategy` by its ``config_key`` (``sft_config`` is built in). Plug-ins
     are loaded once before dispatching so plug-in strategies work in standalone calls."""
@@ -471,8 +466,10 @@ def read_config(yaml_config: Mapping[str, Any]) -> Any:
     yaml_config = dict(yaml_config)
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
-    if block:
+    if block and _load_plugins:
         load_plugins()
+    if "grpo_config" in block and "grpo_config" not in strategy_config_keys():
+        raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
     strategy = strategy_for_block(block)
     if strategy is not None:
         parsed = strategy.read_config(yaml_config)
@@ -482,6 +479,4 @@ def read_config(yaml_config: Mapping[str, Any]) -> Any:
                 f"got {getattr(parsed, 'strategy', None)!r}"
             )
         return parsed
-    if "grpo_config" in block:
-        raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")
     raise ValueError(f"training_config has no strategy block: ttml.jobs runs {', '.join(strategy_config_keys())}")

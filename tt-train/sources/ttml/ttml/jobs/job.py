@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import gc
 import logging
-import sys
 import traceback
 from typing import Any, Mapping, Optional, Sequence
 
@@ -34,7 +33,6 @@ from ttml.trainers import TrainerCallback
 from .callbacks import JobCallback
 from .config import read_config
 from .data import DatasetProvider
-from .device import close_mesh
 from .plugins import load_plugins
 from .strategies import get_strategy
 
@@ -75,9 +73,8 @@ class TrainingJob:
         self.config: Any = None
         self.strategy: Any = None
         self.trainer: Any = None
-        self._cleanup_trainer: Any = None
         self._failed_exc: Optional[BaseException] = None
-        self.built: Any = None  # the BuiltModel (or None for strategies that build inside build_trainer)
+        self.built: Any = None
         self.tokenizer: Any = None
         self.total_steps: Optional[int] = None
         self._mesh: Any = None
@@ -86,10 +83,8 @@ class TrainingJob:
 
     @property
     def model(self) -> Any:
-        """The model being trained (a ``LoraModel`` for a LoRA run, or ``trainer.model`` for fused strategies)."""
-        if self.built is not None:
-            return self.built.model
-        return getattr(self.trainer, "model", None)
+        """The model being trained (a ``LoraModel`` for a LoRA run, or the base model for a full fine-tune)."""
+        return self.built.model if self.built is not None else None
 
     def _fire(self, hook: str, *args: Any) -> None:
         """An error hook on every ``JobCallback``: one that raises is logged, and the others still run."""
@@ -111,7 +106,7 @@ class TrainingJob:
             self._failed_exc = None
             load_plugins()
             if isinstance(config, Mapping):
-                config = read_config(config)
+                config = read_config(config, _load_plugins=False)
             self.config = config
             self._build(config)
         except BaseException as exception:
@@ -127,25 +122,18 @@ class TrainingJob:
         self.tokenizer = getattr(prepared.model_provider, "tokenizer", None)
         self.total_steps = prepared.total_steps
 
-        # The device (when managed by TrainingJob), then the run.
-        if prepared.mesh is not None:
-            prepared.mesh.open()
-            self._mesh = prepared.mesh
-            self._mesh_open = True
+        # Open the device mesh, then build the model and trainer.
+        prepared.mesh.open()
+        self._mesh = prepared.mesh
+        self._mesh_open = True
         set_seed(prepared.seed)
-        if prepared.model_provider is not None:
-            self.built = prepared.model_provider.build()
-            if prepared.checkpoints is not None:
-                prepared.checkpoints.built = self.built
+        self.built = prepared.model_provider.build()
+        if prepared.checkpoints is not None:
+            prepared.checkpoints.built = self.built
         trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
-        self._cleanup_trainer = trainer
         if prepared.resume_path is not None:
-            resumed = trainer.load_checkpoint(prepared.resume_path)
-            step = getattr(trainer, "step", resumed)
-            if step is None:
-                logger.info("resumed from %s", prepared.resume_path)
-            else:
-                logger.info("resumed from %s at step %s", prepared.resume_path, step)
+            step = trainer.load_checkpoint(prepared.resume_path)
+            logger.info("resumed from %s at step %d", prepared.resume_path, step)
         self.trainer = trainer
 
     # ── train ──
@@ -170,38 +158,17 @@ class TrainingJob:
     def cleanup(self) -> None:
         """Free the run and close the device. Safe to call more than once, and after a failure anywhere in ``setup``
         or ``train``; the callbacks are kept for the next run."""
-        strategy = self.strategy
-        trainer = self._cleanup_trainer if self._cleanup_trainer is not None else self.trainer
         mesh, mesh_open = self._mesh, self._mesh_open
         failed_exc = self._failed_exc
-        try:
-            if strategy is not None:
-                cleanup_fn = getattr(strategy, "cleanup", None)
-                if callable(cleanup_fn):
-                    try:
-                        cleanup_fn(trainer)
-                    except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
-                        logger.error("%s.cleanup failed\n%s", type(strategy).__name__, traceback.format_exc().rstrip())
-                cleanup_fn = None
-        finally:
-            strategy = trainer = None
-            if mesh_open:
-                try:
-                    ttml.autograd.AutoContext.get_instance().reset_graph()
-                except Exception:  # noqa: BLE001 -- nothing to reset without a device
-                    pass
-            self._reset()
-            if failed_exc is not None:
-                _clear_exception_frames(failed_exc)
-                failed_exc = None
-            if mesh_open:
-                active_exc = sys.exc_info()[1]
-                if active_exc is not None:
-                    _clear_exception_frames(active_exc)
-                    active_exc = None
-            gc.collect()
-            if mesh_open:
-                if mesh is not None and callable(getattr(mesh, "close", None)):
-                    mesh.close()
-                else:
-                    close_mesh()
+        if mesh_open:
+            try:
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+            except Exception:  # noqa: BLE001 -- nothing to reset without a device
+                pass
+        self._reset()
+        if failed_exc is not None:
+            _clear_exception_frames(failed_exc)
+            failed_exc = None
+        gc.collect()
+        if mesh_open:
+            mesh.close()
