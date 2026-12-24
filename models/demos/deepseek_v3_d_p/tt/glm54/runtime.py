@@ -12,7 +12,9 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 
 Media: the first rank of an eager runtime takes the chunk's ``media_refs`` and its model splices their image rows, read
 from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings. With MTP, the MTP layer
-still takes the image positions' token embeddings: the splice leaves the MTP union's rows as they are.
+still takes the image positions' token embeddings: the splice leaves the MTP union's rows as they are, unless
+``mtp_media_rows`` (eager), with which it splices them too: on a single rank, or on a pipeline's last rank, which takes
+the forwarded refs as ``mtp_media_refs`` and reads its own rows.
 """
 
 from __future__ import annotations
@@ -38,10 +40,12 @@ class TtGlm54RuntimeConfig(TtPrefillRuntimeConfig):
     loop_passes: Optional[tuple] = None
     # The damp gates' host weights, one dict per loop pass (reference.glm_5_4.synthetic_gates form).
     loop_gates: Optional[list] = None
+    # The MTP layer takes the image rows at the media positions (eager).
+    mtp_media_rows: bool = False
 
     @classmethod
     def extend(cls, base: TtPrefillRuntimeConfig, **loop_fields) -> "TtGlm54RuntimeConfig":
-        """``base``'s fields plus the loop fields."""
+        """``base``'s fields plus GLM-5.4's own."""
         return cls(**{f.name: getattr(base, f.name) for f in fields(base)}, **loop_fields)
 
 
@@ -51,7 +55,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
     def __init__(
         self, mesh_device, hf_config, state_dict: dict, config: TtGlm54RuntimeConfig, media_embedding_reader=None
     ):
-        """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images."""
+        """media_embedding_reader: the first rank's EmbeddingReader (or, with mtp_media_rows, the last rank's), or None
+        when this rank splices no images."""
+        if config.mtp_media_rows and (not config.mtp_levels or config.use_trace):
+            raise ValueError("mtp_media_rows splices the MTP layer's input on an eager runtime with MTP only")
         # The loop handoff, built at compile(): the stage's handoff shape and cache layers, the sending stage's
         # persistent buffers (traced), the receiving stage's persistent inbound buffers.
         self._loop_handoff = None
@@ -60,6 +67,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_handoff_in = None
         super().__init__(mesh_device, hf_config, state_dict, config)
         self.media_embedding_reader = self.model.media_embedding_reader = media_embedding_reader
+        self.model.mtp_media_rows = config.mtp_media_rows and config.is_last_rank
 
     def _mtp_config_and_cache(self, k: int):
         if getattr(self.hf_config, "model_type", None) != "glm_loop_text":
@@ -162,15 +170,17 @@ class TtGlm54Runtime(TtPrefillRuntime):
         """Compile the splice for one chunk, on zero rows (its shapes are fixed by the chunk, not by the refs): serving
         then compiles nothing for media, and the store need not be reachable yet."""
         cfg = self.config
-        if self.media_embedding_reader is None or not cfg.is_first_rank or cfg.use_trace:
+        if self.media_embedding_reader is None or cfg.use_trace:
             return
         n = cfg.chunk_size // cfg.sp_factor
         self.model.warm_media([MediaRef(0, 0, n, stub_media_key(n, 0))], cfg.chunk_size)
 
-    def _check_media_refs(self) -> None:
-        """Refuse media refs this runtime cannot splice, before any device work."""
+    def _check_media_refs(self, mtp: bool = False) -> None:
+        """Refuse media refs (``mtp``: MTP media refs) this runtime cannot splice, before any device work."""
         cfg = self.config
-        if not cfg.is_first_rank:
+        if mtp and (cfg.is_first_rank or not (cfg.is_last_rank and cfg.mtp_media_rows)):
+            raise ValueError("mtp_media_refs go to a pipeline's last rank with mtp_media_rows only")
+        if not mtp and not cfg.is_first_rank:
             raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
         if self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
@@ -252,6 +262,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         *args,
         loop_handoff=None,
         media_refs=(),
+        mtp_media_refs=(),
         **kwargs,
     ):
         """``TtPrefillRuntime.prefill_chunk``, plus the loop handoff.
@@ -263,14 +274,17 @@ class TtGlm54Runtime(TtPrefillRuntime):
 
         media_refs: the chunk's MediaRefs (first rank), spliced over its token embeddings (TtGlm54Transformer.forward).
 
+        mtp_media_refs: with mtp_media_rows, the chunk's MediaRefs on a pipeline's last rank, spliced into the MTP
+            layer's input only.
+
         Returns the shared runtime's result; a stage sending the loop handoff (G1) appends its segments.
         """
         assert (loop_handoff is not None) == self.receives_loop_handoff, (
             f"loop_handoff must be passed exactly when this stage runs the loop only in passes >= 2 "
             f"(receives_loop_handoff={self.receives_loop_handoff})"
         )
-        if media_refs:
-            self._check_media_refs()
+        if media_refs or mtp_media_refs:
+            self._check_media_refs(mtp=bool(mtp_media_refs))
         if self.config.use_trace:
             if loop_handoff is not None:
                 if self._extras_are_caller_filled:
@@ -299,7 +313,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             for src, dst in zip(loop_handoff[1:], self.model.loop_index_sets):
                 ttnn.copy(src, dst)
 
-        self.model.media_refs_hook = tuple(media_refs) or None
+        self.model.media_refs_hook = tuple(media_refs or mtp_media_refs) or None
         try:
             out = super().prefill_chunk(input_tensor, kv_caches, slot_id, actual_start, actual_end, *args, **kwargs)
         finally:
