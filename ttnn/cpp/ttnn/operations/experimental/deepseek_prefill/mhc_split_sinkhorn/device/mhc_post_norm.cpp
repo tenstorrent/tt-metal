@@ -24,7 +24,7 @@ struct MhcPostNormInputs {
     const Tensor& streams;
     const Tensor& h;
     const Tensor& post;
-    const Tensor& comb;
+    const std::optional<Tensor>& comb;
     const Tensor& next_pre;
     const Tensor& fn_t;
     const Tensor& norm_weight;
@@ -78,9 +78,11 @@ struct MhcPostNormDeviceOperation {
                     w);
             };
         check(x, "streams", rows, 4 * width);
-        check(in.h, "h", rows, width, DataType::BFLOAT16);
+        check(in.h, "h", rows, in.comb ? width : 5 * width, DataType::BFLOAT16);
         check(in.post, "post", rows, 4);
-        check(in.comb, "comb", rows, 16);
+        if (in.comb) {
+            check(*in.comb, "comb", rows, 16);
+        }
         check(in.next_pre, "next_pre", rows, 4);
         check(in.fn_t, "fn_t", 4 * width, 24);
         check(in.norm_weight, "norm_weight", 1, width, DataType::BFLOAT16);
@@ -94,7 +96,9 @@ struct MhcPostNormDeviceOperation {
             "mhc_post_norm requires allocated rank-four device streams");
         return {
             in.streams.tensor_spec(),
-            in.h.tensor_spec(),
+            TensorSpec(
+                Shape({1, 1, in.streams.logical_shape()[2], in.streams.logical_shape()[3] / 4}),
+                TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG)),
             TensorSpec(
                 Shape({1, 1, in.streams.logical_shape()[2], 24}),
                 TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG))};
@@ -118,7 +122,8 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     auto* device = in.streams.device();
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t rows = in.h.logical_shape()[2] / 32;
-    const uint32_t cols = in.h.logical_shape()[3] / 32;
+    const uint32_t cols = in.streams.logical_shape()[3] / (n * 32);
+    const bool engram = !in.comb;
     const uint32_t blocks = (cols + block_width - 1) / block_width;
     TT_FATAL(rows * blocks <= grid.x * grid.y, "mhc_post_norm needs one worker per 32 x 256 block");
     const auto cores = num_cores_to_corerangeset(rows * blocks, grid, true);
@@ -134,8 +139,8 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     };
     cb(streams, n * block_width);
     cb(sublayer, block_width, tt::DataFormat::Float16_b);
-    cb(raw, 3);
-    cb(coefficients, 2 * cf);
+    cb(raw, engram ? 2 : 3);
+    cb(coefficients, engram ? 1 : 2 * cf);
     cb(pre, 1);
     cb(weight, n * block_width);
     cb(gamma_raw, 1);
@@ -161,6 +166,7 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
         kd->core_ranges = cores;
         kd->compile_time_args = {cols, blocks};
     }
+    reader.named_compile_time_args = compute.named_compile_time_args = {{"engram", engram}};
     reader.kernel_source = dir + "dataflow/reader_mhc_post_norm.cpp";
     reader.config = ReaderConfigDescriptor{};
     writer.kernel_source = dir + "dataflow/writer_mhc_post_norm.cpp";
@@ -193,18 +199,17 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
         for (uint32_t b = 0; b < blocks; ++b) {
             const auto& core = workers[row * blocks + b];
             const uint32_t count = std::min(block_width, cols - b * block_width);
-            reader.emplace_runtime_args(
-                core,
-                {in.streams.mesh_tensor(),
-                 in.h.mesh_tensor(),
-                 in.post.mesh_tensor(),
-                 in.comb.mesh_tensor(),
-                 in.next_pre.mesh_tensor(),
-                 in.fn_t.mesh_tensor(),
-                 in.norm_weight.mesh_tensor(),
-                 row,
-                 b,
-                 count});
+            KernelDescriptor::RTArgList inputs;
+            for (const auto* tensor : {&in.streams, &in.h, &in.post, &in.next_pre, &in.fn_t, &in.norm_weight}) {
+                inputs.push_back(tensor->mesh_tensor());
+            }
+            inputs.push_back(row);
+            inputs.push_back(b);
+            inputs.push_back(count);
+            if (in.comb) {
+                inputs.push_back(in.comb->mesh_tensor());
+            }
+            reader.emplace_runtime_args(core, inputs);
             KernelDescriptor::RTArgList args;
             for (const auto& output : outputs) {
                 args.push_back(output.mesh_tensor());
@@ -234,7 +239,7 @@ std::array<Tensor, 3> mhc_post_norm(
     const Tensor& streams,
     const Tensor& h,
     const Tensor& post,
-    const Tensor& comb,
+    const std::optional<Tensor>& comb,
     const Tensor& next_pre,
     const Tensor& fn_t,
     const Tensor& norm_weight,

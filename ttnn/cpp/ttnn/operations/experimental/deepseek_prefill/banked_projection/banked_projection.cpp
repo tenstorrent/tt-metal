@@ -18,7 +18,7 @@ using namespace tt::tt_metal;
 using ::banked_projection::Plan;
 
 struct ProjectionParams {
-    bool query;
+    uint32_t kt;
     DataType dtype;
 };
 struct ProjectionInputs {
@@ -39,7 +39,7 @@ struct BankedProjectionDeviceOperation {
 
     static void validate_on_program_cache_miss(const ProjectionParams& attrs, const ProjectionInputs& in) {
         using namespace ::banked_projection;
-        const Plan p{attrs.query};
+        const Plan p{attrs.kt};
         const auto& x = in.x;
         const auto& w = in.w;
         for (const auto* t : {&x, &w}) {
@@ -59,13 +59,13 @@ struct BankedProjectionDeviceOperation {
                 device->dram_grid_size().x == banks,
             "banked_projection requires 8-bank Blackhole with 11x10 workers");
         TT_FATAL(
-            attrs.dtype == DataType::BFLOAT16 || (!p.query && attrs.dtype == DataType::BFLOAT8_B),
-            "banked_projection output must be BF16 (WQ-B) or BF16/BFP8_B (WO-A)");
+            attrs.dtype == DataType::BFLOAT16 || (!p.dense && attrs.dtype == DataType::BFLOAT8_B),
+            "banked_projection output must be BF16 (WQ-B and Engram) or BF16/BFP8_B (WO-A)");
         TT_FATAL(
             (x.dtype() == DataType::BFLOAT16 || x.dtype() == DataType::BFLOAT8_B) &&
-                x.logical_shape() == Shape({1, p.query ? 1u : banks, mt * 32, p.kt * 32}) &&
-                x.memory_config() == (p.query ? ttnn::DRAM_MEMORY_CONFIG : ttnn::L1_MEMORY_CONFIG),
-            "banked_projection expects BF16/BFP8_B [1,1,160,1280] DRAM or [1,8,160,4096] L1");
+                x.logical_shape() == Shape({1, p.dense ? 1u : banks, mt * 32, p.kt * 32}) &&
+                x.memory_config() == (p.dense ? ttnn::DRAM_MEMORY_CONFIG : ttnn::L1_MEMORY_CONFIG),
+            "banked_projection expects BF16/BFP8_B [1,1,160,1280 or 6144] DRAM or [1,8,160,4096] L1");
         const uint32_t rows = p.kt * p.columns * 32;
         const CoreRangeSet dram({CoreRange({0, 0}, {banks - 1, 0})});
         const MemoryConfig expected(
@@ -81,7 +81,7 @@ struct BankedProjectionDeviceOperation {
 
     static TensorSpec compute_output_specs(const ProjectionParams& attrs, const ProjectionInputs& in) {
         return TensorSpec(
-            Shape({1, 1, 160, attrs.query ? 32768u : 8192u}),
+            Shape({1, 1, 160, Plan{attrs.kt}.columns * ::banked_projection::banks * 32}),
             TensorLayout(attrs.dtype, PageConfig(Layout::TILE), in.x.memory_config()));
     }
 
@@ -91,18 +91,18 @@ struct BankedProjectionDeviceOperation {
 };
 
 // Each bank broadcasts its input from the top left of a worker rectangle.
-// Assign disjoint rows nearest the banks' preferred NoC 0 workers. WQ-B
-// spans the grid. The smaller WO-A rectangles fit on either side.
+// Assign disjoint rows nearest the banks' preferred NoC 0 workers. WQ-B and Engram
+// span the grid. The smaller WO-A rectangles fit on either side.
 static std::vector<CoreRange> projection_rectangles(const Plan& p, const std::vector<CoreCoord>& anchors) {
     using namespace ::banked_projection;
     TT_FATAL(anchors.size() == banks, "banked_projection requires one anchor per bank");
-    const uint32_t height = p.query ? 1 : 2;
+    const uint32_t height = p.dense ? 1 : 2;
     const uint32_t width = p.lanes / height;
     std::vector<CoreRange> regions(banks, CoreRange({0, 0}));
-    for (uint32_t side = 0; side < (p.query ? 1u : 2u); ++side) {
+    for (uint32_t side = 0; side < (p.dense ? 1u : 2u); ++side) {
         std::vector<uint32_t> ids;
         for (uint32_t b = 0; b < banks; ++b) {
-            if (p.query || (anchors[b].x >= 6) == side) {
+            if (p.dense || (anchors[b].x >= 6) == side) {
                 ids.push_back(b);
             }
         }
@@ -140,7 +140,7 @@ static std::vector<CoreRange> projection_rectangles(const Plan& p, const std::ve
 ProgramDescriptor ProjectionFactory::create_descriptor(
     const ProjectionParams& attrs, const ProjectionInputs& in, Tensor& out, const std::optional<MeshCoordinate>&) {
     using namespace ::banked_projection;
-    const Plan p{attrs.query};
+    const Plan p{attrs.kt};
     auto* device = in.x.device();
     const auto regions =
         projection_rectangles(p, device->get_optimal_dram_bank_to_logical_worker_assignment(NOC::NOC_0));
@@ -170,7 +170,7 @@ ProgramDescriptor ProjectionFactory::create_descriptor(
     for (auto* kd : {&reader, &writer, &compute}) {
         kd->source_type = KernelDescriptor::SourceType::FILE_PATH;
         kd->core_ranges = cores;
-        kd->compile_time_args = {p.query};
+        kd->compile_time_args = {p.kt};
     }
     reader.kernel_source = dir + "reader.cpp";
     reader.config = ReaderConfigDescriptor{};
@@ -186,7 +186,7 @@ ProgramDescriptor ProjectionFactory::create_descriptor(
     compute.config = ComputeConfigDescriptor{
         .math_fidelity = MathFidelity::HiFi2,
         .fp32_dest_acc_en = true,
-        .dst_full_sync_en = p.query,
+        .dst_full_sync_en = p.dense,
         .unpack_to_dest_mode = std::move(modes),
         .math_approx_mode = false};
 
@@ -215,7 +215,8 @@ ProgramDescriptor ProjectionFactory::create_descriptor(
 namespace ttnn::operations::experimental::deepseek_prefill::banked_projection {
 Tensor banked_projection(const Tensor& x, const Tensor& weight, tt::tt_metal::DataType dtype) {
     using Op = ttnn::experimental::prim::BankedProjectionDeviceOperation;
-    return device_operation::launch<Op>(
-        Op::operation_attributes_t{x.logical_shape() == Shape({1, 1, 160, 1280}), dtype}, Op::tensor_args_t{x, weight});
+    const auto& shape = x.logical_shape();
+    const uint32_t kt = shape == Shape({1, 1, 160, 6144}) ? 192u : (shape == Shape({1, 1, 160, 1280}) ? 40u : 128u);
+    return device_operation::launch<Op>(Op::operation_attributes_t{kt, dtype}, Op::tensor_args_t{x, weight});
 }
 }  // namespace ttnn::operations::experimental::deepseek_prefill::banked_projection

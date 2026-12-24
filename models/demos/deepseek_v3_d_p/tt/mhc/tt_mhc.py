@@ -22,7 +22,7 @@ stage tensor costs 8x its logical size (587 MB against 73.4 MB at T=640, C=7168,
 single stream handed to F pads 1 -> 32 for 32x. These stages are bandwidth-bound, so that
 padding is the cost. In the generic forward, F is a callable [1,1,T,C] -> [1,1,T,C] with
 its own pre-norm. Flash supplies already normalized rows to each sublayer via post_norm
-or a separate normalization at stage entry and after Engram.
+or engram_norm, with separate normalization only at stage entry.
 """
 
 from __future__ import annotations
@@ -321,6 +321,18 @@ class TtMHCWrap(LightweightModule):
         pre, post, comb = coefficients
         return ttnn.experimental.deepseek_prefill.mhc_post_norm(
             streams, h, post, comb, pre, self.fn_T, norm_weight, self.norm_eps
+        )
+
+    def engram_norm(self, streams, projected, gates, pre, norm_weight):
+        """Add each gate times the shared value, then consume the incoming pre.
+
+        The first four groups of projected are keys. Only the last group is
+        added. As with post_norm, this wrapper supplies the next projection.
+        """
+        if self.tp_factor != 1 or self.n != 4:
+            raise ValueError("Flash engram_norm requires four full local streams")
+        return ttnn.experimental.deepseek_prefill.mhc_post_norm(
+            streams, projected, gates, None, pre, self.fn_T, norm_weight, self.norm_eps
         )
 
     def split_sinkhorn(self, mixes):

@@ -84,7 +84,7 @@ def test_query_head_order_and_rotation(device):
     assert torch.equal(ttnn.to_torch(weights), -scores.T.reshape(1, 1, 64, 32) / 64)
 
 
-@pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024)])
+@pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024), (1, 6144, 25600)])
 def test_banked_projection(device, groups, k, n, expect_error):
     """Read every output column and every K tile through the actual bank and group layout."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import upload_banked_projection
@@ -96,7 +96,13 @@ def test_banked_projection(device, groups, k, n, expect_error):
     # Integers of this size are exact even when a face row shares one exponent.
     rng = torch.Generator().manual_seed(17)
     w = torch.randint(-16, 16, (groups, n, k), dtype=torch.int8, generator=rng)
-    expected = w[:, :, pick].permute(2, 0, 1).reshape(1, 1, 160, groups * n).float()
+    selected = w[:, :, pick]
+    if k // 32 > 160:
+        # Engram has 192 K tiles. Select one extra tile in each of the first 32 rows.
+        tail = torch.arange(160, k // 32) * 32
+        x[:, :, rows[: len(tail)], tail] = 1
+        selected[:, :, : len(tail)] += w[:, :, tail]
+    expected = selected.permute(2, 0, 1).reshape(1, 1, 160, groups * n).float()
     weight = upload_banked_projection(device, w[0] if groups == 1 else w[None])
     memory = ttnn.DRAM_MEMORY_CONFIG if groups == 1 else ttnn.L1_MEMORY_CONFIG
     for dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
@@ -384,22 +390,22 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
         gather.release()
 
 
-@pytest.fixture(params=["wq_b", "wo_a"])
+@pytest.fixture(params=["wq_b", "wo_a", "engram"])
 def banked_inputs(device, request):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import upload_banked_projection
 
-    query = request.param == "wq_b"
-    groups, k, n = (1, 1280, 32768) if query else (8, 4096, 1024)
+    groups, k, n = {"wq_b": (1, 1280, 32768), "wo_a": (8, 4096, 1024), "engram": (1, 6144, 25600)}[request.param]
+    dense = groups == 1
     rng = torch.Generator().manual_seed(41)
     w = torch.randint(-16, 16, (groups, n, k), dtype=torch.int8, generator=rng)
-    weight = upload_banked_projection(device, w[0] if query else w[None])
-    dtype = ttnn.bfloat16 if query else ttnn.bfloat8_b
+    weight = upload_banked_projection(device, w[0] if dense else w[None])
+    dtype = ttnn.bfloat16 if dense else ttnn.bfloat8_b
     activation = ttnn.from_torch(
         torch.randn(1, groups, 160, k, generator=rng),
         layout=ttnn.TILE_LAYOUT,
-        dtype=dtype,
+        dtype=ttnn.bfloat16 if request.param == "wq_b" else ttnn.bfloat8_b,
         device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG if query else ttnn.L1_MEMORY_CONFIG,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG if dense else ttnn.L1_MEMORY_CONFIG,
     )
 
     def project():
@@ -433,7 +439,8 @@ def banked_resource_floors(tokens, groups, k, n, grid):
     active = min(banks * lanes, grid.x * grid.y)
     traffic = groups * k * n // 1024 * 1088
     if query:
-        traffic += 2 * tokens * (banks * k + n)
+        activation_bytes = tokens * k // 1024 * (1088 if k == 6144 else 2048)
+        traffic += banks * activation_bytes + 2 * tokens * n
     # Blackhole HiFi2 peak 2,048 FLOPs per cycle per worker; nominal 1.35 GHz.
     return {"DRAM": traffic / 512, "matrix": 2 * tokens * groups * k * n / (active * 2048 * 1.35)}
 
@@ -463,5 +470,5 @@ def test_banked_projection_performance(device, banked_inputs):
         f"full-overlap limit {max(bounds, key=bounds.get)}, utilization { {k: round(v/measured, 3) for k,v in bounds.items()} }"
     )
     # BH Galaxy Rev B at 1.35 GHz, median of ten device launches after warmup.
-    target_ns = 162_653 if groups == 1 else 102_011
+    target_ns = {1280: 162_653, 4096: 102_011, 6144: 488_289}[k]
     assert 0.90 * target_ns <= measured <= 1.10 * target_ns, (measured, target_ns)
