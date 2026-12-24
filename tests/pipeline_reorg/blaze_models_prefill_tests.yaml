@@ -1129,6 +1129,34 @@
   budget_type: demo
   sp_config: sc1
 
+# GLM-5.4's vision tower is GLM-5.3-Flash's with a 6144 output and no SwiGLU clamp (models/demos/glm53_flash).
+# Per block, the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) and the traced tower vs HF fp32, with each
+# checkpoint's real vision weights. The GLM-5.4 cases skip without its checkpoint, so the job checks for it first.
+# 17 items in 4.5 min on one BH Galaxy, cold JIT, with the pip install.
+- name: "(GLM-5.4-744B, GLM-5.3-Flash-321B) vision tower accuracy, real weights"
+  cmd: |
+    timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -e
+      export OMP_NUM_THREADS=$(nproc)
+      export HF_HUB_CACHE=/mnt/models/huggingface/hub
+      export GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
+      test -f "$GLM54_HF_MODEL/config.json" || { echo "::error::no GLM-5.4 checkpoint at $GLM54_HF_MODEL"; exit 1; }
+      uv pip install -r models/demos/glm53_flash/requirements.txt
+      python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -vvv --tb=short
+    '
+  test_type: glm54_vision_tower
+  test_tags: [glm_5_4, accuracy]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 15
+      tier: 2
+      release_ready: false
+  owner_id: U08C3TY65FC # Pavlo Hilei
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
 # ===== MiniMax-M3-428B =================================================================================
 
 # MiniMax-M3 full-model real-weights prefill + per-layer KV PCC (standalone harness, not pytest).
