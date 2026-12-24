@@ -59,7 +59,7 @@ hw_format_t host_data_format_to_hw(DataFormat f) {
         case DataFormat::Bfp2:
         case DataFormat::Bfp2_b:
             TT_THROW(
-                "Quasar does not support Bfp data format {}. Use the MX equivalent (MxInt8, MxInt4 or MxInt2) instead.",
+                "Quasar does not support Bfp data format {}. Re-encode the data in a format the op supports on Quasar.",
                 f);
         default: return static_cast<hw_format_t>(f);
     }
