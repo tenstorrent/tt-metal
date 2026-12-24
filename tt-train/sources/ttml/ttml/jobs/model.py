@@ -237,7 +237,11 @@ class HfModelProvider:
     def build(self) -> BuiltModel:
         from ttml.models import from_hf
 
-        built = from_hf(self.spec, fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None)
+        built = from_hf(
+            self.spec,
+            fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None,
+            fsdp_lazy_init=self.mesh.lazy_parameter_init,
+        )
         return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
 
 
