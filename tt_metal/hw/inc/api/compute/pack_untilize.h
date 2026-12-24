@@ -34,7 +34,8 @@ ALWI void pack_untilize_dest_init_impl(
     uint32_t ocb,
     uint32_t call_line = __builtin_LINE(),
     [[maybe_unused]] uint32_t icb = 0,
-    [[maybe_unused]] bool check_unpack_to_dest = false) {
+    [[maybe_unused]] bool check_unpack_to_dest = false,
+    [[maybe_unused]] uint32_t block_rt_dim_mop = 1) {
     state_configure<Operand::PACK>(ocb, call_line);
 #ifndef ARCH_QUASAR
 #ifdef ARCH_BLACKHOLE
@@ -82,12 +83,12 @@ ALWI void pack_untilize_dest_init_impl(
     static_assert(!narrow_row || row_num_datums == FACE_C_DIM, "Quasar narrow_row needs row_num_datums == FACE_C_DIM");
     static_assert(narrow_row || row_num_datums == TILE_C_DIM, "non-default row_num_datums needs narrow_row");
     static_assert(dense == false, "non-default dense not supported on Quasar");
-    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim, narrow_row, row_num_datums>(ocb)));
+    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim, narrow_row, row_num_datums>(ocb, block_rt_dim_mop)));
 #endif
 }
 
 template <uint32_t block_ct_dim, uint32_t full_ct_dim, bool configure_remap, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
+ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line = __builtin_LINE(), uint32_t block_rt_dim_mop = 1) {
     state_configure<Operand::SRCA, Operand::PACK>(icb, ocb, call_line);
 #ifndef ARCH_QUASAR
     UNPACK((
@@ -107,7 +108,7 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
-          UnpackToDestEn>(icb)));
+          UnpackToDestEn>(icb, block_ct_dim * block_rt_dim_mop)));
 #endif
     pack_untilize_dest_init_impl<
         block_ct_dim,
@@ -116,19 +117,30 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
         TILE_C_DIM,
         false /*dense*/,
         configure_remap,
-        is_fp32_dest_acc_en>(ocb, call_line, icb, true /*check_unpack_to_dest*/);
+        is_fp32_dest_acc_en>(ocb, call_line, icb, true /*check_unpack_to_dest*/, block_rt_dim_mop);
 }
 
 // pack_untilize_block reading its block_ct_dim input tiles from icb at input_tile_index onwards, so a caller
 // that holds a whole row in icb can untilize it block by block without popping between blocks.
 template <uint32_t block_ct_dim, uint32_t full_ct_dim, bool is_fp32_dest_acc_en>
 ALWI void pack_untilize_block_impl(
-    uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index, uint32_t input_tile_index) {
-    for (uint32_t r = 0; r < block_rt_dim; ++r) {
+    uint32_t icb,
+    uint32_t block_rt_dim,
+    uint32_t ocb,
+    uint32_t block_c_index,
+    uint32_t input_tile_index,
+    [[maybe_unused]] uint32_t block_rt_dim_mop = 1) {
+#ifdef ARCH_QUASAR
+    const uint32_t section_rows =
+        (block_rt_dim_mop > 1 && (block_rt_dim % block_rt_dim_mop) == 0) ? block_rt_dim_mop : 1;
+#else
+    constexpr uint32_t section_rows = 1;
+#endif
+    for (uint32_t r = 0; r < block_rt_dim; r += section_rows) {
         MATH((llk_math_wait_for_dest_available()));
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-        for (uint32_t c = 0; c < block_ct_dim; ++c) {
 #ifndef ARCH_QUASAR
+        for (uint32_t c = 0; c < block_ct_dim; ++c) {
             UNPACK((llk_unpack_A<
                     BroadcastType::NONE,
                     false /*acc_to_dest*/,
@@ -139,19 +151,19 @@ ALWI void pack_untilize_block_impl(
                   is_fp32_dest_acc_en,
                   BroadcastType::NONE,
                   UnpackToDestEn>(c, icb)));
-#else
-            UNPACK((llk_unpack_A<
-                    BroadcastType::NONE,
-                    false /*acc_to_dest*/,
-                    EltwiseBinaryReuseDestType::NONE,
-                    UnpackToDestEn>(icb, input_tile_index + c, c /*dst_tile_index*/)));
-            MATH((llk_math_eltwise_unary_datacopy<
-                  DataCopyType::A2D,
-                  is_fp32_dest_acc_en,
-                  BroadcastType::NONE,
-                  UnpackToDestEn>(c, icb)));
-#endif
         }
+#else
+        UNPACK((llk_unpack_A_block<
+                BroadcastType::NONE,
+                false /*acc_to_dest*/,
+                EltwiseBinaryReuseDestType::NONE,
+                UnpackToDestEn>(icb, input_tile_index, block_ct_dim * section_rows, 0 /*start_dst_tile_index*/)));
+        MATH((llk_math_eltwise_unary_datacopy_block_mop<
+              DataCopyType::A2D,
+              is_fp32_dest_acc_en,
+              BroadcastType::NONE,
+              UnpackToDestEn>(0 /*start_dst_index*/, block_ct_dim * section_rows, icb)));
+#endif
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
         PACK((llk_packer_wait_for_math_done()));
@@ -182,6 +194,9 @@ ALWI void pack_untilize_block_impl(
                 false /*dense*/,
                 false /*unpack_to_dest*/>(1 /*num_blocks*/, ocb, block_c_index);
         }()));
+#elif defined(ARCH_QUASAR)
+        PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(
+            section_rows, ocb, block_c_index, 0 /*tile_dst_rt_offset*/, section_rows)));
 #else
         PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
 #endif
