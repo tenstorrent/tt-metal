@@ -542,6 +542,21 @@ def test_report_names_ops_only_for_chips_the_soak_flagged(tt):
     assert line.startswith("ND localize: observed tensors differ on chips [1], whose outputs the soak found identical")
 
 
+def test_report_says_when_no_observed_tensor_differed_on_a_flagged_chip(tt):
+    """The soak can fail on a chip whose observed tensors all match (an unobserved op went wrong): the report says so,
+    with how much was observed, instead of printing nothing."""
+    (line,) = _soak(tt, 4, mode="hash").report(chips={1})
+    assert line.startswith("ND localize: no observed tensor differed (") and line.endswith(" observed)")
+    assert _soak(tt, 4, mode="hash").report(chips=set()) == []  # the soak passed: nothing to say
+
+
+def test_report_names_flagged_chips_where_no_observed_tensor_differed(tt):
+    tt.faults[("linear64", 2)] = (1, 40, 5)  # chip 1 only
+    lines = _soak(tt, 4, mode="hash").report(chips={0, 1})
+    assert any(l.startswith("ND localize chip 1") for l in lines)
+    assert any(l.startswith("ND localize: no observed tensor differed on chips [0] (") for l in lines)
+
+
 def test_a_forward_that_raises_stops_localization_without_hiding_the_error(tt, expect_error):
     mesh = SimpleNamespace(get_device_ids=lambda: [10, 11])
     loc = nl.Localizer(mesh, mode="hash")

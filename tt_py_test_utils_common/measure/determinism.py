@@ -107,6 +107,27 @@ def _start_localizer(make_localizer):
         return None
 
 
+def _report_and_close(localizer, eager_marker):
+    """The localizer's report, naming ops only for the chips whose eager runs the soak found differing, then its
+    buffers freed. Diagnostics: logs instead of raising."""
+    try:
+        chips = set(marker_chips(eager_marker)) if eager_marker is not None else set()
+        located = localizer.report(chips=chips)
+    except Exception as e:
+        located = [f"ND localize failed: {e!r}"]
+    for line in located:
+        logger.warning(line)
+    _close(localizer)
+    return located
+
+
+def _close(localizer):
+    try:  # a failed cleanup must not replace the verdict or skip the soak's own frees
+        localizer.close()
+    except Exception as e:
+        logger.warning(f"ND localize close failed: {e!r}")
+
+
 def check_determinism(mesh_device, step, traced, runs=RUNS, make_localizer=None):
     """`runs` eager calls back to back (a soak raises it; the marker folds as it goes, so memory does not grow), RUNS
     replays of `traced()` (a fresh TracedStep over the same step) each copied into a buffer allocated before the
@@ -118,7 +139,9 @@ def check_determinism(mesh_device, step, traced, runs=RUNS, make_localizer=None)
     one, also observe the matmul-family ops of the eager runs and add, per chip that went wrong, the first op whose
     output differed and its cores to the failure text. By default (ND_LOCALIZE_MODE=hash) it hashes each such op's
     tensors tile by tile right after the op, about 2.5% of an MLA forward, and compares the hashes with run 0's after
-    each run; ND_LOCALIZE_MODE=compare keeps the tensors themselves for an element-level compare."""
+    each run; ND_LOCALIZE_MODE=compare keeps the tensors themselves for an element-level compare. The report is made and
+    the localizer's buffers freed right after the eager runs (one readback of their marker), so the trace capture and
+    replays see DRAM as the plain soak leaves it."""
     if runs < 2:
         raise ValueError(f"runs must be at least 2 (the first is the reference), got {runs}")
     localizer = _start_localizer(make_localizer) if make_localizer else None
@@ -136,6 +159,10 @@ def check_determinism(mesh_device, step, traced, runs=RUNS, make_localizer=None)
             markers["eager runs"] = fold_mismatches(markers.get("eager runs"), reference, out)
             free(last)  # safe: later work reusing it runs after the queued compare (one CQ)
             last = out
+        located = []
+        if localizer is not None:
+            located = _report_and_close(localizer, markers.get("eager runs"))
+            localizer = None
         copies = [[ttnn.clone(x) for x in reference] for _ in range(RUNS)]  # before the capture
         with traced() as t:
             t.capture()
@@ -147,15 +174,6 @@ def check_determinism(mesh_device, step, traced, runs=RUNS, make_localizer=None)
             markers["replays"] = fold_mismatches(markers.get("replays"), copies[0], copy)
         markers["traced vs eager"] = fold_mismatches(None, reference, copies[0])
         failed = {name: chips for name, marker in markers.items() if (chips := marker_chips(marker))}
-        located = []
-        if localizer is not None:
-            try:  # diagnostics: never replace the verdict
-                # name ops only for chips whose eager runs the soak itself found differing
-                located = localizer.report(chips=set(failed.get("eager runs", [])))
-            except Exception as e:
-                located = [f"ND localize failed: {e!r}"]
-            for line in located:
-                logger.warning(line)
         if not failed:
             return None
         try:  # a diagnostics error must not replace the failure itself
@@ -175,9 +193,6 @@ def check_determinism(mesh_device, step, traced, runs=RUNS, make_localizer=None)
         )
     finally:
         drain(mesh_device)
-        if localizer is not None:
-            try:  # diagnostics: a failed cleanup must not replace the verdict or skip the frees below
-                localizer.close()
-            except Exception as e:
-                logger.warning(f"ND localize close failed: {e!r}")
+        if localizer is not None:  # the eager runs raised before the report
+            _close(localizer)
         free([reference, last, copies, list(markers.values())])

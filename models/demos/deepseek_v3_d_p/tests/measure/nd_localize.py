@@ -56,7 +56,9 @@ from loguru import logger
 
 import ttnn
 
-# (module path under ttnn, attribute, kind). Matmul-family only: their layouts say which core wrote what.
+# (module path under ttnn, attribute, kind). Matmul-family only: their layouts say which core wrote what. Only the ops
+# the MLA soak calls: other fused CCL matmuls (all_gather_minimal_matmul_async, matmul_reduce_scatter_prefill_split) are
+# not observed yet, so a fault in one shows as the next observed op's input differing.
 OBSERVED = (
     ("", "linear", "matmul"),
     ("", "matmul", "matmul"),
@@ -163,6 +165,7 @@ class Call:
     copies: set = field(default_factory=set)  # (role, j) whose tensor is our DRAM copy of an L1 tensor (ours to free)
     hashes: dict = field(default_factory=dict)  # hash mode: (role, j) -> its per-tile hashes, taken right after the op
     program_config: object = None
+    cluster_axis: object = None  # collectives: the mesh axis they exchange data along (None: the whole mesh)
 
     def signature(self):
         return (self.name, tuple(sorted(self.shapes.items())))
@@ -308,7 +311,13 @@ class Localizer:
         found[("out", None)] = outputs
         for role, i, k in STATE.get(kind, ()):
             found[(role, None)] = flatten(_arg(args, kwargs, i, k))[:1]
-        call = Call(index=len(calls), name=name, kind=kind, program_config=kwargs.get("program_config"))
+        call = Call(
+            index=len(calls),
+            name=name,
+            kind=kind,
+            program_config=kwargs.get("program_config"),
+            cluster_axis=kwargs.get("cluster_axis") if kind in COLLECTIVE_KINDS else None,
+        )
         if self.mode == "hash":
             self._record_hashes(call, found)
             calls.append(call)
@@ -400,7 +409,7 @@ class Localizer:
                             self.ref_state[(call.index, role, j)] = _copy(t)
                         except Exception as e:  # this buffer only: the rest is still observed
                             why = f"cannot copy ({_first_line(e)})"
-                elif why is None and held.key(t) not in held.pending:
+                elif why is None and (role, j) not in call.copies and held.key(t) not in held.pending:
                     try:  # outlives run 0, so a later run may overwrite it: keep run 0's state
                         self.ref_outlived[(call.index, role, j)] = _copy(t)
                     except Exception:  # then the end-of-run copy below stands in, from the run after the reuse
@@ -497,9 +506,14 @@ class Localizer:
         if self.ref is None or self.runs < 2:
             return lines
         masks = {key: slot.mask for key, slot in self.slots.items() if slot.reason is None and slot.mask is not None}
-        markers = {key: ttnn.max(mask) for key, mask in masks.items()}
+        observed = f"{len(masks)}/{len(self.slots)} observed"
+        markers = {}
         try:
+            for key, mask in masks.items():
+                markers[key] = ttnn.max(mask)
             if not _any_set(markers.values()):  # one readback when nothing differed
+                if chips:  # the soak found these chips differing: say the localizer saw nothing, not stay silent
+                    lines.append(f"ND localize: no observed tensor differed ({observed})")
                 return lines
             flags = {key: [bool(v) for v in _per_chip(m)] for key, m in markers.items()}
         finally:
@@ -508,6 +522,8 @@ class Localizer:
         deltas = {k: _per_chip(self.slots[k].delta) for k in masks if self.slots[k].delta is not None}
         differing = sorted({c for v in flags.values() for c, bad in enumerate(v) if bad})
         named = [c for c in differing if chips is None or c in chips]
+        if chips and (quiet := sorted(set(chips) - set(differing))):
+            lines.append(f"ND localize: no observed tensor differed on chips {quiet} ({observed})")
         ids = _device_ids(self.mesh_device)
         for chip in named:
             lines.append(self._chip_report(chip, ids.get(chip), flags, deltas))
@@ -535,10 +551,20 @@ class Localizer:
         return [(role, j) for (c, role, j), v in flags.items() if c == call and role in roles and v[chip]]
 
     def _peers_with_bad_inputs(self, flags, chip, call):
-        """The other chips whose inputs to observed call `call` differ (without the communication group, every chip
-        counts as a possible peer)."""
+        """The chips that exchange data with `chip` in observed call `call` (along its cluster_axis: the same mesh
+        column for axis 0, the same row for axis 1; every chip when the axis or the mesh shape is unknown) and whose
+        inputs to it differ."""
         chips = len(next(iter(flags.values()), []))
-        return [c for c in range(chips) if c != chip and self._bad(flags, c, call, INPUT_ROLES)]
+        group = range(chips)
+        axis = self.ref[call].cluster_axis
+        try:
+            rows, cols = tuple(self.mesh_device.shape)
+        except Exception:
+            rows = cols = None
+        if axis in (0, 1) and rows is not None and rows * cols == chips:
+            row, col = divmod(chip, cols)
+            group = [r * cols + col for r in range(rows)] if axis == 0 else [row * cols + c for c in range(cols)]
+        return [c for c in group if c != chip and self._bad(flags, c, call, INPUT_ROLES)]
 
     def _unseen(self, call, roles, flags, chip):
         """Tensors of `call` with no say on `chip`: never compared, or not compared in some run and not found differing."""
@@ -574,16 +600,15 @@ class Localizer:
                     f"{_roles(in_bad)} already {'differs' if len(in_bad) == 1 else 'differ'}: an op that is not observed went "
                     f"wrong {after}{delta}"
                 )
-            role, j = out_bad[0]
-            mask = _chip_tensor(self.slots[(call.index, role, j)].mask, chip)
-            unit = "elements"
-            if self.mode == "hash":  # a tile mask: count tiles, attribute cores through the tiles' elements
-                unit = "tiles"
-                counts = f"{_roles(out_bad)}: {int(mask.count_nonzero())}/{mask.numel()} tiles differ"
-                if call.kind == "matmul" and role == "out":  # the only outputs with a core map: skip the big ones
-                    mask = _tile_mask_to_elements(mask, call.shapes[(role, j)])
-            else:
-                counts = f"{_roles(out_bad)}: {int(mask.count_nonzero())}/{mask.numel()} {unit} differ{delta}"
+            # one count per differing output (a tile mask in hash mode); cores are attributed for the first
+            unit = "tiles" if self.mode == "hash" else "elements"
+            out_masks = {key: _chip_tensor(self.slots[(call.index, *key)].mask, chip) for key in sorted(out_bad)}
+            counts = ", ".join(
+                f"{_roles([key])}: {int(m.count_nonzero())}/{m.numel()} {unit} differ" for key, m in out_masks.items()
+            ) + ("" if self.mode == "hash" else delta)
+            (role, j), mask = next(iter(out_masks.items()))
+            if self.mode == "hash" and call.kind == "matmul" and role == "out":  # attribute cores through elements
+                mask = _tile_mask_to_elements(mask, call.shapes[(role, j)])
             cores = attribute_cores(call, role, j, mask)
             if call.kind in COLLECTIVE_KINDS and (peers := self._peers_with_bad_inputs(flags, chip, call.index)):
                 return (

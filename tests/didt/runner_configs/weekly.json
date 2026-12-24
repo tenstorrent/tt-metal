@@ -233,7 +233,7 @@
       "timeout": 3600,
       "check": "mla_determinism",
       "fallbacks": [],
-      "note": "Kimi K2.7 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep. --mla-nd-localize adds to the test's failure text, per chip that went wrong, the first matmul-family op whose output differed and its cores (tests/measure/nd_localize.py; the runner does not parse it into status.json yet); it hashes those ops' tensors tile by tile right after each op (ttnn.experimental.tile_hash, about 2.5% of the forward) and compares the hashes with run 0's between runs. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that"
+      "note": "Kimi K3 MLA chunked prefill after a 200k prefix on all 32 chips, 2500 eager runs bit-identical; settings of the gwdt mla-soak step. Gate step: no sweep. --mla-nd-localize adds to the test's failure text, per chip that went wrong, the first matmul-family op whose output differed and its cores (tests/measure/nd_localize.py; the runner does not parse it into status.json yet); it hashes those ops' tensors tile by tile right after each op (ttnn.experimental.tile_hash, about 2.5% of the forward) and compares the hashes with run 0's between runs. 20 runs take 80 s on bh-glx-110-c10u14 (2026-12-03); 2500 at most about 28 min, so the timeout is twice that"
     }
   ]
 }
