@@ -56,6 +56,9 @@ FORCE_INLINE void send_gather_request(experimental::CB& cb, gather::Message mess
     dst->dst_l1 = message.dst_l1;
     dst->split = message.split;
     dst->scale_dst_l1 = message.scale_dst_l1;
+#ifdef SPARSE_SDPA_ROW_BFP4
+    dst->packed_chunk = message.packed_chunk;
+#endif
     cb.push_back(1);
 }
 
@@ -306,10 +309,12 @@ void kernel_main() {
     experimental::CB scale_bcast_cb(cb_k_scale_bcast);
     const auto q = TensorAccessor(q_args, q_addr);
     const auto kv = TensorAccessor(kv_args, kv_addr);
-    const auto history =
-        window_rows == 0
-            ? kv
-            : TensorAccessor(kv_args, get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::HISTORY_ADDRESS));
+    const auto history = window_rows == 0
+                             ? kv
+                             : TensorAccessor(
+                                   kv_args,
+                                   get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::HISTORY_ADDRESS),
+                                   packed_row_bytes);
     const auto idx = TensorAccessor(idx_args, idx_addr);
     // Reader-internal scratch for one token's index row (reserved once, reused).
     idx_cb.reserve_back(1);
@@ -360,6 +365,15 @@ void kernel_main() {
 
         // hand the active chunk count + valid-key count to compute (it can't issue DRAM reads to derive
         // them). nv lets compute place the boundary mask (which key tiles of the last chunk to -inf).
+#ifdef SPARSE_SDPA_ROW_BFP4
+        // Find the maximal history-only suffix without assuming a fixed window length
+        // or ordering, including split-K segments starting in the middle of history.
+        uint32_t prefix = nv;
+        while (prefix && idx_ptr[prefix - 1] >= window_rows) {
+            --prefix;
+        }
+        const uint32_t history_begin = (prefix + k_chunk - 1) / k_chunk;
+#endif
         ctrl_cb.reserve_back(1);
         {
             volatile tt_l1_ptr uint32_t* cp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctrl_cb.get_write_ptr());
@@ -367,6 +381,9 @@ void kernel_main() {
             cp[sparse_sdpa::control_message::VALID_KEYS] = nv;
             cp[sparse_sdpa::control_message::CHUNK_BASE] = c_lo;
             cp[sparse_sdpa::control_message::SEG_KIND] = kind;
+#ifdef SPARSE_SDPA_ROW_BFP4
+            cp[sparse_sdpa::control_message::HISTORY_BEGIN] = history_begin;
+#endif
         }
         ctrl_cb.push_back(1);
 
@@ -435,13 +452,23 @@ void kernel_main() {
                 // them on ITS NoC into the same reserved cb_k_rm L1 (shared on-core), then acks via cb_kack -- each
                 // link then carries half the gather traffic.
                 const uint32_t half = valid >> 1;
+#ifdef SPARSE_SDPA_ROW_BFP4
+                const bool packed = chunk >= history_begin;
+#else
+                constexpr bool packed = false;
+#endif
                 send_gather_request(
                     kreq_cb,
                     {.kind = chunk == seg_hi - 1 ? gather::LAST_K : gather::K,
                      .base = base,
                      .dst_l1 = k_write_ptr,
-                     .split = half});
+                     .split = half,
+                     .packed_chunk = packed});
                 // Reader gathers its half [half, valid) on its NoC (depth-4 trid ring, shared helper).
+#ifdef SPARSE_SDPA_ROW_BFP4
+                sparse_sdpa::bfp4::gather<staging, window_rows>(
+                    kv, history, stage, k_write_ptr, idx_ptr + base, half, valid, packed);
+#else
                 sparse_sdpa::gather_rows<
                     staging,
                     block_cyclic,
@@ -454,11 +481,24 @@ void kernel_main() {
                     0,
                     window_rows>(
                     noc, kv, history, stage, k_write_ptr, idx_ptr, base, half, valid, kv_batch_page_offset, 0);
+#endif
                 kack_cb.wait_front(1);  // writer's half landed in cb_k_rm L1
                 kack_cb.pop_front(1);
                 // Zero-fill the sentinel suffix: masked-key scores become a defined 0 (compute adds -inf).
                 if (valid < k_chunk) {
-                    noc.async_write_zeros(k_cb, (k_chunk - valid) * k_row_bytes, {.offset_bytes = valid * k_row_bytes});
+                    if (packed) {
+                        const uint32_t pad = ((k_write_ptr + 63) & ~63u) - k_write_ptr;
+                        using namespace bfp4_row;
+                        noc.async_write_zeros(
+                            k_cb, (k_chunk - valid) * EXP_BYTES, {.offset_bytes = pad + valid * EXP_BYTES});
+                        noc.async_write_zeros(
+                            k_cb,
+                            (k_chunk - valid) * DATA_BYTES,
+                            {.offset_bytes = pad + k_chunk * EXP_BYTES + valid * DATA_BYTES});
+                    } else {
+                        noc.async_write_zeros(
+                            k_cb, (k_chunk - valid) * k_row_bytes, {.offset_bytes = valid * k_row_bytes});
+                    }
                     noc.write_zeros_l1_barrier();
                 }
                 k_cb.push_back(k_chunk);

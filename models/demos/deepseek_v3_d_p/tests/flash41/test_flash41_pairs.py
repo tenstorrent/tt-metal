@@ -14,6 +14,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
+from tt_py_test_utils_common.flash_bfp4_reference import encode_rows
 
 
 def _pair_ends(mesh, width):
@@ -135,10 +136,11 @@ def _check_pair_history(mesh, cache, dispatch):
         run()
     # The eager reference also populates the device program cache. Warm it
     # before capturing so those persistent buffers cannot alias the trace.
-    expected = torch.zeros((2, 32 * cache.stride, 512), dtype=torch.bfloat16)
-    select_pairs(meta, reference_scores(expected[0, :0, :128]), ends, positions, cache.scratch.rank_length, control, 2)
+    expected = torch.zeros((2, 32 * cache.stride, 128), dtype=torch.bfloat16)
+    packed = torch.zeros((2, 32 * cache.stride, 320), dtype=torch.uint8)
+    select_pairs(meta, reference_scores(expected[0, :0]), ends, positions, cache.scratch.rank_length, control, 2)
     poison = ttnn.from_torch(
-        torch.full((1, 1, 32 * cache.stride, 512), -336, dtype=torch.bfloat16),
+        torch.full((1, 1, 32 * cache.stride, 320), 0xA5, dtype=torch.uint8),
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
     trace = cache.scratch.controller or SubDeviceTraceController(mesh)
@@ -165,12 +167,14 @@ def _check_pair_history(mesh, cache, dispatch):
             # Each chip's stride past the last requested slab must stay untouched.
             ttnn.copy_host_to_device_tensor(poison, cache.active_kv)
             trace.replay()
-            expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
-            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.active_keys, 128)):
+            expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n, :128]
+            packed[slot, start // 2 : start // 2 + n] = encode_rows(values[0, 0, :n])
+            for dst, active, target in ((cache.kv, cache.active_kv, packed), (cache.keys, cache.active_keys, expected)):
+                w = target.shape[-1]
                 shards = ttnn.get_device_tensors(ttnn.from_device(dst))
                 assert len(shards) == 32
                 for rank, shard in enumerate(shards):
-                    rows = expected[:, :, :w].reshape(2, -1, 32, 32, w)[:, :, rank]
+                    rows = target.reshape(2, -1, 32, 32, w)[:, :, rank]
                     assert torch.equal(ttnn.to_torch(shard).reshape_as(rows), rows)
                 for rank, replica in enumerate(ttnn.get_device_tensors(ttnn.from_device(active))):
                     got = ttnn.to_torch(replica).reshape(-1, w)
@@ -180,14 +184,14 @@ def _check_pair_history(mesh, cache, dispatch):
                     else:
                         got = got.reshape(32, -1, 32, w).transpose(0, 1).reshape(-1, w)
                         moved = max(1, (cap // 2 + 1023) // 1024) * 1024
-                        assert (got[moved:] == -336).all()
-                    assert torch.equal(got[: len(pairs)], expected[slot, pairs, :w])
+                        assert (got[moved:] == 0xA5).all()
+                    assert torch.equal(got[: len(pairs)], target[slot, pairs])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
             # The former replicated path uses a trailing guard to keep every
             # real pair visible to the downstream selector. Q is repeated across
             # chips, so one reference shard covers every live score.
-            ref = reference_scores(expected[slot, : cap // 2, :128])
+            ref = reference_scores(expected[slot, : cap // 2])
             select_pairs(meta, ref, ends, positions, cache.scratch.rank_length, control, 2)
             want = read_shards(control).long()
             live_pair = (want >= 2 * DEPTH) & (want != 2**32 - 1)
@@ -201,11 +205,11 @@ def _check_pair_history(mesh, cache, dispatch):
                 for rank, shard in enumerate(landed):
                     absolute = want[rank, live_pair[rank]] - 2 * DEPTH
                     pages = mapped[rank, live_pair[rank]] - 2 * DEPTH
-                    rows = ttnn.to_torch(shard).reshape(-1, 512)
+                    rows = ttnn.to_torch(shard).reshape(-1, 320)
                     assert ((pages >= 0) & (pages < len(rows))).all()
                     count = absolute.unique().numel()
                     assert torch.equal(pages.unique(), torch.arange(count))
-                    assert torch.equal(rows[pages], expected[slot, absolute])
+                    assert torch.equal(rows[pages], packed[slot, absolute])
                     unique.append(count)
                 print(f"Flash dispatch slot={slot} start={start} end={end} distinct_rows={unique}", flush=True)
             ids = want[live_pair] - 2 * DEPTH

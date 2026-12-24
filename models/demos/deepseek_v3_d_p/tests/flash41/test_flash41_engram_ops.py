@@ -4,7 +4,6 @@
 """Exercise the production Galaxy lookup with small, fully populated tables."""
 
 import os
-import statistics
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -17,9 +16,10 @@ from models.common.utility_functions import skip_with_llk_assert, skip_with_watc
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.realtime import dispatch_median_ns
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import PAGE_WORDS, DeviceTable, EngramLookup
-from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
+from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 
 LAYERS = (1, 14)
 VOCAB = 2048
@@ -296,34 +296,6 @@ DRAM_BYTES_PER_NS = 512
 LINK_BYTES_PER_NS = 25
 
 
-def _dispatch_median(mesh, run, kernel, *, batch_size=1, batches=1):
-    # Profile warmup in the same callback as the first measured dispatch. A device
-    # synchronize alone does not drain the asynchronous realtime record receiver.
-    warmup_count = 1
-
-    def run_batch():
-        for _ in range(warmup_count + batch_size):
-            run()
-
-    samples = []
-    for _ in range(batches):
-        _, records = profile_realtime_program(mesh, run_batch, collect_all=True)
-        per_dispatch = {}
-        for record in records:
-            if any(kernel in name for name in record["kernel_sources"]):
-                chips = per_dispatch.setdefault(record["runtime_id"], {})
-                assert record["chip_id"] not in chips
-                chips[record["chip_id"]] = record["duration_ns"]
-        assert len(per_dispatch) == warmup_count + batch_size, (kernel, list(per_dispatch))
-        for runtime_id in sorted(per_dispatch)[warmup_count:]:
-            chips = per_dispatch[runtime_id]
-            assert len(chips) == mesh.get_num_devices(), (kernel, chips)
-            samples.append(max(chips.values()))
-        warmup_count = 0
-    logger.info("{} max-chip dispatch times (ns): {}", kernel, samples)
-    return statistics.median(samples)
-
-
 def _check_time(actual, expected):
     low, high = expected * (1 - TIMING_MARGIN_FRACTION), expected * (1 + TIMING_MARGIN_FRACTION)
     logger.info("Measured {:.0f} ns; expected band [{:.0f}, {:.0f}] ns", actual, low, high)
@@ -344,7 +316,7 @@ def test_engram_upload_performance(mesh_device):
     def run():
         return ttnn.experimental.deepseek_prefill.upload_engram_table(source, dest, 0)
 
-    actual = _dispatch_median(mesh_device, run, "engram_lookup/device/kernels/dataflow/upload.cpp", batches=5)
+    actual = dispatch_median_ns(mesh_device, run, "engram_lookup/device/kernels/dataflow/upload.cpp", batches=5)
     dram_bytes = 2 * pages * PAGE_WORDS * 4  # one DRAM read and write per chip, zero Ethernet traffic
     floor_ns = dram_bytes / DRAM_BYTES_PER_NS
     logger.info("Upload {} B/chip, DRAM floor {:.0f} ns, {:.1%} of peak", dram_bytes, floor_ns, floor_ns / actual)
@@ -391,7 +363,7 @@ def test_engram_lookup_performance(mesh_device):
         "Serving table geometry (rows, pages per chip): {}", [(t.num_rows, t.pages) for t in lookup.tables.values()]
     )
     prompts = _update(mesh_device, lookup, 1, 160)
-    actual = _dispatch_median(mesh_device, lookup, "engram_lookup/device/kernels/dataflow/plan.cpp", batch_size=15)
+    actual = dispatch_median_ns(mesh_device, lookup, "engram_lookup/device/kernels/dataflow/plan.cpp", batch_size=15)
     dram, local, wire, byte_hops, fabric_ns = _lookup_traffic(prompts, hasher)
     dram_ns = dram / DRAM_BYTES_PER_NS
     # Ledger covers the staged payload and exchange. Perfect overlap excludes hash/pack core time,

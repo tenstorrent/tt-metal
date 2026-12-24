@@ -12,6 +12,7 @@
 #include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include "block_cyclic_remap.hpp"  // tt::block_cyclic::logical_to_physical_page (invP remap, rows)
 
 namespace sparse_sdpa {
@@ -282,6 +283,93 @@ FORCE_INLINE void noc_async_read_barrier_with_trid_no_poll(uint32_t trid) {
 
 // Compiler-only barrier: keeps loads of landed rows below the barrier that saw them land.
 FORCE_INLINE void compiler_barrier() { asm volatile("" ::: "memory"); }
+#ifdef SPARSE_SDPA_ROW_BFP4
+namespace bfp4 {
+using namespace bfp4_row;
+constexpr uint32_t CHUNK = SPARSE_SDPA_ROW_BFP4;
+constexpr uint32_t RECORD_OFFSET = BF16_BYTES - ROW_BYTES;
+
+// Only needed for picks preceding the last window pick's chunk boundary. Put the packed
+// record at the end of its BF16 row so forward expansion cannot overtake unread nibbles.
+__attribute__((noinline)) void expand_row(uint32_t dst) {
+    auto* bytes = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst + RECORD_OFFSET);
+    auto* out = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst);
+    uint8_t exps[EXP_BYTES];
+    for (uint32_t g = 0; g < EXP_BYTES; ++g) {
+        exps[g] = bytes[g];
+    }
+    for (uint32_t g = 0; g < EXP_BYTES; ++g) {
+        // BF16 encoding of m * 2^(e-129), for m in [0, 7]. The unpacker flushes denormals.
+        const uint32_t e = exps[g];
+        for (uint32_t j = 0; j < GROUP_BYTES; ++j) {
+            const uint32_t pair = bytes[DATA_OFFSET + GROUP_BYTES * g + j];
+            for (uint32_t i = 0; i < 2; ++i) {
+                const uint32_t v = pair >> (4 * i);
+                const uint32_t m = v & 7;
+                const uint32_t shift = m >= 4 ? 0 : m >= 2 ? 1 : 2;
+                out[GROUP_SIZE * g + 2 * j + i] =
+                    m && e > shift ? ((v & 8) << 12) | ((e - shift) << 7) | (((m << shift) & 3) << 5) : 0;
+            }
+        }
+    }
+}
+
+// The two NoCs fill disjoint rows of one cb_k_rm chunk. A history-only suffix uses
+// [exponents | nibbles] for the hardware unpacker. Arbitrary earlier picks retain
+// their exact positions, expanding only history rows into the normal BF16 layout.
+template <bool Staging, uint32_t WindowRows, typename Stage, typename Accessor>
+FORCE_INLINE void gather(
+    const Accessor& kv,
+    const Accessor& history,
+    const Stage& stage,
+    uint32_t dst,
+    volatile tt_l1_ptr uint32_t* ids,
+    uint32_t lo,
+    uint32_t hi,
+    bool packed) {
+    const uint32_t block = (dst + 63) & ~63u;
+    constexpr uint32_t depth = tuning::K_TRID_RING;
+    for (uint32_t p = lo; p < hi; ++p) {
+        const uint32_t trid = (p - lo) % depth + 1;
+        if (p >= lo + depth) {
+            noc_async_read_barrier_with_trid(trid);
+        }
+        noc_async_read_set_trid(trid);
+        const uint32_t id = ids[p];
+        if (id < WindowRows) {
+            noc_async_read(kv.get_noc_addr(id), dst + p * BF16_BYTES, BF16_BYTES);
+            continue;
+        }
+        const uint32_t row = id - WindowRows;
+        uint64_t src = history.get_noc_addr(row);
+        if constexpr (Staging) {
+            const uint32_t staged = stage.staged_row(row);
+            if (staged < stage.rows) {
+                uint32_t coord, l1;
+                stage.slot_src(staged, coord, l1);
+                src = noc_addr_at(coord, l1);
+            }
+        }
+        if (packed) {
+            // Select the exponent copy matching the destination's 64-byte phase.
+            noc_async_read(src + (p & 1) * EXP_BYTES, block + p * EXP_BYTES, EXP_BYTES);
+            noc_async_read(src + DATA_OFFSET, block + CHUNK * EXP_BYTES + p * DATA_BYTES, DATA_BYTES);
+        } else {
+            noc_async_read(src, dst + p * BF16_BYTES + RECORD_OFFSET, ROW_BYTES);
+        }
+    }
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier();
+    if (!packed) {
+        for (uint32_t p = lo; p < hi; ++p) {
+            if (ids[p] >= WindowRows) {
+                expand_row(dst + p * BF16_BYTES);
+            }
+        }
+    }
+}
+}  // namespace bfp4
+#endif
 
 // trid_ring_gather, except picks inside staged blocks are read from the staged copy and the
 // rest from `kv` in DRAM, issued with noc_async_read_one_packet_with_trid: the same destinations and ring (RingDepth

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "flash_cache.hpp"
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include "device/kernels/dataflow/history_layout.hpp"
 
 #include "ttnn/device_operation.hpp"
@@ -188,20 +189,26 @@ Tensor stage_flash_history(
     constexpr uint32_t pairs = chunk / 2;
     TT_FATAL(rows(values) == pairs, "Expected {} paired history rows", pairs);
     const uint32_t width = values.logical_shape()[-1];
-    TT_FATAL(width == 128 || width == 512, "Expected 128 index or 512 KV channels");
+    const bool packed = width == bfp4_row::ROW_BYTES;
+    TT_FATAL(
+        width == 128 || width == 512 || packed,
+        "Expected 128 BF16 keys, 512 BF16 KV channels, or {} packed KV bytes",
+        bfp4_row::ROW_BYTES);
+    const auto dtype = packed ? DataType::UINT8 : bf16;
+    const uint32_t row_bytes = packed ? width : 2 * width;
     TT_FATAL(capacity >= pairs && capacity <= (1u << 24) && capacity % 32 == 0, "Invalid pair capacity");
     const uint32_t stride = flash_pairs::stride(capacity);
     TT_FATAL(storage.logical_shape().rank() == 4, "Expected rank-four pair storage");
     const uint32_t slots = storage.logical_shape()[0];
     TT_FATAL(slots && slots <= UINT32_MAX / stride, "Invalid history slot count");
-    check(values, bf16, {1, 1, pairs, width});
-    check(shard, bf16, {1, 1, stride, width});
-    check(storage, bf16, {slots, 1, stride, width});
+    check(values, dtype, {1, 1, pairs, width});
+    check(shard, dtype, {1, 1, stride, width});
+    check(storage, dtype, {slots, 1, stride, width});
     check(prefix, u32, {1, 1, 1, 1});
     return run(
         {.kernel = "history.cpp",
-         .constants = {slots, capacity, 2 * width, rank_bound},
-         .scratch = 16448,
+         .constants = {slots, capacity, row_bytes, rank_bound},
+         .scratch = 16 * row_bytes + 64,
          .result = 3,
          .preserve_sharding = true},
         record,
