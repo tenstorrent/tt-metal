@@ -5,10 +5,14 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import (
+    projection_compute_config,
+    upload_banked_projection,
+    upload_projection,
+)
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
-# Flash SP32 has five 32-row tiles per chip. WO-A keeps its eight groups separate
+# Flash SP32 has five 32-row tiles per chip. Unpacked WO-A keeps eight groups separate
 # on an 11 x 5 multicast grid. WO-B multicasts all five tile rows to 80 cores.
 _WO_A_160 = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
     compute_with_storage_grid_size=(11, 10),
@@ -62,7 +66,8 @@ class TtV41Output(LightweightModule):
         self._flash_shape = o_groups == 8 and wo_a.shape == (8192, 4096) and wo_b.shape == (5120, 8192)
         packed = local_rows == 160 and self._flash_shape
         dtype = ttnn.bfloat8_b if packed else ttnn.bfloat16
-        self.wo_a = upload_projection(device, wo_a.unflatten(0, (o_groups, -1))[None], dtype=dtype)
+        grouped = wo_a.unflatten(0, (o_groups, -1))[None]
+        self.wo_a = upload_banked_projection(device, grouped) if packed else upload_projection(device, grouped)
         self.wo_b = upload_projection(device, wo_b, dtype=dtype)
         self.compute = projection_compute_config(weight_dtype=dtype)
 
@@ -74,23 +79,32 @@ class TtV41Output(LightweightModule):
         tuned = rows == 160 and self._flash_shape
         if self.wo_a.dtype == ttnn.bfloat8_b and not tuned:
             raise ValueError("Packed Flash output expects 160 local rows")
-        # Keep the two 10 MiB activation layouts and the smaller latent layouts
-        # in L1 at 160 rows. Both head concatenations inherit their input placement.
         scratch = ttnn.L1_MEMORY_CONFIG if tuned else None
-        # Treat each WO-A group as a batch so only heads within a group are joined.
-        x = rope.inverse(x, memory_config=scratch)
-        x = ttnn.reshape(x, (self.groups, self.heads // self.groups, rows, 512))
-        x = ttnn.experimental.nlp_concat_heads(x, runtime_rows=tuned)
-        x = ttnn.reshape(x, (1, self.groups, rows, self.wo_a.shape[-2]))
-        x = ttnn.matmul(
-            x,
-            self.wo_a,
-            dtype=ttnn.bfloat16,
-            program_config=_WO_A_160 if tuned else None,
-            compute_kernel_config=self.compute,
-            memory_config=scratch,
-        )
-        merged = ttnn.experimental.nlp_concat_heads(x, runtime_rows=tuned)
+        if tuned:
+            # Write each group of eight rotated heads directly to its WO-A input in L1.
+            x = rope.inverse(
+                x,
+                memory_config=scratch,
+                output_heads_per_group=self.heads // self.groups,
+                pack_bfp8=self.wo_a.dtype == ttnn.bfloat8_b,
+            )
+        else:
+            x = rope.inverse(x)
+            x = ttnn.reshape(x, (self.groups, self.heads // self.groups, rows, 512))
+            x = ttnn.experimental.nlp_concat_heads(x, runtime_rows=False)
+            x = ttnn.reshape(x, (1, self.groups, rows, self.heads // self.groups * 512))
+        if self.wo_a.dtype == ttnn.bfloat8_b:
+            merged = ttnn.experimental.deepseek_prefill.banked_projection(x, self.wo_a, dtype=x.dtype)
+        else:
+            x = ttnn.matmul(
+                x,
+                self.wo_a,
+                dtype=ttnn.bfloat16,
+                program_config=_WO_A_160 if tuned else None,
+                compute_kernel_config=self.compute,
+                memory_config=scratch,
+            )
+            merged = ttnn.experimental.nlp_concat_heads(x, runtime_rows=tuned)
         return ttnn.matmul(
             merged,
             self.wo_b,

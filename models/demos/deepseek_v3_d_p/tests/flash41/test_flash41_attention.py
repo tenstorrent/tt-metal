@@ -6,6 +6,7 @@
 import json
 import os
 from pathlib import Path
+from statistics import median
 
 import pytest
 import torch
@@ -15,7 +16,8 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
-from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
+from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
@@ -23,6 +25,8 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
+from tt_py_test_utils_common.utility_functions import skip_with_llk_assert, skip_with_watcher
 
 
 def test_output_projection_weights():
@@ -80,6 +84,36 @@ def test_query_head_order_and_rotation(device):
     assert torch.equal(ttnn.to_torch(weights), -scores.T.reshape(1, 1, 64, 32) / 64)
 
 
+@pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024)])
+def test_banked_projection(device, groups, k, n, expect_error):
+    """Read every output column and every K tile through the actual bank and group layout."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import upload_banked_projection
+
+    x = torch.zeros(1, groups, 160, k, dtype=torch.bfloat16)
+    rows = torch.arange(160)
+    pick = rows % (k // 32) * 32 + rows % 32
+    x[:, :, rows, pick] = 1
+    # Integers of this size are exact even when a face row shares one exponent.
+    rng = torch.Generator().manual_seed(17)
+    w = torch.randint(-16, 16, (groups, n, k), dtype=torch.int8, generator=rng)
+    expected = w[:, :, pick].permute(2, 0, 1).reshape(1, 1, 160, groups * n).float()
+    weight = upload_banked_projection(device, w[0] if groups == 1 else w[None])
+    memory = ttnn.DRAM_MEMORY_CONFIG if groups == 1 else ttnn.L1_MEMORY_CONFIG
+    for dtype in (ttnn.bfloat16, ttnn.bfloat8_b):
+        activation = ttnn.from_torch(x, device=device, layout=ttnn.TILE_LAYOUT, dtype=dtype, memory_config=memory)
+        out_dtype = ttnn.bfloat16 if groups == 1 else dtype
+        y = ttnn.experimental.deepseek_prefill.banked_projection(activation, weight, dtype=out_dtype)
+        assert y.dtype == out_dtype and y.memory_config() == memory
+        assert torch.equal(ttnn.to_torch(y).float(), expected)
+    transposed = ttnn.from_torch(
+        x, device=device, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((32, 32), transpose_tile=True), memory_config=memory
+    )
+    with expect_error(RuntimeError, "non-transposed 32x32 tiles"):
+        ttnn.experimental.deepseek_prefill.banked_projection(transposed, weight)
+    with expect_error(RuntimeError, "BFP8_B weight"):
+        ttnn.experimental.deepseek_prefill.banked_projection(activation, activation)
+
+
 def test_grouped_inverse_output(device):
     """Read both ends of every head through WO-A and an identity WO-B."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
@@ -135,6 +169,8 @@ def test_layer_zero_attention(mesh_device):
     assert op.output.wo_a.dtype == op.output.wo_b.dtype == ttnn.bfloat8_b
     assert op.output.compute.math_fidelity == ttnn.MathFidelity.HiFi2
     assert op.output.compute.fp32_dest_acc_en
+    for w in (op.query.wq_b, op.output.wo_a):
+        assert w.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     start = 51200
     cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
     with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:
@@ -346,3 +382,86 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
     finally:
         dispatch.release()
         gather.release()
+
+
+@pytest.fixture(params=["wq_b", "wo_a"])
+def banked_inputs(device, request):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import upload_banked_projection
+
+    query = request.param == "wq_b"
+    groups, k, n = (1, 1280, 32768) if query else (8, 4096, 1024)
+    rng = torch.Generator().manual_seed(41)
+    w = torch.randint(-16, 16, (groups, n, k), dtype=torch.int8, generator=rng)
+    weight = upload_banked_projection(device, w[0] if query else w[None])
+    dtype = ttnn.bfloat16 if query else ttnn.bfloat8_b
+    activation = ttnn.from_torch(
+        torch.randn(1, groups, 160, k, generator=rng),
+        layout=ttnn.TILE_LAYOUT,
+        dtype=dtype,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG if query else ttnn.L1_MEMORY_CONFIG,
+    )
+
+    def project():
+        return ttnn.experimental.deepseek_prefill.banked_projection(activation, weight, dtype=dtype)
+
+    return project, groups, k, n
+
+
+def test_banked_projection_is_deterministic(device, banked_inputs):
+    project, groups, _, _ = banked_inputs
+
+    def step():
+        result = project()
+        # The grouped output is BFP8 in L1. BF16 preserves its values and DRAM leaves
+        # L1 free for subsequent replays while the checker retains its ten copies.
+        return result if groups == 1 else ttnn.typecast(result, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    out = step()
+    ttnn.copy(out, ttnn.empty_like(out))
+    failure = check_determinism(device, step, lambda: TracedStep(device, step))
+    assert failure is None, failure
+
+
+def banked_resource_floors(tokens, groups, k, n, grid):
+    query = groups == 1
+    # 8 banks x 11 WQ-B lanes or 10 WO-A lanes. A BFP8 weight tile takes 1,088 bytes.
+    # For WQ-B, each bank's sender reads the BF16 latent once and outputs BF16 to DRAM.
+    # WO-A activations and output are interleaved in L1. Exclude NoC and pack latency.
+    banks = 8
+    lanes = 11 if query else 10
+    active = min(banks * lanes, grid.x * grid.y)
+    traffic = groups * k * n // 1024 * 1088
+    if query:
+        traffic += 2 * tokens * (banks * k + n)
+    # Blackhole HiFi2 peak 2,048 FLOPs per cycle per worker; nominal 1.35 GHz.
+    return {"DRAM": traffic / 512, "matrix": 2 * tokens * groups * k * n / (active * 2048 * 1.35)}
+
+
+@pytest.mark.requires_host_iommu
+@skip_with_watcher("Watcher changes device timing")
+@skip_with_llk_assert("LLK asserts change device timing")
+def test_banked_projection_performance(device, banked_inputs):
+    require_realtime_profiler("Flash banked projection")
+    project, groups, k, n = banked_inputs
+
+    def run():
+        for _ in range(11):
+            project()
+
+    _, records = profile_realtime_program(device, run, collect_all=True)
+    samples = [
+        r["duration_ns"]
+        for r in sorted(records, key=lambda r: r["runtime_id"])
+        if any("banked_projection/device/kernels/compute.cpp" in src for src in r["kernel_sources"])
+    ]
+    assert len(samples) == 11, samples
+    measured = median(samples[1:])
+    bounds = banked_resource_floors(160, groups, k, n, device.compute_with_storage_grid_size())
+    print(
+        f"banked {groups}x{k}x{n}: {measured:.0f} ns, samples {samples[1:]}, floors ns {bounds}, "
+        f"full-overlap limit {max(bounds, key=bounds.get)}, utilization { {k: round(v/measured, 3) for k,v in bounds.items()} }"
+    )
+    # BH Galaxy Rev B at 1.35 GHz, median of ten device launches after warmup.
+    target_ns = 162_653 if groups == 1 else 102_011
+    assert 0.90 * target_ns <= measured <= 1.10 * target_ns, (measured, target_ns)
