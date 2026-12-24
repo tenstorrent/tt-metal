@@ -31,6 +31,7 @@ pub mod isinf_isnan;
 pub mod logical_not;
 pub mod negative;
 pub mod relu;
+pub mod rounding_ops;
 pub mod sign;
 pub mod signbit;
 pub mod square;
