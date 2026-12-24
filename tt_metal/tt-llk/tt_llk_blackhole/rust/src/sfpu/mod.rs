@@ -23,6 +23,7 @@ pub mod abs;
 pub mod activations;
 pub mod add1;
 pub mod cast_fp32_to_fp16a;
+pub mod comp;
 pub mod fill;
 pub mod identity;
 pub mod negative;

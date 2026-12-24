@@ -578,3 +578,10 @@ impl SfpLoadMacro {
     }
 }
 instruction!(SfpLoadMacro);
+
+/// SFPLZ: the lane flags stay as they are, or are set where `src` is not zero (`CC_NE0`); `CC_COMP` then inverts
+/// them. `NOSGN` leaves `src`'s sign bit out of the count.
+pub const SFPLZ_CC_NONE: u32 = 0;
+pub const SFPLZ_CC_NE0: u32 = 2;
+pub const SFPLZ_NOSGN: u32 = 4;
+pub const SFPLZ_CC_COMP: u32 = 8;
