@@ -393,12 +393,8 @@ DOMAIN_STIMULI_OPS = [
     MathOperation.TanhDerivative,
 ]
 
-# Largest Float32 ULP error measured for the accurate kernels on their Float32 -> Float32 rows, plus
-# a small margin; 0 is bit-exact. The per-format tolerance passes a result rounded to Float16_b,
-# which is about 32700 ULP off. Hardsigmoid and xielu peak where the output nears 0. Left out: the
-# approximate i1, polygamma and rdiv (73535 to 142342 ULP) and gelu_tanh, gelu_derivative, lgamma
-# and tanh_derivative (63231 ULP and up) are already further off than a bf16 rounding, so a budget
-# cannot tell the two apart.
+# Measured worst Float32 ULP plus a margin, 0 is bit-exact; a Float16_b rounding is ~32700 ULP.
+# Ops already further off than that (the approx arms, gelu_tanh, lgamma, ...) have no budget.
 DOMAIN_STIMULI_FP32_MAX_ULP = {
     MathOperation.Add1: 0,
     MathOperation.Identity: 0,
