@@ -18,6 +18,11 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 
 pytestmark = pytest.mark.use_module_device
 
+# 2026-12-23, eight-bank Blackhole (12 x 10 workers, 1.35 GHz): five dispatches
+# spanned 364.7–377.0 us. The margin allows for timing and board variation.
+MEASURED_MEDIAN_US = 374.0
+TIMING_MARGIN_FRACTION = 0.05
+
 
 def flash_step(device):
     # 160 queries per chip, 64 heads. Each query reads 128 window rows and 512 distinct history rows.
@@ -78,8 +83,8 @@ def test_sparse_sdpa_two_source_performance(device):
     ttnn.synchronize_device(device)
     samples_us = [profile_realtime_program(device, step)[1]["duration_ns"] / 1000 for _ in range(5)]
     median_us = statistics.median(samples_us)
-    logger.info("Two-source sparse SDPA median {} us, samples {}", median_us, samples_us)
-    # 2026-12-23, eight-bank Blackhole (12 x 10 workers, 1.35 GHz): five dispatches
-    # spanned 364.7–377.0 us, median 374.0 us. Allow 5% for timing and board variation.
-    expected_us = 374.0
-    assert 0.95 * expected_us <= median_us <= 1.05 * expected_us, f"median {median_us:.1f} us, samples {samples_us}"
+    lower_us = MEASURED_MEDIAN_US * (1 - TIMING_MARGIN_FRACTION)
+    upper_us = MEASURED_MEDIAN_US * (1 + TIMING_MARGIN_FRACTION)
+    result = f"Two-source sparse SDPA median {median_us:.2f} us, expected [{lower_us:.2f}, {upper_us:.2f}] us, samples {samples_us}"
+    logger.info(result)
+    assert lower_us <= median_us <= upper_us, result
