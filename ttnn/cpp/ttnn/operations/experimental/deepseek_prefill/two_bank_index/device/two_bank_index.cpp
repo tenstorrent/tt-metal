@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../two_bank_index.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/two_bank_index/two_bank_index.hpp"
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -75,7 +75,8 @@ struct Prepare {
         static ProgramDescriptor create_descriptor(const Geometry& g, const Metadata& m, tensor_return_value_t& out) {
             KernelDescriptor k;
             k.kernel_source =
-                "ttnn/cpp/ttnn/operations/experimental/two_bank_index/device/kernels/prepare_two_bank_window.cpp";
+                "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/two_bank_index/device/kernels/"
+                "prepare_two_bank_window.cpp";
             TensorAccessorArgs(m.start.mesh_tensor()).append_to(k.compile_time_args);
             k.named_compile_time_args = {
                 {"chunk", g.chunk},
@@ -140,7 +141,8 @@ struct Merge {
         static ProgramDescriptor create_descriptor(const Params&, const MergeInputs& m, Tensor& out) {
             KernelDescriptor k;
             k.kernel_source =
-                "ttnn/cpp/ttnn/operations/experimental/two_bank_index/device/kernels/build_two_bank_indices.cpp";
+                "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/two_bank_index/device/kernels/"
+                "build_two_bank_indices.cpp";
             TensorAccessorArgs(m.topk.mesh_tensor()).append_to(k.compile_time_args);
             const uint32_t topk = m.topk.logical_shape()[3];
             k.named_compile_time_args = {

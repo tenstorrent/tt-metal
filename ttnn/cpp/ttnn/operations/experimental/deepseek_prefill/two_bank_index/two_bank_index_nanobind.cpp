@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "two_bank_index_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/two_bank_index/two_bank_index_nanobind.hpp"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
 #include "ttnn-nanobind/bind_function.hpp"
-#include "two_bank_index.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/two_bank_index/two_bank_index.hpp"
 
-namespace ttnn::operations::experimental::two_bank_index::detail {
+namespace ttnn::operations::experimental::deepseek_prefill::two_bank_index::detail {
 void bind_two_bank_index(nb::module_& mod) {
     ttnn::bind_function<"prepare_two_bank_window", "ttnn.experimental.">(
         mod,
@@ -31,4 +31,4 @@ void bind_two_bank_index(nb::module_& mod) {
         nb::arg("window_rows"),
         nb::arg("topk"));
 }
-}  // namespace ttnn::operations::experimental::two_bank_index::detail
+}  // namespace ttnn::operations::experimental::deepseek_prefill::two_bank_index::detail

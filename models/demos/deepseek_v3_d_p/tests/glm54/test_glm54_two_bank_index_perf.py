@@ -14,6 +14,7 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
+from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import replicated_uint32_scalar
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import synthetic_topk, two_bank_mesh_params
@@ -36,46 +37,41 @@ INDEX_CASE = {"joint_list": "glm_5_4-two_bank_joint_list", "start_chunk": "glm_5
 INDEX_SCENARIO = "warm"
 
 
-class _IndexBuild:
-    """Share the warm-cache setup between the two index benchmarks."""
+pytestmark = [
+    skip_with_llk_assert("LLK assertions perturb kernel timing"),
+    skip_with_watcher("Watcher perturbs kernel timing"),
+    pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh"),
+    pytest.mark.timeout(900),
+    pytest.mark.parametrize(
+        "mesh_device, device_params",
+        two_bank_mesh_params(),
+        indirect=["mesh_device"],
+        scope="function" if _reuse.reuse_enabled() else "module",
+    ),
+]
 
-    def __init__(self, mesh_device):
-        self.mesh = mesh_device
-        config = glm54_reduced_config(_ACTIVE_KV_BASE)
-        sp, tp = tuple(mesh_device.shape)
-        rows, topk = CHUNK_TOKENS // (sp * tp), config.index_topk
-        self.index = TwoBankIndex(
-            mesh_device,
-            active_kv_base=_ACTIVE_KV_BASE,
-            window=config.loop_window_size,
-            chunk_global=CHUNK_TOKENS,
-            query_rows=rows,
-            topk=topk,
-            sp_axis=SP_AXIS,
-            tp_sequence_sharded=True,
-        )
-        start = _ACTIVE_KV_BASE - CHUNK_TOKENS
-        self.chunk_start = replicated_uint32_scalar(mesh_device, start)
-        self.chunk_end = replicated_uint32_scalar(mesh_device, start + CHUNK_TOKENS)
-        host = synthetic_topk(start, sp, tp, rows, topk, "median", seed=17)
-        self.topk_set = ttnn.from_torch(
-            torch.from_numpy(host.view(np.int32)),
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1)),
-        )
-        self.index.start_chunk(self.chunk_start, self.chunk_end)  # joint_list needs the chunk's window
 
-    def start_chunk(self):
-        self.index.start_chunk(self.chunk_start, self.chunk_end)
-
-    def joint_list(self):
-        return self.index.joint_list(self.topk_set)
-
-    def free(self):
-        free([self.chunk_start, self.chunk_end, self.topk_set])
+@pytest.fixture
+def index_inputs(request, mesh_device):
+    require_high_power("GLM-5.4 two-bank index perf")
+    clock = hold_full_cpu_clock()
+    request.addfinalizer(clock.restore)
+    config = glm54_reduced_config(_ACTIVE_KV_BASE)
+    sp, tp = tuple(mesh_device.shape)
+    index = TwoBankIndex(
+        mesh_device,
+        active_kv_base=_ACTIVE_KV_BASE,
+        window=config.loop_window_size,
+        chunk_global=CHUNK_TOKENS,
+        query_rows=CHUNK_TOKENS // (sp * tp),
+        topk=config.index_topk,
+        sp_axis=SP_AXIS,
+        tp_sequence_sharded=True,
+    )
+    start = replicated_uint32_scalar(mesh_device, WARM_CACHE_TOKENS)
+    end = replicated_uint32_scalar(mesh_device, _ACTIVE_KV_BASE)
+    yield index, start, end
+    free([start, end])
 
 
 def _report_index_build(device_params, mesh_device, name, step):
@@ -102,36 +98,30 @@ def _report_index_build(device_params, mesh_device, name, step):
     gate(label, results, trace_pcc=pcc)
 
 
-@skip_with_llk_assert("LLK assertions perturb kernel timing")
-@skip_with_watcher("Watcher perturbs kernel timing")
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
-@pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
-def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params):
+def test_glm54_two_bank_joint_list_perf(mesh_device, device_params, index_inputs):
     """Time the joint list build once per top-k group, with the window already prepared."""
-    require_high_power("GLM-5.4 two-bank joint_list perf")
-    clock = hold_full_cpu_clock()
-    request.addfinalizer(clock.restore)
-    case = _IndexBuild(mesh_device)
-    _report_index_build(device_params, mesh_device, "joint_list", case.joint_list)
-    case.free()
+    index, start, end = index_inputs
+    sp, tp = tuple(mesh_device.shape)
+    host = synthetic_topk(WARM_CACHE_TOKENS, sp, tp, index.query_rows, index.width - index.window, "median", seed=17)
+    topk = ttnn.from_torch(
+        torch.from_numpy(host.view(np.int32)),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1)),
+    )
+    index.start_chunk(start, end)
+    _report_index_build(device_params, mesh_device, "joint_list", lambda: index.joint_list(topk))
+    free(topk)
 
 
-@skip_with_llk_assert("LLK assertions perturb kernel timing")
-@skip_with_watcher("Watcher perturbs kernel timing")
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
-@pytest.mark.timeout(900)
-@pytest.mark.parametrize("mesh_device, device_params", two_bank_mesh_params(), indirect=True)
-def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params):
+def test_glm54_two_bank_start_chunk_perf(mesh_device, device_params, index_inputs):
     """Time the window setup that runs once per chunk."""
-    require_high_power("GLM-5.4 two-bank start_chunk perf")
-    clock = hold_full_cpu_clock()
-    request.addfinalizer(clock.restore)
-    case = _IndexBuild(mesh_device)
+    index, start, end = index_inputs
 
     def step():
-        case.start_chunk()
-        return case.index._window_rows
+        index.start_chunk(start, end)
+        return index._window_rows
 
     _report_index_build(device_params, mesh_device, "start_chunk", step)
-    case.free()
