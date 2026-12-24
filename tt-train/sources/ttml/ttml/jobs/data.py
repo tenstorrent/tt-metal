@@ -84,7 +84,8 @@ class InMemoryProvider:
         if not train_list:
             raise ValueError("InMemoryProvider needs at least one training example")
         self._train = train_list
-        self._validation = list(validation) if validation else None
+        val_list = list(validation) if validation is not None else []
+        self._validation = val_list or None
 
     def train_examples(self) -> Sequence[Example]:
         return self._train
@@ -102,9 +103,37 @@ class Examples:
     batches_per_epoch: int
 
 
+def _validate_example_split(examples: Any, split: str) -> Sequence[Example]:
+    if isinstance(examples, NON_SEQ_ITERABLES) or not isinstance(examples, Sequence):
+        raise TypeError(f"{split} examples must be a sequence of mappings, got {type(examples).__name__}")
+    for i, ex in enumerate(examples):
+        if not isinstance(ex, Mapping):
+            raise TypeError(f"{split} example[{i}] must be a mapping, got {type(ex).__name__}")
+        for key in ("input_ids", "labels"):
+            if key not in ex:
+                raise ValueError(f"{split} example[{i}] is missing required key {key!r}")
+            seq = ex[key]
+            if isinstance(seq, NON_SEQ_ITERABLES) or not isinstance(seq, Sequence):
+                raise TypeError(f"{split} example[{i}].{key} must be a sequence of ints, got {type(seq).__name__}")
+        ids, lbs = ex["input_ids"], ex["labels"]
+        if not ids:
+            raise ValueError(f"{split} example[{i}].input_ids must be non-empty")
+        if len(ids) != len(lbs):
+            raise ValueError(f"{split} example[{i}] has {len(ids)} input_ids and {len(lbs)} labels")
+        for tok in ids:
+            if isinstance(tok, bool) or not isinstance(tok, int) or tok < 0:
+                raise ValueError(f"{split} example[{i}].input_ids must contain non-negative ints, got {tok!r}")
+        for lb in lbs:
+            if isinstance(lb, bool) or not isinstance(lb, int) or (lb < 0 and lb != -100):
+                raise ValueError(f"{split} example[{i}].labels must contain -100 or non-negative ints, got {lb!r}")
+    return examples
+
+
 def load_examples(provider: DatasetProvider, settings: DataSettings) -> Examples:
-    """The provider's examples; refuses training examples that don't fill one batch."""
-    train, validation = provider.train_examples(), provider.validation_examples()
+    """The provider's examples; validates structure and refuses training examples that don't fill one batch."""
+    train = _validate_example_split(provider.train_examples(), "training")
+    raw_val = provider.validation_examples()
+    validation = _validate_example_split(raw_val, "validation") if raw_val is not None else None
     batches = len(train) // settings.batch_size
     if batches == 0:
         raise ValueError(

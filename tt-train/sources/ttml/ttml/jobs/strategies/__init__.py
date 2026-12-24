@@ -86,6 +86,14 @@ def register_strategy(strategy: JobStrategy) -> None:
     for method in ("read_config", "resume_identity", "prepare", "build_trainer"):
         if not callable(getattr(strategy, method, None)):
             raise TypeError(f"strategy {name!r} must implement callable {method}()")
+    schema = getattr(strategy, "config_schema", None)
+    if schema is not None:
+        from pydantic import BaseModel
+
+        if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
+            raise TypeError(
+                f"strategy {name!r} defines config_schema={schema!r}, expected a pydantic BaseModel subclass or None"
+            )
     with _LOCK:
         if name in _STRATEGIES:
             raise ValueError(f"a strategy named {name!r} is already registered")

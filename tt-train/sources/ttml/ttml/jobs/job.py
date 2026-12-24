@@ -40,6 +40,17 @@ from .strategies import get_strategy
 logger = logging.getLogger(__name__)
 
 
+def _clear_exception_frames(exc: Optional[BaseException]) -> None:
+    """Release local references pinned by exited frames of *exc* (and its cause/context chain) before closing devices."""
+    seen: set[int] = set()
+    cur = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if cur.__traceback__ is not None:
+            traceback.clear_frames(cur.__traceback__)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+
+
 class TrainingJob:
     """Runs configs (the YAML train.py reads, with a registered strategy block), one at a time, on the strategy's
     trainer.
@@ -59,6 +70,7 @@ class TrainingJob:
         self.strategy: Any = None
         self.trainer: Any = None
         self._cleanup_trainer: Any = None
+        self._failed_exc: Optional[BaseException] = None
         self.built: Any = None  # the BuiltModel (or None for strategies that build inside build_trainer)
         self.tokenizer: Any = None
         self.total_steps: Optional[int] = None
@@ -75,7 +87,7 @@ class TrainingJob:
 
     def _fire(self, hook: str, *args: Any) -> None:
         """An error hook on every ``JobCallback``: one that raises is logged, and the others still run."""
-        for cb in self.callbacks:
+        for cb in list(self.callbacks):
             if isinstance(cb, JobCallback):
                 try:
                     getattr(cb, hook)(*args)
@@ -96,6 +108,7 @@ class TrainingJob:
             self.config = config
             self._build(config)
         except BaseException as exception:
+            self._failed_exc = exception
             self._fire("on_setup_error", self, exception)
             raise
 
@@ -141,6 +154,7 @@ class TrainingJob:
         try:
             self.trainer.train()
         except BaseException as exception:
+            self._failed_exc = exception
             self._fire("on_train_error", self.trainer, exception)
             raise
 
@@ -152,24 +166,30 @@ class TrainingJob:
         strategy = self.strategy
         trainer = self._cleanup_trainer if self._cleanup_trainer is not None else self.trainer
         mesh, mesh_open = self._mesh, self._mesh_open
-        if strategy is not None:
-            cleanup_fn = getattr(strategy, "cleanup", None)
-            if callable(cleanup_fn):
+        failed_exc = self._failed_exc
+        try:
+            if strategy is not None:
+                cleanup_fn = getattr(strategy, "cleanup", None)
+                if callable(cleanup_fn):
+                    try:
+                        cleanup_fn(trainer)
+                    except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
+                        logger.error("%s.cleanup failed\n%s", type(strategy).__name__, traceback.format_exc().rstrip())
+                cleanup_fn = None
+        finally:
+            strategy = trainer = None
+            if mesh_open:
                 try:
-                    cleanup_fn(trainer)
-                except Exception:  # noqa: BLE001 -- always finish resetting and closing the mesh
-                    logger.error("%s.cleanup failed\n%s", type(strategy).__name__, traceback.format_exc().rstrip())
-            cleanup_fn = None
-        strategy = trainer = None
-        if mesh_open:
-            try:
-                ttml.autograd.AutoContext.get_instance().reset_graph()
-            except Exception:  # noqa: BLE001 -- nothing to reset without a device
-                pass
-        self._reset()
-        gc.collect()
-        if mesh_open:
-            if mesh is not None and callable(getattr(mesh, "close", None)):
-                mesh.close()
-            else:
-                close_mesh()
+                    ttml.autograd.AutoContext.get_instance().reset_graph()
+                except Exception:  # noqa: BLE001 -- nothing to reset without a device
+                    pass
+            self._reset()
+            if failed_exc is not None:
+                _clear_exception_frames(failed_exc)
+                failed_exc = None
+            gc.collect()
+            if mesh_open:
+                if mesh is not None and callable(getattr(mesh, "close", None)):
+                    mesh.close()
+                else:
+                    close_mesh()

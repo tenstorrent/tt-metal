@@ -296,6 +296,12 @@ def test_the_config_is_checked_field_by_field(expect_error):
     with expect_error(ValueError, "transformer_config must be a mapping"):
         read_config({**_config(), "transformer_config": []})
     assert read_config({**_config(), "device_config": None}).device.mesh_shape == [1, 1]
+    assert read_config({**_config(), "device_config": {"moe_axis": None}}).device.moe_axis == -1
+    # Normalized mesh_shape / device_ids are stored back on DeviceConfig as plain ints.
+    norm_dev = read_config(
+        {**_config(), "device_config": {"mesh_shape": (1, 2), "enable_ddp": True, "device_ids": (0, 1)}}
+    ).device
+    assert norm_dev.mesh_shape == [1, 2] and norm_dev.device_ids == [0, 1]
 
 
 @pytest.mark.parametrize(
@@ -363,10 +369,52 @@ def test_the_config_is_checked_field_by_field(expect_error):
             lambda c: c.update(device_config={"mesh_shape": [1, 2], "enable_ddp": True, "device_ids": [0, 0]}),
             "device_config.device_ids must not contain duplicates",
         ),
+        (lambda c: c["training_config"].update(seed=2**32), "training_config.seed must be at most"),
+        (
+            lambda c: c.update(multihost_config={"enabled": "yes"}),
+            "multihost_config.enabled must be true or false",
+        ),
         (
             lambda c: c.update(device_config={"mesh_shape": [1, 1], "device_ids": [0, 1]}),
             r"device_config.device_ids has 2 device\(s\), expected 1",
         ),
+    ],
+    ids=[
+        "batch_size_bool",
+        "batch_size_float",
+        "seed_bool",
+        "grad_accum_float",
+        "eval_every_float",
+        "max_steps_inf",
+        "min_lr_ratio_nan",
+        "warmup_ratio_inf",
+        "clip_grad_norm_nan",
+        "clip_grad_norm_str",
+        "model_type_blank",
+        "lora_r_bool",
+        "lora_alpha_inf",
+        "lora_alpha_bool",
+        "lora_dropout_bool",
+        "lora_rslora_str",
+        "lora_target_blank",
+        "keep_last_bool",
+        "base_model_blank",
+        "base_model_bytes",
+        "checkpoint_dir_blank",
+        "warmup_ratio_gt1",
+        "min_lr_ratio_gt1",
+        "clip_grad_norm_zero",
+        "model_config_int",
+        "model_config_empty",
+        "multihost_bool",
+        "multihost_list",
+        "mesh_no_parallel",
+        "device_ids_str",
+        "device_ids_neg",
+        "device_ids_dup",
+        "seed_gt_u32",
+        "multihost_enabled_str",
+        "device_ids_count",
     ],
 )
 def test_strict_config_types_reject_bools_non_finite_and_blank_strings(mutate, message, expect_error):
@@ -376,7 +424,6 @@ def test_strict_config_types_reject_bools_non_finite_and_blank_strings(mutate, m
     mutate(config)
     with expect_error(ValueError, message):
         read_config(config)
-    assert read_config({**_config(), "device_config": {"moe_axis": None}}).device.moe_axis == -1
 
 
 def test_a_key_the_config_leaves_out_means_what_it_means_to_train_py():
@@ -1150,12 +1197,14 @@ def test_custom_fused_strategy_plugs_into_training_job_without_sft(registries, p
     register_strategy(FailResumeStrategy())
     events.clear()
     job2 = TrainingJob()
-    try:
-        with expect_error(RuntimeError, "corrupt fused state"):
+    # Unwind through `finally: job2.cleanup()` BEFORE catching, matching real caller unwinding where the
+    # active traceback still references setup()'s inner frames.
+    with expect_error(RuntimeError, "corrupt fused state"):
+        try:
             job2.setup({"training_config": {"fail_resume_config": {}}})
-        assert job2.trainer is None
-    finally:
-        job2.cleanup()
+        finally:
+            job2.cleanup()
+    assert job2.trainer is None
     assert trainer_alive_at_close == [False], "trainer must be GC'd before mesh.close() runs"
     assert events == ["open_tracking_mesh", "strategy_cleanup:fused_model_and_loss", "close_tracking_mesh"]
 
@@ -1239,6 +1288,180 @@ def test_non_hf_model_provider_allows_omitted_model_source_and_tt_or_no_checkpoi
     )
     with expect_error(ValueError, "save 'tt' checkpoints"):
         Checkpoints(hf_cfg.checkpoint, resume_identity(hf_cfg), provider, provider_name="custom_non_hf")
+
+
+def test_checkpoint_identity_validation_and_filesystem_guards(tmp_path, expect_error):
+    """Identity helpers, direct Checkpoints.__init__ guards, and symlink/non-dir checks."""
+    from ttml.jobs.checkpoint import (
+        Checkpoints,
+        CheckpointSettings,
+        _differences,
+        optimizer_identity,
+        precision_identity,
+    )
+    from ttml.modules import LoraConfig
+
+    # precision_identity strips None-valued fields so {reduce_dtype: None} matches None.
+    assert precision_identity({"reduce_dtype": None}) is None
+    assert precision_identity({"master_dtype": "float32", "reduce_dtype": None}) == {"master_dtype": "float32"}
+
+    # _differences distinguishes missing key vs None, bool vs int, and list element changes.
+    assert _differences({"a": None}, {}) == ["a: None when it was saved, missing now"]
+    assert _differences({}, {"a": None}) == ["a: missing when it was saved, None now"]
+    assert _differences({"flag": True}, {"flag": 1}) == ["flag: True when it was saved, 1 now"]
+    assert _differences({"xs": [1, 2]}, {"xs": [1, 3]}) == ["xs[1]: 2 when it was saved, 3 now"]
+
+    # optimizer_identity covers kahan_summation, param_groups, SGD momentum, and MuonWithAdamW.muon.
+    assert optimizer_identity({"type": "AdamW", "lr": 1e-3, "kahan_summation": True}) == {
+        "type": "AdamW",
+        "kahan_summation": True,
+    }
+    assert optimizer_identity({"type": "SGD", "lr": 1e-2, "param_groups": [{"momentum": 0.9}, {"momentum": 0.0}]}) == {
+        "type": "SGD",
+        "param_groups": [
+            {"modules": None, "has_momentum": True},
+            {"modules": None, "has_momentum": False},
+        ],
+    }
+    assert optimizer_identity(
+        {
+            "type": "MuonWithAdamW",
+            "adamw": {"lr": 1e-3, "kahan_summation": True},
+            "muon": {"lr": 2e-2, "param_groups": [{"modules": ["q_proj"]}]},
+            "adamw_modules": ["lm_head", "embed", "lm_head"],
+        }
+    ) == {
+        "type": "MuonWithAdamW",
+        "adamw": {"kahan_summation": True},
+        "muon": {"param_groups": [["q_proj"]]},
+        "adamw_modules": ["embed", "lm_head"],
+    }
+
+    fake_provider = SimpleNamespace(exports_hf=True, base_model="org/model", tokenizer=None)
+    lora = LoraConfig(rank=4, alpha=8, target_modules=["q_proj"])
+
+    # Direct Checkpoints.__init__ validates format, format+LoRA, non-dir output_dir, and non-finite identity.
+    with expect_error(ValueError, "checkpoint.format must be one of"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="bogus"), {}, fake_provider)
+    with expect_error(ValueError, "format 'hf' writes a full model"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="hf"), {}, fake_provider, lora=lora)
+    file_not_dir = tmp_path / "a_file"
+    file_not_dir.write_text("x")
+    with expect_error(ValueError, "exists and is not a directory"):
+        Checkpoints(CheckpointSettings(output_dir=str(file_not_dir), format="tt"), {}, fake_provider)
+    with expect_error(ValueError, "Out of range float values"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt"), {"bad": float("nan")}, fake_provider)
+
+    # Symlink ckpt-step-N target is refused before writing.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / "ckpt-step-1").symlink_to(outside)
+    ckpts = Checkpoints(CheckpointSettings(output_dir=str(out_dir), format="tt"), {"ok": 1}, fake_provider)
+    with expect_error(ValueError, "exists and is a file or symlink"):
+        ckpts.save(SimpleNamespace(step=1))
+
+
+def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
+    tmp_path, registries, monkeypatch, expect_error
+):
+    """Device-free guards for resolve_hf_dir, multihost YAML, load_examples, register_strategy, and cross_entropy."""
+    import ttml
+    from ttml.jobs.config import _multi_rank_active
+    from ttml.jobs.data import DataSettings, InMemoryProvider, load_examples
+    from ttml.jobs.model import resolve_hf_dir
+    from ttml.jobs.strategies import register_strategy
+    from ttml.jobs.strategies.sft import LossContext, _builtin_cross_entropy
+
+    # resolve_hf_dir rejects blank strings and trailing-slash missing paths (even single-slash relative ones).
+    with expect_error(ValueError, "must be a non-empty"):
+        resolve_hf_dir("   ")
+    with expect_error(FileNotFoundError, "is not a directory"):
+        resolve_hf_dir("missing_dir/")
+    with expect_error(FileNotFoundError, "is not a directory"):
+        resolve_hf_dir(str(tmp_path / "missing_dir") + "/")
+
+    # multihost YAML file with null / non-mapping multihost_config.
+    mh_null = tmp_path / "mh_null.yaml"
+    mh_null.write_text("multihost_config: null\n")
+    assert read_config({**_config(), "multihost_config": str(mh_null)}).run.max_steps == 4
+    mh_bad = tmp_path / "mh_bad.yaml"
+    mh_bad.write_text("multihost_config: [1, 2]\n")
+    with expect_error(ValueError, "multihost_config must be a mapping"):
+        read_config({**_config(), "multihost_config": str(mh_bad)})
+
+    # _multi_rank_active detects MPI launch env unless TT_METAL_MPI_INIT=never.
+    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
+    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
+    monkeypatch.delenv("PMIX_SIZE", raising=False)
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
+    assert _multi_rank_active() is True
+    monkeypatch.setenv("TT_METAL_MPI_INIT", "never")
+    assert _multi_rank_active() is False
+    monkeypatch.delenv("OMPI_COMM_WORLD_SIZE", raising=False)
+    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
+
+    # load_examples validates both train and validation splits before device open.
+    data_cfg = DataSettings(provider="in_memory", batch_size=1, validation_batch_size=1)
+    with expect_error(TypeError, "training examples must be a sequence"):
+        load_examples(
+            SimpleNamespace(train_examples=lambda: "not-a-sequence", validation_examples=lambda: None), data_cfg
+        )
+    for bad_examples, err_cls, pattern in [
+        ([123], TypeError, r"training example\[0\] must be a mapping"),
+        ([{"input_ids": [1, 2], "labels": [1]}], ValueError, "2 input_ids and 1 labels"),
+        ([{"input_ids": [], "labels": []}], ValueError, "must be non-empty"),
+        ([{"input_ids": [-1], "labels": [1]}], ValueError, "must contain non-negative ints"),
+        ([{"input_ids": [1], "labels": [-2]}], ValueError, "must contain -100 or non-negative ints"),
+    ]:
+        with expect_error(err_cls, pattern):
+            load_examples(InMemoryProvider(bad_examples), data_cfg)
+    with expect_error(ValueError, r"validation example\[0\]"):
+        load_examples(
+            InMemoryProvider([{"input_ids": [1], "labels": [1]}], [{"input_ids": [1], "labels": [1, 2]}]), data_cfg
+        )
+
+    # register_strategy refuses non-BaseModel config_schema.
+    class BadSchemaStrat:
+        name = "bad_schema_strat"
+        config_key = "bad_schema_config"
+        config_schema = dict
+
+        def read_config(self, y):
+            ...
+
+        def resume_identity(self, c):
+            ...
+
+        def prepare(self, c, *, dataset=None):
+            ...
+
+        def build_trainer(self, p, b, cb):
+            ...
+
+    with expect_error(TypeError, "expected a pydantic BaseModel subclass or None"):
+        register_strategy(BadSchemaStrat())
+
+    # Built-in cross_entropy refuses unknown options and routes through parallel.cross_entropy_loss.
+    bad_loss_cfg = _config()
+    _sft(bad_loss_cfg)["loss"] = {"type": "cross_entropy", "options": {"extra": 1}}
+    _refused_before_a_device_opens(bad_loss_cfg, ValueError, "Extra inputs are not permitted", expect_error)
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        ttml.parallel,
+        "cross_entropy_loss",
+        lambda logits, labels, red: (seen.append(("ce", logits, labels)), [2.0, 4.0])[1],
+    )
+    monkeypatch.setattr(
+        ttml.ops.binary, "mul", lambda a, b: (seen.append(("mul", b)), [x * y for x, y in zip(a, b)])[1]
+    )
+    monkeypatch.setattr(ttml.ops.unary, "mean", lambda xs: sum(xs) / len(xs))
+    loss_fn = _builtin_cross_entropy({}, LossContext(model=None, tokenizer=None, config=None))
+    assert loss_fn("logits", SimpleNamespace(labels="lbl", loss_mask=None)) == pytest.approx(3.0)
+    assert loss_fn("logits", SimpleNamespace(labels="lbl", loss_mask=[1.0, 0.0])) == pytest.approx(1.0)
+    assert [tag for tag, *_ in seen] == ["ce", "ce", "mul"]
 
 
 # ── Device-free: plug-ins ──
@@ -1557,9 +1780,14 @@ def test_a_run_resumes_only_a_state_its_config_matches(hf_dir, tmp_path, expect_
 
 @pytest.mark.requires_device
 def test_a_full_fine_tune_saves_a_huggingface_model(hf_dir, tmp_path):
-    _run(TrainingJob(dataset=_provider()), _config(hf_dir, tmp_path, lora=False, max_steps=2))
-    files = {p.name for p in (tmp_path / "ckpt-step-2").iterdir()}
+    record = Record()
+    _run(TrainingJob([record], dataset=_provider()), _config(hf_dir, tmp_path, lora=False, max_steps=2))
+    losses = [loss for _, loss, _ in record.of("step")]
+    assert len(losses) == 2 and all(math.isfinite(x) for x in losses)
+    ckpt_dir = tmp_path / "ckpt-step-2"
+    files = {p.name for p in ckpt_dir.iterdir()}
     assert {"model.safetensors", "config.json", "trainer_state.json"} <= files
+    ttml.models.check_hf(str(ckpt_dir))
 
 
 @pytest.mark.requires_device
@@ -1740,6 +1968,7 @@ def test_a_bring_ups_plugin_provides_the_model_the_data_the_loss_and_the_optimiz
     assert adapter["base_model_name_or_path"] == "tiny" and adapter["r"] == 4
 
 
+@pytest.mark.timeout(1800)
 @pytest.mark.requires_device
 def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, skip_if_host_too_small):
     """Two devices with half of every batch each give the losses one device gives: the collate splits each batch,
@@ -1823,6 +2052,8 @@ def test_a_non_hf_model_trains_with_tt_and_without_checkpoints(tmp_path, registr
     # 1) No checkpoints at all.
     record = Record()
     _run(TrainingJob([record], dataset=_provider()), base)
+    losses = [loss for _, loss, _ in record.of("step")]
+    assert len(losses) == 2 and all(math.isfinite(x) for x in losses)
     assert record.of("end") == [()] and record.of("save") == []
 
     # 2) format='tt' saves DCP state only (no HF/PEFT files) and resumes cleanly.
@@ -1858,6 +2089,9 @@ def test_a_qwen3_lora_run_validates_and_saves_peft_adapters(qwen3_hf_dir, tmp_pa
     record = Record()
     config = _config(qwen3_hf_dir, tmp_path, max_steps=2, eval_every=2)
     _run(TrainingJob([record], dataset=_provider(vocab=QWEN3_VOCAB)), config)
+    step_losses = [loss for _, loss, _ in record.of("step")]
+    eval_losses = [loss for _, loss in record.of("eval")]
+    assert len(step_losses) == 2 and all(math.isfinite(x) for x in step_losses + eval_losses)
     assert [step for step, _ in record.of("eval")] == [0, 2]
     assert [step for step, _ in record.of("save")] == [2]
     files = sorted(p.name for p in (tmp_path / "ckpt-step-2").iterdir())
@@ -1866,12 +2100,20 @@ def test_a_qwen3_lora_run_validates_and_saves_peft_adapters(qwen3_hf_dir, tmp_pa
     assert adapter["base_model_name_or_path"] == str(qwen3_hf_dir) and adapter["r"] == 4
 
 
+@pytest.mark.timeout(1800)
 @pytest.mark.requires_device
 def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
     tied_hf_dir, tmp_path, fresh_metal_env, skip_if_host_too_small
 ):
     """Tied-embedding Llama (like Llama-3.2-1B) trains under enable_tp: true via auto-VocabParallel."""
     skip_if_host_too_small((1, 2), "a tensor-parallel run")
+    one_record = Record()
+    _run(
+        TrainingJob([one_record], dataset=_provider()),
+        _config(tied_hf_dir, max_steps=2, eval_on_start=False, eval_on_end=False),
+    )
+    one_losses = [loss for _, loss, _ in one_record.of("step")]
+
     record = Record()
     config = {
         **_config(tied_hf_dir, tmp_path, max_steps=2, eval_on_start=False, eval_on_end=False),
@@ -1885,5 +2127,8 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
             job.train()
         finally:
             job.cleanup()
+    tp_losses = [loss for _, loss, _ in record.of("step")]
+    assert len(tp_losses) == 2 and all(math.isfinite(x) for x in tp_losses)
+    assert tp_losses == pytest.approx(one_losses, rel=2e-2)
     assert record.of("end") == [()]
     assert (tmp_path / "ckpt-step-2" / "adapter_model.safetensors").is_file()
