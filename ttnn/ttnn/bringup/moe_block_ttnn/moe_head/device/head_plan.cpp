@@ -427,6 +427,20 @@ std::vector<uint32_t> k_steps(const HeadShape& shape) {
 
 using namespace head_plan_detail;
 
+std::string describe_like(const HeadLayoutLike& like) {
+    std::string out;
+    auto field = [&](const char* name, uint32_t value) {
+        if (value) {
+            out += (out.empty() ? "" : ", ") + std::string(name) + " " + to_text(value);
+        }
+    };
+    field("engine_columns", like.engine_columns);
+    field("engine_rows", like.engine_rows);
+    field("row_tiles_per_core", like.row_tiles_per_core);
+    field("K step", like.k_step_tiles);
+    return out.empty() ? std::string("any layout") : out;
+}
+
 std::string describe_layout(const HeadLayout& layout) {
     return "matmul cores " + to_text(layout.engine_columns) + "x" + to_text(layout.engine_rows) +
            " row_tiles_per_core " + to_text(layout.row_tiles_per_core) + ", " + to_text(layout.row_chunks) +
@@ -606,7 +620,11 @@ std::pair<double, Parts> head_cost(
 }
 
 std::vector<HeadPlanned> head_plan_layouts(
-    const HeadShape& shape, int64_t arena_max, bool keep_unfit, uint32_t min_router_iterations = 1) {
+    const HeadShape& shape,
+    int64_t arena_max,
+    bool keep_unfit,
+    uint32_t min_router_iterations = 1,
+    const std::optional<HeadLayoutLike>& like = std::nullopt) {
     const uint32_t engine_columns = engine_width(shape);
     // each layout with the fewest router iterations (from min_router_iterations) that fit - for one layout more
     // iterations only add router chains and barriers - and the layouts ranked by cost: a layout that needs router
@@ -615,6 +633,14 @@ std::vector<HeadPlanned> head_plan_layouts(
     std::vector<HeadPlanned> out;
     for (const auto& [engine_rows, row_tiles_per_core, row_chunks] : head_layouts(shape)) {
         for (uint32_t k_step_tiles : k_steps(shape)) {
+            if (like && !like->matches(HeadLayout{
+                            .engine_rows = engine_rows,
+                            .row_tiles_per_core = row_tiles_per_core,
+                            .row_chunks = row_chunks,
+                            .k_step_tiles = k_step_tiles,
+                            .engine_columns = engine_columns})) {
+                continue;  // (not even an unfit candidate: a refusal explains the layouts the constraint allows)
+            }
             // (the fewest router iterations that fit: router_iterations divides the row chunks)
             for (uint32_t iterations = min_router_iterations; iterations <= row_chunks; ++iterations) {
                 if (row_chunks % iterations) {
@@ -746,7 +772,30 @@ HeadFit head_plan_fit(const HeadShape& shape, int64_t arena_max, const HeadFitOp
             " row tiles an owner: row chunks of whole owner blocks, row_tiles_per_core <= 2, the router cores' cells)";
         return fit;
     }
-    const auto candidates = head_plan_layouts(shape, arena_max, true, options.min_router_iterations);
+    const std::optional<HeadLayoutLike> like =
+        options.like && options.like->any() ? options.like : std::optional<HeadLayoutLike>{};
+    // (a refusal under a constraint names it and the arena the head had: the caller expected that layout)
+    const auto constrained = [&](const std::string& why) {
+        return "head layout constraint (" + describe_like(*like) + ", the arena " + kilobytes(arena_max) +
+               " KB a core): " + why;
+    };
+    const auto candidates = head_plan_layouts(shape, arena_max, true, options.min_router_iterations, like);
+    if (like && candidates.empty()) {
+        std::string layouts;
+        for (const auto& [engine_rows, row_tiles_per_core, row_chunks] : head_layouts(shape)) {
+            layouts += (layouts.empty() ? "" : "; ") + to_text(engine_width(shape)) + "x" + to_text(engine_rows) +
+                       " row_tiles_per_core " + to_text(row_tiles_per_core) + ", " + to_text(row_chunks) +
+                       " row chunks";
+        }
+        std::string steps;
+        for (uint32_t step : k_steps(shape)) {
+            steps += (steps.empty() ? "" : ", ") + to_text(step);
+        }
+        fit.reason = constrained(
+            "no layout of " + to_text(shape.rows) + " rows a mesh row matches (its layouts: " + layouts + "; K steps " +
+            steps + ")");
+        return fit;
+    }
     if (const char* e = std::getenv("DS41_HEAD_PLAN_LOG");
         e != nullptr && std::string(e) == "1") {  // (P1D: every candidate)
         for (const auto& c : candidates) {
@@ -798,7 +847,7 @@ HeadFit head_plan_fit(const HeadShape& shape, int64_t arena_max, const HeadFitOp
                        to_text(low * step * shape.sp_rows) + ")";
             }
         }
-        fit.reason = why;
+        fit.reason = like ? constrained(why) : why;
         return fit;
     }
     fit.ok = true;
@@ -807,7 +856,8 @@ HeadFit head_plan_fit(const HeadShape& shape, int64_t arena_max, const HeadFitOp
         return fit;
     }
     try {
-        const auto unlimited = head_plan_layouts(shape, kUnlimited, false);
+        // (under the same constraint: the note says what L1 forced, not what the constraint did)
+        const auto unlimited = head_plan_layouts(shape, kUnlimited, false, 1, like);
         if (!unlimited.empty()) {
             fit.unconstrained = unlimited.front();
         }

@@ -134,16 +134,40 @@ struct HeadFit {
     uint32_t row_blocks = 1;
 };
 
+// A constraint on the head's layout (MoEBlockConfig.head_engine_rows / head_row_tiles_per_core / head_k_step_tiles /
+// head_engine_columns): the planner keeps only the layouts whose set (non-zero) fields equal these, so a block plans on
+// another block's layout and can take that block's prepared head weights, whose layout depends on these four fields
+// alone (row chunks, router iterations and row blocks only split the rows). 0: that field is free.
+struct HeadLayoutLike {
+    uint32_t engine_rows = 0;
+    uint32_t row_tiles_per_core = 0;
+    uint32_t k_step_tiles = 0;
+    uint32_t engine_columns = 0;
+
+    bool any() const { return engine_rows || row_tiles_per_core || k_step_tiles || engine_columns; }
+    bool matches(const HeadLayout& layout) const {
+        return (!engine_rows || layout.engine_rows == engine_rows) &&
+               (!row_tiles_per_core || layout.row_tiles_per_core == row_tiles_per_core) &&
+               (!k_step_tiles || layout.k_step_tiles == k_step_tiles) &&
+               (!engine_columns || layout.engine_columns == engine_columns);
+    }
+    bool operator==(const HeadLayoutLike&) const = default;
+};
+
 struct HeadFitOptions {
     std::optional<int64_t> l1_free;  // free L1 a core at the head's build (default kL1Free - kL1Margin)
     int64_t cb_floor = 0;  // other programs' static CBs under the arena (arena_cap_of: the MoE block's flat + dispatch)
     bool largest = true;   // on an L1 refusal, also the largest rows a mesh row that fit
     bool explain = true;   // the unconstrained pick and the L1 note
     uint32_t min_router_iterations = 1;  // MoEBlockConfig.head_router_iterations (at least; 1: the planner's)
+    // only layouts that match (none set or every field 0: every layout). A constraint no layout meets in L1 is a
+    // refusal that names it, never another layout: the caller shares weights on the strength of it.
+    std::optional<HeadLayoutLike> like;
 };
 
 // head_plan_fit: the head's whole host plan.
 HeadFit head_plan_fit(const HeadShape& shape, const HeadFitOptions& options);
 std::string describe_layout(const HeadLayout& layout);
+std::string describe_like(const HeadLayoutLike& like);  // its set fields ("any layout" when none)
 
 }  // namespace ttnn::operations::bringup::moe_block::moe_head

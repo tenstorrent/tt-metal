@@ -150,9 +150,26 @@ namespace moe_head_entry_detail {
 
 using tt::tt_metal::DataType;
 
-std::string key_of(uint32_t accumulators, int64_t free_l1, int64_t floor, DataType shared_weights) {
-    return "A" + std::to_string(accumulators) + "/l1_" + std::to_string(free_l1) + "/floor_" + std::to_string(floor) +
-           "/w" + std::to_string(static_cast<int>(shared_weights));
+// The block's head layout constraint (MoEBlockConfig.head_engine_rows ...): none when every field is 0.
+std::optional<HeadLayoutLike> like_of(const MoEBlockConfig& config) {
+    const HeadLayoutLike like{
+        .engine_rows = config.head_engine_rows,
+        .row_tiles_per_core = config.head_row_tiles_per_core,
+        .k_step_tiles = config.head_k_step_tiles,
+        .engine_columns = config.head_engine_columns};
+    return like.any() ? std::optional<HeadLayoutLike>(like) : std::nullopt;
+}
+
+// (a constrained plan, its setup and its words never share a name with an unconstrained one: "" without a constraint)
+std::string key_of(
+    uint32_t accumulators, int64_t free_l1, int64_t floor, DataType shared_weights, const MoEBlockConfig& config) {
+    std::string key = "A" + std::to_string(accumulators) + "/l1_" + std::to_string(free_l1) + "/floor_" +
+                      std::to_string(floor) + "/w" + std::to_string(static_cast<int>(shared_weights));
+    if (const auto like = like_of(config)) {
+        key += "/like_" + std::to_string(like->engine_rows) + "_" + std::to_string(like->row_tiles_per_core) + "_" +
+               std::to_string(like->k_step_tiles) + "_" + std::to_string(like->engine_columns);
+    }
+    return key;
 }
 
 }  // namespace moe_head_entry_detail
@@ -175,7 +192,8 @@ const HeadFit& plan_moe_head(
     const int64_t free_l1 = moe_head_l1_free(resources, l1_free);
     const int64_t floor = moe_head_l1_detail::cb_floor_of(resources, cb_floor);
     const std::string name =
-        "moe_head/plan/" + moe_head_entry_detail::key_of(accumulators, free_l1, floor, dtypes.shared_weights);
+        "moe_head/plan/" +
+        moe_head_entry_detail::key_of(accumulators, free_l1, floor, dtypes.shared_weights, resources.config());
     const HeadFit& planned = resources.plan<HeadFit>(name, [&] {
         HeadFit refusal;
         refusal.reason = moe_head_plan_detail::model_checks(resources.dims(), dtypes);
@@ -186,6 +204,7 @@ const HeadFit& plan_moe_head(
         options.l1_free = free_l1;
         options.cb_floor = floor;
         options.min_router_iterations = std::max<uint32_t>(1, resources.config().head_router_iterations);
+        options.like = moe_head_entry_detail::like_of(resources.config());
         // The row blocks: the call's rows at once wherever they fit, else the count whose plan fits with the least
         // predicted time (blocks x a block's). The kernels block over the blocks in one program.
         std::optional<HeadFit> first, best;
@@ -214,11 +233,12 @@ const HeadFit& plan_moe_head(
             if (!best->planned.empty()) {  // (P1D: the chosen layout, e.g. to see DS41_HEAD_MAX_ROW_TILES take effect)
                 log_info(
                     tt::LogOp,
-                    "moe_head plan: {} ({} row blocks, predicted {:.0f} us){}",
+                    "moe_head plan: {} ({} row blocks, predicted {:.0f} us){}{}",
                     describe_layout(best->planned[0].layout),
                     best->row_blocks,
                     best_us,
-                    best->note.empty() ? std::string() : " | L1: " + best->note);
+                    best->note.empty() ? std::string() : " | L1: " + best->note,
+                    options.like ? " | head layout constraint: " + describe_like(*options.like) : std::string());
             }
             return *best;
         }
@@ -317,7 +337,7 @@ const MoEHeadSetup& setup_moe_head(
     using namespace moe_head_entry_detail;
     const int64_t free_l1 = moe_head_l1_free(resources, l1_free);
     const int64_t floor = moe_head_l1_detail::cb_floor_of(resources, std::nullopt);
-    const std::string key = key_of(accumulators, free_l1, floor, dtypes.shared_weights);
+    const std::string key = key_of(accumulators, free_l1, floor, dtypes.shared_weights, resources.config());
     return resources.plan<MoEHeadSetup>("moe_head/setup/" + key, [&] {
         const HeadFit& fit = plan_moe_head(resources, dtypes, accumulators, free_l1, floor);
         TT_FATAL(fit.ok, "moe_head: the head does not fit: {}", fit.reason);

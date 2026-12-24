@@ -102,6 +102,15 @@ struct MoEBlockConfig {
     // Test only: the MoE head's row blocks (its kernels' loop over the chunk's rows, a block's rows each). 0 (always,
     // outside tests): the head's planner picks the count from its L1 fit - 1 wherever the chunk fits at once.
     uint32_t force_head_row_blocks = 0;
+    // The MoE head's layout constraint (moe_head HeadLayoutLike): the head plans only on layouts with these matmul
+    // cores (engine_columns x engine_rows), row tiles a core and K step - another block's planned layout, so this block
+    // takes that block's prepared head weights (their layout depends on these alone; row chunks, router iterations and
+    // row blocks stay the planner's for this block's rows). A constraint no layout meets in L1 fails the plan with a
+    // message naming it, never another layout. 0: that field is free (all 0, the default: the planner's choice).
+    uint32_t head_engine_rows = 0;
+    uint32_t head_row_tiles_per_core = 0;
+    uint32_t head_k_step_tiles = 0;
+    uint32_t head_engine_columns = 0;
     // Padding rows: the ops run the chunk with pad_tokens more tokens, pad_tokens / SP rows appended to each SP row's
     // (a chunk whose rows a mesh row are not a multiple of 32 x TP - the head's rows rule); they are padding tokens of
     // a padded chunk (not routed), the MoE head always takes the chunk's actual_start / actual_end (MoEBlock gives

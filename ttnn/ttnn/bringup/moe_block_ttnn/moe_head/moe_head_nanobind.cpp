@@ -30,6 +30,8 @@ void bind_head_plan(nb::module_& mod) {
         .def_ro("row_chunks", &HeadLayout::row_chunks)
         .def_ro("k_step_tiles", &HeadLayout::k_step_tiles)
         .def_ro("engine_columns", &HeadLayout::engine_columns)
+        .def_ro("compact_reduce_scatter_zones", &HeadLayout::compact_reduce_scatter_zones)
+        .def_ro("router_iterations", &HeadLayout::router_iterations)
         .def(nb::self == nb::self)
         .def("__repr__", [](const HeadLayout& layout) { return describe_layout(layout); });
 
@@ -45,6 +47,73 @@ void bind_head_plan(nb::module_& mod) {
         .def_ro("note", &HeadFit::note)
         .def_ro("row_blocks", &HeadFit::row_blocks)
         .def("__bool__", [](const HeadFit& head_fit) { return head_fit.ok; });
+
+    // The host-only planner (no device: tests of the planner on a given shape and L1)
+    nb::class_<HeadLayoutLike> like(mod, "HeadLayoutLike", R"doc(
+        A constraint on the MoE head's layout (MoEBlockConfig.head_engine_rows / head_row_tiles_per_core /
+        head_k_step_tiles / head_engine_columns): only layouts whose set (non-zero) fields equal these. 0: free.)doc");
+    like.def(nb::init<>())
+        .def_rw("engine_rows", &HeadLayoutLike::engine_rows)
+        .def_rw("row_tiles_per_core", &HeadLayoutLike::row_tiles_per_core)
+        .def_rw("k_step_tiles", &HeadLayoutLike::k_step_tiles)
+        .def_rw("engine_columns", &HeadLayoutLike::engine_columns)
+        .def("matches", &HeadLayoutLike::matches, nb::arg("layout"))
+        .def(nb::self == nb::self)
+        .def("__repr__", [](const HeadLayoutLike& value) { return describe_like(value); });
+
+    nb::enum_<WeightDtype>(mod, "HeadWeightDtype", "The shared expert's weight format (HeadShape.w_dtype).")
+        .value("Bf4", WeightDtype::Bf4)
+        .value("Bf8", WeightDtype::Bf8)
+        .value("Bf16", WeightDtype::Bf16);
+
+    nb::class_<HeadShape> shape(
+        mod, "HeadShape", "What the MoE head computes a chip (device/head_plan.hpp HeadShape).");
+    shape.def(nb::init<>())
+        .def_rw("rows", &HeadShape::rows)
+        .def_rw("hidden_dim", &HeadShape::hidden_dim)
+        .def_rw("shared_expert_dim", &HeadShape::shared_expert_dim)
+        .def_rw("tp_size", &HeadShape::tp_size)
+        .def_rw("router_candidates", &HeadShape::router_candidates)
+        .def_rw("top_k", &HeadShape::top_k)
+        .def_rw("latent", &HeadShape::latent)
+        .def_rw("fold", &HeadShape::fold)
+        .def_rw("links", &HeadShape::links)
+        .def_rw("ring", &HeadShape::ring)
+        .def_rw("grid", &HeadShape::grid)
+        .def_rw("sp_rows", &HeadShape::sp_rows)
+        .def_rw("sp_ring", &HeadShape::sp_ring)
+        .def_rw("transposed", &HeadShape::transposed)
+        .def_rw("first_hops", &HeadShape::first_hops)
+        .def_rw("fabric_1d", &HeadShape::fabric_1d)
+        .def_rw("payload", &HeadShape::payload)
+        .def_rw("accumulators", &HeadShape::accumulators)
+        .def_rw("w_dtype", &HeadShape::w_dtype)
+        .def_rw("row_blocks", &HeadShape::row_blocks)
+        .def_rw("splits", &HeadShape::splits)
+        .def_rw("row_tokens", &HeadShape::row_tokens)
+        .def_rw("forward_chunks", &HeadShape::forward_chunks)
+        .def_rw("replica_slots", &HeadShape::replica_slots)
+        .def_rw("rows_capacity_floor", &HeadShape::rows_capacity_floor);
+
+    nb::class_<HeadFitOptions> options(mod, "HeadFitOptions", "head_plan_fit's options (device/head_plan.hpp).");
+    options.def(nb::init<>())
+        .def_rw("l1_free", &HeadFitOptions::l1_free)
+        .def_rw("cb_floor", &HeadFitOptions::cb_floor)
+        .def_rw("largest", &HeadFitOptions::largest)
+        .def_rw("explain", &HeadFitOptions::explain)
+        .def_rw("min_router_iterations", &HeadFitOptions::min_router_iterations)
+        .def_rw("like", &HeadFitOptions::like);
+
+    mod.def(
+        "head_plan_fit",
+        [](const HeadShape& head_shape, const HeadFitOptions& fit_options) {
+            return head_plan_fit(head_shape, fit_options);
+        },
+        nb::arg("shape"),
+        nb::arg("options"),
+        R"doc(
+        The MoE head's planner on a shape, host only (plan_moe_head runs it on a block's shape and measured L1):
+        HeadFit (ok, planned best first, reason, note).)doc");
 }
 
 }  // namespace moe_head_nanobind_detail
