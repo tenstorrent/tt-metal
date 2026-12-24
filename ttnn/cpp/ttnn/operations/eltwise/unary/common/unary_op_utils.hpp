@@ -85,10 +85,25 @@ std::map<std::string, std::string> get_block_defines(
 // Name of the unary compute kernel's common arg that holds runtime scalar `index` of its op chain.
 std::string unary_runtime_scalar_name(uint32_t index);
 
+// An op of the unary chain as a Quasar SfpuOp.
+struct QuasarSfpuOp {
+    std::string tag;     // the ckernel::op tag, e.g. "op::ReluMax"
+    std::string values;  // tile() values the op's *_tile call does not pass ("0u" for RELU); empty for the rest
+};
+
+// The SfpuOp that computes `op` on tiles of `dtype`, or none: the op then keeps its *_tile call.
+std::optional<QuasarSfpuOp> get_quasar_sfpu_op(const EltwiseUnaryWithParam& op, DataType dtype);
+
 // The unary program's SFPU_OP_CHAIN_0 defines, with the chain's scalars read from the compute kernel's common args
 // named by unary_runtime_scalar_name. `scalars` receives their values, in index order.
+// `quasar_sfpu_op_types`: up to the first TYPECAST or BITCAST, an op that get_quasar_sfpu_op names runs as an SfpuOp
+// on Dest, with the arguments of its *_tile_init and *_tile calls. A chain of one such op also defines SFPU_OP_TAG_0,
+// SFPU_OP_INIT_VALUES_0 and SFPU_OP_VALUES_0: the op, its init() values and its tile() values, for the SrcS route.
 std::map<std::string, std::string> get_unary_chain_defines(
-    const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars);
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    DataType input_dtype,
+    std::vector<uint32_t>& scalars,
+    bool quasar_sfpu_op_types = false);
 
 // The packer ReLU configuration that computes a lone op as its tile is packed, as a
 // ckernel::ReluConfig expression, or none when the op runs on the SFPU. `sharded`: the input and

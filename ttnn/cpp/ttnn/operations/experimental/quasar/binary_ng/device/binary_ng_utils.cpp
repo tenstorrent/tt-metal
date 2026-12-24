@@ -459,6 +459,44 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
     }
 }
 
+// The Quasar SFPU op tag (ckernel::op) of a binary op on tiles of `dtype`, or none: the op then keeps its *_tile call.
+std::optional<std::string> get_sfpu_op_tag(OpConfig::SfpuBinaryOp sfpu_binary_op, DataType dtype) {
+    using enum OpConfig::SfpuBinaryOp;
+
+    if (dtype == DataType::INT32) {
+        return sfpu_binary_op == ADD ? std::optional<std::string>{"op::Add<>"} : std::nullopt;
+    }
+    if (dtype != DataType::FLOAT32 && dtype != DataType::BFLOAT16 && !is_mx(dtype)) {
+        return std::nullopt;
+    }
+    switch (sfpu_binary_op) {
+        case ADD: return "op::Add<>";
+        case SUB: return "op::Sub";
+        case MUL: return "op::Mul";
+        case DIV: return "op::Div";
+        case RSUB: return "op::Rsub";
+        case POWER: return "op::BinaryPow";
+        case REMAINDER: return "op::BinaryRemainder";
+        case MAXIMUM: return "op::BinaryMax";
+        case MINIMUM: return "op::BinaryMin";
+        case ATAN2: return "op::Atan2<APPROX>";
+        case LT: return "op::CompFloat<SfpuType::lt>";
+        case GT: return "op::CompFloat<SfpuType::gt>";
+        case LE: return "op::CompFloat<SfpuType::le>";
+        case GE: return "op::CompFloat<SfpuType::ge>";
+        case EQ: return "op::CompFloat<SfpuType::eq>";
+        case NE: return "op::CompFloat<SfpuType::ne>";
+        default: return std::nullopt;
+    }
+}
+
+// in0 OP in1 == in1 OP in0.
+bool is_commutative(OpConfig::SfpuBinaryOp sfpu_binary_op) {
+    using enum OpConfig::SfpuBinaryOp;
+    return sfpu_binary_op == ADD || sfpu_binary_op == MUL || sfpu_binary_op == MAXIMUM || sfpu_binary_op == MINIMUM ||
+           sfpu_binary_op == EQ || sfpu_binary_op == NE;
+}
+
 std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
     std::map<std::string, std::string> defines;
 
@@ -472,6 +510,12 @@ std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
     auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype);
     defines["BINARY_SFPU_INIT"] = std::move(tile_init);
     defines["BINARY_SFPU_OP"] = std::move(tile_fn);
+    if (auto tag = get_sfpu_op_tag(std::get<SfpuBinaryOp>(binary_op), dtype)) {
+        defines["BINARY_SFPU_OP_TAG"] = std::move(*tag);
+        if (is_commutative(std::get<SfpuBinaryOp>(binary_op))) {
+            defines["BINARY_SFPU_COMMUTATIVE"] = "1";
+        }
+    }
     return defines;
 }
 
@@ -926,10 +970,11 @@ NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves
     config.dm_batch = tuning.dm_batch.env.value_or(max_batch);
     // A compute thread beside more reader or writer threads owns several tile counters of that ring, and a
     // batch reads or fills one counter, not the thread's own tile sequence. So the rule batches only where
-    // each compute thread owns one counter of each ring.
+    // each compute thread owns one counter of each ring. On SrcS the batch is 1, whatever is set.
     const bool one_counter_per_compute_thread =
         config.reader_threads <= config.compute_threads && config.writer_threads <= config.compute_threads;
-    config.tiles_per_cycle = tuning.tiles_per_cycle.env.value_or(one_counter_per_compute_thread ? max_batch : 1u);
+    config.tiles_per_cycle =
+        moves.srcs ? 1u : tuning.tiles_per_cycle.env.value_or(one_counter_per_compute_thread ? max_batch : 1u);
     // Two batches of either kind per thread, so a batch is double-buffered, and a multiple of each, so no batch
     // straddles the ring end: twice the rule's batch size, so 16, 8 or 4 entries.
     const uint32_t batch_lcm = std::lcm(config.dm_batch, config.tiles_per_cycle);

@@ -147,8 +147,9 @@ struct NativeTuning {
 inline constexpr uint32_t kNativeUserDmCores = 6;
 
 // The DST slots that one tile takes in a native compute kernel: the FPU kernel takes one; the SFPU kernel two, the
-// copies of the two operands; and the where branch of the SFPU kernel three, the condition, the tensor value and the
-// filled scalar.
+// copies of the two operands, on its Dest route; and the where branch of the SFPU kernel three, the condition, the
+// tensor value and the filled scalar. The mixed route of the SFPU kernel holds one tile of one operand in DST at a time
+// and the SrcS route none: both are sized with one slot.
 inline constexpr uint32_t kNativeFpuDstSlots = 1;
 inline constexpr uint32_t kNativeSfpuDstSlots = 2;
 inline constexpr uint32_t kNativeWhereDstSlots = 3;
@@ -171,6 +172,7 @@ struct NativeMoves {
     bool output = false;                               // c is written over the NoC
     uint32_t dst_slots_per_tile = kNativeFpuDstSlots;  // the slots of one tile in the compute kernel
     bool dst_32bit = false;                            // the DST is 32-bit (fp32_dest_acc_en)
+    bool srcs = false;  // the SFPU compute kernel runs the op on SrcS, one tile at a time
 };
 
 // The values one program runs with.
@@ -188,7 +190,7 @@ uint32_t native_compute_threads(const NativeTuning& tuning);
 
 // Each set knob, else the rule's value: C = 4; R = C where an input moves, else 1; W = min(C, 6 - R) where the output
 // moves, else 1, whatever is set. The DM batch is native_max_tiles_per_cycle, and so is the compute batch where R <= C
-// and W <= C, else 1; ring depth is two batches per thread.
+// and W <= C, else 1; on SrcS the compute batch is 1, whatever is set. Ring depth is two batches per thread.
 NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves);
 
 // "8 (rule)" or "8 (TTNN_QSR_DM_BATCH)": a value the knob or the rule gave, with its source, for messages.

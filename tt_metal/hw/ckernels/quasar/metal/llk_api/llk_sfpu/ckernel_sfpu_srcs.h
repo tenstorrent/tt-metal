@@ -204,27 +204,23 @@ inline constexpr bool srcs_has_loadmacro = false;
 template <typename MATH>
 inline constexpr SfpuImpl srcs_default_impl = SfpuImpl::Sfpi;
 
-/** @brief Layout the math of a SrcS op is picked on: Int32 slices hold sign-magnitude values (SM32 math). */
-template <sfpi::DataLayout LAYOUT>
-inline constexpr sfpi::DataLayout srcs_math_layout = LAYOUT == sfpi::DataLayout::I32 ? sfpi::DataLayout::SM32 : LAYOUT;
-
 /**
- * @brief SrcS layout the result of @p OP on @p MATH_LAYOUT is stored with. An Int32 result is sign-magnitude in SrcS:
- *        the op must state it as SM32 (an I32 math would store two's-complement words the packer misreads).
+ * @brief SrcS layout the result of @p OP on @p LAYOUT is stored with. Unpacker 2 and packer 1 move Int32 words as
+ *        they are, so Int32 slices hold what L1 holds: two's complement, as a DFB holds Int32 (I32 math). An SM32
+ *        result would be packed as sign-magnitude words.
  */
-template <typename OP, sfpi::DataLayout MATH_LAYOUT>
+template <typename OP, sfpi::DataLayout LAYOUT>
 struct srcs_out_layout_of {
-    static constexpr sfpi::DataLayout stated = op_out_layout<OP, MATH_LAYOUT>;
+    static constexpr sfpi::DataLayout stated = op_out_layout<OP, LAYOUT>;
     static_assert(
-        stated != sfpi::DataLayout::I32 || detail::out_is_word_of<math_for<OP, MATH_LAYOUT>>,
-        "an Int32 result in SrcS is sign-magnitude: state it as SM32");
-    static constexpr sfpi::DataLayout value = register_layout<stated>;
+        stated != sfpi::DataLayout::SM32, "an Int32 result in SrcS is two's complement, as in L1: state it as I32");
+    static constexpr sfpi::DataLayout value = stated;
 };
-template <typename OP, sfpi::DataLayout MATH_LAYOUT>
-inline constexpr sfpi::DataLayout srcs_out_layout = srcs_out_layout_of<OP, MATH_LAYOUT>::value;
+template <typename OP, sfpi::DataLayout LAYOUT>
+inline constexpr sfpi::DataLayout srcs_out_layout = srcs_out_layout_of<OP, LAYOUT>::value;
 
 /**
- * @brief The SrcS op type of an op tag on a layout. I32 slices are sign-magnitude, see @ref srcs_math_layout.
+ * @brief The SrcS op type of an op tag on a layout. I32 slices are two's complement, as the Int32 tiles in L1.
  *
  * @tparam OP: Op tag (ckernel::op).
  * @tparam LAYOUT: SFPLOAD format of the input slices, see @ref srcs_layout.
@@ -234,12 +230,12 @@ inline constexpr sfpi::DataLayout srcs_out_layout = srcs_out_layout_of<OP, MATH_
 template <
     typename OP,
     sfpi::DataLayout LAYOUT,
-    SfpuImpl IMPL = srcs_default_impl<math_for_t<OP, srcs_math_layout<LAYOUT>>>,
-    sfpi::DataLayout OUT_LAYOUT = srcs_out_layout<OP, srcs_math_layout<LAYOUT>>>
+    SfpuImpl IMPL = srcs_default_impl<math_for_t<OP, LAYOUT>>,
+    sfpi::DataLayout OUT_LAYOUT = srcs_out_layout<OP, LAYOUT>>
 using srcs_op_t = SfpuSrcsOp<
-    math_for_t<OP, srcs_math_layout<LAYOUT>>,
+    math_for_t<OP, LAYOUT>,
     LAYOUT,
-    resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, srcs_math_layout<LAYOUT>>>>(),
+    resolve_sfpu_impl<IMPL, srcs_has_loadmacro<math_for_t<OP, LAYOUT>>>(),
     OUT_LAYOUT>;
 
 /**
@@ -256,7 +252,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT,
         std::is_same_v<typename MATH::value_type, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<DEST_LAYOUT>, sfpi::vFloat>,
-        "a Dest input is supported for float ops: Int32 is encoded differently in Dest and SrcS");
+        "a Dest input is supported for float ops: an Int32 Dest tile can be sign-magnitude, SrcS is two's complement");
 
     static void init_op() {
         if constexpr (detail::has_init_op<MATH>) {

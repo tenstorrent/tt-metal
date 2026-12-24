@@ -28,17 +28,17 @@ struct srcs_dispatch_op<OP, LAYOUT, IMPL>
 };
 
 /**
- * @brief True when @p OP has a SrcS op type on @p LAYOUT: its math takes the layout (an I32 slice is sign-magnitude,
- *        @ref srcs_math_layout) and its result has the width of the input, the one width a SrcS kernel has.
+ * @brief True when @p OP has a SrcS op type on @p LAYOUT: its math takes the layout (an I32 slice is two's
+ *        complement, as the Int32 tile in L1), its result has the width of the input, the one width a SrcS kernel
+ *        has, and an Int32 result is two's complement (I32, not SM32).
  */
 template <typename OP, sfpi::DataLayout LAYOUT>
 constexpr bool srcs_op_takes_layout()
 {
-    constexpr sfpi::DataLayout math_layout = srcs_math_layout<LAYOUT>;
-    if constexpr (op_takes_layout<OP, math_layout>)
+    if constexpr (op_takes_layout<OP, LAYOUT>)
     {
-        constexpr sfpi::DataLayout out = op_out_layout<OP, math_layout>;
-        return SrcsLayout<LAYOUT>::is_32bit == (out == sfpi::DataLayout::F32 || out == sfpi::DataLayout::I32 || out == sfpi::DataLayout::SM32);
+        constexpr sfpi::DataLayout out = op_out_layout<OP, LAYOUT>;
+        return out != sfpi::DataLayout::SM32 && SrcsLayout<LAYOUT>::is_32bit == (out == sfpi::DataLayout::F32 || out == sfpi::DataLayout::I32);
     }
     else
     {
