@@ -204,7 +204,7 @@ class TtDistributedRmsNorm(LightweightModule):
         self.stats_memcfg = stats_memcfg
         self.weight_cache_path = weight_cache_path
         self.cache_name_prefix = cache_name_prefix
-        self._gathered_stats = None
+        self._gathered_stats_by_shape = {}
         self._use_fused = False
         self.fused_weight = None
         self.tt_ccl = None
@@ -352,12 +352,13 @@ class TtDistributedRmsNorm(LightweightModule):
         # distribution on a 2D mesh, so preserve the general all_gather path for those tensors.
         use_high_bw_all_gather = _supports_high_bw_all_gather(tt_stats, self.cluster_axis)
         if use_high_bw_all_gather:
-            # high_bw_all_gather writes into a caller-provided DRAM tensor, so allocate its
-            # fixed-shape output once and reuse it across forwards.
-            if self._gathered_stats is None:
+            # Packed partial traces use different token counts. Each captured
+            # gather must keep its own correctly sized destination alive.
+            key = tuple(tt_stats.shape)
+            if key not in self._gathered_stats_by_shape:
                 gathered_shape = list(tt_stats.shape)
                 gathered_shape[3] *= self.mesh_device.shape[self.cluster_axis]
-                self._gathered_stats = ttnn.empty(
+                self._gathered_stats_by_shape[key] = ttnn.empty(
                     gathered_shape,
                     dtype=tt_stats.dtype,
                     layout=tt_stats.layout,
@@ -367,7 +368,7 @@ class TtDistributedRmsNorm(LightweightModule):
             tt_gathered_stats = ttnn.experimental.high_bw_all_gather(
                 tt_stats,
                 dim=3,
-                output_tensor=self._gathered_stats,
+                output_tensor=self._gathered_stats_by_shape[key],
                 cluster_axis=self.cluster_axis,
                 num_links=self.num_links,
             )

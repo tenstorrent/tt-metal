@@ -32,6 +32,7 @@ void kernel_main() {
     constexpr auto staging_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
     // row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
     constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+    constexpr uint32_t capacity = get_named_compile_time_arg_val(moe_tail_named_args::kBlockCapacity);
     constexpr uint32_t output_block_stride_bytes =
         get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
     constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
@@ -50,9 +51,14 @@ void kernel_main() {
     const uint32_t carrying_ports = arg_index;  // (x | y << 16 each)
     const auto staging = TensorAccessor(staging_args, staging_address, tile_bytes);
     const uint32_t my_block_owner = first_column / block_tiles;  // (the TP position my columns' block goes to)
-    for (uint32_t block = 0; block < row_blocks; ++block) {
+    // Only the writer visits the skipped suffix, to zero its output tiles. The ports
+    // and the compute workers stop at row_blocks, so there is no gate to wait on there.
+    static_assert(row_blocks == capacity || skip_padding);
+    for (uint32_t block = 0; block < capacity; ++block) {
+        const bool active = block < row_blocks;
         const auto output = TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
-        if (num_carrying_ports > 0) {  // (every carrying port's z-ready words zeroed for this block; re-armed here)
+        // The carrying ports zeroed this block's z-ready words. Re-arm the gate.
+        if (active && num_carrying_ports > 0) {
             volatile tt_l1_ptr uint32_t* gate =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ZERO_GATE_SEM));
             noc_semaphore_wait_min(gate, num_carrying_ports);
@@ -63,10 +69,12 @@ void kernel_main() {
         uint32_t first_row = 0;
         uint64_t live_mask = 0;
         if constexpr (skip_padding) {
-            padded_rows =
-                read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
             first_row = first_owned_row(padding_args, block);
-            live_mask = live_row_tile_mask(padded_rows, first_row, owned_row_tiles);
+            if (active) {
+                padded_rows =
+                    read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + PADDING_SCRATCH_WRITER_OFFSET);
+                live_mask = live_row_tile_mask(padded_rows, first_row, owned_row_tiles);
+            }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
@@ -101,7 +109,7 @@ void kernel_main() {
             bool filled = false;
             for (uint32_t unit = worker_index; unit < units; unit += num_workers) {
                 const uint32_t row_tile = unit / column_groups, column_group = unit % column_groups;
-                if (padded_tile_real(padded_rows, sp_row_first_row, row_tile)) {
+                if (active && padded_tile_real(padded_rows, sp_row_first_row, row_tile)) {
                     continue;
                 }
                 if (!filled) {

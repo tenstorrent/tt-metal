@@ -31,6 +31,7 @@ struct MoEHeadParams {
     // This call's split (MoEBlockConfig.chunk_splits: a padded chunk's real rows depend on it - one cached program
     // each). The head's row blocks are config.shape.row_blocks (x and y hold every block's rows).
     uint32_t split = 0;
+    uint32_t active_blocks = 1;
 
     static constexpr auto attribute_names = std::forward_as_tuple("plan_key");
     auto attribute_values() const { return std::forward_as_tuple(plan_key); }

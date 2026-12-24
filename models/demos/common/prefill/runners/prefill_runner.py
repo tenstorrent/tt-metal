@@ -25,6 +25,7 @@ from models.demos.common.prefill.adapter import (
     selected_adapter,
     validate_manifest_model,
 )
+from models.demos.common.prefill.packed_activations import tile_aligned_chunks
 from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
@@ -374,9 +375,6 @@ assert not (
     f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}) and PREFILL_LAYER_ACK_D2H=1"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
-assert not (
-    MEDIA_MAX_REFS and DFLASH_ENABLED
-), "PREFILL_MEDIA_MAX_REFS>0 with PREFILL_DFLASH=1 is not tested: run media without the DFlash drafter"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
@@ -647,6 +645,13 @@ class D2DBoundary:
         return [m for f in fields(self) if getattr(self, f.name) is not None for m in _members(getattr(self, f.name))]
 
 
+def _d2d_packed_chunks() -> int:
+    # All packed forwards put the live count first in the metadata and the live
+    # chunks first on every SP shard. Only the primary activation is shortened.
+    # Indexer, lookahead and other auxiliary segments keep their complete layout.
+    return FORWARD_CHUNKS if tile_aligned_chunks(CHUNK_SIZE, _sp) else 1
+
+
 def build_d2d_pipeline_endpoints(
     mesh_device,
     layout: StageLayout,
@@ -700,6 +705,7 @@ def build_d2d_pipeline_endpoints(
             sender_worker_cores=workers,
             receiver_worker_cores=workers,
             metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            packed_chunks=_d2d_packed_chunks(),
             share_fabric_links=True,
             socket_buffer_type=ttnn.BufferType.L1,
         )
@@ -763,6 +769,7 @@ def _build_row_block_endpoints(
             sender_worker_cores=workers,
             receiver_worker_cores=workers,
             metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            packed_chunks=_d2d_packed_chunks(),
             share_fabric_links=True,
             socket_buffer_type=ttnn.BufferType.L1,
         )
@@ -1165,7 +1172,8 @@ def _write_chunk(bufs: PerChunkBuffers, act: ttnn.Tensor, k: int, rows: int, for
     if bufs.out is None:
         shape = list(act.shape)
         kw = dict(dtype=act.dtype, layout=act.layout, device=act.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        bufs.zero_chunk = ttnn.zeros(shape, **kw)
+        if _d2d_packed_chunks() == 1:
+            bufs.zero_chunk = ttnn.zeros(shape, **kw)
         shape[2] = forward_rows
         bufs.out = ttnn.zeros(shape, **kw)
     ttnn.fill_cache(bufs.out, act, batch_idx=0, update_idx=k * rows)
@@ -1184,7 +1192,8 @@ def _prefill_chunks(
 ):
     """A packed forward run one non-empty chunk at a time through prefill_chunk, chunk k as request_id + k, with
     its own media refs as chunk 0. Returns None on the last rank, else ``bufs.out``: the activation in the packed
-    layout, empty chunks as zero rows. ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
+    layout. Shortened D2D sends read only live rows. Full sends also require zeroed empty slots.
+    ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
     rows = CHUNK_SIZE // _sp
     dev = inp.device()
     last = runtime.config.is_last_rank
@@ -1212,9 +1221,10 @@ def _prefill_chunks(
         ttnn.deallocate(inp)
     if last:
         return None
-    for k in range(len(real), bufs.written):
-        ttnn.fill_cache(bufs.out, bufs.zero_chunk, batch_idx=0, update_idx=k * rows)
-    bufs.written = len(real)
+    if bufs.zero_chunk is not None:
+        for k in range(len(real), bufs.written):
+            ttnn.fill_cache(bufs.out, bufs.zero_chunk, batch_idx=0, update_idx=k * rows)
+        bufs.written = len(real)
     return bufs.out
 
 

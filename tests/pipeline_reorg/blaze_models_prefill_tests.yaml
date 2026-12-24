@@ -1525,8 +1525,8 @@
 
 # 4-galaxy (SC4) GLM-5.4 prefill throughput on its production placement: GLM-5.3 with layers 27-54 run twice, as
 # four 8x4 stages over the 106 layer passes (G0 L1-26, G1 loop pass 1 + gate 1, G2 loop pass 2 + gate 2 fed by G1's
-# loop handoff over D2D, G3 L55-78 + MTP). Perf only: GLM-5.4's weights are not published, so it runs GLM-5.3's
-# weights and TTNN cache read-only with seeded synthetic loop gates, has no golden and no KV PCC. The summary reports
+# loop handoff over D2D, G3 L55-78 + MTP). SC4 and SC1 use GLM-5.4's released weights, learned loop gates and MTP
+# cache. Perf only: GLM-5.3's trace supplies the prompt tokens, with no KV PCC. The summary reports
 # per-stage chunk times and each boundary's D2D transfer (PREFILL_D2D_TIMING) next to tok/s and TTFT. The timing stays
 # on, so every reported period, tok/s and TTFT includes its cost: each rank dispatches a chunk's forward only once the
 # host sees the D2D lease fence pass, one trace replay's dispatch latency per chunk (prefill_runner._D2DStageClock).
