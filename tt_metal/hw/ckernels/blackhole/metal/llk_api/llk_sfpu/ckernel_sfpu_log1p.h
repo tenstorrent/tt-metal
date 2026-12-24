@@ -142,6 +142,27 @@ constexpr auto LOG1P_ISUB_SET_CC_GTE0 = sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST |
 constexpr auto LOG1P_INT_TO_SIGN_MAGN_CAST = InstrModCast::INT_SIGN_MAGN_TO_INT32_2S_COMP;
 
 /**
+ * @brief The range reduction that log1p_fp32_row and log1p_bf16_row both start with: 10 instructions, issued first
+ * in the head each of the two rows records.
+ *
+ * In: x in LREG0, -4.0 in LREG6, -0.25 in LREG7. Out: u = x + 1 in LREG1, the reduced argument m in LREG2 and e as
+ * a sign-magnitude integer in LREG4. LREG0 still holds x; LREG3 is overwritten and holds t at the end.
+ */
+inline void log1p_range_reduction() {
+    TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);  // u = x + 1
+    TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f40);                  // 0.75
+    TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG2, LOG1P_ISUB);                         // bits(u) - bits(0.75)
+    TTI_SFPSETMAN(0, p_sfpu::LREG2, p_sfpu::LREG3, 1 /*mod1*/);                       // e
+    TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG3, LOG1P_ISUB);                         // s = bits(-4.0) - e
+    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG3, 0);  // t = -0.25 * s - 1
+    TTI_SFPSETMAN(0, p_sfpu::LREG2, p_sfpu::LREG2, 1 /*mod1*/);                       // e
+    // e, sign-magnitude; the mode is used in the reverse direction of its InstrModCast name
+    TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG4, LOG1P_INT_TO_SIGN_MAGN_CAST);
+    TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG2, LOG1P_ISUB);                      // m = bits(x) - e
+    TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG2, 0);  // m += t
+}
+
+/**
  * @brief One fp32 row of log1p(x) in place in Dest: the instructions of calculate_log1p_fp32<true>
  * in an order that issues with no stall.
  *
@@ -165,22 +186,16 @@ constexpr auto LOG1P_INT_TO_SIGN_MAGN_CAST = InstrModCast::INT_SIGN_MAGN_TO_INT3
  */
 template <int D>
 inline void log1p_fp32_row() {
+    // Instructions the recorded head issues. Must match the lambda below exactly (load_replay_buf does not check the
+    // count, and a mismatch misaligns every replay): 10 in log1p_range_reduction, then 4 SFPLOADI and 2 SFPMAD.
+    constexpr std::uint32_t HEAD_LEN = 16;
+    static_assert(HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
     if constexpr (D == 0) {
         // The record goes through load_replay_buf, which brackets it with disable_gathering() / enable_gathering()
         // when ENABLE_GATHERING is defined and compiles to the bare record otherwise.
-        load_replay_buf<Exec>(0 /*start*/, 16 /*len*/, [] {
-            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);  // u = x + 1
-            TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f40);                  // 0.75
-            TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG2, LOG1P_ISUB);                         // bits(u) - bits(0.75)
-            TTI_SFPSETMAN(0, p_sfpu::LREG2, p_sfpu::LREG3, 1 /*mod1*/);                       // e
-            TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG3, LOG1P_ISUB);                         // s = bits(-4.0) - e
-            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG3, 0);  // t = -0.25 * s - 1
-            TTI_SFPSETMAN(0, p_sfpu::LREG2, p_sfpu::LREG2, 1 /*mod1*/);                       // e
-            // e, sign-magnitude; the mode is used in the reverse direction of its InstrModCast name
-            TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG4, LOG1P_INT_TO_SIGN_MAGN_CAST);
-            TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG2, LOG1P_ISUB);                      // m = bits(x) - e
-            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG2, 0);  // m += t
+        load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, [] {
+            log1p_range_reduction();
             TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_FLOATA, 0xaa4b);               // -0x1.92cp-5
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0x2ee1);               // 0x1.b84p-4
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG3, 0);
@@ -189,7 +204,7 @@ inline void log1p_fp32_row() {
             TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0x309d);  // 0x1.274p-3
         });
     } else {
-        TTI_REPLAY(0, 16, 0, 0);
+        TTI_REPLAY(0 /*start_idx*/, HEAD_LEN, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     }
     TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG3, 0);
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATA, 0xb154);  // -0x1.55p-3
@@ -227,21 +242,16 @@ inline void log1p_fp32_row() {
  */
 template <int D>
 inline void log1p_bf16_row() {
+    // Instructions the recorded head issues. Must match the lambda below exactly (load_replay_buf does not check the
+    // count, and a mismatch misaligns every replay): 10 in log1p_range_reduction, then SFPLOADI, SFPMUL, SFPLE and
+    // 3 SFPMAD.
+    constexpr std::uint32_t HEAD_LEN = 16;
+    static_assert(HEAD_LEN <= ckernel::math::replay_buf_offset, "the head must stay inside the SFPU's replay slots");
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
     if constexpr (D == 0) {
         // The record goes through load_replay_buf; see log1p_fp32_row.
-        load_replay_buf<Exec>(0 /*start*/, 16 /*len*/, [] {
-            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);  // u = x + 1
-            TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f40);                  // 0.75
-            TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG2, LOG1P_ISUB);                         // bits(u) - bits(0.75)
-            TTI_SFPSETMAN(0, p_sfpu::LREG2, p_sfpu::LREG3, 1 /*mod1*/);                       // e
-            TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG3, LOG1P_ISUB);                         // s = bits(-4.0) - e
-            TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LCONST_neg1, p_sfpu::LREG3, 0);  // t = -0.25 * s - 1
-            TTI_SFPSETMAN(0, p_sfpu::LREG2, p_sfpu::LREG2, 1 /*mod1*/);                       // e
-            // e, sign-magnitude; the mode is used in the reverse direction of its InstrModCast name
-            TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG4, LOG1P_INT_TO_SIGN_MAGN_CAST);
-            TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG2, LOG1P_ISUB);                      // m = bits(x) - e
-            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG2, 0);  // m += t
+        load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, [] {
+            log1p_range_reduction();
             TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0x7fc0);               // result where u < 0
             TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG3, 0);    // r = -0.25 * m + Prgm1
             TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);  // m * m
@@ -250,7 +260,7 @@ inline void log1p_bf16_row() {
             TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG3, 0);     // r = r * (m * m) + m
         });
     } else {
-        TTI_REPLAY(0, 16, 0, 0);
+        TTI_REPLAY(0 /*start_idx*/, HEAD_LEN, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     }
     TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);  // e as float
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_FLOATB, 0x7f80);                 // +inf
