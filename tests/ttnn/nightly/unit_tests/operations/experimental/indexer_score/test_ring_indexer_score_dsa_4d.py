@@ -64,6 +64,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_ri
     _run_full_mesh_accuracy_case,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    _check_paired_keys_trace_replay,
     close_mesh_ccl,
     gather_device_outputs,
     open_mesh_ccl,
@@ -838,3 +839,7 @@ def test_indexer_score_sptp_fused_4d(case_id, heads):
         logger.info(f"4d SP×TP fused (heads={heads}): sp2 ring × tp2 seq sub-shard matched reference")
     finally:
         close_mesh_ccl(mesh)
+
+
+def test_indexer_score_full_mesh_paired_keys_trace_replay(expect_error):
+    _check_paired_keys_trace_replay((2, 2), expect_error)
