@@ -209,6 +209,8 @@ class TtPrefillBlock(LightweightModule):
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
         kv_only: bool = False,
+        use_fused_rmsnorm: Optional[bool] = None,
+        moe_impl: Optional[str] = None,
     ):
         """
         Build TTNN cache for this block (norms + MLA + FFN/MoE) without device copy.
@@ -220,6 +222,8 @@ class TtPrefillBlock(LightweightModule):
             mesh_device: Mesh device reference
             config: Model config
             model_cfg: Variant static-constants class
+            moe_impl: which MoE the cache is for, "block" or "ttmoe" (None: the model's default). The block's holds
+                the routed experts only; pass "ttmoe" to run TtMoe from the cache.
             ... other args for sub-components
         """
         is_moe = layer_idx >= model_cfg.NUM_DENSE_LAYERS
@@ -266,7 +270,20 @@ class TtPrefillBlock(LightweightModule):
         )
 
         # Build FFN or MoE cache
-        if is_moe:
+        if is_moe and (getattr(model_cfg, "MOE_BLOCK_ONLY", False) or moe_block_enabled(model_cfg, moe_impl)):
+            # (the same choice as check_cache_complete)
+            from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
+
+            TtMoEBlockFfn.build_ttnn_cache(
+                state_dict.get("routed_expert_weights"),
+                mesh_device,
+                model_cfg,
+                layer_idx,
+                cache_path,
+                sp_axis=sp_axis,
+                routed_expert_weights_dtype=routed_expert_weights_dtype,
+            )
+        elif is_moe:
             # Use static method (no device copy!)
             mesh_config = extract_mesh_config(mesh_device, sp_axis)
             sp_factor = mesh_device.shape[sp_axis]
@@ -280,13 +297,10 @@ class TtPrefillBlock(LightweightModule):
                 dispatch_buffer_capacity_factor,
             )
 
-            # The MoE block takes its router and shared expert from the checkpoint. Keep the
-            # full cache for models that also support TtMoe, even when they default to the block.
-            block_only = getattr(model_cfg, "MOE_BLOCK_ONLY", False)
             TtMoe.build_ttnn_cache(
-                gate_weights=None if block_only else state_dict.get("gate_weights"),
+                gate_weights=state_dict.get("gate_weights"),
                 routed_expert_weights=state_dict.get("routed_expert_weights"),
-                shared_expert_weights=None if block_only else state_dict.get("shared_expert_weights"),
+                shared_expert_weights=state_dict.get("shared_expert_weights"),
                 experts_per_chip=experts_per_chip,
                 emb_dim=emb_dim,
                 hidden_dim=model_cfg.MOE_INTERMEDIATE_SIZE,
@@ -299,7 +313,7 @@ class TtPrefillBlock(LightweightModule):
                 # intermediate, which regenerates as a plausible-but-wrong cache rather than an error.
                 shared_hidden_dim=getattr(model_cfg, "SHARED_EXPERT_INTERMEDIATE_SIZE", None),
                 routed_emb_dim=getattr(model_cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None),
-                latent_weights=None if block_only else state_dict.get("latent_weights"),
+                latent_weights=state_dict.get("latent_weights"),
                 latent_use_norm=getattr(model_cfg, "LATENT_MOE_USE_NORM", True),
                 gate_bias_centered=gate_bias_centered(model_cfg),
                 sp_axis=sp_axis,

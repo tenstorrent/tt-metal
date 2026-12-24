@@ -48,9 +48,9 @@ from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights, sp_tp, to_mesh_order
 from models.demos.deepseek_v3_d_p.tt.moe_impl import (
     model_adapter,
+    model_config_of,
     moe_block_dims,
     moe_block_words_slab,
-    validate_moe_block_capacity,
 )
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
@@ -298,7 +298,37 @@ class TtMoEBlockFfn:
       checks the cache at start-up and passes the missing experts in, or refuses to start.
 
     cache_path is a folder. Its files are named by layer_idx, or by cache_layer_idx_override for a model that names them
-    otherwise; options.routed_weights_dtype is their precision."""
+    otherwise; options.routed_weights_dtype is their precision. build_ttnn_cache writes them without building a block."""
+
+    @staticmethod
+    def build_ttnn_cache(
+        routed_expert_weights: list[dict],
+        mesh_device,
+        model_cfg,
+        layer_idx: int,
+        cache_path,
+        *,
+        sp_axis: int = 0,
+        routed_expert_weights_dtype=ttnn.bfloat4_b,
+        cache_layer_idx_override: Optional[int] = None,
+    ) -> int:
+        """Write one layer's missing routed-expert files to cache_path on the host, with no device memory and no block
+        (a mock mesh is enough). Existing files are kept, so an interrupted build resumes. Returns the number written.
+
+        Only the routed experts: the block takes its router, shared expert and latent pair from the checkpoint, so TtMoe
+        needs TtMoe.build_ttnn_cache's files instead."""
+        assert routed_expert_weights, f"MoE block layer {layer_idx}: no routed experts to build the cache from"
+        assert (
+            routed_expert_weights_dtype in _ROUTED_DTYPE_TAG
+        ), f"MoE block: {routed_expert_weights_dtype} routed experts (bfp4 or bfp8)"
+        return RoutedExpertCache(
+            mesh_device,
+            cache_path,
+            layer_idx if cache_layer_idx_override is None else cache_layer_idx_override,
+            model_config_of(model_cfg).NUM_ROUTED_EXPERTS,
+            sp_axis=sp_axis,
+            dtype=routed_expert_weights_dtype,
+        ).write_missing(routed_expert_weights)
 
     def __init__(
         self,
