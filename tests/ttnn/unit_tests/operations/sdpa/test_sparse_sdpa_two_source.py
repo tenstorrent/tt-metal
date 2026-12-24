@@ -3,6 +3,8 @@
 
 """Blackhole BF16 sparse attention over two tables in one logical index space."""
 
+from contextlib import ExitStack
+
 import pytest
 import torch
 
@@ -164,14 +166,14 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
             window = sharded
     elif case == "other-device-history":
         device.quiesce_devices()
-        other = device.create_submesh(ttnn.MeshShape(1, 1))
-        try:
+        with ExitStack() as cleanup:
+            other = device.create_submesh(ttnn.MeshShape(1, 1))
+            cleanup.callback(ttnn.close_mesh_device, other)
             history = to_dev(torch.zeros(1, 1, 32, 64), other, ttnn.bfloat16)
+            cleanup.callback(ttnn.deallocate, history)
             other.quiesce_devices()
             with expect_error(RuntimeError, message):
                 op(q, window, history, ids, 64, **options)
-        finally:
-            other.quiesce_devices()
         return
     elif case == "host-history":
         history = ttnn.from_device(window)
