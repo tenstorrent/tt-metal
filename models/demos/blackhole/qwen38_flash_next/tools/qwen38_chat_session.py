@@ -154,6 +154,8 @@ def mtp_verify_forms(mtp_sampled: bool, mtp_device_accept: bool = False) -> tupl
 # open checks the measured growth against the estimate.
 MTP_COMPONENTS_BEYOND_PAIR_BYTES_PER_BANK = 6_231_232
 MTP_STATES_BEYOND_QSA_STATE_BYTES_PER_BANK_BY_MOE_ROWS = {
+    # the exact 4-row form (k = 3): its buffers are no larger than the 5-row form's, so the 5-row term bounds it
+    4: 8_475_520,
     5: 8_475_520,
     # the 5-row term plus a 6-row open's measured growth over a 5-row one
     6: 8_475_520 + 744_064,

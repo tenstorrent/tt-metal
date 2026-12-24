@@ -75,7 +75,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLERowsState,
 )
 
-# k = 3 and 4 run the 5-row verify MoE form, k = 5 its own (``moe_rows_for``). The QSA verify path admits
+# k = 3 runs the exact 4-row verify MoE form, k = 4 the 5-row one, k = 5 its own (``moe_rows_for``). The QSA verify path admits
 # k + 1 <= qsa.VERIFY_MAX_ROWS = 6 rows per pass (two compressed blocks completed, two KV blocks spanned, so the op
 # sequence never depends on P), which caps k at 5.
 SUPPORTED_DRAFTS = (3, 4, 5)
@@ -507,16 +507,25 @@ class Qwen38TTNNVerifyReadback:
 
 # The 6-row verify MoE form (k = 5) was checked bitwise against six 1-row steps on device.
 ROWS6_HARDWARE_PROVEN = True
+# The 4-row verify MoE form (k = 3): the exact-rows instance, so no pad row reaches the router.  A zero pad row has all
+# router logits tied, its top-10 is the fixed experts 0..9 and every one of them is owned by device 0, whose
+# ``moe_experts`` then streams the extra experts of every layer while the other seven devices wait in the MoE reduce.
+ROWS4_HARDWARE_PROVEN = True
 
 
 def moe_rows_for(rows: int) -> int:
-    """The smallest admitted MoE row count that holds ``rows`` (5 for k = 3 and 4, 6 for k = 5, 32 for 7..32).
+    """The smallest admitted MoE row count that holds ``rows`` (4 for k = 3, 5 for k = 4, 6 for k = 5, 32 for 7..32).
 
     A verify pass is one 32-row tile, so the 128-row prefill form is not a candidate."""
 
-    # The verify forms proven on silicon: 5, 6 (behind ROWS6_HARDWARE_PROVEN) and 32 rows.  SUPPORTED_ROWS also admits
+    # The verify forms proven on silicon: 4, 6 (behind their flags), 5 and 32 rows.  SUPPORTED_ROWS also admits
     # the batched lanes' 1..32, which are not verify candidates (the choice is pinned by the MTP tables).
-    proven = (TARGET_VERIFIER_ROWS, *((TARGET_VERIFIER_ROWS + 1,) if ROWS6_HARDWARE_PROVEN else ()), CHUNK_ROWS)
+    proven = (
+        *((TARGET_VERIFIER_ROWS - 1,) if ROWS4_HARDWARE_PROVEN else ()),
+        TARGET_VERIFIER_ROWS,
+        *((TARGET_VERIFIER_ROWS + 1,) if ROWS6_HARDWARE_PROVEN else ()),
+        CHUNK_ROWS,
+    )
     candidates = tuple(count for count in proven if count in SUPPORTED_ROWS)
     admitted = [count for count in candidates if rows <= count <= CHUNK_ROWS]
     if not admitted:
