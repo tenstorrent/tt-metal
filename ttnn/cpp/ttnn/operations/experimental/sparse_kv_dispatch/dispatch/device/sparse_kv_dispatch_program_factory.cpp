@@ -923,6 +923,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"inbox_slot_bytes", inbox_slot},
         {"pages_per_slot", pages_per_slot},
         {"has_batch_index", has_batch},
+        {"has_workspace", t.workspace.has_value()},
         {"slot_count", num_slots},
         {"owner_blocks", owner_blocks},
         {"inbox_cb", kInbox},
@@ -944,10 +945,6 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         worker_options,
         tt::tt_metal::DataMovementProcessor::RISCV_1,
         tt::tt_metal::NOC::RISCV_1_default);
-    if (t.workspace) {
-        wk.defines.emplace_back("SPARSE_KV_WORKSPACE", "1");
-        wk1.defines.emplace_back("SPARSE_KV_WORKSPACE", "1");
-    }
     wk.named_compile_time_args.emplace_back("class_parity", 0);
     wk1.named_compile_time_args.emplace_back("class_parity", 1);
     auto reader_kernel = make_kernel(

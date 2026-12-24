@@ -47,6 +47,7 @@ FORCE_INLINE void clear_sequence_stamps(uint32_t slot_l1, uint32_t row_data_offs
 constexpr auto coordinate_args_base = get_named_compile_time_arg_val("coordinate_args_base");
 constexpr auto core_count = get_named_compile_time_arg_val("core_count");
 constexpr auto has_batch_index = get_named_compile_time_arg_val("has_batch_index");
+constexpr bool dual_source = get_named_compile_time_arg_val("has_workspace");
 constexpr auto inbox_cb = get_named_compile_time_arg_val("inbox_cb");
 constexpr auto inbox_slot_bytes = get_named_compile_time_arg_val("inbox_slot_bytes");
 constexpr auto link_count = get_named_compile_time_arg_val("link_count");
@@ -92,11 +93,6 @@ constexpr auto output_args = TensorAccessorArgs<0>();
 // bitmap words); a row lands at run_base[owner] + its rank within its owner's run (the plan's compact indices)
 constexpr auto rank_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
 constexpr auto input_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
-#ifdef SPARSE_KV_WORKSPACE
-constexpr bool dual_source = true;
-#else
-constexpr bool dual_source = false;
-#endif
 constexpr auto workspace_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 constexpr auto inbox_args = TensorAccessorArgs<
     dual_source ? workspace_args.next_compile_time_args_offset() : input_args.next_compile_time_args_offset()>();
