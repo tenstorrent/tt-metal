@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// One out-of-place llk::sfpu::Prelu call: four tiles are copied to Dest, Prelu reads tile 3 and writes PRELU_SHAPE of
-// tile 2, and all four are packed. test_sfpu_prelu.py checks every datum.
+// One out-of-place llk::sfpu::Prelu call: four tiles are copied to Dest, Prelu reads INPUT_TILE and writes PRELU_SHAPE
+// of tile 2, and all four are packed. test_sfpu_prelu.py checks every datum.
 
 #include <cstdint>
 
@@ -55,7 +55,6 @@ using namespace ckernel;
 
 static constexpr TensorShape PRELU_SHAPE   = make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
 static constexpr std::uint32_t OUTPUT_TILE = 2;
-static constexpr std::uint32_t INPUT_TILE  = 3;
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {

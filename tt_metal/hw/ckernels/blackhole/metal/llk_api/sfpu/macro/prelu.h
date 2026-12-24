@@ -21,6 +21,11 @@ namespace llk::sfpu {
 
 class Prelu : public Operation {
 public:
+    /**
+     * @brief Reset the SFPU config and the read/write counters for @ref execute.
+     *
+     * @note Call before @ref execute, and again after an op that changes either.
+     */
     static void init() {
         SAN_HOOK(unsupported());
         reset_sfpu_config();
@@ -38,6 +43,7 @@ public:
      * @param output: Dest tile the result is written to
      * @param input: Dest tile read
      * @param slope: The slope's fp32 bits
+     * @note Call @ref init before this function.
      */
     template <ckernel::DstSync sync, ckernel::TensorShape shape, PaddingAgnostic padding = PaddingAgnostic::Yes>
     [[gnu::always_inline]] static void execute(
@@ -61,6 +67,7 @@ public:
             });
     }
 
+    /// @brief No-op: Prelu leaves nothing to restore.
     static void uninit() {}
 };
 
