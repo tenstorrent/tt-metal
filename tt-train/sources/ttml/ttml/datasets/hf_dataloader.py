@@ -151,7 +151,14 @@ def sft_collate_fn(
             raise ValueError(f"sft_collate_fn: {len(examples)} examples for a batch of {batch_size}")
     else:
         batch_size = len(examples)
+    for i, ex in enumerate(examples):
+        if len(ex["labels"]) != len(ex["input_ids"]):
+            raise ValueError(
+                f"sft_collate_fn: example {i} has {len(ex['input_ids'])} input_ids and {len(ex['labels'])} labels"
+            )
     seq_len = max_seq_len if pad_to_max_seq_len else min(max(len(e["input_ids"]) for e in examples), max_seq_len)
+    if seq_len == 0:
+        raise ValueError("sft_collate_fn: examples must contain at least one token")
 
     input_ids_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
     labels_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
