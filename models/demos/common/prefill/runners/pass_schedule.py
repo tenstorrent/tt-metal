@@ -14,7 +14,7 @@ Contracts kept here, because the runner, the producer and the runtime must agree
 * A rank holds whole loop passes: a pass's gate reads the pass input, and the next pass needs every layer's KV and
   top-k of this one. So no rank starts strictly inside a loop pass (``valid_starts``).
 * Each pass acknowledges its position. The same position identifies its exported state.
-* Extra rows (MTP) follow the last pass. Only a complete single-rank GLM-5.4 trunk can export loop state.
+* Extra rows (MTP) follow the last pass.
 """
 
 from __future__ import annotations
@@ -22,15 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-def builds_kv_chunk_table(pass_schedule, *, migration_requested: bool, model_name: str, num_ranks: int = 1) -> bool:
-    """Plain models also build a local table for verification. Loop state is exported only on request."""
-    if pass_schedule is None:
-        return True
-    if not migration_requested:
-        return False
-    if model_name != "glm_5_4" or num_ranks != 1:
-        raise RuntimeError(f"{model_name}: KV migration of a looped model requires single-rank GLM-5.4")
-    return True
+def builds_kv_chunk_table(pass_schedule, *, migration_requested: bool) -> bool:
+    """Plain models also build a local verification table. Loop state is exported only on request."""
+    return pass_schedule is None or migration_requested
 
 
 @dataclass(frozen=True)

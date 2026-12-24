@@ -16,7 +16,7 @@ from dataclasses import dataclass
 
 import ttnn
 from models.demos.common.prefill.runners.kv_bank_alignment import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-from models.demos.common.prefill.runners.migration import get_num_dram_banks
+from models.demos.common.prefill.runners.stage_layout import chip_host_tag, host_name_of_tag
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache
 
 
@@ -33,6 +33,11 @@ class SlidingWindowLayout:
             raise ValueError(f"Unsupported sliding window cache geometry {self}")
         if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
             raise ValueError("Expected whole 32-row stripes at least as long as the window")
+
+    @classmethod
+    def from_config(cls, config, slots: int, chunk: int, chips: int) -> "SlidingWindowLayout":
+        layers = config.loop_last_layer - config.loop_first_layer + 1
+        return cls(slots, layers, chunk, chips, config.loop_window_size)
 
     @property
     def slot_stride(self) -> int:
@@ -60,18 +65,39 @@ class SlidingWindowLayout:
             offset, bank = divmod(stripe, banks)
             yield pos, owner, bank, address + (offset * size + row) * stride
 
+    def populate_snapshot(self, table, config_id: int, layer_ids: tuple[int, ...], stage: dict, sp_axis: int) -> None:
+        """Publish one aligned row per ring position, preserving the physical 32-row bank stripes."""
+        cfg = table.config(config_id)
+        if len(layer_ids) != self.layers or cfg.num_slots != self.slots:
+            raise ValueError("Window allocation and migration table dimensions differ")
+        fnids = stage["fnids"]
+        groups = []
+        for owner in range(self.chips):
+            sp, tp = divmod(owner, len(fnids[0]) if sp_axis == 0 else len(fnids))
+            r, c = (sp, tp) if sp_axis == 0 else (tp, sp)
+            fid = fnids[r][c]
+            table.set_fabric_node_host(fid, host_name=host_name_of_tag(chip_host_tag(stage, r, c)))
+            groups.append(table.add_device_group([fid]))
+        stride = cfg.chunk_size_bytes
+        for slot in range(cfg.num_slots):
+            for ordinal, layer in enumerate(layer_ids):
+                for pos, owner, bank, addr in self.snapshot_rows(
+                    slot, ordinal, banks=stage["num_banks"], address=stage["base_addr"], stride=stride
+                ):
+                    loc = ttnn.experimental.disaggregation.KvCacheLocation()
+                    loc.device_group_index = groups[owner]
+                    loc.noc_addr = (bank << 32) | addr
+                    loc.size_bytes = stride
+                    table.set(layer, pos, slot, loc, config_id)
+
 
 class SlidingWindowCache:
     """Each transformer saves its own KV. Serial layers share the active KV buffer on the mesh."""
 
     def __init__(self, mla):
         config, mesh = mla.config, mla.mesh_device
-        self.layout = layout = SlidingWindowLayout(
-            mla.slot_num,
-            config.loop_last_layer - config.loop_first_layer + 1,
-            mla.active_seq_len,
-            mesh.get_num_devices(),
-            config.loop_window_size,
+        self.layout = layout = SlidingWindowLayout.from_config(
+            config, mla.slot_num, mla.active_seq_len, mesh.get_num_devices()
         )
         mesh_shape = list(mesh.shape)
         if len(mesh_shape) != 2 or (layout.chips == 16 and mesh_shape != [4, 4]):
@@ -107,31 +133,6 @@ class SlidingWindowCache:
     def save(self, metadata, layer: int, prepare_next: bool = False) -> None:
         mode = ttnn.experimental.WindowTransfer
         self._transfer(metadata, layer, mode.SAVE_RESTORE if prepare_next else mode.SAVE)
-
-    def populate_snapshot(self, table, config_id: int, layer_ids: tuple[int, ...], mesh_device) -> None:
-        """Publish one aligned row per ring position, preserving the physical 32-row bank stripes."""
-        cfg = table.config(config_id)
-        if len(layer_ids) != self.layout.layers or cfg.num_slots != self.layout.slots:
-            raise ValueError("Window allocation and migration table dimensions differ")
-        groups = []
-        for owner in range(self.layout.chips):
-            sp, tp = divmod(owner, mesh_device.shape[1 - self.sp_axis])
-            coord = (sp, tp) if self.sp_axis == 0 else (tp, sp)
-            # The ordinary TP-deduplicated caches already registered the host for each chip.
-            groups.append(table.add_device_group([mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))]))
-        banks = get_num_dram_banks(mesh_device)
-        base = self.saved_kv.buffer_address()
-        stride = self.saved_kv.buffer_aligned_page_size()
-        for slot in range(cfg.num_slots):
-            for ordinal, layer in enumerate(layer_ids):
-                for pos, owner, bank, addr in self.layout.snapshot_rows(
-                    slot, ordinal, banks=banks, address=base, stride=stride
-                ):
-                    loc = ttnn.experimental.disaggregation.KvCacheLocation()
-                    loc.device_group_index = groups[owner]
-                    loc.noc_addr = (bank << 32) | addr
-                    loc.size_bytes = stride
-                    table.set(layer, pos, slot, loc, config_id)
 
     def _transfer(self, metadata, layer: int, mode: ttnn.experimental.WindowTransfer) -> None:
         # The kernel uses layers as the slot stride. Never address a padding entry.
