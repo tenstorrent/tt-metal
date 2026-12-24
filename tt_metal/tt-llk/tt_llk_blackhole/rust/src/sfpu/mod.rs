@@ -67,6 +67,7 @@ pub mod recip;
 pub mod relu;
 pub mod remainder;
 pub mod rounding_ops;
+pub mod rpow;
 pub mod rsqrt;
 pub mod selu;
 pub mod sigmoid;
@@ -87,6 +88,7 @@ pub mod threshold;
 pub mod trigonometry;
 pub mod unary_comp;
 pub mod unary_max_min;
+pub mod unary_power;
 pub mod unary_shift;
 pub mod xielu;
 
