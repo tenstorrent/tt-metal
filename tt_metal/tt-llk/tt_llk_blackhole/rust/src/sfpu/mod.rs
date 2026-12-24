@@ -41,6 +41,8 @@ pub mod log1p;
 pub mod logical_not;
 pub mod negative;
 pub mod quick_gelu;
+pub mod rdiv;
+pub mod recip;
 pub mod relu;
 pub mod rounding_ops;
 pub mod sign;
