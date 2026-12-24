@@ -1,0 +1,52 @@
+[
+  {
+    "platform": "ttsim",
+    "op": "linear",
+    "error": "MX bias tensors are not supported",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "Without a program config the Quasar linear picks the unified matmul, which fuses a one-row bias into the kernel (matmul.cpp get_post_process_bias), and the op refuses an MX bias (matmul_device_operation.cpp:1137).",
+    "fix": "Return true from get_post_process_bias for an MX bias: it is then added after the matmul by the Quasar binary add, which takes MX. Or fuse it through the kernel's Float16_b bias path.",
+    "evidence": "the validation line the error names; the same six ViT cases with a bfloat16 bias pass on ttsim 20635b9c (PCC >= 0.9998), so the bias dtype is the only blocker"
+  },
+  {
+    "platform": "ttsim",
+    "op": "matmul",
+    "error": "MX matmul needs K to be a tile multiple",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "K is the 197 tokens (196 patches and the class token), not a multiple of 32. The matmul readers zero the padding of the last K tile in L1 (pad_last_ktile) and do not know the MX tile layout, so the op refuses it (matmul_device_operation.cpp:1133).",
+    "fix": "Teach pad_last_ktile the MX scale and element layout, or zero the padding with an op before the matmul.",
+    "evidence": "the validation line the error names and the comment above it"
+  },
+  {
+    "platform": "ttsim",
+    "op": "multiply_",
+    "error": "binary op MUL is not supported for a DataType::MX\\w+ Layout::TILE, b a scalar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The native Quasar binary takes no scalar beside an MX input: its gate refuses the combination because it is not validated with MX (binary_ng_device_operation.cpp matches_quasar_native_slice, the is_scalar && mx_in check).",
+    "fix": "Validate a scalar beside an MX input on Quasar and lift that check. A bfloat16 tensor beside an MX one already runs, so a Float16_b ring for the scalar is one way.",
+    "evidence": "the gate's check and its comment; QUASAR_NATIVE_DESIGN.md lists a scalar beside an MX input as out of the slice"
+  },
+  {
+    "platform": "ttsim",
+    "op": "reshape",
+    "error": "Quasar reshape of MX tensors",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar reshape copies face rows inside tiles, which the MX tile layout does not allow, so it takes an MX tensor only when the tiles stay as they are (reshape_view/reshape.cpp:393). A head split changes the last dim.",
+    "fix": "Add an MX-aware kernel, or reshape through bfloat16 inside the op as the mainline permute does.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "op": "concatenate_heads",
+    "error": "Unsupported data format",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "nlp_concat_heads accepts only FLOAT32, BFLOAT16 and BFLOAT8_B (nlp_concat_heads_device_operation.cpp:38), and it has no Quasar fork.",
+    "fix": "Accept the MX dtypes in nlp_concat_heads: it moves whole tiles, so the tile layout does not matter.",
+    "evidence": "the validation line the error names; whether the op's kernels run on Quasar is not tested"
+  }
+]

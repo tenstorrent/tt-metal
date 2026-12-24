@@ -1,0 +1,157 @@
+{
+"models/demos/vision/classification/vit/quasar/tests/ops/test_add.py::test_add[ttnn_optimized_sharded_vit_quasar_307]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_add.py::test_add[ttnn_optimized_sharded_vit_quasar_455]": [
+"passed",
+"",
+"ttnn.experimental.quasar.add"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_concat.py::test_concat[ttnn_optimized_sharded_vit_quasar_303]": [
+"passed",
+"",
+"ttnn.concat"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_concatenate_heads.py::test_concatenate_heads[ttnn_optimized_sharded_vit_quasar_396]": [
+"xfail",
+"Unsupported data format",
+"ttnn.transformer.concatenate_heads"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_fold.py::test_fold[ttnn_optimized_sharded_vit_quasar_266]": [
+"passed",
+"",
+"ttnn.experimental.quasar.fold"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_layer_norm.py::test_layer_norm[ttnn_optimized_sharded_vit_quasar_465]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_layer_norm.py::test_layer_norm[ttnn_optimized_sharded_vit_quasar_551]": [
+"passed",
+"",
+"ttnn.layer_norm"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_277]": [
+"xfail",
+"MX bias tensors are not supported, got DataType::MXINT8",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_340]": [
+"xfail",
+"MX bias tensors are not supported, got DataType::MXINT8",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_401]": [
+"xfail",
+"MX bias tensors are not supported, got DataType::MXINT8",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_422]": [
+"xfail",
+"MX bias tensors are not supported, got DataType::MXINT8",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_434]": [
+"xfail",
+"MX bias tensors are not supported, got DataType::MXINT8",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_linear.py::test_linear[ttnn_optimized_sharded_vit_quasar_561]": [
+"xfail",
+"MX bias tensors are not supported, got DataType::MXINT8",
+"ttnn.experimental.quasar.linear"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_matmul.py::test_matmul[ttnn_optimized_sharded_vit_quasar_366]": [
+"passed",
+"",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_matmul.py::test_matmul[ttnn_optimized_sharded_vit_quasar_386]": [
+"xfail",
+"MX matmul needs K to be a tile multiple (the MX tile layout cannot be zero-padded in L1), got K = 197",
+"ttnn.experimental.quasar.matmul"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_multiply_.py::test_multiply_[ttnn_optimized_sharded_vit_quasar_377]": [
+"xfail",
+"ttnn.experimental.quasar binary op MUL is not supported for a DataType::MXINT8 Layout::TILE, b a scalar, broadcast NONE",
+"ttnn.experimental.quasar.multiply_"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_permute.py::test_permute[ttnn_optimized_sharded_vit_quasar_323]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_permute.py::test_permute[ttnn_optimized_sharded_vit_quasar_328]": [
+"passed",
+"",
+"ttnn.permute"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reallocate.py::test_reallocate[ttnn_optimized_sharded_vit_quasar_364]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reallocate.py::test_reallocate[ttnn_optimized_sharded_vit_quasar_411]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reallocate"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reshape.py::test_reshape[ttnn_optimized_sharded_vit_quasar_269]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reshape.py::test_reshape[ttnn_optimized_sharded_vit_quasar_287]": [
+"passed",
+"",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_reshape.py::test_reshape[ttnn_optimized_sharded_vit_quasar_322]": [
+"xfail",
+"Quasar reshape of MX tensors (DataType::MXINT8) supports only metadata-only views (unchanged last dim and a tile-aligned or unchanged second-to-last dim); reshapes that change the tile structure copy sub-tile face rows and need an MX-aware kernel",
+"ttnn.experimental.quasar.reshape"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_slice.py::test_slice[ttnn_optimized_sharded_vit_quasar_324]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_slice.py::test_slice[ttnn_optimized_sharded_vit_quasar_325]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_slice.py::test_slice[ttnn_optimized_sharded_vit_quasar_326]": [
+"passed",
+"",
+"ttnn.experimental.quasar.slice"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_softmax.py::test_softmax[ttnn_optimized_sharded_vit_quasar_383]": [
+"passed",
+"",
+"ttnn.experimental.quasar.softmax"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_272]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_286]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_layout.py::test_to_layout[ttnn_optimized_sharded_vit_quasar_306]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_layout"
+],
+"models/demos/vision/classification/vit/quasar/tests/ops/test_to_memory_config.py::test_to_memory_config[ttnn_optimized_sharded_vit_quasar_270]": [
+"passed",
+"",
+"ttnn.experimental.quasar.to_memory_config"
+]
+}
