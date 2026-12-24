@@ -13,7 +13,8 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
+from models.demos.common.prefill.chunk_layout import chunk_start_rows, rotated_chunk_positions
+from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, cos_sin_from_angles
 
 
 @dataclass(frozen=True)
@@ -25,7 +26,11 @@ class ImageGrid:
     width: int
 
     def __post_init__(self) -> None:
-        if self.start < 0 or min(self.height, self.width) <= 0:
+        if (
+            not all(type(x) is int for x in (self.start, self.height, self.width))
+            or self.start < 0
+            or min(self.height, self.width) <= 0
+        ):
             raise ValueError(f"Invalid image grid {self}")
 
     @property
@@ -46,7 +51,7 @@ class ImagePositions:
 
     def validate(self, start: int, end: int) -> None:
         first = self.grids[0].start if self.grids else start
-        if not -min(first, start) <= self.offset <= 0:
+        if type(self.offset) is not int or not -min(first, start) <= self.offset <= 0:
             raise ValueError(f"Invalid incoming image offset {self.offset} for [{start}, {end})")
         prev = 0
         for grid in self.grids:
@@ -81,53 +86,66 @@ def _axes() -> torch.Tensor:
 
 
 _AXES = _axes()
-_INV_FREQ = 1.0 / (8_000_000.0 ** (torch.arange(32, dtype=torch.float32) / 32))
 
 
-def chunk_tables(start: int, chunk_size: int, sp: int, positions: ImagePositions) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return BF16 cos/sin in exactly the chip-major order of the block-cyclic token input."""
-    if sp <= 0 or chunk_size <= 0 or chunk_size % sp:
-        raise ValueError("Chunk size must divide evenly across SP")
-    positions.validate(start, start + chunk_size)
+def chunk_tables(
+    start: int, chunk_size: int, sp: int, positions: ImagePositions, inv_freq: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """BF16 cos/sin for a validated chunk, in the block-cyclic token input's chip order."""
     physical = torch.tensor(rotated_chunk_positions(start, sp, chunk_size // sp)).flatten()
-    coords = positions.coordinates(physical)
-    angles = coords.index_select(1, _AXES).float() * _INV_FREQ
-    return tuple(
-        x.bfloat16().repeat_interleave(2, dim=1).view(1, 1, chunk_size, 64) for x in (angles.cos(), angles.sin())
-    )
+    angles = positions.coordinates(physical).index_select(1, _AXES).float() * inv_freq
+    cos, sin = cos_sin_from_angles(angles)
+    return cos.bfloat16(), sin.bfloat16()
 
 
 class ChunkRotaryTables:
-    """Refresh the current slab of the existing tables before dispatch on CQ0.
+    """Own modifications to one persistent indexed table pair, shared across user slots.
 
-    Stage every chunk before eager execution or trace replay, including fresh
-    text with ImagePositions() when reusing rows previously occupied by images.
-    Both MLA and the fused indexer look up rotations at the physical KV offset.
-    Each SP chip consumes a contiguous run in its local cache, even when that
-    run wraps across global chunks. No new device allocation or captured op.
+    Overwrite the padded chunk on CQ0 before the forward or replay. Remember the aligned
+    slabs touched, including both sides of a mid-slab write. A text read with an unknown
+    device-side start must restore all outstanding slabs. No device allocation or readback.
     """
 
-    def __init__(self, mesh: ttnn.MeshDevice, sp_axis: int, chunk_size: int, tables: dict[str, ttnn.Tensor]) -> None:
+    def __init__(self, setup: RotarySetup, chunk_size: int, tables: dict[str, ttnn.Tensor]) -> None:
+        mesh, sp_axis = setup.mesh_device, setup.sp_axis
         self.chunk_size = chunk_size
-        self.sp = mesh.shape[sp_axis]
+        self.sp = setup.sp_factor
         self.local = chunk_size // self.sp
         if chunk_size <= 0 or chunk_size % (32 * self.sp):
             raise ValueError("MRoPE requires complete 32-row tiles per SP chip")
+        self.inv_freq = setup.inv_freq
+        if self.inv_freq.shape != (32,) or self.inv_freq.dtype != torch.float32:
+            raise ValueError("GLM-5.4 requires 32 FP32 inverse frequencies")
         self.coords = [
             (ttnn.MeshCoordinate(y, x), (y, x)[sp_axis]) for y in range(mesh.shape[0]) for x in range(mesh.shape[1])
         ]
         self.tables = tables
+        self._dirty: set[int] = set()
 
-    def stage(self, start: int, positions: ImagePositions) -> None:
-        if start < 0 or start % 32:
-            raise ValueError("MRoPE start must be on the KV tile grid")
-        slab, within = divmod(start, self.chunk_size)
-        # Number of physical KV rows already owned by each SP chip.
-        offsets = [
-            (slab * self.local + min(self.local, max(0, within - chip * self.local))) * 64 * 2
-            for chip in range(self.sp)
-        ]
-        for name, rows in zip(("cos_matrix", "sin_matrix"), chunk_tables(start, self.chunk_size, self.sp, positions)):
+    def stage(self, start: int | None, end: int | None, positions: ImagePositions | None) -> None:
+        if start is None:
+            if positions is not None:
+                raise ValueError("Image positions require host chunk bounds")
+            affected = self._dirty.copy()
+        else:
+            if start < 0 or start % 32 or end is None or not start < end <= start + self.chunk_size:
+                raise ValueError("Invalid MRoPE chunk bounds or start outside the KV tile grid")
+            first = start // self.chunk_size
+            affected = {first, (start + self.chunk_size - 1) // self.chunk_size}
+            if positions is not None:
+                positions.validate(start, end)
+                if positions.grids or positions.offset:
+                    self._dirty.update(affected)
+                    self._write(start, positions)
+                    return
+        for slab in self._dirty.intersection(affected):
+            self._write(slab * self.chunk_size, ImagePositions())
+            self._dirty.remove(slab)
+
+    def _write(self, start: int, positions: ImagePositions) -> None:
+        offsets = [row * 64 * 2 for row in chunk_start_rows(start, self.sp, self.local)]
+        rows_by_table = chunk_tables(start, self.chunk_size, self.sp, positions, self.inv_freq)
+        for name, rows in zip(("cos_matrix", "sin_matrix"), rows_by_table):
             # TT BF16 tile order: tile row, tile column, then four 16x16 faces.
             # Region offsets and lengths are whole tile pages, replicated across TP.
             tiles = (
