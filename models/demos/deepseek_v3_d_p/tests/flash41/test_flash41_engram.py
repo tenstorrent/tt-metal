@@ -24,9 +24,17 @@ LAYERS = (1, 14)
 VOCAB = 2048
 
 
-def _hasher():
+def _hasher(serving_size=False):
     # Input parameters are supplied by the N-gram stage in serving.
-    counts = torch.tensor([[251, 257, 263] * 8, [269, 263, 257] * 8])
+    if serving_size:
+        # Flash-1214 has 48 consecutive prime buckets starting at 16 million.
+        from sympy import primerange
+
+        counts = torch.tensor(list(primerange(16_000_000, 16_000_890))).reshape(2, 24)
+        assert counts.sum(1).tolist() == [384_006_168, 384_016_682]
+    else:
+        # 13 pages per chip exercise the stride after a turn around all eight DRAM banks.
+        counts = torch.tensor([[1061, 1063, 1069] * 8, [1091, 1087, 1069] * 8])
     rng = torch.Generator().manual_seed(70775)
     return SimpleNamespace(
         layer_ids=LAYERS,
@@ -34,7 +42,7 @@ def _hasher():
         max_ngram_size=4,
         tail_len=3,
         pad_id=2,
-        token_map=torch.arange(VOCAB) % 1009,
+        token_map=torch.arange(129_280) % 99_092 if serving_size else torch.arange(VOCAB) % 1009,
         multipliers=torch.randint(1 << 51, 1 << 58, (2, 4), generator=rng) * 2 + 1,
         primes=counts.view(2, 3, 8),
         offsets=counts.cumsum(1) - counts,
@@ -96,9 +104,17 @@ pytestmark = pytest.mark.parametrize(
 )
 
 
-def _lookup(mesh, seed=0):
-    hasher = _hasher()
-    tables, reference = _tables(mesh, hasher, seed)
+def _lookup(mesh, seed=0, *, serving_size=False):
+    hasher = _hasher(serving_size)
+    if serving_size:
+        # Lookup never branches on table values. Allocate the serving address range;
+        # correctness is checked separately using initialized, row-distinct tables.
+        tables = {
+            layer: DeviceTable(mesh, int(count), layer) for layer, count in zip(LAYERS, hasher.primes.sum((1, 2)))
+        }
+        reference = None
+    else:
+        tables, reference = _tables(mesh, hasher, seed)
 
     def allocate(width):
         return ttnn.allocate_tensor_on_device(
@@ -110,11 +126,14 @@ def _lookup(mesh, seed=0):
     return lookup, hasher, reference
 
 
-def _update(mesh, lookup, seed, count):
+def _update(mesh, lookup, seed, count, *, prompt_starts=False):
     generator = torch.Generator().manual_seed(seed)
     # Distinct IDs per chip exercise all-to-all routing. The three preceding IDs
     # are in chronological order and precede the 160 local positions.
-    prompts = torch.randint(VOCAB, (32, 163), generator=generator)
+    prompts = torch.randint(lookup.vocab, (32, 163), generator=generator)
+    if prompt_starts:
+        for chip, prompt in enumerate(prompts):
+            prompt[: chip % 4] = 0xFFFFFFFF
     context = torch.zeros(32, 16, dtype=torch.int32)
     context[:, :3] = prompts[:, :3]
     context[:, 3] = count
@@ -137,7 +156,13 @@ def test_engram_galaxy(mesh_device, expect_error):
                 if not 0 <= live <= 160:
                     live = 0
                 expected = torch.zeros((160, 24, 256), dtype=reference[layer].dtype)
-                indices = _reference_rows(hasher, prompt, layer)[3 : 3 + live]
+                # Derive the host n-grams from the actual prefix, independently of the
+                # device sentinel. _reference_rows pads missing history with the compressed pad ID.
+                present = prompt[prompt != 0xFFFFFFFF]
+                indices = _reference_rows(hasher, present, layer)[-160:][:live]
+                if live == 160:
+                    pages = (indices % lookup.tables[layer].nc) // 64
+                    assert (pages < 8).any() and (pages >= 8).any()
                 expected[:live] = reference[layer][indices]
                 assert_equal(expected, actual[chip], name=f"layer {layer}, chip {chip}", bitwise=True)
 
@@ -196,7 +221,7 @@ def test_engram_galaxy(mesh_device, expect_error):
             ttnn.end_trace_capture(mesh, trace, cq_id=0)
         counts = torch.tensor(([0, 95, 96, 97, 160, 161] * 6)[:32])
         for seed, live in ((1, counts), (2, counts.flip(0))):
-            prompts = _update(mesh, lookup, seed, live)
+            prompts = _update(mesh, lookup, seed, live, prompt_starts=True)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             check(prompts, live)
 
@@ -260,7 +285,7 @@ def test_engram_lookup_is_deterministic(mesh_device):
 # 2026-12-24, 8x4 Blackhole Galaxy. Max-chip latency per dispatch, then median.
 # Upload measures five isolated dispatches; lookup measures 15 back-to-back tile lookups.
 UPLOAD_MEDIAN_NS = 1_687_280
-LOOKUP_MEDIAN_NS = 255_087
+LOOKUP_MEDIAN_NS = 255_843
 TIMING_MARGIN_FRACTION = 0.05
 # Blackhole: ttnn/core/operation.cpp (512 decimal GB/s), tech_reports/CCLs/CCL_bandwidth.md
 # (Blackhole Galaxy links run at 25 GB/s per direction). This XY torus uses two links per neighbor.
@@ -269,11 +294,12 @@ LINK_BYTES_PER_NS = 25
 
 
 def _dispatch_median(mesh, run, kernel, *, batch_size=1, batches=1):
-    run()
-    ttnn.synchronize_device(mesh)
+    # Profile warmup in the same callback as the first measured dispatch. A device
+    # synchronize alone does not drain the asynchronous realtime record receiver.
+    warmup_count = 1
 
     def run_batch():
-        for _ in range(batch_size):
+        for _ in range(warmup_count + batch_size):
             run()
 
     samples = []
@@ -285,10 +311,12 @@ def _dispatch_median(mesh, run, kernel, *, batch_size=1, batches=1):
                 chips = per_dispatch.setdefault(record["runtime_id"], {})
                 assert record["chip_id"] not in chips
                 chips[record["chip_id"]] = record["duration_ns"]
-        assert len(per_dispatch) == batch_size, (kernel, list(per_dispatch))
-        for chips in per_dispatch.values():
+        assert len(per_dispatch) == warmup_count + batch_size, (kernel, list(per_dispatch))
+        for runtime_id in sorted(per_dispatch)[warmup_count:]:
+            chips = per_dispatch[runtime_id]
             assert len(chips) == mesh.get_num_devices(), (kernel, chips)
             samples.append(max(chips.values()))
+        warmup_count = 0
     logger.info("{} max-chip dispatch times (ns): {}", kernel, samples)
     return statistics.median(samples)
 
@@ -354,7 +382,10 @@ def _lookup_traffic(prompts, hasher):
 @skip_with_llk_assert("LLK instrumentation changes device timing.")
 def test_engram_lookup_performance(mesh_device):
     require_realtime_profiler("Engram lookup")
-    lookup, hasher, _ = _lookup(mesh_device)
+    lookup, hasher, _ = _lookup(mesh_device, serving_size=True)
+    logger.info(
+        "Serving table geometry (rows, pages per chip): {}", [(t.num_rows, t.pages) for t in lookup.tables.values()]
+    )
     prompts = _update(mesh_device, lookup, 1, 160)
     actual = _dispatch_median(mesh_device, lookup, "engram_lookup/device/kernels/dataflow/plan.cpp", batch_size=15)
     dram, local, wire, byte_hops, fabric_ns = _lookup_traffic(prompts, hasher)

@@ -56,6 +56,9 @@ def test_engram_upload_rejects_invalid_pages(device, expect_error, case, message
         with ExitStack() as cleanup:
             child = device.create_submesh(ttnn.MeshShape(1, 1))
             cleanup.callback(ttnn.close_mesh_device, child)
+            # Parent quiesce also visits the live child. Run it after the rejected
+            # operation and before closing that child's subdevice manager.
+            cleanup.callback(device.quiesce_devices)
             other = _tensor(child, shape, ttnn.int32)
             cleanup.callback(ttnn.deallocate, other)
             with expect_error(RuntimeError, message):
