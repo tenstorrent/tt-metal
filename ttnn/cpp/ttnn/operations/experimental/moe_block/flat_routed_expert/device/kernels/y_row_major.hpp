@@ -21,6 +21,7 @@
 #include "expert_schedule.hpp"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
+#include "lab_prof.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/routed_experts_combine/device/kernels/dataflow/combine_formats.hpp"
 
@@ -62,6 +63,8 @@ constexpr uint32_t kMaxDestinations = 32;
 constexpr uint32_t kWordsGrantsBefore = kMaxDestinations;  // (uint32 index)
 constexpr uint32_t kWordsTablePageBytes = 256;             // (byte offset of the cached table page)
 constexpr uint32_t kTablePageBytes = 256;                  // a 32-row tile's table page: 2 words a row
+constexpr uint32_t kTablePrefetchBytes = 192 * 64 - 2 * 256;  // (LAB: two table pages at the words' top)
+constexpr uint32_t kTableReadTrid = 9;
 constexpr uint32_t kWordsTrailerStageBytes = 512;  // (byte offset of the staged trailers: a unit's 32 rows each)
 
 // A table row: word 0 the destination (bits 0-7) and the row's gate weight (bf16 bits, bits 16-31); word 1 the
@@ -76,6 +79,8 @@ template <uint32_t in_flight>
 struct State<true, in_flight> {
     uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0, trailer_writers = 0;
     uint32_t cached_table_page = 0xFFFFFFFF;
+    // (LAB: the table pages double-buffered at the words' top, the next page read ahead on its own read trid)
+    uint32_t table_buf[2] = {0, 0}, table_cur = 0, table_prefetched = 0xFFFFFFFF;
     uint32_t dest_x[kMaxDestinations], dest_y[kMaxDestinations], dest_first_slot[kMaxDestinations];
     uint32_t dest_slots[kMaxDestinations], dest_landed[kMaxDestinations];
     uint64_t dest_noc[kMaxDestinations];             // the destination's NoC address of L1 address 0
@@ -110,6 +115,8 @@ struct State<true, in_flight> {
             rows_issued[d] = 0;
         }
         grants = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(words);
+        table_buf[0] = words + kTablePrefetchBytes;
+        table_buf[1] = words + kTablePrefetchBytes + kTablePageBytes;
         grants_before = grants + kWordsGrantsBefore;
         // The words are in the call's arena: zero them, then count in on the combine's zero gate, before any grant can
         // arrive (the gate releases the ports / accumulators that grant only after every writer)
@@ -165,6 +172,8 @@ struct RowMajorYWriter {
     uint32_t retire_entry = 0, retire_sub_block = 0, retire_row_tile = 0, retired = 0;
     uint32_t done_entry = 0;  // the entry of the sub-block the last retire() completed
     combine_handoff::State<hands_off, in_flight> handoff;
+    uint32_t lab_y_wait = 0, lab_y_issue = 0, lab_y_since = 0, lab_y_table = 0;  // (LAB: a ready tile waiting for grants; issuing)
+    bool lab_y_waiting = false;
 
     RowMajorYWriter(uint32_t y_address, uint32_t first_column) :
         y(TensorAccessor(flat_acc::y, y_address, hidden_tiles * 64)),
@@ -178,6 +187,9 @@ struct RowMajorYWriter {
     void finish() {
         if constexpr (hands_off) {
             handoff.finish();
+            LAB_REPORT("Y_T_GRANTWAIT", lab_y_wait);
+            LAB_REPORT("Y_T_ISSUE", lab_y_issue);
+            LAB_REPORT("Y_T_TABLE", lab_y_table);
         }
     }
 
@@ -206,7 +218,19 @@ struct RowMajorYWriter {
         const uint32_t rows = tokens_left < 32 ? tokens_left : 32;
         const uint32_t first_row = schedule.first_row[issue_entry] + entry_row;
         if constexpr (hands_off) {
-            const UnitIssued unit = issue_handoff_unit(source, first_row, rows);
+            const uint32_t lab_t0 = flat_options::lab_prof ? lab_prof::clk() : 0;
+            const UnitIssued unit = issue_handoff_unit(
+                source, first_row, rows, tokens_left > 32 ? first_row / 32 + 1 :
+                issue_entry + 1 < schedule.entries ? schedule.first_row[issue_entry + 1] / 32 : 0xFFFFFFFFu);
+            if constexpr (flat_options::lab_prof) {
+                const uint32_t lab_t1 = lab_prof::clk();
+                if (unit == UnitIssued::None) {
+                    if (!lab_y_waiting) { lab_y_waiting = true; lab_y_since = lab_t0; }
+                } else {
+                    if (lab_y_waiting) { lab_y_wait += lab_t0 - lab_y_since; lab_y_waiting = false; }
+                    lab_y_issue += lab_t1 - lab_t0;
+                }
+            }
             if (unit == UnitIssued::None) {
                 return false;
             }
@@ -287,7 +311,7 @@ private:
     enum class UnitIssued { None, PartOfTile, WholeTile };
 
     // The L1 hand-off of the current row tile's next unit: its next rows while their destinations have granted slots.
-    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows) {
+    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows, uint32_t next_page) {
         namespace fmt = combine_formats;
         using namespace combine_handoff;
         auto& state = handoff;
@@ -303,13 +327,28 @@ private:
             return UnitIssued::WholeTile;
         }
         // this tile's table page: (destination, header word) per row
-        const uint32_t page = first_row / 32, table_l1 = state.words + kWordsTablePageBytes;
+        const uint32_t page = first_row / 32;
         if (page != state.cached_table_page) {
             const auto table = TensorAccessor(flat_acc::y_table, state.table_address, kTablePageBytes);
-            noc_async_read(table.get_noc_addr(page), table_l1, kTablePageBytes);
-            noc_async_read_barrier();
+            const uint32_t lab_tt = flat_options::lab_prof ? lab_prof::clk() : 0;
+            noc_async_read_barrier_with_trid(kTableReadTrid, y_noc);  // (the read-ahead, if any, has landed)
+            if (state.table_prefetched != page) {  // (not the page read ahead: read it now)
+                noc_async_read_set_trid(kTableReadTrid, y_noc);
+                noc_async_read(table.get_noc_addr(page), state.table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                noc_async_read_set_trid(0, y_noc);
+                noc_async_read_barrier_with_trid(kTableReadTrid, y_noc);
+            }
+            state.table_cur ^= 1;
             state.cached_table_page = page;
+            if (next_page != 0xFFFFFFFFu) {
+                noc_async_read_set_trid(kTableReadTrid, y_noc);
+                noc_async_read(table.get_noc_addr(next_page), state.table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                noc_async_read_set_trid(0, y_noc);
+            }
+            state.table_prefetched = next_page;
+            if constexpr (flat_options::lab_prof) { lab_y_table += lab_prof::clk() - lab_tt; }
         }
+        const uint32_t table_l1 = state.table_buf[state.table_cur];
         const volatile tt_l1_ptr uint32_t* table_rows = reinterpret_cast<const volatile tt_l1_ptr uint32_t*>(table_l1);
         for (uint32_t d = 0; d < state.destinations; ++d) {
             unit_rows[d] = 0;

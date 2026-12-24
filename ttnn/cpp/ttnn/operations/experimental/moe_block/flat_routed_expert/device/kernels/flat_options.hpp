@@ -113,10 +113,38 @@ constexpr uint32_t h_buffers = get_named_compile_time_arg_val("h_buffers");
 constexpr uint32_t h_gather_sem_0 = get_named_compile_time_arg_val("h_gather_sem_0");
 constexpr uint32_t h_gather_sem_1 = get_named_compile_time_arg_val("h_gather_sem_1");
 constexpr uint32_t h_gather_sem_2 = get_named_compile_time_arg_val("h_gather_sem_2");
+// LAB: h buffers 3..5 (FLAT_HBUF up to 6; ids free on the down cores)
+constexpr uint32_t h_gather_sem_3 = get_named_compile_time_arg_val("h_gather_sem_3");
+constexpr uint32_t h_gather_sem_4 = get_named_compile_time_arg_val("h_gather_sem_4");
+constexpr uint32_t h_gather_sem_5 = get_named_compile_time_arg_val("h_gather_sem_5");
 // a gate/up core's go semaphore (the down cores' coordinator releases the next h with it)
 constexpr uint32_t go_sem = get_named_compile_time_arg_val("go_sem");
 // gate/up weights interleaved at 16 columns (half tiles) instead of 32: the activation works on faces (glu_faces.hpp)
 constexpr bool half_width_gate_up = get_named_compile_time_arg_val("half_width_gate_up") != 0;
+// LAB: non-gated experts, h = relu(x Wu)^2 (gate_up_tile_pairs is then the up tiles of a core)
+constexpr bool nongated = get_named_compile_time_arg_val("nongated") != 0;
+// LAB: wait-time accounting (lab_prof.hpp)
+constexpr bool lab_prof = get_named_compile_time_arg_val("lab_prof") != 0;
+// LAB down K-split: team size k (1: off), a down core's owned output columns, its team's columns, the gate/up slices of
+// one h buffer (gate/up cores per K slice), and the reduce-scatter semaphores (partials arrived / landing freed)
+constexpr uint32_t down_ksplit = get_named_compile_time_arg_val("down_ksplit");
+constexpr uint32_t down_out_columns = get_named_compile_time_arg_val("down_out_columns");
+constexpr uint32_t down_team_columns = get_named_compile_time_arg_val("down_team_columns");
+constexpr uint32_t h_gather_slices = get_named_compile_time_arg_val("h_gather_slices");
+constexpr uint32_t reduce_arrived_sem = get_named_compile_time_arg_val("reduce_arrived_sem");
+constexpr uint32_t reduce_arrived_sem1 = get_named_compile_time_arg_val("reduce_arrived_sem1");
+constexpr uint32_t reduce_arrived_sem2 = get_named_compile_time_arg_val("reduce_arrived_sem2");
+constexpr uint32_t reduce_arrived_sem3 = get_named_compile_time_arg_val("reduce_arrived_sem3");
+constexpr uint32_t reduce_depth = get_named_compile_time_arg_val("reduce_depth");
+constexpr uint32_t partial_tile_bytes = get_named_compile_time_arg_val("partial_tile_bytes");  // (LAB)
+constexpr uint32_t reduce_free_sem1 = get_named_compile_time_arg_val("reduce_free_sem1");
+constexpr uint32_t reduce_free_sem2 = get_named_compile_time_arg_val("reduce_free_sem2");
+constexpr uint32_t reduce_free_sem = get_named_compile_time_arg_val("reduce_free_sem");
+// LAB timing switches (FLAT_LAB_FLAGS): 1 no reduce-scatter traffic (local partials only, wrong y)
+constexpr uint32_t lab_flags = get_named_compile_time_arg_val("lab_flags");
+constexpr uint32_t rs_arg_base = get_named_compile_time_arg_val("rs_arg_base");  // (LAB K-split)
+constexpr bool down_rs_owner = get_named_compile_time_arg_val("down_rs_owner") != 0;  // (owns columns, writes y)
+constexpr uint32_t down_rs_owners = get_named_compile_time_arg_val("down_rs_owners");  // (owners a team)
 // 16-column units a gate/up core computes per row (0: whole gate/up tile pairs, 2 x NP tiles a row)
 constexpr uint32_t gate_up_units = get_named_compile_time_arg_val("gate_up_units");
 // h tiles a gate/up core produces per row with 16-column units

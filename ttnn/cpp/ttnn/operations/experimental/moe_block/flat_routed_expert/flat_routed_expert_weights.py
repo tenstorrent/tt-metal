@@ -23,7 +23,7 @@ import ttnn
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 W_DTYPES = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}
-ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3}
+ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3, "relu2": 0}  # (relu2: LAB, FLAT_NONGATED=1)
 KBLK = 8  # K tiles per gate/up weight block (the plan's kblk)
 
 
@@ -37,6 +37,8 @@ def act_ref(g, u, act="silu"):
         return (u.clamp(-7.0, 7.0) + 1) * g * torch.sigmoid(1.702 * g)
     if act == "situ":  # Kimi K3: beta 4 (gate), 25 (up)
         return 4 * torch.tanh(g / 4) * torch.sigmoid(g) * 25 * torch.tanh(u / 25)
+    if act == "relu2":  # LAB, non-gated (Mistral 5, Ergo): the gate is ignored
+        return torch.relu(u).square()
     if act == "clamped_silu":  # DeepSeek V4: limit 10
         return F.silu(g.clamp(max=10.0)) * u.clamp(-10.0, 10.0)
     raise ValueError(act)
@@ -90,20 +92,27 @@ def flat_weight_regions(W_l, lay):
                         blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, 32, 32))
                         continue
                     cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
+                    if lay.get("nongated"):  # LAB: [KBLK x NP] up tiles a block, no gate
+                        blocks.append(torch.stack([Wu_t[ks, c_] for c_ in cols], dim=1).reshape(-1, 32, 32))
+                        continue
                     blocks.append(
                         torch.stack([w_[ks, c_] for c_ in cols for w_ in (Wg_t, Wu_t)], dim=1).reshape(-1, 32, 32)
                     )
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
 
+    kt = lay.get("down_k_tiles") or it  # (LAB K-split: a down core's K slice)
+    k0s = lay.get("down_k_first") or [0] * lay["down_core_count"]
+
     def dreg(d):
         p_ = pcds[d]
-        k_ = down_k_block_tiles(p_, it)
+        k_ = down_k_block_tiles(p_, kt)
+        k0 = k0s[d]
         return torch.cat(
             [
-                Wd_t[c * k_ : (c + 1) * k_, col0s[d] : col0s[d] + p_].reshape(-1, 32, 32)
+                Wd_t[k0 + c * k_ : k0 + (c + 1) * k_, col0s[d] : col0s[d] + p_].reshape(-1, 32, 32)
                 for _, _, Wd_t in T_l
-                for c in range(it // k_)
+                for c in range(kt // k_)
             ]
         )
 
@@ -117,7 +126,7 @@ def flat_weight_regions(W_l, lay):
         # (a malformed pattern would raise an IndexError below or write into another bank's regions)
         pat = pats[d]
         assert len(pat) == banks and all(0 <= b < banks for b in pat), f"down core {d}: bad bank pattern {pat}"
-        k_ = down_k_block_tiles(pcds[d], it)
+        k_ = down_k_block_tiles(pcds[d], kt)
         blocks = dreg(d).reshape(-1, k_ * pcds[d], 32, 32)
         for b in sorted(set(pats[d])):
             c = pats[d].count(b)

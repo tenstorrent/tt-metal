@@ -69,18 +69,19 @@ void kernel_main() {
     constexpr uint32_t units_per_core = flat_options::gate_up_units;
     constexpr uint32_t hpc = units ? flat_options::gate_up_units_h_tiles : np;  // h tiles a row
     // h: NCC cores x NP K-tiles (or x units / 2), MT rows
-    constexpr uint32_t h_all_tiles = units ? ncc * units_per_core * mt / 2 : ncc * np * mt;
+    // (LAB K-split: a down core's h buffer holds its slice: h_gather_slices gate/up cores' tiles)
+    constexpr uint32_t h_all_tiles = units ? flat_options::h_gather_slices * units_per_core * mt / 2 : flat_options::h_gather_slices * np * mt;
     static_assert(!units || (ncc * units_per_core) % 2 == 0);
     static_assert(!units || h_tile_bytes == 2048 || h_tile_bytes == 1088, "16-column units: bf16 or bfp8 h tiles");
     auto write_h = [](uint32_t src, uint64_t dst, uint32_t bytes) {
         noc_async_write(src, dst, bytes, noc_index, h_vc);
     };
     constexpr uint32_t half_bytes = h_all_tiles * h_tile_bytes;
-    static_assert(hbuf >= 1 && hbuf <= 3);
+    static_assert(hbuf >= 1 && hbuf <= 6);
 
     const uint32_t credit_sem_id = moe_block_args::arg(0);
     const uint32_t cg = moe_block_args::arg(1);
-    const uint32_t nh = moe_block_args::arg(2);
+    const uint32_t nh = moe_block_args::arg(2) & 0xFFFF, head_base = moe_block_args::arg(2) >> 16;
     const uint32_t gath_sem_id = moe_block_args::arg(3);
     const uint32_t h_all_addr = moe_block_args::arg(4);
     constexpr uint32_t heads0 = 5;
@@ -163,7 +164,7 @@ void kernel_main() {
             const uint32_t src = get_read_ptr(h_local_cb);
             const uint32_t dst = (h_sent % hbuf) * half_bytes;  // down h_all: [HBUF]
             for (uint32_t hd = 0; hd < nh; ++hd) {
-                const uint32_t hxy = get_common_arg_val<uint32_t>(hd);
+                const uint32_t hxy = get_common_arg_val<uint32_t>(head_base + hd);
                 const uint64_t bc_h = get_noc_addr(hxy >> 16, hxy & 0xFFFF, h_all_addr);
                 if constexpr (units) {
                     // 16-column units cg NU..: h tiles from K-tile cg NU / 2, the first one's right half only when cg
@@ -207,11 +208,16 @@ void kernel_main() {
         }
         if (h_pending && ncrisc_noc_nonposted_writes_flushed(noc_index)) {
             // Slices of h(v) are counted per down-core buffer v % HBUF (h_gather_sem_1 / _2 give buffers 1, 2).
-            const uint32_t gid = h_sent % hbuf == 0   ? gath_sem_id
-                                 : h_sent % hbuf == 1 ? flat_options::h_gather_sem_1
-                                                      : flat_options::h_gather_sem_2;
+            const uint32_t gids[6] = {
+                gath_sem_id,
+                flat_options::h_gather_sem_1,
+                flat_options::h_gather_sem_2,
+                flat_options::h_gather_sem_3,
+                flat_options::h_gather_sem_4,
+                flat_options::h_gather_sem_5};
+            const uint32_t gid = gids[h_sent % hbuf];
             for (uint32_t hd = 0; hd < nh; ++hd) {
-                const uint32_t hxy = get_common_arg_val<uint32_t>(hd);
+                const uint32_t hxy = get_common_arg_val<uint32_t>(head_base + hd);
                 noc_semaphore_inc(get_noc_addr(hxy >> 16, hxy & 0xFFFF, get_semaphore(gid)), 1);
             }
             cb_pop_front(h_local_cb, mt * hpc);

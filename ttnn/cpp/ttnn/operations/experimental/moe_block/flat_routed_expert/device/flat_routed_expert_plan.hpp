@@ -90,6 +90,9 @@ struct FlatRoutedExpertPlan {
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
+    // LAB (Mistral 5 / Ergo, FLAT_NONGATED=1): non-gated experts h = relu(x Wu)^2. gate_up_pairs_per_core is then the
+    // up tiles a core (gate_up_weight_tiles_per_row = h_tiles_per_core = it, column_groups = It / it)
+    bool nongated = false;
     // 16-column units (half_width_gate_up; gate_up_pairs_per_core is then 0): a core's gate/up block is
     // units_per_core weight tiles a row ([gate | up] of units cg units_per_core ..), its h a run of h_tiles_per_core h
     // tiles from K tile cg units_per_core / 2, the first / last one half its own when cg units_per_core /
@@ -124,6 +127,20 @@ struct FlatRoutedExpertPlan {
     uint32_t down_h_buffers = 3;            // h buffers a down core
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
+    // LAB down K-split (FLAT_DN_KSPLIT=k, FLAT_DN_KCOLS=c): teams of k down cores share c output columns; member s of a
+    // team holds h K-tiles [s Ks, (s + 1) Ks) (Ks = down_k_tiles = It / k) and computes partials of the team's c
+    // columns, then the team reduce-scatters: member s owns columns down_out_first[d] .. + down_out_columns. k = 1:
+    // off.
+    uint32_t down_ksplit = 1, down_k_tiles = 0, down_out_columns = 0, down_slice_chains = 1;
+    // (LAB K-split: members 0 .. down_owners - 1 of a team own its columns, c / owners each, and write y; the others
+    // only send partials - FLAT_DN_OWNERS, default k)
+    uint32_t down_owners = 1;
+    bool down_is_owner(uint32_t d) const { return down_ksplit <= 1 || down_member.at(d) < down_owners; }
+    std::vector<uint32_t> down_k_first, down_member, down_team, down_out_first;
+    std::vector<std::vector<uint32_t>> down_teams;             // team t: its down core indices by member
+    uint32_t down_part_tile_bytes = 2048;  // (LAB: the partials' tile, bf16 or bfp8 with FLAT_RS_BFP8)
+    uint32_t down_rs_depth = 2;                                // (LAB: sub-blocks of partials in flight, FLAT_RS_DEPTH)
+    uint32_t down_partial_offset = 0, down_reduce_offset = 0;  // (k > 1: the partial CB 17, the reduce CB 18)
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,

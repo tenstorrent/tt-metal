@@ -38,12 +38,14 @@
 #include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
+#include "lab_prof.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 // The activation: the named compile-time arg "expert_activation" (common/kernels/expert_activation.hpp, shared with
 // the shared expert); its constants the expert_activation_*_bits named args (fp32 bit patterns).
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/expert_activation.hpp"
 #ifdef TRISC_PACK
 #include "glu_faces.hpp"  // (the half-width activation, on the PACK thread's SFPU)
+#include "relu2_sfpu.hpp"  // (LAB: the non-gated activation)
 #endif
 
 namespace {
@@ -66,8 +68,9 @@ constexpr uint32_t ring_blocks =
     flat_options::gate_up_weight_ring_blocks ? flat_options::gate_up_weight_ring_blocks : blocks_per_load;
 constexpr bool half_width = flat_options::half_width_gate_up;
 constexpr bool units = flat_options::gate_up_units != 0;
+constexpr bool nongated = flat_options::nongated;  // (LAB: tile_pairs up tiles a row, each its own h tile)
 // a row of a weight block (and of DST): this core's gate/up tiles
-constexpr uint32_t row_width = units ? flat_options::gate_up_units : 2 * tile_pairs;
+constexpr uint32_t row_width = units ? flat_options::gate_up_units : (nongated ? tile_pairs : 2 * tile_pairs);
 // the h tiles this core produces per row tile
 constexpr uint32_t h_row_tiles = units ? flat_options::gate_up_units_h_tiles : tile_pairs;
 // row tiles in DST at once: the whole sub-block, or with row passes row_tiles_per_pass
@@ -90,8 +93,14 @@ uint32_t first_unit_offset = 0;
 
 // The DST tile (within a row tile's row_width) that ends up holding this core's h tile `h_tile`: the gate tile of its
 // pair, with half-width units the tile of its first unit.
-FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) { return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset; }
+FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) {
+    if constexpr (nongated) {
+        return h_tile;
+    }
+    return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset;
+}
 
+uint32_t lab_wx = 0, lab_ww = 0, lab_wh = 0;  // (LAB: cycles waiting for x / weights / h space)
 uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 uint32_t col_pass_width = 0;       // the column-pass width the matmul is set up for
 uint32_t x_blocks_freed = 0;       // x blocks popped (column-pass ring wrap tracking)
@@ -117,7 +126,7 @@ uint32_t weight_blocks_landed = 0;  // stream blocks known to have landed (waite
 // critical path.
 FORCE_INLINE void wait_weight_block(uint32_t block) {
     if (block + 1 > weight_blocks_landed) {
-        cb_wait_front(weight_cb, (block + 1 - weight_blocks_freed) * weight_block_tiles);
+        LAB_WAIT(lab_ww, cb_wait_front(weight_cb, (block + 1 - weight_blocks_freed) * weight_block_tiles));
         weight_blocks_landed = block + 1;
     }
 }
@@ -178,6 +187,18 @@ FORCE_INLINE void activate(uint32_t tiles) {
                 VectorMode::C,
                 unit & 1u)));
         }
+    } else if constexpr (nongated) {
+        for (uint32_t tile = 0; tile < tiles; ++tile) {  // relu(up)^2 in place
+            PACK((SFPU_BINARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                calculate_relu2,
+                (DST_ACCUM_MODE, 8),
+                tile,
+                tile,
+                tile,
+                VectorMode::RC)));
+        }
     } else {
         for (uint32_t tile = 0; tile < tiles; tile += 2) {  // the (gate tile, up tile + 1) pair -> tile
             expert_activation::tile_pair<activation>(tile);
@@ -193,7 +214,7 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
     matmul_rows_init(rows);
     tile_regs_acquire();
     for (uint32_t block = 0; block < blocks_per_load; ++block) {
-        cb_wait_front(x_cb, row_tiles * x_block_k_tiles);
+        LAB_WAIT(lab_wx, cb_wait_front(x_cb, row_tiles * x_block_k_tiles));
         const uint32_t slot = first_slot + block;
         matmul_x_block<row_tiles>(0, weight_block(first_block + block, stream_ring ? slot % ring_blocks : slot), rows);
         cb_pop_front(x_cb, row_tiles * x_block_k_tiles);
@@ -202,7 +223,7 @@ FORCE_INLINE void compute_sub_block(uint32_t first_block, uint32_t first_slot, b
         }
     }
     tile_regs_commit();
-    cb_reserve_back(h_cb, row_tiles * h_row_tiles);
+    LAB_WAIT(lab_wh, cb_reserve_back(h_cb, row_tiles * h_row_tiles));
     tile_regs_wait();
     activate(rows * row_width);
     pack_reconfig_data_format(out_cb, h_cb);
@@ -236,7 +257,7 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
         for (uint32_t block = 0; block < blocks_per_load; ++block) {
             // (block b is the (b + 1)th x block at the front until the last pass pops them; wrap its ring slot
             // relative to fifo_rd_ptr at x_head when x_ring_blocks is not a multiple of blocks_per_load)
-            cb_wait_front(x_cb, last ? x_block_k_tiles : (block + 1) * x_block_k_tiles);
+            LAB_WAIT(lab_wx, cb_wait_front(x_cb, last ? x_block_k_tiles : (block + 1) * x_block_k_tiles));
             const uint32_t x_slot = (x_head + block) % x_ring_blocks;
             const uint32_t x_index =
                 last ? 0u
@@ -256,7 +277,7 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
         }
         tile_regs_commit();
         if (!reserved) {
-            cb_reserve_back(h_cb, row_tiles * h_row_tiles);
+            LAB_WAIT(lab_wh, cb_reserve_back(h_cb, row_tiles * h_row_tiles));
             reserved = true;
         }
         tile_regs_wait();
@@ -296,7 +317,7 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
     static_assert(flat_options::x_row_tiles == pass_row_tiles, "row passes: an x block holds a pass's rows");
     constexpr uint32_t x_block_tiles = pass_row_tiles * x_block_k_tiles;
     const uint32_t passes = (rows + pass_row_tiles - 1) / pass_row_tiles;
-    cb_reserve_back(h_cb, row_tiles * h_row_tiles);
+    LAB_WAIT(lab_wh, cb_reserve_back(h_cb, row_tiles * h_row_tiles));
     for (uint32_t pass = 0; pass < passes; ++pass) {
         const uint32_t first_row = pass * pass_row_tiles;
         const uint32_t pass_rows = rows - first_row < pass_row_tiles ? rows - first_row : pass_row_tiles;
@@ -312,7 +333,7 @@ FORCE_INLINE void compute_sub_block_in_row_passes(
         const bool freeing = last_pass && frees_weights;
         for (uint32_t block = 0; block < blocks_per_load; ++block) {
             // (block by block: grouped waits / frees cost the x chain its slack)
-            cb_wait_front(x_cb, x_block_tiles);
+            LAB_WAIT(lab_wx, cb_wait_front(x_cb, x_block_tiles));
             wait_weight_block(first_block + block);
             const uint32_t w_offset = static_cast<uint32_t>(
                 freeing       ? w_base
@@ -351,6 +372,8 @@ void kernel_main() {
     matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
+    } else if constexpr (nongated) {
+        PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, ckernel::BinaryOp::MUL))));
     } else {
         expert_activation::init<activation>();
     }
@@ -381,4 +404,7 @@ void kernel_main() {
         }
     }
     cb_pop_front(schedule_cb, 1);
+    LAB_REPORT("GU_WAIT_X", lab_wx);
+    LAB_REPORT("GU_WAIT_W", lab_ww);
+    LAB_REPORT("GU_WAIT_H", lab_wh);
 }
