@@ -29,6 +29,7 @@ NOCS = (0, 1)
 #: The kernel and its lists address DRAM and PCIe memory in 64 B units.
 NOC_ALIGNMENT = 64
 COMMAND_WORDS = 6
+FIRST_MULTICAST_VC = 4
 
 
 def test_client_seats_and_commands(device, expect_error):
@@ -61,6 +62,15 @@ def test_client_seats_and_commands(device, expect_error):
     with expect_error(ValueError, "one VC per bank"):
         ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages, core.x, core.y), [])
 
+    with expect_error(RuntimeError, f"bank {BANK} NoC1 seat cannot write on NoC0 VC {FIRST_MULTICAST_VC}"):
+        # The VCs follow the banks as given.
+        ds.Client(
+            device,
+            device.get_device_ids()[0],
+            [BANK + 1, BANK],
+            lambda bank, noc: (pages, core.x, core.y),
+            [0, FIRST_MULTICAST_VC],
+        )
     other_chip = max(device.get_device_ids()) + 1
     with expect_error(ValueError, "not one of the mesh's chips"):
         ds.Client(device, other_chip, [BANK], lambda bank, noc: (pages, core.x, core.y))

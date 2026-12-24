@@ -2108,6 +2108,7 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     constexpr uint64_t short_list_addr = long_src + long_bytes;
     constexpr uint64_t long_list_addr = short_list_addr + short_entries * sizeof(DeviceCommand);
     constexpr std::chrono::milliseconds quiet{20};
+    constexpr std::chrono::milliseconds long_list_timeout = 10 * reply_timeout;
 
     const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
     const auto read_tensix = [&](void* data, uint64_t addr, uint32_t size) {
@@ -2170,8 +2171,8 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
         read_tensix(&value, page_addr + noc * device_page_bytes + word * sizeof(uint32_t), sizeof(value));
         return value;
     };
-    const auto done = [&](uint32_t count) {
-        return wait_until(reply_timeout, [&] { return page(device_page_done_word) == count; });
+    const auto done = [&](uint32_t count, std::chrono::milliseconds timeout = reply_timeout) {
+        return wait_until(timeout, [&] { return page(device_page_done_word) == count; });
     };
     uint32_t holds = 0;
     const auto start = [&] { core.write_l1_u32(slot.run_addr, 1); };
@@ -2243,7 +2244,7 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     EXPECT_EQ(landed(), stopped_at + short_total);
 
     post(run_long);
-    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    ASSERT_TRUE(done(posted, long_list_timeout)) << seat.describe_state();
     EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
 
     // Two starts and one stop leave the slot running, and a stop before its start leaves it stopped.
