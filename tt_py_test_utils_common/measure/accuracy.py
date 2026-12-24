@@ -3,7 +3,7 @@
 
 """Accuracy of a device result against its golden, shared by op and model tests (no ttnn).
 
-Every function takes ``(expected, actual)`` in that order. ``measure_accuracy`` returns an ``Accuracy`` result and never
+Comparisons take ``(expected, actual)`` in that order. ``measure_accuracy`` returns an ``Accuracy`` result and never
 raises for a failed gate; ``assert_accurate`` and ``assert_equal`` raise ``AssertionError``. ``ValueError`` means misuse
 (an argument the caller got wrong), never a bad result.
 
@@ -19,9 +19,7 @@ from dataclasses import dataclass
 import torch
 from loguru import logger
 
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
-
-__all__ = ["Accuracy", "measure_accuracy", "assert_accurate", "assert_equal", "pcc", "nrmse"]
+__all__ = ["Accuracy", "measure_accuracy", "assert_accurate", "assert_equal", "pcc", "nrmse", "nrmse_floor"]
 
 
 @dataclass(frozen=True)
@@ -124,6 +122,17 @@ def pcc(expected: torch.Tensor, actual: torch.Tensor, *, slice_dim: int | None =
     expected_slices = expected.movedim(kept, 0).reshape(expected.shape[kept], -1)
     actual_slices = actual.movedim(kept, 0).reshape(actual.shape[kept], -1)
     return torch.tensor([_flat_pcc(e, a) for e, a in zip(expected_slices, actual_slices)], dtype=torch.float64)
+
+
+# A golden's per-row NRMSE floor is this fraction of its median row norm (``nrmse_floor``).
+NRMSE_FLOOR_FRACTION = 0.01
+
+
+def nrmse_floor(slice_norms: torch.Tensor) -> float:
+    """NRMSE denominator floor for a golden whose slices have these norms: 1% of their median."""
+    if slice_norms.numel() <= 1:
+        return 0.0
+    return NRMSE_FLOOR_FRACTION * float(slice_norms.to(torch.float64).median())
 
 
 def nrmse(
