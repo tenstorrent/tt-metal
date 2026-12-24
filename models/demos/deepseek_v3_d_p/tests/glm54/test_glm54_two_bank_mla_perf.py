@@ -60,11 +60,11 @@ _TARGETS_MS = {
         CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
     },
 }
-# Shared layers retain their previous targets from local and Blaze runs.
+# Shared layers use the base branch targets, including Blaze 51620258669 for traced shared_last at 512k.
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
     CASE["first_full"]: {"L58-median": (2.008, 1.510, 2.392, 1.920), "L42-max": (2.148, 1.666, 3.680, 3.187)},
-    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.044), "L42-max": (1.433, 1.071, None, 1.127)},
+    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.005), "L42-max": (1.433, 1.071, None, 1.082)},
     CASE["full"]: {"L58-median": (1.912, 1.444, 2.289, 1.838), "L42-max": (2.060, 1.585, 3.609, 3.145)},
 }
 PERF_TARGETS_MS = {
