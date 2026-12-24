@@ -73,9 +73,11 @@ inline void tdma_guard_check_base([[maybe_unused]] const std::uint32_t bd_base) 
 
 /**
  * @brief TEN-4746 guard for id-free ops (debug only): a TDMA on `engine` disarms every waited/reserved DFB of this
- * thread whose ring base is the base the engine's init programmed. The guard arms per DFB id in the wait/reserve and
- * checks it in the pop/push; an id-free op knows only its descriptor, and a DFB's descriptor is based at its ring
- * base (tc_slots[0]), so the base address is the key that joins the two.
+ * thread whose ring holds the base the engine's init programmed. The guard arms per DFB id in the wait/reserve and
+ * checks it in the pop/push; an id-free op knows only its descriptor, and a DFB's descriptor is based inside its
+ * ring: at the ring base (tc_slots[0], what front() / back() name) or at one entry (get_read_ptr() /
+ * get_write_ptr(), for an entry front() / back() cannot name). So the address range of this thread's tile-counter
+ * slots is the key that joins the two.
  */
 template <TdmaEngine engine>
 inline void tdma_guard_note() {
@@ -83,8 +85,12 @@ inline void tdma_guard_note() {
     const std::uint32_t bd_base = tdma_bd_base[engine];
     std::uint32_t armed = llk_tdma_guard::armed_mask();
     for (std::uint32_t dfb = 0; armed != 0; ++dfb, armed >>= 1) {
-        if ((armed & 1) && get_local_dfb_interface(dfb).tc_slots[0].base_addr == bd_base) {
-            llk_tdma_guard::note_tdma(dfb);
+        if (armed & 1) {
+            const auto& intf = get_local_dfb_interface(dfb);
+            const auto& last = intf.tc_slots[intf.num_tcs_to_rr - 1];
+            if (bd_base >= intf.tc_slots[0].base_addr && bd_base < last.base_addr + last.ring_size) {
+                llk_tdma_guard::note_tdma(dfb);
+            }
         }
     }
 #endif
