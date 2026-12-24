@@ -106,6 +106,10 @@ status read. It decodes through eth_init-vX.Y.Z.elf for the ETH FW each chip run
 --erisc-elf-dir; a chip whose ELF is not there is not inspected, and the phase names the
 ELF it needs. It never gates the run.
 
+Every run also records tt-telemetry into <output dir>/telemetry/ under a 100 ms collection-rate
+lease, with phase, reset and test markers; it never gates. To build CSVs from it, run
+\`python3 -m diag.telemetry_files <output dir>/telemetry\` from this directory.
+
 Forwarded options (see diag_runner.py --help for details):
   --dry-run              Print intended subprocess calls without executing destructive steps
   --skip-reset           Skip every reset, and so the retest; the links sweep still runs on a
@@ -144,6 +148,11 @@ Forwarded options (see diag_runner.py --help for details):
   --skip-erisc-debug     Skip the ERISC debug dump
   --erisc-elf-dir PATH   ETH FW release ELFs for the ERISC debug dump
                          (default: /usr/local/share/exabox/eth-fw-elf)
+  --no-telemetry-record  Do not record tt-telemetry
+  --telemetry-source NAME=HOST:PORT
+                         A collector to record, in place of deployed=localhost:18080; repeatable
+  --telemetry-lease MS   Collection interval leased for the run (default: 100; 0 records at
+                         the collector's own interval)
 EOF
 }
 

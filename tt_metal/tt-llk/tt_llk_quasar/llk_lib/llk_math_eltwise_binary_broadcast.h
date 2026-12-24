@@ -138,8 +138,9 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(
     ROW -> Unpacker unpacks 4 (default in 32x32 tile) faces: F0, F1, F0, F1, SrcB Inc = 0
     COL -> Unpacker unpacks 4 (default in 32x32 tile) faces: F0, F0, F2, F2, SrcB Inc += ELTWISE_MATH_ROWS
     */
-    ckernel_template temp = high_fidelity ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(replay_buf_base, replay_buf_len, 0, 0, 0, 0), eltwise_binary_op)
-                                          : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, eltwise_binary_op);
+    ckernel_template temp = high_fidelity
+                                ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(replay_buf_base, replay_buf_len, 0, 0, 0, 0), eltwise_binary_op)
+                                : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, eltwise_binary_op);
 
     // Only need to clear per face for ROW/COL, since SCALAR only has 1 face from the unpacker.
     // COL clears the SrcB counter (ADDR_MOD_2); ROW keeps the counter (ADDR_MOD_0).
@@ -380,8 +381,8 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
             fidelity, tensor_shape, acc_to_dest, phase_major_shape);
     }
 
-    // Each dest tile uses its total face rows, but takes at least one full face.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    // Each face takes at least MAX_FPU_ROWS (8) Dest rows: face_r_dim >= 8 is dense, face_r_dim < 8 is sparse with one face per 8-row slot.
+    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();

@@ -57,7 +57,7 @@ inline void calculate_gelu_tanh_bf16() {
         w = sfpi::setexp(w, sfpi::exexp(w_y, sfpi::ExponentMode::Biased));
         sfpi::vFloat input_n = input_x;
         v_if(input_x < 0.0f) { input_n = input_n * w; }
-        v_endif;
+        v_endif
         sfpi::vFloat w1 = w + 1.0f;
         sfpi::vFloat num = input_n;
         // Every input's NaN reaches the product through a multiply-add.

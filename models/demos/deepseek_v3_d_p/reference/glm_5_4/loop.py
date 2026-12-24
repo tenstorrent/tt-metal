@@ -219,7 +219,7 @@ def glm54_stack_reference(
                     norm_weight=g["norm_weight"],
                     proj_weight=g["proj_weight"],
                     proj_bias=g["proj_bias"],
-                    eps=config.rms_norm_eps,
+                    eps=getattr(config, "loop_gate_eps", config.rms_norm_eps),
                 )
                 keep(f"pass{step.loop_pass}.out", x)
                 keep(f"gate{step.loop_pass}.beta", beta)

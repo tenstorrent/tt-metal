@@ -678,6 +678,9 @@ public:
     // core require remapper being enabled
     void finalize_dataflow_buffer_configs();
 
+    // Rejects implicit-sync DFBs under Quasar NOC API v1, which cannot complete their transactions.
+    void validate_dataflow_buffer_noc_api_version(ContextId device_context_id) const;
+
     std::shared_ptr<CircularBufferImpl> get_circular_buffer(CBHandle cb_id) const;
 
     std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl> get_dataflow_buffer(

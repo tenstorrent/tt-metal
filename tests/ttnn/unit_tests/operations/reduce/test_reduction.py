@@ -551,7 +551,7 @@ def test_sum_5d_tensor_dims(device, dim_1, dim_2, dim_3, dim_4, dim_5, dim, keep
     torch.manual_seed(0)
 
     torch_input_tensor = torch.randn((dim_1, dim_2, dim_3, dim_4, dim_5), dtype=torch.bfloat16)
-    torch_output_tensor = torch.sum(torch_input_tensor, dim=dim, keepdim=keepdim)
+    torch_output_tensor = torch.sum(torch_input_tensor.double(), dim=dim, keepdim=keepdim).bfloat16()
 
     input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
     input_tensor = ttnn.fill_implicit_tile_padding(input_tensor, TEST_PADDING_VALUE)

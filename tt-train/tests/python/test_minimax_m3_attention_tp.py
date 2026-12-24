@@ -21,6 +21,7 @@ import pytest
 
 import ttnn
 import ttml
+import ttml.distributed_checkpointing as dcp
 from minimax_m3_helpers import hf_attention_weights
 from tensor_helpers import assert_relative_error, to_bf16
 from tp_block import device_slices, gather_like
@@ -61,6 +62,12 @@ def _load(attn: MiniMaxM3Attention, arrays: dict[str, np.ndarray]) -> dict[str, 
         sharding = ttml.Sharding.from_tensor(params[name])
         ttml.autograd.assign_numpy(params[name], array.reshape(sharding.global_shape), mapper=sharding.derive_mapper())
     return params
+
+
+def _per_kv_head(cfg: MiniMaxM3Config) -> tuple[tuple[str, int], ...]:
+    """The segments q_proj and o_proj declare: one per KV head, holding the rows of the query heads that share it."""
+    rows = cfg.num_attention_heads // cfg.num_key_value_heads * cfg.head_dim
+    return tuple((f"kv_head{i}", rows) for i in range(cfg.num_key_value_heads))
 
 
 def _first_copy(value: ttnn.Tensor, tensor: ttml.autograd.Tensor) -> np.ndarray:
@@ -143,9 +150,10 @@ def test_matches_the_layer_without_tp(tp_size, tp_strategy):
     tp_weights = weights_from_hf(tp_cfg, hf)
     params = _load(model, tp_weights)
     assert set(params) == set(tp_weights)
-    per_kv_head = (cfg.num_attention_heads // cfg.num_key_value_heads * cfg.head_dim,) * cfg.num_key_value_heads
-    assert model.q_proj.weight.checkpoint_layout == {"fused": (2, per_kv_head)}
-    assert model.o_proj.weight.checkpoint_layout == {"fused": (3, per_kv_head)}
+    per_kv_head = _per_kv_head(cfg)
+    for attn in (reference, model):  # declared alike, so a checkpoint of either loads into the other
+        assert attn.q_proj.weight.checkpoint_layout == {"fused": (2, per_kv_head)}
+        assert attn.o_proj.weight.checkpoint_layout == {"fused": (3, per_kv_head)}
 
     sequence_mapper = ttml.mesh().axis_mapper("tp", tdim=2) if tp_strategy.sequence_parallel else None
     expected_out, expected_dx = _run(reference, x, upstream, None, _first_copy)
@@ -236,9 +244,10 @@ def test_lora_matches_the_layer_without_tp(tp_size, tp_strategy):
     _load(model, weights_from_hf(tp_cfg, hf))
     LoraModel(model, lora)
     params = _load(model, {name: _in_tp_head_order(cfg, name, array, tp_size) for name, array in adapters.items()})
-    per_kv_head = (q_out // cfg.num_key_value_heads,) * cfg.num_key_value_heads
-    assert model.q_proj.lora_B.checkpoint_layout == {"fused": (2, per_kv_head)}
-    assert model.o_proj.lora_A.checkpoint_layout == {"fused": (3, per_kv_head)}
+    per_kv_head = _per_kv_head(cfg)
+    for attn in (reference, model):
+        assert attn.q_proj.lora_B.checkpoint_layout == {"fused": (2, per_kv_head)}
+        assert attn.o_proj.lora_A.checkpoint_layout == {"fused": (3, per_kv_head)}
 
     sequence_mapper = ttml.mesh().axis_mapper("tp", tdim=2) if tp_strategy.sequence_parallel else None
     expected_out, expected_dx = _run(reference, x, upstream, None, _first_copy)
@@ -246,3 +255,47 @@ def test_lora_matches_the_layer_without_tp(tp_size, tp_strategy):
     assert_relative_error(out, expected_out, max_error, "output")
     assert_relative_error(dx, expected_dx, max_error, "input grad")
     _assert_grads_close(cfg, {name: params[name] for name in adapters}, expected_params, tp_size, max_error)
+
+
+@pytest.mark.requires_device
+def test_a_checkpoint_of_either_config_loads_into_the_other(tp_size, tmp_path):
+    """A DCP checkpoint of the TP layer loads into the layer without TP, and one of the layer without TP into the TP
+    layer, LoRA adapters on q_proj and o_proj included: both declare q_proj's rows and o_proj's columns as the same
+    segments, whose canonical order is HF's head order."""
+    cfg = MiniMaxM3Config(hidden_size=HIDDEN, max_position_embeddings=SEQ_LEN)
+    tp_cfg = dataclasses.replace(cfg, tp_strategy=TPStrategy.TENSOR)
+    rng = np.random.default_rng(SEED)
+    hf = hf_attention_weights(cfg, rng)
+    q_out = cfg.num_attention_heads * cfg.head_dim
+    shapes = {
+        "q_proj.lora_A": (LORA_RANK, HIDDEN),
+        "q_proj.lora_B": (q_out, LORA_RANK),
+        "o_proj.lora_A": (LORA_RANK, q_out),
+        "o_proj.lora_B": (HIDDEN, LORA_RANK),
+    }
+    adapters = {name: to_bf16(rng.standard_normal(shape) * 0.02) for name, shape in shapes.items()}
+    lora = LoraConfig(rank=LORA_RANK, alpha=2.0 * LORA_RANK, target_modules=["q_proj", "o_proj"])
+    rope = build_rope_params_from_config(cfg, cfg.head_dim)
+
+    def build(config, with_values: bool) -> MiniMaxM3Attention:
+        attn = MiniMaxM3Attention(config, layer_idx=0, rope_params=rope)
+        if with_values:
+            _load(attn, weights_from_hf(config, hf))
+        LoraModel(attn, lora)
+        if with_values:
+            tp = tp_size if config.tp_strategy.tensor_parallel else 1
+            _load(attn, {name: _in_tp_head_order(cfg, name, array, tp) for name, array in adapters.items()})
+        return attn
+
+    for source, target, name in ((tp_cfg, cfg, "from_tp"), (cfg, tp_cfg, "to_tp")):
+        path = str(tmp_path / name)
+        dcp.save(path, model=build(source, with_values=True))
+        loaded = build(target, with_values=False)
+        dcp.load(path, model=loaded)
+        expected = dict(build(target, with_values=True).named_parameters())
+        for key, param in loaded.named_parameters():
+            np.testing.assert_array_equal(
+                gather_like(param.get_value(NATIVE), param),
+                gather_like(expected[key].get_value(NATIVE), expected[key]),
+                err_msg=f"{name}: {key}",
+            )

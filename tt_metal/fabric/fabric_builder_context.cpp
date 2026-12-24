@@ -200,14 +200,18 @@ void FabricBuilderContext::compute_max_channel_counts() {
             intermesh_vc_config_active ? &intermesh_vc_config_ : nullptr));
     }
 
-    // An inter-domain router may sit on a Z port (perimeter ports are found after this): VC0 from the worker and every
-    // cardinal, VC1 from every cardinal; and its landings are one more VC2 producer for each router beside it.
+    // An inter-domain router may sit on a Z port (perimeter ports are found after this), and its landings are one more
+    // VC2 producer for each router beside it (the forwarding VC2 width).
     if (intermesh_vc_config_.vc2_forwards) {
-        RouterVcShape perimeter = possible_shapes.front();
-        perimeter.sender_counts[0] = boundary_vc0_sender_count();
-        perimeter.sender_counts[1] = intermesh_vc_config_.requires_vc1 ? boundary_vc1_sender_count() : 0;
-        perimeter.sender_counts[2] = builder_config::num_sender_channels_vc2_forwarding;
-        possible_shapes.push_back(perimeter);
+        possible_shapes.push_back(router_vc_shape(
+            topology,
+            RoutingDirection::Z,
+            chip_with_z(EdgeCapability::INTERDOMAIN),
+            fabric_express_axis,
+            &intermesh_vc_config_));
+        RouterVcShape beside = possible_shapes.front();
+        beside.sender_counts[2] = builder_config::num_sender_channels_vc2_forwarding;
+        possible_shapes.push_back(beside);
     }
 
     // Compute max channel counts across all router families in this fabric
@@ -276,12 +280,11 @@ FabricBuilderContext::FabricBuilderContext(const FabricContext& fabric_context) 
             resolved_path.string(), fabric_context.get_fabric_topology(), intermesh_vc_config_.requires_vc1);
     }
 
-    // Compute max channel counts for this fabric instance
-    compute_max_channel_counts();
-
     tensix_config_ = nullptr;
 
     if (!fabric_context.get_control_plane().fabric_uses_flat_addressing()) {
+        // Compute max channel counts for this fabric instance (EDM-only; skip for flat-address archs like Horizon)
+        compute_max_channel_counts();
         router_config_ = create_edm_config();
         for (size_t direction = 0; direction < eth_chan_directions::COUNT; direction++) {
             router_with_mux_config_[direction] =
