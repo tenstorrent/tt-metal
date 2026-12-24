@@ -1134,11 +1134,13 @@ FORCE_INLINE void noc_async_write_with_state(
 
 // clang-format off
 /**
- * Returns a command buffer to non-PCIe routing by clearing NOC_RET_ADDR_MID. On Blackhole, call this once at the
- * end of a batch opened with \a noc_async_write_set_pcie_state, and after \a noc_async_write_set_state or
- * \a noc_async_write_one_packet_set_state when they were given a PCIe-routed address, since they set MID too.
- * Pass the \a noc that the setup used: each NOC has its own write_cmd_buf. \a noc_async_write_with_state and
- * \a noc_async_write_one_packet_with_state never write MID.
+ * Returns a command buffer to non-PCIe routing by clearing NOC_RET_ADDR_MID. On Blackhole,
+ * \a noc_async_write_set_pcie_state sets MID, and so do \a noc_async_write_set_state,
+ * \a noc_async_write_one_packet_set_state and \a noc_async_write_one_packet_with_trid_set_state when given a
+ * PCIe-routed address. Call this once after the last write of such a batch, with the \a noc and \a cmd_buf that
+ * the setup used: \a noc_async_write_one_packet_with_trid_set_state takes a \a cmd_buf, and the others use
+ * write_cmd_buf, the default here. \a noc_async_write_with_state and \a noc_async_write_one_packet_with_state
+ * never write MID.
  *
  * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so no preceding barrier is required. On
  * Wormhole and Quasar, it does nothing.
