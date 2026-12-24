@@ -53,10 +53,9 @@ class Registry(Generic[Factory]):
     def get(self, name: str) -> Factory:
         """The factory registered as *name*; ``ValueError`` naming the registered ones when there is none."""
         with self._lock:
-            try:
+            if isinstance(name, str) and name in self._factories:
                 return self._factories[name]
-            except KeyError:
-                registered = sorted(self._factories)
+            registered = sorted(self._factories)
         raise ValueError(
             f"no {self.kind} named {name!r}; registered: {registered}. {self.key} names one a plug-in "
             "registers (see ttml.jobs.plugins)"

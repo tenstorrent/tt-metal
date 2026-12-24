@@ -178,7 +178,8 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
         )
     checkpoint = None
     if block.checkpoint is not None:
-        checkpoint_dir = raw.get("checkpoint_dir", DEFAULT_CHECKPOINT_DIR)
+        raw_dir = raw.get("checkpoint_dir")
+        checkpoint_dir = DEFAULT_CHECKPOINT_DIR if raw_dir is None else raw_dir
         if not isinstance(checkpoint_dir, str) or not checkpoint_dir.strip():
             raise ValueError(f"training_config.checkpoint_dir must be a directory, got {checkpoint_dir!r}")
         raw_save = raw.get("model_save_interval")

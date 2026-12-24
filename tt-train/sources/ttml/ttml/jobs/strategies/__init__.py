@@ -13,11 +13,14 @@ resume, ``train()``, error hooks, cleanup). Everything specific to a training me
 - ``config_schema`` (optional class attribute) exposes a Pydantic :class:`~pydantic.BaseModel` describing the
   strategy's dynamic parameters for schema inspection;
 - ``resume_identity(config)`` returns the JSON-serializable dict recorded in DCP checkpoint headers;
-- ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun` (both ``mesh`` and
-  ``model_provider`` are optional so fused trainers or custom-mesh strategies need no fake shims);
+- ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun` (``model_provider``
+  is optional for fused trainers; strategies that own a device mesh expose an ``.open()`` / ``.close()`` handle on
+  ``mesh`` so ``TrainingJob.cleanup()`` runs ``reset_graph()`` and GC before closing the mesh, while device-free
+  strategies may leave ``mesh=None``);
 - ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device;
-- ``cleanup(trainer: Optional[Any])`` (optional method) tears down strategy-owned resources during
-  ``TrainingJob.cleanup()`` (``trainer`` may be ``None`` if ``setup`` failed before ``build_trainer``).
+- ``cleanup(trainer: Optional[Any])`` (optional method) tears down non-mesh strategy-owned resources during
+  ``TrainingJob.cleanup()`` before GC and ``mesh.close()`` (``trainer`` may be ``None`` if ``setup`` failed before
+  ``build_trainer``).
 """
 
 from __future__ import annotations

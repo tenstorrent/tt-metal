@@ -35,8 +35,9 @@ import importlib
 import inspect
 import os
 import threading
+from collections.abc import Iterable, Iterator
 from importlib import metadata
-from typing import Callable, Iterable, Iterator
+from typing import Callable
 
 from ttml.common.utils import NON_SEQ_ITERABLES
 
@@ -44,6 +45,7 @@ ENTRY_POINT_GROUP = "ttml.jobs.plugins"
 ENVIRONMENT_VARIABLE = "TTML_JOBS_PLUGINS"
 
 _loaded: dict[str, str] = {}  # plug-in -> where it was named
+_in_progress: set[str] = set()  # guards against re-entrant module:function registration
 _lock = threading.RLock()
 
 
@@ -83,7 +85,7 @@ def _import(spec: str) -> Callable[[], object]:
 
 
 def _named(modules: Iterable[str], entry_points: bool, environment: bool) -> Iterator[tuple[str, str, Callable]]:
-    if isinstance(modules, NON_SEQ_ITERABLES):
+    if isinstance(modules, NON_SEQ_ITERABLES) or not isinstance(modules, Iterable):
         raise TypeError(f"modules must be an iterable of plug-in specs, not {type(modules).__name__}")
     if entry_points:
         for entry_point in metadata.entry_points(group=ENTRY_POINT_GROUP):
@@ -121,8 +123,9 @@ def load_plugins(modules: Iterable[str] = (), *, entry_points: bool = True, envi
     failed; the ones before it stay loaded."""
     with _lock:
         for spec, source, load in _named(modules, entry_points, environment):
-            if spec in _loaded:
+            if spec in _loaded or spec in _in_progress:
                 continue
+            _in_progress.add(spec)
             try:
                 target = load()
                 if not inspect.ismodule(target):
@@ -131,6 +134,8 @@ def load_plugins(modules: Iterable[str] = (), *, entry_points: bool = True, envi
                     target()
             except Exception as error:
                 raise PluginError(f"the ttml.jobs plug-in {spec!r} ({source}) failed to load: {error}") from error
+            finally:
+                _in_progress.discard(spec)
             _loaded[spec] = source
         return list(_loaded)
 

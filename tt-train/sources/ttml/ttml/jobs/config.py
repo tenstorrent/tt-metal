@@ -193,6 +193,25 @@ def _check_top_level_keys(yaml_config: Mapping[str, Any]) -> None:
         raise ValueError(f"unknown top-level config key(s): {unknown}; expected subset of {sorted(_TOP_LEVEL_KEYS)}")
 
 
+def _get_or(mapping: Mapping[str, Any], key: str, default: Any) -> Any:
+    """``mapping[key]`` when present and not ``None``, otherwise *default*."""
+    value = mapping.get(key)
+    return default if value is None else value
+
+
+def _load_yaml_file(path: str) -> Any:
+    """Load YAML from *path*; reads absolute or existing paths directly without requiring ``TT_METAL_RUNTIME_ROOT``."""
+    expanded = os.path.expandvars(os.path.expanduser(path))
+    if os.path.isabs(expanded) or os.path.exists(expanded):
+        import yaml
+
+        with open(expanded, encoding="utf-8") as handle:
+            return yaml.safe_load(handle)
+    from ttml.common.config import load_config
+
+    return load_config(path)
+
+
 def training_block(yaml_config: Mapping[str, Any]) -> dict:
     """The config's ``training_config`` block; ``ValueError`` when it has none."""
     block = yaml_config.get("training_config")
@@ -211,37 +230,36 @@ def read_run(yaml_config: Mapping[str, Any], eval_on_start: bool, eval_on_end: b
         caps[key] = (_whole(value, f"{tc}.{key}", 0) or None) if value is not None else None  # 0: no cap
     if not any(caps.values()):
         raise ValueError(f"set {tc}.max_steps or {tc}.num_epochs: the run ends at whichever comes first")
-    scheduler = raw.get("scheduler_type", "identity")
+    scheduler = _get_or(raw, "scheduler_type", "identity")
     if scheduler not in SCHEDULERS:
         raise ValueError(f"{tc}.scheduler_type {scheduler!r}: ttml.jobs runs {list(SCHEDULERS)}")
     warmup_steps = raw.get("warmup_steps")
-    clip = raw.get("use_clip_grad_norm", False)
+    clip = _get_or(raw, "use_clip_grad_norm", False)
     if not isinstance(clip, bool):
         raise ValueError(f"{tc}.use_clip_grad_norm must be true or false, got {clip!r}")
 
-    grad_accum = raw.get("gradient_accumulation_steps")
-    seed = raw.get("seed")
-    eval_every = raw.get("eval_every")
     return RunSettings(
         max_steps=caps["max_steps"],
         num_epochs=caps["num_epochs"],
         gradient_accumulation_steps=_whole(
-            DEFAULT_GRAD_ACCUM if grad_accum is None else grad_accum, f"{tc}.gradient_accumulation_steps", 1
+            _get_or(raw, "gradient_accumulation_steps", DEFAULT_GRAD_ACCUM),
+            f"{tc}.gradient_accumulation_steps",
+            1,
         ),
         max_grad_norm=_number(
-            raw.get("clip_grad_norm_max_norm", 1.0), f"{tc}.clip_grad_norm_max_norm", 0.0, exclusive_min=True
+            _get_or(raw, "clip_grad_norm_max_norm", 1.0), f"{tc}.clip_grad_norm_max_norm", 0.0, exclusive_min=True
         )
         if clip
         else 0.0,
-        seed=_whole(DEFAULT_SEED if seed is None else seed, f"{tc}.seed", 0, maximum=2**32 - 1),
-        eval_interval=_whole(DEFAULT_EVAL_EVERY if eval_every is None else eval_every, f"{tc}.eval_every", 0),
+        seed=_whole(_get_or(raw, "seed", DEFAULT_SEED), f"{tc}.seed", 0, maximum=2**32 - 1),
+        eval_interval=_whole(_get_or(raw, "eval_every", DEFAULT_EVAL_EVERY), f"{tc}.eval_every", 0),
         eval_on_start=eval_on_start,
         eval_on_end=eval_on_end,
         scheduler_type=scheduler,
         warmup_steps=None if warmup_steps is None else _whole(warmup_steps, f"{tc}.warmup_steps", 0),
-        warmup_ratio=_number(raw.get("warmup_ratio", 0.1), f"{tc}.warmup_ratio", 0.0, maximum=1.0),
-        min_lr_ratio=_number(raw.get("min_lr_ratio", 0.01), f"{tc}.min_lr_ratio", 0.0, maximum=1.0),
-        lr_schedule_steps=_whole(raw.get("lr_schedule_steps", 0), f"{tc}.lr_schedule_steps", 0),
+        warmup_ratio=_number(_get_or(raw, "warmup_ratio", 0.1), f"{tc}.warmup_ratio", 0.0, maximum=1.0),
+        min_lr_ratio=_number(_get_or(raw, "min_lr_ratio", 0.01), f"{tc}.min_lr_ratio", 0.0, maximum=1.0),
+        lr_schedule_steps=_whole(_get_or(raw, "lr_schedule_steps", 0), f"{tc}.lr_schedule_steps", 0),
     )
 
 
@@ -282,7 +300,6 @@ class TransformerSettings:
 def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     """``transformer_config``, inline or from the file ``training_config.model_config`` names. Its other keys (the
     sizes of a from-scratch model) are not read: the architecture comes from the model's HuggingFace config."""
-    from ttml.common.config import load_config
     from ttml.models import EmbeddingPlacement
 
     inline = yaml_config.get("transformer_config")
@@ -294,7 +311,7 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
             validate_non_empty_str(path, name="training_config.model_config")
         except (TypeError, ValueError):
             raise ValueError(f"training_config.model_config must be a file path, got {path!r}") from None
-        loaded = load_config(path) or {}
+        loaded = _load_yaml_file(path) or {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{path} must contain a YAML mapping, got {type(loaded).__name__}")
         raw_block = loaded.get("transformer_config")
@@ -319,7 +336,7 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
         if not isinstance(placement, str) or not placement.strip():
             raise ValueError(f"{where}.embedding_placement must be a placement name, got {placement!r}")
         placement = EmbeddingPlacement.from_string(placement).value
-    length = _whole(block.get("max_sequence_length", 128), f"{where}.max_sequence_length", 32)
+    length = _whole(_get_or(block, "max_sequence_length", 128), f"{where}.max_sequence_length", 32)
     if length % 32:
         raise ValueError(
             f"{where}.max_sequence_length ({length}) must be a multiple of 32: every batch is padded to it, and device "
@@ -329,12 +346,10 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
 
 
 def _parse_multihost_entry(value: Any, where: str) -> bool:
-    from ttml.common.config import MultiHostConfig, load_config
-
     if isinstance(value, Mapping):
         mh_dict: Mapping[str, Any] = value
     elif isinstance(value, str) and value.strip():
-        loaded = load_config(value) or {}
+        loaded = _load_yaml_file(value) or {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{where} file {value!r} must contain a YAML mapping, got {type(loaded).__name__}")
         raw_mh = loaded.get("multihost_config")
@@ -347,7 +362,7 @@ def _parse_multihost_entry(value: Any, where: str) -> bool:
         raise ValueError(f"{where} must be a mapping or file path, got {value!r}")
     if "enabled" in mh_dict and not isinstance(mh_dict["enabled"], bool):
         raise ValueError(f"{where}.enabled must be true or false, got {mh_dict['enabled']!r}")
-    return MultiHostConfig({"multihost_config": dict(mh_dict)}).enabled
+    return bool(mh_dict.get("enabled", False))
 
 
 def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
@@ -374,8 +389,10 @@ def _multi_rank_active() -> bool:
     if os.environ.get("TT_METAL_MPI_INIT") != "never":
         for var in ("OMPI_COMM_WORLD_SIZE", "PMIX_SIZE"):
             raw = os.environ.get(var)
-            if raw is not None and raw.strip().isdigit() and int(raw.strip()) > 1:
-                return True
+            if raw is not None:
+                stripped = raw.strip()
+                if stripped.isascii() and stripped.isdigit() and int(stripped) > 1:
+                    return True
     return False
 
 

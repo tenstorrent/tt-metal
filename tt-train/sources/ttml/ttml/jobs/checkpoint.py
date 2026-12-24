@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import tt_metal_version, validate_non_empty_str
+from ttml.common.utils import tt_metal_version, validate_int_arg, validate_non_empty_str
 from ttml.trainers import DcpCheckpointing, TrainerCallback
 
 if TYPE_CHECKING:
@@ -120,7 +120,8 @@ def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
         for subkey, sub_type in (("adamw", "AdamW"), ("muon", "MuonComposite")):
             if isinstance(optimizer.get(subkey), Mapping):
                 nested = optimizer_identity({"type": sub_type, **optimizer[subkey]})
-                nested.pop("type", None)
+                if nested.get("type") == sub_type:
+                    nested.pop("type", None)
                 if nested:
                     identity[subkey] = nested
     return identity
@@ -290,7 +291,19 @@ class Checkpoints:
         if (self.output_dir.exists() or self.output_dir.is_symlink()) and not self.output_dir.is_dir():
             raise ValueError(f"checkpoint output_dir {str(self.output_dir)!r} exists and is not a directory")
         # As the header stores it: strict finite JSON validated up front before opening a device.
-        self.identity = dcp.check_json(IDENTITY, json.loads(json.dumps(dict(identity), default=str, allow_nan=False)))
+        try:
+            self.identity = dcp.check_json(IDENTITY, dict(identity))
+        except dcp.CheckpointError as error:
+            raise ValueError(f"checkpoint identity is not valid JSON: {error}") from error
+        if settings.keep_last is not None:
+            try:
+                keep_last = validate_int_arg(settings.keep_last, "checkpoint.keep_last")
+            except TypeError as error:
+                raise ValueError(
+                    f"checkpoint.keep_last must be a positive integer, got {settings.keep_last!r}"
+                ) from error
+            if keep_last < 1:
+                raise ValueError(f"checkpoint.keep_last must be at least 1, got {settings.keep_last!r}")
         self.lora = lora
         self.revision = revision
         fmt = settings.format
@@ -400,6 +413,10 @@ class Checkpoints:
         directory = self.output_dir / f"{STEP_PREFIX}{step}"
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise ValueError(f"checkpoint target {str(directory)!r} exists and is a file or symlink")
+        if settings.format == "hf" and built.model is not built.base:
+            raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
+        if settings.saves_state:
+            self._state_io(trainer).save(trainer, directory / STATE_DIR)
         if settings.format == "peft":
             export_peft(
                 built.model,
@@ -411,13 +428,13 @@ class Checkpoints:
                 lora_dropout=self.lora.lora_dropout,
             )
         elif settings.format == "hf":
-            if built.model is not built.base:
-                raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
-        elif settings.format == "tt":  # the dcp state below is the whole checkpoint
-            directory.mkdir(parents=True, exist_ok=True)
-        if settings.saves_state:
-            self._state_io(trainer).save(trainer, directory / STATE_DIR)
+        if not settings.saves_state:
+            stale_state = directory / STATE_DIR
+            if stale_state.is_symlink() or stale_state.is_file():
+                stale_state.unlink()
+            elif stale_state.is_dir():
+                shutil.rmtree(stale_state)
         losses = self.losses
         state = {
             "step": step,
@@ -428,6 +445,7 @@ class Checkpoints:
             "base_model": self.base_model,
             "tt_metal_version": tt_metal_version(),
         }
+        directory.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(directory / TRAINER_STATE, state)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
