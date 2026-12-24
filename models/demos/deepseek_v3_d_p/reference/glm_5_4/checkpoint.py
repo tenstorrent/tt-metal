@@ -78,18 +78,6 @@ class GLM54Checkpoint:
 
     def tensors(self, names: dict[str, str], *, dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
         """Preserve native dtypes unless a cast is requested. Only MXFP8 weights need scales."""
-        if self.quantization_config is None:
-            weights = load_tensors(self.path, names)
-            for alias, key in names.items():
-                weight = weights[alias]
-                # The BF16 release keeps the MoE router correction biases in FP32.
-                is_router_bias = key.endswith(".gate.e_score_correction_bias") and weight.dtype == torch.float32
-                if weight.dtype != torch.bfloat16 and not is_router_bias:
-                    raise ValueError(f"{key}: unexpected {weight.dtype} in GLM-5.4 BF16 checkpoint")
-                if dtype is not None:
-                    weights[alias] = weight.to(dtype)
-            return weights
-
         scales = {
             alias + "_scale_inv": key + "_scale_inv" for alias, key in names.items() if key + "_scale_inv" in self.keys
         }
@@ -98,6 +86,10 @@ class GLM54Checkpoint:
         for alias, key in names.items():
             weight = raw.pop(alias)
             scale = raw.pop(alias + "_scale_inv", None)
+            if self.quantization_config is None and weight.dtype != torch.bfloat16:
+                # Only the MoE router correction biases are FP32 in the BF16 release.
+                if weight.dtype != torch.float32 or not key.endswith(".gate.e_score_correction_bias"):
+                    raise ValueError(f"{key}: unexpected {weight.dtype} in GLM-5.4 BF16 checkpoint")
             if weight.dtype == torch.float8_e4m3fn:
                 if (
                     weight.ndim != 2

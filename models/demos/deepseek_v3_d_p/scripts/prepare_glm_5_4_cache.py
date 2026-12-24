@@ -1,19 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-r"""Prepare the GLM-5.4 text prefill and MTP weights for an 8x4 Blackhole stage on the host.
+"""Prepare the GLM-5.4 text prefill and MTP weights for an 8x4 Blackhole stage on the host.
 
-To prepare a local BF16 cache, run these commands in the tt-metal checkout with its Python environment active.
+From the tt-metal checkout, with its Python environment active:
 
-    export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
-    export PREFILL_TTNN_CACHE="/scratch/$USER/sandbox/GLM-5.4-BF16-Cache-prefill"
     python -m models.demos.deepseek_v3_d_p.scripts.prepare_glm_5_4_cache \
-        --checkpoint "$GLM54_HF_MODEL" --cache-root "$PREFILL_TTNN_CACHE"
+        --checkpoint /path/to/GLM-5.4 --cache-root /path/to/GLM-5.4-Cache-prefill
 
-Use a separate cache root for each immutable BF16 or MXFP8 snapshot. Both use the same TTNN tensor formats.
-The command opens a mock Galaxy and publishes the mesh directory only after the runtime's completeness checks pass.
+Use an immutable local snapshot and a new cache location for each revision. The command opens a
+mock Galaxy and publishes the mesh directory only after the runtime's completeness checks pass.
 Pass --workers 2 or 3 to prepare independent layers concurrently (allow about 30 GiB RAM per worker).
-Keep both variables set when running prefill. Each rank needs access to the checkpoint and its cached layers.
+Serve with GLM54_HF_MODEL and PREFILL_TTNN_CACHE set to the same checkpoint and cache root.
 """
 
 import argparse
