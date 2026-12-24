@@ -58,6 +58,7 @@ try:
 except ImportError:
     b, g = types.ModuleType("ttnn.bringup"), types.ModuleType("ttnn.bringup.grouped_matmul_ttnn")
     g.supported = lambda *a, **k: False
+    g.__getattr__ = lambda name: (lambda *a, **k: 1)  # (any other name attention imports: max_row_split, ...)
     b.grouped_matmul_ttnn = g
     sys.modules["ttnn.bringup"], sys.modules["ttnn.bringup.grouped_matmul_ttnn"] = b, g
     ttnn.bringup = b

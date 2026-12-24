@@ -98,6 +98,21 @@ HEAD_LAYOUT_FIELDS = (  # (HeadLayout field, MoEBlockConfig field): the head pla
 )
 
 
+def same_replicas(rc_a, rep_a, rc_b, rep_b) -> bool:
+    """DSV41_RFP_P_RC: do two blocks route to the same replica slots (count and replica table)? Their head weights carry the replica
+    LUT built from them (prepare_moe_head_weights(replica_lut=)), so only such blocks may share head weights"""
+    if int(rc_a or 0) != int(rc_b or 0):
+        return False
+    if rep_a is rep_b:
+        return True
+    try:
+        import numpy as np
+
+        return bool(np.array_equal(np.asarray(rep_a), np.asarray(rep_b)))
+    except Exception:  # noqa: BLE001 (incomparable tables: not shared)
+        return False
+
+
 def head_share_on(chunk, environ=None) -> bool:
     """DSV41_RFP2_SIZE_HEAD_SHARE=1 (default off) and ``chunk`` is a DSV41_RFP2_FINAL_SIZES size; or DSV41_RFP2_LANE_HEAD_SHARE=1 (default
     off, separate) and ``chunk`` is the 1024 lane (the smallest of PONE_P_SIZES when it names more than one size): the lane plans
@@ -112,18 +127,24 @@ def head_share_on(chunk, environ=None) -> bool:
     return env.get("DSV41_RFP2_LANE_HEAD_SHARE", "0") == "1" and lane is not None and int(chunk) == lane
 
 
-def head_share_layout(chunk, mesh, pieces, ring, environ=None):
+def head_share_layout(chunk, mesh, pieces, ring, environ=None, rc=0):
     """DSV41_RFP2_SIZE_HEAD_SHARE: {field: value} of the main size's planned head layout (the largest block already built on ``mesh``
     with the same x pieces and ring source, larger than ``chunk``: P builds the main size first, p7_inproc.size_build_order), for an added
     size's MoEBlockConfig. With it the 3072 head plans 9x8 / 1 row tile / 3 row chunks / K 5 (5120's K step, not its own 10), its
     _head_key equals the main block's and at_chunk shares the main block's prepared head weights (~24.8 MiB/bank [E]). None when off,
-    when no main block is built, or when the main block plans no head layout"""
+    when no main block is built, or when the main block plans no head layout. ``rc`` (DSV41_RFP_P_RC: the block's replica slots): only a
+    main block with the same replica slots counts (its head weights carry the replica LUT, prepare_moe_head_weights(replica_lut=)); the
+    blocks' key holds rc as its 5th element on stacks with replica slots"""
     if not head_share_on(chunk, environ):
         return None
     mains = [
         (k[1], v)
         for k, v in list(_BLOCKS.items())
-        if v[0] is mesh and k[2] == pieces and k[3] == ring and int(k[1]) > int(chunk)
+        if v[0] is mesh
+        and k[2] == pieces
+        and k[3] == ring
+        and int(k[1]) > int(chunk)
+        and (int(k[4]) if len(k) > 4 else 0) == int(rc)
     ]
     if not mains:
         return None
@@ -392,7 +413,7 @@ class TtMoEBlockV2Layer:
                 slab is not None
             ):  # (DSV41_RFP2_SIZE_WORDS_SLAB: an added P size's persistent words slab, trimmed; L1_SMALL is full)
                 cfg.words_slab_bytes = slab
-            like = head_share_layout(self.chunk, self.mesh, key[2], self.ring)
+            like = head_share_layout(self.chunk, self.mesh, key[2], self.ring, rc=self.rc)
             if (
                 like is not None
             ):  # (DSV41_RFP2_SIZE_HEAD_SHARE: the main size's head layout, so at_chunk shares its head weights)
@@ -698,12 +719,20 @@ class TtMoEBlockV2Layer:
         # else this chunk prepares its own at its first call (the replay128 path's behaviour)
         try:
             k_main, k_out = _head_key(self.block()), _head_key(blk)
-            if k_main == k_out:
+            # (DSV41_RFP_P_RC: the head weights hold the replica LUT built from (rc, rc_rep); share only between blocks with the same)
+            same_rc = same_replicas(out.rc, out.rc_rep, self.rc, self.rc_rep)
+            if k_main == k_out and not same_rc:
+                logger.info(
+                    f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head layout equal but replica slots {out.rc} vs chunk "
+                    f"{self.chunk}'s {self.rc}: own head weights"
+                )
+            elif k_main == k_out:
                 if self.head_w is None:  # (the main block's head, prepared now: it is lazily made at the first call)
                     self._head_weights(self.block())
                 out.head_w = self.head_w
                 logger.info(
-                    f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head weights shared with chunk {self.chunk}"
+                    f"MOE_BLOCK_V2 layer={self.layer} chunk={chunk}: head weights shared with chunk {self.chunk} "
+                    f"(replica slots {self.rc})"
                 )
             else:
                 logger.info(

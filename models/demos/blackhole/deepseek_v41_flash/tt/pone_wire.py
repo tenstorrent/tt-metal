@@ -2251,19 +2251,22 @@ class PoneBackend:
             prefix_capture=prefix_capture,
         )  # fmt: skip
 
-    def _dram_free_mib(self):
-        """the DRAM's free MiB a bank (ttnn's DRAM memory view; nan where it cannot be read)"""
-        try:
-            tt = self.tt
-            return float(tt.get_memory_view(self.md, tt.BufferType.DRAM).total_bytes_free_per_bank) / 2**20
-        except Exception:  # noqa: BLE001
-            return float("nan")
+    def _size_keys_held(self, S, pt):
+        """the trace keys of size S already captured (a hit's prefix [0, h) at S may have captured its cold keys earlier in the pass)"""
+        return sum(1 for k in (getattr(pt, "traces", None) or {}) if getattr(k, "chunk", None) == int(S))
+
+    def _size_reserve_mib(self):
+        """DSV41_RFP2_FINAL_SIZES: the trace region (MiB a bank) the added sizes' planned keys need; the main size's hit captures (and
+        DSV41_PH_HIT_BUDGET's pairs) stop this much earlier, so the added sizes' keys, captured after them, still fit. 0 when off
+        """
+        return sum(len(self._size_key_plan(S)) * key_mib(S) for S in self._added())
 
     def _capture_sizes(self, user):
         """capture_traces, DSV41_RFP2_FINAL_SIZES: the added sizes' planned keys (_size_key_plan) checked against the trace region
         (check_size_trace_budget: the boot fails naming the shortfall), then their cold and hit junk requests captured (the hits' prefixes
         capture nothing); logs the measured MiB a key. -> stats dict"""
-        plan = {S: len(self._size_key_plan(S)) for S in self._added()}
+        pt = getattr(self.p.runtime, "ptraces", None)
+        plan = {S: max(0, len(self._size_key_plan(S)) - self._size_keys_held(S, pt)) for S in self._added()}
         plan = {S: n for S, n in plan.items() if n}
         if not plan:
             return None
@@ -2738,7 +2741,7 @@ class PoneBackend:
                     self._warm_main_hits(
                         user,
                         os.environ.get("DSV41_PONE_APC", "0") == "1",
-                        free_min=float(os.environ.get("DSV41_PFOPT_HIT_FREE_MIN", "4")),
+                        free_min=float(os.environ.get("DSV41_PFOPT_HIT_FREE_MIN", "4")) + self._size_reserve_mib(),
                     )
                     self._drop_halos(user)
                 finally:

@@ -49,6 +49,7 @@ def bringup_stub():
 
     b, g = types.ModuleType("ttnn.bringup"), types.ModuleType("ttnn.bringup.grouped_matmul_ttnn")
     g.supported = lambda *a, **k: False
+    g.__getattr__ = lambda name: (lambda *a, **k: 1)  # (any other name attention imports: max_row_split, ...)
     b.grouped_matmul_ttnn = g
     sys.modules["ttnn.bringup"], sys.modules["ttnn.bringup.grouped_matmul_ttnn"] = b, g
     had = hasattr(ttnn, "bringup")
@@ -603,3 +604,46 @@ def test_memprobe_size_breakdown():
     )  # (one of the two wrappers)
     again = MP.breakdown({"main": main, "lane": lane}, exclude=set(base), collect=base)
     assert again["total_mib_per_bank"] == 0  # (nothing new)
+
+
+def test_head_share_needs_the_same_replica_slots(env):
+    """DSV41_RFP_P_RC=1 (rel11n B=8): the P MoE blocks route into decode's replica slots and their head weights carry the replica LUT
+    (prepare_moe_head_weights(replica_lut=)). Head sharing takes the main block's layout only from a main block with the same replica
+    slots (the blocks' key's 5th element), and at_chunk shares only between blocks with the same slots and table (same_replicas). Every
+    chunk size gets the main size's slots unless DSV41_RFP_P_RC_CHUNKS leaves it out (rel11n sets none)"""
+    import types as _t
+
+    import numpy as np
+
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MBA
+
+    mesh = object()
+    lay = _t.SimpleNamespace(engine_rows=8, row_tiles_per_core=1, row_chunks=5, k_step_tiles=5, engine_columns=9)
+    env.setattr(
+        MBA,
+        "_mb",
+        lambda: _t.SimpleNamespace(
+            plan_moe_head=lambda r, d, a: _t.SimpleNamespace(planned=[_t.SimpleNamespace(layout=lay)])
+        ),
+    )
+    blk = _t.SimpleNamespace(resources="r", dtypes=None, accumulators=2)
+    env.setattr(MBA, "_BLOCKS", {(id(mesh), 5120, 0, 0, 2): (mesh, "r", blk)})  # (the main block with 2 replica slots)
+    env.setenv("DSV41_RFP2_FINAL_SIZES", "3072")
+    env.setenv("DSV41_RFP2_SIZE_HEAD_SHARE", "1")
+    env.setenv("DSV41_RFP2_LANE_HEAD_SHARE", "1")
+    env.setenv("PONE_P_SIZES", "5120,1024,3072")
+    assert MBA.head_share_layout(3072, mesh, 0, 0, rc=2)["head_k_step_tiles"] == 5
+    assert MBA.head_share_layout(1024, mesh, 0, 0, rc=2)["head_k_step_tiles"] == 5
+    assert MBA.head_share_layout(3072, mesh, 0, 0, rc=0) is None  # (another slot count: no layout, no sharing)
+    # (every chunk routes to the replicas under rel11n's settings; DSV41_RFP_P_RC_CHUNKS can leave sizes out)
+    env.setenv("DSV41_RFP_P_RC", "1")
+    assert MBA._rc_chunk_ok(3072) and MBA._rc_chunk_ok(1024) and MBA._rc_chunk_ok(5120)
+    env.setenv("DSV41_RFP_P_RC_CHUNKS", "5120")
+    assert not MBA._rc_chunk_ok(3072) and MBA._rc_chunk_ok(5120)
+    rep = np.array([[3, 7], [1, 4]])
+    assert (
+        MBA.same_replicas(2, rep, 2, rep)
+        and MBA.same_replicas(2, rep, 2, rep.copy())
+        and MBA.same_replicas(0, None, 0, None)
+    )
+    assert not MBA.same_replicas(0, None, 2, rep) and not MBA.same_replicas(2, rep, 2, rep + 1)
