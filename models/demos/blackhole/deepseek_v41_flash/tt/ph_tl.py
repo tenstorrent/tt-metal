@@ -10,6 +10,10 @@ there and a side thread waits on each event in order (``event_synchronize`` spin
 stamps the return. A replay's device start is then max(its enqueue, the completion of the event recorded right before it): the device
 idle in front of P's work is measured, not inferred. The side thread spins a core: measurement runs only.
 
+Per P chunk of the call (sizes fork, DSV41_RFP2_FINAL_SIZES A/B): "win" = [{lo, hi, size, final, traced, replays, why}]: the chunk's
+size (5120 / 3072 / 1024), whether its body replayed a trace (traced; a final's +fin replay counts in replays: 2 for a traced final with
+its finish trace) and the eager reasons it added (P runtime's ptrace_why delta, every size's lane included).
+
 One JSON line per call to ``DSV41_PH_TL_FILE`` (default: the log). Nothing here changes what the device computes: event records are
 queue markers (not inside a trace capture: skipped while P or rel7 captures).
 """
@@ -120,6 +124,36 @@ _EV_AFTER = {
 _MISSING = []
 
 
+def _wrap_windows(PW):
+    """PoneBackend.chunk records each chunk of the current call (its size, final, traced or eager: the P trace set's replay count and the
+    runtime's eager reasons across the call), under the generic span ("W.chunk") wrapped on top of it"""
+    f = PW.PoneBackend.chunk
+    if getattr(f, "_ph_tl_win", False) or getattr(f, "_ph_tl", False):
+        return
+
+    @functools.wraps(f)
+    def w(be, user, tokens, lo, hi, size, final, vis, want_logits):
+        c = _C["cur"]
+        if c is None:
+            return f(be, user, tokens, lo, hi, size, final, vis, want_logits)
+        rt = getattr(getattr(be, "p", None), "runtime", None)
+        ts = getattr(rt, "ptraces", None)
+        r0 = int((getattr(ts, "stats", None) or {}).get("replayed", 0))
+        why0 = _why_rt(rt)
+        try:
+            return f(be, user, tokens, lo, hi, size, final, vis, want_logits)
+        finally:
+            r1 = int((getattr(ts, "stats", None) or {}).get("replayed", 0))
+            why1 = _why_rt(rt)
+            c["win"].append(
+                dict(lo=int(lo), hi=int(hi), size=int(size), final=bool(final), traced=r1 > r0, replays=r1 - r0,
+                     why={k: v - why0.get(k, 0) for k, v in why1.items() if v != why0.get(k, 0)})  # fmt: skip
+            )
+
+    w._ph_tl_win = True
+    PW.PoneBackend.chunk = w
+
+
 def _wrap(obj, attr, name):
     f = getattr(obj, attr, None)
     if f is None:
@@ -165,6 +199,7 @@ def install(log=print):
         ("restored_done", "apc.done"),
     ):
         _wrap(PA.PoneApc, attr, nm)
+    _wrap_windows(PW)
     for attr, nm in (
         ("begin", "W.begin"),
         ("_bind_store", "W.bind"),
@@ -257,7 +292,10 @@ def _rt(gen):
 
 
 def _why(gen):
-    rt = _rt(gen)
+    return _why_rt(_rt(gen))
+
+
+def _why_rt(rt):
     d = dict(getattr(rt, "ptrace_why", {}) or {}) if rt is not None else {}
     lanes = getattr(rt, "_lanes", {}) or {}
     for c, lane in lanes.items():  # (the 1024 lane's runtime members, its own why counts)
@@ -320,9 +358,10 @@ def call_begin(gen):
         md=md,
         op0=_opid(),
         why=_why(gen),
+        rb=_store_rb(gen),  # (call_end's rb delta reads it)
         ev_on=ev_on,
         keys=[],
-        rb=_store_rb(gen),
+        win=[],
     )
     ev("call0")
 
@@ -339,7 +378,7 @@ def call_end(gen, info=None):
     if c.get("ev_on"):
         sys.setswitchinterval(_C.get("si0", 0.005))
     rec = dict(no=c["no"], t0=round(c["t0"], 6), wall=round(c["wall"], 3), ms=round(1e3 * (t1 - c["t0"]), 3), op0=c["op0"], ops=_opid() - c["op0"],
-               sp=c["sp"], xt=c["xt"], evq=c["ev"], ev_on=bool(c.get("ev_on")), keys=c["keys"])  # fmt: skip
+               sp=c["sp"], xt=c["xt"], evq=c["ev"], ev_on=bool(c.get("ev_on")), keys=c["keys"], win=c["win"])  # fmt: skip
     rt = _rt(gen)
     if (
         rt is not None
