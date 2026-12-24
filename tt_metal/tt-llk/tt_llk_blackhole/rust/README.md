@@ -7,11 +7,15 @@ built with public tooling only: Rust 1.100.1 and the [tt-lab](https://github.com
 State on 2026-12-24, on tt-metal main at `54d2f9e17c4`:
 
 - The datacopy test (`test_eltwise_unary_datacopy.py`) runs entirely on Rust kernels on Blackhole.
-- Eight float SFPU operations of the unary SFPU test (`test_eltwise_unary_sfpu.py`) run on Rust kernels: abs,
-  negative, fill, square, threshold, relu_max, relu_min and hardsigmoid. That is 438 of the file's 2468 launches;
-  the rest run the C++ kernels, from the same test source.
-- Both files pass on a Blackhole card, and each thread of each Rust launch issues the same Tensix instructions and
+- The unary SFPU test (`test_eltwise_unary_sfpu.py`) runs entirely on Rust kernels on Blackhole: all 111
+  operations it sweeps are ported, and all 2468 of its launches take the Rust path, integer data and the
+  per-face vector modes included.
+- Both files pass on a Blackhole card, and each thread of each launch issues the same Tensix instructions and
   register accesses as the C++ build of the same test (see [Verification](#verification)).
+
+An operation is ported in the forms the test runs. Forms that no launch reaches are listed under
+[Forms that are not ported](#forms-that-are-not-ported). The other SFPU tests (binary, ternary, the BF16 sweeps) use
+other test sources and still run the C++ kernels.
 
 Nothing here is tuned for speed, and nothing is wired into CI. This file says what is here, how to build it, what
 was found on the way, [what the compilers refused](#what-the-compilers-refused), how it was checked, and
@@ -22,16 +26,95 @@ was found on the way, [what the compilers refused](#what-the-compilers-refused),
 | Path | What it is |
 |---|---|
 | `src/helpers/` | Hardware access (`hw.rs`, the only file with `unsafe`), `llk_assert!`, config register fields and writes, semaphores and mailboxes, MOP templates, GPRs, address modifiers, definitions |
-| `src/helpers/isa_llk.rs` | The 18 instructions the LLK issues that tt-lab's `isa.rs` has no struct for |
+| `src/helpers/isa_llk.rs` | The 35 instructions the LLK issues that tt-lab's `isa.rs` has no struct for, and names for instruction modes |
 | `src/kernels/` | Unpack (`unpack_a`, `unpack_tilize`), math (`math_eltwise_unary_datacopy`, `math_eltwise_unary_sfpu`), pack (`pack`), and the three `*_common` modules |
-| `src/sfpu/` | The SFPU operations: `abs`, `negative`, `fill`, `square`, `threshold`, `relu`, `activations` |
+| `src/sfpu/` | The SFPU operations, one file per C++ header (`ckernel_sfpu_<name>.h` is `<name>.rs`), and in `mod.rs` what they share: Dst loads and stores, and sfpi's ways of loading a constant |
 | `rules.py`, `build.sh`, `asm_to_inc.sh`, `cfg_defines.awk`, `sfpu_ops.awk` | The build |
 | `riscv32im-tt-bh-trisc-none-elf.json` | The rustc target for a Blackhole TRISC |
 | `tests/sources/rust/*.rs` | The two test crates, and `helpers/mod.rs` with the harness's conventions |
-| `tests/sources/rust/sfpu_ops/<SfpuType>.rs` | One file per ported SFPU operation: how the SFPU test calls its kernel (the Rust form of its branches in `sfpu_operations.h`) |
+| `tests/sources/rust/sfpu_ops/<SfpuType>.rs` | One file per SFPU operation: how the SFPU test calls its kernel (the Rust form of its branches in `sfpu_operations.h`), with the test's constants named |
 | `tests/sources/eltwise_unary_{datacopy,sfpu}_test.cpp` | The harness's entry points: they hand the variant's configuration to Rust |
 
-About 2,800 lines of Rust kernels and helpers, 430 of them the LLK's instruction structs, and 700 lines of tests.
+About 17,800 lines of Rust kernels and helpers (14,900 of them the SFPU operations, 730 the LLK's
+instruction structs and mode names) and 2,700 lines of tests (2,000 of them the dispatch files).
+
+### The SFPU operations
+
+| Kernel file in `src/sfpu/` | Operations of the test (`SfpuType`) |
+|---|---|
+| `abs` | abs |
+| `activations` | hardsigmoid |
+| `add1` | add1 |
+| `cast_fp32_to_fp16a` | cast_fp32_to_fp16a |
+| `cbrt` | cbrt |
+| `celu` | celu |
+| `clamp` | clamp |
+| `comp` | equal_zero, greater_than_equal_zero, greater_than_zero, less_than_equal_zero, less_than_zero, not_equal_zero |
+| `cumprod` | cumprod |
+| `cumsum` | cumsum |
+| `digamma` | digamma |
+| `elu` | elu |
+| `erf` | erf |
+| `erfc` | erfc |
+| `erfinv` | erfinv |
+| `exp` | exp_with_base, exponential |
+| `exp2` | exp2 |
+| `expm1` | expm1 |
+| `expm1_cw` | expm1_cw |
+| `fill` | fill |
+| `fmod` | fmod |
+| `gelu` | gelu, gelu_appx, gelu_derivative |
+| `gelu_tanh` | gelu_tanh |
+| `hardmish` | hardmish |
+| `hardshrink` | hardshrink |
+| `hardtanh` | hardtanh |
+| `heaviside` | heaviside |
+| `hyperbolic` | cosh, sinh |
+| `i0` | i0 |
+| `i1` | i1 |
+| `identity` | identity |
+| `inverse_hyperbolic` | acosh, asinh, atanh |
+| `inverse_trigonometry` | acos, asin, atan |
+| `isinf_isnan` | isfinite, isinf, isnan, isneginf, isposinf |
+| `lgamma` | lgamma |
+| `log` | log, log_with_base |
+| `log1p` | log1p |
+| `logical_not` | logical_not_unary |
+| `mish` | mish |
+| `negative` | negative |
+| `polygamma` | polygamma |
+| `prelu` | prelu |
+| `quick_gelu` | quick_gelu |
+| `rand` | rand |
+| `rdiv` | rdiv |
+| `recip` | reciprocal |
+| `relu` | lrelu, relu_max, relu_min |
+| `remainder` | remainder |
+| `rounding_ops` | ceil, floor, frac, round, trunc |
+| `rpow` | rpow |
+| `rsqrt` | rsqrt |
+| `selu` | selu |
+| `sigmoid` | sigmoid |
+| `sigmoid_appx` | sigmoid_appx |
+| `sign` | sign |
+| `signbit` | signbit |
+| `silu` | silu |
+| `softplus` | softplus |
+| `softshrink` | softshrink |
+| `softsign` | softsign |
+| `sqrt` | sqrt |
+| `sqrt_custom` | sqrt_custom |
+| `square` | square |
+| `tanh` | tanh |
+| `tanh_derivative` | tanh_derivative, tanh_derivative_lut |
+| `tanhshrink` | tanhshrink |
+| `threshold` | threshold |
+| `trigonometry` | cosine, sine, tan |
+| `unary_comp` | unary_eq, unary_ge, unary_gt, unary_le, unary_lt, unary_ne |
+| `unary_max_min` | unary_max, unary_max_int32, unary_max_uint32, unary_min, unary_min_int32, unary_min_uint32 |
+| `unary_power` | power |
+| `unary_shift` | left_shift, right_shift |
+| `xielu` | xielu |
 
 ## Building and running
 
@@ -45,7 +128,8 @@ tt_llk_blackhole/rust/build.sh --check    # formatting
 ```
 
 `build.sh` looks for tt-lab at `TT_LAB_PATH`, then `~/tt-lab`, then beside the tt-metal checkout. A clean build
-takes 9 seconds on eight cores, most of it Rust's `core` library, and a rebuild with nothing changed is immediate.
+takes 26 seconds on eight cores (Rust's `core` library, then one math build per SFPU operation), and a rebuild
+with nothing changed is immediate.
 
 Then run the two test files the usual way. `LLK_EXTRA_DEFINES=LLK_NO_RUST` in pytest's environment builds the C++
 kernels alone on Blackhole, which is the reference for every comparison below.
@@ -84,17 +168,30 @@ These pieces are not used, each for a stated reason:
 | `tools/sfpu.py` | It refuses what the LLK's SFPU kernels need: see [tt-lab's SFPU kernel compiler](#tt-labs-sfpu-kernel-compiler) |
 | `tools/fwcheck` | Its model is of tt-lab's firmware: see [finding 7](#the-public-tooling-as-a-base-for-llk-kernels) |
 
+## Notices carried over from the C++ headers
+
+A Rust kernel carries the notices of the C++ header it is ported from, and of every header it holds a copy of a
+function from:
+
+- 33 kernel files carry a `SPDX-FileCopyrightText` line besides Tenstorrent's, word for word as their C++ headers
+  have it.
+- 11 kernel files carry the BSD 2-clause notice of code derived from Norbert Juffa's, which four C++ headers have
+  in a block comment: `ckernel_sfpu_log.h`, `ckernel_sfpu_log1p.h`, `ckernel_sfpu_expm1.h` and, for
+  `_sfpu_exp_fp32_accurate_`, `ckernel_sfpu_exp.h`. The files are the ports of those four and the kernels that
+  hold a copy of the logarithm or of that exponential.
+
 ## How Rust gets through the unchanged harness
 
 The harness hard-codes `riscv-tt-elf-g++` and compiles each test with one command per TRISC, feeding
 `#include <sources/X.cpp>` and `trisc.cpp` on stdin. It has no hook for another compiler.
 
 `build.sh` compiles each test crate once per TRISC (`--cfg trisc="unpack" | "math" | "pack"`), as a static library
-to RISC-V assembly; the SFPU test's math thread is compiled once per ported operation instead (see below). `asm_to_inc.sh` wraps the assembly as a C++ top-level `__asm__(R"(...)")` block
-in `tests/sources/rust/gen/<test>_<trisc>.inc`, less the directives that describe LLVM's own translation unit
-(GNU as takes LLVM's assembly as it is, with a warning about a second stack note). The test's `.cpp` includes
-that file, fills a `#[repr(C)]` configuration struct from the harness's generated headers and run-time arguments,
-and calls two or three `extern "C"` Rust functions inside the harness's own zones.
+to RISC-V assembly; the SFPU test's math thread is compiled once per operation instead (see below).
+`asm_to_inc.sh` wraps the assembly as a C++ top-level `__asm__(R"(...)")` block in
+`tests/sources/rust/gen/<test>_<trisc>.inc`, less the directives that describe LLVM's own translation unit (GNU as
+takes LLVM's assembly as it is, with a warning about a second stack note). The test's `.cpp` includes that file,
+fills a `#[repr(C)]` configuration struct from the harness's generated headers and run-time arguments, and calls
+two or three `extern "C"` Rust functions inside the harness's own zones.
 
 Consequences:
 
@@ -109,9 +206,13 @@ Consequences:
   Which operations have a build is found with `__has_include`, so adding an operation adds files and changes none.
   A variant whose operation has no port carries no Rust at all.
 - **A launch is all Rust or all C++.** The three threads decide from the same compile-time constants and run-time
-  arguments. In the SFPU test the Rust path is taken when the operation has a port, the math format is a float
-  format, and the build is a plain functional one (no profiler, no speed-of-light, no `MM_THROTTLE`, no transpose
-  of faces). The frame runs an operation over the whole tile or per face (`VectorMode` R, C and RC).
+  arguments. In the SFPU test the Rust path is taken when the operation has a port and the build is a plain
+  functional one (no profiler, no speed-of-light, no `MM_THROTTLE`, no transpose of faces). A ported operation
+  takes every launch of its `SfpuType`, whatever the data format. The frame runs an operation over the whole tile
+  or per face (`VectorMode` R, C and RC).
+- **The dispatch file holds the test's constants.** Where the C++ dispatcher passes a literal (a slope, a clamp
+  bound, a divisor), the operation's file in `sfpu_ops/` names it as a constant, and the kernel takes it as an
+  argument. Because the kernel is inlined into one build per operation, the constant folds as it does in C++.
 
 ## What we found
 
@@ -121,11 +222,14 @@ Consequences:
    it must name its unsafe layer `hw` at the crate root. The test crates do that with one line
    (`use llk::helpers::hw;`).
 
-2. **`isa.rs` covers 25 of the 43 instructions these kernels issue.** It has 41 structs, for what tt-lab's
-   firmware issues. The 18 the LLK needs beyond it are in `isa_llk.rs`: `NOP`, `DMANOP`, `MOP`, `ATGETM`,
-   `ATRELM`, `SEMINIT`, `SEMPOST`, `SEMGET`, `SEMWAIT`, `RMWCIB`, `ELWADD`, `INCRWC`, `UNPACR_NOP`, `SFPSHFT`,
-   `SFPABS`, `SFPAND`, `SFPLE`, `SFPGT`. The full `STALLWAIT` condition set, the LReg constant names and several
-   mode names are there too. More kernels will add more.
+2. **`isa.rs` covers 34 of the 69 instructions these kernels issue.** It has 41 structs, for what tt-lab's
+   firmware issues, and the kernels use 34 of them. The 35 the LLK needs beyond it are in `isa_llk.rs`: `NOP`,
+   `DMANOP`, `MOP`, `ATGETM`, `ATRELM`, `SEMINIT`, `SEMPOST`, `SEMGET`, `SEMWAIT`, `RMWCIB`, `ELWADD`, `INCRWC`,
+   `UNPACR_NOP`, and of the SFPU `SFPSHFT`, `SFPABS`, `SFPAND`, `SFPOR`, `SFPXOR`, `SFPNOT`, `SFPLE`, `SFPGT`,
+   `SFPLZ`, `SFPDIVP2`, `SFPEXEXP`, `SFPEXMAN`, `SFPSETMAN`, `SFPPUSHC`, `SFPPOPC`, `SFPCOMPC`, `SFPCAST`,
+   `SFPMULI`, `SFPMUL24`, `SFPLUT`, `SFPLUTFP32` and `SFPLOADMACRO`. The full `STALLWAIT` condition set, the LReg
+   constant names, the mode names of several instructions and the fields of a load macro's configuration are
+   there too.
 
 3. **The encoders must be inlined, and at `-Os` three were not.** `isa.rs` checks some fields (`SETADCXX`, `SETADC`,
    `SETC16`, `SETDMAREG`, `WRCFG`): a constant word that overflows fails the build, and a run-time one panics. A
@@ -133,8 +237,8 @@ Consequences:
    and `PacrFields::word` out of line. Out of line, a check cannot be dropped even when every caller passes a
    constant. `rules.py` therefore builds at `opt-level=s` with the inliner threshold of `-O2`
    (`-C llvm-args=-inline-threshold=225`). All encoders then fold into their callers, and the code is smaller for
-   it: 3,242 instructions over the six thread builds, against 3,419 with the default threshold. Before the move to
-   `isa.rs`, with unchecked encoders of the LLK's own, it was 3,226. The cost is stack: see finding 8.
+   it: 3,242 instructions over the six thread builds of the first port, against 3,419 with the default threshold.
+   The cost is stack: see finding 8.
 
 4. **The field checks became a build-time guarantee.** `asm_to_inc.sh` refuses assembly that can reach a panic. With
    the encoders inlined, a checked field compiles only if the compiler can prove the value fits. Three run-time
@@ -149,15 +253,15 @@ Consequences:
 
 6. **`make.py` fits.** It is a generic build tool that reads a `rules.py`; nothing in it is specific to tt-lab's
    firmware. It ran here on Python 3.10, though tt-lab's README asks for 3.12 or later. It requires outputs under
-   `_out/` beside `rules.py`, so the build tree is inside the source tree (43 MB, ignored by a local `.gitignore`),
-   and `build.sh` copies the six `.inc` files to where the C++ sources include them.
+   `_out/` beside `rules.py`, so the build tree is inside the source tree (ignored by a local `.gitignore`), and
+   `build.sh` copies the `.inc` files to where the C++ sources include them.
 
 7. **tt-lab's firmware checker reads these crates, but has no model for them.** `tools/fwcheck` replays tt-lab's
    firmware from its LLBC (rustc's MIR as JSON, written by [Charon](https://github.com/AeneasVerif/charon)) and
    checks its cross-tile protocols. Charon 0.1.343 translates `eltwise_unary_sfpu_test.rs` for each of the three
-   threads with no error or warning, about 1,600 function declarations each. The replay engine's hardware model and
-   `host_model.py` describe tt-lab's firmware (tiles, the NoC, the host), not three TRISCs meeting on semaphores, so
-   checking LLK kernels this way needs a model of its own. Not attempted.
+   threads with no error or warning, about 1,600 function declarations each (tried on the first port). The replay
+   engine's hardware model and `host_model.py` describe tt-lab's firmware (tiles, the NoC, the host), not three
+   TRISCs meeting on semaphores, so checking LLK kernels this way needs a model of its own. Not attempted.
 
 ### Writing LLK kernels in Rust
 
@@ -166,16 +270,18 @@ Consequences:
 
    | | Unpack | Math | Pack |
    |---|---|---|---|
-   | SFPU test, code the Rust adds beside the C++ kernels | 1.8 to 2.0 KB | 2.6 to 2.9 KB | 1.6 to 1.9 KB |
-   | SFPU test, largest image (C++ kernels alone) | 5.9 KB (3.8) | 10.6 KB (8.0) | 5.3 KB (3.4) |
-   | Datacopy test, Rust in place of the C++ kernels | +1.1 to +2.8 KB | -1.1 to -0.3 KB | +1.0 to +1.4 KB |
-   | Data and bss the Rust adds | up to 116 bytes | up to 144 bytes | up to 112 bytes |
-   | Peak stack, SFPU test, Rust launches (C++) | 200 bytes (248) | 296 bytes (216) | 184 bytes (216) |
+   | SFPU test, largest image, the Rust beside the C++ kernels | 5.9 KB | 12.5 KB | 5.4 KB |
+   | Peak stack, SFPU test | 200 bytes | 424 bytes in polygamma, 296 in the others | 184 bytes |
    | Peak stack, datacopy test, Rust (C++) | 424 bytes (312) | 360 bytes (328) | 296 bytes (296) |
 
-   The datacopy unpack thread is the one to watch: 424 of 512 bytes, 48 more than before finding 3's change,
-   because the tile loop's frame grew from 128 to 176 bytes. Nothing checks the stack at run time; these peaks are
-   from emulating every recorded launch.
+   A variant's image holds the C++ kernel of its operation and the Rust one, so the first row is an upper bound on
+   what a Rust-only image would need. Two threads are the ones to watch, both at 424 of 512 bytes: the datacopy
+   unpack thread, because the inlining of finding 3 grew the tile loop's frame, and the math thread in polygamma.
+   That kernel takes its LRegs from a table at run time, and inlined into the loop over the vectors it peaked at
+   760 bytes: LLVM kept every loop-invariant instruction word in a saved register or a spill slot. It still
+   passed the instruction comparison, because the emulator does not check the stack. Its functions are now kept
+   out of one another. Nothing checks the stack at run time; these peaks are from emulating every recorded
+   launch.
 
 9. **No panic may be reachable.** A panic is a call into Rust's core library, which the harness does not link, and
    its message is a string in the image. The kernels have none: checks that can fail at run time are `llk_assert!`,
@@ -194,47 +300,143 @@ Consequences:
 13. **Thread-private state is kept in `static` variables.** Each TRISC links its own image, so a `static AtomicU32`
     holds what the C++ keeps in a global (the Dst bank in use, the unpacker's config context).
 
+14. **A kernel's entry wants `#[inline(never)]`.** The frame calls an operation once per face in the per-face
+    vector modes and once per tile otherwise. Inlined, the kernel is emitted at each call site; several
+    operations were twice their size until their entry was kept out of line. The dispatch file's constants still
+    fold into it.
+
+15. **A TRISC has no float instructions, so float arithmetic at run time is libgcc's soft float.** A float
+    multiply on values known only at run time compiles to `call __mulsf3`, which the harness's `-lgcc` resolves.
+    The kernels handle floats as bit patterns and avoid it but for one: where a C++ kernel multiplies two float
+    parameters before loading the product (selu's scale times alpha), the Rust entry is `#[inline(always)]` so
+    that the product folds on the dispatch file's constants, as it does in C++. polygamma computes five
+    coefficients from its order and scale at run time, and carries 1.7 KB of soft-float routines for it; the C++
+    kernel has them folded. The test's C++ build is `-ffast-math`, under which a division by a literal is a
+    multiply by the rounded reciprocal: two of polygamma's coefficients differ by one unit in the last place
+    unless the Rust does the same.
+
 ### Matching the sfpi-compiled SFPU kernels
 
 The C++ SFPU kernels are sfpi code, so the instructions a call issues are the compiler's choice. The Rust
-operations issue what the compiled C++ executes, in the same order. What had to be learned for that (sfpi 8.7.0):
+operations issue what the compiled C++ executes, in the same order, with the same LRegs. What had to be learned for
+that (sfpi 8.7.0):
 
-14. **Constants.** 0.0, 1.0, -1.0 and 0.8373 are read from LReg 9, 10, 11 and 8 in place, or copied with
+16. **Constants.** 0.0, 1.0, -1.0 and 0.8373 are read from LReg 9, 10, 11 and 8 in place, or copied with
     `SFPMOV` (mode 2, all lanes) when a general LReg is needed, as before an `SFPCONFIG`. A value exact as BF16 is
     one `SFPLOADI` (mode 0), one exact as FP16 is one `SFPLOADI` (mode 1), and anything else is two: the low half
-    (`USHORT`), then the high half (`UPPER`). A float known only at run time is always the two-instruction form.
-    `sfpu::load_float` follows these except the FP16 form.
+    (`USHORT`), then the high half (`UPPER`). An integer constant goes by its bit pattern in the same way, with two
+    more forms: a 16-bit integer is one `SFPLOADI`, and a pattern within `SFPIADD`'s 12-bit immediate of the
+    pattern in LReg 8, 10 or 11 is an `SFPIADD` from that LReg. A float the kernel gets at run time is always the
+    two-instruction form, and a hand-written kernel's `TT_SFPLOADI` pair uses the low-half mode 0xa where sfpi
+    uses `USHORT`. `sfpu::load_int` follows all the forms; `sfpu::load_float` follows them except the FP16 one,
+    and kernels that need that form write the instruction out.
 
-15. **Replay.** GCC's replay pass, and the hand-scheduled BF16 abs kernel, record a repeated stretch in the replay
-    buffer and play it back. No Rust operation writes the replay buffer; each issues the stretch again. The reason
-    is instruction gathering: the host-only test `kernels/test_gathering_config.py` builds with gathering on and
-    fails any replay record not bracketed by `disable_gathering()` / `enable_gathering()`, scanning the whole math
-    ELF, Rust code included. So raw instruction streams differ between the builds in 233 launches, and the
-    comparison is made on executed instructions, with every replay resolved.
+17. **Arithmetic with a constant folds.** A multiply by 1.0 disappears; by -1.0 it is an `SFPMOV` in negate mode,
+    or a negate bit on the `SFPMAD` before it; by a value exact as BF16 it is `SFPMULI`, and an add of one is
+    `SFPADDI`. `1.0f - y` is an `SFPADD` from LReg 10 with the product negated. A product used once in a
+    subtraction is one `SFPMAD` with a negate bit. A Horner coefficient of exactly 1.0 is read from LReg 10 with
+    no load. A folded constant can also renumber every LReg of a kernel (xielu with both alphas 1.0).
 
-16. **Init layering.** The test's dispatcher issues the once-a-kernel SFPU init, then the operation's init. The
+18. **The LRegs are the compiler's allocation, and it changes more often than the source suggests.** The same
+    function has other LRegs in each template instance (a 16-bit Dst adds one rounding instruction and three
+    LRegs move), in each kernel it is inlined into (the reciprocal, the exponentials and the logarithm, each in up
+    to a dozen callers), and by the number of vectors: under `#pragma GCC unroll 8` a call over a face (eight
+    vectors) is straight-line code on other LRegs than the loop over a tile, and its last vector differs again,
+    because the LRegs of constants loaded before the first vector are free by then. The ports write a vector's
+    instructions once, over a table of LRegs (a `const` struct, a trait's associated constants, or const
+    generics, all of which `tti!` accepts), and the tables are the compiler's allocations, one per recorded form.
+
+19. **Conditions.** A `v_if` at top level is a compare, the body and `SFPENCC`. Nested, it is `SFPPUSHC`, compare,
+    body, `SFPPOPC`, unless it is the last statement of the enclosing block: then it only narrows the lanes and one
+    `SFPENCC` ends both. A `v_else` is `SFPCOMPC`. An inlined helper's `v_if` takes either shape by where its
+    caller stands. `a == c` on floats is two `SFPLE`; `a < b` is `SFPGT` with the operands exchanged; an integer
+    `v > 0` is `SFPIADD` in subtract mode on a copy. A value assigned before a `v_if` (`result = 0.0f`) can show
+    up inside it, as an all-lanes `SFPMOV` just before the first conditional write.
+
+20. **`SFPNOP` is not added by rule on Blackhole.** Most of the compiled kernels have none: an `SFPMAD` result is
+    read by the next instruction in nearly every one. The compiler's one recurring `SFPNOP` is between an
+    `SFPMUL` or `SFPMAD` and an `SFPSWAP` that reads its result. The hand-written C++ kernels keep theirs, and the
+    Rust issues each kernel's as the C++ has them.
+
+21. **Replay.** GCC's replay pass, and the hand-scheduled kernels, record a repeated stretch in the replay buffer
+    and play it back. No Rust operation writes the replay buffer; each issues the stretch again (the stretch
+    cumsum replays is a function, called where the C++ replays it). The reason is instruction gathering: the
+    host-only test `kernels/test_gathering_config.py` builds with gathering on and fails any replay record not
+    bracketed by `disable_gathering()` / `enable_gathering()`, scanning the whole math ELF, Rust code included.
+    So raw instruction streams differ between the builds, and the comparison is made on executed instructions,
+    with every replay resolved.
+
+22. **Load macros.** The C++ kernels of four headers (reciprocal, the approximate exponentials, max and min,
+    signbit) are `SFPLOADMACRO` schedules: the init writes instruction templates and sequences, and each load then
+    runs up to four instructions on the SFPU's sub-units behind the instructions that follow it. They are ported
+    as they are, with the configuration's fields named in `isa_llk.rs` (`macro_step`, `macro_sequence`,
+    `macro_ctrl`).
+
+23. **Init layering.** The test's dispatcher issues the once-a-kernel SFPU init, then the operation's init. The
     no-callback form of the metal init is init-once plus the op's own init; the callback form is SFPCONFIG plus a
     counter reset plus the callback. The two overlap: square writes the SFPU control register twice, and
     hardsigmoid writes it twice and resets the row counters twice. The Rust does the same.
 
-17. **Load and store format 0** follows the thread's configuration: FP32 with a 32-bit Dst, else BF16 or FP16 by
-    the SrcB format. So one kernel serves every Dst format. The BF16 abs form applies when the SrcB format is
-    `Float16_b`, `Bfp8_b`, `Bfp4_b` or `Bfp2_b`.
+24. **Load and store format 0** follows the thread's configuration: FP32 with a 32-bit Dst, else BF16 or FP16 by
+    the SrcB format. So one kernel serves every Dst format. A whole-tile BF16 kernel applies when the SrcB format
+    is `Float16_b`, `Bfp8_b`, `Bfp4_b` or `Bfp2_b`. Integer kernels name their format (`SfpFormat::Int32`).
+
+25. **Not everything is an SFPU instruction.** rand seeds the hardware generator with a plain store to a config
+    register and waits 600 `SFPNOP`s. The emulator's trace shows register accesses beside the instructions, which
+    is how that was seen.
 
 ### The test harness
 
-18. **The SFPU test's frame differs from the datacopy test's.** Its math init order is datacopy init, pack sync,
+26. **The SFPU test's frame differs from the datacopy test's.** Its math init order is datacopy init, pack sync,
     hardware configure, op init. Its datacopy call always passes a four-face shape, and its pack configure leaves
     the face count at four whatever the variant's.
 
-19. **Profiler zone ids hash file and line.** The C++ half of a hybrid source therefore gets different zone ids
+27. **Profiler zone ids hash file and line.** The C++ half of a hybrid source therefore gets different zone ids
     than the original file. This is the only difference between an `LLK_NO_RUST` build and the original C++ test.
 
-20. **`test_eltwise_unary_sfpu_bf16_<op>.py` use another source** (`eltwise_unary_sfpu_bf16_sweep_test.cpp`), so
+28. **`test_eltwise_unary_sfpu_bf16_<op>.py` use another source** (`eltwise_unary_sfpu_bf16_sweep_test.cpp`), so
     they say nothing about the Rust kernels. `accuracy/test_sfpu_accuracy.py` does use the hybrid source.
 
-21. **`tests/run_hardware_free.sh` calls plain `pytest`.** Put `tests/.venv/bin` first on `PATH`. It leaves three
+29. **`tests/run_hardware_free.sh` calls plain `pytest`.** Put `tests/.venv/bin` first on `PATH`. It leaves three
     `pytest-report-hardware-free-*.xml` files in `tests/python_tests`.
+
+30. **A launch on the card takes 30 to 100 ms.** The whole SFPU file, 2468 launches, runs in one to four
+    minutes once compiled, by how busy the host is.
+
+## Forms that are not ported
+
+An operation is ported in the forms the test's launches run, and each of those is checked against the C++ build.
+The forms below have no launch in `test_eltwise_unary_sfpu.py`. Where the table says "stops", the kernel has an
+`llk_assert!` there; with asserts off it would run another form's code.
+
+| Kernel | Not ported, or ported without a recorded stream to check it against |
+|---|---|
+| `comp`, `unary_shift`, `logical_not`, `unary_comp` | The data formats no launch runs: `comp` has the header's float and `Int32` kernels, `unary_shift` its `Int32` form, `logical_not` and `unary_comp` their float forms |
+| `rounding_ops` | round with decimals other than 0, and an odd vector count (stops) |
+| `log` | The natural logarithm on a vector count that is not a multiple of four, and base scaling other than base two (stops) |
+| `exp` | The approximate forms of exp_with_base; a vector count other than 8 or 32 in one form (stops) |
+| `rdiv` | The Trunc and Floor rounding modes |
+| `unary_max_min` | The header's `DISABLE_SFPLOADMACRO` build |
+| `celu` | A negative alpha (stops) |
+| `elu`, `celu` | A slope or alpha other than 1.0, and elu's per-vector loop on a 16-bit Dst: written after the C++ source, no stream |
+| `mish`, `erf` | The approximation mode (stops) |
+| `softsign`, `gelu` (derivative) | The approximation mode: written after the C++ source, no stream |
+| `i1` | The approximation mode: no launch, but equal word for word to a standalone compile of the C++ kernel |
+| `tanh` | An odd vector count in the polynomial form (stops) |
+| `tanhshrink`, `inverse_hyperbolic` (asinh, acosh) | A 16-bit Dst outside the whole-tile BF16 case (stops) |
+| `tanh_derivative` | The table form with a precomputed tanh |
+| `lgamma` | calculate_lgamma_adjusted and calculate_lgamma_stirling_fp32 |
+| `remainder` | calculate_remainder_uint32_scalar |
+| `unary_power`, `rpow` | calculate_unary_power_iterative; a call over eight vectors or fewer; in rpow on a 16-bit Dst, a base that is 0, 1, -1 or 0.8373, or exact as FP16 only |
+| `softplus` | The FP32 kernel (the test builds the two-vector BF16 one); beta or threshold values other than the five recorded instances are written after the C++ source |
+| `prelu`, `xielu` | A slope exact as FP16 only; xielu with one alpha 1.0, or a literal alpha the compiler folds another way |
+| `erf`, `digamma`, `i1`, `expm1_cw` | The `INP_FLOAT32` builds of the C++ headers, which the test does not define |
+| `rand` | A 16-bit Dst (stops, as the C++ `static_assert`); the per-row normalisation path and a seed of all ones are read off the assembly only |
+| `polygamma` | Any instance but the twelve the test compiles (orders 1 to 11 with a 32-bit Dst, order 1 with a 16-bit Dst, over a whole tile, with the scale of its order): stops. The compiler's LRegs for an instance follow no rule, so each has a row of a table, read from its compiled kernel |
+
+A constant of the test that the kernel takes as an argument (a slope, a divisor, a threshold) is loaded by
+`sfpu::load_float` or `sfpu::load_int`, so another value takes sfpi's form of that value's load. Whether the rest of
+the compiled kernel stays the same for another value was checked only where the table or a kernel's comments say so.
 
 ## What the compilers refused
 
@@ -278,8 +480,9 @@ compiled this way should still run in the SFPU test's frame for the variants who
 modifier 3 holds no step there); that has not been tried. Its instruction stream would not equal the C++ kernel's,
 though, and that equality is what the verification below rests on.
 
-What was done: the eight operations are written by hand in `src/sfpu/`, instruction for instruction after the
-compiled C++.
+What was done: every operation is written by hand in `src/sfpu/`, instruction for instruction after the compiled
+C++. The table above was made for the first eight operations; the rest need more that the language lacks (the lane
+flag stack, the lookup instructions, load macros, integer formats).
 
 ### rustc and LLVM
 
@@ -291,14 +494,18 @@ compiled C++.
 | `tti!` with a constant that overflows a field `isa.rs` checks | `error[E0080]: evaluation panicked: an instruction field's value overflows the field` | Nothing: this is the check working. No such instruction is left |
 | Inlining `SetAdcXx::word`, `WrCfg::word` and `PacrFields::word` at `opt-level=s` | No message: LLVM leaves them out of line, where the first two keep their run-time field checks and a call to `core::panicking::panic_fmt` | The inliner threshold of `-O2` (finding 3) |
 | Dropping the field check for three values it cannot bound | No message: the check stays, and with it the panic path | An explicit mask at each of the three (finding 4) |
+| A const generic argument computed from another, `f::<PASS, { (PASS % 2) * 4 }>()`, for a C++ template that does the same | `error: generic parameters may not be used in const operations` | The call sites name each pair of arguments with literals (cumsum) |
+| A `macro_rules!` of `sfpu/mod.rs` used in a kernel file declared above it | `error: cannot find macro ... in this scope` | `pub(crate) use <macro>;` after the macro, which `use super::*` then brings in |
+| A float multiply on run-time values | No message: `call __mulsf3`, libgcc's soft float, which the harness's link resolves | Kept out of the kernels but for polygamma's coefficients (finding 15) |
 
-### The build
+### The build and the repository's hooks
 
 | Refused | The message | Why |
 |---|---|---|
 | Assembly that can reach a panic | `eltwise_unary_sfpu_test.rs (unpack) reaches a panic path:` and the calls | `asm_to_inc.sh`: the panic is a call into Rust's core library, which the harness does not link (finding 9) |
 | An `isa.rs` other than the pinned commit's | `.../src/fw/isa.rs is not the isa.rs of tt-lab commit a253259... (rules.py)` | `rules.py`: the kernels were checked against that file |
 | A build step that prints anything | The step's output, and the build fails | `make.py`: with `-D warnings` on rustc, a warning is an error either way |
+| The identifier `NUMER` <!-- codespell:ignore numer,inout --> | `FIXED:` and the commit fails | The repository's codespell hook runs with `-w` and rewrote it to `NUMBER` in the source. It also flags Rust's `inout`. Identifiers are named around it |
 
 ### Accepted without complaint
 
@@ -314,61 +521,77 @@ build are byte-identical to the ones that ran.
 
 | Check | Result |
 |---|---|
-| `test_eltwise_unary_sfpu.py` on a Blackhole card | 2465 passed, 3 expected failures (Reciprocal, C++ path), 688 skipped, 0 failed |
+| `test_eltwise_unary_sfpu.py` on a Blackhole card | 2465 passed, 3 expected failures (the test file's own marks on Reciprocal's 1/NaN edge cases), 688 skipped, 0 failed |
 | `test_eltwise_unary_datacopy.py` on the card | 1205 passed |
-| `accuracy/test_sfpu_accuracy.py --op=Hardsigmoid` on the card | 14 passed, 4 skipped; all 14 on the Rust path |
-| Launches that run the Rust code on all three threads | SFPU test: 438 of 2468. Datacopy test: 1207 of 1207 |
-| Tensix instructions and register accesses against the C++ build, SFPU test | Unpack and pack: 0 of 2468 launches differ. Math: 0 differ as executed instructions; 233 differ in the raw stream, in replay use only (finding 15) |
+| Launches that run the Rust code on all three threads | SFPU test: 2468 of 2468. Datacopy test: 1207 of 1207 |
+| Tensix instructions and register accesses against the C++ build, SFPU test | 0 of 2468 launches differ on the unpack, math and pack threads, all 111 operations (math as executed instructions, every replay resolved: finding 21) |
 | The same, datacopy test | 0 of 1207 launches differ, on all three threads |
-| Planted bug: `relu_max`'s `SFPSWAP` operands exchanged | Every ReluMax test that ran failed on the card (10; the run stops at 10 failures) and the 10 Hardsigmoid tests that ran passed. Restored afterwards |
-| Host-only suite (`tests/run_hardware_free.sh`) | Passes but for `test_out_of_tree_contract_fixture_passes_on_the_installed_wheel`, which stops at `python -m pip`: the tests' venv has no pip. Not run on a clean tree for comparison |
+| Each operation by itself, before its commit | Its launches on the card and the same comparison; the commit message has the counts |
+| Planted bugs | The first port: `relu_max`'s `SFPSWAP` operands exchanged failed every ReluMax test that ran on the card. In the ports that followed, a wrong LReg or mode planted in a kernel showed up in the instruction comparison each time it was tried (a dozen kernels and more), in the launches that run that code |
+| Host-only suite (`tests/run_hardware_free.sh`) | Passes but for `test_out_of_tree_contract_fixture_passes_on_the_installed_wheel`, which stops at `python -m pip`: the tests' venv has no pip. The gathering test passes. Not run on a clean tree for comparison |
 | `build.sh --check` | Clean |
 
 The instruction comparison is made on the host. An emulator of one TRISC runs each thread's ELF with the launch's
 recorded run-time arguments and records every Tensix instruction and every memory-mapped access; the reference is
 the `LLK_NO_RUST` build of the same sources. It shows that the two builds drive the Tensix identically, launch by
-launch. It does not show timing: the threads are emulated one at a time.
+launch. It does not show timing: the threads are emulated one at a time. Where the two builds issue the same
+instructions through different paths (a word placed in the code stream in C++, written to the instruction buffer
+at run time in Rust), the comparison sees no difference and the timing on the card can differ.
 
-Two more checks were made before the move to tt-lab's tooling, and the files they depend on (the two `.cpp` test
-sources) have not changed since:
+Two more checks were made on the first port, and the C++ halves of the two `.cpp` test sources have changed since
+only in which launches take the Rust path:
 
 - An `LLK_NO_RUST` build loads the same bytes as the original C++ test: all 1629 ELFs of the SFPU test, and 180
-  of 183 of the datacopy test, the other three being the one profiler variant (finding 19).
+  of 183 of the datacopy test, the other three being the one profiler variant (finding 27).
 - Wormhole compile-only builds of both test sources pass, with no Rust code in the ELFs.
+
+Not repeated for this state: the accuracy test (`accuracy/test_sfpu_accuracy.py`), which passed for Hardsigmoid on
+the first port.
 
 ## What still needs to be done
 
 Not covered yet:
 
+- **The forms no launch reaches.** See [Forms that are not ported](#forms-that-are-not-ported). A kernel that is
+  to replace its C++ header needs them, and a stream to check each against, which means a test that runs it or a
+  standalone compile of the C++ kernel (several ports were checked that way for values the test does not use).
+- **One port of each shared function.** The compiler gives an inlined function other LRegs in every caller
+  (finding 18), and stream equality with the C++ build was the acceptance test. So the reciprocal is written out
+  in about fifteen kernel files, an exponential in six and a logarithm in five, each on its caller's LRegs, and small
+  helpers (`load_fp32!`, a rounding to BF16) are repeated in many files. A Rust kernel library that stands on its
+  own would have one of each and give up equality of LRegs with sfpi's output; the check would then have to be on
+  results, or on streams up to a renaming of LRegs.
+- **Names.** Two names for one `SFPSHFT` mode (`SFPSHFT_NONE`, `SFPSHFT_BY_LREG`) and two ways to program a load
+  macro's sequence (`sfpu::set_macro_sequence`, recip's `set_sequence!`) came from ports made side by side.
 - **The other kernels.** Of the unpack, math and pack kernels, only the forms the two tests use are ported; each
-  module's header comment says which. Eight of the 111 operations `test_eltwise_unary_sfpu.py` sweeps are ported,
-  on float data only.
-- **The other build kinds of the SFPU test.** Perf and profiler builds, speed-of-light builds, `MM_THROTTLE`,
-  integer data and transpose of faces take the C++ kernels. The per-face vector modes are in the Rust frame, but no
-  ported operation has a launch in one yet.
+  module's header comment says which. The binary and ternary SFPU kernels, and the SFPU operations the unary test
+  does not sweep, are not ported.
+- **The other build kinds of the SFPU test.** Perf and profiler builds, speed-of-light builds, `MM_THROTTLE` and
+  transpose of faces take the C++ kernels.
 - **Instruction gathering.** The Rust path has not run on a card with gathering on
   (`TT_METAL_ENABLE_GATHERING=1`). Only the host-only compile-and-scan test covers it.
 - **Speed.** One early measurement of the datacopy test with the perf harness, on an earlier build of these
   kernels, gave the Rust `TILE_LOOP` 1.75 times the C++ cycle count at the median (one run each). It has not been
-  repeated or looked into.
-- **Stack headroom.** The datacopy unpack thread peaks at 424 of 512 bytes (finding 8), and nothing checks it at
-  run time.
+  repeated or looked into. For the SFPU kernels nothing was measured; an instruction a C++ kernel has in its code
+  stream and the Rust writes at run time (`push`) costs RISC-V cycles the comparison does not show.
+- **Stack headroom.** The datacopy unpack thread and polygamma's math thread peak at 424 of 512 bytes (finding 8),
+  and nothing checks it at run time.
 - **Wormhole and Quasar.** The C++ sources include the Rust only on Blackhole.
-- **SFPU kernels from a compiler.** Writing them by hand after sfpi's output does not scale. Either tt-lab's
-  `sfpu.py` learns what it refused above (format 0, address modifiers up to 7, the compares, `SFPCONFIG`, the row
-  counter), or the LLK accepts kernels whose streams differ from the C++ ones and checks them by results alone.
+- **SFPU kernels from a compiler.** Writing them by hand after sfpi's output does not scale, and it ties the Rust
+  to one compiler version's register allocation. Either tt-lab's `sfpu.py` learns what it refused above, or the
+  LLK accepts kernels whose streams differ from the C++ ones and checks them by results alone.
 - **A protocol check.** tt-lab's `fwcheck` can read the crates, but has no model of three TRISCs and their
   semaphores (finding 7).
 
 Before this can merge:
 
 - **CI.** The harness's build needs no Rust, but producing the `.inc` files does. Either CI gains the toolchain
-  (three tarballs and a tt-lab checkout; the build takes seconds), or the generated `.inc` files are committed. As
-  it is, the two tests do not compile on Blackhole in CI.
+  (three tarballs and a tt-lab checkout; the build takes half a minute), or the generated `.inc` files are
+  committed. As it is, the two tests do not compile on Blackhole in CI.
 - **Harness integration.** `build.sh` runs by hand. A harness that compiled the Rust itself, and keyed its cache on
   the result, would remove the stale-`.inc` trap.
 - **Where the instruction structs live.** `isa.rs` belongs to tt-lab, which takes no pull requests (its
-  `CONTRIBUTING.md`). The 18 LLK structs are here, in a second file. Either tt-lab's file grows them, or the LLK
+  `CONTRIBUTING.md`). The 35 LLK structs are here, in a second file. Either tt-lab's file grows them, or the LLK
   keeps its own complete file and stops depending on tt-lab's.
 - **Checkout or copy.** The build reads `isa.rs`, `make.py` and `rustfmt.toml` from a tt-lab checkout at a pinned
   commit. Copying them into tt-metal removes the second repository from the build (both are Apache-2.0; `make.py`
