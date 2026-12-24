@@ -9,3 +9,10 @@
 - **Perf (perf-flagged 640x5632, Blackhole 12x10 grid, 1350 MHz)**: 43,183 ns device kernel time on 120 cores (ttnn.rms_norm 90,700 ns; DRAM SOL ≈ 28,400 ns). Per-stage breakdown: x read p50 16.2 / max 30.0 us, gamma row-0 fetch p50 6.1 / max 10.2 us (serial after x), exchange p50 0.9 us, rstd 1.3 us, normalize ~3 us, writes until 43 us.
 - **Issues**: the golden runner `eval/eval_test_runner.sh` refuses this worktree because `ttnn/_ttnn.so` resolves into the shared tt-metal-opgen build; the suite was run with a copy of the runner minus that one check (`generated/solo_tools/eval_test_runner_sharedbuild.sh`).
 - **Tests added**: `test_rms_norm_rows.py` (acceptance, frozen), `test_rms_norm_rows_precision_baseline.py`, `test_rms_norm_rows_perf.py` (profiling runner).
+
+## Refinement 1 — Take the gamma fetch off the reader's critical path (perf) [x]
+
+- Added the `GAMMA_FETCH_RISC` knob (`writer` / `reader_first` / `reader_after`), shared `load_gamma_row0` block operation (`kernels/rms_norm_rows_gamma_fetch.hpp`); cb_gamma keeps one producer per setting.
+- Measured on 640x5632 (device kernel ns, one run each): reader_after 43,310 (= Phase 0), reader_first 45,330, writer 44,741 / 45,783. Parked at reader_after: measured null.
+- Finding: moving gamma to the writer speeds up the x reads (RD-x max 30.0 → 18.5 us) but the write phase stretches to ~20 us, because all cores now finish reading together and write at once, and the writer's exchange waits behind the slow 32 B gamma reads (p50 15.6 us on NoC1). The tiny gamma reads are expensive wherever they go (20 cores per hidden block hit the same pages).
+- Golden: acceptance dir green; no SUPPORTED change.

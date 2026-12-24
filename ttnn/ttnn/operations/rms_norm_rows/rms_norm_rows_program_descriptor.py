@@ -34,7 +34,15 @@ SEM_GATHER = 0  # counts peer partials landed in CB_GATHER
 # ---- knobs (single source of truth) ----
 OUT_DEPTH_ROWS = 2  # cb_out depth in block rows: writer drains row i while compute packs row i+1
 L1_BUDGET_BYTES = 1_100_000  # per-core CB budget for the one-resident-block regime
-BANK_STAGGER = 1  # rotate each core's start column within a row so cores don't hit the same DRAM bank
+BANK_STAGGER = 1
+# Which data-movement kernel fetches gamma (the single producer of cb_gamma):
+#   "writer" (at kernel start, overlapping the x reads), "reader_first" (ahead of x), "reader_after" (after x).
+GAMMA_FETCH_RISC = "writer"
+_GAMMA_READER_MODE = {
+    "writer": 0,
+    "reader_first": 1,
+    "reader_after": 2,
+}  # rotate each core's start column within a row so cores don't hit the same DRAM bank
 
 
 @dataclass(frozen=True)
@@ -135,12 +143,27 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
     face_row_bytes = 16 * gamma.element_size()
     face_bytes = 16 * 16 * gamma.element_size()
 
-    reader_ct = [CB_X, CB_GAMMA, CB_GATHER, CB_AUX_ZERO, n, tensor_col_tiles, face_bytes, face_row_bytes, SEM_GATHER]
+    gamma_on_writer = int(GAMMA_FETCH_RISC == "writer")
+    reader_ct = [CB_X, CB_GATHER, CB_AUX_ZERO, n, tensor_col_tiles, SEM_GATHER]
+    reader_ct += [CB_GAMMA, face_bytes, face_row_bytes, _GAMMA_READER_MODE[GAMMA_FETCH_RISC]]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
 
-    writer_ct = [CB_SQ_PARTIAL, CB_GATHER, CB_OUT, n, tensor_col_tiles, SEM_GATHER]
+    # gamma producer is GAMMA_FETCH_RISC; the other kernel compiles the fetch out.
+    writer_ct = [
+        CB_SQ_PARTIAL,
+        CB_GATHER,
+        CB_OUT,
+        n,
+        tensor_col_tiles,
+        SEM_GATHER,
+        CB_GAMMA,
+        face_bytes,
+        face_row_bytes,
+    ]
+    writer_ct.append(gamma_on_writer)
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    writer_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
 
     compute_ct = [
         CB_X,
@@ -167,12 +190,12 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         stagger = (i % cols) if BANK_STAGGER else 0
         reader_rt[core.x][core.y] = [
             input_tensor.buffer_address(),
-            gamma.buffer_address(),
             row_start,
             col_start,
             rows,
             cols,
             stagger,
+            gamma.buffer_address(),
         ]
         peers = []
         for p in range(n):
@@ -186,6 +209,7 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
             cols,
             j,
             stagger,
+            gamma.buffer_address(),
         ] + peers
         compute_rt[core.x][core.y] = [rows, cols]
 

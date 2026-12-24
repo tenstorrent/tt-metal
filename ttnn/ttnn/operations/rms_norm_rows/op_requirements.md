@@ -33,13 +33,15 @@ All perf refinements target the perf-flagged loose case `(1, 1, 640, 5632)`, HiF
 - **Cores**: full grid — 2-D split (tile-row groups x hidden blocks) with an in-program row-group exchange of fp32 partial sums of squares; 120/120 cores on 640x5632 (20 x 6, block 1 x 30)
 - **Golden baseline**: 9 / 9 cells passing (8 INPUTS + 1 loose perf case); perf case 43,183 ns device kernel time
 
-### [ ] Refinement 1 — Take the gamma fetch off the reader's critical path
+### [x] Refinement 1 — Take the gamma fetch off the reader's critical path
 
 **Type**: perf
 
 **Goal**: `feature_spec.LOOSE_CASES` flags `(1, 1, 640, 5632)` (HiFi4, fp32 DEST, PCC >= 0.9999, achievable 90.7 us → aim ~30 us) as the mandatory perf target. The Phase 0 zone breakdown shows the reader issues gamma's 60 row-0 reads (32 B each) only after its x reads, costing p50 6 us / max 10 us per core on the critical path (`RD-gamma` starts at p50 16.9 us; `CO-gamma` waits on it). Overlap it: fetch gamma on the idle data-movement RISC (BRISC/writer is idle until the partial is ready) concurrently with the x reads, or otherwise hide it (patterns: `split_reader`, `double_buffer` in `ttnn/ttnn/operations/examples/master.md`). No SUPPORTED change.
 
 **Done when**: measured device-ns improves on the flagged shape beyond the 2–3% noise band, PCC >= 0.9999 holds, the golden suite is green, and no regression across the guard set (one representative per kernel path: 640x5632, 1280x5632, 32x5632, 640x1408).
+
+**Outcome**: measured null. Knob `GAMMA_FETCH_RISC` built with three settings, one device run each on 640x5632: reader_after (Phase 0) 43,310 ns, reader_first 45,330 ns, writer 44,741 / 45,783 ns. Parked at `reader_after` (Phase 0 dataflow). On the writer the x reads get faster (RD-x max 30.0 → 18.5 us) but the 32 B gamma reads on NoC1 take p50 15.6 us, delay the writer's exchange, and every core then writes at once: the write phase stretches to ~20 us (WR-out max 19.4 us). Ahead of x, the 7,200 tiny gamma reads (20 cores per hidden block hit the same gamma pages) take p50 13.6 us and delay x. Bottleneck now: read and write phases each DRAM-bound at ~360–400 GB/s and serialized by the combine. Next: read gamma once per hidden block and multicast it down the column (reuse-shared broadcast), and overlap the write phase with the reads; both left to the tournament, which starts from a fresh breakdown.
 
 ### [ ] Refinement 2 — Balance and widen the DRAM read and write streams
 

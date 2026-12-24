@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // rms_norm_rows writer (BRISC, NoC1).
+//   load_gamma:        (GAMMA_FETCH_RISC == writer) gamma row 0 at kernel start, overlapping the reader's x reads
 //   exchange_partials: send this core's block_rows partial tiles to every row-group peer (self included) at
 //                      gather slot r*num_col_blocks + my_col_block, barrier, then bump each peer's counter
 //   store:             stream the normalized block to DRAM, one tile-row (block_cols writes) per flush
@@ -11,6 +12,7 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "rms_norm_rows_gamma_fetch.hpp"
 #include "rms_norm_rows_zones.hpp"
 
 void kernel_main() {
@@ -20,7 +22,12 @@ void kernel_main() {
     constexpr uint32_t num_col_blocks = get_compile_time_arg_val(3);
     constexpr uint32_t tensor_col_tiles = get_compile_time_arg_val(4);
     constexpr uint32_t sem_gather_id = get_compile_time_arg_val(5);
-    constexpr auto out_args = TensorAccessorArgs<6>();
+    constexpr uint32_t cb_gamma = get_compile_time_arg_val(6);
+    constexpr uint32_t gamma_face_bytes = get_compile_time_arg_val(7);
+    constexpr uint32_t gamma_face_row_bytes = get_compile_time_arg_val(8);
+    constexpr bool gamma_on_writer = get_compile_time_arg_val(9) != 0;  // GAMMA_FETCH_RISC knob
+    constexpr auto out_args = TensorAccessorArgs<10>();
+    constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
     const uint32_t row_start = get_arg_val<uint32_t>(1);
@@ -29,11 +36,19 @@ void kernel_main() {
     const uint32_t block_cols = get_arg_val<uint32_t>(4);
     const uint32_t my_col_block = get_arg_val<uint32_t>(5);
     const uint32_t stagger = get_arg_val<uint32_t>(6);
-    constexpr uint32_t peer_coords_base = 7;
+    const uint32_t gamma_addr = get_arg_val<uint32_t>(7);
+    constexpr uint32_t peer_coords_base = 8;
 
     const uint32_t out_tile_bytes = get_tile_size(cb_out);
     const uint32_t partial_tile_bytes = get_tile_size(cb_sq_partial);
     const auto out_acc = TensorAccessor(out_args, out_addr, out_tile_bytes);
+
+    // load_gamma (when this kernel is the gamma producer): issued at kernel start, overlapping the x reads.
+    if constexpr (gamma_on_writer) {
+        MaybeDeviceZoneScope("WR-gamma");
+        const auto gamma_acc = TensorAccessor(gamma_args, gamma_addr, get_tile_size(cb_gamma));
+        load_gamma_row0(cb_gamma, gamma_acc, col_start, block_cols, gamma_face_bytes, gamma_face_row_bytes);
+    }
 
     // exchange_partials
     {

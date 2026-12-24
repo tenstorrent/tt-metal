@@ -3,7 +3,7 @@
 
 // rms_norm_rows reader (NCRISC, NoC0).
 //   load_block:   x rows of this core's block (block_cols reads per barrier, bank-staggered start column)
-//                 then gamma's row 0 (first row of faces 0 and 1) for the block's columns
+//   load_gamma:   (GAMMA_FETCH_RISC == reader_first / reader_after) gamma row 0, ahead of / after the x reads
 //   combine:      wait until all row-group peers' partials landed in cb_gather (semaphore == num_col_blocks),
 //                 then publish them to compute
 // The gather slots are written remotely by the peers' writers at the CB base address; this kernel only
@@ -14,33 +14,34 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "rms_norm_rows_gamma_fetch.hpp"
 #include "rms_norm_rows_zones.hpp"
 
 void kernel_main() {
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_gamma = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_gather = get_compile_time_arg_val(2);
-    constexpr uint32_t cb_aux_zero = get_compile_time_arg_val(3);
-    constexpr uint32_t num_col_blocks = get_compile_time_arg_val(4);
-    constexpr uint32_t tensor_col_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t gamma_face_bytes = get_compile_time_arg_val(6);
-    constexpr uint32_t gamma_face_row_bytes = get_compile_time_arg_val(7);
-    constexpr uint32_t sem_gather_id = get_compile_time_arg_val(8);
-    constexpr auto x_args = TensorAccessorArgs<9>();
+    constexpr uint32_t cb_gather = get_compile_time_arg_val(1);
+    constexpr uint32_t cb_aux_zero = get_compile_time_arg_val(2);
+    constexpr uint32_t num_col_blocks = get_compile_time_arg_val(3);
+    constexpr uint32_t tensor_col_tiles = get_compile_time_arg_val(4);
+    constexpr uint32_t sem_gather_id = get_compile_time_arg_val(5);
+    constexpr uint32_t cb_gamma = get_compile_time_arg_val(6);
+    constexpr uint32_t gamma_face_bytes = get_compile_time_arg_val(7);
+    constexpr uint32_t gamma_face_row_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t gamma_on_reader =
+        get_compile_time_arg_val(9);  // GAMMA_FETCH_RISC knob: 0 writer, 1 reader ahead of x, 2 reader after x
+    constexpr auto x_args = TensorAccessorArgs<10>();
     constexpr auto gamma_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
-    const uint32_t gamma_addr = get_arg_val<uint32_t>(1);
-    const uint32_t row_start = get_arg_val<uint32_t>(2);
-    const uint32_t col_start = get_arg_val<uint32_t>(3);
-    const uint32_t block_rows = get_arg_val<uint32_t>(4);
-    const uint32_t block_cols = get_arg_val<uint32_t>(5);
-    const uint32_t stagger = get_arg_val<uint32_t>(6);
+    const uint32_t row_start = get_arg_val<uint32_t>(1);
+    const uint32_t col_start = get_arg_val<uint32_t>(2);
+    const uint32_t block_rows = get_arg_val<uint32_t>(3);
+    const uint32_t block_cols = get_arg_val<uint32_t>(4);
+    const uint32_t stagger = get_arg_val<uint32_t>(5);
+    const uint32_t gamma_addr = get_arg_val<uint32_t>(6);
 
     const uint32_t x_tile_bytes = get_tile_size(cb_x);
-    const uint32_t gamma_tile_bytes = get_tile_size(cb_gamma);
     const auto x_acc = TensorAccessor(x_args, x_addr, x_tile_bytes);
-    const auto gamma_acc = TensorAccessor(gamma_args, gamma_addr, gamma_tile_bytes);
 
     // TileSum auxiliary zero tile (consumed by combine_rstd's reduce).
     {
@@ -50,6 +51,13 @@ void kernel_main() {
             compute_kernel_lib::ReduceAlgorithm::TileSum,
             ckernel::PoolType::SUM,
             ckernel::ReduceDim::REDUCE_ROW>(aux);
+    }
+
+    // load_gamma (when this kernel is the gamma producer): queued ahead of the x reads.
+    if constexpr (gamma_on_reader == 1) {
+        MaybeDeviceZoneScope("RD-gamma");
+        const auto gamma_acc = TensorAccessor(gamma_args, gamma_addr, get_tile_size(cb_gamma));
+        load_gamma_row0(cb_gamma, gamma_acc, col_start, block_cols, gamma_face_bytes, gamma_face_row_bytes);
     }
 
     // load_block: x, one tile-row (block_cols tiles) per barrier.
@@ -69,19 +77,11 @@ void kernel_main() {
         }
     }
 
-    // load_block: gamma row 0 only (face 0 row 0 and face 1 row 0); the ROW broadcast reads nothing else.
-    {
+    // load_gamma after x (the reads it would otherwise queue behind finish first).
+    if constexpr (gamma_on_reader == 2) {
         MaybeDeviceZoneScope("RD-gamma");
-        cb_reserve_back(cb_gamma, block_cols);
-        const uint32_t l1 = get_write_ptr(cb_gamma);
-        for (uint32_t c = 0; c < block_cols; ++c) {
-            const uint32_t dst = l1 + c * gamma_tile_bytes;
-            noc_async_read(gamma_acc.get_noc_addr(col_start + c, 0), dst, gamma_face_row_bytes);
-            noc_async_read(
-                gamma_acc.get_noc_addr(col_start + c, gamma_face_bytes), dst + gamma_face_bytes, gamma_face_row_bytes);
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_gamma, block_cols);
+        const auto gamma_acc = TensorAccessor(gamma_args, gamma_addr, get_tile_size(cb_gamma));
+        load_gamma_row0(cb_gamma, gamma_acc, col_start, block_cols, gamma_face_bytes, gamma_face_row_bytes);
     }
 
     // combine: all num_col_blocks partials (self included) have landed once the counter reaches num_col_blocks.
