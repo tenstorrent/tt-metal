@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
+#include <bit>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
@@ -75,8 +76,10 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         // output take the fp32 body rather than the narrow one. Left on the composed
         // EXP/ADD/LOG route, all of them overflow exactly where the fused kernels do not.
         case LOGADDEXP:
-        case LOGADDEXP2: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
-        case LDEXP:
+        case LOGADDEXP2:
+        // ldexp is a fused SFPU kernel templated on the destination precision too. On the FPU route EXP2 forms 2**b
+        // on its own, which is 0 below b = -126 and saturated from 128 even where a * 2**b is a normal value.
+        case LDEXP: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
         case BIAS_GELU:
         case HYPOT: return (a == FLOAT32 && b == FLOAT32);
         case EQ:
@@ -1191,6 +1194,14 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::BIAS_GELU) {
         operation_attributes.op_params =
             ttnn::operations::binary::BiasGeluParams{.fast_and_approximate = fast_and_approximate_mode.value_or(false)};
+    }
+    if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::LDEXP) {
+        const float value = std::visit([](auto v) { return static_cast<float>(v); }, scalar);
+        // A FLOAT32 input takes a FLOAT32 exponent tile either way, so only other inputs depend on the flag. The flag
+        // puts a bfloat16 a in a 32-bit DST, whose copy changes values below about 2^-115 until #69727 (#68872): with
+        // such an exponent, ldexp of a bfloat16 that small is off by up to 50%.
+        operation_attributes.ldexp_fp32_exponent =
+            dtype_a != DataType::FLOAT32 && (!std::isfinite(value) || (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0);
     }
 
     auto tensor_args = OperationType::tensor_args_t{tensor_a, std::nullopt, output_tensor};

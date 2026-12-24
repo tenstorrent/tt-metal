@@ -11,7 +11,9 @@ Data Movement APIs
   noc_async_read_clear_pcie_state
   noc_async_read_one_packet
   noc_async_read_one_packet_set_state
+  noc_async_read_set_trid
   noc_async_read_one_packet_with_state
+  noc_async_read_one_packet_with_state_with_trid
   noc_async_read_page
   noc_async_read_shard
 
@@ -20,8 +22,11 @@ Data Movement APIs
   noc_async_write_multicast
   noc_async_write_multicast_loopback_src
   noc_async_write_one_packet
+  noc_async_write_set_trid
   noc_async_write_one_packet_set_state
+  noc_async_write_one_packet_with_trid_set_state
   noc_async_write_one_packet_with_state
+  noc_async_write_one_packet_with_trid
   noc_async_write_multicast_one_packet
   noc_async_write_one_packet_with_trid_with_state
   noc_async_write_page
