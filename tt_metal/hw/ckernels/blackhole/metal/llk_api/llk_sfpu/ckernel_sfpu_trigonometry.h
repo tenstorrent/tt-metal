@@ -21,6 +21,8 @@ using namespace sfpi;
 
 namespace ckernel::sfpu {
 
+// The steps of the <true> form (approx_recip and both Newton-Raphson steps) are also written out by hand in
+// _calculate_asinh_fp32_ below. A change here must be repeated there.
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_reciprocal_gt0_(sfpi::vFloat x) {
     sfpi::vFloat y = sfpi::approx_recip(x);
@@ -991,6 +993,10 @@ inline void _calculate_cosine_(const int iterations) {
     }
 }
 
+// Inverse-square-root seed of _sfpu_sqrt_ge0_ and of the copies of its steps that are written out by hand in this
+// file (grep SFPU_SQRT_GE0_SEED). A change to the helper's steps must be repeated in those copies.
+inline constexpr int SFPU_SQRT_GE0_SEED = 0x5f1110a0;
+
 // Self-contained square root for the inverse-hyperbolic kernels.
 //
 // The shared _calculate_sqrt_body_ stores its magic seed and Newton refinement
@@ -1007,7 +1013,7 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
     // y ~= 1 / sqrt(x): y <- y * (1.5 - 0.5 * x * y * y).
     sfpi::vFloat half_x = sfpi::addexp(x, -1);  // 0.5 * x
     sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
-    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(0x5f1110a0 - i);
+    sfpi::vFloat y = sfpi::as<sfpi::vFloat>(SFPU_SQRT_GE0_SEED - i);
 
     y = y * (1.5f - half_x * y * y);
     y = y * (1.5f - half_x * y * y);
@@ -1111,8 +1117,14 @@ inline constexpr float ASINH_POLY_C2 = 7.495806366e-02f;
 inline constexpr float ASINH_POLY_C1 = -1.666652262e-01f;
 inline constexpr float ASINH_POLY_C0 = 1.000000000e+00f;
 
-// asinh for 32-bit DEST, one row per iteration. Same regions and the same operations on the same operands as the
-// generic loop of calculate_asinh below; what differs is the order in which they are issued.
+// Region constants of asinh, used by _calculate_asinh_fp32_ and by calculate_asinh below. The header of
+// calculate_asinh describes the regions.
+inline constexpr float ASINH_LOG1P_LARGE = 268435456.0f;  // 2^28
+inline constexpr float ASINH_LN2 = 0.6931471805599453f;
+
+// asinh for 32-bit DEST, one row per iteration; calculate_asinh below calls it and documents the regions. The square
+// root, the reciprocal and log1p are the 32-bit forms: the steps of _sfpu_sqrt_ge0_<true> and of
+// _sfpu_reciprocal_gt0_<true> are written out in the row, and log1p is calculate_log1p_fp32<true>.
 //
 // A multiply-add delivers its result one cycle later than other instructions, so an instruction that reads it
 // directly behind it is held for a cycle. The square root and the reciprocal are chains in which every
@@ -1123,41 +1135,39 @@ inline constexpr float ASINH_POLY_C0 = 1.000000000e+00f;
 // same bits: the store only flushes denormals, and a multiply-add never produces one.
 template <int ITERATIONS>
 inline void _calculate_asinh_fp32_() {
-    constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
-    constexpr float LN2 = 0.6931471805599453f;
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat inp = sfpi::dst_reg[0];
-        sfpi::vFloat x = inp * inp + 1.0f;  // sqrt argument, always >= 1
+        sfpi::vFloat x2p1 = inp * inp + 1.0f;  // sqrt argument, always >= 1
         sfpi::vFloat s = inp * inp;
 
-        // root = sqrt(x): _sfpu_sqrt_ge0_<true> written out, with the polynomial P(s) between its steps.
-        // Its x == 0 fix-up is left out: x = inp * inp + 1 is never zero.
-        sfpi::vFloat half_x = sfpi::addexp(x, -1);
-        sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x) >> 1);
-        sfpi::vFloat y = sfpi::as<sfpi::vFloat>(0x5f1110a0 - i);
+        // root = sqrt(x2p1): _sfpu_sqrt_ge0_<true> written out, with the polynomial P(s) between its steps.
+        // The helper's zero fix-up is left out: x2p1 = inp * inp + 1 is never zero.
+        sfpi::vFloat half_x2p1 = sfpi::addexp(x2p1, -1);
+        sfpi::vInt i = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x2p1) >> 1);
+        sfpi::vFloat y = sfpi::as<sfpi::vFloat>(SFPU_SQRT_GE0_SEED - i);
         sfpi::vFloat p = ASINH_POLY_C6;
 
-        sfpi::vFloat t = half_x * y;
+        sfpi::vFloat t = half_x2p1 * y;
         t = 1.5f - t * y;
         sfpi::vFloat c = ASINH_POLY_C5;
         y = y * t;
         p = p * s + c;
 
-        t = half_x * y;
+        t = half_x2p1 * y;
         t = 1.5f - t * y;
         c = ASINH_POLY_C4;
         y = y * t;
         p = p * s + c;
 
-        t = half_x * y;
+        t = half_x2p1 * y;
         t = 1.5f - t * y;
         c = ASINH_POLY_C3;
         y = y * t;
         p = p * s + c;
 
-        sfpi::vFloat root = x * y;
+        sfpi::vFloat root = x2p1 * y;
         c = ASINH_POLY_C2;
-        t = x - root * root;
+        t = x2p1 - root * root;
         p = p * s + c;
         t = 0.5f * t;
         c = ASINH_POLY_C1;
@@ -1178,14 +1188,14 @@ inline void _calculate_asinh_fp32_() {
         r = r * e + r;
 
         // log1p argument: |x| - 1 in the large region, |x| + x^2 / (1 + sqrt(1 + x^2)) below it.
-        v_if(a < LOG1P_LARGE) { arg = a + s * r; }
+        v_if(a < ASINH_LOG1P_LARGE) { arg = a + s * r; }
         v_endif;
 
         sfpi::vFloat res = calculate_log1p_fp32<true /*is_fp32_dest_acc_en*/>(arg);
 
         inp = sfpi::dst_reg[0];
         a = sfpi::abs(inp);
-        v_if(a >= LOG1P_LARGE) { res = res + LN2; }
+        v_if(a >= ASINH_LOG1P_LARGE) { res = res + ASINH_LN2; }
         v_endif;
         // Small region (|x| < 0.75): asinh(|x|) = |x| * P(x^2).
         v_if(a < 0.75f) { res = a * p; }
@@ -1203,7 +1213,7 @@ inline constexpr bool asinh_bf16_whole_tile = true;
 // cancellation at x -> 0 and the x^2 overflow at large |x|. Regions in a = |x|:
 //   a < 0.75          -> a * P(a^2), degree-6 minimax polynomial (<=1 ulp)
 //   0.75 <= a < 2^28  -> log1p(a + a*a / (1 + sqrt(1 + a*a)))  (cancellation-free)
-//   a >= 2^28         -> ln(2a) = LN2 + log1p(a - 1)           (avoids x^2 overflow)
+//   a >= 2^28         -> ln(2a) = ASINH_LN2 + log1p(a - 1)     (avoids x^2 overflow)
 // Sign is restored at the end. The small region is a plain polynomial (no
 // sqrt/reciprocal/log1p), which keeps SFPU register pressure within the reload
 // budget. The mid region uses a + sqrt(1+a^2) - 1 = a + a^2 / (1 + sqrt(1+a^2))
@@ -1220,64 +1230,60 @@ inline void calculate_asinh() {
     }
     if constexpr (is_fp32_dest_acc_en) {
         _calculate_asinh_fp32_<ITERATIONS>();
-        return;
-    }
-    constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
-    constexpr float LN2 = 0.6931471805599453f;
-    // SFPU microcode
-    for (int d = 0; d < ITERATIONS; d++) {
-        // |x| is held up to log1p and recomputed after it, and x*x is recomputed at each use.
-        // log1p uses seven of the eight LRegs, so only inp can stay live across it.
-        // Build the log1p argument over |x|, materialise it to DST, run the shared log1p,
-        // then overwrite the |x| < 0.75 lanes with the direct polynomial. Sign is restored
-        // from inp.
-        sfpi::vFloat inp = sfpi::dst_reg[0];
-        sfpi::vFloat a = sfpi::abs(inp);
+    } else {
+        // SFPU microcode
+        for (int d = 0; d < ITERATIONS; d++) {
+            // |x| is held up to log1p and recomputed after it, and x*x is recomputed at each use.
+            // log1p uses seven of the eight LRegs, so only inp can stay live across it.
+            // Build the log1p argument over |x|, materialise it to DST, run the shared log1p,
+            // then overwrite the |x| < 0.75 lanes with the direct polynomial. Sign is restored
+            // from inp.
+            sfpi::vFloat inp = sfpi::dst_reg[0];
+            sfpi::vFloat a = sfpi::abs(inp);
 
-        // Mid/large region (|x| >= 0.75): asinh(|x|) = log1p(arg). The large
-        // sub-region drops the x^2 term (LN2 + log1p(|x| - 1)) to dodge fp32
-        // overflow. For the safe sub-region use the cancellation-free identity
-        //   |x| + sqrt(1+x^2) - 1 = |x| + x^2 / (1 + sqrt(1+x^2))
-        // which avoids the subtract-1 cancellation that otherwise costs ~3-4 ulp
-        // near the crossover. Lanes below 0.75 also take the mid formula, which stays
-        // finite there, and are overwritten by the polynomial after log1p.
-        sfpi::vFloat arg = a - 1.0f;
-        v_if(a < LOG1P_LARGE) {
-            sfpi::vFloat root = _sfpu_sqrt_ge0_<is_fp32_dest_acc_en>(inp * inp + 1.0f);
-            arg = a + (inp * inp) * _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(1.0f + root);
-        }
-        v_endif;
-        sfpi::dst_reg[0] = arg;
+            // Mid/large region (|x| >= 0.75): asinh(|x|) = log1p(arg). The large
+            // sub-region drops the x^2 term (ASINH_LN2 + log1p(|x| - 1)) to dodge fp32
+            // overflow. For the safe sub-region use the cancellation-free identity
+            //   |x| + sqrt(1+x^2) - 1 = |x| + x^2 / (1 + sqrt(1+x^2))
+            // which avoids the subtract-1 cancellation that otherwise costs ~3-4 ulp
+            // near the crossover. Lanes below 0.75 also take the mid formula, which stays
+            // finite there, and are overwritten by the polynomial after log1p.
+            sfpi::vFloat arg = a - 1.0f;
+            v_if(a < ASINH_LOG1P_LARGE) {
+                sfpi::vFloat root = _sfpu_sqrt_ge0_<false /*is_fp32_dest_acc_en*/>(inp * inp + 1.0f);
+                arg = a + (inp * inp) * _sfpu_reciprocal_gt0_<false /*is_fp32_dest_acc_en*/>(1.0f + root);
+            }
+            v_endif;
+            sfpi::dst_reg[0] = arg;
 
-        sfpi::vFloat res = calculate_log1p_fp32<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
-        // Recompute |x| rather than hold it across log1p, which leaves no LReg free.
-        a = sfpi::abs(inp);
-        v_if(a >= LOG1P_LARGE) { res = res + LN2; }
-        v_endif;
+            sfpi::vFloat res = calculate_log1p_fp32<false /*is_fp32_dest_acc_en*/>(sfpi::dst_reg[0]);
+            // Recompute |x| rather than hold it across log1p, which leaves no LReg free.
+            a = sfpi::abs(inp);
+            v_if(a >= ASINH_LOG1P_LARGE) { res = res + ASINH_LN2; }
+            v_endif;
 
-        // Small region (|x| < 0.75): asinh(|x|) = |x| * P(x^2), a degree-6 (in x^2)
-        // minimax fit (<=1 ulp on [0, 0.75]). No sqrt/reciprocal/log1p here.
-        v_if(a < 0.75f) {
-            sfpi::vFloat s = inp * inp;
-            sfpi::vFloat p = ASINH_POLY_C6;
-            p = p * s + ASINH_POLY_C5;
-            p = p * s + ASINH_POLY_C4;
-            p = p * s + ASINH_POLY_C3;
-            p = p * s + ASINH_POLY_C2;
-            p = p * s + ASINH_POLY_C1;
-            p = p * s + ASINH_POLY_C0;
-            res = a * p;
-        }
-        v_endif;
+            // Small region (|x| < 0.75): asinh(|x|) = |x| * P(x^2), a degree-6 (in x^2)
+            // minimax fit (<=1 ulp on [0, 0.75]). No sqrt/reciprocal/log1p here.
+            v_if(a < 0.75f) {
+                sfpi::vFloat s = inp * inp;
+                sfpi::vFloat p = ASINH_POLY_C6;
+                p = p * s + ASINH_POLY_C5;
+                p = p * s + ASINH_POLY_C4;
+                p = p * s + ASINH_POLY_C3;
+                p = p * s + ASINH_POLY_C2;
+                p = p * s + ASINH_POLY_C1;
+                p = p * s + ASINH_POLY_C0;
+                res = a * p;
+            }
+            v_endif;
 
-        // res is asinh(|x|) >= 0; restore the original sign.
-        res = sfpi::copysgn(res, inp);
+            // res is asinh(|x|) >= 0; restore the original sign.
+            res = sfpi::copysgn(res, inp);
 
-        if constexpr (!is_fp32_dest_acc_en) {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[0] = res;
+            sfpi::dst_reg++;
         }
-        sfpi::dst_reg[0] = res;
-        sfpi::dst_reg++;
     }
 }
 
