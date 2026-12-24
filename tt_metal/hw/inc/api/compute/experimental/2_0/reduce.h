@@ -138,13 +138,15 @@ ALWI void reduce_block(
 // clang-format off
 /**
  * Reduce uninit: reset the MATH reduce state and clear the packer edge mask back to default.
- * Quasar: the math reset is a no-op (every Quasar init programs the state it uses); the edge mask is cleared.
+ * Quasar: the math reset is a no-op (every Quasar init programs the state it uses); the edge mask is cleared and the
+ * pack thread's edge-mask state goes back to pass-through. Without this call the next pack / pack_untilize init clears
+ * the mask instead.
  */
 // clang-format on
 ALWI void reduce_uninit() {
     SAN_HOOK(unsupported());
     MATH((llk_math_reduce_uninit()));
-    PACK((llk_pack_reduce_mask_clear()));
+    PACK((llk_pack_reduce_uninit()));
 }
 
 }  // namespace experimental

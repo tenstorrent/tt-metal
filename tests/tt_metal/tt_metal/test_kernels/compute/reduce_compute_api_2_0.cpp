@@ -6,6 +6,8 @@
 // compute API. Compile-time args: pool (0 MAX, 1 SUM, 2 AVG), dim (0 ROW, 1 COL, 2 SCALAR), num_out, tiles_per_out,
 // block. block = 0: each output accumulates tiles_per_out data tiles into DST 0 (reduce_tile at a fixed idst).
 // block = 1: tiles_per_out data tiles reduce each into its own DST slot (reduce_block), tiles_per_out outputs per step.
+// tail = 1: no reduce_uninit; one more data tile is then copied and packed whole with the plain 2.0 copy and pack
+// inits, so that pack init is what clears the reduce edge mask.
 
 #include <cstdint>
 
@@ -14,6 +16,7 @@
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack.h"
 #include "api/compute/experimental/2_0/reduce.h"
+#include "api/compute/experimental/2_0/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
 #include "experimental/kernel_args.h"
@@ -33,6 +36,7 @@ void kernel_main() {
     constexpr std::uint32_t num_out = get_arg(args::num_out);
     constexpr std::uint32_t n = get_arg(args::tiles_per_out);
     constexpr bool block = get_arg(args::block) != 0;
+    constexpr bool tail = get_arg(args::tail) != 0;
     static_assert(!block || num_out % n == 0, "no tails: the block divides num_out");
     constexpr std::uint32_t steps = block ? num_out / n : num_out;
     constexpr std::uint32_t packed = block ? n : 1;
@@ -50,19 +54,41 @@ void kernel_main() {
         out.reserve_back(packed);
         ckernel::tile_regs_acquire();
         if constexpr (block) {
-            ex::reduce_block<P, D, n>(data.template front<Data>(), scaler.template front<Scaler>(), 0, 0, 0);
+            ex::reduce_block<P, D, n>(
+                data.template front<Data>(),
+                scaler.template front<Scaler>(),
+                0 /*start_itile*/,
+                0 /*itile_scaler*/,
+                0 /*start_idst*/);
         } else {
             for (std::uint32_t i = 0; i < n; ++i) {
-                ex::reduce_tile<P, D>(data.template front<Data>(), scaler.template front<Scaler>(), i, 0, 0);
+                ex::reduce_tile<P, D>(
+                    data.template front<Data>(), scaler.template front<Scaler>(), i, 0 /*itile_scaler*/, 0 /*idst*/);
             }
         }
         ckernel::tile_regs_commit();
         ckernel::tile_regs_wait();
-        ex::pack_block<packed, 1>(out.template back<Out>(), 0);
+        ex::pack_block<packed, 1>(out.template back<Out>(), 0 /*ifrom_dst*/);
         ckernel::tile_regs_release();
         out.push_back(packed);
         data.pop_front(n);
     }
-    ex::reduce_uninit();
+    if constexpr (tail) {
+        data.wait_front(1);
+        out.reserve_back(1);
+        ex::copy_src_to_dest_init(data.template front<Data>());
+        ex::pack_init(out.template back<Out>());
+        ckernel::tile_regs_acquire();
+        ex::copy_src_to_dest_block<1, 1>(
+            data.template front<Data>(), 0 /*start_in_tile_index*/, 0 /*start_dst_tile_index*/);
+        ckernel::tile_regs_commit();
+        ckernel::tile_regs_wait();
+        ex::pack_block<1, 1>(out.template back<Out>(), 0 /*ifrom_dst*/);
+        ckernel::tile_regs_release();
+        out.push_back(1);
+        data.pop_front(1);
+    } else {
+        ex::reduce_uninit();
+    }
     scaler.pop_front(1);
 }

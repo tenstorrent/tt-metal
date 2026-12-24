@@ -36,7 +36,8 @@ __attribute__((noinline)) void llk_unpack_AB_reduce_init(
         SCALER_DESC.shape, l1_base_scaler, static_cast<std::uint32_t>(SCALER_DESC.format));
     constexpr bool swap = reduce_swaps_operands<type, dim>();
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-        swap ? SCALER_DESC.format : DATA_DESC.format, swap ? DATA_DESC.format : SCALER_DESC.format);
+        qd::src_format(swap ? SCALER_DESC.format : DATA_DESC.format, DST_ACCUM_MODE),
+        qd::src_format(swap ? DATA_DESC.format : SCALER_DESC.format, DST_ACCUM_MODE));
     _llk_unpack_reduce_init_<type, dim>(ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, DATA_DESC.shape);
     qd::tdma_guard_set_base<qd::UNP0>(l1_base_data);
     qd::tdma_guard_set_base<qd::UNP1>(l1_base_scaler);
@@ -66,8 +67,8 @@ template <
 inline void llk_math_reduce_init() {
     namespace qd = ckernel::experimental::llk_detail;
     constexpr bool swap = reduce_swaps_operands<type, dim>();
-    constexpr DataFormat srca = swap ? SCALER_DESC.format : DATA_DESC.format;
-    constexpr DataFormat srcb = swap ? DATA_DESC.format : SCALER_DESC.format;
+    constexpr DataFormat srca = qd::src_format(swap ? SCALER_DESC.format : DATA_DESC.format, is_fp32_dest_acc_en);
+    constexpr DataFormat srcb = qd::src_format(swap ? DATA_DESC.format : SCALER_DESC.format, is_fp32_dest_acc_en);
     if constexpr (reduce_moves_dest_to_src<type, dim>()) {
         qd::math_alu_formats<is_fp32_dest_acc_en>(
             ckernel::math::dest_src_format<is_fp32_dest_acc_en>(srca),
@@ -108,8 +109,13 @@ __attribute__((noinline)) void llk_pack_reduce_mask_config(const std::uint32_t l
     static_assert(
         ckernel::experimental::llk_pack_format<OUT_DESC.format, DST_ACCUM_MODE>(),
         "reduce (Quasar 2.0): output Float16_b, or Float32 at a 32-bit Dest.");
+    namespace qd = ckernel::experimental::llk_detail;
+    qd::packer_mode = qd::PackerMode::Default;  // the mask config below rewrites every field a clear would write
     llk_pack_init<OUT_DESC, DST_ACCUM_MODE>(1 /*num_tiles*/, l1_base_out);
     _llk_pack_reduce_mask_config_<dim>(OUT_DESC.shape);
-    ckernel::experimental::llk_detail::packer_mode = ckernel::experimental::llk_detail::PackerMode::Reduce;
+    qd::packer_mode = qd::PackerMode::Reduce;
 }
+
+/** @brief Reduce pack teardown: restores the pass-through packer edge mask (PackerMode::Default). */
+inline void llk_pack_reduce_uninit() { ckernel::experimental::llk_detail::pack_mode_reset(); }
 #endif
