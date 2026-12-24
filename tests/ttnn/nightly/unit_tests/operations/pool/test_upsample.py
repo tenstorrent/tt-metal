@@ -61,11 +61,11 @@ def test_upsample_nearest_interleaved(
         mode="nearest",
     )
 
-    output_tensor = ttnn.upsample(input_tensor, scale_factor)
+    output_tensor = ttnn.upsample(input_tensor, scale_factor=scale_factor)
 
     if run_twice:
         ttnn.deallocate(output_tensor, True)
-        output_tensor = ttnn.upsample(input_tensor, scale_factor)
+        output_tensor = ttnn.upsample(input_tensor, scale_factor=scale_factor)
 
     output_tensor = ttnn.to_torch(output_tensor)
 
@@ -127,12 +127,14 @@ def test_bilinear_interleaved_memory(
         fp32_dest_acc_en=False,
     )
 
-    output_tensor = ttnn.upsample(input_tensor, scale_factor, mode=mode, compute_kernel_config=compute_kernel_config)
+    output_tensor = ttnn.upsample(
+        input_tensor, scale_factor=scale_factor, mode=mode, compute_kernel_config=compute_kernel_config
+    )
 
     if run_twice:
         ttnn.deallocate(output_tensor, True)
         output_tensor = ttnn.upsample(
-            input_tensor, scale_factor, mode=mode, compute_kernel_config=compute_kernel_config
+            input_tensor, scale_factor=scale_factor, mode=mode, compute_kernel_config=compute_kernel_config
         )
 
     output_tensor = ttnn.to_torch(output_tensor)

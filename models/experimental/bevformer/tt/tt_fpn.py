@@ -185,7 +185,7 @@ class TTFPN:
             laterals_reshaped = ttnn.reshape(
                 laterals[i], (level.batch_size, level.input_height, level.input_width, laterals[i].shape[-1])
             )
-            laterals_upsample = ttnn.upsample(laterals_reshaped, 2)
+            laterals_upsample = ttnn.upsample(laterals_reshaped, scale_factor=2)
             # The reference interpolates to the lower level's exact size; a 2x upsample
             # overshoots it by one row or column wherever that level's size is odd.
             laterals_sliced = laterals_upsample[:, : lower_level.input_height, : lower_level.input_width, :]

@@ -108,7 +108,7 @@ class SdxlConvTest(OpTestBase):
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
         )
         hidden_states = ttnn.to_memory_config(hidden_states, memory_config)
-        hidden_states = ttnn.upsample(hidden_states, (2, 2))
+        hidden_states = ttnn.upsample(hidden_states, scale_factor=(2, 2))
         [tt_output_tensor_on_device, [_, _], [self.inputs[0], self.inputs[1]]] = ttnn.conv2d(
             input_tensor=hidden_states,
             weight_tensor=self.inputs[0],

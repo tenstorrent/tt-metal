@@ -69,7 +69,9 @@ class TtTopDown:
         if p5.layout == ttnn.TILE_LAYOUT:
             p5 = ttnn.to_layout(p5, ttnn.ROW_MAJOR_LAYOUT)
         # First upsample stage
-        p5_upsampled = ttnn.upsample(p5, (self.bev_upsample_factor, self.bev_upsample_factor), mode="bilinear")
+        p5_upsampled = ttnn.upsample(
+            p5, scale_factor=(self.bev_upsample_factor, self.bev_upsample_factor), mode="bilinear"
+        )
         up_height = input_height * self.bev_upsample_factor
         up_width = input_width * self.bev_upsample_factor
         # Flatten for conv2d
@@ -102,7 +104,9 @@ class TtTopDown:
         if p4.layout == ttnn.TILE_LAYOUT:
             p4 = ttnn.to_layout(p4, ttnn.ROW_MAJOR_LAYOUT)
         # Second upsample stage
-        p4_upsampled = ttnn.upsample(p4, (self.bev_upsample_factor, self.bev_upsample_factor), mode="bilinear")
+        p4_upsampled = ttnn.upsample(
+            p4, scale_factor=(self.bev_upsample_factor, self.bev_upsample_factor), mode="bilinear"
+        )
         up_height2 = up_height * self.bev_upsample_factor
         up_width2 = up_width * self.bev_upsample_factor
         # Flatten for conv2d
@@ -134,7 +138,9 @@ class TtTopDown:
             p3 = ttnn.to_layout(p3, ttnn.ROW_MAJOR_LAYOUT)
 
         # Third upsample stage
-        p3_upsampled = ttnn.upsample(p3, (self.bev_upsample_factor, self.bev_upsample_factor), mode="bilinear")
+        p3_upsampled = ttnn.upsample(
+            p3, scale_factor=(self.bev_upsample_factor, self.bev_upsample_factor), mode="bilinear"
+        )
         up_height3 = up_height2 * self.bev_upsample_factor
         up_width3 = up_width2 * self.bev_upsample_factor
         # Flatten for conv2d

@@ -233,8 +233,8 @@ class TtnnFuseFeatures(nn.Module):
 
         # 5. bilinear upsample both back to feature resolution
         img_out = ttnn.reshape(img_x, (B, iv, ih, Ci))
-        img_up = ttnn.upsample(img_out, [Hi // iv, Wi // ih], mode="bilinear")  # (B,Hi,Wi,Ci)
-        lid_up = ttnn.upsample(lid_out, [Hl // lv, Wl // lh], mode="bilinear")  # (B,Hl,Wl,Cl)
+        img_up = ttnn.upsample(img_out, scale_factor=[Hi // iv, Wi // ih], mode="bilinear")  # (B,Hi,Wi,Ci)
+        lid_up = ttnn.upsample(lid_out, scale_factor=[Hl // lv, Wl // lh], mode="bilinear")  # (B,Hl,Wl,Cl)
 
         # 6. residual add (in NHWC); keep on device as (1,1,B*H*W,C) for the next stage
         img_res = ttnn.add(self._clean_tile(ttnn.reshape(img_rm, (B, Hi, Wi, Ci))), self._clean_tile(img_up))

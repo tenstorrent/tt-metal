@@ -357,7 +357,7 @@ class UNetUpblock:
         if not x.is_sharded():
             x = ttnn.interleaved_to_sharded(x, shardspec)
 
-        upsampled = ttnn.upsample(x, (2, 2))  # , memory_config=x.memory_config())
+        upsampled = ttnn.upsample(x, scale_factor=(2, 2))  # , memory_config=x.memory_config())
         ttnn.deallocate(x)
         return ttnn.reshape(
             upsampled,

@@ -71,7 +71,7 @@ def test_upsample(ttnn_mesh_device, reset_seeds, sites, channels, hw):
     x_nchw = U.torch_rand((n, c, h, w))
     x = U.nhwc_to_tt(x_nchw, mesh)
 
-    out = ttnn.upsample(x, _SCALE)  # default mode="nearest", matching the model.
+    out = ttnn.upsample(x, scale_factor=_SCALE)  # default mode="nearest", matching the model.
 
     ref = _torch_upsample_nearest(x_nchw)
     U.assert_pcc(ref, out, pcc=0.99, mesh_device=mesh)
@@ -122,7 +122,7 @@ def test_upsample_sharded(ttnn_mesh_device, reset_seeds, sites, channels, hw, nu
     assert x.is_sharded(), "expected a HEIGHT_SHARDED L1 upsample input"
 
     # Upsample in place through the shard config, exactly as the model does.
-    out = ttnn.upsample(x, _SCALE, memory_config=x.memory_config())
+    out = ttnn.upsample(x, scale_factor=_SCALE, memory_config=x.memory_config())
 
     ref = _torch_upsample_nearest(x_nchw)
     U.assert_pcc(ref, out, pcc=0.99, mesh_device=mesh)
