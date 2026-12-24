@@ -89,7 +89,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, tensor_shape, tensor_shape);
 
         // mul_reduce_scalar_init: unpack A and B, no broadcast/transpose.
-        _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
+        _llk_unpack_mul_reduce_scalar_init_(tensor_shape, tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -121,13 +121,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if (loop != 0 || base != 0)
                     {
-                        _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
+                        _llk_unpack_mul_reduce_scalar_init_(tensor_shape, tensor_shape);
                     }
                     const std::uint32_t count = (tile_cnt - base < BATCH_SIZE) ? (tile_cnt - base) : BATCH_SIZE;
                     for (std::uint32_t j = 0; j < count; ++j)
                     {
                         const std::uint32_t i = base + j;
-                        _llk_unpack_AB_<BroadcastType::NONE>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
+                        _llk_unpack_mul_reduce_scalar_tile_(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
                     }
                     _llk_unpack_mul_reduce_scalar_switch_to_reduce_();
                 }

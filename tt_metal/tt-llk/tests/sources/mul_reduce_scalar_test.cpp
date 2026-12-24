@@ -100,7 +100,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_reconfig_tile_shape_srcb_(0 /*tile_size*/, tensor_shape);
 
         // mul_reduce_scalar_init: unpack A and B, no broadcast/transpose.
-        _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
+        _llk_unpack_mul_reduce_scalar_init_(tensor_shape, tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -122,12 +122,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 if (loop != 0)
                 {
-                    _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
+                    _llk_unpack_mul_reduce_scalar_init_(tensor_shape, tensor_shape);
                 }
                 // Multiply phase: stream A[i] and B[i] into SrcA/SrcB for each tile.
                 for (std::uint32_t i = 0; i < tile_cnt; ++i)
                 {
-                    _llk_unpack_AB_<BroadcastType::NONE>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
+                    _llk_unpack_mul_reduce_scalar_tile_(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
                 }
 
                 // Switch to the reduce phase: reset counters and re-arm SrcA/SrcB DVALID so
