@@ -55,7 +55,7 @@ def test_window_rewind(mesh_device, slots, layer, expect_error):
     window(local, meta)
     with recorded_call(mesh, window, local, meta) as (trace, _):
         for n, (slot, start, end) in enumerate(
-            ((0, 0, 5120), (1, 0, 2536), (0, 5120, 10240), (1, 2464, 5750), (0, 5152, 5220), (1, 5696, 5702))
+            ((0, 0, 5120), (1, 0, 2536), (0, 5120, 10240), (1, 2471, 5750), (0, 5152, 5220), (1, 5696, 5702))
         ):
             slot %= slots
             valid_end = end // 64 * 64
