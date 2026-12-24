@@ -89,7 +89,7 @@ def test_dram_config_descriptor_program_hash():
     assert noc_0 != program_hash(ttnn.DataMovementConfigDescriptor(noc=ttnn.NOC.NOC_0))
 
 
-def test_merge_program_descriptors_dram_and_worker_cores():
+def test_merge_program_descriptors_dram_and_worker_cores(expect_error):
     """Logical DRAM core (0, 2) and worker core (0, 2) are different cores; two DRAM kernels on one core overlap."""
     core = ttnn.CoreCoord(0, 2)
     dram = _one_kernel_program(ttnn.DramConfigDescriptor(), core)
@@ -100,7 +100,8 @@ def test_merge_program_descriptors_dram_and_worker_cores():
     assert isinstance(merged.kernels[0].config, ttnn.DramConfigDescriptor)
     assert isinstance(merged.kernels[1].config, ttnn.DataMovementConfigDescriptor)
 
-    with pytest.raises(RuntimeError):
+    overlap_error = "Cannot merge ProgramDescriptors with overlapping kernel core ranges"
+    with expect_error(RuntimeError, overlap_error):
         ttnn.merge_program_descriptors([dram, _one_kernel_program(ttnn.DramConfigDescriptor(), core)])
-    with pytest.raises(RuntimeError):
+    with expect_error(RuntimeError, overlap_error):
         ttnn.merge_program_descriptors([worker, _one_kernel_program(ttnn.DataMovementConfigDescriptor(), core)])

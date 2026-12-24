@@ -448,12 +448,15 @@ TEST_F(DramKernelFixture, DramKernelDRISCReadFromTensixL1) {
 
 // The read of DramKernelDRISCReadFromTensixL1 with the program built from a ProgramDescriptor, the way ttnn.generic_op
 // builds one: a DramConfigDescriptor kernel on a logical DRAM core, with compile-time args and per-core runtime args.
-// Run it with TT_METAL_DRAM_KERNEL_SEATS unset, or with seat 0:0 in the list: the kernel runs on the first usable
-// endpoint of bank 0, and kernel creation refuses a core that is not a named seat.
 TEST_F(DramKernelFixture, DramKernelFromProgramDescriptor) {
     // Not the value the other tests leave at this DRISC L1 address.
     constexpr uint32_t kMagicValue = 0xC0FFEE11;
-    CoreCoord logical_core_drisc{0, first_usable_dram_endpoint(0)};
+    const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(mesh_device_->build_id());
+    const std::vector<CoreCoord> metal_dram_cores = soc_desc.get_metal_dram_cores(CoordSystem::LOGICAL);
+    if (metal_dram_cores.empty()) {
+        GTEST_SKIP() << "No DRISC-usable DRAM cores reserved for metal";
+    }
+    CoreCoord logical_core_drisc = metal_dram_cores.front();
     CoreCoord logical_core_tensix{0, 0};
     CoreCoord tensix_virtual = mesh_device_->virtual_core_from_logical_core(logical_core_tensix, CoreType::WORKER);
     CoreCoord drisc_virtual = mesh_device_->virtual_core_from_logical_core(logical_core_drisc, CoreType::DRAM);
