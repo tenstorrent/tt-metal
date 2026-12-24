@@ -87,8 +87,8 @@ struct Prepare {
             "Expected scalar bounds and a pair of per-chip offsets");
         TT_FATAL(g.chunk >= window && g.local && g.chunk % g.local == 0, "Invalid chunk or SP shard size");
         TT_FATAL(
-            g.base >= g.chunk && g.base % g.chunk == 0 && uint64_t{g.base} + 2ull * g.chunk <= UINT32_MAX,
-            "Expected a positive chunk-aligned base with room for two workspace chunks");
+            g.base % g.chunk == 0 && uint64_t{g.base} + 2ull * g.chunk <= UINT32_MAX,
+            "Expected a chunk-aligned base with room for two workspace chunks");
         TT_FATAL(g.rows && g.rows <= g.local && g.local % g.rows == 0, "Invalid query row count");
         return {
             TensorSpec(Shape({1, 1, g.rows, window}), m.offsets.tensor_spec().tensor_layout()),

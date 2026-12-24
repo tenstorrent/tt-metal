@@ -164,6 +164,7 @@ tt::tt_metal::ProgramDescriptor SparseKvPlanProgramFactory::create_descriptor(
         {"bitmap_words", layout.bitmap_words},
         {"bucket_cap", bucket_cap},
         {"range_blocks", range_blocks},
+        {"compact_offset", attrs.compact_offset},
         {"rank_page_words", rank_table_page_words(attrs.stripe_chunk)}};
     trisc.named_compile_time_args = geometry;
     kernel.named_compile_time_args = geometry;
