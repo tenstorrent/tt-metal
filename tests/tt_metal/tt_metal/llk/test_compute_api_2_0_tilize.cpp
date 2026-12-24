@@ -7,7 +7,8 @@
 // re-layout of the input; outputs start as a sentinel. Test names: tilize_b<block>_<dest>,
 // untilize_b<block>_f<full>_<dest>; _e<n>: every DFB entry holds n tiles (the operand's tile index scales the DFB entry
 // cursor). untilize_b4_f4_fp32in: Float32 L1 at a 32-bit Dest, copied with copy_direct_to_dest_block under one Dest
-// borrow, then pack_untilize_dest_block. untilize_src_*: Blackhole only, untilize straight from the in DFB with
+// borrow, then pack_untilize_dest_block. tilize_b4_fp32in: Blackhole only, Float32 L1 at a 32-bit Dest (tilize_block
+// unpacks it straight to Dest). untilize_src_*: Blackhole only, untilize straight from the in DFB with
 // pack_untilize_src_to_dest_block (unpack, copy and pack in one call). _rt<n>_off<k>: one pack_untilize_dest_block
 // packs n tile rows (block_rt_dim) from Dest tile 2 * k (both Dest offsets are k).
 
@@ -24,7 +25,8 @@ struct TilizeCase {
     std::uint32_t full;  // row width in tiles (tilize: == block)
     bool fp32;
     std::uint32_t entry = 1;  // tiles per DFB entry (divides block)
-    bool fp32_l1 = false;     // untilize only: Float32 in and out (needs fp32); copy_direct_to_dest under one borrow
+    bool fp32_l1 = false;     // Float32 in and out (needs fp32). Untilize: copy_direct_to_dest under one borrow.
+                              // Tilize: Blackhole only
     std::uint32_t rt = 1;     // untilize only: tile rows per pack_untilize_dest_block (divides ROWS)
     std::uint32_t off = 0;    // untilize only: tile_dst_ct_offset and tile_dst_rt_offset
     bool src = false;         // untilize only, Blackhole: pack_untilize_src_to_dest_block
@@ -138,6 +140,9 @@ std::vector<TilizeCase> bh_tilize_cases() {
     for (const auto& [block, full] : {std::pair{1u, 1u}, {4u, 4u}, {4u, 8u}}) {
         cases.push_back({.untilize = true, .block = block, .full = full, .fp32 = false, .src = true});
     }
+    // Float32 in and out at a 32-bit Dest: tilize_block's 32-bit branch (the input is unpacked straight to Dest).
+    // Blackhole only: the Quasar tilize takes Float16_b input.
+    cases.push_back({.untilize = false, .block = 4, .full = 4, .fp32 = true, .fp32_l1 = true});
     return cases;
 }
 
