@@ -24,6 +24,7 @@ Data Movement APIs
   noc_async_write_set_trid
   noc_async_write_one_packet_set_state
   noc_async_write_one_packet_with_state
+  noc_async_write_one_packet_with_trid
   noc_async_write_multicast_one_packet
   noc_async_write_one_packet_with_trid_with_state
   noc_async_write_page
