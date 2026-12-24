@@ -48,6 +48,7 @@ pub mod hardtanh;
 pub mod heaviside;
 pub mod hyperbolic;
 pub mod identity;
+pub mod inverse_hyperbolic;
 pub mod inverse_trigonometry;
 pub mod isinf_isnan;
 pub mod lgamma;
