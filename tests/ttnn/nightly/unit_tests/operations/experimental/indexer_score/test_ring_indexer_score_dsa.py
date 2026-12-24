@@ -43,6 +43,8 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
     ST_T,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    _full_mesh_inputs,
+    _check_paired_keys_trace_replay,
     close_mesh_ccl,
     gather_device_outputs,
     open_mesh_ccl,
@@ -96,22 +98,6 @@ def _fused_dev_inputs(submesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
     k_local = _shard_k(submesh, k_host, dtype=k_dtype)  # [B,1,sll,D] per chip (the all-gather INPUT)
     # Indexed mode gathers one selected input slot into slot 0; batch-1 scratch also covers the ordinary B=1 path.
     k_gathered = _persistent_buffer(submesh, torch.zeros_like(k_host[:1]), dtype=k_dtype)
-    return q_dev, w_dev, k_local, k_gathered
-
-
-def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
-    """Canonical flat row-major sequence shards plus a complete-mesh replicated gather scratch."""
-    shard = ttnn.ShardTensorToMesh(mesh, dim=2)
-    q_dev = ttnn.from_torch(q_g, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=shard)
-    w_dev = to_device(w_g, mesh, mesh_mapper=shard)
-    k_local = ttnn.from_torch(k_host, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=k_dtype, mesh_mapper=shard)
-    k_gathered = ttnn.from_torch(
-        torch.zeros_like(k_host[:1]),
-        device=mesh,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=k_dtype,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-    )
     return q_dev, w_dev, k_local, k_gathered
 
 
@@ -1943,89 +1929,6 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
             finally:
                 ttnn.release_trace(submesh, trace_id)
         _close_ring4_ccl(parent, submesh, stall_group)
-
-
-def _check_paired_keys_trace_replay(shape):
-    """A query sees only completed pairs across striped K, including after a shorter replay."""
-    from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
-
-    ranks = shape[0] * shape[1]
-    tokens = 160 * ranks
-    pairs = 256 * ranks
-    heads, dim = 8, 128
-    # One active query channel and gate make the exact score equal to the key's first channel.
-    # Distinct adjacent stripes expose a misplaced remote band even with the right causal mask.
-    ids = torch.arange(pairs)
-    values = (2 ** ((ids // 32 + ids % 11) % 6)).to(torch.bfloat16)
-    keys = torch.zeros(1, 1, pairs, dim, dtype=torch.bfloat16)
-    keys[0, 0, :, 0] = values
-    queries = torch.zeros(1, heads, tokens, dim, dtype=torch.bfloat16)
-    queries[..., 0] = 1
-    gates = torch.zeros(1, 1, tokens, heads, dtype=torch.bfloat16)
-    gates[..., 0] = 1
-
-    mesh, semaphores, subdevice, stall = open_mesh_ccl(shape, trace_region_size=32 << 20)
-    trace = None
-    try:
-        q, w, local, gathered = _full_mesh_inputs(mesh, queries, gates, _to_slab(keys, ranks, 32 * ranks))
-
-        def scalar(value):
-            return ttnn.from_torch(
-                torch.tensor([[[[value]]]]), dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
-            )
-
-        start = ttnn.to_device(scalar(0), mesh)
-        end = ttnn.to_device(scalar(127), mesh)
-        poison = ttnn.from_torch(
-            torch.full((1, 1, tokens, pairs // 32), -123.0, dtype=torch.bfloat16),
-            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2),
-        )
-        maxima = ttnn.to_device(poison, mesh)
-
-        def score():
-            return ttnn.experimental.ring_indexer_score_dsa(
-                q,
-                gathered,
-                w,
-                local,
-                semaphores,
-                cluster_axis=None,
-                topology=ttnn.Topology.Ring,
-                num_links=2,
-                ag_sub_device_id=subdevice,
-                key_compression_ratio=2,
-                block_cyclic_chunk_local=64,
-                chunk_start_idx_tensor=start,
-                valid_end_tensor=end,
-                program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=320),
-                block_max_output=maxima,
-            )
-
-        warm = score()
-        ttnn.synchronize_device(mesh, sub_device_ids=stall)
-        ttnn.deallocate(warm)
-        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-        result = score()
-        ttnn.end_trace_capture(mesh, trace)
-        concat = ttnn.ConcatMeshToTensor(mesh, dim=2)
-        for offset, stop in ((64, 64 + tokens), (0, 127)):
-            ttnn.copy_host_to_device_tensor(scalar(offset), start)
-            ttnn.copy_host_to_device_tensor(scalar(stop), end)
-            ttnn.copy_host_to_device_tensor(poison, maxima)
-            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-            committed = stop // 64 * 32
-            rows = min(tokens, stop - offset)
-            got = ttnn.to_torch(result, mesh_composer=concat)[0, 0, :rows, :committed]
-            visible = 2 * ids[:committed] + 1 <= offset + torch.arange(rows)[:, None]
-            assert_equal(~visible, torch.isneginf(got), name="future pairs")
-            expected = values[:committed].expand(rows, -1)
-            assert_equal(expected[visible], got[visible], name="visible pair scores", bitwise=True)
-            blocks = ttnn.to_torch(maxima, mesh_composer=concat)
-            assert (blocks[..., committed // 32 :] == -123).all(), "an incomplete or stale block was published"
-    finally:
-        if trace is not None:
-            ttnn.release_trace(mesh, trace)
-        close_mesh_ccl(mesh)
 
 
 def test_indexer_score_full_mesh_paired_keys_trace_replay():
