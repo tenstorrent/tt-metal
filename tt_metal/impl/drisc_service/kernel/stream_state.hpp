@@ -18,7 +18,7 @@ enum PipeSubState : uint8_t {
     PIPE_SUB_RESIZE = 1,
     PIPE_SUB_DRAIN = 2,
     PIPE_SUB_WAIT_SIG = 3,
-    PIPE_SUB_REFUSED = 4,  // malformed; stays in the cursor, sending nothing, until the client detaches
+    PIPE_SUB_REFUSED = 4,  // not runnable; stays in the cursor, sending nothing, until the client detaches
 };
 
 enum StreamMode : uint8_t {

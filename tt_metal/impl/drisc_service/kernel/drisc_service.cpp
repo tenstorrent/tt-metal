@@ -40,7 +40,11 @@ void load_command(uint32_t slot) {
     carve.off = 0;
     const abi::CommandKind kind = abi::command_kind(carve.cmd);
     if (kind == abi::CMD_STREAM) {
-        load_stream_desc(streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr));
+        if ((paced_mask >> slot & 1) != 0) {
+            refuse_stream(streams[slot], slot, abi::STREAM_REFUSED_PACED);
+        } else {
+            load_stream_desc(streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr));
+        }
         carve.state = CARVE_STREAM_NEXT;
     } else if (kind != abi::CMD_BATCH) {
         carve.state = CARVE_SINGLE;

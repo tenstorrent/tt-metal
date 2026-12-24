@@ -171,6 +171,8 @@ private:
     friend class Client;
     enum class Kernel { Stopped, Running, Hung };
     Kernel classify() const;
+    // Throws once detach() ran.
+    void check_attached() const;
     void join(const ll_api::ElfFile& image);
     void launch(const ll_api::ElfFile& image, uint32_t slot);
     void request_attach(uint32_t slot);

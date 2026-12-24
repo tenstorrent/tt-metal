@@ -630,6 +630,7 @@ abi::KernelCommand SeatClientImpl::prepare(const Copy& copy) const {
 std::optional<uint64_t> SeatClientImpl::issue(const Copy& copy) { return post(prepare(copy)); }
 
 std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) {
+    check_attached();
     TT_FATAL(
         !device_page_.has_value(),
         "drisc_service: chip {} DRISC {} slot {} was attached with a device control page; the device issues on it",
@@ -768,24 +769,23 @@ DeviceSeat SeatClient::device_seat() const { return impl_->device_seat(); }
 int32_t SeatClient::run_count() const { return impl_->run_count(); }
 bool SeatClient::detach() { return impl_->detach(); }
 
-int32_t SeatClientImpl::run_count() const {
+void SeatClientImpl::check_attached() const {
     TT_FATAL(
         !detached_.has_value(),
         "drisc_service: chip {} bank {} NoC{} seat is detached",
         seat_.chip,
         seat_.bank,
         seat_.noc);
+}
+
+int32_t SeatClientImpl::run_count() const {
+    check_attached();
     return static_cast<int32_t>(
         core_.read_l1_u32(abi::L1CommandBlockLayout::pacing_addr(slot_) + offsetof(abi::DevicePacing, run)));
 }
 
 DeviceSeat SeatClientImpl::device_seat() const {
-    TT_FATAL(
-        !detached_.has_value(),
-        "drisc_service: chip {} bank {} NoC{} seat is detached",
-        seat_.chip,
-        seat_.bank,
-        seat_.noc);
+    check_attached();
     const uint32_t pacing = abi::L1CommandBlockLayout::pacing_addr(slot_);
     return DeviceSeat{
         .drisc_x = static_cast<uint32_t>(seat_.translated.x),

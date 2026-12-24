@@ -125,6 +125,7 @@ enum StreamRefusal : uint32_t {
     STREAM_REFUSED_BLOCK_BYTES = 3,
     STREAM_REFUSED_BLOCK_COUNT = 4,  // total_blocks is above STREAM_MAX_BLOCKS
     STREAM_REFUSED_ROW_BYTES = 5,    // KRowMajor: row bytes are 0, unaligned, or do not divide block_bytes
+    STREAM_REFUSED_PACED = 6,        // the slot is device-paced, and a stream does not stop
 };
 inline constexpr uint32_t STREAM_REFUSED_SLOT_SHIFT = 8;
 inline constexpr uint32_t STREAM_MAX_BLOCKS = 0xFFFF;
@@ -266,7 +267,7 @@ static_assert(offsetof(ServiceHeader, mpfe_ports) == 39);
 static_assert(offsetof(ServiceHeader, mpfe_status) == 44);
 static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 
-// How Tensix cores pace the slot they drive. It takes copies and lists, not CMD_STREAM.
+// How Tensix cores pace the slot they drive. It takes copies and lists, and refuses a CMD_STREAM.
 //
 // The slot's commands run while `run` is positive. One issuer may write run as an absolute 1 or 0; issuers on several
 // cores add 1 to start and -1 to stop with NoC atomics, so a stop that overtakes its start still balances.
@@ -376,7 +377,7 @@ struct ControlPage {
     // A detaching client's writes are dropped; its commands still count. So do commands below DevicePacing::discard.
     alignas(NOC_ALIGNMENT) uint32_t done_count;
     uint32_t heartbeat;  // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
-    uint32_t holds_acked;    // DevicePacing::holds, once its writes have landed
+    uint32_t holds_acked;  // DevicePacing::holds, once its writes have landed
     // Bytes of the slot's copies landed, in issue order; wraps. A lower bound between publishes, exact once
     // holds_acked has reached holds.
     uint32_t retired_bytes;

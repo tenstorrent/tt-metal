@@ -446,7 +446,13 @@ public:
     };
 
     // `num_receivers` is what the config page says; at most 8 rings exist.
-    StreamPipe(Device& device, uint32_t noc, uint32_t num_receivers, uint32_t ring_bytes, uint8_t stream_opts = 0) :
+    StreamPipe(
+        Device& device,
+        uint32_t noc,
+        uint32_t num_receivers,
+        uint32_t ring_bytes,
+        uint8_t stream_opts = 0,
+        bool paced = false) :
         device_(device),
         core_(device.core(device.seats(dram_bank)[noc])),
         ring_bytes_(ring_bytes),
@@ -465,9 +471,12 @@ public:
                 if (seat_noc != noc) {
                     return std::nullopt;
                 }
-                return DeviceControlPage{page_addr, abi::noc_xy(tensix_[0].x, tensix_[0].y)};
+                return DeviceControlPage{page_addr, abi::noc_xy(tensix_[0].x, tensix_[0].y), paced};
             });
         seat_ = client_->seat(dram_bank, noc).device_seat();
+        if (paced) {
+            core_.write_l1_u32(seat_.run_addr, 1);
+        }
 
         std::vector<uint32_t> config(config_bytes / sizeof(uint32_t), 0);
         config[REMOTE_DFB_CFG_IS_SENDER] = 1;
@@ -1974,8 +1983,8 @@ TEST_F(DriscService, DetachMidStream) {
     expect_all_stopped({StreamPipe::dram_bank});
 }
 
-// The kernel refuses a malformed stream: it says why, sends nothing, keeps serving another client of the seat, and
-// frees the slot at detach.
+// The kernel refuses a malformed stream, or any on a paced slot: it says why, sends nothing, keeps serving another
+// client of the seat, and frees the slot at detach.
 TEST_F(DriscService, MalformedStreamIsRefused) {
     constexpr uint32_t ring_bytes = 16 * 1024;
     abi::StreamDesc good{};
@@ -2002,6 +2011,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
         abi::StreamDesc desc;
         abi::StreamRefusal reason;
         uint32_t ring = ring_bytes;
+        bool paced = false;
     };
     const std::vector<Case> cases = {
         {"no flags", 1, with([](abi::StreamDesc& d) { d.pipe_flags = 0; }), abi::STREAM_REFUSED_FLAGS},
@@ -2030,6 +2040,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
          abi::STREAM_REFUSED_BLOCK_COUNT},
         {"no row bytes", 1, krow(0), abi::STREAM_REFUSED_ROW_BYTES},
         {"rows do not fill the block", 1, krow(3072), abi::STREAM_REFUSED_ROW_BYTES},
+        {"paced slot", 1, good, abi::STREAM_REFUSED_PACED, ring_bytes, true},
         // Last: without the check this one hangs the kernel.
         {"empty block", 1, with([](abi::StreamDesc& d) { d.block_bytes = 0; }), abi::STREAM_REFUSED_BLOCK_BYTES},
     };
@@ -2039,7 +2050,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
             std::optional<Client> client;
             attach(client, {StreamPipe::dram_bank});
             Exerciser copies(device(), *client, 0, 0xBAD + noc);
-            StreamPipe pipe(device(), noc, c.receivers, c.ring);
+            StreamPipe pipe(device(), noc, c.receivers, c.ring, 0, c.paced);
             EXPECT_EQ(pipe.refused(), 0u);
             pipe.issue(c.desc);
             const uint32_t expected = (pipe.slot() << abi::STREAM_REFUSED_SLOT_SHIFT) | c.reason;

@@ -124,7 +124,7 @@ class SeatClientImpl;
 struct DeviceControlPage {
     uint64_t local_addr = 0;
     uint32_t noc_xy_addr = 0;
-    bool paced = false;  // DeviceSeat's run, holds and discard drive it
+    bool paced = false;  // DeviceSeat's run, holds and discard drive it, and it takes no stream
     // Free-tile seats only: write copies on NoC0.
     std::optional<uint32_t> noc0_write_vc = std::nullopt;
 };
@@ -144,6 +144,9 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // start and -1 to stop with NoC atomics. To stop, lower run and then raise holds, in that order: once holds_acked
 // reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
 // again. Other clients of the seat keep copying.
+//
+// With several issuers, the slot stops only once every start has its stop: an ack may wait for another core's stop. A
+// core that stops the slot for all of them raises holds and waits until holds_acked reaches the value it raised it to.
 //
 // Command i goes to command_queue_addr + (i % queue_capacity) * sizeof(DeviceCommand), and doorbell counts the commands
 // posted. A NoC write into L1 needs its source at the same offset within 16 B as its destination, and commands are 24 B
