@@ -4,6 +4,7 @@
 """Device characteristics of one Flash per-chip attention call over a window and striped history."""
 
 import statistics
+from pathlib import Path
 
 import pytest
 import torch
@@ -22,8 +23,8 @@ pytestmark = pytest.mark.use_module_device
 # spanned 364.7–377.0 us. P150b CI (11x10, 2026-12-24, job 159486151768)
 # spanned 340.39–344.07 us. Each calibrated board has its own two-sided band.
 MEASURED_MEDIAN_US = {
-    ttnn.cluster.ClusterType.BLACKHOLE_GALAXY: 374.0,
-    ttnn.cluster.ClusterType.P150: 342.392,
+    "galaxy-blackhole": 374.0,
+    "p150b": 342.392,
 }
 TIMING_MARGIN_FRACTION = 0.05
 
@@ -120,15 +121,34 @@ def report_flash_roofline(q_shape, host_ids, grid, median_us):
     )
 
 
+def _measured_median_us(sysfs=Path("/sys/class/tenstorrent")):
+    # KMD tt_card_type distinguishes P150 revisions. Require a homogeneous host
+    # so an unrelated card cannot supply the target for the device under test.
+    card_types = {path.read_text().strip() for path in sysfs.glob("*/tt_card_type")}
+    return MEASURED_MEDIAN_US.get(next(iter(card_types))) if len(card_types) == 1 else None
+
+
+@pytest.mark.requires_host_iommu
+def test_sparse_sdpa_performance_board_selection(tmp_path):
+    card = tmp_path / "tenstorrent!0"
+    card.mkdir()
+    for name, expected in (("p150a", None), ("p150b", 342.392), ("galaxy-blackhole", 374.0)):
+        (card / "tt_card_type").write_text(name)
+        assert _measured_median_us(tmp_path) == expected
+    other = tmp_path / "tenstorrent!1"
+    other.mkdir()
+    (other / "tt_card_type").write_text("p150a")
+    assert _measured_median_us(tmp_path) is None
+
+
 @run_for_blackhole()
 @pytest.mark.requires_host_iommu
 @skip_with_watcher("Watcher changes kernel time.")
 @skip_with_llk_assert("LLK instrumentation changes kernel time.")
 def test_sparse_sdpa_two_source_performance(device):
-    cluster_type = ttnn.cluster.get_cluster_type()
-    if cluster_type not in MEASURED_MEDIAN_US:
-        pytest.skip(f"No two-source sparse SDPA timing calibration for {cluster_type}")
-    expected_us = MEASURED_MEDIAN_US[cluster_type]
+    expected_us = _measured_median_us()
+    if expected_us is None:
+        pytest.skip("No two-source sparse SDPA timing calibration for this board")
     require_realtime_profiler("two-source sparse SDPA")
     step, q_shape, host_ids = flash_step(device)
     step()
