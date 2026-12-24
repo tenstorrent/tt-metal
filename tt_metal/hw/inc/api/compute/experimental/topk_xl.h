@@ -19,7 +19,7 @@
 #endif
 #include "api/compute/tile_move_copy.h"
 #ifdef TRISC_UNPACK
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
 #include "experimental/llk_unpack_A_topk_xl_copy_api.h"
 #endif
 #endif
@@ -29,6 +29,7 @@
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #ifdef ARCH_QUASAR
+#include "experimental/llk_math_topk_xl_copy_api.h"
 #include "llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
@@ -217,7 +218,7 @@ ALWI void topk_xl_init() {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused>()));
 }
 
-#ifdef ARCH_BLACKHOLE  // the topk_xl copy LLKs exist on Blackhole only
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
 /**
  * Initialize unpack/math state for topk_xl_copy_tile.
  */
@@ -227,7 +228,11 @@ ALWI void topk_xl_copy_tile_init(std::uint32_t cbid, std::uint32_t call_line = _
     // the TopK XL copy LLKs. This TTNN op enters through the standard compute
     // API, so it must also configure SRCA unpack/math state for the input CB.
     state_configure<Operand::SRCA>(cbid, call_line);
+#ifdef ARCH_QUASAR
+    UNPACK((llk_unpack_hw_configure(cbid)));
+#else
     UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
+#endif
     MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
     UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
     MATH((llk_math_topk_xl_copy_init(cbid)));
@@ -284,7 +289,9 @@ ALWI void topk_xl_copy_tile(
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
+#ifndef ARCH_QUASAR
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0));
+#endif
 }
 
 /**
@@ -295,7 +302,11 @@ ALWI void topk_xl_copy_tile(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_xl_copy_tile_init_unpack(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::SRCA>(cbid, call_line);
+#ifdef ARCH_QUASAR
+    UNPACK((llk_unpack_hw_configure(cbid)));
+#else
     UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
+#endif
     UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
 }
 
@@ -318,7 +329,9 @@ ALWI void topk_xl_copy_tile_unpack(
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, n1)));
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
     }
+#ifndef ARCH_QUASAR
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0));
+#endif
 }
 
 template <std::uint32_t K>
@@ -334,7 +347,7 @@ ALWI void topk_xl_copy_tile_math(
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
 }
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_QUASAR
 
 ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_dummy_valid())); }
 
@@ -423,8 +436,7 @@ ALWI void topk_xl_pack_supplied_indices(
  * them) and clobbers LREG0.
  *
  * On Quasar it reprograms the ALU format of the local sort and rebuild
- * transposes instead. Call it after any FPU init, not only
- * topk_xl_copy_tile_init, which Quasar does not have.
+ * transposes instead. Call it after topk_xl_copy_tile_init or any other FPU init.
  */
 template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {

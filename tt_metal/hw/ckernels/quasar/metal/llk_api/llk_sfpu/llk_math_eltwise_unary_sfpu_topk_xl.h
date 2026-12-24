@@ -66,7 +66,7 @@ inline __attribute__((always_inline)) void topk_xl_run(
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024 or 2048");
-    SFPU_UNARY_INIT(unused);
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_init_<K, fused>);
     topk_xl_configure_alu_for_transposes();
 }
 
@@ -181,11 +181,13 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t ds
 template <bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy() {
     topk_xl_configure_alu_for_transposes();
+    sfpu::_topk_xl_reinit_macros_<fused>();
 }
 
 /** @brief Unfused counterpart of @ref llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy. */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy() {
     topk_xl_configure_alu_for_transposes();
+    sfpu::_topk_xl_reinit_macros_<false>();
 }
 
 /**
