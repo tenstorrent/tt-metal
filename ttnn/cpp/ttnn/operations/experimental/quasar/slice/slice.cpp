@@ -22,36 +22,11 @@ namespace ttnn::operations::experimental::quasar {
 
 namespace detail {
 
-inline bool is_rm_bw_sharded(const tt::tt_metal::MemoryConfig& mc) {
-    const auto layout = mc.memory_layout();
-    return mc.is_sharded() && (layout == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED ||
-                               layout == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED);
-}
-
-// True ND sharding gives an RM page one shard row, so like B/W sharding a tensor row can span several pages.
+// True ND sharding gives a ROW_MAJOR page one shard row, so like block / width sharding a tensor row can span
+// several pages; the slice kernel moves whole rows, so slice() unshards such a tensor (see
+// slice_addresses_whole_pages).
 inline bool is_nd_sharded(const tt::tt_metal::MemoryConfig& mc) {
     return mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::ND_SHARDED && mc.nd_shard_spec().has_value();
-}
-
-// noc_async_*_sharded takes the number of pages an RM row spans from the buffer's distribution spec, whose
-// ranks the allocator squeezes. When squeezing folds the row's pages together with other dims (e.g. shard
-// [1, 1, 1, 8] on a 64-wide tensor collapses to rank one), the helper sees the wrong count and strides rows
-// by the wrong number of pages.
-inline bool has_squeezed_rm_row_pages(const tt::tt_metal::TensorSpec& spec) {
-    const auto& mc = spec.memory_config();
-    if (spec.layout() != Layout::ROW_MAJOR || !is_nd_sharded(mc) || spec.padded_shape().rank() < 2 ||
-        spec.logical_shape().volume() == 0) {
-        return false;
-    }
-    const auto distribution = spec.compute_buffer_sharding_args().buffer_distribution_spec();
-    if (!distribution.has_value()) {
-        return false;
-    }
-    const auto& tensor_pages = distribution->tensor_shape_in_pages();
-    const auto& shard_pages = distribution->shard_shape_in_pages();
-    const uint32_t seen_pages_per_row = tensor_pages.rank() > 1 ? tt::div_up(tensor_pages[-1], shard_pages[-1]) : 1;
-    const uint32_t pages_per_row = tt::div_up(spec.padded_shape()[-1], mc.nd_shard_spec()->shard_shape[-1]);
-    return seen_pages_per_row != pages_per_row;
 }
 
 // The composite fallback converts its result into the requested ND config without running the device op, so
@@ -101,129 +76,6 @@ inline tt::tt_metal::MemoryConfig rescale_inherited_nd_config(
     tt::tt_metal::experimental::range_lockstep_allocation::set_range_lockstep_allocation(
         rescaled, tt::tt_metal::experimental::range_lockstep_allocation::is_range_lockstep_allocation(mc));
     return rescaled;
-}
-
-// RM constraint, not TILE: `noc_async_*_sharded` derives pages_per_row from the padded shape,
-// so non-tile-multiple H/W overshoots.
-inline bool has_nontile_hw(const ttnn::Tensor& input) {
-    const auto& s = input.logical_shape();
-    if (s.rank() < 2) {
-        return false;
-    }
-    return s[-1] % tt::constants::TILE_WIDTH != 0 || s[-2] % tt::constants::TILE_HEIGHT != 0;
-}
-
-// For B/W-sharded buffers the NOC helper splits by W only; irregular H alone is fine natively.
-inline bool has_nontile_w(const ttnn::Tensor& input) {
-    const auto& s = input.logical_shape();
-    return s.rank() >= 1 && s[-1] % tt::constants::TILE_WIDTH != 0;
-}
-
-// has_subaligned_shard_row covers only legacy B/W specs; a true ND spec's shard row is its last dim.
-inline bool has_subaligned_shard_row(
-    const tt::tt_metal::distributed::MeshDevice& device, const tt::tt_metal::MemoryConfig& mc, uint32_t element_size) {
-    if (ttnn::operations::data_movement::has_subaligned_shard_row(device, mc, element_size)) {
-        return true;
-    }
-    if (!is_nd_sharded(mc)) {
-        return false;
-    }
-    const uint32_t alignment = tt::tt_metal::experimental::get_device_properties(device).alignment(mc.buffer_type());
-    return (mc.nd_shard_spec()->shard_shape[-1] * element_size) % alignment != 0;
-}
-
-// False for a host or deallocated tensor, which has no device to read the alignment from: it never reaches a
-// device program, and the operation's validation rejects it.
-inline bool has_subaligned_shard_row(
-    const ttnn::Tensor& tensor, const tt::tt_metal::MemoryConfig& mc, uint32_t element_size) {
-    const auto* device = tensor.device();
-    return device != nullptr && has_subaligned_shard_row(*device, mc, element_size);
-}
-
-// Geometry of a TILE tensor once rm_only untilizes it into `staging_mc`: the dtype loses its block-float
-// form, and the page becomes one shard row.
-inline tt::tt_metal::TensorSpec rm_staging_spec(
-    const ttnn::Tensor& tile_input, const tt::tt_metal::MemoryConfig& staging_mc) {
-    return tt::tt_metal::TensorSpec(
-        tile_input.logical_shape(),
-        tt::tt_metal::TensorLayout(
-            ttnn::operations::data_movement::untilize_output_dtype(tile_input.dtype()),
-            PageConfig(Layout::ROW_MAJOR),
-            staging_mc));
-}
-
-// Route RM sharded input through composite when native isn't safe: nontile-aligned B/W, B/W or ND with
-// a sub-aligned shard row or non-zero width-begin, ND whose row pages are squeezed away, or
-// nontile-aligned HEIGHT/ND outside the sharded fast path.
-// A TILE input that rm_only untilizes into `staging_mc` (staged_rm) is read as ROW_MAJOR, so the ND checks
-// apply to that staging tensor rather than to the TILE one.
-inline bool needs_rm_composite_input(
-    const ttnn::Tensor& input,
-    const tt::tt_metal::MemoryConfig& output_mc,
-    bool no_step,
-    bool width_begin_nonzero,
-    bool staged_rm,
-    const tt::tt_metal::MemoryConfig& staging_mc) {
-    if (staged_rm && input.layout() == Layout::TILE) {
-        if (!is_nd_sharded(staging_mc)) {
-            return false;
-        }
-        const auto spec = rm_staging_spec(input, staging_mc);
-        const uint32_t element_size = spec.data_type() == input.dtype() ? input.element_size() : 2;
-        return width_begin_nonzero || has_subaligned_shard_row(input, staging_mc, element_size) ||
-               has_squeezed_rm_row_pages(spec);
-    }
-    if (input.layout() != Layout::ROW_MAJOR || !input.is_sharded()) {
-        return false;
-    }
-    if (is_rm_bw_sharded(input.memory_config())) {
-        // Only W misalignment breaks the per-shard page split; irregular H is fine.
-        return has_nontile_w(input) || width_begin_nonzero ||
-               has_subaligned_shard_row(input, input.memory_config(), input.element_size());
-    }
-    // SliceRmProgramFactory applies the width-begin to the buffer base, which only lands inside the row
-    // when the row is a single page.
-    if (is_nd_sharded(input.memory_config()) &&
-        (width_begin_nonzero || has_subaligned_shard_row(input, input.memory_config(), input.element_size()) ||
-         has_squeezed_rm_row_pages(input.tensor_spec()))) {
-        return true;
-    }
-    // Require a spec: no-spec HEIGHT output triggers needs_sharded_output_reshard → composite anyway.
-    const bool stays_on_sharded_fast_path =
-        output_mc.is_sharded() && output_mc.shard_spec().has_value() &&
-        output_mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED && no_step;
-    return has_nontile_hw(input) && !stays_on_sharded_fast_path;
-}
-
-// Compose RM B/W- or ND-sharded output on nontile-aligned W, a sub-aligned shard row, or ND row pages
-// squeezed away (irregular H is fine natively). Callers must pass the post-rescale config, since the
-// implicit-inheritance rescale can turn an aligned inherited shard row into a sub-aligned one.
-inline bool needs_rm_composite_output(
-    const ttnn::Tensor& input,
-    const tt::tt_metal::MemoryConfig& output_mc,
-    const ttnn::Shape& output_shape,
-    bool staged_rm) {
-    // The staged output is ROW_MAJOR but the TILE input is not, so only the ND checks below apply to it.
-    const bool tile_staged = staged_rm && input.layout() == Layout::TILE;
-    if ((input.layout() != Layout::ROW_MAJOR && !tile_staged) ||
-        !(is_rm_bw_sharded(output_mc) || is_nd_sharded(output_mc)) || (tile_staged && !is_nd_sharded(output_mc))) {
-        return false;
-    }
-    const uint32_t element_size = tile_staged && input.dtype() == DataType::BFLOAT8_B ? 2 : input.element_size();
-    if ((!tile_staged && has_nontile_w(input)) || has_subaligned_shard_row(input, output_mc, element_size)) {
-        return true;
-    }
-    // A shard wider than what is left of the row pads the output row past the input's, and the kernels
-    // copy whole padded rows, so the last read would run past the input row.
-    if (is_nd_sharded(output_mc) && output_shape[-1] % output_mc.nd_shard_spec()->shard_shape[-1] != 0) {
-        return true;
-    }
-    return is_nd_sharded(output_mc) && has_squeezed_rm_row_pages(tt::tt_metal::TensorSpec(
-                                           output_shape,
-                                           tt::tt_metal::TensorLayout(
-                                               ttnn::operations::data_movement::untilize_output_dtype(input.dtype()),
-                                               PageConfig(Layout::ROW_MAJOR),
-                                               output_mc)));
 }
 
 // Sharded-no-spec output that can't seed from the input (not sharded, or layout differs);
@@ -311,22 +163,33 @@ ttnn::Tensor slice(
         return resolved_mc;
     };
 
+    // True when `tensor` occupies the caller's preallocated memory. A view of a device tensor
+    // (ttnn::experimental::view) is a new buffer object over the same allocation, so compare the allocation.
+    auto aliases_preallocated = [&](const ttnn::Tensor& tensor) {
+        if (!optional_output_tensor.has_value() || tensor.storage_type() != StorageType::DEVICE) {
+            return false;
+        }
+        const auto& dst = optional_output_tensor.value();
+        return tensor.device() == dst.device() &&
+               tensor.memory_config().buffer_type() == dst.memory_config().buffer_type() &&
+               tensor.mesh_buffer().address() == dst.mesh_buffer().address();
+    };
     // True when the next to_memory_config can land directly in the preallocated buffer: layouts
     // must match (prim::copy validates equality) and source must not alias the preallocated. A dtype
     // mismatch is left to finalize_into_preallocated to reject.
     auto can_land_in_preallocated = [&](const ttnn::Tensor& source) {
         return optional_output_tensor.has_value() && source.storage_type() == StorageType::DEVICE &&
                source.layout() == optional_output_tensor->layout() &&
-               source.dtype() == optional_output_tensor->dtype() && source.buffer() != optional_output_tensor->buffer();
+               source.dtype() == optional_output_tensor->dtype() && !aliases_preallocated(source);
     };
-    // Safety net for paths that bypass the device op (composite / no-op / rm_only layout fixup):
-    // short-circuits by buffer identity, falls back to ttnn::copy when result != preallocated.
+    // Safety net for paths that bypass the device op (composite / rm_only layout fixup): short-circuits
+    // when the result already sits in the preallocated memory, copies into it otherwise.
     auto finalize_into_preallocated = [&](const ttnn::Tensor& result) -> ttnn::Tensor {
         if (!optional_output_tensor.has_value() || result.storage_type() != StorageType::DEVICE) {
             return result;
         }
         const auto& dst = optional_output_tensor.value();
-        if (result.buffer() == dst.buffer()) {
+        if (aliases_preallocated(result)) {
             return result;
         }
         // ttnn::copy converts silently, so only accept the result's dtype, or the input's: the rm_only
@@ -337,6 +200,29 @@ ttnn::Tensor slice(
             result.dtype(),
             input_tensor.dtype(),
             dst.dtype());
+        // Same dtype, layout and pages: the copy is a full-range slice, which the slice kernel does itself.
+        const bool same_pages = dst.dtype() == result.dtype() && dst.layout() == result.layout() &&
+                                dst.padded_shape() == result.padded_shape() &&
+                                dst.logical_shape() == result.logical_shape() &&
+                                (result.layout() == Layout::TILE || result.padded_shape() == result.logical_shape()) &&
+                                ttnn::prim::qsr::slice_addresses_whole_pages(result.layout(), result.memory_config()) &&
+                                ttnn::prim::qsr::slice_addresses_whole_pages(dst.layout(), dst.memory_config());
+        if (same_pages) {
+            const auto rank = result.padded_shape().rank();
+            return ttnn::prim::qsr::slice(
+                result,
+                ttnn::Shape(ttsl::SmallVector<uint32_t>(rank, 0)),
+                result.padded_shape(),
+                ttnn::Shape(ttsl::SmallVector<uint32_t>(rank, 1)),
+                dst.memory_config(),
+                /*use_tensor_args*/ false,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                std::nullopt,
+                sub_core_grids,
+                dst);
+        }
         return ttnn::copy(result, dst);
     };
 
@@ -352,17 +238,12 @@ ttnn::Tensor slice(
         return tensor;
     });
 
-    // No-op check
-    if (no_step && starts_zero && ends_max) {
-        // The no-op converts the input into the requested config without the device op, so check it here.
-        if (input_tensor.storage_type() == StorageType::DEVICE) {
-            detail::validate_contiguous_nd_output(
-                resolve_mc(input_tensor),
-                input_shape,
-                input_tensor.dtype(),
-                input_tensor.tensor_spec().tensor_layout().get_page_config());
-        }
-        return finalize_into_preallocated(ret_adjustment(input_tensor));
+    // No-op check: a full-range slice that keeps the memory config returns the input. One that changes the
+    // memory config, or lands in a preallocated tensor, is a copy and takes the slice path below.
+    if (no_step && starts_zero && ends_max &&
+        (input_tensor.storage_type() != StorageType::DEVICE ||
+         (!optional_output_tensor.has_value() && memory_config == input_tensor.memory_config()))) {
+        return input_tensor;
     }
 
     // Create modified vectors with wrapped indices and adjust them to match the tensor's rank
@@ -397,17 +278,27 @@ ttnn::Tensor slice(
     bool one_dimensional = input_rank == 1;
     bool handled_tile_alignment = one_dimensional ? true : check_handled_tile_alignment();
 
-    // Use the RM path when input isn't TILE, or TILE input has strided/1D/non-tile-aligned begins
-    // (ends are padded downstream, so only begin alignment matters).
-    rm_only = (input_tensor.layout() != Layout::TILE) || (!no_step || one_dimensional || !handled_tile_alignment);
+    // Whole tiles move when a TILE input has tile-aligned begins and unstrided last two dims (ends are
+    // padded downstream, so only begin alignment matters).
+    // Whole tiles move on the TILE path, so only the last two dims must be unstrided; steps in the dims
+    // above them just pick tiles.
+    const bool last_two_dims_unstrided = one_dimensional || (static_cast<uint32_t>(step[input_rank - 1]) == 1 &&
+                                                             static_cast<uint32_t>(step[input_rank - 2]) == 1);
+    // A TILE slice that cannot move whole tiles is assembled element by element on the device when the
+    // dtype has addressable elements; block formats (and 1D tensors) take the ROW_MAJOR route.
+    const bool whole_tiles = last_two_dims_unstrided && !one_dimensional && handled_tile_alignment;
+    const bool tile_gather = input_tensor.layout() == Layout::TILE && !whole_tiles && !one_dimensional &&
+                             ttnn::prim::qsr::slice_tile_gather_supports(input_tensor.dtype());
+    rm_only = (input_tensor.layout() != Layout::TILE) || (!whole_tiles && !tile_gather);
 
     // MX tiles (shared scale per 32-element block, face order) can only be copied whole: the RM staging
     // path would untilize them (no MX row-major layout) and a strided / sub-tile-offset slice moves pieces
     // of a tile. Only tile-aligned begins with unit steps (whole-tile copies) are MX-correct.
     TT_FATAL(
         !(rm_only && tt::tt_metal::is_mx(input_tensor.dtype())),
-        "Quasar slice on MX tensors ({}) supports only TILE layout with tile-aligned begins, unit steps and rank "
-        ">= 2: strided, 1D and sub-tile slices need a row-major staging that MX tiles do not have.",
+        "Quasar slice on MX tensors ({}) supports only TILE layout with tile-aligned begins, unit steps in the last "
+        "two dims and rank >= 2: slices strided inside a tile, 1D and sub-tile slices need a row-major staging "
+        "that MX tiles do not have.",
         input_tensor.dtype());
 
     // Implicit inheritance from a sharded input: rescale the shard spec to the sliced shape so the
@@ -517,17 +408,18 @@ ttnn::Tensor slice(
     }
 
     // Composite hop: unshard to L1 interleaved if needed, slice, then convert to the requested mc.
-    // Must stay below the rescale: needs_rm_composite_output and resolve_mc need the rescaled spec,
-    // which can be sub-aligned even when the inherited one isn't.
-    const bool width_begin_nonzero = !begins.empty() && begins.back() != 0;
-    const bool rm_in_bad = detail::needs_rm_composite_input(
-        input_tensor, output_memory_config, no_step, width_begin_nonzero, rm_only, memory_config);
+    // The slice kernel moves whole pages, and a ROW_MAJOR block / width / ND sharded tensor splits a row over
+    // pages, so such an input is unsharded first and such an output is sharded from an interleaved
+    // result. The layout that matters is the one the device op will see (ROW_MAJOR on the rm_only path).
+    // Must stay below the rescale: the output check and resolve_mc need the rescaled spec.
+    const auto device_layout = rm_only ? Layout::ROW_MAJOR : input_layout;
+    const bool rm_in_bad = input_tensor.storage_type() == StorageType::DEVICE &&
+                           !ttnn::prim::qsr::slice_addresses_whole_pages(device_layout, input_tensor.memory_config());
+    const bool rm_out_bad = !ttnn::prim::qsr::slice_addresses_whole_pages(device_layout, output_memory_config);
     ttsl::SmallVector<uint32_t> sliced_dims(input_rank);
     for (size_t i = 0; i < input_rank; i++) {
         sliced_dims[i] = output_dim_i(i, modified_ends);
     }
-    const bool rm_out_bad =
-        detail::needs_rm_composite_output(input_tensor, output_memory_config, ttnn::Shape(sliced_dims), rm_only);
     const bool out_no_spec = detail::needs_sharded_output_reshard(input_tensor, output_memory_config);
     if (rm_in_bad || rm_out_bad || out_no_spec) {
         detail::validate_contiguous_nd_output(
@@ -561,7 +453,9 @@ ttnn::Tensor slice(
     }
 
     ttsl::SmallVector<uint32_t> padded_ends = modified_ends;
-    if (input.layout() == Layout::TILE) {
+    // The whole-tile path slices up to the next tile boundary and views the result back down; the element
+    // gather produces the exact extent (and zero padding) itself.
+    if (input.layout() == Layout::TILE && !tile_gather) {
         padded_ends[input_rank - 2] = std::max(tt::round_up(padded_ends[input_rank - 2], tile_shape[0]), tile_shape[0]);
         padded_ends[input_rank - 1] = std::max(tt::round_up(padded_ends[input_rank - 1], tile_shape[1]), tile_shape[1]);
     }
@@ -584,6 +478,10 @@ ttnn::Tensor slice(
         }
         actual_shape_vec.push_back(val);
         final_padded_shape_vec.push_back(std::max(output_dim_i(i, padded_ends), static_cast<uint32_t>(1)));
+    }
+    if (tile_gather) {
+        final_padded_shape_vec[input_rank - 2] = tt::round_up(actual_shape_vec[input_rank - 2], tile_shape[0]);
+        final_padded_shape_vec[input_rank - 1] = tt::round_up(actual_shape_vec[input_rank - 1], tile_shape[1]);
     }
     ttnn::Shape actual_shape(actual_shape_vec);
     ttnn::Shape final_padded_shape(final_padded_shape_vec);
@@ -620,7 +518,9 @@ ttnn::Tensor slice(
         std::nullopt,
         sub_core_grids,
         prim_output);
-    res = ttnn::experimental::view(res, actual_shape, final_padded_shape);
+    if (!tile_gather) {
+        res = ttnn::experimental::view(res, actual_shape, final_padded_shape);
+    }
 
     auto dim_needs_fill = [&input_shape, &actual_shape, &final_padded_shape](int i) {
         return ((actual_shape[i] != final_padded_shape[i]) && (input_shape[i] != actual_shape[i]));

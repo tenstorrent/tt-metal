@@ -2886,6 +2886,13 @@ def test_slice_rm_width_sharded_subaligned_input_into_preallocated(device):
     assert_equal(x[:, :, 16:48, :], ttnn.to_torch(out))
 
 
+# ttnn.experimental.quasar.slice runs one Quasar-native data-movement kernel (six threads per cluster), so its
+# device cases run on Quasar only.
+def _skip_unless_quasar(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("ttnn.experimental.quasar.slice runs Quasar-native kernels")
+
+
 # Quasar slice of an RM ND-sharded input read and wrote rows by the wrong page size, and an inherited
 # output config overwrote other L1 tensors. Shard [1, 1, 1, 8] and an 8-row slice squeeze the buffer distribution to
 # rank one, which hides how many pages a row spans; the nonzero width-begin takes the composite path.
@@ -2897,6 +2904,7 @@ def test_slice_rm_width_sharded_subaligned_input_into_preallocated(device):
 )
 @pytest.mark.parametrize("output_memory_config", [None, ttnn.DRAM_MEMORY_CONFIG], ids=["inherited", "dram"])
 def test_quasar_slice_nd_sharded_rm(device, shard_shape, begins, ends, output_memory_config):
+    _skip_unless_quasar(device)
     torch_input = ((torch.arange(64 * 64) % 29 + 1) / 8).reshape(1, 1, 64, 64).bfloat16()
     torch_live = (torch.arange(32 * 64) % 13).reshape(1, 1, 32, 64).bfloat16()
     input_memory_config = contiguous_1d_shards(shard_shape, grid_end=(7, 1))
@@ -2922,6 +2930,7 @@ def test_quasar_slice_nd_sharded_rm(device, shard_shape, begins, ends, output_me
 
 
 def test_quasar_slice_nd_sharded_rank1_inherited(device):
+    _skip_unless_quasar(device)
     torch_input = torch.arange(256).bfloat16()
     tt_input = ttnn.from_torch(
         torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=contiguous_1d_shards([64], num_cores=4)
@@ -2934,6 +2943,7 @@ def test_quasar_slice_nd_sharded_rank1_inherited(device):
 
 
 def test_quasar_slice_nd_sharded_tensor_args_inherited(device):
+    _skip_unless_quasar(device)
     torch.manual_seed(0)
     torch_input = torch.rand((1, 1, 256, 64), dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(
@@ -2962,6 +2972,7 @@ def test_quasar_slice_nd_sharded_tensor_args_inherited(device):
     ids=["unaligned_begin_64", "unaligned_begin_128", "step_4"],
 )
 def test_quasar_slice_nd_sharded_tile_through_rm_staging(device, dtype, begins, ends, step):
+    _skip_unless_quasar(device)
     if dtype == ttnn.bfloat8_b and step != [1, 1, 1, 1]:
         pytest.skip("Strided slice is not supported for BFLOAT8_B")
     # A TILE input sliced via ROW_MAJOR staging must come back with tile-compatible shards, and the staging
@@ -2985,6 +2996,7 @@ def test_quasar_slice_nd_sharded_tile_through_rm_staging(device, dtype, begins, 
 
 
 def test_quasar_slice_nd_sharded_width_padded_output(device):
+    _skip_unless_quasar(device)
     # Output shards [1, 1, 8, 24] pad the 64-wide output row to 72, past the 64-wide input row.
     torch_input = ((torch.arange(64 * 64) % 29 + 1) / 8).reshape(1, 1, 64, 64).bfloat16()
     tt_input = ttnn.from_torch(
@@ -3011,6 +3023,7 @@ def test_quasar_slice_nd_sharded_width_padded_output(device):
     ids=["short_rows", "width_begin_32", "width_begin_16_unaligned_rows"],
 )
 def test_quasar_slice_nd_sharded_tile_width_sharded_staging(device, dtype, begins, ends):
+    _skip_unless_quasar(device)
     # Shards [1, 1, 64, 32] are two pages wide per row once untilized; slicing rows or width through ROW_MAJOR
     # staging must not stride output rows by the wrong number of pages.
     torch.manual_seed(0)
@@ -3035,6 +3048,7 @@ def test_quasar_slice_nd_sharded_tile_width_sharded_staging(device, dtype, begin
     ids=["width_reducing_unaligned_rows", "width_begin_8", "width_reducing"],
 )
 def test_quasar_slice_nd_sharded_tile_width_offset_and_reduction(device, begins, ends):
+    _skip_unless_quasar(device)
     # TILE input with [1, 1, 32, 32] ND shards, staged through ROW_MAJOR: a nonzero width-begin must not
     # misaddress ND pages, and a narrowed width must not leave sub-aligned output shards.
     torch.manual_seed(0)
@@ -3052,6 +3066,7 @@ def test_quasar_slice_nd_sharded_tile_width_offset_and_reduction(device, begins,
 
 
 def test_quasar_slice_nd_sharded_composite_rejects_non_divisible_contiguous_output(device, expect_error):
+    _skip_unless_quasar(device)
     # Output shards [1, 1, 8, 24] pad the 64-wide row to 3 shards per row, so [1, 1, 32, 64] splits into 12
     # shards, which 8 CONTIGUOUS_1D cores can't hold. The width padding routes this through the composite path,
     # which must still reject it.
@@ -3073,6 +3088,7 @@ def test_quasar_slice_nd_sharded_composite_rejects_non_divisible_contiguous_outp
 
 
 def test_quasar_slice_nd_sharded_full_range_rejects_non_divisible_contiguous_output(device, expect_error):
+    _skip_unless_quasar(device)
     # A full-range slice is a no-op that only converts the input into the requested config. Shards [1, 1, 8, 24]
     # split the [1, 1, 32, 64] result into 12 shards, which 8 CONTIGUOUS_1D cores can't hold.
     tt_input = ttnn.from_torch(
@@ -3089,6 +3105,7 @@ def test_quasar_slice_nd_sharded_full_range_rejects_non_divisible_contiguous_out
 
 
 def test_quasar_slice_nd_sharded_full_range_small_tile(device):
+    _skip_unless_quasar(device)
     # The ND output validation must use the input's own 16x32 tile, not the default 32x32 one.
     torch.manual_seed(0)
     torch_input = torch.rand((1, 1, 64, 32), dtype=torch.bfloat16)
