@@ -1,2 +1,12 @@
 chip_map_8x4.json: synthetic. Mesh -> tray/asic layout of one measured galaxy (tray 1 at mesh rows 0-3 cols 0-1,
 trays 2/3 swap per galaxy); bdf from the tray bus nibble, dev = bdf rank, asic_id made up.
+
+logs/*.txt
+  NOT real: no run of test_fdc_model_layers.py exists yet. Built from the FDC line contract in verdict.py around
+  pytest's -vvs -rA frame and loguru's line format. dispatch_timeout.txt uses metal_context.cpp
+  on_dispatch_timeout_detected()'s "Timeout detected" / "Executing command:" lines; runner_timeout.txt ends with the
+  line tests/didt/runner/steps.py sh() appends on its wall timeout. Replace each with a cut of a real log once
+  milestone 5 has one.
+
+HANG triage CSV
+  test_runner.py reads tests/didt/runner/testdata/crash_triage_hang.csv in place (device 27 = T3:N4 hung).

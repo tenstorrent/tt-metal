@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 UBB_ROWS, UBB_COLS = 4, 2  # one UBB tray = a 4x2 block of the 8x4 mesh
 PATTERNS = ("average", "hot-chip", "hot-ubb")
+TRAYS = range(1, 5)
+ASICS = range(1, 9)
 
 
 class LoadPlanError(ValueError):
@@ -158,16 +160,9 @@ def _from_chip_map(chip_map, stage: Stage, match, what: str) -> list[tuple[int, 
     return hits
 
 
-def resolve_hot(
-    pattern: str,
-    stage: Stage,
-    hot_chip=None,
-    hot_ubb=None,
-    hot_asic=None,
-    hot_tray=None,
-    chip_map=None,
-) -> tuple[str | None, list[tuple[int, int]]]:
-    """(hot_from, hot mesh coords) for a pattern; (None, []) for average. Every bad combination raises."""
+def check_target(pattern: str, stage: Stage, hot_chip=None, hot_ubb=None, hot_asic=None, hot_tray=None) -> str | None:
+    """hot_from of a valid pattern and target: None (average), "mesh" or "physical". Every bad combination raises.
+    Whether a physical target is on the stage's chips needs a chip map: resolve_hot checks that."""
     if pattern not in PATTERNS:
         raise LoadPlanError(f"unknown load pattern {pattern!r}; one of {', '.join(PATTERNS)}")
     given = {
@@ -181,16 +176,42 @@ def resolve_hot(
     if len(given) > 1:
         raise LoadPlanError(f"give one hot target, not {' and '.join(sorted(given))}")
     if pattern == "average":
-        return None, []
+        return None
     if not given:
         raise LoadPlanError(f"--load {pattern} needs a hot target")
     if hot_chip is not None:
-        return "mesh", [_mesh_in_stage(tuple(hot_chip), stage)]
+        _mesh_in_stage(tuple(hot_chip), stage)
+        return "mesh"
     if hot_ubb is not None:
         if not stage.whole_ubbs:
             raise LoadPlanError(f"--hot-ubb: stage {stage.name} holds no whole UBB; use --hot-tray")
         if not 0 <= hot_ubb < ubb_count(stage):
             raise LoadPlanError(f"--hot-ubb {hot_ubb} is out of range 0-{ubb_count(stage) - 1} for {stage.name}")
+        return "mesh"
+    tray = hot_asic[0] if hot_asic is not None else hot_tray
+    if tray not in TRAYS:
+        raise LoadPlanError(f"tray {tray} is out of range {TRAYS[0]}-{TRAYS[-1]}")
+    if hot_asic is not None and hot_asic[1] not in ASICS:
+        raise LoadPlanError(f"asic {hot_asic[1]} is out of range {ASICS[0]}-{ASICS[-1]}")
+    return "physical"
+
+
+def resolve_hot(
+    pattern: str,
+    stage: Stage,
+    hot_chip=None,
+    hot_ubb=None,
+    hot_asic=None,
+    hot_tray=None,
+    chip_map=None,
+) -> tuple[str | None, list[tuple[int, int]]]:
+    """(hot_from, hot mesh coords) for a pattern; (None, []) for average. Every bad combination raises."""
+    hot_from = check_target(pattern, stage, hot_chip, hot_ubb, hot_asic, hot_tray)
+    if hot_from is None:
+        return None, []
+    if hot_chip is not None:
+        return "mesh", [tuple(hot_chip)]
+    if hot_ubb is not None:
         return "mesh", ubb_chips(hot_ubb, stage)
     if hot_asic is not None:
         tray, asic = hot_asic

@@ -1,0 +1,46 @@
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-8.3.4, pluggy-1.5.0
+rootdir: /repo
+configfile: pytest.ini
+collected 1 item
+
+tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1] 2026-12-24 13:58:02.114 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:setup - mesh 8x4 sp_axis 0
+2026-12-24 13:59:40.007 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:warmup - warm-up done, trace captured
+FDC iteration n=0 elapsed_s=0.0
+FDC iteration n=1 elapsed_s=300.5
+FDC determinism n=1 result=match
+FDC iteration n=2 elapsed_s=601.0
+FDC determinism n=2 result=match
+FDC progress n=2 elapsed_s=601.0
+FDC iteration n=3 elapsed_s=901.5
+FDC determinism n=3 result=match
+FDC iteration n=4 elapsed_s=1202.0
+FDC determinism n=4 result=match
+FDC progress n=4 elapsed_s=1202.0
+FDC iteration n=5 elapsed_s=1502.5
+FDC determinism n=5 result=match
+FDC iteration n=6 elapsed_s=1803.0
+FDC determinism n=6 result=match
+FDC progress n=6 elapsed_s=1803.0
+FDC iteration n=7 elapsed_s=2103.5
+FDC determinism n=7 result=match
+FDC iteration n=8 elapsed_s=2404.0
+FDC determinism n=8 result=match
+FDC progress n=8 elapsed_s=2404.0
+FDC iteration n=9 elapsed_s=2704.5
+FDC determinism n=9 result=match
+FDC iteration n=10 elapsed_s=3005.0
+FDC determinism n=10 result=match
+FDC progress n=10 elapsed_s=3005.0
+FDC iteration n=11 elapsed_s=3305.5
+FDC determinism n=11 result=match
+FDC iteration n=12 elapsed_s=3606.0
+FDC determinism n=12 result=match
+FDC progress n=12 elapsed_s=3606.0
+FDC done iterations=13 duration_s=3606.0
+PASSED
+
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1]
+======================== 1 passed in 3712.40s (0:07:12) =========================

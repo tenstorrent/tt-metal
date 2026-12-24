@@ -209,7 +209,7 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 |---|---|---|---|---|
 | `8x4` (default) | 32 | 8x4, SP 8 x TP 4, `sp_axis` 0 | 5,120 | full galaxy |
 | `4x4 --half top\|bottom` (default top) | 16 | [LINE, RING] 4x4, SP 4 x TP 4, `sp_axis` 1 | 2,560 | `TT_VISIBLE_DEVICES` + 4x4 graph descriptor, as `models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh:29-48` |
-| `4x4-subtorus` (Q6) | 16 | [RING, RING] 4x4, SP 4 x TP 4, `sp_axis` 0 | 2,560 | `SUBTORUS_4X4_ENV` (`models/demos/deepseek_v3_d_p/tests/attn_res/model/harness.py:58-65` @ `d5fc245c609`): `TT_VISIBLE_DEVICES` 2,3,6,7,...,30,31 + `single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto`; the runner imports the dict |
+| `4x4-subtorus` (Q6) | 16 | [RING, RING] 4x4, SP 4 x TP 4, `sp_axis` 0 | 2,560 | `SUBTORUS_4X4_ENV` (`models/demos/deepseek_v3_d_p/tests/attn_res/model/harness.py:58-65` @ `d5fc245c609`): `TT_VISIBLE_DEVICES` 2,3,6,7,...,30,31 + `single_bh_galaxy_subtorus_xy4_graph_descriptor.textproto`; the runner holds a copy (`harness.py` imports ttnn), `tests/test_runner.py` fails on drift |
 
 - Half -> devices per host: `models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4` writes
   `models/demos/common/prefill/runners/topology_configuration/pipeline_prefill_request_intragalaxy_2rank_4x4.<host>.yaml`
@@ -288,6 +288,7 @@ fdc_model_runner.py            CLI, chip snapshot, run dir, collect gate, reset,
  |                             shares, indexer targets
  |-- status.py                 fork of tests/didt/runner/status.py (Q1): atomic status.json + top `load`,
  |                             step `metrics` (C3)
+ |-- verdict.py                section 5 rules applied to the step's log, triage CSV, chip_map.json, load.json
  |-- steer.py                  crafted indexer inputs; copied from indexer_steer_poc @ 75c1b4524a1 (not on main)
  |-- inject.py                 injected picks + KV layout; copied from indexer_inject_poc @ 75c1b4524a1 (not on main)
  |-- test_fdc_model_layers.py  4 cases x stage; reads FDC_* env; writes chip map, iteration, PCC (kimi-k3.1-l1),
@@ -297,8 +298,10 @@ fdc_model_runner.py            CLI, chip snapshot, run dir, collect gate, reset,
        chips.py    snapshot(), by_dev()         sysfs dev bdf tray asic asic_id kmd
        checks.py   Status                       PENDING RUN PASS WARN FAIL HANG SKIP
        devices.py  triage_hang_devices()        HANG devices[] from the triage CSV (devices.py:142)
-       steps.py    HANG_TRIAGE, triage_env(),   tt-triage hook on dispatch timeout; step env
-                   base_env(), DROPPED_ENV      (steps.py:59-62,195-218,226-238)
+       checks.py   classify_pytest(),           pytest summary verdict, collect-only id parsing
+                   collected_node_ids()
+       steps.py    sh(), triage_env(),          no-shell launch with wall timeout; tt-triage hook on dispatch
+                   base_env(), DROPPED_ENV      timeout; step env (steps.py:125-143,195-238)
 ```
 
 CLI:
@@ -310,6 +313,10 @@ python tests/fdc/model_tier/fdc_model_runner.py \
   [--stage 8x4|4x4|4x4-subtorus] [--half top|bottom] [--out DIR]
 ```
 
+- `--stage 4x4` and `--half`: milestone 9 (tray-half binding). Until then the runner exits 2 on `--stage 4x4` and has
+  no `--half`.
+- The collect step of every test with a selected step always runs, also under `--skip <test>:collect`: no device
+  step starts on an id that does not collect.
 - `--mode` selects that mode's 4 steps (default `smoke`); `--skip` leaves keys out. `--co` = `--mode collect`: chip
   snapshot (exit 2 on failure), no device opened. `--out` = run-dir parent (default `generated/fdc_model/`).
 - `--only`: comma-separated exact step keys; overrides `--mode`; keys of different modes may be mixed. Top-level
@@ -317,7 +324,9 @@ python tests/fdc/model_tier/fdc_model_runner.py \
   `--only`/`--skip` -> exit 2 (as `tests/didt/didt_runner.py:102-105`).
 - Flag ranges: 8x4 `--hot-chip R,C` R 0-7, C 0-3, `--hot-ubb` 0-3; 4x4 R 0-3, C 0-3, U 0-1; sub-torus no `--hot-ubb`.
   `--hot-asic` TRAY 1-4, ASIC 1-8; `--hot-tray` 1-4. Out of range, a mesh and a physical flag together, a physical
-  target not on the stage's chips, or a target flag not matching `--load` -> exit 2.
+  target not on the stage's chips, or a target flag not matching `--load` -> exit 2. A physical target is checked
+  against this host's chip snapshot (sub-torus: the visible 16); the test resolves it to mesh coords from its own
+  chip map and writes them to `load.json` `requested.hot_mesh`.
 - No args: collect gate, then 4 smoke steps, average load, 8x4.
 - Runner -> pytest: exact node id from `config.json` `tests.<key>.id`, no `-k`/`-m`; env `FDC_MODE FDC_DURATION_S
   FDC_DETERMINISM_REPS FDC_PROGRESS_S FDC_LOAD FDC_HOT_CHIP FDC_HOT_UBB FDC_HOT_BIAS FDC_SEED FDC_STAGE
@@ -329,6 +338,25 @@ python tests/fdc/model_tier/fdc_model_runner.py \
   `TT_VISIBLE_DEVICES TT_METAL_VISIBLE_DEVICES TT_MESH_GRAPH_DESC_PATH TT_MM_THROTTLE_PERF
   TT_METAL_OPERATION_TIMEOUT_SECONDS TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE DIDT_DEVICE_ID DIDT_MIN_LOOP_SECONDS`.
   A caller's values never reach a step; the runner sets its own per step.
+
+Test -> runner contract (`verdict.py`). The test measures and logs; the runner applies every threshold.
+
+| Output | Form |
+|---|---|
+| `FDC iteration n=<i> elapsed_s=<s>` | after each iteration; elapsed from the start of iteration 0 |
+| `FDC pcc value=<pcc>` | `kimi-k3.1-l1` only (no prefix), iteration 0 vs the CPU reference |
+| `FDC determinism n=<i> result=match` / `result=differ mesh=<r>,<c>;...` | every iteration after 0, vs iteration 0 |
+| `FDC done iterations=<n> duration_s=<s>` | last line of a run that reached `duration_s` |
+| `FDC progress n=<i> elapsed_s=<s>` | soak, every `progress_s`; info |
+| `FDC_OUT/load.json` | `{"requested": load_plan.plan(), "achieved": [{"iteration", "moe_rows": [[r,c,n]], "idx_picks": [[r,c,n]]}]}`: iteration 0, plus the last in soak |
+| `FDC_OUT/chip_map.json` | `[{"mesh": [r,c], "bdf", "tray", "asic"}]` as the process opened the mesh |
+
+- Verdict order: non-empty triage CSV -> HANG; metal's `Timeout detected` line without one -> FAIL `timeout, no
+  triage data`; runner wall timeout -> FAIL `timeout after <timeout_s> s`; pytest not 1 passed -> FAIL (its reason);
+  no done line, `duration_s` short, PCC, any `differ`, determinism count != iterations - 1 (smoke: also <
+  `determinism_reps`), missing/short `load.json` -> FAIL; load miss -> WARN; else PASS.
+- Steered test without `idx_picks` on a hot pattern: WARN `no indexer picks in load.json`.
+- A `differ` line names mesh coords; `devices[]` joins them to host chips on BDF through `chip_map.json`.
 
 `config.json` (shipped defaults; ids filled in milestone 4):
 
@@ -367,6 +395,7 @@ python tests/fdc/model_tier/fdc_model_runner.py \
 | `.../model_tier/config.json` | add | shipped defaults; `tests.<key>.id` filled in milestone 4 |
 | `.../model_tier/load_plan.py` | add | placement, UBB map, physical pick, bias, hot sets, expected shares; torch + stdlib |
 | `.../model_tier/status.py` | add | fork of `tests/didt/runner/status.py` (78 lines) + `load`, `metrics` (Q1) |
+| `.../model_tier/verdict.py` | add | section 5 verdicts from the test's log lines, triage CSV, `load.json` |
 | `.../model_tier/steer.py`, `inject.py` | add | copies of the POC code the tests need (not on main) |
 | `.../model_tier/test_fdc_model_layers.py` | add | random init, bias override, indexer control, prefix, trace, checks |
 | `.../model_tier/tests/test_load_plan.py` | add | pins table 3.4, UBB formula, physical pick, bias values |
@@ -392,7 +421,7 @@ Invariants kept from `tests/didt/runner/CLAUDE.md`:
   in UTC explicitly: a deliberate difference from `tests/didt/didt_runner.py:59-66`, which uses the galaxy's local
   clock. `_2` suffix on collision as there.
 - Top: `status.json`, `collect_gate.log`. Per device step `<test>_<mode>/` (`:` -> `_`): `pytest.log`, `load.json`
-  (requested vs achieved per chip), `crash_triage.csv` on HANG. Collect steps: `<test>_collect/` with `pytest.log`
+  (requested vs achieved per chip), `chip_map.json`, `reset.log`, `crash_triage.csv` on HANG. Collect steps: `<test>_collect/` with `pytest.log`
   (collect output) and `load_plan.json` (plan only, no achieved).
 
 ```json
@@ -411,7 +440,8 @@ Invariants kept from `tests/didt/runner/CLAUDE.md`:
 ```
 
 - `load`: `pattern`, `hot_from` (`mesh` or `physical`), `hot_chip` or `hot_ubb`, `hot_asic` or `hot_tray` (physical only),
-  resolved `hot_mesh` (list of mesh coords), `stage`, `half` (4x4 tray half only), `sp_axis`, `placement`.
+  resolved `hot_mesh` (list of mesh coords; mesh targets only, a physical target's is in the step's `load.json`),
+  `stage`, `half` (4x4 tray half only), `sp_axis`, `placement`.
 - `metrics.load_check`: hot `{result, moe_hot_share, idx_hot_share (steered only), limit}`; average
   `{result, max_over_mean, limit, idx_max_over_min (indexer tests, info only)}`. `result` is `ok` or `miss`.
 - `devices[]`: `dev bdf tray asic asic_id kmd` joined from `chips[]`, `hung` always, `mesh [r,c]`; missing = omitted.
@@ -424,11 +454,11 @@ Invariants kept from `tests/didt/runner/CLAUDE.md`:
 
 Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via galaxy-sbatch, `--exclude=bh-glx-110-a01u02`.
 
-1. **Load plan, CPU.** `load_plan.py` + `tests/test_load_plan.py`. Done: passes with `--noconftest`, no ttnn; table 3.4
+1. **[done] Load plan, CPU.** `load_plan.py` + `tests/test_load_plan.py`. Done: passes with `--noconftest`, no ttnn; table 3.4
    reproduced (8x4 and sub-torus row-major via `sp_axis` 0, 4x4 tray half column-major via `sp_axis` 1); physical
    pick resolved from a saved chip map.
-2. **Config.** `config.json` + strict loader + `tests/test_config.py`. Done: every bad key in one pass; exit 2.
-3. **Runner skeleton.** CLI, `--list`, `--only`/`--skip`, run dir, chip snapshot (exit 2 on failure), forked status.py,
+2. **[done] Config.** `config.json` + strict loader + `tests/test_config.py`. Done: every bad key in one pass; exit 2.
+3. **[done] Runner skeleton.** CLI, `--list`, `--only`/`--skip`, run dir, chip snapshot (exit 2 on failure), forked status.py,
    verdicts. Done: unit tests from saved log fixtures for every verdict row in section 5, including the timeout and
    empty-triage FAIL cases.
 4. **Pytest file, collect.** 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;

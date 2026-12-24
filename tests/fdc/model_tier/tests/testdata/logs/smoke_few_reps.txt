@@ -1,0 +1,21 @@
+============================= test session starts ==============================
+platform linux -- Python 3.10.19, pytest-8.3.4, pluggy-1.5.0
+rootdir: /repo
+configfile: pytest.ini
+collected 1 item
+
+tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1] 2026-12-24 13:58:02.114 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:setup - mesh 8x4 sp_axis 0
+2026-12-24 13:59:40.007 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:warmup - warm-up done, trace captured
+FDC iteration n=0 elapsed_s=0.0
+FDC pcc value=0.9991
+FDC iteration n=1 elapsed_s=75.9
+FDC determinism n=1 result=match
+FDC iteration n=2 elapsed_s=151.8
+FDC determinism n=2 result=match
+FDC done iterations=3 duration_s=301.0
+PASSED
+
+==================================== PASSES ====================================
+=========================== short test summary info ============================
+PASSED tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1]
+======================== 1 passed in 432.18s (0:07:12) =========================

@@ -166,6 +166,9 @@ def test_plan_hot_tray_on_subtorus():
     ]
     p = plan("glm-5.3-l6", "4x4-subtorus", "hot-ubb", 2.0, hot_tray=3, chip_map=sub_map)
     assert p["hot_mesh"] == [[2, 0], [2, 1], [3, 0], [3, 1]]
+    message = "tray 1 asic 5 is not on the 4x4-subtorus chips"
+    with pytest.raises(LoadPlanError, match=message):  # allow-pytest.raises: --noconftest, no expect_error fixture
+        plan("glm-5.3-l6", "4x4-subtorus", "hot-chip", 2.0, hot_asic=(1, 5), chip_map=sub_map)
 
 
 @pytest.mark.parametrize(
@@ -179,7 +182,9 @@ def test_plan_hot_tray_on_subtorus():
         ({"pattern": "hot-ubb", "hot_ubb": 4}, "out of range 0-3"),
         ({"pattern": "hot-ubb", "hot_ubb": 0, "stage_name": "4x4-subtorus"}, "holds no whole UBB"),
         ({"pattern": "hot-chip", "hot_asic": (1, 1)}, "no chip map"),
-        ({"pattern": "hot-chip", "hot_asic": (5, 1), "chip_map": CHIP_MAP_8X4}, "not on the 8x4 chips"),
+        ({"pattern": "hot-chip", "hot_asic": (5, 1), "chip_map": CHIP_MAP_8X4}, "tray 5 is out of range 1-4"),
+        ({"pattern": "hot-chip", "hot_asic": (1, 9), "chip_map": CHIP_MAP_8X4}, "asic 9 is out of range 1-8"),
+        ({"pattern": "hot-ubb", "hot_tray": 0, "chip_map": CHIP_MAP_8X4}, "tray 0 is out of range 1-4"),
         ({"pattern": "hot-chip", "hot_asic": (1, 1), "chip_map": CHIP_MAP_8X4[:16]}, "chip map has 16 chips"),
         ({"pattern": "spread"}, "unknown load pattern"),
         ({"pattern": "average", "stage_name": "2x2"}, "unknown stage"),
