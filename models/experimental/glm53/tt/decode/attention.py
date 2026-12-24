@@ -97,10 +97,9 @@ FLASH_MQA_S_BLOCKS = 8
 # The verify step's flash_mqa_decode runs its tokens x S-blocks over the whole grid (at most 32 S-blocks a token), and a
 # layer that shares an indexer reads the picked rows straight from its KV cache. GLM53_MQA_PICKS=0: gathers them first.
 MQA_PICKS = os.environ.get("GLM53_MQA_PICKS", "1") not in ("0", "", "false")
-# the verify step's qkv_decode fetches a shared layer's picked kv rows into L1 for flash_mqa_decode (needs MQA_PICKS).
-# Off: unfinished, qkv_decode hangs with it.
-MQA_AHEAD = os.environ.get("GLM53_MQA_AHEAD", "0") == "1"
-VERIFY_S_BLOCKS = int(os.environ.get("GLM53_VERIFY_S_BLOCKS", "12"))  # per token, where the grid holds them
+# the verify step's qkv_decode fetches a shared layer's picked kv rows into L1 for flash_mqa_decode (needs MQA_PICKS)
+MQA_AHEAD = os.environ.get("GLM53_MQA_AHEAD", "1") not in ("0", "", "false")
+VERIFY_S_BLOCKS = int(os.environ.get("GLM53_VERIFY_S_BLOCKS", "16"))  # per token, where the grid holds them
 # The verify step's all-reduce: links, and packets of one 32x32 tile (what a reducer core adds in one operation).
 ALL_REDUCE_LINKS = int(os.environ.get("GLM53_ATTN_AR_LINKS", "4"))
 ALL_REDUCE_PACKET = 2048
@@ -701,8 +700,13 @@ class GLM53MLADecode:
             self.idx_state.verify_buffers(tokens)
         else:  # the source's (a mirror's are filled by nothing yet: the verify step runs on one stage)
             self.indexer_source.verify_buffers(tokens)
-        # the MQA query, row t * heads + h = token t's head h (padding rows 0)
-        self.q_mqa_v = ctx.upload(torch.zeros(1, 1, tokens * self.heads, self.kvl + self.rope))
+        # the MQA query, row t * heads + h = token t's head h (padding rows 0): in L1 (18 tiles over as many cores), one
+        # buffer for the stage's layers, as it lives from qkv_decode to flash_mqa_decode only
+        queries = ctx.__dict__.setdefault("mqa_queries", {})
+        shape = (1, 1, tokens * self.heads, self.kvl + self.rope)
+        if shape not in queries:
+            queries[shape] = ttnn.to_memory_config(ctx.upload(torch.zeros(shape)), ttnn.L1_MEMORY_CONFIG)
+        self.q_mqa_v = queries[shape]
         # token t's selected rows at [t * topk, (t + 1) * topk)
         self.selected_v = ctx.upload(torch.zeros(1, 1, tokens * self.topk, self.kvl + self.rope), ttnn.bfloat16, RM)
         # W_uv per head: o_lat [1, h, T, kv_lora] @ W_uv_h -> [1, h, T, vd] (block diagonal over the heads)
@@ -1088,8 +1092,7 @@ class GLM53MLADecode:
         return ttnn.experimental.deepseek.width_sharded_all_reduce(
             out,
             cluster_axis=ctx.axis,
-            num_links=ALL_REDUCE_LINKS,
-            topology=ttnn.Topology.Linear,
+            num_links=ALL_REDUCE_LINKS,  # a ring where the fabric wraps along the axis
             max_packet_bytes=ALL_REDUCE_PACKET,
         )
 

@@ -162,7 +162,8 @@ void kernel_main() {
             token,
             0,
             vDHt / 2,
-            [](uint32_t src, uint64_t dst, uint32_t bytes) { noc_async_write(src, dst, bytes); });
+            [](uint64_t dst) { noc_async_write_one_packet_set_state(dst, 32); },
+            [](uint32_t src, uint32_t dst) { noc_async_write_one_packet_with_state(src, dst); });
         noc_async_write_barrier();
         return;
     } else if constexpr (io_tile) {

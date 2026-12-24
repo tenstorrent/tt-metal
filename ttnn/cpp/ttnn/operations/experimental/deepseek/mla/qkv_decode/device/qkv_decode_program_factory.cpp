@@ -50,6 +50,7 @@
 
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -782,6 +783,9 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
         workload.buffers.push_back({owner, owner->buffer()});
     }
     tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt);
+    // Ring where the fabric wraps along the axis (at most ring_size / 2 hops for a run instead of ring_size - 1)
+    const auto topology = ::ttnn::ccl::convert_2d_to_1d_topology(
+        ::ttnn::ccl::get_usable_topology(t.x, tt::tt_fabric::get_fabric_topology(*mesh_device), a.cluster_axis));
     for (const auto& coord : tensor_coords.coords()) {
         Gather g{
             .coord = coord,
@@ -790,12 +794,10 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
             .row_flags = row_flags,
             .row_landing = row_landing};
         g.ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(t.x, coord, a.cluster_axis);
-        g.forward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            t.x, coord, 1, tt::tt_fabric::Topology::Linear, a.cluster_axis);
-        g.backward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(
-            t.x, coord, -1, tt::tt_fabric::Topology::Linear, a.cluster_axis);
-        std::tie(g.num_forward, g.num_backward) = ::ttnn::ccl::get_forward_backward_line_mcast_distance(
-            ring_size, g.ring_index, tt::tt_fabric::Topology::Linear, true);
+        g.forward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(t.x, coord, 1, topology, a.cluster_axis);
+        g.backward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(t.x, coord, -1, topology, a.cluster_axis);
+        std::tie(g.num_forward, g.num_backward) =
+            ::ttnn::ccl::get_forward_backward_line_mcast_distance(ring_size, g.ring_index, topology, true);
         workload.programs.push_back({ttnn::MeshCoordinateRange(coord), build_descriptor(a, t, outputs, &g)});
     }
     return workload;

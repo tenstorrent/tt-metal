@@ -83,6 +83,33 @@ void kernel_main() {
         table_l1 = get_write_ptr(cb_page_table);
         noc_async_read(TensorAccessor(page_table_args, page_table_addr).get_noc_addr(0), table_l1, page_table_bytes);
     }
+    // q, waited for with the lengths (a core without a chunk reads it for nothing)
+    const auto q_reader = TensorAccessor(q_args, q_addr);
+    if constexpr (io_tile) {
+        // q is [1, 1, heads, head_dim] in 32x32 tiles: this group's heads_per_core rows of each tile, faces 0 / 1 (or
+        // 2 / 3), are the [heads_per_core, 32] tile compute reads, already tilized.
+        constexpr uint32_t face_bytes = 16 * 16 * 2;
+        constexpr uint32_t half_tile_bytes = heads_per_core * 16 * 2;
+        const uint32_t first_row = token * heads + head_group * heads_per_core;
+        const uint32_t row_tile = first_row / 32;
+        const uint32_t row = first_row % 32;
+        const uint32_t off0 = (row / 16) * 2 * face_bytes + (row % 16) * 16 * 2;
+        cb_reserve_back(cb_q_in, DHt);
+        uint32_t q_l1 = get_write_ptr(cb_q_in);
+        for (uint32_t t = 0; t < DHt; ++t) {
+            const uint64_t src = q_reader.get_noc_addr(row_tile * DHt + t, off0);
+            noc_async_read<half_tile_bytes>(src, q_l1, half_tile_bytes);
+            noc_async_read<half_tile_bytes>(src + face_bytes, q_l1 + half_tile_bytes, half_tile_bytes);
+            q_l1 += 2 * half_tile_bytes;
+        }
+    } else {
+        cb_reserve_back(cb_q_rm, DHt);
+        uint32_t q_l1 = get_write_ptr(cb_q_rm);
+        for (uint32_t h = 0; h < heads_per_core; ++h) {
+            noc_async_read(q_reader.get_noc_addr(token * heads + head_group * heads_per_core + h), q_l1, q_row_bytes);
+            q_l1 += q_row_bytes;
+        }
+    }
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1) + 2 * token;
     const flash_mqa_decode::Lengths lengths =
@@ -106,34 +133,9 @@ void kernel_main() {
         return;
     }
 
-    const auto q_reader = TensorAccessor(q_args, q_addr);
     if constexpr (io_tile) {
-        // q is [1, 1, heads, head_dim] in 32x32 tiles: this group's heads_per_core rows of each tile, faces 0 / 1 (or
-        // 2 / 3), are the [heads_per_core, 32] tile compute reads, already tilized.
-        constexpr uint32_t face_bytes = 16 * 16 * 2;
-        constexpr uint32_t half_tile_bytes = heads_per_core * 16 * 2;
-        const uint32_t first_row = token * heads + head_group * heads_per_core;
-        const uint32_t row_tile = first_row / 32;
-        const uint32_t row = first_row % 32;
-        const uint32_t off0 = (row / 16) * 2 * face_bytes + (row % 16) * 16 * 2;
-        cb_reserve_back(cb_q_in, DHt);
-        uint32_t q_l1 = get_write_ptr(cb_q_in);
-        for (uint32_t t = 0; t < DHt; ++t) {
-            const uint32_t page = row_tile * DHt + t;
-            noc_async_read(q_reader.get_noc_addr(page, off0), q_l1, half_tile_bytes);
-            noc_async_read(q_reader.get_noc_addr(page, off0 + face_bytes), q_l1 + half_tile_bytes, half_tile_bytes);
-            q_l1 += 2 * half_tile_bytes;
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_q_in, DHt);
+        cb_push_back(cb_q_in, DHt);  // in with the lengths
     } else {
-        cb_reserve_back(cb_q_rm, DHt);
-        uint32_t q_l1 = get_write_ptr(cb_q_rm);
-        for (uint32_t h = 0; h < heads_per_core; ++h) {
-            noc_async_read(q_reader.get_noc_addr(token * heads + head_group * heads_per_core + h), q_l1, q_row_bytes);
-            q_l1 += q_row_bytes;
-        }
-        noc_async_read_barrier();
         cb_push_back(cb_q_rm, DHt);
     }
 
@@ -278,7 +280,8 @@ void kernel_main() {
                 token,
                 vDHt / 2,
                 vDHt,
-                [](uint32_t src, uint64_t dst, uint32_t bytes) { noc_async_write(src, dst, bytes); });
+                [](uint64_t dst) { noc_async_write_one_packet_set_state(dst, 32); },
+                [](uint32_t src, uint32_t dst) { noc_async_write_one_packet_with_state(src, dst); });
             noc_async_write_barrier();
         }
     }
