@@ -130,11 +130,11 @@ constexpr bool lab_prof = get_named_compile_time_arg_val("lab_prof") != 0;
 constexpr uint32_t down_ksplit = get_named_compile_time_arg_val("down_ksplit");
 constexpr uint32_t down_out_columns = get_named_compile_time_arg_val("down_out_columns");
 constexpr uint32_t down_team_columns = get_named_compile_time_arg_val("down_team_columns");
+constexpr uint32_t down_out_offset = get_named_compile_time_arg_val("down_out_offset");  // (the owned columns' place in the team's)
 constexpr uint32_t h_gather_slices = get_named_compile_time_arg_val("h_gather_slices");
 constexpr uint32_t reduce_arrived_sem = get_named_compile_time_arg_val("reduce_arrived_sem");
 constexpr uint32_t reduce_arrived_sem1 = get_named_compile_time_arg_val("reduce_arrived_sem1");
 constexpr uint32_t reduce_arrived_sem2 = get_named_compile_time_arg_val("reduce_arrived_sem2");
-constexpr uint32_t reduce_arrived_sem3 = get_named_compile_time_arg_val("reduce_arrived_sem3");
 constexpr uint32_t reduce_depth = get_named_compile_time_arg_val("reduce_depth");
 constexpr uint32_t partial_tile_bytes = get_named_compile_time_arg_val("partial_tile_bytes");  // (LAB)
 constexpr uint32_t reduce_free_sem1 = get_named_compile_time_arg_val("reduce_free_sem1");

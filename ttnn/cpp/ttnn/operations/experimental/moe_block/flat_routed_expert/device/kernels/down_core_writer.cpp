@@ -77,7 +77,7 @@ void kernel_main() {
     constexpr uint32_t h_bytes = h_all_tiles * h_tile_bytes;
     constexpr uint32_t piece_bytes = h_bytes / h_pieces;
     constexpr uint32_t link_depth = 3;
-    constexpr uint32_t kYTrid = 5, kRsTrid = 6;  // (LAB: y and reduce-scatter writes, past the chain's 1..3)
+    constexpr uint32_t kYTrid = 5;  // (LAB: the y writes, past the chain's 1..3)
 
     const uint32_t h_all = moe_block_args::arg(0);
     const uint32_t pxy = moe_block_args::arg(1), sxy = moe_block_args::arg(2), cxy = moe_block_args::arg(3);
@@ -119,96 +119,11 @@ void kernel_main() {
     };
 
     uint32_t h_pub = 0, h_cons = 0, h_iss = 0, h_fwd = 0, h_rep = 0, h_done = 0;
-    // LAB K-split reduce-scatter: partials of the team's columns (CB 17, from compute) go out by owner (member t gets
-    // columns t x OW ..) into this member's slot of buffer v % 2 of every team member's landing (CB 18), then RED_ARR;
-    // a buffer is reused once every member freed it (RED_FREE, k a sub-block)
-    constexpr uint32_t ks = flat_options::down_ksplit, ow = flat_options::down_out_columns;
-    constexpr uint32_t tcols = flat_options::down_team_columns, part_cb = 17, red_cb = 18;
-    constexpr uint32_t part_tiles = mt * tcols, slot_tiles = mt * ow, slot_bytes = slot_tiles * 2048;
-    constexpr uint32_t rs_args = 10 + kScheduleArgs;
-    const uint32_t member = ks > 1 ? moe_block_args::arg(rs_args) : 0;
-    const uint32_t red_addr = ks > 1 ? moe_block_args::arg(rs_args + 1 + ks) : 0;
-    // (arrivals counted per landing buffer: a fast member may send v + 1 before a slow one sends v)
-    constexpr uint32_t rsd = flat_options::reduce_depth;
-    static_assert(rsd >= 2 && rsd <= 3 && (rsd < 3 || flat_options::h_buffers < 6));
-    // (frees counted per landing buffer too: a fast member's free of v - depth + 1 must not stand in for a slow one's
-    // free of v - depth)
-    const uint32_t red_free_ids[3] = {
-        flat_options::reduce_free_sem, flat_options::reduce_free_sem1, flat_options::reduce_free_sem2};
-    volatile tt_l1_ptr uint32_t* red_frees[3] = {sem(red_free_ids[0]), sem(red_free_ids[1]), sem(red_free_ids[2])};
-    const uint32_t red_arr_ids[4] = {
-        flat_options::reduce_arrived_sem,
-        flat_options::reduce_arrived_sem1,
-        flat_options::reduce_arrived_sem2,
-        flat_options::reduce_arrived_sem3};
-    volatile tt_l1_ptr uint32_t* red_arr[4] = {
-        sem(red_arr_ids[0]), sem(red_arr_ids[1]), sem(red_arr_ids[2]), sem(red_arr_ids[3])};
-    volatile tt_l1_ptr uint32_t* red_free = sem(flat_options::reduce_free_sem);
-    auto mate = [&](uint32_t t, uint32_t addr) {
-        const uint32_t xy = moe_block_args::arg(rs_args + 1 + t);
-        return get_noc_addr(xy >> 16, xy & 0xFFFF, addr);
-    };
-    uint32_t rs_sent = 0, rs_pub = 0, rs_cons = 0;
-    bool rs_pending = false;
     uint32_t out_done = 0, go_sent = 0, done_sent = 0;
     bool y_pending = false;
     while (out_done < num_v || done_sent < num_v || (sxy_e && h_fwd < num_v * h_pieces) ||
            (is_coord && go_sent + 1 < num_v)) {
         invalidate_l1_cache();
-        if constexpr (false) {
-            if constexpr (flat_options::lab_flags & 1) {  // (LAB: no reduce-scatter traffic)
-                if (rs_sent < num_v && cb_pages_available_at_front(part_cb, part_tiles) && rs_pub - rs_cons < rsd) {
-                    cb_pop_front(part_cb, part_tiles);
-                    ++rs_sent;
-                    cb_push_back(red_cb, ks * slot_tiles);
-                    ++rs_pub;
-                }
-                if (rs_cons < rs_pub &&
-                    cb_pages_reservable_at_back(red_cb, (rsd - (rs_pub - rs_cons) + 1) * ks * slot_tiles)) {
-                    ++rs_cons;
-                }
-            } else {
-                if (!rs_pending && rs_sent < num_v && cb_pages_available_at_front(part_cb, part_tiles) &&
-                    (rs_sent < rsd || *red_frees[rs_sent % rsd] >= ks * (rs_sent / rsd))) {
-                    const uint32_t src = get_read_ptr(part_cb);
-                    const uint32_t slot = red_addr + ((rs_sent % rsd) * ks + member) * slot_bytes;
-                    for (uint32_t t = 0; t < ks; ++t) {
-                        const uint64_t dst = mate(t, slot);
-                        for (uint32_t r = 0; r < mt; ++r) {
-                            noc_async_write_one_packet_with_trid(
-                                src + (r * tcols + t * ow) * 2048,
-                                dst + r * ow * 2048,
-                                ow * 2048,
-                                kRsTrid,
-                                write_cmd_buf,
-                                noc_index,
-                                NOC_UNICAST_WRITE_VC);
-                        }
-                    }
-                    rs_pending = true;
-                }
-                if (rs_pending && noc_cmd_buf_ready(noc_index, write_cmd_buf) &&
-                    ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, kRsTrid)) {
-                    for (uint32_t t = 0; t < ks; ++t) {
-                        noc_semaphore_inc(mate(t, get_semaphore(red_arr_ids[rs_sent % rsd])), 1);
-                    }
-                    cb_pop_front(part_cb, part_tiles);
-                    ++rs_sent;
-                    rs_pending = false;
-                }
-                while (rs_pub < num_v && rs_pub - rs_cons < rsd && *red_arr[rs_pub % rsd] >= ks * (rs_pub / rsd + 1)) {
-                    cb_push_back(red_cb, ks * slot_tiles);
-                    ++rs_pub;
-                }
-                if (rs_cons < rs_pub &&
-                    cb_pages_reservable_at_back(red_cb, (rsd - (rs_pub - rs_cons) + 1) * ks * slot_tiles)) {
-                    ++rs_cons;
-                    for (uint32_t t = 0; t < ks; ++t) {
-                        noc_semaphore_inc(mate(t, get_semaphore(red_free_ids[(rs_cons - 1) % rsd])), 1);
-                    }
-                }
-            }
-        }
         if (head) {  // h(v) is complete once all slices of it are in its buffer
             while (h_done < num_v && *gath[h_done % hbuf] >= n_slices * (h_done / hbuf + 1)) {
                 ++h_done;

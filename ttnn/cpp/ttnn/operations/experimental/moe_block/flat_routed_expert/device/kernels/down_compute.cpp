@@ -36,7 +36,7 @@ constexpr uint32_t weight_cb = tt::CBIndex::c_1;
 constexpr uint32_t h_cb = tt::CBIndex::c_2;
 constexpr uint32_t schedule_cb = tt::CBIndex::c_6;
 constexpr uint32_t out_cb = tt::CBIndex::c_16;
-// LAB K-split: the matmul packs the team columns' partials to CB 17; the reduce sums the k slots of CB 18 into out_cb
+// LAB K-split: the matmul packs the team columns' partials to CB 17; the reduce adds the other members' (CB 18) into out_cb
 constexpr uint32_t ksplit = flat_options::down_ksplit;
 constexpr uint32_t part_cb = tt::CBIndex::c_17, red_cb = tt::CBIndex::c_18;
 constexpr uint32_t mm_out_cb = ksplit > 1 ? part_cb : out_cb;
@@ -82,62 +82,86 @@ FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
            block_tiles;
 }
 
-// LAB K-split: the owned columns of one sub-block = the sum of the k members' partials (CB 18: k slots of
-// row_tiles x down_out_columns bf16 tiles), packed to out_cb.
+// LAB K-split: the owned columns of one sub-block = this core's own partials (CB 17: row_tiles x all the team's columns,
+// the owned ones from down_out_offset) + those of the k - 1 other members (CB 18: a slot of row_tiles x owned columns
+// each), packed to out_cb.
 FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
-    constexpr uint32_t n = row_tiles * flat_options::down_out_columns, chunk = (8 / flat_options::down_out_columns) * flat_options::down_out_columns;
-    LAB_WAIT(lab_wr, cb_wait_front(red_cb, ksplit * n));
-    if constexpr (!flat_options::y_row_major) {
-        LAB_WAIT(lab_wo, cb_reserve_back(out_cb, n));
+    constexpr bool row_major = flat_options::y_row_major;
+    constexpr uint32_t ow = flat_options::down_out_columns;
+    constexpr uint32_t others = ksplit > 1 ? ksplit - 1 : 1, slot_tiles = row_tiles * ow;
+    // DST holds dest_tiles sums: whole row tiles when the owned columns fit, else one row tile in passes (row-major:
+    // of equal width, as pack_untilize places them)
+    constexpr uint32_t pass = row_major ? largest_divisor(ow, dest_tiles) : (ow < dest_tiles ? ow : dest_tiles);
+    constexpr uint32_t rows_per_pass = pass == ow ? dest_tiles / ow : 1;
+    LAB_WAIT(lab_wr, cb_wait_front(red_cb, others * slot_tiles));
+    if constexpr (!row_major) {
+        LAB_WAIT(lab_wo, cb_reserve_back(out_cb, slot_tiles));
     }
     reconfig_data_format(red_cb, part_cb);
     pack_reconfig_data_format(out_cb);
-    constexpr uint32_t ow = flat_options::down_out_columns;
-    if constexpr (flat_options::y_row_major) {
-        pack_untilize_dest_init<ow, ow>(out_cb);
+    if constexpr (row_major) {
+        pack_untilize_dest_init<pass, ow>(out_cb);
     }
-    const uint32_t active = flat_options::y_row_major ? token_rows * ow : n;
-    for (uint32_t t0 = 0; t0 < active; t0 += chunk) {
-        const uint32_t m = active - t0 < chunk ? active - t0 : chunk;
-        tile_regs_acquire();
-        add_init(red_cb, part_cb);
-        for (uint32_t i = 0; i < m; ++i) {
-            const uint32_t local_col = ow == 4 ? 0 : 4;
-            add_tiles(red_cb, part_cb, t0 + i, ((t0 + i) / ow) * 7 + local_col + (t0 + i) % ow, i);
+    const uint32_t rows = row_major ? token_rows : row_tiles;  // (row-major y: the row tiles holding tokens only)
+    for (uint32_t row = 0; row < rows; row += rows_per_pass) {
+        const uint32_t batch = rows - row < rows_per_pass ? rows - row : rows_per_pass;
+        if constexpr (row_major && pass != ow) {
+            cb_reserve_back(out_cb, ow);
         }
-        if constexpr (ksplit > 2) {
-            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb);
-            for (uint32_t q = 2; q < ksplit; ++q) {
-                for (uint32_t i = 0; i < m; ++i) {
-                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb, q * n + t0 + i, i);
+        for (uint32_t first = 0; first < ow; first += pass) {
+            const uint32_t width = ow - first < pass ? ow - first : pass;
+            tile_regs_acquire();
+            add_init(red_cb, part_cb);
+            for (uint32_t r = 0; r < batch; ++r) {
+                for (uint32_t c = 0; c < width; ++c) {
+                    add_tiles(
+                        red_cb,
+                        part_cb,
+                        (row + r) * ow + first + c,
+                        (row + r) * columns + flat_options::down_out_offset + first + c,
+                        r * width + c);
                 }
             }
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        if constexpr (flat_options::y_row_major) {
-            static_assert(chunk % ow == 0, "a chunk holds whole row tiles");
-            for (uint32_t r = 0; r < m / ow; ++r) {
-                if (t0 / ow + r >= token_rows) {  // (row-major y: the row tiles holding tokens only)
-                    break;
+            if constexpr (others > 1) {
+                add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb);
+                for (uint32_t slot = 1; slot < others; ++slot) {
+                    for (uint32_t r = 0; r < batch; ++r) {
+                        for (uint32_t c = 0; c < width; ++c) {
+                            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                                red_cb, slot * slot_tiles + (row + r) * ow + first + c, r * width + c);
+                        }
+                    }
                 }
-                cb_reserve_back(out_cb, ow);
-                pack_untilize_dest<ow, ow>(out_cb, 1, 0, r * ow);
-                cb_push_back(out_cb, ow);
             }
-        } else {
-            for (uint32_t i = 0; i < m; ++i) {
-                pack_tile<true>(i, out_cb, t0 + i);
+            tile_regs_commit();
+            tile_regs_wait();
+            if constexpr (row_major && pass == ow) {
+                for (uint32_t r = 0; r < batch; ++r) {
+                    cb_reserve_back(out_cb, ow);
+                    pack_untilize_dest<pass, ow>(out_cb, 1, 0, r * ow);
+                    cb_push_back(out_cb, ow);
+                }
+            } else if constexpr (row_major) {
+                pack_untilize_dest<pass, ow>(out_cb, 1, first / pass);
+            } else {
+                for (uint32_t r = 0; r < batch; ++r) {
+                    for (uint32_t c = 0; c < width; ++c) {
+                        pack_tile<true>(r * width + c, out_cb, (row + r) * ow + first + c);
+                    }
+                }
             }
+            tile_regs_release();
         }
-        tile_regs_release();
+        if constexpr (row_major && pass != ow) {
+            cb_push_back(out_cb, ow);
+        }
     }
     cb_pop_front(part_cb, row_tiles * columns);
-    cb_pop_front(red_cb, ksplit * n);
-    if constexpr (flat_options::y_row_major) {
+    cb_pop_front(red_cb, others * slot_tiles);
+    if constexpr (row_major) {
         pack_untilize_uninit(out_cb);
     } else {
-        cb_push_back(out_cb, n);
+        cb_push_back(out_cb, slot_tiles);
     }
 }
 

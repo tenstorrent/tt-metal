@@ -732,11 +732,11 @@ FlatRoutedExpertPlan make_plan(
         const char* e = std::getenv(n);
         return e != nullptr && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : dflt;
     };
-    // The Kimi K3 / K3.1 shape takes the 16 x 2 down K-split, its weight reads on NoC 1, unless FLAT_DN_KSPLIT=1
-    const bool kimi_split = p.hidden_tiles == 112 && p.intermediate_tiles == 96 && p.units_per_core == 3 &&
-                            p.column_groups == 64 && all_down.size() >= 32;
-    p.down_ksplit = std::max(1u, env_u("FLAT_DN_KSPLIT", kimi_split ? 2 : 1));
-    const bool kimi_on = kimi_split && p.down_ksplit == 2;
+    // The down K-split: on by default where it measured faster (the Kimi K3 / K3.1 shape, k = 2), FLAT_DN_KSPLIT=1: off.
+    // Any shape takes any k that divides its K tiles and gate/up column groups (checked below).
+    const bool split_by_default = p.hidden_tiles == 112 && p.intermediate_tiles == 96 && p.units_per_core == 3 &&
+                                  p.column_groups == 64 && all_down.size() >= 32;
+    p.down_ksplit = std::max(1u, env_u("FLAT_DN_KSPLIT", split_by_default ? 2 : 1));
     p.down_k_tiles = p.intermediate_tiles / p.down_ksplit;
     // even split: the output tile columns over at most 32 down cores, the fewest cores with the fewest columns a core
     // (GLM-5.3 / M3 32 x 6, K2.7 32 x 7, GLM-5.3-Flash 32 x 4, V4.1-Flash 32 x 5, K3 28 x 4; K3 at M 2048, us per
@@ -766,36 +766,48 @@ FlatRoutedExpertPlan make_plan(
         p.down_chains = std::min<uint32_t>(ND, static_cast<uint32_t>(std::strtoul(e, nullptr, 10)));
     }
     if (p.down_ksplit > 1) {
-        const uint32_t ks = p.down_ksplit, kc = env_u("FLAT_DN_KCOLS", kimi_on ? 7 : 8);
-        const uint32_t teams = p.hidden_tiles / kc;
-        const bool kimi = ks == 2 && kc == 7 && p.hidden_tiles == 112 && p.intermediate_tiles == 96 &&
-                          p.units_per_core == 3 && p.column_groups == 64;
+        // teams of ks cores; by default as many as the down core cap allows, else the fewest with at most KCOLS columns
+        const uint32_t ks = p.down_ksplit;
+        const uint32_t max_teams = std::max<uint32_t>(1, std::min<uint32_t>(kMaxDownCores, all_down.size()) / ks);
+        const uint32_t kc = std::max(1u, env_u("FLAT_DN_KCOLS", (p.hidden_tiles + max_teams - 1) / max_teams));
+        const uint32_t teams = (p.hidden_tiles + kc - 1) / kc;
+        const uint32_t base_c = p.hidden_tiles / teams, extra_c = p.hidden_tiles % teams;
+        p.down_owners = env_u("FLAT_DN_OWNERS", ks);
+        // a member's K slice is the h of whole gate/up column groups, and starts and ends on whole h tiles
+        const uint32_t groups_per_member = p.column_groups / ks;
+        const bool whole_h_tiles = p.units_per_core ? groups_per_member * p.units_per_core % 2 == 0
+                                                    : p.down_k_tiles % p.h_tiles_per_core == 0;
         TT_FATAL(
-            p.hidden_tiles % kc == 0 && (kimi || (kc % ks == 0 && p.units_per_core == 0)) && p.intermediate_tiles % ks == 0 &&
-                p.down_k_tiles % p.h_tiles_per_core == 0 && p.column_groups % ks == 0 &&
-                all_down.size() >= teams * ks,
-            "flat_routed_expert LAB K-split: k {} columns {} (H tiles {}, It {}, {} column groups, {} free cores)",
+            p.intermediate_tiles % ks == 0 && p.column_groups % ks == 0 && whole_h_tiles &&
+                all_down.size() >= teams * ks && p.down_owners >= 1 && p.down_owners <= ks && base_c >= p.down_owners,
+            "flat_routed_expert LAB K-split: k {}, {} teams of at most {} columns, {} owners (H tiles {}, It {}, {} column "
+            "groups, {} free cores)",
             ks,
+            teams,
             kc,
+            p.down_owners,
             p.hidden_tiles,
             p.intermediate_tiles,
             p.column_groups,
             all_down.size());
         p.down_cores.assign(all_down.begin(), all_down.begin() + teams * ks);
         ND = p.down_cores.size();
-        p.down_owners = env_u("FLAT_DN_OWNERS", ks);
-        TT_FATAL(p.down_owners >= 1 && p.down_owners <= ks && (kimi || kc % p.down_owners == 0),
-                 "flat_routed_expert LAB K-split: {} owners of {} columns, {} members", p.down_owners, kc, ks);
-        p.down_out_columns = (kc + p.down_owners - 1) / p.down_owners;
-        p.down_columns_per_core.assign(ND, kc);
+        const uint32_t widest = base_c + (extra_c ? 1 : 0);
+        p.down_out_columns = (widest + p.down_owners - 1) / p.down_owners;
+        // (by team; the cores are assigned to teams below, once the gate/up cores are placed)
+        p.down_columns_per_core.resize(ND);
+        for (uint32_t d = 0; d < ND; ++d) {
+            p.down_columns_per_core[d] = base_c + (d % teams < extra_c ? 1 : 0);
+        }
         p.down_first_columns.assign(ND, 0);
-        p.down_slice_chains = std::max(1u, env_u("FLAT_DN_SLICE_CHAINS", kimi_on ? 2 : 1));
+        p.down_slice_chains = std::max(1u, env_u("FLAT_DN_SLICE_CHAINS", 2));
         log_info(
             tt::LogOp,
-            "flat_routed_expert LAB K-split: {} teams x {} members, {} columns a team, {} K-tiles a member",
+            "flat_routed_expert LAB K-split: {} teams x {} members, at most {} columns a team, {} owners, {} K-tiles a member",
             teams,
             ks,
-            kc,
+            widest,
+            p.down_owners,
             p.down_k_tiles);
     } else {
         p.down_k_tiles = p.intermediate_tiles;
@@ -818,12 +830,12 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t x_bytes = p.row_tiles_per_sub_block * kKBlk * p.x_tile_bytes;
     p.down_h_buffer_tiles = p.down_k_tiles * p.row_tiles_per_sub_block;  // one down h buffer: a sub-block
     const uint32_t out_tiles = p.row_tiles_per_sub_block * (p.down_ksplit > 1 ? p.down_out_columns : pcd);
-    // (LAB K-split: the partials of the team's columns (2 sub-blocks, bf16) and the reduce landing (2 x k slots))
+    // (LAB K-split: the partials of the team's columns (rs_depth sub-blocks) and the reduce landing (rs_depth x k - 1 slots))
     p.down_rs_depth = std::max(2u, env_u("FLAT_RS_DEPTH", 2));
     p.down_part_tile_bytes = env_u("FLAT_RS_BFP8", 0) ? kBfp8TileBytes : kBf16TileBytes;
     const uint32_t rsd = p.down_rs_depth;
     const uint32_t ks_bytes = p.down_ksplit > 1 ? al(rsd * p.row_tiles_per_sub_block * pcd * p.down_part_tile_bytes) +
-                                                      al(rsd * p.down_ksplit * out_tiles * p.down_part_tile_bytes)
+                                                      al(rsd * (p.down_ksplit - 1) * out_tiles * p.down_part_tile_bytes)
                                                 : 0;
 
     // gate/up cores per weight slot (every gate/up core reads its own blocks on NOC0): each slot's cores by the NOC0
@@ -933,7 +945,8 @@ FlatRoutedExpertPlan make_plan(
     if (p.down_ksplit > 1) {
         // LAB K-split: slice s (member s of every team) takes the h K-tiles of the gate/up column groups cg with
         // cg x NP in [s Ks, (s + 1) Ks): its down cores nearest those gate/up cores' centroid, then teams by (y, x)
-        const uint32_t ks = p.down_ksplit, teams = ND / ks, kc = p.down_columns_per_core[0];
+        const uint32_t ks = p.down_ksplit, teams = ND / ks;
+        const uint32_t base_c = p.hidden_tiles / teams, extra_c = p.hidden_tiles % teams;
         std::vector<double> cx(ks, 0), cy(ks, 0), cn(ks, 0);
         for (uint32_t r = 0; r < n_slots; ++r) {
             for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
@@ -965,6 +978,8 @@ FlatRoutedExpertPlan make_plan(
         p.down_member.assign(ND, 0);
         p.down_team.assign(ND, 0);
         p.down_out_first.assign(ND, 0);
+        p.down_out_offset.assign(ND, 0);
+        p.down_out_count.assign(ND, 0);
         p.down_teams.assign(teams, std::vector<uint32_t>(ks, 0));
         for (uint32_t s = 0; s < ks; ++s) {
             std::sort(slice[s].begin(), slice[s].end(), [&](uint32_t a, uint32_t b) {
@@ -976,8 +991,15 @@ FlatRoutedExpertPlan make_plan(
                 p.down_k_first[d] = s * p.down_k_tiles;
                 p.down_member[d] = s;
                 p.down_team[d] = t;
-                p.down_first_columns[d] = t * kc;
-                p.down_out_first[d] = s < p.down_owners ? t * kc + s * p.down_out_columns : 0;
+                const uint32_t first = t * base_c + std::min(t, extra_c), columns = base_c + (t < extra_c ? 1 : 0);
+                p.down_columns_per_core[d] = columns;
+                p.down_first_columns[d] = first;
+                if (s < p.down_owners) {  // (ksplit_rs.hpp computes the same split)
+                    const uint32_t base_o = columns / p.down_owners, extra_o = columns % p.down_owners;
+                    p.down_out_offset[d] = s * base_o + std::min(s, extra_o);
+                    p.down_out_count[d] = base_o + (s < extra_o ? 1 : 0);
+                    p.down_out_first[d] = first + p.down_out_offset[d];
+                }
                 p.down_teams[t][s] = d;
             }
         }
@@ -1021,7 +1043,7 @@ FlatRoutedExpertPlan make_plan(
                               // grows up to CBs 6 / 7)
         p.down_partial_offset = p.down_output_offset;
         p.down_reduce_offset = p.down_partial_offset + al(p.down_rs_depth * p.row_tiles_per_sub_block * pcd * p.down_part_tile_bytes);
-        p.down_output_offset = p.down_reduce_offset + al(p.down_rs_depth * p.down_ksplit * out_tiles * p.down_part_tile_bytes);
+        p.down_output_offset = p.down_reduce_offset + al(p.down_rs_depth * (p.down_ksplit - 1) * out_tiles * p.down_part_tile_bytes);
     }
     // (LAB K-split: the partials and the reduce landing sit before the out region, already in down_output_offset)
     const uint32_t dn_bytes =
@@ -1105,7 +1127,7 @@ FlatRoutedExpertPlan make_plan(
         const uint32_t whole = ND / banks;
         std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
         // LAB FLAT_DN_BANKS: 0 the banks nearest on NoC 0, 1 nearest on NoC 1, 2 every core rotates over all banks
-        const uint32_t dn_banks = env_u("FLAT_DN_BANKS", kimi_on ? 1 : 0);
+        const uint32_t dn_banks = env_u("FLAT_DN_BANKS", p.down_ksplit > 1 ? 1 : 0);
         std::vector<uint32_t> hops1;
         if (dn_banks == 1) {
             hops1 = reference_answers(
@@ -1249,6 +1271,27 @@ FlatRoutedExpertPlan make_plan(
     return p;
 }
 }  // namespace plan_detail
+
+std::vector<FlatRoutedExpertPlan::DownGroup> FlatRoutedExpertPlan::down_groups() const {
+    std::map<std::tuple<bool, uint32_t, uint32_t, uint32_t>, DownGroup> groups;
+    for (uint32_t d = 0; d < down_cores.size(); ++d) {
+        const bool owner = down_is_owner(d);
+        const uint32_t columns = down_columns_per_core[d];
+        const uint32_t offset = down_ksplit > 1 && owner ? down_out_offset[d] : 0;
+        const uint32_t out = down_ksplit <= 1 ? columns : owner ? down_out_count[d] : down_out_columns;
+        auto& group = groups[{!owner, columns, offset, out}];
+        group.columns = columns;
+        group.out_offset = offset;
+        group.out_columns = out;
+        group.owner = owner;
+        group.cores.push_back(d);
+    }
+    std::vector<DownGroup> out;
+    for (auto& [key, group] : groups) {
+        out.push_back(std::move(group));
+    }
+    return out;
+}
 
 FlatRoutedExpertPlan make_flat_routed_expert_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertConfig& cfg) {
