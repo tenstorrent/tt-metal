@@ -27,11 +27,7 @@ __attribute__((section(".drisc_service_build"), used)) const abi::KernelBuildBlo
 
 // Waits for its window pull, then drops it.
 __attribute__((noinline, optimize("Os"))) void drop_carve(CarveCursor& carve) {
-    if (carve.pull_trid != 0) {
-        while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid));
-        free_pull_trids |= 1u << carve.pull_trid;
-        carve.pull_trid = 0;
-    }
+    while (!retire_pull(carve));
     carve.state = CARVE_IDLE;
 }
 
@@ -57,7 +53,7 @@ void load_command(uint32_t slot) {
     }
 }
 
-// Drops discarded commands; pulls a stopped list ahead.
+// Drops discarded commands; true while the slot runs.
 __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) {
     const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
     Client& client = clients[slot];
@@ -77,13 +73,20 @@ __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) 
     if (command_slot.pacing.run > 0) {
         return true;
     }
-    if (client.carve.state == CARVE_IDLE && doorbell != client.accepted) {
-        load_command(slot);
-    }
-    if (client.carve.state == CARVE_BATCH_NEXT) {
-        pump_window(client.carve, slot);
-    }
+    // A stopped slot takes no turns.
+    active_mask &= ~(1u << slot);
     return false;
+}
+
+// True when an attached but inactive slot needs turns: a stopped one only to drop commands.
+FORCE_INLINE bool slot_has_work(uint32_t slot) {
+    const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
+    const Client& client = clients[slot];
+    if ((paced_mask >> slot & 1) != 0 && command_slot.pacing.run <= 0 &&
+        static_cast<int32_t>(command_slot.pacing.discard - client.accepted) <= 0) {
+        return false;
+    }
+    return client.carve.state != CARVE_IDLE || command_slot.doorbell != client.accepted;
 }
 
 // True once the client's cursor holds a command with bytes left to emit. Loads the client's next queue command or
@@ -352,8 +355,7 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
 }
 
 // Writes on NoC0; false while packets remain.
-__attribute__((noinline, optimize("Os"))) bool issue_noc0_write(
-    uint32_t trid, const Transaction& t, TransactionRing& txn_ring) {
+bool issue_noc0_write(uint32_t trid, const Transaction& t, TransactionRing& txn_ring) {
     while (txn_ring.write_issued_bytes() < t.payload_bytes) {
         const uint32_t done = txn_ring.write_issued_bytes();
         const uint32_t n = noc0_try_write_packet_with_trid(
@@ -515,13 +517,14 @@ FORCE_INLINE void issue_writes(
     }
 }
 
-// Stopped and nothing in flight: publish holds.
+// Acks a stopped slot's holds once none of its copies or window pulls is in flight. A stopped slot starts neither, so
+// after the ack the kernel sends nothing for it but control pages. Reads run before holds: DevicePacing's order.
 __attribute__((noinline, optimize("Os"))) void ack_holds() {
     for (uint32_t paced = paced_mask; paced != 0; paced &= paced - 1) {
         const uint32_t s = __builtin_ctz(paced);
         const volatile abi::DevicePacing& pacing = command_block->slots[s].pacing;
         Client& client = clients[s];
-        if (client.inflight != 0 || pacing.run > 0) {
+        if (client.inflight != 0 || pacing.run > 0 || !retire_pull(client.carve)) {
             continue;
         }
         const uint32_t holds = pacing.holds;
@@ -686,7 +689,7 @@ int main() {
             uint32_t idle = attached_mask & ~active_mask;
             for (; idle != 0; idle &= idle - 1) {
                 const uint32_t s = __builtin_ctz(idle);
-                if (clients[s].carve.state != CARVE_IDLE || command_block->slots[s].doorbell != clients[s].accepted) {
+                if (slot_has_work(s)) {
                     active_mask |= 1u << s;
                 }
             }

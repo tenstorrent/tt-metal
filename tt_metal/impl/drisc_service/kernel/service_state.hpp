@@ -177,16 +177,24 @@ uint32_t window_entry_addr(uint32_t slot, uint32_t entry) {
     return l1::BATCH_WINDOWS_START + ((slot << 8) + (slot << 7)) + ((e << 4) + (e << 3));
 }
 
-// Retires the cursor's window pull once it lands, then pulls the list's next half once the window half it lands in has
-// been fully loaded. At most one pull per client is in flight.
-__attribute__((noinline, optimize("Os"))) void pump_window(CarveCursor& carve, uint32_t slot) {
+// Frees a landed window pull; false while in flight.
+__attribute__((noinline, optimize("Os"))) bool retire_pull(CarveCursor& carve) {
     if (carve.pull_trid != 0) {
         if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid)) {
-            return;
+            return false;
         }
         free_pull_trids |= 1u << carve.pull_trid;
         carve.pull_trid = 0;
         ++carve.halves_landed;
+    }
+    return true;
+}
+
+// Retires the cursor's window pull once it lands, then pulls the list's next half once the window half it lands in has
+// been fully loaded. At most one pull per client is in flight.
+__attribute__((noinline, optimize("Os"))) void pump_window(CarveCursor& carve, uint32_t slot) {
+    if (!retire_pull(carve)) {
+        return;
     }
     const uint32_t first = carve.halves_landed * l1::WINDOW_HALF_COMMANDS;
     if (first >= carve.batch_count || first > carve.batch_next + l1::WINDOW_HALF_COMMANDS || free_pull_trids == 0) {
