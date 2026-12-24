@@ -36,8 +36,7 @@ inline void llk_math_eltwise_unary_datacopy_init() {
             DESC.shape);
     } else {
         ckernel::experimental::llk_detail::math_alu_formats<is_fp32_dest_acc_en>(DESC.format, DESC.format);
-        _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
-            DESC.shape.total_num_faces() * DESC.shape.face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+        _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(DESC.shape);
     }
 }
 

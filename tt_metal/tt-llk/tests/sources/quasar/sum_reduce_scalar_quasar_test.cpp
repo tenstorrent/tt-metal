@@ -115,8 +115,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_math_wait_for_dest_available_();
             // The reduce tail rewrites ADDR_MOD_0 and ADDR_MOD_1, which the copy MOP uses, so the copy init runs every pass.
             _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
-            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(
-                tensor_shape.face_r_dim * tensor_shape.total_num_faces() /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape);
             for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
             {
                 _llk_math_eltwise_unary_datacopy_(tile);

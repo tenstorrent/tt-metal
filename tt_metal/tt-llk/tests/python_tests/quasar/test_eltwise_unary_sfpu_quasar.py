@@ -169,14 +169,14 @@ def _erf_fp32_table(mathop, formats):
 
 
 def _inp_float32(mathop, formats):
-    # Digamma's fp32 table and its x > 102 series also sit behind INP_FLOAT32.
+    # Digamma's fp32 table and its x >= 51.005 series also sit behind INP_FLOAT32.
     return _erf_fp32_table(mathop, formats) or (
         mathop == MathOperation.Digamma and formats.input_format == DataFormat.Float32
     )
 
 
-# Digamma inputs either side of the fp32 table's 51.005 segment split, in its [51.005, 102]
-# tail, past the x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
+# Digamma inputs either side of the fp32 table's 51.005 switch to the asymptotic series, past the
+# bf16 table's x > 102 switch to the log series, and +inf (all but 1e5 exact in Float16_b).
 # +NaN only in Float32: the Float16_b golden turns NaN into +inf.
 DIGAMMA_SPECIAL_VALUES = (
     51.0,
@@ -203,7 +203,8 @@ def _digamma_special_values(torch_format) -> tuple:
 DIGAMMA_SERIES_SWITCH = 102.0
 
 # Relative bound on those inputs by output format and side of x = 102: two Float16_b steps; for
-# Float32 the rational tail holds 2**-19 and the 3rd-order log polynomial 2**-11.
+# Float32 the rational holds 2**-19 and the bf16 table's 3rd-order log polynomial 2**-11. With
+# INP_FLOAT32 the series uses an fp32 log, so 2**-19 holds on both sides.
 DIGAMMA_RTOL = {
     DataFormat.Float16_b: (2.0**-6, 2.0**-6),
     DataFormat.Float32: (2.0**-19, 2.0**-11),
@@ -212,6 +213,10 @@ DIGAMMA_RTOL = {
 # Largest Float16_b ULP error of digamma against the golden over the whole tile (measured 1 with one
 # or two Newton steps on the bf16 table's reciprocal, 2 with none).
 DIGAMMA_MAX_ULP = {DataFormat.Float16_b: 1}
+
+# Largest Float16_b ULP error of erfinv against the golden over the whole tile, near-zero lanes included
+# (measured 1).
+ERFINV_MAX_ULP = {DataFormat.Float16_b: 1}
 
 
 def _erf_erfc_atol(mathop, approx_mode, formats):
@@ -1945,7 +1950,7 @@ OP_CONFIGS = [
         MathOperation.LogWithBase, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True
     ),
     OpConfig(MathOperation.Log10, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
-    # Shares the log kernel's calculate_log_body.
+    # On fp32 Dest, shares the log kernel's calculate_log_body.
     OpConfig(MathOperation.Erfinv, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Tanh, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
     OpConfig(MathOperation.Sigmoid, TENSOR_DIMS, DEST_SYNC_MODES, uniform_spec=True),
@@ -2658,6 +2663,8 @@ def run_eltwise_unary_sfpu_quasar(
         got = res_tensor.flatten()[:n].to(torch.float64)
         want = golden_tensor.flatten()[:n].to(torch.float64)
         lo, hi = DIGAMMA_RTOL[formats.output_format]
+        if _inp_float32(mathop, formats):
+            hi = lo
         rtol = torch.where(x > DIGAMMA_SERIES_SWITCH, hi, lo)
         ok = (
             (got == want)
@@ -2676,6 +2683,14 @@ def run_eltwise_unary_sfpu_quasar(
             assert (
                 worst <= budget
             ), f"digamma is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Erfinv and formats.output_format in ERFINV_MAX_ULP:
+        budget = ERFINV_MAX_ULP[formats.output_format]
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        assert (
+            worst <= budget
+        ), f"erfinv is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Mish:
         values = _mish_large_negatives(src_A.dtype)
