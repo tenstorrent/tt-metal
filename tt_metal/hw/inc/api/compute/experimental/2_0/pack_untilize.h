@@ -86,12 +86,11 @@ ALWI void pack_untilize_block(
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_block: full_ct_dim must be a positive multiple of block_ct_dim.");
-    // TODO: block_rt_dim > 1 (legacy pack_untilize_block parity: a runtime row count with an in/out row stride) is
-    // not implemented yet.
     static_assert(
         block_rt_dim == 1,
         "pack_untilize_block: block_rt_dim > 1 is not supported (no in/out row stride; would re-read "
         "and overwrite the first row).");
+    LLK_ASSERT(detail::contiguous(out), "pack_untilize_src_to_dest_block: contiguous out only");
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
         tile_regs_acquire();
         for (std::uint32_t c = 0; c < block_ct_dim; ++c) {
@@ -126,6 +125,8 @@ ALWI void pack_untilize_block(
  * under one experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() / tile_regs_return, then pack_untilize_dest_*.
  * Blackhole only.
  * Quasar: not exercised by a Quasar test yet (the Quasar tests untilize from Dest with pack_untilize_dest_*).
+ * The block form writes one contiguous row-major region: bind out's DFB BLOCKED or 1:1, since a multi-thread STRIDED
+ * binding gives stride_tiles > 1.
  *
  * | Param Type | Name                     | Description                               | Type       | Valid Range | Required |
  * |------------|--------------------------|-------------------------------------------|------------|-------------|----------|
@@ -150,6 +151,8 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
  * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads from
  * in.l1_address (unpack base; offset per column tile by InShape's stride) and writes the block's first row-major
  * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only.
+ * Contiguous out (stride 1, asserted): bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives
+ * stride_tiles > 1.
  *
  * | Param Type | Name                     | Description                                          | Type       | Valid Range | Required |
  * |------------|--------------------------|------------------------------------------------------|------------|-------------|----------|
@@ -241,8 +244,8 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
  * | Template   | row_num_datums     | Number of datums per row                                        | uint32_t   | >= 1; <= 16 if narrow_row               | False                 |
  * | Template   | tile_dst_ct_offset | Compile-time offset of the tile index in DEST from which to pack | uint32_t | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  * | Template   | dense              | Packs two 2-face tiles in a single 4-face region               | bool       | true/false                              | False (default false) |
+ * | Template   | block_rt_dim       | Height of the block in tiles (rows to pack)                    | uint32_t   | >= 1; block must fit the Dest section   | False (default = 1)   |
  * | Function   | out                | Output operand (first row-major output tile address)          | LLKOperand |                                         | True                  |
- * | Template   | block_rt_dim       | Height of the block in tiles (rows to pack)                    | uint32_t   | >= 1                                    | False (default = 1)   |
  * | Function   | block_c_index      | Block column index (used when full_ct_dim > block_ct_dim)      | uint32_t   | >= 0                                    | False (default = 0)   |
  * | Function   | tile_dst_rt_offset | Runtime offset of the tile index in DEST from which to pack    | uint32_t   | 0 to 7 (0 to 3 if fp32 dest enabled)    | False (default = 0)   |
  */
@@ -250,12 +253,12 @@ ALWI void pack_untilize_dest_init(LLKOperand<OutFormat, OutShape> out) {
 template <
     std::uint32_t block_ct_dim = 8,
     std::uint32_t full_ct_dim = block_ct_dim,
-    std::uint32_t block_rt_dim = 1,
     bool diagonal = false,
     bool narrow_row = false,
     std::uint32_t row_num_datums = TILE_C_DIM,
     std::uint32_t tile_dst_ct_offset = 0,
     bool dense = false,
+    std::uint32_t block_rt_dim = 1,
     DataFormat OutFormat,
     TensorShape OutShape>
 ALWI void pack_untilize_dest_block(
@@ -265,6 +268,12 @@ ALWI void pack_untilize_dest_block(
     static_assert(
         block_ct_dim > 0 && full_ct_dim % block_ct_dim == 0,
         "pack_untilize_dest_block: full_ct_dim must be a positive multiple of block_ct_dim.");
+    static_assert(block_rt_dim >= 1, "pack_untilize_dest_block: block_rt_dim must be at least 1.");
+    // Row r packs Dest tiles r * block_ct_dim + tile_dst_ct_offset + tile_dst_rt_offset onwards (dense: two tiles
+    // share a Dest slot, so the tile count does not bound it).
+    static_assert(
+        dense || llk_block_fits_dest<DST_ACCUM_MODE, block_rt_dim * block_ct_dim + tile_dst_ct_offset>(),
+        "pack_untilize_dest_block: block exceeds the Dest section.");
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_dest_block: contiguous out only");
     PACK((llk_pack_untilize<
           LLKOperand<OutFormat, OutShape>::descriptor,

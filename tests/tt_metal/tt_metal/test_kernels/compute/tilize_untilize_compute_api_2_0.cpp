@@ -4,13 +4,14 @@
 //
 // Quasar 2.0 tilize / untilize with only the id-free 2.0 compute API.
 // Compile-time args: op (0 = tilize, 1 = untilize), rows (tile rows), block, full (row width in tiles), entry (tiles
-// per DFB entry; divides block, so DFB counts are tiles / entry).
+// per DFB entry; divides block, so DFB counts are tiles / entry), rt (untilize: tile rows per call; divides rows), off
+// (untilize: Dest offset, used as both tile_dst_ct_offset and tile_dst_rt_offset).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
 //     tilize_block self-syncs Dest. With entry > 1 all tile rows are waited for at once and each is picked by
 //     tilize_block's tile indices (row r starts at tile r * block).
-//   * untilize: per tile row, per column block: copy_block of `block` tiles into Dest (Float32: copy_direct_to_dest
-//     under one Dest borrow, compute_api_2_0_copy.h), then pack_untilize_dest_block packs them to the row-major out DFB
-//     (rows `full` tiles wide) in the kernel's Dest section.
+//   * untilize: per group of `rt` tile rows, per column block: copy_block of rt * block tiles into Dest from tile
+//     2 * off (Float32: copy_direct_to_dest under one Dest borrow, compute_api_2_0_copy.h), then one
+//     pack_untilize_dest_block packs the rt rows to the row-major out DFB (rows `full` tiles wide).
 
 #include <cstdint>
 
@@ -35,6 +36,8 @@ void kernel_main() {
     constexpr std::uint32_t block = get_arg(args::block);
     constexpr std::uint32_t full = get_arg(args::full);
     constexpr std::uint32_t entry = get_arg(args::entry);
+    constexpr std::uint32_t rt = get_arg(args::rt);
+    constexpr std::uint32_t off = get_arg(args::off);
     static_assert(full % block == 0, "no tails: block must divide the row width");
     static_assert(block % entry == 0, "a block is whole DFB entries");
 
@@ -64,19 +67,27 @@ void kernel_main() {
     } else {
         copy_init(in.template front<In>());
         ex::pack_untilize_dest_init<block, full>(out.template back<Out>());
-        for (std::uint32_t r = 0; r < rows; ++r) {
-            out.reserve_back(full / entry);
+        for (std::uint32_t r = 0; r < rows; r += rt) {
+            out.reserve_back(rt * full / entry);
             for (std::uint32_t c = 0; c < full / block; ++c) {
-                in.wait_front(block / entry);
+                in.wait_front(rt * block / entry);
                 ckernel::tile_regs_acquire();
-                copy_block<block>(in.template front<In>());
+                copy_block<rt * block>(in.template front<In>(), 0 /*start_itile*/, 2 * off /*start_idst*/);
                 ckernel::tile_regs_commit();
                 ckernel::tile_regs_wait();
-                ex::pack_untilize_dest_block<block, full>(out.template back<Out>(), c);
+                ex::pack_untilize_dest_block<
+                    block,
+                    full,
+                    false /*diagonal*/,
+                    false /*narrow_row*/,
+                    TILE_C_DIM /*row_num_datums*/,
+                    off /*tile_dst_ct_offset*/,
+                    false /*dense*/,
+                    rt /*block_rt_dim*/>(out.template back<Out>(), c, off /*tile_dst_rt_offset*/);
                 ckernel::tile_regs_release();
-                in.pop_front(block / entry);
+                in.pop_front(rt * block / entry);
             }
-            out.push_back(full / entry);
+            out.push_back(rt * full / entry);
         }
     }
 }
