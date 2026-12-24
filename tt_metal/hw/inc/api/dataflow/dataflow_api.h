@@ -2391,7 +2391,7 @@ inline constexpr bool inline_dw_write_with_state_updates_counter = update_counte
  * | cmd_buf                              | Command buffer to use for the transaction                       | uint8_t        | 0-3              | False    |
  * | noc                                  | NOC to use for the transaction                                  | uint8_t        | 0 or 1           | False    |
  * | update_addr_lo (template parameter)  | Whether to update the lower 32 bits of the address              | bool           | true or false    | False    |
- * | update_counter (template parameter)  | Whether to update the write counters                            | bool           | true or false    | False    |
+ * | update_counter (template parameter)  | Whether to update the write counters (always on Blackhole)      | bool           | true or false    | False    |
  * | posted (template parameter)          | Whether the call is posted (i.e. ack requirement)               | bool           | true or false    | False    |
  * | update_addr_hi (template parameter)  | Whether to update the upper 32 bits of the address (the node)   | bool           | true or false    | False    |
  * | update_val (template parameter)      | Whether to set the value to be written                          | bool           | true or false    | False    |
