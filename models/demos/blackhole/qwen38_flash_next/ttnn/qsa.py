@@ -6803,12 +6803,15 @@ class Qwen38TTNNQSA:
         )
         partial_tiles = []
         for attention_ws in attention_tiles:
-            local_partial_ws = ttnn.linear(
-                attention_ws,
-                self.weights.out,
-                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-                program_config=self.out_program_config,
-                compute_kernel_config=self.projection_compute_config,
+            local_partial_ws = (
+                fused_mm_stream.linear(  # live_rows 2..8: mm_stream_rows (the 32-row tile), else the stock op
+                    attention_ws,
+                    self.weights.out,
+                    memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                    program_config=self.out_program_config,
+                    compute_kernel_config=self.projection_compute_config,
+                    live_rows=live_rows if rows == CHUNK_ROWS else None,
+                )
             )
             _deallocate(attention_ws)
             partial_tiles.append(ttnn.to_memory_config(local_partial_ws, ttnn.DRAM_MEMORY_CONFIG))
@@ -7410,17 +7413,18 @@ class Qwen38TTNNQSA:
             _deallocate(row_sharded)
         _deallocate(rotated)
 
-    def _project_merged_rows(self, full_hidden):
+    def _project_merged_rows(self, full_hidden, live_rows: int | None = None):
         """The verify rows' five K = 2560 projections as ONE stock DRAM-sharded linear at the 32-row tile on the merged
         weight: the L1 width shard whose windows (PROJECTION_FIRST_TILE) the index chain, the fused main tail and the
         gate / post-attention read."""
 
-        return ttnn.linear(
+        return fused_mm_stream.linear(  # live_rows 2..8: the streamed decode linear (mm_stream_rows), else the stock op
             full_hidden,
             self.weights.projections,
             memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
             program_config=self.proj_program_config,
             compute_kernel_config=self.projection_compute_config,
+            live_rows=live_rows,
         )
 
     def _main_tail_rows_step(
@@ -7647,7 +7651,7 @@ class Qwen38TTNNQSA:
         # The verify rows are one 32-row tile: the gathered shard is every linear's input (no row tiles).
         merged = None
         if self._rows_fused is not None and verify.position is not None and self.merged_projections:
-            merged = self._project_merged_rows(full_hidden)
+            merged = self._project_merged_rows(full_hidden, live_rows=live_rows)
         index_query, raw_key = self._index_projection_rows(full_hidden, None, cos, sin, constants, merged)
         self._write_compressed_index_verify(
             state, verify_state, raw_key, block_start_cos, block_start_sin, verify, constants

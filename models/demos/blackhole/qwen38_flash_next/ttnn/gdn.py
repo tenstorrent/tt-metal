@@ -2731,12 +2731,15 @@ class Qwen38TTNNGDN:
 
         tile_rows = rows_state.constants.tile_rows
         if tile_rows == CHUNK_SIZE:
-            projected_ws = ttnn.linear(
+            # the verify rows (2..8 live rows of the single-user tile) take the streamed decode linear (mm_stream_rows,
+            # bitwise per row; rows past R are the pinned zeros), the lanes' tile and 9..32 rows the stock op
+            projected_ws = fused_mm_stream.linear(
                 full_hidden,
                 self.weights.qkvzab,
                 memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
                 program_config=self.in_proj_program_config,
                 compute_kernel_config=self.projection_compute_config,
+                live_rows=None if isinstance(rows_state, Qwen38TTNNGDNLaneRowsState) else rows_state.constants.rows,
             )
             projected = ttnn.to_memory_config(projected_ws, ttnn.L1_MEMORY_CONFIG)
             _deallocate(projected_ws)
@@ -3201,12 +3204,15 @@ class Qwen38TTNNGDN:
         in-place pad whose result is a view of the reduce output: never deallocate the reduce output, only the result).
         Otherwise the 32-row reduce-scatter (rows past R: exact zeros of the zero q rows)."""
 
-        partial_ws = ttnn.linear(
-            gated_tile,
-            self.weights.out,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.out_proj_program_config,
-            compute_kernel_config=self.projection_compute_config,
+        partial_ws = (
+            fused_mm_stream.linear(  # live_rows 2..8: the streamed decode linear (mm_stream_rows), else the stock op
+                gated_tile,
+                self.weights.out,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.out_proj_program_config,
+                compute_kernel_config=self.projection_compute_config,
+                live_rows=live_rows,
+            )
         )
         _deallocate(gated_tile)
         self.mesh_contract.mark_local_partial(

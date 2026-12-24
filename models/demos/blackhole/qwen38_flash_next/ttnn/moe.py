@@ -1387,6 +1387,7 @@ class Qwen38TTNNMoE:
             program_config=self.router_program_config,
             compute_kernel_config=self.compute_config,
             f32_dram=True,
+            live_rows=self.rows if 1 < self.rows <= 8 else None,  # the verify's 5 rows: mm_stream_rows
         )
         if logits_ws.dtype == ttnn.float32 and not logits_ws.memory_config().is_sharded():
             # the streamed router writes the fp32 DRAM tile (the drain's result) itself
@@ -1402,6 +1403,7 @@ class Qwen38TTNNMoE:
             memory_config=l1_ws,
             program_config=self.shared_gate_up_scalar_program_config,
             compute_kernel_config=self.shared_compute_config,
+            live_rows=self.rows if 1 < self.rows <= 8 else None,  # the verify's 5 rows: mm_stream_rows
         )
         if _shape(gate_up_scalar_ws) != (1, 1, self.rows, fused.shared_expert.CAT_WIDTH):
             raise RuntimeError(

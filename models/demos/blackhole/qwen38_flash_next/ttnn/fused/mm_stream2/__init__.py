@@ -193,6 +193,7 @@ SEM_X, SEM_HUB = m1.SEM_X, m1.SEM_HUB
 FID = m1.FID
 BANKS = 8
 CB_SCRATCH = 4
+CB_ZERO = 5
 
 
 def column_groups(n: int, nb: int, cols: int, banks: int = BANKS):
@@ -438,10 +439,35 @@ def _plan(mesh, groups, act_cores, exclude, place="rect"):
     return _PLANS[key]
 
 
+MAX_ROWS = 8  # the most live rows one streamed call carries (the verify rows: R = k + 1 <= 8)
+
+
+def tile_rows(rows: int) -> int:
+    """Rows of the compact tile for ``rows`` live rows: 1, 2, 4 or 8 (a face holds 16 rows; the matmul's in0 tile is
+    ``tile_rows`` x 32, 64 * tile_rows bytes)."""
+    if not 1 <= rows <= MAX_ROWS:
+        raise ValueError(f"mm_stream2 carries 1..{MAX_ROWS} live rows, got {rows}")
+    return 1 if rows == 1 else 2 if rows == 2 else 4 if rows <= 4 else 8
+
+
 def mm_stream2_program(
-    act, weight, out, *, k: int, n: int, nb: int, blk: int, cols: int, slots: int = 6, exclude=(), place="rect"
+    act,
+    weight,
+    out,
+    *,
+    k: int,
+    n: int,
+    nb: int,
+    blk: int,
+    cols: int,
+    slots: int = 6,
+    exclude=(),
+    place="rect",
+    rows: int = 1,
 ):
-    """Program for ``act @ weight`` (weight in the x60 layout of ``relayout(.., nb, cols)``): row 0 of the output tiles."""
+    """Program for ``act @ weight`` (weight in the x60 layout of ``relayout(.., nb, cols)``): rows 0..``rows``-1 of the output
+    tiles (``rows`` 1: the decode row; 2..8: the verify rows, each row bitwise the 1-row program's)."""
+    prow = tile_rows(rows)
     mesh = out.device()
     kt = k // TILE
     wdtype = weight.dtype
@@ -523,19 +549,23 @@ def mm_stream2_program(
         ("shard_tiles", shard_tiles),
         ("w_tile_bytes", tile_bytes),
         ("balance", int(balance)),
+        ("rows", rows),
+        ("prow", prow),
+        ("zero_pad", int(out_l1 and rows > 1)),
+        ("cb_zero", CB_ZERO),
     ]
     shard_xy = []
     for c in out_shard_cores:
         p_ = mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
         shard_xy += [p_.x, p_.y]
-    tiny = ttnn.TileDescriptor(1, fp.TILE)
+    tiny = ttnn.TileDescriptor(prow, fp.TILE)
 
     def tiny_cb(index, pages, cores_):
         return ttnn.CBDescriptor(
-            total_size=pages * 64,
+            total_size=pages * 64 * prow,
             core_ranges=cores_,
             format_descriptors=[
-                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=64, tile=tiny)
+                ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.bfloat16, page_size=64 * prow, tile=tiny)
             ],
         )
 
@@ -549,14 +579,24 @@ def mm_stream2_program(
     if out_f32:
         cbs.append(
             ttnn.CBDescriptor(
-                total_size=cols * 128,
+                total_size=cols * 128 * rows,
                 core_ranges=active_set,
                 format_descriptors=[
-                    ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.bfloat16, page_size=128)
+                    ttnn.CBFormatDescriptor(buffer_index=CB_SCRATCH, data_format=ttnn.bfloat16, page_size=128 * rows)
                 ],
             )
         )
         named = named + [("cb_scratch", CB_SCRATCH)]
+    if out_l1 and rows > 1:  # the writer zero-fills the rest of every output tile from this 1 KB of zeros
+        cbs.append(
+            ttnn.CBDescriptor(
+                total_size=1024,
+                core_ranges=active_set,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=CB_ZERO, data_format=ttnn.bfloat16, page_size=1024)
+                ],
+            )
+        )
     kernels = []
     for nc, idx in by_nc.items():
         cs = cset(idx)
@@ -666,6 +706,11 @@ SHAPES = {
 CALLS: dict = {}
 STOCK_CALLS: dict = {}
 _OUT: dict = {}  # (mesh, K, N, dtype) -> (shape, memory config, topology) of the stock op's result
+_OUT_ROWS: dict = {}  # (mesh, K, N, dtype, act rows) -> the same, of a 2..8 row call
+_SPEC_ROWS: dict = (
+    {}
+)  # the same key -> the TensorSpec of that stock result (the rows form's output is allocated from it)
+ROW_CALLS: dict = {}  # (K, N, live rows) -> streamed calls with R > 1
 _RELAID: dict = {}  # id(weight) -> (weight, re-laid mesh tensor)
 
 
@@ -680,10 +725,34 @@ def _report_calls() -> None:
 atexit.register(_report_calls)
 
 
-def admits(act, weight, memory_config) -> bool:
+def live_rows_of(act, live_rows=None):
+    """The live rows of a call: 1 for the decode row (``act`` of one row, no ``live_rows``); with ``live_rows`` R (2..8, the
+    verify rows) ``act`` is the R-row activation or a 32-row tile whose rows past R are zero.  An act of 2..8 rows
+    WITHOUT ``live_rows`` (the batched lanes' decode) is not carried: None."""
+    rows = int(act.shape[-2])
+    if live_rows is None:
+        return 1 if rows == 1 else None
+    if live_rows == 1 and rows != 1:
+        return None  # a 32-row tile with one live row stays on the stock op
+    if rows != live_rows and not (rows == fp.TILE and live_rows > 1):
+        return None
+    return live_rows if 1 <= live_rows <= MAX_ROWS else None
+
+
+def rows_enabled() -> bool:
+    """``QWEN38_FUSED_OFF=mm_stream_rows`` keeps the stock linear for the 2..8 row calls (the decode row is unaffected)."""
+    from .. import registry
+
+    return registry.enabled("mm_stream_rows")
+
+
+def admits(act, weight, memory_config, live_rows=None) -> bool:
     if memory_config != ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG:
         return False
-    if len(act.shape) != 4 or int(act.shape[-2]) != 1 or not act.memory_config().is_sharded():
+    if len(act.shape) != 4 or not act.memory_config().is_sharded():
+        return False
+    rows = live_rows_of(act, live_rows)
+    if rows is None or (rows > 1 and not rows_enabled()):
         return False
     if weight.dtype not in (ttnn.bfloat8_b, ttnn.bfloat16, ttnn.bfloat4_b) or len(weight.shape) != 4:
         return False
@@ -725,11 +794,15 @@ def relaid_weight(mesh, weight, k, n, cols, blk=None):
     return new
 
 
-def linear(act, weight, *, memory_config, program_config, compute_kernel_config, f32_dram=False, **rest):
+def linear(
+    act, weight, *, memory_config, program_config, compute_kernel_config, f32_dram=False, live_rows=None, **rest
+):
     """``ttnn.linear`` (same arguments); ``f32_dram``: a streamed call returns the fp32 DRAM TILE tensor
     (the drained form) instead of the bf16 L1 shard; the stock / warmup calls still return the shard (the caller checks).
-    With an admitted call the re-laid streamed program instead (row 0 of the
-    result is defined, the stock op's shape / L1 width-sharded memory config / topology; learned from the shape's first, stock call).
+    With an admitted call the re-laid streamed program instead (rows 0..R-1 of the
+    result are defined, the stock op's shape / L1 width-sharded memory config / topology; learned from the shape's first, stock call).
+    ``live_rows`` R (2..8, the verify rows) says that ``act`` is a 32-row tile whose first R rows are live; an act of 2..8 rows
+    carries them all.  R > 1 is bitwise the stock op's rows, and rows R.. of the result are written as zeros.
     """
     stock = lambda: ttnn.linear(  # noqa: E731
         act,
@@ -739,15 +812,20 @@ def linear(act, weight, *, memory_config, program_config, compute_kernel_config,
         compute_kernel_config=compute_kernel_config,
         **rest,
     )
-    if not admits(act, weight, memory_config):
+    if not admits(act, weight, memory_config, live_rows):
         return stock()
+    rows = live_rows_of(act, live_rows)
     mesh = act.device()
     k, n = int(weight.shape[-2]), int(weight.shape[-1])
     key = (id(mesh), k, n, weight.dtype)
-    if key not in _OUT:
+    learned = _OUT_ROWS if rows > 1 else _OUT
+    learned_key = key + (int(act.shape[-2]),) if rows > 1 else key
+    if learned_key not in learned:
         relaid_weight(mesh, weight, k, n, SHAPES[(k, n)][0], SHAPES[(k, n)][1])
         result = stock()
-        _OUT[key] = (tuple(int(v) for v in result.shape), result.memory_config(), result.tensor_topology())
+        learned[learned_key] = (tuple(int(v) for v in result.shape), result.memory_config(), result.tensor_topology())
+        if rows > 1:
+            _SPEC_ROWS[learned_key] = result.spec
         STOCK_CALLS[(k, n)] = STOCK_CALLS.get((k, n), 0) + 1
         return result
     hit = _RELAID.get(id(weight))
@@ -757,7 +835,7 @@ def linear(act, weight, *, memory_config, program_config, compute_kernel_config,
         cols, blk, place = SHAPES[(k, n)]
         relaid_weight(mesh, weight, k, n, cols, blk)
         return stock()
-    shape, out_cfg, topology = _OUT[key]
+    shape, out_cfg, topology = learned[learned_key]
     from .. import moe_experts
 
     cols, blk, place = SHAPES[(k, n)]
@@ -765,16 +843,22 @@ def linear(act, weight, *, memory_config, program_config, compute_kernel_config,
     if f32_dram:
         out = fp.allocate(shape, ttnn.float32, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
         out_cfg = ttnn.DRAM_MEMORY_CONFIG
-    else:
+    elif rows == 1:
         out = fp.pinned_output(shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, out_cfg)
+    else:  # a fresh tensor of the stock result's spec (its tile-aligned padded shape); the writer zero-fills rows R..
+        out = ttnn.allocate_tensor_on_device(_SPEC_ROWS[learned_key], mesh)
     exclude = moe_experts.model_exclude(mesh)
     if (k, n) in OPTIMAL_SHAPES:
         place = "optimal"
         exclude = frozenset(set(exclude) - {(w.x, w.y) for w in bank_workers(mesh)})
     fp.run_program(
         [act, hit[1], out],
-        mm_stream2_program(act, hit[1], out, k=k, n=n, nb=nb, blk=blk, cols=cols, exclude=exclude, place=place),
+        mm_stream2_program(
+            act, hit[1], out, k=k, n=n, nb=nb, blk=blk, cols=cols, exclude=exclude, place=place, rows=rows
+        ),
     )
     out.update_tensor_topology(topology)
     CALLS[(k, n)] = CALLS.get((k, n), 0) + 1
+    if rows > 1:
+        ROW_CALLS[(k, n, rows)] = ROW_CALLS.get((k, n, rows), 0) + 1
     return out

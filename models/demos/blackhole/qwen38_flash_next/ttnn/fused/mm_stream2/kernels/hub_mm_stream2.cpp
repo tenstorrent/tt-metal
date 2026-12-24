@@ -18,6 +18,10 @@ void kernel_main() {
     constexpr uint32_t sem_out = get_named_compile_time_arg_val("sem_x");
     constexpr uint32_t shards = get_named_compile_time_arg_val("shards");
     constexpr uint32_t kt = get_named_compile_time_arg_val("kt");
+    constexpr uint32_t prow =
+        get_named_compile_time_arg_val("prow");  // tile rows of the compact tile (1: the decode row)
+    constexpr uint32_t x_bytes = kt * 64 * prow;
+    constexpr uint32_t piece = 8192;  // one multicast packet train at most (R > 1 tiles: up to 40 KB)
     const uint32_t ranges = get_arg_val<uint32_t>(0);
     const uint32_t total = get_arg_val<uint32_t>(1);
     CircularBuffer x(cb_x);
@@ -34,8 +38,14 @@ void kernel_main() {
         const uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
         const uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
         const uint32_t n = get_arg_val<uint32_t>(a + 4);
-        noc_async_write_multicast(
-            stage.get_write_ptr(), get_noc_multicast_addr(x0, y0, x1, y1, x_base), kt * 64, n, true);
+        for (uint32_t off = 0; off < x_bytes; off += piece) {
+            noc_async_write_multicast(
+                stage.get_write_ptr() + off,
+                get_noc_multicast_addr(x0, y0, x1, y1, x_base + off),
+                (x_bytes - off) < piece ? (x_bytes - off) : piece,
+                n,
+                true);
+        }
         noc_semaphore_set_multicast(out_sem_addr, get_noc_multicast_addr(x0, y0, x1, y1, out_sem_addr), n);
     }
     noc_async_write_barrier();
