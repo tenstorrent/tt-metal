@@ -21,12 +21,14 @@ root is read off the index rather than guessed, and `language_model.model.` is t
 
 from __future__ import annotations
 
+import itertools
 import os
 from pathlib import Path
 
 import torch
 from loguru import logger
 
+import ttnn
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config, kimi_k3_kda_config
 from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import load_kda_layer_state_dict, resolve_model_root
 from models.demos.deepseek_v3_d_p.tt.kda.config import KIMI_K3_PROJECTION_DTYPE
@@ -311,20 +313,30 @@ def _lacks_ttmoe_files(
 def _lacks_expert_files(
     root: Path | None, layer_idx: int, model_cfg: type, experts_per_chip: int, dtype, listing: FastCacheChecker | None
 ) -> bool:
-    """A marked layer without all its routed experts at `dtype`. The marker does not record a precision; every marked
-    layer was built at the default (bfp4), so only another one is looked for."""
-    if dtype in (None, DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE) or layer_idx < model_cfg.NUM_DENSE_LAYERS:
+    """A marked layer without all its routed experts at `dtype` (None: the default, bfp4). The marker does not record a
+    precision. Another one's files are all looked for. For the default the marker is enough, unless the layer has
+    experts at another precision: it may have been built at that one alone, so each of those needs its bfp4 file."""
+    default = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
+    dtype = default if dtype is None else dtype
+    if layer_idx < model_cfg.NUM_DENSE_LAYERS or not _marker_exists(root, layer_idx):
         return False
-    if not _marker_exists(root, layer_idx):
-        return False
-    assert experts_per_chip > 0, f"checking a layer's {dtype.name} expert files needs experts_per_chip"
     listing = listing if listing is not None else FastCacheChecker(root)
-    stem = f"layer_{layer_idx}.routed_expert.local_"
-    return not all(
-        listing.pattern_exists(f"{stem}{le}_{proj}_dtype_{dtype.name}_*.tensorbin", "K3 experts")
-        for le in range(experts_per_chip)
-        for proj in ("gate", "up", "down")
-    )
+
+    def has(le: int, proj: str, d) -> bool:
+        name = f"layer_{layer_idx}.routed_expert.local_{le}_{proj}_dtype_{d.name}_*.tensorbin"
+        return listing.pattern_exists(name, "K3 experts")
+
+    projections = ("gate", "up", "down")
+    if dtype != default:
+        assert experts_per_chip > 0, f"checking a layer's {dtype.name} expert files needs experts_per_chip"
+        return not all(has(le, proj, dtype) for le in range(experts_per_chip) for proj in projections)
+    others = [d for d in (ttnn.bfloat4_b, ttnn.bfloat8_b) if d != default]
+    for le in itertools.count():
+        built = [proj for proj in projections if any(has(le, proj, d) for d in others)]
+        if not built:
+            return False
+        if not all(has(le, proj, default) for proj in built):
+            return True
 
 
 def layer_is_cached(
@@ -375,6 +387,7 @@ def load_layer_state_dict_cached(
     listing = FastCacheChecker(root) if root is not None else None  # lazy: lists only for a marked layer
     experts = num_routed_experts if num_routed_experts is not None else model_cfg.NUM_ROUTED_EXPERTS
     dtype = routed_expert_weights_dtype
+    dtype = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE if dtype is None else dtype
     if layer_is_cached(
         root,
         layer_idx,

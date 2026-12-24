@@ -332,6 +332,30 @@ def test_bf8_experts_are_looked_for_and_read_alone(monkeypatch, tmp_path):
     assert load() == {}
 
 
+@pytest.mark.parametrize("dtype", [None, ttnn.bfloat4_b], ids=["default", "bf4"])
+def test_a_layer_built_only_at_bf8_is_incomplete_at_the_default(monkeypatch, tmp_path, dtype):
+    """The marker of a bfp8 build does not vouch for bfp4 files: they are looked for, and only the experts are read."""
+    monkeypatch.setattr(kimi_k3_weights, "load_layer_state_dict", lambda *a, **k: pytest.fail("read the whole layer"))
+    monkeypatch.setattr(kimi_k3_weights, "load_routed_expert_weights", lambda *a, **k: "experts")
+    names = lambda tag: [  # noqa: E731
+        f"layer_{_MLA_LAYER}.routed_expert.local_{le}_{proj}_dtype_{tag}_layout_TILE.tensorbin"
+        for le in range(2)
+        for proj in ("gate", "up", "down")
+    ]
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    for name in names("BFLOAT8_B"):
+        (tmp_path / name).touch()
+    kw = dict(experts_per_chip=2, routed_expert_weights_dtype=dtype)
+    preflight = dict(first_layer_idx=_MLA_LAYER, num_layers=1, model_cfg=KimiK3Config, **kw)
+    load = lambda: load_layer_state_dict_cached(tmp_path, _MLA_LAYER, tmp_path, **kw)  # noqa: E731
+    for name in names("BFLOAT4_B"):
+        assert not TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight)
+        assert load() == {"routed_expert_weights": "experts"}
+        (tmp_path / name).touch()
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight)
+    assert load() == {}
+
+
 # --- One directory listing per check ---------------------------------------------------------
 #
 # The preflight answers from one FastCacheChecker listing instead of a Path.glob per tensorbin per layer (a full
