@@ -4,6 +4,7 @@
 """Recover an Engram cache from synthetic safetensors after interrupted writes."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -105,7 +106,15 @@ def test_engram_retry_unpublished_append(tmp_path, engram_checkpoint, monkeypatc
     with expect_error(ValueError, "incompatible Flash"):
         tables.prepare(ck, tmp_path, 1)
     ck.identity = {"revision": "a"}
+    converted = []
+
+    def pack(w, s, out, threads):
+        converted.append(len(w))
+        out.fill(7)
+
+    monkeypatch.setattr(tables, "pack_into", pack)
     assert tables.prepare(ck, tmp_path, 1) == target
+    assert sum(converted) == (3 - block) * 32  # no conversion of the committed prefix
     assert target.read_bytes() == bytes([7]) * (64 * 272)
     assert tables.engram_artifact(ck, tmp_path, 1).verify() == target
 
@@ -194,6 +203,11 @@ def test_engram_retry_publication(tmp_path, monkeypatch, engram_checkpoint, expe
             tables.prepare(ck, tmp_path, 1)
         assert path.read_bytes() == before and not artifact.manifest.exists()
     else:
+
+        def unexpected_pack(*args):
+            pytest.fail("Renamed, digest-verified data should not be repacked")
+
+        monkeypatch.setattr(tables, "pack_into", unexpected_pack)
         assert tables.prepare(ck, tmp_path, 1) == artifact.verify()
         assert path.read_bytes() == bytes([4]) * (64 * 272)
         # A subsequent substitution must fail closed, even with the same size.
@@ -212,3 +226,62 @@ def test_engram_packed_bytes():
     out = np.empty((1, 272), dtype=np.uint8)
     pack_into(weight, scales, out, threads=1)
     assert out[0].tolist() == [127] * 16 + [64, 192, 96, 224] * 64
+
+
+@pytest.mark.parametrize("wrong", ["weight", "scale"])
+def test_engram_rejects_wrong_source_encoding(tmp_path, engram_checkpoint, wrong, expect_error):
+    from safetensors.torch import load_file, save_file
+
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    shard = tmp_path / "table"
+    source = load_file(shard)
+    name = "layers.1.engram.embed." + wrong
+    source[name] = source[name].to(torch.int16)
+    save_file(source, shard)
+    with expect_error(ValueError, "Expected E4M3 weights and E8M0 scales"):
+        tables.prepare(engram_checkpoint, tmp_path, 1)
+
+
+@pytest.mark.parametrize("fault", ["row-48", "interrupted", "replaced"])
+def test_engram_adoption(tmp_path, engram_checkpoint, monkeypatch, expect_error, fault):
+    from safetensors.torch import load_file, save_file
+
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    ck = engram_checkpoint
+    ck.text["engram_num_embeddings"] = [256]
+    shard = tmp_path / "table"
+    save_file({k: v.repeat(4, 1) for k, v in load_file(shard).items()}, shard)
+    artifact = tables.engram_artifact(ck, tmp_path, 1)
+    source = tmp_path / "source" / artifact.path.name
+    source.parent.mkdir()
+    source.write_bytes(bytes([7]) * (256 * 272))
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(7))
+    if fault == "row-48":
+        with source.open("r+b") as candidate:
+            candidate.seek(48 * 272)
+            candidate.write(b"x")
+        with expect_error(ValueError, "incompatible Flash cache data"):
+            tables.prepare(ck, tmp_path, 1, adopt=source.parent)
+        assert not artifact.path.exists() and not artifact.manifest.exists()
+        return
+
+    def crash(*args):
+        raise RuntimeError("before link")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "symlink_to", crash)
+        with expect_error(RuntimeError, "before link"):
+            tables.prepare(ck, tmp_path, 1, adopt=source.parent)
+    assert artifact.manifest.is_file() and not artifact.path.exists()
+    if fault == "replaced":
+        other = source.with_suffix(".other")
+        other.write_bytes(source.read_bytes())
+        other.replace(source)
+        with expect_error(ValueError, "incompatible Flash cache manifest"):
+            tables.prepare(ck, tmp_path, 1, adopt=source.parent)
+        assert not artifact.path.exists()
+    else:
+        assert tables.prepare(ck, tmp_path, 1, adopt=source.parent) == artifact.verify()
+        assert artifact.path.samefile(source)

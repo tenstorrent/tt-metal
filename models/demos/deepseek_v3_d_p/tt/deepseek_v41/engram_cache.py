@@ -17,6 +17,7 @@ Each packed row contains 16 exponents followed by 256 sign-magnitude bytes.
 Build once on the CPU, outside the device lock. Keep caches separate for each checkpoint.
 """
 
+import hashlib
 import json
 import stat
 from dataclasses import replace
@@ -28,7 +29,7 @@ from safetensors import safe_open
 
 from models.demos.deepseek_v3_d_p.utils.checkpoint import CHECKPOINT_INDEX
 
-from .artifact import PackedArtifact
+from .artifact import PackedArtifact, file_generation
 
 BLOCK_ROWS = 1 << 20
 _GAPS = 32  # a gap past 10 already rounds every e4m3 significand to 0
@@ -113,6 +114,15 @@ _KERNEL = None
 def pack_into(w: torch.Tensor, s: torch.Tensor, out, threads: int | None = None):
     """pack_rows of w [N, 256], s [N, 8] written into packed rows out [N, 272] (numpy uint8: exponents then
     magnitudes)."""
+    if not (
+        w.dtype == s.dtype == torch.uint8
+        and w.ndim == 2
+        and w.shape[1] == 256
+        and s.shape == (len(w), 8)
+        and out.shape == (len(w), 272)
+        and out.dtype == np.uint8
+    ):
+        raise ValueError("Expected uint8 weights [N,256], scales [N,8] and packed rows [N,272]")
     global _KERNEL
 
     if _KERNEL is None:
@@ -131,57 +141,88 @@ def engram_artifact(checkpoint, cache: Path, layer: int) -> PackedArtifact:
     )
 
 
-def _resume(progress: PackedArtifact, verify_bytes) -> tuple[int, int]:
-    """Return the committed row count and actual byte count, including any verified partial block."""
+def _prefix_digest(path: Path, size: int):
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while size:
+            data = f.read(min(size, 8 << 20))
+            if not data:
+                raise ValueError(f"Invalid incomplete table {path}")
+            digest.update(data)
+            size -= len(data)
+    return digest
+
+
+def _resume(progress: PackedArtifact, verify_legacy_prefix):
+    """Read and authenticate committed bytes once; at most one uncommitted block needs repacking."""
     path = progress.path
     try:
         info = path.lstat()
     except FileNotFoundError:
         if progress.manifest.exists():
             raise ValueError(f"Invalid incomplete table {path}") from None
-        return 0, 0
+        return 0, 0, hashlib.sha256()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"Invalid incomplete table {path}")
     size = info.st_size
     if not progress.manifest.is_file():
         if size:
             raise ValueError(f"Missing or incompatible Flash cache manifest for {path}")
-        return 0, 0
-
+        return 0, 0, hashlib.sha256()
     saved = json.loads(progress.manifest.read_text())
     shape = saved.get("shape") if isinstance(saved, dict) else None
     if not isinstance(shape, list) or len(shape) != 2 or not isinstance(shape[0], int):
         raise ValueError(f"Invalid incomplete table {path}")
     rows = shape[0]
     count, width = progress.shape
-    if not 0 <= rows <= count or (rows != count and rows % BLOCK_ROWS):
+    if (
+        not 0 <= rows <= count
+        or (rows != count and rows % BLOCK_ROWS)
+        or not rows * width <= size <= min(count, rows + BLOCK_ROWS) * width
+    ):
         raise ValueError(f"Invalid incomplete table {path}")
-    prefix = replace(progress, shape=(rows, width))
+    digest = _prefix_digest(path, rows * width)
+    legacy = "prefix_sha256" not in saved
+    prefix = replace(progress, shape=(rows, width), prefix_sha256=None if legacy else digest.hexdigest())
     if size == rows * width:
         prefix.verify()
-    elif rows * width < size <= min(count, rows + BLOCK_ROWS) * width:
-        # At most one append can be ahead of the last published manifest.
-        prefix.check_recovery(saved)
-        verify_bytes(path, size)
     else:
-        raise ValueError(f"Invalid incomplete table {path}")
-    return rows, size
+        prefix.check_recovery(saved)
+        if legacy:
+            verify_legacy_prefix(path, rows * width)
+    return rows, size, digest
 
 
 def prepare(checkpoint, cache: Path, layer: int, threads: int = 12, *, adopt: Path | None = None) -> Path:
-    """Resume only complete, identified blocks. One writer owns a table."""
+    """One writer owns the table and manifests. An adopted source must remain immutable while in use.
+
+    Recovery reads the committed prefix once and repacks at most one interrupted block.
+    Legacy in-progress manifests without a digest require byte comparison against the checkpoint.
+    """
     root = checkpoint.root
     artifact = engram_artifact(checkpoint, cache, layer)
     target = artifact.path
     partial = target.with_suffix(".partial")
     progress = replace(artifact, path=partial)
     if artifact.manifest.exists() or artifact.manifest.is_symlink() or target.is_symlink():
+        if adopt is not None and not target.exists() and not target.is_symlink() and artifact.manifest.is_file():
+            # Adoption publishes the verified source generation before linking it. A replacement inode cannot resume.
+            source = (adopt / target.name).resolve(strict=True)
+            artifact.verify(source)
+            target.symlink_to(source)
         return artifact.verify()
     renamed = target.exists()
     if renamed:
         if partial.exists() or not progress.manifest.is_file():
             raise ValueError(f"Missing or incompatible Flash cache manifest for {target}")
-        artifact.check_recovery(json.loads(progress.manifest.read_text()))
+        saved = json.loads(progress.manifest.read_text())
+        if "prefix_sha256" in saved:
+            digest = _prefix_digest(target, target.stat().st_size)
+            replace(artifact, prefix_sha256=digest.hexdigest()).check_recovery(saved)
+            artifact.publish()
+            progress.manifest.unlink()
+            return target
+        artifact.check_recovery(saved)
     index = json.loads((root / CHECKPOINT_INDEX).read_text())["weight_map"]
     name = f"layers.{layer}.engram.embed"
     weight, scale = (name + suffix for suffix in (".weight", ".scale"))
@@ -189,6 +230,8 @@ def prepare(checkpoint, cache: Path, layer: int, threads: int = 12, *, adopt: Pa
     with safe_open(root / index[weight], framework="pt") as f, safe_open(root / index[scale], framework="pt") as g:
         w = f.get_slice(weight)
         s = g.get_slice(scale)
+        if w.get_dtype() not in ("U8", "F8_E4M3") or s.get_dtype() not in ("U8", "F8_E8M0"):
+            raise ValueError("Expected E4M3 weights and E8M0 scales or their raw uint8 encodings")
         count = artifact.shape[0]
         if w.get_shape() != [count, 256] or s.get_shape() != [count, 8]:
             raise ValueError("Expected 256 bytes and eight scales per row")
@@ -199,46 +242,53 @@ def prepare(checkpoint, cache: Path, layer: int, threads: int = 12, *, adopt: Pa
             return out
 
         def verify_bytes(path, size):
-            # After an interrupted append or rename, only a byte comparison
-            # against the checkpoint can certify the changed file generation.
-            data = np.memmap(path, mode="r", dtype=np.uint8)
-            if len(data) != size:
-                raise ValueError(f"Invalid packed length for {path}")
-            for lo in range(0, count, BLOCK_ROWS):
-                if lo * 272 >= size:
-                    break
+            # Older in-progress manifests lack a prefix digest and require a one-time full comparison.
+            if not size:
+                return
+            data = np.memmap(path, mode="r", dtype=np.uint8, shape=(size,))
+            for lo in range(0, (size + 271) // 272, BLOCK_ROWS):
                 hi = min(count, lo + BLOCK_ROWS)
-                prefix = data[lo * 272 : hi * 272]
-                if not np.array_equal(prefix, packed(lo, hi).ravel()[: len(prefix)]):
+                chunk = data[lo * 272 : hi * 272]
+                if not np.array_equal(chunk, packed(lo, hi).ravel()[: len(chunk)]):
                     raise ValueError(f"Missing or incompatible Flash cache data for {path}")
 
         if renamed:
             verify_bytes(target, count * 272)
-        elif adopt is not None:
+            artifact.publish()
+            progress.manifest.unlink()
+            return target
+        if adopt is not None:
             source = (adopt / target.name).resolve(strict=True)
-            data = np.memmap(source, mode="r", dtype=np.uint8, shape=artifact.shape)
-            for lo in (0, count // 2, count - 32):
-                if not np.array_equal(data[lo : lo + 32], packed(lo, lo + 32)):
-                    raise ValueError(f"Engram sample mismatch at layer {layer}, row {lo}")
+            generation = file_generation(source)
+            if generation[-1] != count * 272:
+                raise ValueError(f"Invalid packed length for {source}")
+            verify_bytes(source, count * 272)
+            if file_generation(source) != generation:
+                raise ValueError(f"Engram source changed during adoption: {source}")
+            artifact.publish(generation)
             target.symlink_to(source)
-        else:
-            block = BLOCK_ROWS
-            restart, size = _resume(progress, verify_bytes)
-            with partial.open("ab") as out:
-                if not progress.manifest.exists():
-                    # Identify the empty inode before the first append.
-                    replace(progress, shape=(0, 272)).publish()
-                for lo in range(restart, count, block):
-                    hi = min(count, lo + block)
-                    # Complete even a torn row without truncating verified bytes.
-                    if size < hi * 272:
-                        packed(lo, hi).ravel()[max(0, size - lo * 272) :].tofile(out)
-                    out.flush()
-                    replace(progress, shape=(hi, 272)).publish()
-                    if lo % (16 * block) == 0 or hi == count:
-                        print(f"Layer {layer} packed {hi}/{count} rows", flush=True)
-            partial.replace(target)
+            return artifact.verify()
+        block = BLOCK_ROWS
+        restart, size, digest = _resume(progress, verify_bytes)
+        with partial.open("ab") as out:
+            if not progress.manifest.exists():
+                # Identify the empty inode before the first append.
+                replace(progress, shape=(0, 272), prefix_sha256=digest.hexdigest()).publish()
+            for lo in range(restart, count, block):
+                hi = min(count, lo + block)
+                data = packed(lo, hi).ravel()
+                pending = max(0, size - lo * 272)
+                if pending:
+                    existing = np.memmap(partial, mode="r", dtype=np.uint8, offset=lo * 272, shape=(pending,))
+                    if not np.array_equal(existing, data[:pending]):
+                        raise ValueError(f"Missing or incompatible Flash cache data for {partial}")
+                data[pending:].tofile(out)
+                out.flush()
+                digest.update(data)
+                replace(progress, shape=(hi, 272), prefix_sha256=digest.hexdigest()).publish()
+                if lo % (16 * block) == 0 or hi == count:
+                    print(f"Layer {layer} packed {hi}/{count} rows", flush=True)
+        partial.replace(target)
     artifact.publish()
-    if renamed or adopt is None:
-        progress.manifest.unlink()
+    progress.manifest.unlink()
     return target
