@@ -15,7 +15,7 @@ import torch
 from .format_config import DataFormat
 from .golden_generators import TILE_DIM
 from .pack import pack_mxint2, pack_mxint4, pack_mxint8
-from .tilize_untilize import tilize, untilize
+from .tilize_untilize import tilize_block, untilize_block
 from .unpack import unpack_mxint2, unpack_mxint4, unpack_mxint8
 
 # Format codes the device reads from the metadata: enum DataFormat in
@@ -75,11 +75,11 @@ def assign_with_zero_rows(kt_dim, ct_dim, seed=0):
 
 def _pack_tile(tile, data_format):
     """Pack one row-major 32x32 tile; returns (L1 bytes, the tile after MX quantization)."""
-    faces = tilize(tile.reshape(-1), stimuli_format=DataFormat.Float16_b)
+    dimensions = [TILE_DIM, TILE_DIM]
+    faces = tilize_block(tile, dimensions).flatten()
     packed = bytes(_PACKERS[data_format](faces))
-    dequant_faces = _UNPACKERS[data_format](packed)
-    dequant = untilize(dequant_faces, stimuli_format=DataFormat.Float16_b)
-    return packed, dequant.reshape(TILE_DIM, TILE_DIM)
+    dequant = untilize_block(_UNPACKERS[data_format](packed), dimensions=dimensions)
+    return packed, dequant
 
 
 def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):

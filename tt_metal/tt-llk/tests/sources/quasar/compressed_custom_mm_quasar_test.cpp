@@ -23,8 +23,8 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 #ifdef LLK_TRISC_UNPACK
 
+#include "ckernel_buf_desc.h"
 #include "experimental/llk_unpack_compressed_custom_mm.h"
-#include "llk_bfd_alloc.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -38,10 +38,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
     // Same unpacker roles as matmul: in0 -> UNPACR1/SrcB, in1 -> UNPACR0/SrcA.
     // The in1 descriptor only gives the 32x32 tile shape, each tile's address and format come from the metadata.
-    const auto bfd_a =
-        ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp1>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
-    const auto bfd_b = ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp0>(
-        ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(params.buffer_B[0]), formats.unpack_B_src);
+    constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
+    constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
+    ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
+    ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(params.buffer_B[0]), formats.unpack_B_src);
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
@@ -69,7 +69,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
-    _llk_math_srcAB_hw_configure_<false /*EN_IMPLIED_MATH_FORMAT*/, is_fp32_dest_acc_en>(math_format, math_format);
+    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
     _llk_math_compressed_custom_mm_init_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(math_format, math_format, tensor_shape_A);
     _llk_math_compressed_custom_mm_(0 /*dst_index*/, params.KT_DIM, params.CT_DIM);
@@ -80,7 +80,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #ifdef LLK_TRISC_PACK
 
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_pack.h"
 #include "llk_pack_matmul.h"
 #include "params.h"
@@ -95,8 +95,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_B);
 
     set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-    const auto bfd_pack =
-        ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Pack0>(output_shape, L1_ADDRESS(params.buffer_Res[0]), formats.pack_dst);
+    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+    ckernel::trisc::program_bfd<bfd_pack>(output_shape, L1_ADDRESS(params.buffer_Res[0]), formats.pack_dst);
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
 
     _llk_pack_matmul_init_(bfd_pack, 1 /*subblock_r_dim*/, params.CT_DIM, 1 /*num_subblocks_c_dim*/, output_shape);
