@@ -27,7 +27,6 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -389,8 +388,6 @@ def test_rand_seed_quasar():
 @pytest.mark.quasar
 def test_rand_persistent_seed_quasar():
     """rand without init_rand continues the GPR stream that init_rand (ttnn.manual_seed) set."""
-    if not TestConfig.runs_on_ttsim():
-        pytest.skip("hash path only; silicon and the emulator use the hardware PRNG")
     case = RAND_CASES[0]
     format_variant = _rand_seed_variant()
     element_count = _RAND_DIMS[0] * _RAND_DIMS[1]

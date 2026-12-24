@@ -1754,7 +1754,7 @@ class TestConfig:
             if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR
             else "-DLLK_BOOT_MODE_BRISC "
         )
-        # ttsim models no counter or overlay registers and no Quasar PRNG; the RTL emulator does, so it keeps them.
+        # ttsim models no counter or overlay registers; the RTL emulator does, so it keeps them.
         if TestConfig.runs_on_ttsim():
             OPTIONS_COMPILE += "-DTT_METAL_TTSIM "
 

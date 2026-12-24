@@ -22,9 +22,8 @@ namespace ckernel {
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
  * This operation records replay slots 0-15 when scale is finite and at least
- * 2^-95, and slots 0-16 otherwise (on Quasar: slots 0-15 on silicon, 0-26 on
- * ttsim). Callers sharing the replay buffer with other SFPU operations must
- * reinitialize it as needed.
+ * 2^-95, and slots 0-16 otherwise (slots 0-26 on Quasar). Callers sharing the
+ * replay buffer with other SFPU operations must reinitialize it as needed.
  * On Wormhole, this operation also programs LREG12 and LREG13. Callers must
  * restore those programmable constants before another SFPU operation relies on them.
  * On Wormhole and Blackhole, this operation relies on the ADDR_MOD_6 (dest incr 2)
@@ -37,7 +36,7 @@ namespace ckernel {
  * _init_sfpu_config_reg() directly; the topk ops themselves leave index tracking on at
  * exit. rand_tile_init also clears it, but reseeds the RNG stream, so it is not the
  * tool for the seedless case above.
- * On Quasar under ttsim (no PRNG model), rand_tile_init also stores the seed in
+ * On Quasar, rand_tile_init also stores the seed in
  * math-thread GPRs, which a later rand_tile with no rand_tile_init continues from.
  * On Blackhole with a 16-bit Dest the draws are stored as BF16, so a Float16
  * tile needs fp32_dest_acc_en.
@@ -92,10 +91,8 @@ inline uint32_t keyed_fallback_tile_seed(uint32_t seed, uint32_t tile_index) {
  * state, and Wormhole and Blackhole give identical values. Give every tile of a
  * stream its own tile_index (for example its index in the tensor); every 32-bit index gives distinct
  * values. Call rand_keyed_tile_init() once before the first call. No seeding or wait is needed.
- * On Quasar this waits for the thread's earlier Tensix work, reseeds the RNG (the SFPU
- * PRNG on silicon, the counter-based hash stream under ttsim) with a seed mixed
- * from (seed, tile_index) and calls rand_tile, so values are deterministic per tile but
- * differ from Wormhole and Blackhole. Each Quasar tile pays that drain and the reseed.
+ * On Quasar this restarts the hash stream with a key mixed from (seed, tile_index) and
+ * calls rand_tile, so values are deterministic per tile but differ from Wormhole and Blackhole.
  * On Wormhole, this operation records replay slots 0-15 and programs LREG12-LREG14; callers sharing
  * that state with other SFPU operations must re-run their inits after it. On Wormhole and Blackhole it
  * relies on the ADDR_MOD_6 (dest incr 2) invariant and on the SFPU control register state that
@@ -119,15 +116,9 @@ inline uint32_t keyed_fallback_tile_seed(uint32_t seed, uint32_t tile_index) {
 // clang-format on
 ALWI void rand_keyed_tile(uint32_t idst, uint32_t seed, uint32_t tile_index, uint32_t from, uint32_t scale) {
 #ifdef ARCH_QUASAR
-    // The seed must be in place before the next draw: wait for the previous tile's SFPU work.
-    MATH(tensix_sync());
-#if defined(TT_METAL_TTSIM)
-    // The hash's per-tile key must not replace the persistent GPR seed that rand_tile_init would write.
+    // The per-tile key must not replace the persistent GPR seed that rand_tile_init would write.
     MATH(SFPU_UNARY_INIT_FN_ARGS(
         unused, sfpu::rand_stream_init, (APPROX), detail::keyed_fallback_tile_seed(seed, tile_index)));
-#else
-    rand_tile_init(detail::keyed_fallback_tile_seed(seed, tile_index));
-#endif
     rand_tile(idst, from, scale);
 #else
     MATH(uint32_t face_index = tile_index * 4);

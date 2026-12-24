@@ -4,9 +4,115 @@
 
 #pragma once
 
-// ttsim does not model the Quasar PRNG (#69702), so it uses the counter-based SFPU hash; silicon uses the PRNG.
-#if defined(TT_METAL_TTSIM)
-#include "ckernel_sfpu_dropout_hash.h"
-#else
-#include "ckernel_sfpu_dropout_prng.h"
-#endif
+#include <cstdint>
+
+#include "ckernel.h"
+#include "ckernel_ops.h"
+#include "ckernel_sfpu_rand.h"
+#include "ckernel_trisc_common.h"
+#include "cmath_common.h"
+#include "llk_assert.h"
+#include "sfpi.h"
+
+namespace ckernel {
+namespace sfpu {
+
+constexpr std::uint32_t SFPSETSGN_MOD1_ARG_IMM = 1;   // sign bit taken from imm12[0]
+constexpr std::uint32_t SFPSETSGN_SIGN_POSITIVE = 0;  // imm12[0] = 0 -> sign bit cleared
+// probability is compared signed (SFPIADD), so p = 1 is INT_MAX.
+constexpr std::uint32_t DROPOUT_PROBABILITY_MAX = 0x7FFFFFFF;
+constexpr std::uint32_t DROPOUT_LOW_HALF_SHIFT_L16 = 16;
+// Dropout's own stream, one per compute core; zero (not ready) at the start of every kernel launch.
+inline RandStream dropout_streams[RAND_COMPUTE_CORES]{};
+
+// This compute core's dropout stream.
+inline RandStream& _dropout_stream_() { return dropout_streams[_current_compute_core_()]; }
+
+template <std::uint32_t lreg_rand>
+inline void _dropout_apply_pass_() {
+    TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg */);
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
+    TTI_SFPSETSGN(SFPSETSGN_SIGN_POSITIVE, lreg_rand, lreg_rand, SFPSETSGN_MOD1_ARG_IMM);  // rand &= 0x7FFFFFFF
+    TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG2, lreg_rand, p_sfpiadd::MOD1_SUB_CC_GTE0);     // CC = (prob - rand >= 0)
+    TTI_SFPMOV(p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
+    TTI_SFPENCC(0 /* imm12 */, 0 /* mod1 */);
+    TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, 0 /* dest_reg */);
+}
+
+// Two passes from one hash: the first compares the hash, the second its low 16 bits shifted up (so p is
+// resolved to 2^-15 there). Expects LREG1 = scale, LREG2 = probability, LREG4 = this pair's index,
+// LREG6 = key, LREG7 = mixer multiplier. LREG0 and LREG5 are the mixer's scratch until the hash is done.
+inline void _calculate_dropout_sfp_pass_pair_() {
+    TTI_SFPSHFT(MIX_SHIFT_R16, p_sfpu::LREG4, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_SRC_C);               // x = index >> 16
+    TTI_SFPXOR(p_sfpu::LREG4, p_sfpu::LREG3);                                                       // x ^= index
+    TTI_SFPIADD(2 * RAND_INDEX_STRIDE, p_sfpu::LREG4, p_sfpu::LREG4, SFPIADD_MOD1_IMM_NO_CC);       // next pair's index
+    _rand_mix_<p_sfpu::LREG3, p_sfpu::LREG5, p_sfpu::LREG0>();                                      // LREG3 = hash
+    TTI_SFPSHFT(DROPOUT_LOW_HALF_SHIFT_L16, p_sfpu::LREG3, p_sfpu::LREG5, SFPSHFT_MOD1_IMM_SRC_C);  // LREG5 = low half
+    _dropout_apply_pass_<p_sfpu::LREG3>();
+    _dropout_apply_pass_<p_sfpu::LREG5>();
+}
+
+// p = 0 body: out = x * scale, no compare.
+inline void _calculate_dropout_scale_sfp_rows_() {
+    TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg */);
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
+    TTI_SFPSTORE(
+        p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, 0 /* dest_reg */);  // Dest += SFP_ROWS
+}
+
+inline void _dropout_load_u32_(const std::uint32_t lreg, const std::uint32_t value) {
+    TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_LOWER, value & 0xFFFF /* imm16 */);
+    TT_SFPLOADI(lreg, sfpi::SFPLOADI_MOD0_UPPER, value >> 16 /* imm16 */);
+}
+
+/**
+ * @brief Dropout over one face of Dest; probability = p * INT_MAX, scale = fp32 bits (normally 1 / (1 - p)).
+ * Every second pass compares the low half of the previous pass's hash, so p is resolved to 2^-15 there.
+ * @note Requires @ref dropout_init. Inline body, no replay, so other ops' recorded replays stay valid. Clobbers
+ * LREG0-LREG7.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
+inline void calculate_dropout(const std::uint32_t probability, const std::uint32_t scale) {
+    LLK_ASSERT(
+        probability <= DROPOUT_PROBABILITY_MAX,
+        "dropout: probability is p * INT_MAX and is compared signed; bit 31 must be clear");
+    // The compute API always runs dropout_kernel_init before dropout_tile. In a release build this assert compiles
+    // out, and a dropout without dropout_init would draw from key 0.
+    LLK_ASSERT(_dropout_stream_().ready, "dropout: call dropout_init first");
+    _dropout_load_u32_(p_sfpu::LREG1, scale);
+    if (probability == 0) {
+        // p = 0 keeps every datum: skip the RNG setup, but keep the counter moving
+        // so later faces' indices stay identical to the p > 0 stream.
+        _dropout_stream_().counter += ITERATIONS * RAND_INDEX_STRIDE;
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            _calculate_dropout_scale_sfp_rows_();
+        }
+        return;
+    }
+    static_assert(ITERATIONS % 2 == 0, "dropout draws one hash per pair of passes");
+    _dropout_load_u32_(p_sfpu::LREG2, probability);
+    _rand_begin_face_<p_sfpu::LREG4, ITERATIONS>(_dropout_stream_());
+#pragma GCC unroll 4
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        _calculate_dropout_sfp_pass_pair_();
+    }
+}
+
+/**
+ * @brief Seed this launch's dropout stream and program ADDR_MOD_6 (Dest += SFP_ROWS on store).
+ * @note Other SFPU inits that write ADDR_MOD_6 must run before this one.
+ */
+template <bool APPROXIMATION_MODE>
+inline void dropout_init(const std::uint32_t seed) {
+    _rand_stream_seed_(_dropout_stream_(), seed);
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = ckernel::math::SFP_ROWS},
+    }
+        .set(ADDR_MOD_6);
+}
+
+}  // namespace sfpu
+}  // namespace ckernel

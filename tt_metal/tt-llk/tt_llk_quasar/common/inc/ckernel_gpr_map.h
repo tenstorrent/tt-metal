@@ -39,8 +39,8 @@ struct p_gpr_math
     constexpr static std::uint32_t DEST_REGW_INCR    = 51; // dest rwc incr (1st set)
     constexpr static std::uint32_t DEST_REGW_OFFSET2 = 52; // dest rwc base (2nd set)
     constexpr static std::uint32_t DEST_REGW_INCR2   = 53; // dest rwc incr (2nd set)
-    constexpr static std::uint32_t RNG_SEED           = 60; // ttsim only: persistent seed; set by every rand_tile_init (e.g. ttnn.manual_seed)
-    constexpr static std::uint32_t RNG_LAUNCH_COUNTER = 61; // ttsim only: launches that have drawn from RNG_SEED since it was written
+    constexpr static std::uint32_t RNG_SEED           = 60; // persistent seed; set by every rand_tile_init (e.g. ttnn.manual_seed)
+    constexpr static std::uint32_t RNG_LAUNCH_COUNTER = 61; // launches that have drawn from RNG_SEED since it was written
 };
 
 // Pack GPR thread
