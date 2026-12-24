@@ -920,16 +920,57 @@ def run_for_wormhole_b0_or_blackhole(reason_str="only runs for Wormhole B0 or Bl
     return ti_skip(not (is_wormhole_b0() or is_blackhole()), reason=reason_str)
 
 
+def skip_by_num_devices(condition, reason_str="Test is not meant for this number of devices"):
+    """Skips the test when condition(number of devices) is true.
+
+    The number of devices is read when the test is set up, from the MetalEnv of its device fixtures (see the
+    check_skip_by_num_devices fixture in the root conftest.py). Reading it at import time, in a skipif condition, would
+    create the process-default context, and no MetalEnv could be created afterwards.
+    """
+    import pytest
+
+    return pytest.mark.skip_by_num_devices(condition, reason="Skipping unsupported case: " + reason_str)
+
+
 def run_for_n_dev(n, reason_str="Test is not meant for this number of devices"):
-    return ti_skip(ttnn.get_num_devices() != n, reason=reason_str)
+    return skip_by_num_devices(lambda num_devices: num_devices != n, reason_str)
+
+
+def skip_by_cluster_type(condition, reason_str="Test is not meant for this cluster"):
+    """Skips the test when condition(cluster type, a ttnn.cluster.ClusterType) is true.
+
+    Like skip_by_num_devices, the cluster type is read when the test is set up (see the check_skip_by_cluster_type
+    fixture in the root conftest.py), not at import time.
+    """
+    import pytest
+
+    return pytest.mark.skip_by_cluster_type(condition, reason=reason_str)
+
+
+def _is_6u_cluster(cluster_type):
+    import ttnn
+
+    return cluster_type == ttnn.cluster.ClusterType.GALAXY
+
+
+def skip_for_6u(reason_str="This test is not for 6U devices"):
+    return skip_by_cluster_type(_is_6u_cluster, reason_str)
+
+
+def run_for_6u(reason_str="This test is only for 6U devices"):
+    return skip_by_cluster_type(lambda cluster_type: not _is_6u_cluster(cluster_type), reason_str)
 
 
 def skip_for_n_dev(n, reason_str="Test is not meant for this number of devices"):
-    return ti_skip(ttnn.get_num_devices() == n, reason=reason_str)
+    return skip_by_num_devices(lambda num_devices: num_devices == n, reason_str)
 
 
 def skip_for_n_or_less_dev(n, reason_str="Test is not meant for this number of devices"):
-    return ti_skip(ttnn.get_num_devices() <= n, reason=reason_str)
+    return skip_by_num_devices(lambda num_devices: num_devices <= n, reason_str)
+
+
+def skip_for_single_chip(reason_str="Test is not supported on single-chip"):
+    return skip_by_num_devices(lambda num_devices: num_devices == 1, reason_str)
 
 
 def skip_for_slow_dispatch(reason_str="not working for slow dispatch"):

@@ -31,8 +31,8 @@ def test_to_torch(device):
 
 def test_to_device(device):
     # Open the device
-    # device_id = 0
-    # device = ttnn.open_device(device_id=device_id)
+    # env = ttnn.MetalEnv()
+    # device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
 
     # Create a TT-NN tensor and move it to the specified device
     tensor_on_host = ttnn.from_torch(torch.randn((10, 64, 32)), dtype=ttnn.bfloat16)
@@ -43,8 +43,8 @@ def test_to_device(device):
 
 def test_from_device(device):
     # Open the device
-    # device_id = 0
-    # device = ttnn.open_device(device_id=device_id)
+    # env = ttnn.MetalEnv()
+    # device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
 
     # Create a TT-NN tensor on the device and move it back to the host
     ttnn_tensor_on_device = ttnn.rand((2, 3), dtype=ttnn.bfloat16, device=device)

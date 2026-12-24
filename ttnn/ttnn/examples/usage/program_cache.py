@@ -8,7 +8,8 @@ import ttnn
 import time
 
 device_id = 0
-device = ttnn.open_device(device_id=device_id)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)
 
 torch_input_tensor = torch.rand(2, 4, dtype=torch.float32)
 input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
@@ -31,4 +32,4 @@ duration = end_time - start_time
 print(f"duration of the second run: {duration}")
 # stdout: duration of the subsequent run: 0.0007393360137939453
 
-ttnn.close_device(device)
+ttnn.close_mesh_device(device)

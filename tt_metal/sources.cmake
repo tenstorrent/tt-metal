@@ -40,6 +40,7 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/dispatch_telemetry.hpp
     api/tt-metalium/experimental/mesh_device_ownership.hpp
     api/tt-metalium/experimental/mesh_device_properties.hpp
+    api/tt-metalium/experimental/metal_env_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp
     api/tt-metalium/experimental/trace_allocation_tracker.hpp
     api/tt-metalium/experimental/core_subset_write/buffer_write.hpp

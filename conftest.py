@@ -23,6 +23,7 @@ from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM, resolve
 from models.ttt_compat.demo.trace_region_config import get_logical_sku, get_supported_trace_region_size
 from tests.scripts.common import run_process_and_get_result
 from tt_py_test_utils_common.device_params import get_updated_device_params
+from tt_py_test_utils_common.metal_env_provider import fabric_request
 
 # Constants for device configurations
 SIX_U_NUM_PCIE_DEVICES = 32
@@ -54,29 +55,93 @@ def is_ci_env():
     return False
 
 
+@pytest.fixture(scope="session")
+def metal_env_provider():
+    """The MetalEnvProvider that device fixtures open devices from, or None.
+
+    None opens devices in the process-default context, which is deprecated. A test tree that has moved to MetalEnv
+    overrides this fixture in its conftest.py to return a MetalEnvProvider.
+    """
+    return None
+
+
 @pytest.fixture(scope="function")
-def is_single_card_n300(device):
+def metal_env(metal_env_provider):
+    """The MetalEnv, with fabric disabled, for a test that opens its own devices; None in the process-default context."""
+    return None if metal_env_provider is None else metal_env_provider.env()
+
+
+def _requested_fabric(request):
+    if "device_params" not in request.fixturenames:
+        return None
+    device_params = request.getfixturevalue("device_params")
+    if not isinstance(device_params, dict):
+        return None
+    return _fabric_request_from_device_params(device_params)
+
+
+def _env_for_queries(request):
+    """The MetalEnv of the current test for queries that do not depend on fabric, or None (process-default context)."""
+    provider = request.getfixturevalue("metal_env_provider")
+    if provider is None:
+        return None
+    if provider.active_env is not None:
+        return provider.active_env
+    return provider.current(_requested_fabric(request))
+
+
+def get_num_devices(env=None):
     import ttnn
 
-    num_pcie = ttnn.GetNumPCIeDevices()
+    return ttnn.get_num_devices() if env is None else env.get_num_available_devices()
 
-    return num_pcie == 1 and ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.N300
+
+def get_num_pcie_devices(env=None):
+    import ttnn
+
+    return ttnn.get_num_pcie_devices() if env is None else env.get_num_pcie_devices()
+
+
+def get_system_mesh_shape(env=None):
+    import ttnn
+
+    descriptor = (
+        ttnn._ttnn.multi_device.SystemMeshDescriptor()
+        if env is None
+        else ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
+    )
+    return descriptor.shape()
+
+
+def get_cluster_type(env=None):
+    import ttnn
+
+    return ttnn.cluster.get_cluster_type() if env is None else env.cluster_type
 
 
 @pytest.fixture(scope="function")
-def galaxy_type():
-    if is_6u():
+def is_single_card_n300(request, device):
+    import ttnn
+
+    env = _env_for_queries(request)
+    return get_num_pcie_devices(env) == 1 and get_cluster_type(env) == ttnn.cluster.ClusterType.N300
+
+
+@pytest.fixture(scope="function")
+def galaxy_type(request):
+    env = _env_for_queries(request)
+    if is_6u(env):
         return "6U"
-    elif is_tg_cluster():
+    elif is_tg_cluster(env):
         return "4U"
     else:
         return None
 
 
-def is_galaxy():
+def is_galaxy(env=None):
     import ttnn
 
-    return ttnn.cluster.get_cluster_type() in [
+    return get_cluster_type(env) in [
         ttnn.cluster.ClusterType.GALAXY,
         ttnn.cluster.ClusterType.TG,
         ttnn.cluster.ClusterType.BLACKHOLE_GALAXY,
@@ -84,21 +149,21 @@ def is_galaxy():
 
 
 # TODO: Remove this when TG clusters are deprecated.
-def is_6u():
+def is_6u(env=None):
     import ttnn
 
-    return ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.GALAXY
+    return get_cluster_type(env) == ttnn.cluster.ClusterType.GALAXY
 
 
 # TODO: Remove this when TG clusters are deprecated.
-def is_tg_cluster():
+def is_tg_cluster(env=None):
     import ttnn
 
-    return ttnn.cluster.get_cluster_type() == ttnn.cluster.ClusterType.TG
+    return get_cluster_type(env) == ttnn.cluster.ClusterType.TG
 
 
-def first_available_tg_device():
-    assert is_tg_cluster()
+def first_available_tg_device(env=None):
+    assert is_tg_cluster(env)
     # The id of the first user exposed device for a TG cluster is 4
     return 4
 
@@ -319,6 +384,30 @@ def device_params(request):
     return dict(getattr(request, "param", {}))
 
 
+def open_single_device(metal_env_provider, device_id, device_params):
+    """Opens the device of the device fixtures. Returns it with the PCIe device ids to reset if the test fails."""
+    import ttnn
+
+    env = None if metal_env_provider is None else metal_env_provider.env()
+    # On a TG system, target the first user exposed device, not device 0 (one of the 4 gateway devices).
+    if is_tg_cluster(env) and not device_id:
+        device_id = first_available_tg_device(env)
+
+    updated_device_params = get_updated_device_params(device_params, env)
+    if env is None:
+        pci_ids = [ttnn.GetPCIeDeviceID(device_id)]
+        return ttnn.CreateDevice(device_id=device_id, **updated_device_params), pci_ids
+
+    device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env, **updated_device_params
+    )
+    # MetalEnv has no query for the PCIe device behind a remote chip, so a remote chip resets every PCIe device.
+    # Assumes UMD numbers PCIe-attached chips 0..num_pcie - 1.
+    num_pcie = env.get_num_pcie_devices()
+    pci_ids = [device_id] if device_id < num_pcie else list(range(num_pcie))
+    return device, pci_ids
+
+
 @pytest.fixture(scope="module")
 def _device_module_impl(request):
     """
@@ -410,18 +499,12 @@ def _device_module_impl(request):
     else:
         device_params = {}
 
-    # When initializing a single device on a TG system, we want to
-    # target the first user exposed device, not device 0 (one of the
-    # 4 gateway devices)
-    if is_tg_cluster() and not device_id:
-        device_id = first_available_tg_device()
-
     # Preserve original default device to restore on teardown
     original_default_device = ttnn.GetDefaultDevice()
 
-    updated_device_params = get_updated_device_params(device_params)
-    device = ttnn.CreateDevice(device_id=device_id, **updated_device_params)
-    request.node.pci_ids = [ttnn.GetPCIeDeviceID(device_id)]
+    device, request.node.pci_ids = open_single_device(
+        request.getfixturevalue("metal_env_provider"), device_id, device_params
+    )
     ttnn.SetDefaultDevice(device)
 
     yield device
@@ -457,18 +540,11 @@ def device(request, device_params):
         return
 
     device_id = request.config.getoption("device_id")
-    request.node.pci_ids = [ttnn.GetPCIeDeviceID(device_id)]
-
-    # When initializing a single device on a TG system, we want to
-    # target the first user exposed device, not device 0 (one of the
-    # 4 gateway devices)
-    if is_tg_cluster() and not device_id:
-        device_id = first_available_tg_device()
-
     original_default_device = ttnn.GetDefaultDevice()
 
-    updated_device_params = get_updated_device_params(device_params)
-    device = ttnn.CreateDevice(device_id=device_id, **updated_device_params)
+    device, request.node.pci_ids = open_single_device(
+        request.getfixturevalue("metal_env_provider"), device_id, device_params
+    )
     ttnn.SetDefaultDevice(device)
 
     from tests.tests_common.cache_entries_counter import CacheEntriesCounter
@@ -515,14 +591,7 @@ def set_fabric(
         if fabric_manager is None:
             fabric_manager = ttnn.FabricManagerMode.DEFAULT
 
-        if fabric_router_config is not None:
-            requested_payload = fabric_router_config.max_packet_payload_size_bytes
-            arch_max_payload = MAX_FABRIC_PACKET_PAYLOAD_SIZE_BYTES.get(ttnn.get_arch_name())
-            if requested_payload is not None and arch_max_payload is not None and requested_payload > arch_max_payload:
-                pytest.skip(
-                    f"Test requests a fabric packet payload of {requested_payload} B, more than the "
-                    f"{arch_max_payload} B maximum on {ttnn.get_arch_name()}. Test not applicable for machine"
-                )
+        skip_fabric_over_max_payload(fabric_config, fabric_router_config)
 
         # Build kwargs for set_fabric_config, only include fabric_router_config if provided
         if fabric_router_config is not None:
@@ -546,14 +615,77 @@ def set_fabric(
             )
 
 
-# Fabric on a single-host machine with one chip is a TT_FATAL. This counts the machine's chips rather than the mesh's,
-# since fast dispatch can open the whole cluster (e.g. a Galaxy) for a one-chip mesh.
-def skip_fabric_on_one_chip(fabric_config):
+def skip_fabric_over_max_payload(fabric_config, fabric_router_config):
     import ttnn
 
-    num_devices = ttnn.get_num_devices()
-    if fabric_config not in (None, ttnn.FabricConfig.DISABLED) and num_devices < 2 and not ttnn.using_distributed_env():
-        pytest.skip(f"{fabric_config} needs at least 2 chips, but this machine has {num_devices}")
+    if not fabric_config or fabric_router_config is None:
+        return
+    requested_payload = fabric_router_config.max_packet_payload_size_bytes
+    arch_max_payload = MAX_FABRIC_PACKET_PAYLOAD_SIZE_BYTES.get(ttnn.get_arch_name())
+    if requested_payload is not None and arch_max_payload is not None and requested_payload > arch_max_payload:
+        pytest.skip(
+            f"Test requests a fabric packet payload of {requested_payload} B, more than the "
+            f"{arch_max_payload} B maximum on {ttnn.get_arch_name()}. Test not applicable for machine"
+        )
+
+
+# Fabric on a single-host machine with one chip is a TT_FATAL. This counts the machine's chips rather than the mesh's,
+# since fast dispatch can open the whole cluster (e.g. a Galaxy) for a one-chip mesh.
+def skip_fabric_on_one_chip(fabric_config, env=None):
+    import ttnn
+
+    count = get_num_devices(env)
+    if fabric_config not in (None, ttnn.FabricConfig.DISABLED) and count < 2 and not ttnn.using_distributed_env():
+        pytest.skip(f"{fabric_config} needs at least 2 chips, but this machine has {count}")
+
+
+FABRIC_DEVICE_PARAMS = (
+    "fabric_config",
+    "fabric_tensix_config",
+    "reliability_mode",
+    "fabric_manager",
+    "fabric_router_config",
+)
+
+
+def _fabric_request_from_device_params(device_params):
+    fabric = {key: device_params.get(key) for key in FABRIC_DEVICE_PARAMS}
+    skip_fabric_over_max_payload(fabric["fabric_config"], fabric["fabric_router_config"])
+    return fabric_request(
+        fabric["fabric_config"],
+        reliability_mode=fabric["reliability_mode"],
+        fabric_tensix_config=fabric["fabric_tensix_config"] or get_default_fabric_tensix_config(),
+        fabric_manager_mode=fabric["fabric_manager"],
+        router_config=fabric["fabric_router_config"],
+    )
+
+
+def fixture_metal_env(request, device_params):
+    """The MetalEnv with the fabric of device_params for a mesh fixture, or None for the process-default context.
+
+    A MetalEnv keeps its fabric config; the provider replaces it when a later test asks for a different one.
+    """
+    provider = request.getfixturevalue("metal_env_provider")
+    if provider is None:
+        return None
+    return provider.env(_fabric_request_from_device_params(device_params))
+
+
+def fixture_open_params(device_params, env, skip_one_chip=True):
+    """The open_mesh_device arguments of device_params for a mesh fixture, without the fabric keys.
+
+    In the process-default context (env=None) it also sets the fabric config, which the fixture resets on teardown with
+    reset_fabric.
+    """
+    fabric = {key: device_params.get(key) for key in FABRIC_DEVICE_PARAMS}
+    updated_device_params = get_updated_device_params(device_params, env)
+    for key in FABRIC_DEVICE_PARAMS:
+        updated_device_params.pop(key, None)
+    if skip_one_chip:
+        skip_fabric_on_one_chip(fabric["fabric_config"], env)
+    if env is None:
+        set_fabric(**fabric)
+    return updated_device_params
 
 
 def get_default_fabric_tensix_config():
@@ -582,13 +714,18 @@ def mesh_device(request, silicon_arch_name, device_params):
     """
     import ttnn
 
-    request.node.pci_ids = ttnn.get_pcie_device_ids()
+    # The system mesh below is built from the fabric config, so a MetalEnv gets it first.
+    env = fixture_metal_env(request, device_params)
+    request.node.pci_ids = list(range(get_num_pcie_devices(env)))
 
     try:
         param = request.param
     except (ValueError, AttributeError):
         # No explicit parametrization; fall back to the system mesh size resolved below.
         param = None
+
+    if callable(param):
+        param = param(env)
 
     # The mesh that open_mesh_device can actually allocate is bounded by the system mesh exposed
     # by the control plane, which may be smaller than the number of physical chips. For example,
@@ -605,7 +742,7 @@ def mesh_device(request, silicon_arch_name, device_params):
     # CI with no device path exercised. The confirmed capacity-mismatch case is handled below via
     # pytest.skip, once the system mesh size is known.
     try:
-        system_mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
+        system_mesh_shape = get_system_mesh_shape(env)
         system_mesh_size = system_mesh_shape.mesh_size()
     except Exception as e:
         raise RuntimeError(
@@ -620,7 +757,7 @@ def mesh_device(request, silicon_arch_name, device_params):
         assert len(grid_dims) == 2, "Device mesh grid shape should have exactly two elements."
         num_devices_requested = grid_dims[0] * grid_dims[1]
         available_num_devices = (
-            system_mesh_size if ttnn.using_distributed_env() else min(ttnn.get_num_devices(), system_mesh_size)
+            system_mesh_size if ttnn.using_distributed_env() else min(get_num_devices(env), system_mesh_size)
         )
         if (
             device_params.get("require_exact_physical_num_devices", False)
@@ -637,7 +774,7 @@ def mesh_device(request, silicon_arch_name, device_params):
         mesh_shape = ttnn.MeshShape(*grid_dims)
     else:
         if not ttnn.using_distributed_env():
-            available_num_devices = min(ttnn.get_num_devices(), system_mesh_size)
+            available_num_devices = min(get_num_devices(env), system_mesh_size)
             if param > available_num_devices:
                 pytest.skip(
                     f"Requested more devices ({param}) than available ({available_num_devices}). Test not applicable for machine"
@@ -665,22 +802,16 @@ def mesh_device(request, silicon_arch_name, device_params):
         else:
             device_params["trace_region_size"] = override_trace_region_size
 
-    updated_device_params = get_updated_device_params(device_params)
+    fabric_config = device_params.get("fabric_config")
+    updated_device_params = fixture_open_params(device_params, env)
     updated_device_params.pop("require_exact_physical_num_devices", False)
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
-    reliability_mode = updated_device_params.pop("reliability_mode", None)
-    fabric_manager = updated_device_params.pop("fabric_manager", None)
-    fabric_router_config = updated_device_params.pop("fabric_router_config", None)
-    skip_fabric_on_one_chip(fabric_config)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
     # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is opened
     # as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every chip once a
     # remote chip is requested.
     open_as_submesh = (
         fabric_config
         and not ttnn.using_distributed_env()
-        and ttnn.get_num_pcie_devices() == ttnn.get_num_devices()
+        and get_num_pcie_devices(env) == get_num_devices(env)
         and "offset" not in updated_device_params
         and "physical_device_ids" not in updated_device_params
         and mesh_shape.mesh_size() < system_mesh_shape.mesh_size()
@@ -688,10 +819,12 @@ def mesh_device(request, silicon_arch_name, device_params):
         and all(mesh_shape[i] <= system_mesh_shape[i] for i in range(mesh_shape.dims()))
     )
     if open_as_submesh:
-        parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, **updated_device_params)
+        parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, env=env, **updated_device_params)
         mesh_device = parent_mesh_device.create_submesh(mesh_shape)
     else:
-        parent_mesh_device = mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **updated_device_params)
+        parent_mesh_device = mesh_device = ttnn.open_mesh_device(
+            mesh_shape=mesh_shape, env=env, **updated_device_params
+        )
 
     from tests.tests_common.cache_entries_counter import CacheEntriesCounter
 
@@ -706,7 +839,8 @@ def mesh_device(request, silicon_arch_name, device_params):
     if parent_mesh_device is not mesh_device:
         ttnn.close_mesh_device(mesh_device)
     ttnn.close_mesh_device(parent_mesh_device)
-    reset_fabric(fabric_config)
+    if env is None:
+        reset_fabric(fabric_config)
     del mesh_device, parent_mesh_device
 
 
@@ -714,7 +848,8 @@ def mesh_device(request, silicon_arch_name, device_params):
 def t3k_single_board_mesh_device(request, silicon_arch_name, silicon_arch_wormhole_b0, device_params):
     import ttnn
 
-    device_ids = ttnn.get_device_ids()
+    env = fixture_metal_env(request, device_params)
+    device_ids = list(range(get_num_devices(env)))
 
     assert len(device_ids) == 8, "This fixture is only applicable for T3K systems"
 
@@ -726,15 +861,19 @@ def t3k_single_board_mesh_device(request, silicon_arch_name, silicon_arch_wormho
     assert pcie_id < 4, "Requested board id is out of range"
 
     mesh_device_ids = [device_ids[pcie_id], device_ids[pcie_id + 4]]
-    mesh_shape = ttnn.MeshShape(1, 2)
+    updated_device_params = fixture_open_params(
+        {"dispatch_core_type": ttnn.device.DispatchCoreType.WORKER, **device_params}, env
+    )
     mesh_device = ttnn.open_mesh_device(
-        mesh_shape, mesh_device_ids, dispatch_core_type=ttnn.device.DispatchCoreType.WORKER, **device_params
+        mesh_shape=ttnn.MeshShape(1, 2), physical_device_ids=mesh_device_ids, env=env, **updated_device_params
     )
 
     logger.debug(f"multidevice with {mesh_device.get_num_devices()} devices is created")
     yield mesh_device
 
     ttnn.close_mesh_device(mesh_device)
+    if env is None:
+        reset_fabric(device_params.get("fabric_config"))
     del mesh_device
 
 
@@ -742,7 +881,8 @@ def t3k_single_board_mesh_device(request, silicon_arch_name, silicon_arch_wormho
 def pcie_mesh_device(request, silicon_arch_name, silicon_arch_wormhole_b0, device_params):
     import ttnn
 
-    device_ids = ttnn.get_pcie_device_ids()
+    env = fixture_metal_env(request, device_params)
+    device_ids = list(range(get_num_pcie_devices(env)))
     try:
         num_pcie_devices_requested = min(request.param, len(device_ids))
     except (ValueError, AttributeError):
@@ -753,15 +893,13 @@ def pcie_mesh_device(request, silicon_arch_name, silicon_arch_wormhole_b0, devic
 
     request.node.pci_ids = device_ids[:num_pcie_devices_requested]
 
-    updated_device_params = get_updated_device_params(device_params)
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
-    reliability_mode = updated_device_params.pop("reliability_mode", None)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config)
+    fabric_config = device_params.get("fabric_config")
+    updated_device_params = fixture_open_params(device_params, env, skip_one_chip=False)
     mesh_device = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(2, 2),
         **updated_device_params,
         offset=ttnn.MeshCoordinate(0, 1),
+        env=env,
     )
     mesh_device.reshape(ttnn.MeshShape(1, 4))
 
@@ -772,7 +910,8 @@ def pcie_mesh_device(request, silicon_arch_name, silicon_arch_wormhole_b0, devic
         ttnn.close_mesh_device(submesh)
 
     ttnn.close_mesh_device(mesh_device)
-    reset_fabric(fabric_config)
+    if env is None:
+        reset_fabric(fabric_config)
     del mesh_device
 
 
@@ -783,23 +922,16 @@ def bh_1d_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, device
     # Implements wraparound in rackboxes
     import ttnn
 
-    if ttnn.get_num_devices() not in [1, 2, 4, 8, 32]:
+    env = fixture_metal_env(request, device_params)
+    num_devices = get_num_devices(env)
+    if num_devices not in [1, 2, 4, 8, 32]:
         pytest.skip()
 
-    request.node.pci_ids = ttnn.get_pcie_device_ids()
-    updated_device_params = get_updated_device_params(device_params)
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
-    reliability_mode = updated_device_params.pop("reliability_mode", None)
-    fabric_manager = updated_device_params.pop("fabric_manager", None)
-    fabric_router_config = updated_device_params.pop("fabric_router_config", None)
-    skip_fabric_on_one_chip(fabric_config)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+    request.node.pci_ids = list(range(get_num_pcie_devices(env)))
+    fabric_config = device_params.get("fabric_config")
+    updated_device_params = fixture_open_params(device_params, env)
 
-    mesh_device = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(ttnn.get_num_devices(), 1),
-        **updated_device_params,
-    )
+    mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(num_devices, 1), env=env, **updated_device_params)
     logger.debug(f"multidevice with {mesh_device.get_num_devices()} devices is created")
     yield mesh_device
 
@@ -807,46 +939,35 @@ def bh_1d_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, device
         ttnn.close_mesh_device(submesh)
 
     ttnn.close_mesh_device(mesh_device)
-    reset_fabric(fabric_config)
+    if env is None:
+        reset_fabric(fabric_config)
     del mesh_device
 
 
 @contextlib.contextmanager
-def bh_2d_mesh_device_context(device_params):
+def bh_2d_mesh_device_context(device_params, env=None):
+    """Opens the bh_2d_mesh_device mesh in env, whose fabric config must match device_params.
+
+    env=None opens it in the process-default context, which is deprecated.
+    """
     import ttnn
 
-    if ttnn.get_num_devices() not in [1, 2, 4, 8, 32]:
-        raise RuntimeError("bh_2d_mesh_device requires 1, 2, 4, 8, or 32 devices (got %s)" % ttnn.get_num_devices())
-    updated_device_params = get_updated_device_params(device_params)
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
-    reliability_mode = updated_device_params.pop("reliability_mode", None)
-    fabric_manager = updated_device_params.pop("fabric_manager", None)
-    fabric_router_config = updated_device_params.pop("fabric_router_config", None)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+    num_devices = get_num_devices(env)
+    if num_devices not in [1, 2, 4, 8, 32]:
+        raise RuntimeError("bh_2d_mesh_device requires 1, 2, 4, 8, or 32 devices (got %s)" % num_devices)
+    fabric_config = device_params.get("fabric_config")
+    updated_device_params = fixture_open_params(device_params, env, skip_one_chip=False)
 
     # TODO #50463: Revisit MGD path handling
     if os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
-        mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
-        mesh_device = ttnn.open_mesh_device(
-            mesh_shape=mesh_shape,
-            **updated_device_params,
-        )
-    elif ttnn.get_num_devices() == 8:
-        mesh_device = ttnn.open_mesh_device(
-            mesh_shape=ttnn.MeshShape(4, 2),
-            **updated_device_params,
-        )
-    elif ttnn.get_num_devices() == 32:
-        mesh_device = ttnn.open_mesh_device(
-            mesh_shape=ttnn.MeshShape(4, 8),
-            **updated_device_params,
-        )
+        mesh_shape = get_system_mesh_shape(env)
+    elif num_devices == 8:
+        mesh_shape = ttnn.MeshShape(4, 2)
+    elif num_devices == 32:
+        mesh_shape = ttnn.MeshShape(4, 8)
     else:
-        mesh_device = ttnn.open_mesh_device(
-            mesh_shape=ttnn.MeshShape(ttnn.get_num_devices(), 1),
-            **updated_device_params,
-        )
+        mesh_shape = ttnn.MeshShape(num_devices, 1)
+    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=env, **updated_device_params)
     logger.debug(f"multidevice with {mesh_device.get_num_devices()} devices is created")
     try:
         yield mesh_device
@@ -854,20 +975,20 @@ def bh_2d_mesh_device_context(device_params):
         for submesh in mesh_device.get_submeshes():
             ttnn.close_mesh_device(submesh)
         ttnn.close_mesh_device(mesh_device)
-        reset_fabric(fabric_config)
+        if env is None:
+            reset_fabric(fabric_config)
         del mesh_device
 
 
 @pytest.fixture(scope="function")
 def bh_2d_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, device_params):
-    import ttnn
-
-    if ttnn.get_num_devices() not in [1, 2, 4, 8, 32]:
+    env = fixture_metal_env(request, device_params)
+    if get_num_devices(env) not in [1, 2, 4, 8, 32]:
         pytest.skip()
 
-    request.node.pci_ids = ttnn.get_pcie_device_ids()
-    skip_fabric_on_one_chip(device_params.get("fabric_config"))
-    with bh_2d_mesh_device_context(device_params) as mesh_device:
+    request.node.pci_ids = list(range(get_num_pcie_devices(env)))
+    skip_fabric_on_one_chip(device_params.get("fabric_config"), env)
+    with bh_2d_mesh_device_context(device_params, env) as mesh_device:
         yield mesh_device
 
 
@@ -916,6 +1037,32 @@ def check_requires_grid_size(request):
     )
 
 
+@pytest.fixture(autouse=True)
+def check_skip_by_num_devices(request):
+    """Applies the skip_by_num_devices marks (tt_py_test_utils_common.utility_functions.skip_by_num_devices)."""
+    markers = list(request.node.iter_markers("skip_by_num_devices"))
+    if not markers:
+        return
+    count = get_num_devices(_env_for_queries(request))
+    for marker in markers:
+        condition = marker.args[0]
+        if condition(count):
+            pytest.skip(marker.kwargs["reason"])
+
+
+@pytest.fixture(autouse=True)
+def check_skip_by_cluster_type(request):
+    """Applies the skip_by_cluster_type marks (tt_py_test_utils_common.utility_functions.skip_by_cluster_type)."""
+    markers = list(request.node.iter_markers("skip_by_cluster_type"))
+    if not markers:
+        return
+    cluster_type = get_cluster_type(_env_for_queries(request))
+    for marker in markers:
+        condition = marker.args[0]
+        if condition(cluster_type):
+            pytest.skip(marker.kwargs["reason"])
+
+
 requires_hybrid_allocator = pytest.mark.skipif(
     os.environ.get("TT_METAL_ALLOCATOR_MODE_HYBRID") != "1",
     reason="Test requires TT_METAL_ALLOCATOR_MODE_HYBRID=1 for per-core L1 allocation; "
@@ -924,11 +1071,9 @@ requires_hybrid_allocator = pytest.mark.skipif(
 
 
 @pytest.fixture()
-def ensure_devices_tg():
-    import ttnn
-
-    device_ids = ttnn.get_device_ids()
-    assert len(device_ids) == 32, f"Expected 32 devices, got {len(device_ids)}"
+def ensure_devices_tg(request):
+    count = get_num_devices(_env_for_queries(request))
+    assert count == 32, f"Expected 32 devices, got {count}"
 
 
 @pytest.fixture(autouse=True)

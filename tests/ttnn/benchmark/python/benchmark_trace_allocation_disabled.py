@@ -86,7 +86,8 @@ def main():
     # deliberately captured during module/shared-library initialization.
     import ttnn
 
-    device = ttnn.open_device(device_id=0, trace_region_size=1_000_000)
+    env = ttnn.MetalEnv()
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=env, trace_region_size=1_000_000)
     trace_id = None
     tensors = []
     try:
@@ -161,7 +162,7 @@ def main():
         for tensor in tensors:
             if tensor.is_allocated():
                 ttnn.deallocate(tensor, force=True)
-        ttnn.close_device(device)
+        ttnn.close_mesh_device(device)
 
 
 if __name__ == "__main__":

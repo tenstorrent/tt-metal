@@ -25,7 +25,7 @@ import ttnn
 T3K_MIN_PCIE_DEVICES = 4
 
 
-def test_tracy_multi_host_smoke():
+def test_tracy_multi_host_smoke(metal_env_provider):
     tenstorrent_devs = list(Path("/dev/tenstorrent").iterdir()) if Path("/dev/tenstorrent").is_dir() else []
     if len(tenstorrent_devs) < T3K_MIN_PCIE_DEVICES:
         pytest.skip(f"T3K required ({T3K_MIN_PCIE_DEVICES} PCIe devices) but found {len(tenstorrent_devs)}")
@@ -37,7 +37,9 @@ def test_tracy_multi_host_smoke():
 
     print(f"[rank {rank}] mesh_id={mesh_id}  tracy_port={tracy_port}  profiler_dir={profiler_dir}")
 
-    device = ttnn.open_device(device_id=0)
+    device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=metal_env_provider.env()
+    )
 
     torch.manual_seed(42)
     torch_input = torch.randn(1, 1, 256, 256, dtype=torch.bfloat16)
@@ -53,5 +55,5 @@ def test_tracy_multi_host_smoke():
     result = ttnn.to_torch(ttnn.from_device(x))
     print(f"[rank {rank}] output shape={result.shape}  sample={result[0, 0, 0, :4].tolist()}")
 
-    ttnn.close_device(device)
+    ttnn.close_mesh_device(device)
     print(f"[rank {rank}] done")

@@ -93,7 +93,8 @@ The N300 form-factor houses two wormhole chips. The host is connected to the "le
 #### 2.1.1 SystemMesh Visualization
 
 ```py
-ttnn.visualize_system_mesh()
+env = ttnn.MetalEnv()
+ttnn.visualize_system_mesh(env)
 >
 SystemMesh Global Shape: MeshShape([1, 2])
 
@@ -115,7 +116,8 @@ Using an N300, we can instantiate a MeshDevice over 1x2 Wormhole devices:
 
 ```py
 > import ttnn
-> mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1,2))
+> env = ttnn.MetalEnv()  # or reuse `env` from Section 2.1.1
+> mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 2), env=env)
 ```
 
 ```py

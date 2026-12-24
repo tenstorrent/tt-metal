@@ -663,7 +663,7 @@ def test_tensor_prefetcher_multichip_dram_harvesting(mesh_device):
             "P300": (1, 2),
             "P150x4": (1, 4),
             "P150x8": (1, 8),
-        }.get(os.environ.get("MESH_DEVICE"), len(ttnn.get_device_ids()))
+        }.get(os.environ.get("MESH_DEVICE"))
     ],
     indirect=True,
 )

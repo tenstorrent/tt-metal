@@ -29,6 +29,8 @@ import pytest
 
 from tools.tracy.common import PROFILER_ARTIFACTS_DIR, TT_METAL_HOME
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 ARTIFACTS = PROFILER_ARTIFACTS_DIR / "sync_events"
 
 # Mirrors DELAY_CYCLES in tests/tt_metal/tools/profiler/test_sync_events.cpp: the producer

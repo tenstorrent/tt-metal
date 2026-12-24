@@ -25,6 +25,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.metal_env_provider import fabric_request
 
 MESH_SHAPE = (1, 2)
 # Different values per shard make a shard that lands on the wrong chip visible.
@@ -32,22 +33,23 @@ SHARD_VALUES = (11, 29)
 
 
 @pytest.fixture(scope="module")
-def co_owned_mesh():
+def co_owned_mesh(metal_env_provider):
     if not ttnn.using_distributed_env():
         pytest.skip("Requires two ranks that co-own a 1x2 mesh; launch with tt-run")
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    env = metal_env_provider.env(
+        fabric_request(
+            ttnn.FabricConfig.FABRIC_2D, reliability_mode=ttnn.FabricReliabilityMode.STRICT_SYSTEM_HEALTH_SETUP_MODE
+        )
+    )
+    mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH_SHAPE), env=env)
     try:
-        mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH_SHAPE))
-        try:
-            assert int(ttnn.distributed_context_get_size()) == 2
-            rank = int(ttnn.distributed_context_get_rank())
-            local_range = mesh_device.get_view().get_local_mesh_coord_range()
-            assert [(coord[0], coord[1]) for coord in local_range] == [(0, rank)]
-            yield mesh_device, rank
-        finally:
-            ttnn.close_mesh_device(mesh_device)
+        assert int(ttnn.distributed_context_get_size()) == 2
+        rank = int(ttnn.distributed_context_get_rank())
+        local_range = mesh_device.get_view().get_local_mesh_coord_range()
+        assert [(coord[0], coord[1]) for coord in local_range] == [(0, rank)]
+        yield mesh_device, rank
     finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+        ttnn.close_mesh_device(mesh_device)
 
 
 def _populated_coords(host_tensor):

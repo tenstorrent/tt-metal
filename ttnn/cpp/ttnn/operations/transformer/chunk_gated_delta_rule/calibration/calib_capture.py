@@ -38,7 +38,8 @@ def main():
     ap.add_argument("--d", type=int, default=128)
     a = ap.parse_args()
 
-    dev = ttnn.CreateDevice(device_id=0, l1_small_size=24576)
+    env = ttnn.MetalEnv()
+    dev = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], l1_small_size=24576, env=env)
     try:
         torch.manual_seed(0)
         T, hk, hv, d = a.T, a.hk, a.hv, a.d
@@ -88,7 +89,7 @@ def main():
         ttnn.synchronize_device(dev)
         print("done", a.method, "phased" if a.phased else "fused")
     finally:
-        ttnn.close_device(dev)
+        ttnn.close_mesh_device(dev)
 
 
 if __name__ == "__main__":

@@ -62,15 +62,17 @@ def main():
         )
         sys.exit(1)
 
-    if ttnn.GetNumAvailableDevices() < 1:
+    env = ttnn.MetalEnv()
+    if env.get_num_available_devices() < 1:
         print("ERROR: no devices available", file=sys.stderr)
         sys.exit(2)
 
     device = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 1),
+        env=env,
         l1_small_size=24576,
         trace_region_size=1_996_800,
-        dispatch_core_config=ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.WORKER),
+        dispatch_core_type=ttnn.DispatchCoreType.WORKER,
     )
 
     records = []

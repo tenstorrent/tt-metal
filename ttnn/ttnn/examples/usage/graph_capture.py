@@ -14,7 +14,7 @@ torch.manual_seed(0)
 size = 128
 scalar = 3
 
-with ttnn.manage_device(0) as device:
+with ttnn.create_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=ttnn.MetalEnv()) as device:
     torch_input_tensor = torch.rand((size,), dtype=torch.bfloat16)
 
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)

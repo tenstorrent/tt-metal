@@ -8,12 +8,53 @@ import json
 import dataclasses
 import pprint
 import shutil
+import subprocess
+import sys
+import textwrap
 
 from loguru import logger
 import pytest
 
 import ttnn
+from tt_py_test_utils_common.metal_env_provider import shared_provider
 from tt_py_test_utils_common.utils_for_testing import format_parametrize_id
+
+
+@pytest.fixture(scope="session")
+def metal_env_provider():
+    """Device fixtures of the TTNN tests open devices in a MetalEnv, never in the process-default context."""
+    provider = shared_provider()
+    yield provider
+    provider.release()
+
+
+@pytest.fixture(scope="module")
+def metal_env_released(metal_env_provider):
+    """Releases the MetalEnv of this process, for a module whose tests run their device work in a new process, which
+    would otherwise wait for the devices this process holds. Use it as pytestmark = pytest.mark.usefixtures(...) in a
+    module none of whose tests opens a device itself; a test that also holds a device calls
+    metal_env_provider.release() before it starts the process instead."""
+    metal_env_provider.release()
+
+
+@pytest.fixture
+def default_context_process(metal_env_provider):
+    """Runs Python code in a new process and returns its stdout, for tests of the API that has no MetalEnv.
+
+    That API uses the process-default context, which in this process would keep the devices from the MetalEnv of every
+    later test. The MetalEnv of this process is released first, so the test must not hold a device itself; otherwise
+    the new process waits for the devices.
+    """
+    metal_env_provider.release()
+
+    def run(code):
+        result = subprocess.run(
+            [sys.executable, "-c", textwrap.dedent(code)], capture_output=True, text=True, timeout=600
+        )
+        assert result.returncode == 0, f"exit code {result.returncode}\n{result.stdout}\n{result.stderr}"
+        return result.stdout
+
+    return run
 
 
 def pytest_addoption(parser):
@@ -24,7 +65,29 @@ def pytest_make_parametrize_id(config, val, argname):
     return format_parametrize_id(argname, val)
 
 
+_TTNN_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _is_in_ttnn_tests(item):
+    try:
+        return os.path.commonpath([_TTNN_TESTS_DIR, os.path.abspath(str(item.path))]) == _TTNN_TESTS_DIR
+    except ValueError:
+        return False
+
+
 def pytest_collection_modifyitems(config, items):
+    if not config.option.collectonly:
+        has_ttnn = any(_is_in_ttnn_tests(item) for item in items)
+        has_other = any(not _is_in_ttnn_tests(item) for item in items)
+        if has_ttnn and has_other:
+            raise pytest.UsageError(
+                "Cannot mix collected test files from tests/ttnn/ (which open devices in an explicit MetalEnv) "
+                "with test files outside tests/ttnn/ (which use the process-default MetalContext) in the same "
+                "pytest execution. This check applies to all collected files before -k/-m deselection because "
+                "importing non-tests/ttnn/ modules can already initialize the process-default context and claim "
+                "devices. Run them in separate pytest invocations."
+            )
+
     if not ttnn.CONFIG.enable_fast_runtime_mode:
         return
 

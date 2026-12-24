@@ -9,6 +9,7 @@ import pytest
 import torch
 import math
 import ttnn
+from conftest import get_num_pcie_devices
 
 from tt_py_test_utils_common.utility_functions import (
     comp_pcc,
@@ -20,7 +21,11 @@ from ttnn.operations.activations import get_golden_function_for_activation
 
 # for setting up multi-device stress tests
 NUM_DEVICES_ENV_KEY = "USE_NUM_DEVICES"
-NUM_DEVICES = ttnn.distributed.get_num_pcie_devices() if os.environ.get(NUM_DEVICES_ENV_KEY, None) is not None else 1
+
+
+def _matmul_mesh_shape(env):
+    num_devices = get_num_pcie_devices(env) if os.environ.get(NUM_DEVICES_ENV_KEY, None) is not None else 1
+    return (1, num_devices)
 
 
 def find_max_subblock(out_block_h, out_block_w):
@@ -617,7 +622,7 @@ def pad_to_dram_banks(num, tile_w, lcm=32 * 12):
 @pytest.mark.parametrize("tile_w", [16, 32])
 @pytest.mark.parametrize("in1_dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
 @pytest.mark.parametrize("transpose_tile", [True, False])
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_matmul_mesh_shape], indirect=True)
 def test_matmul_in1_dram_sharded_tiny_tile(
     mesh_device, k, n, has_bias, grid_size, tile_h, tile_w, in1_dtype, transpose_tile
 ):
@@ -936,7 +941,7 @@ def run_matmul_2d_multiple_output_blocks_per_core(
 @pytest.mark.parametrize("num_out_block_h", [1, 2])
 @pytest.mark.parametrize("num_out_block_w", [1, 2])
 @pytest.mark.parametrize("transpose_mcast", [True, False])
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_matmul_mesh_shape], indirect=True)
 def test_matmul_2d_multiple_output_blocks_per_core(
     mesh_device,
     b,
@@ -1345,7 +1350,7 @@ def _skip_unless_fused_full_mn_tiny_tile_supported(transpose_tile, tile_w, tile_
         (1, 32, 32, 1, 32, False),
     ],
 )
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_matmul_mesh_shape], indirect=True)
 def test_linear_fused_non_broadcast_bias_2d_mcast_tiny_tile(mesh_device, m, k, n, tile_h, tile_w, transpose_tile):
     """Fused bias [1,1,M,N] on MatmulMultiCoreReuseMultiCastProgramConfig (2D mcast tiny tile)."""
     _skip_unless_fused_full_mn_tiny_tile_supported(transpose_tile, tile_w, tile_h)
@@ -1379,7 +1384,7 @@ def test_linear_fused_non_broadcast_bias_2d_mcast_tiny_tile(mesh_device, m, k, n
         (1, 32, 32, 1, 32, False),
     ],
 )
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_matmul_mesh_shape], indirect=True)
 def test_linear_fused_non_broadcast_bias_1d_mcast_tiny_tile(mesh_device, m, k, n, tile_h, tile_w, transpose_tile):
     """Fused bias [1,1,M,N] on MatmulMultiCoreReuseMultiCast1DProgramConfig (1D mcast tiny tile)."""
     _skip_unless_fused_full_mn_tiny_tile_supported(transpose_tile, tile_w, tile_h)
@@ -1404,7 +1409,7 @@ def test_linear_fused_non_broadcast_bias_1d_mcast_tiny_tile(mesh_device, m, k, n
 
 @pytest.mark.parametrize("m,k,n", [(32, 32, 32), (32, 64, 32)])
 @pytest.mark.parametrize("transpose_mcast", [False, True])
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_matmul_mesh_shape], indirect=True)
 def test_linear_fused_non_broadcast_bias_2d_mesh_multiple_blocks(mesh_device, transpose_mcast, m, k, n):
     """Fused bias [1,1,M,N] on mesh 2D multi-block MatmulMultiCoreReuseMultiCastProgramConfig."""
     torch.manual_seed(0)
@@ -1812,7 +1817,7 @@ def test_padded_2d_matmul(device, side, tile_count):
     "has_program_config",
     [True, False],
 )
-@pytest.mark.parametrize("mesh_device", [(1, NUM_DEVICES)], indirect=True)
+@pytest.mark.parametrize("mesh_device", [_matmul_mesh_shape], indirect=True)
 def test_padded_1d_matmul(mesh_device, side, has_program_config):
     if side == "height":
         M = 10069

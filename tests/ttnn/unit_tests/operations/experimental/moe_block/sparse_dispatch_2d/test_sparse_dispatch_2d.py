@@ -13,6 +13,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import skip_by_num_devices
 
 from tt_py_test_utils_common import sparse_dispatch_2d_inputs as inputs
 
@@ -22,9 +23,11 @@ CHUNK = 5120  # tokens of the mesh a call (S = CHUNK / N a chip)
 TOP_K = 8
 
 
-def _system_mesh():
-    n = ttnn.get_num_devices()
-    return {8: (2, 4), 32: (8, 4)}.get(n, (2, 4))
+# The system mesh: 8x4 on a Galaxy (32 chips), 2x4 on anything else.
+MESHES = [
+    ((2, 4), skip_by_num_devices(lambda n: n == 32, "a Galaxy runs the 8x4 case")),
+    ((8, 4), skip_by_num_devices(lambda n: n != 32, "needs an 8x4 Galaxy")),
+]
 
 
 def _device_params(mesh_shape, payload):
@@ -110,21 +113,28 @@ def _dispatch_and_check(mesh_device, resources, arena, width, *, cache_hit=False
     return xbuf, route
 
 
-_MESH = _system_mesh()
-
-
-def _case(name, payload, widths, chunk=CHUNK):
-    return pytest.param(_MESH, _device_params(_MESH, payload), widths, chunk, id=name)
+def _cases(name, payload, widths, chunk=CHUNK, galaxy_chunk=None):
+    return [
+        pytest.param(
+            mesh,
+            _device_params(mesh, payload),
+            widths,
+            galaxy_chunk if galaxy_chunk is not None and mesh == (8, 4) else chunk,
+            id=f"{mesh[0]}x{mesh[1]}-{name}",
+            marks=skip,
+        )
+        for mesh, skip in MESHES
+    ]
 
 
 @pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Packed dispatch requires Blackhole")
 @pytest.mark.parametrize(
     "mesh_device, device_params, widths, chunk",
     [
-        _case("one-piece", 7232, (3584,)),
-        _case("wide-single-packet", 10304, (5120, 6144)),
-        _case("seven-tiles", 14400, (7168,)),
-        _case("split", 6208, (6144,), chunk=10240 if _MESH == (8, 4) else CHUNK),
+        *_cases("one-piece", 7232, (3584,)),
+        *_cases("wide-single-packet", 10304, (5120, 6144)),
+        *_cases("seven-tiles", 14400, (7168,)),
+        *_cases("split", 6208, (6144,), galaxy_chunk=10240),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -167,7 +177,10 @@ def _host_us(mesh_device, fn, calls=20):
 @pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="Packed dispatch requires Blackhole")
 @pytest.mark.parametrize(
     "mesh_device, device_params, width",
-    [pytest.param(_MESH, _device_params(_MESH, 7232), 512, id=f"{_MESH[0]}x{_MESH[1]}-W512")],
+    [
+        pytest.param(mesh, _device_params(mesh, 7232), 512, id=f"{mesh[0]}x{mesh[1]}-W512", marks=skip)
+        for mesh, skip in MESHES
+    ],
     indirect=["mesh_device", "device_params"],
 )
 def test_dispatch_sp_traffic_only(mesh_device, width):

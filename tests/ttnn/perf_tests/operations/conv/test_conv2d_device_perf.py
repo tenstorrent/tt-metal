@@ -255,7 +255,9 @@ def test_run_conv2d_ops(device):
 
 
 @pytest.mark.models_device_performance_bare_metal
-def test_conv2d_device_perf():
+def test_conv2d_device_perf(metal_env_provider):
+    # The device work runs in a new process, which waits for the devices while this process holds them.
+    metal_env_provider.release()
     if is_blackhole():
         perf_targets = PERF_TARGETS_BH_P150
     elif is_wormhole_b0():

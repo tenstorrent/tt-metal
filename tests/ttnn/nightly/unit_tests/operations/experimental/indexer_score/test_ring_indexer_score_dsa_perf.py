@@ -183,11 +183,11 @@ def _ring_perf_config():
 @run_for_blackhole("ring_indexer_score_dsa requires Blackhole fabric")
 @pytest.mark.parametrize("mesh_device", RING_PERF_MESHES, ids=RING_PERF_MESH_IDS, indirect=True)
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_DEVICE_PARAMS], indirect=True)
-def test_ring_indexer_score_dsa_metadata_trace_full_box(mesh_device, expect_error):
+def test_ring_indexer_score_dsa_metadata_trace_full_box(mesh_device, metal_env_provider, expect_error):
     """Replay changing chunk starts on a complete QuietBox or LoudBox ring."""
     sp, tp = mesh_device.shape
     assert (sp, tp) in RING_PERF_MESHES
-    assert ttnn.get_num_devices() == sp * tp
+    assert metal_env_provider.current().get_num_available_devices() == sp * tp
     chunk_local = 128
     chunk = sp * chunk_local
     # Divisible by both the 4-rank and 8-rank global slab widths.
@@ -286,7 +286,7 @@ def test_ring_indexer_score_dsa_metadata_trace_full_box(mesh_device, expect_erro
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("kv_len,bounds_source", RING_PERF_CASES)
 @pytest.mark.timeout(0)
-def test_ring_indexer_score_dsa_perf(mesh_device, kv_len, bounds_source):
+def test_ring_indexer_score_dsa_perf(mesh_device, metal_env_provider, kv_len, bounds_source):
     """Profile the median warm fused ring score at a 55K or 512K KV prefix.
 
     The realtime profiler's fused-program critical path is converted to FPU
@@ -299,7 +299,9 @@ def test_ring_indexer_score_dsa_perf(mesh_device, kv_len, bounds_source):
 
     sp, tp = mesh_device.shape
     assert (sp, tp) in RING_PERF_MESHES
-    assert ttnn.get_num_devices() == sp * tp, "perf proxy must use the complete physical box"
+    assert (
+        metal_env_provider.current().get_num_available_devices() == sp * tp
+    ), "perf proxy must use the complete physical box"
     assert ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     assert kv_len % 32 == 0
     assert GLM53_Q_PER_SP_RANK == GLM53_Q_PER_CHIP * GLM53_TP

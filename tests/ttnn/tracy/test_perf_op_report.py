@@ -24,6 +24,8 @@ from tracy.common import (
 from tracy import process_ops_logs
 import numpy
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 
 @pytest.fixture(scope="class")
 def run_test(request):

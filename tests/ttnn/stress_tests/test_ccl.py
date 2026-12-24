@@ -7,11 +7,11 @@ import ttnn
 
 from tests.nightly.t3000.ccl.test_all_gather import run_all_gather_impl
 from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_gather_nightly import validate_test
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole, skip_for_wormhole_b0
+from tt_py_test_utils_common.utility_functions import skip_by_num_devices, skip_for_blackhole, skip_for_wormhole_b0
 
 # Fabric init rejects 1-chip meshes, so skip before the mesh fixture opens the device.
-pytestmark = pytest.mark.skipif(
-    ttnn.get_num_devices() < 2, reason="CCL stress tests require fabric, which needs at least 2 devices"
+pytestmark = skip_by_num_devices(
+    lambda num_devices: num_devices < 2, "CCL stress tests require fabric, which needs at least 2 devices"
 )
 
 
@@ -67,6 +67,7 @@ pytestmark = pytest.mark.skipif(
 )
 def test_ccl_ddr_smoke_test(
     bh_2d_mesh_device,
+    metal_env_provider,
     num_devices,
     ag_output_shape,
     cluster_axis,
@@ -78,7 +79,10 @@ def test_ccl_ddr_smoke_test(
     enable_trace,
     num_iters,
 ):
-    if ttnn.get_num_devices() != 4 and ttnn.get_fabric_config(bh_2d_mesh_device) == ttnn.FabricConfig.FABRIC_1D_RING:
+    if (
+        metal_env_provider.current().get_num_available_devices() != 4
+        and ttnn.get_fabric_config(bh_2d_mesh_device) == ttnn.FabricConfig.FABRIC_1D_RING
+    ):
         pytest.skip("This test is only for the quietbox")
     validate_test(num_devices, None, bh_2d_mesh_device.shape, cluster_axis, mesh_device=bh_2d_mesh_device)
     # Check all the rows and columns independantly within the device
@@ -171,6 +175,7 @@ def test_ccl_ddr_smoke_test(
 )
 def test_ccl_other_smoke_test(
     bh_2d_mesh_device,
+    metal_env_provider,
     num_devices,
     ag_output_shape,
     cluster_axis,
@@ -182,7 +187,10 @@ def test_ccl_other_smoke_test(
     enable_trace,
     num_iters,
 ):
-    if ttnn.get_num_devices() != 4 and ttnn.get_fabric_config(bh_2d_mesh_device) == ttnn.FabricConfig.FABRIC_1D_RING:
+    if (
+        metal_env_provider.current().get_num_available_devices() != 4
+        and ttnn.get_fabric_config(bh_2d_mesh_device) == ttnn.FabricConfig.FABRIC_1D_RING
+    ):
         pytest.skip("Skipping unsupported case Ring on 2D mesh with no wraparound rings")
     validate_test(num_devices, None, bh_2d_mesh_device.shape, cluster_axis, mesh_device=bh_2d_mesh_device)
     for i in range(bh_2d_mesh_device.shape[(cluster_axis - 1) % 2]):

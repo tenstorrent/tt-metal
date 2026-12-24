@@ -203,13 +203,19 @@ SLACK_US = 10.0
 
 
 def perf_failure(
-    label: str, measured_us: float, baseline_us, margin: float = 0.05, slack_us: float = SLACK_US, where: str = ""
+    label: str,
+    measured_us: float,
+    baseline_us,
+    margin: float = 0.05,
+    slack_us: float = SLACK_US,
+    where: str = "",
+    env=None,
 ):
     """Logs one perf number against its baseline and returns the failure message if it is slower than the limit
     (baseline * (1 + margin) + slack_us), else None. baseline_us None: no baseline yet - logged with a reminder to add
     it (where: the table entry to add), not a failure. A run faster than baseline * (1 - margin) - slack_us passes
-    with a reminder to lower the baseline."""
-    on = f"on {machine()}"
+    with a reminder to lower the baseline. env: the ttnn.MetalEnv the number was measured in (see machine)."""
+    on = f"on {machine(env)}"
     if baseline_us is None:
         logger.warning(
             f"PERF {label}: {measured_us:.1f} us {on} - NO BASELINE, not gated; add it: {where} = {measured_us:.1f}"
@@ -230,9 +236,11 @@ def perf_failure(
     return None
 
 
-def check_perf(label: str, measured_us: float, baseline_us, margin: float = 0.05, slack_us: float = SLACK_US, where=""):
+def check_perf(
+    label: str, measured_us: float, baseline_us, margin: float = 0.05, slack_us: float = SLACK_US, where="", env=None
+):
     """perf_failure's check of one number: fails the test on a slowdown past the limit."""
-    failure = perf_failure(label, measured_us, baseline_us, margin, slack_us, where)
+    failure = perf_failure(label, measured_us, baseline_us, margin, slack_us, where, env)
     assert failure is None, failure
 
 
@@ -248,10 +256,17 @@ PERF_RUNS = int(os.environ.get("MOE_PERF_RUNS", "5"))
 PERF_WARMUP = int(os.environ.get("MOE_PERF_WARMUP", "0"))
 
 
-def machine() -> str:
-    """The machine a perf number was measured on (logged with it): the cluster type (BLACKHOLE_GALAXY, P150_X8, ...)."""
+def machine(env=None) -> str:
+    """The machine a perf number was measured on (logged with it): the cluster type (BLACKHOLE_GALAXY, P150_X8, ...)
+    of env, a ttnn.MetalEnv. When env is None, reuses the shared provider's active MetalEnv if one exists (avoiding a
+    process-default context conflict), and falls back to the process-default cluster query otherwise."""
+    if env is None:
+        from tt_py_test_utils_common.metal_env_provider import shared_provider
+
+        env = shared_provider().active_env
     try:
-        return str(ttnn.cluster.get_cluster_type()).split(".")[-1]
+        cluster_type = env.cluster_type if env is not None else ttnn.cluster.get_cluster_type()
+        return str(cluster_type).split(".")[-1]
     except Exception:  # noqa: BLE001
         return "unknown"
 

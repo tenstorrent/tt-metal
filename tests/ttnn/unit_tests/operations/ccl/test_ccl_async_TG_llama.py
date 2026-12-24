@@ -8,7 +8,7 @@ from loguru import logger
 import ttnn
 import os
 
-from conftest import is_6u
+from tt_py_test_utils_common.utility_functions import run_for_6u, skip_for_6u
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
 from tests.tests_common.skip_reasons import LEGACY_CCL_SKIP
 from ttnn import ShardTensor2dMesh, ConcatMesh2dToTensor
@@ -437,7 +437,7 @@ CORE_RANGE_SET_1x1 = ttnn.CoreRangeSet(
 )
 
 
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize(
     "num_devices",
     [
@@ -602,7 +602,7 @@ def test_all_gather_6u_llama(
 
 
 # Enumerate the post-commit cases explicitly
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize(
     "num_devices",
     [
@@ -765,7 +765,7 @@ def test_all_gather_tg_llama(
     )
 
 
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize(
     "output_shape, cluster_axis, num_links, input_num_cores, input_core_range_set, output_num_cores, output_core_range_set, input_dtype, output_dtype",
     [
@@ -860,7 +860,7 @@ def test_all_reduce_tg_llama(
     )
 
 
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize(
     "output_shape, cluster_axis, num_links, input_num_cores, input_core_range_set, output_num_cores, output_core_range_set, input_dtype, output_dtype",
     [

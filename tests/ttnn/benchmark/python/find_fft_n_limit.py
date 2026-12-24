@@ -35,7 +35,8 @@ import ttnn
 
 # ── Device init ──────────────────────────────────────────────────────────────
 
-device = ttnn.open_device(device_id=0)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=env)
 device.enable_program_cache()
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -214,4 +215,4 @@ print("  Gap (no pow-2 path): fp32 N ∈ [2^18, 2^20], bf16 N ∈ [2^19, 2^20]")
 print("  (apply_twiddles_xl uses L1 table for 'medium' N; streaming only for N > 2^20)")
 print("=" * 70)
 
-ttnn.close_device(device)
+ttnn.close_mesh_device(device)

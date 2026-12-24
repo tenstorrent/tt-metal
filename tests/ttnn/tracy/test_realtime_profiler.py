@@ -50,6 +50,8 @@ import pytest
 
 from tools.tracy.common import PROFILER_ARTIFACTS_DIR, PROFILER_BIN_DIR, TT_METAL_HOME
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 
 # ---------------------------------------------------------------------------
 # Common paths / constants

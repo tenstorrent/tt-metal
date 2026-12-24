@@ -10,88 +10,154 @@ import ttnn
 import torch
 
 
-def test_open_device():
+# The tests below cover the deprecated API that opens devices and resolves dispatch without a MetalEnv, in the
+# process-default context. Each runs in its own process, so the default context never shares a process with a
+# MetalEnv.
+
+
+def test_open_device(default_context_process):
     """Simple unit test to test device open/close APIs"""
-    device = ttnn.open_device(device_id=0, num_command_queues=1)
-    ttnn.close_device(device)
-
-
-def test_createdevice_matches_open_device_grid_defaults():
-    open_device_handle = None
-    create_device_handle = None
-    try:
-        open_device_handle = ttnn.open_device(device_id=0)
-        open_device_grid = open_device_handle.compute_with_storage_grid_size()
-        ttnn.close_device(open_device_handle)
-        open_device_handle = None
-
-        create_device_handle = ttnn.CreateDevice(device_id=0)
-        create_device_grid = create_device_handle.compute_with_storage_grid_size()
-
-        assert open_device_grid == create_device_grid
-    finally:
-        if open_device_handle is not None:
-            ttnn.close_device(open_device_handle)
-        if create_device_handle is not None:
-            ttnn.close_device(create_device_handle)
-
-
-def test_dispatch_core_config_defaults_follow_cluster_policy():
-    cluster_type = ttnn._ttnn.cluster.get_cluster_type()
-    config = ttnn.DispatchCoreConfig()
-    eth_default_dispatch_clusters = {
-        ttnn._ttnn.cluster.ClusterType.N300,
-        ttnn._ttnn.cluster.ClusterType.T3K,
-        ttnn._ttnn.cluster.ClusterType.N300_2x2,
-    }
-    expected_type = (
-        ttnn.DispatchCoreType.ETH if cluster_type in eth_default_dispatch_clusters else ttnn.DispatchCoreType.WORKER
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        with pytest.warns(FutureWarning, match="ttnn.open_device is deprecated"):
+            device = ttnn.open_device(device_id=0, num_command_queues=1)
+        ttnn.close_device(device)
+        """
     )
-    assert config.type == expected_type
-
-    is_blackhole = "blackhole" in ttnn._ttnn.device.get_arch_name()
-    expected_axis = ttnn.DispatchCoreAxis.COL if is_blackhole else ttnn.DispatchCoreAxis.ROW
-    assert config.axis == expected_axis
 
 
-def test_dispatch_core_config_constructor_rules(expect_error):
-    with expect_error(Exception, "COL axis is not supported for ETH dispatch core type"):
-        ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.ETH, ttnn.DispatchCoreAxis.COL)
+def test_createdevice_matches_open_device_grid_defaults(default_context_process):
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        with pytest.warns(FutureWarning, match="ttnn.open_device is deprecated"):
+            device = ttnn.open_device(device_id=0)
+        open_device_grid = device.compute_with_storage_grid_size()
+        ttnn.close_device(device)
+        with pytest.warns(FutureWarning, match="ttnn.CreateDevice is deprecated"):
+            device = ttnn.CreateDevice(device_id=0)
+        create_device_grid = device.compute_with_storage_grid_size()
+        ttnn.close_device(device)
+        assert open_device_grid == create_device_grid
+        """
+    )
 
-    config = ttnn.DispatchCoreConfig(axis=ttnn.DispatchCoreAxis.COL)
-    assert config.type == ttnn.DispatchCoreType.WORKER
-    assert config.axis == ttnn.DispatchCoreAxis.COL
 
-    is_blackhole = "blackhole" in ttnn._ttnn.device.get_arch_name()
-    if is_blackhole:
-        with expect_error(
-            Exception, "ROW dispatch core axis is not supported for blackhole arch unless fabric tensix MUX"
-        ):
-            ttnn.DispatchCoreConfig(
-                axis=ttnn.DispatchCoreAxis.ROW, fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED
-            )
-        assert (
-            ttnn.DispatchCoreConfig(fabric_tensix_config=ttnn.FabricTensixConfig.MUX).axis == ttnn.DispatchCoreAxis.ROW
+def test_dispatch_core_config_defaults_follow_cluster_policy(default_context_process):
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        with pytest.warns(FutureWarning, match="ttnn.cluster.get_cluster_type is deprecated"):
+            cluster_type = ttnn.cluster.get_cluster_type()
+        with pytest.warns(FutureWarning, match="ttnn.DispatchCoreConfig is deprecated"):
+            config = ttnn.DispatchCoreConfig()
+        eth_default_dispatch_clusters = {
+            ttnn.cluster.ClusterType.N300,
+            ttnn.cluster.ClusterType.T3K,
+            ttnn.cluster.ClusterType.N300_2x2,
+        }
+        expected_type = (
+            ttnn.DispatchCoreType.ETH if cluster_type in eth_default_dispatch_clusters else ttnn.DispatchCoreType.WORKER
         )
+        assert config.type == expected_type
+
+        is_blackhole = "blackhole" in ttnn._ttnn.device.get_arch_name()
+        expected_axis = ttnn.DispatchCoreAxis.COL if is_blackhole else ttnn.DispatchCoreAxis.ROW
+        assert config.axis == expected_axis
+        """
+    )
 
 
-def test_manage_device():
+def test_dispatch_core_config_constructor_rules(default_context_process):
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+
+        deprecated = "ttnn.DispatchCoreConfig is deprecated"
+        with pytest.warns(FutureWarning, match=deprecated):
+            with pytest.raises(Exception, match="COL axis is not supported for ETH dispatch core type"):  # allow-pytest.raises: runs in a subprocess, without fixtures
+                ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.ETH, ttnn.DispatchCoreAxis.COL)
+
+        with pytest.warns(FutureWarning, match=deprecated):
+            config = ttnn.DispatchCoreConfig(axis=ttnn.DispatchCoreAxis.COL)
+        assert config.type == ttnn.DispatchCoreType.WORKER
+        assert config.axis == ttnn.DispatchCoreAxis.COL
+
+        if "blackhole" in ttnn._ttnn.device.get_arch_name():
+            with pytest.warns(FutureWarning, match=deprecated):
+                with pytest.raises(  # allow-pytest.raises: runs in a subprocess, without fixtures
+                    Exception, match="ROW dispatch core axis is not supported for blackhole arch unless fabric tensix MUX"
+                ):
+                    ttnn.DispatchCoreConfig(
+                        axis=ttnn.DispatchCoreAxis.ROW, fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED
+                    )
+            with pytest.warns(FutureWarning, match=deprecated):
+                config = ttnn.DispatchCoreConfig(fabric_tensix_config=ttnn.FabricTensixConfig.MUX)
+            assert config.axis == ttnn.DispatchCoreAxis.ROW
+        """
+    )
+
+
+def test_manage_device(default_context_process):
     """Simple unit test to test device context manager APIs"""
-    with ttnn.manage_device(0) as device:
-        pass
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        with pytest.warns(FutureWarning, match="ttnn.manage_device is deprecated"):
+            manager = ttnn.manage_device(0)
+        with manager as device:
+            pass
+        """
+    )
 
 
-def test_l1_size():
-    assert ttnn.get_max_worker_l1_unreserved_size() > 1024 * 1024
-
-
-def test_hardware_queries_accept_a_device(device):
+def test_hardware_queries_accept_a_device(default_context_process):
     # With a device the queries read that device's MetalEnv; without one they read the process-default context.
     # The device here is opened from the default context, so both forms must agree.
-    assert ttnn.get_l1_alignment(device) == ttnn.get_l1_alignment()
-    assert ttnn.get_dram_alignment(device) == ttnn.get_dram_alignment()
-    assert ttnn.get_max_worker_l1_unreserved_size(device) == ttnn.get_max_worker_l1_unreserved_size()
-    assert ttnn.get_l1_alignment(device=device) > 0
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        with pytest.warns(FutureWarning, match="ttnn.open_device is deprecated"):
+            device = ttnn.open_device(device_id=0)
+        assert ttnn.get_l1_alignment(device) == ttnn.get_l1_alignment()
+        assert ttnn.get_dram_alignment(device) == ttnn.get_dram_alignment()
+        assert ttnn.get_max_worker_l1_unreserved_size(device) == ttnn.get_max_worker_l1_unreserved_size()
+        assert ttnn.get_l1_alignment(device=device) > 0
+        ttnn.close_device(device)
+        """
+    )
+
+
+def test_env_less_queries_are_deprecated(default_context_process):
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        for name, query in [
+            ("ttnn.get_num_devices", ttnn.get_num_devices),
+            ("ttnn.get_num_pcie_devices", ttnn.get_num_pcie_devices),
+            ("ttnn.get_device_ids", ttnn.get_device_ids),
+            ("ttnn.get_pcie_device_ids", ttnn.get_pcie_device_ids),
+            ("ttnn.GetNumAvailableDevices", ttnn.GetNumAvailableDevices),
+            ("ttnn.GetNumPCIeDevices", ttnn.GetNumPCIeDevices),
+        ]:
+            with pytest.warns(FutureWarning, match=f"{name} is deprecated"):
+                query()
+        with pytest.warns(FutureWarning, match="SystemMeshDescriptor without env is deprecated"):
+            ttnn._ttnn.multi_device.SystemMeshDescriptor()
+        """
+    )
+
+
+def test_l1_size(device):
+    assert ttnn.get_max_worker_l1_unreserved_size(device) > 1024 * 1024
 
 
 @pytest.mark.parametrize(
@@ -236,21 +302,21 @@ def test_pad_to_tile_shape_removed():
     )
 
 
-def _device_tensor_owning_only_device_ref(data):
-    device = ttnn.open_device(device_id=0)
+def _device_tensor_owning_only_device_ref(data, env):
+    device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=env)
     return ttnn.Tensor(
         data.flatten().tolist(), list(data.shape), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
     )
 
 
-def test_tensor_ctor_with_memory_config_keeps_device_alive():
+def test_tensor_ctor_with_memory_config_keeps_device_alive(metal_env):
     data = torch.arange(32 * 32, dtype=torch.float32).reshape(1, 1, 32, 32)
-    tensor = _device_tensor_owning_only_device_ref(data)
+    tensor = _device_tensor_owning_only_device_ref(data, metal_env)
     gc.collect()
     assert torch.equal(ttnn.to_torch(tensor), data)
     device = tensor.device()
     del tensor
-    ttnn.close_device(device)
+    ttnn.close_mesh_device(device)
 
 
 def test_deallocate_buffers_clears_program_cache(device):

@@ -22,6 +22,8 @@
 #include <internal/host_rdma_services.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 
+#include "ttnn-nanobind/deprecation.hpp"
+
 namespace ttnn::fabric {
 
 namespace {
@@ -148,14 +150,36 @@ void bind_fabric_api(nb::module_& mod) {
 
     mod.def(
         "set_fabric_config",
-        &tt::tt_fabric::SetFabricConfig,
+        [](tt::tt_fabric::FabricConfig config,
+           tt::tt_fabric::FabricReliabilityMode reliability_mode,
+           std::optional<uint8_t> num_planes,
+           tt::tt_fabric::FabricTensixConfig fabric_tensix_config,
+           tt::tt_fabric::FabricUDMMode fabric_udm_mode,
+           tt::tt_fabric::FabricManagerMode fabric_manager_mode,
+           tt::tt_fabric::FabricRouterConfig router_config) {
+            ttnn::warn_deprecated("ttnn.set_fabric_config", "ttnn.MetalEnv.configure_fabric");
+            tt::tt_fabric::SetFabricConfig(
+                config,
+                reliability_mode,
+                num_planes,
+                fabric_tensix_config,
+                fabric_udm_mode,
+                fabric_manager_mode,
+                router_config);
+        },
         nb::arg("config"),
         nb::arg("reliability_mode") = nb::cast(tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE),
         nb::arg("num_planes") = nb::none(),
         nb::arg("fabric_tensix_config") = nb::cast(tt::tt_fabric::FabricTensixConfig::DISABLED),
         nb::arg("fabric_udm_mode") = nb::cast(tt::tt_fabric::FabricUDMMode::DISABLED),
         nb::arg("fabric_manager_mode") = nb::cast(tt::tt_fabric::FabricManagerMode::DEFAULT),
-        nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}));
+        nb::arg("router_config") = nb::cast(tt::tt_fabric::FabricRouterConfig{}),
+        R"(
+            Sets the fabric configuration of the process-default context.
+
+            .. deprecated:: 0.86
+               Use ``ttnn.MetalEnv.configure_fabric`` instead.
+        )");
 
     mod.def(
         "get_fabric_config",

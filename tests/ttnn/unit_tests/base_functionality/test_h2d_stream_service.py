@@ -15,11 +15,13 @@ from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 # configuration so unsupported runners skip cleanly instead of hitting the claim TT_FATAL.
 pytestmark = [
     skip_for_slow_dispatch(),
-    pytest.mark.skipif(
-        ttnn.cluster.get_cluster_type() != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY,
-        reason="H2DStreamService is only supported on Blackhole Galaxy",
-    ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _skip_unsupported_cluster(metal_env_provider):
+    if metal_env_provider.current().cluster_type != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY:
+        pytest.skip("H2DStreamService is only supported on Blackhole Galaxy")
 
 
 # int32 source viewed as UINT32; compared as int64 (lossless for 0..INT32_MAX).

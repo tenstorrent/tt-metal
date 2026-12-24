@@ -7,6 +7,9 @@ import ttnn
 import torch
 from loguru import logger
 
+# A module-level constant: the docs body extractor mis-parses a decorator line with an inline dict.
+L1_SMALL_SIZE_8192 = [{"l1_small_size": 8192}]
+
 
 def test_global_avg_pool2d(device):
     # Create a random input tensor
@@ -17,8 +20,8 @@ def test_global_avg_pool2d(device):
     logger.info(f"Output: {output}")
 
 
-def test_max_pool2d():
-    device = ttnn.CreateDevice(0, l1_small_size=8192)
+@pytest.mark.parametrize("device_params", L1_SMALL_SIZE_8192, indirect=True)
+def test_max_pool2d(device):
     # Define input parameters
     kernel_h, kernel_w = 2, 2
     stride_h, stride_w = 1, 1
@@ -56,11 +59,10 @@ def test_max_pool2d():
         output_layout=ttnn.ROW_MAJOR_LAYOUT,
     )
     logger.info(f"Output: {tt_output}")
-    ttnn.close_device(device)
 
 
-def test_avg_pool2d():
-    device = ttnn.CreateDevice(0, l1_small_size=8192)
+@pytest.mark.parametrize("device_params", L1_SMALL_SIZE_8192, indirect=True)
+def test_avg_pool2d(device):
     # Define input parameters
     kernel_h, kernel_w = 2, 2
     stride_h, stride_w = 1, 1
@@ -97,4 +99,3 @@ def test_avg_pool2d():
         compute_kernel_config=None,
     )
     logger.info(f"Output: {tt_output}")
-    ttnn.close_device(device)
