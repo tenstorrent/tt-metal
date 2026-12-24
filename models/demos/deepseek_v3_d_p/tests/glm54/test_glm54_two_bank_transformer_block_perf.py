@@ -60,11 +60,13 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 NUM_LINKS = 2
 CASE = {role: f"glm_5_4-two_bank_transformer_block_{role}" for role in (*ROLES, "full")}
 # Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
-# Each row lists (untraced, traced) in ms for 64k and 512k. Captures average two local runs.
+# Each row lists (untraced, traced) in ms for 64k and 512k.
+# Provisional local averages of three timing batches per role. L58 at 512k uses a fourth
+# sample for first_full and full replay, which varied by over 3% between batches.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (7.361, 3.440, 8.046, 4.040), "L42-max": (7.398, 3.447, 9.712, 5.742)},
-    CASE["shared_last"]: {"L58-median": (3.114, 2.700, 4.772, 4.289), "L42-max": (3.675, 3.152, 3.920, 3.467)},
-    CASE["full"]: {"L58-median": (3.865, 2.958, 4.441, 3.534), "L42-max": (3.880, 2.944, 6.178, 5.262)},
+    CASE["first_full"]: {"L58-median": (3.537, 2.867, 3.894, 3.300), "L42-max": (3.515, 2.801, 5.465, 4.779)},
+    CASE["shared_last"]: {"L58-median": (2.939, 2.369, 4.184, 3.550), "L42-max": (3.241, 2.647, 3.660, 3.030)},
+    CASE["full"]: {"L58-median": (3.459, 2.823, 3.849, 3.256), "L42-max": (3.428, 2.763, 5.363, 4.706)},
 }
 PERF_TARGETS_MS = {
     (case, "Galaxy", f"real_{layer}_{data}", mode): ms
