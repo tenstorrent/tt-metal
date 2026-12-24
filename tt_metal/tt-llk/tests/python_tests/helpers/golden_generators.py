@@ -4428,6 +4428,12 @@ class EltwiseBinaryGolden(FidelityMasking):
 
         return (flush(t1) / flush(t2)).to(t1.dtype)
 
+    def _div_no_nan(self, t1, t2):
+        # _div with a zero divisor of either sign yielding +0, whatever the dividend:
+        # where(b == 0, 0, a / b), so 0/0, inf/0 and NaN/0 are all 0.
+        q = t1.to(torch.float32) / t2.to(torch.float32)
+        return torch.where(t2 == 0, torch.zeros_like(q), q).to(t1.dtype)
+
     def _gt_int(self, t1, t2):
         return (t1 > t2).to(torch.int32)
 
@@ -4465,6 +4471,7 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
             MathOperation.SfpuElwsub,
             MathOperation.SfpuElwmul,
             MathOperation.SfpuElwdiv,
+            MathOperation.SfpuDivNoNan,
             MathOperation.SfpuElwmulInt,
             MathOperation.SfpuGtInt,
             MathOperation.SfpuLtInt,
@@ -4502,6 +4509,7 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
                 MathOperation.SfpuElwsub: self._sub,
                 MathOperation.SfpuElwmul: self._mul,
                 MathOperation.SfpuElwdiv: self._div,
+                MathOperation.SfpuDivNoNan: self._div_no_nan,
                 MathOperation.SfpuElwmulInt: self._mul,
                 MathOperation.SfpuGtInt: self._gt_int,
                 MathOperation.SfpuLtInt: self._lt_int,

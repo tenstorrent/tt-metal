@@ -406,6 +406,8 @@ enum class BinaryOp : std::uint8_t
     CLAMPED_SILU_GLU                = 65,
     SITU_GLU                        = 66,
     MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS = 67,
+    // calculate_sfpu_binary_div with its zero-divisor arm yielding zero.
+    DIV_NO_NAN = 68,
 };
 
 enum class PackMode : std::uint8_t
