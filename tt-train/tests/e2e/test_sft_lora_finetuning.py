@@ -2,11 +2,13 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""The nightly fine-tuning leg: the Llama-3.2-1B SST-2 LoRA recipe through ``python -m ttml.jobs``, then its
+"""The nightly fine-tuning leg: the Llama-3.2-1B SST-2 LoRA recipe through ``TrainingJob``, then its
 last adapter merged by ``peft`` onto the ``transformers`` model, as the inference server merges it.
 
-Needs the gated Llama-3.2-1B (a Hugging Face token) and GLUE; the leg runs in the nightly ``finetuning`` category.
-torch, transformers and peft are imported outright: without them the leg fails instead of passing as skipped.
+Overrides the recipe's gated ``meta-llama/Llama-3.2-1B`` with the pinned public copy
+``unsloth/Llama-3.2-1B-Instruct`` (same pin as ``grpo_ttml_model.py``, #69124) so CI runs on pull-request branches
+where no Hugging Face OIDC token is issued. torch, transformers and peft are imported outright: without them the leg
+fails instead of passing as skipped.
 """
 
 from __future__ import annotations
@@ -25,6 +27,9 @@ import ttnn
 import ttml
 
 RECIPE = Path(__file__).resolve().parents[2] / "configs" / "training_configs" / "sft_llama_3_2_1b_sst2_lora.yaml"
+# Same pinned public Llama-3.2-1B copy as grpo_ttml_model.py (#69124): runs on PR branches without an HF OIDC token.
+PUBLIC_MODEL_ID = "unsloth/Llama-3.2-1B-Instruct"
+PUBLIC_MODEL_REVISION = "5a8abab4a5d6f164389b1079fb721cfab8d7126c"
 SEQ = 64
 # The adapter's effect on the logits, ttml's against the peft merge's: bf16 numerics measure a few percent, an adapter
 # on the wrong rows half of it or more (see tests/python/test_peft_adapters.py).
@@ -64,7 +69,9 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
 
     config = load_config(str(RECIPE), output_dir=str(tmp_path))
     training = config["training_config"]
-    model_dir = resolve_hf_dir(training["model_source"])
+    training["model_source"] = PUBLIC_MODEL_ID
+    training["sft_config"].setdefault("model", {})["revision"] = PUBLIC_MODEL_REVISION
+    model_dir = resolve_hf_dir(training["model_source"], PUBLIC_MODEL_REVISION)
     tokenizer = transformers.AutoTokenizer.from_pretrained(model_dir)
     text = " ".join(f"Review: a {w} film\nOutput:" for w in ("fine", "dull", "moving", "tedious") * 8)
     ids = np.array([tokenizer(text)["input_ids"][:SEQ]])
