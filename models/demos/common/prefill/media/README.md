@@ -138,7 +138,9 @@ D2H and indices records keep their sizes.
 - **MTP.** With `PREFILL_MTP_LEVELS > 0` (GLM-5.4 is the only model with both today) the MTP layer takes the token
   embeddings at the media positions: its union is built from the token ids (on a pipeline's last rank, from the ids
   the first rank forwards). Every first rank's input is then the union's trunk, already embedded, so the splice must
-  write a new tensor: on a single rank the MTP layer reads that trunk after the layers.
+  write a new tensor: on a single rank the MTP layer reads that trunk after the layers. GLM-5.4 runs MTP at one chunk
+  per forward (`PREFILL_FORWARD_TOKENS_BUDGET` = `PREFILL_CHUNK_SIZE`), and refuses media refs with its released
+  checkpoint until its own vision tower is wired in.
 
 ## Integration steps
 
