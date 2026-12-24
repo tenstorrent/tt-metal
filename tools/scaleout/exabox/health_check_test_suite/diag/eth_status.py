@@ -471,15 +471,14 @@ def _link_state_checks(
         ip="eth",
     )
 
-    # Triage samples 100 ms apart, and a healthy core's base firmware can pause longer: a FAIL takes a core that was not
-    # seen moving in the first read either.
+    # Triage samples 100 ms apart, and a healthy core's base firmware can pause longer: a FAIL takes both reads.
     dead = [k for k, l in now.items() if (l.heartbeat or "").lower() == "down"]
-    moved = {k for k, l in (before or {}).items() if (l.heartbeat or "").lower() == "up"}
-    stopped = [where(now[k]) for k in dead if k not in moved]
-    paused = [where(now[k]) for k in dead if k in moved]
+    was_dead = {k for k, l in (before or {}).items() if (l.heartbeat or "").lower() == "down"}
+    stopped = [where(now[k]) for k in dead if k in was_dead]
+    paused = [where(now[k]) for k in dead if k not in was_dead]
     beating = sum(1 for l in now.values() if l.heartbeat is not None)
     still = [f"{len(stopped)} eth core(s) stopped, heartbeat not moving: {_listing(stopped)}"] if stopped else []
-    still += [f"{len(paused)} eth core(s) not moving in the second read only: {_listing(paused)}"] if paused else []
+    still += [f"{len(paused)} eth core(s) with a heartbeat not moving in one read only: {_listing(paused)}"] if paused else []
     heartbeat = Check(
         name=f"{ETH_STATUS}heartbeat",
         status=FAIL if stopped else WARN if paused else PASS if beating else SKIP,
@@ -494,7 +493,7 @@ def _link_state_checks(
             "stopped": stopped,
             "paused": paused,
             "findings": _findings(FAIL, [f"{w}: heartbeat not moving, the eth core has stopped" for w in stopped])
-            + _findings(WARN, [f"{w}: heartbeat not moving in the second read only" for w in paused]),
+            + _findings(WARN, [f"{w}: heartbeat not moving in one read only" for w in paused]),
             "link_ends": ends([now[k] for k in dead]),
         },
         ip="eth",

@@ -227,13 +227,13 @@ class TestLinkFaults(unittest.TestCase):
         self.assertEqual(c.status, FAIL)
         self.assertEqual(len(c.data["stopped"]), 1)
 
-    def test_heartbeat_down_in_the_second_read_only_warns(self):
+    def test_heartbeat_down_in_one_read_only_warns(self):
         down = galaxy_rows(overrides={(2, 2, 2): {"Heartbeat": "Down"}})
         c = judge(galaxy_rows(), down)["eth_status_heartbeat"]
         self.assertEqual((c.status, c.data["stopped"], len(c.data["paused"])), (WARN, [], 1))
         self.assertEqual(c.data["findings"][0]["status"], WARN)
         self.assertEqual(judge(down, galaxy_rows())["eth_status_heartbeat"].status, PASS)
-        self.assertEqual(judge(down)["eth_status_heartbeat"].status, FAIL, "one read: nothing says it is a pause")
+        self.assertEqual(judge(down)["eth_status_heartbeat"].status, WARN, "one read is all there is")
 
     def test_odd_port_state_warns(self):
         rows = galaxy_rows(overrides={(1, 1, 4): {"Port Status": "Unknown"}})
