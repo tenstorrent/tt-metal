@@ -15,6 +15,7 @@
 #include "internal/debug/sanitize.h"
 #include "api/debug/assert.h"
 #include <array>
+#include <cstddef>
 
 // The command queue read interface controls reads from the issue region, host owns the issue region write interface
 // Commands and data to send to device are pushed into the issue region
@@ -140,12 +141,14 @@ FORCE_INLINE volatile uint32_t* worker_completion_sem_addr(
 // recorded in a trace replays on any CQ.
 FORCE_INLINE uint32_t add_go_signal_done_target(
     uint32_t go_signal_value, uint32_t noc_x, uint32_t noc_y, uint32_t completion_counter_offset) {
-    go_msg_t go_msg;
-    go_msg.all = go_signal_value;
-    go_msg.master_x = noc_x;
-    go_msg.master_y = noc_y;
-    go_msg.dispatch_message_offset += completion_counter_offset;
-    return go_msg.all;
+    // Bit-pack directly instead of union type-punning through packed go_msg_t, which forces GCC
+    // to materialize the word on the stack and perform byte stores + word reload.
+    static_assert(offsetof(go_msg_t, dispatch_message_offset) == 0);
+    static_assert(offsetof(go_msg_t, master_x) == 1);
+    static_assert(offsetof(go_msg_t, master_y) == 2);
+    static_assert(offsetof(go_msg_t, signal) == 3);
+    uint32_t offset = ((go_signal_value & 0xffu) + completion_counter_offset) & 0xffu;
+    return (go_signal_value & 0xff000000u) | ((noc_y & 0xffu) << 16) | ((noc_x & 0xffu) << 8) | offset;
 }
 
 constexpr bool use_fabric(uint64_t fabric_router_xy) { return fabric_router_xy != 0; }
@@ -966,6 +969,20 @@ FORCE_INLINE void careful_copy_from_l1_to_local_cache(
 #endif
 }
 
+// Single wide load of a field in a `packed` struct, which the compiler would otherwise reassemble from
+// byte loads (packed sets struct alignment to 1).
+//
+// The `void*` parameter is required: taking the address of a packed member as `T*` trips
+// -Waddress-of-packed-member, which this build promotes to an error.
+//
+// Unchecked caller obligations: T must match the field's width (a narrower T silently truncates), and
+// the field must be naturally aligned.
+template <typename T>
+FORCE_INLINE T load_aligned(const volatile void* ptr) {
+    ASSERT((reinterpret_cast<uintptr_t>(ptr) & (alignof(T) - 1)) == 0);
+    return *reinterpret_cast<const volatile T*>(ptr);
+}
+
 template <bool telemetry_enabled, size_t max_num_worker_sems>
 FORCE_INLINE uint32_t set_sub_device_worker_counts(
     uintptr_t cmd_ptr,
@@ -973,7 +990,7 @@ FORCE_INLINE uint32_t set_sub_device_worker_counts(
     volatile tt_l1_ptr uint32_t* sub_device_worker_counts_update,
     uintptr_t dispatch_telemetry_base) {
     volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
-    uint32_t num_sub_devices = cmd->set_sub_device_worker_counts.num_sub_devices;
+    uint32_t num_sub_devices = load_aligned<uint32_t>(&cmd->set_sub_device_worker_counts.num_sub_devices);
     ASSERT(num_sub_devices <= max_num_worker_sems);
 #if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
     // Reaches past the header window invalidated at command entry.
@@ -1008,18 +1025,4 @@ FORCE_INLINE uint32_t set_sub_device_worker_counts(
     *sub_device_worker_counts_update = ++local_sub_device_worker_counts_update;
     uint32_t command_size = sizeof(CQDispatchCmd) + num_sub_devices * sizeof(uint32_t);
     return round_up_pow2(command_size, L1_ALIGNMENT);
-}
-
-// Single wide load of a field in a `packed` struct, which the compiler would otherwise reassemble from
-// byte loads (packed sets struct alignment to 1).
-//
-// The `void*` parameter is required: taking the address of a packed member as `T*` trips
-// -Waddress-of-packed-member, which this build promotes to an error.
-//
-// Unchecked caller obligations: T must match the field's width (a narrower T silently truncates), and
-// the field must be naturally aligned.
-template <typename T>
-FORCE_INLINE T load_aligned(const volatile void* ptr) {
-    ASSERT((reinterpret_cast<uintptr_t>(ptr) & (alignof(T) - 1)) == 0);
-    return *reinterpret_cast<const volatile T*>(ptr);
 }

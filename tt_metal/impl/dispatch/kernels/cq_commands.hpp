@@ -133,7 +133,7 @@ struct CQPrefetchRelayPagedPackedSubCmd {
     uint16_t log_page_size;
     uint32_t base_addr;
     uint32_t length;  // multiple of DRAM alignment, <= half scratch_db_size
-} __attribute__((packed));
+};
 
 // Current implementation limit is based on size of the l1_cache which stores the sub_cmds
 constexpr uint32_t CQ_PREFETCH_CMD_RELAY_PAGED_PACKED_MAX_SUB_CMDS = 35;
@@ -183,7 +183,7 @@ struct CQPrefetchRelayRingbufferCmd {
 struct CQPrefetchRelayRingbufferSubCmd {
     uint32_t start;  // The ringbuffer offset will be added to this.
     uint32_t length;
-} __attribute__((packed));
+};
 
 struct CQPrefetchRelayLinearPackedCmd {
     uint8_t pad;
@@ -196,7 +196,7 @@ struct CQPrefetchRelayLinearPackedCmd {
 struct CQPrefetchRelayLinearPackedSubCmd {
     uint64_t addr;    // linear address
     uint32_t length;  // read length
-} __attribute__((packed));
+} __attribute__((packed, aligned(4)));
 
 // Current implementation limit is based on size of the l1_cache which stores the sub_cmds
 // 12 bytes per sub_cmd, same as paged_packed
@@ -287,12 +287,12 @@ struct CQDispatchWritePackedCmd {
 
 struct CQDispatchWritePackedUnicastSubCmd {
     uint32_t noc_xy_addr;  // unique XY address for each SubCmd
-} __attribute__((packed));
+};
 
 struct CQDispatchWritePackedMulticastSubCmd {
     uint32_t noc_xy_addr;  // unique XY address for each SubCmd
     uint32_t num_mcast_dests;
-} __attribute__((packed));
+};
 
 constexpr uint32_t CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_FLAG_NONE = 0x00;
 constexpr uint32_t CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_FLAG_UNLINK = 0x01;
@@ -304,7 +304,7 @@ struct CQDispatchWritePackedLargeSubCmd {
                              // This avoids the need to handle the special case where 65536 bytes overflows to 0
     uint8_t num_mcast_dests;
     uint8_t flags;
-} __attribute__((packed));
+};
 
 constexpr __attribute__((always_inline)) uint32_t
 get_packed_write_max_multicast_sub_cmds(uint32_t packed_write_max_unicast_sub_cmds) {
@@ -341,7 +341,7 @@ struct CQDispatchWritePackedLargeUnicastSubCmd {
     uint32_t noc_xy_addr;
     uint32_t addr;  // if 0xffffffff, data is discarded (not sent)
     uint32_t length;
-} __attribute__((packed));
+};
 
 struct CQDispatchWritePackedLargeUnicastCmd {
     uint8_t type;
@@ -471,3 +471,14 @@ static_assert(sizeof(CQPrefetchCmd) == CQ_DISPATCH_CMD_SIZE);
 static_assert(sizeof(CQPrefetchCmdLarge) == 2 * CQ_DISPATCH_CMD_SIZE);
 static_assert(sizeof(CQDispatchCmd) == CQ_DISPATCH_CMD_SIZE);
 static_assert(sizeof(CQDispatchCmdLarge) == 2 * CQ_DISPATCH_CMD_SIZE);
+
+// Sub-commands live in 4-byte-aligned L1 / local cache buffers; keep exact packed sizes and 4-byte alignment
+// so RISC-V emits word loads/stores instead of byte reassembly.
+static_assert(sizeof(CQPrefetchRelayPagedPackedSubCmd) == 12 && alignof(CQPrefetchRelayPagedPackedSubCmd) == 4);
+static_assert(sizeof(CQPrefetchRelayRingbufferSubCmd) == 8 && alignof(CQPrefetchRelayRingbufferSubCmd) == 4);
+static_assert(sizeof(CQPrefetchRelayLinearPackedSubCmd) == 12 && alignof(CQPrefetchRelayLinearPackedSubCmd) == 4);
+static_assert(sizeof(CQDispatchWritePackedUnicastSubCmd) == 4 && alignof(CQDispatchWritePackedUnicastSubCmd) == 4);
+static_assert(sizeof(CQDispatchWritePackedMulticastSubCmd) == 8 && alignof(CQDispatchWritePackedMulticastSubCmd) == 4);
+static_assert(sizeof(CQDispatchWritePackedLargeSubCmd) == 12 && alignof(CQDispatchWritePackedLargeSubCmd) == 4);
+static_assert(
+    sizeof(CQDispatchWritePackedLargeUnicastSubCmd) == 12 && alignof(CQDispatchWritePackedLargeUnicastSubCmd) == 4);
