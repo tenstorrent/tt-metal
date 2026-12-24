@@ -204,10 +204,10 @@ INSTANTIATE_TEST_SUITE_P(
 
 // Broadcast (bcast.h), SyncHalf, one tile per section, 16-bit Dest (and unary ROW / COL, mul COL at 32-bit Dest). op: 3
 // sub COL, 4 mul COL, 5 mul ROW, 8 mul SCALAR (binary: A op B[r][0] / B[0][c] / B[0][0]); 6 unary ROW, 7 unary COL
-// (A[0][c] / A[r][0]; in1 is consumed but unused; Float16_b is checked bit-exact). Formats: mul COL on MxFp8P, unary
-// ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and pack_tile (on
-// Blackhole after the one-operand bcast_init(a)). Blackhole2_0 runs every case but the MX one and Float32 at a 32-bit
-// Dest.
+// (A[0][c] / A[r][0]; in1 is bound but gets no tiles; Float16_b is checked bit-exact). Formats: mul COL on MxFp8P,
+// unary ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and
+// pack_tile (on Blackhole after the one-operand bcast_init(a)). Blackhole2_0 runs every case but the MX one and Float32
+// at a 32-bit Dest.
 constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col", "mul_scalar"};
 
 struct BcastCase {
@@ -227,7 +227,8 @@ void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
     io.fp32_dest = bc.fp32;
     const Operand oa = random_operand(fmt, n, 3000 + op);
     const Operand ob = random_operand(fmt, n, 4000 + op);
-    io.inputs = {oa.l1, ob.l1};
+    const bool unary = op == 6 || op == 7;
+    io.inputs = {oa.l1, unary ? Tiles{} : ob.l1};  // the unary kernel never reads in1
     if (fmt != tt::DataFormat::Float16_b) {
         io.in_formats = {fmt, fmt};
     }
@@ -258,7 +259,7 @@ void run_bcast_case(distributed::MeshDevice& device, const BcastCase& bc) {
     io.out_tiles = {n};
     io.out_depth = {2};
     const std::vector<Tiles> outs = run_program(device, io);
-    if ((op == 6 || op == 7) && fmt == tt::DataFormat::Float16_b) {
+    if (unary && fmt == tt::DataFormat::Float16_b) {
         Tiles want(w.size());
         std::transform(w.begin(), w.end(), want.begin(), float_to_bf16);  // a copy: exact
         EXPECT_TRUE(tiles_equal(outs[0], want));
