@@ -20,8 +20,9 @@
 // run. That holds because jit_build/build.cpp links with -flto-partition=one; with more partitions a mix could go
 // unnoticed.
 // Extended asm with empty operand lists: GCC treats non-empty basic asm as a memory clobber, which would make it reload
-// state around every claim.
-#define LLK_COMPUTE_API_CLAIM(api, other)                                                 \
-    asm volatile(".ifdef __compute_api_" #other                                           \
-                 "\n.error \"Quasar: 2.0 and legacy compute APIs mixed in one kernel\"\n" \
-                 ".endif\n.set __compute_api_" #api ", 1" ::)
+// state around every claim. `inline`: GCC counts the statement as minimum size when it decides what to inline (without
+// it, each line of the string counts as an instruction).
+#define LLK_COMPUTE_API_CLAIM(api, other)                                                        \
+    asm volatile inline(".ifdef __compute_api_" #other                                           \
+                        "\n.error \"Quasar: 2.0 and legacy compute APIs mixed in one kernel\"\n" \
+                        ".endif\n.set __compute_api_" #api ", 1" ::)
