@@ -66,7 +66,9 @@ class MeshPlan:
         ttml.open_device_mesh(self.mesh, tuple(ids) if ids else None)
 
     def close(self) -> None:
-        close_mesh()
+        import ttml
+
+        ttml.close_device_mesh()
 
 
 def plan_mesh(device_config: Any) -> MeshPlan:
@@ -74,9 +76,3 @@ def plan_mesh(device_config: Any) -> MeshPlan:
     from ttml.common.utils import build_mesh
 
     return MeshPlan(device_config, build_mesh(device_config))
-
-
-def close_mesh() -> None:
-    import ttml
-
-    ttml.close_device_mesh()

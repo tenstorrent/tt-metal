@@ -2,25 +2,16 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strategy contract for ``TrainingJob``: how a training method (SFT, GRPO, or a fused specialized trainer) plugs in.
+"""Strategy contract for ``TrainingJob``: how a training method (SFT, GRPO, ...) plugs in.
 
-``TrainingJob`` owns only the run lifecycle (plug-ins, optional device mesh open/close, seeding, optional model build,
-resume, ``train()``, error hooks, cleanup). Everything specific to a training method lives behind a
-:class:`JobStrategy`:
+``TrainingJob`` owns only the run lifecycle (plug-ins, device mesh open/close, seeding, model build, resume,
+``train()``, error hooks, cleanup). Everything specific to a training method lives behind a :class:`JobStrategy`:
 
 - ``read_config(yaml_config)`` parses and validates the config with no device open, returning a settings object whose
   ``.strategy == self.name``;
-- ``config_schema`` (optional class attribute) exposes a Pydantic :class:`~pydantic.BaseModel` describing the
-  strategy's dynamic parameters for schema inspection;
 - ``resume_identity(config)`` returns the JSON-serializable dict recorded in DCP checkpoint headers;
-- ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun` (``model_provider``
-  is optional for fused trainers; strategies that own a device mesh expose an ``.open()`` / ``.close()`` handle on
-  ``mesh`` so ``TrainingJob.cleanup()`` runs ``reset_graph()`` and GC before closing the mesh, while device-free
-  strategies may leave ``mesh=None``);
-- ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device;
-- ``cleanup(trainer: Optional[Any])`` (optional method) tears down non-mesh strategy-owned resources during
-  ``TrainingJob.cleanup()`` before GC and ``mesh.close()`` (``trainer`` may be ``None`` if ``setup`` failed before
-  ``build_trainer``).
+- ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun`;
+- ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device.
 """
 
 from __future__ import annotations
@@ -30,8 +21,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, Sequence
 
 if TYPE_CHECKING:
-    from pydantic import BaseModel
-
     from ..checkpoint import Checkpoints
     from ..device import MeshPlan
     from ..model import BuiltModel
@@ -43,9 +32,9 @@ class PreparedRun:
 
     strategy: "JobStrategy"
     config: Any
-    seed: int = 0
-    mesh: Optional["MeshPlan"] = None
-    model_provider: Any = None
+    seed: int
+    mesh: "MeshPlan"
+    model_provider: Any
     total_steps: Optional[int] = None
     checkpoints: Optional["Checkpoints"] = None
     resume_path: Optional[str] = None
@@ -57,7 +46,6 @@ class JobStrategy(Protocol):
 
     name: str
     config_key: str  # block under training_config that selects this strategy (e.g. "sft_config")
-    config_schema: Optional[type["BaseModel"]]  # optional Pydantic schema for dynamic parameters
 
     def read_config(self, yaml_config: Mapping[str, Any]) -> Any:
         """Parse and validate *yaml_config*; returned settings object must carry ``.strategy == self.name``."""
@@ -69,7 +57,7 @@ class JobStrategy(Protocol):
     def prepare(self, config: Any, *, dataset: Any = None) -> PreparedRun:
         ...
 
-    def build_trainer(self, prepared: PreparedRun, built: Optional["BuiltModel"], callbacks: Sequence[Any]) -> Any:
+    def build_trainer(self, prepared: PreparedRun, built: "BuiltModel", callbacks: Sequence[Any]) -> Any:
         ...
 
 
@@ -89,14 +77,6 @@ def register_strategy(strategy: JobStrategy) -> None:
     for method in ("read_config", "resume_identity", "prepare", "build_trainer"):
         if not callable(getattr(strategy, method, None)):
             raise TypeError(f"strategy {name!r} must implement callable {method}()")
-    schema = getattr(strategy, "config_schema", None)
-    if schema is not None:
-        from pydantic import BaseModel
-
-        if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
-            raise TypeError(
-                f"strategy {name!r} defines config_schema={schema!r}, expected a pydantic BaseModel subclass or None"
-            )
     with _LOCK:
         if name in _STRATEGIES:
             raise ValueError(f"a strategy named {name!r} is already registered")

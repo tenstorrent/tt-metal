@@ -27,7 +27,6 @@ A run's config is the YAML ``train.py`` and the GRPO examples read (``training_c
 Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.jobs.plugins``).
 """
 
-from ._block import Block, read_block
 from .callbacks import JobCallback
 from .checkpoint import CheckpointSettings
 from .config import RunSettings, read_config
@@ -35,7 +34,6 @@ from .data import (
     DataSettings,
     DatasetProvider,
     InMemoryProvider,
-    build_dataset_provider,
     dataset_provider_names,
     register_dataset_provider,
 )
@@ -45,16 +43,13 @@ from .model import (
     BuiltModel,
     ModelProvider,
     ModelSettings,
-    build_model_provider,
-    model_provider_names,
     register_model_provider,
 )
-from .plugins import PluginError, load_plugins, loaded_plugins, registered_components
-from .strategies import JobStrategy, PreparedRun, register_strategy, strategy_config_keys, strategy_names
-from .strategies.sft import LossContext, LossSettings, SFTSettings, loss_names, register_loss
+from .plugins import PluginError, load_plugins, registered_components
+from .strategies import JobStrategy, PreparedRun, register_strategy
+from .strategies.sft import LossContext, LossSettings, SFTSettings, register_loss
 
 __all__ = [
-    "Block",
     "BuiltModel",
     "CheckpointSettings",
     "DataSettings",
@@ -72,20 +67,12 @@ __all__ = [
     "RunSettings",
     "SFTSettings",
     "TrainingJob",
-    "build_dataset_provider",
-    "build_model_provider",
     "dataset_provider_names",
     "load_plugins",
-    "loaded_plugins",
-    "loss_names",
-    "model_provider_names",
-    "read_block",
     "read_config",
     "register_dataset_provider",
     "register_loss",
     "register_model_provider",
     "register_strategy",
     "registered_components",
-    "strategy_config_keys",
-    "strategy_names",
 ]

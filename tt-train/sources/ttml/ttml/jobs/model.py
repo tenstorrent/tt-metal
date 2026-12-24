@@ -22,9 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol
 
-from .config import RUNNERS
-from .device import MeshPlan
 from ._registry import Registry
+from .device import MeshPlan
 
 if TYPE_CHECKING:
     from ttml.modules import LoraConfig
@@ -140,7 +139,7 @@ def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
     )
 
 
-def hf_tokenizer(directory: str) -> Any:
+def _hf_tokenizer(directory: str) -> Any:
     """The checkpoint's tokenizer, or None when it ships none (data that comes tokenized needs none)."""
     if not any((Path(directory) / name).is_file() for name in ("tokenizer.json", "tokenizer.model", "vocab.json")):
         return None
@@ -149,13 +148,11 @@ def hf_tokenizer(directory: str) -> Any:
     return AutoTokenizer.from_pretrained(directory)
 
 
-def runner_overrides(settings: ModelSettings) -> dict:
+def _runner_overrides(settings: ModelSettings) -> dict:
     """The model-config field ``transformer_config.runner_type`` sets, for ``check_hf`` / ``from_hf``: none when
     unset, so the implementation's default runs."""
     if settings.runner_type is None:
         return {}
-    if settings.runner_type not in RUNNERS:
-        raise ValueError(f"transformer_config.runner_type {settings.runner_type!r}: it is one of {list(RUNNERS)}")
     import ttml
 
     runner = ttml.models.RunnerType
@@ -212,7 +209,7 @@ class HfModelProvider:
             raise ValueError(f"the hf model provider takes no model.options, got {sorted(settings.options)}")
         self.settings, self.mesh = settings, mesh
         self.directory = resolve_hf_dir(settings.name, settings.revision)
-        self.overrides = {**runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}
+        self.overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}
         self.lora = settings.lora
         self.spec = check_hf(
             self.directory,
@@ -223,7 +220,7 @@ class HfModelProvider:
             model_type=settings.model_type,
             **self.overrides,
         )
-        self.tokenizer = hf_tokenizer(self.directory)
+        self.tokenizer = _hf_tokenizer(self.directory)
         self.base_model = settings.name.strip()
 
     def build(self) -> BuiltModel:
