@@ -173,7 +173,7 @@ def test_tosa_scatter(device):
     # Values in [N, K, C] = [1, 4, 2] format, two rows to write in [N, W, C] = [1, 2, 2] format, and their output rows
     input_tensor = ttnn.from_torch(torch.zeros(1, 4, 2, dtype=torch.bfloat16), device=device)
     src = ttnn.from_torch(torch.tensor([[[1, 2], [3, 4]]], dtype=torch.bfloat16), device=device)
-    index = ttnn.from_torch(torch.tensor([[3, 0]], dtype=torch.int32), dtype=ttnn.uint32, device=device)
+    index = ttnn.from_torch(torch.tensor([[3, 0]], dtype=torch.int32), dtype=ttnn.int32, device=device)
 
     # Each source row replaces the output row its index names; the other rows keep the input's values:
     # [[[3.0, 4.0], [0.0, 0.0], [0.0, 0.0], [1.0, 2.0]]]
