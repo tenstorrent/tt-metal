@@ -435,8 +435,9 @@ void py_module_types(nb::module_& mod) {
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.
                 Both endpoints must pass the same list.
 
-                For packed_chunks > 1, metadata word 0 selects the leading chunks to send in each
-                plane of the primary tiled activation. The receiver must ignore trailing chunks.
+                For packed_chunks > 1, every send requires the full metadata record. Word 0
+                selects the leading chunks to send in each plane of the primary tiled activation.
+                Stage gate fields must use other words. The receiver must ignore trailing chunks.
                 Other segments and control messages are sent in full.
 
                 Returns:
@@ -508,8 +509,9 @@ void py_module_types(nb::module_& mod) {
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.
                 Both endpoints must pass the same list.
 
-                For packed_chunks > 1, metadata word 0 selects the leading chunks to send in each
-                plane of the primary tiled activation. The receiver must ignore trailing chunks.
+                For packed_chunks > 1, every send requires the full metadata record. Word 0
+                selects the leading chunks to send in each plane of the primary tiled activation.
+                Stage gate fields must use other words. The receiver must ignore trailing chunks.
                 Other segments and control messages are sent in full.
 
                 Returns:
@@ -583,8 +585,9 @@ void py_module_types(nb::module_& mod) {
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.
                 Both endpoints must pass the same list.
 
-                For packed_chunks > 1, metadata word 0 selects the leading chunks to send in each
-                plane of the primary tiled activation. The receiver must ignore trailing chunks.
+                For packed_chunks > 1, every send requires the full metadata record. Word 0
+                selects the leading chunks to send in each plane of the primary tiled activation.
+                Stage gate fields must use other words. The receiver must ignore trailing chunks.
                 Other segments and control messages are sent in full.
 
                 `reserve_links_for_later_service` (relay mode): whether this process builds another

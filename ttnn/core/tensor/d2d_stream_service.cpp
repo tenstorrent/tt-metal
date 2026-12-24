@@ -294,7 +294,7 @@ std::vector<uint32_t> swap_words(
 // identical SocketConnection list and the sender can target the receiver's DRAM
 // tensors directly. The segment count goes first, alone, because it sizes the main
 // payload: [socket_page_size, num_socket_pages, metadata_size_bytes,
-// share_fabric_links, relay, packed_chunks, (page_size, num_pages, payload_size, dtype, layout, shape_hash) per
+// share_fabric_links, relay_and_packing, (page_size, num_pages, payload_size, dtype, layout, shape_hash) per
 // segment, then per coord in `coords` order x, y, addr per segment]. The fingerprint fields catch a peer whose socket
 // config, relay mode or per-segment page geometry / dtype / layout / shape differs before the fabric hangs or the data
 // is silently reinterpreted.
@@ -321,7 +321,7 @@ ExchangedEndpoint exchange_service_cores(
         num_segments,
         peer_num_segments);
 
-    constexpr uint32_t kNumFixedFields = 6;
+    constexpr uint32_t kNumFixedFields = 5;
     constexpr uint32_t kWordsPerSegment = 6;
     const uint32_t num_fingerprint_words = kNumFixedFields + (kWordsPerSegment * num_segments);
     const uint32_t words_per_coord = 2 + num_segments;
@@ -331,8 +331,9 @@ ExchangedEndpoint exchange_service_cores(
     out.push_back(num_socket_pages);
     out.push_back(metadata_size_bytes);
     out.push_back(share_fabric_links ? 1u : 0u);
-    out.push_back(relay ? 1u : 0u);
-    out.push_back(packed_chunks);
+    // Preserve the original message size and relay word for unpacked peers.
+    // A packed peer differs in the fingerprint, so both sides can reject it after the exchange.
+    out.push_back(((packed_chunks - 1u) << 1) | static_cast<uint32_t>(relay));
     for (const auto& seg : segments) {
         out.push_back(seg.page_size);
         out.push_back(seg.num_pages);
@@ -357,7 +358,7 @@ ExchangedEndpoint exchange_service_cores(
     TT_FATAL(
         fingerprint(in) == fingerprint(out),
         "D2DStreamService: peer chunk-plan mismatch — local [socket_page_size, num_socket_pages, "
-        "metadata_size_bytes, share_fabric_links, relay, packed_chunks, "
+        "metadata_size_bytes, share_fabric_links, relay_and_packing, "
         "(page_size, num_pages, payload_size, dtype, layout, shape_hash) per tensor] = {} vs peer {}; "
         "sender and receiver must use the same global_spec, mapper, extra_tensors, fifo_size, metadata_size_bytes, "
         "share_fabric_links, packed_chunks, and relay (TT_METAL_FABRIC_DISABLE_INTERMESH_VC)",
@@ -458,6 +459,10 @@ void validate_stage_gate(const D2DStreamConfig& cfg) {
         kMaxStageGates);
     TT_FATAL(cfg.metadata_size_bytes > 0, "D2DStreamService: stage_gate requires metadata_size_bytes > 0");
     for (const uint32_t offset : {gate->slot_id_offset_bytes, gate->gate_mode_offset_bytes}) {
+        TT_FATAL(
+            cfg.packed_chunks == 1 || offset != 0,
+            "D2DStreamService: packed transfers reserve metadata word 0 for the live chunk count, "
+            "both stage-gate offsets must be nonzero");
         TT_FATAL(
             offset % sizeof(uint32_t) == 0 && offset + sizeof(uint32_t) <= cfg.metadata_size_bytes,
             "D2DStreamService: stage-gate metadata offset {} must be 4-byte aligned and within "
@@ -566,7 +571,9 @@ CommonPlan derive_common_plan(
     if (cfg.packed_chunks > 1) {
         const auto& primary = backings.front();
         const auto& shape = primary.logical_shape();
-        TT_FATAL(metadata_size_bytes >= sizeof(uint32_t), "Packed D2D requires a leading chunk count in metadata");
+        TT_FATAL(
+            metadata_size_bytes >= sizeof(uint32_t) && metadata_size_bytes % sizeof(uint32_t) == 0,
+            "Packed D2D requires whole metadata words starting with the live chunk count");
         TT_FATAL(
             primary.layout() == tt::tt_metal::Layout::TILE &&
                 primary.buffer()->buffer_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
@@ -1143,6 +1150,7 @@ struct D2DStreamServiceSender::Impl {
     // (allocated via ServiceCoreManager, AFTER the socket reservation); the
     // designated worker writes the blob here before acking. Empty when disabled.
     uint32_t metadata_size_bytes = 0;
+    uint32_t packed_chunks = 1;
     std::map<tt::tt_metal::distributed::MeshCoordinate, DeviceAddr> metadata_addrs;
 
     // Persistent sender workload, launched once at create_pair.
@@ -1435,6 +1443,8 @@ tt::tt_metal::StreamOutputCounters D2DStreamServiceSender::get_output_counters(
 }
 
 uint32_t D2DStreamServiceSender::get_metadata_size_bytes() const { return impl_->metadata_size_bytes; }
+
+uint32_t D2DStreamServiceSender::get_packed_chunks() const { return impl_->packed_chunks; }
 
 void D2DStreamServiceSender::wait_for_fabric_links() {
     TT_FATAL(
@@ -3432,6 +3442,7 @@ std::unique_ptr<D2DStreamServiceSender> D2DStreamService::finalize_sender(
         .done_count_addrs = std::move(res.done_count_addrs),
         .consumed_sem = std::move(res.consumed_sem),
         .metadata_size_bytes = common.metadata_size_bytes,
+        .packed_chunks = common.packed_chunks,
         .metadata_addrs = std::move(res.metadata_addrs),
         .workload = std::move(res.workload),
         .launched = false,

@@ -186,7 +186,8 @@ struct D2DStreamConfig {
     bool reserve_links_for_later_service = true;
 
     // Optional fixed-width packing of [1, planes, rows, width] tiled activations.
-    // For N > 1 metadata word 0 gives the number of live leading chunks (1..N).
+    // For N > 1 every send must supply the complete metadata record. Word 0
+    // is reserved for the live chunk count (1..N), including when using a stage gate.
     // Only that prefix of each plane is transferred. The remaining rows are unspecified
     // and the consumer must ignore them. Control messages outside 1..N use full size.
     uint32_t packed_chunks = 1;
@@ -281,6 +282,9 @@ public:
 
     // Echo of Config::metadata_size_bytes (0 = metadata disabled).
     uint32_t get_metadata_size_bytes() const;
+
+    // A packed sender reads the live chunk count from every transfer's metadata.
+    uint32_t get_packed_chunks() const;
 
     // Fabric-link lease (only meaningful when Config::share_fabric_links == true;
     // TT_FATALs otherwise). The two halves of a per-transfer handshake over fabric-

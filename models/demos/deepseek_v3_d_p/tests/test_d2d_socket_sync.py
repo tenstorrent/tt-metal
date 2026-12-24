@@ -15,6 +15,8 @@ iteration checks the program cache (input address is a per-dispatch BufferBindin
 uint32 is a V0 wire-format stand-in for the real bf16 activation.
 """
 
+import gc
+
 import pytest
 import torch
 
@@ -248,6 +250,8 @@ def test_d2d_socket_sync_rejects_an_aliased_backing(mesh_device, warm, expect_er
         del backing
         del receiver
         del sender
+        # Expected exceptions can retain the sender through a traceback until after mesh teardown.
+        gc.collect()
 
 
 def _bf16_tile_to_device(torch_bf16, mesh, mapper):
@@ -597,3 +601,71 @@ def test_d2d_packed_plane_prefix(mesh_device, device_params, relay, shared, plan
     finally:
         del receiver
         del sender
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_d2d_packed_metadata(mesh_device, device_params, expect_error):
+    """Reject stale counts and conflicting gate fields before enqueuing a transfer."""
+    from models.demos.common.prefill.runners.runner_utils import activation_global_spec
+
+    src, dst = (mesh_device.create_submesh(ttnn.MeshShape(4, 4), offset=ttnn.MeshCoordinate(row, 0)) for row in (0, 4))
+    rows, width = 512, 128  # Four single-tile chunks per chip.
+
+    def create_pair(stage_gate=None, metadata_size_bytes=12):
+        return ttnn.D2DStreamService.create_pair(
+            sender_mesh=src,
+            receiver_mesh=dst,
+            global_spec=activation_global_spec(rows, width),
+            mapper=_shard_mapper(src),
+            fifo_size_bytes=256,
+            sender_worker_cores=_WORKER_CORES,
+            receiver_worker_cores=_WORKER_CORES,
+            metadata_size_bytes=metadata_size_bytes,
+            share_fabric_links=False,
+            stage_gate=stage_gate,
+            packed_chunks=4,
+        )
+
+    with expect_error(RuntimeError, "Packed D2D requires whole metadata words"):
+        create_pair(metadata_size_bytes=5)
+    for offsets in ((0, 4), (4, 0)):
+        with expect_error(RuntimeError, "reserve metadata word 0"):
+            create_pair(ttnn.D2DStageGateConfig(1, *offsets))
+
+    sender, receiver = create_pair(ttnn.D2DStageGateConfig(1, 4, 8))
+    send = ttnn.experimental.deepseek_prefill.outbound_socket_service_sync
+    try:
+        for live in (1, 4):
+            host = torch.full((1, 1, rows, width), live, dtype=torch.bfloat16)
+            data = _bf16_tile_to_device(host, src, _shard_mapper(src))
+            if live == 4:
+                # The previous count is still 1 in sender L1. Neither rejected call may advance the socket.
+                with expect_error(RuntimeError, "packed D2D requires the full metadata record"):
+                    send(sender, data)
+                short = _to_device(torch.tensor([[[[live]]]], dtype=torch.int32), src, _replicate_mapper(src))
+                with expect_error(RuntimeError, "packed D2D requires the full metadata record"):
+                    send(sender, [data], metadata=short)
+            # Slot -1 bypasses the gate. The count and gate fields occupy distinct words.
+            record = torch.tensor([[[[live, -1, 0]]]], dtype=torch.int32)
+            md = _to_device(record, src, _replicate_mapper(src))
+            send(sender, data, metadata=md)
+            result, received = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
+                receiver, metadata_size_bytes=12
+            )
+            assert torch.equal(ttnn.to_torch(ttnn.get_device_tensors(received)[0]).view(torch.int32), record)
+            if live == 4:
+                _assert_shards_equal(data, result, "full payload after rejected sends")
+    finally:
+        del receiver
+        del sender
+        gc.collect()
