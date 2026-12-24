@@ -76,16 +76,16 @@ class TwoBankIndex:
         sp_axis: int,
         tp_sequence_sharded: bool,
     ):
-        if window < 1:
-            raise ValueError(f"window must be >= 1, got {window}")
+        if window != 128 or not 128 <= topk <= 8192 or topk % 32:
+            raise ValueError(f"expected a 128-row window and 32-aligned top-k in [128,8192], got {window}, {topk}")
+        if sp_axis not in (0, 1) or query_rows <= 0 or chunk_global < window:
+            raise ValueError(f"invalid SP axis {sp_axis}, query rows {query_rows} or chunk size {chunk_global}")
         sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[1 - sp_axis]
         self.chunk_local = chunk_global // sp
         if chunk_global % (sp * 32) or self.chunk_local % query_rows:
             raise ValueError(f"chunk {chunk_global} must split into 32-row SP shards of whole query-row blocks")
-        if active_kv_base < chunk_global or active_kv_base % chunk_global or window - 1 > chunk_global:
-            raise ValueError(
-                f"workspace base {active_kv_base} must be whole chunks and window {window} at most a chunk + 1"
-            )
+        if active_kv_base < chunk_global or active_kv_base % chunk_global:
+            raise ValueError(f"workspace base {active_kv_base} must be a positive multiple of {chunk_global}")
         self.mesh_device = mesh_device
         self._zero = ttnn.from_torch(
             torch.zeros(1, 1, 1, 1, dtype=torch.int32),
@@ -98,8 +98,6 @@ class TwoBankIndex:
         self.window = window
         self.chunk_global = chunk_global
         self.width = window + topk  # index list width
-        if self.width % 32:
-            raise ValueError(f"index list width {self.width} must be a multiple of 32 for sparse_sdpa's k chunks")
 
         # Per chip: chip (s, t) holds row block [s, t] of a [sp, tp, ...] host tensor.
         dims = [None, None]
@@ -124,12 +122,13 @@ class TwoBankIndex:
             mesh_mapper=mapper,
         )
         self.query_rows = query_rows
-        self.writer_metadata = None
+        self._chunk = None
         self._window_rows = None  # [1, 1, rows, W + 1], packed IDs followed by a valid length per row
         self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
 
     def start_chunk(self, chunk_start: ttnn.Tensor, chunk_end: ttnn.Tensor):
         """Prepare the workspace write extent and window once for this chunk, including on trace replay."""
+        self._chunk = self._window_rows = None
         if self._joint is not None:
             ttnn.deallocate(self._joint[1])
             self._joint = None
@@ -141,10 +140,22 @@ class TwoBankIndex:
             chunk=self.chunk_global,
             local=self.chunk_local,
             base=self.active_kv_base,
-            window=self.window,
         )
-        self.writer_metadata = [self._zero, start, end]
-        return self.writer_metadata
+        return [self._zero, start, end]
+
+    def writer_for_chunk(self, metadata, *, first: bool, host_bounds=None):
+        """Only the first pass-2 layer prepares the window. Replays read the same buffers with new contents."""
+        if first:
+            writer = self.start_chunk(metadata[1], metadata[2])
+            self._chunk = (host_bounds, tuple(metadata[:3]) if host_bounds is None else None, writer)
+            return writer
+        if self._chunk is None:
+            raise ValueError("pass 2 needs the first layer to prepare the window")
+        bounds, buffers, writer = self._chunk
+        # Eager layers upload separate copies. Traced layers share the slot and both bound tensors.
+        if bounds != host_bounds or (buffers is not None and any(buffers[i] is not metadata[i] for i in range(3))):
+            raise ValueError("pass-2 metadata changed since the first layer prepared the window")
+        return writer
 
     def joint_for(self, index_set: int, topk_indices: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
         """The chunk's index list for pass-1 top-k set number ``index_set`` (``pass1_index_set``), whose indices are
