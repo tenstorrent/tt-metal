@@ -130,6 +130,8 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
 inline void _llk_unpack_compressed_custom_mm_(
     const std::uint32_t base_address_in1, const std::uint32_t base_address_meta, const std::uint32_t kt_dim, const std::uint32_t ct_dim)
 {
+    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
+
     const std::uint32_t* meta     = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     const std::uint32_t num_tiles = kt_dim * ct_dim;
 

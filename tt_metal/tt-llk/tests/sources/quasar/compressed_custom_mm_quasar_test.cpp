@@ -72,7 +72,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
     _llk_math_compressed_custom_mm_init_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(math_format, math_format, tensor_shape_A);
-    _llk_math_compressed_custom_mm_(0 /*dst_index*/, params.KT_DIM, params.CT_DIM);
+    // The init has recorded how many Dest rows an output tile takes, which is what get_dest_max_tiles counts in.
+    constexpr std::uint32_t dst_index = 0;
+    LLK_ASSERT(
+        (dst_index + params.CT_DIM <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
+        "compressed_custom_mm: CT_DIM output tiles overrun the Dest section");
+    _llk_math_compressed_custom_mm_(dst_index, params.KT_DIM, params.CT_DIM);
     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
 }
 
