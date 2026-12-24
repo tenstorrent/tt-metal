@@ -551,4 +551,82 @@ TEST_F(MetalContextTest, DeallocateCircularBuffersSkipsLaterProcessorsAfterCallb
     EXPECT_EQ(second_calls, 0);
 }
 
+TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReopen) {
+    // Use a 2-chip mock env so chip 1 keeps the env-owned context and its DeviceManager alive while chip 0 closes and
+    // reopens the same Device object with a new DeviceLifetime.
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 2)});
+    auto mesh_anchor = distributed::MeshDevice::open_unit_mesh(env, 1);
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
+    auto* dev_first = dynamic_cast<Device*>(mesh->get_device(0, 0));
+    ASSERT_NE(dev_first, nullptr);
+
+    struct RecordingProcessor : public IGraphProcessor {
+        int alloc_calls = 0;
+        int dealloc_calls = 0;
+        const IDevice* last_alloc_device = nullptr;
+        uint64_t last_alloc_size = 0;
+        const IDevice* last_dealloc_device = nullptr;
+
+        void track_allocate_cb(
+            const CoreRangeSet& /*core_range_set*/,
+            uint64_t /*addr*/,
+            uint64_t size,
+            bool /*is_globally_allocated*/,
+            const IDevice* device) override {
+            ++alloc_calls;
+            last_alloc_device = device;
+            last_alloc_size = size;
+        }
+        void track_deallocate_cb(const IDevice* device) override {
+            ++dealloc_calls;
+            last_dealloc_device = device;
+        }
+    };
+
+    auto recorder = std::make_shared<RecordingProcessor>();
+    auto& tracker = GraphTracker::instance();
+    tracker.push_processor(recorder);
+    struct ProcessorGuard {
+        GraphTracker& tracker;
+        ~ProcessorGuard() { tracker.pop_processor(); }
+    } guard{tracker};
+
+    Program program = CreateProgram(*mesh);
+    constexpr uint32_t page_size = 2048;
+    CircularBufferConfig cb_config(page_size, {{0, tt::DataFormat::Float16_b}});
+    cb_config.set_page_size(0, page_size);
+    CreateCircularBuffer(program, CoreCoord(0, 0), cb_config);
+
+    program.impl().prepare_ephemeral_allocation(dev_first);
+    program.impl().allocate_circular_buffers(dev_first);
+    EXPECT_EQ(recorder->alloc_calls, 1);
+    EXPECT_EQ(recorder->last_alloc_device, dev_first);
+    EXPECT_EQ(recorder->last_alloc_size, page_size);
+    EXPECT_EQ(dev_first->get_total_cb_allocated(), page_size);
+
+    // Close chip 0 while retaining the Program; active_programs_ is cleared and the old DeviceLifetime expires.
+    mesh->close();
+    mesh.reset();
+
+    // Reopen chip 0 on the same env-owned context, reusing the same Device* with a fresh DeviceLifetime.
+    mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
+    auto* dev_reopened = dynamic_cast<Device*>(mesh->get_device(0, 0));
+    ASSERT_NE(dev_reopened, nullptr);
+    ASSERT_EQ(dev_reopened, dev_first);
+    EXPECT_EQ(dev_reopened->get_total_cb_allocated(), 0u);
+
+    // Re-allocating the retained Program's CBs must detect the new DeviceLifetime and renew reporting and accounting.
+    program.impl().allocate_circular_buffers(dev_reopened);
+    EXPECT_EQ(recorder->alloc_calls, 2);
+    EXPECT_EQ(recorder->last_alloc_device, dev_reopened);
+    EXPECT_EQ(recorder->last_alloc_size, page_size);
+    EXPECT_EQ(dev_reopened->get_total_cb_allocated(), page_size);
+
+    // Cleanup must report deallocation and unregister the Program from the reopened device.
+    program.impl().deallocate_circular_buffers();
+    EXPECT_EQ(recorder->dealloc_calls, 1);
+    EXPECT_EQ(recorder->last_dealloc_device, dev_reopened);
+    EXPECT_EQ(dev_reopened->get_total_cb_allocated(), 0u);
+}
+
 }  // namespace tt::tt_metal

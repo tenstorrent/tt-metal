@@ -52,7 +52,7 @@ class DispatchContext;
 struct DeviceLifetime {
     struct Pin {
         std::shared_ptr<DeviceLifetime> lifetime;
-        std::thread::id owner_thread{};
+        std::thread::id owner_thread;
 
         Pin() = default;
         Pin(std::shared_ptr<DeviceLifetime> lt, std::thread::id tid) : lifetime(std::move(lt)), owner_thread(tid) {}
