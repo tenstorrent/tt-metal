@@ -82,7 +82,9 @@ def test_split_positions_and_delta():
         [5123, 5123, 5123],
     ]
     assert delta == -8
-    assert position_ids(*CASES["multi"])[1] == -11
+    multi, shift = position_ids(*CASES["multi"])
+    assert shift == -11
+    assert multi[:, [11, 12, 15, 26, 27]].T.tolist() == [[6, 7, 8], [9, 9, 9], [12, 12, 12], [12, 14, 15], [16, 16, 16]]
     text, shift = position_ids(*CASES["text"])
     assert shift == 0 and torch.equal(text, torch.arange(24).expand(3, -1))
 
@@ -91,10 +93,12 @@ def test_post_image_text_and_shape_sensitivity():
     ids, delta = position_ids(*CASES["rect"])
     assert ids[:, 15].tolist() == [10, 11, 12]
     assert ids[:, 16].tolist() == [13, 13, 13] and delta == -3
-    a = position_ids(*CASES["wide"])[0]
-    b = position_ids(*CASES["tall"])[0]
+    a, wide = position_ids(*CASES["wide"])
+    b, tall = position_ids(*CASES["tall"])
+    assert (wide, tall) == (-6, -8)
+    assert a[:, [9, 15, 16]].T.tolist() == [[4, 4, 9], [4, 5, 9], [10, 10, 10]]
+    assert b[:, [9, 15, 16]].T.tolist() == [[4, 5, 5], [4, 6, 7], [8, 8, 8]]
     assert not torch.equal(frequencies(a)[4:16], frequencies(b)[4:16])
-    assert not torch.equal(a[:, 16], b[:, 16])
 
 
 @pytest.mark.parametrize(
