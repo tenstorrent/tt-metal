@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "ckernel_proj_params.h"
 #include "tensix_types.h"
 #include "tensor_shape.h"
 
@@ -30,6 +31,22 @@
 
 // Format code 0 is Float32, which is never a weight format here, so it can mark the zero tile.
 static_assert(static_cast<std::uint32_t>(DataFormat::Float32) == 0, "compressed_custom_mm uses format code 0 as the zero-tile marker");
+
+// The unpacker takes L1 addresses in units of this many bytes, and the offsets in the metadata are in the same units.
+constexpr std::uint32_t COMPRESSED_MM_L1_ADDRESS_UNIT_BYTES = 16;
+
+/**
+ * @brief Returns true when an address is an L1 address in 16 B units, which the address of the weight stream must be.
+ *
+ * The stream address is added to every metadata word to make an ARG FIFO entry. An address inside L1 leaves the format
+ * field of the entry alone. A byte address passed by mistake may not.
+ *
+ * @param l1_address: Address to check.
+ */
+constexpr bool _llk_compressed_custom_mm_is_l1_address_(const std::uint32_t l1_address)
+{
+    return l1_address < L1_SIZE_IN_BYTES / COMPRESSED_MM_L1_ADDRESS_UNIT_BYTES;
+}
 
 /**
  * @brief Returns true when a metadata word marks an all-zero weight tile, which has no data in L1.
