@@ -10,8 +10,9 @@ import math
 from typing import Sequence
 
 import torch
-import ttnn
 from loguru import logger
+
+import ttnn
 
 from ..layers.module import Module, Parameter
 from ..parallel.config import AudioTCParallelConfig, AudioTParallelConfig, ParallelFactor

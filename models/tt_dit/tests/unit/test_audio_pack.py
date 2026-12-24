@@ -8,8 +8,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn.functional as F
-import ttnn
 
+import ttnn
 from models.tt_dit.layers import audio_ops
 from models.tt_dit.layers.audio_pack import (
     PackedResample,
