@@ -1,8 +1,7 @@
 #!/bin/bash
 set -e
 
-# Start SSHD in the background. The image ships no SSH host keys; the
-# /usr/sbin/sshd wrapper generates this container's on start.
+# Start SSHD in the background
 service ssh start
 
 # Exec the passed command (replace shell with target command)

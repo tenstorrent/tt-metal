@@ -30,15 +30,8 @@ from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_drafter import TtDFlashDrafter
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import TtDFlashMlaDrafter
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.utils import load_drafter_state_dict
-from models.demos.deepseek_v3_d_p.tt.mla.rope import (
-    ChunkMetadata,
-    SSMaxPositionTable,
-    _llama4_scale_geometry,
-    has_ssmax,
-    write_chunk_metadata,
-)
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, PackedPadding, real_row_mask_host
+from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, SSMaxPositionTable, has_ssmax, write_chunk_metadata
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import MTPUnionEmbedding
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
@@ -64,7 +57,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 )
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import per_rank_cache_dumps
-from models.demos.minimax_m3.tt.packed_rows import packed_real_row_mask, packed_real_rows
 
 
 def _same_buffer(a: Optional[ttnn.Tensor], b: Optional[ttnn.Tensor]) -> bool:
@@ -113,7 +105,7 @@ class TtPrefillRuntimeConfig:
     # l1_small_size > 0. Enable for Kimi (single expert group, device gate). See TtMoERoutingSetup.
     routing_use_l1_small_for_semaphores: bool = False
     # Static model-dimension constants for the model being built
-    # (GLM53Config | MistralSmall4Config). Drives expert counts, dense-layer
+    # Drives expert counts, dense-layer
     # count, route groups, etc. in the TT layer code. Supplied by the model
     # adapter — no default, so the runtime never bakes in a specific model.
     model_cfg: Optional[type] = None
@@ -293,15 +285,11 @@ class TtPrefillRuntime:
         self._trace_captured = False
         self._kv_cache = None
         self._ssmax_table: Optional[SSMaxPositionTable] = None
-        #   _llama4_scale_by_offset — Mistral Small 4 only: one pre-built query-scale buffer per chunk offset,
-        #                       device-to-device copied into _trace_metadata's buffer each chunk
-        self._llama4_scale_by_offset: dict[int, ttnn.Tensor] = {}
         self._trace_slot_id = 0
         self._trace_pos_start = 0
         self._trace_pos_end = 0
         # Traced packed forward (forward_chunks > 1): one ChunkMetadata per chunk position, and the MoE
-        # padding (PackedPadding: padding config and per-row real mask), all persistent and refreshed before every
-        # replay (_stage_packed).
+        # block metadata, refreshed in place before every replay.
         self._packed_metadata = None
         self._packed_padding = None
         # A packed forward's D2H layer acks: one persistent 12 B (slot, start, end) record per chunk position,
@@ -491,13 +479,8 @@ class TtPrefillRuntime:
         """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
         return self.config.max_seq_len
 
-    def _build_mtp_predictor(self) -> None:
-        """Build this rank's ``TtMTPPredictor``. Last rank only.
-
-        Cache-only, with an empty state_dict; the weights have their own tree,
-        ``$TT_GLM53_MTP_TTNN_CACHE``.
-        """
-        k = self.config.mtp_levels
+    def _mtp_config_and_cache(self, k: int):
+        """Resolve this model's MTP geometry and mesh-specific tensorbin directory."""
         path = os.environ.get("GLM53_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
         mtp_cfg = (
             MTPConfig.from_pretrained(path, num_levels=k)
@@ -513,6 +496,13 @@ class TtPrefillRuntime:
         mtp_root = Path(os.environ.get(MTP_CACHE_ENV) or eff.parent.parent.parent / "glm53_mtp_ttnn_cache")
         mtp_cache_path = mtp_root / eff.parent.name / eff.name
 
+        return mtp_cfg, mtp_cache_path
+
+    def _build_mtp_predictor(self) -> None:
+        """Build this rank's MTP predictor from its prepared cache. Last rank only."""
+        k = self.config.mtp_levels
+        mtp_cfg, mtp_cache_path = self._mtp_config_and_cache(k)
+        eff = Path(self.config.weight_cache_path)
         num_devices = self.config.mesh_shape[0] * self.config.mesh_shape[1]
         experts_per_chip = self.config.model_cfg.NUM_ROUTED_EXPERTS // num_devices
         mtp_cached = mtp_cache_path.is_dir()
@@ -537,9 +527,8 @@ class TtPrefillRuntime:
             if not self._can_build_missing_cache():
                 raise RuntimeError(
                     f"MTP weight cache incomplete at {mtp_cache_path}. Building it here would dequantise "
-                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate it "
-                    "once with tests/mtp_prefill/test_mtp_transformer_chunks.py, point "
-                    f"{MTP_CACHE_ENV} at a populated tree."
+                    f"layer {mtp_cfg.mtp_layer_idx}'s 256 fp8 experts inside the serving process; populate "
+                    "the model's MTP cache offline before serving."
                 )
             logger.warning(
                 f"MTP weight cache incomplete at {mtp_cache_path}; building it from {self.config.hf_model_path}"
@@ -1512,7 +1501,7 @@ class TtPrefillRuntime:
         ttnn.copy(record, self._trace_metadata_msg)
         if record is not metadata_msg:
             ttnn.deallocate(record)
-        # .scalars, not the whole tuple: ChunkMetadata's 4th field (Mistral's llama4_scale) is
+        # .scalars, not the whole tuple: ChunkMetadata's 4th field (SSMax position terms) is
         # persistent rather than per-chunk and has no word in the packed message.
         for i, dst in enumerate(self._trace_metadata.scalars):
             word = ttnn.slice(self._trace_metadata_msg, [0, 0, 0, i], [1, 1, 1, i + 1])
@@ -1539,38 +1528,9 @@ class TtPrefillRuntime:
         mtp_tokens: Optional[ttnn.Tensor],
         mtp_id_segments: tuple,
         indexer_indices: Optional[ttnn.Tensor],
-        actual_start: Optional[int],
         dflash_partial: Optional[ttnn.Tensor] = None,
     ) -> None:
-        """Every copy a traced one-chunk prefill_chunk runs before its replay: the chunk offset's pre-built query-scale
-        buffer, the inputs (_stage_trace_inputs) and the received top-k. _prepare_trace runs the same with chunk 0's
-        placeholders, so a staging op added here is warmed before the capture (a program compiled after the capture
-        can land on trace memory)."""
-        if self._trace_metadata.llama4_scale is not None:
-            # actual_start selects a pre-built buffer, since a capture cannot build one. Copy and
-            # replay are both on cq 0, so it is ordered ahead of every layer's read.
-            #
-            # Raises rather than asserts: `python -O` strips asserts, and stripping this one
-            # silently re-enables the wrong-temperature path the PCC gate cannot see.
-            if actual_start is None:
-                raise RuntimeError(
-                    "use_trace: the llama4 query scale needs this chunk's actual_start on host to "
-                    "pick its pre-built buffer. The traced path reads the SCALARS on-device, but "
-                    "the caller still passes the offset (prefill_runner does); a None here means a "
-                    "caller that does not, and replaying with a stale buffer would silently apply "
-                    "the previous chunk's temperature"
-                )
-            src = self._llama4_scale_by_offset.get(actual_start)
-            if src is None:
-                raise RuntimeError(
-                    f"no pre-built llama4 query-scale buffer for actual_start={actual_start}. "
-                    f"Offsets are pre-built at compile() for k * {self.config.chunk_size} up to "
-                    f"max_seq_len={self.config.max_seq_len}; this offset is off that grid or past "
-                    f"the end. Raising rather than falling back to a host refresh on purpose: the "
-                    f"fallback is what regresses long context 3x (see "
-                    f"_prepare_llama4_scale_offsets)."
-                )
-            ttnn.copy(src, self._trace_metadata.llama4_scale)
+        """Stage inputs and received top-k before capture or replay."""
         self._stage_trace_inputs(input_tensor, metadata_msg, mtp_tokens, mtp_id_segments, dflash_partial=dflash_partial)
         if indexer_indices is not None:
             if self._extras_are_caller_filled:
@@ -1980,33 +1940,12 @@ class TtPrefillRuntime:
         """D2H ack records a packed forward sends per non-empty chunk on this rank (layer_ack_layers)."""
         return self.layer_ack_layers(0, self.config.num_layers)[1]
 
-    def _packed_padding_rows(self, rows: tuple) -> torch.Tensor:
-        return torch.tensor([[r, 0] for r in rows], dtype=torch.int32)
-
-    def _write_sp_sharded(self, host: torch.Tensor, dtype, layout, dst: ttnn.Tensor) -> None:
-        """Copy ``host`` (SP chips stacked on dim 0) into the persistent ``dst`` in place, sharded over the SP axis."""
-        src = ttnn.from_torch(
-            host,
-            dtype=dtype,
-            layout=layout,
-            mesh_mapper=ttnn.ShardTensor2dMesh(
-                self.mesh_device, dims=mesh_shard_dims(0, self.config.sp_axis), mesh_shape=self.mesh_device.shape
-            ),
-        )
-        # copy_host_to_device_tensor replaces the destination's declared topology; keep the original.
-        topology = dst.tensor_topology()
-        ttnn.copy_host_to_device_tensor(src, dst)
-        dst.update_tensor_topology(topology)
-
     def _write_packed_padding(self, chunks: list) -> None:
-        """Refresh the persistent PackedPadding in place for ``chunks``: the padding config (one leading real-row count
-        per SP chip, right padding) and the per-row real mask, which the traced forward always applies so it also
-        masks a partial chunk's pad rows ahead of a non-empty chunk."""
-        cfg = self.config
-        chunk_local = cfg.chunk_size // cfg.sp_factor
+        """Stage the MoE block metadata. Dense stages have no MoE padding."""
         padding = self._packed_padding
-        if not isinstance(padding, PackedPadding):  # (the MoE block's: the forward's metadata words, MoEBlockPacking)
-            # (the warm pass stages only empty chunks, which have no words: every row real, as PackedPadding starts)
+        if padding is not None:
+            cfg = self.config
+            # Empty warm-up chunks have no metadata words. Warm up with all rows real.
             real = chunks if any(not c.is_empty for c in chunks) else [PrefillChunk(0, 0, cfg.chunk_size)] * len(chunks)
             words = forward_metadata_words(real, cfg.forward_chunks)
             host = ttnn.from_torch(
@@ -2016,18 +1955,6 @@ class TtPrefillRuntime:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
             ttnn.copy_host_to_device_tensor(host, padding.forward_metadata)
-            return
-        self._write_sp_sharded(
-            self._packed_padding_rows(packed_real_rows(chunks, cfg.sp_factor, chunk_local)),
-            ttnn.uint32,
-            ttnn.ROW_MAJOR_LAYOUT,
-            padding.config,
-        )
-        padding.row_mask = packed_real_row_mask(chunks, cfg.sp_factor, chunk_local)
-        if padding.real_rows is not None:  # built by the warm pass's first MoE layer; None on a model without MoE
-            k = padding.real_rows.shape[-1]
-            host = real_row_mask_host(padding.row_mask, k)
-            self._write_sp_sharded(host, ttnn.uint16, ttnn.TILE_LAYOUT, padding.real_rows)
 
     def _stage_packed(
         self,
@@ -2080,7 +2007,6 @@ class TtPrefillRuntime:
             write_chunk_metadata(
                 meta,
                 scratch if c.is_empty else (c.slot_id, c.actual_start, c.actual_end),
-                hf_config=self.hf_config,
                 mesh_device=self.mesh_device,
                 chunk_size_global=cfg.chunk_size,
                 sp_axis=cfg.sp_axis,
@@ -2098,25 +2024,6 @@ class TtPrefillRuntime:
             geometry.write(start, end, p, full=generate)
         return "generate" if generate else "provided"
 
-    def _packed_padding_tensors(self, rows_per_chip: int) -> PackedPadding:
-        """TtMoe's persistent PackedPadding. Every row real until the first _stage_packed; the first MoE layer of the
-        warm pass builds the mask's device tensor (real_rows) from row_mask; _write_packed_padding refreshes both in
-        place from then on."""
-        cfg = self.config
-        return PackedPadding(
-            config=ttnn.from_torch(
-                self._packed_padding_rows((rows_per_chip,) * cfg.sp_factor),
-                device=self.mesh_device,
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ShardTensor2dMesh(
-                    self.mesh_device, dims=mesh_shard_dims(0, self.config.sp_axis), mesh_shape=self.mesh_device.shape
-                ),
-            ),
-            row_mask=((1,) * rows_per_chip,) * cfg.sp_factor,
-        )
-
     def _prepare_trace_packed(self, kv_caches: MlaKvCaches) -> None:
         """Packed counterpart of _prepare_trace: persistent token input, one ChunkMetadata per chunk position,
         the persistent MoE padding config and the controller; then a warm pass with every position in the
@@ -2128,8 +2035,8 @@ class TtPrefillRuntime:
         chunk, n = cfg.chunk_size, cfg.forward_chunks
         rope_setup = getattr(self.model, "rope_setup", None)
         assert (
-            rope_setup is None or rope_setup.make_llama4_scale_buffer(chunk) is None
-        ), "a traced packed forward has no per-chunk llama4 query scale yet"
+            rope_setup is None or rope_setup.make_ssmax_terms_buffer(chunk) is None
+        ), "traced packed forwards do not support per-chunk SSMax position terms"
         empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
         self._trace_input = self._packed_warm_input([empty] * n)
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
@@ -2164,7 +2071,6 @@ class TtPrefillRuntime:
         self._packed_metadata = [
             ChunkMetadata(self._meta1_dev(cfg.num_users), self._meta1_dev(0), self._meta1_dev(chunk)) for _ in range(n)
         ]
-        rows_per_chip = n * chunk // cfg.sp_factor
         if getattr(self.model, "moe_is_block", False):
             # The MoE block reads the forward's metadata words itself (MoEBlockPacking): a persistent record of its own
             # (not the socket record a pipeline rank forwards), which _write_packed_padding fills for every replay.
@@ -2173,7 +2079,7 @@ class TtPrefillRuntime:
             moe_words = self._meta_words_dev((0,) * (metadata_size_bytes(n) // 4))
             self._packed_padding = MoEBlockPacking(forward_metadata=moe_words)
         else:
-            self._packed_padding = self._packed_padding_tensors(rows_per_chip)
+            self._packed_padding = None
         controller = SubDeviceTraceController(self.mesh_device)
         self.model.set_trace_controller(controller)
         self._controller = controller
@@ -2233,16 +2139,12 @@ class TtPrefillRuntime:
         metadata = self._trace_metadata
         if self._ssmax_table is not None:
             # Gather once inside the capture, using the same start as RoPE and the KV writer.
-            metadata = metadata._replace(llama4_scale=self._ssmax_table.for_chunk(metadata.actual_start))
+            metadata = metadata._replace(ssmax_terms=self._ssmax_table.for_chunk(metadata.actual_start))
         out = self.model.forward(
             model_input,
             kv_caches.kvpe,  # unwrap the engine-owned container to the primary MLA cache (mirrors prefill_chunk)
             index_kv_cache=kv_caches.index,
-            # FULL chunk on purpose: downstream (TtMoe.forward) uses actual_isl only as the
-            # padding-config GUARD on this path — a static capture-time "padding awareness is ON" —
-            # while the real per-chunk bound is read on-device from `metadata` (actual_start/
-            # actual_end). Passing the true partial ISL here would bake one chunk's value into the
-            # capture; passing None would capture a program with no padding-aware path at all.
+            # The MoE block reads the actual chunk bounds from device metadata on replay.
             actual_isl=self.config.chunk_size,
             on_layer_complete=self._on_layer_complete,
             d2h_service=self._trace_d2h_service,
@@ -2278,44 +2180,6 @@ class TtPrefillRuntime:
             self._trace_partial_out = self.drafter.export_partial(in_place=True)
             return out
         return self._pack_activation(out, self.drafter.export_partial())
-
-    def _prepare_llama4_scale_offsets(self, chunk: int) -> None:
-        """Pre-build one query-scale device buffer per chunk offset (#55126). Mistral Small 4 only.
-
-        A capture cannot build the scale per chunk: refresh_llama4_scale makes a ~50 MB host tensor
-        and the offset advances every chunk, so the memo never hits. Offsets are deterministic
-        (k * chunk_size), so build them all here and device-to-device copy the right one in per chunk.
-
-        One shared set for all layers, but linear in max_seq_len. Each offset is [1, 1, chunk_local,
-        q_lora_rank] bf16 (the scale is applied to the TP-replicated q_a latent), so the cost is the same
-        at any TP: 1.31 MB/device/offset at the production chunk over 8 SP, 25 MiB/device at 102,400.
-        """
-        self._llama4_scale_by_offset = {}
-        if self._trace_metadata.llama4_scale is None:
-            return
-        # Fail here rather than mid-run on prefill_chunk's off-grid raise.
-        assert self.config.max_seq_len % chunk == 0, (
-            f"max_seq_len ({self.config.max_seq_len}) must be a multiple of chunk_size ({chunk}): the "
-            f"traced llama4 query scale is pre-built per k * chunk_size offset, so a partial trailing "
-            f"chunk has no buffer"
-        )
-        n_offsets = self.config.max_seq_len // chunk
-        t0 = time.perf_counter()
-        for k in range(n_offsets):
-            offset = k * chunk
-            self._llama4_scale_by_offset[offset] = self.model.rope_setup.make_llama4_scale_buffer(chunk, offset)
-        ttnn.synchronize_device(self.mesh_device)
-        # From the allocator's geometry helper: a sharded mesh tensor's shape may be global or
-        # per-device.
-        heads_local, width, _ = _llama4_scale_geometry(self.hf_config, self.mesh_device, self.config.sp_axis)
-        chunk_local = chunk // self.config.mesh_shape[self.config.sp_axis]
-        per_dev_bytes = heads_local * chunk_local * width * 2
-        logger.info(
-            f"[trace] pre-built {n_offsets} llama4 query-scale buffers "
-            f"(offsets 0..{(n_offsets - 1) * chunk} step {chunk}, "
-            f"{n_offsets * per_dev_bytes / 1e6:.1f} MB/device) in "
-            f"{(time.perf_counter() - t0) * 1000.0:.0f} ms"
-        )
 
     def _prepare_trace_inputs(self) -> None:
         """Allocate persistent token or activation buffers and any incoming DFlash partial."""
@@ -2359,18 +2223,11 @@ class TtPrefillRuntime:
         self._mtp_is_caller_filled = False
         self._extras_are_caller_filled = False
         # Per-element metadata: (slot_id, actual_start, actual_end), seeded for chunk 0.
-        # Small 4 stages a precomputed query-scale buffer before each replay. Large 4 reads its
-        # position table inside the capture, so the persistent inputs are just the three scalars.
-        rope_setup = getattr(self.model, "rope_setup", None)
-        scale = None
         if has_ssmax(self.hf_config):
             self._ssmax_table = SSMaxPositionTable(
                 self.mesh_device, self.config.sp_axis, chunk, self.config.max_seq_len
             )
-        elif rope_setup is not None:
-            scale = rope_setup.make_llama4_scale_buffer(chunk)
-        self._trace_metadata = ChunkMetadata(self._meta1_dev(0), self._meta1_dev(0), self._meta1_dev(chunk), scale)
-        self._prepare_llama4_scale_offsets(chunk)
+        self._trace_metadata = ChunkMetadata(self._meta1_dev(0), self._meta1_dev(0), self._meta1_dev(chunk))
         # Same three words packed, for the D2H ack record. Allocated whether or not the ack is wired:
         # set_d2h_ack_service() runs after compile(), and the capture needs an address that predates it.
         # A downstream MTP rank receives a fourth word (provided_levels) and forwards it, so its
@@ -2403,7 +2260,6 @@ class TtPrefillRuntime:
             warm_mtp_tokens,
             warm_mtp_id_segments,
             self.make_placeholder_indices() if self.receives_indexer_indices else None,
-            actual_start=0,
             dflash_partial=warm_dflash_partial,
         )
         ttnn.deallocate(warm_metadata_msg)
@@ -2742,7 +2598,6 @@ class TtPrefillRuntime:
                 mtp_tokens,
                 mtp_id_segments,
                 indexer_indices,
-                actual_start,
                 dflash_partial=dflash_partial,
             )
             controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
@@ -2906,7 +2761,6 @@ class TtPrefillRuntime:
         self._trace_d2h_service = None
         self._send_warmup_activation = None
         self._ssmax_table = None
-        self._llama4_scale_by_offset.clear()
 
     def warmup_ack_count(self) -> int:
         """How many D2H ack records capture_trace()'s warm pass will emit: one per layer of this rank's slice,

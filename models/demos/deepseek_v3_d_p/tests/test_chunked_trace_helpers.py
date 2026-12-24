@@ -2,11 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only coverage for the chunked-prefill trace plumbing the standalone runner depends on:
 resolve_trace_dir (descend into the vllm run-hash subdir), load_trace_token_ids, and the
-format-aware golden loader (_load_golden_kv_post) that reassembles both the Mistral single-file
-golden and the GLM vllm row-sharded layout into one [seq, 576] tensor.
-
-Device-level chunked correctness (full transformer, both variants) is covered by the standalone
-runner's KV-cache PCC; this only guards the trace-format handling so a layout change is caught in CI."""
+format-aware golden loader that reassembles GLM row shards into one [seq, 576] tensor."""
 
 import json
 from pathlib import Path
@@ -32,14 +28,14 @@ def _trace_or_skip(variant_name):
     return resolve_trace_dir(trace)
 
 
-@pytest.mark.parametrize("variant_name", ["glm_5_3", "mistral_small_4"])
+@pytest.mark.parametrize("variant_name", ["glm_5_3"])
 def test_resolve_trace_dir_has_metadata(variant_name):
     """resolve_trace_dir lands on a dir with metadata.json (descending the vllm hash subdir for GLM)."""
     trace = _trace_or_skip(variant_name)
     assert (trace / "metadata.json").exists(), trace
 
 
-@pytest.mark.parametrize("variant_name", ["glm_5_3", "mistral_small_4"])
+@pytest.mark.parametrize("variant_name", ["glm_5_3"])
 def test_load_trace_token_ids(variant_name):
     """token_ids load, truncate to the requested length, and span >= one production chunk."""
     trace = _trace_or_skip(variant_name)
@@ -47,10 +43,10 @@ def test_load_trace_token_ids(variant_name):
     assert len(load_trace_token_ids(trace)) >= PREFILL_CHUNK_TOKENS
 
 
-@pytest.mark.parametrize("variant_name", ["glm_5_3", "mistral_small_4"])
+@pytest.mark.parametrize("variant_name", ["glm_5_3"])
 @pytest.mark.parametrize("layer", [0, 30])
 def test_golden_kv_post_shape(variant_name, layer):
-    """Both formats reassemble to [total_len, 576], finite — Mistral single-file and GLM row-shards alike."""
+    """Reassemble finite KV rows from the GLM trace."""
     import torch
 
     trace = _trace_or_skip(variant_name)

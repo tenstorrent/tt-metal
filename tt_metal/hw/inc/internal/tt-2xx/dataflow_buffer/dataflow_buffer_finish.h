@@ -95,7 +95,9 @@ FORCE_INLINE void dfb_dm_kernel_exit(uint32_t hartid, volatile uint8_t* run_stat
         // bit). The host allocates each side's txn ids as one ascending block (TxnIdAllocator::allocate),
         // so txn_ids[0] is the lowest.
         const uint32_t slot = intf.txn_ids[0] - DFB_TXN_ID_BASE;
-        records[slot] = static_cast<uint32_t>(progress.loop) | (static_cast<uint32_t>(progress.pos) << 16);
+        records[slot] = progress.explicit_credits
+                            ? DFB_EXIT_RECORD_EXPLICIT
+                            : static_cast<uint32_t>(progress.loop) | (static_cast<uint32_t>(progress.pos) << 16);
         record_mask |= 1u << slot;
         progress = {};
     }
@@ -147,9 +149,9 @@ inline uint32_t dfb_dm0_pending_trids(uint32_t trids, bool is_producer) {
 // DM0: finish one implicit-sync DFB side, the txn ids in `side_trids`, once all of its issuers are
 // draining. Every issuer's transactions have completed, so each txn id's last batch is final: a full one
 // has raised its interrupt, a partial one never will. Let the ISR take any full batch still pending, then
-// with the ISR masked top up each issuer's counters to what it issued, and clear the partial counts so the
-// ISR can never credit them again. The ISR runs on this hart, so it is never part-way through while this
-// runs.
+// with the ISR masked top up each implicit-sync issuer's counters to what it issued, and clear the partial
+// counts so the ISR can never credit them again. The ISR runs on this hart, so it is never part-way through
+// while this runs.
 inline void dfb_dm0_flush_side(uint32_t side_trids, bool is_producer) {
     while (true) {
         disable_dfb_tile_isr();
@@ -186,6 +188,11 @@ inline void dfb_dm0_flush_side(uint32_t side_trids, bool is_producer) {
             reinterpret_cast<uintptr_t>(&g_dfb_exit_record[hart - ReservedDMProcessorsPerCoreType][record_slot]));
         const uint32_t rec = *rec_slot;
         *rec_slot = DFB_EXIT_RECORD_NONE;
+        if (rec == DFB_EXIT_RECORD_EXPLICIT) {
+            // Its explicit credits are already on the counters, and it issued nothing for the ISR to credit.
+            counter += num_tcs;
+            continue;
+        }
         const uint32_t loop = rec & 0xFFFFu;
         const uint32_t pos = rec >> 16;
         // What each of the issuer's counters is owed: `loop` full txn-id batches plus `pos` entries into the

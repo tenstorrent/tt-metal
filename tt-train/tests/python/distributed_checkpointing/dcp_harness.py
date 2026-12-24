@@ -6,6 +6,7 @@
 child process (the driver, tt-run, the output filter), and the two-rank world the tt-run modules open."""
 
 import contextlib
+import gc
 import os
 import re
 import shutil
@@ -98,6 +99,21 @@ def run_checked(
     return lines
 
 
+@pytest.fixture(autouse=True)
+def ranks_in_lockstep(request):
+    """Every test of a tt-run module that imports this fixture starts with a step check (``ranks_in_step``), once the
+    module's world fixture has made the world: every test requests it, and pytest sets it up first, being
+    module-scoped. Ranks that share a mesh must make the same device allocations and frees in the same order. A test
+    can leave device tensors to the cyclic garbage collector, whose runs differ between the ranks (an exception's
+    traceback holds the frames that raised it), so every test ends with a collection on each rank before the next one
+    starts. This barrier is also the only one a test ends with: a rank that fails an assertion skips the rest of its
+    test, and a barrier of the test's own would leave it one collective behind the other rank."""
+    ranks_in_step(request.node.nodeid)
+    yield
+    gc.collect()
+    ttnn.distributed_context_barrier()
+
+
 def ranks_in_step(where: str) -> None:
     """Fail unless every rank of a tt-run module is at ``where`` (an allgather of its hash). A rank whose test failed
     early skips the collectives the other ranks are still in; without this check its next test's collectives would
@@ -110,17 +126,25 @@ def ranks_in_step(where: str) -> None:
 
 @contextlib.contextmanager
 def two_rank_world(mesh_shape: tuple[int, int], tag: str, what: str):
-    """For a tt-run module: open this rank's view of ``mesh_shape`` with axes ``("dp", "tp")`` and TP, and a directory
-    both ranks see (``DCP_SHARED_TMP``, else the system temporary directory), emptied before and removed after.
-    Yields ``(rank, root)``; skips without two ranks."""
+    """``rank_world`` of two ranks, each with its view of ``mesh_shape``."""
+    with rank_world(2, lambda rank: mesh_shape, tag, what) as world:
+        yield world
+
+
+@contextlib.contextmanager
+def rank_world(size: int, mesh_shape_of, tag: str, what: str):
+    """For a tt-run module of ``size`` ranks: open this rank's view of its mesh, ``mesh_shape_of(rank)``, with axes
+    ``("dp", "tp")`` and TP, and a directory every rank sees (``DCP_SHARED_TMP``, else the system temporary directory),
+    emptied before and removed after. Yields ``(rank, root)``; skips without ``size`` ranks."""
     if not ttnn.using_distributed_env():
         pytest.skip(f"needs {what}; launch with tt-run")
-    ttml.open_device_mesh(ttml.Mesh(mesh_shape, ("dp", "tp")))
+    if not ttnn.distributed_context_is_initialized():
+        ttnn.init_distributed_context()
+    if int(ttnn.distributed_context_get_size()) != size:
+        pytest.skip(f"needs exactly {size} ranks, launched with {int(ttnn.distributed_context_get_size())}")
+    rank = int(ttnn.distributed_context_get_rank())
+    ttml.open_device_mesh(ttml.Mesh(mesh_shape_of(rank), ("dp", "tp")))
     try:
-        size = int(ttnn.distributed_context_get_size())
-        if size != 2:
-            pytest.skip(f"needs exactly two ranks, launched with {size}")
-        rank = int(ttnn.distributed_context_get_rank())
         ctx = ttml.autograd.AutoContext.get_instance()
         ctx.initialize_parallelism_context(ttml.autograd.DistributedConfig(enable_ddp=False, enable_tp=True))
         root = os.path.join(os.environ.get("DCP_SHARED_TMP", tempfile.gettempdir()), f"dcp-{tag}-{os.getuid()}")

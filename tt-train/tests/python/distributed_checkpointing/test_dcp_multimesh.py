@@ -25,7 +25,9 @@ import re
 
 import pytest
 import ttnn
-from dcp_harness import ranks_in_step, two_rank_world
+
+# ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
+from dcp_harness import ranks_in_lockstep, two_rank_world
 from dcp_shards import assert_same_shards, model_shards, optimizer_shards
 from tp_block import TPBlock, make_adamw, train_step
 
@@ -69,11 +71,6 @@ def two_meshes():
         yield rank, local, root
 
 
-@pytest.fixture(autouse=True)
-def _ranks_in_step(request, two_meshes):
-    ranks_in_step(request.node.nodeid)
-
-
 def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, expect_error):
     rank, local, root = two_meshes
     ctx = ttml.autograd.AutoContext.get_instance()
@@ -97,6 +94,11 @@ def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, exp
     )
     assert scalars_before["steps"] == 1
     path = os.path.join(root, dcp.step_dir_name(1))
+    # A message the ranks' own protocol left outstanding on the world communicator, tag 0, from before the save, which
+    # makes the group's communicator (a duplicate of the world), until after the load: neither touches it.
+    note = b"rank 1's own message"
+    if rank == 1:
+        ttnn.distributed_context_send_bytes(note, 0, 0)
 
     result = dcp.save(path, model=model, optimizer=opt, header={"step": 1})
 
@@ -115,6 +117,8 @@ def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, exp
     params2 = model2.parameters()
     opt2 = make_adamw(params2)
     loaded = dcp.load(path, model=model2, optimizer=opt2)
+    if rank == 0:
+        assert ttnn.distributed_context_recv_bytes(len(note), 1, 0) == note
     assert loaded.missing == [] and loaded.unexpected == [], "judged over the union of the ranks' keys"
     assert_same_shards(model_shards(params2, local), before, "parameters")
     state_after, scalars_after = optimizer_shards(opt2, local)
@@ -130,7 +134,6 @@ def test_each_mesh_saves_its_own_stage_and_the_shared_layer_once(two_meshes, exp
         dcp.MissingKeyError, r"planning the load failed on rank\(s\) \[1\] of 2: rank 1: MissingKeyError: .*extra"
     ):
         dcp.load(path, model=model3)
-    ttnn.distributed_context_barrier()
 
 
 def test_strict_refuses_entries_no_rank_holds_on_every_rank(two_meshes, expect_error):
@@ -144,4 +147,3 @@ def test_strict_refuses_entries_no_rank_holds_on_every_rank(two_meshes, expect_e
         dcp.load(path, model=model)
     lenient = dcp.load(path, model=model, strict=False)
     assert lenient.unexpected and all("/stage1/" in key for key in lenient.unexpected), lenient.unexpected
-    ttnn.distributed_context_barrier()

@@ -24,23 +24,18 @@
 
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
-#include "ttnn/operations/experimental/deepseek_prefill/combine_fabric2d/device/combine_fabric2d_placement.hpp"
-#include "ttnn/operations/experimental/deepseek_prefill/dispatch_fabric2d/device/dispatch_fabric2d_placement.hpp"
 #include "ttnn/operations/experimental/moe_block/common/port_placement.hpp"
+#include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp"
 
 namespace {
 
 using tt::tt_metal::CoreCoord;
-using tt::tt_metal::CoreRange;
-using tt::tt_metal::CoreRangeSet;
 using tt::tt_metal::MeshDeviceFixtureBase;
 using tt::tt_metal::distributed::MeshCoordinate;
 using tt::tt_metal::distributed::MeshCoordinateRange;
 using tt::tt_metal::distributed::MeshShape;
 using namespace ttnn::operations::ccl::common;
-namespace dispatch = ttnn::operations::experimental::deepseek_prefill::dispatch_fabric2d;
 namespace moe_block = ttnn::operations::experimental::moe_block;
-namespace combine = ttnn::operations::experimental::deepseek_prefill::combine_fabric2d;
 
 class RingRing4x4Fixture : public MeshDeviceFixtureBase {
 protected:
@@ -72,31 +67,11 @@ protected:
                 << "rank " << rank << " computed a different placement than this rank";
         }
     }
-
-    CoreRangeSet whole_grid() const {
-        const auto grid = mesh_device_->compute_with_storage_grid_size();
-        return CoreRangeSet(CoreRange(CoreCoord{0, 0}, CoreCoord{grid.x - 1, grid.y - 1}));
-    }
 };
 
 void append_core(std::vector<uint32_t>& words, const CoreCoord& core) {
     words.push_back(static_cast<uint32_t>(core.x));
     words.push_back(static_cast<uint32_t>(core.y));
-}
-
-void append_coord(std::vector<uint32_t>& words, const MeshCoordinate& coord) {
-    words.insert(words.end(), coord.coords().begin(), coord.coords().end());
-}
-
-template <class Streams>
-void append_streams(std::vector<uint32_t>& words, const Streams& streams) {
-    for (const auto& [stream, placement] : streams) {
-        words.push_back(stream);
-        append_core(words, placement.worker_logical);
-        append_core(words, placement.worker_virtual);
-        append_coord(words, placement.downstream_coord);
-        words.push_back(placement.downstream_node.chip_id);
-    }
 }
 
 TEST_F(RingRing4x4Fixture, ExchangeGivesEveryRankEveryChip) {
@@ -172,79 +147,14 @@ TEST_F(RingRing4x4Fixture, ExchangeRecoversAfterAFailedExchange) {
     }
 }
 
-TEST_F(RingRing4x4Fixture, DispatchPlacementAgreesAcrossRanks) {
-    for (const uint32_t axis : {0u, 1u}) {
-        for (const uint32_t num_links : {1u, 2u}) {
-            const auto placement = dispatch::decide_placement(mesh_device_.get(), axis, num_links, whole_grid());
-            ASSERT_EQ(placement.size(), mesh_device_->shape().mesh_size());
-            std::vector<uint32_t> words;
-            for (const auto& [coord, streams] : placement) {
-                ASSERT_EQ(streams.size(), dispatch::stream_count(num_links));
-                std::set<CoreCoord> cores;
-                for (const auto& [stream, stream_placement] : streams) {
-                    EXPECT_TRUE(cores.insert(stream_placement.worker_logical).second)
-                        << "two streams of chip " << coord << " share a core";
-                    if (is_local(coord)) {
-                        auto* device = tt::tt_metal::internal::get_device(*mesh_device_, coord);
-                        EXPECT_EQ(
-                            stream_placement.worker_virtual,
-                            device->virtual_core_from_logical_core(
-                                stream_placement.worker_logical, tt::CoreType::WORKER));
-                    }
-                    EXPECT_EQ(
-                        stream_placement.downstream_node,
-                        mesh_device_->get_fabric_node_id(stream_placement.downstream_coord));
-                }
-                append_coord(words, coord);
-                append_streams(words, streams);
-            }
-            expect_same_on_every_rank(words);
-        }
-    }
-}
-
-TEST_F(RingRing4x4Fixture, CombinePlacementAgreesAcrossRanks) {
-    for (const uint32_t axis : {0u, 1u}) {
-        for (const uint32_t num_links : {1u, 2u}) {
-            for (const bool with_collector : {false, true}) {
-                const auto placement = combine::decide_placement(
-                    mesh_device_.get(), axis, num_links, combine::DEFAULT_UNTILIZERS_PER_GROUP, with_collector);
-                ASSERT_EQ(placement.size(), mesh_device_->shape().mesh_size());
-                std::vector<uint32_t> words;
-                for (const auto& [coord, device_placement] : placement) {
-                    ASSERT_EQ(device_placement.streams.size(), combine::stream_count(num_links));
-                    EXPECT_EQ(device_placement.collector.has_value(), with_collector);
-                    if (is_local(coord)) {
-                        auto* device = tt::tt_metal::internal::get_device(*mesh_device_, coord);
-                        for (const auto& [stream, stream_placement] : device_placement.streams) {
-                            EXPECT_EQ(
-                                stream_placement.worker_virtual,
-                                device->virtual_core_from_logical_core(
-                                    stream_placement.worker_logical, tt::CoreType::WORKER));
-                        }
-                        for (const auto& group : device_placement.untilizers) {
-                            EXPECT_EQ(group.size(), combine::DEFAULT_UNTILIZERS_PER_GROUP);
-                            for (const auto& untilizer : group) {
-                                EXPECT_EQ(
-                                    untilizer.worker_virtual,
-                                    device->virtual_core_from_logical_core(untilizer.logical, tt::CoreType::WORKER));
-                            }
-                        }
-                    }
-                    append_coord(words, coord);
-                    append_streams(words, device_placement.streams);
-                    for (const auto& group : device_placement.untilizers) {
-                        for (const auto& untilizer : group) {
-                            append_core(words, untilizer.logical);
-                            append_core(words, untilizer.worker_virtual);
-                        }
-                    }
-                    append_core(words, device_placement.collector.value_or(CoreCoord{0, 0}));
-                }
-                expect_same_on_every_rank(words);
-            }
-        }
-    }
+TEST(SparseDispatch2D, PortCandidatesExcludeCodecWorkers) {
+    const auto candidates = moe_block::sparse_dispatch_2d::port_candidate_grid({12, 10});
+    // Chip 28's X+ links share a nearest core, so the second port needs the next row.
+    EXPECT_TRUE(candidates.contains(CoreCoord{9, 0}));
+    EXPECT_TRUE(candidates.contains(CoreCoord{9, 1}));
+    EXPECT_FALSE(candidates.contains(CoreCoord{9, 2}));
+    EXPECT_FALSE(candidates.contains(CoreCoord{9, 9}));
+    EXPECT_FALSE(candidates.intersects(moe_block::sparse_dispatch_2d::codec_worker_grid()));
 }
 
 TEST_F(RingRing4x4Fixture, MoeBlockPortPlacementAgreesAcrossRanks) {

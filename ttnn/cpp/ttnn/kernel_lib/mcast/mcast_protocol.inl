@@ -11,6 +11,10 @@ constexpr TransferMode transfer_mode(uint32_t flags) {
     return static_cast<TransferMode>((flags & TRANSFER_MODE_MASK) >> TRANSFER_MODE_SHIFT);
 }
 
+constexpr bool uses_signal_source(uint32_t flags, bool rotating) {
+    return transfer_mode(flags) == TransferMode::ChainUnicast || (rotating && !(flags & COUNTER_SIGNAL));
+}
+
 constexpr SenderMcastMode classify(uint32_t remote_count, bool includes_sender) {
     if (remote_count == 0) {
         return SenderMcastMode::LocalCopy;
@@ -184,7 +188,7 @@ constexpr CompileTimeLayout::CompileTimeLayout(uint32_t control, bool semaphore_
         if (metadata.mcast.flags & PRE_HANDSHAKE) {
             consumer_ready = words++;
         }
-        if (transfer_mode(metadata.mcast.flags) == TransferMode::ChainUnicast) {
+        if (uses_signal_source(metadata.mcast.flags, (control & ct_control::ROTATING) != 0)) {
             signal_source = words++;
         }
     }

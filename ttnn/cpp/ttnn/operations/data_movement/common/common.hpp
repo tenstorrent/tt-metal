@@ -11,6 +11,8 @@
 #include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 
+#include <tt-metalium/utils/math.hpp>
+
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/work_split/work_split_tilize.hpp"
@@ -47,6 +49,29 @@ inline bool requires_unpack_to_dest(tt::tt_metal::DataType dtype) {
 // and for a FLOAT32 output, since Quasar's packer can't write a 16-bit Dest into a Float32 tile (#68925).
 inline bool quasar_tilize_needs_32_bit_dest(tt::tt_metal::DataType input, tt::tt_metal::DataType output) {
     return input == tt::tt_metal::DataType::INT32 || output == tt::tt_metal::DataType::FLOAT32;
+}
+
+// The bytes a tensor-args slice reader reads from page 0 of its start or end index tensor: the num_dims 4-byte
+// indices, rounded up to the index buffer's alignment. The read then stays inside page 0's allocation, which is
+// aligned_page_size() bytes, instead of running past a small index buffer (and past the end of L1 when that buffer
+// sits at the top of an L1 bank, #69788).
+inline uint32_t slice_index_tensor_read_bytes(const Tensor& index_tensor, uint32_t num_dims, const char* name) {
+    const uint32_t index_bytes = num_dims * static_cast<uint32_t>(sizeof(uint32_t));
+    TT_FATAL(
+        index_tensor.dtype() == tt::tt_metal::DataType::INT32 || index_tensor.dtype() == tt::tt_metal::DataType::UINT32,
+        "Tensor-args slice: the {} tensor must be INT32 or UINT32 (the reader takes its words as integers), but has "
+        "dtype {}",
+        name,
+        index_tensor.dtype());
+    const auto* buffer = index_tensor.buffer();
+    TT_FATAL(
+        buffer->page_size() >= index_bytes,
+        "Tensor-args slice: the {} tensor's first page must hold all {} indices ({} B), but its page is {} B",
+        name,
+        num_dims,
+        index_bytes,
+        buffer->page_size());
+    return tt::round_up(index_bytes, buffer->alignment());
 }
 
 // Datacopy ops (clone/copy/sharding/tilize) convert dtype via the unpack/pack format conversion,
@@ -373,6 +398,21 @@ uint32_t pack_two_uint16_into_uint32(std::pair<uint16_t, uint16_t> two_uint16s);
 // Packs `value` as `dtype` into a 32-bit word; 16-bit types fill both halves, UINT8 fills all four bytes,
 // UINT8 and 32-bit integers truncate, integer types saturate.
 uint32_t pack_scalar_into_uint32(DataType dtype, float value);
+
+// Whether an interleaved TILE tensor's padded shape differs from the default one for its logical shape, as after
+// tilize_with_val_padding to a larger padded shape. Copies that walk its tiles in order onto a layout with the
+// default padding, such as a sharded one, then misplace every tile row after the first. Only 32x32 tiles count, since
+// the rebuild takes no other tile.
+bool has_non_default_tile_padding(const ttnn::Tensor& tensor);
+
+// Whether such a tensor has a whole padding tile before a data tile in page order. When all of them come last, as
+// with only extra tile rows in a single-batch tensor or extra entries in its outermost dim, the pages of the default
+// tile grid are a prefix of its pages and copying that prefix in order is already right.
+bool padding_tiles_precede_data(const ttnn::Tensor& tensor);
+
+// Rebuilds a tensor with non-default tile padding on the default tile grid of its logical shape; other tensors are
+// returned as they are.
+ttnn::Tensor with_default_tile_padding(const ttnn::Tensor& tensor);
 
 // transpose and permute take an INT32 pad value as the int32's bit pattern carried in the float, which is how the
 // INT32 max/min reductions pass their sentinels. Converts a numeric pad value, as a Python caller gives it, to that

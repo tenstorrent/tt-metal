@@ -646,6 +646,33 @@ FabricEriscDatamoverConfig::FabricEriscDatamoverConfig(
     this->channel_allocator = static_allocator;
     this->channel_buffers_end_address = static_allocator->get_channel_buffers_end_address();
 
+    // The channel progress log is carved top-down from max_l1_loading_size after slot selection so turning it on
+    // leaves channel buffer addresses and slot counts unchanged whenever it fits in the leftover tail.
+    if (fabric_context.get_rtoptions().get_enable_fabric_channel_progress_log()) {
+        const size_t pre_log_l1_end = this->max_l1_loading_size;
+        const size_t channel_progress_log_addr =
+            tt::round_down(pre_log_l1_end - sizeof(RouterChannelProgressLog), eth_word_l1_alignment);
+        const size_t channel_progress_log_reserved_bytes = pre_log_l1_end - channel_progress_log_addr;
+        this->channel_progress_log_l1_address = channel_progress_log_addr;
+        this->max_l1_loading_size = channel_progress_log_addr;
+        TT_FATAL(
+            this->channel_buffers_end_address <= this->max_l1_loading_size,
+            "TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG needs {} B at the top of usable router L1 ({} B log aligned "
+            "to {} B), but only {} B are left above the channel buffers (channel buffers end at {:#x}, log starts at "
+            "{:#x}, usable L1 ends at {:#x}, slot size {} B). Use a different fabric channel buffer size, or turn the "
+            "log off.",
+            channel_progress_log_reserved_bytes,
+            sizeof(RouterChannelProgressLog),
+            eth_word_l1_alignment,
+            pre_log_l1_end - this->channel_buffers_end_address,
+            this->channel_buffers_end_address,
+            this->channel_progress_log_l1_address,
+            pre_log_l1_end,
+            this->channel_buffer_size_bytes);
+        this->available_buffer_memory_regions.back().size =
+            this->max_l1_loading_size - this->available_buffer_memory_regions.back().start_address;
+    }
+
     // set default noc and cmd bufs (current setup in TG 4U)
     for (uint32_t i = 0; i < builder_config::num_max_receiver_channels; i++) {
         this->receiver_channel_forwarding_noc_ids[i] = FabricEriscDatamoverConfig::DEFAULT_RECEIVER_FORWARDING_NOC;
@@ -842,6 +869,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
     const FabricEriscDatamoverConfig& config,
     eth_chan_directions direction,
     std::vector<bool>&& sender_channel_injection_flags,
+    bool deadlock_avoidance,
     bool build_in_worker_connection_mode,
     bool has_tensix_extension,
     std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc,
@@ -973,6 +1001,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         sender_channel_connection_liveness_check_disable_array.begin(),
         sender_channel_connection_liveness_check_disable_array.end(),
         false);
+    deadlock_avoidance_ = deadlock_avoidance;
     if (graph_inputs != nullptr) {
         inter_domain_ = graph_inputs->inter_domain;
         on_domain_edge_ = graph_inputs->on_domain_edge;
@@ -1300,8 +1329,8 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     const bool vc0_trim_fast_path_usable = !express_routing_enabled && vc0_trim_fast_path_info_.has_value();
     const bool vc0_is_terminal_or_source_only_after_trim =
         vc0_trim_fast_path_usable && vc0_trim_fast_path_info_->terminal_or_source_only;
-    const bool base_enable_deadlock_avoidance =
-        !this->is_inter_mesh && fabric_context.need_deadlock_avoidance_support(control_plane, this->local_fabric_node_id, this->direction_);
+    // As the caller asked FabricContext::router_needs_deadlock_avoidance; trimming may turn it off below.
+    const bool base_enable_deadlock_avoidance = deadlock_avoidance_;
     const bool vc1_forwards = actual_sender_channels_vc1 > 0;
     const bool final_enable_deadlock_avoidance = deadlock_avoidance_after_trim(
         base_enable_deadlock_avoidance, vc0_is_terminal_or_source_only_after_trim, vc1_forwards);
@@ -1623,7 +1652,12 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     named_args["NUM_ACTIVE_ERISCS"] = static_cast<uint32_t>(this->get_configured_risc_count());
     named_args["FORCE_ALL_PATHS_TO_USE_SAME_NOC"] = config.requires_forced_assignment_to_noc1();
     named_args["IS_INTERMESH_ROUTER_ON_EDGE"] = is_intermesh_router_on_edge;
-    named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] = is_intramesh_router_on_edge || on_domain_edge_;
+    // Exits (a packet to deliver here bound for another mesh leaves toward it) run on routers whose packets may leave
+    // the mesh at this chip. With pass-through that includes an intermesh router: a packet landing from one mesh may
+    // have its exit to the next on this same chip, which a landed route otherwise delivers here.
+    named_args["IS_INTRAMESH_ROUTER_ON_EDGE"] =
+        is_intramesh_router_on_edge || on_domain_edge_ ||
+        (is_intermesh_router_on_edge && builder_context.requires_intermesh_vc_mesh_pass_through());
 
     // --- 2D action-map args (every 2D router; the kernel reads them under FABRIC_2D) ---
     // No longer keyed on express_routing_enabled: every 2D mesh runs the action-map decode, so every 2D
@@ -1764,6 +1798,15 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
         named_args["RESOURCE_USAGE_CAPTURE_OUTPUT_L1_ADDRESS"] =
             static_cast<uint32_t>(config.datapath_usage_l1_address);
     }
+
+    // --- Channel progress log (named args) ---
+    // The address is fed only with the log on.
+    const bool enable_channel_progress_log = config.channel_progress_log_l1_address != 0;
+    named_args["ENABLE_CHANNEL_PROGRESS_LOG"] = enable_channel_progress_log ? 1 : 0;
+    if (enable_channel_progress_log) {
+        named_args["CHANNEL_PROGRESS_LOG_L1_ADDRESS"] = static_cast<uint32_t>(config.channel_progress_log_l1_address);
+    }
+
     // Disabling RX forwarding is separate from "receiver saw traffic":
     // receiver_channel_data_forwarded also covers local-only delivery, so use the
     // forwarded-to capture together with locally-observed NOC writes when it is
@@ -1935,6 +1978,10 @@ FabricRouterDiagnosticBufferMap FabricEriscDatamoverConfig::get_telemetry_and_me
         map.channel_trimming_capture = {datapath_usage_l1_address, datapath_usage_buffer_size};
     }
 
+    if (channel_progress_log_l1_address != 0) {
+        map.channel_progress_log = {channel_progress_log_l1_address, sizeof(RouterChannelProgressLog)};
+    }
+
     return map;
 }
 
@@ -2069,6 +2116,7 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
     const FabricNodeId& peer_fabric_node_id,
     const FabricEriscDatamoverConfig& config,
     std::vector<bool>&& sender_channel_injection_flags,
+    bool deadlock_avoidance,
     bool build_in_worker_connection_mode,
     eth_chan_directions direction,
     bool has_tensix_extension,
@@ -2165,6 +2213,7 @@ FabricEriscDatamoverBuilder FabricEriscDatamoverBuilder::build(
         config,
         direction,
         std::move(sender_channel_injection_flags),
+        deadlock_avoidance,
         build_in_worker_connection_mode,
         has_tensix_extension,
         actual_sender_channels_per_vc,

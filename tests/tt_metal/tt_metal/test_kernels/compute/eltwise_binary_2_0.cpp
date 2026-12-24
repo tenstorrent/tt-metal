@@ -180,6 +180,10 @@ void kernel_main() {
 
 #ifndef PRECEDE_DEST_REUSE_WITH_COL_BROADCAST
         dfb_in0.pop_front(per_core_block_size);
+#if defined(ARCH_QUASAR) && defined(ELTWISE_DEST_REUSE_TYPE)
+        // Dest reuse unpacks only in0, so in1 needs an unpack before its pop (TEN-4746).
+        dummy_unpack(dfb::in1);
+#endif
         dfb_in1.pop_front(per_core_block_size);
 #endif
         dfb_out.push_back(per_core_block_size);

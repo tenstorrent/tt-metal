@@ -8,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tuple>
 #include <vector>
@@ -17,6 +16,7 @@
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/moe_group/moe_group.hpp"
 #include "moe_test_utils.hpp"
+#include "test_utils/moe_group_capacity.hpp"
 #include "test_utils/program_cache.hpp"
 
 namespace {
@@ -41,24 +41,10 @@ protected:
     }
 };
 
-// Cursor alignment in element-count units — mirrors moe_group_device_operation.cpp.
-uint32_t cursor_align_elems() {
-    return tt::tt_metal::hal::get_l1_alignment() / sizeof(uint16_t);
-}
-
-// Mirrors moe_group_device_operation.cpp's t_cap formula.
-uint32_t compute_t_cap(uint32_t e_local, uint32_t k, uint32_t d, uint32_t b, uint32_t s) {
-    const uint32_t num_total_cores = ttml::test_utils::num_worker_cores();
-    const uint32_t cur_align = cursor_align_elems();
-    const uint32_t unaligned =
-        std::min(e_local, k) * d * b * s + e_local * (kTileH + (cur_align - 1U) * num_total_cores);
-    return tt::round_up(unaligned, kTileH);
-}
-
 // num_workers as picked by split_work_to_cores(grid, total_tiles).
 uint32_t compute_num_workers(uint32_t e_local, uint32_t k, uint32_t d, uint32_t b, uint32_t s) {
     const uint32_t grid = ttml::test_utils::num_worker_cores();
-    const uint32_t t_cap = compute_t_cap(e_local, k, d, b, s);
+    const uint32_t t_cap = ttml::test_utils::moe_group_capacity_rows(e_local, k, d * b * s);
     return std::min(t_cap / kTileH, grid);
 }
 
@@ -90,7 +76,8 @@ GroupReference moe_group_reference(
     const uint32_t H = static_cast<uint32_t>(dispatched.shape(3));
     const uint32_t E_local = static_cast<uint32_t>(local_expert_ids.size());
     const uint32_t total_rows = D * B * S;
-    const uint32_t T_cap = t_cap_override > 0 ? t_cap_override : compute_t_cap(E_local, k, D, B, S);
+    const uint32_t T_cap =
+        t_cap_override > 0 ? t_cap_override : ttml::test_utils::moe_group_capacity_rows(E_local, k, total_rows);
 
     // Hit mask + k_slot per (expert, row).
     std::vector<uint8_t> hits(static_cast<size_t>(E_local) * total_rows, 0);
@@ -112,7 +99,7 @@ GroupReference moe_group_reference(
     }
 
     const uint32_t slice_size = (total_rows + num_total_cores - 1U) / num_total_cores;
-    const uint32_t cur_align = cursor_align_elems();
+    const uint32_t cur_align = ttml::test_utils::moe_group_cursor_align();
 
     // local_counts[c, e]
     std::vector<uint32_t> local_counts(num_total_cores * E_local, 0);
@@ -272,7 +259,7 @@ void expect_outputs_match_reference(
     const auto& disp_rt = host.dispatched;
 
     const uint32_t num_workers = compute_num_workers(E_local, k, D, B, S);
-    const uint32_t t_cap = compute_t_cap(E_local, k, D, B, S);
+    const uint32_t t_cap = ttml::test_utils::moe_group_capacity_rows(E_local, k, D * B * S);
     auto ref = moe_group_reference(disp_rt, host.metadata, host.scores, local_expert_ids, k, num_workers, t_cap);
 
     ASSERT_EQ(out.T_cap, ref.t_cap);
@@ -399,8 +386,9 @@ constexpr uint32_t kCacheTestK = 2U;
 uint32_t two_core_group_s(uint32_t D, uint32_t B) {
     const uint32_t cores = ttml::test_utils::num_worker_cores();
     for (uint32_t s = kTileH;; s += kTileH) {
-        const uint32_t tile_rows = compute_t_cap(kCacheTestELocal, kCacheTestK, D, B, s) / kTileH;
         const uint32_t tokens = D * B * s;
+        const uint32_t tile_rows =
+            ttml::test_utils::moe_group_capacity_rows(kCacheTestELocal, kCacheTestK, tokens) / kTileH;
         const uint32_t scan_slice = (tokens + cores - 1U) / cores;  // the scan runs on min(tile_rows, cores) cores
         if (tile_rows > 2U * cores && tile_rows % cores != 0U && (cores - 1U) * scan_slice < tokens) {
             return s;

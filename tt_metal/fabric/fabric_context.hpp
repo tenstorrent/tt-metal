@@ -9,6 +9,7 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>  // FabricType
 #include <memory>
 #include <map>
+#include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/inter_domain_mesh.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder.hpp"
@@ -73,14 +74,21 @@ public:
     bool is_wrap_around_mesh(MeshId mesh_id) const;
     tt::tt_fabric::Topology get_fabric_topology() const { return topology_; }
     bool is_2D_routing_enabled() const { return is_2D_routing_enabled_; }
+    bool is_all_to_all_routing_enabled() const { return is_all_to_all_routing_enabled_; }
     bool is_bubble_flow_control_enabled() const { return bubble_flow_control_enabled_; }
-    // Whether a router on this axis needs protected (bubble) flow control compiled in.
-    //
-    // Express meshes derive it from whether the axis actually carries protected rings, since express
-    // chords can close a ring on an axis that is not a torus. Other meshes keep the topology-derived
-    // answer unchanged.
-    bool need_deadlock_avoidance_support(
+    // Whether the ring along this direction's axis of the node's mesh needs protected (bubble) flow control: a torus
+    // or ring axis, or, on an express mesh, an axis whose express chords close a protected ring. Says nothing about a
+    // particular link; router_needs_deadlock_avoidance adds that.
+    bool axis_has_protected_ring(
         const ControlPlane& control_plane, const FabricNodeId& fabric_node_id, eth_chan_directions direction) const;
+    // Whether a router runs deadlock avoidance (bubble flow control, and first-level ACKs with it): its link is on a
+    // ring (link_is_on_ring) and that axis's ring is protected (axis_has_protected_ring). The router builder, the trim
+    // fast path and the fabric graph all ask this, so they agree by construction.
+    bool router_needs_deadlock_avoidance(
+        const ControlPlane& control_plane,
+        const FabricNodeId& fabric_node_id,
+        eth_chan_directions direction,
+        EdgeCapability capability) const;
     bool is_ubb_galaxy() const { return is_ubb_galaxy_; }
 
     // ============ Mesh Type Queries ============
@@ -182,6 +190,7 @@ private:
     FabricRouterConfig router_config_{};
 
     bool is_2D_routing_enabled_ = false;
+    bool is_all_to_all_routing_enabled_ = false;
     bool bubble_flow_control_enabled_ = false;
     bool is_ubb_galaxy_ = false;
 

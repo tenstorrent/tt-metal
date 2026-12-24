@@ -20,8 +20,6 @@
 #include "ttnn/operations/eltwise/unary/unary_composite.hpp"
 #include "ttnn/operations/eltwise/unary_backward/unary_backward.hpp"
 #include "ttnn/operations/moreh/moreh_mean_backward/moreh_mean_backward.hpp"
-#include "ttnn/operations/moreh/moreh_softmax/moreh_softmax.hpp"
-#include "ttnn/operations/moreh/moreh_softmax_backward/moreh_softmax_backward.hpp"
 #include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
@@ -80,33 +78,6 @@ autograd::TensorPtr log_softmax(const autograd::TensorPtr& tensor, int dim) {
         auto softmax = ttnn::exp(out->get_value());
         auto sum_grad_over_dim = ttnn_fixed::sum_over_dim(out->get_grad(), dim);
         auto grad = ttnn::subtract(out->get_grad(), ttnn::multiply(softmax, sum_grad_over_dim));
-        tensor->add_grad(grad);
-    };
-    out->set_node(autograd::add_backward_node(std::move(grad), out, tensor));
-    return out;
-}
-
-autograd::TensorPtr log_softmax_moreh(const autograd::TensorPtr& tensor, int dim) {
-    auto log_softmax = ttnn::moreh_softmax(
-        tensor->get_value(),
-        /* axis */ dim,
-        /* output */ std::nullopt,
-        ttnn::operations::moreh::moreh_softmax::MorehSoftmaxOp::LOGSOFTMAX,
-        ttnn::operations::moreh::moreh_softmax::MorehSoftmaxOpParallelizationStrategy::NONE,
-        /* output_mem_config */ std::nullopt,
-        /* compute_kernel_config */ core::ComputeKernelConfig::softmax());
-    auto out = autograd::create_tensor(log_softmax);
-
-    autograd::GradFunction grad = [tensor, out, dim]() {
-        auto grad = ttnn::moreh_softmax_backward(
-            out->get_value(),
-            out->get_grad(),
-            /* axis */ dim,
-            /* output */ std::nullopt,
-            ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp::LOGSOFTMAX,
-            ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy::NONE,
-            /* output_mem_config */ std::nullopt,
-            /* compute_kernel_config */ core::ComputeKernelConfig::precise());
         tensor->add_grad(grad);
     };
     out->set_node(autograd::add_backward_node(std::move(grad), out, tensor));

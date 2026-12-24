@@ -40,7 +40,6 @@ _OPT_OUT = (
     "kimi_k3",
     "kimi_k3_1",
     "mistral_large_4",
-    "mistral_small_4",
 )
 
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 import struct
 from collections import Counter
 from pathlib import Path
@@ -440,7 +441,6 @@ def test_kimi_adapters_take_media():
 
     assert get_adapter("kimi_k3").supports_media
     assert get_adapter("kimi_k3_1").supports_media
-    assert not get_adapter("mistral_small_4").supports_media
 
 
 # --- The adapter opens the reader as MiniMax-M3's does, so a deployment's media settings carry over ---
@@ -1089,7 +1089,6 @@ def test_only_k31_takes_traced_media():
     k31, k3 = get_adapter("kimi_k3_1"), get_adapter("kimi_k3")
     assert k31.supports_traced_media and k31.supports_packed_forward_trace and k31.supports_packed_forward_d2h_acks
     assert not getattr(k3, "supports_traced_media", False)
-    assert not getattr(get_adapter("mistral_small_4"), "supports_traced_media", False)
 
 
 def test_traced_replays_match_a_fresh_splice_over_a_sequence_of_forwards(monkeypatch):
@@ -1382,7 +1381,6 @@ def _runner_gate(name):
         ("kimi_k3_1", 4, True, 1, "0", False),  # one chunk per forward without D2H acks: refused as packed is
         ("kimi_k3_1", 4, True, 4, "0", False),  # no D2H acks: refused (the gate requires them)
         ("kimi_k3", 4, True, 4, "1", False),  # K3: no runner-driven packed trace
-        ("mistral_small_4", 4, True, 4, "1", False),  # no traced splice at all
     ],
 )
 def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, forward_chunks, d2h, passes):
@@ -1398,10 +1396,54 @@ def test_runner_refuses_traced_media_misconfigs_at_import(model, media, trace, f
     assert bool(eval(_runner_gate("supports_traced_media"), env)) is passes
 
 
-@pytest.mark.parametrize("media, dflash, passes", [(4, False, True), (0, True, True), (4, True, False)])
-def test_runner_refuses_media_with_the_dflash_drafter_at_import(media, dflash, passes):
-    env = {"MEDIA_MAX_REFS": media, "DFLASH_ENABLED": dflash}
-    assert bool(eval(_runner_gate("MEDIA_MAX_REFS and DFLASH_ENABLED"), env)) is passes
+def _dflash_media_env(monkeypatch):
+    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
+    for key, value in _manifest_env("kimi_k3_1_dflash").items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("PREFILL_FORWARD_TOKENS_BUDGET", "2560")
+    monkeypatch.setenv("PREFILL_MEDIA_MAX_REFS", "40")
+
+
+def test_k31_dflash_media_keeps_refs_on_the_first_rank(monkeypatch):
+    from models.demos.common.prefill.prefill_chunk import forward_metadata_words, pack_forward_metadata
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    _dflash_media_env(monkeypatch)
+    config = runpy.run_path(runner.__file__)
+    assert config["DFLASH_ENABLED"] and config["USE_TRACE"] and config["FORWARD_CHUNKS"] == 1
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda tensor: [tensor])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda tensor: tensor)
+
+    chunk = config["CHUNK_SIZE"]
+    image = MediaRef(0, chunk - 32, chunk + 32, stub_media_key(64, 0))
+    for i, refs in enumerate(([image], [image], [])):
+        chunks = [PrefillChunk(1, i * chunk, (i + 1) * chunk)]
+        raw = pack_forward_metadata(chunks, 1, refs, 40)
+        assert len(raw) == config["H2D_METADATA_SIZE_BYTES"]
+        received = torch.frombuffer(bytearray(raw), dtype=torch.int32)
+        meta = config["_decode_metadata"](received, with_media=True)
+        assert meta["media_refs"] == refs
+        forwarded = config["_metadata_record_words"](meta)
+        assert forwarded.flatten().tolist() == forward_metadata_words(chunks, 1)
+        assert forwarded.nbytes == config["D2D_METADATA_SIZE_BYTES"] == config["CHUNK_METADATA_SIZE_BYTES"]
+
+
+@pytest.mark.parametrize(
+    "key, value, error, message",
+    [
+        ("PREFILL_FORWARD_TOKENS_BUDGET", "5120", ValueError, "PREFILL_DFLASH=1"),
+        ("PREFILL_USE_TRACE", "0", AssertionError, "PREFILL_DFLASH=1 requires PREFILL_USE_TRACE=1"),
+        ("PREFILL_LAYER_ACK_D2H", "0", AssertionError, "PREFILL_LAYER_ACK_D2H=1"),
+        ("PREFILL_MODEL", "kimi_k3", AssertionError, "splices under trace"),
+    ],
+)
+def test_dflash_media_rejects_incompatible_forwards(monkeypatch, expect_error, key, value, error, message):
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    _dflash_media_env(monkeypatch)
+    monkeypatch.setenv(key, value)
+    with expect_error(error, message):
+        runpy.run_path(runner.__file__)
 
 
 def test_a_traced_first_rank_refills_its_preallocated_ack_record(monkeypatch):

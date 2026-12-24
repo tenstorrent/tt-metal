@@ -95,18 +95,6 @@ This is a TTNN wrapper around two device operations executed in sequence:
                all source devices in a dispatch group). Useful when callers need the
                destination-side expert region layout without the per-source-device local
                offset mixed in.
-             all_global_dispatch_offsets
-               Shape per device: (dispatch_group_size, num_routed_experts), uint32,
-               interleaved DRAM, replicated along the dispatch axis. Row k is device k's
-               global_dispatch_offsets, so any device in the group can read the length of any
-               run (the span of expert e's buffer that one source device writes).
-               Rows are absolute buffer positions and include expert_region_offsets. With
-               D = dispatch_group_size:
-                   count(k, e) = row[k+1][e] - row[k][e]                     for k < D-1
-                   count(D-1, e) = total_counts_per_expert[e]
-                                   + expert_region_offsets[e] - row[D-1][e]
-               Closing the last row with total_counts_per_expert alone is wrong wherever
-               expert_region_offsets[e] is nonzero.
 """
 
 from typing import NamedTuple
@@ -123,7 +111,7 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 class MoERoutingOutputs(NamedTuple):
     """Outputs of TtMoERoutingSetup.forward().
 
-    A NamedTuple so consumers can name a field: the five outputs share a dtype, so a mis-ordered
+    A NamedTuple so consumers can name a field: the four outputs share a dtype, so a mis-ordered
     positional unpack would otherwise go unnoticed.
     """
 
@@ -131,7 +119,6 @@ class MoERoutingOutputs(NamedTuple):
     total_counts_per_expert: ttnn.Tensor
     expert_region_offsets: ttnn.Tensor
     expert_histograms: ttnn.Tensor
-    all_global_dispatch_offsets: ttnn.Tensor
 
 
 class TtMoERoutingSetup(LightweightModule):
@@ -225,11 +212,6 @@ class TtMoERoutingSetup(LightweightModule):
                 Shape per device: (1, num_routed_experts), uint32
             expert_histograms: Per-device token count per expert (before cross-chip aggregation).
                 Shape per device: (num_routed_experts,), uint32
-            all_global_dispatch_offsets: global_dispatch_offsets for every source device.
-                Shape per device: (dispatch_group_size, num_routed_experts), uint32, replicated
-                along the dispatch axis. Row k is what device k receives in
-                global_dispatch_offsets, so any chip in the group can size any source device's run.
-                See the module docstring for how to close the last row.
         """
 
         if isinstance(ttnn_top_k_experts_indices, torch.Tensor):
@@ -267,7 +249,6 @@ class TtMoERoutingSetup(LightweightModule):
             global_dispatch_offsets,
             total_counts_per_expert,
             expert_region_offsets,
-            all_global_dispatch_offsets,
         ) = ttnn.experimental.deepseek_prefill.offset_cumsum(
             expert_histograms,
             cluster_axis=self.sp_axis,
@@ -285,5 +266,4 @@ class TtMoERoutingSetup(LightweightModule):
             total_counts_per_expert,
             expert_region_offsets,
             expert_histograms,
-            all_global_dispatch_offsets,
         )

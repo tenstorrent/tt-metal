@@ -12,9 +12,8 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
-import os
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 from loguru import logger
@@ -23,7 +22,6 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -33,7 +31,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     reverse_reorder_tensor_chunks,
     rotated_row_of_position,
 )
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, PackedPadding, packed_padding
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import (
     MTPDeviceEmbedSource,
@@ -54,6 +52,9 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPref
 from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
+
+if TYPE_CHECKING:
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
 
 
 def _row_fold_width(n: int, max_cols: int = 2048) -> int:
@@ -211,7 +212,6 @@ class TtPrefillTransformer(LightweightModule):
         moe_impl: Optional[str] = None,
         lm_head_is_column_parallel: bool = True,
         mtp_predictor=None,
-        use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         kv_cache_seq_len: Optional[int] = None,
     ):
@@ -293,10 +293,8 @@ class TtPrefillTransformer(LightweightModule):
         # With kv_only_last_layer, the last block is built kv_only=True (only attn_norm + the KV
         # branch of MLA).
         self.layers = []
-        # One llama4 query-scale cache for every layer: its contents depend only on the chunk offset
-        # and mesh/config geometry, all layer-invariant (see ttMLA._llama4_scale). Per-layer dicts held
-        # 36 byte-identical copies of each offset's tensor.
-        self._llama4_scale_cache: dict = {}
+        # SSMax position terms depend on the chunk offset and mesh geometry and are shared across layers.
+        self._ssmax_terms_cache: dict = {}
         for local_idx in range(num_layers):
             layer_idx = first_layer_idx + local_idx
             is_last = local_idx == num_layers - 1
@@ -335,8 +333,7 @@ class TtPrefillTransformer(LightweightModule):
                 overlap_shared_expert_with_dispatch=overlap_shared_expert_with_dispatch,
                 moe_impl=moe_impl,
                 first_layer_idx=first_layer_idx,
-                llama4_scale_cache=self._llama4_scale_cache,
-                use_fused_rmsnorm=use_fused_rmsnorm,
+                ssmax_terms_cache=self._ssmax_terms_cache,
                 forward_chunks=forward_chunks,
                 mla_cls=self._layer_mla_cls(layer_idx),
             )
@@ -354,14 +351,7 @@ class TtPrefillTransformer(LightweightModule):
                 topology=tp_topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix="norm",
-                use_fused=(
-                    use_fused_rmsnorm
-                    if use_fused_rmsnorm is not None
-                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                    and is_blackhole()
-                    and is_chunked
-                    and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-                ),
+                use_fused=True,
             )
             if build_tail
             else None
@@ -420,9 +410,7 @@ class TtPrefillTransformer(LightweightModule):
 
         self.mtp_predictor = mtp_predictor
         self.num_mtp_levels = num_mtp_levels
-        # The MoE layers' implementation (tt/moe_impl.py; one for the whole model, the MTP layer's included): the MoE
-        # block takes a packed forward's padding as a MoEBlockPacking, TtMoe as a PackedPadding (forward_packed;
-        # TtPrefillRuntime's traced path).
+        # Include the MTP layer when deciding whether to stage MoE block metadata.
         mtp_layer = getattr(getattr(mtp_predictor, "module", None), "layer", None)
         self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in [*self.layers, mtp_layer])
         self._trace_controller = None
@@ -644,6 +632,9 @@ class TtPrefillTransformer(LightweightModule):
         if kv_record is not None:
             ttnn.deallocate(kv_record)
         return h, indexer_indices
+
+    def _mtp_ack_base(self) -> int:
+        return self.first_layer_idx + self.mtp_predictor.first_cache_slot
 
     def forward(
         self,
@@ -869,7 +860,7 @@ class TtPrefillTransformer(LightweightModule):
                 d2h_service=d2h_service,
                 metadata_msg=metadata_msg,
                 on_layer_complete=on_layer_complete,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
             )
         elif mtp_union is not None:
             assert actual_start is not None, (
@@ -892,7 +883,7 @@ class TtPrefillTransformer(LightweightModule):
                 d2h_service=d2h_service,
                 metadata_msg=metadata_msg,
                 on_layer_complete=on_layer_complete,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
             )
             if on_mtp_complete is not None:
                 on_mtp_complete(mtp_out, mtp_generated)
@@ -911,7 +902,7 @@ class TtPrefillTransformer(LightweightModule):
         on_layer_hidden: Optional[Callable[[int, ttnn.Tensor], None]] = None,
         input_is_embedded: bool = False,
         metadata: Optional[list] = None,
-        padding_config: Optional[PackedPadding] = None,
+        padding_config: Optional["MoEBlockPacking"] = None,
         seed_indexer_indices: Optional[ttnn.Tensor] = None,
         zero_pad: bool = False,
         mtp_unions: Optional[list] = None,
@@ -938,7 +929,7 @@ class TtPrefillTransformer(LightweightModule):
         MTP level) for every position that runs its attention half (TtPrefillBlock.forward_packed).
 
         Traced form: ``metadata`` (one ChunkMetadata per chunk position, read on device) and
-        ``padding_config`` (the runtime's persistent PackedPadding) replace ``chunks``, which is then None.
+        ``padding_config`` (the runtime's persistent MoEBlockPacking) replace ``chunks``, which is then None.
 
         MTP (last rank): ``mtp_unions`` holds one MTPUnionEmbedding per chunk position. Eager, ``provided_levels`` is
         one count per chunk (run_mtp_packed); traced, ``mtp_geometries`` one MTPTraceGeometry per chunk position
@@ -969,20 +960,12 @@ class TtPrefillTransformer(LightweightModule):
         else:
             h = token_ids
 
-        # Eager: one MoE padding for every layer of the forward, not one per layer's gate: the MoE block's planner
-        # reads the chunks themselves (MoEBlockPacking), TtMoe takes a PackedPadding.
-        owned_padding_config = None
-        if metadata is None and padding_config is None:
-            if self.moe_is_block:
-                from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
+        if self.moe_is_block and metadata is not None and padding_config is None:
+            raise ValueError("A traced packed MoE forward requires the persistent padding_config")
+        if self.moe_is_block and padding_config is None:
+            from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
 
-                owned_padding_config = MoEBlockPacking(chunks=list(chunks))
-            else:
-                sp = self.mesh_device.shape[self.sp_axis]
-                owned_padding_config = packed_padding(
-                    self.mesh_device, chunks, sp, h.shape[2] // n, sp_axis=self.sp_axis
-                )
-            padding_config = owned_padding_config
+            padding_config = MoEBlockPacking(chunks=list(chunks))
 
         reuse = self.indexer_types is not None
         if reuse:
@@ -1025,8 +1008,6 @@ class TtPrefillTransformer(LightweightModule):
                 h, _ = ret
             signpost(f"forward_layer_{i}_end")
             if self.kv_only_last_layer and i == len(self.layers) - 1:
-                if owned_padding_config is not None:
-                    owned_padding_config.deallocate()
                 return intermediates
             if return_intermediates:
                 ttnn.synchronize_device(self.mesh_device)
@@ -1074,8 +1055,6 @@ class TtPrefillTransformer(LightweightModule):
                     ack_records=ack_records,
                 )
             ttnn.deallocate(h_normed)
-        if owned_padding_config is not None:
-            owned_padding_config.deallocate()
 
         if not self.is_last_rank:
             return h
@@ -1336,7 +1315,7 @@ class TtPrefillTransformer(LightweightModule):
                 rope_tensors,
                 kvpe_cache,
                 chunks=chunks,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
                 **fwd_kwargs,
             )
             for t in {id(t): t for t in (*out.x, *out.out, *out.out_head_normed) if t is not None}.values():
@@ -1405,7 +1384,7 @@ class TtPrefillTransformer(LightweightModule):
                 rope_tensors,
                 kvpe_cache,
                 chunks=None,
-                layer_ack_base=self.first_layer_idx + self.mtp_predictor.first_cache_slot,
+                layer_ack_base=self._mtp_ack_base(),
                 **fwd_kwargs,
             )
             for t in {id(t): t for t in (*out.x, *out.out, *out.out_head_normed) if t is not None}.values():

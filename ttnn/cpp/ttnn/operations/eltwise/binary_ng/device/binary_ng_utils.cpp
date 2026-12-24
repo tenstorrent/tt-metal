@@ -256,10 +256,16 @@ OpConfig::OpConfig(
             process_rhs = unary::UnaryOpType::NEZ;
             postprocess = unary::UnaryOpType::NEZ;
             break;
-        // a * (2**b)
+        // a * (2**b), in the fused SFPU kernel, which adds b to a's exponent so that 2**b is never formed on its own.
+        // There is no FPU form: EXP2 of b and then a multiply is 0 below b = -126 and saturated from 128 even where
+        // a * 2**b is a normal value. LDEXP takes same-dtype float pairs only, all of which the SFPU gate accepts, so
+        // the throw keeps a future widening of either set from bringing that chain back.
         case BinaryOpType::LDEXP:
-            process_rhs = unary::UnaryOpType::EXP2;
-            binary_op = EnumT::MUL;
+            if (is_sfpu_op()) {
+                binary_op = SfpuBinaryOp::LDEXP;
+            } else {
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
+            }
             break;
         // max(a, b) + log1p(exp(-|a - b|)), in the fused SFPU kernel. There is no FPU form:
         // the composed log(exp(a) + exp(b)) overflows at |x| > 88.7 even though the result
@@ -416,12 +422,16 @@ OpConfig::OpConfig(
                 TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
             }
             break;
-        // sqrt(a^2 + b^2)
+        // sqrt(a^2 + b^2), in the fused SFPU kernel, which scales both operands by a power of two before squaring
+        // them. There is no FPU form: the composed SQUARE, ADD, SQRT flushes an operand below 2^-63 and overflows one
+        // from 2^64. HYPOT takes same-dtype float pairs only, all of which the SFPU gate accepts, so the throw keeps a
+        // future widening of either set from bringing that chain back.
         case BinaryOpType::HYPOT:
-            process_lhs = unary::UnaryOpType::SQUARE;
-            process_rhs = unary::UnaryOpType::SQUARE;
-            binary_op = EnumT::ADD;
-            postprocess = unary::UnaryOpType::SQRT;
+            if (is_sfpu_op()) {
+                binary_op = SfpuBinaryOp::HYPOT;
+            } else {
+                TT_THROW("Unsupported binary op for FPU {}", binary_op_type);
+            }
             break;
         case BinaryOpType::ISCLOSE: binary_op = SfpuBinaryOp::ISCLOSE; break;
         // situ_glu(gate=lhs, up=rhs) with Kimi K3's betas compiled into the LLK; see api/compute/situ_glu.h.
@@ -444,11 +454,11 @@ OpConfig::OpConfig(
     }
 }
 
-// ADD/SUB/RSUB only reach the SFPU when the caller asked for the accurate path
-// (fast_and_approximate_mode = false), so the bf16 narrowing is always RNE, matching what
+// With 16-bit operands, ADD/SUB/RSUB only reach the SFPU when the caller asked for the accurate
+// path (fast_and_approximate_mode = false), so the bf16 narrowing is always RNE, matching what
 // mul_binary_tile/div_binary_tile do. The LLK guards this on !is_fp32_dest_acc_en, and
-// binary_ng always enables fp32 dest accumulation for FLOAT32 operands, so the fp32 route
-// that already used the SFPU is unaffected.
+// binary_ng always enables fp32 dest accumulation for FLOAT32 operands, so the routes with a
+// FLOAT32 operand are unaffected.
 constexpr auto kRneDstRoundingMode = "ckernel::DstRoundingMode::NearestEven";
 
 const char* where_data_format(DataType dtype, bool fp32_dest_acc_en) {
@@ -530,6 +540,8 @@ std::pair<std::string, std::string> get_sfpu_init_fn(
         case LCM: return {"lcm_tile_init();", "lcm_tile"};
         case LOGADDEXP: return {"logaddexp_binary_tile_init();", "logaddexp_binary_tile"};
         case LOGADDEXP2: return {"logaddexp2_binary_tile_init();", "logaddexp2_binary_tile"};
+        case HYPOT: return {"hypot_binary_tile_init();", "hypot_binary_tile"};
+        case LDEXP: return {"ldexp_binary_tile_init();", "ldexp_binary_tile"};
         case LEFT_SHIFT:
             return {
                 "binary_shift_tile_init();",
@@ -570,14 +582,10 @@ std::pair<std::string, std::string> get_sfpu_init_fn(
             } else {
                 return {"binary_min_tile_init();", "binary_min_tile"};
             }
-        case QUANT: return {"quant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "quant_tile"};
+        case QUANT: return {"quant_tile_init(get_arg(args::zero_point));", "quant_tile"};
         case REQUANT:
-            return {
-                "requant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX), "
-                "get_arg_val<uint32_t>(QUANT_OUT_ZERO_POINT_RT_ARGS_IDX));",
-                "requant_tile"};
-        case DEQUANT:
-            return {"dequant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "dequant_tile"};
+            return {"requant_tile_init(get_arg(args::zero_point), get_arg(args::out_zero_point));", "requant_tile"};
+        case DEQUANT: return {"dequant_tile_init(get_arg(args::zero_point));", "dequant_tile"};
         case XLOGY: return {"xlogy_binary_tile_init();", "xlogy_binary_tile"};
         case ATAN2: return {"atan2_binary_tile_init();", "atan2_binary_tile"};
         case NEXTAFTER:

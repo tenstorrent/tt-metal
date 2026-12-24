@@ -190,7 +190,7 @@ class PrefillModelAdapter(ABC):
     d2d_relay_default: bool = False
     # The MoE the model's prefill blocks build (deepseek_v3_d_p/tt/moe_impl.py): "ttmoe" (TtMoe) or "block" (the MoE
     # block, ttnn.experimental.moe_block: its dims from model_config's fields, its weights from the two methods below).
-    # $MOE_IMPL and a caller's moe_impl override it.
+    # Only explicit moe_impl arguments can select TtMoe for a block adapter.
     moe_impl: str = "ttmoe"
     # The MoE block's persistent words' slab a core (bytes, in L1_SMALL: the model's L1_SMALL_SIZE holds it); None:
     # MoEBlockConfig.words_slab_bytes.
@@ -332,10 +332,6 @@ class PrefillModelAdapter(ABC):
     mla_ref_cache_env: Optional[str] = None
     moe_pcc_threshold: float = 0.999
     mla_pcc_threshold: float = 0.999
-    # Gate hidden-state PCCs on the per-token RMS-normalised score instead of the raw one. Set True
-    # for a model with massive activation channels, where a raw whole-tensor PCC measures a few
-    # hundred outliers rather than the layer (Mistral Small 4: absmax/rms ~150 by layer 30).
-    gate_hidden_states_on_npcc: bool = False
     supports_pretrained: bool = True
     # Model layer whose ``self_attn.*`` holds the MLA weights; None if no checkpoint is reachable.
     pretrained_mla_layer: Optional[int] = 0
@@ -420,8 +416,6 @@ ADAPTER_PATHS = {
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
     # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
     "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
-    # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
-    "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}

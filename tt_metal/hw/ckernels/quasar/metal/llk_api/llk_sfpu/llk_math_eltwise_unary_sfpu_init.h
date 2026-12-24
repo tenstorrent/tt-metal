@@ -19,6 +19,7 @@ void heaviside_init();
 void i0_init();
 void isinf_isnan_init();
 void power_init();
+void sigmoid_silu_macro_init();
 void softcap_init();
 void threshold_init();
 void tiled_prod_init();
@@ -60,6 +61,12 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         // calculate_unary_power_iterative advances Dest through the ADDR_MOD_6 power_init programs
         // (power_iterative_tile_init reaches it here; power_tile_init passes its own init).
         sfpu::power_init();
+    } else if constexpr (sfpu_op == SfpuType::sigmoid || sfpu_op == SfpuType::silu) {
+        // The sigmoid / silu group bodies issue the SFPLOADMACRO sequence this init programs.
+        // Call this init immediately before the sigmoid / silu op: another op's SFPLOADMACRO init in between
+        // (for example signbit_tile_init) reprograms templates 4 and 5, sequence 0 and MACRO_CTRL, and the
+        // op then computes wrong results.
+        sfpu::sigmoid_silu_macro_init();
     } else if constexpr (sfpu_op == SfpuType::softcap) {
         sfpu::softcap_init();
     } else if constexpr (sfpu_op == SfpuType::threshold) {
@@ -72,10 +79,14 @@ inline void llk_math_eltwise_unary_sfpu_init() {
     }
 }
 
-// sfpu_op template parameter is unused, but kept for backwards compatibility
+// sfpu_op only selects the sigmoid / silu macro init; the op's own init is init_func.
 template <SfpuType sfpu_op, class F, class... ARGS>
 inline void llk_math_eltwise_unary_sfpu_init(F&& init_func, ARGS&&... args) {
     _llk_math_eltwise_sfpu_init_();
+    if constexpr (sfpu_op == SfpuType::sigmoid || sfpu_op == SfpuType::silu) {
+        // calculate_sigmoid / calculate_silu need the macro whatever init_func is; sigmoid_init does not program it.
+        sfpu::sigmoid_silu_macro_init();
+    }
     init_func(std::forward<ARGS>(args)...);
 }
 

@@ -430,7 +430,7 @@ def test_multi_chunk_random(device, num_tokens, config):
 # the streaming paths (8 experts x >= 2880 wide), so these pin each combination explicitly:
 #   (num_experts, emb_dim) -> (c_0, c_1)
 _BATCHED_PATH_SHAPES = [
-    pytest.param(4, 4096, id="e4-d4096-rows_batched-weights_batched"),  # Mistral-Small-4 shape
+    pytest.param(4, 4096, id="e4-d4096-rows_batched-weights_batched"),
     pytest.param(8, 2048, id="e8-d2048-rows_batched-weights_batched"),
     pytest.param(4, 2880, id="e4-d2880-rows_batched-weights_batched"),  # non-1024-aligned row
     pytest.param(16, 1024, id="e16-d1024-rows_batched-weights_streamed"),

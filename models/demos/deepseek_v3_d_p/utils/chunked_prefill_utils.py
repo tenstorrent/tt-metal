@@ -23,9 +23,7 @@ from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_refe
 
 # On-disk cache for the CPU torch MLA reference. The reference is quadratic in sequence length and
 # host-bound: measured on a 16-core EPYC (AVX-512, no AMX) it is ~4.4 s at 3840 tokens but ~7 min at
-# the 56320-token production depth, and it was recomputed on every single run. run_model already
-# caches its single-shot reference (test_mla.py, variant.mla_ref_cache_env); this is the chunked
-# equivalent, so depth verification and config bisects cost device time only after the first pass.
+# the 56320-token production depth. Cache the result across runs to avoid repeating that work.
 # v2 uses ML4's configured epsilon for the KV latent instead of DeepSeek's default.
 _ML4_REF_VERSION = b"ml4-v2"
 _REF_CACHE_ENV = "MLA_CHUNKED_REF_CACHE"
@@ -50,8 +48,8 @@ def _ref_cache_key(config, weights, hidden_2d, layer_idx=0) -> str:
         length alone would hand user 1 user 0's reference and silently corrupt its PCC.
       * config -- num_attention_heads changes the absorbed-Q head split even at identical weight
         shapes; the NoPE / output-gate flags and rope_scaling change the math outright, and
-        mla_disable_yarn_mscale changes the softmax scale by mscale**2 (2.2058 for Mistral at
-        factor=128). Any field added here that moves the reference MUST be added to the hash below --
+        mla_disable_yarn_mscale changes the softmax scale by mscale**2.
+        Any field that changes the reference must be added to the hash below --
         omitting one serves a stale reference against a changed device and reads as a device bug.
 
     Hashing the full tensors costs ~2 s at the 56320-token production shape, against a ~7 min

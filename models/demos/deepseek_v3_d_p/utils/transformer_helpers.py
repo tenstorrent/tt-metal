@@ -204,7 +204,7 @@ def layer_wants_position_embeddings(hf_layer) -> bool:
     """Does this reference decoder layer take ``position_embeddings``?
 
     The predicate that decides whether a rope table has to be built at all. Layers differ across
-    transformers generations: a transformers-5.x layer (e.g. Mistral4) REQUIRES the caller to pass
+    transformers generations: a transformers-5.x layer REQUIRES the caller to pass
     ``(cos, sin)``, while an older or vendored layer (e.g. DeepSeekV3) computes rope internally from
     ``position_ids`` and exposes no top-level ``rotary_emb`` to build one from. Asking the signature
     keeps both working; assuming either shape breaks the other.
@@ -293,7 +293,7 @@ def derive_mla_kvpe(hf_layer, hidden_states, position_embeddings, config):
         assert position_embeddings is not None, "need (cos, sin) to rotate the pe part"
         cos, sin = (c.float() for c in position_embeddings)
         # Use the layer's OWN rope convention, resolved from the attention's own module rather than
-        # any one variant's: Mistral sets rope_interleave=True and applies
+        # any one variant's: rope_interleave=True requires
         # apply_rotary_pos_emb_interleave; getting this wrong silently rotates the wrong pairs.
         attn_module = sys.modules[type(attn).__module__]
         fn_name = (
@@ -328,7 +328,7 @@ def reference_kvpe_for_layer(hf_layer, layer_idx, layer_input, layer_kwargs, ref
     """This layer's reference KVPE in the layout the DEVICE stores: [b, 1, seq, kv_lora_rank + pe].
 
     A vendored MLAReference caches that line directly, so it is used as-is. A stock transformers
-    attention (`Mistral4Attention`) caches EXPANDED per-head keys -- [b, n_heads, seq, head_dim] --
+    attention caches EXPANDED per-head keys -- [b, n_heads, seq, head_dim] --
     which does not correspond to the device's latent cache in rank OR width. Comparing the two does
     not merely fail, it fails *quietly*: a `[..., :kv_lora_rank]` slice of a 128-wide last dim just
     clamps to 128, and what reaches comp_pcc is a shape error rather than a number. Derive the
@@ -356,12 +356,12 @@ def extract_routed_experts(full_sd, n_routed=None, prefix="", hf_layer=None):
 
     * **per-expert** (DeepSeek-V3 / Kimi / GLM) -- ``mlp.experts.{j}.{gate,up,down}_proj.weight``,
       each a 2-D ``[out, in]`` tensor.
-    * **stacked + fused** (Mistral Small 4, GPT-OSS family) -- one 3-D tensor per projection, with
+    * **stacked + fused** (GPT-OSS family) -- one 3-D tensor per projection, with
       gate and up concatenated along the output dim:
       ``mlp.experts.gate_up_proj`` ``[E, 2*moe_intermediate, hidden]`` and
       ``mlp.experts.down_proj``    ``[E, hidden, moe_intermediate]``.
 
-    The split is contiguous halves, gate first -- ``Mistral4NaiveMoe.forward`` does
+    The split is contiguous halves, gate first -- a fused forward does
     ``linear(x, gate_up_proj[e]).chunk(2, dim=-1)`` and uses the first result as the gate. Read off
     the modeling code rather than inferred, because getting it backwards swaps SwiGLU's branches and
     produces plausible output with bad PCC.
@@ -372,7 +372,7 @@ def extract_routed_experts(full_sd, n_routed=None, prefix="", hf_layer=None):
     stacked_gate_up = full_sd.get(f"{prefix}mlp.experts.gate_up_proj")
     if stacked_gate_up is None:
         # Per-expert layout only. Resolved HERE, not at the call site: for a stacked-layout model
-        # `hf_layer.mlp.experts` is a single module with no __len__ (Mistral4NaiveMoe), so asking for
+        # `hf_layer.mlp.experts` is a single module with no __len__, so asking for
         # its length eagerly is a TypeError on exactly the variants that take the branch below.
         if n_routed is None:
             n_routed = len(hf_layer.mlp.experts)
@@ -411,8 +411,7 @@ def extract_moe_layer_weights(full_sd, n_routed=None, prefix="", hf_layer=None):
     """The three MoE weight dicts for one layer: gate, routed experts, shared expert.
 
     Tolerates the two checkpoint shapes this repo sees. A router with no auxiliary-loss-free
-    correction bias (Mistral Small 4: a plain softmax top-k router, `Mistral4TopkRouter` holds only
-    `weight`) gets zeros -- the TT gate always carries a bias tensor and zero is its identity in
+    correction bias gets zeros. The TT gate always carries a bias tensor and zero is its identity in
     every path that reads it, top-k on (logits + bias) and the sigmoid/noaux_tc affinity alike, so
     this is exact rather than a placeholder. DeepSeek/Kimi/GLM are unaffected: their bias is present
     and used. extract_routed_experts owns the second shape, stacked+fused expert tensors instead of
@@ -827,7 +826,7 @@ def load_and_compute_layer_by_layer(
             # are freed a few lines below, and for a stock attention the line has to be derived from
             # them (see reference_kvpe_for_layer). Doing it after the loop -- which is what the
             # earlier `hf_cache_layer_kv` one-liner did -- can only read back the cache, which for
-            # Mistral holds per-head keys and made all 72 per-layer KVPE rows unusable.
+            # expanded attention holds per-head keys.
             ref_kvpe_list.append(
                 reference_kvpe_for_layer(hf_model.layers[i], i, layer_input, layer_kwargs, ref_cache, config)
             )

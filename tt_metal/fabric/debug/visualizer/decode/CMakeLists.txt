@@ -21,6 +21,7 @@ target_sources(
         fabric_decode_router_analysis.cpp
         fabric_decode_routing.cpp
         fabric_decode_routing_table.cpp
+        fabric_decode_slot_states.cpp
         fabric_decode_stream_registers.cpp
         fabric_decode_uncredited_at_peer.cpp
 )
@@ -48,3 +49,30 @@ set_target_properties(
         RUNTIME_OUTPUT_DIRECTORY
             ${PROJECT_BINARY_DIR}/tools
 )
+
+if(NOT TT_METAL_SKIP_LINKING AND (NOT CMAKE_CROSSCOMPILING OR CMAKE_CROSSCOMPILING_EMULATOR))
+    set(ui_dir "${CMAKE_CURRENT_SOURCE_DIR}/../ui")
+    set(ui_build_dir "${PROJECT_BINARY_DIR}/fabric_visualizer")
+    file(
+        CONFIGURE
+        OUTPUT "${ui_build_dir}/tsconfig.json"
+        CONTENT
+            [=[
+{
+  "extends": "@ui_dir@/tsconfig.json",
+  "compilerOptions": { "rootDirs": ["@ui_dir@/js", "."] }
+}
+]=]
+        @ONLY
+    )
+    add_custom_command(
+        OUTPUT
+            "${ui_build_dir}/decoded_types.d.ts"
+        COMMAND
+            fabric_decode --emit-ts --output "${ui_build_dir}/decoded_types.d.ts"
+        DEPENDS
+            fabric_decode
+        VERBATIM
+    )
+    add_custom_target(fabric_visualizer_types ALL DEPENDS "${ui_build_dir}/decoded_types.d.ts")
+endif()

@@ -276,9 +276,7 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
 
 
 def _partial_runs_last(pushes: list) -> list:
-    """``pushes`` with the slot runs that end in a partial chunk after the others. The MoE masks every pad row wherever
-    it sits (PackedPadding), but its dispatch loop stops at each chip's last real row, so trailing pad rows cost
-    nothing and pad rows ahead of a non-empty chunk still cost a loop pass (packed_routed_pad_rows). Whole runs
+    """``pushes`` with the slot runs that end in a partial chunk after the others. Trailing padding shortens the dispatch loop on models that use packed_real_rows. Whole runs
     move, so each slot's chunks stay one run in order (validate_chunks); only a run's last chunk can be partial."""
     runs = []
     for p in pushes:
@@ -451,10 +449,10 @@ def _completion_layers_per_chunk(kv_table) -> int:
 
 
 def _completion_layer_bound(chunk_layers: int) -> int:
-    """Global ack-layer axis per chunk: the model's layers plus the rows acked past them (MTP, DFlash). A looped
-    model's later passes ack under ids past its layers (pass_schedule.loop_ack_id), which the axis also covers."""
-    bound = NUM_LAYERS + (chunk_layers - NUM_ACK_LAYERS)
-    return bound if PASS_SCHEDULE is None else max(bound, PASS_SCHEDULE.ack_id_bound)
+    """A shortened run still labels MTP after the full pass schedule. Count only the records it sends."""
+    extras = chunk_layers - NUM_ACK_LAYERS
+    base = len(PASS_SCHEDULE) if extras and PASS_SCHEDULE is not None else NUM_LAYERS
+    return base + extras
 
 
 def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -2249,6 +2247,9 @@ def main() -> None:
         received_completions != expected_completions
     ):
         logger.error(f"[producer] layer completions: received {received_completions}/{expected_completions}")
+        verify_ok = False
+    if drain is not None and drain.reader.failed_chunks:
+        logger.error(f"[producer] {drain.reader.failed_chunks} chunk(s) failed")
         verify_ok = False
 
     if world_size > 1:

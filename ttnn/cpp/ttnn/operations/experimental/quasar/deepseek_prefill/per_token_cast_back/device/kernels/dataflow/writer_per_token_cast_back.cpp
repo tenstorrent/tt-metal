@@ -11,91 +11,74 @@
 //   * plain  : the host passes start_row / num_rows / num_blocks as runtime args.
 //   * token_count_aware : this kernel reads the per-expert region offsets / token counts / global-expert-idx
 //              table, computes total_valid_rows, and takes the same balanced tile-row slice as the
-//              reader (identical (core_id, num_cores) formula), so its output CB is drained by exactly
+//              reader (identical (core_id, num_cores) formula), so its output DFB is drained by exactly
 //              its own writer. Only the valid prefix rows are written; the garbage tail is left untouched.
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    uint32_t dst_addr = get_arg_val<uint32_t>(0);
 #ifdef TOKEN_COUNT_AWARE
-    uint32_t region_addr = get_arg_val<uint32_t>(1);
-    uint32_t counts_addr = get_arg_val<uint32_t>(2);
-    uint32_t table_addr = get_arg_val<uint32_t>(3);
-    uint32_t core_id = get_arg_val<uint32_t>(4);
-    uint32_t width = get_arg_val<uint32_t>(5);  // H (elements per row)
+    uint32_t core_id = get_arg(args::core_id);
+    uint32_t width = get_arg(args::width);  // H (elements per row)
 #else
-    uint32_t num_blocks = get_arg_val<uint32_t>(1);
-    uint32_t start_row = get_arg_val<uint32_t>(2);  // absolute first row of this core's stream
-    uint32_t num_rows = get_arg_val<uint32_t>(3);   // rows owned by this core
-    uint32_t width = get_arg_val<uint32_t>(4);      // H (elements per row)
+    uint32_t num_blocks = get_arg(args::num_blocks);
+    uint32_t start_row = get_arg(args::start_row);  // absolute first row of this core's stream
+    uint32_t num_rows = get_arg(args::num_rows);    // rows owned by this core
+    uint32_t width = get_arg(args::width);          // H (elements per row)
 #endif
 
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t out_block_bytes = get_compile_time_arg_val(1);  // 128 * out_elem_size
-    constexpr uint32_t tile_h = get_compile_time_arg_val(2);
-    constexpr uint32_t tiles_per_block = get_compile_time_arg_val(3);  // tiles per block (= 4 for 32-wide tiles)
+    constexpr uint32_t out_block_bytes = get_arg(args::out_block_bytes);  // 128 * out_elem_size
+    constexpr uint32_t tile_h = get_arg(args::tile_h);
+    constexpr uint32_t tiles_per_block = get_arg(args::tiles_per_block);  // tiles per block (= 4 for 32-wide tiles)
 #ifdef TOKEN_COUNT_AWARE
-    constexpr uint32_t cb_region_scratch = get_compile_time_arg_val(4);
-    constexpr uint32_t cb_counts_scratch = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_table_scratch = get_compile_time_arg_val(6);
-    constexpr uint32_t num_cores = get_compile_time_arg_val(7);
-    constexpr uint32_t experts_per_chip = get_compile_time_arg_val(8);
-    constexpr uint32_t max_dispatch_buffer_tokens = get_compile_time_arg_val(10);
-    constexpr uint32_t ACCESSOR_CT_BASE = 11;
-#else
-    constexpr uint32_t ACCESSOR_CT_BASE = 4;
+    constexpr uint32_t num_cores = get_arg(args::num_cores);
+    constexpr uint32_t experts_per_chip = get_arg(args::experts_per_chip);
+    constexpr uint32_t max_dispatch_buffer_tokens = get_arg(args::max_dispatch_buffer_tokens);
 #endif
 
-    constexpr auto dst_args = TensorAccessorArgs<ACCESSOR_CT_BASE>();
-    const auto dst = TensorAccessor(dst_args, dst_addr);
+    const auto dst = TensorAccessor(tensor::dst);
     Noc noc;
-    CircularBuffer cb_out_obj(cb_out);
+    DataflowBuffer dfb_out(dfb::out);
 
     const uint32_t blocks_per_row = width >> 7;  // H / 128; one-time shift
 
 #ifdef TOKEN_COUNT_AWARE
-    constexpr auto region_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
-    constexpr auto counts_args = TensorAccessorArgs<region_args.next_compile_time_args_offset()>();
-    constexpr auto table_args = TensorAccessorArgs<counts_args.next_compile_time_args_offset()>();
-    const auto region = TensorAccessor(region_args, region_addr);
-    const auto counts = TensorAccessor(counts_args, counts_addr);
-    const auto table = TensorAccessor(table_args, table_addr);
-    CircularBuffer cb_region_scratch_obj(cb_region_scratch);
-    CircularBuffer cb_counts_scratch_obj(cb_counts_scratch);
-    CircularBuffer cb_table_scratch_obj(cb_table_scratch);
+    const auto region = TensorAccessor(tensor::region);
+    const auto counts = TensorAccessor(tensor::counts);
+    const auto table = TensorAccessor(tensor::table);
+    Scratchpad<volatile uint32_t> region_ptr(scratch::region_scratch);
+    Scratchpad<volatile uint32_t> counts_ptr(scratch::counts_scratch);
+    Scratchpad<volatile uint32_t> table_ptr(scratch::table_scratch);
 
     // --- Read the three metadata vectors (small, 1 page each) into private L1 scratch. ---
-    cb_region_scratch_obj.reserve_back(1);
-    cb_counts_scratch_obj.reserve_back(1);
-    cb_table_scratch_obj.reserve_back(1);
-    noc.async_read(region, cb_region_scratch_obj, region.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
-    noc.async_read(counts, cb_counts_scratch_obj, counts.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
-    noc.async_read(table, cb_table_scratch_obj, table.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(region, region_ptr, region.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(counts, counts_ptr, counts.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(table, table_ptr, table.get_aligned_page_size(), {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
-
-    const volatile tt_l1_ptr uint32_t* region_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_region_scratch_obj.get_write_ptr());
-    const volatile tt_l1_ptr uint32_t* counts_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_counts_scratch_obj.get_write_ptr());
-    const volatile tt_l1_ptr uint32_t* table_ptr =
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_table_scratch_obj.get_write_ptr());
 
     // Valid prefix length = max over local expert slots of (region_ptr[g] + ceil_tile(counts_ptr[g])),
     // where g = table_ptr[local_slot].
     uint32_t total_valid_rows = 0;
-    for (uint32_t local_slot = 0; local_slot < experts_per_chip; ++local_slot) {
-        const uint32_t global_expert_id = table_ptr[local_slot];
-        const uint32_t token_count = counts_ptr[global_expert_id];
-        const uint32_t token_count_ceil = ((token_count + tile_h - 1) / tile_h) * tile_h;
-        const uint32_t region_end = region_ptr[global_expert_id] + token_count_ceil;
-        if (region_end > total_valid_rows) {
-            total_valid_rows = region_end;
+    {
+        // On Quasar DM the scratchpads are read through the data cache; the locks invalidate it after the NoC read.
+        const auto region_lock = region_ptr.scoped_lock(0, region_ptr.size());
+        const auto counts_lock = counts_ptr.scoped_lock(0, counts_ptr.size());
+        const auto table_lock = table_ptr.scoped_lock(0, table_ptr.size());
+        for (uint32_t local_slot = 0; local_slot < experts_per_chip; ++local_slot) {
+            const uint32_t global_expert_id = table_ptr[local_slot];
+            const uint32_t token_count = counts_ptr[global_expert_id];
+            const uint32_t token_count_ceil = ((token_count + tile_h - 1) / tile_h) * tile_h;
+            const uint32_t region_end = region_ptr[global_expert_id] + token_count_ceil;
+            if (region_end > total_valid_rows) {
+                total_valid_rows = region_end;
+            }
         }
     }
 
@@ -134,14 +117,14 @@ void kernel_main() {
         const uint32_t remaining = total_blocks - base;
         const uint32_t real_in_block = remaining < tile_h ? remaining : tile_h;
 
-        cb_out_obj.wait_front(tiles_per_block);
+        dfb_out.wait_front(tiles_per_block);
         uint32_t slot = 0;
         while (slot < real_in_block && current_row < end_row) {
             uint32_t blocks_left_in_row = blocks_per_row - block_idx_in_row;
             uint32_t slots_left = real_in_block - slot;
             uint32_t run = blocks_left_in_row < slots_left ? blocks_left_in_row : slots_left;
             noc.async_write(
-                cb_out_obj,
+                dfb_out,
                 dst,
                 run * out_block_bytes,
                 {.offset_bytes = slot * out_block_bytes},
@@ -154,6 +137,6 @@ void kernel_main() {
             }
         }
         noc.async_write_barrier();
-        cb_out_obj.pop_front(tiles_per_block);
+        dfb_out.pop_front(tiles_per_block);
     }
 }
