@@ -9,3 +9,7 @@
 {"event":"tool_use","tool":"Skill","skill":"perf-measure","args":"","ts":"2026-12-24T04:05:20+00:00"}
 {"event":"perf_measurement","case":"typical1600","device_ns":1790000,"hot4000_ns":2620000,"ts":"2026-12-24T04:11:02+00:00"}
 {"event":"stage","stage":"verify","status":"end","ts":"2026-12-24T04:11:02+00:00"}
+{"event":"stage","stage":"extend","status":"start","refinement":1,"ts":"2026-12-24T04:11:45+00:00"}
+{"event":"hypothesis","text":"W_DEPTH=2 makes reader block on next-expert weight reserve so x acks stall at each expert boundary; W_DEPTH=3 removes it","ts":"2026-12-24T04:11:45+00:00"}
+{"event":"perf_measurement","lever":"W_DEPTH=3","typical_ns":1351056,"hot_ns":2153081,"before":[1790000,2620000],"ts":"2026-12-24T04:13:13+00:00"}
+{"event":"perf_measurement","lever":"KB=16","typical_ns":1275632,"hot_ns":1986214,"ts":"2026-12-24T04:13:59+00:00"}

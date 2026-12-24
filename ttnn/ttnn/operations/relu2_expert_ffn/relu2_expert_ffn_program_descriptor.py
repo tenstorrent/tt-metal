@@ -28,8 +28,8 @@ DEFAULT_GRID = (12, 10)  # Blackhole Galaxy compute grid (used by the shape tagg
 GROUP_SIZE = 8  # S: cores per gather group (= number of output-L slices)
 N_PREP = 8  # x-prep cores (rotating multicast senders)
 BLOCK_M_TILES = 4  # M_BLK: tile-rows per chunk
-MAX_BLOCK_K_TILES = 8  # KB upper bound: x K-block width in tiles
-W_DEPTH = 2  # expert weight buffers (prefetch one expert ahead)
+MAX_BLOCK_K_TILES = 16  # KB upper bound: x K-block width in tiles
+W_DEPTH = 3  # expert weight buffers (prefetch one expert ahead without blocking on the previous one)
 X_DEPTH = 2  # x K-block buffers
 A_DEPTH = 2  # gathered-a chunk buffers
 RED_DEPTH = 2  # reduce-scatter landing buffers

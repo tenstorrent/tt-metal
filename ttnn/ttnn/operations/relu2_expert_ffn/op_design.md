@@ -49,7 +49,7 @@ Tile index space per expert e: `m` (row tiles of the region, `m_e = ceil(cnt[e]/
 | expert `e` | independent (own rows, own weights) — sequential walk | 1 expert per pass (weights for one expert resident, next prefetched) | 1 | host `W_DEPTH`=2 buffers | all cores walk experts in order | scheme-change (expert-parallel split for many tiny experts) |
 | rows `m` | independent; reuse-shared by every weight tile | `block_m_tiles` (`M_BLK`) | 4 | host const → CT | not split: every compute core sees all rows of the chunk (x multicast) | knob-turn (L1) |
 | `i` (mm1 N, mm2 K) | independent for mm1, dependent (reduced) for mm2 | `N1` per core (mm1), `I_I = S·N1` per group (mm2 K) | N1=2, I_I=16 | host derived | core (g,s) owns mm1 cols `[g·I_I + s·N1, +N1)`; group g owns mm2 K-range `[g·I_I, +I_I)` | knob-turn |
-| `k` (mm1 K = L) | dependent (reduced in DEST/L1-acc) | `block_k_tiles` (`KB`) | 8 (Lt=48 → 6 K-blocks) | host const → CT | not split (x streamed over it) | knob-turn |
+| `k` (mm1 K = L) | dependent (reduced in DEST/L1-acc) | `block_k_tiles` (`KB`) | 16 since R1 (Lt=48 → 3 K-blocks) | host const → CT | not split (x streamed over it) | knob-turn |
 | `l` (mm2 N = L) | independent | `L_J = Lt/S` per core | 6 | host derived | member s of every group owns `[s·L_J, +L_J)` | knob-turn |
 
 `S` = group size = 8 (`GROUP_SIZE`), `G = It/(S·N1)` groups (14 for I=7168), `P` = 8 x-prep cores. 120 = 14·8 + 8 on the 12×10 grid.
@@ -59,7 +59,7 @@ Tile index space per expert e: `m` (row tiles of the region, `m_e = ceil(cnt[e]/
 
 | CB | Depth knob | Phase 0 value | What the depth buys |
 |----|------------|---------------|---------------------|
-| cb_w1 / cb_w2 | `W_DEPTH` (experts) | 2 | next expert's weights stream from DRAM while this expert computes |
+| cb_w1 / cb_w2 | `W_DEPTH` (experts) | 3 (R1) | next expert's weights stream from DRAM while this expert computes |
 | cb_x | `X_DEPTH` (K-blocks) | 2 | prep cores tilize/multicast block b+1 while compute multiplies block b |
 | cb_a_gathered | `A_DEPTH` (chunks) | 2 | group gather of chunk c+1 overlaps mm2 of chunk c |
 | cb_red_in | `RED_DEPTH` (chunks) | 2 | owners publish "ready" for chunk c+1 before summing chunk c |

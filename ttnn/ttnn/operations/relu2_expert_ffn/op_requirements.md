@@ -35,13 +35,15 @@ perf-flagged LOOSE_CASES (typical 1600 rows: 2.0 ms → target ≤ 1.333 ms; hot
 - **Golden baseline**: 8 / 8 cells passing (supported_pass 8, xfail 0, supported_fail 0)
 - **Perf baseline**: typical 1 790 µs (target 1 333), hot 2 620 µs (target 2 933) — see op_design.md "Perf baseline"
 
-### [ ] Refinement 1 — Keep the x pipeline flowing across expert boundaries (typical profile)
+### [x] Refinement 1 — Keep the x pipeline flowing across expert boundaries (typical profile)
 
 **Type**: perf
 
 **Goal**: `feature_spec.LOOSE_CASES` flags `((1536, 7168, 1600), counts=(96, 112, …, 73))` (achievable 2.0 ms, minimum speedup 1.5 → ≤ 1.333 ms). Measured 1.79 ms: the compute cores' reader blocks ≈ 450 µs reserving the next expert's weight slot (W_DEPTH=2) and cannot ack x rounds meanwhile, so the x pipeline drains at every one of the 16 expert boundaries (compute's weight wait itself is only 65 µs). Levers: decouple the weight prefetch from the x receive (W_DEPTH=3, or a non-blocking reserve interleaved with the x rounds), deepen / widen the x stream (X_DEPTH, KB → fewer lockstep rounds per chunk), and check the per-round multicast handshake cost. Patterns: `double_buffer`, `trid_double_issue`, `shared_input_reuse` in `ttnn/ttnn/operations/examples/master.md`. No SUPPORTED change.
 
 **Done when**: measured device-ns improves on the flagged typical shape (toward ≤ 1.333 ms), PCC ≥ 0.995 / rel-RMS ≤ 0.06 still hold, the golden suite is green, and no regression across the guard set (small 256×512 path, model 32-each, hot 4000).
+
+**Outcome**: typical 1 790 → 1 264 µs (target ≤ 1 333 met), hot 2 620 → 1 972 µs, model 32-each 1 630 → 1 130 µs, single-expert 2048 760 → 685 µs (golden metrics plugin). Levers kept: W_DEPTH 2→3 (reader never blocks on the next expert's slot, so x rounds keep flowing; −440 µs typical) and KB 8→16 (3 instead of 6 lockstep x rounds per chunk; −75 µs typical). Now: mm1 still waits on x (~45 µs/chunk incl. wait vs ~25 µs compute) and the weights-only diagnostic shows weight streaming at ~330 GB/s; next levers are R2 (per-chunk compute/rendezvous) and R3 (DRAM efficiency). X_DEPTH=3 not tried: it exceeds the L1 budget at KB=16 (1.36 MB).
 
 ### [ ] Refinement 2 — Per-chunk compute and rendezvous cost (hot profile)
 
