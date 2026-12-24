@@ -101,6 +101,8 @@ constexpr uint32_t kP1PartSem = 5;  // K-split phase 1: on a column's owner, its
 constexpr uint32_t kCsSem = 7;   // cos / sin / trans_mat landed in this core's CBs (kCsRoot reads and multicasts them)
 constexpr uint32_t kSqSem = 8;   // s_q landed in this core's CB_SCALE_Q (the norm core computes and multicasts it)
 constexpr uint32_t kCsRoot = 1;  // its writer is idle while phase 1 runs (core 0's opens the fabric / reads x)
+constexpr uint32_t kKvNewSem = 9;    // mqa_rows: on the last core, this step's kv tiles landed in its CB_KV_NEW
+constexpr uint32_t kKvNewFlag = 10;  // mqa_rows: they are in this core's CB_KV_NEW (the last core multicasts them)
 constexpr uint32_t kXSem = 6;       // phase 1: x has landed in this core's CB_X (core 0 reads and multicasts it)
 
 // idx_gather: this chip's place on the line and its fabric route.
@@ -110,6 +112,7 @@ struct Gather {
     uint32_t ring_index = 0;
     uint32_t num_forward = 0;   // chips after this one on the line
     uint32_t num_backward = 0;  // chips before it
+    bool wraps = false;         // the fabric is a ring along the axis
     std::optional<ttnn::MeshCoordinate> forward, backward;
     const tt::tt_metal::GlobalSemaphore* chips_sem = nullptr;      // core 0: the other chips' query heads arrived
     // core 0: chip r's row columns arrived (one flag per sender: core 0 forwards each chip's run as it lands, in a
@@ -143,8 +146,12 @@ enum Cb : uint8_t {
     CB_POS = 19,           // cache_pos read scratch (tile 0), a 32 B page-table chunk (tile 1)
     CB_IK = 20,            // the indexer key tiles as 32x32 tiles, row 0 the data
     CB_MQA_TABLE = CB_IK,  // mqa_rows (never with an indexer key): the kv cache's page table
+    CB_KV_NEW = 21,        // mqa_rows (never with an indexer key): this step's kv tiles, [tokens, 32], then cache_pos
     CB_IKN = 21,           // k_norm weight tiles then bias tiles
     CB_ONES = 22,          // an all-ones tile
+    CB_MQA_RM = 23,        // mqa_rows (never with an indexer key): the kv rows as they are read
+    CB_MQA_TILES = 24,     // mqa_rows: tilized, the tensor itself
+    CB_MQA_CHUNKS = 25,    // mqa_rows: how many chunks of them this core has
     CB_MEAN = 23,          // row 0 = the key's mean, fp32
     CB_KC = 24,            // the centered key tiles, fp32
     CB_SCALE_IK = 25,      // rstd in [0][0], fp32
@@ -296,7 +303,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         local_wqb ? on_shard(make_cb(CB_WQB, wqb_format, q_lora_t * t_q, all_cores), t.w_q_b)
                   : make_cb(CB_WQB, wqb_format, q_lora_t * t_q / wqb_chunks, all_cores),
         make_cb(CB_SCALE_Q, fp32, 1, all_cores),
-        make_cb(CB_MM, fp32, t_q, all_cores),
+        make_cb(CB_MM, fp32, t_q + t_a, all_cores),  // late scale: the q_lat tiles behind the q ones
         make_cb(CB_TMP, fp32, 1, all_cores),
         make_cb(CB_ROT, fp32, 1, all_cores),
         make_cb(CB_A, fp32, 2, all_cores),
@@ -304,7 +311,7 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         make_cb(CB_TRANS, bf16, 1, all_cores),
         make_cb(CB_Q_OUT, bf16, 2, all_cores),
         make_cb(CB_KV, bf16, kv_t, all_cores),
-        make_cb(CB_GAMMA, bf16, kv_max, all_cores),
+        make_cb(CB_GAMMA, bf16, kMaxKv, all_cores),
         make_cb(CB_SCALE_KV, fp32, 1, all_cores),
         make_cb(CB_KV_OUT, bf16, 2, all_cores),
         make_cb(CB_POS, tt::DataFormat::UInt32, 2, all_cores, 1),
@@ -333,6 +340,16 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         cb.format_descriptors.front().page_size = cb.total_size;
         cb.format_descriptors.front().tile = std::nullopt;
         desc.cbs.push_back(cb);
+        const auto& shard = *t.mqa_rows->memory_config().shard_spec();
+        const uint32_t row_tiles = shard.shape[0] / TILE * (shard.shape[1] / TILE);
+        desc.cbs.push_back(make_cb(CB_KV_NEW, bf16, kv_t + 1, all_cores, tokens));
+        for (uint32_t id : {kKvNewSem, kKvNewFlag}) {
+            desc.semaphores.push_back(SemaphoreDescriptor{
+                .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+        }
+        desc.cbs.push_back(make_cb(CB_MQA_RM, bf16, row_tiles, shard.grid));
+        desc.cbs.push_back(on_shard(make_cb(CB_MQA_TILES, bf16, row_tiles, shard.grid), *t.mqa_rows));
+        desc.cbs.push_back(make_cb(CB_MQA_CHUNKS, tt::DataFormat::UInt32, 1, all_cores, 1));
     }
     if (ks > 1 || tokens > 1) {
         desc.cbs.push_back(make_cb(CB_IDENT, bf16, 1, all_cores));  // tokens > 1: also the per-row norms' diag(G)
@@ -448,6 +465,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         // weights start at the first; otherwise it counts the row's tiles
         {"row_wait", a.qkv_a_split ? gather->ring_size : n1},
         {"row_sem", kRowSem},
+        {"wraps", gather != nullptr && gather->wraps ? 1u : 0u},
+        {"kv_new_sem", kKvNewSem},
+        {"kv_new_flag", kKvNewFlag},
         {"per_t", per_t},
         // qkv_a_split: a chip's run goes out in fabric packets of at most this many [T, 32] row tiles
         {"row_tiles_per_packet",
@@ -546,6 +566,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
     if (a.qkv_a_split) {
         writer.defines.emplace_back("ROW_GATHER", "1");
     }
+    if (mqa_cores > 0) {
+        writer.defines.emplace_back("MQA_ROWS", "1");
+    }
     KernelDescriptor compute{
         .kernel_source = std::string(kKernelDir) + "compute.cpp",
         .source_type = KernelDescriptor::SourceType::FILE_PATH,
@@ -560,6 +583,10 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
                 .math_approx_mode = false,
             },
     };
+
+    if (mqa_cores > 0) {
+        compute.defines.emplace_back("MQA_ROWS", "1");
+    }
 
     // Roles. Phase-1 column t -> core t % n_cores. q tiles: core i takes [i * t_q, (i + 1) * t_q). kv tile v -> core
     // n_cores - 1 - (v % kv_cores), from the end of the grid (the cores past the q tiles, where they hold them all).
@@ -589,8 +616,13 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
             owner[core] = c * ks;
         }
     }
+    // The rope tiles (the row's last to land) on the last core and the latent ones, which wait for their norm, on the
+    // others, where they fit
+    const bool rope_apart =
+        kv_cores < n_cores && kv_cores > 1 && rope_t <= kMaxKv && tt::div_up(kv_lora_t, kv_cores - 1) <= kMaxKv;
     for (uint32_t v = 0; v < kv_t; ++v) {
-        kv[n_cores - 1 - (v % kv_cores)].push_back(v);
+        const uint32_t from_end = !rope_apart ? v % kv_cores : (v < kv_lora_t ? 1 + v % (kv_cores - 1) : 0);
+        kv[n_cores - 1 - from_end].push_back(v);
     }
 
     const CoreCoord mc_start = device->worker_core_from_logical_core({0, 0});
@@ -642,7 +674,9 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         args.push_back(static_cast<uint32_t>(owner_noc.x));
         args.push_back(static_cast<uint32_t>(owner_noc.y));
         args.push_back(gather != nullptr ? gather->ring_index : 0u);  // this chip's place on the line
-        desc.kernels[kCompute].emplace_runtime_args(cores[i], args);
+        auto compute_args = args;
+        compute_args.push_back(mqa_index[i]);  // this core among flash_mqa_decode's (n_cores: none)
+        desc.kernels[kCompute].emplace_runtime_args(cores[i], compute_args);
 
         // Each buffer bound once (a cached program re-patches only buffers that sit in one slot): unused slots (the
         // stand-ins, w_qkv_a when the row is precomputed, which is then x itself) and repeats carry a plain value.
@@ -793,6 +827,7 @@ tt::tt_metal::WorkloadDescriptor QkvDecodeDeviceOperation::WorkloadFactory::crea
             .chips_sem = &workload.semaphores[0],
             .row_flags = row_flags,
             .row_landing = row_landing};
+        g.wraps = topology == tt::tt_fabric::Topology::Ring;
         g.ring_index = ::ttnn::ccl::get_linearized_index_from_physical_coord(t.x, coord, a.cluster_axis);
         g.forward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(t.x, coord, 1, topology, a.cluster_axis);
         g.backward = ::ttnn::ccl::get_physical_neighbor_from_physical_coord(t.x, coord, -1, topology, a.cluster_axis);

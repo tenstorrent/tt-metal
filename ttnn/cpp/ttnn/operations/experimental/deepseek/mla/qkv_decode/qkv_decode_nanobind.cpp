@@ -83,9 +83,9 @@ void bind_qkv_decode(nb::module_& mod) {
                 ``[t * ring * idx_q_heads, ...)``): fused_lightning_select_kv's Sq = T inputs.
             mqa_picks, mqa_page_table, mqa_rows, mqa_s_blocks: fetch the kv rows flash_mqa_decode attends next while
                 this op runs (num_tokens > 1, no indexer key: the picks must be there before the op). ``mqa_picks`` /
-                ``mqa_page_table`` are its ``picks`` / ``page_table`` and ``mqa_rows`` its ``kv_rows``: ROW_MAJOR
-                bfloat16 HEIGHT_SHARDED in L1, each core's chunks of 64 rows one after another. A row this call writes
-                may arrive with its old value; flash_mqa_decode re-reads each token's last num_tokens rows.
+                ``mqa_page_table`` are its ``picks`` / ``page_table`` and ``mqa_rows`` its ``kv_rows``: TILE
+                bfloat16 HEIGHT_SHARDED in L1, each core's chunks of 64 rows one after another. The picks this call
+                writes itself (``cache_pos + t``) are filled in from its own kv tiles, not from the cache.
 
         Returns:
             [q ``[1, 1, 1, heads * qk_head_dim]`` (q_heads_tiled: q_nope), q_a ``[1, 1, 1, q_lora]`` (unnormalized;

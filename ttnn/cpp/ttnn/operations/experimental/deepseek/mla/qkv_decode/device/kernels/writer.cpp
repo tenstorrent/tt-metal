@@ -13,20 +13,19 @@
 // (+1 on its row_sem each: 11 owners each multicasting and incrementing all 72 cores at once queue behind each other
 // on the NoC). Core 0 (its fabric connection opened while phase 1 runs) sends the chip's run to every other chip's
 // core 0, whose flag for this chip it raises; meanwhile it forwards the other chips' runs to its grid as they land, in
-// a fixed order per chip -- chip me + 1, me + 2, ... (mod ring), its own last -- each one multicast and then
-// `arrived` (the count forwarded) set on every core by one multicast. The q cores add q_a to their matmul a run at a
-// time in that same order.
-// Absorb: each q_nope tile's row 0 goes to its slot of the root's q_nope buffer (+1 on the root's qn_sem); the root
-// multicasts the whole buffer once every row is in and sets every core's qn_flag. q_rope tiles go into row h of the
-// MQA query's last tiles; each finished q_lat tile into row h of its tile.
-// tokens T > 1: row tiles are [T, 32] (T * 64 B); token t is row t of each finished tile and goes to its own place:
-// row t * heads + h of the MQA query, row cache_pos + t of the kv / key caches, the replica's token-t block (one
-// fabric run per token).
+// a fixed order per chip (RunOrder: its own first, then nearest first), each one multicast and then `arrived` (the
+// count forwarded) set on every core by one multicast. The q cores add q_a to their matmul a run at a time in that same
+// order. Absorb: each q_nope tile's row 0 goes to its slot of the root's q_nope buffer (+1 on the root's qn_sem); the
+// root multicasts the whole buffer once every row is in and sets every core's qn_flag. q_rope tiles go into row h of
+// the MQA query's last tiles; each finished q_lat tile into row h of its tile. tokens T > 1: row tiles are [T, 32] (T *
+// 64 B); token t is row t of each finished tile and goes to its own place: row t * heads + h of the MQA query, row
+// cache_pos + t of the kv / key caches, the replica's token-t block (one fabric run per token).
 
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/qkv_decode/device/kernels/run_order.hpp"
 
 #if defined(IDX_GATHER) || defined(ROW_GATHER)
 #define FABRIC_GATHER 1
@@ -41,7 +40,8 @@ using namespace tt::tt_fabric::linear::experimental;
 
 namespace {
 constexpr uint32_t CB_X = 0, CB_P1_OUT = 2, CB_ROW = 3, CB_Q_OUT = 14, CB_KV_OUT = 18, CB_POS = 19, CB_IK_OUT = 26,
-                   CB_QN_ROW = 27, CB_A_OUT = 30, CB_PART = 11, CB_SCALE_Q = 6, CB_CS = 12, CB_TRANS = 13;
+                   CB_QN_ROW = 27, CB_A_OUT = 30, CB_PART = 11, CB_SCALE_Q = 6, CB_CS = 12, CB_TRANS = 13,
+                   CB_KV_NEW = 21;
 constexpr uint32_t kHalfRowBytes = 32;
 constexpr uint32_t kFaceBytes = 16 * 16 * 2;  // a bf16 face; face 1's row 0 starts here
 
@@ -228,6 +228,24 @@ void kernel_main() {
             starts,
             ranges);
     };
+#ifdef ROW_GATHER
+    // this chip's row run goes out on headers of its own, built before the run is there: only the address and the size
+    // of a packet change
+    int run_route = -1;
+    constexpr auto kPerPacket = static_cast<UnicastFusedAtomicIncUpdateMask>(
+        static_cast<uint32_t>(UnicastFusedAtomicIncUpdateMask::WriteDstAddr) |
+        static_cast<uint32_t>(UnicastFusedAtomicIncUpdateMask::PayloadSize));
+    const auto run_command = [&](uint32_t t0) {
+        return NocUnicastAtomicIncFusedCommandHeader{
+            safe_get_noc_addr(root_x, root_y, row_landing + (col_base + t0) * kRowTileBytes, 0),
+            safe_get_noc_addr(root_x, root_y, get_arg_val<uint32_t>(row_flags_arg + col_base / per_t), 0),
+            1,
+            true};
+    };
+    const auto run_bytes = [](uint32_t t0) {
+        return (t0 + tiles_per_packet <= per_t ? tiles_per_packet : per_t - t0) * kRowTileBytes;
+    };
+#endif
     auto wait_chips = [&](uint32_t sem, uint32_t runs_per_chip) {
         auto* chips = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem);
         noc_semaphore_wait(chips, (ring_size - 1) * runs_per_chip);
@@ -297,6 +315,9 @@ void kernel_main() {
             size_t fab_arg = garg;
             open_connections(fabric, num_connections, fab_arg);
             fabric_open = true;
+            run_route = PacketHeaderPool::allocate_header_n(num_connections);
+            fabric_multicast_noc_fused_unicast_with_atomic_inc_set_state<UnicastFusedAtomicIncUpdateMask::All>(
+                fabric, static_cast<uint8_t>(run_route), starts, ranges, run_command(0), run_bytes(0));
         }
     }
 #endif
@@ -356,57 +377,52 @@ void kernel_main() {
     if (is_root) {
         auto* own = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(row_sem));
         const uint32_t arrived_addr = get_semaphore(arrived_sem);
-        auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrived_addr);
         const uint32_t me = col_base / per_t;
-        // the n runs at `src` into every core's row slots of chips c .. c + n - 1, then `arrived` = m on every core
-        // (behind the data on the same NoC and VC; the barrier: the previous set reads, and loops back into, the word
-        // rewritten here)
+        const RunOrder<ring_size, get_named_compile_time_arg_val("wraps") == 1> order(me);
         constexpr uint32_t kRunBytes = per_t * kRowTileBytes;
-        constexpr uint32_t kMaxRuns = NOC_MAX_BURST_SIZE / kRunBytes > 1 ? NOC_MAX_BURST_SIZE / kRunBytes : 1;
-        auto forward = [&](uint32_t src, uint32_t c, uint32_t n, uint32_t m) {
-            noc_async_write_multicast_loopback_src(src, mc_base | (row + c * kRunBytes), n * kRunBytes, n_cores);
-            noc_async_write_barrier();
-            *arrived = m;
-            noc_semaphore_set_multicast_loopback_src(arrived_addr, mc_base | arrived_addr, n_cores);
+        // chip c's run at `src` into every core's row slots, then `arrived` = m on every core, behind the data on the
+        // same NoC and VC. Each count is sent from a word of its own (in this chip's landing slot, which no chip
+        // writes), so nothing waits for the previous one to leave
+        constexpr uint32_t kCountStride = 16;
+        static_assert(ring_size * kCountStride <= kRunBytes || ring_size == 1);
+        const uint32_t counts = row_landing + me * kRunBytes;
+        for (uint32_t m = 0; m < ring_size; ++m) {
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counts + m * kCountStride) = m + 1;
+        }
+        auto forward = [&](uint32_t src, uint32_t c, uint32_t m) {
+            noc_async_write_multicast_loopback_src(src, mc_base | (row + c * kRunBytes), kRunBytes, n_cores);
+            noc_semaphore_set_multicast_loopback_src(counts + (m - 1) * kCountStride, mc_base | arrived_addr, n_cores);
         };
         uint32_t m = 0;  // runs forwarded
-        bool sent = ring_size == 1;
-        while (m + 1 < ring_size || !sent) {
+        while (m < ring_size) {
             invalidate_l1_cache();
-            if (!sent && *own >= per_t) {
+            if (m == 0) {
+                if (*own < per_t) {
+                    continue;
+                }
                 // this chip's run (contiguous in the root's row: the owners' unicasts landed before their row_sem
                 // increments) to every other chip's landing area, + 1 on its flag for this chip there
-                for (uint32_t t0 = 0; t0 < per_t; t0 += tiles_per_packet) {
-                    const uint32_t n = t0 + tiles_per_packet <= per_t ? tiles_per_packet : per_t - t0;
-                    send_run(
-                        row + (col_base + t0) * kRowTileBytes,
-                        row_landing + (col_base + t0) * kRowTileBytes,
-                        n * kRowTileBytes,
-                        get_arg_val<uint32_t>(row_flags_arg + me));
-                }
-                sent = true;
-            }
-            if (m + 1 < ring_size) {
-                // the next chips in order whose runs landed whole, as far as they are consecutive in the row
-                const uint32_t c = (me + 1 + m) % ring_size;
-                uint32_t n = 0;
-                while (n < kMaxRuns && m + n + 1 < ring_size && c + n < ring_size) {
-                    auto* flag =
-                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(row_flags_arg + c + n));
-                    if (*flag < row_packets) {
-                        break;
+                for (uint32_t t0 = 0; t0 < per_t && ring_size > 1; t0 += tiles_per_packet) {
+                    if (t0 > 0) {
+                        noc_async_writes_flushed();  // the headers of the packet before
                     }
-                    *flag = 0;
-                    ++n;
+                    fabric_multicast_noc_fused_unicast_with_atomic_inc_with_state<kPerPacket>(
+                        fabric,
+                        static_cast<uint8_t>(run_route),
+                        row + (col_base + t0) * kRowTileBytes,
+                        run_command(t0),
+                        run_bytes(t0));
                 }
-                if (n > 0) {
-                    m += n;
-                    forward(row_landing + c * kRunBytes, c, n, m);
-                }
+                forward(row + col_base * kRowTileBytes, me, ++m);
+                continue;
+            }
+            const uint32_t c = order.chip[m];
+            auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(row_flags_arg + c));
+            if (*flag >= row_packets) {
+                *flag = 0;
+                forward(row_landing + c * kRunBytes, c, ++m);
             }
         }
-        noc_semaphore_wait_min(own, per_t);
-        forward(row + col_base * kRowTileBytes, me, 1, ring_size);  // this chip's own run, last
         noc_async_write_barrier();
     }
 #endif
@@ -417,12 +433,29 @@ void kernel_main() {
             cb_sq.wait_front(1);
             const uint32_t sq_l1 = cb_sq.get_read_ptr();
             const uint32_t sem = get_semaphore(sq_sem);
-            noc_async_write_multicast(sq_l1, mc_base | sq_l1, get_tile_size(CB_SCALE_Q), n_cores - 1);
+            uint32_t sq_bytes = get_tile_size(CB_SCALE_Q);
+            if constexpr (tokens > 1 && tokens <= 16) {
+                if (num_a == 0) {  // compute left row r's scale (fp32) at [r][r]: into all of the row, faces 0 and 1
+                    invalidate_l1_cache();
+                    auto* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sq_l1);
+                    for (uint32_t r = 0; r < tokens; ++r) {
+                        const uint32_t v = s[r * 16 + r];
+                        for (uint32_t c = 0; c < 16; ++c) {
+                            s[r * 16 + c] = v;
+                            s[256 + r * 16 + c] = v;
+                        }
+                    }
+                    sq_bytes = (256 + tokens * 16) * sizeof(uint32_t);
+                }
+            }
+            noc_async_write_multicast(sq_l1, mc_base | sq_l1, sq_bytes, n_cores - 1);
             noc_async_write_barrier();
             noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), 1);
             noc_semaphore_set_multicast(sem, mc_base | sem, n_cores - 1);
             noc_async_write_barrier();
-            cb_sq.pop_front(1);
+            if (num_a == 0) {  // else this core's compute scales its q_lat tiles by it; nothing pops it then
+                cb_sq.pop_front(1);
+            }
         }
     }
 
@@ -533,14 +566,46 @@ void kernel_main() {
         invalidate_l1_cache();
         const uint32_t pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(pos_l1);
         if (num_kv > 0) {
+#ifdef MQA_ROWS
+            constexpr uint32_t kv_t = kv_lora_t + rope_t;
+            constexpr uint32_t kv_new_sem = get_named_compile_time_arg_val("kv_new_sem");
+            constexpr uint32_t kv_new_flag = get_named_compile_time_arg_val("kv_new_flag");
+            const uint32_t kv_new = CircularBuffer(CB_KV_NEW).get_write_ptr();  // the same address on every core
+            const uint32_t hub_x = get_arg_val<uint32_t>(core_xy_arg + 2 * (n_cores - 1));
+            const uint32_t hub_y = get_arg_val<uint32_t>(core_xy_arg + 2 * (n_cores - 1) + 1);
+#endif
             for (uint32_t s = 0; s < num_kv; ++s) {
                 cb_kv.wait_front(1);
+#ifdef MQA_ROWS
+                // to the first kv core too, for flash_mqa_decode's rows: slot v, a [T, 32] tile (rows 0..T-1)
+                const uint32_t slot = kv_new + kv[s] * kRowTileBytes, src = cb_kv.get_read_ptr();
+                noc_async_write(src, get_noc_addr(hub_x, hub_y, slot), tokens * kHalfRowBytes);
+                noc_async_write(
+                    src + kFaceBytes,
+                    get_noc_addr(hub_x, hub_y, slot + tokens * kHalfRowBytes),
+                    tokens * kHalfRowBytes);
+                noc_async_write_barrier();
+                noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(kv_new_sem)), 1);
+#endif
                 for (uint32_t tok = 0; tok < tokens; ++tok) {  // token t's row: cache row pos + t
                     write_row0(cb_kv.get_read_ptr(), cache, pos + tok, kv[s] * 64, tok);
                 }
-                noc_async_write_barrier();
+                noc_async_writes_flushed();
                 cb_kv.pop_front(1);
             }
+#ifdef MQA_ROWS
+            if (core_index == n_cores - 1) {  // all of them, and cache_pos, to every core
+                const uint32_t sem = get_semaphore(kv_new_sem);
+                noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem), kv_t);
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kv_new + kv_t * kRowTileBytes) = pos;
+                noc_async_write_multicast(kv_new, mc_base | kv_new, kv_t * kRowTileBytes + 16, n_cores - 1);
+                noc_async_write_barrier();
+                // the count, non-zero, is the flag's value (this core's too)
+                noc_semaphore_set_multicast_loopback_src(sem, mc_base | get_semaphore(kv_new_flag), n_cores);
+            }
+            noc_async_atomic_barrier();
+#endif
+            noc_async_write_barrier();
         }
 
         // ---- the indexer key: row 0 of each finished tile into row pos of the paged TILE key cache ----

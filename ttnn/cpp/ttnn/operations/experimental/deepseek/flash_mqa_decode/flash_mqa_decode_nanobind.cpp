@@ -93,7 +93,11 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
             page_table (Optional[ttnn.Tensor]): int32 ``[1, max_blocks]``, the cache block of each block of keys.
             kv_rows (Optional[ttnn.Tensor]): with ``picks``: the picked rows, already in L1 (``mla.qkv_decode``'s
                 ``mqa_rows``), HEIGHT_SHARDED over ``num_rows * head groups * num_s_blocks`` cores, which then run the
-                op. Only each token's last ``num_rows`` rows (the step's own) are read from ``kv``.
+                op; ``kv`` and ``page_table`` are not read then.
+            w_uv, w_o (Optional[ttnn.Tensor]): two token rows of 8 heads with a TILE ``q``: ``value_proj_decode``'s
+                weights. It then runs behind the attention in the same program, its cores fed straight from the
+                attention's, with ``cluster_axis``, ``num_links`` and ``max_packet_bytes`` as there; the output is
+                ``value_proj_decode``'s ``[1, 1, 2, dim]`` and ``memory_config`` is not used.
 
         Returns:
             ttnn.Tensor: ``[1, 1, heads, head_dim_v]`` bfloat16 row-major (block mode: see ``num_rows``).
@@ -122,7 +126,12 @@ void bind_flash_mqa_decode(::nanobind::module_& mod) {
         nb::arg("head_dim_v") = 0,
         nb::arg("picks") = std::nullopt,
         nb::arg("page_table") = std::nullopt,
-        nb::arg("kv_rows") = std::nullopt);
+        nb::arg("kv_rows") = std::nullopt,
+        nb::arg("w_uv") = std::nullopt,
+        nb::arg("w_o") = std::nullopt,
+        nb::arg("cluster_axis") = 0,
+        nb::arg("num_links") = 1,
+        nb::arg("max_packet_bytes") = 2048);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek::detail

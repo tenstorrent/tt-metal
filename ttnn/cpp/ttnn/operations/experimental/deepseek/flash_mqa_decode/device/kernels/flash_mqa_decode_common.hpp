@@ -31,6 +31,11 @@ inline Lengths clamp_lengths(
     return {min_u32(ring, ring_capacity), min_u32(selected, selected_capacity)};
 }
 
+// kv_rows: a token's rows are its picks, whose first word (in every core's L1) counts them.
+inline Lengths picked_lengths(std::uint32_t picks_addr, std::uint32_t first_word, std::uint32_t ring_capacity) {
+    return clamp_lengths(reinterpret_cast<volatile std::uint32_t*>(picks_addr)[first_word], 0, ring_capacity, 0);
+}
+
 inline std::uint32_t num_chunks(const Lengths& lengths, std::uint32_t k_chunk_size) {
     return div_up(lengths.ring, k_chunk_size) + div_up(lengths.selected, k_chunk_size);
 }

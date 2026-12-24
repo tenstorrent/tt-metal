@@ -18,11 +18,13 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek/mla/qkv_decode/device/kernels/run_order.hpp"
 
 namespace {
 constexpr uint32_t CB_X = 0, CB_W1 = 1, CB_ROW = 3, CB_QA = 4, CB_WQB = 5, CB_CS = 12, CB_TRANS = 13, CB_KV = 15,
                    CB_GAMMA = 16, CB_IK = 20, CB_IKN = 21, CB_ONES = 22, CB_PART = 11, CB_QN_ROW = 27, CB_QN = 28,
-                   CB_WUK = 29, CB_IDENT = 31, CB_SCALE_Q = 6, CB_MQA_TABLE = 20;
+                   CB_WUK = 29, CB_IDENT = 31, CB_SCALE_Q = 6, CB_MQA_TABLE = 20, CB_MQA_RM = 23, CB_MQA_CHUNKS = 25,
+                   CB_MQA_TILES = 24, CB_KV_NEW = 21;
 
 // `count` consecutive [T, 32] bf16 tiles (T * 64 B each: face 0's T rows of 32 B, then face 1's) at `src` -> rows
 // 0..T-1 of the consecutive 32x32 bf16 tiles at `dst` (`dst_stride` B apart): two local NoC reads per tile on a preset
@@ -73,8 +75,9 @@ FORCE_INLINE void fill_ones(uint32_t addr, uint32_t bytes, const Barrier& barrie
 }
 
 // flash_mqa_decode's kv rows on this core (its S-block's chunks of its token's picks), read in the background: next()
-// issues one row, on transaction ids 1 .. kIds, and the kernel's other reads meanwhile take kOwnId, so those are waited
-// for without the rows. Not id 0: every untagged transaction of the core's NIU counts there, not only this kernel's.
+// issues one row, on transaction ids 1 .. kIds (one a chunk), and the kernel's other reads meanwhile take kOwnId, so
+// those are waited for without the rows. Not id 0: every untagged transaction of the core's NIU counts there, not only
+// this kernel's. poll() hands compute, which tilizes them, each chunk once all of it has landed.
 template <typename Cache>
 struct MqaRows {
     static constexpr uint32_t kChunkRows = 64, kHeaderWords = 4, kIds = 4, kOwnId = kIds + 1;
@@ -82,34 +85,58 @@ struct MqaRows {
         (get_named_compile_time_arg_val("kv_lora_t") + get_named_compile_time_arg_val("rope_t")) * 64;
     static constexpr uint32_t kSBlocks = get_named_compile_time_arg_val("mqa_s_blocks");
     static constexpr uint32_t kBlockRows = get_named_compile_time_arg_val("mqa_block_rows");
+    static constexpr uint32_t kChunkTiles = kChunkRows / 32 * (kRowBytes / 64);
     const Cache& cache;
     const uint32_t* table;  // the kv cache's page table
     const uint32_t* picks;  // {count, 3 unused, keys}
     uint32_t dst;
     uint32_t first;  // the current chunk's first pick; done once it passes the count
-    uint32_t r = 0, id = 1;
+    uint32_t r = 0;
+    uint32_t issued = 0, pushed = 0;  // chunks
 
+    FORCE_INLINE uint32_t num_chunks() const {
+        constexpr uint32_t stride = kSBlocks * kChunkRows;
+        return more() ? (picks[0] - first + stride - 1) / stride : 0;  // before the first next()
+    }
     FORCE_INLINE bool more() const { return first < picks[0]; }
+    FORCE_INLINE bool pending() const { return more() || pushed < issued; }
+    FORCE_INLINE void poll() {
+        if (pushed < issued && ncrisc_noc_read_with_transaction_id_flushed(noc_index, pushed % kIds + 1)) {
+            cb_push_back(CB_MQA_RM, kChunkTiles);
+            ++pushed;
+        }
+    }
     FORCE_INLINE void next() {
-        const uint32_t i = first + r, count = picks[0];
-        // the rows past the valid ones are masked: any finite row does
-        const uint32_t key = picks[kHeaderWords + (i < count ? i : count - 1)];
-        noc_async_read_set_trid(id);
+        while (issued - pushed == kIds) {  // the chunk's id is still in flight
+            poll();
+        }
+        const uint32_t i = first + r;
+        const uint32_t key = picks[kHeaderWords + i];
+        noc_async_read_set_trid(issued % kIds + 1);
         noc_async_read(cache.get_noc_addr(table[key / kBlockRows] * kBlockRows + key % kBlockRows), dst, kRowBytes);
         noc_async_read_set_trid(kOwnId);
         dst += kRowBytes;
-        if (++r == kChunkRows) {
+        if (++r < kChunkRows && i + 1 == picks[0]) {
+            // the rows past the valid ones are masked: any finite row does
+            noc_async_read_set_trid(issued % kIds + 1);
+            zero_l1_async(dst, (kChunkRows - r) * kRowBytes);
+            noc_async_read_set_trid(kOwnId);
+            dst += (kChunkRows - r) * kRowBytes;
+            r = kChunkRows;
+        }
+        if (r == kChunkRows) {
             r = 0;
             first += kSBlocks * kChunkRows;
-            id = id == kIds ? 1 : id + 1;
+            ++issued;
         }
     }
     FORCE_INLINE void finish() {
         while (more()) {
             next();
+            poll();
         }
-        for (uint32_t t = 1; t <= kIds; ++t) {
-            noc_async_read_barrier_with_trid(t);
+        while (pushed < issued) {
+            poll();
         }
         noc_async_read_set_trid(0);
     }
@@ -148,8 +175,8 @@ void kernel_main() {
     // qkv_a_split: the phase-2 weights wait until this chip's phase-1 columns are done (arrived >= p2_gate), so the
     // critical-path phase-1 reads get the DRAM to themselves; w_q_b then streams while the row is gathered
     constexpr uint32_t p2_gate = get_named_compile_time_arg_val("p2_gate");
-    // qa_stream: `arrived` counts the chips' runs core 0 has forwarded, chip + 1, chip + 2, ... (mod ring), this
-    // chip's last; q_a goes to compute a run at a time, at its place in CB_QA
+    // qa_stream: `arrived` counts the chips' runs core 0 has forwarded, in RunOrder; q_a goes to compute a run at a
+    // time, at its place in CB_QA
     constexpr uint32_t qa_stream = get_named_compile_time_arg_val("qa_stream");
     constexpr uint32_t per_t = get_named_compile_time_arg_val("per_t");
     constexpr uint32_t ring = get_named_compile_time_arg_val("idx_ring_size");
@@ -229,7 +256,7 @@ void kernel_main() {
     const uint32_t wuk_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t mqa_picks_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t mqa_table_addr = get_arg_val<uint32_t>(arg++);
-    const uint32_t mqa_rows_addr = get_arg_val<uint32_t>(arg++);
+    arg += 1;                                                 // mqa_rows: compute tilizes into it
     const uint32_t mqa_index = get_arg_val<uint32_t>(arg++);  // this core among flash_mqa_decode's; n_cores: none
 
     const auto x = TensorAccessor(x_args, x_addr);
@@ -253,10 +280,13 @@ void kernel_main() {
         cache,
         reinterpret_cast<const uint32_t*>(mqa_table_l1),
         mqa_picks,
-        mqa_rows_addr,
+        CircularBuffer(CB_MQA_RM).get_write_ptr(),
         mqa_index % MqaRows<decltype(cache)>::kSBlocks * MqaRows<decltype(cache)>::kChunkRows};
     const bool has_mqa = mqa_cores > 0 && mqa_index < mqa_cores;
     if (has_mqa) {  // waited for with x
+        cb_reserve_back(CB_MQA_CHUNKS, 1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(CB_MQA_CHUNKS)) = mqa.num_chunks();
+        cb_push_back(CB_MQA_CHUNKS, 1);
         noc_async_read_set_trid(MqaRows<decltype(cache)>::kOwnId);
         noc_async_read(
             TensorAccessor(mqa_table_args, mqa_table_addr).get_noc_addr(0),
@@ -277,8 +307,11 @@ void kernel_main() {
         auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_addr);
         if (has_mqa) {
             invalidate_l1_cache();
-            while (*sem < value && mqa.more()) {
-                mqa.next();
+            while (*sem < value && mqa.pending()) {
+                if (mqa.more()) {
+                    mqa.next();
+                }
+                mqa.poll();
                 invalidate_l1_cache();
             }
         }
@@ -468,19 +501,36 @@ void kernel_main() {
             read_barrier();
         } else {
             if constexpr (qa_stream) {
-                if (num_q > 0 || is_norm) {
-                    cb_qa.reserve_back(q_lora_t);
-                    const uint32_t qa_base = cb_qa.get_write_ptr();
+                if (num_q > 0 || is_norm || num_kv > 0) {
                     const uint32_t full = get_tile_size(CB_QA);
+                    // the row's tiles [base, base + count) of slots [first, first + per_t) to their places in cb
+                    const auto take =
+                        [&](CircularBuffer& cb, uint32_t at, uint32_t first, uint32_t base, uint32_t count) {
+                            const uint32_t lo = first > base ? first : base;
+                            const uint32_t hi = first + per_t < base + count ? first + per_t : base + count;
+                            if (lo < hi) {
+                                row_tiles_to_full<tokens>(
+                                    row + lo * kRowTileBytes, at + (lo - base) * full, hi - lo, full);
+                                read_barrier();
+                                cb.push_back(hi - lo);
+                            }
+                        };
+                    const bool qa = num_q > 0 || is_norm;
+                    if (qa) {
+                        cb_qa.reserve_back(q_lora_t);
+                    }
+                    if (num_kv > 0) {
+                        cb_kv.reserve_back(kv_t);
+                    }
+                    const uint32_t qa_at = cb_qa.get_write_ptr(), kv_at = cb_kv.get_write_ptr();
+                    const RunOrder<ring, get_named_compile_time_arg_val("wraps") == 1> order(chip);
                     for (uint32_t m = 0; m < ring; ++m) {
-                        const uint32_t c = (chip + 1 + m) % ring;
-                        const uint32_t lo = c * per_t;
-                        const uint32_t hi = lo + per_t < q_lora_t ? lo + per_t : q_lora_t;
                         wait_min(get_semaphore(arrived_sem), m + 1);
-                        if (lo < hi) {
-                            row_tiles_to_full<tokens>(row + lo * kRowTileBytes, qa_base + lo * full, hi - lo, full);
-                            read_barrier();
-                            cb_qa.push_back(hi - lo);
+                        if (qa) {
+                            take(cb_qa, qa_at, order.chip[m] * per_t, 0, q_lora_t);
+                        }
+                        if (num_kv > 0) {
+                            take(cb_kv, kv_at, order.chip[m] * per_t, q_lora_t, kv_t);
                         }
                     }
                 }
@@ -513,7 +563,7 @@ void kernel_main() {
             cb_qa.reserve_back(q_lora_t);
             row_tiles_to_full<tokens>(row, cb_qa.get_write_ptr(), q_lora_t, full_tile_bytes);
         }
-        if (num_kv > 0) {
+        if (num_kv > 0 && !(qa_stream && pre_row == 0)) {
             cb_kv.reserve_back(kv_t);
             row_tiles_to_full<tokens>(row + q_lora_t * kRowTileBytes, cb_kv.get_write_ptr(), kv_t, full_tile_bytes);
         }
@@ -524,7 +574,7 @@ void kernel_main() {
         if (num_q > 0 && !(qa_stream && pre_row == 0)) {
             cb_qa.push_back(q_lora_t);
         }
-        if (num_kv > 0) {
+        if (num_kv > 0 && !(qa_stream && pre_row == 0)) {
             cb_kv.push_back(kv_t);
         }
     }
@@ -555,32 +605,100 @@ void kernel_main() {
         }
     }
 
-    if constexpr (norm_core < n_cores) {
-        if (num_q > 0) {  // q_a's scale, multicast by the norm core
-            CircularBuffer cb_sq(CB_SCALE_Q);
-            cb_sq.reserve_back(1);
-            wait_min(get_semaphore(sq_sem), 1);
-            cb_sq.push_back(1);
-        }
-    }
-
-    // ---- absorb: each q_lat tile's head q_nope, once the root has multicast every head's row ----
-    if constexpr (absorb) {
-        if (num_a > 0) {
-            wait_min(get_semaphore(qn_flag), 1);
-            const uint32_t qn_row = cb_qn_row.get_write_ptr();
-            const uint32_t full_tile_bytes = get_tile_size(CB_QN);
-            for (uint32_t j = 0; j < num_a; ++j) {
-                const uint32_t head = (a_first + j) / kv_lora_t;
-                cb_qn.reserve_back(nope_t);
-                row_tiles_to_full<tokens>(
-                    qn_row + head * nope_t * kRowTileBytes, cb_qn.get_write_ptr(), nope_t, full_tile_bytes);
-                read_barrier();
-                cb_qn.push_back(nope_t);
+    // ---- q_a's scale (multicast by the norm core, whose own compute packs it there) and, for absorb, each q_lat
+    // tile's head q_nope, once the root has multicast every head's row: handed to compute as they land ----
+    {
+        bool scale_due = norm_core < n_cores && (num_q > 0 || (num_a > 0 && !is_norm));
+        CircularBuffer cb_sq(CB_SCALE_Q);
+        const auto take_scale = [&](bool wait) {
+            if (scale_due) {
+                auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sq_sem));
+                invalidate_l1_cache();
+                if (wait) {
+                    wait_min(get_semaphore(sq_sem), 1);
+                } else if (*sem < 1) {
+                    return;
+                }
+                cb_sq.reserve_back(1);
+                cb_sq.push_back(1);
+                scale_due = false;
+            }
+        };
+        if constexpr (absorb) {
+            if (num_a > 0) {
+                auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(qn_flag));
+                do {
+                    take_scale(false);
+                    if (has_mqa && mqa.more()) {
+                        mqa.next();
+                    }
+                    if (has_mqa) {
+                        mqa.poll();
+                    }
+                    invalidate_l1_cache();
+                } while (*flag < 1);
+                const uint32_t qn_row = cb_qn_row.get_write_ptr();
+                const uint32_t full_tile_bytes = get_tile_size(CB_QN);
+                for (uint32_t j = 0; j < num_a; ++j) {
+                    const uint32_t head = (a_first + j) / kv_lora_t;
+                    cb_qn.reserve_back(nope_t);
+                    row_tiles_to_full<tokens>(
+                        qn_row + head * nope_t * kRowTileBytes, cb_qn.get_write_ptr(), nope_t, full_tile_bytes);
+                    read_barrier();
+                    cb_qn.push_back(nope_t);
+                }
             }
         }
+        take_scale(true);
     }
     if (has_mqa) {
         mqa.finish();
+        // This step's own rows were fetched before the cache had them: the picks from cache_pos on. Their values come
+        // from the kv cores (CB_KV_NEW: kv_t [T, 32] tiles, then cache_pos), into the tiles compute has made
+        constexpr uint32_t kChunkRows = MqaRows<decltype(cache)>::kChunkRows;
+        constexpr uint32_t kSBlocks = MqaRows<decltype(cache)>::kSBlocks;
+        const uint32_t s_block = mqa_index % kSBlocks, count = mqa_picks[0];
+        uint32_t r = count > tokens ? count - tokens : 0;
+        bool waited = false;
+        for (uint32_t n = 1; r < count; r += n) {
+            n = 1;
+            if (r / kChunkRows % kSBlocks != s_block) {
+                continue;
+            }
+            const uint32_t fresh = CircularBuffer(CB_KV_NEW).get_write_ptr();
+            if (!waited) {
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                        get_semaphore(get_named_compile_time_arg_val("kv_new_flag"))),
+                    1);
+                cb_wait_front(CB_MQA_TILES, mqa.issued * MqaRows<decltype(cache)>::kChunkTiles);
+                invalidate_l1_cache();
+                waited = true;
+            }
+            const uint32_t pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fresh + kv_t * kRowTileBytes);
+            const uint32_t key = mqa_picks[MqaRows<decltype(cache)>::kHeaderWords + r];
+            if (key < pos || key >= pos + tokens) {
+                continue;
+            }
+            constexpr uint32_t kHalf = 32, kFaceBytes = 16 * kHalf;
+            const uint32_t tile_bytes = get_tile_size(CB_MQA_TILES);
+            // the consecutive ones in the same face at once
+            while (r + n < count && (r + n) % 16 > 0 && key + n < pos + tokens &&
+                   mqa_picks[MqaRows<decltype(cache)>::kHeaderWords + r + n] == key + n) {
+                ++n;
+            }
+            const uint32_t row = r / kChunkRows / kSBlocks * kChunkRows + r % kChunkRows;  // among this core's
+            uint32_t from = fresh + (key - pos) * kHalf;
+            uint32_t to = get_write_ptr(CB_MQA_TILES) + row / 32 * kv_t * tile_bytes + row % 32 / 16 * 2 * kFaceBytes +
+                          row % 16 * kHalf;
+            noc_async_read_one_packet_set_state(get_noc_addr(from), n * kHalf);
+            for (uint32_t t = 0; t < kv_t; ++t) {
+                noc_async_read_one_packet_with_state(from, to);
+                noc_async_read_one_packet_with_state(from + tokens * kHalf, to + kFaceBytes);
+                from += kRowTileBytes;
+                to += tile_bytes;
+            }
+        }
+        noc_async_read_barrier();
     }
 }

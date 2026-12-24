@@ -6,8 +6,27 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/operations/experimental/deepseek/flash_mqa_decode/device/kernels/flash_mqa_decode_common.hpp"
+#ifdef VALUE_PROJ_TOKEN_TILES  // value_proj_decode follows in this program
+#include "ttnn/operations/experimental/deepseek/value_proj_decode/device/kernels/dataflow/value_proj_writer.hpp"
 
-void kernel_main() {
+// The root's [heads, 32] tiles of its token to every core of the projections, as the token's row of their input.
+inline void multicast_token(uint32_t src, uint32_t token, uint32_t bytes, uint32_t word) {
+    value_proj_decode::multicast_flagged(
+        src,
+        get_write_ptr(get_named_compile_time_arg_val("cb_a")) + token * bytes,
+        bytes,
+        get_named_compile_time_arg_val("proj_start_x"),
+        get_named_compile_time_arg_val("proj_start_y"),
+        get_named_compile_time_arg_val("proj_end_x"),
+        get_named_compile_time_arg_val("proj_end_y"),
+        get_named_compile_time_arg_val("num_cores"),
+        word,
+        get_semaphore(get_named_compile_time_arg_val("token_sem") + token));
+    noc_async_write_barrier();
+}
+#endif
+
+static void attend() {
     constexpr uint32_t vDHt = get_named_compile_time_arg_val("vDHt");
     constexpr uint32_t k_chunk_size = get_named_compile_time_arg_val("k_chunk_size");
     constexpr uint32_t num_s_blocks = get_named_compile_time_arg_val("num_s_blocks");
@@ -40,16 +59,23 @@ void kernel_main() {
     const uint32_t s_block = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t head_group = get_arg_val<uint32_t>(arg_idx++);
     const uint32_t token = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t picks_addr = get_arg_val<uint32_t>(arg_idx++);
     // NoC (x, y) of the S-blocks of this head group, in S-block order.
     const uint32_t block_noc_xy_idx = arg_idx;
 
-    const auto lengths_reader = TensorAccessor(lengths_args, lengths_addr);
-    const uint32_t lengths_l1 = get_write_ptr(cb_lengths_scratch);
-    noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, 2 * (token + 1) * sizeof(uint32_t));
-    noc_async_read_barrier();
-    volatile tt_l1_ptr uint32_t* lengths_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1) + 2 * token;
-    const flash_mqa_decode::Lengths lengths =
-        flash_mqa_decode::clamp_lengths(lengths_ptr[0], lengths_ptr[1], ring_capacity, selected_capacity);
+    flash_mqa_decode::Lengths lengths;
+    if constexpr (get_named_compile_time_arg_val("has_kv_rows") == 1) {
+        lengths = flash_mqa_decode::picked_lengths(
+            picks_addr, token * get_named_compile_time_arg_val("picks_row_words"), ring_capacity);
+    } else {
+        const auto lengths_reader = TensorAccessor(lengths_args, lengths_addr);
+        const uint32_t lengths_l1 = get_write_ptr(cb_lengths_scratch);
+        noc_async_read(lengths_reader.get_noc_addr(0), lengths_l1, 2 * (token + 1) * sizeof(uint32_t));
+        noc_async_read_barrier();
+        volatile tt_l1_ptr uint32_t* lengths_ptr =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lengths_l1) + 2 * token;
+        lengths = flash_mqa_decode::clamp_lengths(lengths_ptr[0], lengths_ptr[1], ring_capacity, selected_capacity);
+    }
     const uint32_t total_chunks = flash_mqa_decode::num_chunks(lengths, k_chunk_size);
     if (s_block >= total_chunks) {
         return;
@@ -106,39 +132,56 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* reducer_semaphore_ptr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(reducer_semaphore_addr);
 
-    for (uint32_t step = 0; step < num_received; ++step) {
-        cb_reserve_back(cb_ms_in, 1);
-        cb_reserve_back(cb_out_in, out_chunk_tiles);
-        const uint32_t step_bit = 1u << step;
-        uint32_t sem_val;
-        do {
+    // A partial moves up the tree in pieces -- its max / sum tile, then its out tiles a merge block at a time -- each
+    // sent as soon as compute has packed it and handed to the parent's compute as it lands, so a level costs the first
+    // piece's latency and not the whole partial's. The semaphore counts the pieces of step s in bits [4 * s, 4 * s +
+    // 4).
+    constexpr uint32_t merge_block = get_named_compile_time_arg_val("dst_size");
+    constexpr uint32_t num_pieces = 1 + out_chunk_tiles / merge_block;
+    static_assert(out_chunk_tiles % merge_block == 0 && num_pieces < 16 && num_tree_steps <= 8);
+    const uint32_t block_bytes = merge_block * get_tile_size(cb_out_in);
+    const uint32_t step = s_block != 0 ? flash_mqa_decode::send_step(s_block) : 0;
+    const uint32_t parent = s_block - (s_block != 0 ? 1u << step : 0u);
+    const uint32_t parent_x = get_arg_val<uint32_t>(block_noc_xy_idx + 2 * parent);
+    const uint32_t parent_y = get_arg_val<uint32_t>(block_noc_xy_idx + 2 * parent + 1);
+    const uint32_t to_send = s_block != 0 ? num_pieces : 0;
+    uint32_t received = 0, sent = 0;  // pieces
+    while (received < num_received * num_pieces || sent < to_send) {
+        if (received < num_received * num_pieces) {
+            const uint32_t from = received / num_pieces, piece = received % num_pieces;
             invalidate_l1_cache();
-            sem_val = *reducer_semaphore_ptr;
-        } while ((sem_val & step_bit) == 0);
-        cb_push_back(cb_ms_in, 1);
-        cb_push_back(cb_out_in, out_chunk_tiles);
+            if (((*reducer_semaphore_ptr >> (4 * from)) & 15u) > piece) {
+                // the slots are as many as the steps: always free
+                const uint32_t cb = piece == 0 ? cb_ms_in : cb_out_in;
+                const uint32_t tiles = piece == 0 ? 1 : merge_block;
+                cb_reserve_back(cb, tiles);
+                cb_push_back(cb, tiles);
+                ++received;
+            }
+        }
+        if (sent < to_send && (sent == 0 ? cb_pages_available_at_front(cb_out_ms, 1)
+                                         : cb_pages_available_at_front(cb_out_o, sent * merge_block))) {
+            if (sent == 0) {
+                noc_async_write(
+                    get_read_ptr(cb_out_ms),
+                    get_noc_addr(parent_x, parent_y, ms_in_base + step * ms_tile_bytes),
+                    ms_tile_bytes);
+            } else {
+                const uint32_t offset = (sent - 1) * block_bytes;
+                noc_async_write(
+                    get_read_ptr(cb_out_o) + offset,
+                    get_noc_addr(parent_x, parent_y, out_in_base + step * out_step_bytes + offset),
+                    block_bytes);
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(parent_x, parent_y, reducer_semaphore_addr), 1u << (4 * step));
+            ++sent;
+        }
     }
     if (num_received > 0) {
         noc_semaphore_set(reducer_semaphore_ptr, 0);
     }
-
     if (s_block != 0) {
-        const uint32_t step = flash_mqa_decode::send_step(s_block);
-        const uint32_t parent = s_block - (1u << step);
-        const uint32_t parent_x = get_arg_val<uint32_t>(block_noc_xy_idx + 2 * parent);
-        const uint32_t parent_y = get_arg_val<uint32_t>(block_noc_xy_idx + 2 * parent + 1);
-        cb_wait_front(cb_out_ms, 1);
-        noc_async_write(
-            get_read_ptr(cb_out_ms),
-            get_noc_addr(parent_x, parent_y, ms_in_base + step * ms_tile_bytes),
-            ms_tile_bytes);
-        cb_wait_front(cb_out_o, out_chunk_tiles);
-        noc_async_write(
-            get_read_ptr(cb_out_o),
-            get_noc_addr(parent_x, parent_y, out_in_base + step * out_step_bytes),
-            out_step_bytes);
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(parent_x, parent_y, reducer_semaphore_addr), 1u << step);
         noc_async_atomic_barrier();
         cb_pop_front(cb_out_ms, 1);
         cb_pop_front(cb_out_o, out_chunk_tiles);
@@ -153,6 +196,12 @@ void kernel_main() {
     const auto out_writer = TensorAccessor(out_args, out_addr);
     cb_wait_front(cb_out_rm, out_chunk_tiles);
     uint32_t out_l1 = get_read_ptr(cb_out_rm);
+#ifdef VALUE_PROJ_TOKEN_TILES
+    if (token == 0) {  // token 1's root sends from its reader, on the other NoC
+        multicast_token(out_l1, token, out_chunk_tiles * get_tile_size(cb_out_rm), reducer_semaphore_addr);
+    }
+    return;
+#endif
     if constexpr (io_tile && num_tokens > 1) {
         // Token rows: this RISC writes the first half of the tiles, the reader's the rest (neither pops them)
         flash_mqa_decode::write_token_rows<vDHt, heads_per_core, num_tokens>(
@@ -191,4 +240,11 @@ void kernel_main() {
     }
     noc_async_write_barrier();
     cb_pop_front(cb_out_rm, out_chunk_tiles);
+}
+
+void kernel_main() {
+    attend();
+#ifdef VALUE_PROJ_TOKEN_TILES
+    value_proj_decode::run_writer(get_named_compile_time_arg_val("value_proj_first_arg"));
+#endif
 }

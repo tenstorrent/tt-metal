@@ -9,9 +9,12 @@
 #include <variant>
 
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/experimental/deepseek/value_proj_decode/device/value_proj_decode_device_operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
@@ -46,6 +49,8 @@ struct FlashMqaDecodeDeviceOperation {
         uint32_t head_dim_v = 0;
         MemoryConfig output_mem_config;
         ttnn::DeviceComputeKernelConfig compute_kernel_config;
+        // Token rows with w_uv / w_o: value_proj_decode runs behind the attention in the same program.
+        std::optional<value_proj_decode::operation_attributes_t> value_proj;
     };
 
     struct tensor_args_t {
@@ -64,6 +69,9 @@ struct FlashMqaDecodeDeviceOperation {
         std::optional<Tensor> page_table;
         // With picks: the picked rows, fetched ahead (mla.qkv_decode's mqa_rows); its cores run the op.
         std::optional<Tensor> kv_rows;
+        // value_proj: value_proj_decode's weights; the output is then its output.
+        std::optional<Tensor> w_uv;
+        std::optional<Tensor> w_o;
     };
 
     // Token-rows mode: num_rows > 1 and no new_kv. q is [1, 1, num_rows * heads, head_dim] with token j's heads at rows
@@ -90,7 +98,16 @@ struct FlashMqaDecodeDeviceOperation {
             tensor_return_value_t& tensor_return_value);
     };
 
-    using program_factory_t = std::variant<ProgramFactory>;
+    // value_proj: one program per chip (its all-reduce talks to the chip's fabric neighbours).
+    struct ValueProjFactory {
+        static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+            const operation_attributes_t& operation_attributes,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& tensor_return_value,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords);
+    };
+
+    using program_factory_t = std::variant<ProgramFactory, ValueProjFactory>;
 
     static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
@@ -125,6 +142,11 @@ ttnn::Tensor flash_mqa_decode(
     uint32_t head_dim_v = 0,
     const std::optional<ttnn::Tensor>& picks = std::nullopt,
     const std::optional<ttnn::Tensor>& page_table = std::nullopt,
-    const std::optional<ttnn::Tensor>& kv_rows = std::nullopt);
+    const std::optional<ttnn::Tensor>& kv_rows = std::nullopt,
+    const std::optional<ttnn::Tensor>& w_uv = std::nullopt,
+    const std::optional<ttnn::Tensor>& w_o = std::nullopt,
+    uint32_t cluster_axis = 0,
+    uint32_t num_links = 1,
+    uint32_t max_packet_bytes = 2048);
 
 }  // namespace ttnn::prim
