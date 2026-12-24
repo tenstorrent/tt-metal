@@ -51,7 +51,8 @@ template <
 inline void llk_unpack_A_init_route(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
-    const std::uint32_t operand) {
+    const std::uint32_t operand,
+    const std::uint32_t num_tiles = 1) {
     const std::uint32_t operand_id = get_operand_id(operand);
     [[maybe_unused]] const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
 
@@ -84,7 +85,7 @@ inline void llk_unpack_A_init_route(
             if constexpr (unpack_to_dest) {
                 // Transpose is not supported on UNP_DEST and is forced off inside the primitive. Tiny tiles land at
                 // the DEST layout the pack side reads (_llk_unpack_to_dest_tile_rows_).
-                _llk_unpack_unary_operand_to_dest_init_(bfd_id, tensor_shape);
+                _llk_unpack_unary_operand_to_dest_init_(bfd_id, tensor_shape, num_tiles);
             } else {
                 // On a 32-bit Dest, every SrcA-route MOP (copy, tiny tile, transpose) retags SrcB through unpacker 1,
                 // which may hold another operand's Float32. Each init that unpacks an operand into SrcB sets it back.
@@ -94,7 +95,7 @@ inline void llk_unpack_A_init_route(
                         bfd_id, tensor_shape, 1);
                 } else {
                     _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false, DST_ACCUM_MODE, binary_reuse_dest>(
-                        bfd_id, tensor_shape, 1);
+                        bfd_id, tensor_shape, num_tiles);
                 }
             }
         } else {
@@ -149,16 +150,17 @@ template <
 inline void llk_unpack_A_init(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
-    const std::uint32_t operand) {
+    const std::uint32_t operand,
+    const std::uint32_t num_tiles = 1) {
     if constexpr (unpack_to_dest) {
         if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
             llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true>(
-                transpose_of_faces, within_face_16x16_transpose, operand);
+                transpose_of_faces, within_face_16x16_transpose, operand, num_tiles);
             return;
         }
     }
     llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false>(
-        transpose_of_faces, within_face_16x16_transpose, operand);
+        transpose_of_faces, within_face_16x16_transpose, operand, num_tiles);
 }
 
 /** @brief Body of llk_unpack_A for an already-resolved route: `unpack_to_dest` true means this operand goes through
