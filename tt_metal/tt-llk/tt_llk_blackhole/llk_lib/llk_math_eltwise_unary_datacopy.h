@@ -207,7 +207,7 @@ inline void _llk_math_eltwise_unary_datacopy_(
             tr::Dst.mark_valid(
                 {.face             = get_dest_index_in_faces(local_tile, i),
                  .width            = clear_fp32 ? tr::DestWidth::Bits32 : tr::DestWidth::Bits16,
-                 .address_modifier = hal::AddressModifier::AddrMod3});
+                 .address_modifier = (src_b_bcast_type == BroadcastType::NONE) ? hal::AddressModifier::AddrMod7 : hal::AddressModifier::AddrMod3});
         }
 
         if constexpr (src_b_bcast_type != BroadcastType::NONE)
@@ -598,6 +598,15 @@ inline void _llk_math_eltwise_unary_datacopy_init_(
                 tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM,
             "Column broadcast datacopy supports only 32x32 tiles");
     }
+
+    if constexpr (type == DataCopyType::A2D && (is_fp32_dest_acc_en || is_int_fpu_en) && src_b_bcast_type == BroadcastType::NONE && !tilize)
+    {
+        if (is_32bit_input(dst_format, dst_format))
+        {
+            return;
+        }
+    }
+
     eltwise_unary_configure_addrmod<type, src_b_bcast_type, is_fp32_dest_acc_en, acc_to_dest, exact_col_bcast>(dst_format);
 
     if constexpr (type == DataCopyType::A2D && src_b_bcast_type == BroadcastType::NONE)
