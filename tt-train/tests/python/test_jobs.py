@@ -1609,6 +1609,55 @@ def test_input_guards_for_hf_dir_multihost_data_strategy_and_builtin_loss(
         kb_job.cleanup()
     assert kb_alive == [False], "trainer must be GC'd before mesh.close() even on KeyboardInterrupt"
 
+    # Reusing TrainingJob via setup() after a train() failure (with the exception retained outside except)
+    # must still clear _failed_exc's frames inside auto-cleanup BEFORE mesh.close().
+    reuse_alive: list[bool] = []
+    reuse_ref: list[weakref.ref] = []
+
+    class _ReuseMesh:
+        def open(self):
+            pass
+
+        def close(self):
+            reuse_alive.append(reuse_ref[-1]() is not None)
+
+    class _ReuseStrategy:
+        name = "reuse_fail_strat"
+        config_key = "reuse_fail_config"
+
+        def read_config(self, y):
+            return SimpleNamespace(strategy=self.name)
+
+        def resume_identity(self, c):
+            return {}
+
+        def prepare(self, c, *, dataset=None):
+            return PreparedRun(strategy=self, config=c, seed=0, mesh=_ReuseMesh())
+
+        def build_trainer(self, p, b, cb):
+            class _FailTrain:
+                def train(self):
+                    pinned_local = self
+                    raise RuntimeError(f"boom {type(pinned_local).__name__}")
+
+            tr = _FailTrain()
+            reuse_ref.append(weakref.ref(tr))
+            return tr
+
+    register_strategy(_ReuseStrategy())
+    reuse_job = TrainingJob()
+    reuse_job.setup({"training_config": {"reuse_fail_config": {}}})
+    retained_err = None
+    try:
+        reuse_job.train()
+    except RuntimeError as err:
+        retained_err = err  # retained outside except so sys.exc_info()[1] is None during reuse setup()
+    assert retained_err is not None
+    reuse_job.setup({"training_config": {"reuse_fail_config": {}}})
+    assert reuse_alive == [False], "setup() auto-cleanup must clear prior _failed_exc frames before mesh.close()"
+    reuse_job.cleanup()
+    assert retained_err is not None
+
     # JobCallback mutating job.callbacks inside an error hook does not skip remaining callbacks.
     fired: list[str] = []
 

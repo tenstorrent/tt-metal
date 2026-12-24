@@ -105,10 +105,10 @@ class TrainingJob:
     def setup(self, config: Any) -> None:
         """Check *config*, then open the device and build the run. A config is a YAML mapping or an already-parsed
         strategy settings object. Any failure goes to ``on_setup_error`` and is re-raised."""
-        self._failed_exc = None
         try:
             if self.config is not None:
                 self.cleanup()
+            self._failed_exc = None
             load_plugins()
             if isinstance(config, Mapping):
                 config = read_config(config)
