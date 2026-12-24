@@ -621,7 +621,8 @@ def rows_body_scan(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     )
     _release(projected)
     # the gated tile and the prefix states carry their placements from the launch (the program meta's outputs)
-    output = gdn._out_proj_tile(gated, full_hidden)  # consumes the gated tile
+    # the fused row reduce on the R live rows (bitwise the stock reduce-scatter; rows R..31 come back as exact zeros)
+    output = gdn._out_proj_tile(gated, full_hidden, live_rows=rows_state.constants.rows)  # consumes the gated tile
     _release(full_hidden)
     return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), None
 
@@ -730,7 +731,8 @@ def rows_body_scan_lanes(gdn, full_hidden, rows_state, state):
         rows=buffers.rows,
     )
     _release(projected)
-    output = gdn._out_proj_tile(gated, full_hidden)  # consumes the gated tile
+    # the fused row reduce on the B * R live rows (a count the row reduce does not admit takes the stock reduce-scatter)
+    output = gdn._out_proj_tile(gated, full_hidden, live_rows=buffers.lanes * buffers.rows)  # consumes the gated tile
     _release(full_hidden)
     return output, None
 
