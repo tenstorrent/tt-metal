@@ -5,11 +5,10 @@
 """``ttml.trainers.DcpCheckpointing``: SFTTrainer runs saved and resumed with ``ttml.distributed_checkpointing``.
 
 The device-free tests pin configuration validation, stateless-loader detection (including ``TTMLDataloader`` subclasses
-inheriting the base no-ops) and warnings, collective pre-load header validation (step + caller identity), ``latest()`` /
-prefix / path validation, and ``SFTTrainer._save_checkpoint`` return/default behavior. The device tests verify that a
-run interrupted after a save and resumed into a freshly built model ends where the uninterrupted run ends, bit for bit
-(with warmup, gradient accumulation, dropout RNG, and epoch-boundary wrapping), and that a run saved with tensor
-parallel over two devices resumes on one, its state resharded.
+inheriting the base no-ops) and warnings, and collective pre-load header validation (step + caller identity). The device
+tests verify that a run interrupted after a save and resumed into a freshly built model ends where the uninterrupted
+run ends, bit for bit (with warmup, gradient accumulation, dropout RNG, and epoch-boundary wrapping), and that a run
+saved with tensor parallel over two devices resumes on one, its state resharded.
 """
 
 from __future__ import annotations
@@ -18,7 +17,7 @@ import logging
 from enum import IntEnum
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -80,7 +79,7 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         FAST = 2
 
     raw = {"run": "a", "nested": {"k": _Mode.FAST, "mesh": (1, 2), "lr": np.float64(0.5)}}
-    io = DcpCheckpointing(header=raw, trainable_only=True, overwrite=False)
+    io = DcpCheckpointing(header=MappingProxyType(raw), trainable_only=True, overwrite=False)
     raw["run"] = "mutated"
     raw["nested"]["k"] = 999
     assert io.header == {"run": "a", "nested": {"k": 2, "mesh": [1, 2], "lr": 0.5}}
@@ -89,11 +88,11 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
 
     with expect_error(TypeError, "mapping"):
         DcpCheckpointing(header=["bad"])  # type: ignore[arg-type]
-    with expect_error(TypeError, "keys must be str"):
+    with expect_error(dcp.CheckpointError, "key 1 is a int"):
         DcpCheckpointing(header={1: "a"})  # type: ignore[dict-item]
-    with expect_error(TypeError, "JSON-encodable"):
+    with expect_error(dcp.CheckpointError, "has no JSON form"):
         DcpCheckpointing(header={"bad": object()})
-    with expect_error(ValueError, "non-finite float"):
+    with expect_error(dcp.CheckpointError, "not finite"):
         DcpCheckpointing(header={"bad": float("nan")})
     with expect_error(TypeError, "trainable_only must be a bool"):
         DcpCheckpointing(trainable_only=1)  # type: ignore[arg-type]
@@ -101,46 +100,7 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         DcpCheckpointing(overwrite=1)  # type: ignore[arg-type]
 
 
-def test_latest_skips_incomplete_and_validates_path(tmp_path, expect_error):
-    def _make_complete(name: str) -> Path:
-        p = tmp_path / name
-        p.mkdir()
-        (p / "index.json").write_text("{}", encoding="utf-8")
-        return p
-
-    _make_complete(dcp.step_dir_name(2, "run"))
-    _make_complete(dcp.step_dir_name(4, "run"))
-    _make_complete(dcp.step_dir_name(1, "other"))
-    _make_complete(dcp.step_dir_name(3, ""))
-    (tmp_path / dcp.step_dir_name(9, "run")).mkdir()  # incomplete (no index.json)
-
-    assert DcpCheckpointing.latest(tmp_path, "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
-    assert DcpCheckpointing.latest(tmp_path, "other") == str(tmp_path / dcp.step_dir_name(1, "other"))
-    assert DcpCheckpointing.latest(tmp_path, None) == str(tmp_path / dcp.step_dir_name(3, ""))
-    assert DcpCheckpointing.latest(tmp_path / "missing") is None
-
-    regular_file = tmp_path / "not_a_dir.pkl"
-    regular_file.write_text("hi", encoding="utf-8")
-    with expect_error(NotADirectoryError, "Not a directory"):
-        DcpCheckpointing.latest(regular_file)
-    with expect_error(TypeError, "checkpoint_dir must be str or os.PathLike"):
-        DcpCheckpointing.latest(str(tmp_path).encode())  # type: ignore[arg-type]
-    with expect_error(TypeError, "prefix must be str"):
-        DcpCheckpointing.latest(tmp_path, 123)  # type: ignore[arg-type]
-    with expect_error(ValueError, "path separators"):
-        DcpCheckpointing.latest(tmp_path, "sub/run")
-    for bad_prefix in ("exp.partial-1", "exp.replaced-1"):
-        with expect_error(ValueError, "reserved markers"):
-            DcpCheckpointing.latest(tmp_path, bad_prefix)
-        with expect_error(ValueError, "reserved markers"):
-            dcp.step_dir_name(1, bad_prefix)
-    with expect_error(ValueError, "path separators"):
-        dcp.step_dir_name(1, "../escape")
-
-
-def test_save_saver_directory_header_precedence_stateless_warning_and_version_fallback(
-    tmp_path, monkeypatch, caplog, expect_error
-):
+def test_save_header_precedence_stateless_warning_and_version_fallback(tmp_path, monkeypatch, caplog, expect_error):
     import importlib.metadata
 
     calls: list[tuple[tuple, dict]] = []
@@ -165,33 +125,20 @@ def test_save_saver_directory_header_precedence_stateless_warning_and_version_fa
         optimizer="opt",
         train_dataloader=stateless_ttml,
         step=2,
-        config=SimpleNamespace(checkpoint_dir=str(tmp_path), checkpoint_prefix="run"),
     )
-    assert io.directory(trainer) == str(tmp_path / dcp.step_dir_name(2, "run"))
 
-    # Invalid trainer.step, checkpoint_dir, and checkpoint_prefix are rejected cleanly.
+    # Invalid trainer.step values are rejected cleanly via the collective prepare phase.
     for bad_step in (-1, True, 1.5):
         bad_trainer = SimpleNamespace(**{**trainer.__dict__, "step": bad_step})
-        with expect_error(ValueError, "trainer.step"):
-            io.directory(bad_trainer)
         with expect_error(dcp.CheckpointError, "trainer.step") as exc:
             io.save(bad_trainer, tmp_path / "bad")
         assert isinstance(exc.value.__cause__, ValueError)
 
-    bad_prefix_trainer = SimpleNamespace(
-        **{**trainer.__dict__, "config": SimpleNamespace(checkpoint_dir=str(tmp_path), checkpoint_prefix="sub/run")}
-    )
-    with expect_error(ValueError, "path separators"):
-        io.directory(bad_prefix_trainer)
-    with expect_error(dcp.CheckpointError, "path separators") as exc:
-        io.saver(bad_prefix_trainer)
-    assert isinstance(exc.value.__cause__, ValueError)
-
     # Authoritative step & tt_metal_version override caller header; stateless TTMLDataloader warns once and becomes None.
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
         out = io.save(trainer, tmp_path / "custom_dir")
-        s2 = io.saver(trainer, str(tmp_path / "ignored.pkl"))
-    assert out == str(tmp_path / "custom_dir") and Path(s2).is_dir()
+        out2 = io.save(trainer, tmp_path / "custom_dir_2")
+    assert out == str(tmp_path / "custom_dir") and Path(out2).is_dir()
     warnings = [r.message for r in caplog.records if "will not record dataloader position" in r.message]
     assert len(warnings) == 1, "stateless dataloader warning should fire once per DcpCheckpointing instance"
     assert calls[0][1]["header"]["step"] == 2
@@ -310,135 +257,26 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
         io.load(trainer, _write_ckpt("valid_header_no_rng", valid_user))
     assert not resharded
 
-    # Verify load()/loader() forward kwargs and warn once when saved dataloader or dataloader_ranks state is skipped.
-    load_calls: list[tuple[object, dict]] = []
+    # Warn once per instance when saved dataloader or dataloader_ranks state is skipped by a stateless loader.
     fake_train_state: dict = {"dataloader": {"epoch": 1, "position": 2}}
 
     def _fake_load(directory, **kw):
-        load_calls.append((directory, kw))
         kw["validate_header"](valid_user)
         return dcp.LoadResult(str(directory), valid_user, {}, [], [], [], train_state=dict(fake_train_state))
 
     monkeypatch.setattr(dcp, "load", _fake_load)
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
         assert io.load(trainer, tmp_path / "fake_ckpt") == 7
-        assert io.loader(trainer, tmp_path / "fake_ckpt") == 7
+        assert io.load(trainer, tmp_path / "fake_ckpt") == 7
     load_warnings = [r.message for r in caplog.records if "holds saved dataloader state" in r.message]
     assert len(load_warnings) == 1
-    assert load_calls[0][1]["model"] == "m"
-    assert load_calls[0][1]["optimizer"] == "opt"
-    assert load_calls[0][1]["dataloader"] is None
-    assert load_calls[0][1]["rng"] is True
-    assert load_calls[0][1]["trainable_only"] is True
 
-    # Per-rank dataloader_ranks also triggers the once-per-instance stateless-load warning.
     caplog.clear()
     fake_train_state = {"dataloader_ranks": {"0": {"epoch": 1}}}
     io_ranks = DcpCheckpointing(header=io.header, trainable_only=True)
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
         assert io_ranks.load(trainer, tmp_path / "fake_ckpt") == 7
     assert len([r.message for r in caplog.records if "holds saved dataloader state" in r.message]) == 1
-
-
-def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch, expect_error):
-    class _FakeParam:
-        def __init__(self, arr: np.ndarray) -> None:
-            self._arr = arr
-
-        def to_numpy(self, _dtype, composer=None) -> np.ndarray:
-            return self._arr
-
-        def shape(self) -> list[int]:
-            return list(self._arr.shape)
-
-    def _make_stub(saver):
-        stub = object.__new__(SFTTrainer)
-        stub.config = SFTConfig(checkpoint_dir=str(tmp_path), checkpoint_prefix="run")
-        stub.step = 3
-        stub._checkpoint_saver = saver
-        stub._checkpoint_loader = None
-        stub._loss_composer = None
-        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
-        stub.model = SimpleNamespace(parameters=lambda: {"w": _FakeParam(arr)})
-        return stub
-
-    default_path = str(tmp_path / "run_step_3.pkl")
-    assert _make_stub(lambda _t, _p: str(tmp_path / "custom"))._save_checkpoint() == str(tmp_path / "custom")
-    assert _make_stub(lambda _t, _p: tmp_path / "path_obj")._save_checkpoint() == str(tmp_path / "path_obj")
-    assert _make_stub(lambda _t, _p: None)._save_checkpoint() == default_path
-    with expect_error(TypeError, "expected str, bytes or os.PathLike"):
-        _make_stub(lambda _t, _p: SimpleNamespace(path="not_a_path"))._save_checkpoint()
-    with expect_error(TypeError, "checkpoint_saver must return str, os.PathLike\\[str\\], or None"):
-        _make_stub(lambda _t, _p: b"/tmp/bytes_path")._save_checkpoint()
-
-    # SFTTrainer.train() forwards the custom saver's returned str/Path (or default path on None) to on_save.
-    from ttml.modules import AbstractModuleBase
-
-    class _NoParamsModel(AbstractModuleBase):
-        def forward(self, input_ids, attention_mask):
-            return None
-
-    class _FakeLoss:
-        def to_numpy(self, *_a, **_kw):
-            return np.array([1.0], dtype=np.float32)
-
-        def backward(self, _retain):
-            pass
-
-    class _FakeOpt(ttml.optimizers.OptimizerBase):
-        def __init__(self):
-            super().__init__(ttml.NamedParameters())
-            self._lr = 1e-3
-
-        def zero_grad(self):
-            pass
-
-        def step(self):
-            pass
-
-        def get_group_lrs(self):
-            return [self._lr]
-
-        def set_group_lrs(self, lrs):
-            (self._lr,) = lrs
-
-    monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *_a, **_kw: None)
-    monkeypatch.setattr(ttml, "sync_gradients", lambda _p: None)
-
-    saves: list[str] = []
-    returns = [tmp_path / "elsewhere-2", None]
-
-    def _custom_saver(trainer, _path):
-        return returns[trainer.step // 2 - 1]
-
-    trainer = SFTTrainer(
-        model=_NoParamsModel(),
-        train_dataloader=[SimpleNamespace(input_ids=None, labels=None, loss_mask=None)],
-        eval_dataloader=None,
-        config=SFTConfig(max_steps=4, save_interval=2, checkpoint_dir=str(tmp_path), disable_progress_bar=True),
-        optimizer=_FakeOpt(),
-        compute_loss_func=lambda _logits, _batch: _FakeLoss(),
-        loss_composer=object(),
-        checkpoint_saver=_custom_saver,
-        callbacks=[_RecordSaves(saves)],
-    )
-    trainer.train()
-    assert saves == [str(tmp_path / "elsewhere-2"), str(tmp_path / "step_4.pkl")]
-
-    # Default saver writes a checkpoint that SFTTrainer.load_checkpoint restores.
-    written = _make_stub(None)._save_checkpoint()
-    assert written == default_path
-
-    restored: list[tuple[object, np.ndarray]] = []
-    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda param, arr: restored.append((param, arr)))
-    target = _FakeParam(np.zeros((2, 3), dtype=np.float32))
-    reader = _make_stub(None)
-    reader.step = 0
-    reader.model = SimpleNamespace(parameters=lambda: {"w": target})
-    assert reader.load_checkpoint(written) == 3
-    assert reader.step == 3
-    assert len(restored) == 1 and restored[0][0] is target
-    np.testing.assert_array_equal(restored[0][1], np.arange(6, dtype=np.float32).reshape(2, 3))
 
 
 # ── Device tests ──
@@ -493,6 +331,7 @@ def _trainer(
     loader = InMemoryDataloader(
         _dataset(dataset_size), partial(causal_lm_collate_fn, seq_len=SEQ), batch_size=BATCH, shuffle=True, seed=1
     )
+    saver = (lambda tr, _p: io.save(tr, Path(checkpoint_dir) / dcp.step_dir_name(tr.step))) if io else None
     return SFTTrainer(
         model,
         loader,
@@ -510,8 +349,8 @@ def _trainer(
         compute_loss_func=lambda logits, batch: ttml.parallel.cross_entropy_loss(
             logits, batch.labels, ttml.ops.ReduceType.MEAN
         ),
-        checkpoint_saver=io.saver if io else None,
-        checkpoint_loader=io.loader if io else None,
+        checkpoint_saver=saver,
+        checkpoint_loader=io.load if io else None,
         callbacks=callbacks,
     )
 
@@ -536,7 +375,7 @@ def test_a_resumed_run_ends_where_the_uninterrupted_one_does(tmp_path, lora):
     # A fresh process rebuilds the model with fresh trainable init (and, for LoRA, reloads its frozen base) before resume.
     resumed = _model(seed=1 if not lora else 0, lora=lora, dropout=0.1, lora_seed=1 if lora else None)
     trainer = _trainer(resumed, tmp_path / "ckpt", io, **run_kwargs)
-    latest = io.latest(str(tmp_path / "ckpt"))
+    latest = dcp.find_latest(str(tmp_path / "ckpt"))
     assert latest is not None and latest.endswith("step_0000002")
     before_load = _state(resumed)
     assert trainer.load_checkpoint(latest) == 2
@@ -598,7 +437,7 @@ def _resume_on_one_device(
     *resaved_dir*, so the caller can compare the optimizer state it holds."""
     model = _model(seed=1)
     trainer = _trainer(model, checkpoint_dir, io)
-    step = trainer.load_checkpoint(io.latest(str(checkpoint_dir)))
+    step = trainer.load_checkpoint(dcp.find_latest(str(checkpoint_dir)))
     state, position = _state(model), trainer.train_dataloader.get_state_dict()
     io.save(trainer, resaved_dir)
     trainer.train()

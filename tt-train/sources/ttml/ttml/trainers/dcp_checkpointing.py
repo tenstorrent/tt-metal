@@ -4,44 +4,32 @@
 
 """Resumable ``SFTTrainer`` checkpoints with ``ttml.distributed_checkpointing``.
 
-``DcpCheckpointing`` is a ``checkpoint_saver`` / ``checkpoint_loader`` pair. Each save is a dcp step directory
-(``<checkpoint_dir>/<prefix>_step_<N>``) holding the model, the optimizer state, the dataloader's position (when the
-dataloader implements stateful ``get_state_dict`` / ``set_state_dict``) and every random generator, so a run resumes
-where it stopped, on the mesh it was saved on or another one (see the ``ttml.distributed_checkpointing`` docstring for
-the few layouts that reshard only between equal sizes). The header records the managed ``step`` and
-``tt_metal_version`` keys alongside whatever caller fields are in ``header`` (the run's config, the model's), and
-``load`` checks that every caller key in ``header`` (excluding ``step`` and ``tt_metal_version``) matches the
-checkpoint's stored header before mutating state.
-
-    io = DcpCheckpointing(header={"model_config": ...}, trainable_only=True)
-    trainer = SFTTrainer(..., checkpoint_saver=io.saver, checkpoint_loader=io.loader)
-    if (latest := io.latest(config.checkpoint_dir, config.checkpoint_prefix)) is not None:
-        trainer.load_checkpoint(latest)
+``DcpCheckpointing`` saves and restores an ``SFTTrainer`` run into a given directory: the model, the optimizer state,
+the dataloader's position (when the dataloader implements stateful ``get_state_dict`` / ``set_state_dict``) and every
+random generator, so a run resumes where it stopped, on the mesh it was saved on or another one (see the
+``ttml.distributed_checkpointing`` docstring for the few layouts that reshard only between equal sizes). The header
+records the managed ``step`` and ``tt_metal_version`` keys alongside whatever caller fields are in ``header`` (the
+run's config, the model's), and ``load`` checks that every caller key in ``header`` (excluding ``step`` and
+``tt_metal_version``) matches the checkpoint's stored header before mutating state.
 
 With ``trainable_only`` a run saves only the parameters that take a gradient, with their optimizer state: a LoRA run
 writes its adapters, not the frozen base it loads from elsewhere at every start.
-
-``saver`` and ``loader`` are ``save`` and ``load`` on the step directory. A caller that lays its checkpoints out
-another way (for example storing DCP state in a subdirectory next to exported adapter or model files) calls ``save``
-and ``load`` directly with its own directory.
 """
 
 from __future__ import annotations
 
 import logging
-import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import tt_metal_version, validate_int_arg
+from ttml.common.utils import resolve_str_path, tt_metal_version, validate_int_arg
 from ttml.datasets import TTMLDataloader
-from ttml.distributed_checkpointing import _coordinator, _index
+from ttml.distributed_checkpointing import _coordinator
 
 logger = logging.getLogger(__name__)
-_AUTO_DIR = object()
 
 
 def _stateful(loader: Any) -> Any:
@@ -56,35 +44,6 @@ def _stateful(loader: Any) -> Any:
     ):
         return None
     return loader
-
-
-def _resolve_str_path(value: Any, name: str) -> str:
-    resolved = os.fspath(value)
-    if not isinstance(resolved, str):
-        raise TypeError(f"{name} must be str or os.PathLike[str], got {type(resolved).__name__}")
-    return resolved
-
-
-def _normalize_json(value: Any, where: str) -> Any:
-    """Deep-copy and validate *value* as strict JSON (converting tuples to lists, rejecting NaN/Inf and non-str keys)."""
-    if value is None or isinstance(value, (bool, str)):
-        return value
-    if isinstance(value, int):
-        return int(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"{where} contains non-finite float {value!r}")
-        return float(value)
-    if isinstance(value, (list, tuple)):
-        return [_normalize_json(item, f"{where}[{i}]") for i, item in enumerate(value)]
-    if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise TypeError(f"{where} keys must be str, got {type(k).__name__}")
-            out[k] = _normalize_json(v, f"{where}.{k}")
-        return out
-    raise TypeError(f"{where} must be JSON-encodable, got {type(value).__name__}")
 
 
 def _json_equal(a: Any, b: Any) -> bool:
@@ -130,7 +89,7 @@ def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], dire
 
 @dataclass
 class DcpCheckpointing:
-    """Save and resume ``SFTTrainer`` runs with dcp. Pass ``saver`` and ``loader`` to the trainer.
+    """Save and resume ``SFTTrainer`` runs into a checkpoint directory with dcp.
 
     Attributes:
         header: JSON-encodable fields every checkpoint's header carries (alongside the managed ``step`` and
@@ -138,8 +97,9 @@ class DcpCheckpointing:
             restoring state. ``step`` and ``tt_metal_version`` are always overwritten by ``save`` and excluded from
             equality matching in ``load``.
         trainable_only: Save and load only the parameters that require a gradient (dcp's ``trainable_only``).
-        overwrite: When ``True`` (default), ``save`` atomically replaces any existing directory at its target path
-            (matching ``SFTTrainer``'s default saver). Pass ``False`` to refuse overwriting an existing directory.
+        overwrite: When ``True`` (default), ``save`` atomically replaces an existing complete checkpoint (or empty
+            directory) at its target path while refusing non-empty non-checkpoint directories, files, and symlinks.
+            Pass ``False`` to refuse overwriting any existing destination.
     """
 
     header: dict[str, Any] = field(default_factory=dict)
@@ -151,29 +111,21 @@ class DcpCheckpointing:
     def __post_init__(self) -> None:
         if not isinstance(self.header, Mapping):
             raise TypeError(f"header must be a mapping, got {type(self.header).__name__}")
-        self.header = _normalize_json(self.header, "header")
+        self.header = dcp.check_json("header", self.header)
         if not isinstance(self.trainable_only, bool):
             raise TypeError(f"trainable_only must be a bool, got {type(self.trainable_only).__name__}")
         if not isinstance(self.overwrite, bool):
             raise TypeError(f"overwrite must be a bool, got {type(self.overwrite).__name__}")
 
-    def directory(self, trainer: Any) -> str:
-        """Where the trainer's checkpoint of its current step goes."""
+    def _prepare_save(self, trainer: Any, directory: str | os.PathLike[str]) -> tuple[str, Any, dict[str, Any]]:
         step = _validate_step(trainer.step, what="trainer.step")
-        ckpt_dir = _resolve_str_path(trainer.config.checkpoint_dir, "checkpoint_dir")
-        prefix = trainer.config.checkpoint_prefix
-        if prefix is not None:
-            _index.validate_prefix(prefix)
-        return os.path.join(ckpt_dir, dcp.step_dir_name(step, prefix or ""))
-
-    def _prepare_save(self, trainer: Any, directory: Any) -> tuple[str, Any, dict[str, Any]]:
-        step = _validate_step(trainer.step, what="trainer.step")
-        target = self.directory(trainer) if directory is _AUTO_DIR else _resolve_str_path(directory, "directory")
+        target = resolve_str_path(directory, "directory")
         loader = _stateful(trainer.train_dataloader)
         header = {**self.header, "step": step, "tt_metal_version": tt_metal_version()}
         return target, loader, header
 
-    def _save_impl(self, trainer: Any, directory: Any) -> str:
+    def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:
+        """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
         target, loader, header = _coordinator.current_group().phase(
             "preparing the checkpoint", lambda: self._prepare_save(trainer, directory)
         )
@@ -194,10 +146,6 @@ class DcpCheckpointing:
                 type(trainer.train_dataloader).__name__,
             )
         return target
-
-    def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:
-        """Save the trainer's state at its current step into the checkpoint *directory*; returns it."""
-        return self._save_impl(trainer, directory)
 
     def load(self, trainer: Any, directory: str | os.PathLike[str]) -> int:
         """Restore the trainer's state from the checkpoint *directory*; returns its step."""
@@ -225,21 +173,3 @@ class DcpCheckpointing:
                 type(trainer.train_dataloader).__name__,
             )
         return _parse_header_step(result.header, result.path)
-
-    def saver(self, trainer: Any, path: str | None = None) -> str:
-        """The trainer's ``checkpoint_saver``: ``save`` into the step's directory under its ``checkpoint_dir``;
-        returns the directory. *path* (the file name the trainer proposes) is ignored: a dcp checkpoint is a
-        directory named by the step."""
-        return self._save_impl(trainer, _AUTO_DIR)
-
-    def loader(self, trainer: Any, path: str | os.PathLike[str]) -> int:
-        """The trainer's ``checkpoint_loader``: ``load`` from the checkpoint directory *path*; returns its step."""
-        return self.load(trainer, path)
-
-    @staticmethod
-    def latest(checkpoint_dir: str | os.PathLike[str], prefix: str | None = "") -> str | None:
-        """The newest complete checkpoint of a run in *checkpoint_dir*, or None; a save cut short is skipped."""
-        resolved = _resolve_str_path(checkpoint_dir, "checkpoint_dir")
-        if prefix is not None:
-            _index.validate_prefix(prefix)
-        return dcp.find_latest(resolved, prefix or "")

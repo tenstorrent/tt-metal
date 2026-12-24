@@ -282,6 +282,18 @@ def test_naming(expect_error):
     assert data_file_name(3, 1, (0,)) == "data/w003_m1_d0.safetensors"
     with expect_error(ValueError, "step must not be negative"):
         step_dir_name(-1)  # "step_-000001" would never parse back, so find_latest would not find it
+    with expect_error(TypeError, "prefix must be str"):
+        step_dir_name(1, 123)  # type: ignore[arg-type]
+    for bad_prefix, expected in (
+        ("sub/run", "path separators"),
+        ("../escape", "path separators"),
+        ("exp.partial-1", "reserved markers"),
+        ("exp.replaced-1", "reserved markers"),
+        ("foo\nbar", "control characters"),
+        ("foo\x00bar", "control characters"),
+    ):
+        with expect_error(ValueError, expected):
+            step_dir_name(1, bad_prefix)
 
 
 @pytest.mark.filterwarnings("ignore:.*left by saves that did not finish", "ignore:.*is the only copy of")
@@ -596,7 +608,14 @@ def test_overwrite_warns_if_old_checkpoint_stays(tmp_path, monkeypatch):
 
 def test_check_json(expect_error):
     """check_json returns plain JSON types and names the first value that would not read back as written."""
-    assert check_json("header", {"step": 3, "lr": 1e-3, "shape": (1, 2), "tags": ["a"], "none": None}) == {
+    from types import MappingProxyType
+
+    import ttml.distributed_checkpointing as dcp
+
+    assert dcp.check_json is check_json
+    assert check_json(
+        "header", MappingProxyType({"step": 3, "lr": np.float64(1e-3), "shape": (1, 2), "tags": ["a"], "none": None})
+    ) == {
         "step": 3,
         "lr": 1e-3,
         "shape": [1, 2],
@@ -609,3 +628,42 @@ def test_check_json(expect_error):
         check_json("scheduler", {"eta_min": float("inf")})
     with expect_error(CheckpointError, r"header at /steps\[1\]: a int64 has no JSON form"):
         check_json("header", {"steps": [1, np.int64(2)]})
+
+
+def test_overwrite_replaces_only_complete_checkpoints_or_empty_dirs(tmp_path, expect_error):
+    """``overwrite=True`` replaces a complete checkpoint or an empty directory, but refuses non-empty non-checkpoint
+    directories, regular files, live symlinks, and dangling symlinks without disturbing them."""
+    # Empty directory may be overwritten.
+    empty = tmp_path / "empty_target"
+    empty.mkdir()
+    s1 = begin_staging(str(empty), nonce=11)
+    write_index(s1, _index())
+    finalize_staging(s1, str(empty), overwrite=True)
+    assert is_complete(str(empty))
+
+    # Non-empty directory without index.json (e.g., logs or exported adapters) is refused and untouched.
+    non_ckpt = tmp_path / "run_logs"
+    non_ckpt.mkdir()
+    sentinel = non_ckpt / "train.log"
+    sentinel.write_text("keep me", encoding="utf-8")
+    s2 = begin_staging(str(non_ckpt), nonce=12)
+    write_index(s2, _index())
+    with expect_error(CheckpointError, "non-empty directory that is not a complete checkpoint"):
+        finalize_staging(s2, str(non_ckpt), overwrite=True)
+    assert sentinel.read_text(encoding="utf-8") == "keep me"
+
+    # Regular file, live symlink to a complete checkpoint, and dangling symlink are all refused.
+    reg = tmp_path / "regular_file"
+    reg.write_text("data", encoding="utf-8")
+    live_link = tmp_path / "live_link"
+    os.symlink(str(empty), str(live_link))
+    dangling_link = tmp_path / "dangling_link"
+    os.symlink(str(tmp_path / "missing_target"), str(dangling_link))
+
+    for i, target in enumerate((reg, live_link, dangling_link), start=13):
+        st = begin_staging(str(target), nonce=i)
+        write_index(st, _index())
+        with expect_error(CheckpointError, "refusing to overwrite a file or symlink"):
+            finalize_staging(st, str(target), overwrite=True)
+        assert os.path.lexists(str(target))
+    assert reg.read_text(encoding="utf-8") == "data" and is_complete(str(empty))
