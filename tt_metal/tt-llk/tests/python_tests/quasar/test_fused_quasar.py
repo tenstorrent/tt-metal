@@ -36,13 +36,17 @@ OPS_WITHOUT_OP_TYPE = {
     MathOperation.SumIntCol,
     MathOperation.SumIntRow,
     MathOperation.TiledProd,
-    MathOperation.UnaryPowerIterative,
 }
 
 
 def _has_op_types(config) -> bool:
+    # Identity has a float op type only: on an integer Dest the build stops at an LLK_ASSERT.
     return not any(
         node.sfpu.operation in OPS_WITHOUT_OP_TYPE
+        or (
+            node.sfpu.operation == MathOperation.Identity
+            and node.dest_format.is_integer()
+        )
         for operation in config.pipeline
         for _, node in operation._get_sfpu_nodes()
     )
