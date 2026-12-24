@@ -45,14 +45,16 @@ void bind_moe_tail(nb::module_& python_module) {
                 zero. The latent engine computes every row.
             split: the call's piece of the chunk (MoEBlockConfig.chunk_splits), as moe_head's; with a span only.
 
+            owner_output: return local owner rows on the single-block, single-chunk 8x4 Flash geometry.
+
         Returns:
-            [1, 1, S/SP, H/TP] bfloat16 TILE, DRAM interleaved.
+            [1, 1, 160, 5120] for owner_output, otherwise [1, 1, S/SP, H/TP] bfloat16 TILE, DRAM interleaved.
 
         The program is cached by structure (resources.plan_key, shapes, fidelity): a repeated call patches only the
         tensors' addresses. Persistent counters only count up or are re-armed by their waiters, so traced replays
         need no reset.
         )doc",
-        &moe_tail,
+        &moe_tail_with_output_layout,
         nb::arg("y_own"),
         nb::arg("shared_expert"),
         nb::kw_only(),
@@ -64,7 +66,8 @@ void bind_moe_tail(nb::module_& python_module) {
         nb::arg("actual_start") = nb::none(),
         nb::arg("actual_end") = nb::none(),
         nb::arg("metadata") = nb::none(),
-        nb::arg("split") = 0);
+        nb::arg("split") = 0,
+        nb::arg("owner_output") = false);
 
     python_module.def(
         "plan_moe_tail",
