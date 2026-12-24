@@ -4,6 +4,7 @@
 """Manifest for an immutable, packed Flash tensor."""
 
 import json
+import time
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
@@ -48,11 +49,18 @@ class PackedArtifact:
 
     def publish(self, generation=None) -> None:
         tmp = self.manifest.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                self._record(generation if generation is not None else file_generation(self.path)), sort_keys=True
-            )
-        )
+        generation = file_generation(self.path) if generation is None else generation
+        tmp.write_text(json.dumps(self._record(generation), sort_keys=True))
+        # A same-length overwrite within the publication tick can share the packed file's
+        # ctime. For local final artifacts, observe a later tick before making the O(1)
+        # manifest visible. Cross-filesystem adopted files must stay immutable.
+        if self.prefix_sha256 is None and tmp.stat().st_dev == generation[0]:
+            deadline = time.monotonic() + 3
+            while tmp.stat().st_ctime_ns <= generation[2]:
+                if time.monotonic() >= deadline:
+                    raise ValueError(f"Could not establish a later filesystem timestamp for {self.path}")
+                time.sleep(0.001)
+                tmp.touch()
         tmp.replace(self.manifest)
 
     def check_recovery(self, old: dict) -> None:

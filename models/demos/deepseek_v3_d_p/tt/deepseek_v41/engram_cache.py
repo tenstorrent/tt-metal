@@ -188,8 +188,8 @@ def _resume(progress: PackedArtifact, verify_legacy_prefix):
         prefix.verify()
     else:
         prefix.check_recovery(saved)
-        if legacy:
-            verify_legacy_prefix(path, rows * width)
+    if legacy:
+        verify_legacy_prefix(path, rows * width)
     return rows, size, digest
 
 

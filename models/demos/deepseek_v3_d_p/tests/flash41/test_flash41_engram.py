@@ -257,9 +257,10 @@ def test_engram_lookup_is_deterministic(mesh_device):
     assert error is None, error
 
 
-# 2026-12-24, 8x4 Blackhole Galaxy at 1.35 GHz: median of five max-chip dispatches.
+# 2026-12-24, 8x4 Blackhole Galaxy. Max-chip latency per dispatch, then median.
+# Upload measures five isolated dispatches; lookup measures 15 back-to-back tile lookups.
 UPLOAD_MEDIAN_NS = 1_687_280
-LOOKUP_MEDIAN_NS = 374_398
+LOOKUP_MEDIAN_NS = 255_087
 TIMING_MARGIN_FRACTION = 0.05
 # Blackhole: ttnn/core/operation.cpp (512 decimal GB/s), tech_reports/CCLs/CCL_bandwidth.md
 # (Blackhole Galaxy links run at 25 GB/s per direction). This XY torus uses two links per neighbor.
@@ -267,16 +268,27 @@ DRAM_BYTES_PER_NS = 512
 LINK_BYTES_PER_NS = 25
 
 
-def _dispatch_median(mesh, run, kernel):
+def _dispatch_median(mesh, run, kernel, *, batch_size=1, batches=1):
     run()
     ttnn.synchronize_device(mesh)
 
+    def run_batch():
+        for _ in range(batch_size):
+            run()
+
     samples = []
-    for _ in range(5):
-        _, records = profile_realtime_program(mesh, run, collect_all=True)
-        matched = [record for record in records if any(kernel in name for name in record["kernel_sources"])]
-        assert len({r["chip_id"] for r in matched}) == mesh.get_num_devices(), (kernel, records)
-        samples.append(max(record["duration_ns"] for record in matched))
+    for _ in range(batches):
+        _, records = profile_realtime_program(mesh, run_batch, collect_all=True)
+        per_dispatch = {}
+        for record in records:
+            if any(kernel in name for name in record["kernel_sources"]):
+                chips = per_dispatch.setdefault(record["runtime_id"], {})
+                assert record["chip_id"] not in chips
+                chips[record["chip_id"]] = record["duration_ns"]
+        assert len(per_dispatch) == batch_size, (kernel, list(per_dispatch))
+        for chips in per_dispatch.values():
+            assert len(chips) == mesh.get_num_devices(), (kernel, chips)
+            samples.append(max(chips.values()))
     logger.info("{} max-chip dispatch times (ns): {}", kernel, samples)
     return statistics.median(samples)
 
@@ -301,7 +313,7 @@ def test_engram_upload_performance(mesh_device):
     def run():
         return ttnn.experimental.deepseek_prefill.upload_engram_table(source, dest, 0)
 
-    actual = _dispatch_median(mesh_device, run, "engram_lookup/device/kernels/dataflow/upload.cpp")
+    actual = _dispatch_median(mesh_device, run, "engram_lookup/device/kernels/dataflow/upload.cpp", batches=5)
     dram_bytes = 2 * pages * PAGE_WORDS * 4  # one DRAM read and write per chip, zero Ethernet traffic
     floor_ns = dram_bytes / DRAM_BYTES_PER_NS
     logger.info("Upload {} B/chip, DRAM floor {:.0f} ns, {:.1%} of peak", dram_bytes, floor_ns, floor_ns / actual)
@@ -344,7 +356,7 @@ def test_engram_lookup_performance(mesh_device):
     require_realtime_profiler("Engram lookup")
     lookup, hasher, _ = _lookup(mesh_device)
     prompts = _update(mesh_device, lookup, 1, 160)
-    actual = _dispatch_median(mesh_device, lookup, "engram_lookup/device/kernels/dataflow/plan.cpp")
+    actual = _dispatch_median(mesh_device, lookup, "engram_lookup/device/kernels/dataflow/plan.cpp", batch_size=15)
     dram, local, wire, byte_hops, fabric_ns = _lookup_traffic(prompts, hasher)
     dram_ns = dram / DRAM_BYTES_PER_NS
     # Ledger covers the staged payload and exchange. Perfect overlap excludes hash/pack core time,

@@ -211,6 +211,8 @@ def test_engram_retry_publication(tmp_path, monkeypatch, engram_checkpoint, expe
         monkeypatch.setattr(tables, "pack_into", unexpected_pack)
         assert tables.prepare(ck, tmp_path, 1) == artifact.verify()
         assert path.read_bytes() == bytes([4]) * (64 * 272)
+        # The published manifest witnesses a later tick even on coarse timestamp filesystems.
+        assert artifact.manifest.stat().st_ctime_ns > path.stat().st_ctime_ns
         # A subsequent substitution must fail closed, even with the same size.
         path.write_bytes(bytes([5]) * (64 * 272))
         with expect_error(ValueError, "incompatible Flash"):
@@ -288,18 +290,18 @@ def test_engram_adoption(tmp_path, engram_checkpoint, monkeypatch, expect_error,
         assert artifact.path.samefile(source)
 
 
-@pytest.mark.parametrize("renamed", [False, True], ids=["torn-append", "unpublished-rename"])
-def test_engram_recover_legacy_manifest(tmp_path, engram_checkpoint, monkeypatch, renamed):
+@pytest.mark.parametrize("state", ["completed-block", "torn-append", "unpublished-rename"])
+def test_engram_recover_legacy_manifest(tmp_path, engram_checkpoint, monkeypatch, state):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
 
     target = tables.engram_artifact(engram_checkpoint, tmp_path, 1)
-    rows = 64 if renamed else 32
+    rows = 64 if state == "unpublished-rename" else 32
     partial = replace(target, path=target.path.with_suffix(".partial"), shape=(rows, 272))
     partial.path.write_bytes(bytes([7]) * (rows * 272))
     partial.publish()  # Previous-format progress has file generation only.
-    if renamed:
+    if state == "unpublished-rename":
         partial.path.replace(target.path)
-    else:
+    elif state == "torn-append":
         with partial.path.open("ab") as out:
             out.write(bytes([7]))
     monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(7))
