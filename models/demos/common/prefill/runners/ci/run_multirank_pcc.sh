@@ -359,7 +359,7 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant packed runs the 4x4 configs (sc1, sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       MANIFEST="${MANIFEST_DIR}/kimi_k3_1_packed.json"
-    elif [ "${VARIANT}" = _dflash ]; then
+    elif [[ "${VARIANT}" =~ ^_dflash(_packed4?)?$ ]]; then
       # Only the ring/ring layout has a measured DFlash2 baseline. Keep sc4 available for calibration.
       case "${CONFIG}" in
         sc4_rr) ;;
@@ -371,11 +371,16 @@ case "${MODEL}" in
         *) echo "${MODEL} --variant dflash runs the 4x4 SC4 configs (sc4, sc4_rr) only" >&2; exit 2 ;;
       esac
       DFLASH=1
-      MANIFEST="${MANIFEST_DIR}/kimi_k3_1_dflash.json"
+      MANIFEST="${MANIFEST_DIR}/kimi_k3_1${VARIANT}.json"
       DFLASH_PCC_THRESHOLD="${PREFILL_DFLASH_PCC:-0.85}"
       PRODUCER_ENV="export PREFILL_DFLASH_PCC=${DFLASH_PCC_THRESHOLD};"
-      # Keep the captured prompt's final window in a spare slot through the 1M timing run.
-      PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;"
+      # Keep each probe window in a spare slot through the 1M run. With ten warmup chunks,
+      # 3 + 1 + 1 + 4 probe chunks put all four users in one forward and leave one empty tail.
+      case "${VARIANT}" in
+        _dflash_packed4) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=5632,1024,1536,8192;" ;;
+        _dflash_packed) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=5632,8192;" ;;
+        *) PRODUCER_ENV+=" export PREFILL_DFLASH_PCC_TOKENS=8192;" ;;
+      esac
     fi
     SC1_NUM_LAYERS=24
     # The checkpoint keys the weight cache, so the runner gets the one the pre-launch check keys (tt-run does not

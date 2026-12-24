@@ -744,6 +744,23 @@ def test_separate_segment_zero_copy_d2d_handoff_and_in_place_finalize(monkeypatc
     assert copied == []
     assert deallocated == []
 
+    # Replay a short chunk with an empty tail. Socket drains can return fresh handles to claimed buffers.
+    rt.config.num_users, rt.config.chunk_size, rt.config.sp_axis = 92, 2560, 0
+    rt.hf_config, rt.mesh_device = object(), object()
+    rt._packed_metadata = [object(), object()]
+    rt._packed_mtp_geometries = None
+    rt._write_packed_padding = lambda chunks: None
+    writes = []
+    monkeypatch.setattr(rt_mod, "write_chunk_metadata", lambda meta, bounds, **kw: writes.append(bounds))
+    rt._stage_packed(
+        _FakeTensor(101, spec="H"),
+        [rt_mod.PrefillChunk(5, 2560, 2625), rt_mod.PrefillChunk(0, 0, 0)],
+        dflash_partial=_FakeTensor(102, spec="P"),
+    )
+    assert writes == [(5, 2560, 2625), (92, 0, 2560)]
+    assert copied == []
+    assert deallocated == []
+
     # In-place finalize: (1) 0-tap rank passes through _running_sharded directly; (2) tap rank writes into _reduced_accum.
     drafter = TtDFlashDrafter.__new__(TtDFlashDrafter)
     drafter._reduced_accum = None
@@ -791,3 +808,144 @@ def test_uniform_sliding_window_and_snapshot_spec(monkeypatch):
     )
     assert spec["sliding_window"] == 1024
     assert spec["kind"] == "mla"
+
+
+@pytest.mark.parametrize("chunks", [2, 4])
+@pytest.mark.parametrize("first_layer", [0, 48], ids=["tap-free-first", "downstream"])
+def test_kimi_packed_trace_partial_shape(monkeypatch, chunks, first_layer):
+    from unittest.mock import Mock
+
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as runtime
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    rt = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+    rt.config = SimpleNamespace(
+        first_layer_idx=first_layer,
+        is_first_rank=first_layer == 0,
+        chunk_size=2560,
+        forward_chunks=chunks,
+        sp_factor=4,
+        tp_factor=4,
+        dflash_enabled=True,
+        mtp_levels=0,
+        num_users=2,
+        use_trace=True,
+    )
+    rt.hf_config = SimpleNamespace(hidden_size=7168)
+    rt.mesh_device = object()
+    rt.model = SimpleNamespace(set_trace_controller=Mock())
+    rt.drafter = SimpleNamespace(owned_target_layer_ids=())
+    rt.mtp_predictor = None
+    rt._packed_ack_records = None
+    rt._trace_partial_in = None
+    rt.make_forward_input = Mock()
+    rt._meta_words_dev = rt._meta1_dev = Mock()
+    rt._stage_packed = Mock()
+    rt._warm_dispatching = rt._write_packed_ack_records = rt._forward_traced = Mock()
+    monkeypatch.setattr(runtime, "SubDeviceTraceController", Mock())
+    monkeypatch.setattr(ttnn, "create_mesh_mapper", Mock())
+    monkeypatch.setattr(ttnn, "from_torch", lambda t, **kw: t)
+    monkeypatch.setattr(ttnn, "slice", lambda t, start, end: t[:, : end[1], : end[2], : end[3]])
+    monkeypatch.setattr(ttnn, "deallocate", Mock())
+    monkeypatch.setattr(ttnn, "synchronize_device", Mock())
+
+    with torch.device("meta"):
+        rt._prepare_trace_packed(kv_caches=None)
+
+    expected = (1, 1, chunks * 640, 1792)
+    assert rt._trace_partial_in.shape == expected
+    warm_partial = rt._stage_packed.call_args.kwargs["dflash_partial"]
+    if first_layer == 0:
+        assert warm_partial is None
+    else:
+        assert rt._trace_input.shape[1] > 1
+        assert warm_partial.shape == expected
+
+
+@pytest.mark.parametrize("active", [None, 1, 2])
+def test_packed_mla_uses_one_fc_sum_and_independent_window_bounds(monkeypatch, active):
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill import tt_dflash_mla_drafter as mla
+
+    drafter = object.__new__(mla.TtDFlashMlaDrafter)
+    drafter.chunk_size, drafter.sp_factor = 2560, 4
+    packed = torch.arange(3 * 640).reshape(1, 1, 3 * 640, 1)
+    calls = []
+    exports = []
+    drafter.export_partial = lambda *, in_place: exports.append(in_place) or packed
+    drafter.forward = lambda cache, **kwargs: calls.append((cache, kwargs))
+    monkeypatch.setattr(mla.ttnn, "slice", lambda tensor, lo, hi: tensor[:, :, lo[2] : hi[2], :])
+    records = [object() for _ in range(3)]
+    metadata = [(3, 0, 2560), (3, 2560, 2625), (4, 1024, 1511)]
+    drafter.forward_packed("cache", metadata, active_chunks=active, d2h_service="ack", ack_records=records)
+    assert exports == [True]
+    assert len(calls) == (active or 3)
+    for i, (cache, args) in enumerate(calls):
+        assert cache == "cache"
+        assert args["metadata"] == metadata[i]
+        assert args["metadata_msg"] is records[i]
+        assert args["d2h_service"] == "ack"
+        assert torch.equal(args["partial"], packed[:, :, i * 640 : (i + 1) * 640])
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("active", [None, 1])
+def test_packed_pipeline_forwards_partial_or_finalizes_on_tail(last, active):
+    from unittest.mock import Mock
+
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    runtime = object.__new__(TtPrefillRuntime)
+    runtime.config = SimpleNamespace(mtp_levels=0, dflash_enabled=True, is_last_rank=last)
+    runtime.model = Mock()
+    runtime.drafter = Mock()
+    runtime._trace_partial_in = object()
+    runtime._trace_input = object()
+    runtime._trace_indices_in = None
+    runtime._packed_padding = object()
+    runtime._packed_metadata = [object(), object()]
+    runtime._packed_ack_records = [object(), object()]
+    runtime._on_layer_hidden = object()
+    runtime._trace_d2h_service = object()
+    runtime._dflash_latent_cache = object() if last else None
+    caches = SimpleNamespace(kvpe=object(), index=object())
+
+    out = runtime._forward_traced_packed(caches, active_chunks=active)
+    runtime.drafter.reset.assert_called_once_with()
+    runtime.drafter.import_partial.assert_called_once_with(runtime._trace_partial_in, owned=False)
+    args = runtime.model.forward_packed.call_args.kwargs
+    assert args["on_layer_hidden"] is runtime._on_layer_hidden
+    assert args.get("active_chunks") == active
+    if last:
+        assert out is None
+        runtime.drafter.export_partial.assert_not_called()
+        runtime.drafter.forward_packed.assert_called_once_with(
+            runtime._dflash_latent_cache,
+            runtime._packed_metadata,
+            active_chunks=active,
+            d2h_service=runtime._trace_d2h_service,
+            ack_records=runtime._packed_ack_records,
+        )
+    else:
+        runtime.drafter.forward_packed.assert_not_called()
+        runtime.drafter.export_partial.assert_called_once_with(in_place=True)
+        assert runtime._trace_partial_out is runtime.drafter.export_partial.return_value
+        assert out is runtime.model.forward_packed.return_value
+
+
+def test_packed_drafter_rejects_malformed_input_before_writing(expect_error):
+    from unittest.mock import Mock
+
+    from models.demos.deepseek_v3_d_p.tt.dflash_prefill.tt_dflash_mla_drafter import TtDFlashMlaDrafter
+
+    drafter = object.__new__(TtDFlashMlaDrafter)
+    drafter.chunk_size, drafter.sp_factor = 2560, 4
+    drafter.export_partial = Mock(return_value=torch.empty(1, 1, 640, 1))
+    drafter.forward = Mock()
+    metadata = [object(), object()]
+    with expect_error(ValueError, "acknowledgement"):
+        drafter.forward_packed(None, metadata, d2h_service=object(), ack_records=[object()])
+    drafter.export_partial.assert_not_called()
+    with expect_error(ValueError, "1280 packed FC rows"):
+        drafter.forward_packed(None, metadata)
+    drafter.forward.assert_not_called()

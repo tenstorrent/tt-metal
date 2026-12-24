@@ -334,6 +334,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "kimi_k3_1.json",
             "kimi_k3_1_packed.json",
             "kimi_k3_1_dflash.json",
+            "kimi_k3_1_dflash_packed.json",
+            "kimi_k3_1_dflash_packed4.json",
             "glm53.json",
             "glm53_4x4.json",
             "glm53_4x4_packed.json",
@@ -891,6 +893,33 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("--variant packed runs the 4x4 configs", result.stderr)
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
+
+    def test_kimi_k3_1_dflash_packed_sc4_rr(self):
+        for variant, n, users, probes in (
+            ("dflash_packed", 2, 97, "5632,8192"),
+            ("dflash_packed4", 4, 94, "5632,1024,1536,8192"),
+        ):
+            with self.subTest(variant=variant):
+                result, records = self.run_harness(
+                    "kimi_k3_1",
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    args=["--variant", variant],
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                manifest = runner["PREFILL_MANIFEST"]
+                self.assertTrue(manifest.endswith(f"manifests/kimi_k3_1_{variant}.json"))
+                self.assertEqual(manifest, producer["PREFILL_PRODUCER_MANIFEST"])
+                env = json.loads(Path(manifest).read_text())["env"]
+                self.assertEqual(int(env["PREFILL_NUM_USERS"]), users)
+                self.assertEqual(int(env["PREFILL_FORWARD_TOKENS_BUDGET"]), n * int(env["PREFILL_CHUNK_SIZE"]))
+                self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], probes)
+                self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
+                self.assertEqual(runner["DFLASH_HF_MODEL"], producer["DFLASH_HF_MODEL"])
+                self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
+                self.assertIn("PCC GATE PASS", result.stdout)
 
     def test_kimi_k3_1_dflash_sc4_rr_and_refusals(self):
         """Only the calibrated sc4_rr layout may launch the K3.1 DFlash2 CI leg."""

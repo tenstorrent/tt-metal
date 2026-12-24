@@ -230,10 +230,9 @@ class TtPrefillRuntime:
         assert budget is None or (
             budget > 0 and budget % config.chunk_size == 0
         ), f"forward_tokens_budget ({budget}) must be a positive multiple of chunk_size ({config.chunk_size})"
-        # The packed path runs without DFlash; fail at construction, not on the first forward.
-        assert (
-            config.forward_chunks == 1 or not config.dflash_enabled
-        ), "packed forwards (forward_tokens_budget > chunk_size) do not support DFlash"
+        if config.forward_chunks > 1 and config.dflash_enabled:
+            if not (config.use_trace and self.dflash_partial_separate_segment and not config.mtp_levels):
+                raise ValueError("Packed DFlash requires a traced forward with a separate FC partial and no MTP")
         assert (
             config.max_seq_len % config.chunk_size == 0
         ), f"max_seq_len ({config.max_seq_len}) must be a multiple of chunk_size ({config.chunk_size})"
@@ -617,6 +616,8 @@ class TtPrefillRuntime:
             f"{self.hf_config.hidden_size}. Wrong DFLASH_HF_MODEL for this model."
         )
 
+        if self.config.forward_chunks > 1 and not dcfg.is_mla:
+            raise ValueError("Packed DFlash requires an MLA drafter")
         owned = self._dflash_owned_targets(dcfg)
         logger.info(
             f"Building DFlash drafter: owned_target_layers={owned} of {tuple(dcfg.target_layer_ids)}, "
@@ -678,7 +679,7 @@ class TtPrefillRuntime:
                     self.mesh_device,
                     dcfg,
                     ring_window,
-                    num_users=self.config.num_users,
+                    num_users=self.config.cache_num_users,
                 )
             else:
                 self._dflash_latent_cache = allocate_dflash_mla_kv_cache(
@@ -687,7 +688,7 @@ class TtPrefillRuntime:
                     dflash_seq,  # max_seq_len — MUST match the drafter's cache_seq/rope (see note above)
                     sp_axis=self.config.sp_axis,
                     tp_axis=self.config.tp_axis,
-                    num_users=self.config.num_users,
+                    num_users=self.config.cache_num_users,
                     tp_shard_kv=self._dflash_tp_shard_kv(),
                 )
         elif self.config.is_last_rank:
@@ -1571,16 +1572,7 @@ class TtPrefillRuntime:
         model_input = input_tensor
         if self.config.dflash_enabled and not self.config.is_first_rank:
             if self.dflash_partial_separate_segment:
-                assert (
-                    dflash_partial is not None
-                ), "DFlash separate-segment handoff is on but dflash_partial did not arrive with this chunk"
-                if self._extras_are_caller_filled:
-                    assert _same_buffer(
-                        dflash_partial, self._trace_partial_in
-                    ), "claimed DFlash partial must be the persistent buffer the drain writes"
-                else:
-                    ttnn.copy(dflash_partial, self._trace_partial_in)
-                    ttnn.deallocate(dflash_partial)
+                self._stage_dflash_partial(dflash_partial)
             else:
                 model_input, partial = self._unpack_activation(input_tensor)
                 if not (self._packed_input_is_caller_filled and _same_buffer(input_tensor, self._trace_packed_input)):
@@ -1879,6 +1871,10 @@ class TtPrefillRuntime:
                 () if first else (self._trace_mtp_chunk_ids, self._trace_mtp_tokens),
                 owned=False,
             )
+        if cfg.dflash_enabled:
+            self.drafter.reset()
+            if self._trace_partial_in is not None:
+                self.drafter.import_partial(self._trace_partial_in, owned=False)
         out = self.model.forward_packed(
             model_input,
             kv_caches.kvpe,
@@ -1890,6 +1886,7 @@ class TtPrefillRuntime:
             zero_pad=True,
             d2h_service=self._trace_d2h_service,
             ack_records=self._packed_ack_records if self._trace_d2h_service is not None else None,
+            **(dict(on_layer_hidden=self._on_layer_hidden) if cfg.dflash_enabled else {}),
             **({} if active_chunks is None else dict(active_chunks=active_chunks)),
             # Only MTP models' forward_packed takes the MTP kwargs (Kimi-K3's doesn't).
             **(
@@ -1902,6 +1899,17 @@ class TtPrefillRuntime:
                 else {}
             ),
         )
+        if cfg.dflash_enabled:
+            if cfg.is_last_rank:
+                self.drafter.forward_packed(
+                    self._dflash_latent_cache,
+                    self._packed_metadata,
+                    active_chunks=active_chunks,
+                    d2h_service=self._trace_d2h_service,
+                    ack_records=self._packed_ack_records,
+                )
+                return None
+            self._trace_partial_out = self.drafter.export_partial(in_place=True)
         if not cfg.mtp_levels:
             return out
         if model_input is not self._trace_input:
@@ -1956,6 +1964,18 @@ class TtPrefillRuntime:
             )
             ttnn.copy_host_to_device_tensor(host, padding.forward_metadata)
 
+    def _stage_dflash_partial(self, dflash_partial):
+        assert (
+            dflash_partial is not None
+        ), "DFlash separate-segment handoff is on but dflash_partial did not arrive with this chunk"
+        if self._extras_are_caller_filled:
+            assert _same_buffer(
+                dflash_partial, self._trace_partial_in
+            ), "claimed DFlash partial must be the persistent buffer the drain writes"
+        else:
+            ttnn.copy(dflash_partial, self._trace_partial_in)
+            ttnn.deallocate(dflash_partial)
+
     def _stage_packed(
         self,
         input_tensor: ttnn.Tensor,
@@ -1965,6 +1985,7 @@ class TtPrefillRuntime:
         mtp_tokens: Optional[ttnn.Tensor] = None,
         provided_levels=None,
         mtp_id_segments: tuple = (),
+        dflash_partial: Optional[ttnn.Tensor] = None,
     ) -> Optional[str]:
         """Copy one packed forward's input, per-chunk metadata and MoE padding config into the captured
         buffers. An empty position's metadata names a full chunk in the scratch slot, which only a pass running
@@ -1982,6 +2003,8 @@ class TtPrefillRuntime:
         if not (self._input_is_caller_filled and _same_buffer(input_tensor, self._trace_input)):
             ttnn.copy(input_tensor, self._trace_input)
             ttnn.deallocate(input_tensor)
+        if cfg.dflash_enabled and not cfg.is_first_rank:
+            self._stage_dflash_partial(dflash_partial)
         if cfg.mtp_levels and cfg.is_first_rank:
             if not (self._mtp_is_caller_filled and _same_buffer(mtp_tokens, self._trace_mtp_tokens)):
                 assert mtp_tokens is not None, "MTP is on but no lookahead blocks arrived with this forward"
@@ -2039,6 +2062,8 @@ class TtPrefillRuntime:
         ), "traced packed forwards do not support per-chunk SSMax position terms"
         empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
         self._trace_input = self._packed_warm_input([empty] * n)
+        if cfg.dflash_enabled and (not cfg.is_first_rank or self._needs_zero_dflash_partial()):
+            self._trace_partial_in = self._make_partial_placeholder()
         self._trace_indices_in = self.make_placeholder_indices() if self.receives_indexer_indices else None
         self._input_is_caller_filled = False
         self._packed_input_is_caller_filled = False
@@ -2089,6 +2114,7 @@ class TtPrefillRuntime:
             self._packed_warm_input([empty] * n),
             [empty] * n,
             metadata_msg=warm_md,
+            dflash_partial=self._make_partial_placeholder() if cfg.dflash_enabled and not cfg.is_first_rank else None,
             indexer_indices=self.make_placeholder_indices() if self.receives_indexer_indices else None,
             mtp_tokens=self.make_forward_mtp_tokens(warm_blocks) if mtp_first else None,
             mtp_id_segments=self._mtp_zero_packed_ids() if cfg.mtp_levels and not mtp_first else (),
@@ -2292,6 +2318,7 @@ class TtPrefillRuntime:
         mtp_tokens: Optional[ttnn.Tensor] = None,
         provided_levels=None,
         mtp_id_segments: tuple = (),
+        dflash_partial: Optional[ttnn.Tensor] = None,
     ) -> Optional[ttnn.Tensor]:
         """Prefill ONE packed forward of ``forward_chunks`` ``chunks`` (PrefillChunk) into the engine-owned
         ``kv_caches``. Each layer runs attention once per non-empty chunk against its slot_id at its
@@ -2332,6 +2359,8 @@ class TtPrefillRuntime:
                 (make_forward_mtp_tokens or the H2D row's tail). Deallocated here.
             provided_levels: with MTP, per chunk, how many leading levels have their lookahead token
                 (chunk_provided_levels). None means 0 for every chunk.
+            dflash_partial: the upstream packed FC projection on a non-first DFlash rank. A non-final rank
+                returns the accumulated partial as a separate segment after the activation.
             mtp_id_segments: with MTP, a non-first rank's ``(chunk ids, lookahead ids)`` for every chunk, received as
                 D2D segments with the activation. A non-last rank returns ``[activation, *id segments]``.
 
@@ -2368,6 +2397,7 @@ class TtPrefillRuntime:
                 mtp_tokens=mtp_tokens if cfg.is_first_rank else None,
                 provided_levels=provided_levels,
                 mtp_id_segments=mtp_id_segments,
+                dflash_partial=dflash_partial,
             )
             # The capture for this forward's real-chunk count (validate_chunks: empties only at the tail).
             n_real = sum(not c.is_empty for c in chunks)
@@ -2380,7 +2410,7 @@ class TtPrefillRuntime:
             by_real_count.get(n_real, controller).replay(variant=mtp_variant)
             if cfg.is_last_rank:
                 return None
-            return self.trace_send_segments if cfg.mtp_levels else self._trace_output
+            return self.trace_send_segments if cfg.mtp_levels or cfg.dflash_enabled else self._trace_output
         sink = self._layer_completion_sink
         assert (
             d2h_service is None or sink is None

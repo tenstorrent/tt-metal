@@ -1794,17 +1794,19 @@ def _dflash_caches_are_local(kv_table, device_map: dict, *, slot_id: int) -> boo
     return False
 
 
-def _dflash_snapshot_probe(table) -> tuple[int, int] | None:
-    """Optional untimed prompt for CI. Its slot must survive the measured request until all ranks read it."""
-    tokens = int(os.environ.get("PREFILL_DFLASH_PCC_TOKENS", "0"))
-    if not tokens or table is None:
-        return None
+def _dflash_snapshot_probes(table) -> list[tuple[int, int]]:
+    """Keep each CI prompt's final window in a spare slot until all ranks have checked it."""
+    spec = os.environ.get("PREFILL_DFLASH_PCC_TOKENS", "0")
+    if spec == "0" or table is None:
+        return []
     cfg = table.config(table.config_id_of("dflash_latent"))
     if cfg.tensor_type != ttnn.experimental.disaggregation.KvChunkTensorType.Snapshot:
-        return None
-    if not 0 < tokens <= MAX_SEQ_LEN:
-        raise ValueError(f"Invalid PREFILL_DFLASH_PCC_TOKENS={tokens} for max sequence length {MAX_SEQ_LEN}")
-    return int(cfg.num_slots) - 1, tokens
+        return []
+    lengths = [int(value) for value in spec.split(",")]
+    if any(not 0 < tokens <= MAX_SEQ_LEN for tokens in lengths):
+        raise ValueError(f"Invalid PREFILL_DFLASH_PCC_TOKENS={spec} for max sequence length {MAX_SEQ_LEN}")
+    first = int(cfg.num_slots) - len(lengths)
+    return list(enumerate(lengths, start=first))
 
 
 def _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace) -> list[ChunkPush]:
@@ -1814,11 +1816,9 @@ def _warmup_pushes(cfg, kv_table, slot_traces, pools_by_trace) -> list[ChunkPush
         ChunkPush(0, cidx, cidx * CHUNK_SIZE, (cidx + 1) * CHUNK_SIZE, warmup_chunks * CHUNK_SIZE)
         for cidx in range(warmup_chunks)
     ]
-    probe = _dflash_snapshot_probe(kv_table)
-    if probe is not None:
-        slot, tokens = probe
-        if slot < cfg.num_users or FORWARD_CHUNKS != 1:
-            raise ValueError("DFlash snapshot PCC requires a spare slot and one chunk per forward")
+    for slot, tokens in _dflash_snapshot_probes(kv_table):
+        if slot < cfg.num_users:
+            raise ValueError("DFlash snapshot PCC requires a spare slot per probe")
         slot_traces[slot] = slot_traces[0]
         if len(pools_by_trace[slot_traces[slot]]) < tokens:
             raise ValueError("DFlash snapshot PCC prompt exceeds the loaded token pool")
@@ -1871,7 +1871,8 @@ def _verify_resident_slots(
     min_pcc_overall = 1.0
     per_cache = {}
     min_dflash_overall = None
-    probe = _dflash_snapshot_probe(kv_table) if check_dflash else None
+    draft_checked = 0
+    probes = _dflash_snapshot_probes(kv_table) if check_dflash else []
     checked = 0
     failures = []
     dflash_failures = []
@@ -1894,8 +1895,9 @@ def _verify_resident_slots(
         }
         if below:
             failures.append((slot_id, real_len, min(below.values())))
-        if check_dflash and (probe is None or slot_id == 0):
-            draft_slot, draft_len = probe or (slot_id, real_len)
+    if check_dflash:
+        resident = [(slot, res.real_len) for slot, res in stats.resident.items() if res.real_len > 0]
+        for draft_slot, draft_len in probes or resident:
             dflash_pcc = dflash_kv_table_pcc_check(
                 kv_table,
                 draft_slot,
@@ -1906,7 +1908,10 @@ def _verify_resident_slots(
                 threshold=dflash_threshold,
                 rope_convention=ADAPTER.dflash_rope_convention,
             )
+            if probes and dflash_pcc is None:
+                raise RuntimeError(f"Missing DFlash snapshot PCC for slot {draft_slot} at {draft_len} tokens")
             if dflash_pcc is not None:
+                draft_checked += 1
                 min_dflash_overall = dflash_pcc if min_dflash_overall is None else min(min_dflash_overall, dflash_pcc)
                 if dflash_pcc < dflash_threshold:
                     dflash_failures.append((draft_slot, draft_len, dflash_pcc))
@@ -1955,7 +1960,7 @@ def _verify_resident_slots(
     if min_dflash_overall is not None:
         logger.success(
             f"[producer] drafter KV PCC PASSED (min {min_dflash_overall:.6f} >= {dflash_threshold} "
-            f"across {checked} slots)"
+            f"across {draft_checked} slots)"
         )
     return True
 

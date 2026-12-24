@@ -211,6 +211,26 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
             self.kv_a_norm.append(self._norm_w(kn, cache_name=self._cache_name(f"layer_{i}.kv_a_layernorm")))
 
     # ------------------------------------------------------------------ forward
+    def forward_packed(self, latent_cache, metadata, *, active_chunks=None, d2h_service=None, ack_records=None):
+        """Project the packed FC result one chunk at a time with that chunk's RoPE and ring bounds."""
+        n = len(metadata)
+        active = n if active_chunks is None else active_chunks
+        if not 1 <= active <= n or (d2h_service is not None and (ack_records is None or len(ack_records) != n)):
+            raise ValueError("Expected one metadata and acknowledgement record per packed position")
+        packed = self.export_partial(in_place=True)
+        rows = self.chunk_size // self.sp_factor
+        if packed.shape[2] != n * rows:
+            raise ValueError(f"Expected {n * rows} packed FC rows per chip, got {packed.shape[2]}")
+        for i in range(active):
+            partial = ttnn.slice(packed, [0, 0, i * rows, 0], [1, 1, (i + 1) * rows, packed.shape[3]])
+            self.forward(
+                latent_cache,
+                metadata=metadata[i],
+                d2h_service=d2h_service,
+                metadata_msg=ack_records[i] if d2h_service is not None else None,
+                partial=partial,
+            )
+
     def forward(
         self,
         latent_cache: ttnn.Tensor,
@@ -224,6 +244,7 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         layer_ack_base: int = 0,
         metadata: Optional[tuple] = None,
         trace_controller=None,
+        partial: Optional[ttnn.Tensor] = None,
     ) -> None:
         """Finalize into the caller-owned ``latent_cache`` (``allocate_dflash_mla_kv_cache``): consume the FC
         accumulator, hidden_norm it, then per draft layer write ``[kv_a_layernorm(c_kv) | rope(k_pe)]`` into
@@ -246,7 +267,9 @@ class TtDFlashMlaDrafter(TtDFlashDrafter):
         elif latent_cache.shape[2] != self.sliding_window:
             raise ValueError(f"Expected a {self.sliding_window}-row ring, got {latent_cache.shape[2]} rows")
 
-        target_hidden = self._context_feature(kv_actual_global, actual_end=actual_end, metadata=metadata)
+        target_hidden = self._context_feature(
+            kv_actual_global, actual_end=actual_end, metadata=metadata, partial=partial
+        )
         seq = target_hidden.shape[2]
         kv_a_prog_cfg = self._kv_a_program_config(seq)
         kv_a_mem_cfg = ttnn.L1_MEMORY_CONFIG if kv_a_prog_cfg is not None else ttnn.DRAM_MEMORY_CONFIG

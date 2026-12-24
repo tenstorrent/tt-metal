@@ -1786,8 +1786,33 @@
       # On tray halves [1/3] took ~12 min warm, packed [2/3] about as long, and DFlash2 [3/3] ~14 min warm
       # (plus cold drafter weight cache on miss); 120 leaves room for all three runs including a cold Weka cache
       # of the verifier and drafter weights (all three read the TP-axis-0 cache).
-      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 (GLM-5.3) + 62 (K3) + 120 (K3.1) = 272 of 380.
+      # shield/demo bh_sc4 is a SUM over the team's legs on that SKU: 90 + 62 + 120 + 60 = 332 of 380.
       timeout: 120
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: shield
+  budget_type: demo
+  sp_config: sc4
+
+# Four slots share a forward across request boundaries. Check all four draft windows and a short final forward.
+- name: "(Kimi-K3.1) packed DFlash2 prefill 93L [RING,RING] KV accuracy + perf 1M@4x2.5k, SC4"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=2400 PREFILL_STALL_SECS=600
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh kimi_k3_1 sc4_rr --variant dflash_packed4
+  test_type: k31_dflash_packed
+  test_tags: [kimi_k3_1, k31_runner, runner, kv_cache, k31_packed, dflash]
+  test_group: disagg_prefill
+  skus:
+    bh_sc4:
+      timeout: 60
       tier: 1
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
