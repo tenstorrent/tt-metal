@@ -437,6 +437,37 @@ TYPED_TEST(NamedCtArgChannelsFixture, SameProgramDuplicateDoesNotRetryFailedBuil
     std::filesystem::remove(fifo);
 }
 
+// Quasar: a compute kernel that uses both the 2.0 and the legacy compute API must fail to build
+// (llk_compute_api_claim.h). The same kernel without the legacy call builds, so the failure is the mix guard's.
+TYPED_TEST(NamedCtArgChannelsFixture, QuasarMixedComputeApisFailToBuild) {
+    if (!this->is_quasar()) {
+        GTEST_SKIP() << "the 2.0 / legacy compute API mix guard is Quasar-only";
+    }
+    const auto kernel = [](bool legacy_call) {
+        KernelSpec spec{
+            .unique_id = KernelSpecName{"mixed_compute_apis"},
+            .source = KernelSpec::SourceCode{R"(
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+void kernel_main() {
+    using Op = ckernel::experimental::LLKOperand<DataFormat::Float16_b, ckernel::DEFAULT_TENSOR_SHAPE>;
+    ckernel::compute_kernel_hw_startup(Op(0), Op(0));  // 2.0
+#ifdef LEGACY_CALL
+    ckernel::reconfig_data_format_srca(0);  // legacy
+#endif
+}
+)"},
+            .hw_config = ComputeHardwareConfig{},
+        };
+        if (legacy_call) {
+            spec.compiler_options.defines["LEGACY_CALL"] = "1";
+        }
+        return spec;
+    };
+    EXPECT_NO_THROW(this->compile_single_kernel_spec(kernel(false)));
+    EXPECT_THROW(this->compile_single_kernel_spec(kernel(true)), std::runtime_error);
+}
+
 TYPED_TEST(NamedCtArgChannelsFixture, PlacementFailureDoesNotStartBuilds) {
     JIT_BUILD_SKIP_ON_QUASAR(
         "builds through ProgramDescriptor, whose legacy kernels Quasar rejects; a Metal 2.0 port would fail at "
