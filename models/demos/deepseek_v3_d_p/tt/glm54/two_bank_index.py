@@ -28,6 +28,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_count
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlan
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
 WINDOW_FORMATS = {"scaled_fp8": MlaKvCacheFormat.SCALED_FP8, "bf16": MlaKvCacheFormat.BF16_RM}
@@ -67,6 +68,7 @@ class _Chunk(NamedTuple):
     writer: tuple[ttnn.Tensor, ...]
     window_rows: ttnn.Tensor
     host_bounds: tuple[int, int, int] | None
+    window_plan: SparseKvDispatchPlan | None
 
 
 class TwoBankIndex:
@@ -142,7 +144,7 @@ class TwoBankIndex:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
-    def start_chunk(self, metadata, *, host_bounds=None) -> _Chunk:
+    def start_chunk(self, metadata, *, host_bounds=None, plan_window=None) -> _Chunk:
         """The first pass-2 layer uploads eager bounds or borrows the trace's three persistent scalars."""
         self._chunk = None
         self.drop_joint()
@@ -157,18 +159,23 @@ class TwoBankIndex:
             rows=self.query_rows,
             chunk=self.chunk_global,
             local=self.chunk_local,
-            base=self.active_kv_base,
+            base=self.active_kv_base if plan_window is None else 0,
             output_tensors=self._window_outputs,
         )
-        self._chunk = _Chunk(metadata, (self._zero, start, end), rows, host_bounds)
+        plan = plan_window(rows) if plan_window is not None else None
+        self._chunk = _Chunk(
+            metadata, (self._zero, start, end), rows if plan is None else plan.compact_indices, host_bounds, plan
+        )
         return self._chunk
 
-    def chunk_for(self, metadata, *, first: bool, host_bounds=None) -> _Chunk:
+    def chunk_for(self, metadata, *, first: bool, host_bounds=None, plan_window=None) -> _Chunk:
         if first:
-            return self.start_chunk(metadata, host_bounds=host_bounds)
+            return self.start_chunk(metadata, host_bounds=host_bounds, plan_window=plan_window)
         chunk = self._chunk
         if chunk is None:
             raise ValueError("pass 2 needs the first layer to prepare the window")
+        if (plan_window is None) != (chunk.window_plan is None):
+            raise ValueError("pass-2 dispatch layout changed within a chunk")
         # Compare device inputs by identity. Replay updates their contents in place.
         if host_bounds != chunk.host_bounds or (
             host_bounds is None and any(prev is not metadata[i] for i, prev in enumerate(chunk.metadata))

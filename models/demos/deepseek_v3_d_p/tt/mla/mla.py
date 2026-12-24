@@ -53,6 +53,7 @@ from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_du
 
 
 class ttMLA:
+    _dispatch_plan_slot = None
     MLA_WEIGHT_NAMES = [
         "q_a_layernorm",
         "kv_a_layernorm",
@@ -3191,6 +3192,7 @@ class ttMLA:
             max_rows=self.max_seq_len,
             chunk_start=kv_actual_isl or 0,
             chunk_start_tensor=metadata[1] if metadata is not None else None,
+            routing_slot=self._dispatch_plan_slot,
         )
 
     def _other_dispatch_parity(self, parity):

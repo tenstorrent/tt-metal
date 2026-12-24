@@ -240,7 +240,7 @@ class SparseKvDispatchPlanner:
         self.dispatches[part.name] += 1
         return out
 
-    def _replay_buffer(self, slot: int, max_rows: int, stripe_chunk: int):
+    def _replay_buffer(self, slot, max_rows: int, stripe_chunk: int):
         """Plan slot `slot`'s sparse_kv_dispatch routing record (made on first use, before any capture)."""
         key = (slot, max_rows, stripe_chunk)
         if key not in self._replay:
@@ -336,6 +336,7 @@ class SparseKvDispatchPlanner:
         max_rows: int,
         chunk_start: int = 0,
         chunk_start_tensor: ttnn.Tensor | None = None,
+        routing_slot=None,
     ) -> SparseKvDispatchPlan:
         """The plan for `indices`, cached across the layers that reuse them, one per chunk of a packed forward. On a
         traced replay the plan op reads the chunk start from chunk_start_tensor on device, so one cached plan serves
@@ -349,8 +350,10 @@ class SparseKvDispatchPlanner:
         key = (indices.buffer_address(), stripe_chunk, max_rows, start_key)
         plan = self._plans.get(key)
         if plan is None:
-            plan = self._build(
-                len(self._plans),
+            # A loop can hold the plan past invalidate(). Keep its inbox and replay record
+            # separate from subsequent builds, even when the indexer reuses the same address.
+            plan = self.build(
+                len(self._plans) if routing_slot is None else routing_slot,
                 indices,
                 stripe_chunk,
                 max_rows,
@@ -360,7 +363,8 @@ class SparseKvDispatchPlanner:
             self._plans[key] = plan
         return plan
 
-    def _build(self, slot, indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor):
+    def build(self, slot, indices, stripe_chunk, max_rows, chunk_start=0, chunk_start_tensor=None, *, compact_offset=0):
+        """Build a fresh plan. The caller owns this routing slot until its last dispatch."""
         n = self.mesh_device.get_num_devices()
         table, compact_indices, rank_table = ttnn.experimental.sparse_kv_plan(
             indices,
@@ -368,6 +372,7 @@ class SparseKvDispatchPlanner:
             max_rows=max_rows,
             chunk_start=None if chunk_start_tensor is not None else chunk_start,
             chunk_start_tensor=chunk_start_tensor,
+            compact_offset=compact_offset,
         )
         self.builds += 1
         slot_words = ttnn.experimental.sparse_kv_dispatch_inbox_slot_bytes(max_rows, stripe_chunk, n) // 4
