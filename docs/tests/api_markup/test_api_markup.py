@@ -195,3 +195,39 @@ def test_no_rule_hides_documented_content(page):
     assert not offenders, (
         "these rules hide documented content, and nothing in the build puts " f"it back: {offenders}. See #53397."
     )
+
+
+def _cpp_param_meta(page, function: str) -> dict:
+    """The metadata line of each parameter row of the C++ function, by parameter name (None when a row has none)."""
+    for definition in page.cssselect("dl.cpp.function"):
+        if definition.cssselect("dt .sig-name")[-1].text_content().strip() == function:
+            rows = {}
+            for row in definition.cssselect(".tt-api-param-row"):
+                name = row.cssselect(".tt-api-param-name")[0].text_content().strip()
+                meta = row.cssselect(".tt-api-param-meta")
+                rows[name] = meta[0] if meta else None
+            return rows
+    raise AssertionError(f"the fixture has no C++ function {function}")
+
+
+def test_cpp_parameter_rows_show_type_range_and_required(page):
+    """A kernel API table's columns after the description show under it, labelled from the header row."""
+    meta = _cpp_param_meta(page, "tt_metal_copy")
+
+    def text(element) -> str:
+        return " ".join(element.text_content().split())
+
+    assert meta["src_addr"] is not None and meta["size"] is not None, "the columns after the description were dropped"
+    # Labels start with a capital letter: many kernel API tables write the header as "required".
+    assert text(meta["src_addr"]) == "Data type: uint32_t · Valid range: 0..L1 size · Required: True"
+    # An empty cell is left out, label and all.
+    assert text(meta["size"]) == "Data type: uint32_t · Required: False"
+    # A cell's inline markup, such as a link, is kept.
+    links = meta["size"].cssselect("a")
+    assert [(a.get("href"), a.text_content()) for a in links] == [
+        ("https://en.cppreference.com/w/cpp/types/integer", "uint32_t")
+    ]
+    # The header row's own cells never become metadata, whether or not the header row is shown.
+    assert meta.get("Argument") is None
+    # A table with only a name and a description has nothing to add.
+    assert set(_cpp_param_meta(page, "tt_metal_launch").values()) == {None}
