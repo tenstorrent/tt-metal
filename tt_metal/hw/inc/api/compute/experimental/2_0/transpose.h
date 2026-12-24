@@ -125,8 +125,6 @@ ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std
  * ct_dim x rt_dim block: tile start_itile + i of `src` is transposed into DST slot start_idst + i. Loop form of
  * transpose_tile. Requires transpose_init and an acquired DST. No tails: the block divides the full dim, so every
  * block op covers the same tile count.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
  *
  * | Param Type | Name                | Description                                                       | Type       | Valid Range                          | Required |
  * |------------|---------------------|-------------------------------------------------------------------|------------|--------------------------------------|----------|

@@ -151,8 +151,7 @@ ALWI void pack_untilize_src_to_dest_init(LLKOperand<InFormat, InShape> in, LLKOp
 /**
  * Id-free pack-untilize of one block. Pair with pack_untilize_src_to_dest_init. Owns the column loop and self-syncs DEST. Reads from
  * in.l1_address (unpack base; offset per column tile by InShape's stride) and writes the block's first row-major
- * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only. A block of more than
- * one tile needs adjacent in tiles (stride_tiles == 1, asserted).
+ * output tile to out.l1_address. block_rt_dim must be 1 (no in/out row stride). Blackhole only.
  * Contiguous out (stride 1, asserted): bind its DFB BLOCKED or 1:1, since a multi-thread STRIDED binding gives
  * stride_tiles > 1.
  *
@@ -277,6 +276,7 @@ ALWI void pack_untilize_dest_block(
         dense || llk_block_fits_dest<DST_ACCUM_MODE, block_rt_dim * block_ct_dim + tile_dst_ct_offset>(),
         "pack_untilize_dest_block: block exceeds the Dest section.");
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_dest_block: contiguous out only");
+    LLK_CHECK_INIT_BASE(PACK, PACK0, out);
     PACK((llk_pack_untilize<
           LLKOperand<OutFormat, OutShape>::descriptor,
           DST_ACCUM_MODE,

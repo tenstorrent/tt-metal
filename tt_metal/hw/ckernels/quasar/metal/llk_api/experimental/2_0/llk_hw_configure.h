@@ -78,6 +78,11 @@ inline void tdma_guard_check_base([[maybe_unused]] const std::uint32_t bd_base) 
  * ring: at the ring base (tc_slots[0], what front() / back() name) or at one entry (get_read_ptr() /
  * get_write_ptr(), for an entry front() / back() cannot name). So the address range of this thread's tile-counter
  * slots is the key that joins the two.
+ * The range ends at the smaller of two ends, both at or past the real ring end: the last slot's end, and the whole
+ * ring (num_entries entries) counted from this thread's first slot. On a ring with a BLOCKED side every slot's size is
+ * the whole ring, so the last slot's end alone runs past the ring by that slot's offset, into the next buffer. What is
+ * left is at most the offset of this thread's first slot from the start of the ring's memory (zero for the thread
+ * that owns the ring's first slot): the thread is not told where that memory starts.
  */
 template <TdmaEngine engine>
 inline void tdma_guard_note() {
@@ -88,7 +93,10 @@ inline void tdma_guard_note() {
         if (armed & 1) {
             const auto& intf = get_local_dfb_interface(dfb);
             const auto& last = intf.tc_slots[intf.num_tcs_to_rr - 1];
-            if (bd_base >= intf.tc_slots[0].base_addr && bd_base < last.base_addr + last.ring_size) {
+            const std::uint32_t slots_end = last.base_addr + last.ring_size;
+            const std::uint32_t ring_end =
+                dfb_ring_base_addr(intf) + static_cast<std::uint32_t>(intf.num_entries) * intf.entry_size;
+            if (bd_base >= intf.tc_slots[0].base_addr && bd_base < (slots_end < ring_end ? slots_end : ring_end)) {
                 llk_tdma_guard::note_tdma(dfb);
             }
         }

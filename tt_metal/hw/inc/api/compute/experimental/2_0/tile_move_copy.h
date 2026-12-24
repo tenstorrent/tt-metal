@@ -65,10 +65,7 @@ ALWI void copy_init(LLKOperand<Format, Shape> src) {
 template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
     copy_check<direct, Format, Shape>();
-#ifdef ARCH_QUASAR
-    UNPACK((ckernel::experimental::llk_detail::tdma_guard_check_base<ckernel::experimental::llk_detail::UNP0>(
-        src.l1_address)));
-#endif
+    LLK_CHECK_INIT_BASE(UNPACK, UNP0, src);
     constexpr auto DESC = LLKOperand<Format, Shape>::descriptor;
     if constexpr (direct) {
         UNPACK((llk_unpack_A_to_dest<DESC, DST_ACCUM_MODE>(detail::tile_address(src, itile), dst_tile_index)));
@@ -199,9 +196,8 @@ ALWI void copy_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t 
  * Id-free block datacopy, Src path, of a ct_dim x rt_dim block: source tile start_in_tile_index + i lands in DST
  * slot start_dst_tile_index + i. Loop form of copy_src_to_dest_tile. Requires copy_src_to_dest_init. Quasar: the
  * block must fit one Dest section (static_assert). A block of more than one tile needs adjacent tiles (stride_tiles
- * == 1, asserted): on a STRIDED ring shared by several threads use the tile form, one tile per wait and pop, or bind
- * the side BLOCKED. No tails: the block divides the full dim, so every block op covers
- * the same tile count.
+ * == 1, asserted): on a STRIDED side shared by several threads loop the tile form over the tiles of each wait, or
+ * bind the side BLOCKED. No tails: the block divides the full dim, so every block op covers the same tile count.
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|
@@ -225,8 +221,8 @@ ALWI void copy_src_to_dest_block(
  * the full dim, so every block op covers the same tile count. The copy itself does not borrow: the caller must wrap
  * the block in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
  * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|
