@@ -65,7 +65,7 @@ ALWI void nextafter_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  * Please refer to documentation for any_init.
  */
 ALWI void nextafter_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER))));
+    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER, DST_ACCUM_MODE))));
 }
 
 // clang-format off
@@ -98,7 +98,7 @@ ALWI void nextafter_bf16_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t od
  * Please refer to documentation for any_init.
  */
 ALWI void nextafter_bf16_binary_tile_init() {
-    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER_BF16))));
+    MATH((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (APPROX, BinaryOp::NEXTAFTER_BF16, DST_ACCUM_MODE))));
 }
 
 }  // namespace ckernel

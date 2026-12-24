@@ -86,7 +86,7 @@ inline void pk_max_c(uint32_t a, uint32_t b, uint32_t o) {
     PACK((SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binary_max_min, (true), a, b, o, VectorMode::C)));
 }
 inline void pk_sub(uint32_t a, uint32_t b, uint32_t o) {
-    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::SUB))));
+    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::SUB, DST_ACCUM_MODE))));
     PACK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -98,7 +98,7 @@ inline void pk_sub(uint32_t a, uint32_t b, uint32_t o) {
         VectorMode::RC)));
 }
 inline void pk_add(uint32_t a, uint32_t b, uint32_t o) {
-    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::ADD))));
+    PACK((SFPU_BINARY_INIT_FN(unused, sfpu::sfpu_binary_init, (false, ckernel::BinaryOp::ADD, DST_ACCUM_MODE))));
     PACK((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,

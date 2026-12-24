@@ -403,17 +403,19 @@ def test_xlogy(device):
 
 def test_xlogy_nonpositive(device):
     """b ≤ 0, which the accuracy sweep drops. A float32 destination keeps NaN
-    as NaN, so the classes are exact rather than the bfloat16 file's
-    NaN-or-inf.
+    as NaN, so the classes are exact. a == 0 is now 0 (torch.xlogy(0, y) == 0
+    for non-NaN y, which the kernel short-circuits); only b = -0 with a != 0
+    still differs, where the negative-b guard returns NaN over torch's ±inf.
 
-    | b     | a     | torch  | device | Note                                   |
-    |-------|-------|--------|--------|----------------------------------------|
-    | < 0   | ≠ 0   | NaN    | NaN    |                                        |
-    | < 0   | 0     | 0      | NaN    | the kernel does not special-case a = 0 |
-    | +0    | > 0   | -inf   | -inf   |                                        |
-    | +0    | < 0   | +inf   | +inf   |                                        |
-    | +0    | 0     | 0      | NaN    | 0 * log(0) = 0 * -inf                  |
-    | -0    | any   | ±inf/0 | NaN    | -0 takes the b < 0 path                |
+    | b     | a     | torch | device | Note                         |
+    |-------|-------|-------|--------|------------------------------|
+    | < 0   | ≠ 0   | NaN   | NaN    |                              |
+    | < 0   | 0     | 0     | 0      | kernel short-circuits a == 0 |
+    | +0    | > 0   | -inf  | -inf   |                              |
+    | +0    | < 0   | +inf  | +inf   |                              |
+    | +0    | 0     | 0     | 0      | kernel short-circuits a == 0 |
+    | -0    | ≠ 0   | ±inf  | NaN    | -0 takes the b < 0 path      |
+    | -0    | 0     | 0     | 0      | kernel short-circuits a == 0 |
     """
     values_b = torch.cat([binary_grid_values(high=0.0, dtype=torch.float32), torch.tensor([-0.0])])
     input_a, input_b = pairwise_from_values(binary_grid_values(dtype=torch.float32), values_b)
@@ -421,14 +423,16 @@ def test_xlogy_nonpositive(device):
 
     negative_b = (input_b < 0) | ((input_b == 0) & torch.signbit(input_b))
     zero_b = (input_b == 0) & ~torch.signbit(input_b)
-    assert (negative_b & (input_a == 0)).any() and (input_b == 0).any()
+    neg_a_zero, neg_a_nonzero = negative_b & (input_a == 0), negative_b & (input_a != 0)
+    assert neg_a_zero.any() and neg_a_nonzero.any()
     assert (zero_b & (input_a == 0)).any() and (zero_b & (input_a > 0)).any() and (zero_b & (input_a < 0)).any()
 
-    assert torch.isnan(result[negative_b]).all(), "xlogy(a, b < 0 or -0) must be NaN"
+    assert torch.isnan(result[neg_a_nonzero]).all(), "xlogy(a != 0, b < 0 or -0) must be NaN"
     pos_a, neg_a, zero_a = zero_b & (input_a > 0), zero_b & (input_a < 0), zero_b & (input_a == 0)
     assert_equal(torch.full_like(result[pos_a], float("-inf")), result[pos_a])
     assert_equal(torch.full_like(result[neg_a], float("inf")), result[neg_a])
-    assert torch.isnan(result[zero_a]).all(), "xlogy(0, +0) is 0 * -inf"
+    assert_equal(torch.zeros_like(result[neg_a_zero]), result[neg_a_zero])
+    assert_equal(torch.zeros_like(result[zero_a]), result[zero_a])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

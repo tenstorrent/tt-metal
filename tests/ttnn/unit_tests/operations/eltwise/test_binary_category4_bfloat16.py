@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import torch
 import pytest
 import ttnn
@@ -56,7 +57,7 @@ sweeps below are therefore restricted to the domain where the chain is defined,
 and each op's boundary behavior is pinned by its own test instead of being
 folded into the accuracy threshold. The two exceptions are xlogy, which is one
 SFPU instruction, and prelu, which is a where() over a multiply; they are here
-because they carry the same absolute-error profile as the chains.
+because they share this file's ULP-plus-underflow-band accuracy contract.
 
 Accuracy criteria
 ─────────────────
@@ -64,7 +65,7 @@ Accuracy criteria
   logaddexp          : ULP <= 1 for |golden| >= 1, else abs err <= 2^-6
   logaddexp2         : ULP <= 2 for |golden| >= 1, else abs err <= 2^-5
   squared_difference : ULP <= 3; see test_squared_difference
-  xlogy              : ULP <= 2 outside log's zero crossing, see test_xlogy
+  xlogy              : ULP <= 2 everywhere, see test_xlogy
   hypot              : ULP <= 1 where neither square under/overflows
   bias_gelu          : bitwise accurate gelu(add(a, b)); allclose(rtol=.05, atol=.05)
   prelu              : exact, outside the product's underflow band
@@ -99,15 +100,7 @@ LDEXP_MAX_EXPONENT = 127.0
 # Against an fp32 golden both hold at 2.
 COMPOSITE_INTERMEDIATE_ULP = 3
 
-# SFPU log's error is absolute, not relative, near its zero crossing: it
-# returns 4.4e-4 for log(1) and is off by up to 7.4e-3 across [0.25, 4]. xlogy
-# scales that straight into the product, so the band is bounded by |a| * this
-# instead of by ULP. The bound is that 7.4e-3 plus the two bfloat16 roundings
-# the comparison adds — the device's output and the golden's, each up to
-# 1.386/256 of |a| in this band. Measured worst case is 0.0147.
-XLOGY_LOG_ATOL = 0.02
-XLOGY_NEAR_ONE_LOW = 0.25
-XLOGY_NEAR_ONE_HIGH = 4.0
+# xlogy uses the accurate log (log(1)==0), so it is within 2 ULP everywhere; only true-product-underflow lanes get an absolute allowance.
 
 # sqrt(a**2 + b**2) squares both operands before the add. An operand below
 # 2^-63 squares to a subnormal that hardware flushes to zero, and one above
@@ -332,7 +325,7 @@ def test_squared_difference(device, ttnn_op):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# xlogy — a * log(b), a single SFPU instruction but with log's error profile
+# xlogy — a * log(b), a single SFPU instruction within 2 ULP everywhere
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -340,45 +333,52 @@ def test_xlogy(device):
     """b over the positive normals, a capped at 1e30 so a * log(b) (|log b| <=
     87.3) stays inside bfloat16. b <= 0 is test_xlogy_nonpositive.
 
-    Away from b = 1 the sweep is within 2 ULP. Around it, log's error stops
-    being relative: the kernel returns 4.4e-4 for log(1) and is off by up to
-    7.4e-3 across [0.25, 4], so xlogy(6.73e29, 1.0) is 2.96e26 where the true
-    answer is 0. That error enters the product scaled by |a| and nothing else,
-    which is what the band's bound measures. The band is wider than log's
-    actual trouble spot (|log b| < 1, i.e. b in [1/e, e]) so that it does not
-    sit right at the edge of the region it describes.
-
-    The SMALLEST_NORMAL_BF16 term covers the other end of the same band, where
-    the product itself underflows: a = 1.18e-38 with b = 0.375 has a true
-    result of 1.16e-38 and the device packs 0.
+    The whole sweep is within 2 ULP, including the zero crossing at b = 1. The
+    only exception is lanes whose true product underflows bf16 (a = 1.18e-38
+    with b = 0.375 has a true result of 1.16e-38 and the device packs 0), which
+    get an absolute SMALLEST_NORMAL_BF16 allowance instead.
     """
     input_a, input_b = pairwise_from_values(
         binary_grid_values(-1e30, 1e30), binary_grid_values(SMALLEST_NORMAL_BF16, MAX_BF16)
     )
     golden, result = run_binary(device, ttnn.xlogy, input_a, input_b)
-
-    _assert_nonfinite_match(golden, result, "xlogy")
-    near_one = (input_b >= XLOGY_NEAR_ONE_LOW) & (input_b <= XLOGY_NEAR_ONE_HIGH)
-    assert near_one.any(), "expected log's zero crossing to be covered by this sweep"
-
-    assert_with_ulp(expected_result=golden[~near_one], actual_result=result[~near_one], ulp_threshold=2)
-
-    error = (golden[near_one].float() - result[near_one].float()).abs()
-    tolerance = XLOGY_LOG_ATOL * input_a[near_one].abs().float() + SMALLEST_NORMAL_BF16
-    failed = error > tolerance
-    if failed.any():
-        worst = int(torch.argmax(error - tolerance))
-        raise AssertionError(
-            f"xlogy: {int(failed.sum())} elements near log's zero crossing exceed "
-            f"|a| * {XLOGY_LOG_ATOL}; worst is a={input_a[near_one][worst]}, b={input_b[near_one][worst]}, "
-            f"golden={golden[near_one][worst]}, actual={result[near_one][worst]}"
-        )
+    _check_xlogy(golden, result)
 
 
-def _assert_xlogy_class(result, mask, *, allow_nan, allow_pos_inf, allow_neg_inf, desc):
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
+def test_xlogy_y_one(device, dtype):
+    """x * log(1) is exactly 0 for every x."""
+    torch.manual_seed(0)
+    x = 4 * torch.randn(32, 32)
+    tx = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    ty = ttnn.from_torch(torch.ones(32, 32), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.to_torch(ttnn.xlogy(tx, ty))
+    assert (result == 0).all(), f"xlogy(x, 1) should be 0, got max|result|={result.abs().max().item()}"
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
+def test_xlogy_near_one(device, dtype):
+    """y swept across 1 over [1/e, e]."""
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    y = torch.linspace(1.0 / math.e, math.e, 32 * 32).reshape(32, 32)
+    x = 4 * torch.ones(32, 32)
+    tx = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    ty = ttnn.from_torch(y, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    # Golden from the dtype-rounded y, so a y that rounds to 1.0 has log == 0 like the device.
+    yq = ttnn.to_torch(ty).to(torch.float32)
+    golden = (x * torch.log(yq)).to(torch_dtype)
+    result = ttnn.to_torch(ttnn.xlogy(tx, ty))
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)
+
+
+def _assert_xlogy_class(
+    result, mask, *, allow_nan=False, allow_pos_inf=False, allow_neg_inf=False, allow_zero=False, desc
+):
     """Fail with a class count. assert_equal reports Max ATOL nan for any inf, because inf - inf is nan."""
     values = result[mask]
     ok = torch.zeros(values.shape, dtype=torch.bool)
+    if allow_zero:
+        ok |= values == 0
     if allow_nan:
         ok |= torch.isnan(values)
     if allow_pos_inf:
@@ -403,48 +403,43 @@ def _assert_xlogy_class(result, mask, *, allow_nan, allow_pos_inf, allow_neg_inf
 def test_xlogy_nonpositive(device):
     """b <= 0, which the accuracy sweep drops.
 
-    b < 0 takes the kernel's NaN path. Torch returns NaN (and 0 when a == 0).
-    A bfloat16 destination reads that NaN back as +inf on Wormhole and as NaN
-    on Blackhole, so both are accepted and a finite value or a -inf is not.
+    b < 0, a != 0 takes the kernel's NaN path. Torch returns NaN there; a
+    bfloat16 destination reads it back as +inf on Wormhole and as NaN on
+    Blackhole, so both are accepted and a finite value or a -inf is not.
 
-    b == 0 matches torch's signed inf: +a gives -inf and -a gives +inf, because
-    log(0) is -inf. a == 0 is the exception. Torch returns 0, and 0 * log(0)
-    is the same NaN. Wormhole reads it back as -inf and Blackhole as +inf, so
-    any non-finite value is accepted and a finite one is not.
+    b == 0, a != 0 matches torch's signed inf: +a gives -inf and -a gives +inf,
+    because log(0) is -inf. a == 0 is the exception: torch.xlogy(0, y) == 0 for
+    any non-NaN y, which the kernel now returns directly.
     """
     input_a, input_b = pairwise_from_values(binary_grid_values(), binary_grid_values(high=0.0))
     result = ttnn.to_torch(ttnn.xlogy(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
 
     negative_b = input_b < 0
     zero_b = input_b == 0
+    a_zero = input_a == 0
     assert negative_b.any() and zero_b.any(), "expected both negative b and zero"
-    assert (zero_b & (input_a == 0)).any() and (zero_b & (input_a > 0)).any() and (zero_b & (input_a < 0)).any()
+    assert (zero_b & a_zero).any() and (zero_b & (input_a > 0)).any() and (zero_b & (input_a < 0)).any()
+    assert (negative_b & a_zero).any(), "expected a == 0 with negative b"
 
-    _assert_xlogy_class(result, negative_b, allow_nan=True, allow_pos_inf=True, allow_neg_inf=False, desc="xlogy b < 0")
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a > 0),
-        allow_nan=False,
-        allow_pos_inf=False,
-        allow_neg_inf=True,
-        desc="xlogy b == 0, a > 0",
-    )
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a < 0),
-        allow_nan=False,
-        allow_pos_inf=True,
-        allow_neg_inf=False,
-        desc="xlogy b == 0, a < 0",
-    )
-    _assert_xlogy_class(
-        result,
-        zero_b & (input_a == 0),
-        allow_nan=True,
-        allow_pos_inf=True,
-        allow_neg_inf=True,
-        desc="xlogy b == 0, a == 0",
-    )
+    _assert_xlogy_class(result, (negative_b | zero_b) & a_zero, allow_zero=True, desc="xlogy b <= 0, a == 0")
+    _assert_xlogy_class(result, negative_b & ~a_zero, allow_nan=True, allow_pos_inf=True, desc="xlogy b < 0, a != 0")
+    _assert_xlogy_class(result, zero_b & (input_a > 0), allow_neg_inf=True, desc="xlogy b == 0, a > 0")
+    _assert_xlogy_class(result, zero_b & (input_a < 0), allow_pos_inf=True, desc="xlogy b == 0, a < 0")
+
+
+def test_xlogy_b_inf(device):
+    """b = +inf: the accurate log(+inf) = +inf, so a != 0 gives signed inf. a == 0
+    returns 0: torch.xlogy(0, inf) == 0, and the kernel short-circuits a == 0 to
+    match rather than storing the 0 * inf = NaN that IEEE would give.
+    """
+    input_a = 4 * torch.randn(32, 32)
+    input_a[:, 0] = 0.0
+    input_b = torch.full((32, 32), float("inf"))
+    result = ttnn.to_torch(ttnn.xlogy(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device)))
+
+    _assert_xlogy_class(result, input_a > 0, allow_pos_inf=True, desc="xlogy b = +inf, a > 0")
+    _assert_xlogy_class(result, input_a < 0, allow_neg_inf=True, desc="xlogy b = +inf, a < 0")
+    _assert_xlogy_class(result, input_a == 0, allow_zero=True, desc="xlogy b = +inf, a == 0")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -630,15 +625,16 @@ def _check_squared_difference_scalar(golden, result, desc):
         )
 
 
-def _check_xlogy_scalar(input_a, golden, result, scalar):
+def _check_xlogy(golden, result):
     _assert_nonfinite_match(golden, result, "xlogy")
-    near_one = XLOGY_NEAR_ONE_LOW <= scalar <= XLOGY_NEAR_ONE_HIGH
-    if near_one:
-        error = (golden.float() - result.float()).abs()
-        tolerance = XLOGY_LOG_ATOL * input_a.abs().float() + SMALLEST_NORMAL_BF16
-        assert not (error > tolerance).any(), "xlogy scalar near log's zero crossing"
-    else:
-        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=2)
+    finite = torch.isfinite(golden)
+    underflow = finite & (golden.abs().float() <= SMALLEST_NORMAL_BF16)
+    kept = finite & ~underflow
+    assert_with_ulp(expected_result=golden[kept], actual_result=result[kept], ulp_threshold=2)
+    if underflow.any():
+        assert_allclose(
+            expected_result=golden[underflow], actual_result=result[underflow], rtol=0, atol=SMALLEST_NORMAL_BF16
+        )
 
 
 def _check_prelu_scalar(input_a, golden, result):
@@ -708,6 +704,6 @@ def test_tensor_scalar(device, ttnn_op, kind, scalar):
         _assert_nonfinite_match(golden, result, desc)
         assert_allclose(expected_result=golden, actual_result=result, rtol=0.05, atol=0.05)
     elif kind == "xlogy":
-        _check_xlogy_scalar(input_a, golden, result, scalar)
+        _check_xlogy(golden, result)
     else:
         _check_prelu_scalar(input_a, golden, result)
