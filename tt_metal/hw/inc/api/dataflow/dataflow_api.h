@@ -2725,7 +2725,7 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_set_state(
  * | trid                               | Transaction ID to be used for the transaction      | uint32_t  | 0-15          | True     |
  * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t   | 0-3           | False    |
  * | noc                                | NOC to use for the transaction                     | uint8_t   | 0 or 1        | False    |
- * | update_counter (template argument) | Whether to update write counters or not            | bool      | true or false | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool | true or false | False    |
  * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool      | true or false | False    |
  */
 // clang-format on

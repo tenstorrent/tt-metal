@@ -91,15 +91,12 @@ inline void _llk_unpack_tilize_to_dest_init_(
 /**
  * @brief Sets the L1 offset of the current row of tiles: the Z counter walks tiles across a row, not between rows.
  *
- * Drains UNPACK0 first, since the previous row's UNPACR_TILIZE may still be reading this CFG word.
- *
  * @param tensor_shape: Tile shape
  * @param l1_base_idx: Offset of the current row of tiles, in tile-width rows of the L1 buffer
  * @note Call once per row of tiles, before the @ref _llk_unpack_tilize_to_dest_ calls that tilize that row.
  */
 inline void _llk_unpack_tilize_to_dest_set_src_offset_(const TensorShape& tensor_shape, const std::uint32_t l1_base_idx)
 {
-    _llk_stall_cfg_on_<p_stall::UNPACK0>();
     cfg_rmw(THCON_UNPACKER0_REG0_TILIZE_SRC_ADDR_OFFSET_RMW, l1_base_idx * tensor_shape.num_faces_c_dim);
 }
 

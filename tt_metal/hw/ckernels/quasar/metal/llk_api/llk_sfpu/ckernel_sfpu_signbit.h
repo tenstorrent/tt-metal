@@ -275,6 +275,9 @@ struct SfpuDestOp<SignbitMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
 // Compute API entry points (signbit_tile*, as named on Blackhole / Wormhole). The format is a
 // template argument of the kernel above; any float width in Dest is passed as Float32.
 
+// The compute API calls these kernels once per face on this architecture.
+inline constexpr bool signbit_whole_tile = false;
+
 inline void signbit_init() { init_signbit(); }
 
 inline void signbit_int32_init() { init_signbit(); }
