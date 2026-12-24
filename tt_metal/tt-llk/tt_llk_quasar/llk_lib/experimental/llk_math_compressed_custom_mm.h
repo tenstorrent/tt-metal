@@ -10,10 +10,6 @@
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
 
-using namespace ckernel;
-using namespace ckernel::trisc;
-using namespace ckernel::math;
-
 // Math side of compressed_custom_mm, see experimental/llk_compressed_custom_mm_common.h.
 //
 // This is the standard matmul with rt_dim = 1, one MOP run per weight tile. Zero weight tiles need no special
@@ -31,12 +27,12 @@ using namespace ckernel::math;
  * @note @ref _llk_math_compressed_custom_mm_ runs the configured matmul.
  */
 template <ckernel::MathFidelity MATH_FIDELITY_TYPE = ckernel::MathFidelity::LoFi>
-inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape src_b_shape)
+inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, const DataFormat src_b_format, const ckernel::TensorShape src_b_shape)
 {
     LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
 
     // The MOP multiplies one tile, releases SrcA and steps Dest to the next output tile, for any ct_dim.
-    _llk_math_matmul_init_<MATH_FIDELITY_TYPE>(src_a_format, src_b_format, 1 /*ct_dim*/, 1 /*rt_dim*/, src_b_shape, DEFAULT_TENSOR_SHAPE);
+    _llk_math_matmul_init_<MATH_FIDELITY_TYPE>(src_a_format, src_b_format, 1 /*ct_dim*/, 1 /*rt_dim*/, src_b_shape, ckernel::DEFAULT_TENSOR_SHAPE);
 }
 
 /**
@@ -52,16 +48,16 @@ inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, 
  */
 inline void _llk_math_compressed_custom_mm_(const std::uint32_t dst_index, const std::uint32_t kt_dim, const std::uint32_t ct_dim)
 {
-    _set_dst_write_addr_by_rows_(dst_index);
+    ckernel::math::_set_dst_write_addr_by_rows_(dst_index);
 
     for (std::uint32_t k = 0; k < kt_dim; k++)
     {
         for (std::uint32_t c = 0; c < ct_dim; c++)
         {
-            ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            ckernel::ckernel_template::run_bank0_sw_cntl(ckernel::instrn_buffer);
         }
 
         // Release SrcB and go back to the first output tile for the next k.
-        TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);
+        TTI_SETRWC(ckernel::p_setrwc::CLR_B, 0 /*rwc_cr*/, 0 /*rwc_val*/, ckernel::p_setrwc::SET_ABD_F);
     }
 }
