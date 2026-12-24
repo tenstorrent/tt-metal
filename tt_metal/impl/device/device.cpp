@@ -566,6 +566,8 @@ bool Device::initialize(
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     bool minimal) {
     ZoneScoped;
+    // Fresh lifetime for each open session; programs from a closed session keep weak_ptrs to the closed lifetime.
+    lifetime_ = std::make_shared<DeviceLifetime>();
     // Every initialization call should enable program cache
     this->program_cache_.enable();
     log_debug(
@@ -686,6 +688,15 @@ bool Device::close() {
         TT_THROW("Cannot close device {} that has not been initialized!", this->id_);
     }
 
+    // Clear active_programs_ before rejecting new pins so an in-flight pin cannot observe a dangling pointer to a
+    // program whose destructor skipped unregister_program() after lifetime_ closed. Then wait for in-flight pins on
+    // other threads before tearing down service-core state, the allocator, or SHM stats.
+    {
+        std::lock_guard<std::mutex> lock(active_programs_mutex_);
+        this->active_programs_.clear();
+    }
+    lifetime_->close_and_wait();
+
     host_capture::end_run(MetalContext::instance(this->get_context_id()), *this);
     this->invalidate_smc_dispatch_telemetry_control();
 
@@ -720,6 +731,11 @@ bool Device::close() {
 
 Device::~Device() {
     log_debug(tt::LogMetal, "Device {} destructor", this->id_);
+    {
+        std::lock_guard<std::mutex> lock(active_programs_mutex_);
+        this->active_programs_.clear();
+    }
+    lifetime_->close_and_wait();
     if (this->initialized_) {
         this->close();
     }

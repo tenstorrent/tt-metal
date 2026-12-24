@@ -34,4 +34,8 @@ MetalDeviceProperties get_device_properties(const distributed::MeshDevice& mesh_
     return MetalDeviceProperties(mesh_device.impl().metal_env());
 }
 
+DispatchCoreConfig get_dispatch_core_config(const distributed::MeshDevice& mesh_device) {
+    return mesh_device.impl().dispatch_core_config();
+}
+
 }  // namespace tt::tt_metal::experimental

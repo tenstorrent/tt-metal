@@ -23,6 +23,8 @@
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
@@ -411,6 +413,44 @@ TEST(MetalEnv, DispatchFabricKeepsSystemMesh) {
     auto& mesh_after = env.get_system_mesh();
     EXPECT_EQ(&mesh_before, &mesh_after);
     EXPECT_GT(mesh_after.shape().mesh_size(), 0);
+}
+
+// Closing a fabric mesh tears its fabric down. The fabric set with configure_fabric belongs to the env, so the next
+// mesh opened in it has fabric again, whether the env owns its MetalContext (after get_system_mesh) or each mesh owns
+// one. Without it the next mesh opened with fabric disabled and its CCL ops waited forever.
+class MetalEnvFabricReopen : public ::testing::TestWithParam<bool> {};
+
+TEST_P(MetalEnvFabricReopen, ConfiguredFabricSurvivesMeshClose) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)});
+    env.configure_fabric({.fabric_config = tt_fabric::FabricConfig::FABRIC_1D});
+    const bool env_owns_context = GetParam();
+    const distributed::SystemMesh* system_mesh = env_owns_context ? &env.get_system_mesh() : nullptr;
+
+    const distributed::MeshDeviceConfig config(distributed::MeshShape{1u, 2u});
+    for (int round = 0; round < 2; ++round) {
+        auto mesh = distributed::MeshDevice::open_mesh_device(env, config);
+        EXPECT_EQ(tt_fabric::GetFabricConfig(*mesh), tt_fabric::FabricConfig::FABRIC_1D) << "open " << round;
+        mesh->close();
+    }
+    if (env_owns_context) {
+        EXPECT_EQ(system_mesh, &env.get_system_mesh());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MetalEnv, MetalEnvFabricReopen, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+        return info.param ? "EnvOwnsContext" : "MeshOwnsContext";
+    });
+
+TEST(MetalEnv, OpenMeshDeviceAppliesDispatchPreferences) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    const distributed::MeshDeviceConfig config(distributed::MeshShape{1u, 1u});
+    // A single Wormhole chip resolves to WORKER, so ETH shows the preference was applied; ETH dispatch is on ROW.
+    auto mesh = distributed::MeshDevice::open_mesh_device(env, config, {.dispatch_core_type = DispatchCoreType::ETH});
+    EXPECT_EQ(
+        experimental::get_dispatch_core_config(*mesh),
+        DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
+    mesh->close();
 }
 
 // --- Context leaks on failed mesh device creation (#57286) ---

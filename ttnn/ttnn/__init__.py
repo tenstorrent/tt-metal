@@ -74,6 +74,8 @@ def manage_config(name: str, value):
 
 
 from ttnn._ttnn.multi_device import (
+    MetalEnv,
+    MetalDeviceProperties,
     CppMeshToTensor,
     CppTensorToMesh,
     PlacementReplicate,

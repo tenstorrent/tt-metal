@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <future>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
@@ -13,9 +16,12 @@
 #include "context/context_descriptor.hpp"
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/program.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/device/device_impl.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "tt_cluster.hpp"
@@ -54,6 +60,78 @@ TEST(DispatchCoreConfigTest, PreservesExplicitPreferences) {
         resolve_dispatch_core_config(
             tt::ARCH::BLACKHOLE, tt_fabric::FabricTensixConfig::DISABLED, DispatchCoreType::ETH, DispatchCoreAxis::ROW),
         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
+}
+
+namespace {
+
+DispatchCoreConfig resolve_for_board(
+    tt::ARCH arch,
+    ClusterType cluster_type,
+    tt_fabric::FabricTensixConfig fabric_tensix_config = tt_fabric::FabricTensixConfig::DISABLED,
+    std::optional<DispatchCoreType> type = std::nullopt,
+    std::optional<DispatchCoreAxis> axis = std::nullopt) {
+    return resolve_board_dispatch_core_config(arch, cluster_type, fabric_tensix_config, type, axis);
+}
+
+}  // namespace
+
+TEST(DispatchCoreConfigTest, BoardDefaultIsEthOnIdleEthernetBoards) {
+    for (const auto cluster_type : {ClusterType::N300, ClusterType::T3K, ClusterType::N300_2x2}) {
+        EXPECT_EQ(
+            resolve_for_board(tt::ARCH::WORMHOLE_B0, cluster_type),
+            DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW))
+            << "cluster type " << static_cast<int>(cluster_type);
+    }
+}
+
+TEST(DispatchCoreConfigTest, BoardDefaultIsWorkerOnOtherBoards) {
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::WORMHOLE_B0, ClusterType::N150),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::WORMHOLE_B0, ClusterType::GALAXY),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::P150),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::COL));
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::P150, tt_fabric::FabricTensixConfig::MUX),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
+}
+
+TEST(DispatchCoreConfigTest, BoardDefaultNeverPairsEthWithColAxis) {
+    // An ETH board whose axis resolves to COL still gets WORKER, because COL is valid only for WORKER dispatch.
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::N300),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::COL));
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::N300, tt_fabric::FabricTensixConfig::MUX),
+        DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
+}
+
+TEST(DispatchCoreConfigTest, BoardResolutionKeepsRequestedFields) {
+    const auto disabled = tt_fabric::FabricTensixConfig::DISABLED;
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::WORMHOLE_B0, ClusterType::N300, disabled, DispatchCoreType::WORKER),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::WORMHOLE_B0, ClusterType::N300, disabled, std::nullopt, DispatchCoreAxis::COL),
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::COL));
+    // ETH needs ROW, so an unset axis is ROW even where the architecture default is COL.
+    EXPECT_EQ(
+        resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::P150, disabled, DispatchCoreType::ETH),
+        DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
+}
+
+TEST(DispatchCoreConfigTest, BoardResolutionRejectsEthWithCol) {
+    EXPECT_THROW(
+        resolve_for_board(
+            tt::ARCH::WORMHOLE_B0,
+            ClusterType::N300,
+            tt_fabric::FabricTensixConfig::DISABLED,
+            DispatchCoreType::ETH,
+            DispatchCoreAxis::COL),
+        std::runtime_error);
 }
 
 TEST_F(MetalContextTest, CreateSiliconInstance) {
@@ -303,6 +381,174 @@ TEST_F(MetalContextTest, ReuseEnvAfterDestroy) {
     ContextId id2 = MetalContext::create_instance(env);
     EXPECT_EQ(MetalContext::instance(id2).get_cluster().arch(), tt::ARCH::WORMHOLE_B0);
     MetalContext::destroy_instance(false, id2);
+}
+
+TEST(DeviceLifetimeTest, CloseWaitsForOtherThreadPinAndRejectsNewPins) {
+    auto lifetime = std::make_shared<DeviceLifetime>();
+    std::promise<void> pinned;
+    std::promise<void> release;
+    auto pinned_future = pinned.get_future();
+    auto release_future = release.get_future();
+
+    std::thread holder([&]() {
+        auto pin = DeviceLifetime::try_pin(lifetime);
+        ASSERT_TRUE(pin);
+        pinned.set_value();
+        EXPECT_EQ(release_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    });
+
+    ASSERT_EQ(pinned_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    std::promise<void> closed;
+    auto closed_future = closed.get_future();
+    std::thread closer([&]() {
+        lifetime->close_and_wait();
+        closed.set_value();
+    });
+
+    // Wait until close_and_wait() has marked the lifetime closed and started rejecting new pins.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool rejected = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!DeviceLifetime::try_pin(lifetime)) {
+            rejected = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(rejected) << "close_and_wait() did not reject new pins within 5s";
+
+    // Closer must still be blocked while holder retains its pin.
+    EXPECT_EQ(closed_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    release.set_value();
+    EXPECT_EQ(closed_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_FALSE(DeviceLifetime::try_pin(lifetime));
+
+    holder.join();
+    closer.join();
+}
+
+TEST(DeviceLifetimeTest, ClosePermitsClosingThreadsOwnPin) {
+    auto lifetime = std::make_shared<DeviceLifetime>();
+    std::promise<void> done;
+    auto done_future = done.get_future();
+
+    std::thread runner([&]() {
+        auto self_pin = DeviceLifetime::try_pin(lifetime);
+        ASSERT_TRUE(self_pin);
+        lifetime->close_and_wait();
+        EXPECT_FALSE(DeviceLifetime::try_pin(lifetime));
+        done.set_value();
+    });
+
+    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+        << "close_and_wait() deadlocked on the closing thread's own pin";
+    runner.join();
+    EXPECT_FALSE(DeviceLifetime::try_pin(lifetime));
+}
+
+TEST(DeviceLifetimeTest, CloseWithOwnPinStillWaitsForOtherThreadPin) {
+    auto lifetime = std::make_shared<DeviceLifetime>();
+    std::promise<void> other_pinned;
+    std::promise<void> release_other;
+    auto other_pinned_future = other_pinned.get_future();
+    auto release_other_future = release_other.get_future();
+
+    std::thread other([&]() {
+        auto pin = DeviceLifetime::try_pin(lifetime);
+        ASSERT_TRUE(pin);
+        other_pinned.set_value();
+        EXPECT_EQ(release_other_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    });
+
+    ASSERT_EQ(other_pinned_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    std::promise<void> closed;
+    auto closed_future = closed.get_future();
+    std::thread closer([&]() {
+        auto self_pin = DeviceLifetime::try_pin(lifetime);
+        ASSERT_TRUE(self_pin);
+        lifetime->close_and_wait();
+        closed.set_value();
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    bool rejected = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!DeviceLifetime::try_pin(lifetime)) {
+            rejected = true;
+            break;
+        }
+        std::this_thread::yield();
+    }
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(closed_future.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+
+    release_other.set_value();
+    EXPECT_EQ(closed_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    other.join();
+    closer.join();
+}
+
+TEST_F(MetalContextTest, DeallocateCircularBuffersSkipsLaterProcessorsAfterCallbackClosesDevice) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
+    IDevice* device = mesh->get_device(0, 0);
+    ASSERT_NE(device, nullptr);
+
+    Program program;
+    constexpr uint32_t page_size = 2048;
+    CircularBufferConfig cb_config(page_size, {{0, tt::DataFormat::Float16_b}});
+    cb_config.set_page_size(0, page_size);
+    CreateCircularBuffer(program, CoreCoord(0, 0), cb_config);
+    program.impl().prepare_ephemeral_allocation(device);
+    program.impl().allocate_circular_buffers(device);
+
+    struct ClosingProcessor : public IGraphProcessor {
+        std::shared_ptr<distributed::MeshDevice>* mesh_ptr;
+        int* calls;
+        ClosingProcessor(std::shared_ptr<distributed::MeshDevice>* m, int* c) : mesh_ptr(m), calls(c) {}
+        void track_deallocate_cb(const IDevice* /*device*/) override {
+            ++(*calls);
+            (*mesh_ptr)->close();
+            mesh_ptr->reset();
+        }
+    };
+    struct CountingProcessor : public IGraphProcessor {
+        int* calls;
+        explicit CountingProcessor(int* c) : calls(c) {}
+        void track_deallocate_cb(const IDevice* /*device*/) override { ++(*calls); }
+    };
+
+    int first_calls = 0;
+    int second_calls = 0;
+    auto first = std::make_shared<ClosingProcessor>(&mesh, &first_calls);
+    auto second = std::make_shared<CountingProcessor>(&second_calls);
+
+    std::promise<void> done;
+    auto done_future = done.get_future();
+    std::thread runner([&]() {
+        auto& tracker = GraphTracker::instance();
+        tracker.push_processor(first);
+        tracker.push_processor(second);
+        struct ProcessorGuard {
+            GraphTracker& tracker;
+            ~ProcessorGuard() {
+                tracker.pop_processor();
+                tracker.pop_processor();
+            }
+        } guard{tracker};
+        program.impl().deallocate_circular_buffers();
+        done.set_value();
+    });
+    ASSERT_EQ(done_future.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+        << "deallocate_circular_buffers() deadlocked when a GraphTracker callback closed the device";
+    runner.join();
+
+    EXPECT_EQ(first_calls, 1);
+    EXPECT_EQ(second_calls, 0);
 }
 
 }  // namespace tt::tt_metal
