@@ -731,3 +731,52 @@ def test_prepare_conv_weights_replicate_pad_kernel_equals_stride(device):
     out = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 32).permute(0, 3, 1, 2)
     passing, pcc_msg = check_with_pcc_without_tensor_printout(out, ref, pcc=0.99)
     assert passing, pcc_msg
+
+
+# A DRAM-sliced conv takes its slices in row-major layout, so the channel padding of the prepared weights must not follow
+# the TILE layout of the full input. Channel counts that are not a multiple of 32 tell the two apart.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 2**15}], indirect=True)
+@pytest.mark.parametrize("input_channels", [3, 16, 48])
+@pytest.mark.parametrize("num_slices", [1, 2])
+@pytest.mark.parametrize("slice_type", [ttnn.Conv2dDRAMSliceHeight, ttnn.Conv2dDRAMSliceWidth], ids=["height", "width"])
+@pytest.mark.parametrize("input_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "row_major"])
+def test_prepare_conv_weights_dram_slice_unaligned_channels(
+    device, input_channels, num_slices, slice_type, input_layout
+):
+    torch.manual_seed(0)
+    output_channels, height, width = 64, 64, 64
+    x = torch.randn(1, input_channels, height, width)
+    w = torch.randn(output_channels, input_channels, 3, 3)
+    b = torch.randn(output_channels)
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1),
+        ttnn.bfloat16,
+        layout=input_layout,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    kwargs = dict(
+        in_channels=input_channels,
+        out_channels=output_channels,
+        batch_size=1,
+        input_height=height,
+        input_width=width,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED),
+        slice_config=ttnn.Conv2dSliceConfig(slice_type=slice_type, num_slices=num_slices),
+    )
+    prepare_kwargs = dict(
+        input_memory_config=tt_x.memory_config(), input_layout=tt_x.layout, input_dtype=tt_x.dtype, **kwargs
+    )
+    tt_w = ttnn.prepare_conv_weights(
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16), weights_format="OIHW", has_bias=True, **prepare_kwargs
+    )
+    tt_b = ttnn.prepare_conv_bias(bias_tensor=ttnn.from_torch(b.reshape(1, 1, 1, -1), ttnn.bfloat16), **prepare_kwargs)
+    out = ttnn.conv2d(input_tensor=tt_x, weight_tensor=tt_w, bias_tensor=tt_b, **kwargs)
+    out = ttnn.to_torch(out).float().reshape(1, height, width, output_channels).permute(0, 3, 1, 2)
+    assert_with_pcc(torch.nn.functional.conv2d(x, w, b, padding=1), out, 0.999)
