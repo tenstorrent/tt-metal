@@ -4,7 +4,9 @@ Data Movement APIs
 .. toctree::
   device_api_migration_guide
   noc_async_read
+  noc_async_read_pcie
   noc_async_read_set_state
+  noc_async_read_set_pcie_state
   noc_async_read_with_state
   noc_async_read_clear_pcie_state
   noc_async_read_one_packet
@@ -21,8 +23,10 @@ Data Movement APIs
   noc_async_write_one_packet_set_state
   noc_async_write_one_packet_with_state
   noc_async_write_multicast_one_packet
+  noc_async_write_one_packet_with_trid_with_state
   noc_async_write_page
   noc_async_write_shard
+  noc_async_write_pcie
 
   noc_inline_dw_write
   noc_inline_dw_write_set_state
@@ -35,6 +39,7 @@ Data Movement APIs
   noc_async_read_barrier_with_trid
   noc_async_write_barrier_with_trid
   noc_async_writes_flushed
+  noc_async_write_flushed_with_trid
   noc_async_posted_writes_flushed
 
   get_semaphore

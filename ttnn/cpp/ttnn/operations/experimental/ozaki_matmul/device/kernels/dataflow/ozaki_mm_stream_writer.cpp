@@ -23,7 +23,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ozaki_k_padding.hpp"
 
 namespace {
@@ -62,83 +64,46 @@ FORCE_INLINE uint32_t input_a_page_id(
 }  // namespace
 
 void kernel_main() {
-    const uint32_t input_addr = get_arg_val<uint32_t>(0);
-    const uint32_t output_addr = get_arg_val<uint32_t>(1);
-    const uint32_t bias_addr = get_arg_val<uint32_t>(2);
-    const uint32_t residual_addr = get_arg_val<uint32_t>(3);
-    const uint32_t block_start = get_arg_val<uint32_t>(4);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(5);
+    const uint32_t block_start = get_arg(args::block_start);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
 
-    // Compile-time layout matching OzakiMatmulStreamingProgramFactory (arg 8 is outer-batch dim unused here).
-    constexpr uint32_t m_tiles_total = get_compile_time_arg_val(0);
-    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(1);
-    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(2);
-    constexpr uint32_t m_block_max_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t k_block_max_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t n_block_max_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t m_blocks = get_compile_time_arg_val(6);
-    constexpr uint32_t n_blocks = get_compile_time_arg_val(7);
+    // Compile-time layout matching OzakiMatmulStreamingProgramFactory.
+    constexpr uint32_t m_tiles_total = get_arg(args::m_tiles_total);
+    constexpr uint32_t k_tiles_total = get_arg(args::k_tiles_total);
+    constexpr uint32_t n_tiles_total = get_arg(args::n_tiles_total);
+    constexpr uint32_t m_block_max_tiles = get_arg(args::m_block_max_tiles);
+    constexpr uint32_t k_block_max_tiles = get_arg(args::k_block_max_tiles);
+    constexpr uint32_t n_block_max_tiles = get_arg(args::n_block_max_tiles);
+    constexpr uint32_t m_blocks = get_arg(args::m_blocks);
+    constexpr uint32_t n_blocks = get_arg(args::n_blocks);
 
     // Right-aligned 4D broadcast batch dimensions (innermost 3 needed for index decomposition) and A/bias strides.
-    constexpr uint32_t out_batch_dim_1 = get_compile_time_arg_val(9);
-    constexpr uint32_t out_batch_dim_2 = get_compile_time_arg_val(10);
-    constexpr uint32_t out_batch_dim_3 = get_compile_time_arg_val(11);
-    constexpr uint32_t a_batch_stride_0 = get_compile_time_arg_val(12);
-    constexpr uint32_t a_batch_stride_1 = get_compile_time_arg_val(13);
-    constexpr uint32_t a_batch_stride_2 = get_compile_time_arg_val(14);
-    constexpr uint32_t a_batch_stride_3 = get_compile_time_arg_val(15);
-    constexpr uint32_t bias_batch_stride_0 = get_compile_time_arg_val(16);
-    constexpr uint32_t bias_batch_stride_1 = get_compile_time_arg_val(17);
-    constexpr uint32_t bias_batch_stride_2 = get_compile_time_arg_val(18);
-    constexpr uint32_t bias_batch_stride_3 = get_compile_time_arg_val(19);
-    constexpr uint32_t k_splits = get_compile_time_arg_val(20);
-    constexpr uint32_t k_tail = get_compile_time_arg_val(21);
+    constexpr uint32_t out_batch_dim_1 = get_arg(args::out_batch_dim_1);
+    constexpr uint32_t out_batch_dim_2 = get_arg(args::out_batch_dim_2);
+    constexpr uint32_t out_batch_dim_3 = get_arg(args::out_batch_dim_3);
+    constexpr uint32_t a_batch_stride_0 = get_arg(args::a_batch_stride_0);
+    constexpr uint32_t a_batch_stride_1 = get_arg(args::a_batch_stride_1);
+    constexpr uint32_t a_batch_stride_2 = get_arg(args::a_batch_stride_2);
+    constexpr uint32_t a_batch_stride_3 = get_arg(args::a_batch_stride_3);
+    constexpr uint32_t bias_batch_stride_0 = get_arg(args::bias_batch_stride_0);
+    constexpr uint32_t bias_batch_stride_1 = get_arg(args::bias_batch_stride_1);
+    constexpr uint32_t bias_batch_stride_2 = get_arg(args::bias_batch_stride_2);
+    constexpr uint32_t bias_batch_stride_3 = get_arg(args::bias_batch_stride_3);
+    constexpr uint32_t k_splits = get_arg(args::k_splits);
+    constexpr uint32_t k_tail = get_arg(args::k_tail);
 
-    constexpr auto input_accessor_args = TensorAccessorArgs<22>();
-    constexpr auto output_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
-    const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
-    const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
-
+    const auto input_accessor = TensorAccessor(tensor::input);
+    const auto output_accessor = TensorAccessor(tensor::output);
 #if HAS_BIAS
-    constexpr auto bias_accessor_args = TensorAccessorArgs<output_accessor_args.next_compile_time_args_offset()>();
-    const auto bias_accessor = TensorAccessor(bias_accessor_args, bias_addr);
-    constexpr uint32_t next_arg_offset = bias_accessor_args.next_compile_time_args_offset();
+    const auto bias_accessor = TensorAccessor(tensor::bias);
 #else
-    (void)bias_addr;
     (void)bias_batch_stride_0;
     (void)bias_batch_stride_1;
     (void)bias_batch_stride_2;
     (void)bias_batch_stride_3;
-    constexpr uint32_t next_arg_offset = output_accessor_args.next_compile_time_args_offset();
-#endif
-
-#if HAS_RESID
-    constexpr auto residual_accessor_args = TensorAccessorArgs<next_arg_offset>();
-    const auto residual_accessor = TensorAccessor(residual_accessor_args, residual_addr);
-#else
-    (void)residual_addr;
-#endif
-
-    // Circular buffer IDs matching OzakiMatmulStreamingProgramFactory.
-    constexpr uint32_t cb_input_a = 0;
-#if HAS_BIAS
-    constexpr uint32_t cb_bias_raw = 3;
 #endif
 #if HAS_RESID
-    constexpr uint32_t cb_residual = 10;
-#endif
-#if NEED_ACC && !DIRECT_L1_ACC
-    constexpr uint32_t cb_accum = 14;
-#endif
-#if SPLIT_K
-    constexpr uint32_t cb_splitk_recv = 15;
-#endif
-    constexpr uint32_t cb_output = 16;
-
-#if DIRECT_L1_ACC
-    constexpr uint32_t cb_k_accum_dst = cb_output;
-#elif NEED_ACC
-    constexpr uint32_t cb_k_accum_dst = cb_accum;
+    const auto residual_accessor = TensorAccessor(tensor::residual);
 #endif
 
 #if NEED_ACC && (DIRECT_L1_ACC || SPLIT_K)
@@ -147,26 +112,16 @@ void kernel_main() {
     (void)m_block_max_tiles;
 #endif
 
-    const uint32_t input_tile_bytes = get_local_cb_interface(cb_input_a).fifo_page_size;
-    const uint32_t output_tile_bytes = get_local_cb_interface(cb_output).fifo_page_size;
-
     uint32_t k_split_start = 0;
     uint32_t k_split_len = k_tiles_total;
 #if SPLIT_K
-    const uint32_t split_idx = get_arg_val<uint32_t>(6);
+    const uint32_t split_idx = get_arg(args::split_idx);
+    const auto peer_xy = get_arg(args::peer_xy);
     const bool is_leader = (split_idx == 0);
     split_range(k_tiles_total, k_splits, split_idx, k_split_start, k_split_len);
 
-    // Immutable L1 base address of single-buffered `cb_k_accum_dst` (identical on every core in active_core_set).
-    const uint32_t partial_l1_base =
-        get_local_cb_interface(cb_k_accum_dst).fifo_limit - get_local_cb_interface(cb_k_accum_dst).fifo_size;
-    const uint32_t sem_ready_addr = get_semaphore(0);
-    const uint32_t sem_done_addr = get_semaphore(1);
-    volatile tt_l1_ptr uint32_t* sem_ready_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready_addr);
-    volatile tt_l1_ptr uint32_t* sem_done_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr);
-
-    DataflowBuffer splitk_recv_cb(cb_splitk_recv);
-    DataflowBuffer k_accum_dst_cb(cb_k_accum_dst);
+    Semaphore sem_ready(sem::sem_ready);
+    Semaphore sem_done(sem::sem_done);
 #else
     (void)k_splits;
     constexpr bool is_leader = true;
@@ -174,13 +129,25 @@ void kernel_main() {
     const uint32_t k_split_end = k_split_start + k_split_len;
 
     Noc noc;
-    DataflowBuffer input_a_cb(cb_input_a);
-    DataflowBuffer output_cb(cb_output);
+    DataflowBuffer input_a_cb(dfb::input_a);
+    DataflowBuffer output_cb(dfb::output);
+    const uint32_t input_tile_bytes = input_a_cb.get_entry_size();
+    const uint32_t output_tile_bytes = output_cb.get_entry_size();
+#if SPLIT_K
+    DataflowBuffer splitk_recv_cb(dfb::splitk_recv);
+#if DIRECT_L1_ACC
+    DataflowBuffer& k_accum_dst_cb = output_cb;
+#else
+    DataflowBuffer k_accum_dst_cb(dfb::partial);
+#endif
+    // L1 base of the single-slot k-accumulation DFB (the same on every core in active_core_set): nothing is popped yet.
+    const uint32_t partial_l1_base = k_accum_dst_cb.get_read_ptr();
+#endif
 #if HAS_BIAS
-    DataflowBuffer bias_raw_cb(cb_bias_raw);
+    DataflowBuffer bias_raw_cb(dfb::bias_raw);
 #endif
 #if HAS_RESID
-    DataflowBuffer residual_cb(cb_residual);
+    DataflowBuffer residual_cb(dfb::residual);
 #endif
 
     const uint32_t blocks_per_batch = m_blocks * n_blocks;
@@ -282,16 +249,16 @@ void kernel_main() {
         if (!is_leader) {
             // Worker: wait for our local partial sum in `cb_k_accum_dst`, notify leader, wait for leader to finish
             // pulling our L1 partial buffer, then release `cb_k_accum_dst`.
-            const uint32_t leader_x = get_arg_val<uint32_t>(7);
-            const uint32_t leader_y = get_arg_val<uint32_t>(8);
+            const uint32_t leader_x = peer_xy[0];
+            const uint32_t leader_y = peer_xy[1];
 
             k_accum_dst_cb.wait_front(kAccumBlockTiles);
-            noc_semaphore_inc(get_noc_addr(leader_x, leader_y, sem_ready_addr), 1);
-            noc_async_atomic_barrier();
-            noc_semaphore_wait_min(sem_done_ptr, local_block_idx + 1u);
+            sem_ready.up(noc, leader_x, leader_y, 1);
+            noc.async_atomic_barrier();
+            sem_done.wait_min(local_block_idx + 1u);
             if (local_block_idx + 1u == num_blocks) {
                 // Safe reset: leader cannot increment `sem_done` again until next invocation's `sem_ready`.
-                noc_semaphore_set(sem_done_ptr, 0);
+                sem_done.set(0);
             }
             k_accum_dst_cb.pop_front(kAccumBlockTiles);
             continue;
@@ -299,28 +266,30 @@ void kernel_main() {
 
         // Leader: wait for all (k_splits - 1) workers to publish their partial sums, pull each worker's
         // partial buffer row-by-row into double-buffered `cb_splitk_recv`, and release each worker immediately.
-        noc_semaphore_wait_min(sem_ready_ptr, (local_block_idx + 1u) * (k_splits - 1u));
+        sem_ready.wait_min((local_block_idx + 1u) * (k_splits - 1u));
         if (local_block_idx + 1u == num_blocks) {
             // Reset `sem_ready` BEFORE releasing workers on the final block (race-free for trace replay).
-            noc_semaphore_set(sem_ready_ptr, 0);
+            sem_ready.set(0);
         }
 
         const uint32_t row_bytes = block_n_tiles * output_tile_bytes;
         for (uint32_t peer = 1; peer < k_splits; ++peer) {
-            const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * (peer - 1));
-            const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * (peer - 1));
+            const uint32_t peer_x = peer_xy[2 * (peer - 1)];
+            const uint32_t peer_y = peer_xy[2 * (peer - 1) + 1];
             for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
                 splitk_recv_cb.reserve_back(n_block_max_tiles);
-                const uint32_t dst_l1_addr = get_write_ptr(cb_splitk_recv);
-                const uint64_t src_noc_addr =
-                    get_noc_addr(peer_x, peer_y, partial_l1_base + row_offset * row_bytes);
-                noc_async_read(src_noc_addr, dst_l1_addr, row_bytes);
-                noc_async_read_barrier();
+                noc.async_read(
+                    UnicastEndpoint{},
+                    splitk_recv_cb,
+                    row_bytes,
+                    {.noc_x = peer_x, .noc_y = peer_y, .addr = partial_l1_base + row_offset * row_bytes},
+                    {.offset_bytes = 0});
+                noc.async_read_barrier();
                 splitk_recv_cb.push_back(n_block_max_tiles);
             }
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, sem_done_addr), 1);
+            sem_done.up(noc, peer_x, peer_y, 1);
         }
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
 #endif
 
 #if DIRECT_L1_ACC
