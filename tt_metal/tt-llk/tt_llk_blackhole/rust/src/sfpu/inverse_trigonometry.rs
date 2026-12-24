@@ -577,7 +577,7 @@ pub fn calculate_asin(iterations: u32, is_fp32_dest_acc_en: bool) {
     }
 }
 
-// The whole-tile BF16 acos ----------------------------------------------------------------------------------------------
+// The whole-tile BF16 acos --------------------------------------------------------------------------------------------
 
 /// The polynomial of the whole-tile BF16 form, in |x| (AcosBf16Config::kCoefficientBits, degree 5):
 /// acos(|x|) = sqrt(1 - |x|) * (C0 + C1 * |x| + .. + C5 * |x|^5).
