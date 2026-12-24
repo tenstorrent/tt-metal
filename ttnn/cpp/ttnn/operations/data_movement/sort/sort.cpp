@@ -5,6 +5,7 @@
 #include "sort.hpp"
 #include "device/sort_device_operation.hpp"
 
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
@@ -14,6 +15,7 @@
 #include "ttnn/operations/reduction/reduction_common/reduction_common.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
 #include "ttnn/tensor/shape/shape.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 
@@ -252,21 +254,23 @@ void validate_preallocated_output_tensors(
         input_dtype,
         values.dtype());
     TT_FATAL(
-        indices.dtype() == DataType::UINT16 || indices.dtype() == DataType::UINT32,
-        "Preallocated sort indices tensor dtype must be UINT16 or UINT32, got {}",
+        indices.dtype() == DataType::UINT16 || indices.dtype() == DataType::UINT32 ||
+            indices.dtype() == DataType::INT32,
+        "Preallocated sort indices tensor dtype must be UINT16, UINT32 or INT32, got {}",
         indices.dtype());
     if (input_dtype == DataType::FLOAT32 || input_dtype == DataType::UINT16) {
         TT_FATAL(
-            indices.dtype() == DataType::UINT32,
-            "Preallocated sort indices tensor dtype must be UINT32 when input dtype is FLOAT32 or UINT16, got {}",
+            indices.dtype() != DataType::UINT16,
+            "Preallocated sort indices tensor dtype must be UINT32 or INT32 when input dtype is FLOAT32 or UINT16, got "
+            "{}",
             indices.dtype());
     }
-    // UINT16 indices hold the positions 0 to 65535, so a longer sort dimension needs UINT32 indices.
+    // UINT16 indices hold the positions 0 to 65535, so a longer sort dimension needs 32-bit indices.
     constexpr uint32_t max_uint16_sort_dim = std::numeric_limits<uint16_t>::max() + 1;
     TT_FATAL(
-        indices.dtype() == DataType::UINT32 || sort_dim_size <= max_uint16_sort_dim,
-        "Preallocated sort indices tensor dtype must be UINT32 when the sort dimension has more than {} elements, got "
-        "{} for {} elements",
+        indices.dtype() != DataType::UINT16 || sort_dim_size <= max_uint16_sort_dim,
+        "Preallocated sort indices tensor dtype must be UINT32 or INT32 when the sort dimension has more than {} "
+        "elements, got {} for {} elements",
         max_uint16_sort_dim,
         indices.dtype(),
         sort_dim_size);
@@ -318,6 +322,18 @@ std::vector<Tensor> sort(
         rank == 0 ? 1 : original_lshape[dim < 0 ? static_cast<int32_t>(rank) + dim : static_cast<int32_t>(dim)];
     operations::data_movement::CMAKE_UNIQUE_NAMESPACE::validate_preallocated_output_tensors(
         optional_output_tensors, original_lshape, input_tensor.dtype(), sort_dim_size);
+
+    // Positions are never negative, so INT32 and UINT32 indices have the same bits: sort into the caller's INT32 tensor
+    // read as UINT32.
+    if (optional_output_tensors.has_value() && std::get<1>(*optional_output_tensors).dtype() == DataType::INT32) {
+        auto& [values, indices] = *optional_output_tensors;
+        Tensor uint32_indices = ttnn::unchecked_reinterpret_dtype(indices, DataType::UINT32);
+        auto results = sort(
+            input_tensor, dim, descending, stable, memory_config, std::tuple<Tensor&, Tensor&>(values, uint32_indices));
+        results[1] = ttnn::unchecked_reinterpret_dtype(results[1], DataType::INT32);
+        indices = results[1];
+        return results;
+    }
 
     // Check for early exit for scalar tensors
     if ((original_lshape == ttnn::Shape{}) || (original_lshape == ttnn::Shape{1})) {
@@ -441,6 +457,11 @@ std::vector<Tensor> sort(
     if (preallocated_layout_mismatch && optional_output_tensors.has_value()) {
         const Layout values_target = std::get<0>(*optional_output_tensors).layout();
         const Layout indices_target = std::get<1>(*optional_output_tensors).layout();
+        // The device op chose the index dtype here, as it wasn't given the caller's tensors.
+        const DataType indices_dtype = std::get<1>(*optional_output_tensors).dtype();
+        if (results[1].dtype() != indices_dtype) {
+            results[1] = ttnn::typecast(results[1], indices_dtype);
+        }
         if (results[0].layout() != values_target) {
             results[0] = ttnn::to_layout(results[0], values_target);
         }
