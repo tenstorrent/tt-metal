@@ -27,11 +27,12 @@ finally:
 
 ## Config
 
-A run's config is the YAML `train.py` and the GRPO examples read: `training_config`, `device_config` and
-`transformer_config` (or the file `training_config.model_config` names), with the keys and defaults they have there,
-read with `ttml.common.config.TrainingConfig` and `DeviceConfig`. The strategy is the block `training_config` holds:
-`sft_config` for supervised fine-tuning, which holds what the shared blocks have no key for. `sft_config` refuses
-unknown keys; `ttml.jobs.read_config(config)` reads and checks the whole config with no device.
+A run's config follows the YAML layout `train.py` and the GRPO examples read: `training_config`, `device_config`
+(read with `ttml.common.config.DeviceConfig`), and `transformer_config` (or the file `training_config.model_config`
+names), matching `TrainingConfig`'s defaults for shared keys (except `max_steps`/`num_epochs`, where at least one is
+required). The strategy is the block `training_config` holds: `sft_config` for supervised fine-tuning, which holds what
+the shared blocks have no key for. Unknown keys are refused at the top level and in `training_config`, `device_config`,
+and `sft_config`; `ttml.jobs.read_config(config)` reads and checks the whole config with no device.
 
 ```yaml
 training_config:
@@ -63,6 +64,7 @@ training_config:
 transformer_config:
   model_type: null                  # built-in architecture override (llama, qwen3); null: config.json's own
   runner_type: default              # memory_efficient: gradient checkpointing (recompute each block in backward)
+  embedding_placement: null         # optional TP Llama embedding layout (e.g. vocab_parallel; auto for tied Llama TP)
   max_sequence_length: 64           # every batch is padded to it; a multiple of 32
 device_config:
   mesh_shape: [1, 1]                # with enable_ddp, enable_tp, device_ids
@@ -98,9 +100,9 @@ A model provider makes the model in two steps, so a bad request fails before a d
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over
 the configured mesh. It builds with `ttml.models.from_hf`, which loads every base weight from the checkpoint through
-`ttml.formats.hf.load`. LoRA targets are HF projection names. A fused ttml layer (Llama's `qkv_linear`, `w_gate_up`;
-Qwen3's `kv_proj`) gets an adapter per projection, as PEFT has them, on one device and under tensor parallel, so any of
-its projections can be targeted alone. `transformer_config.model_type` overrides `config.json`'s `model_type` when
+`ttml.formats.hf.load`. LoRA targets are HF projection names. A fused ttml layer (Llama's `qkv_linear` and `w_gate_up`
+on one device and under tensor parallel; Qwen3's `kv_proj` on one device per data-parallel replica) gets an adapter per
+projection, as PEFT has them, so any of its projections can be targeted alone. `transformer_config.model_type` overrides `config.json`'s `model_type` when
 loading a compatible checkpoint (e.g. a Mistral-compatible Llama), and `runner_type` goes to the model's config.
 DeepSeek has no HuggingFace loader yet: train it from a dcp checkpoint.
 
@@ -179,7 +181,9 @@ class Store(HfModelProvider):
 register_model_provider("store", Store)
 register_dataset_provider("my_data", lambda options, tokenizer, max_len: InMemoryProvider(load(options, tokenizer)))
 register_loss("my_loss", lambda options, context: my_loss(**options))
-ttml.optimizers.register_optimizer("MyOptimizer", lambda config, parameters: MyOptimizer(parameters, **config))
+ttml.optimizers.register_optimizer(
+    "MyOptimizer", lambda config, parameters: MyOptimizer(parameters, **{k: v for k, v in config.items() if k != "type"})
+)
 ```
 
 ```yaml
@@ -239,7 +243,8 @@ A HuggingFace model of a type ttml doesn't build yet:
 
 A format that does not suit the run is refused before anything is downloaded or opened, and so are `peft` and `hf`
 for a model provider without an HF spec. A full fine-tune's `tt` checkpoint converts on the host, with no device, into
-a HuggingFace directory with `ttml.formats.hf.export_from_checkpoint(<ckpt>/state, (Llama, config), out_dir)`.
+a HuggingFace directory with
+`ttml.formats.hf.export_from_checkpoint(<ckpt>/state, (Llama, config), out_dir, hf_source_dir=base_hf_dir)`.
 
 `<checkpoint_dir>/ckpt-step-<N>/` holds:
 
@@ -251,9 +256,10 @@ a HuggingFace directory with `ttml.formats.hf.export_from_checkpoint(<ckpt>/stat
 | `trainer_state.json` | The step, its epoch, its train loss, its validation loss (null when the step wasn't validated), the format, the base model, the tt-metal build. |
 | `dataset_metadata.json` | `{"dataset_loader": "SST2" \| "Alpaca"}`: the prompt template the data was rendered with, which a server applies at inference. |
 
-A run whose `checkpoint_dir` holds a checkpoint with `state/` resumes from the newest one, if the run that saved it
-matches the config in what the state means; the state's header records it, and `setup` compares it before a device
-opens, naming every field that differs:
+A run that saves resume state (`format: tt`, or `peft`/`hf` with `resume_state: true`) and whose `checkpoint_dir` holds
+a committed checkpoint (`trainer_state.json` and a complete `state/`) resumes from the newest one, if the run that
+saved it matches the config in what the state means; the state's header records it, and `setup` compares it before a
+device opens, naming every field that differs:
 
 - the model: `training_config.model_source`, `sft_config.model` (`provider`, `revision`, `options`),
   `sft_config.lora` and `transformer_config.model_type`;
@@ -296,6 +302,8 @@ The pieces the `hf` provider and the checkpoints use work on their own:
 - `ttml.models.check_hf(path, max_sequence_length=..., lora=LoraConfig(target_modules=[...]), model_type=None)` and
   `ttml.models.from_hf(spec)` (or `from_hf(path, max_sequence_length=...)`): builds a built-in model (`llama`,
   `qwen3`), its LoRA, and its `hf_spec`, loading every base weight through `ttml.formats.hf.load`.
-- `ttml.formats.hf.export(model, out_dir)`: any DP/FSDP/TP model as a HuggingFace directory.
+- `ttml.formats.hf.export(model, out_dir, hf_source_dir=base_hf_dir)`: any DP/FSDP/TP model as a HuggingFace directory
+  (passing `hf_source_dir` copies `config.json` and tokenizer files alongside the weights).
 - `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)`: PEFT adapters.
-- `ttml.formats.hf.export_from_checkpoint(ckpt_dir, (ModelClass, config), out_dir)`: a dcp checkpoint as HF, on the host with no device.
+- `ttml.formats.hf.export_from_checkpoint(ckpt_dir, (ModelClass, config), out_dir, hf_source_dir=base_hf_dir)`: a dcp
+  checkpoint as HF, on the host with no device.
