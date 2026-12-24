@@ -134,11 +134,17 @@ class _MediaRuntime(_PackedRuntime):
         self.calls.append(("prefill_chunk", kw.get("media_refs"), metadata_msg))
 
 
-def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None):
-    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes.
-    Returns the runtime, the padded forwards, each forward's metadata bytes, the ack record and the ack words written
-    into it."""
+def _run_media_loop(
+    monkeypatch, forward_chunks, sources, *, supports_packed_forward=True, d2h_service=None, mtp_tokens=None
+):
+    """The first rank's request loop over ``sources``, forward k carrying MEDIA_REFS[k] in its H2D metadata bytes, and
+    ``mtp_tokens`` as its MTP lookahead with one MTP level. Returns the runtime, the padded forwards, each forward's
+    metadata bytes, the ack record and the ack words written into it."""
     _configure(monkeypatch, supports_packed_forward=supports_packed_forward)
+    if mtp_tokens is not None:
+        _configure_mtp(monkeypatch, forward_chunks, levels=1)
+        monkeypatch.setattr(runner, "NUM_MTP_TOKENS", forward_chunks * runner.NUM_MTP_TOKENS_PER_CHUNK)
+        monkeypatch.setattr(runner, "mtp_provided_levels", lambda tokens, meta: 1)
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
@@ -147,7 +153,8 @@ def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_for
     forwards = [pad_chunks(f, forward_chunks) for f in sources]
     raws = [pack_forward_metadata(chunks, forward_chunks, r, 2) for chunks, r in zip(forwards, MEDIA_REFS)]
     drained = iter(raws + [sentinel_metadata(SHUTDOWN_WORD, forward_chunks, 2)])
-    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), next(drained)))
+    lookahead = () if mtp_tokens is None else (mtp_tokens,)
+    monkeypatch.setattr(runner, "_h2d_drain_op", lambda service, sockets, n_mtp: (_Tensor(), *lookahead, next(drained)))
     record, acks = _Tensor(), []
 
     def device_record(words, dev):
@@ -180,6 +187,21 @@ def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
     assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
     assert acks == [forward_metadata_words(chunks, 1) for chunks in forwards]
     assert all(len(words) == 3 for words in acks)
+
+
+def test_first_rank_with_media_and_mtp_passes_both_to_prefill_chunk(monkeypatch):
+    """GLM-5.4's case: one chunk per forward gets its media refs and its MTP lookahead in the same prefill_chunk."""
+    seen = []
+    monkeypatch.setattr(
+        _MediaRuntime,
+        "prefill_chunk",
+        lambda self, inp, kv, *, metadata_msg=None, **kw: seen.append(
+            {k: kw.get(k) for k in ("media_refs", "mtp_tokens")}
+        ),
+    )
+    mtp_tokens = _Tensor()
+    _run_media_loop(monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object(), mtp_tokens=mtp_tokens)
+    assert seen == [{"media_refs": MEDIA_REFS[k], "mtp_tokens": mtp_tokens} for k in range(2)]
 
 
 @pytest.mark.parametrize(

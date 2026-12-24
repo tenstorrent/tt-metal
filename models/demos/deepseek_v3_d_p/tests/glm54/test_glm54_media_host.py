@@ -6,6 +6,7 @@ refusals, and a chunk whose rows cannot be served failing alone. No device."""
 
 from __future__ import annotations
 
+import runpy
 import sys
 import types
 from collections import Counter
@@ -38,6 +39,28 @@ def _params(**overrides):
 def test_only_glm54_takes_media():
     assert GLM54Adapter.supports_media
     assert not GLM53Adapter.supports_media
+
+
+def _runner_globals(monkeypatch, **env):
+    from models.demos.common.prefill.runners import prefill_runner
+
+    monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
+    env = {
+        "PREFILL_TTNN_CACHE": "",  # the runner's defaults, set here so the test undoes them
+        "TT_METAL_FABRIC_DISABLE_INTERMESH_VC": "1",
+        "PREFILL_MODEL": "glm_5_4",
+        "PREFILL_MTP_LEVELS": "1",
+        "PREFILL_MEDIA_MAX_REFS": "4",
+        **env,
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return runpy.run_path(prefill_runner.__file__)
+
+
+def test_runner_starts_glm54_with_media_and_mtp(monkeypatch):
+    runner = _runner_globals(monkeypatch)
+    assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (1, 4)
 
 
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])
