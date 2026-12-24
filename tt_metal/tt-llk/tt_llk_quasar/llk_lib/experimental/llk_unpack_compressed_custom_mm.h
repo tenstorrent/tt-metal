@@ -123,7 +123,7 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
  * @param base_address_meta: Byte address of the metadata, one word per weight tile. Not L1_ADDRESS(): the RISC-V
  *        reads it.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
- * @param ct_dim: Number of tiles in the column dimension of Input 1, values = 1 - 16.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
  * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
  */

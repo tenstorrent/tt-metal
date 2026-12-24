@@ -68,11 +68,12 @@ WEIGHT_ASSIGNMENTS = {
     "zero_rows": assign_with_zero_rows,
 }
 
-# (ct_dim, kt_dim, M): a single tile, the widest output with 8 and with 1 in0 rows, and odd sizes.
+# (ct_dim, kt_dim, M): a single tile, the widest output that fits the Dest section with 8 and with 1
+# in0 rows, and odd sizes.
 CT_KT_ROWS = [
     (1, 1, 1),
-    (16, 2, 8),
-    (16, 8, 1),
+    (32, 2, 8),
+    (32, 8, 1),
     (5, 3, 4),
     (2, 4, 2),
 ]
