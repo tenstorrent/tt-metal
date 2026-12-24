@@ -36,6 +36,7 @@ pub mod sign;
 pub mod signbit;
 pub mod square;
 pub mod threshold;
+pub mod trigonometry;
 pub mod unary_comp;
 pub mod unary_shift;
 
