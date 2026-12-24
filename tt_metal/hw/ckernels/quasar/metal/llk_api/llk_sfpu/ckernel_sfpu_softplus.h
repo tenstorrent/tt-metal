@@ -403,6 +403,14 @@ sfpi_inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_recip
     }
 }
 
+// One value per row of a two-row pass. Two members, not an array: at -O2 (the metal JIT's level) GCC keeps an array
+// of SFPU objects in memory, and the first assignment to an element fails ("cannot read SFPU object from memory").
+template <typename T>
+struct RowPair {
+    T r0, r1;
+    sfpi_inline T& operator[](const int i) { return i ? r1 : r0; }
+};
+
 /**
  * @brief Softplus on two rows per apply() for 16-bit results, in place: the operand form of softplus_bf16_two_rows.
  *        Rows index and index + 1; lanes above the threshold (and NaN) keep x.
@@ -436,8 +444,8 @@ struct SoftplusTwoRowsMath {
                 return s * v;
             }
         };
-        sfpi::vFloat y[2], p[2];
-        sfpi::vInt k[2];
+        RowPair<sfpi::vFloat> y, p;
+        RowPair<sfpi::vInt> k;
 #pragma GCC unroll 2
         for (int i = 0; i < 2; i++) {
             sfpi::vFloat x = input.load(index + i);
@@ -519,7 +527,7 @@ struct SoftplusTwoRowsMath {
             y[i] = p[i] * y[i] + 1.0f;
         }
         // t = beta * x again (the same product) rather than holding it live across the chains.
-        sfpi::vFloat t[2];
+        RowPair<sfpi::vFloat> t;
 #pragma GCC unroll 2
         for (int i = 0; i < 2; i++) {
             sfpi::vFloat x = input.load(index + i);
