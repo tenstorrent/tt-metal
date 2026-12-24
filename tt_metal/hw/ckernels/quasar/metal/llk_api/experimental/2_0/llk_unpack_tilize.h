@@ -31,7 +31,8 @@ __attribute__((noinline)) void llk_unpack_tilize_init(const std::uint32_t ct_dim
 
 /**
  * @brief Unpack a block of `block` tiles starting at tile `tile_index` into SrcA. `base_address` is the input's first
- * L1 tile index relative to the init's base; tiles group in rows of `block` (tile_index / block picks the row group).
+ * L1 tile index relative to the init's base; tiles group in rows of `block`, and `tile_index` is the first tile of a
+ * row group (a multiple of `block`, asserted by tilize_block).
  */
 template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
 inline void llk_unpack_tilize_block(
@@ -40,8 +41,7 @@ inline void llk_unpack_tilize_block(
     // L1 rows one tile wide (32 datums): a tile holds tile_rows of them; the block's row group is block * tile_rows.
     constexpr std::uint32_t tile_rows = DESC.shape.num_faces_r_dim * DESC.shape.face_r_dim;
     qd::tdma_guard_note<qd::UNP0>();
-    _llk_unpack_tilize_<p_unpacr::UNP_A>(
-        (base_address + (tile_index / block) * block) * tile_rows + tile_index % block, block, DESC.shape);
+    _llk_unpack_tilize_<p_unpacr::UNP_A>((base_address + tile_index) * tile_rows, block, DESC.shape);
 }
 
 /** @brief Quasar inits fix all state they use, so there is nothing to undo. */

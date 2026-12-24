@@ -6,7 +6,8 @@
 // Compile-time args: op (0 = tilize, 1 = untilize), rows (tile rows), block, full (row width in tiles), entry (tiles
 // per DFB entry; divides block, so DFB counts are tiles / entry).
 //   * tilize: per tile row, tilize_block of `block` tiles from a row-major in DFB (rows `block` tiles wide) to out.
-//     tilize_block self-syncs Dest.
+//     tilize_block self-syncs Dest. With entry > 1 all tile rows are waited for at once and each is picked by
+//     tilize_block's tile indices (row r starts at tile r * block).
 //   * untilize: per tile row, per column block: copy_block of `block` tiles into Dest (Float32: copy_direct_to_dest
 //     under one Dest borrow, compute_api_2_0_copy.h), then pack_untilize_dest_block packs them to the row-major out DFB
 //     (rows `full` tiles wide) in the kernel's Dest section.
@@ -43,12 +44,22 @@ void kernel_main() {
 
     if constexpr (op == 0) {
         ex::tilize_init<block>(in.template front<In>(), out.template back<Out>());
-        for (std::uint32_t r = 0; r < rows; ++r) {
-            in.wait_front(block / entry);
-            out.reserve_back(block / entry);
-            ex::tilize_block<block>(in.template front<In>(), out.template back<Out>());
-            out.push_back(block / entry);
-            in.pop_front(block / entry);
+        if constexpr (entry > 1) {
+            in.wait_front(rows * block / entry);
+            out.reserve_back(rows * block / entry);
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                ex::tilize_block<block>(in.template front<In>(), out.template back<Out>(), r * block, r * block);
+            }
+            out.push_back(rows * block / entry);
+            in.pop_front(rows * block / entry);
+        } else {
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                in.wait_front(block / entry);
+                out.reserve_back(block / entry);
+                ex::tilize_block<block>(in.template front<In>(), out.template back<Out>());
+                out.push_back(block / entry);
+                in.pop_front(block / entry);
+            }
         }
     } else {
         copy_init(in.template front<In>());

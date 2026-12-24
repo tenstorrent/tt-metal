@@ -73,14 +73,16 @@ ALWI void tilize_init(LLKOperand<InFormat, InShape> in, LLKOperand<OutFormat, Ou
  * and geometry -- this matches the shipping tilize factories' one-tile output CB page. input_tile_index and
  * output_tile_index (both default 0) shift the unpack source / pack destination tile index; at their
  * defaults, tile t lands in slot t and the source base is in.l1_address, byte-identical to the legacy op.
- * Quasar: tile input_tile_index of the block-wide rows (row group input_tile_index / block, column
- * input_tile_index % block, counted from in's first tile). Contiguous operands (stride 1, asserted): bind their DFBs
- * BLOCKED or 1:1, since a multi-thread STRIDED binding gives stride_tiles > 1.
+ * input_tile_index selects a row group of the block-wide rows, counted from in's first tile: it must be a multiple
+ * of `block` (asserted), and the block read is row group input_tile_index / block. There is no column offset (the
+ * init configures rows exactly `block` tiles wide). Same on both architectures.
+ * Quasar: contiguous operands (stride 1, asserted): bind their DFBs BLOCKED or 1:1, since a multi-thread STRIDED
+ * binding gives stride_tiles > 1.
  *
- * | Function | in                | Input operand (unpack base; LLK offsets by input_tile_index + t) | LLKOperand |      | True  |
+ * | Function | in                | Input operand (unpack base; LLK offsets by the row group)       | LLKOperand |      | True  |
  * | Template | block             | Number of column tiles in the block                             | uint32_t   | > 0  | True  |
  * | Function | out               | Output operand (block's first-tile L1 address)                  | LLKOperand |      | True  |
- * | Function | input_tile_index  | Starting tile index added to the unpack source index            | uint32_t   | >= 0 | False |
+ * | Function | input_tile_index  | First tile of the row group to read; a multiple of block        | uint32_t   | >= 0 | False |
  * | Function | output_tile_index | Starting tile index added to the pack destination slot          | uint32_t   | >= 0 | False |
  */
 // clang-format on
@@ -93,6 +95,7 @@ ALWI void tilize_block(
     static_assert(is_legal_tile_shape(InShape), "tilize_block: illegal input tile shape.");
     static_assert(is_legal_tile_shape(OutShape), "tilize_block: illegal output tile shape.");
     LLK_ASSERT(detail::contiguous(in) && detail::contiguous(out), "tilize_block: contiguous operands only");
+    LLK_ASSERT(input_tile_index % block == 0, "tilize_block: input_tile_index must be a multiple of block");
     // Unpack the whole block into srcA first (mirrors llk_unpack_tilize_block), then drain via math+pack.
     UNPACK((llk_unpack_tilize_block<LLKOperand<InFormat, InShape>::descriptor, DST_ACCUM_MODE>(
         detail::tile_address(in, 0), input_tile_index, block)));

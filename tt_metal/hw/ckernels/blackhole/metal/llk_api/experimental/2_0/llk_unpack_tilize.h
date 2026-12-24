@@ -48,12 +48,16 @@ inline void llk_unpack_tilize(const std::uint32_t base_address, const std::uint3
         narrow_tile);
 }
 
-// Unpack `block` tiles, tile_index .. tile_index + block - 1, one llk_unpack_tilize each.
+// Unpack the `block` tiles of one row group, one llk_unpack_tilize each. `tile_index` is the row group's first tile (a
+// multiple of `block`, asserted by tilize_block). llk_unpack_tilize counts in L1 rows one tile wide, and a row group
+// holds block * tile_rows of them, so row group tile_index / block starts at tile_index * tile_rows (as the CB-id
+// llk_unpack_tilize_block).
 template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
 inline void llk_unpack_tilize_block(
     const std::uint32_t base_address, const std::uint32_t tile_index, const std::uint32_t block) {
+    constexpr std::uint32_t tile_rows = DESC.shape.num_faces_r_dim * DESC.shape.face_r_dim;
     for (std::uint32_t t = 0; t < block; t++) {
-        llk_unpack_tilize<DESC, is_fp32_dest_acc_en>(base_address, tile_index + t);
+        llk_unpack_tilize<DESC, is_fp32_dest_acc_en>(base_address, tile_index * tile_rows + t);
     }
 }
 
