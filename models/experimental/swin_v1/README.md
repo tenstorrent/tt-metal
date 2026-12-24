@@ -1,17 +1,38 @@
-# Swin-S
+# Swin v1
 
 ## Platforms:
     Wormhole (N150, N300), Blackhole (P100)
 
 ## Introduction
-This directory runs Swin-S, the small Swin Transformer, as an image classifier on device,
-at batch size 1 and a 512x512 input: the patch embedding, four stages of 2, 2, 18 and 2 Swin
-blocks with patch merging between them, the final LayerNorm and the classification head.
+This directory runs the Swin Transformer (v1) image classifiers on device, at batch size 1 and a
+224x224 input, the resolution the Hugging Face classifiers were trained at: the patch embedding,
+four stages of Swin blocks with patch merging between them, the final LayerNorm and the
+classification head. One implementation serves every variant; the widths, block counts and head
+counts come from the Hugging Face model's config. Without `SWIN_VARIANT`, every test and the demo
+run Swin-S.
 
 Swin is a hierarchical vision transformer that computes self-attention within non-overlapping
 7x7 windows, shifting the windows in every second block so that neighbouring windows exchange
 information; patch merging halves the resolution and doubles the channels between stages.
 https://arxiv.org/abs/2103.14030
+
+## Variants
+
+`SWIN_VARIANT` picks the variant for the tests, the demo and the reference; the default is `small`.
+
+| `SWIN_VARIANT` | Hugging Face model | C | Blocks per stage | Heads per stage | Parameters |
+|---|---|---|---|---|---|
+| `tiny` | `microsoft/swin-tiny-patch4-window7-224` | 96 | 2, 2, 6, 2 | 3, 6, 12, 24 | 28.3M |
+| `small` (default) | `microsoft/swin-small-patch4-window7-224` | 96 | 2, 2, 18, 2 | 3, 6, 12, 24 | 49.6M |
+| `base` | `microsoft/swin-base-patch4-window7-224` | 128 | 2, 2, 18, 2 | 4, 8, 16, 32 | 87.8M |
+| `large` | `microsoft/swin-large-patch4-window7-224` | 192 | 2, 2, 18, 2 | 6, 12, 24, 48 | 196.5M |
+
+```sh
+SWIN_VARIANT=base pytest --disable-warnings models/experimental/swin_v1/tests/pcc/
+```
+
+Every matmul and the patch embedding's convolution run at HiFi2 math fidelity, for every variant
+(`SWIN_MATH_FIDELITY` in `common.py`); with LoFi the pretrained classifiers' PCC falls below 0.98.
 
 ## Prerequisites
 
@@ -20,13 +41,14 @@ https://arxiv.org/abs/2103.14030
 
 ## Demo
 
-From the repository root, classify images with trace and two command queues:
+From the repository root, classify images with trace and two command queues (Swin-S unless
+`SWIN_VARIANT` names another variant):
 
 ```sh
 pytest models/experimental/swin_v1/demo/demo.py::test_swin_demo
 ```
 
-By default the demo runs 100 random 512x512 images, which only shows that the model runs end to end.
+By default the demo runs 100 random 224x224 images, which only shows that the model runs end to end.
 
 To see the predictions, set `SWIN_IMAGE_DIR` to a labelled image folder: one subfolder per class,
 named by the classifier's class index (`0` to `999`), holding that class's images. The demo then
@@ -37,18 +59,27 @@ label of each, and the top-1 accuracy over them:
 SWIN_IMAGE_DIR=<folder> pytest models/experimental/swin_v1/demo/demo.py::test_swin_demo
 ```
 
+The images are prepared as the Hugging Face model's image processor prepares its inputs: the whole
+image resized to 224x224 with bicubic interpolation, then normalized.
+
 `test_swin_demo_dp` runs the same demo on every device of a mesh, one image per device.
 
 ## Performance
 
-Batch 1 per device, 512x512 input, full grid, Release build:
+Batch 1 per device, 224x224 input, full grid, HiFi2 math fidelity, Release build:
 
-| Card | End-to-end, trace + 2CQ | Device kernel | Commit |
+| Variant | Card | End-to-end, trace + 2CQ | Device kernel |
 |---|---|---|---|
-| Blackhole P100 (11x10) | 31 FPS | 31.76 samples/s | b23e2f3f26f |
-| Wormhole N300, one chip (8x8) | 16 FPS | 16.68 samples/s | b23e2f3f26f |
+| Tiny | Blackhole P100 (11x10) | 147 FPS | 158.35 samples/s |
+| Tiny | Wormhole N300, one chip (8x8) | 78 FPS | 83.51 samples/s |
+| Small | Blackhole P100 (11x10) | 83 FPS | 86.93 samples/s |
+| Small | Wormhole N300, one chip (8x8) | 42 FPS | 45.06 samples/s |
+| Base | Blackhole P100 (11x10) | 64 FPS | 67.20 samples/s |
+| Base | Wormhole N300, one chip (8x8) | 33 FPS | 34.39 samples/s |
+| Large | Blackhole P100 (11x10) | 43 FPS | 44.46 samples/s |
+| Large | Wormhole N300, one chip (8x8) | 22 FPS | 22.55 samples/s |
 
-On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput is 32 FPS.
+On both chips of an N300 (`test_e2e_performant_dp`), Swin-S's end-to-end throughput is 84 FPS.
 
 - Trace + 2CQ end-to-end throughput at batch 1, on one device and on every device of a mesh:
 
@@ -56,8 +87,8 @@ On both chips of an N300 (`test_e2e_performant_dp`), the end-to-end throughput i
 pytest models/experimental/swin_v1/tests/perf/test_e2e_performant.py::test_e2e_performant
 pytest models/experimental/swin_v1/tests/perf/test_e2e_performant.py::test_e2e_performant_dp
 ```
-- Device kernel throughput; its target is a Wormhole one, so on another device it reports the
-  throughput outside the expected range without failing:
+- Device kernel throughput; its targets are Swin-S's, on Blackhole and on Wormhole, so for another
+  variant it reports the throughput outside the expected range without failing:
 
 ```sh
 pytest models/experimental/swin_v1/tests/perf/test_perf.py::test_perf_device_bare_metal_swin_v1
@@ -68,13 +99,23 @@ pytest models/experimental/swin_v1/tests/perf/test_perf.py::test_perf_device_bar
 | | Value |
 |---|---|
 | Chips | 1 (Blackhole P100) |
-| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
-| Peak DRAM | 181.9 MiB, one 1x3x512x512 image |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted, every variant |
 | Layers | full depth: the 2 cores run the whole model, `SWIN_NUM_LAYERS` is not needed |
+
+Peak DRAM on 2x1, one 1x3x224x224 image (resident after the first inference + the peak above it):
+
+| Variant | Peak DRAM |
+|---|---|
+| Tiny | 76.2 MiB (66.4 + 9.7) |
+| Small | 122.3 MiB (112.5 + 9.7) |
+| Base | 201.3 MiB (190.0 + 11.3) |
+| Large | 420.6 MiB (404.4 + 16.2) |
 
 ## Testing
 
-- `test_ttnn_swin_transformer.py` runs the whole model on a random 512x512 input, with random and
+The tests run Swin-S unless `SWIN_VARIANT` names another variant.
+
+- `test_ttnn_swin_transformer.py` runs the whole model on a random 224x224 input, with random and
   with pretrained weights, and checks its logits against the PyTorch reference:
 
 ```sh
@@ -94,6 +135,18 @@ pytest --disable-warnings models/experimental/swin_v1/tests/pcc/
 pytest --disable-warnings models/experimental/swin_v1/tests/unit/
 ```
 
+### PCC per variant
+
+`test_ttnn_swin_transformer.py`, random / pretrained weights (threshold 0.99 / 0.98). Every variant
+passes the 25 PCC tests and the `tests/unit/` test on each device below, and on Blackhole also on 2x1.
+
+| Variant | Blackhole P100 (11x10) | Blackhole P100 (2x1) | Wormhole N300, one chip (8x8) |
+|---|---|---|---|
+| Tiny | 0.99914 / 0.99416 | 0.99914 / 0.99416 | 0.99914 / 0.99413 |
+| Small | 0.99903 / 0.99278 | 0.99903 / 0.99278 | 0.99902 / 0.99330 |
+| Base | 0.99870 / 0.99439 | 0.99870 / 0.99439 | 0.99869 / 0.99546 |
+| Large | 0.99696 / 0.98810 | 0.99696 / 0.98810 | 0.99701 / 0.98960 |
+
 ### Reduced grid
 
 The model derives its plan from the device's grid: matmuls and the input are height-sharded over
@@ -110,11 +163,11 @@ The override is the inclusive end coordinate of the worker grid, so `1,0` is a 2
 
 ### Reduced layer count
 
-`SWIN_NUM_LAYERS=N` caps every stage at `N` blocks, so `[2, 2, 18, 2]` becomes `[1, 1, 1, 1]` at
-`N=1` and `[2, 2, 2, 2]` at `N=2`. Every stage and patch merging still runs, and `N=2` is the
-smallest count that runs the shifted windows. The reference is reduced the same way. The
-end-to-end test, the performance tests and the demo read it; the module tests always use the
-full model:
+`SWIN_NUM_LAYERS=N` caps every stage at `N` blocks, so Swin-S's `[2, 2, 18, 2]` becomes
+`[1, 1, 1, 1]` at `N=1` and `[2, 2, 2, 2]` at `N=2`. Every stage and patch merging still runs,
+and `N=2` is the smallest count that runs the shifted windows. The reference is reduced the same
+way. The end-to-end test, the performance tests and the demo read it; the module tests always use
+the full model:
 
 ```sh
 SWIN_NUM_LAYERS=1 pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_transformer.py
@@ -124,7 +177,7 @@ SWIN_NUM_LAYERS=1 pytest models/experimental/swin_v1/tests/pcc/test_ttnn_swin_tr
 
 ```
 models/experimental/swin_v1/
-├── common.py              # Reference model from Hugging Face, SWIN_VARIANT, SWIN_NUM_LAYERS
+├── common.py              # Reference model and image preprocessing from Hugging Face, math fidelity, SWIN_VARIANT, SWIN_NUM_LAYERS
 ├── demo/demo.py           # Image classification demo, trace + 2CQ
 ├── runner/
 │   ├── performant_runner.py        # Trace + 2CQ capture and execution
@@ -152,9 +205,10 @@ models/experimental/swin_v1/
 
 ## Model Structure
 
-`SwinForImageClassification` from Hugging Face `transformers`
+`SwinForImageClassification` from Hugging Face `transformers`, shown for Swin-S
 (`microsoft/swin-small-patch4-window7-224`), the repeated blocks folded and the dropouts, which do
-nothing at inference, left out:
+nothing at inference, left out. The other variants differ only in C, the blocks per stage and the
+heads per stage (see [Variants](#variants)):
 
 ```
 SwinForImageClassification(
@@ -231,8 +285,9 @@ tt/common.py
   parameters from the Hugging Face model, and `preprocess_attn_mask` in `tt/common.py` its
   shifted-window attention masks.
 - Batch size: 1 per device
-- Input: 3x512x512, bfloat16; output: 1000 class logits.
-- Parameters: 49.6M; weights: 99 MB in bfloat16. The patch embedding's LayerNorm and the
-  classifier are bfloat8_b.
+- Input: 3x224x224, bfloat16; output: 1000 class logits.
+- Math fidelity: HiFi2 for the matmuls and the convolution, every variant.
+- Parameters: 28.3M (Tiny), 49.6M (Small), 87.8M (Base), 196.5M (Large); Swin-S's weights are
+  99 MB in bfloat16. The patch embedding's LayerNorm and the classifier are bfloat8_b.
 
 ### Owner: [HariniMohan0102](https://github.com/HariniMohan0102)
