@@ -2739,6 +2739,10 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid(
  *
  * The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.
  *
+ * If dst_noc_addr is PCIe-routed, call \a noc_async_write_clear_pcie_state with the same \a cmd_buf after the last
+ * write of the batch. On architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set
+ * otherwise, and would misroute the next ordinary write on that command buffer.
+ *
  * Return value: None
  *
  * | Argument                   | Description                                            | Data type | Valid range                      | required |
