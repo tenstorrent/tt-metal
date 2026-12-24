@@ -70,6 +70,7 @@ def run_neighbor_pad_1d_impl(
     neighbor_pad_topology,
     num_iters,
     use_persistent_output_buffer=False,
+    expected_output_mem_config=None,
 ):
     torch.manual_seed(0)
 
@@ -172,6 +173,14 @@ def run_neighbor_pad_1d_impl(
         )
 
     def verify(tt_out_tensor, golden_idx):
+        if expected_output_mem_config is not None:
+            assert (
+                tt_out_tensor.memory_config() == expected_output_mem_config
+            ), f"output mem_config {tt_out_tensor.memory_config()} != requested {expected_output_mem_config}"
+            if use_persistent_output_buffer:
+                assert (
+                    tt_out_tensor.buffer_address() == persistent_output_buffer.buffer_address()
+                ), "persistent_output_buffer was not the tensor written"
         tt_np_out = ttnn.from_device(tt_out_tensor)
         dims[cluster_axis] = halo_shard_dim
         dims[1 - cluster_axis] = other_shard_dim
@@ -516,4 +525,70 @@ def test_neighbor_pad_async_2d(
         input_dtype=ttnn.bfloat16,
         topology=ttnn.Topology.Linear,
         use_persistent_output_buffer=use_persistent_output_buffer,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1D sharded-output regression
+# ---------------------------------------------------------------------------
+
+
+def _l1_shard(layout, grid_end, shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    return ttnn.MemoryConfig(
+        layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+def _l1_nd_shard(shard_shape, grid_end):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    spec = ttnn.NdShardSpec(
+        ttnn.Shape(shard_shape), grid, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+    )
+    return ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
+
+
+# Per device output is [4, 12, 6, 32] = 288 row-major rows of 32; width/block/ND shards page per shard, height does not.
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
+@pytest.mark.parametrize("num_links", [1], ids=["1link"])
+@pytest.mark.parametrize(
+    "mem_config_output, use_persistent_output_buffer",
+    [
+        (_l1_shard(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (1, 0), [288, 16]), False),
+        (_l1_shard(ttnn.TensorMemoryLayout.BLOCK_SHARDED, (1, 1), [144, 16]), False),
+        (_l1_shard(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 0), [144, 32]), False),
+        (_l1_nd_shard([4, 12, 6, 16], (1, 0)), False),
+        (_l1_shard(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (1, 0), [288, 16]), True),
+    ],
+    ids=["width_sharded", "block_sharded", "height_sharded", "nd_sharded", "width_sharded_persistent"],
+)
+@pytest.mark.parametrize(
+    "device_params, neighbor_pad_topology",
+    [({"fabric_config": ttnn.FabricConfig.FABRIC_1D}, ttnn.Topology.Linear)],
+    indirect=["device_params"],
+    ids=["fabric_linear"],
+)
+def test_neighbor_pad_async_1d_sharded_output(
+    mesh_device, num_links, mem_config_output, use_persistent_output_buffer, neighbor_pad_topology
+):
+    run_neighbor_pad_1d_impl(
+        mesh_device,
+        input_shape=[8, 12, 16, 32],
+        halo_shard_dim=2,
+        other_shard_dim=0,
+        padding_left=1,
+        padding_right=1,
+        padding_mode="zeros",
+        cluster_axis=1,
+        num_links=num_links,
+        input_dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mem_config_input=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+        mem_config_output=mem_config_output,
+        enable_trace=False,
+        neighbor_pad_topology=neighbor_pad_topology,
+        num_iters=1,
+        use_persistent_output_buffer=use_persistent_output_buffer,
+        expected_output_mem_config=mem_config_output,
     )

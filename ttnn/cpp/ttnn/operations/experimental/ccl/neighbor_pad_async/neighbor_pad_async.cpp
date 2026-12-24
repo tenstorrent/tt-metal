@@ -4,6 +4,7 @@
 
 #include "neighbor_pad_async.hpp"
 #include "ttnn/operations/experimental/ccl/neighbor_pad_async/device/neighbor_pad_async_device_operation.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 
 namespace ttnn::experimental {
 
@@ -68,7 +69,25 @@ ttnn::Tensor neighbor_pad_async(
         pad2_num_links = links.size() >= 2 ? links[1] : 1;
     }
 
-    return ttnn::prim::neighbor_pad_async(
+    // memory_config must match the persistent buffer; the device op enforces this but the detour bypasses it.
+    TT_FATAL(
+        !persistent_output_buffer.has_value() || !memory_config.has_value() ||
+            memory_config.value() == persistent_output_buffer->memory_config(),
+        "neighbor_pad_async: memory_config must match the persistent_output_buffer's memory config.");
+
+    // Writer pages whole rows; detour a sub-row (width/block) sharded output through interleaved, then reshard.
+    const auto requested_mem = persistent_output_buffer.has_value()
+                                   ? persistent_output_buffer->memory_config()
+                                   : memory_config.value_or(input_tensor.memory_config());
+    const bool rm_sharded_detour =
+        requested_mem.is_sharded() && requested_mem.memory_layout() != tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED;
+    const std::optional<MemoryConfig> prim_mem =
+        rm_sharded_detour ? std::optional<MemoryConfig>(MemoryConfig(
+                                tt::tt_metal::TensorMemoryLayout::INTERLEAVED, requested_mem.buffer_type()))
+                          : memory_config;
+    const std::optional<ttnn::Tensor> prim_out = rm_sharded_detour ? std::nullopt : persistent_output_buffer;
+
+    auto output = ttnn::prim::neighbor_pad_async(
         input_tensor,
         dim[0],
         padding_left[0],
@@ -79,16 +98,23 @@ ttnn::Tensor neighbor_pad_async(
         w_neighbor_sem,
         barrier_semaphore[0],
         links[0],
-        memory_config,
+        prim_mem,
         topology,
         pad_dim2,
         pad2_left,
         pad2_right,
         pad2_cluster_axis,
         pad2_num_links,
-        persistent_output_buffer,
+        prim_out,
         logical_h,
         t_front_pad);
+
+    // to_memory_config fills the persistent buffer when given (else allocates) and falls back to copy for
+    // ND or non-L1-aligned shards that interleaved_to_sharded rejects.
+    if (rm_sharded_detour) {
+        return ttnn::to_memory_config(output, requested_mem, std::nullopt, persistent_output_buffer);
+    }
+    return output;
 }
 
 }  // namespace ttnn::experimental

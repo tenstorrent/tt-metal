@@ -30,6 +30,7 @@ def run_slice_reshard_impl(
     slice_reshard_topology,
     num_iters,
     check_program_cache=False,
+    expected_output_mem_config=None,
 ):
     torch.manual_seed(0)
 
@@ -148,6 +149,11 @@ def run_slice_reshard_impl(
     for i in range(num_iters):
         tt_sr_out_tensor = tt_slice_reshard_out_tensor_list[i]
         torch_sr_out_tensor = sr_output_tensor_goldens_list[i if not enable_trace else 0]
+
+        if expected_output_mem_config is not None:
+            assert (
+                tt_sr_out_tensor.memory_config() == expected_output_mem_config
+            ), f"output mem_config {tt_sr_out_tensor.memory_config()} != requested {expected_output_mem_config}"
 
         tt_sr_out = ttnn.from_device(tt_sr_out_tensor)
         tt_sr_out = ttnn.to_torch(tt_sr_out, mesh_composer=ConcatMeshToTensor(mesh_device, dim=dim))
@@ -293,4 +299,61 @@ def test_slice_reshard_async_program_cache(
         slice_reshard_topology=slice_reshard_topology,
         num_iters=3,
         check_program_cache=True,
+    )
+
+
+def _l1_shard(layout, grid_end, shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    return ttnn.MemoryConfig(
+        layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+def _l1_nd_shard(shard_shape, grid_end):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    spec = ttnn.NdShardSpec(
+        ttnn.Shape(shard_shape), grid, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+    )
+    return ttnn.MemoryConfig(ttnn.BufferType.L1, spec)
+
+
+# Per device output is [3, 1, 32, 64] = 96 row-major rows of 64; width/block/ND shards page per shard, height does not.
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("num_links", [1], ids=["1link"])
+@pytest.mark.parametrize(
+    "mem_config_output",
+    [
+        _l1_shard(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (1, 0), [96, 32]),
+        _l1_shard(ttnn.TensorMemoryLayout.BLOCK_SHARDED, (1, 1), [48, 32]),
+        _l1_shard(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (1, 0), [48, 64]),
+        _l1_nd_shard([3, 1, 32, 32], (1, 0)),
+    ],
+    ids=["width_sharded", "block_sharded", "height_sharded", "nd_sharded"],
+)
+@pytest.mark.parametrize(
+    "device_params, slice_reshard_topology",
+    [({"fabric_config": ttnn.FabricConfig.FABRIC_1D}, ttnn.Topology.Linear)],
+    indirect=["device_params"],
+    ids=["fabric_linear"],
+)
+def test_slice_reshard_async_sharded_output(mesh_device, num_links, mem_config_output, slice_reshard_topology):
+    num_devices = 4
+    submesh_device = mesh_device.create_submesh(ttnn.MeshShape([1, num_devices]))
+    run_slice_reshard_impl(
+        submesh_device,
+        num_devices=num_devices,
+        input_shape=[16, 1, 32, 64],
+        dim=0,
+        output_offset=1,
+        output_shape=12,
+        num_links=num_links,
+        input_dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mem_config_input=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM),
+        mem_config_output=mem_config_output,
+        enable_trace=False,
+        slice_reshard_topology=slice_reshard_topology,
+        num_iters=1,
+        expected_output_mem_config=mem_config_output,
     )
