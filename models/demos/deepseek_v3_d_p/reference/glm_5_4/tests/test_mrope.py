@@ -1,11 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Offline comparison to pinned upstream outputs and tt-metal's reduced CPU stack."""
+"""Offline GLM-5.4 contracts and optional live Transformers comparisons."""
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
-import numpy as np
 import pytest
 import torch
 
@@ -28,19 +31,60 @@ CASES = {
     "tall": (24, [Image(4, 16, 3, 4)]),
     "split": (5137, [Image(5119, 5131, 3, 4)]),
 }
-# Pinned independent CPU outputs from Transformers 253bd4a79290
-# (GlmLoopModel.get_rope_index, GlmLoopRotaryEmbedding, apply_rotary_pos_emb_interleave).
-# Input grids are [1, 2*height, 2*width] with type 1 over each half-open image span.
-# The axes were also checked against vLLM 2f98c38c5038, build_glm_mrope_axis_map.
-with np.load(Path(__file__).with_name("glm54_upstream.npz"), allow_pickle=False) as saved:
-    GOLD = {key: torch.from_numpy(saved[key]) for key in saved.files}
+TRANSFORMERS_SRC = os.getenv("GLM54_TRANSFORMERS_SRC")
+REVISION = "253bd4a79290501c0b8872347e2ce5a15a237566"
 
 
+@pytest.fixture(scope="module")
+def upstream(tmp_path_factory):
+    """Point GLM54_TRANSFORMERS_SRC at src/ and GLM54_TRANSFORMERS_PYTHON at its Python >=3.11."""
+    source = Path(TRANSFORMERS_SRC).resolve(strict=True)
+    revision = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+    assert revision == REVISION
+    subprocess.run(["git", "-C", source, "diff", "--exit-code", "HEAD", "--", "transformers"], check=True)
+    print(f"GLM loop oracle {source} at {revision}")
+    prompts = {name: (n, [(g.start, g.end, g.height, g.width) for g in grids]) for name, (n, grids) in CASES.items()}
+    output = tmp_path_factory.mktemp("glm54") / "live.pt"
+    python = os.getenv("GLM54_TRANSFORMERS_PYTHON", sys.executable)
+    subprocess.run(
+        [python, "-I", Path(__file__).with_name("upstream_mrope.py"), source, output],
+        input=json.dumps(prompts),
+        text=True,
+        check=True,
+    )
+    return torch.load(output, weights_only=True)
+
+
+@pytest.mark.skipif(not TRANSFORMERS_SRC, reason="set GLM54_TRANSFORMERS_SRC to the pinned Transformers src/")
 @pytest.mark.parametrize("name", CASES)
-def test_positions_and_delta(name):
+def test_live_transformers(name, upstream):
+    expected, shift, cos, sin, q, k, mla, index = upstream[name]
     ids, delta = position_ids(*CASES[name])
-    assert torch.equal(ids, GOLD[name + "_ids"])
-    assert delta == GOLD[name + "_delta"].item()
+    assert torch.equal(ids[:, None], expected)
+    assert delta == shift.item()
+    phases = frequencies(ids)
+    for actual, table in ((phases.real, cos), (phases.imag, sin)):
+        torch.testing.assert_close(actual.repeat(1, 2), table[0], atol=2e-7, rtol=0)
+    for x, m, i in zip((q, k), mla, index):
+        y = apply_rotary_emb(x, phases, interleaved=True)
+        grouped = torch.cat((y[..., ::2], y[..., 1::2]), dim=-1)
+        torch.testing.assert_close(grouped.transpose(1, 2), m, atol=1e-6, rtol=0)
+        torch.testing.assert_close(grouped, i, atol=1e-6, rtol=0)
+
+
+def test_split_positions_and_delta():
+    ids, delta = position_ids(*CASES["split"])
+    assert ids[:, [5118, 5119, 5120, 5130, 5131]].T.tolist() == [
+        [5118, 5118, 5118],
+        [5119, 5119, 5119],
+        [5119, 5119, 5120],
+        [5119, 5121, 5122],
+        [5123, 5123, 5123],
+    ]
+    assert delta == -8
+    assert position_ids(*CASES["multi"])[1] == -11
+    text, shift = position_ids(*CASES["text"])
+    assert shift == 0 and torch.equal(text, torch.arange(24).expand(3, -1))
 
 
 def test_post_image_text_and_shape_sensitivity():
@@ -67,26 +111,19 @@ def test_invalid_grid_or_span(images, expect_error):
         position_ids(12, images)
 
 
-def test_frequency_pairs():
-    assert torch.equal(PAIR_AXES, GOLD["axes"])
-    phases = frequencies(position_ids(*CASES["multi"])[0])
-    torch.testing.assert_close(phases.real, GOLD["cos"], atol=2e-7, rtol=0)
-    torch.testing.assert_close(phases.imag, GOLD["sin"], atol=2e-7, rtol=0)
+def _pair_angles():
+    # Literal pair order, independent of both table builders.
+    axes = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 1, 1, 2, 1, 1, 2, 2, 2]
+    assert PAIR_AXES.tolist() == axes
+    ids, _ = position_ids(*CASES["multi"])
+    return ids[axes].T.float() * (1 / torch.pow(8_000_000.0, torch.arange(0, 64, 2).float() / 64))
 
 
-@pytest.mark.parametrize("path", ["mla", "index"])
-def test_qk_against_upstream(path):
-    # Upstream uses different head-axis placements for MLA and the indexer.
-    # The fixture stores both in [batch, seq, heads, channel] order.
-    n = 32
-    q = (torch.arange(n * 2 * 64).reshape(1, n, 2, 64).float() % 43 - 21) / 13
-    k = (torch.arange(n * 64).reshape(1, n, 1, 64).float() % 29 - 14) / 7
-    phases = frequencies(position_ids(*CASES["multi"])[0])
-    for label, x in (("q", q), ("k", k)):
-        y = apply_rotary_emb(x, phases, interleaved=True)
-        # The HF function returns all real channels followed by all imaginary ones.
-        hf_layout = torch.cat((y[..., ::2], y[..., 1::2]), dim=-1)
-        torch.testing.assert_close(hf_layout, GOLD[path + "_" + label], atol=1e-6, rtol=0)
+@pytest.mark.parametrize("bad", [torch.empty(31, 32, dtype=torch.complex64), torch.empty(32, 32)])
+def test_invalid_frequencies(bad, expect_error):
+    cfg, layers, _, _ = inputs()
+    with expect_error(ValueError, "rotary_freqs must be complex64 with shape"):
+        SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=32, rotary_freqs=bad)
 
 
 def inputs(topk=8):
@@ -137,17 +174,17 @@ def test_two_pass_chunk_equivalence_dense_selection():
 
 
 @torch.no_grad()
-def test_projected_mla_and_sparse_indexer_against_upstream_tables():
+def test_projected_mla_and_sparse_indexer_against_pair_angles():
     cfg, layers, _, x = inputs()
     phases = frequencies(position_ids(*CASES["multi"])[0])
     ref = SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=32, rotary_freqs=phases)
     mla, idx = ref._mla, ref._mla.indexer
 
-    # Compute rotations independently from the saved HF tables. Project from
-    # identical CPU inputs to isolate the position path from layer rounding.
+    angles = _pair_angles()
+
     def rotate(a):
-        c = GOLD["cos"].view(1, 32, 1, 32)
-        s = GOLD["sin"].view(1, 32, 1, 32)
+        c = angles.cos().view(1, 32, 1, 32)
+        s = angles.sin().view(1, 32, 1, 32)
         u, v = a.float()[..., ::2], a.float()[..., 1::2]
         return torch.stack((u * c - v * s, u * s + v * c), dim=-1).flatten(-2)
 
