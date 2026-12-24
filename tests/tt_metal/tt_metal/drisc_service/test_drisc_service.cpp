@@ -1045,6 +1045,8 @@ TEST_F(DriscService, SecondClientJoinsAndOutlivesTheFirst) {
             SeatClientAccess::impl(second->seat(0, noc)).slot(), SeatClientAccess::impl(first->seat(0, noc)).slot())
             << "NoC" << noc;
     }
+    EXPECT_TRUE(first->detach());
+    EXPECT_TRUE(first->detach()) << "a second detach differs";
     first.reset();
     Exerciser exerciser(device(), *second, 0, 2);
     for (uint32_t noc = 0; noc < num_nocs; noc++) {
@@ -1369,6 +1371,7 @@ TEST_F(DriscService, HungKernelIsRelaunchedOnlyBySoleClient) {
         EXPECT_NE(std::string_view(e.what()).find("and serves other clients"), std::string_view::npos) << e.what();
     }
     // Its slot is never freed, so this logs and leaks the client's host buffers.
+    EXPECT_FALSE(first->detach());
     first.reset();
 
     std::optional<Client> sole;

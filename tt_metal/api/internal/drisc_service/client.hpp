@@ -232,6 +232,11 @@ public:
     // DeviceSeat's run word, over PCIe.
     int32_t run_count() const;
 
+    // What the destructor does, now. True once the kernel freed the slot, so nothing it issued for this client is in
+    // flight; false when it may still write to the memory its commands and control page name. Never throws. Afterwards
+    // only the destructor and detach() itself, which returns the same again, may be called.
+    [[nodiscard]] bool detach();
+
 private:
     friend class Client;
     friend struct SeatClientAccess;
@@ -279,6 +284,9 @@ public:
     // SeatClient::drain() does, naming the first seat still busy.
     void drain(std::chrono::milliseconds timeout) const;
     const std::vector<uint32_t>& banks() const { return banks_; }
+
+    // SeatClient::detach() on every seat; true when every kernel freed its slot.
+    [[nodiscard]] bool detach();
 
     // Byte `offset` of DRAM bank `bank`, any bank of the chip. Throws when the chip has no such bank.
     Endpoint dram(uint32_t bank, uint64_t offset) const;

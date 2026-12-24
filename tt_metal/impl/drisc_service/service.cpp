@@ -520,7 +520,12 @@ bool SeatClientImpl::acked() const {
     return core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)) == abi::slot_word(abi::SLOT_ATTACH, gen_);
 }
 
-SeatClientImpl::~SeatClientImpl() {
+SeatClientImpl::~SeatClientImpl() { detach(); }
+
+bool SeatClientImpl::detach() {
+    if (detached_.has_value()) {
+        return *detached_;
+    }
     if (!device_page_.has_value()) {
         try {
             drain_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS));
@@ -597,6 +602,8 @@ SeatClientImpl::~SeatClientImpl() {
         const std::lock_guard lock(window_count_mutex);
         window_count[seat_.chip]--;
     }
+    detached_ = freed;
+    return freed;
 }
 
 // Every DRAM endpoint resolves to the bank's endpoint for the seat's NoC, so one endpoint names the bank.
@@ -755,6 +762,7 @@ std::array<uint32_t, num_mpfe_ports> SeatClient::mpfe_status() const { return im
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
 DeviceSeat SeatClient::device_seat() const { return impl_->device_seat(); }
 int32_t SeatClient::run_count() const { return impl_->run_count(); }
+bool SeatClient::detach() { return impl_->detach(); }
 
 uint32_t pack_noc_xy(uint32_t x, uint32_t y) { return abi::noc_xy(x, y); }
 
@@ -875,6 +883,14 @@ void Client::drain(std::chrono::milliseconds timeout) const {
     for (const auto& seat : seats_) {
         seat->impl_->drain_until(deadline);
     }
+}
+
+bool Client::detach() {
+    bool freed = true;
+    for (const auto& seat : seats_) {
+        freed &= seat->detach();
+    }
+    return freed;
 }
 
 SeatClient& Client::seat(uint32_t bank, uint32_t noc) {

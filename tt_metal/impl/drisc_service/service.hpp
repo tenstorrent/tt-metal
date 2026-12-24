@@ -124,6 +124,9 @@ public:
     // True once the command behind `ticket` has completed. Does not block.
     bool done(uint64_t ticket) const { return completed() >= ticket; }
 
+    // SeatClient::detach().
+    bool detach();
+
     // Spins until in_flight() is 0. Throws at `deadline`, with the counters, the seat's state and heartbeat, and the
     // slot words. Client::drain() passes one deadline to all its seats. Throws at once on a seat attached with a device
     // control page.
@@ -207,6 +210,8 @@ private:
     MpfeWeights mpfe_weights_{};
     std::optional<DeviceControlPage> device_page_;
     bool window_tried_ = false;
+    // What detach() returned, once it ran.
+    std::optional<bool> detached_;
     // IssuePath::Window's mapping, made on the first post(); null on Shared, past the cap, or when no TLB was free.
     std::unique_ptr<tt::umd::IoWindow> window_;
     // Last, so it fires before the host buffers the kernel writes into are freed. A pointer, so it can be leaked.

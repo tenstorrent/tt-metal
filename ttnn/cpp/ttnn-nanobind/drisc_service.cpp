@@ -89,7 +89,12 @@ void py_module(nb::module_& mod) {
             [](ds::Client& client, uint32_t bank, uint32_t noc) { return client.seat(bank, noc).run_count(); },
             nb::arg("bank"),
             nb::arg("noc"),
-            "The seat's starts minus its stops.");
+            "The seat's starts minus its stops.")
+        .def(
+            "detach",
+            &ds::Client::detach,
+            nb::call_guard<nb::gil_scoped_release>(),
+            "Detaches every seat; True once nothing they issued is in flight. The client is then unusable.");
 
     mod.attr("QUEUE_CAPACITY") = ds::queue_capacity;
     mod.attr("MAX_LIST_COPIES") = ds::max_list_copies;
