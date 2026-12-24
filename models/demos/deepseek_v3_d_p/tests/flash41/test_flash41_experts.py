@@ -186,7 +186,7 @@ def _layer_zero_tail_inputs(mesh, prompt, weights, cache, monkeypatch):
             following=None,
         )
     (operands,) = calls
-    return operands
+    return experts, operands
 
 
 @pytest.mark.timeout(900)
@@ -227,7 +227,10 @@ def test_flash_owner_tail(mesh_device, monkeypatch, expect_error):
         assert len(prompt) == 56320
     mesh = mesh_device
     weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
-    routed, shared, kwargs = _layer_zero_tail_inputs(mesh, prompt, weights, Path(os.environ["SC1_CACHE"]), monkeypatch)
+    # The FFN owns the persistent resources referenced by both captured tails.
+    experts, (routed, shared, kwargs) = _layer_zero_tail_inputs(
+        mesh, prompt, weights, Path(os.environ["SC1_CACHE"]), monkeypatch
+    )
     native = ttnn.experimental.moe_block.moe_tail
     assert tuple(routed.shape) == tuple(shared.shape) == (1, 1, 160, 5120)
     assert routed.layout == ttnn.ROW_MAJOR_LAYOUT and shared.layout == ttnn.TILE_LAYOUT
@@ -271,6 +274,14 @@ def test_flash_owner_tail(mesh_device, monkeypatch, expect_error):
         native(routed, shared, metadata=invalid_span, owner_output=True, output=owner, **kwargs)
     with expect_error(RuntimeError, "must not overlap"):
         native(routed, shared, owner_output=True, metadata=span, output=shared, **kwargs)
+    word = ttnn.from_torch(
+        torch.zeros(1, 1, 1, 1, dtype=torch.int32),
+        dtype=ttnn.uint32,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    with expect_error(RuntimeError, "distinct buffers"):
+        native(routed, shared, actual_start=word, actual_end=word, owner_output=True, output=owner, **kwargs)
     with recorded_call(mesh, baseline) as (ta, a), recorded_call(mesh, candidate) as (tb, b):
         for end in (0, 173, 5120):
             ttnn.copy_host_to_device_tensor(bounds(end), span)
@@ -299,3 +310,4 @@ def test_flash_owner_tail(mesh_device, monkeypatch, expect_error):
             f"medians {median(samples[ta]):.2f} and {median(samples[tb]):.2f}",
             flush=True,
         )
+    del experts  # Both recorded_call contexts have released their traces.
