@@ -363,6 +363,7 @@ void JitBuildEnv::init(
         // consult 'auto' resolves to the host CPU count, letting each of those links fan
         // out on top of it. A single partition is what kernels this size already produce,
         // so pinning holds current behavior instead of leaving it to a size threshold.
+        // The Quasar 2.0 / legacy compute API mix guard (llk_compute_api_claim.h) depends on the single partition.
         "-flto=1 -flto-partition=one "
         // Fast math allows non-IEEE compliant optimizations ...
         "-ffast-math "
