@@ -55,6 +55,7 @@
 namespace tt::tt_metal {
 
 class CircularBufferConfig;
+struct DeviceLifetime;
 class IDevice;
 class JitBuildOptions;
 class MeshTensor;
@@ -973,8 +974,9 @@ private:
     std::unordered_map<CoreCoord, std::bitset<NUM_CIRCULAR_BUFFERS>> per_core_local_cb_indices_;
     std::unordered_map<CoreCoord, std::bitset<NUM_CIRCULAR_BUFFERS>> per_core_remote_cb_indices_;
     EphemeralAllocationMetadata cb_allocation_metadata_;
-    // Tracks which devices this program has CBs allocated on (for CB memory reporting)
-    std::unordered_set<const IDevice*> cb_devices_;
+    // Tracks which devices this program has CBs allocated on (for CB memory reporting), each with the lifetime of a
+    // Device (Device::lifetime), so that a program outliving its devices does not touch them.
+    std::unordered_map<const IDevice*, std::optional<std::weak_ptr<DeviceLifetime>>> cb_devices_;
 
     std::vector<std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl>> dataflow_buffers_;
     std::unordered_map<uint32_t, std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl>>

@@ -16,6 +16,7 @@
 #include <optional>
 #include <unordered_set>
 #include "metal_env_impl.hpp"
+#include "metal_env_accessor.hpp"
 #include "metal_context.hpp"
 #include "device/device_manager.hpp"
 #include "firmware_capability.hpp"
@@ -48,6 +49,22 @@ namespace tt::tt_metal {
 std::mutex MetalEnvImpl::s_registry_mutex_;
 std::set<MetalEnvImpl*> MetalEnvImpl::s_registry_;
 std::once_flag MetalEnvImpl::s_atfork_registered_;
+bool MetalEnvImpl::s_physical_devices_claimed_ = false;
+
+MetalEnvImpl::PhysicalDevicesClaim::PhysicalDevicesClaim() {
+    std::lock_guard<std::mutex> lock(s_registry_mutex_);
+    TT_FATAL(
+        !s_physical_devices_claimed_,
+        "Another MetalEnv in this process already holds the physical devices: either a physical MetalEnv, or the "
+        "process-default context, which API calls made without a MetalEnv create. Only one physical MetalEnv can "
+        "exist per process. Destroy the other one first, or use a mock MetalEnv.");
+    s_physical_devices_claimed_ = true;
+}
+
+MetalEnvImpl::PhysicalDevicesClaim::~PhysicalDevicesClaim() {
+    std::lock_guard<std::mutex> lock(s_registry_mutex_);
+    s_physical_devices_claimed_ = false;
+}
 
 void MetalEnvImpl::prefork_check_all() {
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
@@ -256,6 +273,13 @@ void MetalEnvImpl::initialize_base_objects() {
     if (descriptor_.is_mock_device()) {
         log_info(tt::LogMetal, "Using programmatically configured mock mode: {}", *descriptor_.mock_cluster_desc_path);
         this->rtoptions_->set_mock_cluster_desc(*descriptor_.mock_cluster_desc_path);
+    } else if (this->rtoptions_->get_target_device() == tt::TargetDevice::Mock) {
+        // Mock mode selected through TT_METAL_MOCK_CLUSTER_DESC_PATH. Record the resolved target so that
+        // get_descriptor() and is_mock_device() describe the environment that was actually created.
+        descriptor_.mock_cluster_desc_path = this->rtoptions_->get_mock_cluster_desc_path();
+    }
+    if (this->rtoptions_->get_target_device() == tt::TargetDevice::Silicon) {
+        physical_devices_claim_.emplace();
     }
 
     const auto platform_arch = get_platform_architecture(*this->rtoptions_);
@@ -384,6 +408,11 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
         "configure_fabric() is not allowed after the fabric topology has been materialized by get_system_mesh() or a "
         "create_* call. Configure fabric before those calls.");
 
+    apply_fabric_settings(fabric);
+    fabric_desc_ = fabric;
+}
+
+void MetalEnvImpl::apply_fabric_settings(const FabricSettings& fabric) {
     if (fabric.fabric_config == tt_fabric::FabricConfig::DISABLED) {
         if (fabric.num_routing_planes.has_value()) {
             log_warning(
@@ -403,7 +432,6 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
         num_fabric_active_routing_planes_ = fabric.num_routing_planes.value_or(std::numeric_limits<uint8_t>::max());
     }
 
-    fabric_desc_ = fabric;
     fabric_config_ = fabric.fabric_config;
     fabric_reliability_mode_ = fabric.reliability_mode;
     fabric_tensix_config_ = fabric.fabric_tensix_config;
@@ -416,12 +444,12 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
 
 namespace {
 
-// DISABLED and FABRIC_1D both map to a mesh fabric type, so turning fabric on for dispatch must not move devices.
-void check_dispatch_fabric_preserves_system_mesh(
+// Rebuilding the control plane for a fabric change must not move devices of a published system mesh.
+void check_fabric_rebuild_preserves_system_mesh(
     const distributed::SystemMesh& kept, const distributed::SystemMesh& rebuilt) {
     TT_FATAL(
         kept.shape() == rebuilt.shape() && kept.local_shape() == rebuilt.local_shape(),
-        "Enabling fabric for dispatch changed the system mesh shape from {} (local {}) to {} (local {})",
+        "Enabling fabric changed the system mesh shape from {} (local {}) to {} (local {})",
         kept.shape(),
         kept.local_shape(),
         rebuilt.shape(),
@@ -431,7 +459,7 @@ void check_dispatch_fabric_preserves_system_mesh(
     TT_FATAL(
         kept_devices.device_ids == rebuilt_devices.device_ids &&
             kept_devices.fabric_node_ids == rebuilt_devices.fabric_node_ids,
-        "Enabling fabric for dispatch changed the system mesh device mapping");
+        "Enabling fabric changed the system mesh device mapping");
 }
 
 }  // namespace
@@ -448,15 +476,60 @@ void MetalEnvImpl::enable_fabric_for_dispatch() {
 
     {
         std::lock_guard<std::mutex> lock(control_plane_mutex_);
-        if (control_plane_) {
-            this->initialize_control_plane_impl();
-            if (system_mesh_) {
-                // SystemMesh copies what it needs from the control plane, so the published one stays valid across
-                // the rebuild. The temporary mesh is only a check that the copy would have been the same.
-                auto rebuilt = std::unique_ptr<distributed::SystemMesh>(new distributed::SystemMesh(*control_plane_));
-                check_dispatch_fabric_preserves_system_mesh(*system_mesh_, *rebuilt);
-            }
+        this->rebuild_control_plane_keeping_system_mesh();
+    }
+    this->initialize_fabric_config();
+}
+
+void MetalEnvImpl::rebuild_control_plane_keeping_system_mesh() {
+    if (!control_plane_) {
+        return;
+    }
+    this->initialize_control_plane_impl();
+    if (system_mesh_) {
+        // SystemMesh copies what it needs from the control plane, so the published one stays valid across the
+        // rebuild. The temporary mesh is only a check that the copy would have been the same.
+        auto rebuilt = std::unique_ptr<distributed::SystemMesh>(new distributed::SystemMesh(*control_plane_));
+        check_fabric_rebuild_preserves_system_mesh(*system_mesh_, *rebuilt);
+    }
+}
+
+void MetalEnvImpl::register_context(MetalContext* ctx) {
+    std::lock_guard<std::mutex> lock(contexts_mutex_);
+    active_contexts_.insert(ctx);
+}
+
+void MetalEnvImpl::unregister_context(MetalContext* ctx) {
+    std::lock_guard<std::mutex> lock(contexts_mutex_);
+    active_contexts_.erase(ctx);
+}
+
+bool MetalEnvImpl::has_active_devices() const {
+    std::lock_guard<std::mutex> lock(contexts_mutex_);
+    for (MetalContext* ctx : active_contexts_) {
+        const auto& device_manager = ctx->device_manager();
+        if (device_manager != nullptr && !device_manager->get_all_active_device_ids().empty()) {
+            return true;
         }
+    }
+    return false;
+}
+
+void MetalEnvImpl::restore_configured_fabric() {
+    if (fabric_desc_.fabric_config == tt_fabric::FabricConfig::DISABLED) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(control_plane_mutex_);
+        if (fabric_config_ != tt_fabric::FabricConfig::DISABLED) {
+            return;
+        }
+        TT_FATAL(
+            !has_active_devices(),
+            "Closing a mesh disabled the fabric of this MetalEnv while another of its meshes is still open. Close "
+            "every mesh of the MetalEnv before opening a new one.");
+        this->apply_fabric_settings(fabric_desc_);
+        this->rebuild_control_plane_keeping_system_mesh();
     }
     this->initialize_fabric_config();
 }
@@ -606,21 +679,28 @@ void MetalEnvImpl::teardown_fabric_config() {
     const bool devices_still_open = MetalContext::instance_exists() && MetalContext::instance().device_manager() &&
                                     !MetalContext::instance().device_manager()->get_all_active_devices().empty();
 
-    this->fabric_config_ = tt_fabric::FabricConfig::DISABLED;
-    this->get_cluster().configure_ethernet_cores_for_fabric_routers(this->fabric_config_);
-    this->num_fabric_active_routing_planes_ = 0;
-    // When no control plane exists and no factory descriptor is configured, rebuild one eagerly here
-    // (the pre-FSD behavior): leaving it null means the next consumer is the atexit firmware teardown,
-    // which would lazily construct a control plane during static destruction — after function-local
-    // statics it depends on (e.g. MeshGraph's proto-arch table) have been destroyed, aborting the
-    // process. With a factory descriptor configured, skip instead: a STRICT build here rejects a
-    // mismatched factory descriptor before the caller has chosen a mode.
-    if (!devices_still_open) {
-        if (this->control_plane_) {
-            this->control_plane_->clear_fabric_context();
-        } else if (!rtoptions_->has_factory_system_descriptor_path()) {
-            this->get_control_plane().clear_fabric_context();
+    bool need_eager_control_plane = false;
+    {
+        std::lock_guard<std::mutex> lock(control_plane_mutex_);
+        this->fabric_config_ = tt_fabric::FabricConfig::DISABLED;
+        this->get_cluster().configure_ethernet_cores_for_fabric_routers(this->fabric_config_);
+        this->num_fabric_active_routing_planes_ = 0;
+        // When no control plane exists and no factory descriptor is configured, rebuild one eagerly here
+        // (the pre-FSD behavior): leaving it null means the next consumer is the atexit firmware teardown,
+        // which would lazily construct a control plane during static destruction — after function-local
+        // statics it depends on (e.g. MeshGraph's proto-arch table) have been destroyed, aborting the
+        // process. With a factory descriptor configured, skip instead: a STRICT build here rejects a
+        // mismatched factory descriptor before the caller has chosen a mode.
+        if (!devices_still_open) {
+            if (this->control_plane_) {
+                this->control_plane_->clear_fabric_context();
+            } else if (!rtoptions_->has_factory_system_descriptor_path()) {
+                need_eager_control_plane = true;
+            }
         }
+    }
+    if (need_eager_control_plane) {
+        this->get_control_plane().clear_fabric_context();
     }
 }
 

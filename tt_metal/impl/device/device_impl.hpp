@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <hostdevcommon/common_values.hpp>
@@ -39,6 +43,85 @@ class ProgramImpl;
 namespace experimental {
 class DispatchContext;
 }  // namespace experimental
+
+// Shared by a Device and the programs that allocated CBs on it. A program pins the lifetime while it uses the Device
+// (without holding the mutex across callbacks, so re-entrant program cleanup cannot deadlock), and Device::close /
+// ~Device mark it dead and wait for in-flight pins on other threads to finish before tearing down service-core state,
+// the allocator, or the Device. Tracking pins per thread also avoids self-deadlock if a synchronous graph callback
+// closes the device on the same thread.
+struct DeviceLifetime {
+    struct Pin {
+        std::shared_ptr<DeviceLifetime> lifetime;
+        std::thread::id owner_thread{};
+
+        Pin() = default;
+        Pin(std::shared_ptr<DeviceLifetime> lt, std::thread::id tid) : lifetime(std::move(lt)), owner_thread(tid) {}
+        ~Pin() {
+            if (lifetime != nullptr) {
+                lifetime->release(owner_thread);
+            }
+        }
+        Pin(const Pin&) = delete;
+        Pin& operator=(const Pin&) = delete;
+        Pin(Pin&& other) noexcept :
+            lifetime(std::exchange(other.lifetime, nullptr)), owner_thread(other.owner_thread) {}
+        Pin& operator=(Pin&& other) noexcept {
+            if (this != &other) {
+                if (lifetime != nullptr) {
+                    lifetime->release(owner_thread);
+                }
+                lifetime = std::exchange(other.lifetime, nullptr);
+                owner_thread = other.owner_thread;
+            }
+            return *this;
+        }
+        explicit operator bool() const { return lifetime != nullptr; }
+    };
+
+    static Pin try_pin(const std::weak_ptr<DeviceLifetime>& weak) {
+        auto shared = weak.lock();
+        if (shared == nullptr) {
+            return {};
+        }
+        const auto tid = std::this_thread::get_id();
+        std::lock_guard lock(shared->mutex);
+        if (!shared->alive) {
+            return {};
+        }
+        ++shared->active_users;
+        ++shared->thread_pins[tid];
+        return Pin(std::move(shared), tid);
+    }
+
+    void close_and_wait() {
+        const auto tid = std::this_thread::get_id();
+        std::unique_lock lock(mutex);
+        alive = false;
+        const auto it = thread_pins.find(tid);
+        const size_t self_pins = (it != thread_pins.end()) ? it->second : 0;
+        cv.wait(lock, [this, self_pins] { return active_users <= self_pins; });
+    }
+
+private:
+    void release(std::thread::id tid) {
+        std::lock_guard lock(mutex);
+        --active_users;
+        if (auto it = thread_pins.find(tid); it != thread_pins.end()) {
+            if (--it->second == 0) {
+                thread_pins.erase(it);
+            }
+        }
+        if (!alive) {
+            cv.notify_all();
+        }
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool alive = true;
+    size_t active_users = 0;
+    std::unordered_map<std::thread::id, size_t> thread_pins;
+};
 
 // A physical PCIexpress Tenstorrent device
 class Device final : public IDevice {
@@ -193,6 +276,9 @@ public:
     void register_program(detail::ProgramImpl* program);
     void unregister_program(detail::ProgramImpl* program);
     uint64_t get_total_cb_allocated() const;
+    // No longer alive once this Device starts closing or being destroyed, so a program that outlives it can tell not to
+    // touch it or its allocator.
+    std::weak_ptr<DeviceLifetime> lifetime() const { return lifetime_; }
 
     // Deprecated overrides for sub_device_manager_tracker
     CoreRangeSet worker_cores(HalProgrammableCoreType core_type, SubDeviceId sub_device_id) const override;
@@ -288,6 +374,7 @@ private:
     // Program tracking for CB memory reporting
     std::unordered_set<detail::ProgramImpl*> active_programs_;
     mutable std::mutex active_programs_mutex_;
+    std::shared_ptr<DeviceLifetime> lifetime_ = std::make_shared<DeviceLifetime>();
 
     // Friend declaration for experimental API
     friend uint32_t experimental::Device::get_worker_noc_hop_distance(
