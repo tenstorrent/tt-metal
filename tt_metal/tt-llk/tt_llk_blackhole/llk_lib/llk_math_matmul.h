@@ -498,6 +498,17 @@ inline void matmul_configure_mop(
             return;
         }
     }
+    else if constexpr ((math_fidelity == MathFidelity::HiFi4) && (THROTTLE_LEVEL == 0) && !ROW_MOP)
+    {
+        const bool full_32x32 = matmul_row_mop_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        if (full_32x32 && reuse_a)
+        {
+            hal::mop::program(hal::mop::foreach_mask_bit(
+                hal::mop::if_clear(replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>),
+                hal::mop::otherwise(replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>)));
+            return;
+        }
+    }
 
     if constexpr (high_fidelity)
     {
@@ -1043,6 +1054,30 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                         }
                     }
                     hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::B>>();
+                }
+                return;
+            }
+            else if constexpr (math_fidelity == MathFidelity::HiFi4)
+            {
+                for (std::uint32_t k = 0; k < k_steps; k++)
+                {
+                    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+                    for (std::uint32_t t = 0; t < t_dim; t++)
+                    {
+                        for (std::uint32_t rut = 0; rut < rut_dim; rut += 4)
+                        {
+                            const std::uint32_t chunk_tiles = (rut_dim - rut > 4) ? 4 : (rut_dim - rut);
+                            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(4 * chunk_tiles, 0x8888u);
+                        }
+                        if (t < t_dim - 1)
+                        {
+                            hal::counters::rwc::set<hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::B>>();
+                        }
+                        else
+                        {
+                            hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::B>>();
+                        }
+                    }
                 }
                 return;
             }
