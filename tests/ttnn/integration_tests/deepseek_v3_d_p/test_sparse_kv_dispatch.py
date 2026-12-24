@@ -643,6 +643,32 @@ def test_dispatch_unsupported(mesh_device, submesh, links, error, expect_error):
 
 
 @run_for_blackhole()
+@pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+def test_dispatch_light_metal_after_warmup(mesh_device):
+    """Capture needs a per-chip workload even when a merged dispatch is already cached."""
+    n = mesh_device.get_num_devices()
+    max_rows = n * STRIPE
+    cache, width, dtype = _cache(mesh_device, 1, max_rows, "bf16", seed=1)
+    dispatch = Dispatch(mesh_device, max_rows, width, dtype)
+    plan = dispatch.plan(_indices(mesh_device, np.zeros((n, STRIPE, TOPK), dtype=np.int32)), chunk_start=0)
+    dispatch(cache, plan)
+    ttnn.synchronize_device(mesh_device)
+    entries = mesh_device.num_program_cache_entries()
+    ttnn.light_metal_begin_capture()
+    try:
+        dispatch(cache, plan)
+        ttnn.synchronize_device(mesh_device)
+    finally:
+        capture = ttnn.light_metal_end_capture()
+    if capture.is_empty():
+        pytest.skip("Light Metal capture disabled in this build")
+    assert mesh_device.num_program_cache_entries() == entries + 1
+    dispatch(cache, plan)
+    assert mesh_device.num_program_cache_entries() == entries + 1
+
+
+@run_for_blackhole()
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -673,6 +699,15 @@ def test_dispatch_rejects(mesh_device, expect_error):
     start = max_rows - n * STRIPE
     plan = d.plan(idx, chunk_start=start)
     d(cache, plan)  # the valid call: cases that change only runtime arguments hit its cached program
+    for packed in (False, True):
+        sems = d.variant("packed") if packed else {}
+        d(cache, plan, pack_ports=packed, **sems)
+        entries = mesh_device.num_program_cache_entries()
+        with pytest.warns(FutureWarning, match="single_program.*pack_ports"):
+            d(cache, plan, single_program=packed, **sems)
+        assert mesh_device.num_program_cache_entries() == entries
+    with pytest.warns(FutureWarning), expect_error(TypeError, "only one"):
+        d(cache, plan, single_program=False, pack_ports=True)
     replicate = dict(
         layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
     )
