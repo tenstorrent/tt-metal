@@ -216,7 +216,7 @@
       "timeout": 1800,
       "check": "nd_report",
       "fallbacks": [],
-      "note": "stage-localizing probes on all 32 chips, full 12x10 grid, 60 s per probe, about 2.5 min: matmul with packer L1 accumulation, an L1 -> DEST -> L1 copy with no math. Every core compares each iteration with its own iteration 0 and with all other cores, so a failure names the core and the pipeline stage. 12 launches of 5 s per probe: a launch must end well inside hang_secs. No fallbacks: the probes are generic_op kernels, which the matmul throttle and the OpTestBase VF sweep do not reach."
+      "note": "matmul probe on all 32 chips, full 12x10 grid, 60 s, about 1.5 min: bf16 matmul into fp32 DEST with packer L1 accumulation, output kept fp32. Every core compares each iteration with its own iteration 0 and with all other cores, so a failure names the core. 12 launches of 5 s: a launch must end well inside hang_secs. No fallbacks: the probe is a generic_op kernel, which the matmul throttle and the OpTestBase VF sweep do not reach."
     },
     {
       "key": "maxutil:all-devices",

@@ -154,17 +154,17 @@ Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offse
 `result` PASS/ND/HANG), `margin` (clock -> verdict), `verdict`, `force` and `forced`. Each pass is one full-mesh run
 after a galaxy reset; every swept chip of the step reads its own points from that run's summary.
 
-`nd:stage` (weekly and install) runs `tests/didt/nd_stage/test_nd_stage.py` with two probes of its own
-`generic_op` kernels on all 32 chips and the full 12x10 grid, 60 s each. `MM_L1ACC` is a matmul whose partials the
-packer sums in L1, `UNPACK_PACK` an L1 -> DEST -> L1 copy with no math. Every core compares each iteration with its
-own iteration 0, and all cores with each other, so it also catches a core that is wrong on every run, which a
-run-to-run gate on one device output does not. The test ends with the same `Chip map` / `ND report` / `ND summary`
-lines as the OpTestBase tests, so check `nd_report` fills `devices[]` and `cores[]`; one check is one program launch
-of one probe (2 probes x 12 launches = 24), and a core's `signature` is its stage verdict, e.g.
-`ND: MM_L1ACC | suspects: ...`. Each probe runs as 12 launches of 5 s so a launch ends well inside
+`nd:stage` (weekly and install) runs `tests/didt/nd_stage/test_nd_stage.py`: a matmul probe of its own
+`generic_op` kernels on all 32 chips and the full 12x10 grid, for 60 s. The probe multiplies bf16 tiles into fp32
+DEST, the packer sums the partials in L1, and the output stays fp32, so a single mantissa-LSB flip reaches the
+compared bytes. Every core compares each iteration with its own iteration 0, and all cores with each other, so it
+also catches a core that is wrong on every run, which a run-to-run gate on one device output does not. The test ends
+with the same `Chip map` / `ND report` / `ND summary` lines as the OpTestBase tests, so check `nd_report` fills
+`devices[]` and `cores[]`; one check is one program launch (12), and a core's `signature` names how it failed and
+the fp32 bits that flipped, e.g. `ND: mant[0]`. The probe runs as 12 launches of 5 s so a launch ends well inside
 `hang_secs`. No fallbacks: `TT_MM_THROTTLE_PERF` and the OpTestBase VF sweep do not reach these kernels. To see the
-attribution without a bad chip, `ND_INJECT=MM_L1ACC@3,4 ND_INJECT_FAIL=1 python tests/didt/didt_runner.py --only
-nd:stage` flips one output bit on core (3,4) of every chip and reports it as a failure.
+attribution without a bad chip, `ND_INJECT=3,4 ND_INJECT_FAIL=1 python tests/didt/didt_runner.py --only nd:stage`
+flips one output bit on core (3,4) of every chip and reports it as a failure.
 
 `maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
 at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it
@@ -197,7 +197,7 @@ every step that reads it. A step that needs a mesh graph descriptor sets it in i
 | `DIDT_GRID_X=<x>`, `DIDT_GRID_Y=<y>` | `test_ff1_matmul.py` | shrink the compute grid, anchored at core (0,0) |
 | `DIDT_MATH_FIDELITY=<name>` | `test_minimal_matmul.py`, `test_ff1_matmul.py` | `LoFi`, `HiFi2`, `HiFi3` or `HiFi4` |
 | `DIDT_IN0_DTYPE`, `DIDT_IN1_DTYPE`, `DIDT_OUT_DTYPE` | `test_ff1_matmul.py` | `ttnn.DataType` name, e.g. `BFLOAT4_B`; defaults `BFLOAT16`, `BFLOAT8_B`, `BFLOAT16` |
-| `ND_INJECT=<PROBE>@<x>,<y>` | `nd_stage/test_nd_stage.py` | flip one output bit of that probe on core (x,y) of every chip; the test passes only if exactly that core and probe are flagged |
+| `ND_INJECT=<x>,<y>` | `nd_stage/test_nd_stage.py` | flip one output bit on core (x,y) of every chip; the test passes only if exactly that core is flagged |
 | `ND_INJECT_FAIL=1` | `nd_stage/test_nd_stage.py` | report the injected flip as a failure, to exercise the runner's attribution |
 | `MCAST_ACK_WORK_DIR=<dir>` | `test_mm_mcast_write_ack_failure.py` | per-chip logs dir of the standalone scan (default `/tmp/mm_mcast_write_ack_failure`) |
 | `MCAST_ACK_CACHE_DIR=<dir>` | `test_mm_mcast_write_ack_failure.py` | kernel cache dir of the standalone scan (default: the work dir); keep it on local disk |
