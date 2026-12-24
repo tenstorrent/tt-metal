@@ -90,14 +90,15 @@ def fused_native(device):
         return wrap.post_norm(streams, h, coefficients, gamma)
 
     # DRAM payload scheduled by reader/writer_mhc_post_norm and the interleaved Sinkhorn kernels.
-    # Each 32-token row reads the projection, only the live BF16 gamma row and one set of
+    # The five physical workers multicast one projection copy. Each row reads the live BF16 gamma row and one set of
     # constants. Every 256-channel block reads all three coefficient tiles for its row.
     row_tiles = tokens // 32
     blocks = cfg.dim // 256
     coefficient_elements = sum(prod(t.padded_shape) for t in coefficients)
     fp32 = (
         2 * prod(streams.padded_shape)
-        + row_tiles * (prod(wrap.fn_T.padded_shape) + prod(wrap.consts.padded_shape))
+        + prod(wrap.fn_T.padded_shape)
+        + row_tiles * prod(wrap.consts.padded_shape)
         + (blocks + 1) * coefficient_elements  # Repeated reads plus three Sinkhorn outputs.
         + 2 * tokens * 32  # Padded 24-wide logits written and read back.
     )
@@ -165,9 +166,13 @@ def test_mhc_performance(device, path, request, capsys):
         expected = [ttnn.to_torch(t) for t in output]
     finally:
         free(output)
+    gate_profile = os.getenv("DSV41_GATE_MHC")
     with TracedStep(device, step) as traced:
         traced.capture()
-        replay = [time_traced(traced)[0] for _ in range(10)] if fused else time_traced(traced)
+        if fused or gate_profile == "bh_sc1":
+            replay = [time_traced(traced)[0] for _ in range(10)]
+        else:
+            replay = time_traced(traced)
         for name, ref, got in zip(fields, expected, traced.output, strict=True):
             assert_equal(ref, ttnn.to_torch(got), name=name, bitwise=True)
 
@@ -175,14 +180,15 @@ def test_mhc_performance(device, path, request, capsys):
     # the compulsory I/O floor with synchronized wall time, including dispatch.
     floor_ms = payload / (512 * 1e6)
     samples = {"untraced": eager, "traced": replay}
-    # Fused inverse RMS scaling, Blaze bh_sc1_high_power run 50195726191 job 154808000553.
-    # Medians of five processes. Eager minima (10 timed after 10 warm): 0.581, 0.585, 0.581, 0.583, 0.588 ms.
-    # Single synchronized replays: 0.355, 0.358, 0.358, 0.360, 0.360 ms.
-    # Layer-2 fused step on a Rev B Galaxy: 0.270 ms minimum eager and 0.230 ms minimum traced
-    # over ten synchronized calls. This fixture includes normalization, projection, and Sinkhorn.
+    # Galaxy Rev B, 1.35 GHz. Both paths consume the optimized interleaved
+    # four-stream Sinkhorn. Time the minimum of ten synchronized calls per mode.
     targets = {}
-    if os.getenv("DSV41_GATE_MHC") == "1":
-        targets = {"untraced": 0.270, "traced": 0.230} if fused else {"untraced": 0.583, "traced": 0.358}
+    if gate_profile == "bh_sc1" or (gate_profile == "1" and fused):
+        targets = {"untraced": 0.234, "traced": 0.197} if fused else {"untraced": 0.389, "traced": 0.359}
+    elif gate_profile == "1":
+        # Preserve the high-power Blaze profile and its one-replay measurement.
+        # Run 50195726191, job 154808000553, medians from five processes.
+        targets = {"untraced": 0.583, "traced": 0.358}
     results = {mode: (times, min(times), targets.get(mode), MARGIN[mode]) for mode, times in samples.items()}
     with capsys.disabled():
         print(
@@ -195,11 +201,13 @@ def test_mhc_performance(device, path, request, capsys):
 
 def post_norm_resource_floors(tokens, width, grid, engram):
     # Each worker processes a 32x256 block. Full row tiles read the FP32 projection weights
-    # independently. Count on-device DRAM traffic (including all padded coefficient and logit tiles).
+    # through multicast. Count on-device DRAM traffic (including all padded coefficient and logit tiles).
     rows, blocks = tokens // 32, (width + 255) // 256
     workers = min(rows * blocks, grid.x * grid.y)
     traffic = 2 * tokens * 4 * width * 4 + 2 * tokens * width * 2
-    weight_reads = rows * 4 * width * 32 * 4
+    # On the calibrated Galaxy the five vertically adjacent workers share each FP32
+    # weight page. A harvested topology with a discontinuity uses rows independent reads.
+    weight_reads = 4 * width * 32 * 4
     traffic += weight_reads + rows * (width * 2 + blocks * (2 if engram else 3) * 4096 + 4096)
     # Optimistic 1.35-GHz Blackhole floors. Matrix projection pads its 24 outputs to 32,
     # HiFi4 issues 1,024 FLOPs/core/cycle. A 32-lane SFPU needs at least 5 terms per
@@ -238,5 +246,59 @@ def test_mhc_post_norm_performance(device, post_norm_case):
         f"full-overlap limit {limit}, utilization { {k: round(v/measured, 3) for k,v in bounds.items()} }"
     )
     # BH Galaxy Rev B at 1.35 GHz, median of ten launches after warmup.
-    target_ns = 141_607 if engram else 152_080
+    target_ns = 130_424 if engram else 132_031
+    assert 0.90 * target_ns <= measured <= 1.10 * target_ns, (measured, target_ns)
+
+
+@pytest.fixture
+def sinkhorn_case(fused_native):
+    native, wrap, _ = fused_native
+    states, normalized, mixes = native()
+    free([states, normalized])
+    yield lambda: wrap.split_sinkhorn(mixes), wrap.iters
+    free(mixes)
+
+
+def test_sinkhorn_is_deterministic(device, sinkhorn_case):
+    step, _ = sinkhorn_case
+    for out in step():
+        ttnn.copy(out, ttnn.empty_like(out))
+    failure = check_determinism(device, step, lambda: TracedStep(device, step))
+    assert failure is None, failure
+
+
+@pytest.mark.requires_host_iommu
+@skip_with_watcher("Watcher changes device timing")
+@skip_with_llk_assert("LLK asserts change device timing")
+def test_sinkhorn_performance(device, sinkhorn_case):
+    require_realtime_profiler("Flash four-stream Sinkhorn")
+    step, iters = sinkhorn_case
+
+    def run():
+        for _ in range(11):
+            step()
+
+    _, records = profile_realtime_program(device, run, collect_all=True)
+    samples = [
+        r["duration_ns"]
+        for r in sorted(records, key=lambda r: r["runtime_id"])
+        if any("compute/mhc_split_sinkhorn_compute.cpp" in src for src in r["kernel_sources"])
+    ]
+    assert len(samples) == 11, samples
+    measured = median(samples[1:])
+    # Interleaved 160-token caller: five workers, one tile row each. Each worker
+    # loads eight constant tiles and one input, and writes three padded FP32 tiles.
+    # Three selector matmuls and two normalization matmuls per iteration issue
+    # padded 32x32 tiles at HiFi4. Exclude packing, SFPU, local FIFO and dispatch.
+    tokens, tile = 160, 32
+    workers = tokens // tile
+    floors = {
+        "DRAM": workers * (8 + 1 + 3) * tile**2 * 4 / 512,
+        "matrix": 2 * tile**3 * (3 + 2 * iters) / (1024 * 1.35),
+    }
+    print(
+        f"sinkhorn {measured:.0f} ns, samples {samples[1:]}, floors ns {floors}, "
+        f"limit {max(floors, key=floors.get)}, utilization { {k: round(v/measured, 3) for k,v in floors.items()} }"
+    )
+    target_ns = 42_582
     assert 0.90 * target_ns <= measured <= 1.10 * target_ns, (measured, target_ns)

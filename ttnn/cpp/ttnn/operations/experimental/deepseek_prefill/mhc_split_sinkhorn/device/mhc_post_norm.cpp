@@ -126,8 +126,29 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     const bool engram = !in.comb;
     const uint32_t blocks = (cols + block_width - 1) / block_width;
     TT_FATAL(rows * blocks <= grid.x * grid.y, "mhc_post_norm needs one worker per 32 x 256 block");
-    const auto cores = num_cores_to_corerangeset(rows * blocks, grid, true);
-    const auto workers = corerange_to_cores(cores, std::nullopt, true);
+    // For Flash, each width block owns one vertical segment. The five
+    // token workers can multicast their disjoint slices of the same weights.
+    auto column_core = [rows](uint32_t row, uint32_t block) {
+        return CoreCoord{block % 10, (block / 10) * rows + row};
+    };
+    bool share = rows == 5 && cols == 160 && grid.x >= 10 && grid.y >= 10;
+    for (uint32_t b = 0; share && b < blocks; ++b) {
+        const auto first = device->worker_core_from_logical_core(column_core(0, b));
+        for (uint32_t row = 1; row < rows; ++row) {
+            const auto core = device->worker_core_from_logical_core(column_core(row, b));
+            share &= core.x == first.x && core.y == first.y + row;
+        }
+    }
+    const auto cores =
+        share ? CoreRangeSet({CoreRange({0, 0}, {9, 9})}) : num_cores_to_corerangeset(rows * blocks, grid, true);
+    auto workers = corerange_to_cores(cores, std::nullopt, true);
+    if (share) {
+        for (uint32_t row = 0; row < rows; ++row) {
+            for (uint32_t b = 0; b < blocks; ++b) {
+                workers[row * blocks + b] = column_core(row, b);
+            }
+        }
+    }
     ProgramDescriptor desc;
     auto cb = [&](uint8_t id, uint32_t count, tt::DataFormat format = tt::DataFormat::Float32) {
         const auto page = tt::tile_size(format);
@@ -167,6 +188,11 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
         kd->compile_time_args = {cols, blocks};
     }
     reader.named_compile_time_args = compute.named_compile_time_args = {{"engram", engram}};
+    reader.named_compile_time_args.emplace_back("weight_rows", share ? rows : 1);
+    if (share) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = weights_ready, .core_type = tt::CoreType::WORKER, .core_ranges = cores, .initial_value = 0});
+    }
     reader.kernel_source = dir + "dataflow/reader_mhc_post_norm.cpp";
     reader.config = ReaderConfigDescriptor{};
     writer.kernel_source = dir + "dataflow/writer_mhc_post_norm.cpp";
@@ -208,6 +234,10 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
             inputs.push_back(count);
             if (in.comb) {
                 inputs.push_back(in.comb->mesh_tensor());
+            }
+            if (share) {
+                const auto first = device->worker_core_from_logical_core(column_core(0, b));
+                inputs.push_back((first.x << 16) | first.y);
             }
             reader.emplace_runtime_args(core, inputs);
             KernelDescriptor::RTArgList args;
