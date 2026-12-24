@@ -19,7 +19,7 @@ class TtMLP:
         device,
         parameters,
         inplace=None,
-        activation_layer="relu",
+        activation_layer="gelu",
         norm_layer=None,
         memory_config=ttnn.L1_MEMORY_CONFIG,
     ):
