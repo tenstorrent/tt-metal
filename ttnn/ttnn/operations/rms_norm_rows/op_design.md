@@ -193,3 +193,4 @@ Helpers considered and rejected for the exchange: `ttnn.Mcast` / `McastArgs` (ke
 Per-stage (p50 / max ns): RD-x 16,210 / 30,039; RD-gamma 6,089 / 10,200 (serial after x); WR-exchange 863 / 2,810; CO-rstd 1,276; CO-normalize ~3,200; writes end at 43,000.
 
 Perf 1: 36,104 ns (split output stream). Remaining: x read tail (RD-x max ~26 us) then ~9 us of normalize + writes.
+Perf 2: no graduation (split input reads +12%, chunked tail +1.3%); final 35,798 ns.

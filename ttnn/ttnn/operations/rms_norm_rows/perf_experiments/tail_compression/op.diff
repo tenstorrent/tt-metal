@@ -1,0 +1,241 @@
+diff -ru ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_reader.cpp ttnn/ttnn/operations/rms_norm_rows/perf_experiments/tail_compression/variant/kernels/rms_norm_rows_reader.cpp
+--- ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_reader.cpp	2026-12-24 07:36:35.236205127 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/tail_compression/variant/kernels/rms_norm_rows_reader.cpp	2026-12-24 07:40:51.676237532 +0000
+@@ -69,23 +69,39 @@
+         load_gamma_row0(cb_gamma, gamma_acc, col_start, block_cols, gamma_face_bytes, gamma_face_row_bytes);
+     }
+
+-    // load_block: x, one tile-row (block_cols tiles) per barrier.
++    // load_block (tail_compression): x rows, each issued in full up front but split into sub-row chunks of xchunk
++    // tiles, each chunk tagged with its own NoC transaction id; chunk q is pushed as soon as its trid drains, so
++    // compute's square pass (Cumulative wait) runs under the remaining reads instead of after the whole row.
++    // xchunk == block_cols reproduces the one-barrier-per-row baseline. Raw trid barriers: no kernel_lib helper
++    // exposes per-transaction-id read completion.
++    const uint32_t xchunk = get_arg_val<uint32_t>(10);
+     {
+         MaybeDeviceZoneScope("RD-x");
+         for (uint32_t r = 0; r < block_rows; ++r) {
+             cb_reserve_back(cb_x, block_cols);
+             const uint32_t l1_row = get_write_ptr(cb_x);
+             const uint32_t row_tile0 = (row_start + r) * tensor_col_tiles + col_start;
+-            uint32_t c = stagger;
+-            for (uint32_t i = 0; i < block_cols; ++i) {
++            uint32_t trid = 1;
++            for (uint32_t cs = 0; cs < block_cols; cs += xchunk, ++trid) {
++                const uint32_t len = (block_cols - cs < xchunk) ? block_cols - cs : xchunk;
++                const uint32_t st = stagger % len;
++                noc_async_read_set_trid(trid);
++                for (uint32_t i = 0; i < len; ++i) {
++                    const uint32_t c = cs + ((st + i) % len);
+ #ifndef ABL_READS  // TEMP-ABLATION
+-                noc_async_read(x_acc.get_noc_addr(row_tile0 + c), l1_row + c * x_tile_bytes, x_tile_bytes);
++                    noc_async_read(x_acc.get_noc_addr(row_tile0 + c), l1_row + c * x_tile_bytes, x_tile_bytes);
+ #endif
+-                c = (c + 1 == block_cols) ? 0 : c + 1;
++                }
++            }
++            noc_async_read_set_trid(0);
++            trid = 1;
++            for (uint32_t cs = 0; cs < block_cols; cs += xchunk, ++trid) {
++                const uint32_t len = (block_cols - cs < xchunk) ? block_cols - cs : xchunk;
++                noc_async_read_barrier_with_trid(trid);
++                cb_push_back(cb_x, len);
+             }
+-            noc_async_read_barrier();
+-            cb_push_back(cb_x, block_cols);
+         }
++        noc_async_read_barrier();
+     }
+
+     // load_gamma after x (the reads it would otherwise queue behind finish first).
+@@ -104,8 +120,11 @@
+         cb_push_back(cb_gather, block_rows * num_col_blocks);
+     }
+
+-    // store (split_output_writes): this kernel is idle after combine; it stores the tail block_cols - wr_tiles
+-    // tiles (staggered order) of every output row on NoC0, in lockstep with the writer via local semaphores.
++    // store (split_output_writes, tail_compression chunks): this kernel is idle after combine; it stores the tail
++    // len - wr_c tiles (chunk-local staggered order) of every output chunk on NoC0, in lockstep with the writer via
++    // local semaphores (ready = chunks published, done = chunks this kernel has flushed). Tile t = r*block_cols + col
++    // sits at ring slot t % cap; this kernel never moves cb_out's pointers, so its read pointer is the ring base.
++    const uint32_t chunk = get_arg_val<uint32_t>(9);
+     if (wr_tiles < block_cols) {
+         MaybeDeviceZoneScope("RD-out");
+         const uint32_t out_tile_bytes = get_tile_size(cb_out);
+@@ -114,23 +133,28 @@
+             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready_id));
+         volatile tt_l1_ptr uint32_t* sem_done =
+             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
+-        // cb_out holds out_depth_rows rows and the writer pops one row at a time, so row r sits at ring slot
+-        // r % out_depth_rows; this kernel never moves cb_out's pointers, so its read pointer is the ring base.
+-        const uint32_t out_base = get_read_ptr(cb_out);
+-        const uint32_t c0 = (stagger + wr_tiles) % block_cols;
++        const uint32_t ring = get_read_ptr(cb_out);
++        const uint32_t cap = out_depth_rows * block_cols;
++        uint32_t k = 0;
+         for (uint32_t r = 0; r < block_rows; ++r) {
+-            noc_semaphore_wait_min(sem_ready, r + 1);
+-            const uint32_t l1_row = out_base + (r % out_depth_rows) * block_cols * out_tile_bytes;
+             const uint32_t row_tile0 = (row_start + r) * tensor_col_tiles + col_start;
+-            uint32_t c = c0;
+-            for (uint32_t i = wr_tiles; i < block_cols; ++i) {
++            for (uint32_t cs = 0; cs < block_cols; cs += chunk) {
++                const uint32_t len = (block_cols - cs < chunk) ? block_cols - cs : chunk;
++                const uint32_t wr_c = (wr_tiles * len + block_cols / 2) / block_cols;
++                const uint32_t st = stagger % len;
++                noc_semaphore_wait_min(sem_ready, k + 1);
++                for (uint32_t i = wr_c; i < len; ++i) {
++                    const uint32_t col = cs + ((st + i) % len);
++                    const uint32_t slot = (r * block_cols + col) % cap;
+ #ifndef ABL_WRITES  // TEMP-ABLATION
+-                noc_async_write(l1_row + c * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + c), out_tile_bytes);
++                    noc_async_write(
++                        ring + slot * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + col), out_tile_bytes);
+ #endif
+-                c = (c + 1 == block_cols) ? 0 : c + 1;
++                }
++                noc_async_writes_flushed();
++                ++k;
++                noc_semaphore_set(sem_done, k);
+             }
+-            noc_async_writes_flushed();
+-            noc_semaphore_set(sem_done, r + 1);
+         }
+         noc_async_write_barrier();
+     }
+diff -ru ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_writer.cpp ttnn/ttnn/operations/rms_norm_rows/perf_experiments/tail_compression/variant/kernels/rms_norm_rows_writer.cpp
+--- ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_writer.cpp	2026-12-24 07:36:35.236688964 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/tail_compression/variant/kernels/rms_norm_rows_writer.cpp	2026-12-24 07:38:35.200680408 +0000
+@@ -141,38 +141,64 @@
+         cb_pop_front(cb_sq_partial, block_rows);
+     }
+
+-    // store: one tile-row per flush, bank-staggered start column. split_output_writes: this kernel (NoC1) writes
+-    // the first wr_tiles tiles of the staggered order, the reader (NoC0) the rest; cb_out keeps one consumer
+-    // (this kernel), which pops only after the reader reports its half flushed.
++    // store (tail_compression): the output is stored in sub-row chunks of `chunk` tiles so the DRAM writes of chunk k
++    // overlap compute's normalize of chunk k+1 (compute pushes cb_out per tile). Per chunk: this kernel (NoC1) stores
++    // the first wr_c tiles (chunk-local staggered order), the reader (NoC0) the rest. cb_out keeps one consumer (this
++    // kernel); it pops lazily -- only when the next chunk would not fit the ring, and at the end -- after its own
++    // writes are flushed and the reader reports every published chunk flushed. Tile t = r*block_cols + col of the
++    // block sits at ring slot t % cap (compute pushes per tile, so a chunk may straddle the ring wrap).
+     const uint32_t wr_tiles = get_arg_val<uint32_t>(col_peer_coords_base + 2 * num_row_groups);
++    const uint32_t chunk = get_arg_val<uint32_t>(col_peer_coords_base + 2 * num_row_groups + 1);
++    const uint32_t depth_rows = get_arg_val<uint32_t>(col_peer_coords_base + 2 * num_row_groups + 2);
++    const uint32_t cap = depth_rows * block_cols;
+     const bool split = wr_tiles < block_cols;
+     volatile tt_l1_ptr uint32_t* sem_ready =
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready_id));
+     volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
++    const uint32_t ring = get_read_ptr(cb_out);
++    uint32_t k = 0;        // chunks published
++    uint32_t pending = 0;  // tiles waited on but not popped
+     for (uint32_t r = 0; r < block_rows; ++r) {
+-        {
+-            MaybeDeviceZoneScope("WR-out-wait");
+-            cb_wait_front(cb_out, block_cols);
+-        }
+-        MaybeDeviceZoneScope("WR-out");
+-        const uint32_t l1_row = get_read_ptr(cb_out);
+-        if (split) {
+-            noc_semaphore_set(sem_ready, r + 1);
+-        }
+         const uint32_t row_tile0 = (row_start + r) * tensor_col_tiles + col_start;
+-        uint32_t c = stagger;
+-        for (uint32_t i = 0; i < wr_tiles; ++i) {
++        for (uint32_t cs = 0; cs < block_cols; cs += chunk) {
++            const uint32_t len = (block_cols - cs < chunk) ? block_cols - cs : chunk;
++            if (pending + len > cap) {
++                MaybeDeviceZoneScope("WR-out-drain");
++                noc_async_writes_flushed();
++                if (split) {
++                    noc_semaphore_wait_min(sem_done, k);
++                }
++                cb_pop_front(cb_out, pending);
++                pending = 0;
++            }
++            {
++                MaybeDeviceZoneScope("WR-out-wait");
++                cb_wait_front(cb_out, pending + len);
++            }
++            MaybeDeviceZoneScope("WR-out");
++            if (split) {
++                noc_semaphore_set(sem_ready, k + 1);
++            }
++            const uint32_t wr_c = (wr_tiles * len + block_cols / 2) / block_cols;
++            const uint32_t st = stagger % len;
++            for (uint32_t i = 0; i < wr_c; ++i) {
++                const uint32_t col = cs + ((st + i) % len);
++                const uint32_t slot = (r * block_cols + col) % cap;
+ #ifndef ABL_WRITES  // TEMP-ABLATION
+-            noc_async_write(l1_row + c * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + c), out_tile_bytes);
++                noc_async_write(ring + slot * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + col), out_tile_bytes);
+ #endif
+-            c = (c + 1 == block_cols) ? 0 : c + 1;
++            }
++            pending += len;
++            ++k;
+         }
++    }
++    {
++        MaybeDeviceZoneScope("WR-out-peer-wait");
+         noc_async_writes_flushed();
+         if (split) {
+-            MaybeDeviceZoneScope("WR-out-peer-wait");
+-            noc_semaphore_wait_min(sem_done, r + 1);
++            noc_semaphore_wait_min(sem_done, k);
+         }
+-        cb_pop_front(cb_out, block_cols);
++        cb_pop_front(cb_out, pending);
+     }
+     noc_async_write_barrier();
+     noc_async_atomic_barrier();
+--- ttnn/ttnn/operations/rms_norm_rows/rms_norm_rows_program_descriptor.py	2026-12-24 07:36:35.237205131 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/tail_compression/variant/rms_norm_rows_program_descriptor.py	2026-12-24 07:40:51.677237536 +0000
+@@ -15,6 +15,8 @@
+ from dataclasses import dataclass
+ from pathlib import Path
+
++import os
++
+ import ttnn
+
+ KERNEL_DIR = Path(__file__).parent / "kernels"
+@@ -42,6 +44,11 @@
+ # NoC0's the mirror way, so the writer's share falls with x and y. Least-squares fit of a measured per-core table on
+ # Blackhole 12x10 (perf 1, perf_experiments/split_output_writes): frac = clamp(a + bx * x + by * y, 0, 1).
+ WRITE_SPLIT_COEFFS = (1.045, -0.0446, -0.0116)
++# tail_compression: output stored in sub-row chunks of OUT_CHUNK_TILES tiles (0 = one full row per chunk), so the
++# DRAM writes of chunk k overlap the normalize of chunk k+1.
++OUT_CHUNK_TILES = int(os.environ.get("RMS_CHUNK", "10"))
++# tail_compression: x reads pushed to compute in sub-row chunks of X_CHUNK_TILES (one NoC trid each; 0 = full row).
++X_CHUNK_TILES = int(os.environ.get("RMS_XCHUNK", "10"))
+ BANK_STAGGER = 1  # rotate each core's start column within a row so cores don't hit the same DRAM bank
+ # NoC per data-movement kernel (reader on NCRISC, writer on BRISC).
+ READER_NOC = ttnn.NOC.NOC_0
+@@ -207,6 +214,8 @@
+         a, bx, by = WRITE_SPLIT_COEFFS
+         frac = min(1.0, max(0.0, a + bx * core.x + by * core.y))
+         wr_tiles = int(round(frac * cols))  # output tiles per row the writer stores; the reader stores the rest
++        chunk = cols if OUT_CHUNK_TILES <= 0 else min(OUT_CHUNK_TILES, cols)
++        xchunk = cols if X_CHUNK_TILES <= 0 else max(min(X_CHUNK_TILES, cols), -(-cols // 15))  # <= 15 trids/row
+         reader_rt[core.x][core.y] = [
+             input_tensor.buffer_address(),
+             row_start,
+@@ -217,6 +226,8 @@
+             gamma.buffer_address(),
+             output_tensor.buffer_address(),
+             wr_tiles,
++            chunk,
++            xchunk,
+         ]
+         peers = []
+         for p in range(n):
+@@ -241,7 +252,7 @@
+             ]
+             + peers
+             + col_peers
+-            + [wr_tiles]
++            + [wr_tiles, chunk, OUT_DEPTH_ROWS]
+         )
+         compute_rt[core.x][core.y] = [rows, cols]

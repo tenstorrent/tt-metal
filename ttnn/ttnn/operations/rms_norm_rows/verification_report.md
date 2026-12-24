@@ -35,3 +35,15 @@
 ## After Refinements 1–2 (generated/solo_golden/rms_norm_rows/final)
 
 supported_pass 9, supported_fail 0, xfail_expected 0, drift 0. Perf case 42.4 us median (Phase 0 43.2 us); 1280x5632 75.0 us (83.5 us).
+
+## Final (after Perf 1–2; generated/solo_golden/rms_norm_rows/final)
+
+| Category | Count |
+|----------|-------|
+| supported_pass | 9 |
+| supported_fail | 0 |
+| xfail_expected | 0 |
+| xpass_drift / xfail_wrong_mode | 0 / 0 |
+
+Device kernel ns from the final golden run: 640x5632 35,256 (loose perf case 36,476); 32x5632 12,393; 64x5632 13,312; 1280x5632 71,565; 640x1408 11,773; 640x7168 45,719; 96x2048 9,461; 32x64 3,513.
+Perf target 640x5632: 35,798 ns median (ttnn.rms_norm 90,700 → 2.53x; DRAM SOL ≈ 28,200 → gap 1.27x).

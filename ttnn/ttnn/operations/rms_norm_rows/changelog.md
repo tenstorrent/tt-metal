@@ -69,3 +69,16 @@ Ranked: overlap loss, then writes headroom, then exchange. Writes-alone per-core
 | overlap loss | full − writes alone = 11,523 | | | |
 
 Per-stage (full run): RD-x p50 12.9 / max 24.9 us (read tail; early cores' NoC0 output writes compete with late cores' reads); WR-exchange max 11.2 us; per-core tail after the reads ≈ 10 us (exchange + rstd 1.3 + normalize 2.2 + row writes). Ranked: read tail / overlap loss, then the per-core tail, then writes.
+
+**Portfolio** (2 ideas, one perf-part-optimizer each):
+
+| Idea | Verdict | Focus ns (baseline → variant, same session) | Guards | Domain / mechanism |
+|------|---------|---------------------------------------------|--------|--------------------|
+| split_input_reads: writer reads a per-core share of x on NoC1 into cb_x slots, reader keeps the CB credit | REGRESSION | 35,896 → 40,316 (fitted map, +12%); 50/50 41,460; 25% 36,614 (flat) | 50/50: +8.6% / +13% / +16.6%; 25%: −4.7% / +4.3% / +7.6% | reads-alone −13% (19,541, within 9% of the read SOL), but every core then finishes reading together and all 120 output streams start at once; the read-tail imbalance was what overlapped early writes with late reads |
+| tail_compression: sub-row output chunks (10 tiles) + trid-chunked x reads so square runs under the reads | NULL (+1.3..+2.6%) | 35,393 → 36,313 (chunked writes); 35,850 (+trid reads) | variant only (baseline guard sweep lost to a lock timeout) | per-core tail after the reads 9.4 → 7.5 us, but the slowest reads end ~1.5 us later: the same DRAM work moves around at ~410 GB/s |
+
+**Graduated**: nothing; op unchanged this round. Final measurement of the op: 36,227 / 35,798 / 35,367 ns (median 35,798) on 640x5632.
+
+**Stop reason**: both remaining levers on the critical path are null at the DRAM: the op moves 14.4 MB in ~35.8 us (≈ 400 GB/s, 1.27x the 28.2 us DRAM SOL); reads alone run within 1.10x of their part SOL and writes within 1.24x, and every idea that reshapes when reads and writes happen (multi-round, split reads, chunked tail) has measured flat or worse. Next candidates not tried: a DRAM-idle start (the shared gamma fetch and first-batch latency, ~3.5 us before x data reaches compute) and fitting the write split jointly with the read imbalance.
+
+### Helper bypasses — none

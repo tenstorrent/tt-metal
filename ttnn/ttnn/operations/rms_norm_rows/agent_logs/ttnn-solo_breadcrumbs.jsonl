@@ -5,3 +5,6 @@
 {"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: split output writes","ts":"2026-12-24T07:28:58+00:00"}
 {"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: multi-round overlap","ts":"2026-12-24T07:28:58+00:00"}
 {"event":"perf_measurement","round":1,"results":{"exchange_on_reader":"NULL 41989->41458","split_output_writes":"WIN 41887->35834 (b3 formula)","multi_round":"NULL/REGRESSION 41916->41777, guards +3..+9%"},"ts":"2026-12-24T07:28:58+00:00"}
+{"event":"perf_measurement","round":2,"reference_ns":36035,"breakdown":{"reads_alone":22399,"writes_alone":24458,"floor":6926,"no_compute":35906,"no_reads":27719,"no_writes":26904},"ranked":["read_tail/overlap~11.5us","per_core_tail~10us","writes~3.4us"],"ts":"2026-12-24T07:36:35+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: tail compression","ts":"2026-12-24T08:46:43+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: split input reads","ts":"2026-12-24T08:46:44+00:00"}
