@@ -205,7 +205,8 @@ class TestResetLoop(unittest.TestCase):
             ):
                 self.calls.clear()
                 (check,) = self._loop(("-glx_reset",)).checks
-            smi = ["sudo", "-n", "tt-smi", "-glx_reset"] if name in ("ALL", "tt-smi") else ["tt-smi", "-glx_reset"]
+            smi = {"ALL": ["sudo", "-n", "env", "PYTHONUNBUFFERED=1"], "tt-smi": ["sudo", "-n"]}.get(name, [])
+            smi += ["tt-smi", "-glx_reset"]
             self.assertEqual((check.status, self.calls), (PASS, [smi]) if ok else (SKIP, []))
             self.assertEqual(check.details == no, not ok)
 
@@ -245,10 +246,15 @@ class TestResetLoop(unittest.TestCase):
         self._real_reset(f"echo resetting; cp {self.aux}/logs/*.log {self.aux}/seen\n")
         self.assertIn("resetting", (self.aux / "seen").read_text())
 
-    def test_a_log_that_cannot_be_opened_does_not_stop_the_reset(self):
-        (self.aux / "logs").write_text("a file, not a dir")
-        phase = self._loop(("-glx_reset",), logs_dir=self.aux / "logs")
-        self.assertEqual(([c.status for c in phase.checks], len(self.calls)), ([PASS], 1))
+    def test_a_log_that_cannot_be_written_does_not_stop_the_reset(self):
+        (self.aux / "file").write_text("a file, not a dir")
+        (self.aux / "full").mkdir()
+        (self.aux / "full" / "reset_1_glx_reset.log").symlink_to("/dev/full")
+        for logs in ("file", "full"):
+            with self.subTest(logs):
+                self.calls.clear()
+                phase = self._loop(("-glx_reset",), logs_dir=self.aux / logs)
+                self.assertEqual(([c.status for c in phase.checks], len(self.calls)), ([PASS], 1))
 
     def _lose_then_return(self):
         """A reset hook for fake_run: the first reset drops tray 3, the next brings it back."""

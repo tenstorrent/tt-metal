@@ -9,6 +9,7 @@ import os
 import shlex
 import subprocess
 import time
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Sequence
@@ -20,7 +21,7 @@ from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_ph
 from .hooks import call_hook, capture
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase
 from .snapshot import resolve_tt_smi, take_snapshot
-from .sudo import root_cmd, sudo_allows_ipmi_reset_step
+from .sudo import root_cmd, sudo_allows, sudo_allows_ipmi_reset_step
 from .snapshot_checks import PCIE_ENUM_COUNT, pcie_enum_check, validate_snapshot
 
 # The tt-smi flags a tier's reset plan may name. Only the Galaxy reset: `tt-smi -r`
@@ -123,30 +124,33 @@ def reset_gate(cmd: str | None, tt_smi: str, flag: str) -> str:
 
 def _run_reset(cmd: list[str], log_path: Path | None, dry_run: bool) -> subprocess.CompletedProcess:
     """Run one reset, its stdout and stderr written to *log_path* as they come: a reset that hangs or is cut leaves what
-    it printed. A log that cannot be opened is reported and the reset runs without it."""
-    # Unbuffered, or a killed tt-smi takes its last lines with it. A hung reset raises: the stage's crash, a FAIL.
+    it printed. A log that cannot be written is reported and costs nothing else."""
+    # Unbuffered, or a killed tt-smi takes its last lines with it. sudo drops the variable, so it is set behind sudo where
+    # the rules allow env; under a rule for tt-smi alone the last lines can still be lost.
+    unbuffered = ["env", "PYTHONUNBUFFERED=1"]
+    if cmd[0] == "sudo" and sudo_allows([*unbuffered, *cmd[2:]]):
+        cmd = ["sudo", "-n", *unbuffered, *cmd[2:]]
+    # A hung reset raises: the stage's crash, a FAIL.
     kw = {"text": True, "timeout": RESET_TIMEOUT_S, "env": {**os.environ, "PYTHONUNBUFFERED": "1"}}
     if log_path is None or dry_run:
         return run(cmd, dry_run=dry_run, capture_output=True, **kw)
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        f = log_path.open("w+", errors="replace")
+        log_path.write_text(f"$ {shlex.join(cmd)}\n")
+        f = log_path.open("a+", errors="replace")
     except OSError as e:
         log(f"  could not write {log_path}: {e!r}")
         return run(cmd, capture_output=True, **kw)
     with f:
-        f.write(f"$ {shlex.join(cmd)}\n")
-        f.flush()
-        start, t0 = f.tell(), time.time()
-        rc = "none (cut or timed out)"
+        start, t0, rc = f.seek(0, os.SEEK_END), time.time(), "none (cut or timed out)"
         try:
             cp = run(cmd, stdout=f, stderr=subprocess.STDOUT, **kw)
             rc = cp.returncode
             f.seek(start)
             cp.stdout = f.read()
         finally:
-            f.seek(0, os.SEEK_END)
-            f.write(f"\nrc={rc}  duration={time.time() - t0:.1f}s\n")
+            with suppress(OSError):
+                os.write(f.fileno(), f"\nrc={rc}  duration={time.time() - t0:.1f}s\n".encode())
     log(f"  log:  {log_path}")
     return cp
 

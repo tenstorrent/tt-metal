@@ -478,7 +478,7 @@ def _link_state_checks(
     paused = [where(now[k]) for k in dead if k not in was_dead]
     beating = sum(1 for l in now.values() if l.heartbeat is not None)
     still = [f"{len(stopped)} eth core(s) stopped, heartbeat not moving: {_listing(stopped)}"] if stopped else []
-    still += [f"{len(paused)} eth core(s) with a heartbeat not moving in one read only: {_listing(paused)}"] if paused else []
+    still += [f"{len(paused)} eth core(s) not moving in one read only: {_listing(paused)}"] if paused else []
     heartbeat = Check(
         name=f"{ETH_STATUS}heartbeat",
         status=FAIL if stopped else WARN if paused else PASS if beating else SKIP,
