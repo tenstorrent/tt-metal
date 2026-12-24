@@ -25,6 +25,7 @@ pub mod add1;
 pub mod cast_fp32_to_fp16a;
 pub mod clamp;
 pub mod comp;
+pub mod exp;
 pub mod exp2;
 pub mod expm1;
 pub mod expm1_cw;

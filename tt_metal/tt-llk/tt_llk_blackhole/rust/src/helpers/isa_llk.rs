@@ -681,3 +681,15 @@ pub const STOCH_FP32_TO_SMAG16: u32 = 7;
 /// SFPPUSHC and SFPPOPC: a plain push of the lane flags and enables, and a plain pop.
 pub const SFPPUSHC_PUSH: u32 = 0;
 pub const SFPPOPC_POP: u32 = 0;
+
+/// SFP_STOCH_RND: the conversions of FP32 to an integer of 16 bits, unsigned (the magnitude, at most 65535) or
+/// sign-magnitude (at most 32767 either way); isa.rs names the two to a narrower float. `STOCH_IMM8` is sfpi's
+/// SFPSTOCHRND_MOD1_IMM8: a conversion that shifts bits out of an integer takes their count from the immediate, not
+/// from LReg `b`. The conversions from FP32 shift none out.
+pub const STOCH_FP32_TO_UINT16: u32 = 6;
+pub const STOCH_IMM8: u32 = 8;
+
+/// SFPCONFIG's destination for a load macro's instruction template (plus the template's index, 0 to 3), which takes
+/// LReg 0 as the instruction's word: the way to program a template with an instruction whose own destination LReg
+/// must stay as it is, where `MACRO_TEMPLATE0` as the destination would replace it.
+pub const SFPCONFIG_DEST_MACRO_INST0: u32 = 0;
