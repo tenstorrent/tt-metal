@@ -16,8 +16,8 @@
   chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
   embeds with DeepSeek's ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144
   (``glm53_flash/multimodal``). With ``mtp_media_rows`` they replace MTP's too, in its union's trunk and lookahead
-  rows: on a single rank, or on a pipeline's last rank, which reads them itself and keeps the token embeddings where
-  they cannot be served.
+  rows: on a single rank, or on a pipeline's last rank, which reads them itself while its layers run and keeps the
+  token embeddings where they cannot be served.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from __future__ import annotations
 import functools
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 import numpy as np
@@ -176,6 +177,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
         self._media_buffers: Optional[MediaSpliceBuffers] = None
         self._media_rows = 0  # rows per chip the splice's buffers were built for
         self._mtp_media_buffers: Optional[MediaSpliceBuffers] = None
+        self._mtp_fetcher: Optional[ThreadPoolExecutor] = None  # a non-first rank's store reads
+        self._mtp_fetch = None  # (chunk, Future of _fetch_mtp_rows) for this forward's run_mtp
 
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
@@ -375,7 +378,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
         """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
         embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. With
         ``input_is_embedded`` (MTP's union trunk) it splices that embedding, which the splice never writes, and with
-        ``mtp_media_rows`` the union too. On a non-first rank (``mtp_media_rows``) it splices the union only."""
+        ``mtp_media_rows`` the union too. On a non-first rank (``mtp_media_rows``) it starts reading the rows for the
+        union, which run_mtp splices once the layers are dispatched."""
         media_refs, self.media_refs_hook = self.media_refs_hook, None
         if media_refs:
             self._check_media()
@@ -389,8 +393,25 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 token_ids = self._splice_media(token_ids, [chunk], media_refs, **mtp)
                 kwargs["input_is_embedded"] = True
             elif mtp:
-                self._splice_media(mtp["union"].trunk, [chunk], media_refs, **mtp)
-        return super().forward(token_ids, *args, **kwargs)
+                if self.media_embedding_reader is None:
+                    raise ValueError("media refs need a media_embedding_reader")
+                if self._mtp_fetcher is None:
+                    self._mtp_fetcher = ThreadPoolExecutor(1, thread_name_prefix="mtp-media")
+                decode = image_rows(media_format, self.embed.emb_dim)
+                self._mtp_fetch = (chunk, self._mtp_fetcher.submit(self._fetch_mtp_rows, chunk, media_refs, decode))
+        try:
+            return super().forward(token_ids, *args, **kwargs)
+        finally:
+            self._mtp_fetch = None
+
+    def run_mtp(self, h_normed, *args, union, provided_levels=0, **kwargs):
+        """``TtPrefillTransformer.run_mtp``, once the image rows its forward started reading are in ``union``."""
+        if self._mtp_fetch is not None:
+            (chunk, fetch), self._mtp_fetch = self._mtp_fetch, None
+            refs, rows_of = fetch.result()
+            if refs:
+                self._splice_media(union.trunk, [chunk], refs, rows_of, union=union, provided_levels=provided_levels)
+        return super().run_mtp(h_normed, *args, union=union, provided_levels=provided_levels, **kwargs)
 
     def _check_media(self) -> None:
         if not (self.is_first_rank or self.mtp_media_rows):
@@ -402,8 +423,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
     def _splice_media(self, hidden, chunks, media_refs, rows_of=None, union=None, provided_levels=0):
         """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
         positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``media_embedding_reader``, and a
-        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed), or
-        on a non-first rank, which splices MTP's input only, keeps them without failing (_fetch_mtp_rows).
+        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed).
         With MTP's ``union`` of the chunk (``hidden`` its trunk), the result becomes its trunk and its lookahead rows
         take the image rows too (mtp_lookahead_media_positions)."""
         rows = hidden.shape[2]
@@ -414,12 +434,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if self.media_embedding_reader is None:
                 raise ValueError("media refs need a media_embedding_reader")
             decode = image_rows(media_format, self.embed.emb_dim)
-            if self.is_first_rank:
-                media_refs, rows_of, failed = fetch_media(
-                    self.media_embedding_reader, media_refs, decode, self.chunk_failure_sink, self.media_failures
-                )
-            else:
-                media_refs, rows_of = self._fetch_mtp_rows(chunks[0], media_refs, decode)
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader, media_refs, decode, self.chunk_failure_sink, self.media_failures
+            )
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
             plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows // len(chunks), by_position=True)
@@ -442,8 +459,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def _fetch_mtp_rows(self, chunk: PrefillChunk, media_refs, decode) -> tuple:
         """fetch_media's refs and rows_of for MTP's input alone, which only drafts: when any row cannot be served, no
-        ref (the token embeddings stay), counted in media_failures and logged; the chunk does not fail. After the store is
-        unavailable, MTP skips it for MTP_STORE_RETRY_S."""
+        ref (the token embeddings stay), counted in media_failures and logged; the chunk does not fail. After the store
+        is unavailable, MTP skips it for MTP_STORE_RETRY_S."""
         if time.monotonic() < self._mtp_store_down_until:
             self.media_failures["mtp_skipped"] += 1
             return [], None
@@ -505,7 +522,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         ttnn.deallocate(ids)
 
     def release_media(self) -> None:
-        """Free the splices' device buffers. Idempotent."""
+        """Free the splices' device buffers and stop the store reads. Idempotent."""
+        fetcher, self._mtp_fetcher = self._mtp_fetcher, None
+        if fetcher is not None:
+            fetcher.shutdown()
         buffers = [b for b in (self._media_buffers, self._mtp_media_buffers) if b is not None]
         self._media_buffers = self._mtp_media_buffers = None
         for b in buffers:

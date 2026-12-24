@@ -144,8 +144,9 @@ records (except with `PREFILL_MTP_MEDIA_ROWS=1`, below), D2H acks and indices re
   starting at or past the chunk's end keeps its token embedding). In a pipeline, every D2D record then carries the
   forward's refs after its provided-levels words (`n_refs`, then K records, as on H2D); middle ranks pass them on, and
   the last rank, on one host, gets them as `mtp_media_refs=` and reads the rows itself (Mooncake in pull mode, or the
-  stub reader). When a row cannot be served, MTP keeps the token embeddings for that forward and nothing fails, since
-  MTP only drafts. D2H acks leave the refs out.
+  stub reader) on a background thread while its layers run, then splices them before MTP. When a row cannot be
+  served, MTP keeps the token embeddings for that forward and nothing fails, since MTP only drafts. D2H acks leave the
+  refs out.
   GLM-5.4 runs MTP at one chunk per forward (`PREFILL_FORWARD_TOKENS_BUDGET` = `PREFILL_CHUNK_SIZE`), and refuses
   media refs with its released checkpoint until its own vision tower is wired in.
 

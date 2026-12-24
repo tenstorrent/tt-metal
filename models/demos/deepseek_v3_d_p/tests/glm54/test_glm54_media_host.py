@@ -17,6 +17,7 @@ from unittest.mock import Mock
 import pytest
 
 from models.common.multimedia_store.reader import Missing, StoreUnavailable
+from models.demos.common.prefill.media.fetch import image_rows
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
@@ -314,15 +315,34 @@ def test_transformer_splices_the_mtp_union_only_with_mtp_media_rows(monkeypatch,
     assert spliced == [{"union": "union", "provided_levels": 1} if mtp_media_rows else {}]
 
 
-def test_a_later_rank_splices_only_the_mtp_union(monkeypatch):
-    layers, spliced = {}, []
-    monkeypatch.setattr(TtPrefillTransformer, "forward", lambda self, h, **kwargs: layers.update(h=h, **kwargs))
-    model = _transformer(is_first_rank=False, mtp_media_rows=True)
-    model._splice_media = lambda emb, chunks, refs, **mtp: spliced.append((emb, chunks, refs, mtp))
+def test_a_later_rank_splices_the_union_after_its_layers_with_the_rows_read_meanwhile(monkeypatch):
+    events, layers = [], {}
+
+    def forward(self, h, **kwargs):
+        layers.update(h=h, **kwargs)
+        events.append("layers")
+        self.run_mtp(h, union=kwargs["mtp_union"], provided_levels=kwargs["provided_levels"])
+
+    monkeypatch.setattr(TtPrefillTransformer, "forward", forward)
+    monkeypatch.setattr(TtPrefillTransformer, "run_mtp", lambda self, h, **kwargs: events.append("mtp"))
+    model = _transformer(
+        is_first_rank=False,
+        mtp_media_rows=True,
+        media_embedding_reader=object(),
+        embed=SimpleNamespace(emb_dim=8),
+        _mtp_fetcher=None,
+        _media_buffers=None,
+        _mtp_media_buffers=None,
+    )
+    model._fetch_mtp_rows = lambda chunk, refs, decode: (refs, "rows_of")
+    model._splice_media = lambda emb, chunks, refs, rows_of, **mtp: events.append((emb, chunks, refs, rows_of, mtp))
     union = SimpleNamespace(trunk="union trunk")
     model.forward("activation", actual_start=0, actual_end=32, mtp_union=union, provided_levels=1)
-    assert spliced == [("union trunk", [PrefillChunk(0, 0, 32)], (REF,), {"union": union, "provided_levels": 1})]
-    assert layers["h"] == "activation" and "input_is_embedded" not in layers
+    spliced = ("union trunk", [PrefillChunk(0, 0, 32)], (REF,), "rows_of", {"union": union, "provided_levels": 1})
+    assert events == ["layers", spliced, "mtp"]
+    assert layers["h"] == "activation" and "input_is_embedded" not in layers and model._mtp_fetch is None
+    model.release_media()
+    assert model._mtp_fetcher is None
 
 
 @pytest.mark.parametrize(
@@ -408,8 +428,10 @@ def test_a_later_rank_splices_the_served_rows_into_the_mtp_union(monkeypatch):
         _media_rows=32,
         _mtp_media_buffers=Mock(),
     )
+    chunk = PrefillChunk(0, 0, 32)
+    refs, rows_of = model._fetch_mtp_rows(chunk, [REF], image_rows(media_format, 8))
     trunk = SimpleNamespace(shape=(1, 1, 32, 8))
-    assert model._splice_media(trunk, [PrefillChunk(0, 0, 32)], [REF], union=union, provided_levels=1) == "spliced"
+    assert model._splice_media(trunk, [chunk], refs, rows_of, union=union, provided_levels=1) == "spliced"
     assert union.replace_part.call_args_list == [((0, "spliced"),), ((1, "spliced"),)]
     assert model._media_buffers.refill.call_args.args[0].is_img.sum() == REF.num_tokens
     assert not model.media_failures
@@ -423,18 +445,7 @@ def test_a_later_rank_splices_the_served_rows_into_the_mtp_union(monkeypatch):
     ],
 )
 def test_a_later_rank_keeps_the_token_embeddings_when_rows_cannot_be_served(fetch_batch, counted):
-    sink, union = Mock(), Mock()
-    model = _transformer(
-        is_first_rank=False,
-        embed=SimpleNamespace(emb_dim=8),
-        media_embedding_reader=SimpleNamespace(fetch_batch=fetch_batch),
-        chunk_failure_sink=sink,
-        media_failures=Counter(),
-        _media_buffers=None,
-    )
-    trunk = SimpleNamespace(shape=(1, 1, 32, 8))
+    model = _transformer(media_embedding_reader=SimpleNamespace(fetch_batch=fetch_batch), media_failures=Counter())
     for _ in range(2):  # an outage skips the store on the next chunk
-        assert model._splice_media(trunk, [PrefillChunk(0, 0, 32)], [REF], union=union) is trunk
-    union.replace_part.assert_not_called()
-    sink.chunk_failed.assert_not_called()
+        assert model._fetch_mtp_rows(PrefillChunk(0, 0, 32), [REF], image_rows(media_format, 8)) == ([], None)
     assert model.media_failures == counted
