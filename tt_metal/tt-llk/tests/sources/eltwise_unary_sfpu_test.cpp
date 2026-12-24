@@ -511,12 +511,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     else
     {
-        // The ports so far are the operations' float kernels, and the Rust unpack does not swap faces: integer data and
-        // a transpose of faces take the C++ test. The three threads see the same arguments, so they agree.
-        const bool integer_data = formats.math == ckernel::to_underlying(DataFormat::Int32) || formats.math == ckernel::to_underlying(DataFormat::UInt32) ||
-                                  formats.math == ckernel::to_underlying(DataFormat::UInt16) || formats.math == ckernel::to_underlying(DataFormat::Int8) ||
-                                  formats.math == ckernel::to_underlying(DataFormat::UInt8);
-        if (integer_data || params.UNPACK_TRANSPOSE_FACES)
+        // The Rust unpack does not swap faces: a transpose of faces takes the C++ test. The three threads see the same
+        // arguments, so they agree.
+        if (params.UNPACK_TRANSPOSE_FACES)
         {
             run_cpp_kernel(params);
             return;

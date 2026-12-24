@@ -91,3 +91,21 @@ pub fn set_prgm_uint16(prgm: u32, value: u32) {
     push(SfpLoadI { lreg: 0, format: ImmFormat::UInt16, imm: value & 0xffff });
     push(SfpConfig { imm: 0, dest: prgm, mode: CONFIG_FROM_LREG0 });
 }
+
+/// LReg `lreg` takes the integer `value` (two's complement, as 32 bits) in every lane, the way sfpi loads an integer
+/// constant into a general LReg: one SFPLOADI when the value is not zero and fits 16 bits, unsigned or sign-extended.
+/// The rest sfpi loads by the 32-bit pattern, as it does a float (`load_float`): zero is a copy of its constant LReg,
+/// a value whose low half is zero is one SFPLOADI of the high half (the BF16 form), and anything else is the low
+/// half and then the high half.
+///
+/// With `load_float`, this does not follow sfpi's one SFPLOADI for a pattern exact as FP16 (two here).
+#[inline(always)]
+pub fn load_int(lreg: u32, value: u32) {
+    if value != 0 && value <= 0xffff {
+        push(SfpLoadI { lreg, format: ImmFormat::UInt16, imm: value });
+    } else if value >= 0xffff_8000 {
+        push(SfpLoadI { lreg, format: ImmFormat::Int16, imm: value & 0xffff });
+    } else {
+        load_float(lreg, value);
+    }
+}
