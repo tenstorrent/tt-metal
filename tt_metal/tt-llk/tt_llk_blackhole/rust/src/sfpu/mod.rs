@@ -59,6 +59,7 @@ pub mod log1p;
 pub mod logical_not;
 pub mod mish;
 pub mod negative;
+pub mod prelu;
 pub mod quick_gelu;
 pub mod rand;
 pub mod rdiv;
@@ -87,6 +88,7 @@ pub mod trigonometry;
 pub mod unary_comp;
 pub mod unary_max_min;
 pub mod unary_shift;
+pub mod xielu;
 
 /// LReg `lreg` takes vector `index` past the row counter (sfpi's `dst_reg[index]`), converted from the format the
 /// thread is configured to read Dst in (`SfpFormat::SrcB`: FP32 when the SFPU is set to a 32-bit Dst, else FP16 or
