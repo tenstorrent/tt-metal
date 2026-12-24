@@ -388,17 +388,22 @@ for a complete DDP + LoRA example.
 
 `ttml.trainers.DcpCheckpointing` saves and resumes a run with
 [distributed checkpointing](DISTRIBUTED_CHECKPOINTING.md): the model, the optimizer state, the data position and every
-generator, on any mesh. The default saver (a pickle of the parameters only) is deprecated. `io.saver` and `io.loader`
-use a step directory under `checkpoint_dir`; `io.save(trainer, directory)` and `io.load(trainer, directory)` use a
-directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
+generator, on any mesh. `io.save(trainer, directory)` and `io.load(trainer, directory)` write and restore DCP state in
+a directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
 
 ```python
+import os
+import ttml.distributed_checkpointing as dcp
 from ttml.trainers import DcpCheckpointing
 
 io = DcpCheckpointing(header={"model": model_name}, trainable_only=True)  # LoRA: adapters only
-trainer = SFTTrainer(..., config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
-                     checkpoint_saver=io.saver, checkpoint_loader=io.loader)
-if (latest := io.latest("runs/a")) is not None:
+trainer = SFTTrainer(
+    ...,
+    config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
+    checkpoint_saver=lambda tr, _p: io.save(tr, os.path.join(tr.config.checkpoint_dir, dcp.step_dir_name(tr.step))),
+    checkpoint_loader=io.load,
+)
+if (latest := dcp.find_latest("runs/a")) is not None:
     trainer.load_checkpoint(latest)
 trainer.train()
 ```
