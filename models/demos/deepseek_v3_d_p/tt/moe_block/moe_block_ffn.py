@@ -64,7 +64,8 @@ _BLOCKS: dict = {}  # (id(mesh), chunk, forward_chunks, options) -> (mesh, MoEBl
 # model on the mesh finds them free.
 _BLOCK_USERS: dict = {}
 _TOKENS = itertools.count()
-_FACE_MAPS: dict = {}  # ((H, I, E, the plan's packing fields), experts a batch) -> gather_batches of flat_face_map
+# ((H, I, E, the plan's packing fields), experts a batch) -> (gather_batches of flat_face_map, flat_weight_shapes)
+_FACE_MAPS: dict = {}
 
 
 def release_blocks(mesh_device=None):
@@ -501,16 +502,16 @@ class TtMoEBlockFfn:
         # the last layer of an SC4 stage at 100 slots did not have)
         per = GATHER_EXPERTS
         t0 = time.time()
-        batches = _FACE_MAPS.get((key, per))
+        batches, shapes = _FACE_MAPS.get((key, per), (None, None))
         if batches is None:
             maps = flat_face_map(Hr, I, epc, lay)
             NT = (Hr // 32) * (I // 32)
-            batches = _FACE_MAPS[(key, per)] = gather_batches(maps, NT, epc, per)
+            batches, shapes = gather_batches(maps, NT, epc, per), fw.flat_weight_shapes(Hr, I, epc, lay)
+            _FACE_MAPS[(key, per)] = (batches, shapes)
             del maps
             logger.info(
                 f"MoE block gather: face maps in {time.time() - t0:.0f} s, {len(batches)} batches of {per} experts"
             )
-        shapes = fw.flat_weight_shapes(Hr, I, epc, lay)
         dst = {
             n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], self.routed_dtype, self.mesh)
             for n in ("w_gu", "w_d")
