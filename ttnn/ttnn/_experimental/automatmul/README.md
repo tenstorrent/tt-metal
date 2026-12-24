@@ -458,6 +458,20 @@ for w, Ms, kw in model_calls:                 # still warm up before a trace cap
   (planned again). A signature not in the file is planned as usual; an imported plan whose CB room the caller's L1
   no longer leaves is planned again (the room check above).
 
+**Known limitation of this version: first-call planning time on Galaxy hosts.** A call signature is planned once per
+process, then cached: repeat calls and trace replays do no planning (an untraced repeat call costs ~11-19 us of host
+time). On QB2 hosts the first call plans in at most ~50 ms (one die) and ~56 ms (4-die fused collectives). On a Galaxy
+host (EPYC 9354P, 8 x 4 mesh at 75 W, measured 2026-12-23) some first calls take longer:
+
+| first call of | host time |
+|---|---|
+| row-major activations (e.g. a 27B QKVG projection at M 128 / an M 256 call) | up to ~140 ms / ~115 ms |
+| fused all-gather + matmul at S 8192 on the 8 x 4 mesh | ~90-270 ms (the largest FF2 weight worst) |
+| other single calls (tiled, attention) | up to ~100 ms |
+
+Warm up before a trace capture (needed anyway: programs are built per process). Plan files (above) skip the single
+calls' planning; the fused collectives' plans are not in plan files yet. Tracked in DESIGN.md §4 PLAN2-1.
+
 **Memory footprint.**
 
 * L1: the argument-table store, 16 KB per worker core from the first `prepare_weight` / wrap on a device, growing to

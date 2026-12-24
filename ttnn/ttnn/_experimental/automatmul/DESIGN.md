@@ -18702,6 +18702,21 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   plan in over 100 ms on the laptop (max ~136 ms; the S 8192 flux_o / wan_o all-gathers), the same on the head; with the
   default threads (half the cores) they are 45-88 ms. Cause: plan_2d_multi runs one unbounded cost2d::plan per (args,
   ibw); a shared bound across the ibw walks is not exact as written (the choice over ibws keeps tie-band order). §2.115.
+- **PLAN2-1 (2026-12-23, known limitation of this version): first-call planning over 100 ms on a Galaxy host.**
+  Head 5e1caac76c1, Galaxy exabox 307016 / 307398 (a08u14 / a07u20, EPYC 9354P, 75 W, fresh process per rep, first-call
+  plan_ns): row-major rm_q27_qkvg_p128 139-141 ms, rm_m256 115 ms; INT B il_head_m32 99.9 ms (one cold rep; median 63);
+  INT A max 84 ms; attention max 79 ms. Fused all-gather price_ag at S 8192 on the 8 x 4 FABRIC_1D_RING mesh: l70_ff2
+  240-272 ms, q_attn_qkv 145-154, q_gdn_in 127-150, g3l8 109-129, q_gdn_out 91-102 (S <= 4096: <= 93). Not the nob
+  pass (2D_NOB=1 changes nothing) and not host load: the Galaxy host runs the planner 1.6-2x slower than a laptop
+  (std::map / std::function-heavy code), the 75 W contour needs ~6.3 clock-solve passes per BANDS estimate (QB2 4.2),
+  and price_ag runs six serial cost2d searches at S 8192 (~116 uneven splits each reach their chooses: the unclocked
+  chunk floors sit far below the 75 W prices). The user (2026-12-23) accepted it as a limitation of this version: plans
+  are cached per signature, so only a first call (warmup) pays it; documented in README "Plan files". Branch
+  tcheda/automatmul-plan2 (e2086d47576, exact: 0 pick / price changes, kjit 0) takes Galaxy row-major to 55.6 ms and
+  INT B to 43.6 ms and S 8192 l70_ff2 to 121-147 ms (307716), but slows S <= 4096 collectives in a long-lived process
+  (g3l8 S 4096 ~47 -> up to 102 ms; suspected speculative pool tasks starving the searches) and leaves attention at 79 ms
+  on device (15-17 ms offline: the op plans something else there). Next: fix that regression, find the device attention
+  path, a clocked split floor for price_ag (exact), and fused collectives in plan files. scratchpad plan2/HANDOFF.md.
 - **TINY18-1 (2026-12-21, §2.97 TINY18): Galaxy picks are priced at the 75 W contour on every Galaxy.** bh_110a_sc16
   now holds Galaxies above 75 W (a07u20: ~1.5x the 75 W times). There the price's clock is ~0.8 GHz against ~1.2 measured,
   so compute-heavy differences are over-valued: g_t16_m192_k2048_n8192_bf16 PK p3i2 -> p3i8 (TINY18's depth rule) 1.045
