@@ -36,8 +36,9 @@ bool supports_matmul_reduce_scatter(
 
 // The product of input and weight, summed over the devices of cluster_axis, with every device keeping its slice of
 // the product's rows M: reduce_scatter of the whole product along its rows, done while the matmul runs. input is
-// stored [1, 1, K, M] (transpose_a) or [1, 1, M, K], weight [1, 1, K, N] or, with transpose_b, [1, 1, N, K]. Dims
-// of input before its last two are batch entries of the product: every device keeps its slice of each one's rows.
+// stored [1, 1, K, M] (transpose_a) or [1, 1, M, K], weight [1, 1, K, N] or, with transpose_b, [1, 1, N, K]. Without
+// transpose_a, dims of input before its last two are batch entries of the product and every device keeps its slice of
+// each one's rows; with transpose_a, leading dims stack along K and the output has leading dims of 1.
 ttnn::Tensor matmul_reduce_scatter(
     const ttnn::Tensor& input,
     const ttnn::Tensor& weight,

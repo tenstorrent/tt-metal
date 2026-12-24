@@ -364,6 +364,14 @@ void py_module(nb::module_& m) {
             &ttml::ttnn_fixed::distributed::supports_all_gather_matmul,
             nb::arg("cluster_axis") = nb::none(),
             "Whether all_gather_matmul can run on cluster_axis (every device on the axis lives on this host).");
+        py_distributed.def(
+            "supports_matmul_reduce_scatter",
+            &ttml::ttnn_fixed::distributed::supports_matmul_reduce_scatter,
+            nb::arg("M"),
+            nb::arg("N"),
+            nb::arg("cluster_axis") = nb::none(),
+            nb::arg("rows_are_sharded") = false,
+            "Whether minimal_matmul_row_reduce_scatter_async can run on cluster_axis for product [M, N].");
 
         py_distributed.def(
             "placements_per_axis",

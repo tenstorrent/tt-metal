@@ -44,13 +44,10 @@ void add_bias_grad(const autograd::TensorPtr& bias, const ttnn::Tensor& flat_out
 }
 
 // a^T @ b for two matrices with the same rows, a [R, A] and b [R, B]: [A, B]. Batch entries of both are more rows.
-// a is transposed first for ttnn's minimal matmul; an a whose width does not fill whole tiles goes to ttnn's matmul.
+// a is transposed first for ttnn's minimal matmul; caller ensures A fills whole tiles.
 ttnn::Tensor transposed_matmul(const ttnn::Tensor& a, const ttnn::Tensor& b) {
     const auto a_matrix = flatten_rows(a);
     const auto b_matrix = flatten_rows(b);
-    if (a.logical_shape()[-1] % tt::constants::TILE_HEIGHT != 0U) {
-        return ttnn_fixed::matmul(a_matrix, b_matrix, /* transpose_a */ true, /* transpose_b */ false);
-    }
     // Subblocks of 4 x 1 tiles: the fastest shape that fits the fp32 accumulation, measured on these products.
     const ttnn::experimental::prim::MinimalMatmulConfig config{
         /* M_block_size */ 8U,
@@ -69,6 +66,7 @@ ttnn::Tensor transposed_matmul(const ttnn::Tensor& a, const ttnn::Tensor& b) {
         /* dtype */ std::nullopt,
         core::ComputeKernelConfig::matmul());
 }
+
 }  // namespace
 
 void ttnn_linear_backward(
@@ -281,10 +279,16 @@ autograd::TensorPtr all_gather_linear_op(
     const autograd::TensorPtr& weight,
     const autograd::TensorPtr& bias,
     const std::optional<uint32_t> cluster_axis) {
-    const auto& stripe_shape = tensor->get_value().logical_shape();
+    const auto& tensor_value = tensor->get_value();
+    const auto& stripe_shape = tensor_value.logical_shape();
     const int rows_dim = static_cast<int>(stripe_shape.rank()) - 2;
-    // Fused only where the backward is fused too: its activation's grad is a matmul + reduce-scatter of the whole rows.
-    if (!ttnn_fixed::distributed::supports_matmul_reduce_scatter(
+    core::distributed::check_sharded_on_axis(tensor_value, cluster_axis, -2, "all_gather_linear_op", "tensor");
+
+    // Fused only where the backward is fused too: its activation's grad is a matmul + reduce-scatter of the whole rows,
+    // and its weight grad's minimal_matmul requires whole-tile output features per device.
+    const uint32_t out_features = weight->get_value().logical_shape()[-2];
+    if (out_features % tt::constants::TILE_HEIGHT != 0U ||
+        !ttnn_fixed::distributed::supports_matmul_reduce_scatter(
             stripe_shape[-2], stripe_shape[-1], cluster_axis, /* rows_are_sharded */ true)) {
         return linear_op(
             distributed::all_gather(tensor, rows_dim, cluster_axis, distributed::GradOutputType::SHARDED),
