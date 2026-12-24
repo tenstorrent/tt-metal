@@ -57,14 +57,15 @@ inline __attribute__((always_inline)) std::uint32_t store_then_load(volatile std
  * @brief Do unpacker 1's first L1 unpack, so that no op depends on it.
  *
  * After a chip reset, unpacker 1's first L1 unpack gives zeros if SrcB clears are queued ahead of it (e.g. from a
- * datacopy, #62995). This spends that unpack on one row, read from wherever the base address points, into a SrcB bank
- * that is not handed to math.
+ * datacopy, #62995). This spends that unpack on one row, read from the start of L1, into a SrcB bank that is not handed
+ * to math.
  *
  * @param unpB_src_format: Source data format of operand B in L1, as configured.
  * @param unpB_dst_format: Destination data format of operand B, as configured.
  * @note SrcB cannot take 32-bit datums (such an operand unpacks to Dest), so the row is then unpacked as Float16_b and
  *       the configured formats are restored.
- * @note Leaves unpacker 1's x_end at one row: every op's init sets the datum counts it uses.
+ * @note Leaves unpacker 1's x_end at one row and its context 0 base address at the start of L1: every op's init sets the
+ *       datum counts it uses, and every op writes the base address before it unpacks.
  */
 inline void _llk_unpack_warm_up_srcb_unpacker_(const std::uint32_t unpB_src_format, const std::uint32_t unpB_dst_format)
 {
@@ -85,6 +86,8 @@ inline void _llk_unpack_warm_up_srcb_unpacker_(const std::uint32_t unpB_src_form
     {
         set_formats(to_underlying(DataFormat::Float16_b), to_underlying(DataFormat::Float16_b));
     }
+    // An earlier kernel can leave the base address past the end of L1.
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Unpacker[1].Cntx[0].Base, cfg::Sec::S0, 0>();
     hal_lib::config_unpacker_x_end<p_setadc::UNP_B>(1);
     hal::unpack::Unpacker1.transfer<hal::unpack::Transfer {.handoff = hal::unpack::SrcHandoff::Keep}>();
     if (is_32bit)
