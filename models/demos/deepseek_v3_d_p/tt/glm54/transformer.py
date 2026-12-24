@@ -252,7 +252,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # Local to this forward (and thus to one trace body). Never keep a
         # prepared bit on the model across chunks, slots, or aborted calls.
         prepared = False
-        writer_metadata = None
         for k, step in enumerate(self.steps):
             if step.kind == "gate":
                 name = f"gate{step.loop_pass}"
@@ -274,11 +273,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
                 index_set = pass1_index_set(self._model_config, step.layer)
-                # All fused boundaries use the same batch-zero write extent.
-                # Derive it on device once inside this forward, so each replay
-                # reads the current chunk. Host-only eager calls derive it in MLA.
-                if writer_metadata is None and kw.get("metadata") is not None:
-                    writer_metadata = layer.mla._two_bank.start_chunk(*kw["metadata"][1:3])
                 prepare_next = self._consecutive_pass2(k)
                 h, _ = layer(
                     h,
@@ -289,7 +283,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     attention=functools.partial(
                         layer.mla.pass2_attention,
                         index_set=index_set,
-                        writer_metadata=writer_metadata,
                         window_prepared=prepared,
                         prepare_next=prepare_next,
                     ),

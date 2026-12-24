@@ -7,7 +7,7 @@
 using dataflow_kernel_lib::addr_to_l1_ptr;
 
 void kernel_main() {
-    constexpr uint32_t window = 128;
+    constexpr uint32_t window = get_named_compile_time_arg_val("window");
     constexpr uint32_t topk = get_named_compile_time_arg_val("topk");
     constexpr uint32_t width = window + topk;
     constexpr uint32_t stride = get_named_compile_time_arg_val("stride");
@@ -30,6 +30,7 @@ void kernel_main() {
         // At positions p < 127 there are at most p+1 causal top-k entries. Everything
         // past the first 2*window columns is already a sentinel, so leave it in place.
         const uint32_t valid = data[width];
+        ASSERT(valid > 0 && valid <= window);
         if (valid < window) {
             const uint32_t shift = window - valid;
             for (uint32_t j = valid; j < 2 * window; ++j) {
