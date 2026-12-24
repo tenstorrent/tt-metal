@@ -45,8 +45,11 @@ pub mod rdiv;
 pub mod recip;
 pub mod relu;
 pub mod rounding_ops;
+pub mod sigmoid;
+pub mod sigmoid_appx;
 pub mod sign;
 pub mod signbit;
+pub mod silu;
 pub mod softshrink;
 pub mod square;
 pub mod threshold;
@@ -135,3 +138,14 @@ macro_rules! load_bits {
     };
 }
 pub(crate) use load_bits;
+
+/// The two instructions that give LReg `lreg` the FP32 constant of bit pattern `bits` when it is exact in neither
+/// 16-bit float format, for `tti!`: `load_low`, its low half as an integer, then `load_high`, its high half over
+/// that (`load_float`'s third form, with the LReg and the value known at compile time).
+pub const fn load_low(lreg: u32, bits: u32) -> SfpLoadI {
+    SfpLoadI { lreg, format: ImmFormat::UInt16, imm: bits & 0xffff }
+}
+
+pub const fn load_high(lreg: u32, bits: u32) -> SfpLoadI {
+    SfpLoadI { lreg, format: ImmFormat::High16, imm: bits >> 16 }
+}

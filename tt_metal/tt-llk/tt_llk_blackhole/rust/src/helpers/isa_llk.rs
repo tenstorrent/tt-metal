@@ -693,3 +693,6 @@ pub const STOCH_IMM8: u32 = 8;
 /// LReg 0 as the instruction's word: the way to program a template with an instruction whose own destination LReg
 /// must stay as it is, where `MACRO_TEMPLATE0` as the destination would replace it.
 pub const SFPCONFIG_DEST_MACRO_INST0: u32 = 0;
+
+/// SFPLUT: the result keeps the sign of the looked-up value (LReg 3), rather than the sign the segment's line gives.
+pub const SFPLUT_SGN_RETAIN: u32 = 4;
