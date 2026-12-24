@@ -538,7 +538,10 @@ def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, 
     SCALE_FAULTS must fail the output bar."""
     window, total = config.loop_window_size, chunks[-1][1]
     mla_ref = SparseMLAReference(
-        config, glm_random_mla_weights(config, layer, GLM54_SYNTHETIC_SEED), seq_len=MAX_POSITIONS, rotary_freqs=rotary_freqs
+        config,
+        glm_random_mla_weights(config, layer, GLM54_SYNTHETIC_SEED),
+        seq_len=MAX_POSITIONS,
+        rotary_freqs=rotary_freqs,
     )
     ref = LoopPass2MLAReference(mla_ref, window=window, latent_dim=config.kv_lora_rank).forward(
         _prompt(slot, layer, 2, total), kvpe_a=bank_a, indices_a=indices, actual_start=0
