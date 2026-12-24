@@ -2215,7 +2215,47 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     ASSERT_TRUE(done(posted)) << seat.describe_state();
     EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
 
-    // One entry too many for the bank.
+    // Two starts and one stop leave the slot running, and a stop before its start leaves it stopped.
+    const auto add_to_run = [&](int32_t steps) {
+        core.write_l1_u32(slot.run_addr, static_cast<uint32_t>(seat.run_count() + steps));
+    };
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    clear_tensix(dst_addr, short_total);
+    add_to_run(2);
+    add_to_run(-1);
+    post(run_short);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    add_to_run(-2);
+    post(run_long);
+    const uint32_t landed_before = landed();
+    add_to_run(1);
+    std::this_thread::sleep_for(quiet);
+    EXPECT_EQ(landed(), landed_before) << "copied after a stop and its start";
+
+    // A client on the host copies through the same seat, whether the slot is running, stopping or stopped.
+    std::optional<Client> neighbour;
+    attach(neighbour, {bank});
+    Exerciser exerciser(device(), *neighbour, 1, 41);
+    for (uint32_t r = 0; r < 2 * all_ops.size(); r++) {
+        const bool running = r % 2 == 0;
+        if (running) {
+            start();
+        }
+        exerciser.start(bank, noc, all_ops[r / 2], max_round_commands, /*batch=*/true);
+        if (running) {
+            ASSERT_TRUE(stop()) << seat.describe_state();
+        }
+        const uint32_t stopped = landed();
+        const std::string mismatch = exerciser.finish();
+        EXPECT_TRUE(mismatch.empty()) << "round " << r << ": " << mismatch;
+        EXPECT_EQ(landed(), stopped) << "copied after a stop beside another client";
+    }
+    EXPECT_NE(landed(), landed_before) << "copied nothing while running";
+
+    // One byte range or list entry too many for the bank.
+    EXPECT_ANY_THROW((void)bank_copy_command(
+        slot, slot.bank_size - abi::NOC_ALIGNMENT, tensix.x, tensix.y, dst_addr, 2 * abi::NOC_ALIGNMENT));
     const uint64_t last_list_addr = slot.bank_size - abi::NOC_ALIGNMENT;
     EXPECT_NO_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand)));
     EXPECT_ANY_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand) + 1));
@@ -2246,15 +2286,19 @@ TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
     const metal_SocDescriptor soc = internal::drisc_service::soc_descriptor(umd, chip_id);
 
     constexpr uint32_t bank = 0;
-    constexpr uint32_t bytes = 128 * 1024;
+    // Wraps the queue, so commands land at every entry.
+    constexpr uint32_t num_commands = queue_capacity + 1;
+    constexpr uint32_t copy_bytes = 16 * 1024;
+    constexpr uint32_t bytes = num_commands * copy_bytes;
     constexpr CoreCoord logical{0, 0};
     const CoreCoord tensix = mesh->worker_core_from_logical_core(logical);
     const tt::umd::CoreCoord tensix_core{tensix.x, tensix.y, tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED};
     const auto l1_base =
         static_cast<uint32_t>(align(mesh->allocator()->get_base_allocator_addr(HalMemType::L1), device_page_bytes));
     const auto page_addr = [&](uint32_t noc) { return l1_base + noc * device_page_bytes; };
-    const uint32_t command_addr = page_addr(num_nocs);
-    const uint32_t dst_addr = command_addr + device_page_bytes;
+    const uint32_t commands_addr = page_addr(num_nocs);
+    const uint32_t dst_addr =
+        static_cast<uint32_t>(align(commands_addr + num_commands * sizeof(DeviceCommand), device_page_bytes));
     const std::vector<uint32_t> zeros((dst_addr + bytes - l1_base) / sizeof(uint32_t));
     umd.write_to_device(zeros.data(), dst_addr + bytes - l1_base, chip_id, tensix_core, l1_base);
 
@@ -2272,8 +2316,12 @@ TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
         umd.write_to_device(words.data(), bytes, chip_id, dram_core, src_addr);
 
         const DeviceSeat seat = client.seat(bank, noc).device_seat();
-        const DeviceCommand command = bank_copy_command(seat, src_addr, tensix.x, tensix.y, dst_addr, bytes);
-        umd.write_to_device(command.data(), sizeof(command), chip_id, tensix_core, command_addr);
+        std::array<DeviceCommand, num_commands> commands{};
+        for (uint32_t i = 0; i < num_commands; i++) {
+            const uint32_t offset = i * copy_bytes;
+            commands[i] = bank_copy_command(seat, src_addr + offset, tensix.x, tensix.y, dst_addr + offset, copy_bytes);
+        }
+        umd.write_to_device(commands.data(), sizeof(commands), chip_id, tensix_core, commands_addr);
 
         Program program = CreateProgram();
         CreateKernel(
@@ -2290,10 +2338,12 @@ TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
                     seat.doorbell_addr,
                     seat.run_addr,
                     seat.holds_addr,
-                    command_addr,
-                    static_cast<uint32_t>(sizeof(command)),
+                    commands_addr,
+                    static_cast<uint32_t>(sizeof(DeviceCommand)),
                     page_addr(noc) + device_page_done_word * static_cast<uint32_t>(sizeof(uint32_t)),
-                    page_addr(noc) + device_page_holds_acked_word * static_cast<uint32_t>(sizeof(uint32_t))}});
+                    page_addr(noc) + device_page_holds_acked_word * static_cast<uint32_t>(sizeof(uint32_t)),
+                    num_commands,
+                    queue_capacity}});
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
         distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, /*blocking=*/true);

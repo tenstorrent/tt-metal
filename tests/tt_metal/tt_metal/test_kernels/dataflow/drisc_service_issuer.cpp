@@ -2,8 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Drives one paced slot of the DRISC data mover service from a Tensix core: posts a command, starts it, waits until it
-// is done, stops, and waits for the hold to be acknowledged. The slot is freshly attached, so every count starts at 0.
+// Drives one paced slot of the DRISC data mover service from a Tensix core: starts it, posts commands as the queue has
+// room, waits until they are done, stops, and waits for the hold to be acknowledged. The slot is freshly attached, so
+// every count starts at 0. The commands lie in this core's L1 as in the queue, so both ends of each write share their
+// offset within 16 B.
 
 #include <cstdint>
 
@@ -17,30 +19,39 @@ void kernel_main() {
     constexpr uint32_t doorbell_addr = get_compile_time_arg_val(3);
     constexpr uint32_t run_addr = get_compile_time_arg_val(4);
     constexpr uint32_t holds_addr = get_compile_time_arg_val(5);
-    constexpr uint32_t command_addr = get_compile_time_arg_val(6);  // this core's L1
+    constexpr uint32_t commands_addr = get_compile_time_arg_val(6);  // this core's L1
     constexpr uint32_t command_bytes = get_compile_time_arg_val(7);
     constexpr uint32_t done_addr = get_compile_time_arg_val(8);         // control page, this core's L1
     constexpr uint32_t holds_acked_addr = get_compile_time_arg_val(9);  // control page, this core's L1
+    constexpr uint32_t num_commands = get_compile_time_arg_val(10);
+    constexpr uint32_t queue_capacity = get_compile_time_arg_val(11);
 
     const auto seat = [](uint32_t addr) { return get_noc_addr(drisc_x, drisc_y, addr); };
-    const auto wait_for_one = [](uint32_t addr) {
-        while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr) != 1) {
+    const auto wait_for = [](uint32_t addr, uint32_t count) {
+        while (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr) < count) {
             invalidate_l1_cache();
         }
     };
 
-    // The command lands before its doorbell.
-    noc_async_write(command_addr, seat(command_queue_addr), command_bytes);
-    noc_async_write_barrier();
-    noc_inline_dw_write<InlineWriteDst::L1>(seat(doorbell_addr), 1);
-    noc_async_write_barrier();
-
     noc_semaphore_inc(seat(run_addr), 1);
-    wait_for_one(done_addr);
+    for (uint32_t i = 0; i < num_commands; i++) {
+        if (i >= queue_capacity) {
+            wait_for(done_addr, i - queue_capacity + 1);
+        }
+        // The command lands before its doorbell.
+        noc_async_write(
+            commands_addr + i * command_bytes,
+            seat(command_queue_addr + (i % queue_capacity) * command_bytes),
+            command_bytes);
+        noc_async_write_barrier();
+        noc_inline_dw_write<InlineWriteDst::L1>(seat(doorbell_addr), i + 1);
+        noc_async_write_barrier();
+    }
+    wait_for(done_addr, num_commands);
 
     // Stop: run first, then holds.
     noc_semaphore_inc(seat(run_addr), static_cast<uint32_t>(-1));
     noc_semaphore_inc(seat(holds_addr), 1);
-    wait_for_one(holds_acked_addr);
+    wait_for(holds_acked_addr, 1);
     noc_async_atomic_barrier();
 }

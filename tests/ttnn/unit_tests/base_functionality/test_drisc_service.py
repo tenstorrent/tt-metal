@@ -49,12 +49,19 @@ def test_client_seats_and_commands(device, expect_error):
         for count in (0, ds.MAX_LIST_COPIES + 1):
             with expect_error(RuntimeError, "a list runs 1 to"):
                 ds.bank_list_command(seat, 0, count)
+        with expect_error(RuntimeError, "runs past the"):
+            ds.bank_copy_command(seat, 1 << 40, core.x, core.y, pages, NOC_ALIGNMENT)
     with expect_error(RuntimeError, "not one of this client's banks"):
         client.seat(BANK + 1, 0)
     with expect_error(ValueError, "one VC per bank"):
         ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages, core.x, core.y), [])
 
+    with expect_error(RuntimeError, "must be 16 B aligned"):
+        ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages + 8, core.x, core.y))
+
     assert client.detach()
     assert client.detach(), "a second detach differs"
+    with expect_error(RuntimeError, "seat is detached"):
+        client.seat(BANK, 0)
     del client
     gc.collect()

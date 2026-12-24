@@ -397,7 +397,7 @@
   budget_type: sanity
   owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
 
-# The service needs the DRISCs metal would hold, and its clients pin host memory, so an IOMMU runner.
+# The service needs the DRISCs metal would hold.
 - name: "DRISC data mover service bindings"
   cmd: TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0 pytest --timeout 60 tests/ttnn/unit_tests/base_functionality/test_drisc_service.py -xv
   skus:
