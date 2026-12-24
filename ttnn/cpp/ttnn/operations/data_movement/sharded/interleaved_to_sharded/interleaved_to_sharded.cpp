@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operation.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "device/interleaved_to_sharded_op.hpp"
 #include "interleaved_to_sharded.hpp"
 #include <tt-metalium/utils/work_split.hpp>
@@ -32,7 +33,7 @@ ttnn::Tensor interleaved_to_sharded(
         validate_shard_shape(sharded_memory_config.shard_spec()->shape);
     }
     return ttnn::prim::interleaved_to_sharded(
-        input_tensor,
+        operations::data_movement::with_default_tile_padding(input_tensor),
         sharded_memory_config,
         data_type_arg.value_or(input_tensor.dtype()),
         keep_l1_aligned.value_or(false),
@@ -40,7 +41,7 @@ ttnn::Tensor interleaved_to_sharded(
 }
 
 ttnn::Tensor interleaved_to_sharded(
-    const ttnn::Tensor& input_tensor,
+    const ttnn::Tensor& input_tensor_arg,
     const std::variant<CoreCoord, CoreRangeSet>& grid,
     const std::array<uint32_t, 2> shard_shape,
     const TensorMemoryLayout shard_scheme,
@@ -48,6 +49,9 @@ ttnn::Tensor interleaved_to_sharded(
     const std::optional<DataType>& data_type_arg,
     const std::optional<bool>& keep_l1_aligned) {
     validate_shard_shape(shard_shape);
+    // The grid is sized for the tensor the primitive receives, so normalize first.
+    const ttnn::Tensor normalized_input = operations::data_movement::with_default_tile_padding(input_tensor_arg);
+    const ttnn::Tensor& input_tensor = normalized_input;
     TT_FATAL(
         input_tensor.padded_shape()[-1] > 0,
         "Input tensor width must be greater than 0, got shape {}",
