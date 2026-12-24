@@ -8,8 +8,11 @@
 
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -131,6 +134,70 @@ inline void _calculate_gcd_sfp_rows_() {
     TTI_SFPENCC(0 /* imm12 */, GCD_ENCC_MOD_RESET_RESULT);  // re-enable retired lanes
 }
 
+// a + b at least halves per step, so 30 steps suffice for 31-bit operands, with no slack: (2147483645, 3) needs
+// all 30. Also the unroll count of the step loop (`#pragma GCC unroll` needs a non-dependent value).
+constexpr int GCD_STEIN_STEPS = GCD_MAX_INPUT_BITS - 1;
+
+// x ^ (x - 1): ones from bit 0 up to the lowest set bit of x, so lz() of it is 31 - ctz(x); lz() is 0 for x == 0.
+sfpi_inline sfpi::vInt _gcd_low_ones_(const sfpi::vInt x) { return (x + (-1)) ^ x; }
+
+// Binary (Stein) gcd of two magnitudes below 2^31; the other operand where one is 0. A step is (a, b) <- (max - min,
+// min) at k = ctz(a | b) trailing zeros. No lane is retired: a lane at a == 0 holds (g, 0) for the steps left.
+template <int STEPS>
+sfpi_inline sfpi::vInt _gcd_stein_(const sfpi::vUInt mag_a, const sfpi::vUInt mag_b) {
+    static_assert(STEPS >= 1 && STEPS <= GCD_STEIN_STEPS, "the step loop is unrolled GCD_STEIN_STEPS times");
+
+    sfpi::vInt low_a = _gcd_low_ones_(sfpi::as<sfpi::vInt>(mag_a));
+    const sfpi::vInt low_b = _gcd_low_ones_(sfpi::as<sfpi::vInt>(mag_b));
+    const sfpi::vInt cnt_b = sfpi::lz(low_b);  // 31 - ctz(b)
+    const sfpi::vInt cnt_a = sfpi::lz(low_a);  // 31 - ctz(a)
+    low_a &= low_b;
+    const sfpi::vInt kbias = 0 - sfpi::vInt(sfpi::lz(low_a));  // k - 31
+
+    // The shift amounts are k - ctz <= 0: SFPSHFT shifts right for a negative amount.
+    sfpi::vInt b = sfpi::as<sfpi::vInt>(sfpi::shft(mag_b, cnt_b + kbias));
+    sfpi::vInt a = sfpi::as<sfpi::vInt>(sfpi::shft(mag_a, cnt_a + kbias));
+
+#pragma GCC unroll GCD_STEIN_STEPS
+    for (int step = 1; step < STEPS; step++) {
+        const auto [smaller, larger] = sfpi::min_max(b, a);
+        b = smaller;
+        // -a' and |-a'| give the lowest set bit of a' = larger - smaller with one SFPABS and one SFPAND.
+        const sfpi::vInt neg_a = smaller - larger;
+        const sfpi::vInt work = sfpi::abs(neg_a);
+        const sfpi::vInt shift = sfpi::vInt(sfpi::lz(neg_a & work)) + kbias;  // k - ctz(a')
+        a = sfpi::as<sfpi::vInt>(sfpi::shft(sfpi::as<sfpi::vUInt>(work), shift));
+    }
+
+    // The last step needs no subtract.
+    const auto [smaller, larger] = sfpi::min_max(b, a);
+    sfpi::vInt gcd = smaller;
+    v_if(smaller == 0) { gcd = larger; }
+    v_endif;
+    return gcd;
+}
+
+// Int32 gcd(|a|, |b|) math policy; -2^31 is out of contract. The result is not negative: one word in both encodings.
+template <bool SIGN_MAGNITUDE_FORMAT>
+struct GcdMath {
+    using value_type = sfpi::vInt;
+
+    sfpi_inline static sfpi::vInt apply(sfpi::vInt a, sfpi::vInt b) {
+        if constexpr (SIGN_MAGNITUDE_FORMAT) {
+            return _gcd_stein_<GCD_STEIN_STEPS>(
+                sfpi::abs(sfpi::as<sfpi::vSMag>(a)), sfpi::abs(sfpi::as<sfpi::vSMag>(b)));
+        } else {
+            return _gcd_stein_<GCD_STEIN_STEPS>(sfpi::abs(a), sfpi::abs(b));
+        }
+    }
+};
+
+/** @brief Math of op::Gcd on Dest and SrcS: I32 is two's complement, SM32 sign-magnitude. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Gcd, LAYOUT> {
+    using type = GcdMath<LAYOUT == sfpi::DataLayout::SM32>;
+};
+
 /**
  * @brief Record the gcd replay bodies into math-thread replay slots 0-28.
  *
@@ -168,6 +235,43 @@ inline void calculate_gcd(
             GCD_LREG_B, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, out_offset + row_offset /* dest_reg_addr */);
     }
 }
+
+/**
+ * @brief Dest Int32 gcd op type, gcd(|in0|, |in1|): index-walked rows; the output tile may alias either input.
+ *
+ * @note The compiler records the gcd steps into the replay buffer inside every calculate() call: an op that records
+ *       its own body at init time must be re-initialised after a gcd.
+ */
+template <bool SIGN_MAGNITUDE_FORMAT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<GcdMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<GcdMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>,
+          2 /*ARITY*/> {
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        row_loop(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
+        constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+        calculate_operands<GcdMath<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
+            math_setup<GcdMath<SIGN_MAGNITUDE_FORMAT>>(),
+            Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
+            Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
+            Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
+        if constexpr (ITERATIONS == 1) {
+            // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
+            // (no increment) it reuses the row stored here as the next call's load of the same address.
+            sfpi::dst_reg += 0;
+        }
+    }
+};
 
 }  // namespace sfpu
 }  // namespace ckernel

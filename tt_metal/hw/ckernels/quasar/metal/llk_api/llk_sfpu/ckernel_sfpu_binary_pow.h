@@ -4,12 +4,17 @@
 
 #pragma once
 
+#include <cstdint>
+#include <type_traits>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_conversions.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
 #include "ckernel_sfpu_exp.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 
 using namespace sfpi;
@@ -392,6 +397,27 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_<true>(sfpi::vFloat base, sfpi::vFlo
     return _sfpu_binary_power_f32_(base, pow);
 }
 
+/** @brief Two-tile power math policy (inputs: base, exponent), shared by Dest and SrcS. */
+template <bool IS_FP32>
+struct BinaryPowMath {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;
+        sfpi::vConstFloatPrgm1 = -127.0f;
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat base, sfpi::vFloat pow) {
+        return _sfpu_binary_power_<IS_FP32>(base, pow);
+    }
+};
+
+/** @brief Math of op::BinaryPow on Dest and SrcS; a 32-bit layout takes the fp32 body. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::BinaryPow, LAYOUT> {
+    using type = BinaryPowMath<LAYOUT == sfpi::DataLayout::F32>;
+};
+
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_pow(const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
@@ -411,6 +437,42 @@ inline void calculate_sfpu_binary_pow(const uint dst_index_in0, const uint dst_i
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest power op type: its row loop is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS>
+struct SfpuDestOp<BinaryPowMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>
+    : SfpuDestOpBase<
+          SfpuDestOp<BinaryPowMath<IS_FP32>, LAYOUT, ITERATIONS, trisc::DstTileShape::Tile32x32>,
+          2 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+    static constexpr trisc::DstTileShape tile_shape = trisc::DstTileShape::Tile32x32;
+    static void init_op() { BinaryPowMath<IS_FP32>::init_op(); }
+    static void calculate(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        row_loop(dst_index_in0, dst_index_in1, dst_index_out);
+    }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop(
+        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+        // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
+        constexpr std::uint32_t dst_tile_size_sfpi = 32;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const Operand in0{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)};
+        const Operand in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
+        const Operand out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
+        using Math = BinaryPowMath<IS_FP32>;
+        const auto setup = math_setup<Math>();
+
+        // Not unrolled, unlike the shared Dest loop (unroll is perf-neutral on BH, only WH_B0 unrolls).
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 template <bool APPROXIMATION_MODE>
 inline void sfpu_binary_pow_init() {

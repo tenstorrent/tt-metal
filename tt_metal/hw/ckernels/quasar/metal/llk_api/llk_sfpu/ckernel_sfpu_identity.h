@@ -10,11 +10,25 @@
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_recip.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Identity math policy, shared by Dest and SrcS. */
+struct IdentityMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return x; }
+};
+
+/** @brief Math of op::Identity on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Identity, LAYOUT> {
+    using type = IdentityMath;
+};
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_identity() {

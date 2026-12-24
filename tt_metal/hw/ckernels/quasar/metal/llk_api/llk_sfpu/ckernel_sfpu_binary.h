@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
@@ -19,6 +20,83 @@
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Float ADD, SUB, RSUB (b - a) or MUL math policy, shared by Dest and SrcS. */
+template <BinaryOp BINOP>
+struct BinaryFloatMath {
+    static_assert(
+        BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB || BINOP == BinaryOp::MUL,
+        "BinaryFloatMath supports ADD, SUB, RSUB and MUL");
+    using value_type = sfpi::vFloat;
+    static constexpr bool single_instruction = true;  // one SFPADD or SFPMUL
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
+        if constexpr (BINOP == BinaryOp::ADD) {
+            return AddFloatMath<>::apply(a, b);
+        } else if constexpr (BINOP == BinaryOp::SUB) {
+            return a - b;
+        } else if constexpr (BINOP == BinaryOp::RSUB) {
+            return b - a;
+        } else {
+            return a * b;
+        }
+    }
+};
+
+/** @brief Float DIV (in0 / in1) math policy; a 16-bit register takes the result rounded to bf16 nearest-even. */
+template <bool IS_FP32>
+struct DivFloatMath {
+    using value_type = sfpi::vFloat;
+
+    // DIV always runs the Newton-refined _sfpu_reciprocal_<2>, so it programs the Newton constant whatever
+    // APPROXIMATION_MODE the caller's init was given.
+    static void init_op() { _init_reciprocal_<false /*APPROXIMATION_MODE*/>(); }
+
+    // Special cases: 0 / 0 -> NaN, x / 0 -> +-inf with the sign of x (both as on BH), x / +-x -> +-1.0 exactly.
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
+        constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
+        sfpi::vFloat result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
+
+        v_if(in1 == 0) {
+            v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
+            v_else {
+                result = std::numeric_limits<float>::infinity();
+                result = sfpi::copysgn(result, in0);
+            }
+            v_endif;
+        }
+        // sfpi's vFloat equality subtracts the operands as integers and tests the
+        // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
+        // magnitude from the shortcut and the sign from the quotient, correct for both.
+        v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
+        v_endif;
+
+        if constexpr (!IS_FP32) {
+            // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        return result;
+    }
+};
+
+/** @brief Math of op::Sub, op::Rsub and op::Mul on Dest and SrcS. op::Add is in ckernel_sfpu_add.h. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Sub, LAYOUT> {
+    using type = BinaryFloatMath<BinaryOp::SUB>;
+};
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Rsub, LAYOUT> {
+    using type = BinaryFloatMath<BinaryOp::RSUB>;
+};
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Mul, LAYOUT> {
+    using type = BinaryFloatMath<BinaryOp::MUL>;
+};
+
+/** @brief Math of op::Div on Dest and SrcS; a 16-bit layout rounds the quotient to bf16. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Div, LAYOUT> {
+    using type = DivFloatMath<LAYOUT == sfpi::DataLayout::F32>;
+};
 
 // True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
 // bf16 rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
@@ -237,6 +315,60 @@ inline void calculate_sfpu_binary(
         sfpi::dst_reg++;
     }
 }
+
+// Float compare math: (a OP b) ? 1.0f : 0.0f, IEEE semantics (-0 == +0; a NaN operand makes only ne true).
+template <SfpuType OP>
+struct CompFloatMath {
+    static_assert(
+        OP == SfpuType::eq || OP == SfpuType::ne || OP == SfpuType::lt || OP == SfpuType::gt || OP == SfpuType::le ||
+            OP == SfpuType::ge,
+        "CompFloatMath supports eq, ne, lt, gt, le and ge");
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat a, sfpi::vFloat b) {
+        // gt/ge are lt/le with the operands swapped.
+        if constexpr (OP == SfpuType::gt) {
+            return CompFloatMath<SfpuType::lt>::apply(b, a);
+        } else if constexpr (OP == SfpuType::ge) {
+            return CompFloatMath<SfpuType::le>::apply(b, a);
+        } else {
+            constexpr std::int32_t kAbsMask = 0x7FFFFFFF;
+            constexpr std::int32_t kInfBits = 0x7F800000;
+            const sfpi::vInt mag_a = sfpi::as<sfpi::vInt>(a) & kAbsMask;
+            const sfpi::vInt mag_b = sfpi::as<sfpi::vInt>(b) & kAbsMask;
+            // Flat v_ifs: the sfpi predication pass does not survive || nested around && in one condition.
+            sfpi::vFloat result = 0.0f;
+            if constexpr (OP == SfpuType::eq || OP == SfpuType::ne) {
+                v_if(a == b) { result = 1.0f; }
+                v_endif;
+            } else if constexpr (OP == SfpuType::lt) {
+                v_if(a < b) { result = 1.0f; }
+                v_endif;
+            } else {
+                v_if(a <= b) { result = 1.0f; }
+                v_endif;
+            }
+            // -0 and +0 are equal: not ordered strictly, equal for eq / le.
+            constexpr float both_zero_result = OP == SfpuType::lt ? 0.0f : 1.0f;
+            v_if(mag_a == 0 && mag_b == 0) { result = both_zero_result; }
+            v_endif;
+            // A NaN operand is neither ordered nor equal; ne inverts after the guard.
+            v_if(mag_a > kInfBits) { result = 0.0f; }
+            v_endif;
+            v_if(mag_b > kInfBits) { result = 0.0f; }
+            v_endif;
+            if constexpr (OP == SfpuType::ne) {
+                result = 1.0f - result;
+            }
+            return result;
+        }
+    }
+};
+
+/** @brief Math of op::CompFloat on Dest and SrcS. */
+template <SfpuType OP, sfpi::DataLayout LAYOUT>
+struct math_for<op::CompFloat<OP>, LAYOUT> {
+    using type = CompFloatMath<OP>;
+};
 
 /**
  * @brief Float binary compare on Dest: y = (x0 OP x1) ? 1.0f : 0.0f, OP one of SfpuType::eq/ne/lt/gt/le/ge.

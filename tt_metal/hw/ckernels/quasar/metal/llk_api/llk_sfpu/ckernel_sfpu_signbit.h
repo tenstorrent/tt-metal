@@ -4,12 +4,15 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_load_macro.h"
 #include "ckernel_sfpu_comp.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_defs.h"
@@ -88,6 +91,50 @@ inline void init_signbit() {
 #endif
 }
 
+/** @brief Sign-bit math policy: 1 (1.0f for vFloat) where bit 31 is set, else 0; -0.0 and a negative NaN give 1. */
+template <typename VALUE>
+struct SignbitMath {
+    using value_type = VALUE;
+
+    sfpi_inline static VALUE apply(VALUE in) {
+        sfpi::vInt bits = sfpi::as<sfpi::vInt>(in);                    // sign sits at LREG bit 31 for every format
+        sfpi::vUInt s = sfpi::as<sfpi::vUInt>(bits) >> SIGNBIT_SHIFT;  // logical shift -> 0/1
+        if constexpr (std::is_same_v<VALUE, sfpi::vFloat>) {
+            return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(s), sfpi::RoundMode::Nearest);  // 0/1 -> 0.0f/1.0f
+        } else {
+            return sfpi::as<VALUE>(s);  // 0/1 identical in SM and 2's complement
+        }
+    }
+};
+
+/** @brief Math of op::Signbit on Dest and SrcS: float layouts give 0.0f / 1.0f, integer ones 0 / 1. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Signbit, LAYOUT> {
+    using type = SignbitMath<layout_value_t<LAYOUT>>;
+};
+
+// Layout and vector type the SFPI path loads and stores FMT with (as zero_comp_traits); LAYOUT is the float path's.
+template <DataFormat FMT, sfpi::DataLayout LAYOUT>
+struct signbit_format {
+    static constexpr sfpi::DataLayout layout = FMT == DataFormat::Int32    ? sfpi::DataLayout::I32
+                                               : FMT == DataFormat::Int16  ? sfpi::DataLayout::SM16
+                                               : FMT == DataFormat::UInt16 ? sfpi::DataLayout::U16
+                                               : FMT == DataFormat::Int8   ? sfpi::DataLayout::SM8
+                                               : FMT == DataFormat::UInt8  ? sfpi::DataLayout::U8
+                                                                           : LAYOUT;
+    // The 8-bit formats have no narrow container: UInt8 loads as vInt, Int8 (sign-magnitude) as vSMag.
+    using value_type = std::conditional_t<
+        FMT == DataFormat::Float32,
+        sfpi::vFloat,
+        std::conditional_t<
+            FMT == DataFormat::Int16,
+            sfpi::vSMag16,
+            std::conditional_t<
+                FMT == DataFormat::UInt16,
+                sfpi::vUInt16,
+                std::conditional_t<FMT == DataFormat::Int8, sfpi::vSMag, sfpi::vInt>>>>;
+};
+
 /**
  * @brief Element-wise sign-bit test over a tile, written as 1/0 in FMT's native encoding.
  *
@@ -157,6 +204,73 @@ inline void calculate_signbit() {
     }
 #endif
 }
+
+/** @brief Dest signbit op type: one SFPLOADMACRO per row; init_op() programs its sequences. */
+template <typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SignbitMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<SignbitMath<VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<VALUE, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { init_signbit(); }
+
+    // Sign-bit test of a Dest span in place, 1 / 0 in the encoding of LAYOUT: the store of each SFPLOADMACRO advances
+    // Dest through ADDR_MOD_6 (no dst_reg++).
+    static void calculate() {
+        // Any float width is Float32 plus its layout; an integer layout names its own format.
+        constexpr bool is_float = std::is_same_v<VALUE, sfpi::vFloat>;
+        constexpr DataFormat format = is_float                           ? DataFormat::Float32
+                                      : LAYOUT == sfpi::DataLayout::I32  ? DataFormat::Int32
+                                      : LAYOUT == sfpi::DataLayout::SM16 ? DataFormat::Int16
+                                      : LAYOUT == sfpi::DataLayout::U16  ? DataFormat::UInt16
+                                      : LAYOUT == sfpi::DataLayout::SM8  ? DataFormat::Int8
+                                                                         : DataFormat::UInt8;
+        constexpr sfpi::DataLayout float_layout = is_float ? LAYOUT : sfpi::DataLayout::Default;
+        static_assert(
+            float_layout == sfpi::DataLayout::Default || float_layout == sfpi::DataLayout::F16a ||
+                float_layout == sfpi::DataLayout::F16b || float_layout == sfpi::DataLayout::F32,
+            "the float path of signbit takes the Default, F16a, F16b or F32 layout");
+
+#ifndef DISABLE_SFPLOADMACRO
+        // Float rows load DEFAULT (width from the dest format config) unless LAYOUT names it. Integer rows need their
+        // own sfpmem mode: DEFAULT would reinterpret them as float. The shifted 0/1 is the same in both integer
+        // encodings.
+        constexpr std::uint32_t seq = is_float ? SIGNBIT_MACRO_FLOAT : SIGNBIT_MACRO_INT;
+        constexpr std::uint32_t float_sfpmem = float_layout == sfpi::DataLayout::F32    ? p_sfpu::sfpmem::FP32
+                                               : float_layout == sfpi::DataLayout::F16a ? p_sfpu::sfpmem::FP16A
+                                               : float_layout == sfpi::DataLayout::F16b ? p_sfpu::sfpmem::FP16B
+                                                                                        : p_sfpu::sfpmem::DEFAULT;
+        constexpr std::uint32_t sfpmem = is_float ? float_sfpmem : _sfpu_sfpmem_type_<format>();
+
+        // One macro per row. LREG0-3 rotate so a row still in its shift/cast is not reloaded.
+        // Unrolling constant-folds each SFPLOADMACRO encoding. The trailing NOPs are one fewer than
+        // the sequence length (3 float, 2 integer), so the last store retires before return.
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            TT_SFPLOADMACRO(seq, d & 3, sfpmem, ADDR_MOD_6, 0, 0, 0);
+        }
+        TTI_SFPNOP(0, 0, 0);
+        TTI_SFPNOP(0, 0, 0);
+        if constexpr (is_float) {
+            TTI_SFPNOP(0, 0, 0);
+        }
+#else
+        using Format = signbit_format<format, float_layout>;
+        using Value = typename Format::value_type;
+        using Input = SfpuOperand<SfpuReg::Dest, SfpiFormat<Format::layout, Value>>;
+        // ADDR_MOD_6 (init_signbit) advances the destination on the store, in place of a separate dst_reg++.
+        using Output = SfpuOperand<SfpuReg::Dest, SfpiFormat<Format::layout, Value, ADDR_MOD_6>>;
+        using Math = SignbitMath<Value>;
+        const auto setup = math_setup<Math>();
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Output{}, Input{});
+        }
+#endif
+    }
+};
 
 // Compute API entry points (signbit_tile*, as named on Blackhole / Wormhole). The format is a
 // template argument of the kernel above; any float width in Dest is passed as Float32.

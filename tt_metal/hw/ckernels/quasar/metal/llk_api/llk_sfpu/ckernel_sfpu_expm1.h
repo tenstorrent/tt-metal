@@ -5,10 +5,13 @@
 #pragma once
 
 #include <limits>
+#include <type_traits>
 
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_polyval.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 /*
  * The expm1(x) code is derived from code by Norbert Juffa.
@@ -176,6 +179,37 @@ sfpi_inline sfpi::vFloat _sfpu_expm1_(sfpi::vFloat a) {
     return r;
 }
 
+/** @brief Expm1 (exp(x) - 1) math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds to bf16. */
+template <bool IS_FP32>
+struct Expm1Math {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        sfpi::vConstFloatPrgm0 = 1.442695f;  // log2(e) == 1 / ln(2)
+        if constexpr (IS_FP32) {
+            sfpi::vConstFloatPrgm1 = -0.693145752f;    // -ln(2)_hi
+            sfpi::vConstFloatPrgm2 = 1.666667163e-1f;  // c1
+        } else {
+            sfpi::vConstFloatPrgm1 = -0.6931471805599453f;  // -ln(2)
+            sfpi::vConstFloatPrgm2 = 1.666259766e-01f;      // c1
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) {
+        sfpi::vFloat y = _sfpu_expm1_<IS_FP32>(x);
+        if constexpr (!IS_FP32) {
+            y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
+        }
+        return y;
+    }
+};
+
+/** @brief Math of op::Expm1 on Dest and SrcS: the fp32 kernel on F32, the bf16 one on a 16-bit layout. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Expm1, LAYOUT> {
+    using type = Expm1Math<LAYOUT == sfpi::DataLayout::F32>;
+};
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_expm1() {
     for (int d = 0; d < ITERATIONS; d++) {
@@ -188,6 +222,30 @@ inline void calculate_expm1() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest expm1 op type: its own row loop, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<Expm1Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<Expm1Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { Expm1Math<IS_FP32>::init_op(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Math = Expm1Math<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 void expm1_init() {

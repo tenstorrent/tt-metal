@@ -27,7 +27,6 @@ void kernel_main() {
     using AddOp = SfpuOp<op::Add<>, SfpuReg::Dest, Dest<sfpi::DataLayout::SM32>>;
 
     compute_kernel_hw_startup(in0_id, out_id);
-    copy_init(in0_id);
     AddOp::init();
 
     for (uint32_t i = 0; i < num_entries; i++) {
@@ -37,13 +36,13 @@ void kernel_main() {
 
         tile_regs_acquire();
         copy_init(in0_id);
-        copy_tile(in0_id, /*tile_index=*/0, /*dst_index=*/0);
+        copy_tile(in0_id, /*in_tile_index=*/0, /*dst_tile_index=*/0);
         copy_init(in1_id);
-        copy_tile(in1_id, /*tile_index=*/0, /*dst_index=*/1);
+        copy_tile(in1_id, /*in_tile_index=*/0, /*dst_tile_index=*/1);
         AddOp::tile(/*idst0=*/0, /*idst1=*/1, /*odst=*/2);  // Dest[2] = Dest[0] + Dest[1]
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(/*dst_index=*/2, out_id);
+        pack_tile(/*ifrom_dst=*/2, out_id);
         tile_regs_release();
 
         dfb_out.push_back(1);

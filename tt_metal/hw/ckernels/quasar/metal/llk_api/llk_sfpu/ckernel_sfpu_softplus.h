@@ -5,9 +5,12 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "ckernel.h"
 #include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -124,6 +127,71 @@ sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_rec
     // SFPSTORE defaults to truncation.
     return sfpi::convert<sfpi::vFloat16b>(beta_reciprocal * sp, sfpi::RoundMode::Nearest);
 }
+
+/**
+ * @brief Softplus math policy, out = 1/beta * ln(1 + exp(beta * x)), and x where beta * x > threshold.
+ *
+ * @tparam IS_FP32: true takes f = e * g(e) (softplus_fp32_residual), false the bf16 evaluation.
+ * @tparam IN_PLACE: the lanes above the threshold already hold x and are not stored.
+ */
+template <bool IS_FP32, bool IN_PLACE>
+struct SoftplusMath {
+    using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
+
+    // beta, 1 / beta and the threshold; the rows take them as immediates.
+    struct Setup {
+        float beta;
+        float beta_reciprocal;
+        float threshold;
+    };
+
+    // Loads vConstFloatPrgm0/1/2 for either path.
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            sfpi::vConstFloatPrgm0 = SOFTPLUS_FP32_LOG2E;
+            sfpi::vConstFloatPrgm1 = SOFTPLUS_FP32_LN2_LO;
+            sfpi::vConstFloatPrgm2 = SOFTPLUS_FP32_G1;
+        } else {
+            sfpi::vConstFloatPrgm0 = SOFTPLUS_BF16_NEG_ONE_LN2;
+            sfpi::vConstFloatPrgm1 = SOFTPLUS_BF16_P1;
+            sfpi::vConstFloatPrgm2 = SOFTPLUS_BF16_H1;
+        }
+    }
+
+    // beta / beta_reciprocal / threshold: fp32 bit patterns.
+    sfpi_inline static Setup setup(
+        const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
+        return {Converter::as_float(beta), Converter::as_float(beta_reciprocal), Converter::as_float(threshold)};
+    }
+
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
+        sfpi::vFloat val = input.load(index);
+        if constexpr (!IN_PLACE) {
+            output.store_noinc(index, val);
+        }
+        sfpi::vFloat t = setup.beta * val;
+
+        // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
+        v_if(t <= setup.threshold) {
+            if constexpr (IS_FP32) {
+                sfpi::vFloat residual = softplus_fp32_residual(sfpi::setsgn(t, 0));
+                output.store(index, setup.beta_reciprocal * (residual + sfpi::max(t, 0.0f)));
+            } else {
+                // Tail-preserving bf16 path. Rounding to bf16 is inside the helper.
+                output.store(index, softplus_bf16_eval(t, setup.beta_reciprocal));
+            }
+        }
+        v_endif;
+    }
+};
+
+/** @brief Math of op::Softplus (output apart from the input); values: beta, 1 / beta, threshold as fp32 bits. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Softplus, LAYOUT> {
+    using type = SoftplusMath<LAYOUT == sfpi::DataLayout::F32, false /*IN_PLACE*/>;
+};
 
 // softplus_bf16_eval on two Dest rows per pass (16-bit Dest), the same arithmetic per row (same SFPMAD
 // sequence and constants, so bit-identical output). The two rows' chains alternate, so no SFPMAD waits on its
@@ -334,5 +402,202 @@ sfpi_inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_recip
         }
     }
 }
+
+/**
+ * @brief Softplus on two rows per apply() for 16-bit results, in place: the operand form of softplus_bf16_two_rows.
+ *        Rows index and index + 1; lanes above the threshold (and NaN) keep x.
+ *
+ * @tparam UNIT_BETA: beta == 1 and 1 / beta == 1, which drops the two products by 1.
+ */
+template <bool UNIT_BETA>
+struct SoftplusTwoRowsMath {
+    using value_type = sfpi::vFloat;
+    static constexpr int arity = 1;
+    using Setup = SoftplusMath<false /*IS_FP32*/, true /*IN_PLACE*/>::Setup;
+
+    static void init_op() { SoftplusMath<false /*IS_FP32*/, true /*IN_PLACE*/>::init_op(); }
+
+    // beta / beta_reciprocal / threshold: fp32 bit patterns.
+    sfpi_inline static Setup setup(
+        const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
+        return SoftplusMath<false /*IS_FP32*/, true /*IN_PLACE*/>::setup(beta, beta_reciprocal, threshold);
+    }
+
+    template <typename Input, typename Output>
+    sfpi_inline static void apply(const Setup& setup, const Input& input, const Output& output, const int index) {
+        // UNIT_BETA (beta == 1 and 1/beta == 1, the default) drops the two products by 1 and their runtime SFPLOADIs,
+        // which TRISC1 builds per use. Same values, except that t keeps a subnormal x that the SFPMUL would flush:
+        // y and sp are unchanged (the SFPMADs flush it), and the threshold compare can differ only for a threshold
+        // between 0 and that x.
+        const auto mul = [&](const float s, const sfpi::vFloat v) -> sfpi::vFloat {
+            if constexpr (UNIT_BETA) {
+                return v;
+            } else {
+                return s * v;
+            }
+        };
+        sfpi::vFloat y[2], p[2];
+        sfpi::vInt k[2];
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            sfpi::vFloat x = input.load(index + i);
+            y[i] = mul(setup.beta, x);
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            y[i] = sfpi::setsgn(y[i], 0) * sfpi::vConstFloatPrgm0 + SOFTPLUS_BF16_EXP_BIAS;
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            y[i] = sfpi::max(y[i], 0.0f);
+        }
+        // softplus_exp2_bf16: k = trunc(y) as nearest-even plus a fixup, f = y - k in [0, 1) (left in y).
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            sfpi::vUInt16 ku = sfpi::convert<sfpi::vUInt16>(y[i], sfpi::RoundMode::Nearest);
+            k[i] = sfpi::vInt(ku);
+            y[i] = y[i] - sfpi::convert<sfpi::vFloat>(ku, sfpi::RoundMode::Nearest);
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            v_if(y[i] < 0.0f) {
+                k[i] = k[i] - 1;
+                y[i] = y[i] + 1.0f;
+            }
+            v_endif;
+        }
+        // p(f) = 1 + f * (P1 + f * (P2 + f * P3)), u = setexp(p, k) (left in p).
+        {
+            const sfpi::vFloat c3 = SOFTPLUS_BF16_P3;
+            const sfpi::vFloat c2 = SOFTPLUS_BF16_P2;
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; i++) {
+                p[i] = y[i] * c3 + c2;
+            }
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            p[i] = y[i] * p[i] + sfpi::vConstFloatPrgm1;
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            p[i] = y[i] * p[i] + SOFTPLUS_BF16_P0;
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            p[i] = sfpi::setexp(p[i], k[i]);
+        }
+        // h(u) = H0 + u * (H1 + u * (H2 + u * (H3 + u * H4))) (in y), q = u * h + 1, sp = u * q + max(t, 0).
+        {
+            const sfpi::vFloat c4 = SOFTPLUS_BF16_H4;
+            const sfpi::vFloat c3 = SOFTPLUS_BF16_H3;
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; i++) {
+                y[i] = p[i] * c4 + c3;
+            }
+        }
+        {
+            const sfpi::vFloat c2 = SOFTPLUS_BF16_H2;
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; i++) {
+                y[i] = p[i] * y[i] + c2;
+            }
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            y[i] = p[i] * y[i] + sfpi::vConstFloatPrgm2;
+        }
+        {
+            const sfpi::vFloat c0 = SOFTPLUS_BF16_H0;
+#pragma GCC unroll 2
+            for (int i = 0; i < 2; i++) {
+                y[i] = p[i] * y[i] + c0;
+            }
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            y[i] = p[i] * y[i] + 1.0f;
+        }
+        // t = beta * x again (the same product) rather than holding it live across the chains.
+        sfpi::vFloat t[2];
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            sfpi::vFloat x = input.load(index + i);
+            t[i] = mul(setup.beta, x);
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            p[i] = p[i] * y[i] + sfpi::max(t[i], 0.0f);
+        }
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            // SFPSTORE defaults to truncation.
+            p[i] = sfpi::convert<sfpi::vFloat16b>(mul(setup.beta_reciprocal, p[i]), sfpi::RoundMode::Nearest);
+        }
+        // `t <= threshold` relies on vConstNeg1/LREG11 == -1.0 (re-established per launch by _init_sfpu_config_reg_).
+#pragma GCC unroll 2
+        for (int i = 0; i < 2; i++) {
+            v_if(t[i] <= setup.threshold) {
+                if (i == 0) {
+                    output.store_noinc(index + i, p[i]);
+                } else {
+                    output.store(index + i, p[i]);
+                }
+            }
+            v_endif;
+        }
+    }
+};
+
+/**
+ * @brief Dest softplus op type of op::Softplus: a Dest tile is computed in place, so it runs the IN_PLACE math.
+ *        A 16-bit Dest takes two rows per pass, like calculate_softplus.
+ */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<SoftplusMath<IS_FP32, false /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<
+          SfpuDestOp<SoftplusMath<IS_FP32, false /*IN_PLACE*/>, LAYOUT, ITERATIONS, TILE_SHAPE>,
+          1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { SoftplusMath<IS_FP32, true /*IN_PLACE*/>::init_op(); }
+    sfpi_inline static void calculate(
+        const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
+        if constexpr (IS_FP32) {
+            SfpuDestOp<SoftplusMath<IS_FP32, true /*IN_PLACE*/>, LAYOUT, ITERATIONS>::calculate(
+                beta, beta_reciprocal, threshold);
+        } else {
+            using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+            if (beta == SOFTPLUS_ONE_BITS && beta_reciprocal == SOFTPLUS_ONE_BITS) {
+                row_pairs<true /*UNIT_BETA*/>(beta, beta_reciprocal, threshold);
+            } else {
+                row_pairs<false /*UNIT_BETA*/>(beta, beta_reciprocal, threshold);
+            }
+            if constexpr (ITERATIONS % 2) {
+                using Math = SoftplusMath<IS_FP32, true /*IN_PLACE*/>;
+                calculate_operands<Math, 1 /*ITERATIONS*/>(
+                    math_setup<Math>(beta, beta_reciprocal, threshold), Operand{}, Operand{});
+                sfpi::dst_reg++;
+            }
+        }
+    }
+
+    // The row pairs of one face.
+    template <bool UNIT_BETA>
+    sfpi_inline static void row_pairs(
+        const std::uint32_t beta, const std::uint32_t beta_reciprocal, const std::uint32_t threshold) {
+        using Math = SoftplusTwoRowsMath<UNIT_BETA>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        const auto setup = math_setup<Math>(beta, beta_reciprocal, threshold);
+#pragma GCC unroll 4
+        for (int d = 0; d < ITERATIONS / 2; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, Operand{}, Operand{});
+            sfpi::dst_reg += 2;
+        }
+    }
+};
 
 }  // namespace ckernel::sfpu

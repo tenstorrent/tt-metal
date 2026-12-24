@@ -6,9 +6,27 @@
 
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "sfpi.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel {
 namespace sfpu {
+
+/** @brief Int32 -> Float32 typecast math policy for a sign-magnitude Int32, shared by Dest and SrcS. */
+struct TypecastInt32ToFp32Math {
+    using value_type = sfpi::vInt;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vInt in) {
+        return sfpi::convert<sfpi::vFloat>(sfpi::as<sfpi::vSMag>(in), sfpi::RoundMode::NearestEven);
+    }
+};
+
+/** @brief Math of op::TypecastInt32ToFp32 on Dest and SrcS: a sign-magnitude Int32 (SM32) in, F32 out. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::TypecastInt32ToFp32, LAYOUT> {
+    using type = std::conditional_t<LAYOUT == sfpi::DataLayout::SM32, TypecastInt32ToFp32Math, NoMath>;
+    static constexpr sfpi::DataLayout out_layout = sfpi::DataLayout::F32;
+};
+
 // Calculates Typecast for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_typecast_int32_to_fp32_rows() {
     TTI_SFPLOAD(
