@@ -379,7 +379,9 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     // once when complete. Only consumers that interpret the doubled semaphore protocol may enable it.
     bool partial_readiness_enabled = false,
     RingAttentionRankMapping rank_mapping = {},
-    RingAttentionBalance* balance = nullptr);
+    RingAttentionBalance* balance = nullptr,
+    // Nonzero selects an exclusive token end instead of the start of one global chunk.
+    uint32_t end_tokens_per_key = 0);
 
 void ring_attention_neighbor_halo_exchange_helper(
     tt::tt_metal::ProgramDescriptor& desc,
