@@ -120,6 +120,7 @@ ALWI void matmul_init(
 #ifndef ARCH_QUASAR
     MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose)));
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose)));
+    PACK_MATH_CONTEXT(true /*matmul*/);
 #else
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose)));
     MATH((llk_math_matmul_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id)));
@@ -242,6 +243,7 @@ ALWI void matmul_block_init(
     // Dynamic throttling is only available on Blackhole architecture
     MATH((throttled_mop_status = 0));
 #endif
+    PACK_MATH_CONTEXT(true /*matmul*/);
 #else
     static_assert(!row_mop, "The matmul row MOP is only implemented for Blackhole");
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
