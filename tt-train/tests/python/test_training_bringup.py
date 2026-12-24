@@ -28,7 +28,7 @@ pytest.importorskip("transformers")
 
 @pytest.fixture(scope="module")
 def hf_dir(tmp_path_factory):
-    from test_llama_safetensors_loader import hf_llama
+    from llama_safetensors_helpers import hf_llama
 
     directory = tmp_path_factory.mktemp("llama")
     hf_llama(directory, tied=False)
@@ -183,6 +183,52 @@ def test_the_command_line_reports_and_fails_on_a_failed_check(hf_dir, monkeypatc
     monkeypatch.setattr(Llama, "hf_spec", spec_without_norm)
     assert main([str(hf_dir)]) == 1
     assert "FAIL  the layout reads every tensor" in capsys.readouterr().out
+
+
+def test_bringup_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_path, registries, expect_error):
+    from llama_safetensors_helpers import hf_llama
+    from ttml.jobs.bringup import _off
+
+    # _off refuses NaN/Inf and zero-norm reference logits instead of silently passing.
+    ones = np.ones((2, 4), dtype=np.float32)
+    with expect_error(AssertionError, "non-finite"):
+        _off(np.array([[np.nan, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32), ones)
+    with expect_error(AssertionError, "non-finite"):
+        _off(ones, np.array([[np.inf, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    with expect_error(AssertionError, "zero norm"):
+        _off(ones, np.zeros((2, 4), dtype=np.float32))
+
+    # Non-tile-aligned or < 32 max_sequence_length is refused up front.
+    with expect_error(ValueError, "at least 32"):
+        check_bringup(hf_dir, max_sequence_length=16)
+    with expect_error(ValueError, "multiple of 32"):
+        check_bringup(hf_dir, max_sequence_length=48)
+
+    # Ignored checkpoint keys (rotary_emb.inv_freq) are allowed by _unread_tensors.
+    with_inv = tmp_path / "with_inv_freq"
+    shutil.copytree(hf_dir, with_inv)
+    tensors = safetensors_numpy.load_file(str(with_inv / "model.safetensors"))
+    tensors["model.layers.0.self_attn.rotary_emb.inv_freq"] = np.zeros((16,), dtype=np.float32)
+    safetensors_numpy.save_file(tensors, str(with_inv / "model.safetensors"))
+    assert _by_name(check_bringup(with_inv))["the layout reads every tensor"].ok
+
+    # Hybrid [2, 2] DDP+TP preset checks tp_size=2 (not 4), and tied Llama TP auto-uses VocabParallel.
+    tied_dir = tmp_path / "tied_llama"
+    hf_llama(tied_dir, tied=True)
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/dp-tp-2x2",
+                "models": [str(tied_dir)],
+                "device_type": "p300x2",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 128},
+            },
+            "device_config": {"mesh_shape": [2, 2], "enable_ddp": True, "enable_tp": True},
+        }
+    )
+    tp_check = _by_name(check_bringup(tied_dir))["the presets' tensor-parallel splits"]
+    assert tp_check.ok and "[2]" in tp_check.detail, tp_check
 
 
 @pytest.mark.requires_device
