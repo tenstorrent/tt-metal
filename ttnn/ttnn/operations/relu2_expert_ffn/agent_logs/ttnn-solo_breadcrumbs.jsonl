@@ -18,3 +18,10 @@
 {"event":"perf_measurement","lever":"MM2_LAG=1","typical_ns":1581284,"hot_ns":2086315,"verdict":"regression vs 1275632/1986214, parked at 0","ts":"2026-12-24T05:39:38+00:00"}
 {"event":"perf_measurement","lever":"WEIGHT_ISSUE_SPREAD=1","typical_ns":1158400,"hot_ns":1789400,"ts":"2026-12-24T05:41:57+00:00"}
 {"event":"perf_measurement","lever":"MM2_LAG=1 + spread","typical_ns":1193000,"hot_ns":1751900,"verdict":"noise; parked at 0","ts":"2026-12-24T05:42:43+00:00"}
+{"event":"stage","stage":"perf","status":"start","round":1,"reference":{"typical_ns":1157237,"hot_ns":1807463},"ts":"2026-12-24T07:18:55+00:00"}
+{"event":"breakdown","round":1,"full":[1121,1868],"no_w":[745,1492],"no_compute":[1078,1664],"no_w_no_compute":[765,1525],"sync_floor":[559,1124],"ts":"2026-12-24T07:23:27+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf1: parallel in-group gather","ts":"2026-12-24T07:36:04+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf1: reduce-scatter rendezvous","ts":"2026-12-24T07:36:04+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf1: x multicast streaming","ts":"2026-12-24T07:36:04+00:00"}
+{"event":"perf_measurement","round":1,"ideas":{"parallel_group_gather":"WIN 9.8->4.1us/chunk isolated","reduce_rendezvous":"NULL","x_mcast_stream":"WIN dual_chain 1.57x isolated, 1.28x with hold"},"ts":"2026-12-24T07:36:04+00:00"}
+{"event":"perf_measurement","round":1,"graduated":"parallel_group_gather","typical_ns":1118619,"hot_ns":1552674,"ts":"2026-12-24T07:40:13+00:00"}

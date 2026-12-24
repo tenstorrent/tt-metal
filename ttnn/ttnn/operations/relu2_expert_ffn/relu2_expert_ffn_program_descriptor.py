@@ -277,10 +277,13 @@ def create_program_descriptor(x, expert_offsets, expert_counts, w1s, w2s, output
         owners = []
         for g2 in range(G):
             owners.extend(virt[compute_cores[g2 * S + s]])
-        compute_rt[cx][cy] = [g, s, 0, *owners]
+        members = []
+        for s2 in range(S):
+            members.extend(virt[compute_cores[g * S + s2]])
+        compute_rt[cx][cy] = [g, s, 0, *owners, *members]
     prep_rt = ttnn.RuntimeArgs()
     for q, (cx, cy) in enumerate(prep_cores):
-        prep_rt[cx][cy] = [0, 0, q, *([0] * (2 * G))]
+        prep_rt[cx][cy] = [0, 0, q, *([0] * (2 * G + 2 * S))]
 
     def kernel(src, crs, rt, is_prep, config):
         return ttnn.KernelDescriptor(
@@ -301,31 +304,18 @@ def create_program_descriptor(x, expert_offsets, expert_counts, w1s, w2s, output
             dst_full_sync_en=compute_kernel_config.dst_full_sync_en,
         )
 
-    def sub_rt(rt_all, cores):
-        rt = ttnn.RuntimeArgs()
-        for cx, cy in cores:
-            rt[cx][cy] = list(rt_all[cx][cy])
-        return rt
-
-    reader_c = kernel("relu2_expert_ffn_reader.cpp", compute_crs, compute_rt, False, ttnn.ReaderConfigDescriptor())
-    compute_c = kernel("relu2_expert_ffn_compute.cpp", compute_crs, compute_rt, False, compute_cfg())
-    # one compute-core writer per a-gather receiver rectangle (one Mcast channel each)
-    writers_c = []
-    for rect in layout["gather_rects"]:
-        (x0, y0), (x1, y1) = rect
-        rect_cores = [(cx, cy) for cy in range(y0, y1 + 1) for cx in range(x0, x1 + 1)]
-        writers_c.append(
-            (
-                rect,
-                kernel(
-                    "relu2_expert_ffn_writer.cpp",
-                    _rect_crs(rect),
-                    sub_rt(compute_rt, rect_cores),
-                    False,
-                    ttnn.WriterConfigDescriptor(),
-                ),
-            )
+    # Compute-core dataflow kernels run in dynamic-NoC mode: the in-group gather sends each write on the NoC
+    # whose route does not wrap around the torus (one NoC mode per core, so the reader follows).
+    def dm_dynamic(reader):
+        return ttnn.DataMovementConfigDescriptor(
+            processor=ttnn.DataMovementProcessor.RISCV_1 if reader else ttnn.DataMovementProcessor.RISCV_0,
+            noc=ttnn.NOC.NOC_0 if reader else ttnn.NOC.NOC_1,
+            noc_mode=ttnn.NOC_MODE.DM_DYNAMIC_NOC,
         )
+
+    reader_c = kernel("relu2_expert_ffn_reader.cpp", compute_crs, compute_rt, False, dm_dynamic(True))
+    compute_c = kernel("relu2_expert_ffn_compute.cpp", compute_crs, compute_rt, False, compute_cfg())
+    writer_c = kernel("relu2_expert_ffn_writer.cpp", compute_crs, compute_rt, False, dm_dynamic(False))
     reader_p = kernel("relu2_expert_ffn_reader.cpp", prep_crs, prep_rt, True, ttnn.ReaderConfigDescriptor())
     compute_p = kernel("relu2_expert_ffn_compute.cpp", prep_crs, prep_rt, True, compute_cfg())
     writer_p = kernel("relu2_expert_ffn_writer.cpp", prep_crs, prep_rt, True, ttnn.WriterConfigDescriptor())
@@ -343,36 +333,26 @@ def create_program_descriptor(x, expert_offsets, expert_counts, w1s, w2s, output
     )
     x_mcast.attach(descriptor, "xmc", [reader_c, writer_p], 0)
     ttnn.attach_absent_mcast(reader_p, "xmc")
-    for _, w in writers_c:
-        ttnn.attach_absent_mcast(w, "xmc")
-
-    # a gather: inside each group (S consecutive row-major cores of a gather rectangle), member r sends in
-    # round r. Groups are disjoint, so every channel reuses the same semaphore ids.
-    a_first_sem = x_mcast.next_semaphore_id()
-    a_next_sem = a_first_sem
-    for rect, w in writers_c:
-        a_mcast = ttnn.Mcast(
-            device,
-            ttnn.McastConfig(noc=ttnn.NOC.NOC_1),
-            _rect_crs(rect),
-            S,
-            ttnn.McastRotatingSenderConfig(),
-        )
-        a_mcast.attach(descriptor, "amc", [w], a_first_sem)
-        a_next_sem = max(a_next_sem, a_mcast.next_semaphore_id())
-    ttnn.attach_absent_mcast(writer_p, "amc")
+    ttnn.attach_absent_mcast(writer_c, "xmc")
+    a_next_sem = x_mcast.next_semaphore_id()
 
     sem_red_ready = a_next_sem
     sem_red_arrived = sem_red_ready + 1
-    all_kernels = [reader_c, compute_c, *[w for _, w in writers_c], reader_p, compute_p, writer_p]
+    sem_a_free = sem_red_ready + 2
+    sem_a_data = sem_red_ready + 3
+    all_kernels = [reader_c, compute_c, writer_c, reader_p, compute_p, writer_p]
     for k in all_kernels:
         k.named_compile_time_args = list(k.named_compile_time_args) + [
             ("sem_red_ready", sem_red_ready),
             ("sem_red_arrived", sem_red_arrived),
+            ("sem_a_free", sem_a_free),
+            ("sem_a_data", sem_a_data),
         ]
     descriptor.semaphores = list(descriptor.semaphores) + [
         ttnn.SemaphoreDescriptor(id=sem_red_ready, core_ranges=compute_crs, initial_value=0),
         ttnn.SemaphoreDescriptor(id=sem_red_arrived, core_ranges=compute_crs, initial_value=0),
+        ttnn.SemaphoreDescriptor(id=sem_a_free, core_ranges=compute_crs, initial_value=0),
+        ttnn.SemaphoreDescriptor(id=sem_a_data, core_ranges=compute_crs, initial_value=0),
     ]
     descriptor.kernels = all_kernels
     return descriptor

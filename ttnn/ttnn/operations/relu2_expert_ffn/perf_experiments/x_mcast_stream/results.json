@@ -1,0 +1,253 @@
+{
+ "correct": {
+  "baseline/hot/kb16": 0,
+  "baseline/typical/kb16": 0,
+  "baseline/hot/kb24": 0,
+  "raw_serial/hot/kb16": 0,
+  "raw_serial/typical/kb16": 0,
+  "raw_serial/hot/kb24": 0,
+  "chain/hot/kb16": 0,
+  "chain/typical/kb16": 0,
+  "chain/hot/kb24": 0,
+  "dual/hot/kb16": 0,
+  "dual/typical/kb16": 0,
+  "dual/hot/kb24": 0,
+  "dual_chain/hot/kb16": 0,
+  "dual_chain/typical/kb16": 0,
+  "dual_chain/hot/kb24": 0
+ },
+ "perf": {
+  "hot/kb16/d0/baseline": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d0/raw_serial": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d0/chain": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d0/dual": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d0/dual_chain": {
+   "rounds": 117,
+   "ns": []
+  },
+  "typical/kb16/d0/baseline": {
+   "rounds": 57,
+   "ns": []
+  },
+  "typical/kb16/d0/raw_serial": {
+   "rounds": 57,
+   "ns": []
+  },
+  "typical/kb16/d0/chain": {
+   "rounds": 57,
+   "ns": []
+  },
+  "typical/kb16/d0/dual": {
+   "rounds": 57,
+   "ns": []
+  },
+  "typical/kb16/d0/dual_chain": {
+   "rounds": 57,
+   "ns": []
+  },
+  "hot/kb24/d0/baseline": {
+   "rounds": 78,
+   "ns": []
+  },
+  "hot/kb24/d0/raw_serial": {
+   "rounds": 78,
+   "ns": []
+  },
+  "hot/kb24/d0/chain": {
+   "rounds": 78,
+   "ns": []
+  },
+  "hot/kb24/d0/dual": {
+   "rounds": 78,
+   "ns": []
+  },
+  "hot/kb24/d0/dual_chain": {
+   "rounds": 78,
+   "ns": []
+  },
+  "hot/kb16/d3000/baseline": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d3000/raw_serial": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d3000/chain": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d3000/dual": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d3000/dual_chain": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d6000/baseline": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d6000/raw_serial": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d6000/chain": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d6000/dual": {
+   "rounds": 117,
+   "ns": []
+  },
+  "hot/kb16/d6000/dual_chain": {
+   "rounds": 117,
+   "ns": []
+  }
+ },
+ "seq": [
+  "correct/baseline/hot/kb16",
+  "correct/baseline/typical/kb16",
+  "correct/baseline/hot/kb24",
+  "correct/raw_serial/hot/kb16",
+  "correct/raw_serial/typical/kb16",
+  "correct/raw_serial/hot/kb24",
+  "correct/chain/hot/kb16",
+  "correct/chain/typical/kb16",
+  "correct/chain/hot/kb24",
+  "correct/dual/hot/kb16",
+  "correct/dual/typical/kb16",
+  "correct/dual/hot/kb24",
+  "correct/dual_chain/hot/kb16",
+  "correct/dual_chain/typical/kb16",
+  "correct/dual_chain/hot/kb24",
+  "hot/kb16/d0/baseline",
+  "hot/kb16/d0/raw_serial",
+  "hot/kb16/d0/chain",
+  "hot/kb16/d0/dual",
+  "hot/kb16/d0/dual_chain",
+  "typical/kb16/d0/baseline",
+  "typical/kb16/d0/raw_serial",
+  "typical/kb16/d0/chain",
+  "typical/kb16/d0/dual",
+  "typical/kb16/d0/dual_chain",
+  "hot/kb24/d0/baseline",
+  "hot/kb24/d0/raw_serial",
+  "hot/kb24/d0/chain",
+  "hot/kb24/d0/dual",
+  "hot/kb24/d0/dual_chain",
+  "hot/kb16/d3000/baseline",
+  "hot/kb16/d3000/raw_serial",
+  "hot/kb16/d3000/chain",
+  "hot/kb16/d3000/dual",
+  "hot/kb16/d3000/dual_chain",
+  "hot/kb16/d6000/baseline",
+  "hot/kb16/d6000/raw_serial",
+  "hot/kb16/d6000/chain",
+  "hot/kb16/d6000/dual",
+  "hot/kb16/d6000/dual_chain",
+  "hot/kb16/d0/dual_chain",
+  "hot/kb16/d0/dual",
+  "hot/kb16/d0/chain",
+  "hot/kb16/d0/raw_serial",
+  "hot/kb16/d0/baseline",
+  "typical/kb16/d0/dual_chain",
+  "typical/kb16/d0/dual",
+  "typical/kb16/d0/chain",
+  "typical/kb16/d0/raw_serial",
+  "typical/kb16/d0/baseline",
+  "hot/kb24/d0/dual_chain",
+  "hot/kb24/d0/dual",
+  "hot/kb24/d0/chain",
+  "hot/kb24/d0/raw_serial",
+  "hot/kb24/d0/baseline",
+  "hot/kb16/d3000/dual_chain",
+  "hot/kb16/d3000/dual",
+  "hot/kb16/d3000/chain",
+  "hot/kb16/d3000/raw_serial",
+  "hot/kb16/d3000/baseline",
+  "hot/kb16/d6000/dual_chain",
+  "hot/kb16/d6000/dual",
+  "hot/kb16/d6000/chain",
+  "hot/kb16/d6000/raw_serial",
+  "hot/kb16/d6000/baseline",
+  "correct/baseline/hot/kb16",
+  "correct/baseline/typical/kb16",
+  "correct/baseline/hot/kb24",
+  "correct/raw_serial/hot/kb16",
+  "correct/raw_serial/typical/kb16",
+  "correct/raw_serial/hot/kb24",
+  "correct/chain/hot/kb16",
+  "correct/chain/typical/kb16",
+  "correct/chain/hot/kb24",
+  "correct/dual/hot/kb16",
+  "correct/dual/typical/kb16",
+  "correct/dual/hot/kb24",
+  "correct/dual_chain/hot/kb16",
+  "correct/dual_chain/typical/kb16",
+  "correct/dual_chain/hot/kb24",
+  "hot/kb16/d0/baseline",
+  "hot/kb16/d0/raw_serial",
+  "hot/kb16/d0/chain",
+  "hot/kb16/d0/dual",
+  "hot/kb16/d0/dual_chain",
+  "typical/kb16/d0/baseline",
+  "typical/kb16/d0/raw_serial",
+  "typical/kb16/d0/chain",
+  "typical/kb16/d0/dual",
+  "typical/kb16/d0/dual_chain",
+  "hot/kb24/d0/baseline",
+  "hot/kb24/d0/raw_serial",
+  "hot/kb24/d0/chain",
+  "hot/kb24/d0/dual",
+  "hot/kb24/d0/dual_chain",
+  "hot/kb16/d3000/baseline",
+  "hot/kb16/d3000/raw_serial",
+  "hot/kb16/d3000/chain",
+  "hot/kb16/d3000/dual",
+  "hot/kb16/d3000/dual_chain",
+  "hot/kb16/d6000/baseline",
+  "hot/kb16/d6000/raw_serial",
+  "hot/kb16/d6000/chain",
+  "hot/kb16/d6000/dual",
+  "hot/kb16/d6000/dual_chain",
+  "hot/kb16/d0/dual_chain",
+  "hot/kb16/d0/dual",
+  "hot/kb16/d0/chain",
+  "hot/kb16/d0/raw_serial",
+  "hot/kb16/d0/baseline",
+  "typical/kb16/d0/dual_chain",
+  "typical/kb16/d0/dual",
+  "typical/kb16/d0/chain",
+  "typical/kb16/d0/raw_serial",
+  "typical/kb16/d0/baseline",
+  "hot/kb24/d0/dual_chain",
+  "hot/kb24/d0/dual",
+  "hot/kb24/d0/chain",
+  "hot/kb24/d0/raw_serial",
+  "hot/kb24/d0/baseline",
+  "hot/kb16/d3000/dual_chain",
+  "hot/kb16/d3000/dual",
+  "hot/kb16/d3000/chain",
+  "hot/kb16/d3000/raw_serial",
+  "hot/kb16/d3000/baseline",
+  "hot/kb16/d6000/dual_chain",
+  "hot/kb16/d6000/dual",
+  "hot/kb16/d6000/chain",
+  "hot/kb16/d6000/raw_serial",
+  "hot/kb16/d6000/baseline"
+ ]
+}

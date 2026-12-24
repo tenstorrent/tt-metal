@@ -6,8 +6,8 @@
 // prep cores:    multicast each owned tilized x block [M_BLK x KB] from cb_x_tilized into cb_x slot
 //                (round % X_DEPTH) of every compute core (ttnn.Mcast rotating sender over the prep cores).
 // compute cores, per chunk n:
-//   gather_a_block        S rotating multicast rounds inside my group: in round s I send my cb_a_local slice
-//                         to slot s of every member's cb_a_gathered; in the other rounds I receive.
+//   gather_a_block        one parallel phase inside my group: I unicast my cb_a_local slice into slot s of
+//                         every member's cb_a_gathered (NoC per destination), fenced by two counters.
 //   reduce_scatter_block  as owner: reserve my cb_red_in slot, publish "ready" to the G contributors;
 //                         as contributor: write each owner's T_OWN partial tiles into its slot, then bump its
 //                         arrival counter; as owner: wait G arrivals, push cb_red_in to compute.
@@ -63,6 +63,8 @@ constexpr uint32_t cb_y_id = get_named_compile_time_arg_val("cb_y");
 constexpr uint32_t cb_x_tilized_id = get_named_compile_time_arg_val("cb_x_tilized");
 constexpr uint32_t sem_red_ready_id = get_named_compile_time_arg_val("sem_red_ready");
 constexpr uint32_t sem_red_arrived_id = get_named_compile_time_arg_val("sem_red_arrived");
+constexpr uint32_t sem_a_free_id = get_named_compile_time_arg_val("sem_a_free");
+constexpr uint32_t sem_a_data_id = get_named_compile_time_arg_val("sem_a_data");
 
 constexpr auto x_args = TensorAccessorArgs<0>();
 constexpr auto off_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
@@ -106,9 +108,6 @@ void run() {
     constexpr auto xmc = McastArgs<
         get_named_compile_time_arg_val("xmc_ct_offset") + (IS_PREP ? 0 : 0),
         get_named_compile_time_arg_val("xmc_rt_offset")>();
-    constexpr auto amc = McastArgs<
-        get_named_compile_time_arg_val("amc_ct_offset") + (IS_PREP ? 0 : 0),
-        get_named_compile_time_arg_val("amc_rt_offset")>();
     Noc noc;
     ExpertTable table;
 
@@ -160,8 +159,34 @@ void run() {
         CircularBuffer cb_y(cb_y_id);
         Semaphore<> red_ready(sem_red_ready_id);
         Semaphore<> red_arrived(sem_red_arrived_id);
-        auto a_sender = amc.sender(noc);
-        auto a_receiver = amc.receiver(noc);
+        const uint32_t sem_a_free = get_semaphore(sem_a_free_id);
+        const uint32_t sem_a_data = get_semaphore(sem_a_data_id);
+        volatile tt_l1_ptr uint32_t* a_free_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_a_free);
+        volatile tt_l1_ptr uint32_t* a_data_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_a_data);
+        constexpr uint32_t MEMBER_ARG0 = 3 + 2 * G;  // runtime args: member r's virtual (x, y) at MEMBER_ARG0 + 2r
+        // NoC whose route to member r does not wrap around the torus (NoC0 east/south, NoC1 west/north).
+        auto noc_for = [&](uint32_t r) -> uint8_t {
+            const uint32_t dx = get_arg_val<uint32_t>(MEMBER_ARG0 + 2 * r);
+            const uint32_t dy = get_arg_val<uint32_t>(MEMBER_ARG0 + 2 * r + 1);
+            const uint32_t mx = my_x[noc_index], my = my_y[noc_index];
+            return (dx > mx || (dx == mx && dy > my)) ? 0 : 1;
+        };
+        auto signal_group = [&](uint32_t sem_l1) {
+            for (uint32_t r = 0; r < S; ++r) {
+                if (r != s) {
+                    const uint8_t nc = noc_for(r);
+                    noc_semaphore_inc(
+                        get_noc_addr(
+                            get_arg_val<uint32_t>(MEMBER_ARG0 + 2 * r),
+                            get_arg_val<uint32_t>(MEMBER_ARG0 + 2 * r + 1),
+                            sem_l1,
+                            nc),
+                        1,
+                        nc);
+                }
+            }
+            noc_semaphore_inc(get_noc_addr(my_x[noc_index], my_y[noc_index], sem_l1), 1);
+        };
 
         const uint32_t a_slice_bytes = A_LOCAL_TILES * get_tile_size(cb_a_local_id);
         const uint32_t part_tile_bytes = get_tile_size(cb_partial_id);
@@ -190,17 +215,37 @@ void run() {
             // ---- gather_a_block ----
             {
                 MaybeDeviceZoneScope("w-gather-a");
+                // One parallel phase: every member writes its slice into slot s of every member's ring slot
+                // n%2 (unicast, NoC chosen per destination), with two monotonic counters: "free" (all members'
+                // slot n%2 released by compute) before writing, "data" (all slices landed) before pushing.
+                // Raw NoC: a ttnn.Mcast channel carries one sender at a time (its rotating mode serializes
+                // the senders with a handshake per round — the cost removed here, 9.8 -> 4.1 us per chunk
+                // measured in perf_experiments/parallel_group_gather); S concurrent senders sharing one
+                // counter pair are not expressible with it.
                 cb_a_gathered.reserve_back(S * A_LOCAL_TILES);
-                const uint32_t gathered_l1 = cb_a_gathered.get_write_ptr();
+                signal_group(sem_a_free);
+                const uint32_t dst = cb_a_gathered.get_write_ptr() + s * a_slice_bytes;
                 cb_a_local.wait_front(A_LOCAL_TILES);
-                for (uint32_t r = 0; r < S; ++r) {
-                    if (r == s) {
-                        a_sender.send(cb_a_local.get_read_ptr(), gathered_l1 + s * a_slice_bytes, a_slice_bytes);
-                    } else {
-                        a_receiver.receive(n * S + r);
-                    }
+                const uint32_t src = cb_a_local.get_read_ptr();
+                noc_semaphore_wait_min(a_free_ptr, S * (n + 1));
+                for (uint32_t i = 0; i < S; ++i) {
+                    const uint32_t r = (s + i) % S;  // stagger destinations across members
+                    const uint8_t nc = noc_for(r);
+                    noc_async_write(
+                        src,
+                        get_noc_addr(
+                            get_arg_val<uint32_t>(MEMBER_ARG0 + 2 * r),
+                            get_arg_val<uint32_t>(MEMBER_ARG0 + 2 * r + 1),
+                            dst,
+                            nc),
+                        a_slice_bytes,
+                        nc);
                 }
+                noc_async_write_barrier(0);
+                noc_async_write_barrier(1);
                 cb_a_local.pop_front(A_LOCAL_TILES);
+                signal_group(sem_a_data);
+                noc_semaphore_wait_min(a_data_ptr, S * (n + 1));
                 cb_a_gathered.push_back(S * A_LOCAL_TILES);
             }
         };
@@ -283,6 +328,8 @@ void run() {
         if (have_prev) {
             reduce_store(n - 1, prev_c, prev_m, prev_row);
         }
+        noc_async_atomic_barrier(0);
+        noc_async_atomic_barrier(1);
     }
 }
 

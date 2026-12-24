@@ -27,3 +27,34 @@
 - Golden test progress: 8/8 passing
 - Issues encountered: one unit-directory run showed 3 failed / 4 errors (107 s vs ~38 s, log overwritten); 3 repeat runs, 20 dev-mode stress calls and 16 acceptance repeats all passed — treated as a transient of the shared board, not reproduced.
 - Tests added: none.
+
+## Perf 1
+- Reference (instrumented op after Refinement 2; golden metrics plugin, one run): typical 1600 rows **1 157 237 ns**, hot 4000 rows **1 807 463 ns**. Zone kernel spans (`--profile`, perf bench): typical 1 121 µs, hot 1 868 µs.
+- Breakdown (cumulative ablation, whole-op kernel span µs; temporary switches, removed after):
+
+  | variant | typical | hot |
+  |---|---|---|
+  | full | 1 121 | 1 868 |
+  | no weight DRAM reads | 745 | 1 492 |
+  | no compute (SKIP_COMPUTE + raw mm2 + SFPU) | 1 078 | 1 664 |
+  | no weights + no compute | 765 | 1 525 |
+  | + x multicast token payload (sync floor) | 559 | 1 124 |
+
+  Part SOLs: weights 731 / 685 µs (DRAM 512 GB/s), matmul 134 / 308 µs. Compute is hidden (removing it after the weights saves nothing). Weights alone ≈ their SOL, so typical's 1 121 µs is the 559 µs synchronization floor plus overlap loss; hot is floor-dominated (≈ 29 µs per chunk of pure handshakes: 3 lockstep x rounds over 120 cores, 8 sequential in-group gather rounds, a 14-way ready/arrival reduce rendezvous). Ranked bottleneck: sync floor (gather rounds, reduce rendezvous, x rounds), then x multicast payload (≈ 200 / 400 µs).
+- Portfolio (3 perf-part-optimizers, isolated benches in `perf_experiments/`):
+
+  | idea | verdict | isolated measurement | domain |
+  |---|---|---|---|
+  | parallel_group_gather: one parallel unicast phase per chunk (each write on the non-wrapping NoC) instead of 8 rotating Mcast rounds | **WIN** | 40 chunks, all 14 groups: 408 k → 176 k ns (9.8 → 4.1 µs/chunk); 4-/8-/16-tile slices 3.0× / 2.3× / 1.7×; bit-identical | everywhere tested; needs DM_DYNAMIC_NOC on compute-core reader + writer |
+  | reduce_rendezvous: credit ring (D=3), flush instead of barrier, contiguous writes, pull | NULL (pull REGRESSION +20 %) | 8.1 → 6.6 µs/chunk alone, ≤ 1.3 % (noise) with op-like work + skew | owner-sum wait is skew/imbalance, not protocol |
+  | x_mcast_stream: dual-NoC split payload + pre-ack/sender token chain | WIN (not graduated this round) | hot 441 → 282 µs, typical 217 → 137 µs isolated; 1.28× when the consumer holds a block 2.2 µs, flat at 4.4 µs | raw protocol, 11 semaphores, X_DEPTH=2 only |
+- Graduated: parallel_group_gather, as the op's only gather path (ttnn.Mcast `amc` channel and the per-rectangle writer kernels deleted; compute-core reader/writer in DM_DYNAMIC_NOC; two counter semaphores `sem_a_free` / `sem_a_data`; zone `w-gather-a` kept). No carve-out.
+- Whole op after (golden metrics plugin): typical 1 157 237 → **1 118 619** ns, hot 1 807 463 → **1 552 674** ns (−14 %), 16×32 1 179 994 → 1 081 891, 1×2048 687 010 → 584 022, small 185 421 → 146 374 / 95 795 → 76 271. Zone spans: typical 1 121 → 1 121 µs (weights/overlap-bound, flat), hot 1 868 → 1 564 µs.
+- Guard set: all 8 golden cells pass (PCC 0.9995–0.9998), unit directory 11/11; no cell slower.
+- x_mcast_stream deferred to round 2 to be weighed against the re-measured breakdown (its gain depends on how long mm1 holds a cb_x slot, and it costs 11 of the 16 semaphores).
+
+### Helper bypasses
+
+| helper | kind | what was missing / hard | helper ns | raw ns | site |
+|---|---|---|---|---|---|
+| `ttnn.Mcast` / `McastArgs` (rotating sender) | capability | a channel carries one sender at a time; its rotating mode serializes the S senders with a handshake per round. An all-to-all with S concurrent senders sharing one free/data counter pair, each write routed on the non-wrapping NoC, is not expressible | 9 800 / chunk | 4 100 / chunk | `relu2_expert_ffn_writer.cpp` gather lambda |
