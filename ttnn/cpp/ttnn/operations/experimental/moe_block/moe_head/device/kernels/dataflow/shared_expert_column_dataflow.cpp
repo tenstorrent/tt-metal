@@ -479,7 +479,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 cb_push_back(router_w_cb, router_expert_tiles_per_column * router_k_chunk_tiles);
             }
             if (iteration + 1 == router_iterations) {
-                noc_async_writes_flushed();  // (my sets' source words read: re-arm them)
+                noc_async_writes_flushed();                    // (my sets' source words read: re-arm them)
                 *args.phase_word(router_x_ready_flag_id) = 0;  // (re-armed: no more sets come this call - the x lead
                                                                // sets from its own word, router_x_sent_flag_id)
                 *args.phase_word(router_w_ready_flag_id) = 0;
@@ -722,7 +722,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         cb_push_back(reduce_scatter_arrival_forward_cb, zone_pages);
                     }
                     ++forward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == forward_arrival_slots &&
+                    if ((row_chunks > 1 || row_block::TOTAL_BLOCKS > 1) && slot + 1 == forward_arrival_slots &&
                         reduce_scatter_zone_tiles_forward > forward_zone_pages) {  // (the chunk padded to the whole
                         // zone: the compute pops it all, the next chunk's slots from the zone's start again)
                         cb_reserve_back(
@@ -759,7 +759,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         cb_push_back(reduce_scatter_arrival_backward_cb, zone_pages);
                     }
                     ++backward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == backward_arrival_slots &&
+                    if ((row_chunks > 1 || row_block::TOTAL_BLOCKS > 1) && slot + 1 == backward_arrival_slots &&
                         reduce_scatter_zone_tiles_backward > backward_zone_pages) {
                         cb_reserve_back(
                             reduce_scatter_arrival_backward_cb,
@@ -906,7 +906,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             ++credited_rounds;
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::TOTAL_BLOCKS > 1) {
         for (; latent_chunks_ready < live_chunks;
              ++latent_chunks_ready) {  // (row blocks: a page a chunk in every block - the compute pops live_chunks -
                                        // fillers past mine)
@@ -960,7 +960,7 @@ void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const ColumnDataflowArgs args = read_column_dataflow_args();
     uint32_t w_rounds_before_block = 0;  // (a launch starts the count)
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args, block, w_rounds_before_block);
         row_block::end(block);

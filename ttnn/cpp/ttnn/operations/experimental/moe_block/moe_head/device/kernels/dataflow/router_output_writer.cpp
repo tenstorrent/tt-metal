@@ -182,7 +182,7 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
         while (*route_words_ready == 0) {
             invalidate_l1_cache();
         }
-        *route_words_ready = 0;  // (re-arm)
+        *route_words_ready = 0;                                         // (re-arm)
         const uint32_t first_token = iteration_first_token(iteration);  // (my row tile of iteration `iteration`)
         if constexpr (padded_chunk) {
             // (padding tokens - their rows not real - get no route: not dispatched)
@@ -319,12 +319,32 @@ void process_row_block(const OutputWriterArgs& args, uint32_t block) {
         }
     }
     write_route_words(router_iterations - 1);  // (the last iteration's after the planner: off the routing chain)
+    // Dispatch scans the capacity-sized route table. Clear this core's skipped tiles
+    // on the last live block so a shorter replay cannot resend the previous pack.
+    if constexpr (row_block::ACTIVE_BLOCKS < row_block::TOTAL_BLOCKS) {
+        if (row_block::is_last()) {
+            constexpr uint32_t bytes = tt::constants::TILE_HEIGHT * sizeof(uint32_t) * route_words_per_token;
+            static_assert(bytes <= MEM_ZEROS_SIZE);
+            for (uint32_t b = row_block::ACTIVE_BLOCKS; b < row_block::TOTAL_BLOCKS; ++b) {
+                const auto routes = TensorAccessor(
+                    route_words_accessor_args,
+                    args.route_words_address + b * row_block::kRouteWordsStride,
+                    route_page_bytes);
+                for (uint32_t i = 0; i < router_iterations; ++i) {
+                    const auto dest =
+                        routes.get_noc_addr(0) + iteration_first_token(i) * sizeof(uint32_t) * route_words_per_token;
+                    noc_async_write(MEM_ZEROS_BASE, dest, bytes);
+                }
+            }
+            noc_async_write_barrier();
+        }
+    }
 }
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const OutputWriterArgs args = read_output_writer_args(moe_block_args::arg_pointer(0));
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args, block);
         row_block::end(block);

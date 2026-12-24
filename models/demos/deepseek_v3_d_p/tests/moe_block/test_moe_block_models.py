@@ -1122,7 +1122,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
             probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
             keys[chunk] = probe._packing(probe._block(chunk))
-            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype) {keys[chunk][0]}")
+            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype, mixed latent) {keys[chunk][0]}")
             _release_blocks(mesh_device)
         pairs = [(a, b) for i, a in enumerate(chunks) for b in chunks[i + 1 :]]
         pick = next((p for p in pairs if keys[p[0]][0] != keys[p[1]][0]), None)
@@ -1154,4 +1154,228 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
         assert not bad, f"{model} {mesh}: one adapter at chunks {a} / {b} differs from fresh adapters: {bad}"
     finally:
         gc.collect()
+        _release_blocks(mesh_device)
+
+
+def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
+    """Reuse one metadata page across compact and full traces, changing ragged lengths and slots on replay."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    sp = mesh_device.shape[0]
+    rows = chunk // sp
+    x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+    first = [(i, 0, chunk) for i in range(n)]
+    second = [(n - i, 0, chunk) for i in range(n)]
+    first[0] = (0, 0, 705)
+    second[-1] = (1, chunk, chunk + 129)
+    meta = block._meta_tensor(forward_words(first, capacity))
+
+    def compact():
+        return run.ffn(x, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+
+    def full():
+        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity)
+
+    def bounded():
+        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
+
+    def read(out, slots):
+        return _to_host(out, mesh_device, slots * chunk, width).reshape(sp, slots, rows, width)
+
+    # A caller retaining a full activation can still give the aligned plan a static bound.
+    variants = (compact, full, bounded) if block.chunk_aligned else (compact, full)
+    traces = []
+    outputs = {}
+    try:
+        for issue in variants:
+            ttnn.deallocate(issue())
+        for issue in variants:
+            tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+            out = issue()
+            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+            traces.append(tid)
+            outputs[issue] = out
+
+        for chunks in (first, second, first):
+            words = forward_words(chunks, capacity)
+            host = ttnn.from_torch(
+                torch.tensor([[[words]]], dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            ttnn.copy_host_to_device_tensor(host, meta)
+            for tid in traces:
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            got = read(outputs[compact], n)
+            if bounded in outputs:
+                padded = read(outputs[bounded], capacity)
+                assert torch.equal(padded[:, :n], got)
+                assert not torch.count_nonzero(padded[:, n:])
+            ref = read(outputs[full], capacity)[:, :n]
+            # Grouped full packs can have a different BF16 accumulation order.
+            result = measure_accuracy(
+                ref, got, name="full vs compact replay", pcc_threshold=0.999, nrmse_threshold=0.01
+            )
+            assert result.ok, "\n".join(result.failures)
+            # An independent host record catches two traces both using the original metadata.
+            eager = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            assert torch.equal(got, read(eager, n))
+            ttnn.deallocate(eager)
+        assert x.is_allocated()
+    finally:
+        for tid in traces:
+            ttnn.release_trace(mesh_device, tid)
+        for out in outputs.values():
+            ttnn.deallocate(out)
+        ttnn.deallocate(meta)
+        ttnn.deallocate(x)
+
+
+@_parametrize(
+    [
+        BlockCase("kimi_k3_1", "xy4", 8 * 2560),
+        BlockCase("kimi_k3", "4x4", 4 * 2560),
+        BlockCase("glm53", "4x4", 4 * 2560),
+        BlockCase("glm53", "4x4", 3 * 2560),
+        BlockCase("minimax_m3", "2x4", 4 * 1024),
+    ]
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
+    """Skip empty blocks for both tails, including whole idle splits at the metadata limit."""
+    chunk = 1024 if case.model == "minimax_m3" else 2560
+    capacity = case.chunk // chunk
+    sp = mesh_device.shape[0]
+    run = _setup(case, mesh_device)
+    block = run.ffn._block(case.chunk, capacity)
+    calls = []
+    forward = block._forward
+
+    def count(x, weights, span, split=0):
+        out = forward(x, weights, span, split=split)
+        calls.append((split, span["live_chunks"], block.last_head.row_blocks, block.last_head.active_blocks))
+        return out
+
+    def host(out, slots=capacity):
+        value = _to_host(out, mesh_device, slots * chunk, MODELS[case.model].cfg.EMB_SIZE)
+        ttnn.deallocate(out)
+        return value.reshape(sp, slots, chunk // sp, -1)
+
+    monkeypatch.setattr(block, "_forward", count)
+    try:
+        per_split = block.chunks_per_split
+        assert block.chunk_aligned and per_split * block.splits == capacity
+        # Allocate staging on a partial call first, then alternate schedules.
+        for n in [1, *range(capacity, 0, -1), capacity]:
+            chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
+            if 1 < n < capacity:
+                chunks[0] = (0, 0, 705)
+            calls.clear()
+            # Eager infers the live count from host chunks. Only a trace supplies it explicitly.
+            y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity))
+            assert [(split, live) for split, live, _, _ in calls] == [
+                (i // per_split, min(n - i, per_split)) for i in range(0, n, per_split)
+            ]
+            assert all(active * per_split == live * total for _, live, total, active in calls)
+            grouped = any(total < block.row_blocks for _, _, total, _ in calls)
+            if capacity == 8:
+                assert block.splits == 2
+                assert grouped == (n >= per_split or n == 2)
+            if n == 2 and capacity == 4 and case.model == "kimi_k3":
+                assert (block.last_head.active_blocks, block.last_head.row_blocks) == (1, 2)
+            if n == capacity == 4:
+                # The four-chunk production shapes can all reuse grouped full packs.
+                assert block.splits == 1 and block.last_head.row_blocks < capacity
+            # Check the last executed split before the control can clear stale routes.
+            _, live, total, active = calls[-1]
+            if live < per_split:
+                for shard in ttnn.get_device_tensors(block.last_head.route_words):
+                    routes = ttnn.to_torch(shard).reshape(total, -1)
+                    assert not torch.count_nonzero(routes[active:].to(torch.int64))
+            # Force the one-chunk layout for the reference, even for a full pack.
+            ref = host(
+                block(run.x_tt, run.ffn._weights(block), chunks=chunks, live_chunks=capacity, allow_grouping=False)
+            )
+            assert torch.isfinite(y).all()
+            if grouped:
+                # Grouping chunks changes the BF16 accumulation order.
+                result = measure_accuracy(
+                    ref[:, :n], y[:, :n], name="grouped vs chunk-aligned MoE", pcc_threshold=0.999, nrmse_threshold=0.01
+                )
+                assert result.ok, "\n".join(result.failures)
+            else:
+                assert torch.equal(ref[:, :n], y[:, :n])
+            assert not torch.count_nonzero(y[:, n:])
+
+            if n < capacity:
+                # A compact caller can omit whole splits as well as the unused rows of the final split.
+                x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * chunk // sp, run.x_tt.shape[-1]))
+                compact = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+                assert torch.equal(host(compact, n), y[:, :n])
+                assert x.is_allocated()
+                ttnn.deallocate(x)
+
+        for n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
+            _check_compact_replay(run, block, mesh_device, chunk, capacity, n, MODELS[case.model].cfg.EMB_SIZE)
+    finally:
+        _release_blocks(mesh_device)
+
+
+@_parametrize([BlockCase("glm53", "4x4", 2 * 5120)])
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_subdivisions(case, mesh_device, device_params, monkeypatch):
+    """Exercise two blocks per chunk even on machines where the larger block would fit."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import moe_block_utils
+
+    make_config = moe_block_utils.MoEBlockConfig
+
+    def subdivided(**kwargs):
+        config = make_config(**kwargs)
+        config.force_head_row_blocks = 4
+        return config
+
+    monkeypatch.setattr(moe_block_utils, "MoEBlockConfig", subdivided)
+    run = _setup(case, mesh_device)
+    try:
+        block = run.ffn._block(case.chunk, 2)
+        assert block.chunk_aligned and block.chunks_per_split == 2 and block.row_blocks == 4
+        y = run.ffn(run.x_tt, chunks=[(0, 0, 5120), (0, 0, 0)], forward_chunks=2)
+        assert block.last_head.active_blocks == 2
+        width = MODELS[case.model].cfg.EMB_SIZE
+        got = _to_host(y, mesh_device, case.chunk, width).reshape(mesh_device.shape[0], 2, -1, width)
+        assert not torch.count_nonzero(got[:, 1])
+        ttnn.deallocate(y)
+        _check_compact_replay(run, block, mesh_device, 5120, 2, 1, width)
+    finally:
+        _release_blocks(mesh_device)
+
+
+@_parametrize([BlockCase("glm53", "4x4", 4 * 1920)])
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_unaligned(case, mesh_device, device_params):
+    """480 rows/chunk/chip can compact the residual but cannot form a whole 128-row TP group."""
+    run = _setup(case, mesh_device)
+    capacity = 4
+    chunk = case.chunk // capacity
+    sp = mesh_device.shape[0]
+    rows = chunk // sp
+    width = MODELS[case.model].cfg.EMB_SIZE
+    try:
+        block = run.ffn._block(case.chunk, capacity)
+        assert not block.chunk_aligned
+        for n in (1, 3, 2):
+            chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
+            full = run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity)
+            ref = _to_host(full, mesh_device, case.chunk, width).reshape(sp, capacity, rows, width)
+            ttnn.deallocate(full)
+            x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+            y = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            value = _to_host(y, mesh_device, n * chunk, width).reshape(sp, n, rows, width)
+            assert torch.isfinite(value).all() and torch.equal(value, ref[:, :n])
+            ttnn.deallocate(y)
+            ttnn.deallocate(x)
+        for n in (1, 3):
+            _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width)
+    finally:
         _release_blocks(mesh_device)

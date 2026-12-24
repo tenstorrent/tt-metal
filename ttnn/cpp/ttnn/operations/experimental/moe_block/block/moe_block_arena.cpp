@@ -145,14 +145,14 @@ tt::tt_metal::TensorSpec moe_block_arena_spec(
         bp.accumulators,
         accumulators);
     const auto& head = moe_head::setup_moe_head(resources, dtypes, accumulators, l1_free);
-    const uint32_t head_bytes = moe_head::head_tensor_shapes(*head.model).arena_bytes;
+    const uint32_t head_bytes = head.arena_bytes;
     const uint32_t rows_cap = head.inputs.table.logical_shape()[-2] * 32;
     auto spec = routed_experts_combine::routed_experts_combine_arena_spec(
         resources, rows_cap, max_tokens_per_expert, layout, combine, head_bytes);
     // (moe_head's own checks on the arena: L1, its cores, its bytes a core)
     const auto& shard = *spec.memory_config().shard_spec();
     TT_FATAL(
-        shard.grid.contains(moe_head::head_arena_cores(*head.model)),
+        shard.grid.contains(moe_head::head_arena_cores(*head.primary.model)),
         "moe_block: the combine's arena cores do not cover the MoE head's");
     TT_FATAL(
         uint64_t(shard.shape[0]) * shard.shape[1] * 2 >= head_bytes,
