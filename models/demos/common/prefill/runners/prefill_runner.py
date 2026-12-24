@@ -1787,6 +1787,8 @@ def main() -> None:
     layer_split = compute_layer_split(
         NUM_LAYERS, num_stages, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
     )
+    if PASS_SCHEDULE is not None and (migration_publish_enabled() or migration_file_export_enabled()):
+        ADAPTER.validate_migration_placement(layer_split, layout, GLOBAL_MESH_SHAPE)
     first_layer_idx, num_my_layers = layer_split[stage]
     is_first_rank = stage == 0
     is_last_rank = stage == num_stages - 1
@@ -2155,8 +2157,6 @@ def _serve_request(
     if not builds_kv_chunk_table(
         PASS_SCHEDULE,
         migration_requested=migration_publish_enabled() or migration_file_export_enabled(),
-        model_name=ADAPTER.name,
-        num_ranks=layout.num_ranks,
     ):
         logger.info(f"[migration] rank {rank}: looped model, no KV chunk table")
         migration_endpoint = None

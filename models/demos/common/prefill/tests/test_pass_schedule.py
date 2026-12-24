@@ -64,15 +64,11 @@ def test_rank_slice_rejects_a_cut_loop_pass(first, count, match, expect_error):
         SCHEDULE.rank_slice(first, count)
 
 
-def test_loop_export_requires_supported_placement(expect_error):
-    assert builds_kv_chunk_table(SCHEDULE, migration_requested=True, model_name="glm_5_4", num_ranks=1)
-    with expect_error(RuntimeError, "single-rank"):
-        builds_kv_chunk_table(SCHEDULE, migration_requested=True, model_name="glm_5_4", num_ranks=4)
-    assert builds_kv_chunk_table(None, migration_requested=True, model_name="plain")
-    assert builds_kv_chunk_table(None, migration_requested=False, model_name="plain")
-    assert not builds_kv_chunk_table(SCHEDULE, migration_requested=False, model_name="looped")
-    with expect_error(RuntimeError, "looped: KV migration of a looped model requires"):
-        builds_kv_chunk_table(SCHEDULE, migration_requested=True, model_name="looped")
+def test_kv_table_policy():
+    assert builds_kv_chunk_table(None, migration_requested=True)
+    assert builds_kv_chunk_table(None, migration_requested=False)
+    assert builds_kv_chunk_table(SCHEDULE, migration_requested=True)
+    assert not builds_kv_chunk_table(SCHEDULE, migration_requested=False)
 
 
 @pytest.mark.parametrize("mtp_levels", [0, 1], ids=["trunk", "mtp1"])
