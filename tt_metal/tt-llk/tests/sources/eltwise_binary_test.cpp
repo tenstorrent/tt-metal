@@ -34,7 +34,18 @@ inline void perf_binary_mock(const std::uint32_t loop_factor, const std::uint32_
 
     if constexpr (perf_mock_mop<RUN_TYPE>()) // Wormhole isolate mocks: the handshakes below as one MOP stream (perf.h)
     {
+#if defined(ARCH_BLACKHOLE)
+        if constexpr (BType == ckernel::BroadcastType::NONE && !is_fp32_dest_acc_en)
+        {
+            return _perf_mock_binary_<Produce, BType>(loop_factor * num_tiles, 1, 1);
+        }
+        else
+        {
+            return _perf_mock_binary_<Produce, BType>(loop_factor * num_tiles, num_faces_r, num_faces_c);
+        }
+#else
         return _perf_mock_binary_<Produce, BType>(loop_factor * num_tiles, num_faces_r, num_faces_c);
+#endif
     }
     for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
     {
@@ -74,11 +85,33 @@ inline void perf_binary_mock(const std::uint32_t loop_factor, const std::uint32_
             {
                 if constexpr (Produce)
                 {
+#if defined(ARCH_BLACKHOLE)
+                    if constexpr (BType == ckernel::BroadcastType::NONE && !is_fp32_dest_acc_en)
+                    {
+                        _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(1);
+                    }
+                    else
+                    {
+                        _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(num_faces);
+                    }
+#else
                     _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(num_faces);
+#endif
                 }
                 else
                 {
+#if defined(ARCH_BLACKHOLE)
+                    if constexpr (BType == ckernel::BroadcastType::NONE && !is_fp32_dest_acc_en)
+                    {
+                        _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(1);
+                    }
+                    else
+                    {
+                        _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(num_faces);
+                    }
+#else
                     _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(num_faces);
+#endif
                 }
             }
         }
@@ -151,6 +184,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     {
+#line 154
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             formats.unpack_A_src,
@@ -166,10 +200,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         // Must follow HW configure, which overwrites the ALU stoch-rnd bits.
         _llk_unpack_configure_stoch_rnd_<StochRndType::None>();
+        #if defined(ARCH_BLACKHOLE)
+        _llk_unpack_AB_init_<BROADCAST_TYPE, is_fp32_dest_acc_en>(tensor_shape, tensor_shape_b, transpose);
+#else
         _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+#endif
         PROFILER_SYNC();
     }
     {
+#line 173
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
@@ -194,10 +233,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < num_input_blocks; ++block)
                 {
                     const std::uint32_t first = block * input_tiles_in_block;
-                    _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+                    #if defined(ARCH_BLACKHOLE)
+        _llk_unpack_AB_init_<BROADCAST_TYPE, is_fp32_dest_acc_en>(tensor_shape, tensor_shape_b, transpose);
+#else
+        _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+#endif
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; ++tile)
                     {
+                        #if defined(ARCH_BLACKHOLE)
+                        _llk_unpack_AB_<BROADCAST_TYPE, is_fp32_dest_acc_en>(L1_ADDRESS(buffer_A[first + tile]), L1_ADDRESS(buffer_B[first + tile]));
+#else
                         _llk_unpack_AB_<BROADCAST_TYPE>(L1_ADDRESS(buffer_A[first + tile]), L1_ADDRESS(buffer_B[first + tile]));
+#endif
                     }
                     // DEST_TO_SRCA folds operand B, so it unpacks with B's formats and shape.
                     constexpr bool fold_is_b = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA;
@@ -228,7 +275,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_unpack_reconfig_data_format_srcb_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
                         formats.unpack_B_src, formats.unpack_B_dst, TILE_SIZE_UNPACK_B, tensor_shape_b.face_r_dim, tensor_shape_b.total_num_faces());
 #endif
+                    #if defined(ARCH_BLACKHOLE)
+                    _llk_unpack_AB_<BROADCAST_TYPE, is_fp32_dest_acc_en>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
+#else
                     _llk_unpack_AB_<BROADCAST_TYPE>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
+#endif
                 }
             }
         }
@@ -295,17 +346,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     {
+#line 298
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(srca_format, srcb_format);
 #ifndef EN_DEST_REUSE
         constexpr auto REUSE_DEST_TYPE = ckernel::EltwiseBinaryReuseDestType::NONE;
+        #if defined(ARCH_BLACKHOLE)
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE, is_fp32_dest_acc_en>(tensor_shape, ACC_TO_DEST);
+#else
         _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
+#endif
 #endif
         PROFILER_SYNC();
     }
 
     {
+#line 309
         START_PERF_MEASURE("TILE_LOOP")
 #ifdef EN_DEST_REUSE
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
@@ -328,8 +385,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_wait_for_dest_available_<dest_sync>();
                     }
 
-                    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
-                        tensor_shape, ACC_TO_DEST);
+                    #if defined(ARCH_BLACKHOLE)
+                    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE, is_fp32_dest_acc_en>(tensor_shape, ACC_TO_DEST);
+#else
+                    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(tensor_shape, ACC_TO_DEST);
+#endif
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; ++tile)
                     {
                         LLK_ASSERT(
@@ -344,7 +404,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             EltwiseBinaryReuseDestType::NONE>(tensor_shape, tile, false /* clear_fp32_dst_acc */);
                     }
 
-                    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
+                    #if defined(ARCH_BLACKHOLE)
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE, is_fp32_dest_acc_en>(tensor_shape, ACC_TO_DEST);
+#else
+        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
+#endif
                     for (std::uint32_t n = 1; n < tiles_per_accumulation; ++n)
                     {
                         for (std::uint32_t tile = 0; tile < output_tiles_in_block; ++tile)
@@ -461,6 +525,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     {
+#line 464
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src, formats.pack_dst, tile_size, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
@@ -472,6 +537,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
     {
+#line 475
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {

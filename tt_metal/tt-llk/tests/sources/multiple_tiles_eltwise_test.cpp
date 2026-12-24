@@ -26,10 +26,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
         formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, 4 /*num_faces */, 4 /* num_faces */);
+#if defined(ARCH_BLACKHOLE)
+    _llk_unpack_AB_init_<BroadcastType::NONE, is_fp32_dest_acc_en>();
+#else
     _llk_unpack_AB_init_<>();
+#endif
     for (int i = 0; i < params.TILE_CNT; i++)
     {
+#if defined(ARCH_BLACKHOLE)
+        _llk_unpack_AB_<BroadcastType::NONE, is_fp32_dest_acc_en>(L1_ADDRESS(params.buffer_A[i]), L1_ADDRESS(params.buffer_B[i]));
+#else
         _llk_unpack_AB_<>(L1_ADDRESS(params.buffer_A[i]), L1_ADDRESS(params.buffer_B[i]));
+#endif
     }
 }
 
@@ -48,7 +56,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+#if defined(ARCH_BLACKHOLE)
+    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BroadcastType::NONE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE, is_fp32_dest_acc_en>(4, 0);
+#else
     _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BroadcastType::NONE, MATH_FIDELITY>(4, 0);
+#endif
 
     _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
     for (int i = 0; i < params.TILE_CNT; i++)

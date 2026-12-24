@@ -96,7 +96,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             tensor_shape.total_num_faces());
 
         // mul_reduce_scalar_init: unpack A and B, no broadcast/transpose.
+#if defined(ARCH_BLACKHOLE)
+        _llk_unpack_AB_init_<BroadcastType::NONE, is_fp32_dest_acc_en>(tensor_shape, ckernel::Transpose::None);
+#else
         _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
+#endif
         PROFILER_SYNC();
     }
     {
@@ -128,13 +132,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     if (loop != 0 || base != 0)
                     {
+#if defined(ARCH_BLACKHOLE)
+                        _llk_unpack_AB_init_<BroadcastType::NONE, is_fp32_dest_acc_en>(tensor_shape, ckernel::Transpose::None);
+#else
                         _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
+#endif
                     }
                     const std::uint32_t count = (tile_cnt - base < BATCH_SIZE) ? (tile_cnt - base) : BATCH_SIZE;
                     for (std::uint32_t j = 0; j < count; ++j)
                     {
                         const std::uint32_t i = base + j;
+#if defined(ARCH_BLACKHOLE)
+                        _llk_unpack_AB_<BroadcastType::NONE, is_fp32_dest_acc_en>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
+#else
                         _llk_unpack_AB_<BroadcastType::NONE>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
+#endif
                     }
                     _llk_unpack_mul_reduce_scalar_switch_to_reduce_();
                 }
@@ -192,8 +204,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_unary_sfpu_init_once_();
 
         // mul_reduce_scalar_init: element-wise multiply, no accumulate-to-dest.
+#if defined(ARCH_BLACKHOLE)
+        _llk_math_eltwise_binary_init_<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE, is_fp32_dest_acc_en>(
+            tensor_shape, 0 /* acc_to_dest */);
+#else
         _llk_math_eltwise_binary_init_<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
             tensor_shape, 0 /* acc_to_dest */);
+#endif
         PROFILER_SYNC();
     }
     {
@@ -235,8 +252,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t count = (tile_cnt - base < BATCH_SIZE) ? (tile_cnt - base) : BATCH_SIZE;
                     if (loop != 0 || base != 0)
                     {
+#if defined(ARCH_BLACKHOLE)
+                        _llk_math_eltwise_binary_init_<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE, is_fp32_dest_acc_en>(
+                            tensor_shape, 0 /* acc_to_dest */);
+#else
                         _llk_math_eltwise_binary_init_<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
                             tensor_shape, 0 /* acc_to_dest */);
+#endif
                     }
 
                     for (std::uint32_t j = 0; j < count; ++j)

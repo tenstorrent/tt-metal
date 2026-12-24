@@ -44,6 +44,8 @@ class UnpackerAB(Unpacker):
             )
         elif compute_unit.broadcast_type == BroadcastType.Row:
             return f"_perf_unpack_loop_set_valid<true, true>({num_faces});\n"
+        elif not config.dest_acc.value:
+            return f"_perf_unpack_loop_set_valid<true, true>(1);\n"
         else:
             return f"_perf_unpack_loop_set_valid<true, true>({num_faces});\n"
 
@@ -67,6 +69,8 @@ class UnpackerAB(Unpacker):
             )
         elif compute_unit.broadcast_type == BroadcastType.Row:
             return f"_perf_math_loop_clear_valid<true, true>({num_faces});\n"
+        elif not config.dest_acc.value:
+            return f"_perf_math_loop_clear_valid<true, true>(1);\n"
         else:
             return f"_perf_math_loop_clear_valid<true, true>({num_faces});\n"
 
@@ -78,6 +82,7 @@ class UnpackerAB(Unpacker):
         block: BlockData,
     ) -> str:
         broadcast_type = compute_unit.broadcast_type.cpp_enum_value
+        is_fp32_dest_acc_en = config.dest_acc.cpp_enum_value
 
         tensor_shape = compute_unit.src_a.tile_shape.cpp_value
         if compute_unit.transpose_faces.value:
@@ -92,7 +97,7 @@ class UnpackerAB(Unpacker):
                 if compute_unit.transpose_within_face.value
                 else "ckernel::Transpose::None"
             )
-        return f"_llk_unpack_AB_init_<{broadcast_type}>({tensor_shape}, {transpose_value});\n"
+        return f"_llk_unpack_AB_init_<{broadcast_type}, {is_fp32_dest_acc_en}>({tensor_shape}, {transpose_value});\n"
 
     def unpack(
         self,
@@ -104,8 +109,9 @@ class UnpackerAB(Unpacker):
         buffer_a = compute_unit.src_a.cpp_name
         buffer_b = compute_unit.src_b.cpp_name
         broadcast_type = f"BroadcastType::{compute_unit.broadcast_type.value}"
+        is_fp32_dest_acc_en = config.dest_acc.cpp_enum_value
         tile_id_b = block.tile_id_src_b
-        return f"_llk_unpack_AB_<{broadcast_type}>(L1_ADDRESS({buffer_a}[{block.tile_id_src_a}]), L1_ADDRESS({buffer_b}[{tile_id_b}]));\n"
+        return f"_llk_unpack_AB_<{broadcast_type}, {is_fp32_dest_acc_en}>(L1_ADDRESS({buffer_a}[{block.tile_id_src_a}]), L1_ADDRESS({buffer_b}[{tile_id_b}]));\n"
 
     def uninit(
         self,

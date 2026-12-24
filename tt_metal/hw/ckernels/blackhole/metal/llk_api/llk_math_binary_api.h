@@ -20,7 +20,8 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 inline void llk_math_eltwise_binary_init_impl(
     const ckernel::TensorShape& tensor_shape, const std::uint32_t acc_to_dest) {
     constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
@@ -35,7 +36,7 @@ inline void llk_math_eltwise_binary_init_impl(
         StateVal<OperationFpuEltwiseBinary::NumFaces>(tensor_shape.total_num_faces()),
         StateVal<OperationFpuEltwiseBinary::NumFacesCDim>(tensor_shape.num_faces_c_dim)));
 
-    _llk_math_eltwise_binary_init_<eltwise_binary_type, src_b_bcast_type, effective_math_fidelity, binary_reuse_dest>(
+    _llk_math_eltwise_binary_init_<eltwise_binary_type, src_b_bcast_type, effective_math_fidelity, binary_reuse_dest, is_fp32_dest_acc_en>(
         tensor_shape, acc_to_dest);
 }
 
@@ -75,7 +76,8 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 inline void llk_math_eltwise_binary_init(
     const std::uint32_t operand_A,
     [[maybe_unused]] const std::uint32_t operand_B,
@@ -83,7 +85,7 @@ inline void llk_math_eltwise_binary_init(
     const std::uint32_t operand_id = get_operand_id(operand_A);
     const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
 
-    llk_math_eltwise_binary_init_impl<eltwise_binary_type, src_b_bcast_type, math_fidelity, binary_reuse_dest>(
+    llk_math_eltwise_binary_init_impl<eltwise_binary_type, src_b_bcast_type, math_fidelity, binary_reuse_dest, is_fp32_dest_acc_en>(
         tensor_shape, acc_to_dest);
 }
 
