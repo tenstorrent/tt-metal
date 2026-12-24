@@ -454,25 +454,26 @@ template <int D, bool HAS_BASE_SCALING = false, bool IS_BASE_TWO = false>
 inline void log_fp32_row() {
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
     if constexpr (D == 0) {
-        TTI_REPLAY(0, 16, 1, 1);
-        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
-        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f40);
-        TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG1, 6);
-        TTI_SFPSETMAN(0, p_sfpu::LREG1, p_sfpu::LREG2, 1);
-        TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG3, 3);
-        TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG2, 6);
-        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, 0);
-        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LCONST_neg1, p_sfpu::LREG2, 0);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATA, 0xaa4b);
-        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpu::LREG4, 0);
-        TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0xb031);
-        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
-        TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0x309d);
-        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
-        TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0xb154);
-        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+        load_replay_buf<Exec>(0 /*start*/, 16 /*len*/, [] {
+            TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+            TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f40);
+            TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG1, 6);
+            TTI_SFPSETMAN(0, p_sfpu::LREG1, p_sfpu::LREG2, 1);
+            TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG3, 3);
+            TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG2, 6);
+            TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, 0);
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LCONST_neg1, p_sfpu::LREG2, 0);
+            TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATA, 0xaa4b);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG6, p_sfpu::LREG4, 0);
+            TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0xb031);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+            TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0x309d);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+            TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0xb154);
+            TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+        });
     } else {
-        TTI_REPLAY(0, 16, 0, 0);
+        TTI_REPLAY(0 /*start_idx*/, 16 /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     }
     TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATA, 0x3266);
     TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
@@ -557,7 +558,7 @@ inline void log_bf16_scaled_row() {
             }
         });
     } else {
-        TTI_REPLAY(0, 16, 0, 0);
+        TTI_REPLAY(0 /*start_idx*/, 16 /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
     }
     if constexpr (IS_BASE_TWO) {
         TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x3400);            // 2^-23
