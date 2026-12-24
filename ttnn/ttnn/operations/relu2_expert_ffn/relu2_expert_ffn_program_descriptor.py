@@ -235,6 +235,7 @@ def create_program_descriptor(x, expert_offsets, expert_counts, w1s, w2s, output
             ("t_own", T_OWN),
             ("sb_h", SB_H),
             ("x_depth", X_DEPTH),
+            ("red_depth", RED_DEPTH),
             ("n_prep", N_PREP),
             ("row_bytes", L * 2),
             ("cb_meta", CB_META),

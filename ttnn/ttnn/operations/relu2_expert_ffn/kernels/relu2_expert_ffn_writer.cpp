@@ -50,7 +50,7 @@ constexpr uint32_t XBLK = M_BLK * KB;
 constexpr uint32_t A_LOCAL_TILES = M_BLK * N1;
 constexpr uint32_t PARTIAL_TILES = M_BLK * LJ;
 constexpr uint32_t RED_BLOCK_TILES = T_OWN * G;
-constexpr uint32_t RED_DEPTH_BLOCKS = 2;
+constexpr uint32_t RED_DEPTH_BLOCKS = get_named_compile_time_arg_val("red_depth");
 
 constexpr uint32_t cb_meta_id = get_named_compile_time_arg_val("cb_meta");
 constexpr uint32_t cb_x_id = get_named_compile_time_arg_val("cb_x");
@@ -132,11 +132,15 @@ void run() {
                     if (round % N_PREP != q) {
                         // prep cores sit inside the x receiver rectangle: take the other senders' rounds
                         // (the data lands in this core's otherwise unused cb_x and is dropped).
+                        MaybeDeviceZoneScope("prep-x-recv-other");
                         x_receiver.receive(round);
                         continue;
                     }
+                    {
+                        MaybeDeviceZoneScope("prep-x-tilized-wait");
+                        cb_x_tilized.wait_front(XBLK);
+                    }
                     MaybeDeviceZoneScope("prep-x-mcast");
-                    cb_x_tilized.wait_front(XBLK);
                     x_sender.send(cb_x_tilized.get_read_ptr(), landing, xblk_bytes);
                     cb_x_tilized.pop_front(XBLK);
                 }

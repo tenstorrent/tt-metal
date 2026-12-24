@@ -135,7 +135,7 @@ for (e : experts with cnt[e] > 0) {
 | offsets/counts DRAM → L1 | uint32 | every reader/writer reads 2 × 64 B pages; compute gets counts via cb_meta + `read_tile_value` | host never reads them |
 | x DRAM (RM) → prep L1 | bf16 RM | prep reader: `m_t·32` row segments of `KB·64` B per block (valid tile-rows only) | |
 | tilize | bf16 tiles | prep compute `compute_kernel_lib::tilize<KB>` | |
-| x prep → compute cores | bf16 tiles | `ttnn.Mcast` rotating sender over the 8 prep cores, receivers = G·S compute cores, handshake | dst = cb_x slot `t % X_DEPTH` |
+| x prep → compute cores | bf16 tiles | `ttnn.Mcast` rotating sender over the 8 prep cores, receiver group = the whole compute+prep rectangle (prep cores receive the rounds they do not send, into their unused cb_x), handshake | dst = cb_x slot `t % X_DEPTH` |
 | W DRAM → L1 | bf8 tiles | reader TensorAccessor, one read per tile, one barrier per expert | |
 | h | DEST (bf16), spill via L1-acc in cb_h_acc (Float16_b) | matmul helper | |
 | a | bf8 | packed by mm1 helper (PostCompute SFPU softcap→relu→square) | stays in L1 |
@@ -150,7 +150,7 @@ for (e : experts with cnt[e] > 0) {
 | Field | Value |
 |-------|-------|
 | Work unit | one chunk `[M_BLK tile-rows]` of one expert, split over all compute cores by `i` (mm1) / (`i`-group, `l`) (mm2) |
-| Grid | full compute grid (12×10 on Blackhole Galaxy); compute cores = first `G·S` row-major, prep cores = next `P` |
+| Grid | full compute grid (12×10 on Blackhole Galaxy). Gather groups must be rectangles (rotating-sender `ttnn.Mcast`, mcast.cpp:85-89), and compute+prep must form one rectangle (the x multicast's single receiver group): groups 0-9 = rows 0-9 × cols 0-7, groups 10-13 = 4×2 blocks in cols 8-11 rows 0-7, prep = cols 8-11 rows 8-9. For `G+1 ≤ rows`: groups = rows 0..G-1 of cols 0-7, prep = row G (`core_layout()` in the descriptor) |
 | Per-core work | mm1 `M_BLK·Lt·N1`, mm2 `M_BLK·I_I·L_J` tile-mults per chunk; owner sums `T_OWN = ceil(M_BLK·L_J/G)` tiles |
 | Remainder | chunk count `ceil(m_e/M_BLK)` (device); last chunk computes nominal rows, writes `m_t` rows; owners past `M_BLK·L_J` tiles compute garbage, write nothing |
 
@@ -216,3 +216,21 @@ Helpers considered and rejected:
 | Deadlock across rounds | x rounds, a rounds, reduce rounds involve different core sets | every core walks the identical (expert, chunk, round) order; owners publish "ready" before waiting on their own partial |
 | Garbage rows in ragged chunks | stale x tiles in rows ≥ m_t | row-independent math; SFPU softcap does not propagate NaN; never written |
 | Device-resident counts | one compile for all counts | counts never in CT/RT args; all loop bounds derived on device |
+
+## Perf baseline (Phase 0, measured)
+
+Speed of light (`references/speed-of-light.md`, Blackhole p150b: 512 GB/s DRAM, LoFi 16 cycles/tile matmul over
+110 cores at 1350 MHz): DRAM = weights of the non-empty experts (23.4 MB each); matmul = row tiles × 2·48·224.
+
+| Case | Measured device ns | DRAM SOL | Matmul SOL | Gap | Target (replaced ÷ 1.5) |
+|------|-------------------|----------|------------|-----|-------------------------|
+| typical 1600 rows (16 experts, 58 tile-rows, 19 chunks) | 1 790 000 | 731 000 | 134 000 | 2.45× | 1 333 000 |
+| hot 4000 rows (15 experts, 133 tile-rows, 39 chunks) | 2 620 000 | 685 000 | 308 000 | 3.8× | 2 933 000 |
+| 16 × 32 rows (weights-bound diagnostic) | 1 630 000 | 731 000 | 37 000 | 2.2× | — |
+| 1 expert × 2048 rows (compute/sync diagnostic, 16 chunks) | 778 000 | 46 000 | 74 000 | 10× | — |
+
+Zone breakdown (typical): compute's weight wait is small (65 µs); `c-mm1-act` ≈ 1.35 ms is dominated by waiting for
+x blocks; the reader blocks ≈ 450 µs reserving the next expert's weight slot (W_DEPTH=2) and cannot ack x rounds
+meanwhile, so the x pipeline drains at every expert boundary. Per chunk (single-expert diagnostic): mm1 ≈ 25 µs,
+mm2 ≈ 11-19 µs, owner sum ≈ 12 µs (rendezvous wait) → ≈ 48 µs/chunk, ≈ 70 cycles per tile matmul (skinny
+`[4×8]·[8×2]` / `[1×16]·[16×6]` shapes are unpack-bound).

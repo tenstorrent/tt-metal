@@ -122,8 +122,11 @@ void run() {
                     if (round % N_PREP != q) {
                         continue;
                     }
+                    {
+                        MaybeDeviceZoneScope("prep-x-read-wait");
+                        cb_x_rm.reserve_back(XBLK);  // nominal block; rows >= m_t stay stale (never written out)
+                    }
                     MaybeDeviceZoneScope("prep-x-read");
-                    cb_x_rm.reserve_back(XBLK);  // nominal block; rows >= m_t stay stale (never written out)
                     const uint32_t l1 = cb_x_rm.get_write_ptr();
                     for (uint32_t r = 0; r < m_t * TILE_ROWS; ++r) {
                         noc_async_read(x_acc.get_noc_addr(row0 + r, b * SEG_BYTES), l1 + r * SEG_BYTES, SEG_BYTES);
@@ -194,8 +197,11 @@ void run() {
             const uint32_t n_chunks = table.chunks(e);
             for (uint32_t c = 0; c < n_chunks; ++c) {
                 for (uint32_t b = 0; b < NKB; ++b, ++round) {
+                    {
+                        MaybeDeviceZoneScope("x-recv-slot-wait");
+                        cb_x.reserve_back(XBLK);
+                    }
                     MaybeDeviceZoneScope("x-recv");
-                    cb_x.reserve_back(XBLK);
                     x_receiver.receive(round);
                     cb_x.push_back(XBLK);
                 }
