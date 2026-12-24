@@ -40,7 +40,6 @@ add_subdirectory(indexer_fused)
 add_subdirectory(kda)
 add_subdirectory(sparse_kv_dispatch)
 add_subdirectory(transfer_sliding_window_kv_cache)
-add_subdirectory(two_bank_index)
 add_subdirectory(topk_large_indices)
 
 # metallium-maintainers-llama-models
@@ -115,7 +114,6 @@ target_link_libraries(
         TTNN::Ops::Experimental::KDA
         TTNN::Ops::Experimental::SparseKvDispatch
         TTNN::Ops::Experimental::TransferSlidingWindowKvCache
-        TTNN::Ops::Experimental::TwoBankIndex
         TTNN::Ops::Experimental::TopkLargeIndices
         TTNN::Ops::Experimental::Gemma4
         TTNN::Ops::Experimental::IndexedPageCache
@@ -178,7 +176,6 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerFused>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvDispatch>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TransferSlidingWindowKvCache>
-        $<TARGET_OBJECTS:TTNN::Ops::Experimental::TwoBankIndex>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkLargeIndices>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Gemma4>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>

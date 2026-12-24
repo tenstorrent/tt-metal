@@ -1,5 +1,0 @@
-set(TTNN_OP_EXPERIMENTAL_TWO_BANK_INDEX_API_HEADERS two_bank_index.hpp)
-
-set(TTNN_OP_EXPERIMENTAL_TWO_BANK_INDEX_SRCS device/two_bank_index.cpp)
-
-set(TTNN_OP_EXPERIMENTAL_TWO_BANK_INDEX_NANOBIND_SRCS two_bank_index_nanobind.cpp)
