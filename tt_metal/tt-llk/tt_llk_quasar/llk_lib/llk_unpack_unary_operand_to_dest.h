@@ -58,9 +58,10 @@ constexpr std::uint32_t _llk_unpack_to_dest_src_tile_counter_(const TensorShape&
 }
 
 /**
- * @brief MOP configuration for unpacking one tile of a single operand directly into the math DEST register (UNP_DEST).
+ * @brief MOP configuration for unpacking num_tiles tiles of a single operand directly into the math DEST register (UNP_DEST).
  *
- * One UNPACR_DEST per descriptor tile: one per run for a 4-face tile, one per face for a tiny tile. Both the L1 and
+ * One UNPACR_DEST per descriptor tile: one per run for a 4-face tile, one per face for a tiny tile. One MOP run unpacks
+ * num_tiles tiles, contiguous in L1 and in DEST. Both the L1 and
  * DEST tile counters auto-increment, the DEST one by tiny_face_stride so faces shorter than 8 rows take 8-row slots,
  * the layout the pack side reads (@ref _llk_pack_mop_config_); back-to-back runs land consecutive tiles at consecutive
  * DEST positions. The caller handles synchronization. This MOP does not set dvalid.
@@ -68,11 +69,13 @@ constexpr std::uint32_t _llk_unpack_to_dest_src_tile_counter_(const TensorShape&
  * @param buf_desc_id: The buffer descriptor ID where the buffer information is stored in the buffer descriptor table;
  *        the fixed per-engine BFD id (ckernel_buf_desc.h)
  * @param tensor_shape: Tile shape the descriptor was programmed with
+ * @param num_tiles: Tiles unpacked per MOP run; the tiles must be contiguous in L1
  */
-inline void _llk_unpack_unary_operand_to_dest_mop_config_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape)
+inline void _llk_unpack_unary_operand_to_dest_mop_config_(
+    const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles = 1)
 {
-    constexpr std::uint32_t MOP_OUTER_LOOP = 1;
-    const std::uint32_t MOP_INNER_LOOP     = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
+    const std::uint32_t MOP_OUTER_LOOP = num_tiles;
+    const std::uint32_t MOP_INNER_LOOP = tensor_shape.total_num_faces() == NUM_FACES ? 1 : tensor_shape.total_num_faces();
 
     const std::uint32_t unpack_tile_instrn =
         TT_OP_UNPACR_DEST_TILE_INC(tiny_face_stride(tensor_shape) /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
@@ -96,6 +99,9 @@ inline void _llk_unpack_unary_operand_to_dest_mop_config_(const std::uint32_t bu
  * @param tensor_shape: Tile shape the descriptor was programmed with (Continuous L1 access); defaults to 32x32. Tiny
  *        tiles land at the DEST layout the pack side reads (@ref _llk_unpack_to_dest_tile_rows_); pass the same shape
  *        to the tile / block calls.
+ * @param num_tiles: Tiles unpacked per MOP run (default 1). A value above 1 requires contiguous L1 tiles and is for
+ *        callers that run the MOP directly: @ref _llk_unpack_unary_operand_to_dest_tile_ then unpacks num_tiles tiles
+ *        into consecutive DEST tiles, and @ref _llk_unpack_unary_operand_to_dest_block_ needs num_tiles == 1.
  * @note Transpose is forced off for both unpacker engines: UNP_DEST does not support it.
  * @note With semaphores, MATH or PACK lends its section through _llk_tile_regs_borrow_<FROM, UNPACK>.
  *       Both threads must call borrow before the tile or block operations and _llk_tile_regs_return_ afterward.
@@ -105,19 +111,20 @@ inline void _llk_unpack_unary_operand_to_dest_mop_config_(const std::uint32_t bu
  *       the software bank offset at zero. Do not call @ref _llk_unpack_dest_section_advance_, since Dest dvalid
  *       switches the bank in hardware. Finish each section with @ref _llk_unpack_dest_dvalid_section_done_.
  */
-inline void _llk_unpack_unary_operand_to_dest_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE)
+inline void _llk_unpack_unary_operand_to_dest_init_(
+    const std::uint32_t buf_desc_id, const TensorShape& tensor_shape = DEFAULT_TENSOR_SHAPE, const std::uint32_t num_tiles = 1)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*TRANSPOSE_EN forced false for UNP_DEST*/);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
-    _llk_unpack_unary_operand_to_dest_mop_config_(buf_desc_id, tensor_shape);
+    _llk_unpack_unary_operand_to_dest_mop_config_(buf_desc_id, tensor_shape, num_tiles);
 }
 
 /**
- * @brief Unpacks one tile of a single operand directly into the math DEST register at dst_tile_idx of the current
- *        section. No synchronization.
+ * @brief Unpacks the tile(s) of the programmed MOP directly into the math DEST register starting at dst_tile_idx of
+ *        the current section: one tile after an init with num_tiles == 1, otherwise num_tiles contiguous tiles. No synchronization.
  *
  * Any number of these calls, each at its own dst_tile_idx, form one section when bracketed by the section handshake
  * (per-section sequence at @ref _llk_unpack_unary_operand_to_dest_init_).
@@ -154,7 +161,8 @@ inline void _llk_unpack_unary_operand_to_dest_tile_(
  * @param l1_tile_stride: L1 tiles between consecutive tiles of the block: 1 for a contiguous block, the DFB stride when
  *        the buffer interleaves the entries of several threads (tt-metal #56194).
  * @param tensor_shape: Tile shape passed to @ref _llk_unpack_unary_operand_to_dest_init_; defaults to 32x32
- * @note Call @ref _llk_unpack_unary_operand_to_dest_init_ before this function.
+ * @note Call @ref _llk_unpack_unary_operand_to_dest_init_ with num_tiles == 1 before this function: it runs the MOP once
+ *       per tile, so a multi-tile MOP would write past the block and ignore l1_tile_stride.
  */
 inline void _llk_unpack_unary_operand_to_dest_block_(
     const std::uint32_t l1_tile_idx,
