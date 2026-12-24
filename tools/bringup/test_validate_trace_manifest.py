@@ -24,6 +24,7 @@ import pytest
 # importable under pytest's importlib import mode regardless of rootdir.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import trace_manifest_validation
 from validate_trace_manifest import main, validate_manifest
 
 
@@ -39,6 +40,12 @@ CONV_PARAMS = {
     "dilation": [1, 1],
     "groups": 1,
 }
+
+
+@pytest.fixture(autouse=True)
+def _manifests_under_repo_root(monkeypatch, tmp_path):
+    # The validator only reads manifests under the repo root; make each test's tmp_path that root.
+    monkeypatch.setattr(trace_manifest_validation, "repo_root", lambda: tmp_path)
 
 
 def _touch(path):
@@ -91,6 +98,13 @@ def _write_manifest(tmp_path, records, input_shape=None, num_records=None, name=
 def test_valid_manifest_passes(tmp_path):
     path = _write_manifest(tmp_path, [_valid_record(tmp_path)])
     assert main(["--manifest", str(path), "--no-shape-check"]) == 0
+
+
+def test_manifest_outside_repo_root_fails(tmp_path, capsys, monkeypatch):
+    path = _write_manifest(tmp_path, [_valid_record(tmp_path)])
+    monkeypatch.setattr(trace_manifest_validation, "repo_root", lambda: tmp_path / "repo")
+    assert main(["--manifest", str(path), "--no-shape-check"]) == 1
+    assert "escapes repo root" in capsys.readouterr().out
 
 
 def test_print_resolved_reports_paths(tmp_path, capsys):
