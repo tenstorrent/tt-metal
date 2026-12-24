@@ -61,10 +61,10 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
     ST_T,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_ring_indexer_score_dsa import (
-    _check_paired_keys_trace_replay,
     _run_full_mesh_accuracy_case,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    _check_paired_keys_trace_replay,
     close_mesh_ccl,
     gather_device_outputs,
     open_mesh_ccl,
