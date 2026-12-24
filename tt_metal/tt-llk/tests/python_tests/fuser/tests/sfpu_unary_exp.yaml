@@ -1,0 +1,50 @@
+# Sweep Exp without approximation on Wormhole and Blackhole: Float32 input
+# unpacked to Dest, Float16_b/Float32 output, as sfpu_unary_shared_sweep.yaml.
+# Their approximate Exp (CLAMP_NEGATIVE off) is valid only for inputs up to
+# about 0.72, so it stays out of this [0.005, 10] sweep.
+
+supported_archs: ["wormhole", "blackhole"]
+excluded_archs:
+  quasar:
+    reason: author_choice
+    detail: >-
+      quasar/sfpu_unary_sweep.yaml sweeps Exp in both approximation modes
+      with the same operands.
+
+dest_acc: true
+
+operands:
+  - name: "input_A"
+    dims: [32, 32]
+    format: [Float32]
+    stimuli:
+      include:
+        - 0.005
+        - [0.01, 1.0]
+        - 1.5
+        - [2.0, 10.0]
+      exclude:
+        - [0.1, 0.2]
+        - [3.0, 4.0]
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: [Float16_b, Float32]
+
+operations:
+  - math:
+      - type: "Fpu"
+        in0: "input_A"
+        operation: "Datacopy"
+        unpacker: "UnpackerA"
+        math_fidelity: "LoFi"
+        unpack_to_dest: true
+        block_size: [32, 32]
+      - type: "UnarySfpu"
+        operation: [Exp]
+        approximation_mode: [false]
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - output: "sfpu_out"
+        packer: "Packer"
+        block_size: [32, 32]
