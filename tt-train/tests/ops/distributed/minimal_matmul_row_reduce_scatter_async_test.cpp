@@ -112,6 +112,7 @@ struct RunOptions {
     uint32_t num_calls = kCalls;
     std::optional<ttnn::CoreCoord> grid;
     std::optional<ttnn::DeviceComputeKernelConfig> compute_config;
+    bool barrier = false;
     float bound = 1e-2F;  // on the relative L2 error, see expect_close
 };
 
@@ -399,7 +400,8 @@ ttnn::Tensor call_op(
     uint32_t call,
     const ttnn::Tensor& buffer,
     const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores,
-    const RunOptions& opt) {
+    const RunOptions& opt,
+    const std::optional<tt::tt_metal::GlobalSemaphore>& barrier = std::nullopt) {
     return ttml::metal::minimal_matmul_row_reduce_scatter_async(
         in.x_of(call),
         in.w,
@@ -413,17 +415,25 @@ ttnn::Tensor call_op(
         opt.compute_config,
         in.transpose_a,
         opt.transpose_b,
-        opt.bidirectional);
+        opt.bidirectional,
+        barrier);
 }
 
 void run(const Problem& p, const DeviceInputs& in, const RunOptions& opt) {
     auto* device = &ttml::autograd::ctx().get_device();
     const std::array<ttnn::Tensor, 2> buffers = {make_buffer(p.shape, in.rank4), make_buffer(p.shape, in.rank4)};
     const auto semaphores = make_semaphores(device);
+    std::optional<tt::tt_metal::GlobalSemaphore> barrier;
+    if (opt.barrier) {
+        barrier = make_semaphores(device).front();
+    }
     std::vector<ttnn::Tensor> outputs;
     outputs.reserve(opt.num_calls);
     for (uint32_t i = 0; i < opt.num_calls; ++i) {
-        outputs.push_back(call_op(in, i, buffers[i % 2], semaphores, opt));
+        const auto buffer = opt.barrier
+                                ? ttml::core::empty(buffers[0].logical_shape(), device, ttnn::DRAM_MEMORY_CONFIG)
+                                : buffers[i % 2];
+        outputs.push_back(call_op(in, i, buffer, semaphores, opt, barrier));
     }
     for (uint32_t i = 0; i < opt.num_calls; ++i) {
         SCOPED_TRACE(testing::Message() << "call " << i);
@@ -725,6 +735,45 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, ProgramCacheHitWithOtherTe
             semaphore.reset_semaphore_value(1000);
         }
     }
+}
+
+// With a barrier semaphore every call takes a buffer of its own, allocated where an ordinary tensor was filled and
+// freed just before. Both ring directions carry blocks. Such a call is another program than one without the barrier.
+// Then a shape whose backward direction carries no block, so its senders only take part in the barrier.
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, BarrierSemaphoreWithABufferPerCall) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    device->clear_program_cache();
+    const Shape s{2048, 256, 768};
+    const Problem p = make_problem(s, ring_size());
+    const DeviceInputs in = upload(p, false);
+    const RunOptions opt{
+        .num_links = 2, .bidirectional = true, .block = Block{2, 4, 2, 2, 1}, .grid = ttnn::CoreCoord{4, 4}};
+    const auto semaphores = make_semaphores(device);
+    const auto barrier = make_semaphores(device).front();
+    const auto kept = make_buffer(s);
+    call_op(in, 0, kept, semaphores, opt);
+    const size_t entries = device->num_program_cache_entries();
+    std::vector<ttnn::Tensor> outputs;
+    for (uint32_t i = 0; i < kCalls; ++i) {
+        {
+            const auto filled_and_freed = make_buffer(s);
+        }
+        const auto buffer = ttml::core::empty(ttnn::Shape({s.M, s.N}), device, ttnn::DRAM_MEMORY_CONFIG);
+        outputs.push_back(call_op(in, i, buffer, semaphores, opt, barrier));
+    }
+    EXPECT_EQ(device->num_program_cache_entries(), entries + 1);
+    for (uint32_t i = 0; i < kCalls; ++i) {
+        SCOPED_TRACE(testing::Message() << "call " << i);
+        expect_matches(p, outputs[i], in.scale_of(i), opt.bound);
+    }
+    RunOptions one_direction = opt;
+    one_direction.bidirectional = false;
+    EXPECT_THAT(
+        [&] { call_op(in, 0, kept, semaphores, one_direction, barrier); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("barrier_semaphore needs both ring directions")));
+
+    const Problem q = make_problem({512, 32, 32}, ring_size());  // one tile wide: one N block per core
+    run(q, upload(q, false), RunOptions{.num_links = 2, .bidirectional = true, .barrier = true});
 }
 
 TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, TransposeAProgramCache) {
@@ -1109,6 +1158,8 @@ TEST_F(Mesh1x2MinimalMatmulRowReduceScatterAsyncTwoDevicesTest, MatchesReference
                         run(p, in, opt);
                     }
                 }
+                // Behind a barrier: on two devices a sender's partner is the neighbour's own sender.
+                run(p, in, RunOptions{.transpose_b = transpose_b, .block = c.block, .barrier = true});
             }
         }
     }

@@ -51,21 +51,24 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
-# Midpoints between the two-run local baseline and CI run 49600765254 on a 14 kW Galaxy.
+# Untraced targets (except full at 512k) and traced full L58-median 512k average runs 50446638906 and 50583871904.
+# Include 50732453735 in the averages for untraced full L58-median 512k and traced L42-max
+# full 64k and first_full 512k.
+# The original targets use midpoints between the two-run local baseline and CI run 49600765254.
 # Traced full L42-max 512k averages CI runs 49773298944 and 49980542065.
 # Traced shared_last uses CI run 50085819330 for warm and 49773298944 for L42-max 512k.
 # Each row lists (untraced, traced) ms for warm/long or 64k/512k.
 _TARGETS_MS = {
     "Galaxy": {
-        CASE["first_full"]: (5.606, 1.858, 5.673, 1.942),
-        CASE["shared_last"]: (2.172, 1.125, 2.183, 1.103),
+        CASE["first_full"]: (6.003, 1.858, 6.035, 1.942),
+        CASE["shared_last"]: (2.372, 1.125, 2.392, 1.103),
     },
 }
 # Skip the untraced L42 shared_last target at 512k because earlier runs differed by 10.7%.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.654, 1.913, 6.031, 2.291), "L42-max": (5.87, 2.051, 7.341, 3.601)},
-    CASE["shared_last"]: {"L58-median": (2.15, 1.072, 2.164, 1.066), "L42-max": (2.165, 1.082, None, 1.139)},
-    CASE["full"]: {"L58-median": (3.104, 1.551, 3.486, 1.932), "L42-max": (3.248, 1.696, 4.777, 3.151)},
+    CASE["first_full"]: {"L58-median": (6.209, 1.913, 6.379, 2.291), "L42-max": (6.18, 2.051, 7.736, 3.5)},
+    CASE["shared_last"]: {"L58-median": (2.359, 1.072, 2.385, 1.066), "L42-max": (2.371, 1.082, None, 1.139)},
+    CASE["full"]: {"L58-median": (3.281, 1.551, 3.666, 1.879), "L42-max": (3.429, 1.654, 4.777, 3.151)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms

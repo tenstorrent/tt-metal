@@ -51,6 +51,9 @@ add_subdirectory(gemma4)
 # metalium-developers-external-experience
 add_subdirectory(isin)
 
+# diagnostics/ owners (named individuals: the Blackhole diagnostics group)
+add_subdirectory(diagnostics/tile_hash)
+
 # cglagovichTT, jonathansuTT (named individuals, not a team)
 add_subdirectory(minimal_matmul)
 add_subdirectory(rgb_to_yuv)
@@ -79,6 +82,7 @@ add_subdirectory(fused_msda)
 add_subdirectory(gdn)
 add_subdirectory(modulated_deform_conv2d)
 add_subdirectory(multi_scale_deformable_attn)
+add_subdirectory(ozaki_matmul)
 add_subdirectory(plusone)
 add_subdirectory(reshape)
 add_subdirectory(ssm)
@@ -116,6 +120,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::IndexedPageCache
         TTNN::Ops::Experimental::PagedCache
         TTNN::Ops::Experimental::IsIn
+        TTNN::Ops::Experimental::TileHash
         TTNN::Ops::Experimental::MinimalMatmul
         TTNN::Ops::Experimental::RgbToYuv
         TTNN::Ops::Experimental::MoEBlock
@@ -134,6 +139,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::GDN
         TTNN::Ops::Experimental::ModulatedDeformConv2d
         TTNN::Ops::Experimental::MultiScaleDeformableAttn
+        TTNN::Ops::Experimental::OzakiMatmul
         TTNN::Ops::Experimental::PlusOne
         TTNN::Ops::Experimental::Reshape
         TTNN::Ops::Experimental::SSM
@@ -176,6 +182,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::PagedCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IsIn>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::TileHash>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MinimalMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::RgbToYuv>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MoEBlock>
@@ -193,6 +200,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::FusedMSDA>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::ModulatedDeformConv2d>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MultiScaleDeformableAttn>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::OzakiMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::PlusOne>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Reshape>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::SSM>

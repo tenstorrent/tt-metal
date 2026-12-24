@@ -8,8 +8,6 @@ Each case targets one regression the merge-gate selection still misses.
 Marks are added only after Sanity history and the promotion checklist.
 """
 
-import os
-
 import pytest
 
 pytestmark = pytest.mark.use_module_device
@@ -190,12 +188,6 @@ def test_integer_reduce_returns_result_or_raises(device, op_name, ttnn_op, torch
     # Positive values so UINT32 and INT32 share the same host tensor.
     host = torch.randint(1, 1000, (1, 1, 32, 32), dtype=torch.int64)
     torch_input = host.to(torch_dtype)
-    # UINT32 sum/max/min pass validation but run the FPU path (bits reinterpreted as
-    # float, not integer-exact). Hardware returns a non-zero result; ttsim kills the
-    # pytest worker on that unpack (xdist: "node down: Not properly terminated").
-    uint32_fpu_reduce = dtype == ttnn.uint32 and op_name in ("sum", "max", "min")
-    if uint32_fpu_reduce and os.environ.get("TT_METAL_SIMULATOR"):
-        pytest.skip("UINT32 sum/max/min take the FPU path; ttsim crashes the worker on that unpack")
 
     tt_input = ttnn.from_torch(host, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     if op_name == "mean":
@@ -213,9 +205,6 @@ def test_integer_reduce_returns_result_or_raises(device, op_name, ttnn_op, torch
     assert not (
         torch.all(got == 0) and not torch.all(expected == 0)
     ), f"{op_name} on {dtype} returned silent zeros; expected {expected.flatten()[:8].tolist()}"
-    # FPU UINT32 is "not silent zeros" only. INT32 sum/max/min must match torch.
-    if uint32_fpu_reduce:
-        return
     assert_equal(expected, got)
 
 

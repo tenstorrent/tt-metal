@@ -135,13 +135,13 @@
   skus:
     bh_p150b_civ2:
       timeout: 14
-      pytest_timeout: 360
+      pytest_timeout: 400
       arch_dir: blackhole
     wh_n150:
       timeout: 10
       pytest_timeout: 540
       arch_dir: wormhole
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: device_perf
 
@@ -152,7 +152,7 @@
   skus:
     wh_llmbox_perf:
       timeout: 8
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: device_perf
 

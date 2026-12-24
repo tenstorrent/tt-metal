@@ -26,8 +26,11 @@
 // Program the REPLAY buffer and MOP for block-contiguous packing.
 // Call once (or when tile dimensions change). Does NOT need to be
 // called again when only num_tiles changes between pack calls.
+// Always inlined, as is llk_pack_block_contiguous: the BFP check then folds for a constant output, and
+// the REPLAY recording stays in the caller, where the SFPI compiler's replay optimization sees it. An
+// out-of-line copy hides it, and the compiler's own recordings can overwrite it (#58433).
 template <bool zero_output = false>
-inline void llk_pack_block_contiguous_mop_config(const std::uint32_t output) {
+__attribute__((always_inline)) inline void llk_pack_block_contiguous_mop_config(const std::uint32_t output) {
     SAN_HOOK(unsupported());
     const std::uint32_t output_id = get_output_id(output);
     // BFP output closes every tile with Last=1 and advances the L1 destination
@@ -49,7 +52,8 @@ inline void llk_pack_block_contiguous_mop_config(const std::uint32_t output) {
 // output: CB identifier.
 // num_tiles: number of tiles to pack; the destination tile range must fit within DEST capacity.
 template <bool is_fp32_dest_acc_en>
-inline void llk_pack_block_contiguous(std::uint32_t tile_index, std::uint32_t output, std::uint32_t num_tiles) {
+__attribute__((always_inline)) inline void llk_pack_block_contiguous(
+    std::uint32_t tile_index, std::uint32_t output, std::uint32_t num_tiles) {
     SAN_HOOK(unsupported());
     LLK_ASSERT(
         (num_tiles >= 1 && ((tile_index + num_tiles - 1) < get_pack_dest_max_tiles<DST_SYNC_MODE>())),

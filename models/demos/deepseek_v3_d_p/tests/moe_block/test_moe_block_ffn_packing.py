@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import ttnn
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
 H, IS, E, LAT = 64, 32, 32, 48  # (small dims: the fakes only read them)
@@ -84,9 +86,6 @@ class _FakeOps:
         self.tails += 1
         return ("w_up", round(float(latent_up.sum()), 3))
 
-    def flat_routed_expert_plan(self, mesh, Hr, I, epc, E, m, *, weights_bf8, pin, layout):
-        return SimpleNamespace(as_dict=lambda: dict(layout))
-
 
 @pytest.fixture
 def ops(monkeypatch):
@@ -136,13 +135,14 @@ def _sd(latent: bool):
     return sd
 
 
-def _block(head_lay, flat=None, accumulators=16):
+def _block(head_lay, flat=None, accumulators=16, chunk_aligned=False):
     return SimpleNamespace(
         resources=SimpleNamespace(head_lay=head_lay),
         dtypes=SimpleNamespace(shared_weights="WeightDtype.Bf8"),
         accumulators=accumulators,
         row_blocks=1,
-        expert_kw={"max_tokens_per_expert": 5120, "layout": dict(flat or FLAT)},
+        plan=SimpleNamespace(flat_plan=SimpleNamespace(as_dict=lambda: dict(flat or FLAT))),
+        chunk_aligned=chunk_aligned,
     )
 
 
@@ -190,6 +190,18 @@ def test_same_packing_reused(ops):
     assert len(ops.heads) == 1 and len(ops.routed) == 1
 
 
+@pytest.mark.parametrize("latent", [False, True])
+def test_chunk_aligned_weight_reuse(ops, latent):
+    """A prefix plan retains the full pack's weight layout, including latent tile mixing."""
+    ffn = _ffn(latent)
+    full = ffn._weights(_block(_lay(NCH=2)))
+    prefix = ffn._weights(_block(_lay(NCH=1), chunk_aligned=True))
+    assert prefix.head is full.head and prefix.gate_up is full.gate_up
+    single = ffn._weights(_block(_lay(NCH=1)))
+    assert (single.head is full.head) == (not latent)
+    assert single.gate_up is full.gate_up
+
+
 def test_routed_layout_change(ops):
     """A block whose flat plan lays the experts out differently (gate/up slots, or only the down cores' DRAM banks) gets
     its own routed weights; the head (same plan) is kept."""
@@ -228,3 +240,31 @@ def test_softmax_router_refuses_a_bias(ops, expect_error):
     with expect_error(AssertionError, "softmax router takes no score correction bias"):
         ffn._weights(_block(_lay()))
     assert not ops.heads
+
+
+def test_reject_oversized_pack_before_device_setup(expect_error):
+    ffn = object.__new__(mbf.TtMoEBlockFfn)
+    with expect_error(ValueError, "1..8 chunks"):
+        ffn._block(9 * 2560, forward_chunks=9)
+
+
+@pytest.mark.parametrize("rows, aligned", [(640, True), (480, False)])
+@pytest.mark.parametrize("record", [PrefillChunk, lambda *args: args], ids=["chunk", "tuple"])
+def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch, expect_error):
+    ffn = _ffn(False)
+    block = object.__new__(mbf.MoEBlock)
+    block.resources = SimpleNamespace(config=SimpleNamespace(forward_chunks=4))
+    block.chunk_aligned, block.chunks_per_split, block.split_rows = aligned, 4, 4 * rows
+    monkeypatch.setattr(ffn, "_block", lambda *args: block)
+    monkeypatch.setattr(ffn, "_weights", lambda block: None)
+    monkeypatch.setattr(mbf, "pad_activation", lambda x, rows, consume: x)
+    x = SimpleNamespace(shape=(1, 1, rows, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    chunks = [record(i, 0, rows * 8) for i in range(3)] + [record(0, 0, 0)]
+    with expect_error(ValueError, "active prefix must cover every live chunk"):
+        ffn(x, chunks=chunks, active_chunks=1, residual_chunks=1)
+
+
+def test_reject_conflicting_packed_metadata(expect_error):
+    ffn = _ffn(False)
+    with expect_error(ValueError, "either chunks or forward_metadata"):
+        ffn(None, chunks=[(0, 0, 2560)], forward_metadata=object())

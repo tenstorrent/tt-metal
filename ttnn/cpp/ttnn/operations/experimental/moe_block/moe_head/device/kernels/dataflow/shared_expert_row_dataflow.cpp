@@ -49,6 +49,7 @@ constexpr uint32_t router_iterations = get_named_compile_time_arg_val(names::kRo
 constexpr uint32_t router_k_tiles = get_named_compile_time_arg_val(names::kRouterKTiles);
 constexpr uint32_t router_k_chunk_tiles = get_named_compile_time_arg_val(names::kRouterKChunkTiles);
 constexpr uint32_t router_core_row_tiles = get_named_compile_time_arg_val(names::kRouterCoreRowTiles);
+constexpr uint32_t x_loaded_flag_id = get_named_compile_time_arg_val(names::kXLoadedFlagId);
 constexpr uint32_t router_x_ready_flag_id = get_named_compile_time_arg_val(names::kRouterXReadyFlagId);
 constexpr uint32_t router_x_sent_flag_id = get_named_compile_time_arg_val(names::kRouterXSentFlagId);
 constexpr uint32_t x_acknowledge_flag_id = get_named_compile_time_arg_val(names::kXAcknowledgeFlagId);
@@ -106,11 +107,10 @@ struct RowDataflowArgs {
     uint32_t steps_per_shard;
     uint32_t shards;
     ArgTable shard_order_table;
-    // then the gather's ports: their count, their "x loaded" word, (NoC x, y) a port, my x-loaded semaphore id
+    // then the gather's ports: their count, their "x loaded" word, (NoC x, y) a port
     uint32_t ports;
     uint32_t x_loaded_word;
     ArgTable port_table;
-    uint32_t x_loaded_semaphore_id;
     // (then the router-done word and y's address: not mine) the reduce-scatter hand-offs: count, the mailbox word,
     // (NoC x, y) a hand-off; the last deferred_handoffs are deferred relays'
     uint32_t handoffs;
@@ -172,8 +172,7 @@ RowDataflowArgs read_row_dataflow_args() {
     args.ports = moe_block_args::arg(ports_at);
     args.x_loaded_word = moe_block_args::arg(ports_at + 1);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
-    args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
-    const uint32_t handoffs_at = ports_at + 5 + 2 * args.ports;  // (past the router-done word and y's address)
+    const uint32_t handoffs_at = ports_at + 4 + 2 * args.ports;  // (past the router-done word and y's address)
     args.handoffs = moe_head_reduce_scatter_words::kHandoffCount.get(moe_block_args::arg(handoffs_at));
     args.deferred_handoffs = moe_head_reduce_scatter_words::kHandoffsDeferred.get(moe_block_args::arg(handoffs_at));
     args.handoff_mailbox_word = moe_block_args::arg(handoffs_at + 1);
@@ -372,7 +371,7 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             get_noc_addr(args.column_noc_x(0), args.row_noc_y, args.phase_words_address + x_read_local_flag_id),
             1);  // (and on my row's lead: the router's x)
         noc_async_atomic_barrier();
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(args.x_loaded_semaphore_id)) = 1;
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.phase_words_address + x_loaded_flag_id) = 1;
     }
     // (skip_padding_chunks, a padded forward: the row chunks up to the last with a real row only (the rest are
     // padding: no x, no shared expert, no reduce-scatter) - for my NCRISC and compute too (ewords +
@@ -504,12 +503,12 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
             if (deferred) {
                 deferred_next = args.handoffs - deferred;
                 deferred_end = args.handoffs;
-            } else if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
+            } else if constexpr (row_chunks > 1 || row_block::TOTAL_BLOCKS > 1) {
                 pop_handoffs(args.handoffs);
             }
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::TOTAL_BLOCKS > 1) {
         // (row blocks: the latent's whole region popped - the compute pads the skipped chunks - so the next block's
         // packs start at its start, where the ports read them)
         cb_wait_front(latent_cb, row_chunks * latent_pages);
@@ -527,7 +526,7 @@ void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const RowDataflowArgs args = read_row_dataflow_args();
     uint32_t chunks_before_block = 0;  // (a launch starts the count)
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args, block, chunks_before_block);
         row_block::end(block);

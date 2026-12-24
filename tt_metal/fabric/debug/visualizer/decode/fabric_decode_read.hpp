@@ -101,8 +101,8 @@ RegionValues<Header> read_ring_buffer(const RouterCapture& capture, const manife
 template <typename T>
 const RegionRead<T>* find_full_read(const RegionValues<T>& values);
 
-// Calls on_header(std::type_identity<Header>{}) for the run's packet header type, the one `fabric.packet_header`
-// names. Fails when no packet header type has that name, which the reader would have refused.
+// Calls on_header(std::type_identity<Header>{}) for the run's router ring buffer packet header type, the one
+// `fabric.packet_header` names. Fails when no router ring buffer header type has that name.
 template <typename OnHeader>
 void visit_run_packet_header_type(const manifest::FabricInfo& fabric, OnHeader&& on_header);
 
@@ -290,7 +290,7 @@ template <typename OnHeader>
 void visit_run_packet_header_type(const manifest::FabricInfo& fabric, OnHeader&& on_header) {
     const bool found =
         manifest::detail::visit_type_named(fabric.packet_header, on_header, manifest::PacketHeaderTypes{});
-    TT_FATAL(found, "Fabric decode: the manifest's packet header {} isn't a packet header type", fabric.packet_header);
+    TT_FATAL(found, "Fabric decode: {} isn't a router ring buffer packet header type", fabric.packet_header);
 }
 
 }  // namespace tt::tt_fabric::decode

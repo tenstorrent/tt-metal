@@ -8,7 +8,7 @@
   schedule's generic contracts (rank slices, ack ids, the ack layout, no KV table) are
   common/prefill/tests/test_pass_schedule.py's.
 * G2 builds its loop layers 'shared' (no indexer, no index cache) and injects pass-1 layer L's own top-k set (A5).
-* The glm_5_4 adapter reads GLM-5.3's TTNN cache directory and never creates one of its own.
+* The adapter resolves each checkpoint's cache, both released loop gates, and the released MTP cache.
 * TtGlm54Transformer runs exactly its stage's steps, gates and ack ids.
 """
 
@@ -35,7 +35,9 @@ STAGES = [G0, G1, G2, G3]
 
 
 @pytest.fixture
-def schedule() -> PassSchedule:
+def schedule(monkeypatch) -> PassSchedule:
+    # Stage placement tests run on hosts without the release mounted.
+    monkeypatch.setattr(GLM54Adapter, "config_builder", staticmethod(glm_5_4_hf_config))
     return pass_schedule(glm_5_4_hf_config())
 
 
@@ -84,9 +86,23 @@ def test_g2_runs_no_indexer_and_injects_layer_ls_own_set():
     assert [pass1_index_set(config, layer) for layer in range(26, 54)] == [g for g in range(7) for _ in range(4)]
 
 
+def test_adapter_defaults_to_bf16_and_shared_cache(monkeypatch):
+    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL", "TT_GLM54_PREFILL_TTNN_CACHE"):
+        monkeypatch.delenv(key, raising=False)
+    adapter = GLM54Adapter()
+    assert adapter.hf_model_path == "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16"
+    assert (
+        adapter.ttnn_cache_default
+        == "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/GLM-5.4-BF16-Cache-prefill"
+    )
+
+
 def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     import models.demos.deepseek_v3_d_p.tt.runners.adapters.mla as mla_adapter
 
+    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
+    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
     glm53_dir = tmp_path / "glm_5_3_bh_32dev" / "8x4"
     glm53_dir.mkdir(parents=True)
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
@@ -98,6 +114,82 @@ def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["glm_5_3_bh_32dev"]
     assert not adapter.builds_missing_weight_cache  # an incomplete cache never rebuilds into GLM-5.3's
     assert adapter.ttnn_cache_default.startswith("/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache")
+
+
+@pytest.mark.parametrize("env,model", [("GLM54_HF_MODEL", "GLM-5.4"), ("PREFILL_HF_MODEL", "GLM-5.4-BF16")])
+def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, expect_error, env, model):
+    import json
+    from types import SimpleNamespace
+
+    import torch
+    from safetensors.torch import save_file
+
+    import models.demos.deepseek_v3_d_p.tt.runners.adapters.mla as mla_adapter
+    from models.demos.common.prefill.runners.runner_utils import resolve_trace_dir
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+    from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
+
+    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
+    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.delenv("TT_GLM54_PREFILL_TTNN_CACHE", raising=False)
+    monkeypatch.setenv(env, str(tmp_path))
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
+    monkeypatch.setattr(mla_adapter.ttnn, "get_num_devices", lambda: 32)
+    text = {
+        "model_type": "glm_loop_text",
+        "dtype": "bfloat16",
+        "indexer_types": glm_5_4_hf_config().indexer_types,
+        "loop_prelude_layers": 26,
+        "loop_layers": 28,
+        "loop_cycles": 2,
+        "loop_swa_window": 128,
+    }
+    release = {"model_type": "glm_loop", "text_config": text}
+    if model == "GLM-5.4":
+        release["quantization_config"] = {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]}
+    (tmp_path / "config.json").write_text(json.dumps(release))
+    tensors = {}
+    for i in range(2):
+        tensors[f"loop_region_gate_1_{i}.weight"] = torch.full((1, 6144), i + 1, dtype=torch.bfloat16)
+        tensors[f"loop_region_gate_1_{i}.bias"] = torch.tensor([i - 3], dtype=torch.bfloat16)
+    save_file(tensors, str(tmp_path / "gates.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(tensors, "gates.safetensors")})
+    )
+
+    adapter = GLM54Adapter()
+    config = adapter.load_hf_config()
+    assert adapter.hf_model_path == str(tmp_path)
+    assert adapter.hf_repo_id == f"zai-org/{model}"
+    assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
+    assert config.quantization_config == release.get("quantization_config")
+    assert config.loop_gate_eps == torch.finfo(torch.float32).eps
+    gates = adapter.loop_gate_weights(config)
+    assert len(gates) == 2
+    for i, gate in enumerate(gates):
+        assert torch.all(gate["norm_weight"] == 1)
+        assert torch.equal(gate["proj_weight"], tensors[f"loop_region_gate_1_{i}.weight"])
+        assert torch.equal(gate["proj_bias"], tensors[f"loop_region_gate_1_{i}.bias"])
+    assert adapter.test_prefill_trace_default is None
+    with expect_error(ValueError, "PREFILL_TRACE_DIR"):
+        resolve_trace_dir(adapter.prefill_trace_default)
+    leaf = tmp_path / "cache" / "glm_5_4_bh_32dev" / "8x4"
+    with expect_error(FileNotFoundError, "No published GLM-5.4 cache"):
+        adapter.weight_cache_path((8, 4))
+    assert not leaf.exists()
+    leaf.mkdir(parents=True)
+    (leaf / "source.json").write_text(json.dumps(GLM54Checkpoint(tmp_path).generation()))
+    assert adapter.weight_cache_path((8, 4)) == leaf
+    tensors["loop_region_gate_1_0.bias"] += 1
+    save_file(tensors, str(tmp_path / "gates.safetensors"))
+    with expect_error(ValueError, "checkpoint"):
+        adapter.weight_cache_path((8, 4))
+    runtime = TtGlm54Runtime.__new__(TtGlm54Runtime)
+    runtime.hf_config = config
+    runtime.config = SimpleNamespace(weight_cache_path=leaf)
+    mtp_config, mtp_cache = runtime._mtp_config_and_cache(2)
+    assert (mtp_config.mtp_layer_idx, mtp_config.num_levels, mtp_cache) == (78, 2, leaf / "mtp")
 
 
 # GLM-5.4 runs its MoE layers on GLM-5.3's MoE block, inherited from GLM53Adapter.
@@ -131,10 +223,13 @@ def test_glm54_reduced_config_runs_the_production_moe(monkeypatch):
     assert model_fabric_payload("glm_5_4") == runner == reduced == 6208
 
 
-def test_adapter_gates_are_the_synthetic_seed_gates():
+def test_explicit_glm53_checkpoint_uses_synthetic_seed_gates(monkeypatch, tmp_path):
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 
     config = glm_5_4_hf_config()
+    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
+    (tmp_path / "config.json").write_text('{"model_type": "glm_moe_dsa"}')
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
     gates = GLM54Adapter().loop_gate_weights(config)
     expected = synthetic_gates(config.hidden_size, 2, seed=GLM54_SYNTHETIC_SEED)
     assert len(gates) == 2
@@ -177,6 +272,46 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
     assert [s for s in steps if s.kind == "layer" and s.loop_pass == 0] == [
         LoopStep("layer", 0, i) for i in range(54, 62)
     ]
+
+
+@pytest.mark.parametrize("traced", [False, True])
+@pytest.mark.parametrize("last_pos", [105, 101], ids=["full", "shortened"])
+def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    # The final stage starts at pass 82. Ending at 101 skips four coda layers but keeps MTP at 106.
+    stage = schedule.rank_slice(82, last_pos - 82 + 1)
+    model.first_layer_idx, model.num_layers = stage.first_layer, stage.num_layers
+    model._ack_positions = {step: i for i, step in enumerate(schedule.passes)}
+    model.mtp_predictor = SimpleNamespace(first_cache_slot=stage.num_layers)
+    model.num_mtp_levels = 1
+    model.is_first_rank, model.is_last_rank = False, True
+    model.is_chunked, model.indexed_rope = True, object()
+    model.padding_side, model.norm = "right", None
+    model._run_layers = lambda *args, **kwargs: (object(), None)
+    acks = []
+
+    def predict(*args, layer_ack_base, on_layer_complete, **kwargs):
+        on_layer_complete(layer_ack_base)
+        return None, None
+
+    if traced:
+        model.run_mtp_traced = predict
+    else:
+        model.run_mtp = predict
+    model.forward(
+        object(),
+        None,
+        actual_isl=32,
+        actual_start=0,
+        mtp_union=SimpleNamespace(num_levels=1),
+        mtp_geometry=object() if traced else None,
+        on_layer_complete=acks.append,
+    )
+    assert acks == [106]
 
 
 def test_transformer_handoff_roles():

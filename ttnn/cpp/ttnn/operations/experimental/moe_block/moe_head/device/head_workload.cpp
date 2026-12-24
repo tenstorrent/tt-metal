@@ -294,6 +294,7 @@ void attach_engine_mcasts(const HeadModel& model, ProgramDescriptor& program_des
         mcast.attach(program_descriptor, name, kernels, next_id);
         next_id = mcast.next_semaphore_id();
     }
+    TT_FATAL(next_id <= 16, "moe_head: {} semaphores exceed the 16 available", next_id);
 }
 
 HeadWorkload build_head_workload(
@@ -405,6 +406,7 @@ HeadWorkload build_head_workload(
         // are 0 with one block: add_row_block_barrier sets them)
         for (auto& kernel_descriptor : program.descriptor.kernels) {
             named_arg(kernel_descriptor, names::kRowBlocks, buffers.row_blocks);
+            named_arg(kernel_descriptor, names::kActiveBlocks, buffers.active_blocks);
             for (const char* name : names::kRowBlockStrides) {
                 named_arg(kernel_descriptor, name, 0);
             }

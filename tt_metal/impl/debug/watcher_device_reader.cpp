@@ -141,7 +141,7 @@ CoreCoord virtual_noc_coordinate(
     if (cluster.arch() == tt::ARCH::BLACKHOLE) {
         return coord;
     }
-    auto grid_size = cluster.get_soc_desc(device_id).grid_size;
+    auto grid_size = cluster.get_soc_desc(device_id).get_grid_size();
     if (coord.x >= grid_size.x || coord.y >= grid_size.y) {
         // Coordinate already in virtual space: NOC0 and NOC1 are the same
         return coord;

@@ -24,7 +24,8 @@
 namespace moe_head_named_args {
 
 // ---- row blocks (row_block.hpp; every kernel) ----
-inline constexpr const char* kRowBlocks = "row_blocks";  // the call's row blocks, a kernel_main loop's count
+inline constexpr const char* kRowBlocks = "row_blocks";                        // physical capacity
+inline constexpr const char* kActiveBlocks = "active_blocks";                  // kernel loop bound
 inline constexpr const char* kRowBlockBarrierArg = "row_block_barrier_arg";    // the barrier table's first common arg
 inline constexpr const char* kRowBlockBarrierLead = "row_block_barrier_lead";  // 1: this kernel leads its cores
 inline constexpr const char* kRowBlockBarrierCoordinator = "row_block_barrier_coordinator";  // 1: the coordinator
@@ -184,6 +185,7 @@ inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";
 inline constexpr const char* kRouterXReadyFlagId = "router_x_ready_flag_id";
 inline constexpr const char* kRouterWReadyFlagId = "router_w_ready_flag_id";
 inline constexpr const char* kRouterXSentFlagId = "router_x_sent_flag_id";
+inline constexpr const char* kXLoadedFlagId = "x_loaded_flag_id";
 inline constexpr const char* kXReadLocalFlagId = "x_read_local_flag_id";
 inline constexpr const char* kDispatchPrepUnitCb = "dispatch_prep_unit_cb";
 inline constexpr const char* kDispatchPrepOutCb = "dispatch_prep_out_cb";

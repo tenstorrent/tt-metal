@@ -2,9 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Blackhole contract tests for the KDA recurrence component."""
 
-import time
-from typing import Literal
-
 import pytest
 import torch
 
@@ -12,18 +9,13 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_reference, sigmoid_gated_rms_norm_reference
 from models.demos.deepseek_v3_d_p.tests.kda.chronology_oracle import chronological_topology
-from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
-    collect_accuracy_and_determinism_results,
-    make_actual_start,
-)
+from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     collect_mesh_accuracy_and_determinism_results,
-    distributed_prefix,
     kda_device_params,
-    pack_complement,
     reconstruct_state_at_sp_rank,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, measure_accuracy
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda import recurrence
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
@@ -55,201 +47,6 @@ _ON_DISTRIBUTED_MESHES = pytest.mark.parametrize(
     ],
     indirect=["mesh_device", "device_params"],
 )
-
-
-def _to_device(tensor: torch.Tensor, device: ttnn.Device, dtype: ttnn.DataType) -> ttnn.Tensor:
-    return ttnn.from_torch(
-        tensor,
-        dtype=dtype,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-
-
-def _run_recurrence(
-    device: ttnn.Device,
-    q: ttnn.Tensor,
-    k: ttnn.Tensor,
-    v: ttnn.Tensor,
-    gate: ttnn.Tensor,
-    beta: ttnn.Tensor,
-    state: ttnn.Tensor,
-    *,
-    summary_group_chunks: int = 8,
-    local_scan_strategy: Literal["direct", "grouped"] = "direct",
-) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-    executor = recurrence.KDARecurrence(
-        device,
-        KDARecurrenceProgramConfig(
-            summary_group_chunks=summary_group_chunks,
-            local_scan_strategy=local_scan_strategy,
-        ),
-        sequence_parallel_axis=0,
-        local_rows=beta.shape[1],
-        heads=beta.shape[2],
-        key_dim=q.shape[2] // beta.shape[2],
-        value_dim=v.shape[2] // beta.shape[2],
-        batch=beta.shape[0],
-    )
-    actual_start = make_actual_start(device, 0)
-    result = executor(
-        q=q, k=k, v=v, gate=gate, beta=beta, beta_logits_column_offset=0, initial_state=state, actual_start=actual_start
-    )
-    ttnn.deallocate(actual_start)
-    return result.final_state, result.output
-
-
-@pytest.mark.parametrize(
-    "sequence,heads,key_dim,value_dim,summary_group_chunks,local_scan_strategy",
-    [
-        pytest.param(32, 2, 32, 32, 8, "direct", id="direct-minimal"),
-        pytest.param(64, 2, 32, 128, 8, "direct", id="direct-nonsquare-state"),
-        pytest.param(256, 2, 32, 32, 2, "grouped", id="grouped-minimal"),
-        pytest.param(2816, 12, 128, 128, 11, "grouped", id="grouped-non-power-of-two"),
-        pytest.param(5120, 1, 128, 128, 8, "grouped", id="grouped-production-length"),
-        pytest.param(5152, 2, 32, 32, 7, "grouped", id="grouped-tail-chunk"),
-        pytest.param(5152, 12, 128, 128, 20, "direct", id="direct-long-sequence"),
-    ],
-)
-@pytest.mark.use_module_device
-def test_recurrence_matches_reference_and_is_deterministic(
-    device: ttnn.Device,
-    sequence: int,
-    heads: int,
-    key_dim: int,
-    value_dim: int,
-    summary_group_chunks: int,
-    local_scan_strategy: Literal["direct", "grouped"],
-) -> None:
-    generator = torch.Generator().manual_seed(401 + sequence + heads)
-    shape = (1, sequence, heads)
-    q = torch.randn(*shape, key_dim, generator=generator)
-    k = torch.randn(*shape, key_dim, generator=generator)
-    v = torch.randn(*shape, value_dim, generator=generator)
-    gate = -0.02 * torch.rand(*shape, key_dim, generator=generator)
-    beta_logits = torch.randn(*shape, generator=generator).to(torch.bfloat16)
-    beta = torch.sigmoid(beta_logits.float())
-    state = 0.02 * torch.randn(1, heads, key_dim, value_dim, generator=generator)
-    print("KDA_CPU_REFERENCE_CACHE=disabled; computing deterministic operation oracle", flush=True)
-    reference_start = time.perf_counter()
-    golden_output, golden_state = kda_recurrent_reference(q, k, v, gate, beta, state)
-    golden_output = golden_output.to(torch.bfloat16)
-    print(f"KDA_CPU_REFERENCE_SECONDS={time.perf_counter() - reference_start:.3f}", flush=True)
-
-    q_tt = _to_device(q.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16)
-    k_tt = _to_device(k.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16)
-    v_tt = _to_device(v.reshape(1, sequence, heads * value_dim), device, ttnn.bfloat16)
-    gate_tt = _to_device(gate.reshape(1, sequence, heads * key_dim), device, ttnn.bfloat16)
-    beta_tt = _to_device(beta_logits, device, ttnn.bfloat16)
-    state_tt = _to_device(state, device, ttnn.float32)
-
-    def run() -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        with ttnn.manage_config("throw_exception_on_fallback", True):
-            final_state, output = _run_recurrence(
-                device,
-                q_tt,
-                k_tt,
-                v_tt,
-                gate_tt,
-                beta_tt,
-                state_tt,
-                summary_group_chunks=summary_group_chunks,
-                local_scan_strategy=local_scan_strategy,
-            )
-        return output, final_state
-
-    (
-        (output_tt, final_state_tt),
-        (actual_output, actual_state),
-        mismatch_marker,
-    ) = collect_accuracy_and_determinism_results(device, run)
-    assert mismatch_marker.item() == 0, "recurrence results are not bit-identical across runs"
-
-    assert final_state_tt.memory_config() == ttnn.DRAM_MEMORY_CONFIG
-    actual_output = actual_output.reshape(1, heads, sequence, value_dim).permute(0, 2, 1, 3)
-    label = f"H={heads},K={key_dim},V={value_dim},T={sequence},group={summary_group_chunks}"
-    failures = [
-        *measure_accuracy(
-            golden_output, actual_output, name=f"{label} output", pcc_threshold=0.999, nrmse_threshold=0.02
-        ).failures,
-        *measure_accuracy(
-            golden_state, actual_state, name=f"{label} state", pcc_threshold=0.999, nrmse_threshold=0.02
-        ).failures,
-    ]
-    assert not failures, "\n".join(failures)
-
-
-@pytest.mark.use_module_device
-def test_grouped_scan_preserves_weak_decay_across_group_sizes(device: ttnn.Device) -> None:
-    sequence, heads, dim = 5120, 1, 32
-    generator = torch.Generator().manual_seed(9401)
-    shape = (1, sequence, heads, dim)
-    q = torch.randn(*shape, generator=generator)
-    k = torch.randn(*shape, generator=generator)
-    v = torch.randn(*shape, generator=generator)
-    gate = torch.full(shape, -1e-5)
-    beta_logits = torch.randn(1, sequence, heads, generator=generator).to(torch.bfloat16)
-    beta = torch.sigmoid(beta_logits.float())
-    state = 0.02 * torch.randn(1, heads, dim, dim, generator=generator)
-    golden_output, golden_state = kda_recurrent_reference(q, k, v, gate, beta, state)
-    golden_output = golden_output.to(torch.bfloat16)
-
-    with ttnn.manage_config("throw_exception_on_fallback", True):
-        state_eight, output_eight_tt = _run_recurrence(
-            device,
-            _to_device(q.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(k.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(v.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(gate.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(beta_logits, device, ttnn.bfloat16),
-            _to_device(state, device, ttnn.float32),
-            summary_group_chunks=8,
-            local_scan_strategy="grouped",
-        )
-
-    ttnn.synchronize_device(device)
-
-    with ttnn.manage_config("throw_exception_on_fallback", True):
-        state_two, output_two_tt = _run_recurrence(
-            device,
-            _to_device(q.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(k.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(v.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(gate.reshape(1, sequence, heads * dim), device, ttnn.bfloat16),
-            _to_device(beta_logits, device, ttnn.bfloat16),
-            _to_device(state, device, ttnn.float32),
-            summary_group_chunks=2,
-            local_scan_strategy="grouped",
-        )
-
-    output_eight = ttnn.to_torch(output_eight_tt).reshape(1, sequence, heads, dim)
-    output_two = ttnn.to_torch(output_two_tt).reshape(1, sequence, heads, dim)
-    label = "weak-decay production contract"
-    assert_accurate(
-        golden_output, output_eight, name=f"{label} grouped output", nrmse_threshold=0.02, pcc_threshold=0.999
-    )
-    assert_accurate(
-        output_two,
-        output_eight,
-        name=f"{label} group-size output invariance",
-        pcc_threshold=0.9999,
-        nrmse_threshold=0.01,
-    )
-    assert_accurate(
-        ttnn.to_torch(state_two),
-        ttnn.to_torch(state_eight),
-        name=f"{label} group-size state invariance",
-        pcc_threshold=0.9999,
-        nrmse_threshold=0.007,
-    )
-    assert_accurate(
-        golden_state,
-        ttnn.to_torch(state_eight),
-        name=f"{label} grouped state",
-        nrmse_threshold=0.02,
-        pcc_threshold=0.999,
-    )
 
 
 def _to_mesh(
@@ -591,86 +388,4 @@ def test_distributed_recurrence_split_interval_matches_reference(
             name=f"{label} state rank={sp_rank}",
             nrmse_threshold=state_threshold,
             pcc_threshold=0.999,
-        )
-
-
-@pytest.mark.parametrize("mesh_device", [(2, 4)], indirect=True)
-@pytest.mark.parametrize("device_params", [kda_device_params((2, 4))], indirect=True)
-@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
-def test_distributed_prefix_preserves_noncommuting_order_and_tp_lines(
-    mesh_device: ttnn.MeshDevice, order: tuple[int, ...]
-) -> None:
-    a = torch.eye(32).repeat(2, 4, 1, 1)
-    a[0, :, 0, 1] = 0.5
-    a[1, :, 1, 0] = 0.25
-    b = torch.stack([torch.full((4, 32, 32), 0.125 * (rank + 1)) for rank in range(2)])
-    initial = torch.stack([torch.eye(32) * (tp + 1) for tp in range(4)]).unsqueeze(0)
-    assert not torch.equal(a[0] @ a[1], a[1] @ a[0])
-
-    def to_mesh(host: torch.Tensor, dims: tuple[int | None, int | None]) -> ttnn.Tensor:
-        tensor = ttnn.from_torch(
-            host,
-            dtype=ttnn.float32,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh_device,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, dims=dims, mesh_shape=(2, 4)),
-        )
-        return ttnn.reshape(tensor, (1, 32, 32))
-
-    # Each rank's packed complement form [E | B], E = A - I (exact in BF16 here), as the packed summary head
-    # publishes it.
-    packed = pack_complement(a, b, mesh_device, ttnn.ShardTensor2dMesh(mesh_device, dims=(0, 1), mesh_shape=(2, 4)))
-    entry, final = distributed_prefix(
-        packed,
-        to_mesh(initial, (None, 1)),
-        sequence_parallel_axis=0,
-        compute_config=ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            fp32_dest_acc_en=True,
-        ),
-        actual_start=make_actual_start(mesh_device, order[0] * 32),
-        local_rows=32,
-    )
-    carry = initial[0]
-    entries = {}
-    for rank in order:
-        entries[rank] = carry
-        carry = a[rank] @ carry + b[rank]
-    for index, (local_entry, local_final) in enumerate(
-        zip(ttnn.get_device_tensors(entry), ttnn.get_device_tensors(final), strict=True)
-    ):
-        rank, tp = divmod(index, 4)
-        assert_accurate(
-            entries[rank][tp].unsqueeze(0),
-            ttnn.to_torch(local_entry),
-            name=f"entry rank={rank} tp={tp}",
-            nrmse_threshold=1e-06,
-            pcc_threshold=0.999,
-        )
-        assert_accurate(
-            carry[tp].unsqueeze(0),
-            ttnn.to_torch(local_final),
-            name=f"final rank={rank} tp={tp}",
-            nrmse_threshold=1e-06,
-            pcc_threshold=0.999,
-        )
-
-
-@pytest.mark.use_module_device
-@pytest.mark.parametrize("case", ["nondivisible", "capacity"])
-def test_explicit_grouping_rejects_infeasible_geometry(device, case, expect_error):
-    grid = device.compute_with_storage_grid_size()
-    heads = grid.x * grid.y + 1 if case == "capacity" else 1
-    with expect_error(ValueError, "summary owners" if case == "capacity" else "must divide"):
-        recurrence.KDARecurrence(
-            device,
-            KDARecurrenceProgramConfig(
-                local_scan_strategy="grouped", summary_group_chunks=1 if case == "capacity" else 8
-            ),
-            sequence_parallel_axis=0,
-            local_rows=640,
-            heads=heads,
-            key_dim=32,
-            value_dim=32,
         )

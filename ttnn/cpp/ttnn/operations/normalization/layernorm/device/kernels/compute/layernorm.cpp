@@ -189,6 +189,11 @@ void kernel_main() {
 
     // Intermediate buffers need to be reserved/pushed/popped
     // in full blocks
+#ifdef RMS_AFFINE_CHUNK
+    constexpr uint32_t affine_chunk = RMS_AFFINE_CHUNK;
+#else
+    constexpr uint32_t affine_chunk = block_size;
+#endif
     const auto total_buffer_size = generic::blocks(Wt, block_size).total_with_remainder();
     // Math follows the valid width; Chunked lifecycles still exchange a fixed-size tail block.
     constexpr auto row_shape = ckl::IterationShape::tiles(Wt).block_size(block_size, ckl::BlockTailSync::FullBlock);
@@ -268,6 +273,26 @@ void kernel_main() {
 #if defined(ARCH_QUASAR) && (!defined(RMSNORM) || defined(FUSE_PRE_ADD))
         pack_init(dfb_xmm2_id);  // Quasar: retarget the packer after producing dfb_xmm.
 #endif
+#ifdef RMS_ACC_SQUARES
+        // x^2 summed over the row in DEST: one tile to reduce.
+        constexpr uint32_t squared_tiles = 1;
+        constexpr uint32_t squared_block = 1;
+        constexpr auto squared_out = ckl::output(
+            dfb_xmm2_id,
+            ckl::ReservePolicy::OneUpfront,
+            ckl::PushPolicy::OneAtEnd,
+            ckl::DataFormatReconfig::Disabled,
+            ckl::TileAddressing::Direct,
+            ckl::DestAccumulation::WholeShape);
+#else
+        constexpr uint32_t squared_tiles = Wt;
+        constexpr uint32_t squared_block = block_size;
+        constexpr auto squared_out = ckl::output(
+            dfb_xmm2_id,
+            ckl::ReservePolicy::PerBlockSize,
+            ckl::PushPolicy::PerBlockSize,
+            ckl::DataFormatReconfig::Disabled);
+#endif
         ckl::square<
             ckl::input(
                 dfb_xmm_id,
@@ -275,11 +300,7 @@ void kernel_main() {
                 ckl::PopPolicy::None,
                 ckl::InputTileMapping::Block,
                 ckl::DataFormatReconfig::Disabled),
-            ckl::output(
-                dfb_xmm2_id,
-                ckl::ReservePolicy::PerBlockSize,
-                ckl::PushPolicy::PerBlockSize,
-                ckl::DataFormatReconfig::Disabled)>(row_shape, dfb_xmm, dfb_xmm2);
+            squared_out>(row_shape, dfb_xmm, dfb_xmm2);
 #if defined RMSNORM and not defined FUSE_PRE_ADD
         reconfig_data_format(dfb_xmm_id, dfb_xmm2_id, dfb_xmm_id, dfb_scaler_id);
 #endif
@@ -287,7 +308,7 @@ void kernel_main() {
         // Var[x]
         numeric::
             row_wise_mean<PoolType::SUM, ReduceDim::REDUCE_ROW, FLOAT32_REDUCTION, policies::FullBlockWithPopPolicy>(
-                dfb_xmm2, dfb_scaler, dfb_ex2, W, Wt, block_size, tile_width);
+                dfb_xmm2, dfb_scaler, dfb_ex2, W, squared_tiles, squared_block, tile_width);
 
         // 1/sqrt(Var[x] + eps)
 #ifdef ARCH_QUASAR
@@ -305,9 +326,9 @@ void kernel_main() {
         // Gamma and beta each contain one row and remain resident across all NCHt rows; tile
         // offsets select the current width block. TODO: wait on gamma/beta only on the first NCHt row.
         // (x-E[x]) / sqrt(Var[x] + eps) * gamma + beta
-        for (auto block : generic::blocks(Wt, block_size)) {
-            const auto block_shape = ckl::IterationShape::tiles(block.size())
-                                         .block_size(block.full_block_size(), ckl::BlockTailSync::FullBlock);
+        for (auto block : generic::blocks(Wt, affine_chunk)) {
+            const auto block_shape =
+                ckl::IterationShape::tiles(block.size()).block_size(block_size, ckl::BlockTailSync::FullBlock);
 #ifdef ARCH_QUASAR
             pack_init(dfb_im_or_out_id);
 #endif
