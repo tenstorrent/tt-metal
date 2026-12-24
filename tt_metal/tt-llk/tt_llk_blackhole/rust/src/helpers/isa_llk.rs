@@ -654,3 +654,10 @@ pub const SFPEXEXP_CC_COMP: u32 = 8;
 /// SFPEXMAN: the mantissa with the hidden one above its 23 bits, or the 23 bits alone.
 pub const SFPEXMAN_PAD8: u32 = 0;
 pub const SFPEXMAN_PAD9: u32 = 1;
+
+/// SFPSHFT with none of its mode bits: `dest` shifted by the amount in `src` (negative: to the right), zeros
+/// shifted in.
+pub const SFPSHFT_NONE: u32 = 0;
+
+/// SFP_STOCH_RND: FP32's magnitude to an integer of 0 to 255 (isa.rs names the two conversions to floats).
+pub const STOCH_FP32_TO_UINT8: u32 = 2;
