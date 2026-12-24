@@ -8,27 +8,20 @@ Usage:
     check_l1_ecc
 
 Description:
-    L1 memory error counts of the Blackhole Tensix tiles, one row per tile that has any. An uncorrected
-    (double-bit) error fails the check: wrong data was read from L1. Corrected (single-bit) errors are
-    shown and are not a failure.
+    Blackhole Tensix tiles that the firmware halted on an uncorrected (double-bit) L1 memory error: wrong
+    data was read from L1. BRISC's interrupt handler writes a halt record (l1_ecc_halt_slot) into L1
+    before it halts the tile. The script reads that record on every tile and fails the check for a tile
+    that has one, with the reason, the place of the error and the program that was running.
 
-    The counts are read from ECC_STATUS, in the view the firmware leaves selected in ECC_CTRL when it
-    arms its L1 ECC halt. The script never selects a view itself. ECC_STATUS is read twice and used only
-    if both reads agree, because the firmware's handler selects another view for a moment when it
-    dismisses a false error.
-
-    A tile that the handler halted is reported as a failure. It is recognised by the reason in the
-    firmware's halt record (l1_ecc_halt_slot), and its counts and the place of the error come from that
-    record.
+    The error counts in ECC_STATUS are not used. The L1 scrubber also reads rows that have no memory
+    behind them and counts false errors there, and only the handler tells those from real ones.
 
     A firmware built without the halt (off Blackhole, with TT_METAL_DISABLE_L1_ECC_HALT, or on a
-    simulator) has no halt record. The script then reports nothing and reads no ECC register.
+    simulator) has no halt record, and the script reports nothing.
 
 Owner:
     onenezicTT
 """
-
-from dataclasses import dataclass
 
 from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
@@ -37,7 +30,7 @@ from ttexalens.memory_access import create_l1_memory_access
 
 from dispatcher_data import run as get_dispatcher_data
 from run_checks import run as get_run_checks
-from triage import ScriptConfig, hex_serializer, log_check_location, run_script, triage_field
+from triage import ScriptConfig, log_check_location, run_script
 
 script_config = ScriptConfig(depends=["run_checks", "dispatcher_data"])
 
@@ -58,13 +51,6 @@ class L1EccConstants:
             assert isinstance(constant_value, int), f"{name} is not in the BRISC firmware ELF"
             return constant_value
 
-        self.view_mask = value("EccCtrl::ECC_CTRL_VIEW_MASK")
-        # ECC_STATUS holds the L1 counts in both of these views.
-        self.count_views = (value("EccView::L1_AND_LOCAL_MEM_COUNTS"), value("EccView::L1_COUNTS"))
-        self.dbe_count_mask = value("EccStatus::ECC_DBE_COUNT_MASK")
-        self.dbe_overflow_mask = value("EccStatus::ECC_DBE_OVERFLOW_MASK")
-        self.sbe_count_mask = value("EccStatus::ECC_SBE_COUNT_MASK")
-        self.sbe_count_shift = value("EccStatus::ECC_SBE_COUNT_SHIFT")
         # The last L1 error, as BRISC's handler copies it into its halt record.
         self.last_error_valid_mask = value("EccStatus::ECC_LAST_ERR_VALID_MASK")
         self.last_error_banks_mask = value("EccStatus::ECC_LAST_ERR_BANKS_MASK")
@@ -75,22 +61,6 @@ class L1EccConstants:
         self.reason_uncorrected = constant("L1_ECC_HALT_REASON_DBE")
         self.reason_unexpected = constant("L1_ECC_HALT_REASON_UNEXPECTED")
         self.fw_elf = fw_elf
-
-
-@dataclass
-class L1EccRow:
-    uncorrected: int = triage_field("Uncorrected (double-bit)")
-    corrected: int = triage_field("Corrected (single-bit)")
-    halt: str | None = triage_field("Halt")
-    ecc_ctrl: int = triage_field("ECC_CTRL", hex_serializer)
-    ecc_status: int = triage_field("ECC_STATUS", hex_serializer)
-
-
-@dataclass
-class HaltRecord:
-    uncorrected: int
-    corrected: int
-    cause: str
 
 
 def last_error_location(constants: L1EccConstants, banks_0_15_word: int, banks_16_31_word: int) -> str:
@@ -105,8 +75,7 @@ def last_error_location(constants: L1EccConstants, banks_0_15_word: int, banks_1
     return f"bank {bank} row {row} (L1 {(row * constants.banks + bank) * constants.word_bytes:#x})"
 
 
-def read_halt_record(location: OnChipCoordinate, constants: L1EccConstants) -> HaltRecord | None:
-    """The record BRISC's handler wrote before it halted the tile, or None if it has not written one."""
+def check_l1_ecc(location: OnChipCoordinate, constants: L1EccConstants) -> None:
     record = constants.fw_elf.get_global(HALT_SLOT_VARIABLE, create_l1_memory_access(location)).record
 
     def field(name: str) -> int:
@@ -115,7 +84,7 @@ def read_halt_record(location: OnChipCoordinate, constants: L1EccConstants) -> H
     # The device open zeroed the record and the handler writes the reason after the fields read here.
     reason = field("reason")
     if reason == 0:
-        return None
+        return
     if reason == constants.reason_uncorrected:
         cause = "an uncorrected L1 error at " + last_error_location(
             constants, field("last_l1_error_banks_0_15"), field("last_l1_error_banks_16_31")
@@ -124,54 +93,15 @@ def read_halt_record(location: OnChipCoordinate, constants: L1EccConstants) -> H
         cause = "an unexpected interrupt"
     else:
         cause = f"reason {reason:#x}, which this script does not know"
-    counts = field("l1_counts")
-    return HaltRecord(
-        uncorrected=counts & constants.dbe_count_mask,
-        corrected=(counts & constants.sbe_count_mask) >> constants.sbe_count_shift,
-        cause=f"{cause}, program {field('program_id')}",
-    )
-
-
-def check_l1_ecc(location: OnChipCoordinate, constants: L1EccConstants) -> L1EccRow | None:
-    register_store = location.noc_block.get_register_store()
-    ecc_ctrl = register_store.read_register("RISCV_DEBUG_REG_ECC_CTRL")
-    ecc_status = register_store.read_register("RISCV_DEBUG_REG_ECC_STATUS")
-
-    record = read_halt_record(location, constants)
-    if record is not None:
-        log_check_location(
-            location,
-            False,
-            f"BRISC's L1 ECC handler halted this tile: {record.cause}. The counts are from its halt record.",
-        )
-        return L1EccRow(record.uncorrected, record.corrected, record.cause, ecc_ctrl, ecc_status)
-    if ecc_ctrl & constants.view_mask not in constants.count_views:
-        return None
-    # A status read while BRISC's handler had another view selected is not the counts. See the description.
-    if register_store.read_register("RISCV_DEBUG_REG_ECC_STATUS") != ecc_status:
-        return None
-
-    uncorrected = ecc_status & constants.dbe_count_mask
-    uncorrected_wrapped = bool(ecc_status & constants.dbe_overflow_mask)
-    corrected = (ecc_status & constants.sbe_count_mask) >> constants.sbe_count_shift
     log_check_location(
-        location,
-        uncorrected == 0 and not uncorrected_wrapped,
-        f"[error]{uncorrected}[/] uncorrected (double-bit) L1 error{'' if uncorrected == 1 else 's'}"
-        + (f" (the count wrapped past {constants.dbe_count_mask})" if uncorrected_wrapped else "")
-        + " since the firmware last cleared the counts - wrong data was read from L1.",
+        location, False, f"BRISC's L1 ECC handler halted this tile: {cause}, program {field('program_id')}."
     )
-
-    if uncorrected or uncorrected_wrapped or corrected:
-        return L1EccRow(uncorrected, corrected, None, ecc_ctrl, ecc_status)
-    return None
 
 
 def run(args, context: Context):
     run_checks = get_run_checks(args, context)
     fw_elf = get_dispatcher_data(args, context)._dm0_elf
-    # A firmware built without the L1 ECC halt has neither the variable nor the constants. A simulator runs such a
-    # firmware, and it exits on any access to the ECC registers.
+    # A firmware built without the L1 ECC halt has neither the variable nor the constants.
     if not fw_elf.find_die_by_name(HALT_SLOT_VARIABLE):
         return None
     constants = L1EccConstants(fw_elf)
