@@ -699,3 +699,17 @@ pub const SFPLUT_SGN_RETAIN: u32 = 4;
 
 /// SFPOR: `dest = LReg[imm] | src` rather than `dest | src`.
 pub const SFPOR_USE_VB: u32 = 1;
+
+/// LReg 15, read-only: lane `i` holds the integer `2 * i` (sfpi's vConstTileId).
+pub const LREG_LANE_ID: u32 = 15;
+
+/// SFPMOV with `MOV_FROM_SPECIAL`: as `src`, the hardware PRNG. Every lane takes its own generator's 32 bits, and
+/// the generator steps.
+pub const MOV_SPECIAL_PRNG: u32 = 9;
+
+/// SFPMUL24: the low 23 bits of the product, or the high 23.
+pub const SFPMUL24_LOWER: u32 = 0;
+pub const SFPMUL24_UPPER: u32 = 1;
+
+/// SFPSETMAN: the mantissa is `dest`'s own low 23 bits (the other source is the immediate).
+pub const SFPSETMAN_FROM_DEST: u32 = 0;
