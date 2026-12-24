@@ -36,7 +36,8 @@ def flash_step(device):
     history = bf16((1, 1, 10240, 512))
     windows = torch.arange(160)[:, None] + torch.arange(128)
     picked = torch.stack([torch.randperm(10240, generator=rng)[:512].sort().values for _ in range(160)])
-    indices = to_dev(torch.cat((windows, picked + 10496), dim=1).reshape(1, 1, 160, 640), device, ttnn.uint32)
+    host_ids = torch.cat((windows, picked + window.shape[2]), dim=1)
+    indices = to_dev(host_ids[None, None], device, ttnn.uint32)
     sink = bf16((1, 1, 1, 64))
 
     def step():
@@ -45,7 +46,7 @@ def flash_step(device):
             window,
             history,
             indices,
-            512,
+            q.shape[-1],
             kv_format=ttnn.transformer.SparseKVFormat.BF16,
             attention_sink=sink,
             k_chunk_size=128,
@@ -57,12 +58,12 @@ def flash_step(device):
             ),
         )
 
-    return step
+    return step, q.shape, host_ids
 
 
 @run_for_blackhole()
 def test_sparse_sdpa_two_source_is_deterministic(device):
-    run = flash_step(device)
+    run, _, _ = flash_step(device)
 
     def step():
         # The comparison helpers consume tiled outputs for their device-side reductions.
@@ -72,17 +73,61 @@ def test_sparse_sdpa_two_source_is_deterministic(device):
     assert error is None, error
 
 
+def report_flash_roofline(q_shape, host_ids, grid, median_us):
+    """Single-chip fixture, DRAM row-major BF16, K and V alias the same rows, V width equals Q width."""
+    _, heads, queries, width = q_shape
+    rows = host_ids.numel()
+    unique_rows = host_ids.unique().numel()
+    # QK and PV each perform one width-wide multiply-add per selected row and head.
+    dense_flops = 4 * heads * rows * width
+    row_bytes = 2 * width
+    # Q read and output write; uint32 row IDs; one BF16 sink per head. All rows are aligned.
+    fixed_bytes = 2 * queries * heads * row_bytes + 4 * rows + 2 * heads
+    minimum_bytes = fixed_bytes + unique_rows * row_bytes
+    # Every row is distinct within a query. Without inter-query reuse, read one KV row per selection.
+    gather_bytes = fixed_bytes + rows * row_bytes
+
+    # Blackhole HiFi4: tech_reports/matrix_engine/matrix_engine.md (4096 / 4 FLOP/cycle/core).
+    # Nominal 1.35 GHz as in the KDA realtime model; ttnn/core/operation.cpp specifies 512 decimal GB/s.
+    fpu_us = dense_flops / (grid.x * grid.y * 1024 * 1350)
+    dram_us = minimum_bytes / 512_000
+    gather_us = gather_bytes / 512_000
+    # Perfect compute/DRAM overlap. Softmax, reductions and on-chip transfers have no modeled time.
+    ideal_us = max(fpu_us, dram_us)
+    logger.info(
+        "Flash roofline ({}x{} workers, measured {:.2f} us): QK+PV {} FLOP, dense FPU {:.2f} us ({:.1%}); "
+        "minimum DRAM {} B ({} unique KV rows), {:.2f} us ({:.1%}); ideal {:.2f} us ({:.1%}); "
+        "per-query gather scenario {} B, {:.2f} us ({:.1%} of peak DRAM); CCL 0 B",
+        grid.x,
+        grid.y,
+        median_us,
+        dense_flops,
+        fpu_us,
+        fpu_us / median_us,
+        minimum_bytes,
+        unique_rows,
+        dram_us,
+        dram_us / median_us,
+        ideal_us,
+        ideal_us / median_us,
+        gather_bytes,
+        gather_us,
+        gather_us / median_us,
+    )
+
+
 @run_for_blackhole()
 @pytest.mark.requires_host_iommu
 @skip_with_watcher("Watcher changes kernel time.")
 @skip_with_llk_assert("LLK instrumentation changes kernel time.")
 def test_sparse_sdpa_two_source_performance(device):
     require_realtime_profiler("two-source sparse SDPA")
-    step = flash_step(device)
+    step, q_shape, host_ids = flash_step(device)
     step()
     ttnn.synchronize_device(device)
     samples_us = [profile_realtime_program(device, step)[1]["duration_ns"] / 1000 for _ in range(5)]
     median_us = statistics.median(samples_us)
+    report_flash_roofline(q_shape, host_ids, device.compute_with_storage_grid_size(), median_us)
     lower_us = MEASURED_MEDIAN_US * (1 - TIMING_MARGIN_FRACTION)
     upper_us = MEASURED_MEDIAN_US * (1 + TIMING_MARGIN_FRACTION)
     result = f"Two-source sparse SDPA median {median_us:.2f} us, expected [{lower_us:.2f}, {upper_us:.2f}] us, samples {samples_us}"
