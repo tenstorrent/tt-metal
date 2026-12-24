@@ -253,6 +253,17 @@ inline void _llk_pack_mop_config_(
 
 namespace llk_pack_internal_bh
 {
+// Slices of hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr for byte-level RMWCIB programming on Blackhole.
+// Blackhole L1 addresses (16B units) fit in 24 bits (1.5 MiB = 0x18000 units).
+// Clearing byte 3 (bits 24..31) in pack_init_apply allows per-call programming via 3 single-cycle RMWCIB writes.
+inline constexpr hal::cfg::Field L1DestAddrLo24 {hal::cfg::RegisterScope::State, 32, 64, 5, 0, 24, 2, 1536};
+inline constexpr hal::cfg::Field L1DestAddrHi8 {hal::cfg::RegisterScope::State, 32, 64, 5, 24, 8, 2, 1536};
+
+static_assert(L1DestAddrLo24.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrLo24 addr32 mismatch");
+static_assert(L1DestAddrHi8.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrHi8 addr32 mismatch");
+static_assert(L1DestAddrLo24.shamt(hal::cfg::Sec::S0) == 0, "L1DestAddrLo24 shamt mismatch");
+static_assert(L1DestAddrHi8.shamt(hal::cfg::Sec::S0) == 24, "L1DestAddrHi8 shamt mismatch");
+
 /**
  * @brief Shared packer-init body behind the @ref _llk_pack_init_ overloads.
  *
@@ -321,6 +332,9 @@ inline void pack_init_apply(
         hal::counters::adc::set<
             hal::counters::adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<hal::counters::adc::Client::Packers>()>();
     }
+
+    // Clear byte 3 (bits 24..31) of THCON_SEC0_REG1_L1_Dest_addr once during init (LV-02).
+    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, L1DestAddrHi8, hal::cfg::Sec::S0, 0>();
 }
 } // namespace llk_pack_internal_bh
 
@@ -509,15 +523,13 @@ inline void _llk_pack_(const std::uint32_t tile_index, const std::uint32_t addre
         "mutex_ADC is supported for PackMode::Default only: other modes issue ADC instructions from inside the MOP, "
         "which the mutex cannot cover");
 
+    LLK_ASSERT(is_valid_L1_address(address), "L1 address must be in valid L1 memory region");
+    LLK_ASSERT((address >> 24) == 0, "L1 address must fit in 24 bits for RMWCIB0..2");
+    hal::cfg::write<hal::cfg::Access::TensixCfgUnit, llk_pack_internal_bh::L1DestAddrLo24, hal::cfg::Sec::S0>(address);
+
     set_dst_write_addr<mutex_ADC>(tile_index);
 
-    hal_lib::program_packer_destination(address);
+    hal::nop::thread();
 
     hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-
-    {
-        hal_lib::AdcMutexGuard<mutex_ADC> guard;
-        hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.z = 0}}
-                                    .for_clients<hal::counters::adc::Client::Packers>()>(); // reset z counters
-    }
 }
