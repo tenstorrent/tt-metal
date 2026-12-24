@@ -26,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import ttnn
+from ttml.common.utils import resolve_str_path
 
 from ._coordinator import checked_payload, current_group
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, UnexpectedKeyError
@@ -521,9 +522,9 @@ def load(
         check_threads(threads)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
         holding = mesh_holding() if group.subset else None
-        resolved = os.fspath(ckpt_dir)
-        if not isinstance(resolved, str):
-            raise TypeError(f"ckpt_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
+        resolved = resolve_str_path(ckpt_dir, "ckpt_dir")
+        if not resolved:
+            raise ValueError("ckpt_dir must not be empty")
         return os.path.abspath(resolved), holding
 
     # In a phase of its own: a rank called with a bad argument (a None directory from a find_latest that saw no

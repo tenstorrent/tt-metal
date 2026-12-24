@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 import ttml
 from ttml.common.profiler_utils import profiler_marker
 from ttml.common.schedulers import LambdaScheduler, linear_warmup_lambda
-from ttml.common.utils import apply_precision, no_grad
+from ttml.common.utils import apply_precision, no_grad, resolve_str_path
 from ttml.datasets import Batch, TTMLDataloader
 from ttml.trainers.callback import TrainerCallback
 
@@ -451,12 +451,7 @@ class SFTTrainer:
             written = self._checkpoint_saver(self, path)
             if written is None:
                 return path
-            resolved = os.fspath(written)
-            if not isinstance(resolved, str):
-                raise TypeError(
-                    f"checkpoint_saver must return str, os.PathLike[str], or None, got {type(resolved).__name__}"
-                )
-            return resolved
+            return resolve_str_path(written, "checkpoint_saver return value")
 
         state = {}
         for name, param in self.model.parameters().items():

@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 import ttnn
+from ttml.common.utils import resolve_str_path
 
 from ._coordinator import (
     Election,
@@ -42,6 +43,7 @@ from ._index import (
     FileRecord,
     begin_staging,
     check_json,
+    check_target_dir,
     data_file_name,
     finalize_staging,
     staging_dir,
@@ -340,10 +342,9 @@ def save(
         check_threads(threads)
         if int(max_inflight_bytes) <= 0:
             raise ValueError(f"max_inflight_bytes must be positive, got {max_inflight_bytes}")
-        resolved = os.fspath(ckpt_dir)
-        if not isinstance(resolved, str):
-            raise TypeError(f"ckpt_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
-        if not resolved or os.path.normpath(resolved) in ("", ".", ".."):
+        resolved = resolve_str_path(ckpt_dir, "ckpt_dir")
+        raw_tail = os.path.basename(resolved.rstrip(os.sep + (os.altsep or "")))
+        if not resolved or os.path.normpath(resolved) in ("", ".", "..") or raw_tail in (".", ".."):
             raise ValueError(f"ckpt_dir must name a checkpoint directory, not {resolved!r}")
         target = os.path.abspath(resolved)
         if os.path.dirname(target) == target:
@@ -413,8 +414,7 @@ def save(
         nonlocal created_staging
         if not group.is_coordinator:
             return
-        if os.path.exists(ckpt_dir) and not overwrite:
-            raise CheckpointError(f"{ckpt_dir} already exists; pass overwrite=True to replace it")
+        check_target_dir(ckpt_dir, overwrite)
         os.makedirs(os.path.dirname(ckpt_dir), exist_ok=True)
         try:
             os.mkdir(staging)

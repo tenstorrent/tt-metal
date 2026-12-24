@@ -108,6 +108,7 @@ if latest is not None:
 | `step_dir_name(step, prefix="")` | The directory name for a step: `step_0001000`, or `<prefix>_step_0001000`. |
 | `find_latest(root, prefix="", include_replaced=False)` | The complete checkpoint under `root` with the highest step, or `None`. Warns about the `.partial-` and `.replaced-` directories it skips. |
 | `is_complete(path)` | Whether `path` is a final (not staging) checkpoint directory holding an `index.json`. |
+| `check_json(name, value)` | Validate and normalize *value* into plain JSON types (tuples to lists, `int`/`float` subclasses coerced), raising `CheckpointError` on non-string keys, non-finite floats, or non-JSON values. |
 | `read_header(ckpt_dir)` | The `header=` dict passed to `save`, without a device. |
 | `read_index(ckpt_dir)` | The checkpoint's index, without a device. |
 | `read_train_state(ckpt_dir)` | The stored scheduler, dataloader and RNG state, without a device. |
