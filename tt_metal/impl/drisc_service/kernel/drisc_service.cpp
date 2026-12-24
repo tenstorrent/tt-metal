@@ -59,16 +59,23 @@ __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) 
     Client& client = clients[slot];
     const uint32_t doorbell = command_slot.doorbell;
     const uint32_t discard = command_slot.pacing.discard;
-    const uint32_t keep_from = static_cast<int32_t>(discard - doorbell) > 0 ? doorbell : discard;
-    if (static_cast<int32_t>(keep_from - client.accepted) > 0) {
-        // completed never counts a copy in flight.
-        if (client.inflight != 0) {
-            return false;
+    // Compared only once it changes, as a word left alone falls 2^31 behind the counts of a long-lived client.
+    if (discard != client.discarded) {
+        const bool ahead = static_cast<int32_t>(discard - doorbell) > 0;
+        const uint32_t keep_from = ahead ? doorbell : discard;
+        if (static_cast<int32_t>(keep_from - client.accepted) > 0) {
+            // completed never counts a copy in flight.
+            if (client.inflight != 0) {
+                return false;
+            }
+            drop_carve(client.carve);
+            client.accepted = keep_from;
+            client.completed = keep_from;
+            publish_control_page(client);
         }
-        drop_carve(client.carve);
-        client.accepted = keep_from;
-        client.completed = keep_from;
-        publish_control_page(client);
+        if (!ahead) {
+            client.discarded = discard;
+        }
     }
     if (command_slot.pacing.run > 0) {
         return true;
@@ -83,7 +90,7 @@ FORCE_INLINE bool slot_has_work(uint32_t slot) {
     const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
     const Client& client = clients[slot];
     if ((paced_mask >> slot & 1) != 0 && command_slot.pacing.run <= 0 &&
-        static_cast<int32_t>(command_slot.pacing.discard - client.accepted) <= 0) {
+        command_slot.pacing.discard == client.discarded) {
         return false;
     }
     return client.carve.state != CARVE_IDLE || command_slot.doorbell != client.accepted;
@@ -551,6 +558,7 @@ __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     client.completed = 0;
     client.holds_acked = 0;
     client.retired_bytes = 0;
+    client.discarded = 0;
     client.control_page.local_addr = slot.control_page.local_addr;
     client.control_page.noc_xy_addr = slot.control_page.noc_xy_addr;
     const uint32_t packed_weights = slot.mpfe_weights;

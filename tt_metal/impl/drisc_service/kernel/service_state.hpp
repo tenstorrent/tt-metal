@@ -113,6 +113,7 @@ struct alignas(128) Client {
     CarveCursor carve;
     uint32_t holds_acked = 0;
     uint32_t retired_bytes = 0;
+    uint32_t discarded = 0;  // DevicePacing::discard, once done
 };
 static_assert(sizeof(Client) == 128, "Client must be power-of-two sized for shift indexing");
 static_assert(abi::MAX_CLIENTS <= 32, "retire_transactions tracks clients in a 32-bit mask");
