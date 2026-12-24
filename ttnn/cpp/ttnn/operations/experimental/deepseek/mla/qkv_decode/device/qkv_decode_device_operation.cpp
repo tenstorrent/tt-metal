@@ -373,9 +373,18 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
         const auto* rope_spec = a.absorb ? &specs[0] : &specs[2];
         for (const auto& [out, name, spec] :
              {std::tuple{&t.q_nope_out, "q_nope_out", &specs[0]}, {&t.q_rope_out, "q_rope_out", rope_spec}}) {
+            if (!out->has_value()) {
+                continue;
+            }
+            // written page by page: interleaved in DRAM (the op's own allocation) or L1
+            const auto& mem = (*out)->memory_config();
+            const auto& layout = spec->tensor_layout();
+            const tt::tt_metal::TensorSpec want(
+                spec->logical_shape(),
+                tt::tt_metal::TensorLayout(layout.get_data_type(), layout.get_page_config(), mem));
             TT_FATAL(
-                !out->has_value() || ((*out)->tensor_spec() == *spec),
-                "mla.qkv_decode: {} must be {}, got {}",
+                mem.memory_layout() == TensorMemoryLayout::INTERLEAVED && (*out)->tensor_spec() == want,
+                "mla.qkv_decode: {} must be {} (or the same in L1), got {}",
                 name,
                 *spec,
                 (*out)->tensor_spec());

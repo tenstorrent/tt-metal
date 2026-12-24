@@ -358,15 +358,16 @@ void kernel_main() {
         const uint32_t arrived_addr = get_semaphore(arrived_sem);
         auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrived_addr);
         const uint32_t me = col_base / per_t;
-        // the run at `src` into every core's row slots of chip c, then `arrived` = m on every core (after the data:
-        // the barrier; the next set reads the same word, hence the second)
-        auto forward = [&](uint32_t src, uint32_t c, uint32_t m) {
-            const uint32_t dst = row + c * per_t * kRowTileBytes;
-            noc_async_write_multicast_loopback_src(src, mc_base | dst, per_t * kRowTileBytes, n_cores);
+        // the n runs at `src` into every core's row slots of chips c .. c + n - 1, then `arrived` = m on every core
+        // (behind the data on the same NoC and VC; the barrier: the previous set reads, and loops back into, the word
+        // rewritten here)
+        constexpr uint32_t kRunBytes = per_t * kRowTileBytes;
+        constexpr uint32_t kMaxRuns = NOC_MAX_BURST_SIZE / kRunBytes > 1 ? NOC_MAX_BURST_SIZE / kRunBytes : 1;
+        auto forward = [&](uint32_t src, uint32_t c, uint32_t n, uint32_t m) {
+            noc_async_write_multicast_loopback_src(src, mc_base | (row + c * kRunBytes), n * kRunBytes, n_cores);
             noc_async_write_barrier();
             *arrived = m;
             noc_semaphore_set_multicast_loopback_src(arrived_addr, mc_base | arrived_addr, n_cores);
-            noc_async_write_barrier();
         };
         uint32_t m = 0;  // runs forwarded
         bool sent = ring_size == 1;
@@ -386,16 +387,27 @@ void kernel_main() {
                 sent = true;
             }
             if (m + 1 < ring_size) {
+                // the next chips in order whose runs landed whole, as far as they are consecutive in the row
                 const uint32_t c = (me + 1 + m) % ring_size;
-                auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(row_flags_arg + c));
-                if (*flag >= row_packets) {  // every packet of chip c's run landed
+                uint32_t n = 0;
+                while (n < kMaxRuns && m + n + 1 < ring_size && c + n < ring_size) {
+                    auto* flag =
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(row_flags_arg + c + n));
+                    if (*flag < row_packets) {
+                        break;
+                    }
                     *flag = 0;
-                    forward(row_landing + c * per_t * kRowTileBytes, c, ++m);
+                    ++n;
+                }
+                if (n > 0) {
+                    m += n;
+                    forward(row_landing + c * kRunBytes, c, n, m);
                 }
             }
         }
         noc_semaphore_wait_min(own, per_t);
-        forward(row + col_base * kRowTileBytes, me, ring_size);  // this chip's own run, last
+        forward(row + col_base * kRowTileBytes, me, 1, ring_size);  // this chip's own run, last
+        noc_async_write_barrier();
     }
 #endif
 

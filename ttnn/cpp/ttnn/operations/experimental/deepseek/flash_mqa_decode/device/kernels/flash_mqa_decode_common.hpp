@@ -79,7 +79,14 @@ inline std::uint32_t send_step(std::uint32_t s_block) {
 // Token rows' output: [1, heads, num_tokens, vD] in (num_tokens, 32) tiles; head h's row of the [heads_per_core, 32]
 // tile (its 32 B in each of the two faces) goes to row `token` of page h * vDHt + t. Tiles [t0, t1): the root's two
 // data-movement RISCs take half each (the writes are issue bound).
-template <std::uint32_t vDHt, std::uint32_t heads_per_core, std::uint32_t num_tokens, typename Accessor, typename Write>
+// set_state(dst) aims the following write(src, dst's L1 address) calls at dst's core, row_bytes each.
+template <
+    std::uint32_t vDHt,
+    std::uint32_t heads_per_core,
+    std::uint32_t num_tokens,
+    typename Accessor,
+    typename SetState,
+    typename Write>
 inline void write_token_rows(
     std::uint32_t src_l1,
     const Accessor& out,
@@ -87,16 +94,31 @@ inline void write_token_rows(
     std::uint32_t token,
     std::uint32_t t0,
     std::uint32_t t1,
+    const SetState& set_state,
     const Write& write) {
     constexpr std::uint32_t row_bytes = 16 * 2;
     constexpr std::uint32_t in_face_bytes = heads_per_core * row_bytes;
     constexpr std::uint32_t out_face_bytes = num_tokens * row_bytes;
     for (std::uint32_t t = t0; t < t1; ++t) {
+        // the heads' tiles of one column usually sit at a fixed stride in one (width) shard: two lookups for all then
+        const std::uint32_t page = first_head * vDHt + t;
+        auto dst = out.get_noc_addr(page, token * row_bytes);
+        const auto last = out.get_noc_addr(page + (heads_per_core - 1) * vDHt, token * row_bytes);
+        const std::uint32_t stride =
+            static_cast<std::uint32_t>(last - dst) / (heads_per_core > 1 ? heads_per_core - 1 : 1);
+        const bool one_run = heads_per_core == 1 || (last >> 32 == dst >> 32 && last > dst &&
+                                                     out.get_noc_addr(page + vDHt, token * row_bytes) == dst + stride);
+        set_state(dst);
+        std::uint32_t src = src_l1 + t * 2 * in_face_bytes;
         for (std::uint32_t h = 0; h < heads_per_core; ++h) {
-            const std::uint32_t src = src_l1 + t * 2 * in_face_bytes + h * row_bytes;
-            const auto dst = out.get_noc_addr((first_head + h) * vDHt + t, token * row_bytes);
-            write(src, dst, row_bytes);
-            write(src + in_face_bytes, dst + out_face_bytes, row_bytes);
+            if (!one_run && h > 0) {
+                dst = out.get_noc_addr(page + h * vDHt, token * row_bytes);
+                set_state(dst);
+            }
+            write(src, static_cast<std::uint32_t>(dst));
+            write(src + in_face_bytes, static_cast<std::uint32_t>(dst) + out_face_bytes);
+            src += row_bytes;
+            dst += one_run ? stride : 0;
         }
     }
 }
