@@ -213,6 +213,8 @@ void set_deassert_addresses() {
 }
 
 #if defined(L1_ECC_HALT)
+tt_l1_ptr l1_ecc_halt_slot_t* const l1_ecc_halt_slot = (tt_l1_ptr l1_ecc_halt_slot_t*)(MEM_L1_ECC_HALT_BASE);
+
 // Rows 3072-4095 have no SRAM. Any access to them (the scrubber walks all 4096 rows, a NoC read past the end of L1)
 // reads back as false SBEs and DBEs.
 constexpr uint32_t l1_ecc_populated_rows = MEM_L1_SIZE / (l1_ecc_banks * l1_ecc_word_bytes);
@@ -259,7 +261,7 @@ inline __attribute__((always_inline)) void send_pmm_message(tt_l1_ptr l1_ecc_hal
 
 // Records the ECC state for the host and ARC, and halts the core until the next device open releases it.
 inline __attribute__((always_inline, noreturn)) void halt_on_ecc_error(uint32_t last_l1_error_banks_0_15) {
-    tt_l1_ptr l1_ecc_halt_slot_t* const slot = reinterpret_cast<tt_l1_ptr l1_ecc_halt_slot_t*>(MEM_L1_ECC_HALT_BASE);
+    tt_l1_ptr l1_ecc_halt_slot_t* const slot = l1_ecc_halt_slot;
     slot->record.type = DEVICE_EVENT_L1_ECC_HALT;
     slot->record.ecc_ctrl = *reinterpret_cast<volatile tt_reg_ptr uint32_t*>(RISCV_DEBUG_REG_ECC_CTRL);
     slot->record.l1_counts = read_ecc_view(EccView::L1_COUNTS);

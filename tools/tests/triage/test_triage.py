@@ -930,6 +930,9 @@ class TestTriage:
             len(non_state_failures) == 0
         ), f"Check NOC status check failed with {len(non_state_failures)} failures: {non_state_failures}"
 
+    def test_check_l1_ecc(self):
+        self.run_triage_script("check_l1_ecc.py")
+
     def test_check_pcie_health(self):
         result = self.run_triage_script("check_pcie_health.py")
         if result is None and os.environ.get("TT_METAL_SIMULATOR"):
