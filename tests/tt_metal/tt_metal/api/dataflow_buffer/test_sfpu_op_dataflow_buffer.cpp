@@ -44,8 +44,8 @@ enum class SfpuOpFormat {
     Float16,       // Float16: 5-bit exponent, 10-bit mantissa
     Float32,       //
     Int8,          // sign-magnitude bytes
-    Int32,         // two's-complement words: the I32 layout once in a 32-bit Dest
-    Int32SignMag,  // sign-magnitude words: the SM32 layout in a 32-bit Dest and in SrcS
+    Int32,         // two's-complement words, as a DFB holds Int32: the I32 layout in a 32-bit Dest and in SrcS
+    Int32SignMag,  // sign-magnitude words: the SM32 layout once in a 32-bit Dest
 };
 
 struct SfpuOpData {
@@ -457,8 +457,8 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     slow_dispatch::ReadFromBuffer(out_tensor.mesh_buffer(), output);
     ASSERT_EQ(output.size() * (32 / element_bits(data.out)), num_elements);
 
-    // An integer result is compared as the element the packer writes (Int32 from a sign-magnitude Dest or from SrcS
-    // is a sign-magnitude word), a float result with the tolerance of the case.
+    // An integer result is compared as the element the packer writes (Int32 from a sign-magnitude Dest is a
+    // sign-magnitude word), a float result with the tolerance of the case.
     size_t mismatches = 0;
     for (size_t i = 0; i < num_elements; i++) {
         const double in_value = in_values[i];
@@ -767,8 +767,8 @@ SfpuOpTagCase make_tag_case(
     }
     const bool on_srcs = place == SfpuOpPlace::Srcs;
 
-    // The L1 formats that give the layout. Sign-magnitude Int32 in Dest is what the FPU copy of an Int8 tile leaves,
-    // and what SrcS holds for Int32 tiles; two's-complement Int32 reaches Dest by unpacking Int32 tiles straight to it.
+    // The L1 formats that give the layout. Sign-magnitude Int32 in Dest is what the FPU copy of an Int8 tile leaves;
+    // two's-complement Int32 tiles reach Dest (unpacked straight to it) and SrcS as L1 holds them.
     switch (layout) {
         case SfpuOpLayout::F16b: run.data = SfpuOpData::Bfloat16; break;
         case SfpuOpLayout::F16a:
@@ -779,11 +779,13 @@ SfpuOpTagCase make_tag_case(
             break;
         case SfpuOpLayout::SM32:
             run.data =
-                (on_srcs || spec.is_wide)
-                    ? SfpuOpData{SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, !on_srcs}
+                spec.is_wide
+                    ? SfpuOpData{SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, true}
                     : SfpuOpData::Int8ToInt32;
             break;
-        case SfpuOpLayout::I32: run.data = {SfpuOpFormat::Int32, SfpuOpFormat::Int32, SfpuOpFormat::Int32, true}; break;
+        case SfpuOpLayout::I32:
+            run.data = {SfpuOpFormat::Int32, SfpuOpFormat::Int32, SfpuOpFormat::Int32, !on_srcs};
+            break;
     }
     if (spec.data) {
         run.data = *spec.data;
@@ -1353,14 +1355,15 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
             add("b", spec, Place::Srcs, Layout::F16b);
         }
     }
+    // Int32 tiles reach SrcS as L1 holds them: two's complement. A tag with no I32 math has no SrcS form on them.
     for (const auto& spec : int_specs) {
-        if (!spec.is_variant && !spec.is_dest_only) {
-            add("b", spec, Place::Srcs, Layout::SM32);
+        if (!spec.is_variant && !spec.is_dest_only && !spec.is_sm32_only) {
+            add("b", spec, Place::Srcs, Layout::I32);
         }
     }
-    add("b", int32_to_fp32, Place::Srcs, Layout::SM32);
-    add("b", typecast_spec("SM32", Format::Float32, Format::Int32SignMag, false), Place::Srcs, Layout::F32);
-    add("b", quant_spec("SM32", Format::Int32SignMag), Place::Srcs, Layout::F32);
+    add("b", typecast_spec("F32", Format::Int32, Format::Float32, false), Place::Srcs, Layout::I32);
+    add("b", typecast_spec("I32", Format::Float32, Format::Int32, false), Place::Srcs, Layout::F32);
+    add("b", quant, Place::Srcs, Layout::F32);
 
     for (const auto& spec : float_specs) {
         if (!spec.is_variant && !spec.is_dest_only && spec.inputs == 2) {
@@ -1391,7 +1394,6 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
     add("d4", typecast_spec("F16b", Format::Float32, Format::Bfloat16, true), Place::Dest, Layout::F32);
     add("d4", typecast_spec("F16b", Format::Int32, Format::Bfloat16, true), Place::Dest, Layout::I32);
     add("d4", typecast_spec("F16b", Format::Int32SignMag, Format::Bfloat16, true), Place::Dest, Layout::SM32);
-    add("d4", typecast_spec("F32", Format::Int32SignMag, Format::Float32, false), Place::Srcs, Layout::SM32);
     add("d4", quant_spec("SM32", Format::Int32SignMag), Place::Dest, Layout::F32);
     add("d4", requant_spec(Format::Int32), Place::Dest, Layout::I32);
     add("d4", dequant_spec(Format::Int32), Place::Dest, Layout::I32);

@@ -139,6 +139,8 @@ lifted, ttsim v1.18.0 stops every int32 add and multiply, tensor and scalar, wit
 check_unpack_formats` (2026-12-15). **Both gate branches exclude int32** — the tensor-tensor no-broadcast branch
 and the tensor-scalar `is_scalar` branch (§7) — and the native gate refuses int32 by dtype, so `int32 == int32`
 raises a clean "not supported" error. int32 stays refused until the factory sets unpack-to-Dest for `Int32`.
+One exception: the native gate admits plain tensor-tensor `add` into an int32 output, with no broadcast and no
+activation. It runs as an SFPU op type on SrcS (`test_int32_add_route` in `test_binary_ng_quasar_sfpu_routes.py`).
 **Gate hygiene is done:** on Quasar the native gate is the
 boundary, so a refused op raises "not supported" before any build (PR #67698).
 
@@ -184,7 +186,7 @@ The max/min pair is deliberately kept symmetric in the test table: they share on
 (`binary_max_min.h`), are both always-SFPU, and get identical gate treatment, so covering one and not the
 other would leave a gate-admitted op silently unvalidated. Still uncovered:
 - `add_int` / `mul_int` (int32) — blocked because the factory cannot unpack Int32 on Quasar (§2), not by
-  coverage.
+  coverage. Plain int32 `add` runs as an SFPU op type on SrcS instead, and `test_int32_add_route` covers it.
 - `where` with two tensors and one scalar runs native for bf16 operands of one shape, interleaved; the rest is
   gate-blocked → §1, class B.
 
