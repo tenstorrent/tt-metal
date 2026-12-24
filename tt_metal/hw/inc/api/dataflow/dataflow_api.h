@@ -2604,7 +2604,7 @@ void noc_async_read_set_trid(uint32_t trid = 0, uint8_t noc = noc_index) {
  * | Argument | Description                                        | Data type | Valid range | Required |
  * |----------|----------------------------------------------------|-----------|-------------|----------|
  * | trid     | Transaction id for the transaction                 | uint32_t  | 0x0 - 0xF   | False    |
- * | noc      | Which NOC to use for the transaction               | uint32_t  | 0 or 1      | False    |
+ * | noc      | Which NOC to use for the transaction               | uint8_t   | 0 or 1      | False    |
  */
 // clang-format on
 FORCE_INLINE
