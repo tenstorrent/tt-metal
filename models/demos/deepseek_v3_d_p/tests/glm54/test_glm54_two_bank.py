@@ -557,6 +557,12 @@ def _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices):
     dim = idx.rope_head_dim
     pe = apply_rotary_emb(keys[..., :dim].unsqueeze(2), freq).squeeze(2)
     keys = torch.cat((pe, keys[..., dim:]), dim=-1)
+    # Single BH Galaxy, synthetic seed 1, f8098386, scaled_fp8 two_slots / images.
+    # Worst of 2 layers × 3 tiles of 32 queries per schedule, text then image:
+    # MLA PCC/NRMSE 0.999958/0.009216 and 0.999957/0.009319.
+    # Index (worse half) 0.999917/0.013060 and 0.999919/0.012928.
+    # Minimum tile mean recall 0.985275 and 0.985855. The L1 CPU no-grid control reached only 0.829.
+    recall_floor = 0.980
     failures = []
     for start in starts:
         rows = slice(start, start + 32)
@@ -564,10 +570,10 @@ def _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices):
         h = x[:, rows]
         k_pe = apply_rotary_emb(mla.wkv_a(h)[..., -dim:].unsqueeze(2), freq[rows])[0, :, 0]
         kv = measure_accuracy(
-            k_pe.float(), bank_a[rows, -dim:].float(), name=label + " MLA", pcc_threshold=0.999, nrmse_threshold=0.04
+            k_pe.float(), bank_a[rows, -dim:].float(), name=label + " MLA", pcc_threshold=0.9999, nrmse_threshold=0.015
         )
         ik = measure_index_keys(
-            keys[0, rows], index_keys[rows], name=label + " index", pcc_threshold=0.999, nrmse_threshold=0.04
+            keys[0, rows], index_keys[rows], name=label + " index", pcc_threshold=0.9998, nrmse_threshold=0.020
         )
         failures.extend(kv.failures)
         failures.extend(ik.failures)
@@ -582,8 +588,8 @@ def _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices):
         assert (got.sort(dim=1).values.diff(dim=1) > 0).all(), label
         recall = topk_recall(topk_hits(got, want), want).mean().item()
         logger.info(f"{label}: MLA {kv.pcc:.6f}/{kv.nrmse:.6f}, index {ik.pcc:.6f}/{ik.nrmse:.6f}, recall {recall:.6f}")
-        if recall < 0.97:
-            failures.append(f"{label} recall {recall:.6f} < 0.97")
+        if recall < recall_floor:
+            failures.append(f"{label} recall {recall:.6f} < {recall_floor}")
     assert not failures, failures
 
 
