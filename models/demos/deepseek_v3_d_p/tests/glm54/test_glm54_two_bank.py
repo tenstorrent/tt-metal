@@ -13,8 +13,8 @@ crosses into the previous shard. See accuracy.BARS for thresholds.
 The last chunk must be deterministic and traced replay must match eager execution exactly.
 """
 
-import functools
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -44,7 +44,7 @@ from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -353,9 +353,11 @@ class _Stage:
             sets.append(ttnn.clone(idx))
         return sets
 
-    def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False):
+    def pass2_forward(
+        self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False, shared_set=False
+    ):
         mla = self.pass2[layer]
-        index_set = pass1_index_set(self.config, layer)
+        index_set = 0 if shared_set else pass1_index_set(self.config, layer)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
@@ -366,8 +368,9 @@ class _Stage:
             actual_end=None if metadata is not None else end,
             indexer_indices=sets[index_set],
             metadata=metadata,
-            attention=functools.partial(
-                mla.pass2_attention,
+            next_step=PresendStep(layer_offset=1) if shared_set and layer == LOOP_LAYERS[0] else None,
+            attention=Pass2Attention(
+                mla,
                 index_set=index_set,
                 window_prepared=consecutive and layer == LOOP_LAYERS[1],
                 prepare_next=consecutive and layer == LOOP_LAYERS[0],
@@ -576,9 +579,11 @@ def test_two_bank_traced(mesh_device, window_format):
     def inputs(slot, start, end):
         return [stage.to_device(_chunk_rows(slot, layer, 2, start, end), start) for layer in layers]
 
+    # Exercise pre-send in both formats. _check_last_chunk_determinism traces
+    # the complementary schedule where the second layer changes top-k sets.
     def forward(sets, hidden, metadata):
         return [
-            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=True)
+            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=True, shared_set=True)
             for layer, x in zip(layers, hidden, strict=True)
         ]
 
@@ -604,7 +609,11 @@ def test_two_bank_traced(mesh_device, window_format):
     with TracedStep(
         mesh_device, lambda: forward(p_sets, p_hidden, p_meta), attach=attach, detach=lambda: attach(None)
     ) as trace:
-        trace.capture()
+        with patch.object(stage.window, "write", wraps=stage.window.write) as write:
+            trace.capture()
+        # The last two writes are the captured sender and receiver, after warm-up.
+        grids = [call.kwargs["sub_core_grids"] for call in write.call_args_list[-2:]]
+        assert grids == [stage.pass2[layers[0]]._dispatch_cores, None]
         stage.poison_window(SAVED_KV_SENTINEL_BYTE)
         filled = _byte_rows(stage.persistent_cache())
         assert (
@@ -650,24 +659,8 @@ def test_two_bank_presend_matches_inline_dispatch(mesh_device):
         outs = []
         for slot, start, end in schedule:
             sets = stage.pass1_chunk(slot, start, end)
-            for L, next_step in zip(LOOP_LAYERS, (PresendStep(layer_offset=1), None)):
-                out = stage.pass2[L].forward(
-                    stage.to_device(_chunk_rows(slot, L, 2, start, end), start),
-                    stage.rope,
-                    stage.cache,
-                    cache_layer_idx=LOOP_LAYERS.index(L),
-                    cache_user_id=slot,
-                    actual_start=start,
-                    actual_end=end,
-                    indexer_indices=sets[0],  # both layers on the first layer's set: the second is its follower
-                    next_step=next_step,
-                    attention=functools.partial(
-                        stage.pass2[L].pass2_attention,
-                        index_set=0,
-                        prepare_next=bool(next_step),
-                        window_prepared=not next_step,
-                    ),
-                )
+            for layer in LOOP_LAYERS:
+                out = stage.pass2_forward(layer, slot, start, end, sets, consecutive=True, shared_set=True)
                 outs.append(stage.output_to_torch(out, start))
             for t in sets:
                 ttnn.deallocate(t)

@@ -2598,7 +2598,8 @@ class ttMLA:
     ) -> "ttnn.Tensor | tuple[ttnn.Tensor, Optional[dict]]":
         # attention: an attention core to run instead of the one bound at construction (self._attention), with the
         # same keyword arguments: a model variant's own mode of this layer (GLM-5.4's loop pass 2,
-        # TtGlm54LoopMLA.pass2_attention). None: the bound core.
+        # Pass2Attention). Its optional prepare_overlap hook returns (dispatch, KV writer) for a
+        # pre-send or None to keep the serial schedule. None for attention selects the bound core.
         # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
         # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
         # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
@@ -2746,7 +2747,7 @@ class ttMLA:
             ttnn.deallocate(qr_local)
         beside = self._qkv_a_rows and self._stems_beside_attention(
             injected=indexer_indices is not None,
-            own_attention=attention is None,
+            attention=attention,
             metadata=metadata,
             overlapped=selection_state is not None,
             return_kv_intermediates=return_kv_intermediates,
@@ -2756,8 +2757,14 @@ class ttMLA:
         )
         # Planned before the manager load: a plan missing from the cache is built on every worker core. (An indexer
         # layer has no indices yet, and its attention reads the KV gather, not dispatched rows.)
-        dispatch = (
-            self._plan_dispatch(
+        dispatch = write_kv = None
+        if beside and attention is not None:
+            prepared = attention.prepare_overlap(indices, metadata, next_step, cache_layer_idx)
+            beside = prepared is not None
+            if beside:
+                dispatch, write_kv = prepared
+        elif beside and selection_state is None:
+            dispatch = self._plan_dispatch(
                 indices=indices,
                 kvpe_cache=kvpe_cache,
                 kv_actual_isl=kv_actual_isl,
@@ -2766,13 +2773,8 @@ class ttMLA:
                 metadata=metadata,
                 next_step=next_step,
             )
-            if beside and selection_state is None
-            else None
-        )
-        # (_beside_prefetch, which runs only with a pre-send, makes attention wait for this step's dispatch)
-        assert (
-            dispatch is None or dispatch.presend is not None
-        ), "a shared layer's stems run beside only with a pre-send"
+            # _beside_prefetch makes attention wait for this step's dispatch.
+            assert dispatch.presend is not None, "a shared layer's stems run beside only with a pre-send"
         # Before the manager load too: the gather uses the fabric, as the Q stem's all-to-all does beside it.
         kv_gathered = self._gather_kv_rows(kv_a_rows, seq_len_local) if beside else None
         kv_prefix = None  # (cache_batch_idx, populated_global) of the KV stem's cache write beside the Q stem
@@ -2807,16 +2809,19 @@ class ttMLA:
                 # The KV stem and the cache write on the dispatch sub-device, beside the all-to-all.
                 nonlocal kv_prefix
                 tt_kv_fields, _, _ = kv_stem(kv_gathered=kv_gathered, beside_attention=True)
-                kv_prefix = self._prepare_sparse_kv_prefix(
-                    tt_kvpe=tt_kv_fields,
-                    kvpe_cache=kvpe_cache,
-                    cache_user_id=cache_user_id,
-                    cache_layer_idx=cache_layer_idx,
-                    kv_actual_isl=kv_actual_isl,
-                    seq_len_local=seq_len_local,
-                    actual_end=actual_end,
-                    metadata=metadata,
-                )
+                if write_kv is not None:
+                    write_kv(tt_kv_fields)
+                else:
+                    kv_prefix = self._prepare_sparse_kv_prefix(
+                        tt_kvpe=tt_kv_fields,
+                        kvpe_cache=kvpe_cache,
+                        cache_user_id=cache_user_id,
+                        cache_layer_idx=cache_layer_idx,
+                        kv_actual_isl=kv_actual_isl,
+                        seq_len_local=seq_len_local,
+                        actual_end=actual_end,
+                        metadata=metadata,
+                    )
                 # The RoPE launches once they are done: its L1 output, made after them, could cover their circular
                 # buffers, which only their enqueue checked.
                 self._dispatch.join_dispatch(self.indexer_indices_shape()[2])
@@ -3257,7 +3262,7 @@ class ttMLA:
         self,
         *,
         injected,
-        own_attention,
+        attention,
         metadata,
         overlapped,
         return_kv_intermediates,
@@ -3290,26 +3295,33 @@ class ttMLA:
 
         With a trace controller only (the capture, its warm-up runs and replays): untraced, a manager load waits for
         the device to drain, and the host then enqueues the whole layer behind it while the device idles."""
-        return (
-            self._trace_controller is not None
-            # the chunk start read on device (untraced, the full-layer dispatch decides on the host, without this load)
-            and metadata is not None
-            # the bound attention core: one passed in (GLM-5.4's loop pass 2) takes this step's KV from the KV stem
-            and own_attention
-            # a shared layer that pre-sends, or an indexer layer with the pre-send's manager that gathers (the top-k/KV
-            # gather manager's load switches this one out; the full-layer dispatch has no such switch)
-            and (
-                (injected and not overlapped and self._presends(next_step))
-                or (
-                    overlapped
-                    and not injected
-                    and (self._dispatch_next_layer or self._dispatch_own_layer)
-                    and not self._full_layer_dispatches(kv_actual_isl, metadata)
-                )
+        if (
+            self._trace_controller is None
+            or metadata is None
+            or not self._use_a2amm
+            or return_kv_intermediates
+            or not (self._dispatch_next_layer or self._dispatch_own_layer)
+        ):
+            return False
+
+        if injected and not overlapped:
+            # An injected attention must support the split KV write and use the pre-send manager
+            # through the attention join. Its schedule may differ from the stage's indexer map.
+            eligible = (
+                self._presends(next_step)
+                if attention is None
+                else callable(getattr(attention, "prepare_overlap", None))
             )
-            and not return_kv_intermediates
-            and self._use_a2amm  # (so _early_q_reshard and the qkv_a row path)
-            # the KV norm's blocks fit the dispatch sub-device's cores
+        else:
+            # The top-k/KV gather switches managers, joining both sub-devices. A full-layer dispatch does not.
+            eligible = (
+                attention is None
+                and overlapped
+                and not injected
+                and not self._full_layer_dispatches(kv_actual_isl, metadata)
+            )
+        return (
+            eligible
             and self._block_norm_config((1, 1, seq_len_local, self.kv_lora_rank), self._dispatch_cores) is not None
         )
 
