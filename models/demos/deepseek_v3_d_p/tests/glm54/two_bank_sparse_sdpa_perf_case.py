@@ -21,7 +21,6 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_con
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
     GLM_1M_START,
     glm_1m_topk,
@@ -46,6 +45,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapte
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
+from tt_py_test_utils_common.measure.timing import free
 
 SENTINEL = 0xFFFFFFFF
 LOOP_LAYERS = (1, 2)  # The dispatch comparison runs a single full/shared pair.

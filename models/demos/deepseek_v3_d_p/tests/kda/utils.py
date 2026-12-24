@@ -36,11 +36,6 @@ from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import (
 )
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail, encode_tail
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, measure_accuracy
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    device_mismatch_marker,
-    marker_chips,
-    merge_device_mismatch_markers,
-)
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDAProgramConfig,
     KDARecurrenceProgramConfig,
@@ -53,6 +48,11 @@ from models.demos.deepseek_v3_d_p.tt.kda.weights import KDAWeights
 from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_positions
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.tt_transformers.tt.ccl import TT_CCL
+from tt_py_test_utils_common.measure.determinism import (
+    device_mismatch_marker,
+    marker_chips,
+    merge_device_mismatch_markers,
+)
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
 
 

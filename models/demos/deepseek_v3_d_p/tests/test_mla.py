@@ -23,9 +23,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
 from models.demos.deepseek_v3_d_p.tests.ml4_cases import DIRECT_Q_CASES, ML4_FABRIC_PAYLOAD, ssmax_lerope_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers, resolve_has_indexer
@@ -48,6 +46,8 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, 
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, preload_cache, tp_stripe_major_cache
+from tt_py_test_utils_common.measure.determinism import RUNS, check_determinism
+from tt_py_test_utils_common.measure.trace import TracedStep, measure_host
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -587,7 +587,7 @@ def _run_chunked_prefill(
             if check_chunk is not None:
                 check_chunk(mla_tt, tt_h, chunk_in)
             if determinism_check:
-                # On device (tests/measure/determinism.py): det_runs eager forwards and RUNS replays of a captured one,
+                # On device (tt_py_test_utils_common/measure/determinism.py): det_runs eager forwards and RUNS replays of a captured one,
                 # each against the first, and the first replay against the first eager run. Collect rather than
                 # assert: one report listing every non-deterministic (user, iter).
                 failure = check_determinism(

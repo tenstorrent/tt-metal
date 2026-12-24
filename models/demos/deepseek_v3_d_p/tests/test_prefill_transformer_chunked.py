@@ -37,11 +37,6 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    marker_chips,
-    merge_device_mismatch_markers,
-    mismatch_report,
-)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
@@ -82,6 +77,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     unrotate_cache_layer,
     write_sharded_rows,
 )
+from tt_py_test_utils_common.measure.determinism import marker_chips, merge_device_mismatch_markers, mismatch_report
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 CHUNK = PREFILL_CHUNK_TOKENS  # 5120 tokens per chunk
@@ -1618,7 +1614,7 @@ def run_chunked_transformer_updated(
             # Compare the whole cache the iteration just wrote, exactly. PCC rounds away a single flipped element
             # in num_layers x seq x kvpe; an exact compare does not. The cache is the right surface because it is
             # what every later chunk attends to, so a write landing out of order inside the replay shows up here
-            # even when the final hidden state looks fine. On device (tests/measure/determinism.py): each iteration's
+            # even when the final hidden state looks fine. On device (tt_py_test_utils_common/measure/determinism.py): each iteration's
             # cache is copied into its own buffer, and every copy is compared with iteration 0's after the last one.
             ttnn.copy(det_storage, det_copies[it])
         # Drop iter 0's per-layer MLA/FFN samples (the compile iteration), same as the chunk-time table.
