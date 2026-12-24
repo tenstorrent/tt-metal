@@ -154,7 +154,10 @@ sfpi_inline void digamma_large_x_(sfpi::vFloat x, sfpi::vFloat& result) {
  *        together (see digamma_horner_two_rows_); further segments, the reciprocal and the large-x arm run
  *        row by row. x is not kept across the reciprocal: each row reads it again from Dest for its large-x
  *        arm, which leaves the LREGs for the other row's result.
+ * @tparam APPROXIMATION_MODE: unused.
  * @tparam ITERATIONS: SFPU rows to process (8 per face, 32 per tile); must be even.
+ * @tparam is_fp32_dest_acc_en: unused here: digamma_tile passes it on every arch, and Quasar picks its coefficients
+ *         with it.
  * @note digamma_init must have run before this, with no other op's init in between that programs
  *       vConstFloatPrgm0-2: the body reads 2.0 for the reciprocal from vConstFloatPrgm0 and the two Bernoulli
  *       constants of the large-x arm from vConstFloatPrgm1-2, and programs none of them itself. An op that
@@ -162,7 +165,6 @@ sfpi_inline void digamma_large_x_(sfpi::vFloat x, sfpi::vFloat& result) {
  *       Both stores go through ADDR_MOD_6 (dest += 2: one SFPU row, two Dest rows; the Blackhole SFPU
  *       invariant), so a trip advances Dest by two SFPU rows, which is four Dest rows.
  */
-// is_fp32_dest_acc_en is unused here: digamma_tile passes it on every arch, and Quasar picks its coefficients with it.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8, bool is_fp32_dest_acc_en = true>
 inline void calculate_digamma() {
     constexpr int ROWS_PER_TRIP = 2;
@@ -181,13 +183,13 @@ inline void calculate_digamma() {
         if constexpr (DIGAMMA_NUM_SEGMENTS > 1) {
             digamma_further_segments_(x0, n0, q0);
         }
-        sfpi::vFloat r0 = n0 * sfpu_reciprocal<false>(q0);
+        sfpi::vFloat r0 = n0 * sfpu_reciprocal<false /*APPROXIMATE*/>(q0);
         if constexpr (DIGAMMA_NUM_SEGMENTS > 1) {
             // Row 1's x was not kept across row 0's segments (they need its LREG): read it again.
             x1 = sfpi::dst_reg[1];
             digamma_further_segments_(x1, n1, q1);
         }
-        sfpi::vFloat r1 = n1 * sfpu_reciprocal<false>(q1);
+        sfpi::vFloat r1 = n1 * sfpu_reciprocal<false /*APPROXIMATE*/>(q1);
 
         digamma_large_x_(sfpi::dst_reg[0], r0);
         sfpi::dst_reg[0].mode(ADDR_MOD_6) = r0;
