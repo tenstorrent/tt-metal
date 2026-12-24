@@ -3,9 +3,9 @@
 
 """GLM-5.4 prefill adapter: GLM-5.3 with layers 27-54 (0-indexed 26-53) run twice (``reference/glm_5_4_config.py``).
 
-* GLM-5.4 defaults to the BF16 release and its local sandbox cache. Set GLM54_HF_MODEL (or PREFILL_HF_MODEL)
-  and PREFILL_TTNN_CACHE together to use another checkpoint and its prepared cache. An explicit GLM-5.3
-  checkpoint uses the legacy benchmark with seeded synthetic gates.
+* GLM-5.4 defaults to the BF16 release and its shared cache. Set GLM54_HF_MODEL (or PREFILL_HF_MODEL) to
+  select another checkpoint. MXFP8 uses its own shared cache. Set PREFILL_TTNN_CACHE to override the cache
+  root. An explicit GLM-5.3 checkpoint uses the legacy benchmark with seeded synthetic gates.
 * Placement: the runner splits the 106 layer passes (``pipeline_schedule``), not the 78 layers. With four ranks the
   split is G0 = L1-26, G1 = L27-54 pass 1 + gate 1, G2 = L27-54 pass 2 + gate 2 (its own copy of the loop weights,
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import getpass
 import json
 import os
 from functools import cached_property
@@ -73,7 +72,7 @@ class GLM54Adapter(GLM53Adapter):
             self.ttnn_cache_env = "TT_GLM54_PREFILL_TTNN_CACHE"
             if config.get("quantization_config") is None:
                 self.hf_repo_id = "zai-org/GLM-5.4-BF16"
-                cache = f"/scratch/{getpass.getuser()}/sandbox/GLM-5.4-BF16-Cache-prefill"
+                cache = "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/GLM-5.4-BF16-Cache-prefill"
             else:
                 self.hf_repo_id = "zai-org/GLM-5.4"
                 cache = "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/GLM-5.4-Cache-prefill"

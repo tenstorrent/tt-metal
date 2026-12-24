@@ -12,8 +12,6 @@
 * TtGlm54Transformer runs exactly its stage's steps, gates and ack ids.
 """
 
-import getpass
-
 import pytest
 
 from models.demos.common.prefill.runners.pass_schedule import PassSchedule, RankSlice
@@ -88,7 +86,7 @@ def test_g2_runs_no_indexer_and_injects_layer_ls_own_set():
     assert [pass1_index_set(config, layer) for layer in range(26, 54)] == [g for g in range(7) for _ in range(4)]
 
 
-def test_adapter_defaults_to_bf16_and_local_cache(monkeypatch):
+def test_adapter_defaults_to_bf16_and_shared_cache(monkeypatch):
     for key in (
         "GLM54_HF_MODEL",
         "PREFILL_HF_MODEL",
@@ -101,7 +99,10 @@ def test_adapter_defaults_to_bf16_and_local_cache(monkeypatch):
     assert adapter.hf_model_path == "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16"
     assert adapter.hf_repo_id == "zai-org/GLM-5.4-BF16"
     assert adapter.weight_cache_model == "glm_5_4"
-    assert adapter.ttnn_cache_default == f"/scratch/{getpass.getuser()}/sandbox/GLM-5.4-BF16-Cache-prefill"
+    assert (
+        adapter.ttnn_cache_default
+        == "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/GLM-5.4-BF16-Cache-prefill"
+    )
 
 
 def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
@@ -139,6 +140,7 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
 
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
     monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.delenv("TT_GLM54_PREFILL_TTNN_CACHE", raising=False)
     monkeypatch.setenv(env, str(tmp_path))
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
@@ -169,6 +171,8 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     config = adapter.load_hf_config()
     assert adapter.hf_model_path == str(tmp_path)
     assert adapter.hf_repo_id == ("zai-org/GLM-5.4-BF16" if bf16 else "zai-org/GLM-5.4")
+    cache = "GLM-5.4-BF16-Cache" if bf16 else "GLM-5.4-Cache"
+    assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{cache}/{cache}-prefill"
     assert config.quantization_config == release.get("quantization_config")
     assert config.loop_gate_eps == torch.finfo(torch.float32).eps
     gates = adapter.loop_gate_weights(config)
