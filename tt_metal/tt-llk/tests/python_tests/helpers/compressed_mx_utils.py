@@ -12,29 +12,14 @@ import random
 import numpy as np
 import torch
 
-from .format_config import DataFormat
+from .format_config import QUASAR_DATA_FORMAT_ENUM_VALUES, DataFormat
 from .golden_generators import TILE_DIM
 from .pack import pack_mxint2, pack_mxint4, pack_mxint8
 from .tilize_untilize import tilize_block, untilize_block
 from .unpack import unpack_mxint2, unpack_mxint4, unpack_mxint8
 
-# Format codes the device reads from the metadata: enum DataFormat in
-# tt_metal/hw/inc/internal/tt-2xx/quasar/tensix_types.h.
-MX_FORMAT_CODE = {
-    DataFormat.MxInt8: 2,
-    DataFormat.MxInt4: 3,
-    DataFormat.MxInt2: 11,
-}
-
 # Assignment entry of an all-zero weight tile: no data in the stream, metadata word 0.
 ZERO_TILE = None
-
-COMPRESSED_FORMATS = list(MX_FORMAT_CODE)
-
-# Metadata word: format code in [27:20], offset of the tile in the stream in [19:0], in 16 B units.
-_ENTRY_FORMAT_SHIFT = 20
-_ENTRY_ADDR_MASK = (1 << _ENTRY_FORMAT_SHIFT) - 1
-_L1_ALIGNMENT = 16
 
 _PACKERS = {
     DataFormat.MxInt8: pack_mxint8,
@@ -46,6 +31,14 @@ _UNPACKERS = {
     DataFormat.MxInt4: unpack_mxint4,
     DataFormat.MxInt2: unpack_mxint2,
 }
+
+# The formats a weight tile can be stored in.
+COMPRESSED_FORMATS = list(_PACKERS)
+
+# Metadata word: format code in [27:20], offset of the tile in the stream in [19:0], in 16 B units.
+_ENTRY_FORMAT_SHIFT = 20
+_ENTRY_ADDR_MASK = (1 << _ENTRY_FORMAT_SHIFT) - 1
+_L1_ALIGNMENT = 16
 
 
 def assign_uniform(kt_dim, ct_dim, data_format):
@@ -71,6 +64,17 @@ def assign_with_zero_rows(kt_dim, ct_dim, seed=0):
     for k in range(1, kt_dim, 2):
         assignment[k * ct_dim : (k + 1) * ct_dim] = [ZERO_TILE] * ct_dim
     return assignment
+
+
+def _metadata_entry(data_format, stream_offset):
+    """Metadata word of a tile stored in ``data_format``, ``stream_offset`` bytes into the stream."""
+    assert stream_offset % _L1_ALIGNMENT == 0, "tiles start on a 16 B boundary"
+    offset_16B = stream_offset // _L1_ALIGNMENT
+    assert offset_16B <= _ENTRY_ADDR_MASK, "weight stream exceeds the 20-bit offset"
+    # The device reads the format as its enum DataFormat.
+    return offset_16B | (
+        QUASAR_DATA_FORMAT_ENUM_VALUES[data_format] << _ENTRY_FORMAT_SHIFT
+    )
 
 
 def _pack_tile(tile, data_format):
@@ -111,13 +115,7 @@ def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):
             cols = slice(c * TILE_DIM, (c + 1) * TILE_DIM)
             packed, dequant = _pack_tile(in1[rows, cols], data_format)
 
-            offset_16B = len(stream) // _L1_ALIGNMENT
-            assert (
-                offset_16B <= _ENTRY_ADDR_MASK
-            ), "weight stream exceeds the 20-bit offset"
-            entries.append(
-                offset_16B | (MX_FORMAT_CODE[data_format] << _ENTRY_FORMAT_SHIFT)
-            )
+            entries.append(_metadata_entry(data_format, len(stream)))
             stream += packed
             in1_dequant[rows, cols] = dequant
 
