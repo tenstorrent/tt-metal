@@ -713,3 +713,15 @@ pub const SFPMUL24_UPPER: u32 = 1;
 
 /// SFPSETMAN: the mantissa is `dest`'s own low 23 bits (the other source is the immediate).
 pub const SFPSETMAN_FROM_DEST: u32 = 0;
+
+/// SFPLUTFP32: the table's shape (three FP32 segments; six FP16 segments with the `|x|` breakpoints 0.5, 1, 1.5, 2,
+/// 3, or 0.5, 1, 1.5, 2, 4; three FP16 segments), and with `SGN_RETAIN` the result takes the input's sign instead of
+/// the segment's own.
+pub const SFPLUTFP32_FP32_3ENTRY: u32 = 0;
+pub const SFPLUTFP32_FP16_6ENTRY_TABLE1: u32 = 2;
+pub const SFPLUTFP32_FP16_6ENTRY_TABLE2: u32 = 3;
+pub const SFPLUTFP32_FP16_3ENTRY: u32 = 10;
+pub const SFPLUTFP32_SGN_RETAIN: u32 = 4;
+
+/// SFPENCC with none of its mode bits: lane enabling by the flags stays as it is, and every lane's flag is set.
+pub const ENCC_NONE: u32 = 0;

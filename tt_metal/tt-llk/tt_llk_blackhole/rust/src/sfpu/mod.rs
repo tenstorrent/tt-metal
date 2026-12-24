@@ -68,6 +68,9 @@ pub mod softsign;
 pub mod sqrt;
 pub mod sqrt_custom;
 pub mod square;
+pub mod tanh;
+pub mod tanh_derivative;
+pub mod tanhshrink;
 pub mod threshold;
 pub mod trigonometry;
 pub mod unary_comp;
@@ -164,4 +167,15 @@ pub const fn load_low(lreg: u32, bits: u32) -> SfpLoadI {
 
 pub const fn load_high(lreg: u32, bits: u32) -> SfpLoadI {
     SfpLoadI { lreg, format: ImmFormat::High16, imm: bits >> 16 }
+}
+
+/// A signed value as the 12-bit immediate of an SFPU instruction (SFPIADD's addend, SFPSHFT's amount).
+pub const fn imm12(value: i32) -> u32 {
+    (value as u32) & 0xfff
+}
+
+/// LReg `dest` takes LReg `src` rounded to the nearest BF16 (sfpi's `convert<vFloat16b>(v, RoundMode::Nearest)`): a
+/// store to a 16-bit Dst truncates, so a kernel that wants its result rounded does it first.
+pub const fn nearest_bf16(src: u32, dest: u32) -> SfpStochRnd {
+    SfpStochRnd { rounding: Rounding::Nearest, imm: 0, b: LREG_ZERO, src, dest, mode: STOCH_FP32_TO_BF16 }
 }
