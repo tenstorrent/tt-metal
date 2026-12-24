@@ -202,12 +202,6 @@ inline void _llk_math_srcAB_hw_configure_(DataFormat srcA_format, DataFormat src
 {
     alu_cfg.programmed.type = AluCfgType::UNCONFIGURED;
 
-    // Turn on automatic Tensix-TRISC synchronization
-    // RT: This is turned on by default by HW, this should be removed
-    set_ttsync_enables<TRACK_ALL>(TRISC_ID);
-
-    TTI_STALLWAIT(p_stall::STALL_CFG, 0, p_stall::WAIT_SFPU, p_stall::MATH);
-
     cfg[DISABLE_IMPLIED_SRCA_FMT_SEC0_Base_ADDR32 + TRISC_ID] = 1;
     cfg[DISABLE_IMPLIED_SRCB_FMT_SEC0_Base_ADDR32 + TRISC_ID] = 1;
 
@@ -290,7 +284,6 @@ inline void _llk_math_dest_section_done_()
     {
         _update_dest_register_offset_<EN_32BIT_DEST>();
         std::uint32_t base_addr = _get_dest_buffer_base_();
-        TTI_STALLWAIT(p_stall::STALL_CFG, 0, p_stall::MATH, p_stall::WAIT_SFPU);
         _set_dest_section_base_<TRISC_ID>(base_addr);
     }
 }
