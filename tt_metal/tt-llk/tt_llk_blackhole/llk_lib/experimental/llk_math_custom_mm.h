@@ -390,8 +390,10 @@ inline void custom_mm_hifi2_clear_scratch(const std::uint32_t dst_index, const s
 // phase-0 split partial (+8) to SrcB and the phase-1 main partial (+p1) to SrcA for an ELWADD onto the phase-0 main
 // partial, then moves the phase-1 split partial (+p1+8) to SrcB and zeros SrcA for the closing ELWADD issued by the
 // call. For DenseSplitAcc, the call clears its upper-half scratch faces with ZEROACC before the first MVMUL and again
-// after the finalize (see _llk_math_custom_mm_). Contract (the hifi2_dest_scratch opt-in): no live caller data occupies
-// rows 256 + dst_index*32 .. 256 + (dst_index + ct_dim)*32 - 1 of the acquired DEST bank during a finalizing call.
+// after the finalize (see _llk_math_custom_mm_). Contracts: DenseSplitAcc (the hifi2_dest_scratch opt-in): no live
+// caller data occupies rows 256 + dst_index*32 .. 256 + (dst_index + ct_dim)*32 - 1 of the acquired DEST bank during a
+// finalizing call; dead data is fine. DefaultSplitAcc: rows +32..+63 of each output tile carry phase-1 partials across
+// finalize = false calls and are never cleared, so the whole 64-row slot must be zero at the start of the chain.
 template <CustomMmDestLayout layout>
 inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim, const bool phase1_separate = false)
 {
@@ -552,8 +554,13 @@ inline void _llk_math_custom_mm_init_(
  *       dst_index + ct_dim > 8, keep phase 1 on the output rows, so no partials carry over between calls in the
  *       scratch rows. Such a call switches the init's scratch schedule to the shared-rows one on entry and back on
  *       exit, each switch behind a math drain, so a K split into finalize = false calls pays two switches per call;
- *       the opt-in pays off for full-K finalizing calls. Without hifi2_dest_scratch every call keeps phase 1 on the
- *       output rows.
+ *       the opt-in pays off for full-K finalizing calls. Without hifi2_dest_scratch DenseSplitAcc keeps phase 1 on
+ *       the output rows.
+ * @note In DefaultSplitAcc HiFi2 with in0 faces under 8 rows and ct_dim >= 2, every call runs fidelity phase 1 on rows
+ *       +32..+63 of each output tile, which the matmul then owns along with the output rows: they carry the phase-1
+ *       partials from the first call of a chain (finalize = false calls included) to its finalize and are not
+ *       cleared, so they must be zero at the start of the chain, like the output rows. Dead data there (e.g. faces 2
+ *       and 3 of a 4-face tile copied in earlier in the acquire) would be folded into the output.
  * @note Callers that know the DEST sync mode should also assert @ref custom_mm_fits_dest.
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_.
  */
