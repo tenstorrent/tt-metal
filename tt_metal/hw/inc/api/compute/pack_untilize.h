@@ -49,7 +49,7 @@ ALWI void pack_untilize_dest_init_impl(
     PACK(([&] {
         if constexpr (is_fp32_dest_acc_en) {
             if (check_unpack_to_dest) {
-                const std::uint32_t in_df = masked_data_format(unpack_src_format[get_operand_id(icb)]);
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
                 if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
                     llk_pack_untilize_init<
                         block_ct_dim,
@@ -320,7 +320,7 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
 #ifdef ARCH_BLACKHOLE
         PACK(([&] {
             if constexpr (is_fp32_dest_acc_en) {
-                const std::uint32_t in_df = masked_data_format(unpack_src_format[get_operand_id(icb)]);
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
                 if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
                     llk_pack_untilize<
                         block_ct_dim,
