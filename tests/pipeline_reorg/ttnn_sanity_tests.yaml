@@ -397,6 +397,16 @@
   budget_type: sanity
   owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
 
+# The service needs the DRISCs metal would hold, and its clients pin host memory, so an IOMMU runner.
+- name: "DRISC data mover service bindings"
+  cmd: TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0 pytest --timeout 60 tests/ttnn/unit_tests/base_functionality/test_drisc_service.py -xv
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 2
+  team: ttnn
+  budget_type: sanity
+  owner_id: U08H32XUS9W # Yousef Al Rawwash
+
 - name: "trace allocation tracker"
   cmd: |
     pytest --timeout 300 tests/ttnn/unit_tests/test_trace_allocation_tracker_config.py -xv
