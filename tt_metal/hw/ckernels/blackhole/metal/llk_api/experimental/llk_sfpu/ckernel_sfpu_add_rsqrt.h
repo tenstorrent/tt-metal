@@ -12,6 +12,7 @@
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_rsqrt.h"
 #include "sfpu/ckernel_sfpu_converter.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 
 namespace ckernel::sfpu {
 
@@ -175,8 +176,98 @@ inline void calculate_add_rsqrt(uint32_t param0) {
             sfpi::dst_reg++;
         }
 #endif
+    } else if constexpr (!APPROXIMATION_MODE && !FAST_APPROX && fp32_dest_acc_en && INPUT_SCALE == 0x3f800000u) {
+        // Hoist addend and +inf outside the 8-row loop (LV-02).
+        _sfpu_load_imm32_(p_sfpu::LREG7, param0);
+        TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0x7f80);
+
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            const int load_dest_offset = (d > 0) ? 2 : 0;
+            // 1. Load dst into LREG0
+            TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, load_dest_offset);
+            // 2. x = dst + addend (LREG7 holds hoisted addend)
+            TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG7, p_sfpu::LREG0, 0);
+
+            // 3. Shadow of Step 2 (SFPMAD.md:106 guard before SFPSHFT, pipelined store of row d-1)
+            if (d > 0) {
+                TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+            } else {
+                TTI_SFPNOP;
+            }
+
+            // 4. logical right shift x >> 1 -> LREG1 (i)
+            TTI_SFPSHFT((-1) & 0xFFF, p_sfpu::LREG0, p_sfpu::LREG1, 5);
+            // 5. y0 = Prgm0 - i -> LREG1 (LREG12 is Prgm0)
+            TTI_SFPIADD(0, p_sfpu::LREG12, p_sfpu::LREG1, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+
+            // 6. xy = x * y0 -> LREG2 (late write)
+            TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            // 7. negative_y = -y0 -> LREG3 (fills Step 6 shadow)
+            TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG3, sfpi::SFPMOV_MOD1_COMPSIGN);
+
+            // 8. c = -y0 * xy -> LREG2 (late write)
+            TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            // 9. LREG4 = x (plain copy preserving sign bit, fills Step 8 shadow)
+            TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG4, 0);
+
+            // 10. Prgm2 + c -> LREG3 (late write, LREG14 is Prgm2)
+            TTI_SFPADD(p_sfpu::LREG14, p_sfpu::LCONST_1, p_sfpu::LREG2, p_sfpu::LREG3, 0);
+            // 11. LREG4 = +inf - x (fills Step 10 shadow, LREG6 holds hoisted +inf 0x7f80)
+            TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG4, sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+
+            // 12. poly = c * (Prgm2 + c) + Prgm1 -> LREG2 (late write, LREG13 is Prgm1)
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG13, p_sfpu::LREG2, 0);
+            // 13. LREG5 = x << 1 (bits_no_sign, fills Step 12 shadow)
+            TTI_SFPSHFT(1, p_sfpu::LREG0, p_sfpu::LREG5, 7);
+
+            // 14. y = y0 * poly -> LREG1 (late write)
+            TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+            // 15. save outer CC (fills Step 14 shadow)
+            TTI_SFPPUSHC(0, 0, 0, 0);
+
+            // 16. xy = x * y using refined y -> LREG2 (late write)
+            TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+            // 17. negative_y = -y using refined y -> LREG3 (fills Step 16 shadow)
+            TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG3, sfpi::SFPMOV_MOD1_COMPSIGN);
+
+            // 18. one_minus_xyy = 1.0f + (-y) * xy -> LREG2 (late write)
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LREG2, 0);
+            // 19. half_y = addexp(y, -1) using REFINED y -> LREG3 (fills Step 18 shadow)
+            TTI_SFPDIVP2((-1) & 0xFFF, p_sfpu::LREG1, p_sfpu::LREG3, 1);
+
+            // 20. inf - x != 0
+            TTI_SFPSETCC(0, p_sfpu::LREG4, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
+            // 21. && bits_no_sign != 0
+            TTI_SFPSETCC(0, p_sfpu::LREG5, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
+
+            // 22. y = one_minus_xyy * half_y + y -> LREG1 (late write)
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+            // 23. save inner CC (fills Step 22 shadow)
+            TTI_SFPPUSHC(0, 0, 0, 0);
+
+            // 24. x < 0.0f
+            TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
+            // 25. quiet_NaN -> LREG1 (under inner CC)
+            TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x7fc0);
+
+            // 26. pop inner CC
+            TTI_SFPPOPC(0, 0, 0, 0);
+            // 27. invert to x == +inf || x == +/-0
+            TTI_SFPCOMPC(0, 0, 0, 0);
+
+            // 28. y = inf - x -> LREG1 (under inverted CC)
+            TTI_SFPMOV(0, p_sfpu::LREG4, p_sfpu::LREG1, 0);
+            // 29. restore outer CC
+            TTI_SFPPOPC(0, 0, 0, 0);
+        }
+        TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
     } else {
+        // The loop is fully unrolled, so anything left inside it is re-materialized once per row. The
+        // addend is the costliest: it is a run-time argument, so it takes a half-word pair rather than
+        // the single SFPLOADI a literal does.
         const sfpi::vFloat addend = Converter::as_float(param0);
+        // Unassigned, and unread, at the default scale, where there is no multiply.
         sfpi::vFloat input_scale;
         if constexpr (INPUT_SCALE != 0x3f800000u) {
             input_scale = Converter::as_float(INPUT_SCALE);
@@ -191,6 +282,7 @@ inline void calculate_add_rsqrt(uint32_t param0) {
                 x_plus_addend = x * input_scale + addend;
             }
 
+            // Use the rsqrt body function (RECIPROCAL=true for rsqrt)
             sfpi::vFloat y = _calculate_sqrt_body_<APPROXIMATION_MODE, true, FAST_APPROX>(x_plus_addend);
 
             if constexpr (!fp32_dest_acc_en && typed_bf16_store) {
