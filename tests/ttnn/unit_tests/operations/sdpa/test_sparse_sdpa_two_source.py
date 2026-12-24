@@ -3,14 +3,21 @@
 
 """Blackhole BF16 sparse attention over two tables in one logical index space."""
 
+from contextlib import ExitStack
+
 import pytest
 import torch
 
 import ttnn
-from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import to_dev
+from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
+    kv_staging_supported,
+    nd_sharded_dram_config,
+    to_dev,
+)
+from tt_py_test_utils_common.accuracy import assert_equal
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
-pytestmark = pytest.mark.use_module_device({"trace_region_size": 8 << 20})
+pytestmark = pytest.mark.use_module_device
 
 
 def _indices(split, rows):
@@ -54,7 +61,7 @@ def test_sparse_sdpa_two_source_exact(device):
 
     def reference(kv, ids):
         joined = to_dev(kv, device, ttnn.bfloat16)
-        return ttnn.to_torch(ttnn.transformer.sparse_sdpa(q, joined, ids, 512, **options)).view(torch.int16)
+        return ttnn.to_torch(ttnn.transformer.sparse_sdpa(q, joined, ids, 512, **options))
 
     def split_inputs(kv, split):
         ids = to_dev(_indices(split, kv.shape[2]), device, ttnn.uint32)
@@ -65,7 +72,8 @@ def test_sparse_sdpa_two_source_exact(device):
         return ttnn.transformer.sparse_sdpa_two_source(q, *args, 512, stage_history=stage, **options)
 
     def check(output, expected):
-        assert torch.equal(ttnn.to_torch(output).view(torch.int16), expected)
+        assert expected.dtype == torch.bfloat16
+        assert_equal(expected, ttnn.to_torch(output), name="two-source sparse SDPA vs joined KV", bitwise=True)
 
     # Keep all sources alive. A and B reuse the split with a new history length.
     # C has B's total length but moves 32 rows from history to the window.
@@ -85,18 +93,20 @@ def test_sparse_sdpa_two_source_exact(device):
 
     # Switch policies on the same allocations. Staging must see B's second
     # whole block on a cache hit and never reuse a prior trace's row data.
+    expected_programs = 3 if kv_staging_supported(device) else 2
     for stage in (True, False, True):
         check(run(a, stage=stage), expected_a)
         check(run(b, stage=stage), expected_b)
-        assert device.num_program_cache_entries() == 3
+        assert device.num_program_cache_entries() == expected_programs
 
-    trace = ttnn.begin_trace_capture(device, cq_id=0)
-    try:
-        out_a, out_b = run(a, stage=True), run(b, stage=True)
-        plain_b = run(b)
-    finally:
-        ttnn.end_trace_capture(device, trace, cq_id=0)
-    try:
+    with ExitStack() as cleanup:
+        trace = ttnn.begin_trace_capture(device, cq_id=0)
+        cleanup.callback(ttnn.release_trace, device, trace)
+        try:
+            out_a, out_b = run(a, stage=True), run(b, stage=True)
+            plain_b = run(b)
+        finally:
+            ttnn.end_trace_capture(device, trace, cq_id=0)
         for data, expected in ((updated, expected_updated), (kv, expected_b)):
             for source, dest in zip(data.tensor_split((split,), dim=2), b[:2], strict=True):
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(source, dtype=ttnn.bfloat16), dest)
@@ -104,33 +114,72 @@ def test_sparse_sdpa_two_source_exact(device):
             check(out_a, expected_a)
             check(out_b, expected)
             check(plain_b, expected)
-    finally:
-        ttnn.release_trace(device, trace)
 
 
 @run_for_blackhole()
-def test_sparse_sdpa_two_source_invalid_history(device, expect_error):
+@pytest.mark.parametrize(
+    "case,message",
+    [
+        pytest.param("zero-chunk", "k_chunk_size must be a positive multiple of 32", id="zero-chunk"),
+        pytest.param("staged-64", "stage_history requires 512-wide history rows", id="staged-64"),
+        pytest.param("width", "history must have shape", id="width"),
+        pytest.param("empty-history", "history must have shape", id="empty-history"),
+        pytest.param("q-fp8", "q, window and history must be BF16", id="q-fp8"),
+        pytest.param("rank", "history must have shape", id="rank"),
+        pytest.param("batch", "history must have shape", id="batch"),
+        pytest.param("kv-heads", "history must have shape", id="kv-heads"),
+        pytest.param("dtype", "q, window and history must be BF16", id="dtype"),
+        pytest.param("layout", "history must be unpadded ROW_MAJOR", id="layout"),
+        pytest.param("l1", "window and history must be interleaved DRAM", id="l1"),
+        pytest.param("sharded-history", "window and history must be interleaved DRAM", id="sharded-history"),
+        pytest.param("sharded-window", "window and history must be interleaved DRAM", id="sharded-window"),
+        pytest.param("other-device-history", "history must be allocated on the same device", id="other-device-history"),
+        pytest.param("host-history", "Device Operations expect device tensors as inputs", id="host-history"),
+    ],
+)
+def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, case, message):
     q = to_dev(torch.zeros(1, 32, 1, 64), device, ttnn.bfloat16)
     window = to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.bfloat16)
+    history = window
     ids = to_dev(torch.arange(32).int().reshape(1, 1, 1, 32), device, ttnn.uint32)
-    with expect_error(RuntimeError, "stage_history"):
-        ttnn.transformer.sparse_sdpa_two_source(
-            q,
-            window,
-            window,
-            ids,
-            64,
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
-            k_chunk_size=32,
-            stage_history=True,
-        )
-    for history in (
-        to_dev(torch.zeros(1, 1, 32, 32), device, ttnn.bfloat16),
-        to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.float32),
-        ttnn.to_layout(window, ttnn.TILE_LAYOUT),
-        ttnn.to_memory_config(window, ttnn.L1_MEMORY_CONFIG),
-    ):
-        with expect_error(RuntimeError, "sparse_sdpa_two_source"):
-            ttnn.transformer.sparse_sdpa_two_source(
-                q, window, history, ids, 64, kv_format=ttnn.transformer.SparseKVFormat.BF16, k_chunk_size=32
-            )
+    options = dict(kv_format=ttnn.transformer.SparseKVFormat.BF16, k_chunk_size=32)
+    op = ttnn.transformer.sparse_sdpa_two_source
+    op(q, window, history, ids, 64, **options)  # warm valid program for cache-hit validation
+
+    shapes = {"width": (1, 1, 32, 32), "rank": (1, 32, 64), "batch": (2, 1, 32, 64), "kv-heads": (1, 2, 32, 64)}
+    shapes["empty-history"] = (1, 1, 0, 64)
+    if case in shapes:
+        history = to_dev(torch.zeros(shapes[case]), device, ttnn.bfloat16)
+    elif case == "q-fp8":
+        q = to_dev(torch.zeros(1, 32, 1, 64), device, ttnn.fp8_e4m3)
+    elif case == "dtype":
+        history = to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.float32)
+    elif case == "layout":
+        history = ttnn.to_layout(window, ttnn.TILE_LAYOUT)
+    elif case == "l1":
+        history = ttnn.to_memory_config(window, ttnn.L1_MEMORY_CONFIG)
+    elif case in ("sharded-history", "sharded-window"):
+        sharded = to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.bfloat16, nd_sharded_dram_config(device, 32, 64))
+        if case == "sharded-history":
+            history = sharded
+        else:
+            window = sharded
+    elif case == "other-device-history":
+        device.quiesce_devices()
+        with ExitStack() as cleanup:
+            other = device.create_submesh(ttnn.MeshShape(1, 1))
+            cleanup.callback(ttnn.close_mesh_device, other)
+            history = to_dev(torch.zeros(1, 1, 32, 64), other, ttnn.bfloat16)
+            cleanup.callback(ttnn.deallocate, history)
+            other.quiesce_devices()
+            with expect_error(RuntimeError, message):
+                op(q, window, history, ids, 64, **options)
+        return
+    elif case == "host-history":
+        history = ttnn.from_device(window)
+    elif case == "zero-chunk":
+        options["k_chunk_size"] = 0
+    elif case == "staged-64":
+        options["stage_history"] = True
+    with expect_error(RuntimeError, message):
+        op(q, window, history, ids, 64, **options)
