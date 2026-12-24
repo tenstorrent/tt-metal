@@ -1191,6 +1191,32 @@ def test_custom_mm_hifi2_multi_call(layout, ct):
     )
 
 
+@blackhole_only
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    M=[1, 2, 4],
+    num_calls=[1, 4],
+)
+def test_custom_mm_hifi2_default_short_face(dest_acc, M, num_calls):
+    """DefaultSplitAcc HiFi2 with in0 faces under 8 rows and ct_dim >= 2 runs phase 1 on rows +32..+63 of each tile.
+
+    Covers 16-bit and fp32 DEST, one call and a chain of finalize = false calls that keep the phase-1 partials there.
+    """
+    out_format = (
+        DataFormat.Float32 if dest_acc == DestAccumulation.Yes else DataFormat.Float16_b
+    )
+    _run_custom_mm(
+        M,
+        8,
+        2,
+        InputOutputFormat(DataFormat.Float16_b, out_format, DataFormat.Bfp8_b),
+        dest_acc,
+        CUSTOM_MM_CALLS(num_calls=num_calls),
+        layout=CustomMmDestLayout.DefaultSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
 # 16-bit DEST DenseSplitAcc HiFi2 with ct_dim 2 to 8 runs fidelity phase 1 on scratch rows 256 + 32 * dst_index on,
 # and falls back to the shared rows when dst_index + ct_dim > 8. Each case runs such a fallback lead call, packs it,
 # and then, without a re-init, runs the scratch calls at dst_index 0, whose scratch rows still hold the lead result.
