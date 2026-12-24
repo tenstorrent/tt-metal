@@ -40,6 +40,9 @@ def reset_device_after_hang():
     subprocess.run(["tt-smi", "-r"], check=True)
 
 
+@pytest.mark.skipif(
+    bool(os.environ.get("TT_METAL_SIMULATOR")), reason="Automatic hang detection cannot be exercised on a simulator"
+)
 @pytest.mark.skipif(not HANG_APP.exists(), reason="Hang app binary not built")
 @pytest.mark.skipif(not TRIAGE_SCRIPT.exists(), reason="tt-triage.py not found")
 @pytest.mark.skipif(not HANG_REPORT_SCRIPT.exists(), reason="hang_report.py not found")
