@@ -1139,14 +1139,14 @@ FORCE_INLINE void noc_async_write_with_state(
  * \a noc_async_write_one_packet_set_state and \a noc_async_write_one_packet_with_trid_set_state when given a
  * PCIe-routed address. Call this once after the last write of such a batch, with the \a noc and \a cmd_buf that
  * the setup used: \a noc_async_write_one_packet_with_trid_set_state takes a \a cmd_buf, and the others use
- * write_cmd_buf, the default here. \a noc_async_write_with_state and \a noc_async_write_one_packet_with_state
- * never write MID.
+ * write_cmd_buf, the default here. Issue the batch's writes with the same \a posted setting as the setup;
+ * \a noc_async_write_set_pcie_state always sets up non-posted writes. \a noc_async_write_with_state and
+ * \a noc_async_write_one_packet_with_state never write MID.
  *
  * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so no preceding barrier is required. On
- * Wormhole and Quasar, it does nothing. It never waits for the writes themselves: before reusing their source
- * buffers, call \a noc_async_writes_flushed for non-posted writes or \a noc_async_posted_writes_flushed for posted
- * ones, with the same \a noc. On Wormhole, Blackhole and Quasar NoC API v1, both compare against the issued-write
- * counts, so they work only when the writes were issued with \a update_counter = true (the default).
+ * Wormhole and Quasar, it does nothing. It never waits for the writes themselves, so it does not make their source
+ * buffers safe to reuse: wait for the writes first, on the same \a noc (see \a noc_async_writes_flushed and
+ * \a noc_async_posted_writes_flushed for what each one waits for).
  *
  * Return value: None
  *
