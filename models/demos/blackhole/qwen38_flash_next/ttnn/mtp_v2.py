@@ -51,6 +51,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNRowsState
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
     BACKBONE_LAYERS,
@@ -110,7 +111,7 @@ def _tensor_key(tensor) -> tuple[str, int]:
 def _deallocate(*tensors) -> None:
     seen: set[tuple[str, int]] = set()
     for tensor in tensors:
-        if tensor is None:
+        if tensor is None or fused_program.is_pinned(tensor):  # a shared pinned tensor stays
             continue
         key = _tensor_key(tensor)
         if key not in seen:
@@ -575,6 +576,7 @@ def _allocate_layer_verify_state(
             synchronization_policy=layer.mlp.synchronization_policy,
             admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,),
         )
+        moe.pinned_rows_output = moe_rows != CHUNK_ROWS  # the block output comes back as the zero-padded tile
         if moe_rows != CHUNK_ROWS:
             moe_input = _allocate_hidden_sharded_zeros(
                 layer.mlp.mesh_device,
@@ -1304,7 +1306,9 @@ def _forward_layer_verify(
         mlp_result = layer_verify.moe.forward(moe_input, packed_experts[0], packed_experts[1])
     _deallocate(mlp_input)
     moe_hidden = mlp_result.hidden_sharded
-    if layer_verify.moe_input is not None:
+    if layer_verify.moe_input is not None and not fused_program.is_pinned(
+        moe_hidden
+    ):  # pinned: already the padded tile
         moe_hidden = _pad_rows(moe_hidden, layer_verify.moe.rows, label="verify MoE output rows")
     if _shape(moe_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify MoE output has shape {_shape(moe_hidden)}, expected {BLOCK_ROWS_SHAPE}")

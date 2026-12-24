@@ -592,6 +592,9 @@ class Qwen38TTNNMoE:
         # the routed experts run as kernel groups of the moe_dense program (one row, the
         # two-core fast top-k), prefetching the hidden rows under the top-k and waiting for its indices on a semaphore
         self.moe_fuse_on = self.moe_experts_on and self.moe_dense_fused and self.rows == 1
+        # the verify pass sets this: the block output comes back as the 32-row tile (rows past ``rows`` zero) in the shared
+        # pinned buffer, for a row-reduce that admits the layer's rows
+        self.pinned_rows_output = False
         self.synchronization_policy = synchronization_policy
         self.expert_mapping = None
         self.local_combine_output = None
@@ -1865,6 +1868,9 @@ class Qwen38TTNNMoE:
             tensor = temporaries[name]
             if tensor is None:
                 return
+            if fused.program.is_pinned(tensor):  # the shared zero-padded output tile is never freed
+                temporaries[name] = None
+                return
             if name == "routing_tiles":
                 for tile in tensor:
                     ttnn.deallocate(tile.scores)
@@ -2006,8 +2012,16 @@ class Qwen38TTNNMoE:
             if fused.row_reduce.admits(temporaries["local_sum"], cluster_axis=EP_AXIS):
                 # bf16 rows <= 2 (more with the unicast form): the row-packed reduce-scatter (bitwise the line reduce-scatter
                 # below); the local sum stays allocated (released with the layer's temporaries)
+                # ``pinned_rows_output`` (the verify pass: its caller pads the rows to the tile): the shared zero-padded
+                # 32-row tile takes the live rows, so the block output comes back padded and no pad program runs
+                output_pinned = (
+                    fused.row_reduce.pinned_output(temporaries["local_sum"]) if self.pinned_rows_output else None
+                )
                 temporaries["output"] = fused.row_reduce.row_reduce(
-                    temporaries["local_sum"], cluster_axis=EP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
+                    temporaries["local_sum"],
+                    cluster_axis=EP_AXIS,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    out=output_pinned,
                 )
             else:
                 temporaries["output"] = tt_all_reduce(
@@ -2020,16 +2034,18 @@ class Qwen38TTNNMoE:
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                     topology=self.collective_topology,
                 )
+            expected_output = self.row_contract.output_sharded
+            if fused.program.is_pinned(temporaries["output"]):
+                expected_output = (*expected_output[:2], fused.program.TILE, expected_output[3])
             self.mesh_contract.mark_collective_shard(
                 temporaries["output"],
                 replicated_reference=temporaries["full_hidden"],
                 shard_dim=3,
-                expected_local_shape=self.row_contract.output_sharded,
+                expected_local_shape=expected_output,
             )
-            if _shape(temporaries["output"]) != self.row_contract.output_sharded:
+            if _shape(temporaries["output"]) != expected_output:
                 raise RuntimeError(
-                    f"MoE reduce-scatter produced {_shape(temporaries['output'])}, "
-                    f"expected {self.row_contract.output_sharded}"
+                    f"MoE reduce-scatter produced {_shape(temporaries['output'])}, expected {expected_output}"
                 )
             self._synchronize_stage("final-all-reduce")
             observe("after-output-reduce-scatter")

@@ -497,7 +497,26 @@ def _semaphores(mesh) -> None:
     )
 
 
-def row_reduce(partial, *, cluster_axis=1, memory_config=None):
+def pinned_output(partial):
+    """The shared zero-padded ``[1, 1, 32, W / TP_SIZE]`` output tensor for ``row_reduce(partial, out=...)`` (rows R..31
+    stay exact zeros: the program writes only the live rows), or None where it cannot be had (first asked inside a
+    trace capture)."""
+
+    shape = tuple(int(v) for v in partial.shape)
+    return fp.pinned_rows_output(
+        (1, 1, fp.TILE, shape[3] // TP_SIZE),
+        partial.dtype,
+        ttnn.TILE_LAYOUT,
+        partial.device(),
+        ttnn.DRAM_MEMORY_CONFIG,
+        rows=shape[2],
+    )
+
+
+def row_reduce(partial, *, cluster_axis=1, memory_config=None, out=None):
+    """``out`` (the ``pinned_output`` tensor) takes the result in place of a ``[1, 1, rows, W / TP_SIZE]`` allocation:
+    the program writes only the live rows of its tile pages, so the output is the 32-row tile with rows R..31 zero."""
+
     shape = tuple(int(v) for v in partial.shape)
     if not admits(partial, cluster_axis=cluster_axis, memory_config=memory_config):
         raise ValueError(f"row_reduce does not admit {shape} {partial.dtype} {partial.layout}")
@@ -508,9 +527,12 @@ def row_reduce(partial, *, cluster_axis=1, memory_config=None):
     CALLS[caller] = CALLS.get(caller, 0) + 1
     mesh = partial.device()
     rows, tiles, out_tiles, chunk, _packed, _slot, _scratch = _geometry(partial)
-    out = fp.allocate((1, 1, rows, shape[3] // TP_SIZE), partial.dtype, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG)
+    if out is None:
+        out = fp.allocate(
+            (1, 1, rows, shape[3] // TP_SIZE), partial.dtype, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
+        )
     state = PENDING["state"]
-    if state is not None and _write_admits(partial, state):
+    if state is not None and _write_admits(partial, state) and not fp.is_pinned(out):
         PENDING["state"] = None
         new_residual = _row_reduce_write(partial, out, rows, tiles, out_tiles, chunk, mesh, state)
         WRITTEN[id(out)] = (out, state, new_residual)

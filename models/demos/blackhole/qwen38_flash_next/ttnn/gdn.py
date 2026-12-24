@@ -3177,24 +3177,32 @@ class Qwen38TTNNGDN:
             live = ttnn.slice(
                 partial_ws, (0, 0, 0, 0), (1, 1, live_rows, HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
-            reduced = fused.row_reduce.row_reduce(live, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            # the shared zero-padded output tile: the program writes only the R live rows, rows R..31 stay exact zeros
+            # (no pad program); where it cannot be had (first asked inside a capture) the reduce allocates and the pad runs
+            pinned = fused.row_reduce.pinned_output(live)
+            reduced = fused.row_reduce.row_reduce(
+                live, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG, out=pinned
+            )
             aliased = same_buffer(live, partial_ws)
             _deallocate(partial_ws)
             if not aliased:
                 _deallocate(live)
-            self.mesh_contract.mark_collective_shard(
-                reduced,
-                replicated_reference=full_hidden,
-                shard_dim=3,
-                expected_local_shape=(1, 1, live_rows, HIDDEN_SIZE_PER_DEVICE),
-            )
-            output = ttnn.pad(
-                reduced,
-                [(0, 0), (0, 0), (0, CHUNK_SIZE - live_rows), (0, 0)],
-                0.0,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            output.update_tensor_topology(reduced.tensor_topology())
+            if pinned is not None:
+                output = reduced
+            else:
+                self.mesh_contract.mark_collective_shard(
+                    reduced,
+                    replicated_reference=full_hidden,
+                    shard_dim=3,
+                    expected_local_shape=(1, 1, live_rows, HIDDEN_SIZE_PER_DEVICE),
+                )
+                output = ttnn.pad(
+                    reduced,
+                    [(0, 0), (0, 0), (0, CHUNK_SIZE - live_rows), (0, 0)],
+                    0.0,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                output.update_tensor_topology(reduced.tensor_topology())
         else:
             output = ttnn.reduce_scatter(
                 partial_ws,
