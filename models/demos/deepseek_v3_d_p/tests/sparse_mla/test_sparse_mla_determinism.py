@@ -35,6 +35,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     GATE_CASES,
@@ -44,7 +45,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
 )
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from tt_py_test_utils_common.measure.determinism import RUNS, check_determinism
-from tt_py_test_utils_common.measure.trace import TracedStep, drain
+from tt_py_test_utils_common.measure.trace import drain
 
 PREFIXES = {"warm": ("zero", "filled"), "long": ("zero",)}
 

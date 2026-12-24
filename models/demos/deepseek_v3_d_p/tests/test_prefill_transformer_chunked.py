@@ -22,7 +22,6 @@ import torch
 from loguru import logger
 from safetensors import safe_open
 from tracy import signpost
-from ttnn._sub_device_trace import SubDeviceTraceController
 
 import ttnn
 from models.common.ci_failure import assert_perf_gate
@@ -68,6 +67,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_summary, render_table
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
 from models.demos.deepseek_v3_d_p.utils.stage_4x4_params import is_4x4
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.test_utils import (
     cache_half_pccs,
     gather_cache_natural,

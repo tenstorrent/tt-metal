@@ -44,6 +44,7 @@ from models.common.utility_functions import comp_pcc, skip_with_llk_assert, skip
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
     CI_RUN,
@@ -65,7 +66,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.timing import time_untraced
-from tt_py_test_utils_common.measure.trace import TracedStep, time_traced
+from tt_py_test_utils_common.measure.trace import time_traced
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 # Host time in ms through device synchronization for one chunk. Each tuple contains

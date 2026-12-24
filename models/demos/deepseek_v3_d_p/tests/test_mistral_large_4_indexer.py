@@ -43,6 +43,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.ml4_cases import (
     INDEXER_CHUNKS,
     ML4_STAGE_4X4,
@@ -58,7 +59,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, 
 from models.demos.deepseek_v3_d_p.utils.kv_sharing import owns_kv
 from tt_py_test_utils_common.measure.accuracy import measure_accuracy
 from tt_py_test_utils_common.measure.determinism import check_determinism
-from tt_py_test_utils_common.measure.trace import TracedStep
 
 _SP_AXIS, _TP_AXIS = 0, 1
 
