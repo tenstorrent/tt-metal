@@ -97,7 +97,6 @@ class TwoBankIndex:
         self.active_kv_base = active_kv_base
         self.window = window
         self.chunk_global = chunk_global
-        self.period = 2 * chunk_global
         self.width = window + topk  # index list width
         if self.width % 32:
             raise ValueError(f"index list width {self.width} must be a multiple of 32 for sparse_sdpa's k chunks")
@@ -122,14 +121,12 @@ class TwoBankIndex:
         t_idx = (
             torch.arange(tp).view(1, tp, 1, 1) if tp_sequence_sharded else torch.zeros(1, tp, 1, 1, dtype=torch.int64)
         )
-        r_idx = torch.arange(query_rows).view(1, 1, query_rows, 1)
-        shape = (sp, tp, query_rows, self.width)
-        # fp32 is exact for every value here (< 2**24); see start_chunk.
-        self._shard_base = per_chip((s_idx * self.chunk_local).expand(shape), ttnn.float32, ttnn.TILE_LAYOUT)
-        self._shard_row = per_chip((t_idx * query_rows + r_idx).expand(shape), ttnn.float32, ttnn.TILE_LAYOUT)
-        self._column = per_chip(
-            torch.arange(self.width).view(1, 1, 1, -1).expand(shape), ttnn.float32, ttnn.TILE_LAYOUT
+        # Two per-chip constants instead of three expanded [rows,width] coordinate grids.
+        offsets = torch.cat(
+            (s_idx.expand(sp, tp, 1, 1) * self.chunk_local, t_idx.expand(sp, tp, 1, 1) * query_rows), dim=-1
         )
+        self._offsets = per_chip(offsets, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self.writer_metadata = None
         # Source of the compacting gather: [window ids | top-k | sentinel column], ids written per chunk.
         source = torch.zeros(sp, tp, query_rows, self.width + 1, dtype=torch.int64)
         source[..., -1] = -1  # 0xFFFFFFFF through int32
@@ -139,68 +136,23 @@ class TwoBankIndex:
         self.compacted = min(self.width, 2 * self.window)
         self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
 
-    def active_kv_metadata(self, metadata):
-        """One batch-zero write, with the original rotation and valid extent."""
-        start = _scalar_f32(metadata[1])
-        a = ttnn.subtract(start, _floor_mul(start, self.chunk_global, 16.0))
-        end = ttnn.add(a, ttnn.subtract(_scalar_f32(metadata[2]), start))
-        return [self._zero, _scalar_u32(a), _scalar_u32(end)]
-
-    def start_chunk(self, chunk_start: ttnn.Tensor, chunk_end: ttnn.Tensor) -> None:
-        """The chunk's window part of every index list, shared by all pass-2 layers and top-k sets of the chunk (it
-        depends only on the start and end): the window row ids (written into the gather source) and the compacting
-        permutation. Index lists of the chunk (``joint_list``) are valid only after this call for the chunk, and the
-        held one (``joint_for``) is dropped here.
-
-        An index list is ``[1, 1, query_rows, W + top-k]`` uint32: workspace ids of each query row's window, then its
-        pass-1 top-k, compacted for rows before position W - 1. ``chunk_start`` is the chunk's start as a
-        ``[1, 1, 1, 1]`` uint32 device tensor (metadata[1]) and ``chunk_end`` its end (metadata[2]); everything derived
-        from them is computed here on device, in float32, exact below 2**24 (floors are taken half a step above an
-        integer quotient).
-
-        Per query row (chip s, shard row i) and column c (window slot j = c):
-            sigma_s = start mod chunk; S, off = the boundary chip's block base and the start's offset in it
-            a = i + off [s's block base == S]  (mod chunk_local)      -- the row's position in its block
-            o = (s * chunk_local + a - sigma_s) mod chunk              -- its position p minus start
-            q = min(start + o - (W - 1) + j, end - 1)                 -- window slot j's position; padding rows
-                                                                         (p >= end) read only rows this chunk wrote,
-                                                                         so they do not depend on earlier requests
-            id = active_kv_base + ((q - start + sigma_s) mod (2 * chunk))
-            perm = min(c + max(0, W - 1 - start - o), W + top-k)      -- slide rows with p < W - 1 left
-        """
-        L, W, chunk = self.chunk_local, self.window, self.chunk_global
-        start = _scalar_f32(chunk_start)  # [1, 1, 1, 1]
-        sigma_s = ttnn.subtract(start, _floor_mul(start, chunk, 16.0))  # starts are 32-aligned
-        block_s = _floor_mul(sigma_s, L, 16.0)
-        off = ttnn.subtract(sigma_s, block_s)
-        a = ttnn.add(self._shard_row, ttnn.multiply(ttnn.eq(self._shard_base, block_s), off))
-        a = _wrap_above(a, L)
-        o = _wrap_below(ttnn.subtract(ttnn.add(self._shard_base, a), sigma_s), chunk)
-        q = ttnn.add(ttnn.add(start, ttnn.subtract(o, float(W - 1))), self._column)
-        q = ttnn.minimum(q, ttnn.subtract(_scalar_f32(chunk_end), 1.0))
-        q = ttnn.relu(q)  # slots before position 0 are compacted away below; keep their arithmetic in range
-        # The current chunk fits without wrapping. Only its preceding
-        # history can cross row zero. Keep all arithmetic exact in fp32.
-        relative = ttnn.subtract(q, ttnn.subtract(start, sigma_s))
-        ids = ttnn.add(_wrap_below(relative, self.period), float(self.active_kv_base))
-        shift = ttnn.relu(ttnn.subtract(ttnn.rsub(o, float(W - 1)), start))
-        perm = ttnn.minimum(ttnn.add(self._column, shift), float(self.width))
-
-        def to_rm_u32(x, cols):
-            x = ttnn.slice(x, [0, 0, 0, 0], [1, 1, x.shape[2], cols]) if cols != x.shape[3] else x
-            return ttnn.to_layout(ttnn.typecast(x, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
-
-        rows = self._source.shape[2]
-        ttnn.experimental.slice_write(
-            to_rm_u32(ids, W), self._source, start=[0, 0, 0, 0], end=[1, 1, rows, W], step=[1, 1, 1, 1]
-        )
-        # Held until the next chunk's call: every joint_list of this chunk gathers through it.
+    def start_chunk(self, chunk_start: ttnn.Tensor, chunk_end: ttnn.Tensor):
+        """Prepare the workspace write extent and window once for this chunk, including on trace replay."""
         if self._joint is not None:
             ttnn.deallocate(self._joint[1])
             self._joint = None
-        if self._perm is not None:
-            ttnn.deallocate(self._perm)
-        self._perm = to_rm_u32(perm, self.compacted)
+        self._perm, start, end = ttnn.experimental.prepare_two_bank_window(
+            chunk_start,
+            chunk_end,
+            self._offsets,
+            self._source,
+            chunk=self.chunk_global,
+            local=self.chunk_local,
+            base=self.active_kv_base,
+            window=self.window,
+        )
+        self.writer_metadata = [self._zero, start, end]
+        return self.writer_metadata
 
     def joint_for(self, index_set: int, topk_indices: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
         """The chunk's index list for pass-1 top-k set number ``index_set`` (``pass1_index_set``), whose indices are
@@ -231,25 +183,3 @@ class TwoBankIndex:
         )
         ttnn.deallocate(compacted)
         return joint
-
-
-def _scalar_f32(t: ttnn.Tensor) -> ttnn.Tensor:
-    return ttnn.typecast(ttnn.to_layout(t, ttnn.TILE_LAYOUT), ttnn.float32)
-
-
-def _scalar_u32(t: ttnn.Tensor) -> ttnn.Tensor:
-    """A [1, 1, 1, 1] fp32 TILE value as the 1-element uint32 ROW_MAJOR tensor the chunked ops read."""
-    return ttnn.to_layout(ttnn.typecast(t, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
-
-
-def _floor_mul(x, step, nudge):
-    """step * floor(x / step) for integer-valued x; nudge is below the distance from x to the next multiple."""
-    return ttnn.multiply(ttnn.floor(ttnn.multiply(ttnn.add(x, nudge), 1.0 / step)), float(step))
-
-
-def _wrap_below(x, bound):  # x + bound where x < 0
-    return ttnn.add(x, ttnn.multiply(ttnn.lt(x, 0.0), float(bound)))
-
-
-def _wrap_above(x, bound):  # x - bound where x >= bound
-    return ttnn.subtract(x, ttnn.multiply(ttnn.ge(x, float(bound)), float(bound)))
