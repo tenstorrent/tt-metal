@@ -7,7 +7,7 @@
 // checked iteration the last `check_last` pushes are compared word by word against iteration 0's copy in
 // the ref region. Only a summary leaves the core, so the check costs no NoC traffic and no host time.
 //
-// Compile-time args: cb_in0, cb_in1, cb_out, elem_shift (0: 32-bit elements, 1: 16-bit elements)
+// Compile-time args: cb_in0, cb_in1, cb_out
 // Runtime args: n_iters, pushes_per_iter, push_tiles, check_last, tile_bytes, check_every, in0_tiles,
 //               in1_tiles, ref_addr, result_addr, core_id, inject_iter, inject_word, inject_xor
 //
@@ -24,7 +24,6 @@ void kernel_main() {
     constexpr uint32_t cb_in0 = get_compile_time_arg_val(0);
     constexpr uint32_t cb_in1 = get_compile_time_arg_val(1);
     constexpr uint32_t cb_out = get_compile_time_arg_val(2);
-    constexpr uint32_t elem_shift = get_compile_time_arg_val(3);
 
     const uint32_t n_iters = get_arg_val<uint32_t>(0);
     const uint32_t pushes_per_iter = get_arg_val<uint32_t>(1);
@@ -79,8 +78,7 @@ void kernel_main() {
                         const uint32_t want = ref[w];
                         if (got != want) {
                             bad_it = true;
-                            res.record_mismatch<elem_shift>(
-                                it, (p - first_checked) * push_words + w, got, want, words_per_tile);
+                            res.record_mismatch(it, (p - first_checked) * push_words + w, got, want, words_per_tile);
                         }
                     }
                 }

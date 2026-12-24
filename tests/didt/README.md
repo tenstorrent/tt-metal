@@ -161,11 +161,10 @@ own iteration 0, and all cores with each other, so it also catches a core that i
 run-to-run gate on one device output does not. The test ends with the same `Chip map` / `ND report` / `ND summary`
 lines as the OpTestBase tests, so check `nd_report` fills `devices[]` and `cores[]`; one check is one program launch
 of one probe (2 probes x 12 launches = 24), and a core's `signature` is its stage verdict, e.g.
-`ND: MM_L1ACC(quiet) | suspects: ...`. Each probe runs as 12 launches of 5 s so a launch ends well inside
+`ND: MM_L1ACC | suspects: ...`. Each probe runs as 12 launches of 5 s so a launch ends well inside
 `hang_secs`. No fallbacks: `TT_MM_THROTTLE_PERF` and the OpTestBase VF sweep do not reach these kernels. To see the
 attribution without a bad chip, `ND_INJECT=MM_L1ACC@3,4 ND_INJECT_FAIL=1 python tests/didt/didt_runner.py --only
-nd:stage` flips one output bit on core (3,4) of every chip and reports it as a failure. The other probes of
-`nd_stage_lib.py` (`ND_ARMS`) are for localizing a die this step flagged, not for the gate.
+nd:stage` flips one output bit on core (3,4) of every chip and reports it as a failure.
 
 `maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
 at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it

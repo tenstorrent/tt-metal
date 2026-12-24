@@ -120,7 +120,6 @@ def test_weekly_steps_and_fallbacks():
     stage = by_key["nd:stage"]
     assert stage.ids == ["tests/didt/nd_stage/test_nd_stage.py::test_nd_stage[blackhole-galaxy]"]
     assert stage.env == {
-        "ND_ARMS": "MM_L1ACC:quiet,UNPACK_PACK:quiet",
         "ND_PROBE_SECONDS": "60",
         "ND_LAUNCHES": "12",
     }

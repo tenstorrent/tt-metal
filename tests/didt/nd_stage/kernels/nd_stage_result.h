@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Per-core summary every ND stage kernel writes to its result shard. The host parses the same layout in
+// Per-core summary the ND stage checker writes to its result shard. The host parses the same layout in
 // nd_stage_lib.py (the W_* constants); keep the two in step.
 
 #pragma once
@@ -12,9 +12,6 @@
 namespace nd_stage {
 
 constexpr uint32_t MAGIC_CHECKER = 0x4E445354;  // "NDST"
-constexpr uint32_t MAGIC_L1 = 0x4E444C31;       // "NDL1"
-constexpr uint32_t MAGIC_NOC = 0x4E444E43;      // "NDNC"
-constexpr uint32_t MAGIC_DEST = 0x4E444453;     // "NDDS"
 constexpr uint32_t NO_ITER = 0xFFFFFFFF;
 constexpr uint32_t MAX_SAMPLES = 4;
 
@@ -59,8 +56,7 @@ public:
         t0_ = get_timestamp();
     }
 
-    // word: index into the compared region; words_per_tile 0 means the region has no tile structure.
-    template <uint32_t elem_shift>
+    // word: index into the compared region, one 32-bit element per word.
     void record_mismatch(uint32_t iter, uint32_t word, uint32_t got, uint32_t want, uint32_t words_per_tile) {
         const uint32_t x = got ^ want;
         ++w_[W_BAD_WORDS];
@@ -71,29 +67,10 @@ public:
             w_[W_FIRST_REF] = want;
         }
         w_[W_LAST_BAD_ITER] = iter;
-        if (words_per_tile != 0) {
-            w_[W_TILE_MASK] |= 1u << ((word / words_per_tile) & 31);
-            const uint32_t in_tile = word % words_per_tile;
-            if constexpr (elem_shift == 0) {
-                mark_element(in_tile);
-            } else {
-                if (x & 0xFFFF) {
-                    mark_element(in_tile * 2);
-                }
-                if (x >> 16) {
-                    mark_element(in_tile * 2 + 1);
-                }
-            }
-        }
-        // 16-bit elements fold both halves so the union and histogram read as element bit positions.
-        if constexpr (elem_shift == 0) {
-            w_[W_XOR_UNION] |= x;
-            count_bits(x);
-        } else {
-            w_[W_XOR_UNION] |= (x & 0xFFFF) | (x >> 16);
-            count_bits(x & 0xFFFF);
-            count_bits(x >> 16);
-        }
+        w_[W_TILE_MASK] |= 1u << ((word / words_per_tile) & 31);
+        mark_element(word % words_per_tile);
+        w_[W_XOR_UNION] |= x;
+        count_bits(x);
         const uint32_t n = w_[W_N_SAMPLES];
         if (n < MAX_SAMPLES) {
             w_[W_SAMPLES + 4 * n + 0] = iter;

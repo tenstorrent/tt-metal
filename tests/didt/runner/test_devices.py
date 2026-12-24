@@ -38,7 +38,6 @@ def read(name: str) -> str:
 
 # chips[] of the run the real nd_*.log excerpts come from (testdata/SOURCES.txt)
 c10u08 = by_dev([Chip(**c) for c in json.loads(read("chips_c10u08.json"))])
-a01u14 = by_dev([Chip(**c) for c in json.loads(read("chips_a01u14.json"))])
 
 
 def test_triage_hang_devices_real_shape():
@@ -116,25 +115,6 @@ def test_nd_report_real_duty():
         "row strips in 1/1 checks; most common face column 5 (1/1 checks); 255669-255669 elements per check; "
         "bits 13:10% 12:10% 11:8%"
     )
-
-
-def test_nd_report_real_stage_inject():
-    # nd:stage writes the same lines as OpTestBase; a core's signature is its stage verdict.
-    devices, warnings = nd_report_devices(read("nd_stage_inject_a01u14.txt"), a01u14)
-    assert warnings == []
-    assert [{k: d[k] for k in IDENTITY} for d in devices] == [a01u14[dev].as_dict() for dev in range(32)]
-    for d in devices:
-        assert (d["failed_checks"], d["checks"], d["hung"]) == (12, 36, False)
-        assert d["pattern"] == "single core (3,4)"
-        assert d["cores"] == [
-            {
-                "x": 3,
-                "y": 4,
-                "translated": [4, 6],
-                "failed_checks": 12,
-                "signature": "ND: MM_DEST(quiet) | suspects: L1 SRAM",
-            }
-        ]
 
 
 def test_nd_report_interval_zero_is_empty():

@@ -70,14 +70,3 @@ vf_sweep_mesh_c10u14.txt
   plus the working tree: runs/e2e3/LOG_2026_12_01_20_13_bh-glx-110-c10u14_7ff002c4f73/nd/minimal_vf_sweep/sweep/log,
   test_minimal_matmul[galaxy] --didt-vf-sweep=800,1350 --sweep-iterations=20 --vf-sweep-devices=0,...,31 (every
   device had ND). grep -E "VF sweep: step|VF sweep summary|MHz VDD \+ *[0-9]+ mV (all|dev)|failed in|passed in".
-
-chips_a01u14.json
-  bh-glx-110-a01u14, 2026-12-17, /data/nmilicevic/jobs/didt_nd_stage_hc/291446/inject/
-  LOG_2026_12_17_23_11_bh-glx-110-a01u14_unknown/status.json chips[]: the host of the nd:stage excerpt below.
-
-nd_stage_inject_a01u14.txt
-  same run, nd/stage/log lines 486-582: didt_runner --only nd:stage with
-  ND_ARMS=MM_DEST:quiet,MM_L1ACC:quiet,UNPACK_PACK:quiet ND_INJECT=MM_DEST@3,4 ND_INJECT_FAIL=1 (one output bit of
-  the MM_DEST probe flipped on core (3,4) of every chip).
-  32 Chip map lines, "ND report: 32 of 32", and for each device its ND summary and its one core line (12/36 checks:
-  the 12 MM_DEST launches of 36).
