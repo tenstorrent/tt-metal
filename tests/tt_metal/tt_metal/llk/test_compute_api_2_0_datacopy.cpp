@@ -8,9 +8,12 @@
 // outputs start as a sentinel. Test names: <S>_<sync>_<dest>, e.g. S3_full_fp32, S3_half_fp32in.
 // _lta: S2 with in/out as resident L1 tensors read through LocalTensorAccessor (no DFBs, no DM kernels), per L1
 // format; the Dest sync is the same as the DFB runs, so SyncHalf only.
-// T_<rd><ci>_<co><wr>_r<R>c<C>w<W>: a DFB topology, Float16_b, SyncHalf, 16-bit Dest, 64 tiles, blocks of 4. R DM
-// readers -> in -> C compute threads -> out -> W DM writers; <rd><ci> are the in DFB's producer / consumer patterns and
-// <co><wr> the out DFB's (S = STRIDED, B = BLOCKED, A = ALL). 1:N, N:1 and N:M thread counts on every pairing.
+// T_<rd><ci>_<co><wr>_r<R>c<C>w<W>: a DFB topology, Float16_b, SyncHalf, 16-bit Dest, 64 tiles. R DM readers -> in ->
+// C compute threads -> out -> W DM writers; <rd><ci> are the in DFB's producer / consumer patterns and <co><wr> the out
+// DFB's (S = STRIDED, B = BLOCKED, A = ALL). 1:N, N:1 and N:M thread counts on every pairing. The DFB rule: a
+// multi-tile op needs a BLOCKED side on its ring and adjacent tiles (stride 1), so a compute op moves a block of 4
+// tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait, op
+// and pop everywhere else.
 // Blackhole2_0: the same cases on Blackhole silicon, minus what Gen1 host validation rejects: more than one thread per
 // kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _relu / _l1acc cases are
 // Quasar-only for now (not yet run on Blackhole).
@@ -76,7 +79,7 @@ constexpr Family FAMILIES[] = {
     {"SB_BS", S_, B_, B_, S_},
     {"SA_SS", S_, A_, S_, S_},
     {"BB_BB", B_, B_, B_, B_},
-    {"BA_SS", B_, A_, S_, S_},
+    {"BA_BS", B_, A_, B_, S_},
     {"BS_SB", B_, S_, S_, B_},
     {"SS_SA", S_, S_, S_, A_},
     {"SB_BA", S_, B_, B_, A_},
@@ -304,16 +307,15 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         n = 2 * tps;
     }
     const Family* fam = c.family >= 0 ? &FAMILIES[c.family] : nullptr;
+    std::uint32_t block = TOPO_BLOCK;
     if (fam) {
-        // A compute op covers its whole share of a block: the block on a BLOCKED side and on ALL facing a BLOCKED
-        // reader, block / threads on STRIDED facing a BLOCKED DM side, any size (4) between STRIDED / ALL sides.
+        // One tile per op, unless the compute side is BLOCKED (BA_BS: both sides take the reader's block) or the
+        // compute thread is alone on its rings.
+        const bool compute_blocked = fam->in == B_ || fam->out == B_;
         const bool dm_blocked = fam->reader == B_ || fam->writer == B_;
-        if (fam->in == B_ || fam->out == B_ || (fam->in == A_ && fam->reader == B_)) {
-            tps = TOPO_BLOCK;
-        } else if (dm_blocked) {
-            tps = TOPO_BLOCK / c.c;
-        } else {
-            tps = 4;
+        tps = compute_blocked || (dm_blocked && c.c == 1) ? TOPO_BLOCK : 1;
+        if (!compute_blocked && dm_blocked) {
+            block = tps * c.c;  // a STRIDED compute thread's share of a BLOCKED DM side's block is one op
         }
         n = 64;
     }
@@ -321,6 +323,8 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     const std::uint32_t threads = fam ? c.c : 1;
     // Copies of each input tile in the output, in a row: one per ALL compute thread, then one per ALL writer.
     const std::uint32_t reps = (all ? threads : 1) * (fam && fam->writer == A_ ? c.w : 1);
+    // The copies of ALL compute threads follow each other per tile, or per block on a BLOCKED out side.
+    const std::uint32_t group = all && fam->out == B_ ? TOPO_BLOCK : 1;
     // Skip per run (datacopy_compute_api_2_0.cpp mode 12): S12 returns before compute_kernel_hw_startup, S13 right
     // after it, S14 with Dest left unpacked; the next run is checked. A run with skip != 0 is not checked. Two programs
     // per test: more do not fit one emulator session.
@@ -351,7 +355,7 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             io.threads = c.c;
             io.readers = c.r;
             io.writers = c.w;
-            io.block = TOPO_BLOCK;
+            io.block = block;
             io.reader_pattern = fam->reader;
             io.pattern = fam->in;
             io.out_pattern = fam->out;
@@ -410,12 +414,10 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         for (std::uint32_t p = 0; p < pairs; ++p) {
             Tiles want;
             const std::uint32_t h = halves(p);
-            for (std::size_t k = 0; k < io.inputs[p].size() / TILE_ELEMS / h; ++k) {
+            const std::size_t elems = group * h * TILE_ELEMS;
+            for (std::size_t k = 0; k < io.inputs[p].size() / elems; ++k) {
                 for (std::uint32_t t = 0; t < reps; ++t) {
-                    want.insert(
-                        want.end(),
-                        io.inputs[p].begin() + k * h * TILE_ELEMS,
-                        io.inputs[p].begin() + (k + 1) * h * TILE_ELEMS);
+                    want.insert(want.end(), io.inputs[p].begin() + k * elems, io.inputs[p].begin() + (k + 1) * elems);
                 }
             }
             if (c.mix && p == 0) {
