@@ -67,7 +67,7 @@ void py_module(nb::module_& mod) {
                         const auto [local_addr, noc_x, noc_y] = control_page(bank, noc);
                         ds::DeviceControlPage page{
                             .local_addr = local_addr, .noc_xy_addr = ds::pack_noc_xy(noc_x, noc_y), .paced = true};
-                        if (noc == 1 && noc0_write_vcs) {
+                        if (noc == ds::free_tile_noc && noc0_write_vcs) {
                             page.noc0_write_vc = (*noc0_write_vcs)[std::ranges::find(banks, bank) - banks.begin()];
                         }
                         return page;
@@ -77,7 +77,8 @@ void py_module(nb::module_& mod) {
             nb::arg("chip_id"),
             nb::arg("banks"),
             nb::arg("control_page"),
-            nb::arg("noc0_write_vcs") = nb::none())
+            nb::arg("noc0_write_vcs") = nb::none(),
+            nb::keep_alive<1, 2>())
         .def(
             "seat",
             [](ds::Client& client, uint32_t bank, uint32_t noc) { return client.seat(bank, noc).device_seat(); },
