@@ -15,7 +15,7 @@ We usually use the `WR_CMD_BUF` for all writes, except for the atomic ones where
 On Wormhole and Blackhole, NoC requests use 6 `VC` (numbered 0-5): 0-3 for unicast and 4-5 for multicast. Each `VC` is usually
 used for a different purpose. For example,
 all unicast writes go on `NOC_UNICAST_WRITE_VC`, which is `VC` 1, and all multicast writes go on `NOC_MULTICAST_WRITE_VC`, which is `VC` 4.
-On Quasar, each NoC has 16 `VC` (numbered 0-15): requests use 0-7 for unicast and 8-11 for multicast (from `NOC_BCAST_VC_START`),
+Quasar has one NoC, with 16 `VC` (numbered 0-15): requests use 0-7 for unicast and 8-11 for multicast (from `NOC_BCAST_VC_START`),
 and responses use 12-15. `NOC_UNICAST_WRITE_VC` is also `VC` 1, and `NOC_MULTICAST_WRITE_VC` is `VC` 8.
 
 We can allocate `VC` either statically or dynamically. We can allocate `VC` statically using `NOC_CMD_STATIC_VC`, which is usually the case
