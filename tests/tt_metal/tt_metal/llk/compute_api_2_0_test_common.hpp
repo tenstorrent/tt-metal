@@ -40,7 +40,8 @@
 
 namespace tt::tt_metal::compute_api_2_0 {
 
-constexpr std::uint32_t TILE_ELEMS = 1024;
+constexpr std::uint32_t TILE_DIM = 32;  // rows / columns of a tile
+constexpr std::uint32_t TILE_ELEMS = TILE_DIM * TILE_DIM;
 constexpr std::uint32_t TILE_BYTES = TILE_ELEMS * 2;  // Float16_b
 constexpr std::uint16_t SENTINEL = 0x7F81;            // a NaN no op here produces
 

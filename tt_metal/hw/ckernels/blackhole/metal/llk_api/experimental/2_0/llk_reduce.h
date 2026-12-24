@@ -62,4 +62,7 @@ template <ckernel::experimental::LLKMemDescriptor OUT_DESC, ReduceDim dim>
 inline void llk_pack_reduce_mask_config([[maybe_unused]] const std::uint32_t l1_base_out = 0) {
     llk_pack_reduce_mask_config_impl<dim, PackMode::Default>(OUT_DESC.shape);
 }
+
+/** @brief Reduce pack teardown: clears the packer edge mask back to the default (pass-through). */
+inline void llk_pack_reduce_uninit() { llk_pack_reduce_mask_clear(); }
 #endif

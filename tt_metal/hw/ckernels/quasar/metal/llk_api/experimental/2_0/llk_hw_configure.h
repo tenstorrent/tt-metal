@@ -50,10 +50,6 @@ inline thread_local std::uint32_t tdma_bd_base[3];
 #endif
 
 /** @brief Record the buffer-descriptor base an init programmed on `engine` (debug only). */
-/** @brief Pack0 edge-mask state, kept in pack-thread local memory: Default = pass-through, Reduce = reduce mask. */
-enum class PackerMode : std::uint8_t { Default, Reduce };
-inline thread_local PackerMode packer_mode = PackerMode::Default;
-
 template <TdmaEngine engine>
 inline void tdma_guard_set_base([[maybe_unused]] const std::uint32_t bd_base) {
 #if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
@@ -93,6 +89,10 @@ inline void math_alu_formats(const DataFormat srca, const DataFormat srcb) {
 #endif
 
 #ifdef TRISC_PACK
+/** @brief Pack0 edge-mask state, kept in pack-thread local memory: Default = pass-through, Reduce = reduce mask. */
+enum class PackerMode : std::uint8_t { Default, Reduce };
+inline thread_local PackerMode packer_mode = PackerMode::Default;
+
 /** @brief Restores the pass-through Pack0 edge mask if a reduce init programmed the reduce mask. */
 inline void pack_mode_reset() {
     if (packer_mode == PackerMode::Reduce) {
