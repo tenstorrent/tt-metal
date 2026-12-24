@@ -27,6 +27,8 @@ pub mod cbrt;
 pub mod celu;
 pub mod clamp;
 pub mod comp;
+pub mod cumprod;
+pub mod cumsum;
 pub mod digamma;
 pub mod elu;
 pub mod exp;
