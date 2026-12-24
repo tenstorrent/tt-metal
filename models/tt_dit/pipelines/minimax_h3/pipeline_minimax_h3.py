@@ -3739,30 +3739,32 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 lcm_on_device=lcm_on_device,
             )
             if refine is not None:
-                video_rows, audio_rows = self._denoise_refine(
-                    transformer,
-                    layout,
-                    prompt_embeds,
-                    video_rows,
-                    audio_rows,
-                    *refine,
-                    seed,
-                    num_latent_frames,
-                    refine_noise.result(),
-                    condition_spec=condition_spec,
-                    reference_kinds=reference_kinds,
-                    keyframe_anchors=keyframe_anchors,
-                    on_event=on_event,
-                    vsa_grid=vsa_grid,
-                    keep_color=keep_color,
-                    own_sound=isinstance(first_pass, tuple)
-                    and refine_sound(os.environ)
-                    and (
-                        bool(layout.num_condition_audio_rows) or refine_sound_listed(os.environ, listed_weights, recipe)
-                    ),
-                    canvas=(latent_height, latent_width),
-                    lcm_on_device=lcm_on_device,
-                )
+                with event_section(on_event, "refine"):  # a stop asked since the last step acts before the long forward
+                    video_rows, audio_rows = self._denoise_refine(
+                        transformer,
+                        layout,
+                        prompt_embeds,
+                        video_rows,
+                        audio_rows,
+                        *refine,
+                        seed,
+                        num_latent_frames,
+                        refine_noise.result(),
+                        condition_spec=condition_spec,
+                        reference_kinds=reference_kinds,
+                        keyframe_anchors=keyframe_anchors,
+                        on_event=on_event,
+                        vsa_grid=vsa_grid,
+                        keep_color=keep_color,
+                        own_sound=isinstance(first_pass, tuple)
+                        and refine_sound(os.environ)
+                        and (
+                            bool(layout.num_condition_audio_rows)
+                            or refine_sound_listed(os.environ, listed_weights, recipe)
+                        ),
+                        canvas=(latent_height, latent_width),
+                        lcm_on_device=lcm_on_device,
+                    )
                 ttnn.deallocate(prompt_embeds)
 
         def decode_audio() -> torch.Tensor:

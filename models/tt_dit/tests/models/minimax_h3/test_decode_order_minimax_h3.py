@@ -15,7 +15,7 @@ from PIL import Image
 
 import ttnn
 
-from ....pipelines.events import null_callback
+from ....pipelines.events import SectionStart, null_callback
 from ....pipelines.minimax_h3 import chroma_ramp, pipeline_minimax_h3
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import _PROMPT_REUSE_ENV as PROMPT_REUSE_ENV
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import LOWRES_STEPS_ENV, MiniMaxH3Pipeline
@@ -210,6 +210,23 @@ def _refine(pipeline, stage=None):
     pipeline._refine_schedulers = lambda: ("video schedule", "audio schedule")
     pipeline._refine_noise = lambda *shape: None
     pipeline._denoise_refine = lambda transformer, layout, embeds, video, audio, *rest, **kwargs: (video, audio)
+
+
+def test_a_stop_asked_after_the_last_step_acts_before_the_refine_pass(expect_error):
+    """The refine pass is one long forward: an `on_event` that raises at its section's start ends the job before it."""
+    refined = []
+
+    def stop(event):
+        if event == SectionStart("refine"):
+            raise RuntimeError("stopped")
+
+    pipeline = _pipeline(True, [])
+    pipeline.transformer_config, pipeline._warming = {"patch_size": (1, 2, 2)}, False  # for the low-res gate
+    _refine(pipeline)
+    pipeline._denoise_refine = lambda *args, **kwargs: refined.append(args)
+    with expect_error(RuntimeError, "stopped"):
+        _run(pipeline, None, on_event=stop)
+    assert len(pipeline.denoises) == 1 and refined == []
 
 
 def test_a_listed_job_asked_as_grid_points_decodes_at_32(monkeypatch):
