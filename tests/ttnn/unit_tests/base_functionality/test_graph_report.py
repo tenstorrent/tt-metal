@@ -8976,7 +8976,7 @@ def _l1_tensor_on(mesh_device):
     ids=["plain", "detailed_buffers", "detailed_buffers_destroyed"],
 )
 def test_capture_survives_a_device_opened_and_closed_inside_it(
-    restored_detailed_buffer_tracing, tmp_path, detailed_buffer_tracing, destroy_device
+    metal_env_provider, restored_detailed_buffer_tracing, tmp_path, detailed_buffer_tracing, destroy_device
 ):
     """The report fixture's capture wraps the whole test, so a test that opens and closes its own device does so inside
     it. Opening a device puts its memory tracker above the capture on the processor stack, and closing it leaves the
@@ -8986,7 +8986,7 @@ def test_capture_survives_a_device_opened_and_closed_inside_it(
     if detailed_buffer_tracing:
         ttnn.graph.enable_detailed_buffer_tracing()
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     try:
         mesh_device_id = mesh_device.id()
         tensor = _l1_tensor_on(mesh_device)
@@ -9010,14 +9010,14 @@ def test_capture_survives_a_device_opened_and_closed_inside_it(
 
 @pytest.mark.parametrize("destroy_first", [False, True], ids=["first_closed", "first_destroyed"])
 def test_capture_reads_a_device_opened_after_another_closed_inside_it(
-    restored_detailed_buffer_tracing, tmp_path, destroy_first
+    metal_env_provider, restored_detailed_buffer_tracing, tmp_path, destroy_first
 ):
     """A device closed inside a detailed capture stays in its list of devices, closed or, once destroyed, expired.
     Allocating, running an operation and ending the capture after that must skip it and still read the device opened
     after it."""
     ttnn.graph.enable_detailed_buffer_tracing()
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-    first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     try:
         first_id = first.id()
         first_tensor = _l1_tensor_on(first)
@@ -9028,7 +9028,7 @@ def test_capture_reads_a_device_opened_after_another_closed_inside_it(
         del first
         gc.collect()
 
-    second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     try:
         second_id = second.id()
         tensor = _l1_tensor_on(second)
@@ -9051,7 +9051,7 @@ def test_capture_reads_a_device_opened_after_another_closed_inside_it(
     assert {buffer["device_id"] for buffer in after_relu} == {second_id}
 
 
-def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stack):
+def test_capture_survives_a_closed_device_collected_inside_it(metal_env_provider, owned_capture_stack):
     """A closed device whose program cache outlives it, freed by a garbage collection during a capture.
 
     The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
@@ -9065,7 +9065,7 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
     gc_was_enabled = gc.isenabled()
     gc.disable()  # keep the cycle alive until the capture is active
     try:
-        device = ttnn.CreateDevice(0)
+        device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=metal_env_provider.env())
         try:
             device.cache_entries_counter = CacheEntriesCounter(device)
             counter = weakref.ref(device.cache_entries_counter)
@@ -9073,7 +9073,7 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
             b = ttnn.add(a, a)
             del a, b
         finally:
-            ttnn.close_device(device)
+            ttnn.close_mesh_device(device)
         del device
         assert counter() is not None, "the cycle should keep the closed device until the collection"
         ttnn.graph.begin_graph_capture()

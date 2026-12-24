@@ -15,7 +15,7 @@ import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import run_for_blackhole, run_for_n_dev, skip_by_num_devices
 from models.common.ci_failure import assert_perf_gate
 from tests.ttnn.unit_tests.operations.high_power import require_high_power
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
@@ -83,7 +83,10 @@ _LINE_PERF_DEVICE_PARAMS = [
 # keep their default mesh.
 _LINE_PERF_MESH = pytest.mark.parametrize(
     "mesh_device",
-    [pytest.param((8, 4), id="8x4")] if ttnn.get_num_devices() == 32 else [pytest.param(None, id="system_mesh")],
+    [
+        pytest.param((8, 4), id="8x4", marks=skip_by_num_devices(lambda n: n != 32, "the 8x4 mesh is a Galaxy's")),
+        pytest.param(None, id="system_mesh", marks=skip_by_num_devices(lambda n: n == 32, "a Galaxy opens as 8x4")),
+    ],
     indirect=True,
 )
 
@@ -189,7 +192,7 @@ _GALAXY_FULL_MESH_MATCHED_LOCAL_MIN_BANDWIDTH_GBPS = {
 }
 
 
-def _is_physical_quietbox(mesh_device):
+def _is_physical_quietbox(mesh_device, num_physical_devices):
     """Whether ``mesh_device`` is the complete four-chip QuietBox topology.
 
     A four-rank submesh may be opened on a larger system, but its bandwidth is
@@ -197,7 +200,7 @@ def _is_physical_quietbox(mesh_device):
     the opened mesh to contain exactly four devices before applying the
     QuietBox performance gate.
     """
-    return tuple(mesh_device.shape) == (4, 1) and mesh_device.get_num_devices() == ttnn.get_num_devices() == 4
+    return tuple(mesh_device.shape) == (4, 1) and mesh_device.get_num_devices() == num_physical_devices == 4
 
 
 def _rank_line_mesh(mesh_device):
@@ -1289,9 +1292,9 @@ def test_high_bw_all_gather_galaxy_cylinder_4x4_perf(mesh_device):
 
 # The 16-chip stage meshes of one Galaxy: the [RING, RING] sub-torus carve (SUBTORUS_4X4_ENV, TorusXY) and one tray half,
 # [LINE, RING] (TorusX, run_4x4_stage_tests.sh). Same payload matrix as the 8x4 cylinder gate, 2 links.
-_STAGE_4X4_PERF_NEEDS_16_CHIPS = pytest.mark.skipif(
-    ttnn.get_num_devices() != 16,
-    reason="needs a 16-chip stage mesh (TT_VISIBLE_DEVICES + a 4x4 descriptor: SUBTORUS_4X4_ENV or run_4x4_stage_tests.sh)",
+_STAGE_4X4_PERF_NEEDS_16_CHIPS = run_for_n_dev(
+    16,
+    "needs a 16-chip stage mesh (TT_VISIBLE_DEVICES + a 4x4 descriptor: SUBTORUS_4X4_ENV or run_4x4_stage_tests.sh)",
 )
 
 # The 512K BF16 row-major floor rounds down the lowest of 150.473, 156.696 and 150.418 GB/s
@@ -1393,10 +1396,10 @@ def test_high_bw_all_gather_galaxy_8x4_whole_mesh_accuracy(mesh_device):
     indirect=True,
 )
 @pytest.mark.parametrize("mesh_device", [(2, 2)], indirect=True)
-def test_high_bw_all_gather_quietbox_2x2_whole_mesh_ring_accuracy(mesh_device):
+def test_high_bw_all_gather_quietbox_2x2_whole_mesh_ring_accuracy(mesh_device, metal_env_provider):
     """Gather across one four-rank ring on the complete physical QuietBox."""
     assert tuple(mesh_device.shape) == (2, 2)
-    assert mesh_device.get_num_devices() == ttnn.get_num_devices() == 4
+    assert mesh_device.get_num_devices() == metal_env_provider.current().get_num_available_devices() == 4
     _run_high_bw_all_gather_accuracy(
         mesh_device,
         ttnn.bfloat16,
@@ -1475,10 +1478,7 @@ def test_high_bw_all_gather_full_mesh_outer_axis_accuracy(mesh_device, submesh_s
 
 
 @run_for_blackhole("[RING, RING] 4x4 whole-mesh coverage requires Blackhole")
-@pytest.mark.skipif(
-    ttnn.get_num_devices() != 16,
-    reason="needs the 16-chip [RING, RING] carve (TT_VISIBLE_DEVICES + a 4x4 Ring/Ring descriptor)",
-)
+@run_for_n_dev(16, "needs the 16-chip [RING, RING] carve (TT_VISIBLE_DEVICES + a 4x4 Ring/Ring descriptor)")
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_XY_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(4, 4)], indirect=True)
 @pytest.mark.parametrize("full_mesh_outer_axis", [0, 1], ids=["row-major", "column-major"])
@@ -1554,12 +1554,13 @@ def test_high_bw_all_gather_galaxy_8x4_axis_ring_regression(mesh_device):
     indirect=True,
 )
 @pytest.mark.parametrize("mesh_device", [(4, 1)], indirect=True)
-def test_high_bw_all_gather_quietbox_ci_perf(mesh_device):
+def test_high_bw_all_gather_quietbox_ci_perf(mesh_device, metal_env_provider):
     """QuietBox perf gate: 4x1 ring and 2D torus at 55K and 512K targets."""
-    if not _is_physical_quietbox(mesh_device):
+    num_physical_devices = metal_env_provider.current().get_num_available_devices()
+    if not _is_physical_quietbox(mesh_device, num_physical_devices):
         pytest.skip(
             "QuietBox perf gate requires the complete physical 4x1, four-device mesh; "
-            f"got mesh={tuple(mesh_device.shape)}, physical_devices={ttnn.get_num_devices()}"
+            f"got mesh={tuple(mesh_device.shape)}, physical_devices={num_physical_devices}"
         )
 
     _run_high_bw_all_gather_ci_perf(

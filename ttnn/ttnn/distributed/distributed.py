@@ -8,6 +8,7 @@ import functools
 from typing import List, Dict, Optional, Callable, Tuple, Optional, Callable, Union, List
 
 import ttnn
+from ttnn._deprecation import warn_deprecated
 
 
 MeshDevice = ttnn._ttnn.multi_device.MeshDevice
@@ -527,15 +528,34 @@ def visualize_tensor(tensor: "ttnn.Tensor"):
         logger.error(f"Error visualizing tensor: {e}")
 
 
-def visualize_system_mesh():
+def _warn_if_no_env(env, what):
+    if env is None:
+        warn_deprecated(f"a call to {what} without env", f"{what}(env) with a ttnn.MetalEnv")
+
+
+def _system_mesh_descriptor(env):
+    if env is None:
+        return ttnn._ttnn.multi_device.SystemMeshDescriptor()
+    return ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
+
+
+def visualize_system_mesh(env: Optional[ttnn.MetalEnv] = None):
     """
     Print SystemMesh global and local shapes.
+
+    Args:
+        env (ttnn.MetalEnv, optional): The MetalEnv whose system mesh is printed. Building the descriptor fixes the
+            fabric configuration of env. Defaults to None, which reads the process-default context.
+
+    .. deprecated:: 0.86
+       A call without ``env``. Pass a ``ttnn.MetalEnv`` instead.
     """
+    _warn_if_no_env(env, "ttnn.visualize_system_mesh")
     from rich.console import Console
     from loguru import logger
 
     try:
-        system_mesh_desc = ttnn._ttnn.multi_device.SystemMeshDescriptor()
+        system_mesh_desc = _system_mesh_descriptor(env)
         global_shape = system_mesh_desc.shape()
         local_shape = system_mesh_desc.local_shape()
     except Exception as e:
@@ -545,13 +565,32 @@ def visualize_system_mesh():
     console = Console()
     console.print(f"\n[bold green]SystemMesh Global Shape: {global_shape}[/bold green]")
     console.print(f"\n[bold blue]SystemMesh Local Shape: {local_shape}[/bold blue]\n")
-    console.print(create_system_mesh_table())
+    console.print(_system_mesh_table(system_mesh_desc))
 
 
-def create_system_mesh_table():
+def create_system_mesh_table(env: Optional[ttnn.MetalEnv] = None):
     """
     Create a visual table representation of the system mesh layout.
+
+    Args:
+        env (ttnn.MetalEnv, optional): The MetalEnv whose system mesh is shown. Defaults to None, which reads the
+            process-default context.
+
+    .. deprecated:: 0.86
+       A call without ``env``. Pass a ``ttnn.MetalEnv`` instead.
     """
+    _warn_if_no_env(env, "ttnn.distributed.distributed.create_system_mesh_table")
+    from loguru import logger
+
+    try:
+        system_mesh_desc = _system_mesh_descriptor(env)
+    except Exception as e:
+        logger.error("Error accessing SystemMesh: {}.", e)
+        return None
+    return _system_mesh_table(system_mesh_desc)
+
+
+def _system_mesh_table(system_mesh_desc):
     from rich import box
     from rich.align import Align
     from rich.table import Table
@@ -562,8 +601,6 @@ def create_system_mesh_table():
     CELL_SIZE = 30
 
     try:
-        system_mesh_desc = ttnn._ttnn.multi_device.SystemMeshDescriptor()
-
         # TODO: Remove shape indexing workaround after exposing subscripts in nanobind
         global_shape = tuple(system_mesh_desc.shape())
         local_shape = tuple(system_mesh_desc.local_shape())
@@ -623,22 +660,90 @@ def create_system_mesh_table():
     return mesh_table
 
 
-def get_num_devices() -> List[int]:
+def get_num_devices() -> int:
+    """Returns the number of devices in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``ttnn.MetalEnv.get_num_available_devices`` instead.
+    """
+    warn_deprecated("ttnn.get_num_devices", "ttnn.MetalEnv.get_num_available_devices")
     return ttnn._ttnn.device.GetNumAvailableDevices()
 
 
 def get_num_pcie_devices() -> int:
+    """Returns the number of PCIe-connected devices in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``ttnn.MetalEnv.get_num_pcie_devices`` instead.
+    """
+    warn_deprecated("ttnn.get_num_pcie_devices", "ttnn.MetalEnv.get_num_pcie_devices")
     return ttnn._ttnn.device.GetNumPCIeDevices()
 
 
 def get_pcie_device_ids() -> List[int]:
-    num_pcie_devices = get_num_pcie_devices()
-    return list(range(num_pcie_devices))
+    """Returns the ids of the PCIe-connected devices in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``range(env.get_num_pcie_devices())`` with a ``ttnn.MetalEnv`` instead.
+    """
+    warn_deprecated("ttnn.get_pcie_device_ids", "range(env.get_num_pcie_devices()) with a ttnn.MetalEnv")
+    return list(range(ttnn._ttnn.device.GetNumPCIeDevices()))
 
 
 def get_device_ids() -> List[int]:
-    num_devices = get_num_devices()
-    return list(range(num_devices))
+    """Returns the ids of the devices in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``range(env.get_num_available_devices())`` with a ``ttnn.MetalEnv`` instead.
+    """
+    warn_deprecated("ttnn.get_device_ids", "range(env.get_num_available_devices()) with a ttnn.MetalEnv")
+    return list(range(ttnn._ttnn.device.GetNumAvailableDevices()))
+
+
+def _validate_open_mesh_device_args(env, dispatch_core_config, dispatch_core_type, dispatch_core_axis):
+    if env is None:
+        if dispatch_core_type is not None or dispatch_core_axis is not None:
+            # The process-default context resolves dispatch with ttnn's own rules, which differ from the rules a
+            # MetalEnv applies, so the same request would open different configurations on the two paths.
+            raise TypeError("dispatch_core_type and dispatch_core_axis require env; pass a ttnn.MetalEnv as env")
+    elif dispatch_core_config is not None:
+        # ttnn.DispatchCoreConfig resolves its fields against the process-default context, not against env.
+        raise TypeError(
+            "open_mesh_device(env=...) does not accept dispatch_core_config; "
+            "pass dispatch_core_type and dispatch_core_axis instead"
+        )
+
+
+def _open_mesh_device(
+    mesh_shape: ttnn.MeshShape = None,
+    l1_small_size: int = ttnn._ttnn.device.DEFAULT_L1_SMALL_SIZE,
+    trace_region_size: int = ttnn._ttnn.device.DEFAULT_TRACE_REGION_SIZE,
+    num_command_queues: int = 1,
+    dispatch_core_config: ttnn.DispatchCoreConfig = None,
+    offset: Optional[ttnn.MeshCoordinate] = None,
+    physical_device_ids: List[int] = [],
+    worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+    env: Optional[ttnn.MetalEnv] = None,
+    dispatch_core_type: Optional[ttnn.DispatchCoreType] = None,
+    dispatch_core_axis: Optional[ttnn.DispatchCoreAxis] = None,
+):
+    _validate_open_mesh_device_args(env, dispatch_core_config, dispatch_core_type, dispatch_core_axis)
+    # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
+    ttnn.matmul_model.download_if_enabled()
+    options = dict(
+        l1_small_size=l1_small_size,
+        trace_region_size=trace_region_size,
+        num_command_queues=num_command_queues,
+        mesh_shape=mesh_shape,
+        offset=offset,
+        physical_device_ids=physical_device_ids,
+        worker_l1_size=worker_l1_size,
+    )
+    if env is None:
+        return _open_mesh_device_default_context(dispatch_core_config=dispatch_core_config, **options)
+    return ttnn._ttnn.multi_device.open_mesh_device(
+        env=env, dispatch_core_type=dispatch_core_type, dispatch_core_axis=dispatch_core_axis, **options
+    )
 
 
 def open_mesh_device(
@@ -671,7 +776,7 @@ def open_mesh_device(
         physical_device_ids (List[int], optional): List of physical device IDs to use. Defaults to [].
         worker_l1_size (int, optional): Size of the usable worker L1 memory. Defaults to ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE.
         env (ttnn.MetalEnv, optional): The MetalEnv the mesh is opened in. Defaults to None, which opens the mesh in the
-            process-default context. The returned mesh keeps the MetalEnv alive.
+            process-default context; that is deprecated. The returned mesh keeps the MetalEnv alive.
         dispatch_core_type (ttnn.DispatchCoreType, optional): Requested dispatch core type; requires ``env``. When
             None, it is chosen for the board: ETH on N300, T3K and N300_2x2 when the axis is ROW and fabric tensix is
             DISABLED, WORKER otherwise.
@@ -682,48 +787,39 @@ def open_mesh_device(
     Returns:
         ttnn._ttnn.multi_device.MeshDevice: The opened mesh device.
 
+    .. deprecated:: 0.86
+       A call without ``env``, and with it the ``dispatch_core_config`` argument. Pass a ``ttnn.MetalEnv`` as ``env``
+       instead, with ``dispatch_core_type`` and ``dispatch_core_axis``.
     """
-    # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
-    ttnn.matmul_model.download_if_enabled()
-    options = dict(
+    _validate_open_mesh_device_args(env, dispatch_core_config, dispatch_core_type, dispatch_core_axis)
+    if env is None:
+        warn_deprecated(
+            "a call to ttnn.open_mesh_device without env", "ttnn.open_mesh_device(env=env) with a ttnn.MetalEnv"
+        )
+    return _open_mesh_device(
+        mesh_shape=mesh_shape,
         l1_small_size=l1_small_size,
         trace_region_size=trace_region_size,
         num_command_queues=num_command_queues,
-        mesh_shape=mesh_shape,
+        dispatch_core_config=dispatch_core_config,
         offset=offset,
         physical_device_ids=physical_device_ids,
         worker_l1_size=worker_l1_size,
-    )
-    if env is None:
-        if dispatch_core_type is not None or dispatch_core_axis is not None:
-            # The process-default context resolves dispatch with ttnn's own rules, which differ from the rules a
-            # MetalEnv applies, so the same request would open different configurations on the two paths.
-            raise TypeError(
-                "dispatch_core_type and dispatch_core_axis require env; "
-                "without env, pass dispatch_core_config=ttnn.DispatchCoreConfig(...)"
-            )
-        return _open_mesh_device_default_context(dispatch_core_config=dispatch_core_config, **options)
-    if dispatch_core_config is not None:
-        # ttnn.DispatchCoreConfig resolves its fields against the process-default context, not against env.
-        raise TypeError(
-            "open_mesh_device(env=...) does not accept dispatch_core_config; "
-            "pass dispatch_core_type and dispatch_core_axis instead"
-        )
-    return ttnn._ttnn.multi_device.open_mesh_device(
-        env=env, dispatch_core_type=dispatch_core_type, dispatch_core_axis=dispatch_core_axis, **options
+        env=env,
+        dispatch_core_type=dispatch_core_type,
+        dispatch_core_axis=dispatch_core_axis,
     )
 
 
 def _open_mesh_device_default_context(*, dispatch_core_config, **options):
     """Opens a mesh in the process-default context: the ``env=None`` path of ``open_mesh_device``.
 
-    Everything that reaches the process-default context from ``open_mesh_device`` goes through here, so this is
-    where its deprecation warning belongs.
+    The caller (``open_mesh_device`` or ``create_mesh_device``) emits the deprecation warning before downloading any
+    matmul model files.
     """
-    return ttnn._ttnn.multi_device.open_mesh_device(
-        dispatch_core_config=dispatch_core_config or ttnn.DispatchCoreConfig(),
-        **options,
-    )
+    if dispatch_core_config is None:
+        dispatch_core_config = ttnn._ttnn.device.create_dispatch_core_config()
+    return ttnn._ttnn.multi_device.open_mesh_device(dispatch_core_config=dispatch_core_config, **options)
 
 
 def close_mesh_device(mesh_device):
@@ -735,14 +831,49 @@ def close_mesh_device(mesh_device):
     return ttnn._ttnn.multi_device.close_mesh_device(mesh_device)
 
 
-@contextlib.contextmanager
-def create_mesh_device(*args, **kwargs):
+def create_mesh_device(
+    mesh_shape: ttnn.MeshShape = None,
+    l1_small_size: int = ttnn._ttnn.device.DEFAULT_L1_SMALL_SIZE,
+    trace_region_size: int = ttnn._ttnn.device.DEFAULT_TRACE_REGION_SIZE,
+    num_command_queues: int = 1,
+    dispatch_core_config: ttnn.DispatchCoreConfig = None,
+    offset: Optional[ttnn.MeshCoordinate] = None,
+    physical_device_ids: List[int] = [],
+    worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+    env: Optional[ttnn.MetalEnv] = None,
+    dispatch_core_type: Optional[ttnn.DispatchCoreType] = None,
+    dispatch_core_axis: Optional[ttnn.DispatchCoreAxis] = None,
+):
     """
     create_mesh_device(*args, **kwargs) -> ttnn.MeshDevice
 
     Context manager for opening and closing a device.
     """
-    mesh_device = open_mesh_device(*args, **kwargs)
+    # Warns here rather than in the generator, which runs from contextlib's frames instead of the caller's.
+    _validate_open_mesh_device_args(env, dispatch_core_config, dispatch_core_type, dispatch_core_axis)
+    if env is None:
+        warn_deprecated(
+            "a call to ttnn.create_mesh_device without env",
+            "ttnn.create_mesh_device(env=env) with a ttnn.MetalEnv",
+        )
+    return _create_mesh_device(
+        mesh_shape=mesh_shape,
+        l1_small_size=l1_small_size,
+        trace_region_size=trace_region_size,
+        num_command_queues=num_command_queues,
+        dispatch_core_config=dispatch_core_config,
+        offset=offset,
+        physical_device_ids=physical_device_ids,
+        worker_l1_size=worker_l1_size,
+        env=env,
+        dispatch_core_type=dispatch_core_type,
+        dispatch_core_axis=dispatch_core_axis,
+    )
+
+
+@contextlib.contextmanager
+def _create_mesh_device(**kwargs):
+    mesh_device = _open_mesh_device(**kwargs)
     try:
         yield mesh_device
     finally:

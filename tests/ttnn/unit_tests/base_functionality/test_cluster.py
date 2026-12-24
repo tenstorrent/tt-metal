@@ -11,22 +11,33 @@ import pytest
 import ttnn
 
 
-def test_cluster_get_cluster_type():
+def test_cluster_get_cluster_type(default_context_process):
     """Test getting cluster type returns a valid enum value"""
-    cluster_type = ttnn.cluster.get_cluster_type()
+    print(
+        default_context_process(
+            """
+            import pytest
+            import ttnn
 
-    # Verify it's a ClusterType enum instance
-    assert hasattr(cluster_type, "name"), "Expected cluster_type to be an enum with name attribute"
-    assert hasattr(cluster_type, "value"), "Expected cluster_type to be an enum with value attribute"
+            with pytest.warns(FutureWarning, match="ttnn.cluster.get_cluster_type is deprecated"):
+                cluster_type = ttnn.cluster.get_cluster_type()
 
-    # Verify string representation works
-    str_repr = str(cluster_type)
-    assert "ClusterType" in str_repr, f"Unexpected string representation: {str_repr}"
+            # Verify it's a ClusterType enum instance
+            assert hasattr(cluster_type, "name"), "Expected cluster_type to be an enum with name attribute"
+            assert hasattr(cluster_type, "value"), "Expected cluster_type to be an enum with value attribute"
 
-    print(f"Detected cluster type: {cluster_type}")
+            # Verify string representation works
+            str_repr = str(cluster_type)
+            assert "ClusterType" in str_repr, f"Unexpected string representation: {str_repr}"
+
+            print(f"Detected cluster type: {cluster_type}")
+            """
+        )
+    )
 
 
-def test_cluster_serialize_descriptor():
+# The MetalEnv gives serialize_cluster_descriptor a cluster; without one it creates the process-default context.
+def test_cluster_serialize_descriptor(metal_env):
     """Test cluster descriptor serialization"""
     try:
         descriptor_path = ttnn.cluster.serialize_cluster_descriptor()

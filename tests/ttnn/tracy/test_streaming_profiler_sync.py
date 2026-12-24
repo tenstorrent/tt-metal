@@ -35,6 +35,8 @@ import yaml
 
 from tools.tracy.common import TT_METAL_HOME
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 # Over 36 sync-check captures (four runs of this file), p50 ran 0.28-0.72 ns, p99.9 1.66-2.34 ns and max 1.76-3.11 ns,
 # so the bounds sit about 40%, 70% and 90% above the worst of each.
 P50_BOUND_NS = 1.0
@@ -111,7 +113,7 @@ PROBE_TIMEOUT_S = 300
 @functools.cache
 def system() -> tuple[str, int]:
     """Return the arch name and chip count, read in a subprocess so the pytest parent never takes the PCIe lock."""
-    code = "import ttnn; print('SYSTEM', ttnn.get_arch_name(), ttnn.get_num_devices())"
+    code = "import ttnn; env = ttnn.MetalEnv(); print('SYSTEM', ttnn.get_arch_name(), env.get_num_available_devices())"
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=PROBE_TIMEOUT_S)
     match = re.search(r"^SYSTEM (\S+) (\d+)$", proc.stdout, re.MULTILINE)
     assert match, f"no system probe output:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}"

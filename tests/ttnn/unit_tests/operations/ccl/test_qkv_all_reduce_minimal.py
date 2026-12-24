@@ -10,7 +10,7 @@ from loguru import logger
 import ttnn
 import os
 
-from conftest import is_6u
+from tt_py_test_utils_common.utility_functions import run_for_6u, skip_for_6u
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
 from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from tracy import signpost
@@ -332,7 +332,7 @@ def run_all_reduce_qkv_heads_fuse_perf_impl(
 
 
 # Test 1: test_all_reduce_create_qkv_heads_fuse
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize("num_iters, warmup_iters", [[1, 0]])
 @pytest.mark.parametrize("trace_mode", [False])
 @pytest.mark.parametrize("validate_all", [True])
@@ -407,7 +407,7 @@ def test_all_reduce_qkv_heads_fuse(
 
 
 # Test 2: test_all_reduce_create_qkv_heads_fuse_perf
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize("num_iters, warmup_iters", [[30, 10]])
 @pytest.mark.parametrize("trace_mode", [True])
 @pytest.mark.parametrize("validate_all", [True])
@@ -482,7 +482,7 @@ def test_all_reduce_qkv_heads_fuse_perf(
 
 
 # Test 2: test_all_reduce_create_qkv_heads_fuse_perf
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize("num_iters, warmup_iters", [[30, 10]])
 @pytest.mark.parametrize("trace_mode", [True])
 @pytest.mark.parametrize("validate_all", [True])

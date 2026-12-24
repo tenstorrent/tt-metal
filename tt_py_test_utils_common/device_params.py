@@ -5,7 +5,11 @@
 from loguru import logger
 
 
-def get_updated_device_params(device_params):
+def get_updated_device_params(device_params, env=None):
+    """open_mesh_device arguments for device_params, for a mesh opened in env.
+
+    env=None opens the mesh in the process-default context, which is deprecated.
+    """
     import ttnn
 
     new_device_params = device_params.copy()
@@ -28,6 +32,12 @@ def get_updated_device_params(device_params):
             logger.warning(
                 f"Blackhole with fabric_config and fabric_tensix_config enabled, using fabric_tensix_config={fabric_tensix_config}"
             )
+
+    if env is not None:
+        # The env resolves unset fields at open, from the board and the fabric configured on it.
+        new_device_params["dispatch_core_type"] = dispatch_core_type
+        new_device_params["dispatch_core_axis"] = dispatch_core_axis
+        return new_device_params
 
     dispatch_core_config = ttnn.DispatchCoreConfig(dispatch_core_type, dispatch_core_axis, fabric_tensix_config)
     new_device_params["dispatch_core_config"] = dispatch_core_config

@@ -222,7 +222,7 @@ def test_moe_head_determinism(mesh_device, device_params, case):
 
 @pytest.mark.timeout(1800)
 @PARAMS
-def test_moe_head_perf(mesh_device, device_params, case):
+def test_moe_head_perf(mesh_device, device_params, case, metal_env_provider):
     _skip_unless_lb(mesh_device)
     head = Head(mesh_device, case)
     try:
@@ -237,4 +237,11 @@ def test_moe_head_perf(mesh_device, device_params, case):
         head.close()
     us = median_us(t)
     logger.info(f"PERF moe_head {case.id}: median {us:.1f} us (min {min(t) / 1e3:.1f}, max {max(t) / 1e3:.1f})")
-    check_perf(f"moe_head {case.id}", us, HEAD_US.get(case.id), case.margin, where=f'HEAD_US["{case.id}"]')
+    check_perf(
+        f"moe_head {case.id}",
+        us,
+        HEAD_US.get(case.id),
+        case.margin,
+        where=f'HEAD_US["{case.id}"]',
+        env=metal_env_provider.current(),
+    )

@@ -248,8 +248,10 @@ def _board():
 
 
 @pytest.mark.models_device_performance_bare_metal
-def test_device_perf_fused_recurrent_gdn():
+def test_device_perf_fused_recurrent_gdn(metal_env_provider):
     """Runs the target under the device profiler and gates every row against EXPECTED."""
+    # The device work runs in a new process, which waits for the devices while this process holds them.
+    metal_env_provider.release()
     if not is_blackhole():
         pytest.skip("fused_recurrent_gated_delta_rule is Blackhole-only")
     expected_rows = EXPECTED_BLACKHOLE

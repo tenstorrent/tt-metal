@@ -17,7 +17,7 @@ its mesh from the system mesh for the same reason, via bh_torus_mesh_device belo
 import pytest
 
 import ttnn
-from conftest import reset_fabric, set_fabric
+from conftest import fixture_metal_env, fixture_open_params
 from tt_py_test_utils_common.utility_functions import skip_for_n_or_less_dev, skip_for_wormhole_b0
 from tests.nightly.t3000.ccl.test_reduce_scatter_minimal_direct import (
     PERSISTENT_MODES,
@@ -28,7 +28,6 @@ from tests.nightly.t3000.ccl.test_reduce_scatter_minimal_direct import (
     RS_DIRECT_TRACE_IDS,
     run_reduce_scatter_minimal_direct_impl,
 )
-from tt_py_test_utils_common.device_params import get_updated_device_params
 from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_all_gather_nightly import validate_test
 
 
@@ -49,25 +48,15 @@ def bh_torus_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, dev
     So: latch the fabric first, ask what came back, open exactly that. Whether the result is big enough
     to scatter over is the test's business, not the fixture's.
     """
-    request.node.pci_ids = ttnn.get_pcie_device_ids()
+    env = fixture_metal_env(request, device_params)
+    request.node.pci_ids = list(range(env.get_num_pcie_devices()))
 
-    updated_device_params = get_updated_device_params(device_params)
-    fabric_config = updated_device_params.pop("fabric_config", None)
-    fabric_tensix_config = updated_device_params.pop("fabric_tensix_config", None)
-    reliability_mode = updated_device_params.pop("reliability_mode", None)
-    fabric_manager = updated_device_params.pop("fabric_manager", None)
-    fabric_router_config = updated_device_params.pop("fabric_router_config", None)
-    set_fabric(fabric_config, reliability_mode, fabric_tensix_config, fabric_manager, fabric_router_config)
+    updated_device_params = fixture_open_params(device_params, env, skip_one_chip=False)
 
-    try:
-        # local_shape() rather than shape(): on a multi-host mesh only this host's devices are ours to
-        # open. These boxes are single-host, where the two are the same.
-        mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().local_shape()
-        mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **updated_device_params)
-    except Exception:
-        # Unlatch, or the rest of the session inherits a fabric config it never asked for.
-        reset_fabric(fabric_config)
-        raise
+    # local_shape() rather than shape(): on a multi-host mesh only this host's devices are ours to
+    # open. These boxes are single-host, where the two are the same.
+    mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor(env).local_shape()
+    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=env, **updated_device_params)
 
     try:
         yield mesh_device
@@ -75,7 +64,6 @@ def bh_torus_mesh_device(request, silicon_arch_name, silicon_arch_blackhole, dev
         for submesh in mesh_device.get_submeshes():
             ttnn.close_mesh_device(submesh)
         ttnn.close_mesh_device(mesh_device)
-        reset_fabric(fabric_config)
         del mesh_device
 
 

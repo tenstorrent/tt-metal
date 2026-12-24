@@ -138,6 +138,7 @@ public:
 
     void register_context(MetalContext* ctx);
     void unregister_context(MetalContext* ctx);
+    bool has_active_contexts() const;
     bool has_active_devices() const;
 
     // Destroy the env-owned context created by ensure_context_registered, if any. Must be called from

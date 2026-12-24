@@ -18,7 +18,8 @@ H, W, K = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 ARM = sys.argv[4]
 WARMUP, ITERS = 3, 30
 
-device = ttnn.open_device(device_id=0)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=env)
 device.enable_program_cache()
 
 torch.manual_seed(2005)
@@ -37,4 +38,4 @@ for _ in range(WARMUP + ITERS):
     ttnn.synchronize_device(device)
 
 logger.info(f"BENCH_DONE H={H} W={W} k={K} arm={ARM} iters={WARMUP + ITERS}")
-ttnn.close_device(device)
+ttnn.close_mesh_device(device)

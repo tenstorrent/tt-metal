@@ -6,7 +6,7 @@ import pytest
 import ttnn
 
 
-def test_profiler_perf_data_with_workload(monkeypatch):
+def test_profiler_perf_data_with_workload(monkeypatch, metal_env_provider):
     """
     Run a trivial workload, force a profiler read, and verify the program perf
     data APIs return non-empty results when device profiling is enabled with
@@ -25,10 +25,13 @@ def test_profiler_perf_data_with_workload(monkeypatch):
     }.items():
         monkeypatch.setenv(var, value)
 
-    if ttnn.GetNumAvailableDevices() < 1:
+    # A MetalEnv reads the profiler variables above when it is created.
+    metal_env_provider.release()
+    env = ttnn.MetalEnv()
+    if env.get_num_available_devices() < 1:
         pytest.skip("No devices available for profiling")
 
-    device = ttnn.open_device(device_id=0)
+    device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=env)
     try:
         try:
             baseline_all_data = ttnn.get_all_programs_perf_data()
@@ -64,7 +67,7 @@ def test_profiler_perf_data_with_workload(monkeypatch):
         print("\nSecond call to Latest programs perf data (after mul workload):\n" + _format_perf_data(latest_data))
         print("\nSecond call to All programs perf data (after mul workload):\n" + _format_perf_data(all_data))
     finally:
-        ttnn.close_device(device)
+        ttnn.close_mesh_device(device)
 
     if not latest_data or not all_data:
         pytest.skip("Program perf data unavailable (profiler mid-run dump/post-process disabled?)")

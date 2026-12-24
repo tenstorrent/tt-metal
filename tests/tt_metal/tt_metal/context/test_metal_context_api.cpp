@@ -576,4 +576,15 @@ TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReope
     EXPECT_EQ(dev_reopened->get_total_cb_allocated(), 0u);
 }
 
+TEST_F(MetalContextTest, GetSystemMeshAfterOpenMeshDoesNotRegisterSecondContext) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
+    ASSERT_FALSE(MetalEnvAccessor(env).impl().has_registered_context());
+
+    // Opening the mesh already created a mesh-owned context on this env; querying the system mesh afterwards must
+    // reuse the env's control plane without registering a second context (which would throw on silicon).
+    EXPECT_EQ(env.get_system_mesh().shape(), distributed::MeshShape(1, 1));
+    EXPECT_FALSE(MetalEnvAccessor(env).impl().has_registered_context());
+}
+
 }  // namespace tt::tt_metal
