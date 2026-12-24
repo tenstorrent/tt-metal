@@ -14,7 +14,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>  // tt::tile_size
 #include <tt-metalium/utils/work_split.hpp>          // corerange_to_cores
@@ -265,7 +265,7 @@ ProgramDescriptor build_ring_program_descriptor(
     // The writer stages 32 rows of KC maxima, each at its destination's offset in a NoC write-alignment word (16 B,
     // the L1 alignment): a row pitch of KC entries plus up to one word of lead, rounded to a word. The writer checks
     // the pitch against its NoC's alignment.
-    const uint32_t align = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t align = tt::tt_metal::experimental::get_device_properties(*q.device()).node_local_mem_alignment();
     const uint32_t scratch_pitch = has_block_max ? tt::round_up(KC * sizeof(uint16_t) + align - 2, align) : 0u;
     const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
     if (has_block_max) {

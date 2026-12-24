@@ -14,6 +14,10 @@
 #include <string>
 #include <cstdint>
 
+namespace tt::tt_metal {
+class MetalDeviceProperties;
+}  // namespace tt::tt_metal
+
 namespace ttnn::operations::unary::utils {
 struct RuntimeScalars;
 }  // namespace ttnn::operations::unary::utils
@@ -181,7 +185,10 @@ struct RmRowSplit {
 };
 
 RmRowSplit get_rm_row_split(
-    const tt::tt_metal::TensorSpec& a, const tt::tt_metal::TensorSpec* b, const tt::tt_metal::TensorSpec& c);
+    const tt::tt_metal::TensorSpec& a,
+    const tt::tt_metal::TensorSpec* b,
+    const tt::tt_metal::TensorSpec& c,
+    const tt::tt_metal::MetalDeviceProperties& device_properties);
 
 // Null entries are skipped, so a missing operand or a missing preallocated output does not count.
 inline bool any_memory_config_sharded(std::initializer_list<const MemoryConfig*> configs) {

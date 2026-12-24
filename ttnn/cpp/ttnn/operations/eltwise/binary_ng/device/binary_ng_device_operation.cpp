@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
@@ -788,8 +789,11 @@ bool needs_rm_interleaved_detour(
         output_tensor.has_value()
             ? output_tensor->tensor_spec()
             : TensorSpec(output_shape, TensorLayout(output_dtype, PageConfig(Layout::ROW_MAJOR), mem_config));
-    const auto split =
-        operations::binary_ng::get_rm_row_split(a.tensor_spec(), b_spec.has_value() ? &*b_spec : nullptr, c_spec);
+    const auto split = operations::binary_ng::get_rm_row_split(
+        a.tensor_spec(),
+        b_spec.has_value() ? &*b_spec : nullptr,
+        c_spec,
+        tt::tt_metal::experimental::get_device_properties(*a.device()));
     return split.units_per_row > 1 && !split.supported;
 }
 

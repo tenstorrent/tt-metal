@@ -5,7 +5,7 @@
 #include "typecast_layout_change_program_factory.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -52,8 +52,9 @@ uint32_t select_block_width_tiles(uint32_t num_width_tiles, uint32_t row_major_e
     return 0;
 }
 
-uint32_t buffer_alignment(const MemoryConfig& memory_config) {
-    return memory_config.buffer_type() == BufferType::DRAM ? hal::get_dram_alignment() : hal::get_l1_alignment();
+uint32_t buffer_alignment(const MemoryConfig& memory_config, const MetalDeviceProperties& device_properties) {
+    return memory_config.buffer_type() == BufferType::DRAM ? device_properties.dram_alignment()
+                                                           : device_properties.node_local_mem_alignment();
 }
 
 // Tile pages are read as dense 32x32 tiles, numbered over the tile-padded logical shape.
@@ -87,13 +88,17 @@ struct BlockGeometry {
     uint32_t num_blocks;
 };
 
-BlockGeometry block_geometry(const ttnn::Shape& shape, DataType row_major_dtype, const MemoryConfig& row_major_memory) {
+BlockGeometry block_geometry(
+    const ttnn::Shape& shape,
+    DataType row_major_dtype,
+    const MemoryConfig& row_major_memory,
+    const MetalDeviceProperties& device_properties) {
     const auto rank = shape.rank();
     const uint32_t width = shape[-1];
     const uint32_t height = rank >= 2 ? shape[-2] : 1;
     const auto num_width_tiles = width_tiles(shape);
-    const auto block_width_tiles =
-        select_block_width_tiles(num_width_tiles, element_size(row_major_dtype), buffer_alignment(row_major_memory));
+    const auto block_width_tiles = select_block_width_tiles(
+        num_width_tiles, element_size(row_major_dtype), buffer_alignment(row_major_memory, device_properties));
     const auto tile_rows_per_batch = tt::div_up(height, tt::constants::TILE_HEIGHT);
     const auto num_batches = static_cast<uint32_t>(shape.volume() / (static_cast<uint64_t>(height) * width));
     const auto blocks_per_tile_row = block_width_tiles == 0 ? 0 : num_width_tiles / block_width_tiles;
@@ -128,8 +133,13 @@ bool can_fuse_typecast_layout_change(const Tensor& input, const TensorSpec& outp
             shape[-1] * layout_change::element_size(row_major_spec.data_type())) {
         return false;
     }
-    const auto geometry =
-        layout_change::block_geometry(shape, row_major_spec.data_type(), row_major_spec.memory_config());
+    const auto* device = input.device();
+    TT_FATAL(device != nullptr, "Typecast input must be allocated on device");
+    const auto geometry = layout_change::block_geometry(
+        shape,
+        row_major_spec.data_type(),
+        row_major_spec.memory_config(),
+        experimental::get_device_properties(*device));
     return geometry.block_width_tiles != 0;
 }
 
@@ -142,8 +152,11 @@ ttnn::device_operation::ProgramArtifacts TypecastLayoutChangeProgramFactory::cre
     const bool tilize = input.layout() == Layout::ROW_MAJOR;
     const bool same_dtype = input.dtype() == output.dtype();
     const auto& row_major = tilize ? input : output;
-    const auto geometry =
-        layout_change::block_geometry(input.logical_shape(), row_major.dtype(), row_major.memory_config());
+    const auto geometry = layout_change::block_geometry(
+        input.logical_shape(),
+        row_major.dtype(),
+        row_major.memory_config(),
+        experimental::get_device_properties(*input.device()));
     TT_FATAL(
         geometry.block_width_tiles != 0,
         "Typecast layout change has no aligned block width for input shape {}",

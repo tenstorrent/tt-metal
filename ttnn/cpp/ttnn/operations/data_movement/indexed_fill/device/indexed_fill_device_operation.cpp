@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_device_operation.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_program_factory.hpp"
 #include "ttnn/operations/data_movement/indexed_fill/device/indexed_fill_utils.hpp"
@@ -161,26 +162,27 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
         // through it here (rather than resolve_output_memory_config()) picks up any shard-shape
         // adjustment TensorLayout makes and keeps this in sync with the factory's path choice.
         const auto resolved_out = IndexedFillDeviceOperation::compute_output_specs(args, tensor_args).memory_config();
+        const auto device_properties = tt::tt_metal::experimental::get_device_properties(*input_tensor_a.device());
         if (is_row_major_width_or_block_sharded(input_tensor_a.layout(), input_tensor_a.memory_config()) &&
             input_tensor_a.memory_config().shard_spec().has_value()) {
             namespace indexed_fill = ttnn::operations::data_movement::indexed_fill;
             const uint32_t row_bytes = indexed_fill::row_major_shard_row_bytes(input_tensor_a.tensor_spec());
             TT_FATAL(
-                indexed_fill::packed_rows_l1_aligned(row_bytes),
+                indexed_fill::packed_rows_l1_aligned(row_bytes, device_properties),
                 "indexed_fill: input_a's shard rows are {} bytes, which is not a multiple of the L1 alignment ({} "
                 "bytes); choose a shard width that makes them one",
                 row_bytes,
-                indexed_fill::packed_rows_l1_alignment());
+                device_properties.node_local_mem_alignment());
             TT_FATAL(
-                indexed_fill::packed_rows_dram_readable(row_bytes, input_tensor_b.tensor_spec()),
+                indexed_fill::packed_rows_dram_readable(row_bytes, input_tensor_b.tensor_spec(), device_properties),
                 "indexed_fill: input_a's shard rows are {} bytes, which is not a multiple of the DRAM alignment ({} "
                 "bytes) needed to read a DRAM input_b into them; move input_b to L1",
                 row_bytes,
-                indexed_fill::packed_rows_dram_alignment());
+                device_properties.dram_alignment());
         }
         TT_FATAL(
             ttnn::operations::data_movement::indexed_fill::is_shard_local_indexed_fill(
-                input_tensor_a.tensor_spec(), input_tensor_b.tensor_spec(), resolved_out),
+                input_tensor_a.tensor_spec(), input_tensor_b.tensor_spec(), resolved_out, device_properties),
             "indexed_fill: a ROW_MAJOR WIDTH_SHARDED/BLOCK_SHARDED input_a, input_b or output is "
             "only supported via the shard-local path, and this combination is not eligible for it "
             "(the generic fallback does not support ROW_MAJOR sharded page addressing). "

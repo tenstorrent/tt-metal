@@ -4,7 +4,7 @@
 
 #include "binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/discovery/metal_device_properties.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <numeric>
 #include <tt_stl/assert.hpp>
@@ -945,7 +945,10 @@ static bool has_empty_shards(const tt::tt_metal::TensorSpec& t, const MemoryConf
 }
 
 RmRowSplit get_rm_row_split(
-    const tt::tt_metal::TensorSpec& a, const tt::tt_metal::TensorSpec* b, const tt::tt_metal::TensorSpec& c) {
+    const tt::tt_metal::TensorSpec& a,
+    const tt::tt_metal::TensorSpec* b,
+    const tt::tt_metal::TensorSpec& c,
+    const tt::tt_metal::MetalDeviceProperties& device_properties) {
     auto element_size = [](const tt::tt_metal::TensorSpec& spec) {
         return tt::datum_size(tt::tt_metal::datatype_to_dataformat_converter(spec.data_type()));
     };
@@ -972,8 +975,8 @@ RmRowSplit get_rm_row_split(
     };
     auto addressable = [&](const tt::tt_metal::TensorSpec& spec, uint32_t width, uint32_t units_per_page) {
         const uint32_t alignment = spec.memory_config().buffer_type() == BufferType::DRAM
-                                       ? tt::tt_metal::hal::get_dram_alignment()
-                                       : tt::tt_metal::hal::get_l1_alignment();
+                                       ? device_properties.dram_alignment()
+                                       : device_properties.node_local_mem_alignment();
         return row_width % width == 0 && (units_per_page == 1 || (unit_width * element_size(spec)) % alignment == 0);
     };
     split.supported = unit_width != 0 && same_rows(a) && (b == nullptr || same_rows(*b)) &&

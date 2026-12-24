@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_utils.hpp"
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/cb_utils.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -803,8 +804,11 @@ void for_each_core_runtime_args(
     std::array<uint32_t, 3> rm_unit_bytes = {0, 0, 0};
 
     if (row_major_inputs) {
-        const auto split =
-            get_rm_row_split(a.tensor_spec(), b.has_value() ? &b->tensor_spec() : nullptr, c.tensor_spec());
+        const auto split = get_rm_row_split(
+            a.tensor_spec(),
+            b.has_value() ? &b->tensor_spec() : nullptr,
+            c.tensor_spec(),
+            tt::tt_metal::experimental::get_device_properties(*a.device()));
         const bool split_rows = split.units_per_row > 1 && split.supported;
         if (split_rows) {
             rm_rows_scale = split.units_per_row;
@@ -1988,8 +1992,11 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         kernel_config.reader_kernel = CMAKE_UNIQUE_NAMESPACE::get_reader_rm_kernel_name_and_defines(
             operation_attributes.subtile_broadcast_type, b.has_value(), reader_defines);
         writer_kernel = KernelName::WriterRmNoBcastNg;
-        const auto rm_split =
-            get_rm_row_split(a.tensor_spec(), b.has_value() ? &b->tensor_spec() : nullptr, c.tensor_spec());
+        const auto rm_split = get_rm_row_split(
+            a.tensor_spec(),
+            b.has_value() ? &b->tensor_spec() : nullptr,
+            c.tensor_spec(),
+            tt::tt_metal::experimental::get_device_properties(*a.device()));
         const char* split_units = rm_split.units_per_row > 1 && rm_split.supported ? "1" : "0";
         reader_defines["RM_SPLIT_UNITS"] = split_units;
         writer_defines["RM_SPLIT_UNITS"] = split_units;

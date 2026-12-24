@@ -11,6 +11,10 @@
 #include <optional>
 #include <vector>
 
+namespace tt::tt_metal {
+class MetalDeviceProperties;
+}  // namespace tt::tt_metal
+
 namespace ttnn::operations::unary {
 
 /** True if native L1 sharding path can be used (input and output both L1, even sharding). */
@@ -34,7 +38,10 @@ struct RmPageUnits {
     bool aligned = true;
 };
 
-RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec);
+RmPageUnits get_rm_page_units(
+    const tt::tt_metal::TensorSpec& input_spec,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const tt::tt_metal::MetalDeviceProperties& device_properties);
 
 const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal::TensorSpec& tensor_spec);
 
