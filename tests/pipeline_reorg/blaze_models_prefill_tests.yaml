@@ -1519,7 +1519,7 @@
 
 - name: "(DeepSeek-V4.1-Flash) prefill component accuracy, SC1"
   fabric_profile: torus_xy
-  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh components
+  cmd: DSV41_ENGRAM_PERF_LANE=blaze_sc1 bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh components
   test_type: flash41_sc1_components
   test_group: flash41_sc1
   opt_in: true
