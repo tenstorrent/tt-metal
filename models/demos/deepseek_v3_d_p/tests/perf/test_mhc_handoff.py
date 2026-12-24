@@ -5,12 +5,16 @@
 
 import os
 from math import prod
+from pathlib import Path
+from statistics import median
 
 import pytest
 import torch
+from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import run_for_blackhole
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import MHCConfig
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
@@ -19,6 +23,8 @@ from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untrace
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, time_traced
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCWrap
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
+from tt_py_test_utils_common.utility_functions import skip_with_llk_assert, skip_with_watcher
 
 pytestmark = [run_for_blackhole(), pytest.mark.use_module_device]
 
@@ -51,14 +57,88 @@ def handoff(device):
     free([streams, carry, wrap.fn_T, wrap.consts])
 
 
+@pytest.fixture
+def fused_native(device):
+    if not os.getenv("DSV41_GOLDEN_CHUNK"):
+        pytest.skip("Set DSV41_GOLDEN_CHUNK and DSV41_HF for Flash checkpoint timing")
+    checkpoint = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    checkpoint.verify_revision()
+    text = checkpoint.text
+    cfg = MHCConfig(
+        dim=text["hidden_size"],
+        n=text["hc_mult"],
+        sinkhorn_iters=text["hc_sinkhorn_iters"],
+        eps=text["hc_eps"],
+        norm_eps=text["rms_norm_eps"],
+    )
+    keys = [f"layers.2.{key}" for key in ("hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale", "ffn_norm.weight")]
+    weights = checkpoint.load(*keys)
+    wrap = TtMHCWrap(device, cfg, *(weights[key] for key in keys[:3]))
+
+    def upload(tensor, dtype=ttnn.float32):
+        rows = tensor.contiguous().reshape(1, 1, -1, tensor.shape[-1])
+        return ttnn.from_torch(rows, layout=ttnn.TILE_LAYOUT, device=device, dtype=dtype)
+
+    gamma = upload(weights[keys[3]].bfloat16(), ttnn.bfloat16)
+    tokens = 160
+    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_02.safetensors", framework="pt") as taps:
+        streams = upload(taps.get_slice("in")[:tokens, : cfg.n * cfg.dim])
+        h = upload(taps.get_slice("attn_out")[:tokens].bfloat16(), ttnn.bfloat16)
+        coefficients = tuple(upload(t) for t in taps.get_slice("attn_hc")[:tokens].split([4, 4, 16], dim=-1))
+
+    def native():
+        return wrap.post_norm(streams, h, coefficients, gamma)
+
+    # DRAM payload scheduled by reader/writer_mhc_post_norm and the interleaved Sinkhorn kernels.
+    # Each 32-token row reads the projection, only the live BF16 gamma row and one set of
+    # constants. Every 256-channel block reads all three coefficient tiles for its row.
+    row_tiles = tokens // 32
+    blocks = cfg.dim // 256
+    coefficient_elements = sum(prod(t.padded_shape) for t in coefficients)
+    fp32 = (
+        2 * prod(streams.padded_shape)
+        + row_tiles * (prod(wrap.fn_T.padded_shape) + prod(wrap.consts.padded_shape))
+        + (blocks + 1) * coefficient_elements  # Repeated reads plus three Sinkhorn outputs.
+        + 2 * tokens * 32  # Padded 24-wide logits written and read back.
+    )
+    bf16 = 2 * prod(h.padded_shape) + row_tiles * cfg.dim
+    yield native, wrap, 4 * fp32 + 2 * bf16
+    free([streams, h, *coefficients, gamma, wrap.fn_T, wrap.consts])
+
+
+@pytest.fixture
+def fused_handoff(fused_native):
+    native, wrap, payload = fused_native
+
+    def step():
+        updated, normalized, mixes = native()
+        return updated, normalized, *wrap.split_sinkhorn(mixes)
+
+    return step, payload
+
+
+def test_mhc_post_norm_is_deterministic(device, fused_native):
+    native, _, _ = fused_native
+    for tensor in native():
+        ttnn.copy(tensor, ttnn.empty_like(tensor))
+    failure = check_determinism(device, native, lambda: TracedStep(device, native))
+    assert failure is None, failure
+
+
 def test_mhc_is_deterministic(device, handoff):
     step, _ = handoff
+    # Compile the checker's FP32 and BF16 copies before their first post-capture use.
+    for tensor in step():
+        ttnn.copy(tensor, ttnn.empty_like(tensor))
     failure = check_determinism(device, step, lambda: TracedStep(device, step))
     assert failure is None, failure
 
 
-def test_mhc_performance(device, handoff, request, capsys):
-    step, payload = handoff
+@pytest.mark.parametrize("path", ["handoff", "fused_handoff"])
+def test_mhc_performance(device, path, request, capsys):
+    step, payload = request.getfixturevalue(path)
+    fused = path == "fused_handoff"
+    fields = ("streams", "normalized", "pre", "post", "comb") if fused else ("streams", "carry")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     eager, output = time_untraced(step, lambda: ttnn.synchronize_device(device))
@@ -68,8 +148,8 @@ def test_mhc_performance(device, handoff, request, capsys):
         free(output)
     with TracedStep(device, step) as traced:
         traced.capture()
-        replay = time_traced(traced)
-        for name, ref, got in zip(("streams", "carry"), expected, traced.output, strict=True):
+        replay = [time_traced(traced)[0] for _ in range(10)] if fused else time_traced(traced)
+        for name, ref, got in zip(fields, expected, traced.output, strict=True):
             assert_equal(ref, ttnn.to_torch(got), name=name, bitwise=True)
 
     # Blackhole peak DRAM GB/s from ttnn/core/operation.cpp. These ratios compare
@@ -79,7 +159,11 @@ def test_mhc_performance(device, handoff, request, capsys):
     # Fused inverse RMS scaling, Blaze bh_sc1_high_power run 50195726191 job 154808000553.
     # Medians of five processes. Eager minima (10 timed after 10 warm): 0.581, 0.585, 0.581, 0.583, 0.588 ms.
     # Single synchronized replays: 0.355, 0.358, 0.358, 0.360, 0.360 ms.
-    targets = {"untraced": 0.583, "traced": 0.358} if os.getenv("DSV41_GATE_MHC") == "1" else {}
+    # Layer-2 fused step on a Rev B Galaxy: 0.270 ms minimum eager and 0.230 ms minimum traced
+    # over ten synchronized calls. This fixture includes normalization, projection, and Sinkhorn.
+    targets = {}
+    if os.getenv("DSV41_GATE_MHC") == "1":
+        targets = {"untraced": 0.270, "traced": 0.230} if fused else {"untraced": 0.583, "traced": 0.358}
     results = {mode: (times, min(times), targets.get(mode), MARGIN[mode]) for mode, times in samples.items()}
     with capsys.disabled():
         print(
@@ -87,4 +171,53 @@ def test_mhc_performance(device, handoff, request, capsys):
             f"eager {floor_ms/min(eager):.2%}, traced {floor_ms/min(replay):.2%}, "
             f"gap {min(eager)-min(replay):.3f} ms"
         )
-        gate("mHC 160", results)
+        gate(f"mHC {path} 160", results)
+
+
+def post_norm_resource_floors(tokens, width, grid):
+    # Each worker processes a 32x256 block. Full row tiles read the FP32 projection weights
+    # independently. Count on-device DRAM traffic (including all padded coefficient and logit tiles).
+    rows, blocks = tokens // 32, (width + 255) // 256
+    workers = min(rows * blocks, grid.x * grid.y)
+    traffic = 2 * tokens * 4 * width * 4 + 2 * tokens * width * 2
+    weight_reads = rows * 4 * width * 32 * 4
+    traffic += weight_reads + rows * (width * 2 + blocks * 3 * 4096 + 4096)
+    # Optimistic 1.35-GHz Blackhole floors. Matrix projection pads its 24 outputs to 32,
+    # HiFi4 issues 1,024 FLOPs/core/cycle. A 32-lane SFPU needs at least 5 terms per
+    # updated stream and 4 for collapse. Omit loads/stores, RMS, peer reduction and stalls.
+    return {
+        "DRAM": traffic / 512,
+        "matrix": (2 * tokens * 4 * width * 32) / (workers * 1024 * 1.35),
+        "SFPU": tokens * width * (4 * 5 + 4) / (workers * 32 * 1.35),
+    }
+
+
+@pytest.mark.requires_host_iommu
+@skip_with_watcher("Watcher changes device timing")
+@skip_with_llk_assert("LLK asserts change device timing")
+def test_mhc_post_norm_performance(device, fused_native):
+    require_realtime_profiler("Flash post-normalization")
+    tokens, width = 160, 5120
+    native, _, _ = fused_native
+
+    def run():
+        for _ in range(11):
+            native()
+
+    _, records = profile_realtime_program(device, run, collect_all=True)
+    samples = [
+        r["duration_ns"]
+        for r in sorted(records, key=lambda r: r["runtime_id"])
+        if any("compute/mhc_post_norm.cpp" in src for src in r["kernel_sources"])
+    ]
+    assert len(samples) == 11, samples
+    measured = median(samples[1:])
+    bounds = post_norm_resource_floors(tokens, width, device.compute_with_storage_grid_size())
+    limit = max(bounds, key=bounds.get)
+    print(
+        f"post_norm {measured:.0f} ns, samples {samples[1:]}, model floors ns {bounds}, "
+        f"full-overlap limit {limit}, utilization { {k: round(v/measured, 3) for k,v in bounds.items()} }"
+    )
+    # BH Galaxy Rev B at 1.35 GHz, median of ten launches after warmup.
+    target_ns = 152_080
+    assert 0.90 * target_ns <= measured <= 1.10 * target_ns, (measured, target_ns)

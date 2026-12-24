@@ -118,7 +118,7 @@ def test_shared_flash_experts(mesh_device):
     span = ttnn.to_device(bounds(5120), mesh)
 
     def run():
-        return op.normalized(x, span)
+        return op(x, span)
 
     ttnn.synchronize_device(mesh)
     started = perf_counter()
