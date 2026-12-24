@@ -17,15 +17,18 @@
 #include "../persistent.h"
 
 // Banked expert path (FE_BANKED), reader. The persistent op's experts (1, 2, 4 or 8 token rows, in (rows x 32) tiles;
-// several rows run the union of their picks, whose size the route merge sends: fe_banked_hits) on 12 bank cores, one
-// per DRAM bank (each streams only its own bank: the one-reader-a-bank pattern is what reaches the DRAM's full rate),
-// plus helper cores that reduce the bank cores' gate/up K-partials (see banked_compute.cpp, banked_writer.cpp).
+// several rows run the union of their picks, whose size the route merge sends: fe_banked_hits) on kFeBankSplit bank
+// cores per DRAM bank, 12 banks (each core streams only its own bank, which is what reaches the DRAM's full rate), plus
+// helper cores that reduce the bank cores' gate/up K-partials (see banked_compute.cpp, banked_writer.cpp).
 //
 // The host stores every expert so that bank b holds, contiguously, the expert's share bank core b multiplies:
 //   gate/up: the [16 k-tiles x 8 cols] block of K rows [16b, 16b + 16) (cols g0 u0 g1 u1 g2 u2 g3 u3), as the
 //            gate/up tensor's K-shards b and b + 12 (64 tiles each, row-major blocks [k][n] in order);
 //   down:    the [4 k x 16 n] block of D columns [16b, 16b + 16), as the down tensor's shards b + 12j (j < 8, 8 tiles
 //            each).
+// With two cores a bank (kFeBankSplit), core h's half of the columns comes first or second: the gate/up's
+// [16 x 4] in shard b + 12h, the down's [4 x 8] in shards b + 12j, 4h <= j < 4h + 4. Every chunk is one exponents-first
+// run (persistent_moe.py bank_chunks).
 // The shared expert is laid out the same way, in its own dtype. The bank core streams, in the compute's order:
 // the shared gate/up (before the ids are in), the routed gate/up of every hit, the shared down, the routed downs --
 // in chunks, kDepth in flight (one transaction id each), pushed in order into the chunk's CB.
@@ -37,8 +40,8 @@
 // 5 hit down address offset, 6 cb_w (routed weights), 7 cb_ws (shared weights), 8 routed tile bytes, 9 shared tile
 // bytes, 10 num_routed (the most hits), 11 cb_hin, 12 cb_hw, 13 weight offset (in cb_bcast), 14 batch (token rows),
 // 15 sem_weights, 16 num_banks; then TensorAccessorArgs: routed gate/up, routed down, shared gate/up, shared down.
-// Runtime args: role (0 idle, 1 bank, 2 helper), then bank: b; helper: 4 set + i (its expert slots: persistent.h
-// kFeHelperSets).
+// Runtime args: role (0 idle, 1 bank, 2 helper), then bank: b + num_banks * h; helper: 4 set + i (its expert slots:
+// persistent.h kFeHelperSets).
 
 namespace {
 constexpr uint32_t sem_ids_id = get_compile_time_arg_val(0);
@@ -69,11 +72,12 @@ constexpr uint32_t num_layers = get_compile_time_arg_val(lt_args.next_compile_ti
 constexpr uint32_t kPfTrid = 4;
 #endif
 
-// Chunks: routed 32 tiles (gate/up: 4 k-rows of 8; down: 2 k-rows of 16), shared 16 (2 of 8; 1 of 16).
+// Chunks: routed 32 tiles (gate/up: 4 k-rows of 8; down: 2 k-rows of 16), shared 16 (2 of 8; 1 of 16); with two cores a
+// bank, twice the k-rows of half the columns.
 constexpr uint32_t kRoutedChunk = 32;
 constexpr uint32_t kSharedChunk = 16;
-constexpr uint32_t kGuTiles = 128;  // a bank's gate/up block
-constexpr uint32_t kDnTiles = 64;   // a bank's down block
+constexpr uint32_t kGuTiles = 128 / kFeBankSplit;  // a bank core's share of its bank's gate/up block
+constexpr uint32_t kDnTiles = 64 / kFeBankSplit;   // and of its down block
 constexpr uint32_t kGuShardTiles = 64;
 constexpr uint32_t kDnShardTiles = 8;
 constexpr uint32_t kDepth = 3;
@@ -105,6 +109,18 @@ void kernel_main() {
     uint32_t pf_gu = 0;
     uint32_t pf_dn = 0;
 #endif
+#if defined(FE_DEBUG_NO_WEIGHT_READS)
+    // Profiling aid (TT_FUSED_EXPERTS_DEBUG_NO_WEIGHT_READS=1): the routed experts' chunks are pushed without reading
+    // them. Their CB is zeroed here once, so the output is the shared expert's alone.
+    if (role == 1u) {
+        const auto& cbi = get_local_cb_interface(cb_w);
+        volatile tt_l1_ptr uint32_t* words =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbi.fifo_limit - cbi.fifo_size);
+        for (uint32_t i = 0; i < cbi.fifo_size / 4u; ++i) {
+            words[i] = 0;
+        }
+    }
+#endif
     // A helper's landed partials so far, per wave (cumulative: a wave runs only in the iterations with enough hits).
     uint32_t wave_target[kFeMaxHelperWaves] = {};
 
@@ -114,7 +130,9 @@ void kernel_main() {
         cb_push_back(cb_input, k_tiles);
 
         if (role == 1u) {
-            const uint32_t b = arg1;
+            const uint32_t b = arg1 % num_banks;
+            const uint32_t gu_first = arg1 / num_banks * kGuTiles;                  // its slice's first tile
+            const uint32_t dn_first = arg1 / num_banks * kDnTiles / kDnShardTiles;  // and down shard
             CircularBuffer cbb(cb_bcast);
             volatile tt_l1_ptr uint32_t* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbb.get_write_ptr());
             uint32_t shared_gu = fe_header(kFeHdrSharedGateUp);
@@ -138,7 +156,7 @@ void kernel_main() {
             auto issue = [&](uint32_t n, uint32_t dst, uint32_t trid) {
                 noc_async_read_set_trid(trid, noc.get_noc_id());
                 if (n < kSharedGuChunks) {
-                    const uint32_t t0 = n * kSharedChunk;
+                    const uint32_t t0 = gu_first + n * kSharedChunk;
                     const auto w = TensorAccessor(sgu_args, shared_gu);
                     ShardView v(w);
                     noc.async_read(
@@ -160,8 +178,11 @@ void kernel_main() {
                         invalidate_l1_cache();
                         have_ids = true;
                     }
+#if defined(FE_DEBUG_NO_WEIGHT_READS)
+                    return;
+#endif
                     const uint32_t h = n / kRoutedGuChunks;
-                    const uint32_t t0 = (n % kRoutedGuChunks) * kRoutedChunk;
+                    const uint32_t t0 = gu_first + (n % kRoutedGuChunks) * kRoutedChunk;
                     const auto w = TensorAccessor(gu_args, ids[kHitGateUpAddrs + h]);
                     ShardView v(w);
                     noc.async_read(
@@ -179,7 +200,7 @@ void kernel_main() {
                     const auto w = TensorAccessor(sdn_args, shared_dn);
                     ShardView v(w);
                     for (uint32_t s = 0; s < kSharedChunk / kDnShardTiles; ++s) {
-                        const uint32_t j = (n * kSharedChunk) / kDnShardTiles + s;
+                        const uint32_t j = dn_first + (n * kSharedChunk) / kDnShardTiles + s;
                         noc.async_read(
                             v,
                             CoreLocalMem<uint32_t>(dst + s * kDnShardTiles * ws_tile_bytes),
@@ -189,12 +210,15 @@ void kernel_main() {
                     }
                     return;
                 }
+#if defined(FE_DEBUG_NO_WEIGHT_READS)
+                return;
+#endif
                 n -= kSharedDnChunks;
                 const uint32_t h = n / kRoutedDnChunks;
                 const auto w = TensorAccessor(dn_args, ids[kHitDownAddrs + h]);
                 ShardView v(w);
                 for (uint32_t s = 0; s < kRoutedChunk / kDnShardTiles; ++s) {
-                    const uint32_t j = ((n % kRoutedDnChunks) * kRoutedChunk) / kDnShardTiles + s;
+                    const uint32_t j = dn_first + ((n % kRoutedDnChunks) * kRoutedChunk) / kDnShardTiles + s;
                     noc.async_read(
                         v,
                         CoreLocalMem<uint32_t>(dst + s * kDnShardTiles * w_tile_bytes),

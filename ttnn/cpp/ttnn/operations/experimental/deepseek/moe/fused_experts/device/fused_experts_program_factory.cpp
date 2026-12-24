@@ -473,17 +473,29 @@ ProgramDescriptor build_program_descriptor(
     const uint32_t row_links = all_reduce != nullptr ? all_reduce->num_links : 1u;
     const uint32_t narrow_router_parts = grid.x > row_links + 4u ? std::min<uint32_t>(4u, grid.x - 3u - row_links) : 1u;
     // Banked path: the grid's roles. Bank b's reader sits next to the bank's NoC endpoint (measured; banks 0 and 5
-    // sit on the router row, so one row up); the 9 x 4 helpers take the next cores in row order, and
-    // the sharded router's partial cores kBankedRouterParts of the rest (K slices of 16 tiles, where the router
-    // row's 3 parts take 64), so the router row keeps just the reducer and the route merge.
+    // sit on the router row, so one row up), its second core beside it; the 8 (9 with one core a bank) x 4 helpers take
+    // the next cores in row order, and the sharded router's partial cores kBankedRouterParts of the rest (K slices of
+    // 16 tiles, where the router row's 3 parts take 64), so the router row keeps just the reducer and the route merge.
     constexpr uint32_t kBankedBanks = 12;
-    constexpr uint32_t kBankedHelperSets = 9;  // persistent.h kFeHelperSets
+    // TT_FUSED_EXPERTS_BANK_SPLIT: the cores a bank has, each computing a slice of its columns (default 2; the host's
+    // weight layout follows it: persistent_moe.py bank_split). The column router's cores leave room for one.
+    const char* bank_split_env = std::getenv("TT_FUSED_EXPERTS_BANK_SPLIT");
+    const char* bank_col_router_env = std::getenv("TT_FUSED_EXPERTS_COL_ROUTER");
+    const uint32_t bank_split =
+        bank_split_env != nullptr
+            ? static_cast<uint32_t>(std::atoi(bank_split_env))
+            : (bank_col_router_env != nullptr && std::string_view{bank_col_router_env} == "1" ? 1u : 2u);
+    TT_FATAL(
+        bank_split == 1u || bank_split == 2u,
+        "TT_FUSED_EXPERTS_BANK_SPLIT is the cores a DRAM bank has, 1 or 2, got {}",
+        bank_split);
+    const uint32_t kBankedHelperSets = bank_split == 2u ? 8u : 9u;  // persistent.h kFeHelperSets
     const uint32_t banked_waves = tt::div_up(num_routed + 1u, kBankedHelperSets);
     // TT_FE_ROUTER_PARTS: the banked router's partial count (default 6; K slices of 192 / n tiles).
     const uint32_t kBankedRouterParts = std::getenv("TT_FE_ROUTER_PARTS") != nullptr
                                             ? static_cast<uint32_t>(std::atoi(std::getenv("TT_FE_ROUTER_PARTS")))
                                             : 6u;
-    const std::array<CoreCoord, kBankedBanks> bank_cores = {
+    std::vector<CoreCoord> bank_cores = {
         CoreCoord{3, 7},
         CoreCoord{0, 0},
         CoreCoord{0, 4},
@@ -496,6 +508,23 @@ ProgramDescriptor build_program_descriptor(
         CoreCoord{4, 2},
         CoreCoord{4, 4},
         CoreCoord{4, 5}};
+    if (bank_split == 2u) {
+        // Bank b's second core, entry 12 + b: beside the first, on the way of its bank's NoC 0 traffic.
+        bank_cores.insert(
+            bank_cores.end(),
+            {CoreCoord{2, 7},
+             CoreCoord{1, 0},
+             CoreCoord{1, 4},
+             CoreCoord{1, 5},
+             CoreCoord{5, 0},
+             CoreCoord{6, 7},
+             CoreCoord{5, 1},
+             CoreCoord{5, 7},
+             CoreCoord{5, 6},
+             CoreCoord{5, 2},
+             CoreCoord{5, 4},
+             CoreCoord{5, 5}});
+    }
     std::vector<CoreCoord> helper_cores;
     std::vector<CoreCoord> banked_router_cores;
     std::vector<CoreCoord> banked_spare_cores;  // grid cores left idle by the banked roles
@@ -1609,9 +1638,10 @@ ProgramDescriptor build_program_descriptor(
             shared_gate_up_tile_bytes == shared_down_tile_bytes,
             "fused_experts banked: shared gate/up and down must share a dtype");
         desc.cbs.push_back(CBDescriptor{
-            // The whole shared expert's bank share (8 gate/up and 4 down chunks of 16): the reader prefetches the next
+            // The whole shared expert's share of a bank core (8 gate/up and 4 down chunks of 16 a bank): the reader
+            // prefetches the next
             // layer's into it (FE_B_PREFETCH).
-            .total_size = 12u * 16u * shared_gate_up_tile_bytes,
+            .total_size = 12u / bank_split * 16u * shared_gate_up_tile_bytes,
             .core_ranges = all_cores,
             .format_descriptors = {{CBFormatDescriptor{
                 .buffer_index = cb_bws,
@@ -2631,7 +2661,7 @@ ProgramDescriptor build_program_descriptor(
     } else {
         // ---- Banked path: reader (RISCV_0, NoC 0), compute and writer (RISCV_1, NoC 1) on every grid core. ----
         TT_FATAL(
-            persistent != nullptr && fuse_ar && banked_waves <= 8u && k_tiles == kBankedBanks * 16u && i_tiles == 4u &&
+            persistent != nullptr && fuse_ar && banked_waves <= 9u && k_tiles == kBankedBanks * 16u && i_tiles == 4u &&
                 num_routed == 8u * batch && group_experts > 1u && input_tile_h == batch &&
                 kBankedBanks % all_reduce->num_links == 0u &&
                 static_cast<uint32_t>(device->num_dram_channels()) == kBankedBanks,
@@ -2815,6 +2845,10 @@ ProgramDescriptor build_program_descriptor(
                 b_writer.emplace_runtime_args(core, wr_args);
             }
         }
+        for (KernelDescriptor* kernel : {&b_reader, &b_compute, &b_writer}) {
+            kernel->defines.emplace_back("FE_BANK_SPLIT", std::to_string(bank_split) + "u");
+            kernel->defines.emplace_back("FE_HELPER_SETS", std::to_string(kBankedHelperSets) + "u");
+        }
         desc.kernels.push_back(std::move(b_reader));
         desc.kernels.push_back(std::move(b_compute));
         desc.kernels.push_back(std::move(b_writer));
@@ -2876,7 +2910,7 @@ ProgramDescriptor build_program_descriptor(
         part_reader.config =
             DataMovementConfigDescriptor{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0};
         if (banked) {
-            part_reader.defines.emplace_back("FE_RP_NOTIFY", std::to_string(kBankedBanks) + "u");
+            part_reader.defines.emplace_back("FE_RP_NOTIFY", std::to_string(bank_cores.size()) + "u");
             part_reader.defines.emplace_back("FE_RP_NOTIFY_SEM", std::to_string(sem_reduce_id));
             if (rp_prefetch) {
                 part_reader.defines.emplace_back("FE_RP_PREFETCH", "1");
@@ -3323,7 +3357,8 @@ ProgramDescriptor build_program_descriptor(
                 std::min<uint32_t>(ar_cores_per_link, static_cast<uint32_t>(ar_out_cores.size()) - first);
             // Several experts per group: each output core's H-slices arrive one by one, from their folders.
             std::vector<uint32_t> sender_args = {
-                banked ? kBankedBanks / all_reduce->num_links : (group_experts > 1u ? count * shards_per_core : count)};
+                banked ? static_cast<uint32_t>(bank_cores.size()) / all_reduce->num_links
+                       : (group_experts > 1u ? count * shards_per_core : count)};
             std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
             if (persistent != nullptr) {
                 const auto& params = *operation_attributes.persistent;

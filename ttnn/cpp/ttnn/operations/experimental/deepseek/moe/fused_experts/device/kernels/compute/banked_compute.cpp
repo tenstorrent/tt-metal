@@ -25,13 +25,18 @@
 // partials, act = silu(min(g, L)) * clamp(u, -L, L)
 // * w, into cb_hout.
 //
+// A weight chunk is one exponents-first run (all its tiles' exponents, then all their mantissas: persistent_moe.py), so
+// the unpacker steps through its tiles by itself.
+//
+// With several cores a bank (kFeBankSplit), core h of bank b computes slice h of those 8 gate/up and 16 output columns.
+//
 // The Wormhole custom_mm accumulates in an fp32 DEST (full sync); the Dense layout keeps 16 tiles of up to 8 rows
 // in it.
 //
 // Compile-time args: 0 cb_input, 1 cb_w, 2 cb_ws, 3 cb_part, 4 cb_act, 5 cb_out (bank) / cb_hout (helper),
 // 6 cb_hin, 7 cb_hw, 8 k_tiles, 9 num_routed (the most hits), 10 limit_bits, 11 shared_limit_bits, 12 num_banks,
 // 13 batch (token rows).
-// Runtime args: role (0 idle, 1 bank, 2 helper), bank b (role 1) / 4 set + i (role 2).
+// Runtime args: role (0 idle, 1 bank, 2 helper), b + num_banks * h (role 1) / 4 set + i (role 2).
 
 #ifndef FE_B_DEBUG
 #define FE_B_DEBUG 0
@@ -55,8 +60,9 @@ constexpr uint32_t batch = get_compile_time_arg_val(13);
 
 constexpr uint32_t kRoutedChunk = 32;
 constexpr uint32_t kSharedChunk = 16;
-constexpr uint32_t kGuCols = 8;
-constexpr uint32_t kOutCols = 16;
+// A bank core's share of its bank's 8 gate/up and 16 output columns.
+constexpr uint32_t kGuCols = 8 / kFeBankSplit;
+constexpr uint32_t kOutCols = 16 / kFeBankSplit;
 constexpr uint32_t kBankK = 16;
 constexpr uint32_t kITiles = 4;
 constexpr uint32_t kNegInfBits = 0xFF800000u;
@@ -77,7 +83,7 @@ void kernel_main() {
         fe_rewind_cbs();
         cb_wait_front(cb_input, k_tiles);
         if (role == 1u) {
-            const uint32_t k0 = kBankK * arg1;
+            const uint32_t k0 = kBankK * (arg1 % num_banks);
             // ---- gate/up K-partials, one expert at a time ----
             uint32_t hits = num_routed;
             for (uint32_t e = 0; e <= hits; ++e) {
@@ -91,11 +97,12 @@ void kernel_main() {
                 reconfig_full_operand(wcb, cb_input);
                 pack_reconfig_data_format(cb_part);
                 custom_mm_block_init_short<false, kLayout>(cb_input, wcb, cb_part, kGuCols);
+                custom_mm_block_exps_first_begin(chunk);
                 cb_reserve_back(cb_part, kGuCols);
                 tile_regs_acquire();
                 for (uint32_t c = 0; c < kBankK / chunk_k; ++c) {
                     cb_wait_front(wcb, chunk);
-                    custom_mm_block<kLayout>(cb_input, wcb, k0 + c * chunk_k, 0, 0, chunk_k, kGuCols);
+                    custom_mm_block_exps_first<kLayout>(cb_input, wcb, k0 + c * chunk_k, 0, chunk_k, kGuCols);
                     cb_pop_front(wcb, chunk);
                 }
                 tile_regs_commit();
@@ -150,10 +157,11 @@ void kernel_main() {
                     reconfig_full_operand(wcb, cb_act);
                     pack_reconfig_data_format(cb_out);
                     custom_mm_block_init_short<false, kLayout>(cb_act, wcb, cb_out, kOutCols);
+                    custom_mm_block_exps_first_begin(chunk);
                 }
                 for (uint32_t c = 0; c < kITiles / chunk_k; ++c) {
                     cb_wait_front(wcb, chunk);
-                    custom_mm_block<kLayout>(cb_act, wcb, kITiles * e + c * chunk_k, 0, 0, chunk_k, kOutCols);
+                    custom_mm_block_exps_first<kLayout>(cb_act, wcb, kITiles * e + c * chunk_k, 0, chunk_k, kOutCols);
                     cb_pop_front(wcb, chunk);
                 }
             }
@@ -163,6 +171,7 @@ void kernel_main() {
                 pack_tile<true>(n, cb_out, n);
             }
             tile_regs_release();
+            custom_mm_block_exps_first_end();
             custom_mm_block_uninit<kLayout>(cb_out);
             cb_push_back(cb_out, kOutCols);
             cb_pop_front(cb_act, (hits + 1u) * kITiles);

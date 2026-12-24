@@ -89,3 +89,36 @@ inline void llk_unpack_AB_custom_mm(
     _llk_unpack_AB_custom_mm_<read_transposed>(
         base_address_A, base_address_B, tile_index_A, tile_index_B, tile_size_A, tile_size_B, kt_dim, ct_dim);
 }
+
+/**
+ * @brief Have the next @ref llk_unpack_AB_custom_mm_exps_first calls read weights stored as exponents-first runs of
+ *        run_tiles block-float tiles: all the run's exponents, then all its mantissas. 0 goes back to plain tiles.
+ *
+ * @param run_tiles: Tiles in a stored run, 1 to 64, or 0.
+ * @note Call after @ref llk_unpack_AB_custom_mm_init, and with 0 before any other op unpacks to SrcA.
+ */
+inline void llk_unpack_AB_custom_mm_set_run(const std::uint32_t run_tiles) {
+    _llk_unpack_AB_custom_mm_set_run_(run_tiles);
+}
+
+/**
+ * @brief @ref llk_unpack_AB_custom_mm for a weight block that is the start of one exponents-first run, in [k][n] order.
+ *
+ * @param operand0: CB of the activations, its page exactly the tile's two faces.
+ * @param operand1: CB of the weights; its read pointer is the run's first byte.
+ * @param tile_index_0: First activation tile, relative to operand0's read pointer.
+ * @param kt_dim: Inner dimension in tiles.
+ * @param ct_dim: Output width in tiles; kt_dim * ct_dim is at most the run's length.
+ */
+inline void llk_unpack_AB_custom_mm_exps_first(
+    const std::uint32_t operand0,
+    const std::uint32_t operand1,
+    const std::uint32_t tile_index_0,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim) {
+    SAN_HOOK(unsupported());
+    const auto& cb_a = get_local_cb_interface(get_operand_id(operand1));
+    const auto& cb_b = get_local_cb_interface(get_operand_id(operand0));
+    _llk_unpack_AB_custom_mm_run_exps_first_(
+        cb_a.fifo_rd_ptr - 1, cb_b.fifo_rd_ptr - 1 + tile_index_0 * cb_b.fifo_page_size, kt_dim, ct_dim);
+}

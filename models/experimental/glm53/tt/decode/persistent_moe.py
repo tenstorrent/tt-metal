@@ -138,7 +138,7 @@ def place_gate_up(gu: torch.Tensor, chips: int, banks: list[int]) -> torch.Tenso
 
 
 def banked() -> bool:
-    """The op's banked expert path (``TT_FUSED_EXPERTS_BANKED=1``): 12 bank cores, each multiplying only what its own
+    """The op's banked expert path (``TT_FUSED_EXPERTS_BANKED=1``): bank cores each multiplying only what their own
     DRAM bank holds (see the op's banked_reader.cpp), which needs the weights in :func:`bank_gate_up` /
     :func:`bank_down` order."""
     return os.environ.get("TT_FUSED_EXPERTS_BANKED", "0") == "1"
@@ -155,32 +155,45 @@ def _untiles(t: torch.Tensor) -> torch.Tensor:
 
 
 @functools.lru_cache(maxsize=None)
+def _bank_gate_up_pages(kt: int, nt: int) -> torch.Tensor:
+    """``[banks, tiles]``: the flat tile index, in the uploaded gate/up, of bank b's t-th tile (shards b and b + 12)."""
+    rows = kt // GATE_UP_K_SHARDS
+    t = torch.arange(16 * nt)
+    sh = torch.arange(DRAM_BANKS)[:, None] + DRAM_BANKS * (t // (rows * 2))
+    u = t % (rows * 2)
+    return ((sh // 4) * rows + u // 2) * nt + (sh % 4) * 2 + u % 2
+
+
+@functools.lru_cache(maxsize=None)
+def _bank_down_pages(it: int, dt: int) -> torch.Tensor:
+    """``[banks, tiles]``: the flat tile index, in the uploaded down, of bank b's t-th tile (shards b + 12j)."""
+    t = torch.arange(it * 16)
+    q = torch.arange(DRAM_BANKS)[:, None] + DRAM_BANKS * (t // 8)
+    u = t % 8
+    return (u // 2) * dt + 2 * q + u % 2
+
+
+@functools.lru_cache(maxsize=None)
 def _bank_gate_up_perm(kt: int, nt: int) -> torch.Tensor:
     """``out tile i = in tile perm[i]`` (flat row-major tile indices) for :func:`bank_gate_up`."""
     assert (kt, nt) == (16 * DRAM_BANKS, 8) and GATE_UP_K_SHARDS == 6, "banked gate/up needs [6144, 256], 6 K-shards"
-    rows = kt // GATE_UP_K_SHARDS
-    perm = torch.empty(kt, nt, dtype=torch.long)
+    pages = _bank_gate_up_pages(kt, nt)
+    perm = torch.empty(kt * nt, dtype=torch.long)
     for b in range(DRAM_BANKS):
-        for t in range(16 * nt):
-            k, n = divmod(t, nt)
-            sh = b + DRAM_BANKS * (t // (rows * 2))
-            u = t % (rows * 2)
-            perm[(sh // 4) * rows + u // 2, (sh % 4) * 2 + u % 2] = (16 * b + k) * nt + n
-    return perm.reshape(-1)
+        perm[pages[b]] = 16 * b * nt + torch.arange(16 * nt)
+    return perm
 
 
 @functools.lru_cache(maxsize=None)
 def _bank_down_perm(it: int, dt: int) -> torch.Tensor:
     """``out tile i = in tile perm[i]`` for :func:`bank_down`."""
     assert (it, dt) == (4, 16 * DRAM_BANKS), "banked down needs [128, 6144]"
-    perm = torch.empty(it, dt, dtype=torch.long)
+    pages = _bank_down_pages(it, dt)
+    t = torch.arange(it * 16)
+    perm = torch.empty(it * dt, dtype=torch.long)
     for b in range(DRAM_BANKS):
-        for t in range(it * 16):
-            k, n = divmod(t, 16)
-            q = b + DRAM_BANKS * (t // 8)
-            u = t % 8
-            perm[u // 2, 2 * q + u % 2] = k * dt + 16 * b + n
-    return perm.reshape(-1)
+        perm[pages[b]] = (t // 16) * dt + 16 * b + t % 16
+    return perm
 
 
 def _permute_tiles(m: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
@@ -199,6 +212,47 @@ def bank_down(dn: torch.Tensor) -> torch.Tensor:
     """One chip's ``[s, D]`` down, tiles moved so that bank b's run of the [s, 64]-shard round robin (shards b + 12j,
     8 tiles each, row-major [4 x 2]) is the row-major [4 x 16] tile block of D columns [16b, 16b + 16)."""
     return _permute_tiles(dn, _bank_down_perm(dn.shape[0] // TILE, dn.shape[1] // TILE))
+
+
+# A bank core's weight chunks (banked_reader.cpp: kRoutedChunk, kSharedChunk), and a block-float tile's exponent bytes.
+ROUTED_CHUNK, SHARED_CHUNK = 32, 16
+GATE_UP_BANK_COLS, DOWN_BANK_COLS = 8, 16  # tile columns of a bank's gate/up and down block
+BFP_EXP_BYTES = 64
+
+
+def _host_bytes(t: ttnn.Tensor) -> list[torch.Tensor]:
+    """The storage bytes of a host mesh tensor's shards, in place."""
+    origin = ttnn.MeshCoordinate(0, 0)
+    return [torch.from_dlpack(s.host_buffer().get_shard(origin)) for s in ttnn.get_device_tensors(t)]
+
+
+def bank_split() -> int:
+    """The op's bank cores per DRAM bank (``TT_FUSED_EXPERTS_BANK_SPLIT``), each with a slice of its bank's columns."""
+    col_router = os.environ.get("TT_FUSED_EXPERTS_COL_ROUTER", "0") == "1"
+    return int(os.environ.get("TT_FUSED_EXPERTS_BANK_SPLIT", "1" if col_router else "2"))
+
+
+def bank_chunks(
+    src: ttnn.Tensor, pages: torch.Tensor, cols: int, chunk: int, dst: ttnn.Tensor | None = None
+) -> ttnn.Tensor:
+    """The banked weights as the bank cores read them, from plain tiles in :func:`bank_gate_up` / :func:`bank_down`
+    order (``pages``: ``_bank_*_pages``; ``cols``: a bank block's tile columns, 8 or 16).
+
+    Each bank's row-major block becomes one row-major block a bank core (:func:`bank_split` slices of its columns).
+    Then every ``chunk`` tiles in a row become one exponents-first run, all the tiles' exponents and then all their
+    mantissas, which the banked compute's unpacker steps through by itself (custom_mm_block_exps_first).
+
+    ``src``: a packed block-float host mesh tensor, rewritten in place, or into ``dst`` (a tensor loaded from a file is
+    a read-only mapping). The values no longer read back through ``ttnn.to_torch``."""
+    split = bank_split()
+    slices = torch.arange(pages.shape[1]).view(-1, split, cols // split).permute(1, 0, 2).reshape(-1)
+    source, order = pages[:, slices].reshape(-1), pages.reshape(-1)
+    for s, d in zip(_host_bytes(src), _host_bytes(src if dst is None else dst), strict=True):
+        runs = s.view(order.numel(), -1)[source].view(order.numel() // chunk, chunk, -1)
+        exps, mants = runs[:, :, :BFP_EXP_BYTES], runs[:, :, BFP_EXP_BYTES:]
+        runs = torch.cat([exps.flatten(1), mants.flatten(1)], dim=1)
+        d.view(order.numel(), -1)[order] = runs.view(order.numel(), -1)
+    return src if dst is None else dst
 
 
 def _as_int32(values):
@@ -274,21 +328,34 @@ def build_layer(
             gu = place_gate_up(gu, chips, banks)
         # Banked: the shared expert in the routed layout too (all 12 banks).
         routed_layout = not shared or banked()
-        gu_t = ttnn.from_torch(
+        part_dtype = shared_dtype if shared else dtype
+
+        def to_mesh(m, pages, cols, memory_config):
+            # Banked: packed on the host, then its bytes put in the bank cores' order.
+            t = ttnn.from_torch(
+                m,
+                dtype=part_dtype,
+                layout=ttnn.TILE_LAYOUT,
+                device=None if banked() else moe_mesh,
+                mesh_mapper=shard,
+                memory_config=None if banked() else memory_config,
+            )
+            if not banked():
+                return t
+            return bank_chunks(t, pages, cols, SHARED_CHUNK if shared else ROUTED_CHUNK).to(moe_mesh, memory_config)
+
+        kt, st = d // TILE, s // TILE
+        gu_t = to_mesh(
             gu,
-            dtype=shared_dtype if shared else dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=moe_mesh,
-            mesh_mapper=shard,
-            memory_config=_nd_dram(d // GATE_UP_K_SHARDS if routed_layout else d, 2 * s, 2 * TILE),
+            _bank_gate_up_pages(kt, 2 * st) if banked() else None,
+            GATE_UP_BANK_COLS,
+            _nd_dram(d // GATE_UP_K_SHARDS if routed_layout else d, 2 * s, 2 * TILE),
         )
-        dn_t = ttnn.from_torch(
+        dn_t = to_mesh(
             dnp,
-            dtype=shared_dtype if shared else dtype,
-            layout=ttnn.TILE_LAYOUT,
-            device=moe_mesh,
-            mesh_mapper=shard,
-            memory_config=_nd_dram(s if routed_layout else TILE, d, 2 * TILE),
+            _bank_down_pages(st, kt) if banked() else None,
+            DOWN_BANK_COLS,
+            _nd_dram(s if routed_layout else TILE, d, 2 * TILE),
         )
         return gu_t, dn_t, s
 
@@ -353,10 +420,19 @@ def load_routed(moe_mesh, cache_dir, layer: int, num_experts: int, hidden: int, 
     assert banked(), "the server cache holds the banked layout (TT_FUSED_EXPERTS_BANKED=1)"
     gu_mc, dn_mc = routed_memory_configs(hidden, inter // TP_SIZE)
     shape = tuple(moe_mesh.shape)
+    kt, st = hidden // TILE, inter // TP_SIZE // TILE
+    gu_pages, dn_pages = _bank_gate_up_pages(kt, 2 * st), _bank_down_pages(st, kt)
+
+    def load(path, pages, cols, memory_config):
+        # The files hold plain tiles (tt/pmoe_cache.py).
+        t = ttnn.load_tensor(path)
+        host = ttnn.allocate_tensor_on_host(t.spec, moe_mesh)
+        return bank_chunks(t, pages, cols, ROUTED_CHUNK, dst=host).to(moe_mesh, memory_config)
+
     out = []
     for e in range(num_experts):
         gu_p, dn_p = pmoe_cache.pmoe_paths(cache_dir, f"L{layer}", e, shape)
-        out.append((ttnn.load_tensor(gu_p).to(moe_mesh, gu_mc), ttnn.load_tensor(dn_p).to(moe_mesh, dn_mc)))
+        out.append((load(gu_p, gu_pages, GATE_UP_BANK_COLS, gu_mc), load(dn_p, dn_pages, DOWN_BANK_COLS, dn_mc)))
     return out
 
 
