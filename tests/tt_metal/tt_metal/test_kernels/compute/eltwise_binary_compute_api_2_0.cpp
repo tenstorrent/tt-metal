@@ -30,6 +30,8 @@ namespace ex = ckernel::experimental;
 constexpr std::uint32_t TPS = get_arg(args::tiles_per_section);
 constexpr std::uint32_t OP = get_arg(args::op);
 constexpr bool TILE = get_arg(args::tile) != 0;
+// The unary broadcasts do not read in1, so they do not wait on or pop it: a wait needs an unpack before its pop.
+constexpr bool UNARY = OP == 6 || OP == 7;
 static_assert(OP < 3 || TPS == 1, "broadcast and Dest-reuse ops run one tile per section");
 constexpr EltwiseBinaryType BIN =
     OP == 0 ? EltwiseBinaryType::ELWADD : (OP == 1 || OP == 3 ? EltwiseBinaryType::ELWSUB : EltwiseBinaryType::ELWMUL);
@@ -38,7 +40,7 @@ constexpr BroadcastType BCAST =
 
 template <typename A, typename B>
 void binary_init(A a, [[maybe_unused]] B b) {
-    if constexpr (OP == 6 || OP == 7) {
+    if constexpr (UNARY) {
         ex::unary_bcast_init<BCAST>(a);
     } else if constexpr (OP == 9) {
         // Dest reuse: inited per tile, after the copy that seeds Dest.
@@ -68,7 +70,7 @@ void binary_init(A a, [[maybe_unused]] B b) {
 // One Dest section: TPS tiles of A op B into Dest[0 .. TPS).
 template <typename A, typename B>
 void binary_op(A a, [[maybe_unused]] B b) {
-    if constexpr (OP == 6 || OP == 7) {
+    if constexpr (UNARY) {
         ex::unary_bcast_tile<BCAST>(a, 0);
     } else if constexpr (OP == 9) {
 #ifndef ARCH_QUASAR
@@ -109,7 +111,9 @@ void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
     ex::pack_init(out.template back<Out>());
     for (std::uint32_t done = 0; done < NumTiles; done += TPS) {
         a.wait_front(TPS);
-        b.wait_front(TPS);
+        if constexpr (!UNARY) {
+            b.wait_front(TPS);
+        }
         out.reserve_back(TPS);
         ckernel::tile_regs_acquire();
         binary_op(a.template front<A>(), b.template front<B>());
@@ -125,7 +129,9 @@ void binary_sections(Dfb& a, Dfb& b, Dfb& out) {
         ckernel::tile_regs_release();
         out.push_back(TPS);
         a.pop_front(TPS);
-        b.pop_front(TPS);
+        if constexpr (!UNARY) {
+            b.pop_front(TPS);
+        }
     }
 }
 
