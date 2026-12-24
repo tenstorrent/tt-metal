@@ -26,7 +26,7 @@ case "$1" in
         files=()
         for file in "$tests/flash41"/test_flash41_*.py; do
             case "${file##*/}" in
-                test_flash41_sc1.py|test_flash41_schedule.py|test_flash41_metrics.py|test_flash41_scenarios.py) ;;
+                test_flash41_engram_cache.py|test_flash41_sc1.py|test_flash41_schedule.py|test_flash41_metrics.py|test_flash41_scenarios.py) ;;
                 test_flash41_roles.py) files+=("$file::test_checkpoint_schedule") ;;
                 test_flash41_runtime.py) files+=("$file::test_native_cache_comparison") ;;
                 *) files+=("$file") ;;

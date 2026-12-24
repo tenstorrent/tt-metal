@@ -648,7 +648,7 @@
     if grep -qE "[0-9]+ skipped" /tmp/ml4_host_contracts.out; then echo "ML4 host contracts: a test skipped" >&2; exit_code=1; fi
     # Flash and shared indexed checkpoint contracts. Blaze components owns the checkpoint schedule and golden cache comparison.
     ( set -o pipefail
-      HF_HUB_OFFLINE=1 TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_indexed_checkpoint.py $T/flash41/test_flash41_schedule.py $T/flash41/test_flash41_metrics.py $T/flash41/test_flash41_scenarios.py $T/flash41/test_flash41_roles.py $T/flash41/test_flash41_runtime.py --deselect $T/flash41/test_flash41_roles.py::test_checkpoint_schedule --deselect $T/flash41/test_flash41_runtime.py::test_native_cache_comparison -vvv --tb=short -rs | tee /tmp/flash41_host_contracts.out
+      HF_HUB_OFFLINE=1 TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest $T/test_indexed_checkpoint.py $T/flash41/test_flash41_engram_cache.py $T/flash41/test_flash41_schedule.py $T/flash41/test_flash41_metrics.py $T/flash41/test_flash41_scenarios.py $T/flash41/test_flash41_roles.py $T/flash41/test_flash41_runtime.py --deselect $T/flash41/test_flash41_roles.py::test_checkpoint_schedule --deselect $T/flash41/test_flash41_runtime.py::test_native_cache_comparison -vvv --tb=short -rs | tee /tmp/flash41_host_contracts.out
     ) || exit_code=$?
     if grep -qE "[0-9]+ skipped" /tmp/flash41_host_contracts.out; then echo "Flash host contracts: a test skipped" >&2; exit_code=1; fi
     # The Galaxy leg covers 4x4.
