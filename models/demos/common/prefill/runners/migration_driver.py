@@ -819,6 +819,8 @@ def main() -> None:
     if args.migrations is not None:
         os.environ["PREFILL_MIGRATION_PAIRS"] = args.migrations
     producer._load_env_config()
+    if args.verify_migration in ("both", "dst-golden"):
+        producer._require_golden_support()
 
     if int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1")) > 1:
         logger.info(

@@ -13,8 +13,10 @@
 * Media (``supports_media``, traced ``supports_traced_media``): the first rank splices image rows from the media
   embedding store over the token embeddings (``TtGlm54Transformer.forward``). The rows are GLM-5.4's vision tower's
   (``glm53_flash/multimodal/media.py``).
-* Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
-  is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
+* The single-rank shared-window trunk can export MLA, index and window caches in pass order.
+  Keep the runtime with its cache. Rebuilding it loses window history unless a snapshot
+  is restored. A rewind past overwritten rows also requires a snapshot at the new start.
+  Packed forwards and multi-stage KV migration remain unsupported.
 """
 
 from __future__ import annotations
@@ -130,6 +132,25 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 
         return pass_schedule(self.config_builder())
+
+    def cache_kind(self, config_id: int) -> str:
+        return "window" if config_id == 2 else super().cache_kind(config_id)
+
+    def cache_layer_rows(self, config_id: int, num_layers: int) -> dict[int, int]:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+
+        if config_id not in (0, 1, 2):
+            return {}
+        layers = migration_layers(self.load_hf_config())
+        if num_layers != len(layers.mla) + len(layers.window):
+            raise ValueError("GLM-5.4 migration requires the entire trunk")
+        return {p: p for p in (layers.mla, layers.index, layers.window)[config_id]}
+
+    def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
+
+        config = self.load_hf_config()
+        return 0, config.loop_window_size if pass_schedule(config).passes[layer_idx][1] == 2 else real_len
 
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""
