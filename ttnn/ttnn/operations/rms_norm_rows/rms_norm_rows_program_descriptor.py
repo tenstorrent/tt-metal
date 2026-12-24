@@ -31,10 +31,17 @@ CB_OUT = 7  # output tiles streamed to the writer
 
 SEM_GATHER = 0  # counts peer partials landed in CB_GATHER
 SEM_GAMMA = 1  # counts column peers whose gamma rows landed in CB_GAMMA (writer_shared mode)
+SEM_OUT_READY = 2  # output rows the writer has published to the reader (split output stream)
+SEM_OUT_DONE = 3  # output rows whose reader half is flushed
 
 # ---- knobs (single source of truth) ----
 OUT_DEPTH_ROWS = 2  # cb_out depth in block rows: writer drains row i while compute packs row i+1
 L1_BUDGET_BYTES = 1_100_000  # per-core CB budget for the one-resident-block regime
+# Split output stream: each core's writer (BRISC/NoC1) stores the first wr_tiles of every output row, its reader
+# (NCRISC/NoC0, idle after the combine) the rest. NoC1's write paths to DRAM load up toward high logical x/y and
+# NoC0's the mirror way, so the writer's share falls with x and y. Least-squares fit of a measured per-core table on
+# Blackhole 12x10 (perf 1, perf_experiments/split_output_writes): frac = clamp(a + bx * x + by * y, 0, 1).
+WRITE_SPLIT_COEFFS = (1.045, -0.0446, -0.0116)
 BANK_STAGGER = 1  # rotate each core's start column within a row so cores don't hit the same DRAM bank
 # NoC per data-movement kernel (reader on NCRISC, writer on BRISC).
 READER_NOC = ttnn.NOC.NOC_0
@@ -147,8 +154,10 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
 
     reader_ct = [CB_X, CB_GATHER, CB_AUX_ZERO, n, tensor_col_tiles, SEM_GATHER]
     reader_ct += [CB_GAMMA, face_bytes, face_row_bytes, _GAMMA_READER_MODE[GAMMA_FETCH_RISC]]
+    reader_ct += [CB_OUT, SEM_OUT_READY, SEM_OUT_DONE, OUT_DEPTH_ROWS]
     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
     reader_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
+    reader_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
 
     # gamma producer is GAMMA_FETCH_RISC; the other kernel compiles the fetch out.
     writer_ct = [
@@ -162,7 +171,7 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         face_bytes,
         face_row_bytes,
     ]
-    writer_ct += [_GAMMA_WRITER_MODE[GAMMA_FETCH_RISC], SEM_GAMMA]
+    writer_ct += [_GAMMA_WRITER_MODE[GAMMA_FETCH_RISC], SEM_GAMMA, SEM_OUT_READY, SEM_OUT_DONE]
     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     writer_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
 
@@ -189,6 +198,9 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
         rows = min(br, tensor_row_tiles - row_start)
         cols = min(bc, tensor_col_tiles - col_start)
         stagger = (i % cols) if BANK_STAGGER else 0
+        a, bx, by = WRITE_SPLIT_COEFFS
+        frac = min(1.0, max(0.0, a + bx * core.x + by * core.y))
+        wr_tiles = int(round(frac * cols))  # output tiles per row the writer stores; the reader stores the rest
         reader_rt[core.x][core.y] = [
             input_tensor.buffer_address(),
             row_start,
@@ -197,6 +209,8 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
             cols,
             stagger,
             gamma.buffer_address(),
+            output_tensor.buffer_address(),
+            wr_tiles,
         ]
         peers = []
         for p in range(n):
@@ -221,6 +235,7 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
             ]
             + peers
             + col_peers
+            + [wr_tiles]
         )
         compute_rt[core.x][core.y] = [rows, cols]
 
@@ -248,5 +263,7 @@ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compu
     semaphores = [
         ttnn.SemaphoreDescriptor(id=SEM_GATHER, core_ranges=core_ranges, initial_value=0),
         ttnn.SemaphoreDescriptor(id=SEM_GAMMA, core_ranges=core_ranges, initial_value=0),
+        ttnn.SemaphoreDescriptor(id=SEM_OUT_READY, core_ranges=core_ranges, initial_value=0),
+        ttnn.SemaphoreDescriptor(id=SEM_OUT_DONE, core_ranges=core_ranges, initial_value=0),
     ]
     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=semaphores, cbs=cbs)

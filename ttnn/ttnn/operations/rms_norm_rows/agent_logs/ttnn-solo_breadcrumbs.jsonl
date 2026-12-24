@@ -1,2 +1,7 @@
 {"event":"stage","stage":"design","status":"end","ts":"2026-12-24T03:26:54+00:00"}
 {"event":"tool_use","tool":"Skill","skill":"perf-measure","args":"","ts":"2026-12-24T04:01:48+00:00"}
+{"event":"perf_measurement","round":1,"reference_ns":42432,"breakdown":{"reads_alone":22853,"writes_alone":29511,"floor":6784,"no_compute":38242,"no_exch":39830},"ranked":["overlap_loss~13us","writes_headroom~8.6us","exchange~2.4us","reads~2us"],"ts":"2026-12-24T07:15:13+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: exchange on NoC0","ts":"2026-12-24T07:28:58+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: split output writes","ts":"2026-12-24T07:28:58+00:00"}
+{"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf idea: multi-round overlap","ts":"2026-12-24T07:28:58+00:00"}
+{"event":"perf_measurement","round":1,"results":{"exchange_on_reader":"NULL 41989->41458","split_output_writes":"WIN 41887->35834 (b3 formula)","multi_round":"NULL/REGRESSION 41916->41777, guards +3..+9%"},"ts":"2026-12-24T07:28:58+00:00"}

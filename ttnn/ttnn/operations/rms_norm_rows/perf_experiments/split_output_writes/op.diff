@@ -1,0 +1,210 @@
+--- ttnn/ttnn/operations/rms_norm_rows/rms_norm_rows_program_descriptor.py	2026-12-24 07:15:13.754558386 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/split_output_writes/variant/rms_norm_rows_program_descriptor.py	2026-12-24 07:21:25.808984523 +0000
+@@ -11,6 +11,7 @@
+ from __future__ import annotations
+
+ import math
++import os
+ import struct
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -31,6 +32,22 @@
+
+ SEM_GATHER = 0  # counts peer partials landed in CB_GATHER
+ SEM_GAMMA = 1  # counts column peers whose gamma rows landed in CB_GAMMA (writer_shared mode)
++SEM_OUT_READY = 2  # split_output_writes: rows published by the writer to the reader
++SEM_OUT_DONE = 3  # split_output_writes: rows whose reader half is flushed
++SEM_OUT_ADDR = 4  # split_output_writes: L1 address of the published row (mailbox)
++
++# split_output_writes knobs (env, experiment only):
++#   SPLIT_WR_FRAC  fraction of each row's tiles the writer (BRISC/NoC1) stores; the reader (NCRISC/NoC0) the rest.
++#                  1.0 = baseline (writer stores all).
++#   SPLIT_MAP      optional per-core override "x,y:frac;x,y:frac;..." (logical core coords).
++_SPLIT_FRAC = float(os.environ.get("SPLIT_WR_FRAC", "1.0"))
++_SPLIT_MAP = {
++    tuple(int(v) for v in kv.split(":")[0].split(",")): float(kv.split(":")[1])
++    for kv in os.environ.get("SPLIT_MAP", "").split(";")
++    if kv
++}
++#   SPLIT_FORMULA  optional "a,bx,by": frac = clamp(a + bx*x + by*y) over logical core coords (overrides FRAC).
++_SPLIT_FORMULA = [float(v) for v in os.environ.get("SPLIT_FORMULA", "").split(",") if v]
+
+ # ---- knobs (single source of truth) ----
+ OUT_DEPTH_ROWS = 2  # cb_out depth in block rows: writer drains row i while compute packs row i+1
+@@ -154,8 +171,10 @@
+
+     reader_ct = [CB_X, CB_GATHER, CB_AUX_ZERO, n, tensor_col_tiles, SEM_GATHER]
+     reader_ct += [CB_GAMMA, face_bytes, face_row_bytes, _GAMMA_READER_MODE[GAMMA_FETCH_RISC]]
++    reader_ct += [CB_OUT, SEM_OUT_READY, SEM_OUT_DONE, SEM_OUT_ADDR]
+     reader_ct.extend(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
+     reader_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
++    reader_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+
+     # gamma producer is GAMMA_FETCH_RISC; the other kernel compiles the fetch out.
+     writer_ct = [
+@@ -169,7 +188,7 @@
+         face_bytes,
+         face_row_bytes,
+     ]
+-    writer_ct += [_GAMMA_WRITER_MODE[GAMMA_FETCH_RISC], SEM_GAMMA]
++    writer_ct += [_GAMMA_WRITER_MODE[GAMMA_FETCH_RISC], SEM_GAMMA, SEM_OUT_READY, SEM_OUT_DONE, SEM_OUT_ADDR]
+     writer_ct.extend(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+     writer_ct.extend(ttnn.TensorAccessorArgs(gamma).get_compile_time_args())
+
+@@ -196,6 +215,11 @@
+         rows = min(br, tensor_row_tiles - row_start)
+         cols = min(bc, tensor_col_tiles - col_start)
+         stagger = (i % cols) if BANK_STAGGER else 0
++        frac = _SPLIT_FRAC
++        if _SPLIT_FORMULA:
++            frac = _SPLIT_FORMULA[0] + _SPLIT_FORMULA[1] * core.x + _SPLIT_FORMULA[2] * core.y
++        frac = _SPLIT_MAP.get((core.x, core.y), frac)
++        wr_tiles = max(0, min(cols, int(round(frac * cols))))
+         reader_rt[core.x][core.y] = [
+             input_tensor.buffer_address(),
+             row_start,
+@@ -204,6 +228,8 @@
+             cols,
+             stagger,
+             gamma.buffer_address(),
++            output_tensor.buffer_address(),
++            wr_tiles,
+         ]
+         peers = []
+         for p in range(n):
+@@ -228,6 +254,7 @@
+             ]
+             + peers
+             + col_peers
++            + [wr_tiles]
+         )
+         compute_rt[core.x][core.y] = [rows, cols]
+
+@@ -258,5 +285,8 @@
+     semaphores = [
+         ttnn.SemaphoreDescriptor(id=SEM_GATHER, core_ranges=core_ranges, initial_value=0),
+         ttnn.SemaphoreDescriptor(id=SEM_GAMMA, core_ranges=core_ranges, initial_value=0),
++        ttnn.SemaphoreDescriptor(id=SEM_OUT_READY, core_ranges=core_ranges, initial_value=0),
++        ttnn.SemaphoreDescriptor(id=SEM_OUT_DONE, core_ranges=core_ranges, initial_value=0),
++        ttnn.SemaphoreDescriptor(id=SEM_OUT_ADDR, core_ranges=core_ranges, initial_value=0),
+     ]
+     return ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=semaphores, cbs=cbs)
+--- ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_reader.cpp	2026-12-24 07:15:13.753424075 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/split_output_writes/variant/kernels/rms_norm_rows_reader.cpp	2026-12-24 07:17:06.891736974 +0000
+@@ -29,8 +29,13 @@
+     constexpr uint32_t gamma_face_row_bytes = get_compile_time_arg_val(8);
+     constexpr uint32_t gamma_on_reader =
+         get_compile_time_arg_val(9);  // GAMMA_FETCH_RISC knob: 0 writer, 1 reader ahead of x, 2 reader after x
+-    constexpr auto x_args = TensorAccessorArgs<10>();
++    constexpr uint32_t cb_out = get_compile_time_arg_val(10);
++    constexpr uint32_t sem_ready_id = get_compile_time_arg_val(11);
++    constexpr uint32_t sem_done_id = get_compile_time_arg_val(12);
++    constexpr uint32_t sem_addr_id = get_compile_time_arg_val(13);
++    constexpr auto x_args = TensorAccessorArgs<14>();
+     constexpr auto gamma_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
++    constexpr auto out_args = TensorAccessorArgs<gamma_args.next_compile_time_args_offset()>();
+
+     const uint32_t x_addr = get_arg_val<uint32_t>(0);
+     const uint32_t row_start = get_arg_val<uint32_t>(1);
+@@ -39,6 +44,8 @@
+     const uint32_t block_cols = get_arg_val<uint32_t>(4);
+     const uint32_t stagger = get_arg_val<uint32_t>(5);
+     const uint32_t gamma_addr = get_arg_val<uint32_t>(6);
++    const uint32_t out_addr = get_arg_val<uint32_t>(7);
++    const uint32_t wr_tiles = get_arg_val<uint32_t>(8);  // tiles per row the writer (NoC1) stores; this kernel the rest
+
+     const uint32_t x_tile_bytes = get_tile_size(cb_x);
+     const auto x_acc = TensorAccessor(x_args, x_addr, x_tile_bytes);
+@@ -94,4 +101,33 @@
+         cb_reserve_back(cb_gather, block_rows * num_col_blocks);
+         cb_push_back(cb_gather, block_rows * num_col_blocks);
+     }
++
++    // store (split_output_writes): this kernel is idle after combine; it stores the tail block_cols - wr_tiles
++    // tiles (staggered order) of every output row on NoC0, in lockstep with the writer via local semaphores.
++    if (wr_tiles < block_cols) {
++        MaybeDeviceZoneScope("RD-out");
++        const uint32_t out_tile_bytes = get_tile_size(cb_out);
++        const auto out_acc = TensorAccessor(out_args, out_addr, out_tile_bytes);
++        volatile tt_l1_ptr uint32_t* sem_ready =
++            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready_id));
++        volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
++        volatile tt_l1_ptr uint32_t* sem_row_addr =
++            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_addr_id));
++        const uint32_t c0 = (stagger + wr_tiles) % block_cols;
++        for (uint32_t r = 0; r < block_rows; ++r) {
++            noc_semaphore_wait_min(sem_ready, r + 1);
++            const uint32_t l1_row = *sem_row_addr;
++            const uint32_t row_tile0 = (row_start + r) * tensor_col_tiles + col_start;
++            uint32_t c = c0;
++            for (uint32_t i = wr_tiles; i < block_cols; ++i) {
++#ifndef ABL_WRITES  // TEMP-ABLATION
++                noc_async_write(l1_row + c * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + c), out_tile_bytes);
++#endif
++                c = (c + 1 == block_cols) ? 0 : c + 1;
++            }
++            noc_async_writes_flushed();
++            noc_semaphore_set(sem_done, r + 1);
++        }
++        noc_async_write_barrier();
++    }
+ }
+--- ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_writer.cpp	2026-12-24 07:15:13.754180769 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/split_output_writes/variant/kernels/rms_norm_rows_writer.cpp	2026-12-24 07:17:06.890736969 +0000
+@@ -31,7 +31,13 @@
+     // 2 = shared: this kernel fetches 1/num_row_groups of them and forwards them to its hidden-block column peers.
+     constexpr uint32_t gamma_writer_mode = get_compile_time_arg_val(9);
+     constexpr uint32_t sem_gamma_id = get_compile_time_arg_val(10);
+-    constexpr auto out_args = TensorAccessorArgs<11>();
++    // split_output_writes: local semaphores shared with the reader (NCRISC/NoC0), which writes the tail
++    // block_cols - wr_tiles tiles of every row. ready = rows published, done = rows the reader has flushed,
++    // addr = L1 address of the published row (mailbox).
++    constexpr uint32_t sem_ready_id = get_compile_time_arg_val(11);
++    constexpr uint32_t sem_done_id = get_compile_time_arg_val(12);
++    constexpr uint32_t sem_addr_id = get_compile_time_arg_val(13);
++    constexpr auto out_args = TensorAccessorArgs<14>();
+     constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+
+     const uint32_t out_addr = get_arg_val<uint32_t>(0);
+@@ -137,7 +143,15 @@
+         cb_pop_front(cb_sq_partial, block_rows);
+     }
+
+-    // store: one tile-row per flush, bank-staggered start column.
++    // store: one tile-row per flush, bank-staggered start column. split_output_writes: this kernel (NoC1) writes
++    // the first wr_tiles tiles of the staggered order, the reader (NoC0) the rest; cb_out keeps one consumer
++    // (this kernel), which pops only after the reader reports its half flushed.
++    const uint32_t wr_tiles = get_arg_val<uint32_t>(col_peer_coords_base + 2 * num_row_groups);
++    const bool split = wr_tiles < block_cols;
++    volatile tt_l1_ptr uint32_t* sem_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready_id));
++    volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
++    volatile tt_l1_ptr uint32_t* sem_row_addr =
++        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_addr_id));
+     for (uint32_t r = 0; r < block_rows; ++r) {
+         {
+             MaybeDeviceZoneScope("WR-out-wait");
+@@ -145,15 +159,23 @@
+         }
+         MaybeDeviceZoneScope("WR-out");
+         const uint32_t l1_row = get_read_ptr(cb_out);
++        if (split) {
++            *sem_row_addr = l1_row;
++            noc_semaphore_set(sem_ready, r + 1);
++        }
+         const uint32_t row_tile0 = (row_start + r) * tensor_col_tiles + col_start;
+         uint32_t c = stagger;
+-        for (uint32_t i = 0; i < block_cols; ++i) {
++        for (uint32_t i = 0; i < wr_tiles; ++i) {
+ #ifndef ABL_WRITES  // TEMP-ABLATION
+             noc_async_write(l1_row + c * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + c), out_tile_bytes);
+ #endif
+             c = (c + 1 == block_cols) ? 0 : c + 1;
+         }
+         noc_async_writes_flushed();
++        if (split) {
++            MaybeDeviceZoneScope("WR-out-peer-wait");
++            noc_semaphore_wait_min(sem_done, r + 1);
++        }
+         cb_pop_front(cb_out, block_cols);
+     }
+     noc_async_write_barrier();

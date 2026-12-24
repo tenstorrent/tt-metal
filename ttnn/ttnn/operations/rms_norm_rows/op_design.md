@@ -74,8 +74,9 @@ Split selection (host, `_choose_split`): for every `num_col_blocks` candidate n 
 |--------|--------|-----------|-------|---------------------------|--------------------------|
 | R1: 2-D split, resident block, all-to-all partial exchange in row-group | built | all shapes whose block fits L1 (all INPUTS) | `block_rows x block_cols` | DRAM: x read once, out written once (minimum); gamma: `num_row_groups x Wt` row-0 fetches of 2x32 B (≈0.4% of x bytes). NoC: each core sends `block_rows` fp32 tiles to each of `num_col_blocks` peers | fewer combine rounds (1 per core), one set of inits per phase |
 | R2: row-only split (one tile-row per core, ttnn.rms_norm style) | rejected — R1 supersedes it: at R=640 only 20 cores work | — | 1 x Wt | minimum DRAM, but 20/110 cores | — |
-| R3: R1 + sub-blocked rows (several combine rounds per core, pipelining writes of block b with reads of b+1) | deferred — needs a double-buffered gather + per-round semaphore target; Phase 0 one-round already DRAM-saturating per phase; reachable because the block knobs are RT args and the semaphore wait is `wait_min(round*num_col_blocks)` | `block_rows*block_cols` > L1 budget, or measured overlap win | `rows_per_round x block_cols` | same DRAM; adds rounds | — |
+| R3: R1 + sub-blocked rows (several combine rounds per core, pipelining writes of block b with reads of b+1) | deferred — measured in perf 1 (multi_round_overlap): flat on 640x5632, +3..+9% on guards, because a mid-read exchange takes 3–12 us under DRAM saturation; needs a double-buffered gather + per-round semaphore target; Phase 0 one-round already DRAM-saturating per phase; reachable because the block knobs are RT args and the semaphore wait is `wait_min(round*num_col_blocks)` | `block_rows*block_cols` > L1 budget, or measured overlap win | `rows_per_round x block_cols` | same DRAM; adds rounds | — |
 | R1b: gamma shared fetch (writer_shared) | built — each gamma tile fetched once per hidden-block column, forwarded to the column peers (unicast + SEM_GAMMA) | GAMMA_FETCH_RISC knob | same | gamma DRAM 176 row-0 fetches total | — |
+| R1c: split output stream (writer NoC1 + reader NoC0, per-core share by grid position) | built (perf 1) | always (wr_tiles = clamp(frac)·block_cols) | same | same DRAM bytes; write traffic spread over both NoCs | — |
 | R4: R1 with gamma full-tile reads | rejected — re-reads gamma `num_row_groups` times = +50% of x bytes at 640x5632; the row-0 fetch supersedes it (BroadcastType::ROW math uses only SrcB row 0, `tt_llk_blackhole/llk_lib/llk_unpack_AB.h:27`) | — | — | +3.6 MB DRAM | — |
 | R5: root-reduce + multicast of rstd per row-group | deferred — lower NoC bytes (k tiles to root, 1 mcast back) but two serialized hops; measure against R1 exchange in perf | — | same | same DRAM, less NoC | — |
 
@@ -190,3 +191,5 @@ Helpers considered and rejected for the exchange: `ttnn.Mcast` / `McastArgs` (ke
 | 640x5632 bf16, HiFi4, fp32 acc (perf_focus) | 43,183 (120 cores, 1350 MHz) | ≈28,400 (14.5 MB DRAM / 512 GB/s) | 1.52x |
 
 Per-stage (p50 / max ns): RD-x 16,210 / 30,039; RD-gamma 6,089 / 10,200 (serial after x); WR-exchange 863 / 2,810; CO-rstd 1,276; CO-normalize ~3,200; writes end at 43,000.
+
+Perf 1: 36,104 ns (split output stream). Remaining: x read tail (RD-x max ~26 us) then ~9 us of normalize + writes.

@@ -31,7 +31,11 @@ void kernel_main() {
     // 2 = shared: this kernel fetches 1/num_row_groups of them and forwards them to its hidden-block column peers.
     constexpr uint32_t gamma_writer_mode = get_compile_time_arg_val(9);
     constexpr uint32_t sem_gamma_id = get_compile_time_arg_val(10);
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    // Split output stream: local semaphores shared with the reader (NCRISC/NoC0), which stores the tail
+    // block_cols - wr_tiles tiles of every row. ready = rows published, done = rows the reader has flushed.
+    constexpr uint32_t sem_ready_id = get_compile_time_arg_val(11);
+    constexpr uint32_t sem_done_id = get_compile_time_arg_val(12);
+    constexpr auto out_args = TensorAccessorArgs<13>();
     constexpr auto gamma_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     const uint32_t out_addr = get_arg_val<uint32_t>(0);
@@ -135,7 +139,14 @@ void kernel_main() {
         cb_pop_front(cb_sq_partial, block_rows);
     }
 
-    // store: one tile-row per flush, bank-staggered start column.
+    // store: one tile-row per flush, bank-staggered start column. split_output_writes: this kernel (NoC1) writes
+    // the first wr_tiles tiles of the staggered order, the reader (NoC0) the rest; cb_out keeps one consumer
+    // (this kernel), which pops only after the reader reports its half flushed.
+    const uint32_t wr_tiles = get_arg_val<uint32_t>(col_peer_coords_base + 2 * num_row_groups);
+    const bool split = wr_tiles < block_cols;
+    volatile tt_l1_ptr uint32_t* sem_ready =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ready_id));
+    volatile tt_l1_ptr uint32_t* sem_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_done_id));
     for (uint32_t r = 0; r < block_rows; ++r) {
         {
             MaybeDeviceZoneScope("WR-out-wait");
@@ -143,13 +154,20 @@ void kernel_main() {
         }
         MaybeDeviceZoneScope("WR-out");
         const uint32_t l1_row = get_read_ptr(cb_out);
+        if (split) {
+            noc_semaphore_set(sem_ready, r + 1);
+        }
         const uint32_t row_tile0 = (row_start + r) * tensor_col_tiles + col_start;
         uint32_t c = stagger;
-        for (uint32_t i = 0; i < block_cols; ++i) {
+        for (uint32_t i = 0; i < wr_tiles; ++i) {
             noc_async_write(l1_row + c * out_tile_bytes, out_acc.get_noc_addr(row_tile0 + c), out_tile_bytes);
             c = (c + 1 == block_cols) ? 0 : c + 1;
         }
         noc_async_writes_flushed();
+        if (split) {
+            MaybeDeviceZoneScope("WR-out-peer-wait");
+            noc_semaphore_wait_min(sem_done, r + 1);
+        }
         cb_pop_front(cb_out, block_cols);
     }
     noc_async_write_barrier();

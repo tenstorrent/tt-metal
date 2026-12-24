@@ -1,0 +1,139 @@
+--- ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_reader.cpp	2026-12-24 07:15:13.753424075 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/exchange_on_reader_noc0/rms_norm_rows_v/kernels/rms_norm_rows_reader.cpp	2026-12-24 07:16:23.617525176 +0000
+@@ -86,6 +86,55 @@
+         load_gamma_row0(cb_gamma, gamma_acc, col_start, block_cols, gamma_face_bytes, gamma_face_row_bytes);
+     }
+
++#ifdef EXCH_ON_READER
++    // exchange_partials on NoC0 (variant): the reader is idle after its x reads and NoC0 carries no output writes.
++    // Send this core's partials to every row-group peer (self included) at slot r*n + my_col_block, barrier,
++    // then bump each peer's counter. EXCH_STAGGER starts at my own peer index to spread incoming traffic.
++    {
++        constexpr uint32_t cb_sq_partial = EXCH_CB_SQ_PARTIAL;
++        const uint32_t my_col_block = get_arg_val<uint32_t>(7);
++        constexpr uint32_t peer_coords_base = 8;
++        {
++            MaybeDeviceZoneScope("RD-partial-wait");
++            cb_wait_front(cb_sq_partial, block_rows);
++        }
++        MaybeDeviceZoneScope("RD-exchange");
++        const uint32_t partial_tile_bytes = get_tile_size(cb_sq_partial);
++        const uint32_t src = get_read_ptr(cb_sq_partial);
++        const uint32_t gather_base = get_write_ptr(cb_gather);  // same L1 address on every core of the program
++        const uint32_t sem_addr = get_semaphore(sem_gather_id);
++#ifdef EXCH_STAGGER
++        const uint32_t p0 = my_col_block;
++#else
++        const uint32_t p0 = 0;
++#endif
++        uint32_t p = p0;
++        for (uint32_t k = 0; k < num_col_blocks; ++k) {
++            const uint32_t px = get_arg_val<uint32_t>(peer_coords_base + 2 * p);
++            const uint32_t py = get_arg_val<uint32_t>(peer_coords_base + 2 * p + 1);
++            for (uint32_t r = 0; r < block_rows; ++r) {
++                const uint32_t slot = r * num_col_blocks + my_col_block;
++#ifndef ABL_EXCH  // TEMP-ABLATION
++                noc_async_write(
++                    src + r * partial_tile_bytes,
++                    get_noc_addr(px, py, gather_base + slot * partial_tile_bytes),
++                    partial_tile_bytes);
++#endif
++            }
++            p = (p + 1 == num_col_blocks) ? 0 : p + 1;
++        }
++        noc_async_write_barrier();
++        p = p0;
++        for (uint32_t k = 0; k < num_col_blocks; ++k) {
++            const uint32_t px = get_arg_val<uint32_t>(peer_coords_base + 2 * p);
++            const uint32_t py = get_arg_val<uint32_t>(peer_coords_base + 2 * p + 1);
++            noc_semaphore_inc(get_noc_addr(px, py, sem_addr), 1);
++            p = (p + 1 == num_col_blocks) ? 0 : p + 1;
++        }
++        cb_pop_front(cb_sq_partial, block_rows);
++    }
++#endif
++
+     // combine: all num_col_blocks partials (self included) have landed once the counter reaches num_col_blocks.
+     {
+         MaybeDeviceZoneScope("RD-gather-wait");
+@@ -94,4 +143,7 @@
+         cb_reserve_back(cb_gather, block_rows * num_col_blocks);
+         cb_push_back(cb_gather, block_rows * num_col_blocks);
+     }
++#ifdef EXCH_ON_READER
++    noc_async_atomic_barrier();
++#endif
+ }
+--- ttnn/ttnn/operations/rms_norm_rows/kernels/rms_norm_rows_writer.cpp	2026-12-24 07:15:13.754180769 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/exchange_on_reader_noc0/rms_norm_rows_v/kernels/rms_norm_rows_writer.cpp	2026-12-24 07:16:23.618525181 +0000
+@@ -105,7 +105,8 @@
+         cb_push_back(cb_gamma, block_cols);
+     }
+
+-    // exchange_partials
++    // exchange_partials (moved to the reader / NoC0 when EXCH_ON_READER)
++#ifndef EXCH_ON_READER
+     {
+         {
+             MaybeDeviceZoneScope("WR-partial-wait");
+@@ -136,6 +137,7 @@
+         }
+         cb_pop_front(cb_sq_partial, block_rows);
+     }
++#endif
+
+     // store: one tile-row per flush, bank-staggered start column.
+     for (uint32_t r = 0; r < block_rows; ++r) {
+--- ttnn/ttnn/operations/rms_norm_rows/rms_norm_rows_program_descriptor.py	2026-12-24 07:15:13.754558386 +0000
++++ ttnn/ttnn/operations/rms_norm_rows/perf_experiments/exchange_on_reader_noc0/rms_norm_rows_v/rms_norm_rows_program_descriptor.py	2026-12-24 07:16:27.510544274 +0000
+@@ -113,6 +113,15 @@
+ _ABL_DM = [("ABL_" + a.upper(), "1") for a in _ABL if a in ("reads", "writes", "exch")]  # TEMP-ABLATION
+ _ABL_CO = [("CKL_ELTWISE_CHAIN_SKIP_COMPUTE", "1")] if "compute" in _ABL else []  # TEMP-ABLATION
+
++# VARIANT knob: which data-movement kernel sends the partial exchange.
++#   "writer" (op baseline, NoC1), "reader" (NoC0, after the x reads), "reader_stagger" (NoC0, peer order from self).
++EXCH_RISC = os.environ.get("EXCH_RISC", "writer")
++_EXCH_DEFS = []
++if EXCH_RISC.startswith("reader"):
++    _EXCH_DEFS = [("EXCH_ON_READER", "1"), ("EXCH_CB_SQ_PARTIAL", str(CB_SQ_PARTIAL))]
++    if EXCH_RISC == "reader_stagger":
++        _EXCH_DEFS.append(("EXCH_STAGGER", "1"))
++
+
+ def create_program_descriptor(input_tensor, gamma, output_tensor, epsilon, compute_kernel_config):
+     device = input_tensor.device()
+@@ -196,7 +205,7 @@
+         rows = min(br, tensor_row_tiles - row_start)
+         cols = min(bc, tensor_col_tiles - col_start)
+         stagger = (i % cols) if BANK_STAGGER else 0
+-        reader_rt[core.x][core.y] = [
++        reader_args = [
+             input_tensor.buffer_address(),
+             row_start,
+             col_start,
+@@ -209,6 +218,7 @@
+         for p in range(n):
+             v = virt[g * n + p]
+             peers.extend([v.x, v.y])
++        reader_rt[core.x][core.y] = reader_args + [j] + peers
+         col_peers = []
+         for q in range(split.num_row_groups):
+             v = virt[q * n + j]
+@@ -235,7 +245,7 @@
+         kernel_source=str(KERNEL_DIR / "rms_norm_rows_reader.cpp"),
+         core_ranges=core_ranges,
+         compile_time_args=reader_ct,
+-        defines=_ABL_DM,  # TEMP-ABLATION
++        defines=_ABL_DM + _EXCH_DEFS,  # TEMP-ABLATION + VARIANT
+         runtime_args=reader_rt,
+         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=READER_NOC),
+     )
+@@ -243,7 +253,7 @@
+         kernel_source=str(KERNEL_DIR / "rms_norm_rows_writer.cpp"),
+         core_ranges=core_ranges,
+         compile_time_args=writer_ct,
+-        defines=_ABL_DM,  # TEMP-ABLATION
++        defines=_ABL_DM + _EXCH_DEFS,  # TEMP-ABLATION + VARIANT
+         runtime_args=writer_rt,
+         config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=WRITER_NOC),
+     )

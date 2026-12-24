@@ -28,3 +28,28 @@
 ## Perf 1
 
 **Round reference** (before any experiment): 640x5632 bf16 HiFi4 fp32-acc, instrumented op (writer_shared), `test_rms_norm_rows_perf.py::test_rms_norm_rows_perf` under `--profile --no-py-zones`: **42,432 ns** (median of 41,873 / 42,436 / 42,432 / 42,270 / 42,749). Guard: 1280x5632 74,973; 32x5632 12,374; 640x1408 13,157.
+
+**Breakdown** (640x5632, one fresh run per ablation, temporary `RMS_ABLATE` switches since removed): full 42,270; no compute 38,242; no x reads 33,412; no output writes 27,521; no exchange payload 39,830; reads+writes stubbed 10,531; sync-only floor (reads, writes, exchange, compute stubbed) 6,784; reads alone 22,853; writes alone 29,511.
+
+| Part | Alone − floor (ns) | Part SOL (ns) | Gap | Headroom (ns) |
+|------|-------------------|---------------|-----|---------------|
+| x reads (NoC0) | 16,069 | 14,100 (7.2 MB / 512 GB/s) | 1.14 | ~2,000 |
+| output writes (NoC1) | 22,727 | 14,100 | 1.61 | ~8,600 |
+| exchange payload | ~2,400 (removal delta) | ~0 | — | ~2,400 |
+| overlap loss | full − writes alone ≈ 12,900 (reads and writes serialized by the combine) | | | |
+
+Ranked: overlap loss, then writes headroom, then exchange. Writes-alone per-core `WR-out`: min 1.9 / p50 13.4 / max 22.7 us, rising toward high logical x/y (NoC1 write paths to DRAM congest).
+
+**Portfolio** (3 ideas, one perf-part-optimizer each, `perf_experiments/<slug>/`):
+
+| Idea | Verdict | Focus ns (baseline → best) | Guards | Domain |
+|------|---------|----------------------------|--------|--------|
+| exchange_on_reader_noc0: send partials from the reader on NoC0 after its reads | NULL | 41,989 → 41,458 (−1.3%, noise) | flat | everywhere; exchange zone max 9.7 → 4.0 us but not on the critical path |
+| split_output_writes: writer stores `wr_tiles` of each row on NoC1, the idle reader the rest on NoC0, per-core share by grid position | **WIN** | 41,887 → 35,834 (−14%) | 1280x5632 −4.4%, 640x1408 −9.3%, 32x5632 flat | everywhere (share 0..1 all correct) |
+| multi_round_overlap: R3, one combine round per tile-row so writes of k overlap reads of k+1 | NULL / REGRESSION | 41,916 → 41,777 (flat); writer-side exchange 52,807 | 640x1408 +9%, 1280x5632 +3% | mid-read core-to-core exchange takes 3–12 us under DRAM saturation and eats the overlap |
+
+**Graduated**: split output stream, as the op's single path for every shape (no predicate; `wr_tiles == block_cols` degenerates to the old writer-only store). Reader stores the tail `block_cols − wr_tiles` tiles of each output row on NoC0 after the combine, in lockstep with the writer through two local semaphores (`SEM_OUT_READY`, `SEM_OUT_DONE`); cb_out keeps one consumer (writer pops after the reader's half is flushed). Writer share `frac = clamp(1.045 − 0.0446·x − 0.0116·y)` (`WRITE_SPLIT_COEFFS`, a least-squares fit of the per-core table measured on Blackhole 12x10). Integration change vs the experiment: the reader computes the row address from cb_out's ring slot instead of a mailbox semaphore. New zones `RD-out`, `WR-out-peer-wait`.
+
+**Whole op**: 640x5632 42,432 → **36,104** ns (37,134 / 36,104 / 35,441; 36,035 after cleanup), −14.9%. Guard: 1280x5632 74,973 → 73,132; 32x5632 12,374 → 12,086; 640x1408 13,157 → 12,038. No regression. Golden 9/9, unit-test dir 14/14.
+
+### Helper bypasses — none
