@@ -52,6 +52,7 @@ std::string ConnectionOwner(const experimental::FabricConnectionsSpec& connectio
 std::vector<ResolvedFabricTarget> ResolveTargets(
     const tt::tt_fabric::ControlPlane& control_plane,
     bool is_2d_fabric,
+    bool is_all_to_all,
     bool is_flat_addr,
     const FabricNodeId& src,
     const experimental::FabricConnectionsSpec& connection) {
@@ -59,16 +60,16 @@ std::vector<ResolvedFabricTarget> ResolveTargets(
     std::vector<ResolvedFabricTarget> resolved;
     if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
         TT_FATAL(
-            !is_2d_fabric,
-            "FabricConnectionsSpec '{}' has 1D targets, but the fabric is not in a 1D mode",
+            !is_2d_fabric && !is_all_to_all,
+            "FabricConnectionsSpec '{}' has 1D targets, but the fabric is not in a 1D or all-to-all mode",
             connection.unique_id);
         std::ranges::transform(*directions, std::back_inserter(resolved), [&](RoutingDirection direction) {
             return ResolveDirectionTarget(control_plane, src, direction, owner);
         });
     } else {
         TT_FATAL(
-            is_2d_fabric,
-            "FabricConnectionsSpec '{}' has 2D targets, but the fabric is not in a 2D mode",
+            is_2d_fabric || is_all_to_all,
+            "FabricConnectionsSpec '{}' has 2D targets, but the fabric is not in a 2D or all-to-all mode",
             connection.unique_id);
         std::ranges::transform(
             std::get<experimental::Fabric2DTargets>(connection.targets),
@@ -225,6 +226,7 @@ FabricConnectionsBySpec RegisterFabricConnections(
     const FabricDevices fabric_devices = ResolveFabricDevices(mesh_device, devices, "fabric connections");
     const auto& control_plane = *fabric_devices.control_plane;
     const bool is_2d_fabric = fabric_devices.is_2d_fabric;
+    const bool is_all_to_all = control_plane.get_fabric_context().is_all_to_all_routing_enabled();
     const std::vector<distributed::MeshCoordinate>& coords = fabric_devices.coords;
     const std::vector<FabricNodeId>& srcs = fabric_devices.srcs;
 
@@ -233,7 +235,7 @@ FabricConnectionsBySpec RegisterFabricConnections(
         const std::string owner = ConnectionOwner(connection);
         std::vector<std::vector<ResolvedFabricTarget>> targets_by_device;
         std::ranges::transform(srcs, std::back_inserter(targets_by_device), [&](const FabricNodeId& src) {
-            return ResolveTargets(control_plane, is_2d_fabric, is_flat_addr, src, connection);
+            return ResolveTargets(control_plane, is_2d_fabric, is_all_to_all, is_flat_addr, src, connection);
         });
         ResolvedFabricConnection& resolved = connections[connection.unique_id];
         resolved.num_targets = static_cast<uint32_t>(targets_by_device.front().size());
