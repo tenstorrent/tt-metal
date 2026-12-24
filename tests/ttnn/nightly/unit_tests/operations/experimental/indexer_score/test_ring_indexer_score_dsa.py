@@ -1931,8 +1931,8 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def test_indexer_score_full_mesh_paired_keys_trace_replay():
+def test_indexer_score_full_mesh_paired_keys_trace_replay(expect_error):
     shape = ring_parent_shape()
     if shape not in ((2, 4), (8, 4)):
         pytest.skip("paired-key replay requires a full 2x4 or 8x4 Blackhole mesh")
-    _check_paired_keys_trace_replay(shape)
+    _check_paired_keys_trace_replay(shape, expect_error)

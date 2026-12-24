@@ -841,5 +841,5 @@ def test_indexer_score_sptp_fused_4d(case_id, heads):
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_full_mesh_paired_keys_trace_replay():
-    _check_paired_keys_trace_replay((2, 2))
+def test_indexer_score_full_mesh_paired_keys_trace_replay(expect_error):
+    _check_paired_keys_trace_replay((2, 2), expect_error)
