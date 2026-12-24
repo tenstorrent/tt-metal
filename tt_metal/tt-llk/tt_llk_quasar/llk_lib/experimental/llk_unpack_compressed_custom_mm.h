@@ -158,6 +158,8 @@ inline void _llk_unpack_compressed_custom_mm_(
         {
             // Nothing to read from L1: give math a zeroed SrcA bank. Like an unpack, the clear waits for the bank it
             // writes, so it does not have to wait for math to finish the previous tile.
+            // The clear leaves the format tag of the bank as it was (TEN-4935). The multiply still reads zeros when an
+            // earlier op left the bank tagged as packed 2x, so the bank does not have to be retagged first.
             TTI_UNPACR_NOP(
                 ckernel::p_unpacr::UNP_A,
                 1 /*Set_Dvalid*/,
