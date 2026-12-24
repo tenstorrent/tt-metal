@@ -1700,6 +1700,10 @@ class PoneBackend:
         d.update({k: v for k, v in st.items() if str(k).startswith("chunks_")})
         if apc is not None:
             d["apc_halo_refused"] = (getattr(apc, "stats", {}) or {}).get("halo_refused", 0)
+        if (
+            "ptrace_skipped_low_dram" in st
+        ):  # (DSV41_PH_DRAM_MARGIN skipped every P chunk trace at boot: the free MiB/bank it saw)
+            d["ptrace_skipped_low_dram"] = st["ptrace_skipped_low_dram"]
         self.log(f"pone wire stats: requests {self._n_final}: {d}")
 
     def _bind_line(self, what, u, rid, h, total):
@@ -2382,11 +2386,16 @@ class PoneBackend:
             sizes += self._lane_requests()  # (the 1024 lane's zone / zone_p_cold keys, each request one lane chunk)
         if ph_hit_budget_on() and self._dram_free_mib() < float(os.environ.get("DSV41_PH_DRAM_MARGIN", "66")):
             # (DSV41_PH_HIT_BUDGET: below the capture pass's measured transient the pass would run out of DRAM (c16: 59.2 MiB/bank free, OOM in its
-            # first request): no P chunk trace this boot, loudly; P runs eager, the server still comes up)
-            self.log(
-                f"pone wire: WARNING: DRAM free {self._dram_free_mib():.1f} < DSV41_PH_DRAM_MARGIN "
-                f"{os.environ.get('DSV41_PH_DRAM_MARGIN', '66')} MiB/bank: P's chunk traces skipped (lower the trace region)"
+            # first request): no P chunk trace this boot, loudly (an ERROR line now, and a field in every 'pone wire stats' line); P runs eager,
+            # the server still comes up)
+            msg = ph_low_dram_message(
+                self._dram_free_mib(), float(os.environ.get("DSV41_PH_DRAM_MARGIN", "66")), len(sizes)
             )
+            self.log(msg)
+            from loguru import logger as _lg
+
+            _lg.error(msg)
+            self.stats["ptrace_skipped_low_dram"] = round(self._dram_free_mib(), 1)
             pt.freeze()
             return None
         rt.ptrace_capture = True
@@ -2737,6 +2746,15 @@ PH_HIT_PRIOR = {
 
 def ph_hit_budget_on() -> bool:
     return os.environ.get("DSV41_PH_HIT_BUDGET", "0") == "1"
+
+
+def ph_low_dram_message(free_mib, margin_mib, n_requests) -> str:
+    """The boot's ERROR line when DSV41_PH_DRAM_MARGIN skips P's whole capture pass (every P chunk eager for the life of the server)."""
+    return (
+        f"pone wire: ERROR: DRAM free {free_mib:.1f} < DSV41_PH_DRAM_MARGIN {margin_mib:g} MiB/bank at P's capture pass: ALL P chunk traces "
+        f"skipped (0 captured; {n_requests} capture requests + the lane / one-key / hit-pair passes not run), every prefill runs eager "
+        f"(P wall ~+60 %); lower the trace region by {margin_mib - free_mib:.1f} MiB/bank or more"
+    )
 
 
 def ph_budget_pairs(first, fits, prior=None, suffixes=(2000, 3300)):

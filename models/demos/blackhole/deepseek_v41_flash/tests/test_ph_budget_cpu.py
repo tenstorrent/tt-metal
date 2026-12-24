@@ -50,3 +50,28 @@ def test_off_by_default(monkeypatch):
     assert not PW.ph_hit_budget_on()
     monkeypatch.setenv("DSV41_PH_HIT_BUDGET", "1")
     assert PW.ph_hit_budget_on()
+
+
+def test_low_dram_message_names_free_margin_and_skips():
+    m = PW.ph_low_dram_message(64.3, 66.0, 9)
+    assert (
+        "ERROR" in m
+        and "64.3" in m
+        and "66" in m
+        and "ALL P chunk traces skipped" in m
+        and "9 capture requests" in m
+        and "1.7" in m
+    )
+
+
+def test_stats_line_carries_the_skip(monkeypatch):
+    monkeypatch.setenv("PONE_WIRE_STATS_EVERY", "1")
+    lines = []
+    w = PW.PoneBackend.__new__(PW.PoneBackend)
+    w.log = lines.append
+    w.stats = {"finish_traced": 0, "finish_eager": 3}
+    w._stats_line()
+    assert "ptrace_skipped_low_dram" not in lines[-1]  # (the passing case: the line is unchanged)
+    w.stats["ptrace_skipped_low_dram"] = 64.3
+    w._stats_line()
+    assert "'ptrace_skipped_low_dram': 64.3" in lines[-1]
