@@ -2422,8 +2422,33 @@ FORCE_INLINE void noc_inline_dw_write_with_state(
     WAYPOINT("NWID");
 }
 
-// The same, updating both halves of the address: the low address from \a addr and the node from \a dst_noc_addr
-// (noc_addr >> NOC_ADDR_COORD_SHIFT). Both update_addr_lo and update_addr_hi must be set.
+// clang-format off
+/**
+ * Initiates an inline write of a 32-bit value to a NOC destination, updating both halves of the destination
+ * address: the low address from \a addr and the node from \a dst_noc_addr. This function must be preceded by a call
+ * to \a noc_inline_dw_write_set_state. Refer to the form of \a noc_inline_dw_write_with_state without
+ * \a dst_noc_addr for details.
+ *
+ * Both update_addr_lo and update_addr_hi must be true. This form is not available on Quasar.
+ *
+ * Return value: None
+ *
+ * | Argument                             | Description                                                     | Data type      | Valid range                         | required |
+ * |--------------------------------------|-----------------------------------------------------------------|----------------|-------------------------------------|----------|
+ * | val                                  | The value to be written                                         | uint32_t       | Any uint32_t                        | True     |
+ * | addr                                 | The low address of the destination                              | uint32_t       | Any uint32_t                        | True     |
+ * | cmd_buf                              | Command buffer to use for the transaction                       | uint8_t        | 0-3                                 | True     |
+ * | noc                                  | NOC to use for the transaction                                  | uint8_t        | 0 to NUM_NOCS - 1                   | True     |
+ * | dst_noc_addr                         | The node of the destination                                     | uint32_t       | noc_addr >> NOC_ADDR_COORD_SHIFT    | True     |
+ * | update_addr_lo (template parameter)  | Whether to update the lower 32 bits of the address              | bool           | true                                | True     |
+ * | update_counter (template parameter)  | Whether to update the write counters (always on Blackhole)      | bool           | true or false                       | False    |
+ * | posted (template parameter)          | Whether the call is posted (i.e. ack requirement)               | bool           | true or false                       | False    |
+ * | update_addr_hi (template parameter)  | Whether to update the upper 32 bits of the address (the node)   | bool           | true                                | True     |
+ * | update_val (template parameter)      | Whether to set the value to be written                          | bool           | true or false                       | False    |
+ * | dst_type (template parameter)        | Whether the write is targeting L1 or a Stream Register          | InlineWriteDst | DEFAULT, L1, REG                    | False    |
+ * | skip_cmdbuf_chk (template parameter) | Whether to skip the command buffer wait (caller saw it ready)   | bool           | true or false                       | False    |
+ */
+// clang-format on
 template <
     bool update_addr_lo = false,
     bool update_counter = true,
