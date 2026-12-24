@@ -12,6 +12,7 @@ import ttnn
 from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     kv_staging_supported,
     nd_sharded_dram_config,
+    run_counting_cbs,
     to_dev,
 )
 from tt_py_test_utils_common.accuracy import assert_equal
@@ -117,9 +118,52 @@ def test_sparse_sdpa_two_source_exact(device):
 
 
 @run_for_blackhole()
+def test_sparse_sdpa_two_source_split_k(device):
+    # Four 128-key chunks divide each query between HEAD and TAIL workers.
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    queries, head_dim, topk, split = 4, 512, 512, 256
+    assert 2 * queries <= cores
+    rng = torch.Generator().manual_seed(71143)
+    q = to_dev(torch.randn(1, 32, queries, head_dim, generator=rng), device, ttnn.bfloat16)
+    kv = torch.randn(1, 1, split + 2048, head_dim, generator=rng, dtype=torch.bfloat16)
+    joined = to_dev(kv, device, ttnn.bfloat16)
+    window, history = (to_dev(t, device, ttnn.bfloat16) for t in kv.tensor_split((split,), dim=2))
+    # Both split halves alternate window and history. Include partial and entirely
+    # sentinel TAIL halves while preserving a valid key in each query.
+    offset = torch.arange(topk // 2)
+    mixed = torch.stack((split - 1 - offset, split + offset), dim=1).flatten()
+    rows = mixed.repeat(queries, 1)
+    for row, valid in enumerate((512, 385, 257, 129)):
+        rows[row, valid:] = -1
+    indices = to_dev(rows.int().view(1, 1, queries, topk), device, ttnn.uint32)
+    opts = dict(kv_format=ttnn.transformer.SparseKVFormat.BF16, k_chunk_size=128)
+    expected = ttnn.to_torch(ttnn.transformer.sparse_sdpa(q, joined, indices, head_dim, **opts))
+
+    def run(q_input, index_input, stage):
+        return ttnn.transformer.sparse_sdpa_two_source(
+            q_input, window, history, index_input, head_dim, stage_history=stage, **opts
+        )
+
+    # At S == cores, every worker owns a complete query. The split program
+    # allocates six extra merge CBs, plus one history staging CB when supported.
+    whole_q = to_dev(torch.zeros(1, 32, cores, head_dim), device, ttnn.bfloat16)
+    whole_indices = to_dev(torch.zeros(1, 1, cores, topk).int(), device, ttnn.uint32)
+    device.clear_program_cache()
+    _, whole_cbs = run_counting_cbs(lambda: run(whole_q, whole_indices, False), ttnn.graph.RunMode.NO_DISPATCH)
+    for stage in (False, True):
+        device.clear_program_cache()
+        out, split_cbs = run_counting_cbs(lambda: run(q, indices, stage))
+        assert whole_cbs > 0 and split_cbs == whole_cbs + 6 + int(stage and kv_staging_supported(device))
+        assert_equal(expected, ttnn.to_torch(out), name=f"split-K two-source, stage_history={stage}", bitwise=True)
+
+
+@run_for_blackhole()
 @pytest.mark.parametrize(
     "case,message",
     [
+        pytest.param("host-q", "q must be an allocated device tensor", id="host-q"),
+        pytest.param("deallocated-q", "q must be an allocated device tensor", id="deallocated-q"),
         pytest.param("zero-chunk", "k_chunk_size must be a positive multiple of 32", id="zero-chunk"),
         pytest.param("staged-64", "stage_history requires 512-wide history rows", id="staged-64"),
         pytest.param("width", "history must have shape", id="width"),
@@ -150,6 +194,10 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
     shapes["empty-history"] = (1, 1, 0, 64)
     if case in shapes:
         history = to_dev(torch.zeros(shapes[case]), device, ttnn.bfloat16)
+    elif case == "host-q":
+        q = ttnn.from_device(q)
+    elif case == "deallocated-q":
+        ttnn.deallocate(q)
     elif case == "q-fp8":
         q = to_dev(torch.zeros(1, 32, 1, 64), device, ttnn.fp8_e4m3)
     elif case == "dtype":
@@ -181,5 +229,8 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
         options["k_chunk_size"] = 0
     elif case == "staged-64":
         options["stage_history"] = True
+    if case in ("host-q", "deallocated-q"):
+        with expect_error(RuntimeError, message):
+            ttnn.transformer.sparse_sdpa(q, window, ids, 64, **options)
     with expect_error(RuntimeError, message):
         op(q, window, history, ids, 64, **options)
