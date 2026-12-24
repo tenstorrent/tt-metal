@@ -202,16 +202,14 @@ static __attribute__((noinline, noclone)) void sol_s2b_sfpu_reduce_col0(uint32_t
 #endif
 
 // Blackhole SFPLOADMACRO lossless exp(v * scale) * 2^shift on TRISC2 (PACK thread).
-// kExpMode == 1 (default): 2-segment SFPLUTFP32 + SFPLOADMACRO 11-insn/2-vec replay (176 + 8/num_tiles cyc/tile,
-//   ~177 cyc/tile vs 241.6 cyc/tile quadratic = -65 cyc/tile / 1.37x faster!). Computes 2^z = 2^n * lut2(u)
-//   with z = max(v * (scale / ln2) + bias, 0), n = floor_u8(z), u = z - n in [0, 1), lut2(u) in [1.0, 1.996).
-//   Balanced 2-seg FP16 LUT (0.45% RMS after mean scale cancel in P/sum(P)) keeps rel_RMSE <= 0.008 on lossless HiFi2.
-// kExpMode == 0 (fallback): 14-insn/2-vec quadratic SFPLOADMACRO (224 + 12/num_tiles cyc/tile for both FP32 & BF16
-//   DEST, dropping redundant FP32->BF16 RNE since S5 only packs to BF16 cb_qkt_im and S6/S6b both read BF16 P).
-// bias_mode: 0 -> exact, 1 -> approx * 64 (+6), 2 -> approx * 2^-22 (-22, matching Schraudolph 2^-28).
+// Hybrid exact/approx dispatch (works identically for FP32 and BF16 DEST since S5 only packs to BF16 cb_qkt_im):
+//   - bias_mode == 0 (exact branch, ~91% of tiles): 2-segment minimax SFPLUTFP32 + SFPLOADMACRO 11-insn/2-vec
+//     replay (176 + 8/num_tiles cyc/tile, ~177 cyc/tile vs 241.6 quadratic = -65 cyc/tile / 1.37x faster!).
+//     Computes 2^z = 2^n * lut2(u) with z = max(v * (scale / ln2) + 127, 0), n = floor_u8(z), u = z - n in [0, 1),
+//     minimax FP16 LUT (0x3a9f, 0x3c00, 0x3caf, 0x3aa1 -> 0.756% max rel err after mean scale cancel in P/sum(P)).
+//   - bias_mode == 1 (approx * 64) or 2 (approx * 2^-22 matching Schraudolph 2^-28): 14-insn/2-vec quadratic
+//     SFPLOADMACRO (224 + 12/num_tiles cyc/tile, 0.04% max err for 64-token pooled blocks).
 #if defined(TRISC_PACK) && defined(ARCH_BLACKHOLE)
-constexpr int kSolExpMode = 1;
-
 template <uint32_t scale_fp32>
 static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uint32_t bias_mode) {
     constexpr float kScale = __builtin_bit_cast(float, scale_fp32);
@@ -230,16 +228,12 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uin
     constexpr uint32_t kFmt = 0u;    // MOD0_FMT_SRCB: auto FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
     constexpr uint32_t kNegVa = 1u;  // SFPMAD_MOD1_NEGATE_VA
 
-    if constexpr (kSolExpMode == 1) {
-        // 2-segment SFPLUTFP32 + SFPLOADMACRO (11 insns / 2 vectors = 176 + 8/num_tiles cyc/tile).
+    if (bias_mode == 0u) {
+        // Exact branch: 2-segment SFPLUTFP32 + SFPLOADMACRO (11 insns / 2 vectors = 176 + 8/num_tiles cyc/tile).
         // LREG0 = (a1<<16)|a0, LREG4 = (c1<<16)|c0 loaded once per batch; LREG11 stays -1.0f.
         constexpr uint32_t kBiasExactBits = __builtin_bit_cast(uint32_t, 127.0f);
-        constexpr uint32_t kBiasApprox64Bits = __builtin_bit_cast(uint32_t, 133.0f);
-        constexpr uint32_t kBiasApproxLoFiBits = __builtin_bit_cast(uint32_t, 105.0f);
         load_cfg32(p_sfpu::LREG12, kInvLn2ScaledBits);
-        load_cfg32(
-            p_sfpu::LREG14,
-            (bias_mode == 1u) ? kBiasApprox64Bits : ((bias_mode == 2u) ? kBiasApproxLoFiBits : kBiasExactBits));
+        load_cfg32(p_sfpu::LREG14, kBiasExactBits);
 
         // InstructionTemplate[0..3] (selectors 4..7):
         //   T0 (4): MAD    z = LREG12 * macroVD + LREG14 -> macroVD
@@ -294,20 +288,17 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uin
             TTI_SFPNOP;                                                                          // e7: Store_B
         });
     } else {
-        // Fallback: 14-insn/2-vec quadratic SFPLOADMACRO (224 + 12/num_tiles cyc/tile for both FP32 & BF16 DEST).
+        // Approx branch: 14-insn/2-vec quadratic SFPLOADMACRO (224 + 12/num_tiles cyc/tile, 0.04% max err).
         constexpr float kPolyScale = 0.9995f;
         constexpr uint32_t kExpD1Bits = __builtin_bit_cast(uint32_t, 0.9951000f * kPolyScale);
         constexpr uint32_t kExpD2Bits = __builtin_bit_cast(uint32_t, 0.3377000f * kPolyScale);
-        constexpr uint32_t kBiasExactBits = __builtin_bit_cast(uint32_t, 126.5f);
         constexpr uint32_t kBiasApprox64Bits = __builtin_bit_cast(uint32_t, 132.5f);
         constexpr uint32_t kBiasApproxLoFiBits = __builtin_bit_cast(uint32_t, 104.5f);
 
         load_cfg32(p_sfpu::LREG11, kExpD1Bits);
         load_cfg32(p_sfpu::LREG12, kInvLn2ScaledBits);
         load_cfg32(p_sfpu::LREG13, kExpD2Bits);
-        load_cfg32(
-            p_sfpu::LREG14,
-            (bias_mode == 1u) ? kBiasApprox64Bits : ((bias_mode == 2u) ? kBiasApproxLoFiBits : kBiasExactBits));
+        load_cfg32(p_sfpu::LREG14, (bias_mode == 1u) ? kBiasApprox64Bits : kBiasApproxLoFiBits);
 
         constexpr uint32_t kTmpl0 = TT_OP_SFPMAD(p_sfpu::LREG12, 0, p_sfpu::LREG14, 0, 0);
         constexpr uint32_t kTmpl1 = TT_OP_SFPSWAP(0, 0, p_sfpu::LCONST_0, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
@@ -361,8 +352,8 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uin
     }
 }
 
-static __attribute__((noinline, noclone)) void sol_exp_packthread_uninit() {
-    if constexpr (kSolExpMode == 0) {
+static __attribute__((noinline, noclone)) void sol_exp_packthread_uninit(const bool use_lut) {
+    if (!use_lut) {
         TTI_SFPCONFIG(0, p_sfpu::LCONST_neg1, 1);  // Restore LREG11 = -1.0f
     }
     TTI_SFPCONFIG(0, 8, 1);  // Reset LoadMacroConfig.Misc = 0
@@ -370,7 +361,7 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_uninit() {
     TTI_SFPNOP;
 }
 
-static __attribute__((noinline, noclone)) void sol_exp_packthread_batch(uint32_t num_tiles) {
+static __attribute__((noinline, noclone)) void sol_exp_packthread_batch(uint32_t num_tiles, const bool use_lut) {
     if (num_tiles == 0u) {
         return;
     }
@@ -379,13 +370,13 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_batch(uint32_t
     const uint32_t n_rep = num_tiles * 16u - 1u;
     ::_llk_math_eltwise_sfpu_start_(0);
 
-    if constexpr (kSolExpMode == 1) {
-        // Load 2-seg FP16 LUT for 2^u on [0, 0.5) & [0.5, 1.0):
-        //   L0 = (a1=0x3ca8 << 16) | (a0=0x3aa0), L4 = (c1=0x3aa8 << 16) | (c0=0x3c00).
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x3aa0u);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x3ca8u);
+    if (use_lut) {
+        // Load minimax 2-seg FP16 LUT for 2^u on [0, 0.5) & [0.5, 1.0):
+        //   L0 = (a1=0x3caf << 16) | (a0=0x3a9f), L4 = (c1=0x3aa1 << 16) | (c0=0x3c00).
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x3a9fu);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x3cafu);
         TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, 0x3c00u);
-        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, 0x3aa8u);
+        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, 0x3aa1u);
         constexpr uint32_t kRndZero = 2u;
         // Prologue for pair 0 (11 cycles)
         TTI_SFPLOADMACRO((0u << 2) | 1u, kFmt, ADDR_MOD_7, 0u | 0u);  // t0: LM0_A (L1) @ addr 0
@@ -544,6 +535,7 @@ struct SolStepState {
     bool mm_fmt = false;
     bool v_waited = false;
     bool use_exact_exp = false;
+    bool use_lut_exp = false;
     uint32_t v_wait_tiles = 0;
     uint32_t s6_next = 0;
 };
@@ -735,7 +727,7 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
 #if EXP_APPROX_MODE
         if (st.use_exact_exp) {
 #ifdef ARCH_BLACKHOLE
-            PACK((sol_exp_packthread_batch(st.uu_tiles)));
+            PACK((sol_exp_packthread_batch(st.uu_tiles, st.use_lut_exp)));
 #else
             for (uint32_t i = 0; i < st.uu_tiles; ++i) {
                 sol_exp_21f_packthread_tile(i);
@@ -758,7 +750,7 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         }
 #else
 #ifdef ARCH_BLACKHOLE
-        PACK((sol_exp_packthread_batch(st.uu_tiles)));
+        PACK((sol_exp_packthread_batch(st.uu_tiles, st.use_lut_exp)));
 #else
         for (uint32_t i = 0; i < st.uu_tiles; ++i) {
             sol_exp_21f_packthread_tile(i);
@@ -1104,6 +1096,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 #endif
         CircularBuffer(cb_max_scratch).reserve_back(kGroupStatsCap);
         configure_single_tile_pack(cb_max_scratch);
+#ifdef ARCH_BLACKHOLE
+        const auto kS2FullTile = ckernel::tensor_shape_from_num_faces(ckernel::MAX_FACE_R_DIM, 4u);
+        PACK((llk_pack_reduce_mask_config<ReduceDim::REDUCE_ROW, PackMode::Default>(cb_max_scratch)));
+#endif
         uint32_t last_w = 0;
         for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
@@ -1114,7 +1110,12 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             }
             if (any_init) {
                 if (last_w != 0) {
+#ifdef ARCH_BLACKHOLE
+                    MATH((llk_math_reduce_uninit()));
+                    UNPACK((llk_unpack_AB_reduce_block_max_row_uninit_runtime(false, false)));
+#else
                     reduce_block_max_row_uninit_runtime(cb_qkt_im, false, false);
+#endif
                     last_w = 0;
                 }
                 sdpa_reduce_copy_tile_to_dst_init_short(cb_max_in);
@@ -1131,9 +1132,20 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 const uint32_t w = W[g0 + gg];
                 if (w != last_w) {
                     if (last_w != 0) {
+#ifdef ARCH_BLACKHOLE
+                        MATH((llk_math_reduce_uninit()));
+                        UNPACK((llk_unpack_AB_reduce_block_max_row_uninit_runtime(false, false)));
+#else
                         reduce_block_max_row_uninit_runtime(cb_qkt_im, false, false);
+#endif
                     }
+#ifdef ARCH_BLACKHOLE
+                    UNPACK((llk_unpack_AB_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(w, false, kS2FullTile)));
+                    MATH((llk_math_reduce_block_max_row_init_runtime<DST_ACCUM_MODE>(
+                        w, cb_qkt_im, cb_identity_scale_in, kS2FullTile)));
+#else
                     reduce_block_max_row_init_runtime(cb_max_scratch, w, cb_qkt_im, cb_identity_scale_in, false);
+#endif
                     last_w = w;
                 }
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
@@ -1151,8 +1163,16 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             tile_regs_release();
         }
         if (last_w != 0) {
+#ifdef ARCH_BLACKHOLE
+            MATH((llk_math_reduce_uninit()));
+            UNPACK((llk_unpack_AB_reduce_block_max_row_uninit_runtime(false, false)));
+#else
             reduce_block_max_row_uninit_runtime(cb_qkt_im, false, false);
+#endif
         }
+#ifdef ARCH_BLACKHOLE
+        PACK((llk_pack_reduce_mask_clear()));
+#endif
         cb_push_back_hold_wr_ptr(cb_max_scratch, kGroupStatsCap);
         CircularBuffer(cb_max_scratch).wait_front(kGroupStatsCap);
         CircularBuffer(cb_exp_max_diff).reserve_back(kExpDiffCap);
@@ -1401,10 +1421,11 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 
 #if EXP_APPROX_MODE
     if (apply_col_bias) {
-        // Use accurate SFPU exp on the sparse approx branch (~9% of tiles at 15s) with -22 octave shift
+        // Use accurate Quad-14 SFPU exp on the sparse approx branch (~9% of tiles at 15s) with -22 octave shift
         // so P_ap = 2^-22 * exp(...) = 64 * 2^-28 * exp(...) matches exact Schraudolph's 2^-28 scale
         // without Schraudolph's +/-3% piecewise-linear ripple on 64-token pooled blocks.
         st.use_exact_exp = true;
+        st.use_lut_exp = false;
 #ifdef ARCH_BLACKHOLE
         PACK((sol_exp_packthread_init<scale_fp32>(2u)));
 #else
@@ -1412,6 +1433,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 #endif
     } else {
         st.use_exact_exp = false;
+        st.use_lut_exp = false;
         exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
         PACK({
             constexpr uint32_t kExpOctavesExact = 28;
@@ -1423,6 +1445,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         })
     }
 #else
+    st.use_lut_exp = !apply_col_bias;
 #ifdef ARCH_BLACKHOLE
     PACK((sol_exp_packthread_init<scale_fp32>(apply_col_bias ? 1u : 0u)));
 #else
@@ -1486,10 +1509,10 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
 #ifdef ARCH_BLACKHOLE
 #if EXP_APPROX_MODE
     if (st.use_exact_exp) {
-        PACK((sol_exp_packthread_uninit()));
+        PACK((sol_exp_packthread_uninit(st.use_lut_exp)));
     }
 #else
-    PACK((sol_exp_packthread_uninit()));
+    PACK((sol_exp_packthread_uninit(st.use_lut_exp)));
 #endif
 #endif
     v_waited = st.v_waited;
