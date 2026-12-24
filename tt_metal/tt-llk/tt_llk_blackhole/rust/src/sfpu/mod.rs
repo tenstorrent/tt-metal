@@ -35,6 +35,7 @@ pub mod expm1;
 pub mod expm1_cw;
 pub mod fill;
 pub mod fmod;
+pub mod gelu;
 pub mod gelu_tanh;
 pub mod hardmish;
 pub mod hardshrink;
