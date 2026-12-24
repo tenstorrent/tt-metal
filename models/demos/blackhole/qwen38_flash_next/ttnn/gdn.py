@@ -1162,19 +1162,16 @@ class Qwen38TTNNRowsSelectors:
         _deallocate(self.committed_mask, *self.onehot_bf16, self.history_select, self.committed_mask_c)
 
 
-def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwen38TTNNRowsSelectors:
-    """Derive the commit selects from the device accept count (fp32 ``[1,1,1,1]``, replicated).
-
-    A few tiny ops per pass, not per layer: the mask, the one-hot row, the history select as
-    ``onehot_row @ history_select_stack`` (exact: one row of the stack) and the PLE's one-hot scalars. Comparisons on
-    fp32 integers are exact.
-    """
+def build_history_select(accepted, constants: Qwen38TTNNGDNRowsConstants):
+    """The history select of :func:`build_rows_selectors` alone (``onehot_row @ history_select_stack``, relaid to
+    ``[1, 1, CHUNK_SIZE, CONV_WINDOW_TILE_ROWS]``), for a caller that reads no other selector (the MTP draft's history
+    derivation: the QSA raw-key history commit): the same three programs on the same operands, none of the mask or
+    one-hot comparisons."""
 
     _require_shape(accepted, (1, 1, 1, 1), label="accept count")
     if accepted.dtype != ttnn.float32:
         raise RuntimeError(f"accept count must be FP32, got {accepted.dtype}")
     dram = ttnn.DRAM_MEMORY_CONFIG
-    committed_mask = ttnn.le(constants.arange, accepted, memory_config=dram)
     onehot_row = ttnn.eq(constants.arange_row, accepted, dtype=ttnn.bfloat16, memory_config=dram)
     _require_shape(onehot_row, (1, 1, 1, CHUNK_SIZE), label="rows one-hot row")
     select_flat = ttnn.matmul(
@@ -1188,6 +1185,23 @@ def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwe
     # The last dim changes, so this is a real relayout into a new buffer, not a view of select_flat.
     history_select = ttnn.reshape(select_flat, (1, 1, CHUNK_SIZE, CONV_WINDOW_TILE_ROWS))
     _deallocate(select_flat)
+    return history_select
+
+
+def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwen38TTNNRowsSelectors:
+    """Derive the commit selects from the device accept count (fp32 ``[1,1,1,1]``, replicated).
+
+    A few tiny ops per pass, not per layer: the mask, the one-hot row, the history select as
+    ``onehot_row @ history_select_stack`` (exact: one row of the stack) and the PLE's one-hot scalars. Comparisons on
+    fp32 integers are exact.
+    """
+
+    _require_shape(accepted, (1, 1, 1, 1), label="accept count")
+    if accepted.dtype != ttnn.float32:
+        raise RuntimeError(f"accept count must be FP32, got {accepted.dtype}")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    committed_mask = ttnn.le(constants.arange, accepted, memory_config=dram)
+    history_select = build_history_select(accepted, constants)
     onehot_bf16 = tuple(
         ttnn.eq(accepted, float(index), dtype=ttnn.bfloat16, memory_config=dram) for index in range(constants.rows)
     )
@@ -1709,6 +1723,34 @@ class Qwen38TTNNRowsSelectorsLanes:
             *self.onehot_bf16,
             self.committed_counts,
         )
+
+
+def build_history_select_lanes(accepted_lanes, active_lanes, constants: Qwen38TTNNGDNLaneRowsConstants):
+    """The per-lane history select of :func:`build_rows_selectors_lanes` alone, for a caller that reads no other
+    selector (the lane draft's history derivation: the QSA raw-key history commit): the same programs on the same
+    operands, none of the mask / keep / one-hot ones.  Returns ``(history_select, committed)``; the caller
+    deallocates both."""
+
+    lanes = constants.lanes
+    for name, tensor in (("accept counts", accepted_lanes), ("active mask", active_lanes)):
+        _require_shape(tensor, (1, lanes, 1, 1), label=f"lane {name}")
+        if tensor.dtype != ttnn.float32:
+            raise RuntimeError(f"lane {name} must be FP32, got {tensor.dtype}")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    plus_one = ttnn.add(accepted_lanes, 1.0, memory_config=dram)
+    committed = ttnn.multiply(plus_one, active_lanes, memory_config=dram)
+    onehot_row = ttnn.eq(constants.arange_row, committed, dtype=ttnn.bfloat16, memory_config=dram)
+    _require_shape(onehot_row, (1, lanes, 1, CHUNK_SIZE), label="lane committed one-hot row")
+    select_flat = ttnn.matmul(
+        onehot_row,
+        constants.history_select_stack,
+        memory_config=dram,
+        compute_kernel_config=constants.select_compute_config,
+    )
+    _require_shape(select_flat, (1, lanes, 1, CHUNK_SIZE * CONV_WINDOW_TILE_ROWS), label="lane history select row")
+    history_select = ttnn.reshape(select_flat, (1, lanes, CHUNK_SIZE, CONV_WINDOW_TILE_ROWS))
+    _deallocate(plus_one, onehot_row, select_flat)
+    return history_select, committed
 
 
 def build_rows_selectors_lanes(

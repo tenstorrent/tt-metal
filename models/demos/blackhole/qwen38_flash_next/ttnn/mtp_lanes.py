@@ -18,6 +18,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -2797,13 +2798,15 @@ def forward_draft_history_lanes(
         raise RuntimeError("the text model is poisoned")
     alignment = verify.alignment
     try:
-        selectors = gdn_module.build_rows_selectors_lanes(
+        # the QSA raw-key history commit reads only the history select: the mask / keep / one-hot programs of the
+        # full selector set are not built here
+        history_select, committed = gdn_module.build_history_select_lanes(
             verify.accepted_lanes, verify.active_lanes, verify.gdn_lane_constants
         )
         alignment.layer.attention.commit_verify_lanes(
-            alignment.layer_state.attention_rows, selectors, target=draft.qsa_state
+            alignment.layer_state.attention_rows, SimpleNamespace(history_select=history_select), target=draft.qsa_state
         )
-        selectors.deallocate()
+        _deallocate(history_select, committed)
     except BaseException as error:
         model._mark_poisoned("forward_draft_history_lanes", 0, error)
 

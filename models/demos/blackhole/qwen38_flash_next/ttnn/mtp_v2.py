@@ -2388,9 +2388,13 @@ def forward_draft_history(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySt
         raise RuntimeError("the text model is poisoned")
     alignment = verify.alignment
     try:
-        selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants)
-        alignment.layer.attention.commit_verify(alignment.verify_state.attention, selectors, target=draft.qsa_state)
-        selectors.deallocate()
+        # the QSA raw-key history commit reads only the history select: the mask / one-hot comparisons of the full
+        # selector set (7 programs) are not built here
+        history_select = gdn_module.build_history_select(verify.accepted, verify.rows_constants)
+        alignment.layer.attention.commit_verify(
+            alignment.verify_state.attention, SimpleNamespace(history_select=history_select), target=draft.qsa_state
+        )
+        _deallocate(history_select)
     except BaseException as error:
         model._mark_poisoned("forward_draft_history", 0, error)
 
