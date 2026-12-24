@@ -24,3 +24,7 @@
 - Measured (device kernel ns): stagger off 45,208 vs on 44,909 (null); NoC swap 73,561 (worse); writer_shared 41,873 / 42,436 / 42,432 vs reader_after 43,310 / 43,874 / 43,345 on the flagged shape (−2.5%, noise band); 1280x5632 74,953 vs 83,527 (−10%); 32x5632 12,384 vs 12,387; 640x1408 13,293 vs 13,616.
 - Kept writer_shared (no regression anywhere, a 10% win where gamma is re-read 40x). Bottleneck: read and write phases each DRAM-bound at ~350–400 GB/s and serialized by the combine.
 - Golden 9/9 supported_pass (generated/solo_golden/rms_norm_rows/final); unit-test dir 14/14.
+
+## Perf 1
+
+**Round reference** (before any experiment): 640x5632 bf16 HiFi4 fp32-acc, instrumented op (writer_shared), `test_rms_norm_rows_perf.py::test_rms_norm_rows_perf` under `--profile --no-py-zones`: **42,432 ns** (median of 41,873 / 42,436 / 42,432 / 42,270 / 42,749). Guard: 1280x5632 74,973; 32x5632 12,374; 640x1408 13,157.
