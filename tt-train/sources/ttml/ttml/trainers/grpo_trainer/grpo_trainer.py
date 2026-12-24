@@ -1939,6 +1939,10 @@ class GRPOTrainer:
         ttml.autograd.AutoContext.get_instance().reset_graph()
         deallocate_tensors([nlog_old, mask, adv_ttml, loss])
 
+    def _trainable_params(self) -> Any:
+        """The parameters to train: only the adapters (and unfrozen modules) of a ``LoraModel``, else all of them."""
+        return _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
+
     def _apply_gradients(self) -> None:
         """Grad sync + ``on_before_optimizer_step`` + optional grad clip +
         ``optimizer.step()`` + ``zero_grad`` + LR scheduler step.
@@ -1953,32 +1957,29 @@ class GRPOTrainer:
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
-        trainable_params = (
-            _trainable_parameters(self.model) if isinstance(self.model, LoraModel) else self.model.parameters()
-        )
         if self._batch_layout.fsdp_enabled:
-            ttml.sync_gradients(trainable_params)
+            ttml.sync_gradients(self._trainable_params())
         elif self._batch_layout.ddp_context_enabled:
             # Parallelism-context DDP (Llama): a parallelism context
             # is initialized, so use its gradient sync. ``sync_gradients`` would
             # be a silent no-op here — it reduces over named mesh axes, and this
             # path opens no named mesh (``maybe_mesh()`` is None), so it would
             # leave gradients un-averaged.
-            ttml.core.distributed.synchronize_gradients(trainable_params)
+            ttml.core.distributed.synchronize_gradients(self._trainable_params())
         elif self._batch_layout.ddp_enabled:
             # Named-mesh DDP (Qwen3): no parallelism context exists,
             # so all-reduce + average grads over the "dp" mesh axis — the same
             # primitive FSDP uses. The loss normalization divides by
             # ``grad_sync_world_size`` (= the "dp" axis size here), matched to
             # this reduction.
-            ttml.sync_gradients(trainable_params)
+            ttml.sync_gradients(self._trainable_params())
 
         for cb in self.callbacks:
             self._time_callback(cb, "on_before_optimizer_step", self)
 
         if self.config.use_clip_grad_norm:
             ttml.core.clip_grad_norm(
-                trainable_params,
+                self._trainable_params(),
                 self.config.clip_grad_norm_max_norm,
             )
 
