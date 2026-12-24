@@ -930,6 +930,11 @@ class TestTriage:
             len(non_state_failures) == 0
         ), f"Check NOC status check failed with {len(non_state_failures)} failures: {non_state_failures}"
 
+    def test_check_noc_responses(self):
+        result = self.run_triage_script("check_noc_responses.py")
+        # A tile has a row only if its requests and responses differ while its NoC is idle.
+        assert not result, f"Unbalanced NoC requests: {[(str(row.location), row.result) for row in result]}"
+
     def test_check_pcie_health(self):
         result = self.run_triage_script("check_pcie_health.py")
         if result is None and os.environ.get("TT_METAL_SIMULATOR"):
