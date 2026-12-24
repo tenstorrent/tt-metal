@@ -136,16 +136,17 @@ def test_two_bank_index_list(mesh_device, expect_error):
     """Replay sharded and replicated top-k sets against a single changing per-chip window."""
     sp, tp = tuple(mesh_device.shape)
     rows, window, k = CHUNK // (sp * tp), 128, 128
-    index = TwoBankIndex(
-        mesh_device,
+    geometry = dict(
         active_kv_base=MAX_POSITIONS,
         window=window,
         chunk_global=CHUNK,
-        query_rows=rows,
         topk=k,
         sp_axis=SP_AXIS,
         tp_sequence_sharded=True,
     )
+    with expect_error(ValueError, "must cover one"):
+        TwoBankIndex(mesh_device, query_rows=2 * rows, **geometry)
+    index = TwoBankIndex(mesh_device, query_rows=rows, **geometry)
     metadata = [replicated_uint32_scalar(mesh_device, x) for x in (0, 32, CHUNK)]
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1))
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=(sp, tp))
@@ -163,9 +164,15 @@ def test_two_bank_index_list(mesh_device, expect_error):
         )
 
     def step():
-        writer = index.writer_for_chunk(metadata, first=True)
-        assert index.writer_for_chunk(metadata, first=False) is writer
-        return [index.joint_list(topk) for topk in sets]
+        chunk = index.chunk_for(metadata, first=True)
+        assert index.chunk_for(metadata, first=False) is chunk
+        first, built = index.joint_for(0, sets[0])
+        assert built and not index.joint_for(0, sets[0])[1]
+        # The next set overwrites the joint list in place.
+        saved = ttnn.clone(first)
+        second, built = index.joint_for(1, sets[1])
+        assert built and second.buffer_address() == first.buffer_address()
+        return saved, ttnn.clone(second)
 
     with TracedStep(mesh_device, step) as traced:
         traced.capture()
@@ -178,18 +185,18 @@ def test_two_bank_index_list(mesh_device, expect_error):
             last = pos.clamp(max=start + length - 1)
             last_id = MAX_POSITIONS + (start % CHUNK + last - start) % (2 * CHUNK)
             for output, bank in zip(traced.output, banks, strict=True):
-                assert output.tensor_topology() == index._window_rows.tensor_topology()
+                assert output.tensor_topology() == sets[0].tensor_topology()
                 joint = ttnn.to_torch(output, mesh_composer=composer).int()
                 assert torch.equal(joint.gather(-1, join - 1), last_id)
                 assert torch.equal(joint.gather(-1, join).squeeze(-1), bank.expand(sp, tp, rows))
 
     # Only the first layer can prepare new bounds. A failed preparation invalidates the previous chunk.
     with expect_error(ValueError, "metadata changed"):
-        index.writer_for_chunk([*metadata[:2], metadata[1]], first=False)
+        index.chunk_for([*metadata[:2], metadata[1]], first=False)
     with expect_error(RuntimeError, "Expected scalar bounds"):
-        index.start_chunk(index._offsets, metadata[2])
+        index.start_chunk((metadata[0], index._offsets, metadata[2]))
     with expect_error(ValueError, "needs the first layer"):
-        index.writer_for_chunk(metadata, first=False)
+        index.chunk_for(metadata, first=False)
 
 
 class _Stage:

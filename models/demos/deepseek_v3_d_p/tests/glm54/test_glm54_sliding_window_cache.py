@@ -90,7 +90,7 @@ def test_sliding_window_cache_traced_write_matches_scalar_write(mesh_device, exp
         active_kv_base=LIMIT,
         window=128,
         chunk_global=chunk,
-        query_rows=STRIPE,
+        query_rows=chunk // (mesh.shape[0] * mesh.shape[1]),
         topk=2048,
         sp_axis=0,
         tp_sequence_sharded=True,
@@ -110,7 +110,7 @@ def test_sliding_window_cache_traced_write_matches_scalar_write(mesh_device, exp
     meta = [replicated_uint32_scalar(mesh, v) for v in (32, 0, chunk)]
 
     def write():
-        cache.write(values, index.start_chunk(*meta[1:3]), 1)
+        cache.write(values, index.start_chunk(meta).writer, 1)
 
     ref = allocate_kv(mesh, 2 * chunk)
     with expect_error(IndexError, "28"):

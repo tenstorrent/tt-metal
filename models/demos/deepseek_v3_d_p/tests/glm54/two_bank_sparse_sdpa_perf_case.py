@@ -592,9 +592,7 @@ class TwoBankSparseSdpaPerfCase:
                 mla._dispatch.prefetched[shared] = entry
             elif not initial:
                 # A new group builds its own list even on a repeated sample.
-                if index._joint is not None:
-                    ttnn.deallocate(index._joint[1])
-                    index._joint = None
+                index.drop_joint()
                 mla._dispatch.prefetched.pop(layer, None)
             return run(
                 layer,

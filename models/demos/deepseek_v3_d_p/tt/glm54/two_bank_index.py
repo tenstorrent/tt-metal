@@ -21,6 +21,8 @@ compaction. Clamp padding queries to the last valid key to avoid reading stale K
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 
 import ttnn
@@ -60,6 +62,13 @@ def pass1_index_set(config, layer: int) -> int:
     return sum(not indexer_layer_is_reused(config, i) for i in range(first, layer + 1)) - 1
 
 
+class _Chunk(NamedTuple):
+    metadata: tuple[ttnn.Tensor, ...]
+    writer: tuple[ttnn.Tensor, ...]
+    window_rows: ttnn.Tensor
+    host_bounds: tuple[int, int, int] | None
+
+
 class TwoBankIndex:
     """Per-mesh constants and device math of pass 2's index list and workspace writes; pass-2 layers run serially and
     share it. Built once (outside any trace capture); every per-chunk input is read on device."""
@@ -82,99 +91,104 @@ class TwoBankIndex:
             raise ValueError(f"invalid SP axis {sp_axis}, query rows {query_rows} or chunk size {chunk_global}")
         sp, tp = mesh_device.shape[sp_axis], mesh_device.shape[1 - sp_axis]
         self.chunk_local = chunk_global // sp
-        if chunk_global % (sp * 32) or self.chunk_local % query_rows:
-            raise ValueError(f"chunk {chunk_global} must split into 32-row SP shards of whole query-row blocks")
+        if chunk_global % (sp * 32) or query_rows * (tp if tp_sequence_sharded else 1) != self.chunk_local:
+            raise ValueError(f"query rows {query_rows} must cover one 32-aligned SP shard of chunk {chunk_global}")
         if active_kv_base < chunk_global or active_kv_base % chunk_global:
             raise ValueError(f"workspace base {active_kv_base} must be a positive multiple of {chunk_global}")
         self.mesh_device = mesh_device
-        self._zero = ttnn.from_torch(
-            torch.zeros(1, 1, 1, 1, dtype=torch.int32),
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-        )
         self.active_kv_base = active_kv_base
-        self.window = window
         self.chunk_global = chunk_global
-        self.width = window + topk  # index list width
+        self.query_rows = query_rows
+        self.topk = topk
+        self._zero = self._scalar(0)
 
-        # Per chip: chip (s, t) holds row block [s, t] of a [sp, tp, ...] host tensor.
-        dims = [None, None]
-        dims[sp_axis], dims[1 - sp_axis] = 0, 1
-        mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims))
-
-        # Query row r of chip (s, t) is SP-shard row i = t * query_rows + r (TP-sequence-sharded queries) or r.
-        s_idx = torch.arange(sp).view(sp, 1, 1, 1)
-        t_idx = (
-            torch.arange(tp).view(1, tp, 1, 1) if tp_sequence_sharded else torch.zeros(1, tp, 1, 1, dtype=torch.int64)
-        )
-        # Two per-chip constants instead of three expanded [rows,width] coordinate grids.
-        offsets = torch.cat(
-            (s_idx.expand(sp, tp, 1, 1) * self.chunk_local, t_idx.expand(sp, tp, 1, 1) * query_rows), dim=-1
-        )
+        # One SP block offset and one query-row offset per chip.
+        offsets = torch.zeros(sp, tp, 1, 2, dtype=torch.int32)
+        offsets[:, :, 0, 0] = torch.arange(sp)[:, None] * self.chunk_local
+        if tp_sequence_sharded:
+            offsets[:, :, 0, 1] = torch.arange(tp) * query_rows
         self._offsets = ttnn.from_torch(
-            offsets.to(torch.int32),
+            offsets,
             device=mesh_device,
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=mapper,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(sp_axis, 1 - sp_axis)
+            ),
         )
-        self.query_rows = query_rows
-        self._chunk = None
-        self._window_rows = None  # [1, 1, rows, W + 1], packed IDs followed by a valid length per row
-        self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
 
-    def start_chunk(self, chunk_start: ttnn.Tensor, chunk_end: ttnn.Tensor):
-        """Prepare the workspace write extent and window once for this chunk, including on trace replay."""
-        self._chunk = self._window_rows = None
-        if self._joint is not None:
-            ttnn.deallocate(self._joint[1])
-            self._joint = None
-        self._window_rows, start, end = ttnn.experimental.prepare_two_bank_window(
-            chunk_start,
-            chunk_end,
+        # Pass-2 layers execute serially. Allocate once so eager launches and captured traces
+        # write the same buffers for every chunk and every group.
+        def empty(rows, width):
+            return ttnn.empty(
+                (1, 1, rows, width),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+        self._window_outputs = (empty(query_rows, window), empty(1, 1), empty(1, 1))
+        self._joint_buffer = empty(query_rows, window + topk)
+        self._chunk: _Chunk | None = None
+        self._joint = None
+
+    def _scalar(self, value: int):
+        return ttnn.from_torch(
+            torch.tensor([[[[value]]]], dtype=torch.int32),
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
+
+    def start_chunk(self, metadata, *, host_bounds=None) -> _Chunk:
+        """The first pass-2 layer uploads eager bounds or borrows the trace's three persistent scalars."""
+        self._chunk = None
+        self.drop_joint()
+        if metadata is None:
+            metadata = tuple(self._scalar(v) for v in host_bounds)
+        else:
+            metadata = tuple(metadata[:3])
+        rows, start, end = ttnn.experimental.prepare_two_bank_window(
+            metadata[1],
+            metadata[2],
             self._offsets,
             rows=self.query_rows,
             chunk=self.chunk_global,
             local=self.chunk_local,
             base=self.active_kv_base,
+            output_tensors=self._window_outputs,
         )
-        return [self._zero, start, end]
+        self._chunk = _Chunk(metadata, (self._zero, start, end), rows, host_bounds)
+        return self._chunk
 
-    def writer_for_chunk(self, metadata, *, first: bool, host_bounds=None):
-        """Only the first pass-2 layer prepares the window. Replays read the same buffers with new contents."""
+    def chunk_for(self, metadata, *, first: bool, host_bounds=None) -> _Chunk:
         if first:
-            writer = self.start_chunk(metadata[1], metadata[2])
-            self._chunk = (host_bounds, tuple(metadata[:3]) if host_bounds is None else None, writer)
-            return writer
-        if self._chunk is None:
+            return self.start_chunk(metadata, host_bounds=host_bounds)
+        chunk = self._chunk
+        if chunk is None:
             raise ValueError("pass 2 needs the first layer to prepare the window")
-        bounds, buffers, writer = self._chunk
-        # Eager layers upload separate copies. Traced layers share the slot and both bound tensors.
-        if bounds != host_bounds or (buffers is not None and any(buffers[i] is not metadata[i] for i in range(3))):
+        # Compare device inputs by identity. Replay updates their contents in place.
+        if host_bounds != chunk.host_bounds or (
+            host_bounds is None and any(prev is not metadata[i] for i, prev in enumerate(chunk.metadata))
+        ):
             raise ValueError("pass-2 metadata changed since the first layer prepared the window")
-        return writer
+        return chunk
+
+    def drop_joint(self):
+        """Forget the current top-k set. Its storage stays allocated."""
+        self._joint = None
 
     def joint_for(self, index_set: int, topk_indices: ttnn.Tensor) -> tuple[ttnn.Tensor, bool]:
-        """The chunk's index list for pass-1 top-k set number ``index_set`` (``pass1_index_set``), whose indices are
-        ``topk_indices``, and whether it was built now: the held one when it was built for this set since
-        ``start_chunk``, else ``joint_list`` (held, the previous one freed). Keyed by the set's number, not its buffer:
-        a set's contents change per chunk (``start_chunk`` drops the held list), and a buffer freed within a chunk can
-        come back as another set's."""
-        if self._joint is None or self._joint[0] != index_set:
-            if self._joint is not None:
-                ttnn.deallocate(self._joint[1])
-            self._joint = (index_set, self.joint_list(topk_indices))
-            return self._joint[1], True
-        return self._joint[1], False
-
-    def joint_list(self, topk_indices: ttnn.Tensor) -> ttnn.Tensor:
-        """The chunk's index list for one pass-1 top-k set ``[1, 1, query_rows, top-k]``: ``[window ids | top-k]``
-        compacted (see the module docstring), after ``start_chunk`` for the chunk. A new tensor."""
-        if self._window_rows is None:
-            raise ValueError("joint_list needs the chunk's window: call start_chunk first")
-        if topk_indices.shape[-1] != self.width - self.window:
-            raise ValueError(f"expected {self.width - self.window} top-k entries")
-        return ttnn.experimental.build_two_bank_indices(self._window_rows, topk_indices)
+        """Rebuild once per set. A new set may occupy the same input buffer as the previous one."""
+        if self._joint is not None and self._joint[0] == index_set:
+            return self._joint[1], False
+        if self._chunk is None:
+            raise ValueError("joint_for needs the first layer to prepare the window")
+        self.drop_joint()
+        joint = ttnn.experimental.build_two_bank_indices(
+            self._chunk.window_rows, topk_indices, output_tensor=self._joint_buffer
+        )
+        self._joint = (index_set, joint)
+        return joint, True
