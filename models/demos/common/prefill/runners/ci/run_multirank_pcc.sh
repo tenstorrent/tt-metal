@@ -70,9 +70,6 @@ sc4_rr_layout() {
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
   # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
   # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
-  # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
-  # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
-  RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
   PRODUCER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2;"
 }
 
@@ -240,8 +237,6 @@ case "${MODEL}" in
           PP_RANKS=1
           SC1_NUM_LAYERS=38
           RUNNER_ENV+=" export PREFILL_FABRIC_MODE=2d_torus_xy;"
-          # The same unfused norm as the SC4 [RING,RING] stages.
-          RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
         elif [ "${CONFIG}" = sc4_rr ]; then
           sc4_rr_layout
         fi
@@ -258,15 +253,17 @@ case "${MODEL}" in
     # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
     # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
     # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
-    # Tier-2 weights: the adapter reads GLM-5.3's checkpoint and TTNN cache and never builds or writes a cache
-    # (builds_missing_weight_cache=False), with seeded synthetic loop gates. Perf only: GLM-5.4 has no golden, and a
-    # looped model builds no KV chunk table. The prompt is the GLM-5.3 CI golden's 1M tokens.
+    # Use the released MXFP8 checkpoint and learned loop gates on both scales. The adapter verifies the
+    # matching GLM-5.4 cache, which includes MTP. GLM-5.3's trace supplies only the 1M prompt tokens.
+    if [[ -z "${GLM54_HF_MODEL:-}" && -z "${PREFILL_HF_MODEL:-}" ]]; then
+      GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
+    fi
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/glm54.json"
     PERF_ONLY=1
     READY_RANKS=4
     MTP_ENV=""
-    for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS TT_GLM53_MTP_TTNN_CACHE; do
+    for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
       MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
     done
     # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.

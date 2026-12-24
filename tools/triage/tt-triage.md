@@ -115,7 +115,7 @@ def run(args, context: Context) -> SemaphoreProvider:
     return SemaphoreProvider(get_dispatcher_data(args, context), ...)
 ```
 The points below describe how the existing providers are written. Triage doesn't enforce them.
-- When not: a check whose data no other script reads stays one script. None of the 10 `check_*` scripts is a provider; `check_noc_status` depends only on run_checks, dispatcher_data and elfs_cache. Data that public tt-exalens functions already return doesn't need a provider either: other scripts and repos can call those functions, so a view calls them directly.
+- When not: a check whose data no other script reads stays one script. None of the 11 `check_*` scripts is a provider; `check_noc_status` depends only on run_checks, dispatcher_data and elfs_cache. Data that public tt-exalens functions already return doesn't need a provider either: other scripts and repos can call those functions, so a view calls them directly.
 - Use one provider per data domain. Getters are keyed by what they read (`location`, `risc_location` or `device`). Pair each `get_x` with a `@cache` `get_cached_x`, because several views ask for the same location in one run.
 - The constructor makes every Inspector call up front, because each one is an RPC round trip. Per-location methods only read the device.
 - Data classes carry `triage_field` metadata, so a consumer gets columns for free.
@@ -149,7 +149,7 @@ if __name__ == "__main__":
 ## run_checks (`run_checks.py`)
 
 - It is the one way to iterate devices, blocks and cores, and it respects `--dev` and `--loc`:
-  - `run_per_device_check(fn(device))`
+  - `run_per_device_check(fn(device))`. Pass `include_broken_devices=True` only when `fn` does not access the device; it then also runs on devices marked broken.
   - `run_per_block_check(fn(location), block_filter=...)`
   - `run_per_core_check(fn(risc_debug), block_filter=..., core_filter=...)`
 - `fn` returns `None` (no row), one dataclass (one row) or a list (several rows). The Dev / Loc / RiscV / NEO columns are prepended for you.

@@ -108,12 +108,9 @@ inline void _llk_unpack_gather_compress_(const std::uint32_t l1_row_16_idx = 0)
  * Without this, any later UNPACR1_STRIDE (e.g. a strided tilize into SrcB) would block on the ARG FIFO. The stride
  * registers are left as-is, since every strided init reprograms them.
  *
- * Waits for UNPACKER1 to finish first, so the last UNPACR1_STRIDEs still run with the ARG FIFO enabled.
- *
  * @note Call after the last @ref _llk_unpack_gather_compress_, then call the next unpack op's init.
  */
 inline void _llk_unpack_gather_compress_uninit_()
 {
-    TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, 0, 0, ckernel::p_stall::UNPACK1);
     ckernel::cfg_rmw(THCON_UNPACKER1_REG0_ENABLE_ARG_FIFO_RMW, 0);
 }

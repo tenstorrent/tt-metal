@@ -930,6 +930,19 @@ class TestTriage:
             len(non_state_failures) == 0
         ), f"Check NOC status check failed with {len(non_state_failures)} failures: {non_state_failures}"
 
+    def test_check_pcie_health(self):
+        result = self.run_triage_script("check_pcie_health.py")
+        if result is None and os.environ.get("TT_METAL_SIMULATOR"):
+            pytest.skip("A simulated device has no PCI address")
+        assert result, "Expected a row for every device on PCIe"
+        for row in result:
+            pcie = row.result
+            assert re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]", pcie.pci_bdf), pcie.pci_bdf
+            assert pcie.link_speed and pcie.max_speed, f"No link speed for {pcie.pci_bdf}"
+            assert (
+                pcie.link_width and pcie.max_width and pcie.link_width <= pcie.max_width
+            ), f"Bad link width for {pcie.pci_bdf}: {pcie.link_width} of {pcie.max_width}"
+
     def test_dump_circular_buffers(self):
         result = self.run_triage_script("dump_circular_buffers.py")
         self.skip_unless_circular_buffers(result)
