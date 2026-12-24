@@ -1137,10 +1137,10 @@ FORCE_INLINE void noc_async_write_with_state(
  * Returns a command buffer to non-PCIe routing by clearing NOC_RET_ADDR_MID. Call this once at the end of
  * a batch opened with \a noc_async_write_set_pcie_state. The \a noc_async_write_set_state and
  * \a noc_async_write_one_packet_set_state functions also set MID when given a PCIe-routed address, so they
- * need this too. The \a _with_state issuers never write MID.
+ * need this too. \a noc_async_write_with_state and \a noc_async_write_one_packet_with_state never write MID.
  *
- * Waits for NOC_CMD_CTRL to be ready, nothing else; no preceding barrier is required. No-op on
- * architectures that do not encode PCIe routing in the NOC address.
+ * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so no preceding barrier is required. On
+ * Wormhole and Quasar, it does nothing.
  *
  * Return value: None
  *
