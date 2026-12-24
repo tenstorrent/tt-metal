@@ -141,7 +141,6 @@ class TtGlm54LoopMLA(ttMLA):
         metadata=None,
         injected=False,
         next_step=None,
-        writer_metadata=None,
         window_prepared: bool = False,
         prepare_next: bool = False,
         **_,
@@ -165,9 +164,13 @@ class TtGlm54LoopMLA(ttMLA):
         index = self._two_bank
         # One path: an eager call builds the chunk's metadata triple and takes the trace-safe branch too.
         host_metadata = metadata is None
+        host_bounds = None
         if host_metadata:
             start = kv_actual_isl or 0
             end = start + seq_len_local * self.sp_factor if actual_end is None else actual_end
+            if not 0 <= start < end <= start + index.chunk_global:
+                raise ValueError(f"invalid pass-2 chunk [{start}, {end})")
+            host_bounds = (cache_user_id, start, end)
             metadata = [
                 ttnn.from_torch(
                     torch.tensor([[[[value]]]], dtype=torch.int32),
@@ -180,15 +183,9 @@ class TtGlm54LoopMLA(ttMLA):
                 for value in (cache_user_id, start, end)
             ]
         local_layer = self.layer_idx - self.config.loop_first_layer
+        writer_metadata = index.writer_for_chunk(metadata, first=local_layer == 0, host_bounds=host_bounds)
         if not window_prepared:
             self._sliding_window_cache.restore(metadata, local_layer)
-        if writer_metadata is None:
-            # Standalone calls prepare at the first layer. The transformer prepares before entering MLA.
-            if self.layer_idx == self.config.loop_first_layer:
-                index.start_chunk(metadata[1], metadata[2])
-            writer_metadata = index.writer_metadata
-            if writer_metadata is None:
-                raise ValueError("pass 2 needs the first layer to prepare the window")
         self._sliding_window_cache.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)

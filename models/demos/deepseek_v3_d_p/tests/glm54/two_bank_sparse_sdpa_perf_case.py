@@ -576,12 +576,10 @@ class TwoBankSparseSdpaPerfCase:
         index = mla._two_bank
         initial = role == "first_full"
         self.reset_saved_kv()
-        extent = None
         if not initial:
-            extent = index.start_chunk(*self.metadata[1:3])
             # The benchmark may omit layers between groups. Only a shared receiver
             # inherits the first layer's prefix and prepared window directly.
-            free(self.forward(first, writer_metadata=extent, prepare_next=True))
+            free(self.forward(first, prepare_next=True))
         entry = mla._dispatch.prefetched[shared] if role in SHARED_ROLES else None
 
         def prepare():
@@ -603,7 +601,6 @@ class TwoBankSparseSdpaPerfCase:
                 presend=role not in ("boundary", "shared_last"),
                 prepare_next=role != "shared_last",
                 window_prepared=not initial,
-                writer_metadata=index.start_chunk(*self.metadata[1:3]) if initial else extent,
             )
 
         if role == "full":
@@ -625,7 +622,7 @@ class TwoBankSparseSdpaPerfCase:
                 self._check_production_path(
                     "shared_last",
                     receiver,
-                    lambda: self.forward(receiver, presend=False, window_prepared=True, writer_metadata=extent),
+                    lambda: self.forward(receiver, presend=False, window_prepared=True),
                 )
             )
         return prepare, step

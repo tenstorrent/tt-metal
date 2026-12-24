@@ -236,16 +236,19 @@ def test_two_bank_index_replays_partial_chunks(mesh_device):
         tp_sequence_sharded=True,
     )
     start, end = [replicated_uint32_scalar(mesh_device, x) for x in (0, CHUNK)]
-    # One causal bank-A entry per row makes the position of the join unambiguous.
-    host = torch.full((sp, tp, rows, k), -1, dtype=torch.int32)
-    host[..., 0] = 0
-    topk = ttnn.from_torch(
-        host,
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1)),
-    )
+
+    def replicated_topk(counts):
+        col = torch.arange(k, dtype=torch.int32)
+        host = torch.where(col < counts, col, -1)
+        return ttnn.from_torch(
+            host,
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+
+    topk = replicated_topk(torch.ones(1, 1, rows, 1))
 
     def step():
         index.start_chunk(start, end)
@@ -257,15 +260,52 @@ def test_two_bank_index_replays_partial_chunks(mesh_device):
         for s, length in [(0, 1), (32, 95), (CHUNK - 32, 129), (CHUNK, 33), (CHUNK + 96, CHUNK), (0, CHUNK)]:
             for dst, value in zip((start, end), (s, s + length), strict=True):
                 ttnn.copy(replicated_uint32_scalar(mesh_device, value), dst)
-            traced.replay()
-            got = ttnn.to_torch(traced.output, mesh_composer=composer).to(torch.int64) & SENTINEL
             positions = torch.tensor(rotated_chunk_positions(s, sp, index.chunk_local)).reshape(sp, tp, rows, 1)
+            # Maximal causal prefix common to all chips. At s=0 this exercises 126, 127 and 128.
+            counts = (positions.amin((0, 1), keepdim=True) + 1).clamp(max=min(k, s + length))
+            ttnn.copy(replicated_topk(counts), topk)
+            traced.replay()
+            assert traced.output.tensor_topology() == index._window_rows.tensor_topology()
+            got = ttnn.to_torch(traced.output, mesh_composer=composer).to(torch.int64) & SENTINEL
             valid = (positions + 1).clamp(max=window)
             col = torch.arange(window + k)
             keys = (positions + 1 - valid + col).clamp(max=s + length - 1)
             ids = MAX_POSITIONS + (s % CHUNK + keys - s) % (2 * CHUNK)
-            expected = torch.where(col < valid, ids, torch.where(col == valid, 0, SENTINEL))
+            expected = torch.where(col < valid, ids, torch.where(col - valid < counts, col - valid, SENTINEL))
             assert torch.equal(got, expected), (s, length, (got != expected).nonzero()[:4])
+
+
+@pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
+def test_two_bank_index_validation(mesh_device, expect_error):
+    """Reject stale writer state and malformed native calls before allocating index rows."""
+    sp, tp = tuple(mesh_device.shape)
+    rows = CHUNK // (sp * tp)
+    index = TwoBankIndex(
+        mesh_device,
+        active_kv_base=MAX_POSITIONS,
+        window=128,
+        chunk_global=CHUNK,
+        query_rows=rows,
+        topk=128,
+        sp_axis=SP_AXIS,
+        tp_sequence_sharded=True,
+    )
+    metadata = [replicated_uint32_scalar(mesh_device, x) for x in (0, 0, CHUNK)]
+    writer = index.writer_for_chunk(metadata, first=True)
+    assert index.writer_for_chunk(metadata, first=False) is writer
+    with expect_error(ValueError, "metadata changed"):
+        index.writer_for_chunk([*metadata[:2], metadata[1]], first=False)
+    with expect_error(RuntimeError, "Expected .*aligned k"):
+        ttnn.experimental.build_two_bank_indices(index._window_rows, ttnn.reshape(metadata[0], (1, 1)))
+    with expect_error(RuntimeError, "Invalid query row count"):
+        ttnn.experimental.prepare_two_bank_window(
+            *metadata[1:], index._offsets, rows=0, chunk=CHUNK, local=index.chunk_local, base=MAX_POSITIONS
+        )
+    with expect_error(RuntimeError, "Expected scalar bounds"):
+        index.start_chunk(index._offsets, metadata[2])
+    with expect_error(ValueError, "needs the first layer"):
+        index.writer_for_chunk(metadata, first=False)
 
 
 class _Stage:

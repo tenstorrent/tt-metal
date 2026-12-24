@@ -11,7 +11,9 @@ namespace ttnn::operations::experimental::two_bank_index::detail {
 void bind_two_bank_index(nb::module_& mod) {
     ttnn::bind_function<"prepare_two_bank_window", "ttnn.experimental.">(
         mod,
-        "Return packed [128 window IDs, valid length] rows and the active KV write start and exclusive end.",
+        "Prepare GLM-5.4 window rows from replicated uint32 bounds (0 <= start < end <= start + chunk) "
+        "and [1,1,1,2] per-chip SP and TP offsets. Return [1,1,rows,129] packed IDs and valid lengths, "
+        "plus scalar workspace start and exclusive end.",
         &ttnn::experimental::prepare_two_bank_window,
         nb::arg("start"),
         nb::arg("end"),
@@ -20,11 +22,11 @@ void bind_two_bank_index(nb::module_& mod) {
         nb::arg("rows"),
         nb::arg("chunk"),
         nb::arg("local"),
-        nb::arg("base"),
-        nb::arg("window"));
+        nb::arg("base"));
     ttnn::bind_function<"build_two_bank_indices", "ttnn.experimental.">(
         mod,
-        "Merge prepared GLM-5.4 window rows and causal top-k indices with UINT32_MAX sentinel tails.",
+        "Append [1,1,rows,k] causal top-k indices to prepared GLM-5.4 window rows. "
+        "Each top-k row at position p must have at most p+1 entries followed by UINT32_MAX padding.",
         &ttnn::experimental::build_two_bank_indices,
         nb::arg("window_rows"),
         nb::arg("topk"));
