@@ -104,29 +104,29 @@ inline void noc_async_read_with_trid(uint32_t dst_l1, abi::NocEndpoint src, uint
 
 // Issues one packet of at most len_bytes and returns the bytes issued, or 0 if the write cmd buf is busy.
 inline uint32_t noc_try_write_packet_with_trid(
-    uint32_t src_l1, abi::NocEndpoint dst, uint32_t len_bytes, uint32_t trid) {
-    if (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+    uint32_t src_l1, abi::NocEndpoint dst, uint32_t len_bytes, uint32_t trid, uint32_t noc = noc_index) {
+    if (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
         return 0;
     }
     const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
-    ncrisc_noc_set_transaction_id<true>(noc_index, write_cmd_buf, trid);
+    ncrisc_noc_set_transaction_id<true>(noc, write_cmd_buf, trid);
     noc_wwrite_with_state<DM_DEDICATED_NOC, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_wait>(
-        noc_index, src_l1, dst.noc_xy_addr, dst.local_addr, n);
+        noc, src_l1, dst.noc_xy_addr, dst.local_addr, n);
     return n;
 }
 
-// noc_try_write_packet_with_trid() on NoC0, from a NoC1 seat.
+// VC a NoC1 seat's NoC0 write cmd buf is set up for.
+inline uint32_t noc0_write_vc = NOC_BCAST_VC_START;
+
+// noc_try_write_packet_with_trid() on NoC0 and `vc`, from a NoC1 seat.
 inline uint32_t noc0_try_write_packet_with_trid(
     uint32_t src_l1, abi::NocEndpoint dst, uint32_t len_bytes, uint32_t trid, uint32_t vc) {
-    if (!noc_cmd_buf_ready(0, write_cmd_buf)) {
-        return 0;
+    if (vc != noc0_write_vc) {
+        while (!noc_cmd_buf_ready(0, write_cmd_buf));
+        noc_write_init_state<write_cmd_buf, CQ_NOC_mkp>(0, vc);
+        noc0_write_vc = vc;
     }
-    const uint32_t n = len_bytes > NOC_MAX_BURST_SIZE ? uint32_t(NOC_MAX_BURST_SIZE) : len_bytes;
-    noc_write_init_state<write_cmd_buf, CQ_NOC_mkp>(0, vc);
-    ncrisc_noc_set_transaction_id<true>(0, write_cmd_buf, trid);
-    noc_wwrite_with_state<DM_DEDICATED_NOC, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_wait>(
-        0, src_l1, dst.noc_xy_addr, dst.local_addr, n);
-    return n;
+    return noc_try_write_packet_with_trid(src_l1, dst, len_bytes, trid, 0);
 }
 
 // Issues one posted packet of at most NOC_MAX_BURST_SIZE to an on-chip L1 endpoint, whose upper address is 0.
