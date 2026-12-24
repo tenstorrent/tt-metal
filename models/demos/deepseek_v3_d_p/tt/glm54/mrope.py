@@ -122,22 +122,19 @@ class ChunkRotaryTables:
         self.tables = tables
         self._dirty: set[int] = set()
 
-    def stage(self, start: int | None, end: int | None, positions: ImagePositions | None) -> None:
+    def stage(self, start: int | None, positions: ImagePositions | None) -> None:
+        """Write a full padded chunk after the runtime validates its real bounds and grids."""
         if start is None:
             if positions is not None:
                 raise ValueError("Image positions require host chunk bounds")
             affected = self._dirty.copy()
         else:
-            if start < 0 or start % 32 or end is None or not start < end <= start + self.chunk_size:
-                raise ValueError("Invalid MRoPE chunk bounds or start outside the KV tile grid")
             first = start // self.chunk_size
             affected = {first, (start + self.chunk_size - 1) // self.chunk_size}
-            if positions is not None:
-                positions.validate(start, end)
-                if positions.grids or positions.offset:
-                    self._dirty.update(affected)
-                    self._write(start, positions)
-                    return
+            if positions is not None and (positions.grids or positions.offset):
+                self._dirty.update(affected)
+                self._write(start, positions)
+                return
         for slab in self._dirty.intersection(affected):
             self._write(slab * self.chunk_size, ImagePositions())
             self._dirty.remove(slab)

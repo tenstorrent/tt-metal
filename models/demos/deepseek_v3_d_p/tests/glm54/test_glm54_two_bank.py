@@ -430,7 +430,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         tables = ChunkRotaryTables(stage.rope_setup, CHUNK, stage.rope)
     for slot, start, end in SCHEDULES[schedule]:
         if tables is not None:
-            tables.stage(start, end, ImagePositions(grids=(IMAGE,)) if slot == 0 else None)
+            tables.stage(start, ImagePositions(grids=(IMAGE,)) if slot == 0 else None)
         sets = stage.pass1_chunk(slot, start, end)
         for k, s in enumerate(sets):
             set_rows[(slot, k)].append(stage.indices(s, start)[: end - start])

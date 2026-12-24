@@ -95,6 +95,7 @@ def test_runtime_rejects_invalid_image_before_writing(slot, start, end, message,
     positions = ImagePositions(grids=(ImageGrid(48, 4, 8),))
     with expect_error(ValueError, message):
         runtime.prefill_chunk(None, None, slot, start, end, image_positions=positions)
+    assert runtime._image_tables is None
 
 
 @pytest.mark.parametrize(
@@ -158,7 +159,7 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
         ]:
             current, phases = _case(start, size, sp, images)
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[[[start]]]]), dtype=ttnn.uint32), offset)
-            tables.stage(start, min(start + size, 3 * size), current)
+            tables.stage(start, current)
             eager = [read(tensor) for tensor in run()]
             ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
             expected = apply_rotary_emb(x[..., :64].transpose(1, 2), phases).transpose(1, 2)

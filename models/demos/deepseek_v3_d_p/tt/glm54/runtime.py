@@ -212,9 +212,18 @@ class TtGlm54Runtime(TtPrefillRuntime):
                 raise ValueError("Image positions require host slot and chunk bounds")
             if actual_end is not None and actual_end > cfg.max_seq_len:
                 raise ValueError("Chunk end exceeds the per-user cache")
+            if actual_start is not None and (
+                actual_start < 0
+                or actual_start % 32
+                or actual_end is None
+                or not actual_start < actual_end <= actual_start + cfg.chunk_size
+            ):
+                raise ValueError("Invalid MRoPE chunk bounds or start outside the KV tile grid")
+            if image_positions is not None:
+                image_positions.validate(actual_start, actual_end)
             if self._image_tables is None:
                 self._image_tables = ChunkRotaryTables(self.model.rope_setup, cfg.chunk_size, self.model.indexed_rope)
-            self._image_tables.stage(actual_start, actual_end, image_positions)
+            self._image_tables.stage(actual_start, image_positions)
         if self.config.use_trace:
             if loop_handoff is not None:
                 if self._extras_are_caller_filled:
