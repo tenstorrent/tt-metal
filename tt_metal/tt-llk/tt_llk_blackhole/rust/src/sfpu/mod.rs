@@ -32,6 +32,7 @@ pub mod negative;
 pub mod relu;
 pub mod square;
 pub mod threshold;
+pub mod unary_comp;
 pub mod unary_shift;
 
 /// LReg `lreg` takes vector `index` past the row counter (sfpi's `dst_reg[index]`), converted from the format the
