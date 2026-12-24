@@ -100,11 +100,22 @@ void validate_owner_buffers(
     check_span(metadata, 3);
     check_span(start, 1);
     check_span(end, 1);
+    const std::array<const Tensor*, 5> sources = {
+        &rows, &shared, metadata ? &*metadata : nullptr, start ? &*start : nullptr, end ? &*end : nullptr};
+    // The cached argument table binds each buffer to a unique source slot on its first launch.
+    for (size_t i = 0; i < sources.size(); ++i) {
+        if (sources[i]) {
+            for (size_t j = 0; j < i; ++j) {
+                TT_FATAL(
+                    !sources[j] || sources[i]->buffer() != sources[j]->buffer(),
+                    "moe_tail: owner inputs require distinct buffers");
+            }
+        }
+    }
     if (output) {
         check_operand(*output, Layout::TILE);
         const auto* out = output->buffer();
-        for (const Tensor* input :
-             {&rows, &shared, metadata ? &*metadata : nullptr, start ? &*start : nullptr, end ? &*end : nullptr}) {
+        for (const Tensor* input : sources) {
             if (input) {
                 const auto* buf = input->buffer();
                 TT_FATAL(
