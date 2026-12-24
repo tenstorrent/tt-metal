@@ -225,8 +225,9 @@ class SFPU_BCAST_DIM(TemplateParameter):
     ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
-    the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and
-    add_top_row pass it so every binary-SFPU variant emits the same CSV column.
+    the pairing kernel. ``None_`` is unused by the bcast kernel (whose 3 to 5 tile
+    layout follows ``SFPU_BCAST_NORMALIZE``); pairing and add_top_row pass it so every
+    binary-SFPU variant emits the same CSV column.
     """
 
     sfpu_bcast_dim: BroadcastType = BroadcastType.None_
@@ -808,8 +809,8 @@ class SFPU_COMPUTE_API_KERNELS(TemplateParameter):
 
 @dataclass
 class SFPU_OP_TYPES(TemplateParameter):
-    """Quasar: run every op that has an op type through it, with an explicit layout, not through its named kernel
-    (``calculate_*``). Never together with SFPU_COMPUTE_API_KERNELS.
+    """Quasar: run every op through its op type, with an explicit layout, not through its named kernel
+    (``calculate_*``). An op with no op type does not build. Never together with SFPU_COMPUTE_API_KERNELS.
 
     A macro because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_COMPUTE_API_KERNELS.
     """
@@ -820,6 +821,28 @@ class SFPU_OP_TYPES(TemplateParameter):
         if not self.op_types:
             return ""
         return "#define SFPU_OP_TYPES 1"
+
+
+@dataclass
+class SFPU_UNARY_SIGN_MAGNITUDE(TemplateParameter):
+    """Quasar unary harness, with SFPU_OP_TYPES: the Int32 op types run on a sign-magnitude Dest (SM32).
+    ``zero_comp_casts`` picks, of the two op types that compare a sign-magnitude Int32 with zero, the one that
+    casts to two's complement first (op::CompIntZero) over the one that reads the sign-magnitude word
+    (op::ZeroComp).
+
+    Macros because sfpu_operations_quasar.h selects on ``#ifdef``, like SFPU_OP_TYPES.
+    """
+
+    unary_sign_magnitude: bool = False
+    zero_comp_casts: bool = False
+
+    def convert_to_cpp(self) -> str:
+        if not self.unary_sign_magnitude:
+            return ""
+        lines = ["#define SFPU_UNARY_SIGN_MAGNITUDE 1"]
+        if self.zero_comp_casts:
+            lines.append("#define SFPU_UNARY_ZERO_COMP_CASTS 1")
+        return "\n".join(lines)
 
 
 @dataclass
@@ -1592,6 +1615,16 @@ class UNPACKER_ENGINE_SEL(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr std::uint32_t UNPACKER_ENGINE_SEL = p_unpacr::{self.unpacker_engine_sel.value};"
+
+
+@dataclass
+class DENSE_TILES(TemplateParameter):
+    """Reduce writes its result in the compact Dest layout of the tiny output tile."""
+
+    dense_tiles: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool DENSE_TILES = {str(self.dense_tiles).lower()};"
 
 
 @dataclass
@@ -2460,7 +2493,9 @@ class MAX_POOL_CHUNK(RuntimeParameter):
 
 @dataclass
 class SIGN_MAGNITUDE_FORMAT(TemplateParameter):
-    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM."""
+    """SMAG32 Dest datapath toggle; read by the quant binary ops, int ADD/MUL, signed comparisons, GCD and LCM,
+    and with SFPU_OP_TYPES (Quasar) also by bitwise, DIV_INT32, DIV_INT32_FLOOR, FMOD_INT32 and REMAINDER_INT32.
+    """
 
     sign_magnitude: bool = False
 

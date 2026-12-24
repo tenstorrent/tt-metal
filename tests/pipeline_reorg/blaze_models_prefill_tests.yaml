@@ -357,18 +357,22 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T) MoE accuracy 5k"
+- name: "MoE Block Tests (Kimi-K3 accuracy + cross-model skewed routing 5k / 4x4 packed)"
   fabric_profile: torus_xy
   cmd: |
 
     mpirun --bind-to none --pernode --tag-output bash -lc '
-      set -e
+      set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
+      T=models/demos/deepseek_v3_d_p/tests
       # (the block perf gate, test_moe_block_perf, runs in the MoE perf leg below, on the 14 kW pool its baselines are cut on)
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
+      python3 -m pytest $T/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
+      python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(dsv41_flash-8x4-5120 or mistral_large_4-8x4-5120 or minimax_m4-8x4-5120) and not real" -vvv --tb=short -rs | tee /tmp/moe_skew_8x4.out
+      grep -qE "(^|[^0-9])3 passed" /tmp/moe_skew_8x4.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/moe_skew_8x4.out
+      $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 4 $T/moe_block/test_moe_block_models.py::test_moe_block_skew -k "(glm53-xy4 and packed) or kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800)"
     '
-  test_type: kimi_k3_moe
-  test_tags: [kimi_k3, moe]
+  test_type: moe_block_tests
+  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, mistral_large_4, moe]
   test_group: module
   skus:
     bh_sc1:

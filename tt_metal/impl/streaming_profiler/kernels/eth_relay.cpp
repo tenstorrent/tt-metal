@@ -60,6 +60,10 @@ __attribute__((noinline)) void ship(SocketSenderInterface& sender, uint32_t xy, 
     push_fifo(sender, kStageAddr, sender.write_ptr, bytes);
     socket_push_pages(sender, pages);
     notify_bytes_sent(sender);
+    // write_to_host leaves NOC_RET_ADDR_MID routed to host. On an idle eth core the inline-write emulation behind
+    // write_word issues on the same command buffer and does not program MID, so the next ring head write would go to
+    // host memory. Put the routing back; the next write_to_host sets it again.
+    noc_async_write_clear_pcie_state(NOC_INDEX, write_cmd_buf);
 }
 
 struct SyncRing {

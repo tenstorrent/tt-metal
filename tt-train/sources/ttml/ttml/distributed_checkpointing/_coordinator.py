@@ -2,12 +2,12 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Multi-rank coordination for save and load.
+"""Multi-rank coordination for collective checkpoint and canonical-assign operations.
 
-The ranks of a save or load form a group: by default every rank of the current context (the MPI world ``tt-run``
+The ranks of an operation form a group: by default every rank of the current context (the MPI world ``tt-run``
 launches, or this process's sub-context when tt-run splits the job), or the ranks the caller lists in ``ranks=``. A
 group of several ranks talks over an MPI communicator of its own, made from the current context on the group's first
-save or load and kept for the life of the process: a duplicate of the context's for every rank of it, or a sub-context
+call and kept for the life of the process: a duplicate of the context's for every rank of it, or a sub-context
 of the listed ranks made with ``create_sub_context`` under DCP's tag, in which only they take part. No message of the
 coordinator can then be matched with any other traffic. A rank's position in its group is its ``rank`` here. The
 rules callers follow are in the package docstring.
@@ -401,9 +401,10 @@ def partial_meshes(holdings) -> dict[int, tuple[int, int]]:
 
 
 def current_group(ranks: Sequence[int] | None = None) -> Group:
-    """This process's group for a save or load: the listed ``ranks`` of the current context, or every rank of it. Not a
-    getter: a group of several ranks makes its communicator on the process's first call for it (``_transport``), a
-    collective of its members, so only the group's ranks call this, all at the same point, as save and load do. A
+    """This process's group for a collective DCP call: the listed ``ranks`` of the current context, or every rank of
+    it. Not a getter: a group of several ranks makes its communicator on the process's first call for it
+    (``_transport``), a collective of its members, so only the group's ranks call this, all at the same point, as
+    ``save``, ``load`` and ``assign_canonical*`` do. A
     group of one runs on a ``LoopbackTransport`` under the process's MPI world rank as ``this_world_rank`` reports it
     (nonzero in a one-rank sub context of a split launch, or with ``ranks=[r]``), which names its data files. A
     ``ranks`` that is not a valid list is refused before any message is sent, as a ``CheckpointError`` naming the

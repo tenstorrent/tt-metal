@@ -967,6 +967,51 @@ protected:
         std::sort(domain_routed.begin(), domain_routed.end(), by_port);
         std::sort(peer_routed.begin(), peer_routed.end(), by_port);
 
+        if (!credit_order) {
+            // Whether this host's wiring can show the scenario, decided from records every process holds alike, so
+            // every process skips or none does (a skip after a collective would leave the others waiting on the next).
+            const auto any = [&](auto pred) {
+                return std::any_of(domain_routed.begin(), domain_routed.end(), pred) ||
+                       std::any_of(peer_routed.begin(), peer_routed.end(), pred);
+            };
+            if (planes_down) {
+                // each end numbers its planes in its own link order: on wiring that doesn't keep that order across the
+                // cable (a cross-wired P300 QuietBox) the two ends take different links down
+                const bool ends_disagree =
+                    std::any_of(domain_routed.begin(), domain_routed.end(), [&](const RoutedPort& p) {
+                        const auto* q = find_port(peer_routed, p.peer_asic, p.peer_chan);
+                        return q != nullptr && q->peer_asic == p.asic && q->peer_chan == p.chan && q->live != p.live;
+                    });
+                if (ends_disagree) {
+                    GTEST_SKIP() << "the two ends of a cable number their planes differently on this host's wiring, so "
+                                    "TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES takes down different links at each end";
+                }
+                // a domain whose down links are past its chips' planes has no router on them, so none relays there
+                if (!any([](const RoutedPort& p) { return p.live == 0; })) {
+                    GTEST_SKIP() << "no relaying router in either domain: the down planes are past this host's links";
+                }
+            } else {
+                // scenarios 3 and 4: a side with more links than its domain's planes builds aux routers; on one plane
+                // the domain's mesh has no routers to carry an aux link's traffic
+                if (!any([](const RoutedPort& p) { return p.live != 0 && p.owned == 0; })) {
+                    GTEST_SKIP() << "no aux router in either domain: no side has more links than its domain's planes";
+                }
+                const auto planes_of = [](const std::vector<RoutedPort>& v) {
+                    std::set<uint32_t> planes;
+                    for (const auto& p : v) {
+                        if (p.owned != 0) {
+                            planes.insert(p.plane);
+                        }
+                    }
+                    return planes.size();
+                };
+                if (std::min(planes_of(domain_routed), planes_of(peer_routed)) < 2) {
+                    GTEST_SKIP()
+                        << "a domain routes on one plane: its mesh has no routers to carry an aux link's traffic";
+                }
+            }
+        }
+
         // every live link, matched to its far end; both ends must agree it is live
         std::vector<std::pair<InterDomainPort, RoutedPort>> cables;
         for (size_t i = 0; i < ports.size(); ++i) {
@@ -1025,15 +1070,6 @@ protected:
             relay_packet,
             peer_domain_,
             peer_payload);
-        // a plane down: a relaying router in either domain (a domain whose down links are past its chips' planes has no
-        // router on them, so none relays there)
-        if (planes_down) {
-            const auto relays = [](const std::vector<RoutedPort>& v) {
-                return std::any_of(v.begin(), v.end(), [](const RoutedPort& p) { return p.live == 0; });
-            };
-            ASSERT_TRUE(relays(domain_routed) || relays(peer_routed))
-                << "no relaying router in either domain: is a plane down?";
-        }
         // this process's port i sends into slots slot_base[i] + 0..2 (where it leads into the peer domain)
         std::vector<uint32_t> slot_base;
         for (const auto& p : mine_routed) {

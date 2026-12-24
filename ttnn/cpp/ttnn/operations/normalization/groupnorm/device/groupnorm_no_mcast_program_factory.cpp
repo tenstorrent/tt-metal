@@ -975,12 +975,13 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
              ? "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/welford_groupnorm_metal2.cpp"
              : "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/groupnorm.cpp");
 
+    const KernelBuildOptLevel compute_opt_level = groupnorm_compute_opt_level(device->arch());
+
     auto make_compute_spec = [&](uint32_t g) {
         return KernelSpec{
             .unique_id = KernelSpecName{g == 0 ? "compute_group_1" : "compute_group_2"},
             .source = compute_kernel_path,
-            // A compute kernel with no explicit level built at O3 under the legacy API.
-            .compiler_options = {.defines = eltwise_binary_defines, .opt_level = KernelBuildOptLevel::O3},
+            .compiler_options = {.defines = eltwise_binary_defines, .opt_level = compute_opt_level},
             .compile_time_args = make_compute_compile_time_args(g),
             .hw_config = to_compute_hardware_config(compute_kernel_config),
         };

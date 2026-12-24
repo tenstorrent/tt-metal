@@ -408,9 +408,9 @@ TEST(ProtectedDomainEffectsTest, ZBoundaryLandingAcquiresOnTheWiredVc) {
             SCOPED_TRACE(enchantum::to_string(egress));
             const builder::RouterProducerSlots slots(builder::routing_direction_to_eth_direction(egress), {5, 4, 0});
             const ExpressInjectionPolicy vc_off(
-                q, caps, ZPortRole::INTERMESH_BOUNDARY, egress, k_cardinal, /*intermesh_vc_disabled=*/true);
+                q, caps, ZPortRole::BOUNDARY, egress, k_cardinal, /*intermesh_vc_disabled=*/true);
             const ExpressInjectionPolicy vc_on(
-                q, caps, ZPortRole::INTERMESH_BOUNDARY, egress, k_cardinal, /*intermesh_vc_disabled=*/false);
+                q, caps, ZPortRole::BOUNDARY, egress, k_cardinal, /*intermesh_vc_disabled=*/false);
 
             // Z is the last slot on each cardinal router, after the worker on VC0 and the other cardinals.
             const bool north_south = egress == RoutingDirection::N || egress == RoutingDirection::S;

@@ -52,7 +52,12 @@ template <
     // byte offset), threaded in by the TensorAccessor deduction guide so it survives to the NoC call site.
     // Purely a type tag -- no runtime state, no effect on distribution behavior. NO_BINDING_ID when the
     // accessor was not built from a Metal 2.0 binding token.
-    uint32_t BindingId = NO_BINDING_ID>
+    uint32_t BindingId = NO_BINDING_ID,
+    // The page size, when it is fixed at compile time: set on Quasar by the binding-token deduction guide for an
+    // interleaved tensor whose page size is a compile-time arg (the token ctor takes no page size). 0 when it is a
+    // runtime value. Lets the page address multiply by a constant. Like BindingId, a type tag: no effect on
+    // distribution.
+    uint32_t PageSizeCT = 0>
 struct DistributionSpec {
     static constexpr uint32_t binding_id = BindingId;
     static constexpr bool has_static_rank = RankCT != 0;

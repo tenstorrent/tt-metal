@@ -219,7 +219,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             const DataFormat math_format = static_cast<DataFormat>(formats.math);
             _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
-            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
 #ifdef ELTWISE_BCAST_HIFI_INIT
         // A HiFi3 Float32 Elwmul broadcast init next to the SFPU init (the SFPU thread runs that one), as a flow with one init per op has it. Unpack-to-Dest
