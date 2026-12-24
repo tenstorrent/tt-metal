@@ -750,8 +750,9 @@ inline void noc_async_read_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd
  * accepts a PCIe-routed address and already sets NOC_TARG_ADDR_MID. It exists so that the PCIe setup and
  * its teardown, \a noc_async_read_clear_pcie_state, read as a pair.
  *
- * Always follow a batch with \a noc_async_read_clear_pcie_state. NOC_TARG_ADDR_MID is sticky, so if it is
- * left set the next ordinary on-chip read on read_cmd_buf is misrouted to host memory.
+ * Always follow a batch with \a noc_async_read_clear_pcie_state. On architectures that encode PCIe routing in the
+ * NOC address, NOC_TARG_ADDR_MID is sticky, so if it is left set the next ordinary on-chip read on read_cmd_buf is
+ * misrouted to host memory.
  *
  *     noc_async_read_set_pcie_state(pcie_src_noc_addr);
  *     for (...) { noc_async_read_with_state(src_lo, l1_dst, size); }
@@ -843,7 +844,7 @@ void noc_async_read_inc_num_issued(std::uint32_t num_issued_reads_inc, uint8_t n
  * | dst_noc_addr                           | Encoding of the destination NOC location (x,y)+address | uint64_t | Results of \a get_noc_addr calls | True     |
  * | size                                   | Size of data transfer in bytes                         | uint32_t | 0..1MB                           | True     |
  * | noc                                    | Which NOC to use for the transaction                   | uint8_t  | 0 or 1                           | False    |
- * | vc                                     | Which VC to use for the transaction                    | uint8_t  | 0-3 (Unicast VCs)                | False    |
+ * | vc                                     | Which VC to use for the transaction                    | uint32_t | 0-3 (Unicast VCs)                | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                     | bool     | true or false                    | False    |
  * | posted (template argument)             | Whether the write is posted (i.e. no ack required)     | bool     | true or false                    | False    |
  */
@@ -2390,7 +2391,7 @@ inline constexpr bool inline_dw_write_with_state_updates_counter = update_counte
  * | cmd_buf                              | Command buffer to use for the transaction                       | uint8_t        | 0-3              | False    |
  * | noc                                  | NOC to use for the transaction                                  | uint8_t        | 0 or 1           | False    |
  * | update_addr_lo (template parameter)  | Whether to update the lower 32 bits of the address              | bool           | true or false    | False    |
- * | update_counter (template parameter)  | Whether to update the write counters                            | bool           | true or false    | False    |
+ * | update_counter (template parameter)  | Whether to update the write counters (always on Blackhole)      | bool           | true or false    | False    |
  * | posted (template parameter)          | Whether the call is posted (i.e. ack requirement)               | bool           | true or false    | False    |
  * | update_addr_hi (template parameter)  | Whether to update the upper 32 bits of the address (the node)   | bool           | true or false    | False    |
  * | update_val (template parameter)      | Whether to set the value to be written                          | bool           | true or false    | False    |
@@ -2421,8 +2422,33 @@ FORCE_INLINE void noc_inline_dw_write_with_state(
     WAYPOINT("NWID");
 }
 
-// The same, updating both halves of the address: the low address from \a addr and the node from \a dst_noc_addr
-// (noc_addr >> NOC_ADDR_COORD_SHIFT). Both update_addr_lo and update_addr_hi must be set.
+// clang-format off
+/**
+ * Initiates an inline write of a 32-bit value to a NOC destination, updating both halves of the destination
+ * address: the low address from \a addr and the node from \a dst_noc_addr. This function must be preceded by a call
+ * to \a noc_inline_dw_write_set_state. Refer to the form of \a noc_inline_dw_write_with_state without
+ * \a dst_noc_addr for details.
+ *
+ * Both update_addr_lo and update_addr_hi must be true. This form is not available on Quasar.
+ *
+ * Return value: None
+ *
+ * | Argument                             | Description                                                     | Data type      | Valid range                         | required |
+ * |--------------------------------------|-----------------------------------------------------------------|----------------|-------------------------------------|----------|
+ * | val                                  | The value to be written                                         | uint32_t       | Any uint32_t                        | True     |
+ * | addr                                 | The low address of the destination                              | uint32_t       | Any uint32_t                        | True     |
+ * | cmd_buf                              | Command buffer to use for the transaction                       | uint8_t        | 0-3                                 | True     |
+ * | noc                                  | NOC to use for the transaction                                  | uint8_t        | 0 to NUM_NOCS - 1                   | True     |
+ * | dst_noc_addr                         | The node of the destination                                     | uint32_t       | noc_addr >> NOC_ADDR_COORD_SHIFT    | True     |
+ * | update_addr_lo (template parameter)  | Whether to update the lower 32 bits of the address              | bool           | true                                | True     |
+ * | update_counter (template parameter)  | Whether to update the write counters (always on Blackhole)      | bool           | true or false                       | False    |
+ * | posted (template parameter)          | Whether the call is posted (i.e. ack requirement)               | bool           | true or false                       | False    |
+ * | update_addr_hi (template parameter)  | Whether to update the upper 32 bits of the address (the node)   | bool           | true                                | True     |
+ * | update_val (template parameter)      | Whether to set the value to be written                          | bool           | true or false                       | False    |
+ * | dst_type (template parameter)        | Whether the write is targeting L1 or a Stream Register          | InlineWriteDst | DEFAULT, L1, REG                    | False    |
+ * | skip_cmdbuf_chk (template parameter) | Whether to skip the command buffer wait (caller saw it ready)   | bool           | true or false                       | False    |
+ */
+// clang-format on
 template <
     bool update_addr_lo = false,
     bool update_counter = true,
@@ -2545,20 +2571,44 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
 
 // clang-format off
 /**
- * Initiates an asynchronous read for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
- * Must first set the transaction id using \a noc_async_read_set_trid and the stateful registers
- * using an API such as \a noc_async_read_one_packet_set_state.
+ * Initiates an asynchronous read of up to NOC_MAX_BURST_SIZE bytes, using the source endpoint and size saved by
+ * \a noc_async_read_one_packet_set_state and the transaction id set by \a noc_async_read_set_trid. Call both first,
+ * on the same NoC.
+ *
+ * The saved state and the id are held for read_cmd_buf. Any other read issued on read_cmd_buf, such as
+ * \a noc_async_read, can change them, and so can atomics such as \a noc_semaphore_inc in dynamic NoC mode, where
+ * they share that command buffer: call both again after one.
+ *
+ * If the saved read state is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch
+ * (see \a noc_async_read_one_packet_set_state).
  *
  * Return value: None
  *
  * | Argument                            | Description                                    | Data type | Valid range   | required |
  * |-------------------------------------|------------------------------------------------|-----------|---------------|----------|
- * | src_base_addr                       | Base address of source location                | uint32_t  | 0..1MB        | True     |
- * | src_addr                            | Address in local L1 memory on source core      | uint32_t  | 0..1MB        | True     |
- * | dest_addr                           | Address in local L1 memory on destination core | uint32_t  | 0..1MB        | True     |
- * | trid                                | Transaction id for the transaction             | uint32_t  | 0x0 - 0xF     | False    |
- * | noc                                 | Which NOC to use for the transaction           | uint8_t   | 0 or 1        | False    |
- * | skip_ptr_update (template argument) | Whether to skip updating counters              | bool      | true or false | False    |
+ * | src_base_addr                       | Base address on the source endpoint that the saved read state selects | uint32_t | See \a src_addr | True |
+ * | src_addr                            | Byte offset added to \a src_base_addr (see the notes below) | uint32_t | \a src_base_addr + \a src_addr is an address on the source endpoint | True |
+ * | dest_addr                           | Address in local L1 memory on destination core | uint32_t  | 0..L1 size    | True     |
+ * | trid                                | Transaction id to throttle on before the read is issued (see the notes below) | uint32_t | 0x0 - 0xF (0x0 - 0x7 on Quasar) | False |
+ * | noc                                 | Which NOC to use for the transaction           | uint8_t   | 0 to NUM_NOCS - 1 | False    |
+ * | skip_ptr_update (template argument) | Leave the read out of the issued-read count (see the notes below) | bool | true or false | False |
+ * | skip_cmdbuf_chk (template argument) | Skip waiting for read_cmd_buf to be ready, only when the caller knows it is (see the notes below) | bool | true or false | False |
+ *
+ * Notes:
+ * - \a src_addr: the 32-bit sum \a src_base_addr + \a src_addr gives the low 32 bits of the address on the source
+ *   endpoint and cannot carry past them. On Wormhole, Blackhole and Quasar NoC API v1, the higher address bits
+ *   (including PCIe routing) come from the address given to the set_state call. On Quasar NoC API v2 and v3, the
+ *   saved state keeps only the endpoint, and with v3 the sum must also fit in the endpoint window's local-address
+ *   field.
+ * - \a trid: before it issues the read, the call waits until at most 128 requests with this id are outstanding on
+ *   this NoC (8 on Quasar). Non-posted writes that use the id count too. It does not wait for them to complete (see
+ *   \a noc_async_read_barrier_with_trid). The read itself uses the id set by \a noc_async_read_set_trid; pass that id
+ *   to throttle on these reads.
+ * - \a skip_ptr_update: on Wormhole, Blackhole and Quasar NoC API v1, \a noc_async_read_barrier compares against the
+ *   issued-read count, and so does the watcher's end-of-kernel check on Wormhole and Blackhole. Add each skipped read
+ *   back with \a noc_async_read_inc_num_issued before either; \a noc_async_read_barrier_with_trid does not update the
+ *   count.
+ * - \a skip_cmdbuf_chk: on Quasar, only NoC API v1 has this wait; with v2 (the default) or v3, the flag has no effect.
  */
 // clang-format on
 template <bool skip_ptr_update = false, bool skip_cmdbuf_chk = false>
@@ -2603,7 +2653,7 @@ void noc_async_read_set_trid(uint32_t trid = 0, uint8_t noc = noc_index) {
  * | Argument | Description                                        | Data type | Valid range | Required |
  * |----------|----------------------------------------------------|-----------|-------------|----------|
  * | trid     | Transaction id for the transaction                 | uint32_t  | 0x0 - 0xF   | False    |
- * | noc      | Which NOC to use for the transaction               | uint32_t  | 0 or 1      | False    |
+ * | noc      | Which NOC to use for the transaction               | uint8_t   | 0 or 1      | False    |
  */
 // clang-format on
 FORCE_INLINE
@@ -2649,15 +2699,19 @@ void noc_async_read_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
  * Initiates an asynchronous write for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size)
  * with a transaction ID. Refer to \a noc_async_write_one_packet for more details.
  *
- * Extra arguments:
+ * Return value: None
  *
- * | Argument                           | Description                                        | Type     | Valid Range       | Required |
- * |------------------------------------|----------------------------------------------------|----------|-------------------|----------|
- * | trid                               | Transaction ID to be used for the write operation  | uint32_t | 0-15              | True     |
- * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t  | 0-3               | False    |
- * | vc                                 | VC to use for the transaction                      | uint8_t  | 0-3 (Unicast VCs) | False    |
- * | update_counter (template argument) | Whether to update write counters or not            | bool     | true or false     | False    |
- * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool     | true or false     | False    |
+ * | Argument                           | Description                                            | Type     | Valid Range                      | Required |
+ * |------------------------------------|--------------------------------------------------------|----------|----------------------------------|----------|
+ * | src_local_l1_addr                  | Source address in local L1 memory                      | uint32_t | 0..L1 size                       | True     |
+ * | dst_noc_addr                       | Encoding of the destination NOC location (x,y)+address | uint64_t | Results of \a get_noc_addr calls | True     |
+ * | size                               | Size of data transfer in bytes                         | uint32_t | 0..NOC_MAX_BURST_SIZE            | True     |
+ * | trid                               | Transaction ID to be used for the write operation      | uint32_t | 0-15                             | True     |
+ * | cmd_buf                            | Command buffer to use for the transaction              | uint8_t  | 0-3                              | False    |
+ * | noc                                | Which NOC to use for the transaction                   | uint8_t  | 0 to NUM_NOCS - 1                | False    |
+ * | vc                                 | VC to use for the transaction                          | uint8_t  | 0-3 (Unicast VCs)                | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool     | true or false                    | False    |
+ * | posted (template argument)         | Whether the write is posted (i.e. ack requirement)     | bool     | true or false                    | False    |
  */
 // clang-format on
 template <bool update_counter = true, bool posted = false>
@@ -2684,6 +2738,10 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid(
  * needed.
  *
  * The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.
+ *
+ * If dst_noc_addr is PCIe-routed, call \a noc_async_write_clear_pcie_state with the same \a cmd_buf after the last
+ * write of the batch. On architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set
+ * otherwise, and would misroute the next ordinary write on that command buffer.
  *
  * Return value: None
  *
@@ -2725,7 +2783,7 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_set_state(
  * | trid                               | Transaction ID to be used for the transaction      | uint32_t  | 0-15          | True     |
  * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t   | 0-3           | False    |
  * | noc                                | NOC to use for the transaction                     | uint8_t   | 0 or 1        | False    |
- * | update_counter (template argument) | Whether to update write counters or not            | bool      | true or false | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool | true or false | False    |
  * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool      | true or false | False    |
  */
 // clang-format on
