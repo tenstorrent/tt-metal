@@ -124,19 +124,28 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
  *        reads it.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
+ * @param src_b_shape: Input 0/SrcB tile shape, the one the init was called with.
  * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
  */
 inline void _llk_unpack_compressed_custom_mm_(
-    const std::uint32_t base_address_in1, const std::uint32_t base_address_meta, const std::uint32_t kt_dim, const std::uint32_t ct_dim)
+    const std::uint32_t base_address_in1,
+    const std::uint32_t base_address_meta,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim,
+    const std::uint32_t start_l1_tile_idx_0,
+    const ckernel::TensorShape src_b_shape)
 {
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
 
     const std::uint32_t* meta     = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     const std::uint32_t num_tiles = kt_dim * ct_dim;
 
-    // Input0 starts from its first tile. Weight tiles always unpack to Dst tile 0.
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
+    // so the index is scaled as in _llk_unpack_matmul_. Weight tiles always unpack to Dst tile 0.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(
+        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape));
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
 
     const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
