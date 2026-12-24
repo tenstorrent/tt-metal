@@ -124,6 +124,14 @@ def test_layer_zero_attention(mesh_device):
     )
     angle = FlashAngles(mesh, len(tokens), theta=10000)
     op = FlashAttention(mesh, weights, 0, storage)
+    assert op.query.wq_a.dtype == op.query.wq_b.dtype == ttnn.bfloat8_b
+    assert op.query.compute.math_fidelity == ttnn.MathFidelity.HiFi2
+    assert op.query.compute.fp32_dest_acc_en
+    assert op.kv.wkv.dtype == ttnn.bfloat16
+    assert op.sdpa_compute.math_fidelity == op.kv.compute.math_fidelity == ttnn.MathFidelity.HiFi4
+    assert op.output.wo_a.dtype == op.output.wo_b.dtype == ttnn.bfloat8_b
+    assert op.output.compute.math_fidelity == ttnn.MathFidelity.HiFi2
+    assert op.output.compute.fp32_dest_acc_en
     start = 51200
     cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
     with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:
@@ -162,7 +170,10 @@ def test_layer_zero_attention(mesh_device):
             assert (padding[:, 1:] == 2**32 - 1).all()
         with safe_open(d / "layer_00.safetensors", framework="pt") as f:
             gold = f.get_tensor("attn_out").float()
+            assert out.dtype == ttnn.bfloat16
             got = gather_rows(out).float()
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            assert torch.equal(got, gather_rows(out).float())
             assert torch.isfinite(got).all()
             pcc = torch.corrcoef(torch.stack((got.flatten(), gold.flatten())))[0, 1]
             relative = (gold - got).norm() / gold.norm()
