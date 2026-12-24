@@ -9,9 +9,12 @@ import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import is_ttsim, run_for_blackhole
 
-pytestmark = run_for_blackhole("tile_hash is Blackhole only")
+pytestmark = [
+    run_for_blackhole("tile_hash is Blackhole only"),
+    pytest.mark.skipif(is_ttsim(), reason="tile_hash is a hardware debug op; not run on the simulator"),
+]
 
 TILE = 32
 PAGE_BYTES = {
@@ -155,10 +158,49 @@ GRID_2X2 = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoor
             ),
         ),
         ((2, 128, 192), nd_sharded([1, 64, 64], GRID_2X2)),
+        (
+            (256, 128),
+            ttnn.create_sharded_memory_config(
+                (256, 32),
+                core_grid=GRID_2X2,
+                strategy=ttnn.ShardStrategy.WIDTH,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            ),
+        ),
+        (
+            (256, 128),
+            ttnn.create_sharded_memory_config(
+                (128, 64),
+                core_grid=GRID_2X2,
+                strategy=ttnn.ShardStrategy.BLOCK,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            ),
+        ),
     ],
-    ids=["l1_interleaved", "height_sharded", "nd_sharded"],
+    ids=["l1_interleaved", "height_sharded", "nd_sharded", "width_sharded", "block_sharded"],
 )
 def test_tile_hash_memory_layouts(device, shape, memory_config, dtype):
+    """L1 inputs: interleaved, and height-, ND-, width- and block-sharded. DRAM interleaved is the default elsewhere;
+    DRAM sharding is test_tile_hash_dram_sharded."""
+    t = to_device(make_input(shape, dtype), dtype, device, memory_config)
+    assert torch.equal(hashes(ttnn.experimental.tile_hash(t)), golden(t, dtype, shape))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b])
+@pytest.mark.parametrize("layout", [ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.TensorMemoryLayout.HEIGHT_SHARDED])
+def test_tile_hash_dram_sharded(device, layout, dtype):
+    """One shard per DRAM bank, split along the width or the height."""
+    banks = device.dram_grid_size().x
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
+    if layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED:
+        shape, shard = (128, banks * 64), [128, 64]
+    else:
+        shape, shard = (banks * 64, 128), [64, 128]
+    memory_config = ttnn.MemoryConfig(
+        layout, ttnn.BufferType.DRAM, ttnn.ShardSpec(grid, shard, ttnn.ShardOrientation.ROW_MAJOR)
+    )
     t = to_device(make_input(shape, dtype), dtype, device, memory_config)
     assert torch.equal(hashes(ttnn.experimental.tile_hash(t)), golden(t, dtype, shape))
 
@@ -172,7 +214,7 @@ def test_tile_hash_l1_output(device, shape):
 
 
 def test_tile_hash_is_deterministic(device):
-    """640x1792 splits rows into chunks, so several cores write 16-byte pieces of the same output row."""
+    """640x1792 has 20 tile rows, fewer than the cores. Each row is split, so several cores write one output row."""
     t = to_device(make_input((640, 1792), ttnn.bfloat16), ttnn.bfloat16, device)
     want = golden(t, ttnn.bfloat16, (640, 1792))
     for _ in range(20):

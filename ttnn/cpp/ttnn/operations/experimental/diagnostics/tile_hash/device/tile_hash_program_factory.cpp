@@ -67,12 +67,14 @@ ttnn::device_operation::ProgramArtifacts TileHashProgramFactory::create_program_
     const m2::KernelSpecName READER{"reader"};
     const m2::KernelSpecName COMPUTE{"compute"};
     const m2::KernelSpecName WRITER{"writer"};
-    const m2::KernelSpec::CompileTimeArgs dm_compile_time_args = {
+    const m2::KernelSpec::CompileTimeArgs reader_compile_time_args = {
         {"Wt", Wt},
         {"C", C},
         {"chunks_per_row", chunks_per_row},
         {"tile_bytes", tile_bytes},
         {"num_input_entries", NUM_INPUT_ENTRIES}};
+    const m2::KernelSpec::CompileTimeArgs writer_compile_time_args = {
+        {"Wt", Wt}, {"C", C}, {"chunks_per_row", chunks_per_row}};
 
     // 32-bit Dest, with the input unpacked straight to it, so the hash sees every bit of the raw words.
     m2::ComputeHardwareConfig compute_hw{
@@ -89,7 +91,7 @@ ttnn::device_operation::ProgramArtifacts TileHashProgramFactory::create_program_
             .dfb_bindings = {m2::DFBBinding{
                 .dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = m2::DFBEndpointType::PRODUCER}},
             .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
-            .compile_time_args = dm_compile_time_args,
+            .compile_time_args = reader_compile_time_args,
             .runtime_arg_schema = {.runtime_arg_names = {"start_unit", "num_units"}},
             .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
         },
@@ -112,7 +114,7 @@ ttnn::device_operation::ProgramArtifacts TileHashProgramFactory::create_program_
                 .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER}},
             .scratchpad_bindings = {m2::ScratchpadBinding{.scratchpad_spec_name = HASHES, .accessor_name = "hashes"}},
             .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
-            .compile_time_args = dm_compile_time_args,
+            .compile_time_args = writer_compile_time_args,
             .runtime_arg_schema = {.runtime_arg_names = {"start_unit", "num_units"}},
             .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
         },

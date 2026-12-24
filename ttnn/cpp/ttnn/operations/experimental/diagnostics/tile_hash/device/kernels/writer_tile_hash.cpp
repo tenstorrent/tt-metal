@@ -33,7 +33,8 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer dfb_out(dfb::out);
-    Scratchpad<uint32_t> hashes(scratch::hashes);
+    // volatile, so each store reaches L1 in program order, before the NoC write that reads it.
+    Scratchpad<volatile uint32_t> hashes(scratch::hashes);
     const auto dst = TensorAccessor(tensor::dst);
 
     for (uint32_t u = start_unit; u < start_unit + num_units; ++u) {
@@ -43,7 +44,7 @@ void kernel_main() {
         for (uint32_t t = 0; t < unit.num_tiles; ++t) {
             dfb_out.wait_front(1);
             invalidate_l1_cache();
-            const auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dfb_out.get_read_ptr());
+            const CoreLocalMem<volatile uint32_t> words(dfb_out.get_read_ptr());
             uint32_t s = 0;
 #pragma GCC unroll 8
             for (uint32_t lane = 0; lane < 32; ++lane) {

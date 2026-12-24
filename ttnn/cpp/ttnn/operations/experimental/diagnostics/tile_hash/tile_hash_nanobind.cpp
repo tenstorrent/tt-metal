@@ -16,12 +16,13 @@ void bind_tile_hash(nb::module_& mod) {
     const auto* doc =
         R"doc(
         A 32-bit hash of every 32x32 tile of a TILE-layout tensor, over the tile's raw bytes as they sit on the
-        device: face order, and for block-float dtypes the packed exponents and mantissas. Computed on the SFPU at
-        close to DRAM bandwidth. Meant for finding where a non-deterministic result first differs: compare the hashes
-        of two runs tile by tile.
+        device: face order, and for block-float dtypes the packed exponents and mantissas. Computed on the SFPU. Large
+        tensors run at close to DRAM bandwidth. Meant for finding where a non-deterministic result first differs:
+        compare the hashes of two runs tile by tile.
 
         Any change confined to one 32-bit word of a tile (any single bit flip, any bfp8 exponent byte) always changes
-        the tile's hash. Changes spread over several words go unnoticed with probability about 2**-32.
+        the tile's hash. Unrelated changes in several words are missed about once in 2**32. Some related changes are
+        missed more often. Example: bit 31 of word 0, bits 31 and 25 of word 1.
 
         The hash of one tile, with all arithmetic modulo 2**32:
 
