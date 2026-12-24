@@ -16,19 +16,28 @@ namespace ckernel::sfpu {
 // One row of calculate_addcdiv: result = in0 + (in1 * value) * (1 / in2), not yet stored. The row's store (and,
 // for a 16-bit Dest, its rounding) is issued by the next row, or by the caller after the last row.
 //
-// The reciprocal is sfpu_reciprocal_iter<2>, written out here with the same instructions on the same operands, so
-// that the other instructions of the row can go between its SFPMADs. An instruction that reads an SFPMAD result in
-// the very next cycle is held for one cycle; one that does not read it uses the cycle. Order of a row:
+// The reciprocal is sfpu_reciprocal_iter<2>, written out here so that the other instructions of the row can go
+// between its SFPMADs. An instruction that reads an SFPMAD result in the very next cycle is held for one cycle;
+// one that does not read it uses the cycle. Order of a row:
 //
 //   load in2 | (16-bit Dest: round the row before) | y = reciprocal estimate | t = in2 * y - 2
 //   load in1 | y1 = y * -t - 0 | in1 * value | 2 - in2 * y1
 //   t < 0 ? | y = y1 * (2 - in2 * y1) - 0 | end of the condition
 //   store the row before | load in0 | in1 * value * y + in0
 //
-// `2 - in2 * y1`, the first SFPMAD of the second Newton-Raphson step, runs for every lane in this copy, ahead of
-// the t < 0 check; sfpu_reciprocal_iter issues it under the condition. Only the SFPMAD behind it, which writes y,
-// is under the condition here. The first one writes a temporary that nothing else reads, so issuing it for every
-// lane changes no result and lets `in1 * value` separate it from y1.
+// The first Newton-Raphson step is the helper's, with its -0.0 addend taken from neg_zero. The second one has its
+// negation in the first multiply-add instead of the second (P0 is vConstFloatPrgm0 = 2.0):
+//   here:   neg_t2 = P0 - in2 * y1;   y = y1 * neg_t2 + neg_zero
+//   helper: t = x * y1 - P0;          y = y1 * -t - 0.0f
+// Both give the same bits. SFPMAD rounds the magnitude of its sum once, to nearest even, so negating the product
+// and the addend negates the result exactly unless the sum is exactly zero. In the lanes where t < 0, in2 * y is
+// in [0, 2), so in2 * y1 = in2 * y * (2 - in2 * y) is at most 1 up to rounding and never 2: the sum is not zero
+// there, and the other lanes do not take y from this step. sfpi 8.7.0 emits the helper's second step as the same
+// two SFPMADs (negated VA in the first, no negation in the second).
+// `P0 - in2 * y1`, the first SFPMAD of the second Newton-Raphson step, runs for every lane in this copy, ahead of
+// the t < 0 check; sfpu_reciprocal_iter issues its `x * y1 - P0` under the condition. Only the SFPMAD behind it,
+// which writes y, is under the condition here. The first one writes a temporary that nothing else reads, so
+// issuing it for every lane changes no result and lets `in1 * value` separate it from y1.
 // The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; in2
 // and in1 are loaded before it, from one row ahead.
 // neg_zero is the -0.0 addend of the Newton-Raphson steps. FIRST_ROW loads it, behind the first SFPMAD, and it
