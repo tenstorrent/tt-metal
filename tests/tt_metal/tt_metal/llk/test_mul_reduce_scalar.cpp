@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <gtest/gtest.h>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -107,8 +108,12 @@ bool run_mul_reduce_scalar_test_quasar(distributed::MeshDevice& mesh_device, con
     namespace sn = tt::tt_metal::unit_tests::llk::single_node_dfb;
     // The stimulus and golden are bf16, so every DFB and the tile size use it.
     constexpr tt::DataFormat format = tt::DataFormat::Float16_b;
-    const uint32_t tile_byte_size = tt::tile_size(format);
-    auto [packed_input0, packed_input1] = make_inputs(config, config.num_tiles * tile_byte_size);
+    // A 16x32 tile goes in the DFB tile metadata, so the kernel sees two faces.
+    const std::optional<tt::tt_metal::Tile> tile =
+        config.tile_height == tt::constants::TILE_HEIGHT
+            ? std::nullopt
+            : std::optional<tt::tt_metal::Tile>(tt::tt_metal::Tile({config.tile_height, tt::constants::TILE_WIDTH}));
+    auto [packed_input0, packed_input1] = make_inputs(config, config.num_tiles * sn::tile_bytes(format, tile));
     const std::vector<uint32_t> result_vec = sn::run(
         mesh_device,
         {.name = "mul_reduce_scalar_quasar",
@@ -117,13 +122,15 @@ bool run_mul_reduce_scalar_test_quasar(distributed::MeshDevice& mesh_device, con
                .format = format,
                .num_tiles = config.num_tiles,
                .accessor = "in0",
-               .num_entries = config.num_tiles},
+               .num_entries = config.num_tiles,
+               .tile = tile},
               {.data = packed_input1,
                .format = format,
                .num_tiles = config.num_tiles,
                .accessor = "in1",
-               .num_entries = config.num_tiles}},
-         .output = {.format = format, .num_tiles = 1, .accessor = "out", .num_entries = 1},
+               .num_entries = config.num_tiles,
+               .tile = tile}},
+         .output = {.format = format, .num_tiles = 1, .accessor = "out", .num_entries = 1, .tile = tile},
          .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/mul_reduce_scalar_2_0.cpp",
          .compile_time_args = {{"num_tiles", config.num_tiles}},
          .hw_config = ComputeHardwareConfig{.fpu_math_fidelity = config.math_fidelity}});
@@ -256,9 +263,6 @@ INSTANTIATE_TEST_SUITE_P(
 class MulReduceScalarTinyTileTest : public LLKMeshDeviceSingleCardFixture, public testing::WithParamInterface<int> {};
 
 TEST_P(MulReduceScalarTinyTileTest, MulReduceScalarTinyTile) {
-    if (this->arch_ == tt::ARCH::QUASAR) {
-        GTEST_SKIP() << "the Quasar binary unpack supports full 32x32 tiles only (tenstorrent/tt-metal#47597)";
-    }
     int num_tiles = GetParam();
     ASSERT_TRUE(run_mul_reduce_scalar_test(this->device(), {.num_tiles = num_tiles, .tile_height = 16}));
 }

@@ -179,7 +179,15 @@ void kernel_main() {
             [&](uint32_t k) {
                 const Target t = target_at(slot_args, k);
                 copy_to_target(
-                    noc, dir_conns[t.sub_conn], t, half_pages, total_pages, cb_l1_addr, data_header, false, 0);
+                    noc,
+                    dir_conns[t.sub_conn],
+                    t,
+                    half_pages,
+                    total_pages,
+                    cb_l1_addr,
+                    data_header,
+                    false,
+                    md_base + k * metadata_span);
             });
         return;
     }

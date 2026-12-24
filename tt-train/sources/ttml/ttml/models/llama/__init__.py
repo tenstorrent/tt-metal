@@ -4,12 +4,10 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
-from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -44,14 +42,6 @@ class LlamaRopeScalingConfig:
     high_freq_factor: float = 4.0
     low_freq_factor: float = 1.0
     original_context_length: int = 0  # 0 means no scaling
-
-
-def _read_hf_config(path: str | os.PathLike) -> dict:
-    path = Path(path)
-    if path.is_dir():
-        path = path / "config.json"
-    with open(path) as f:
-        return json.load(f)
 
 
 @dataclass(frozen=True)
@@ -161,40 +151,23 @@ class LlamaConfig:
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
         """The architecture of a HuggingFace Llama checkpoint, read from its ``config.json``."""
+        from ttml.formats.hf import check_hf_config, parse_rope_config, read_hf_config
+
         if not isinstance(hf_config, Mapping):
-            hf_config = _read_hf_config(hf_config)
-        model_type = hf_config.get("model_type", "llama")
-        if model_type != "llama":
-            raise ValueError(f"model_type {model_type!r} is not a Llama checkpoint")
-        if (quantization := hf_config.get("quantization_config")) is not None:
-            method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
-            raise ValueError(f"quantized checkpoints ({method}) are not supported")
+            hf_config = read_hf_config(hf_config)
+        check_hf_config(hf_config, model_type="llama", model_label="Llama", hidden_act="silu")
         # The model has no MLP bias, and the loader cannot load attention biases.
         for bias in ("attention_bias", "mlp_bias"):
             if hf_config.get(bias, False):
                 raise ValueError(f"{bias}=true is not supported")
-        if (hidden_act := hf_config.get("hidden_act", "silu")) != "silu":
-            raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
         hidden_size = hf_config["hidden_size"]
         num_heads = hf_config["num_attention_heads"]
         head_dim = hf_config.get("head_dim", hidden_size // num_heads)
         if head_dim * num_heads != hidden_size:
             raise ValueError(f"head_dim {head_dim} * num_attention_heads {num_heads} != hidden_size {hidden_size}")
 
-        # transformers v5 writes rope_theta and the scaling as rope_parameters; v4 as rope_theta and rope_scaling.
-        rope = hf_config.get("rope_parameters") or hf_config.get("rope_scaling") or {}
-        rope_type = rope.get("rope_type", rope.get("type", "default"))
-        if rope_type == "llama3":
-            rope_scaling = LlamaRopeScalingConfig(
-                scaling_factor=rope["factor"],
-                high_freq_factor=rope["high_freq_factor"],
-                low_freq_factor=rope["low_freq_factor"],
-                original_context_length=rope["original_max_position_embeddings"],
-            )
-        elif rope_type == "default":
-            rope_scaling = LlamaRopeScalingConfig()
-        else:
-            raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
+        rope_theta, llama3 = parse_rope_config(hf_config, default_theta=10000.0)
+        rope_scaling = LlamaRopeScalingConfig(**llama3) if llama3 is not None else LlamaRopeScalingConfig()
 
         architecture = dict(
             hidden_size=hidden_size,
@@ -204,7 +177,7 @@ class LlamaConfig:
             num_key_value_heads=hf_config.get("num_key_value_heads", num_heads),
             vocab_size=hf_config["vocab_size"],
             max_position_embeddings=max_position_embeddings,
-            rope_theta=rope.get("rope_theta", hf_config.get("rope_theta", 10000.0)),
+            rope_theta=rope_theta,
             rms_norm_eps=hf_config.get("rms_norm_eps", 1e-6),  # HF's default
             weight_tying=(
                 WeightTyingType.Enabled if hf_config.get("tie_word_embeddings", False) else WeightTyingType.Disabled
@@ -433,7 +406,7 @@ class Llama(AbstractModuleBase):
         return _build_hf_spec(config, parameter_names, root=root)
 
 
-from .safetensors_loader import _build_hf_spec, load_from_safetensors, patch_hf_config
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [

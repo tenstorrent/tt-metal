@@ -6,7 +6,7 @@ import math
 import pytest
 import torch
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, skip_for_slow_dispatch
 
 
 def _rel_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
@@ -307,6 +307,7 @@ def test_ozaki_matmul_program_cache_hit(device, M, K, N):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@skip_for_slow_dispatch("trace capture requires fast dispatch")
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 1024 * 1024}], indirect=True)
 @pytest.mark.parametrize(
     "M,K,N,use_epilogue",
@@ -491,6 +492,7 @@ def test_ozaki_matmul_splitk(device, batch_shape, M, K, N, transpose_a, use_epil
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@skip_for_slow_dispatch("trace capture requires fast dispatch")
 @pytest.mark.parametrize("device_params", [{"trace_region_size": 1024 * 1024}], indirect=True)
 @pytest.mark.parametrize("use_epilogue", [False, True])
 def test_ozaki_matmul_splitk_trace(device, use_epilogue):

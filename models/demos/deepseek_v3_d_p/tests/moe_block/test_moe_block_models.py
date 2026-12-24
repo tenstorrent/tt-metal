@@ -27,6 +27,7 @@ default) - they skip without them, and fail in CI."""
 
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -51,6 +52,7 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     median_us,
     op_device_times,
     perf_failure,
+    traced_block_device_times,
     traced_op_device_times,
 )
 
@@ -371,6 +373,299 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
         f"{int(real.sum())} real rows (PCC floor {run.pcc}, NRMSE bar {m.nrmse})"
     )
     assert result.ok, "\n".join(result.failures)
+
+
+# ------------------------------------------------------------------------------------------------------ skewed routing
+SKEW_ROUTINGS = ("skewed", "two_hot_idle")
+SKEW_ALL_ROUTINGS = ("uniform", *SKEW_ROUTINGS)
+SKEW_REF_SAMPLES = 64  # strided real rows checked against the host reference per routing
+SKEW_DET_REPLAYS = 3  # extra traced replays checked bit-identical against the eager output per routing
+SKEW_PERF_MARGIN = 0.03
+# Longest chip-local head-to-tail traced device time (us; median of PERF_RUNS replays) by case id, from Blaze
+# prefill CI run 51096962305 (bh_sc1, 1350 MHz AICLK): (uniform, skewed, two_hot_idle).
+SKEW_E2E_US = {
+    "dsv41_flash-8x4-5120": (931.2, 1065.6, 975.7),
+    "glm53-8x4-5120": (889.8, 1161.0, 905.1),
+    "glm53-8x4-5120-packed-2560@0-1700@300": (882.9, 1211.7, 892.4),
+    "glm53-8x4-5120-real3100@1000": (872.4, 1017.9, 861.5),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2410.6, 2847.8, 2501.3),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (1488.2, 1631.5, 1513.0),
+    "kimi_k3-8x4-5120": (1859.2, 1960.3, 1930.3),
+    "kimi_k3-8x4-5120-real2000@5120": (1810.4, 1782.7, 1874.3),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3277.7, 3358.0, 3376.2),
+    "kimi_k3_1-xy4-2560": (2823.0, 2860.8, 2879.3),
+    "minimax_m4-8x4-5120": (2236.5, 2621.0, 2429.5),
+    "mistral_large_4-8x4-5120": (1167.7, 1824.8, 1273.4),
+}
+
+
+def _skew_target_z(preset: str, num_experts: int, chips: int, seed: int = 7) -> torch.Tensor:
+    """Target mean router-logit shift (in units of noise-logit std) over experts in block order."""
+    if preset == "skewed":
+        # Realistic power-law skew across a random permutation of experts (~10-20x max expert, ~1.5-3x hottest chip).
+        g = torch.Generator().manual_seed(seed + 100)
+        rank = torch.empty(num_experts, dtype=torch.float32)
+        rank[torch.randperm(num_experts, generator=g)] = torch.arange(1, num_experts + 1, dtype=torch.float32)
+        return 1.6 * rank**-0.55
+    if preset == "two_hot_idle":
+        # Two long expert runs on every active chip and one completely idle chip (0 tokens).
+        t2 = torch.zeros(chips, num_experts // chips, dtype=torch.float32)
+        t2[:-1, 0] = 2.0
+        t2[:-1, 1] = 1.8
+        t2[-1, :] = -6.0
+        return t2.reshape(-1)
+    raise ValueError(f"unknown skew routing preset: {preset!r}")
+
+
+def _skewed_x(
+    preset: str,
+    base_x_f32: torch.Tensor,
+    gate_weights: dict,
+    score_func: str,
+    chips: int,
+    seed: int = 7,
+) -> torch.Tensor:
+    """Shift base_x along the minimum-norm pseudoinverse of router_weight so W @ u == target.
+
+    Works uniformly across sigmoid, sqrtsoftplus and bias-free softmax routers without changing weights or biases, so
+    every skewed routing reuses the exact same compiled programs, weights and captured trace.
+    """
+    W = gate_weights["weight"].float()  # [E, H]
+    E = W.shape[0]
+    sigma = (base_x_f32[: min(256, base_x_f32.shape[0])] @ W.T).std().item()
+    target = sigma * _skew_target_z(preset, E, chips, seed=seed)
+    bias = gate_weights.get("e_score_correction_bias")
+    if bias is not None and score_func == "sigmoid":
+        # Cancel small random bias jitter in sigmoid space so every active chip's hot experts stay balanced.
+        desired = torch.sigmoid(target)
+        target = torch.logit((desired - bias.float()).clamp(1e-4, 1.0 - 1e-4))
+    # E << H (128..896 << 4096..7168): solve the small E x E Gram system for the minimum-norm preimage u = W^T (W W^T)^-1 t.
+    u = W.T @ torch.linalg.solve(W @ W.T, target)
+    return (base_x_f32 + u.unsqueeze(0)).to(torch.bfloat16)
+
+
+def _copy_x(x: torch.Tensor, x_tt, mesh_device, case: BlockCase, H: int):
+    R, C = tuple(mesh_device.shape)
+    x_host = ttnn.from_torch(
+        x.reshape(1, 1, case.chunk, H),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
+    )
+    ttnn.copy_host_to_device_tensor(x_host, x_tt)
+
+
+def _routing_counts(head, num_experts: int, chips: int) -> torch.Tensor:
+    """Per-(chip, local_expert) planned real-token counts from moe_head.counts."""
+    epc = num_experts // chips
+    return torch.stack(
+        [
+            ttnn.to_torch(d).reshape(-1)[i * epc : (i + 1) * epc].to(torch.int64)
+            for i, d in enumerate(ttnn.get_device_tensors(head.counts))
+        ]
+    )
+
+
+def _check_skew_counts(preset: str, counts: torch.Tensor, label: str):
+    per_e = counts.flatten().float()
+    per_c = counts.sum(dim=1).float()
+    mean_e = per_e.mean().item()
+    mean_c = per_c.mean().item()
+    max_e = int(per_e.max().item())
+    zero_e = int((counts == 0).sum().item())
+    max_c, min_c = int(per_c.max().item()), int(per_c.min().item())
+    zero_c = int((per_c == 0).sum().item())
+    logger.info(
+        f"SKEW {label}: max_e {max_e} / mean {mean_e:.1f} ({max_e / max(mean_e, 1e-6):.1f}x), "
+        f"zero_e {zero_e}/{counts.numel()} | chip max {max_c} / min {min_c} "
+        f"({max_c / max(mean_c, 1e-6):.1f}x), idle_chips {zero_c}/{counts.shape[0]}"
+    )
+    if preset == "skewed":
+        assert max_e > 4.0 * mean_e, f"{label}: skewed routing did not skew max expert ({max_e} vs mean {mean_e:.1f})"
+    elif preset == "two_hot_idle":
+        assert not counts[-1].any(), f"{label}: expected final chip idle, got {int(counts[-1].sum())} rows"
+        if counts.shape[1] > 2:
+            assert (
+                counts[:-1, :2] > counts[:-1, 2:].amax(dim=1, keepdim=True)
+            ).all(), f"{label}: two hot experts did not dominate every active chip"
+
+
+SKEW_CASES = [c for c in CASES if c.weights == "random"]
+
+
+@_parametrize(SKEW_CASES)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(600)
+def test_moe_block_skew(case, mesh_device, device_params):
+    """Skewed routing suite via router-matrix pseudoinverse on one block and one captured trace:
+
+    Phase 1 (eager, no active trace): generates skewed inputs via W_router pseudoinverse, verifies
+    zero kernel recompilation (program cache entries unchanged), checks achieved routing skew on
+    device, and verifies sampled accuracy against the host reference.
+    Phase 2 (single captured trace): replays all routings in-place via copy_host_to_device_tensor,
+    checks bit-exact determinism (traced == eager across replays) and reroute recovery
+    (uniform -> skewed presets -> uniform), and logs longest chip-local head-to-tail span
+    max_chip(tail_end - head_start), per-op critical-path times, observed AICLK, and wall-clock time.
+    """
+    t_total = time.perf_counter()
+    m = MODELS[case.model]
+    R, C = tuple(mesh_device.shape)
+    chips = R * C
+    H = m.cfg.EMB_SIZE
+    E = m.cfg.NUM_ROUTED_EXPERTS
+
+    t0 = time.perf_counter()
+    run = _setup(case, mesh_device, combine_snap=COMBINE_SNAP)
+    sd = run.ffn._test_sd
+    x_by_routing = {"uniform": run.ffn._test_x}
+    base_x_f32 = torch.randn(case.chunk, H, generator=torch.Generator().manual_seed(7)) * m.x_scale
+    gate_w = sd["gate_weights"]
+    score_func = getattr(m.cfg, "SCORE_FUNC", "sigmoid")
+
+    # Warm program cache on uniform before checking cache stability across routings.
+    ttnn.deallocate(run())
+    base_cache_entries = mesh_device.num_program_cache_entries()
+    t_setup = time.perf_counter() - t0
+
+    real = _real_rows(case, _sp(case, mesh_device))
+    real_idx = real.nonzero(as_tuple=True)[0]
+    sample_idx = real_idx[torch.linspace(0, len(real_idx) - 1, min(SKEW_REF_SAMPLES, len(real_idx))).long()]
+    head_block = run.ffn._block(case.chunk, run.F)
+
+    # Phase 1: eager forward, zero-recompile check, routing verification, and sampled accuracy.
+    eager_bits = {}
+    wall_eager = {}
+
+    t_u0 = time.perf_counter()
+    y_u = run()
+    eager_bits["uniform"] = _to_host(y_u, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16).clone()
+    ttnn.deallocate(y_u)
+    assert mesh_device.num_program_cache_entries() == base_cache_entries
+    wall_eager["uniform"] = (0.0, time.perf_counter() - t_u0, 0.0)
+
+    for preset in SKEW_ROUTINGS:
+        t_g0 = time.perf_counter()
+        x_skew = _skewed_x(preset, base_x_f32, gate_w, score_func, chips)
+        x_by_routing[preset] = x_skew
+        t_gen = time.perf_counter() - t_g0
+
+        t_e0 = time.perf_counter()
+        _copy_x(x_skew, run.x_tt, mesh_device, case, H)
+        y_tt = run()
+        y_host = _to_host(y_tt, mesh_device, case.chunk, H, case)
+        ttnn.deallocate(y_tt)
+        assert torch.isfinite(y_host).all(), f"{case.id} {preset}: non-finite outputs"
+
+        cache_entries = mesh_device.num_program_cache_entries()
+        assert (
+            cache_entries == base_cache_entries
+        ), f"{case.id} {preset}: program cache grew from {base_cache_entries} to {cache_entries} (recompiled!)"
+        counts = _routing_counts(head_block.last_head, E, chips)
+        _check_skew_counts(preset, counts, f"{case.id} {preset}")
+        eager_bits[preset] = y_host.to(torch.bfloat16).view(torch.int16).clone()
+        t_eag = time.perf_counter() - t_e0
+
+        t_r0 = time.perf_counter()
+        want = m.reference(x_skew[sample_idx].contiguous(), sd)
+        acc = measure_accuracy(
+            want.reshape(-1, H).float(),
+            y_host[sample_idx].float(),
+            name=f"{case.id} {preset} ({len(sample_idx)} real rows):",
+            pcc_threshold=run.pcc,
+            nrmse_threshold=m.nrmse,
+        )
+        t_ref = time.perf_counter() - t_r0
+        logger.info(
+            f"SKEW_ACC {case.id} {preset}: PCC {acc.pcc:.6f}, NRMSE {acc.nrmse:.5f} "
+            f"over {len(sample_idx)} rows [ref {t_ref:.2f}s]"
+        )
+        assert acc.ok, "\n".join(acc.failures)
+        wall_eager[preset] = (t_gen, t_eag, t_ref)
+
+    # Phase 2: capture one trace (with MeshBarrier for clean device timings) and replay all routings in place.
+    t_tc0 = time.perf_counter()
+    _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
+    barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
+    tid = None
+    y_tr = None
+    try:
+        if barrier is not None:
+            barrier()
+        ttnn.synchronize_device(mesh_device)
+        pre_capture_cache = mesh_device.num_program_cache_entries()
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        if barrier is not None:
+            barrier()
+        y_tr = run()
+        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        trace_cache_entries = mesh_device.num_program_cache_entries()
+        assert (
+            trace_cache_entries == pre_capture_cache
+        ), f"{case.id}: trace capture grew program cache from {pre_capture_cache} to {trace_cache_entries}"
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        t_trace_cap = time.perf_counter() - t_tc0
+
+        measured_e2e = {}
+        for preset in SKEW_ALL_ROUTINGS:
+            t_pf0 = time.perf_counter()
+            if preset != "uniform":
+                _copy_x(x_by_routing[preset], run.x_tt, mesh_device, case, H)
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # warm replay on new x
+            e2e_ns, t_ops, min_freq = traced_block_device_times(mesh_device, tid, PERF_RUNS)
+            for rep in range(SKEW_DET_REPLAYS):
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+                y_rep_bits = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
+                assert torch.equal(
+                    eager_bits[preset], y_rep_bits
+                ), f"{case.id} {preset}: traced replay {rep} differs from eager output"
+            t_perf = time.perf_counter() - t_pf0
+            e2e_us = median_us(e2e_ns)
+            measured_e2e[preset] = e2e_us
+            ops_us = {op: median_us(t_ops[op]) for op in BLOCK_OPS}
+            t_gen, t_eag, t_ref = wall_eager[preset]
+            logger.info(
+                f"SKEW_PERF {case.id} {preset:12s}: e2e {e2e_us:6.1f} us "
+                + f"(min {min(e2e_ns) / 1e3:.1f}, max {max(e2e_ns) / 1e3:.1f}, aiclk {min_freq * 1e3:.0f} MHz) | "
+                + " | ".join(f"{op} {ops_us[op]:6.1f}" for op in BLOCK_OPS)
+                + f" us [wall: gen {t_gen:.2f}s, eager {t_eag:.2f}s, ref {t_ref:.2f}s, traced {t_perf:.2f}s]"
+            )
+
+        # Reroute recovery: uniform again on the same captured trace must be bit-identical to initial uniform.
+        t_rr0 = time.perf_counter()
+        _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        y_uniform_again = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
+        assert torch.equal(
+            eager_bits["uniform"], y_uniform_again
+        ), f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
+        t_reroute = time.perf_counter() - t_rr0
+    finally:
+        if tid is not None:
+            ttnn.release_trace(mesh_device, tid)
+        if y_tr is not None:
+            ttnn.deallocate(y_tr)
+        if barrier is not None:
+            barrier.close()
+
+    t_all = time.perf_counter() - t_total
+    logger.info(
+        f"SKEW_TIME {case.id}: total {t_all:.2f}s (setup {t_setup:.2f}s, trace_cap {t_trace_cap:.2f}s, "
+        f"reroute {t_reroute:.2f}s, eager_cache {base_cache_entries}, trace_cache {trace_cache_entries})"
+    )
+    if TEST_LANDING is not None:
+        logger.info(f"SKEW_PERF {case.id} landing {TEST_LANDING}: measured only")
+        return
+    baselines = dict(zip(SKEW_ALL_ROUTINGS, SKEW_E2E_US[case.id])) if case.id in SKEW_E2E_US else {}
+    assert_no_perf_failures(
+        perf_failure(
+            f"{case.id} {preset} e2e",
+            measured_e2e[preset],
+            baselines.get(preset),
+            SKEW_PERF_MARGIN,
+            where=f'SKEW_E2E_US["{case.id}"] ({", ".join(SKEW_ALL_ROUTINGS)})',
+        )
+        for preset in SKEW_ALL_ROUTINGS
+    )
 
 
 @PARAMS
@@ -827,7 +1122,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             opts = mbf.MoEBlockFfnOptions(combine_snap=COMBINE_SNAP)
             probe = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
             keys[chunk] = probe._packing(probe._block(chunk))
-            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype) {keys[chunk][0]}")
+            logger.info(f"SWITCH {model} {mesh} {chunk}: head (GX, GY, MT, KB, dtype, mixed latent) {keys[chunk][0]}")
             _release_blocks(mesh_device)
         pairs = [(a, b) for i, a in enumerate(chunks) for b in chunks[i + 1 :]]
         pick = next((p for p in pairs if keys[p[0]][0] != keys[p[1]][0]), None)
@@ -859,4 +1154,228 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
         assert not bad, f"{model} {mesh}: one adapter at chunks {a} / {b} differs from fresh adapters: {bad}"
     finally:
         gc.collect()
+        _release_blocks(mesh_device)
+
+
+def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
+    """Reuse one metadata page across compact and full traces, changing ragged lengths and slots on replay."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    sp = mesh_device.shape[0]
+    rows = chunk // sp
+    x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+    first = [(i, 0, chunk) for i in range(n)]
+    second = [(n - i, 0, chunk) for i in range(n)]
+    first[0] = (0, 0, 705)
+    second[-1] = (1, chunk, chunk + 129)
+    meta = block._meta_tensor(forward_words(first, capacity))
+
+    def compact():
+        return run.ffn(x, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+
+    def full():
+        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity)
+
+    def bounded():
+        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
+
+    def read(out, slots):
+        return _to_host(out, mesh_device, slots * chunk, width).reshape(sp, slots, rows, width)
+
+    # A caller retaining a full activation can still give the aligned plan a static bound.
+    variants = (compact, full, bounded) if block.chunk_aligned else (compact, full)
+    traces = []
+    outputs = {}
+    try:
+        for issue in variants:
+            ttnn.deallocate(issue())
+        for issue in variants:
+            tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+            out = issue()
+            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+            traces.append(tid)
+            outputs[issue] = out
+
+        for chunks in (first, second, first):
+            words = forward_words(chunks, capacity)
+            host = ttnn.from_torch(
+                torch.tensor([[[words]]], dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            ttnn.copy_host_to_device_tensor(host, meta)
+            for tid in traces:
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            got = read(outputs[compact], n)
+            if bounded in outputs:
+                padded = read(outputs[bounded], capacity)
+                assert torch.equal(padded[:, :n], got)
+                assert not torch.count_nonzero(padded[:, n:])
+            ref = read(outputs[full], capacity)[:, :n]
+            # Grouped full packs can have a different BF16 accumulation order.
+            result = measure_accuracy(
+                ref, got, name="full vs compact replay", pcc_threshold=0.999, nrmse_threshold=0.01
+            )
+            assert result.ok, "\n".join(result.failures)
+            # An independent host record catches two traces both using the original metadata.
+            eager = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            assert torch.equal(got, read(eager, n))
+            ttnn.deallocate(eager)
+        assert x.is_allocated()
+    finally:
+        for tid in traces:
+            ttnn.release_trace(mesh_device, tid)
+        for out in outputs.values():
+            ttnn.deallocate(out)
+        ttnn.deallocate(meta)
+        ttnn.deallocate(x)
+
+
+@_parametrize(
+    [
+        BlockCase("kimi_k3_1", "xy4", 8 * 2560),
+        BlockCase("kimi_k3", "4x4", 4 * 2560),
+        BlockCase("glm53", "4x4", 4 * 2560),
+        BlockCase("glm53", "4x4", 3 * 2560),
+        BlockCase("minimax_m3", "2x4", 4 * 1024),
+    ]
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
+    """Skip empty blocks for both tails, including whole idle splits at the metadata limit."""
+    chunk = 1024 if case.model == "minimax_m3" else 2560
+    capacity = case.chunk // chunk
+    sp = mesh_device.shape[0]
+    run = _setup(case, mesh_device)
+    block = run.ffn._block(case.chunk, capacity)
+    calls = []
+    forward = block._forward
+
+    def count(x, weights, span, split=0):
+        out = forward(x, weights, span, split=split)
+        calls.append((split, span["live_chunks"], block.last_head.row_blocks, block.last_head.active_blocks))
+        return out
+
+    def host(out, slots=capacity):
+        value = _to_host(out, mesh_device, slots * chunk, MODELS[case.model].cfg.EMB_SIZE)
+        ttnn.deallocate(out)
+        return value.reshape(sp, slots, chunk // sp, -1)
+
+    monkeypatch.setattr(block, "_forward", count)
+    try:
+        per_split = block.chunks_per_split
+        assert block.chunk_aligned and per_split * block.splits == capacity
+        # Allocate staging on a partial call first, then alternate schedules.
+        for n in [1, *range(capacity, 0, -1), capacity]:
+            chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
+            if 1 < n < capacity:
+                chunks[0] = (0, 0, 705)
+            calls.clear()
+            # Eager infers the live count from host chunks. Only a trace supplies it explicitly.
+            y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity))
+            assert [(split, live) for split, live, _, _ in calls] == [
+                (i // per_split, min(n - i, per_split)) for i in range(0, n, per_split)
+            ]
+            assert all(active * per_split == live * total for _, live, total, active in calls)
+            grouped = any(total < block.row_blocks for _, _, total, _ in calls)
+            if capacity == 8:
+                assert block.splits == 2
+                assert grouped == (n >= per_split or n == 2)
+            if n == 2 and capacity == 4 and case.model == "kimi_k3":
+                assert (block.last_head.active_blocks, block.last_head.row_blocks) == (1, 2)
+            if n == capacity == 4:
+                # The four-chunk production shapes can all reuse grouped full packs.
+                assert block.splits == 1 and block.last_head.row_blocks < capacity
+            # Check the last executed split before the control can clear stale routes.
+            _, live, total, active = calls[-1]
+            if live < per_split:
+                for shard in ttnn.get_device_tensors(block.last_head.route_words):
+                    routes = ttnn.to_torch(shard).reshape(total, -1)
+                    assert not torch.count_nonzero(routes[active:].to(torch.int64))
+            # Force the one-chunk layout for the reference, even for a full pack.
+            ref = host(
+                block(run.x_tt, run.ffn._weights(block), chunks=chunks, live_chunks=capacity, allow_grouping=False)
+            )
+            assert torch.isfinite(y).all()
+            if grouped:
+                # Grouping chunks changes the BF16 accumulation order.
+                result = measure_accuracy(
+                    ref[:, :n], y[:, :n], name="grouped vs chunk-aligned MoE", pcc_threshold=0.999, nrmse_threshold=0.01
+                )
+                assert result.ok, "\n".join(result.failures)
+            else:
+                assert torch.equal(ref[:, :n], y[:, :n])
+            assert not torch.count_nonzero(y[:, n:])
+
+            if n < capacity:
+                # A compact caller can omit whole splits as well as the unused rows of the final split.
+                x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * chunk // sp, run.x_tt.shape[-1]))
+                compact = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+                assert torch.equal(host(compact, n), y[:, :n])
+                assert x.is_allocated()
+                ttnn.deallocate(x)
+
+        for n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
+            _check_compact_replay(run, block, mesh_device, chunk, capacity, n, MODELS[case.model].cfg.EMB_SIZE)
+    finally:
+        _release_blocks(mesh_device)
+
+
+@_parametrize([BlockCase("glm53", "4x4", 2 * 5120)])
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_subdivisions(case, mesh_device, device_params, monkeypatch):
+    """Exercise two blocks per chunk even on machines where the larger block would fit."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import moe_block_utils
+
+    make_config = moe_block_utils.MoEBlockConfig
+
+    def subdivided(**kwargs):
+        config = make_config(**kwargs)
+        config.force_head_row_blocks = 4
+        return config
+
+    monkeypatch.setattr(moe_block_utils, "MoEBlockConfig", subdivided)
+    run = _setup(case, mesh_device)
+    try:
+        block = run.ffn._block(case.chunk, 2)
+        assert block.chunk_aligned and block.chunks_per_split == 2 and block.row_blocks == 4
+        y = run.ffn(run.x_tt, chunks=[(0, 0, 5120), (0, 0, 0)], forward_chunks=2)
+        assert block.last_head.active_blocks == 2
+        width = MODELS[case.model].cfg.EMB_SIZE
+        got = _to_host(y, mesh_device, case.chunk, width).reshape(mesh_device.shape[0], 2, -1, width)
+        assert not torch.count_nonzero(got[:, 1])
+        ttnn.deallocate(y)
+        _check_compact_replay(run, block, mesh_device, 5120, 2, 1, width)
+    finally:
+        _release_blocks(mesh_device)
+
+
+@_parametrize([BlockCase("glm53", "4x4", 4 * 1920)])
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(1200)
+def test_moe_block_packed_unaligned(case, mesh_device, device_params):
+    """480 rows/chunk/chip can compact the residual but cannot form a whole 128-row TP group."""
+    run = _setup(case, mesh_device)
+    capacity = 4
+    chunk = case.chunk // capacity
+    sp = mesh_device.shape[0]
+    rows = chunk // sp
+    width = MODELS[case.model].cfg.EMB_SIZE
+    try:
+        block = run.ffn._block(case.chunk, capacity)
+        assert not block.chunk_aligned
+        for n in (1, 3, 2):
+            chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
+            full = run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity)
+            ref = _to_host(full, mesh_device, case.chunk, width).reshape(sp, capacity, rows, width)
+            ttnn.deallocate(full)
+            x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+            y = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            value = _to_host(y, mesh_device, n * chunk, width).reshape(sp, n, rows, width)
+            assert torch.isfinite(value).all() and torch.equal(value, ref[:, :n])
+            ttnn.deallocate(y)
+            ttnn.deallocate(x)
+        for n in (1, 3):
+            _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width)
+    finally:
         _release_blocks(mesh_device)

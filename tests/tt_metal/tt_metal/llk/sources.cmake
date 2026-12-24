@@ -24,6 +24,9 @@ set(UNIT_TESTS_LLK_SRC
     test_norm_fidelity.cpp
     test_quasar_mailboxes.cpp
     test_quasar_bfd_datacopy.cpp
+    test_compute_api_2_0_datacopy.cpp
+    test_compute_api_2_0_eltwise_binary.cpp
+    test_compute_api_2_0_matmul.cpp
     test_rand_sfpu_compute.cpp
     test_reconfig.cpp
     test_reduce.cpp

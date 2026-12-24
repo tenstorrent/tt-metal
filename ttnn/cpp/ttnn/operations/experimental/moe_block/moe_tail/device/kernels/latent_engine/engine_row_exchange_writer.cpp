@@ -22,6 +22,7 @@
 constexpr auto output_args = TensorAccessorArgs<0>();
 // row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
 constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
+constexpr uint32_t capacity = get_named_compile_time_arg_val(moe_tail_named_args::kBlockCapacity);
 constexpr uint32_t output_block_stride_bytes =
     get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
 
@@ -248,5 +249,26 @@ void kernel_main() {
             noc_semaphore_inc(get_noc_addr(lead_xy & 0xFFFF, lead_xy >> 16, get_semaphore(BLOCK_GATE_COUNT_SEM)), 1);
             noc_async_atomic_barrier();
         }
+    }
+    // Keep the residual's packed shape. The compute has finished and all live output
+    // pages have been popped, so the writer can reuse the first free tile for zeros.
+    if constexpr (row_blocks < capacity) {
+        const uint32_t zero_tile = get_read_ptr(CB_OUTPUT);
+        static_assert(tile_bytes % MEM_ZEROS_SIZE == 0);
+        for (uint32_t i = 0; i < tile_bytes; i += MEM_ZEROS_SIZE) {
+            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), zero_tile + i, MEM_ZEROS_SIZE);
+        }
+        noc_async_read_barrier();
+        for (uint32_t block = row_blocks; block < capacity; ++block) {
+            const auto output =
+                TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
+            for (uint32_t step = 0; step < steps; ++step) {
+                const uint32_t first = step_row_tile(step, pair) * output_tiles + finished_first;
+                for (uint32_t j = 0; j < finished_count; ++j) {
+                    noc_async_write(zero_tile, output.get_noc_addr(first + j), tile_bytes);
+                }
+            }
+        }
+        noc_async_write_barrier();
     }
 }

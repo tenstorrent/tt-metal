@@ -21,13 +21,11 @@ root is read off the index rather than guessed, and `language_model.model.` is t
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
 import torch
 from loguru import logger
-from safetensors import safe_open
 
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config, kimi_k3_kda_config
 from models.demos.deepseek_v3_d_p.tests.kda.checkpoint_utils import load_kda_layer_state_dict, resolve_model_root
@@ -35,6 +33,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.config import KIMI_K3_PROJECTION_DTYPE
 from models.demos.deepseek_v3_d_p.tt.kda.weights import current_cache_globs as kda_current_cache_globs
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout import checkpoint_cache_key
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 
 # What each TT module reads out of a layer's state dict. Kept here rather than inline so the map
@@ -126,28 +125,6 @@ def load_attention_weights(
     keys = MLA_KEYS | INDEXER_KEYS if has_indexer(model_cfg) else MLA_KEYS
     prefix = layer_prefix(Path(checkpoint_dir), layer_idx)
     return {"mla_weights": load_tensors(checkpoint_dir, {alias: prefix + key for alias, key in keys.items()})}
-
-
-def load_tensors(checkpoint_dir: Path, names: dict[str, str]) -> dict[str, torch.Tensor]:
-    """Read `{alias: full checkpoint key}`, opening each shard exactly once."""
-    checkpoint_dir = Path(checkpoint_dir)
-    with (checkpoint_dir / "model.safetensors.index.json").open(encoding="utf-8") as index_file:
-        weight_map = json.load(index_file)["weight_map"]
-
-    missing = sorted(key for key in names.values() if key not in weight_map)
-    if missing:
-        raise ValueError(f"{checkpoint_dir} index is missing {len(missing)} weights, e.g. {missing[:3]}")
-
-    by_shard: dict[str, list[tuple[str, str]]] = {}
-    for alias, key in names.items():
-        by_shard.setdefault(weight_map[key], []).append((alias, key))
-
-    tensors: dict[str, torch.Tensor] = {}
-    for shard, entries in by_shard.items():
-        with safe_open(checkpoint_dir / shard, framework="pt", device="cpu") as handle:
-            for alias, key in entries:
-                tensors[alias] = handle.get_tensor(key)
-    return tensors
 
 
 def load_layer_state_dict(

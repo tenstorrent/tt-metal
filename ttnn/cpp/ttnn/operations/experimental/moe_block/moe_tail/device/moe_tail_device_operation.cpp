@@ -50,6 +50,7 @@ ttsl::hash::hash_t MoETailDeviceOperation::compute_program_hash(
         attributes.math_fidelity,
         attributes.ring_slots,
         attributes.row_blocks,
+        attributes.active_blocks,
         attributes.first_block,
         attributes.forward_chunks,
         attributes.row_tokens,
