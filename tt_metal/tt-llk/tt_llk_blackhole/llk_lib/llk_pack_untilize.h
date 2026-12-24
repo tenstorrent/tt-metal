@@ -25,6 +25,16 @@
 using namespace ckernel;
 using namespace ckernel::packer;
 
+// Widest row the channel-1 Y stride can address. That path leaves the L1 base alone and lets the packer carry
+// ADC.Y * Ch1.Ystride, which only holds inside PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B. The worst case is the
+// last row of a block, 31 rows past the base: 31 * 64 tiles * 32 datums * 4 B = 253,952 B, the widest row that
+// stays in the 256 KiB window at every output format. A wider row takes the replay path, which reprograms the
+// L1 base once per row instead.
+constexpr std::uint32_t PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM = 64;
+static_assert(
+    PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM * 31 * TILE_C_DIM * 4 / 16 < PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B,
+    "the widest row the channel-1 Y stride carries must stay inside the packer's carried-offset window");
+
 /**
  * @brief Configure the ADDR_MOD slots used by the untilize pack MOP.
  *
@@ -162,9 +172,8 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
     }
     else
     {
-        [[maybe_unused]] constexpr bool is_contiguous_block   = (block_ct_dim == full_ct_dim) && !narrow_row;
-        [[maybe_unused]] constexpr bool use_ch1_ydst_strided  = !is_contiguous_block && !narrow_row && (full_ct_dim <= 64);
-        [[maybe_unused]] constexpr bool use_replay_l1_advance = !is_contiguous_block && !use_ch1_ydst_strided;
+        constexpr bool is_contiguous_block  = (block_ct_dim == full_ct_dim) && !narrow_row;
+        constexpr bool use_ch1_ydst_strided = !is_contiguous_block && !narrow_row && (full_ct_dim <= PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM);
 
         constexpr auto packer = hal::pack::Packer0.operation();
 
@@ -233,7 +242,8 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
  * @param face_r_dim: Number of rows per face.
- * @param num_faces: Faces per tile, valid values = <1, 2, 4>
+ * @param num_faces: Faces per tile, valid values = <1, 2, 4>. num_faces == 4 requires face_r_dim == FACE_R_DIM:
+ *        the second face pair is reached with a fixed 2 * FACE_R_DIM step in the dest Y counter.
  * @note On the math thread, @ref _llk_math_eltwise_unary_datacopy_ (A2D) populates the dest register this packer reads.
  * @note Pair with @ref _llk_pack_untilize_uninit_ after the matching @ref _llk_pack_untilize_ execute calls.
  */
@@ -308,9 +318,8 @@ inline void _llk_pack_untilize_init_(
     {
         LLK_ASSERT(num_faces <= 2 || face_r_dim == FACE_R_DIM, "4-face pack_untilize requires face_r_dim == FACE_R_DIM");
 
-        [[maybe_unused]] constexpr bool is_contiguous_block   = (block_ct_dim == full_ct_dim) && !narrow_row;
-        [[maybe_unused]] constexpr bool use_ch1_ydst_strided  = !is_contiguous_block && !narrow_row && (full_ct_dim <= 64);
-        [[maybe_unused]] constexpr bool use_replay_l1_advance = !is_contiguous_block && !use_ch1_ydst_strided;
+        constexpr bool is_contiguous_block  = (block_ct_dim == full_ct_dim) && !narrow_row;
+        constexpr bool use_ch1_ydst_strided = !is_contiguous_block && !narrow_row && (full_ct_dim <= PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM);
 
         _llk_pack_untilize_configure_addrmod_<is_contiguous_block, use_ch1_ydst_strided, false>(num_faces);
 
@@ -368,7 +377,6 @@ inline void _llk_pack_untilize_init_(
         namespace adc                 = hal::counters::adc;
         constexpr std::uint32_t x_end = narrow_row ? row_num_datums - 1 : FACE_C_DIM - 1;
         adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = x_end}}.for_clients<adc::Client::Packers>()>();
-        adc::set<adc::AddrCounter {.channel0 = {.z = 0}, .channel1 = {.y = 0}}.for_clients<adc::Client::Packers>()>();
     }
 }
 
@@ -447,14 +455,15 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     }
     else
     {
-        [[maybe_unused]] constexpr bool is_contiguous_block  = (block_ct_dim == full_ct_dim) && !narrow_row;
-        [[maybe_unused]] constexpr bool use_ch1_ydst_strided = !is_contiguous_block && !narrow_row && (full_ct_dim <= 64);
-
         const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
-        set_dst_write_addr(tile_dst_offset);
 
+        // Every counter the MOP reads is set here, so the call does not depend on what the pack thread ran
+        // before it: X/Y and Z of channel 0 (dest row and tile), Y and Z of channel 1 (L1 row), then W (the
+        // block's first tile in dest). Three instructions, and the exit below drops one, so the call issues
+        // as many as it did before.
         namespace adc = hal::counters::adc;
-        adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0}, .channel1 = {.y = 0}}.for_clients<adc::Client::Packers>()>();
+        adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
+        set_dst_write_addr(tile_dst_offset);
 
         hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
 
@@ -464,8 +473,8 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
             hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         }
 
+        // _llk_pack_ and the other packer ops set only W on entry, so the Y and Z counters go back to zero here.
         adc::set<adc::AddrCounter {.channel0 = {.y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
-        set_dst_write_addr(tile_dst_offset);
     }
 }
 
