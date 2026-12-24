@@ -90,6 +90,8 @@ ALWI void reduce_tile(
     static_assert(
         !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || DF == SF,
         "reduce_tile: REDUCE_ROW (non-MAX) swaps SrcA/SrcB, so data and scaler must have the same data format.");
+    LLK_CHECK_INIT_BASE(UNPACK, UNP0, data);
+    LLK_CHECK_INIT_BASE(UNPACK, UNP1, scaler);
     MATH((
         llk_math_reduce<LLKOperand<DF, DS>::descriptor, reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>(idst)));
     UNPACK((llk_unpack_AB_reduce<LLKOperand<DF, DS>::descriptor, reduce_type, reduce_dim>(
@@ -102,8 +104,8 @@ ALWI void reduce_tile(
  * to its OWN DST slot: data tile (start_itile + i) -> DST[start_idst + i]. Loop form of reduce_tile (NOT a
  * cross-block accumulation into one slot -- for that, loop reduce_tile at a fixed idst). Pair with
  * reduce_init. DST must be acquired.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Template | reduce_type   | SUM / AVG / MAX                                 | PoolType   | | True |
  * | Template | reduce_dim    | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR        | ReduceDim  | | True |

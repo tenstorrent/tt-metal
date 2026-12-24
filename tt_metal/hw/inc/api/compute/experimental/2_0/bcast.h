@@ -86,6 +86,11 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
 template <BroadcastType bcast_type, DataFormat Format, TensorShape Shape>
 ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile_index) {
     constexpr DataCopyType dcopy = bcast_type == BroadcastType::NONE ? DataCopyType::A2D : DataCopyType::B2D;
+    if constexpr (bcast_type == BroadcastType::NONE) {
+        LLK_CHECK_INIT_BASE(UNPACK, UNP0, src);
+    } else {  // Quasar unpacks a broadcast operand through Unp1 (to SrcB)
+        LLK_CHECK_INIT_BASE(UNPACK, UNP1, src);
+    }
     UNPACK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
             DST_ACCUM_MODE,

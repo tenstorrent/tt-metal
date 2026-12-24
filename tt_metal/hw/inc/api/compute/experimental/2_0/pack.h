@@ -85,10 +85,7 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
 template <DataFormat Format, TensorShape Shape>
 ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uint32_t ifrom_dst) {
     detail::pack_check<Format, Shape>();
-#ifdef ARCH_QUASAR
-    PACK((ckernel::experimental::llk_detail::tdma_guard_check_base<ckernel::experimental::llk_detail::PACK0>(
-        out.l1_address)));
-#endif
+    LLK_CHECK_INIT_BASE(PACK, PACK0, out);
     // out_of_order_output=true: pack to the absolute address (no fifo_wr_tile_ptr bump).
     PACK((llk_pack<
           LLKOperand<Format, Shape>::descriptor,
@@ -102,8 +99,8 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
  * Id-free block pack of a ct_dim x rt_dim block (loop form of pack_tile): DST[ifrom_dst + i] -> output tile
  * start_out_tile + i, i < ct_dim * rt_dim. Quasar: the block must fit one Dest section (static_assert). No tails: the
  * block divides the full dim, so every block op covers the same tile count.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED ring shared
- * by several threads use the tile form, one tile per wait and pop, or bind the side BLOCKED.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each reserve, or bind the side BLOCKED.
  *
  * | Param Type | Name                | Description                                  | Type       | Valid Range | Required |
  * |------------|---------------------|----------------------------------------------|------------|-------------|----------|
