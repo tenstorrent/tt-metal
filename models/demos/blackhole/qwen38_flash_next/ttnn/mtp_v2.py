@@ -2468,6 +2468,7 @@ def forward_draft(
         next_token = _lane(verify_output.readback, READBACK_FIXED_LANES.index("next_token"))
         drafts = [_lane(verify_output.readback, READBACK_FIXED_LANES.index("first_draft"))]
         residual_row = alignment.residual  # the persistent row: never deallocated here
+        resolved_row = None
         stage("history")
         for row in range(verify.drafts - 1):
             position = state.position.scalar if row == 0 else ttnn.add(state.position.scalar, row, memory_config=dram)
@@ -2482,7 +2483,10 @@ def forward_draft(
                     draft.ring_select_stack,
                 )
             stage(f"row-{row}:inputs")
-            token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
+            if resolved_row is None:  # row 0: the verify readback's first draft lane
+                token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
+            else:  # the previous row's resolved token row as the greedy resolve made it (as the plain decode step feeds it)
+                token_row, resolved_row = resolved_row, None
             embedding = model.model_io.embedding.embed_device_token(token_row)
             _deallocate(token_row)
             mixed = alignment.input_mixer(embedding, residual_row)
@@ -2505,7 +2509,10 @@ def forward_draft(
             resolved = lm_head.resolve_greedy_on_device(candidates)  # FP32 TILE token row, column 0 = the id
             _deallocate(candidates.local_indices, candidates.local_values)
             resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-            _deallocate(resolved)
+            if row + 1 < verify.drafts - 1:
+                resolved_row = resolved  # the next row embeds it: its lanes 1..31 hold 0, whose embedding rows are pad
+            else:
+                _deallocate(resolved)
             drafts.append(_lane(resolved_lanes, 0))
             _deallocate(resolved_lanes)
             if row:
