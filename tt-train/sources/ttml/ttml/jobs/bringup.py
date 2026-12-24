@@ -28,6 +28,7 @@ A bring-up's own CI then runs each of its presets at its limits on its hardware,
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import sys
 import tempfile
@@ -66,12 +67,32 @@ class _NotApplicable(Exception):
     pass
 
 
+def _ignored_checkpoint_keys(hf_dir: str, hf_spec: Any, names: set[str]) -> set[str]:
+    from ttml.formats.hf import read_hf_config
+
+    ignored: set[str] = set()
+    suffixes = getattr(hf_spec, "ignored_key_suffixes", ()) or ()
+    if suffixes:
+        ignored.update(n for n in names if n.endswith(suffixes))
+    tied = getattr(hf_spec, "tied_embeddings", None)
+    if tied is not None:
+        head_key = tied[1]
+        cfg = read_hf_config(hf_dir)
+        if cfg.get("tie_word_embeddings", False) and head_key in names:
+            ignored.add(head_key)
+    return ignored
+
+
 def _unread_tensors(hf_dir: str, hf_spec: Any) -> list[str]:
     from ttml.formats.hf import HfCheckpoint
 
     read = set(hf_spec.target_names)
+    for canonical, aliases in (getattr(hf_spec, "aliases", None) or {}).items():
+        if canonical in read:
+            read.update(aliases)
     with HfCheckpoint(hf_dir, canonical_name=hf_spec.canonical_name) as checkpoint:
-        return sorted(checkpoint.names - read)
+        ignored = _ignored_checkpoint_keys(hf_dir, hf_spec, checkpoint.names)
+        return sorted(checkpoint.names - read - ignored)
 
 
 def _logits(model: Any, ids: np.ndarray) -> np.ndarray:
@@ -83,7 +104,8 @@ def _logits(model: Any, ids: np.ndarray) -> np.ndarray:
     tokens = ttml.autograd.Tensor.from_numpy(
         ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
     )
-    logits = model(tokens, build_causal_mask(ids.size, device=True))
+    with ttml.common.utils.no_grad():
+        logits = model(tokens, build_causal_mask(ids.size, device=True))
     values = logits.to_numpy(ttnn.DataType.FLOAT32)
     ttml.autograd.AutoContext.get_instance().reset_graph()
     return values.reshape(ids.size, -1)
@@ -109,7 +131,15 @@ def check_bringup(
     from ttml.modules import LoraConfig
     from ttml.parallel import TPStrategy
 
+    from .config import _whole, read_device
+    from .device import plan_mesh
+    from .model import ModelSettings, _placement_overrides
     from .presets import apply_preset, presets
+
+    seq_len = _whole(max_sequence_length, "max_sequence_length", 32)
+    if seq_len % 32:
+        raise ValueError(f"max_sequence_length ({seq_len}) must be a multiple of 32")
+    max_sequence_length = seq_len
 
     hf_dir = str(hf_dir)
     model_name = model_name or hf_dir
@@ -141,24 +171,33 @@ def check_bringup(
     covering = [preset for preset in presets() if preset.covers(model_name)]
 
     def tensor_parallel() -> str:
-        sizes = sorted(
-            {
-                int(np.prod(p.config["device_config"]["mesh_shape"]))
-                for p in covering
-                if p.config.get("device_config", {}).get("enable_tp")
-            }
-        )
-        if not sizes:
+        plans = []
+        for preset in covering:
+            if preset.config.get("device_config", {}).get("enable_tp"):
+                plans.append(plan_mesh(read_device({"training_config": {}, **preset.config})))
+        if not plans:
             raise _NotApplicable("no preset of the model uses tensor parallel")
-        for size in sizes:
+        seen_sizes: set[int] = set()
+        for plan in plans:
+            if plan.tp_size in seen_sizes:
+                continue
+            seen_sizes.add(plan.tp_size)
+            overrides = _placement_overrides(
+                ModelSettings(
+                    provider="hf", name=hf_dir, max_sequence_length=max_sequence_length, model_type=model_type
+                ),
+                plan,
+                hf_dir,
+            )
             check_hf(
                 hf_dir,
                 max_sequence_length=max_sequence_length,
                 tp_strategy=TPStrategy.TENSOR,
-                tp_size=size,
+                tp_size=plan.tp_size,
                 model_type=model_type,
+                **overrides,
             )
-        return f"splits over {sizes} devices"
+        return f"splits over {sorted(seen_sizes)} devices"
 
     _run(checks, "the presets' tensor-parallel splits", tensor_parallel)
 
@@ -203,7 +242,14 @@ def _hf_logits(model: Any, ids: np.ndarray) -> np.ndarray:
 def _off(got: np.ndarray, expected: np.ndarray) -> float:
     """The relative error of ttml's logits *got* (its vocabulary padded past the checkpoint's) against *expected*."""
     got = got[:, : expected.shape[-1]]
-    return float(np.linalg.norm(got - expected) / np.linalg.norm(expected))
+    if not np.isfinite(got).all():
+        raise AssertionError("ttml logits contain non-finite values (NaN or Inf)")
+    if not np.isfinite(expected).all():
+        raise AssertionError("reference logits contain non-finite values (NaN or Inf)")
+    denom = float(np.linalg.norm(expected))
+    if denom == 0.0:
+        raise AssertionError("reference logits have zero norm")
+    return float(np.linalg.norm(got - expected) / denom)
 
 
 def _device_checks(
@@ -212,7 +258,8 @@ def _device_checks(
     import ttml
     from ttml.distributed_checkpointing import assign_canonical, canonical_parameters
     from ttml.formats import hf
-    from ttml.formats.peft import export_peft, load_peft
+    from ttml.formats.hf import HfCheckpoint
+    from ttml.formats.peft import export_peft, load_peft, lora_layers
     from ttml.models import from_hf
     from ttml.modules import LoraConfig
 
@@ -238,11 +285,14 @@ def _device_checks(
         return reference["model"], reference["ids"], reference["logits"]
 
     ttml.open_device_mesh((1, 1))
+    built_holder: dict[str, Any] = {}
+    adapted_holder: dict[str, Any] = {}
     try:
-        built_holder: dict[str, Any] = {}
 
         def builds() -> str:
             built = from_hf(hf_dir, max_sequence_length=max_sequence_length, model_type=model_type)
+            if built.loaded.left_at_init:
+                raise AssertionError(f"left at their initial values: {list(built.loaded.left_at_init)}")
             built_holder["built"] = built
             return f"{len(built.loaded.loaded)} parameters loaded, none left at their initial value"
 
@@ -254,38 +304,52 @@ def _device_checks(
         def logits() -> str:
             _, ids, expected = transformers_model()
             error = _off(_logits(built.model, ids), expected)
-            if error > tolerance:
+            if not (error <= tolerance):
                 raise AssertionError(f"the logits are {error:.2%} off transformers' (tolerance {tolerance:.0%})")
             return f"{error:.2%} off transformers'"
 
         _run(checks, "its logits match transformers'", logits)
 
         def round_trip() -> str:
-            from safetensors.numpy import load_file
-
             with tempfile.TemporaryDirectory() as out:
                 hf.export(built.base, out, hf_source_dir=hf_dir, spec=built.hf_spec)
-                written, source = {}, {}
-                for path in Path(out).glob("*.safetensors"):
-                    written.update(load_file(str(path)))
-                for path in Path(hf_dir).glob("*.safetensors"):
-                    source.update(load_file(str(path)))
-            # The export writes the dtype the model holds (bfloat16): a checkpoint shipped in float32 or float16 comes
-            # back rounded to it.
-            rounded = {name: source[name].astype(written[name].dtype) for name in written if name in source}
-            if differ := sorted(n for n in written if n not in rounded or not np.array_equal(written[n], rounded[n])):
+                canon = built.hf_spec.canonical_name
+                differ: list[str] = []
+                cast: set[str] = set()
+                with (
+                    HfCheckpoint(out, canonical_name=canon) as written_ckpt,
+                    HfCheckpoint(hf_dir, canonical_name=canon) as source_ckpt,
+                ):
+                    ignored = _ignored_checkpoint_keys(hf_dir, built.hf_spec, source_ckpt.names)
+                    expected_names = source_ckpt.names - ignored
+                    written_names = written_ckpt.names
+                    if missing := sorted(expected_names - written_names):
+                        raise AssertionError(f"the export lacks {missing[:8]}")
+                    if extra := sorted(written_names - source_ckpt.names):
+                        raise AssertionError(f"the export differs from the checkpoint at {extra[:8]}")
+                    # Stream one tensor at a time to avoid holding multiple full copies in host RAM.
+                    for name in sorted(written_names):
+                        w = written_ckpt[name]
+                        s = source_ckpt[name]
+                        if s.dtype != w.dtype:
+                            cast.add(f"{s.dtype} to {w.dtype}")
+                        if not np.array_equal(w, s.astype(w.dtype)):
+                            differ.append(name)
+            if differ:
                 raise AssertionError(f"the export differs from the checkpoint at {differ[:8]}")
-            if missing := sorted(set(source) - set(written)):
-                raise AssertionError(f"the export lacks {missing[:8]}")
-            cast = sorted(
-                {f"{source[n].dtype} to {written[n].dtype}" for n in rounded if source[n].dtype != written[n].dtype}
+            cast_list = sorted(cast)
+            return f"{len(written_names)} tensors, bit for bit" + (
+                f" (the checkpoint's {', '.join(cast_list)})" if cast_list else ""
             )
-            return f"{len(written)} tensors, bit for bit" + (f" (the checkpoint's {', '.join(cast)})" if cast else "")
 
         _run(checks, "its HF export gives back the checkpoint", round_trip)
 
+        # Free the base model before allocating the LoRA model so at most one model lives on device at once.
+        built = None
+        built_holder.clear()
+        gc.collect()
+
         with tempfile.TemporaryDirectory() as adapter_dir:
-            adapted_holder: dict[str, Any] = {}
 
             def peft_round_trip() -> str:
                 from safetensors.numpy import load_file
@@ -293,21 +357,41 @@ def _device_checks(
                 lora = LoraConfig(rank=4, alpha=8, target_modules=list(lora_targets))
                 adapted = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
                 # Adapters that move the logits clearly, so that peft's logits tell a wrong mapping: A ~ N(0, 1/in) and
-                # B ~ N(0, 1/(4 rank)), which keep the scale of what they take.
+                # B ~ N(0, 1/(4 rank)), which keep the scale of what they take. Unadapted rows of fused lora_B stay 0.
                 rng = np.random.default_rng(0)
                 adapters = {n: a for n, a in canonical_parameters(adapted.model) if n.endswith(("lora_A", "lora_B"))}
                 scale = {n: a.shape[-1] ** -0.5 * (0.5 if n.endswith("lora_B") else 1.0) for n, a in adapters.items()}
-                assign_canonical(
-                    adapted.model,
-                    {n: (rng.standard_normal(a.shape) * scale[n]).astype(np.float32) for n, a in adapters.items()},
-                )
+                values = {n: (rng.standard_normal(a.shape) * scale[n]).astype(np.float32) for n, a in adapters.items()}
+                for layer in lora_layers(adapted.model, adapted.hf_spec):
+                    b_arr = values[layer.b]
+                    offset = 0
+                    for ref, has_adapter in zip(layer.rule.target.tensors, layer.adapted, strict=True):
+                        n_rows = ref.shape[0]
+                        if not has_adapter:
+                            b_arr[..., offset : offset + n_rows, :] = 0.0
+                        offset += n_rows
+                assign_canonical(adapted.model, values)
                 export_peft(adapted.model, adapted.hf_spec, adapter_dir, base_model_name_or_path=hf_dir)
-                adapted_holder["adapted"] = adapted
+                # Capture adapted ttml logits before freeing adapted, keeping peak device memory to 1 model.
+                adapted.model.eval()
+                try:
+                    _, ids, _ = transformers_model()
+                except _NotApplicable:
+                    pass
+                else:
+                    adapted_holder["logits"] = _logits(adapted.model, ids)
+                adapted_holder["exported"] = True
+                del adapted
+                gc.collect()
                 # What PEFT holds of the adapters, loaded into a fresh model and exported from it again.
                 with tempfile.TemporaryDirectory() as second:
                     fresh = from_hf(hf_dir, max_sequence_length=max_sequence_length, lora=lora, model_type=model_type)
-                    load_peft(fresh.model, fresh.hf_spec, adapter_dir, base_model_name_or_path=hf_dir)
-                    export_peft(fresh.model, fresh.hf_spec, second, base_model_name_or_path=hf_dir)
+                    try:
+                        load_peft(fresh.model, fresh.hf_spec, adapter_dir, base_model_name_or_path=hf_dir)
+                        export_peft(fresh.model, fresh.hf_spec, second, base_model_name_or_path=hf_dir)
+                    finally:
+                        del fresh
+                        gc.collect()
                     before = load_file(str(Path(adapter_dir) / "adapter_model.safetensors"))
                     after = load_file(str(Path(second) / "adapter_model.safetensors"))
                 if differ := sorted(n for n in before if n not in after or not np.array_equal(before[n], after[n])):
@@ -321,7 +405,7 @@ def _device_checks(
             def peft_logits() -> str:
                 """The round trip can't tell an adapter PEFT reads as something else (another projection, another
                 scale): peft's logits for the transformers model with the exported adapter can."""
-                if "adapted" not in adapted_holder:
+                if not adapted_holder.get("exported"):
                     raise _NotApplicable("no adapter was exported")
                 try:
                     import peft
@@ -329,13 +413,16 @@ def _device_checks(
                     raise _NotApplicable(f"peft isn't installed: {error}")
                 model, ids, base = transformers_model()
                 expected = _hf_logits(peft.PeftModel.from_pretrained(model, adapter_dir).eval(), ids)
-                moved = float(np.linalg.norm(expected - base) / np.linalg.norm(base))
-                if moved < 3 * tolerance:
+                if not np.isfinite(expected).all() or not np.isfinite(base).all():
+                    raise AssertionError("peft reference logits contain non-finite values (NaN or Inf)")
+                base_norm = float(np.linalg.norm(base))
+                if base_norm == 0.0:
+                    raise AssertionError("base reference logits have zero norm")
+                moved = float(np.linalg.norm(expected - base) / base_norm)
+                if not np.isfinite(moved) or moved < 3 * tolerance:
                     raise AssertionError(f"the adapter moves peft's logits by {moved:.1%} only: too little to compare")
-                adapted = adapted_holder["adapted"]
-                adapted.model.eval()
-                error = _off(_logits(adapted.model, ids), expected)
-                if error > tolerance:
+                error = _off(adapted_holder["logits"], expected)
+                if not (error <= tolerance):
                     raise AssertionError(
                         f"with the adapter, the logits are {error:.2%} off peft's (tolerance {tolerance:.0%}); the "
                         f"adapter moves peft's by {moved:.0%}"
@@ -344,8 +431,14 @@ def _device_checks(
 
             _run(checks, "its logits with a PEFT adapter match peft's", peft_logits)
     finally:
+        built_holder.clear()
+        adapted_holder.clear()
         reference.clear()
-        ttml.autograd.AutoContext.get_instance().reset_graph()
+        try:
+            ttml.autograd.AutoContext.get_instance().reset_graph()
+        except Exception:  # noqa: BLE001 -- always close the mesh
+            pass
+        gc.collect()
         ttml.close_device_mesh()
     return checks
 
