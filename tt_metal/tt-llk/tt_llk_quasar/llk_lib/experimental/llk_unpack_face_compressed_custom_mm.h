@@ -26,13 +26,20 @@
 //
 // The four entries of a tile are 16 B of metadata, and a 16 B store to the start of the ARG mailbox pushes four
 // entries. The RISC-V of the unpack thread has a vector unit, so it pushes the entries of a tile with one vector
-// store. The tiles are taken in groups of COMPRESSED_FACE_MM_GROUP: one vector load brings the metadata of a group
-// into eight registers, and the ARG FIFO only has to be empty when the group starts.
+// store.
+//
+// That RISC-V sets the pace of the op, and the execute loop is built around what its vector unit costs:
+//   - A load of eight registers from L1 takes less than two loads of one, so the metadata is loaded for
+//     COMPRESSED_FACE_MM_GROUP tiles at a time.
+//   - A vsetvli holds back everything behind it until the loads in flight are done. The whole call therefore runs
+//     in one vector mode, four 32-bit elements in one register, in which a register is the four entries of a tile.
+//   - Nothing counts the free space of the ARG FIFO: a store into a full FIFO is held by the hardware until the
+//     unpacker has taken four entries.
 
 // One metadata word, and one ARG FIFO entry, per face.
 constexpr std::uint32_t COMPRESSED_FACE_MM_ENTRIES_PER_TILE = ckernel::trisc::NUM_FACES;
 
-// Tiles per group: the four entries of a tile are one push, and the ARG FIFO holds eight pushes.
+// Tiles per metadata load: a register holds the entries of one tile, and one load fills at most eight registers.
 constexpr std::uint32_t COMPRESSED_FACE_MM_GROUP = 8;
 
 // A 16 B store to the start of the ARG mailbox pushes four entries.
@@ -56,6 +63,19 @@ inline void _llk_unpack_face_compressed_custom_mm_init_(
 {
     // The init of the tile version, with one UNPACR0_TILE per face instead of one per tile.
     _llk_unpack_compressed_custom_mm_init_<COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*SRC_A_REPLAY_LEN*/>(buf_desc_id_0, buf_desc_id_1, src_b_shape);
+}
+
+/**
+ * @brief Loads the metadata of COMPRESSED_FACE_MM_GROUP weight tiles into v0 - v7, the four entries of a tile per
+ *        register.
+ *
+ * The load fills whole registers, whatever vector mode is set.
+ *
+ * @param group_meta: Address of the first metadata word of the group.
+ */
+TT_ALWAYS_INLINE void _llk_unpack_face_compressed_custom_mm_load_group_(const std::uint32_t* group_meta)
+{
+    asm volatile("vl8re32.v v0, (%[addr]) \n" : : [addr] "r"(group_meta) : "memory");
 }
 
 /**
@@ -126,20 +146,26 @@ inline void _llk_unpack_face_compressed_custom_mm_(
         ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape));
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
 
-    // A group is loaded and gets the stream address added as one vector of eight registers, then every register is
-    // stored on its own: it holds the four entries of one tile. The stream address turns a metadata word into an
-    // ARG FIFO entry. An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the format field.
-    // A register is a template argument, so the eight tiles of a group are written out.
+    // The vector mode of the call. It is set here and not in init: the compiler uses the vector unit for its own
+    // code, so the mode does not survive from one call to the next.
+    (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
+
+    // The stream address turns a metadata word into an ARG FIFO entry, so it is added to every register of a group
+    // before the first one is stored. An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the
+    // format field. A register is a template argument, so the eight tiles of a group are written out.
     std::uint32_t tiles_left_in_row = 0;
     std::uint32_t i                 = 0;
     for (; i + GROUP <= num_tiles; i += GROUP)
     {
-        (void)vsetvl<vdatasz::E32, vregmult::M8>(GROUP * ENTRIES);
-        vector_load<vreg::V0>(meta + i * ENTRIES);
-        // The load is issued first, so that it runs while the loop waits for the ARG FIFO.
-        _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
+        _llk_unpack_face_compressed_custom_mm_load_group_(meta + i * ENTRIES);
         vector_add<vreg::V0, vreg::V0>(stream_address);
-        (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
+        vector_add<vreg::V1, vreg::V1>(stream_address);
+        vector_add<vreg::V2, vreg::V2>(stream_address);
+        vector_add<vreg::V3, vreg::V3>(stream_address);
+        vector_add<vreg::V4, vreg::V4>(stream_address);
+        vector_add<vreg::V5, vreg::V5>(stream_address);
+        vector_add<vreg::V6, vreg::V6>(stream_address);
+        vector_add<vreg::V7, vreg::V7>(stream_address);
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V1>(tiles_left_in_row, ct_dim);
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V2>(tiles_left_in_row, ct_dim);
@@ -151,11 +177,12 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     }
     if (i < num_tiles)
     {
-        // The tiles that do not fill a group, loaded with one load of exactly their words.
+        // The tiles that do not fill a group. Their words are loaded with one load of exactly that many elements,
+        // so that nothing behind the metadata is read. It spans several registers, which takes the only two mode
+        // switches of the call.
         const std::uint32_t tail = num_tiles - i;
         (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * ENTRIES);
         vector_load<vreg::V0>(meta + i * ENTRIES);
-        _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
         vector_add<vreg::V0, vreg::V0>(stream_address);
         (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
