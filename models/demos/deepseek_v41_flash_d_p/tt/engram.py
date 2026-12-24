@@ -560,12 +560,13 @@ class TtEngramRows:
         if _ph_stage():  # (DSV41_PH_STAGE: one set per n kept, as _staging_tp)
             cache = self.__dict__.setdefault("_ph_stage_rows", {})
             got = cache.get(int(n))
-            if got is None:
+            if got is None and _ph_stage_room(cache, "rows", n, self):
                 keep, self._staged = self._staged, None
                 self._staging_build(n)
                 got = cache[int(n)] = self._staged
                 self._staged = keep
-            return got[1], got[2]
+            if got is not None:
+                return got[1], got[2]
         return self._staging_build(n)
 
     def _staging_build(self, n: int):
@@ -665,12 +666,13 @@ class TtEngramRows:
             # thread waits for it in front of the chunk's replay. The same bytes are written either way; each set is reused as today)
             cache = self.__dict__.setdefault("_ph_stage_tp", {})
             alt = cache.get((int(slot), int(q)))
-            if alt is None:
+            if alt is None and _ph_stage_room(cache, "tp slot %d" % int(slot), q, self):
                 alt = object.__new__(type(self))
                 alt.mesh, alt.width, alt._staged_tp = self.mesh, self.width, None
                 _build_staging_tp(alt, q)
                 cache[(int(slot), int(q))] = alt
-            return alt._staged_tp[1:4]
+            if alt is not None:
+                return alt._staged_tp[1:4]
         if slot:
             alt = getattr(self, "_staged_tp_alt", None)
             if alt is None or alt._staged_tp is None or alt._staged_tp[0] != q:
@@ -828,6 +830,30 @@ def _ph_stage() -> bool:
     from models.demos.blackhole.deepseek_v41_flash.tt import ph_flags
 
     return ph_flags.on("DSV41_PH_STAGE")
+
+
+PH_STAGE_MAX = 8  # (staging sets kept per rows object and kind; past it the size's set is rebuilt in place, as without DSV41_PH_STAGE)
+
+
+def _ph_stage_room(cache, kind, n, rows) -> bool:
+    """DSV41_PH_STAGE: may a new staging set for n rows be kept? Logs each new size once; past PH_STAGE_MAX sizes logs an ERROR (once
+    per rows object and kind) and answers no, so the caller rebuilds the set in place as without the flag (bounded memory either way:
+    without it, every switch between sizes rebuilt the set and the 0.29.2 server's host memory grew by each rebuilt set).
+    """
+    from loguru import logger
+
+    if len(cache) >= PH_STAGE_MAX:
+        warned = rows.__dict__.setdefault("_ph_stage_capped", set())
+        if kind not in warned:
+            warned.add(kind)
+            logger.error(
+                f"DSV41_PH_STAGE: {len(cache)} Engram staging sets ({kind}) reached the cap {PH_STAGE_MAX}; size {int(n)} rebuilds in place"
+            )
+        return False
+    logger.info(
+        f"DSV41_PH_STAGE: Engram staging set kept for {int(n)} rows ({kind}, layer {getattr(rows, 'layer', '?')}), {len(cache) + 1} kept"
+    )
+    return True
 
 
 def _build_staging_tp(obj, q: int) -> None:

@@ -73,3 +73,22 @@ def test_staging_rows_per_size(monkeypatch, on):
     if on == "1":
         assert [v.data_ptr() for v in v1] == [v.data_ptr() for v in v3]
     assert types.SimpleNamespace is not None
+
+
+def test_staging_cap_falls_back(monkeypatch):
+    # more sizes than PH_STAGE_MAX: the first PH_STAGE_MAX are kept; a further size is built in place (the off path's set) and logged once
+    monkeypatch.setenv("DSV41_PH_STAGE", "1")
+    monkeypatch.setattr(E, "PH_STAGE_MAX", 3)
+    r = _rows()
+    kept = [_ptrs(r._staging_tp(q, 0)) for q in (32, 64, 96)]
+    assert len(r.__dict__["_ph_stage_tp"]) == 3
+    extra = _ptrs(r._staging_tp(128, 0))
+    assert len(r.__dict__["_ph_stage_tp"]) == 3 and r._staged_tp[0] == 128  # (the 4th size: the in-place set)
+    assert all(set(extra).isdisjoint(k) for k in kept)
+    assert [_ptrs(r._staging_tp(q, 0)) for q in (32, 64, 96)] == kept  # (the kept sizes still reused)
+    assert r.__dict__["_ph_stage_capped"] == {"tp slot 0"}
+    h, v = r._staging(640)
+    h, v = r._staging(128)
+    h, v = r._staging(256)
+    h, v = r._staging(512)  # (4th rows size: in place)
+    assert len(r.__dict__["_ph_stage_rows"]) == 3 and r._staged[0] == 512
