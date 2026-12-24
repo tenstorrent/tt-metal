@@ -4,6 +4,7 @@
 """Device characteristics of one Flash per-chip attention call over a window and striped history."""
 
 import statistics
+from pathlib import Path
 
 import pytest
 import torch
@@ -18,9 +19,13 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_wi
 
 pytestmark = pytest.mark.use_module_device
 
-# 2026-12-23, eight-bank Blackhole (12 x 10 workers, 1.35 GHz): five dispatches
-# spanned 364.7–377.0 us. The margin allows for timing and board variation.
-MEASURED_MEDIAN_US = 374.0
+# Five isolated RT dispatches at 1.35 GHz. Galaxy (12x10 workers, 2026-12-23)
+# spanned 364.7–377.0 us. P150b CI (11x10, 2026-12-24, job 159486151768)
+# spanned 340.39–344.07 us. Each calibrated board has its own two-sided band.
+MEASURED_MEDIAN_US = {
+    "galaxy-blackhole": 374.0,
+    "p150b": 342.392,
+}
 TIMING_MARGIN_FRACTION = 0.05
 
 
@@ -116,11 +121,41 @@ def report_flash_roofline(q_shape, host_ids, grid, median_us):
     )
 
 
+def _measured_median_us(sysfs=Path("/sys/class/tenstorrent")):
+    # KMD tt_card_type distinguishes P150 revisions. Require a homogeneous host
+    # so an unrelated card cannot supply the target for the device under test.
+    try:
+        card_types = {(card / "tt_card_type").read_text().strip() for card in sysfs.glob("tenstorrent!*")}
+    except OSError:
+        return None
+    return MEASURED_MEDIAN_US.get(next(iter(card_types))) if len(card_types) == 1 else None
+
+
+@pytest.mark.requires_host_iommu
+def test_sparse_sdpa_performance_board_selection(tmp_path):
+    card = tmp_path / "tenstorrent!0"
+    card.mkdir()
+    for name, expected in (("p150a", None), ("p150b", 342.392), ("galaxy-blackhole", 374.0)):
+        (card / "tt_card_type").write_text(name)
+        assert _measured_median_us(tmp_path) == expected
+    other = tmp_path / "tenstorrent!1"
+    other.mkdir()
+    assert _measured_median_us(tmp_path) is None  # second card has no telemetry attribute
+    (other / "tt_card_type").mkdir()
+    assert _measured_median_us(tmp_path) is None  # read failure
+    (other / "tt_card_type").rmdir()
+    (other / "tt_card_type").write_text("p150a")
+    assert _measured_median_us(tmp_path) is None
+
+
 @run_for_blackhole()
 @pytest.mark.requires_host_iommu
 @skip_with_watcher("Watcher changes kernel time.")
 @skip_with_llk_assert("LLK instrumentation changes kernel time.")
 def test_sparse_sdpa_two_source_performance(device):
+    expected_us = _measured_median_us()
+    if expected_us is None:
+        pytest.skip("No two-source sparse SDPA timing calibration for this board")
     require_realtime_profiler("two-source sparse SDPA")
     step, q_shape, host_ids = flash_step(device)
     step()
@@ -128,8 +163,8 @@ def test_sparse_sdpa_two_source_performance(device):
     samples_us = [profile_realtime_program(device, step)[1]["duration_ns"] / 1000 for _ in range(5)]
     median_us = statistics.median(samples_us)
     report_flash_roofline(q_shape, host_ids, device.compute_with_storage_grid_size(), median_us)
-    lower_us = MEASURED_MEDIAN_US * (1 - TIMING_MARGIN_FRACTION)
-    upper_us = MEASURED_MEDIAN_US * (1 + TIMING_MARGIN_FRACTION)
+    lower_us = expected_us * (1 - TIMING_MARGIN_FRACTION)
+    upper_us = expected_us * (1 + TIMING_MARGIN_FRACTION)
     result = f"Two-source sparse SDPA median {median_us:.2f} us, expected [{lower_us:.2f}, {upper_us:.2f}] us, samples {samples_us}"
     logger.info(result)
     assert lower_us <= median_us <= upper_us, result
