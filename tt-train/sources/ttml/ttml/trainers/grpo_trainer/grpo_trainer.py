@@ -70,6 +70,8 @@ class RolloutBatch:
             (1.0 for model-generated assistant tokens, 0.0 for environment/tool
             observation tokens and padding). When ``None``, every completion
             token is treated as model-generated (single-turn behavior).
+        advantages: Optional [B] float32 advantages, used as they are. When
+            ``None``, the trainer computes them from the rewards.
     """
 
     weight_version: int
@@ -77,6 +79,7 @@ class RolloutBatch:
     completions: List[List[int]]
     logprobs: np.ndarray
     loss_mask: Optional[np.ndarray] = None
+    advantages: Optional[np.ndarray] = None
 
 
 class RolloutSampler(ABC):
@@ -1730,12 +1733,17 @@ class GRPOTrainer:
         self.metrics["reward_mean"] = float(rewards.mean())
         self.metrics["reward_std"] = float(rewards.std())
 
-        lens = [len(c) for c in rollout.completions]
+        if rollout.loss_mask is None:
+            lens = [len(c) for c in rollout.completions]
+        else:
+            lens = [int(rollout.loss_mask[i, : len(c)].sum()) for i, c in enumerate(rollout.completions)]
         self.metrics["mean_completion_len"] = (sum(lens) / len(lens)) if lens else 0.0
         self.metrics["min_completion_len"] = min(lens) if lens else 0
         self.metrics["max_completion_len"] = max(lens) if lens else 0
         self.metrics["rollout_weight_version"] = rollout.weight_version
         self.metrics["rollouts_dropped"] = scored.rollouts_dropped
+        # float(): GRPOMonitor skips numpy scalars such as np.float32.
+        self.metrics.update({name: float(value) for name, value in scored.extra_metrics.items()})
 
         cfg = self.config
         if cfg.log_completions and cfg.num_completions_to_print > 0:
@@ -1787,6 +1795,12 @@ class GRPOTrainer:
     def _compute_advantages(self, rewards_np: np.ndarray) -> np.ndarray:
         """Group-relative advantages on host (per-prompt mean subtracted)."""
         return compute_advantages_host(rewards_np, self.config.num_generations)
+
+    def _get_advantages(self, scored: ScoredRolloutBatch) -> np.ndarray:
+        """The rollout's own advantages if it has them, else group-relative ones from the rewards."""
+        if scored.rollout.advantages is not None:
+            return scored.rollout.advantages
+        return self._compute_advantages(scored.rewards)
 
     def _optimize(self, batch: RolloutBatch, advantages_np: np.ndarray) -> None:
         """Per-micro-batch forward-with-grad + GRPO loss + backward.
@@ -2069,7 +2083,7 @@ class GRPOTrainer:
             if self.config.backend.weight_push_before_training:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
-                advantages_np = self._compute_advantages(scored.rewards)
+                advantages_np = self._get_advantages(scored)
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:

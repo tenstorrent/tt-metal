@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import dataclasses
 import functools
 import json
 import os
@@ -1214,6 +1215,22 @@ def test_train_loop_mini_epoch_metrics(monkeypatch):
     assert step_2["rollout_staleness_mean"] == step_2["rollout_staleness_max"] == 1
 
 
+def test_train_loop_uses_the_rollouts_advantages_and_extra_metrics(monkeypatch):
+    scored = _host_scored_batch()
+    scored.extra_metrics = {"win": np.float32(0.25)}
+    scored.rollout = dataclasses.replace(
+        scored.rollout,
+        loss_mask=np.array([[1], [0], [1], [1]], dtype=np.float32),
+        advantages=np.array([2.0, -1.0, 0.5, -3.0], dtype=np.float32),
+    )
+    source = _ReplayedRollouts([scored])
+    metrics = _run_train_loop_on_host(monkeypatch, source=source, num_iterations=1).metrics_by_step[1]
+    assert metrics["win"] == 0.25 and isinstance(metrics["win"], float)
+    assert metrics["mean_completion_len"] == 0.75
+    # Every ratio is above the clip range, so a token is clipped when its advantage is positive: 2 of the 3 unmasked.
+    assert metrics["clip_frac"] == pytest.approx(2 / 3)
+
+
 def test_monitor_emits_the_interval_max_of_rollout_staleness_max():
     from ttml.trainers.grpo_trainer.grpo_trainer import _aggregate, _MetricStats
 
@@ -1661,6 +1678,20 @@ def test_validate_rollout_batch_rejects(expect_error, completions, logprobs, mes
     rollout = RolloutBatch(
         weight_version=0, prompts=[[1]] * len(completions), completions=completions, logprobs=logprobs
     )
+    with expect_error(RuntimeError, message):
+        validate_rollout_batch(rollout, num_prompts=1, num_generations=2, max_completion_length=4)
+
+
+@pytest.mark.parametrize(
+    "advantages, message",
+    [
+        (np.zeros(3, np.float32), "advantages must be a float32 array of shape [2]"),
+        (np.zeros(2, np.float64), "advantages must be a float32 array of shape [2]"),
+        (np.array([0.0, np.nan], np.float32), "advantages must be finite"),
+    ],
+)
+def test_validate_rollout_batch_rejects_bad_advantages(expect_error, advantages, message):
+    rollout = RolloutBatch(0, [[1], [1]], [[7], [7]], np.zeros((2, 4), np.float32), advantages=advantages)
     with expect_error(RuntimeError, message):
         validate_rollout_batch(rollout, num_prompts=1, num_generations=2, max_completion_length=4)
 

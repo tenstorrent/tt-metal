@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
@@ -23,6 +23,8 @@ class ScoredRolloutBatch:
     generation_time_s: float
     reward_time_s: float
     rollouts_dropped: int = 0
+    # Scalars the source wants logged with the trainer's metrics, e.g. a win rate.
+    extra_metrics: Dict[str, float] = field(default_factory=dict)
 
 
 class RolloutBatchSource(ABC):
@@ -64,6 +66,15 @@ def validate_rollout_batch(
             )
         if not np.all((lm == 0.0) | (lm == 1.0)):
             raise RuntimeError("loss_mask values must be binary (0.0 or 1.0)")
+    adv = rollout.advantages
+    if adv is not None:
+        if not isinstance(adv, np.ndarray) or adv.shape != (B,) or adv.dtype != np.float32:
+            raise RuntimeError(
+                f"advantages must be a float32 array of shape [{B}], "
+                f"got {getattr(adv, 'dtype', type(adv))} {getattr(adv, 'shape', '')}"
+            )
+        if not np.all(np.isfinite(adv)):
+            raise RuntimeError("advantages must be finite")
     for r, c in enumerate(rollout.completions):
         if len(c) > max_completion_length:
             raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {max_completion_length}")
