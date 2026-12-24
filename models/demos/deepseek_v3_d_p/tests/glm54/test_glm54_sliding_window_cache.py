@@ -110,7 +110,7 @@ def test_sliding_window_cache_traced_write_matches_scalar_write(mesh_device, exp
     meta = [replicated_uint32_scalar(mesh, v) for v in (32, 0, chunk)]
 
     def write():
-        cache.write(values, index.active_kv_metadata(meta), 1)
+        cache.write(values, index.start_chunk(*meta[1:3]), 1)
 
     ref = allocate_kv(mesh, 2 * chunk)
     with expect_error(IndexError, "28"):
