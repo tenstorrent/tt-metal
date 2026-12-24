@@ -90,6 +90,9 @@ static_assert(sizeof(KernelCommand) == 24);
 // addresses are byte offsets within that bank, its coords are unused, and its size must be a multiple of
 // LOCAL_SIZE_ALIGN. A batch may carry CMD_SINGLE and CMD_LOCAL entries.
 //
+// A CMD_BATCH lists up to LIST_MAX_COMMANDS copies. Its list lies in host memory for a client on the host, which sends
+// at most BATCH_MAX_COMMANDS, or in any memory the seat can read for a client on the device.
+//
 // The kernel checks none of this, and only the shape of a CMD_STREAM (StreamRefusal). A command of size 0, or a batch
 // that is empty, holds more than LIST_MAX_COMMANDS entries or holds a CMD_BATCH, is undefined: an empty batch stalls
 // the client's slot for good.
@@ -264,11 +267,18 @@ static_assert(offsetof(ServiceHeader, mpfe_status) == 44);
 static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 
 // How Tensix cores pace the slot they drive. It takes copies and lists, not CMD_STREAM.
+//
+// The slot's commands run while `run` is positive. One issuer may write run as an absolute 1 or 0; issuers on several
+// cores add 1 to start and -1 to stop with NoC atomics, so a stop that overtakes its start still balances.
+// To stop: lower run, then raise holds, in that order. The kernel starts no more of the slot's reads or writes, lets
+// those in flight finish, and publishes holds as ControlPage::holds_acked. From then until the next start it sends
+// nothing for this client but control pages; other clients of the seat keep copying.
+// Start again only once holds_acked has reached holds: a start before that puts the ack off to the next stop.
 struct DevicePacing {
     uint32_t enabled;               // host: nonzero for a device-paced slot
-    int32_t run;                    // device: starts minus stops; copies while positive
+    int32_t run;                    // device: copies while positive
     uint32_t holds;                 // device: stops so far
-    uint32_t discard;               // device: commands below this index are dropped
+    uint32_t discard;               // device: commands below this index are dropped, and count as completed
     uint32_t noc0_write_vc_plus_1;  // host: 0 writes on the seat's NoC
 };
 
@@ -363,11 +373,13 @@ struct ControlPage {
     //   follows its data on the same static VC, so its data is visible.
     // - CMD_STREAM with no blocks: its credit atomics have acked. DRAIN: every receiver has acked all it was sent.
     //   WAIT_SIG: the signal word reached the wait value and its forward write was issued.
-    // A detaching client's writes are dropped; its commands still count.
+    // A detaching client's writes are dropped; its commands still count. So do commands below DevicePacing::discard.
     alignas(NOC_ALIGNMENT) uint32_t done_count;
     uint32_t heartbeat;  // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
     uint32_t holds_acked;    // DevicePacing::holds, once its writes have landed
-    uint32_t retired_bytes;  // bytes landed; wraps
+    // Bytes of the slot's copies landed, in issue order; wraps. A lower bound between publishes, exact once
+    // holds_acked has reached holds.
+    uint32_t retired_bytes;
 };
 inline constexpr uint32_t CONTROL_PAGE_WORDS = 4;
 static_assert(offsetof(ControlPage, retired_bytes) == (CONTROL_PAGE_WORDS - 1) * sizeof(uint32_t));
