@@ -397,6 +397,22 @@ inline void _set_packer_dest_registers_()
     }
 }
 
+// Fast SyncHalf bank toggle for Packer 0/1 after _llk_pack_dest_init_ has zeroed bytes 0 and 2 of SRC_ADDR_OFFSET:
+// dest_register_offset only alternates between 0 and 0x100 (32-bit Dest) or 0x200 (16-bit Dest), so only byte 1 changes.
+template <std::uint32_t PACK_SEL>
+inline void _set_packer_dest_registers_synchalf_byte1_()
+{
+    const std::uint32_t byte1 = _get_dest_buffer_base_() >> 8;
+    if constexpr (PACK_SEL == p_pacr::PACK0)
+    {
+        TT_RMWCIB1(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_ADDR32, 0xFF, byte1);
+    }
+    else
+    {
+        TT_RMWCIB1(THCON_PACKER1_REG0_SRC_ADDR_OFFSET_ADDR32, 0xFF, byte1);
+    }
+}
+
 // SrcS register tile geometry (HW-defined for Quasar SrcS).
 // A 32x32 tile is produced/consumed across SLICE_COUNT SrcS slices, where one slice
 // holds XDIM * YDIM * ZDIM datums. YDIM halves in 32-bit element mode because the

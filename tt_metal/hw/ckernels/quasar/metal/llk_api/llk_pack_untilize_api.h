@@ -109,3 +109,30 @@ inline void llk_pack_untilize(
         _llk_pack_untilize_(dest_idx, l1_tile_idx, tensor_shape);
     }
 }
+
+/**
+ * @brief Releases the current Dest section after pack untilize.
+ *
+ * Skips the THCON SRC_ADDR_OFFSET bank write on 32x32 tiles because PACR_UNTILIZE takes its bank offset
+ * through SET_SRC_TILE_FACE_ROW_IDX; call @ref llk_pack_untilize_sync_dest_registers once after the block
+ * loop so subsequent non-untilize packers observe the updated bank parity.
+ */
+template <bool EN_32BIT_DEST>
+inline void llk_pack_untilize_dest_section_done(const std::uint32_t pack_output) {
+    const ckernel::TensorShape tensor_shape = get_output_tensor_shape(get_output_id(pack_output));
+    if (_llk_pack_untilize_is_strided_(tensor_shape)) {
+        llk_pack_dest_section_done<EN_32BIT_DEST, true>();
+    } else {
+        llk_pack_dest_section_done<EN_32BIT_DEST, false>();
+    }
+}
+
+/**
+ * @brief Restores THCON SRC_ADDR_OFFSET to the current software Dest bank parity after a 32x32 untilize loop.
+ */
+inline void llk_pack_untilize_sync_dest_registers(const std::uint32_t pack_output) {
+    const ckernel::TensorShape tensor_shape = get_output_tensor_shape(get_output_id(pack_output));
+    if (!_llk_pack_untilize_is_strided_(tensor_shape)) {
+        _set_packer_dest_registers_<p_pacr::PACK0, DST_SYNC_MODE>();
+    }
+}

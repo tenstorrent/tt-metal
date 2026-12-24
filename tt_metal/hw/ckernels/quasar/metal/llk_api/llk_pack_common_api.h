@@ -134,9 +134,9 @@ inline void llk_packer_wait_for_math_done() { _llk_packer_wait_for_math_done_();
  * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
  * compute APIs.
  */
-template <bool EN_32BIT_DEST>
+template <bool EN_32BIT_DEST, bool UPDATE_SRC_ADDR_OFFSET = true>
 inline void llk_pack_dest_section_done() {
-    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, DST_SYNC_MODE, EN_32BIT_DEST>();
+    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, DST_SYNC_MODE, EN_32BIT_DEST, UPDATE_SRC_ADDR_OFFSET>();
 }
 
 /**

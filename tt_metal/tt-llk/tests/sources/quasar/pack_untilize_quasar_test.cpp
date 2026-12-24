@@ -363,8 +363,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     _llk_packer_wait_for_math_done_();
                     _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    if (_llk_pack_untilize_is_strided_(tensor_shape))
+                    {
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en, true>();
+                    }
+                    else
+                    {
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en, false>();
+                    }
                 }
+            }
+            if (!_llk_pack_untilize_is_strided_(tensor_shape))
+            {
+                _set_packer_dest_registers_<p_pacr::PACK0, dest_sync>();
             }
         }
         PROFILER_SYNC();
