@@ -26,7 +26,7 @@ transformers = pytest.importorskip("transformers")
 
 @pytest.fixture(scope="module")
 def hf_dir(tmp_path_factory):
-    from test_llama_safetensors_loader import hf_llama
+    from llama_safetensors_helpers import hf_llama
 
     directory = tmp_path_factory.mktemp("llama")
     hf_llama(directory, tied=False)
@@ -35,9 +35,10 @@ def hf_dir(tmp_path_factory):
 
 @pytest.fixture(scope="module", autouse=True)
 def _no_open_device(release_metal_env):
-    """``Training`` opens and closes its own device: start the module with none open."""
+    """``TrainingJob`` opens and closes its own device: start and end the module with none open."""
     release_metal_env()
     yield
+    release_metal_env()
 
 
 FSDP = {"mesh_shape": [1, 2], "enable_fsdp": True}
@@ -77,24 +78,55 @@ def test_fsdp_is_read_and_what_it_does_not_run_is_refused(hf_dir, expect_error):
 
 def test_from_hf_refuses_fsdp_with_tensor_parallel(hf_dir, expect_error):
     """Refused before it reads the checkpoint or touches a device: the combination has no test yet."""
-    from ttml.models import from_hf
+    from dataclasses import replace
+
+    from ttml.models import check_hf, from_hf
+    from ttml.modules import LoraConfig
     from ttml.parallel import TPStrategy
 
     with expect_error(ValueError, "FSDP with tensor parallel isn't supported yet"):
         from_hf(hf_dir, max_sequence_length=32, tp_strategy=TPStrategy.TENSOR, fsdp=[])
+    with expect_error(TypeError, "fsdp must be a list of regex patterns"):
+        from_hf(hf_dir, max_sequence_length=32, fsdp="ln_fc")  # type: ignore[arg-type]
+    with expect_error(TypeError, "tp_strategy must be a TPStrategy"):
+        from_hf(hf_dir, max_sequence_length=32, tp_strategy="bad", fsdp=[])  # type: ignore[arg-type]
+
+    lora_cfg = LoraConfig(rank=4, alpha=8, target_modules=["q_proj"])
+    spec_none = check_hf(hf_dir, max_sequence_length=32, tp_strategy=TPStrategy.NONE)
+    with expect_error(ValueError, "LoRA under FSDP isn't supported yet"):
+        from_hf(replace(spec_none, lora_config=lora_cfg), fsdp=[])
+    with expect_error(ValueError, "LoRA under FSDP isn't supported yet"):
+        from_hf(hf_dir, max_sequence_length=32, lora=lora_cfg, fsdp=[])
 
 
-def test_a_checkpoint_without_a_dcp_state_is_refused(tmp_path, expect_error):
+def test_a_checkpoint_without_a_dcp_state_is_refused(tmp_path, monkeypatch, expect_error):
+    import ttml.distributed_checkpointing as dcp
+
     with expect_error(FileNotFoundError, "holds no complete dcp state"):
         export_training_checkpoint(tmp_path / "ckpt-step-1", tmp_path / "out")
+
+    # Missing IDENTITY and non-SFT strategy IDENTITY are refused cleanly with ValueError.
+    ckpt = tmp_path / "fake_ckpt"
+    (ckpt / "state").mkdir(parents=True)
+    monkeypatch.setattr(dcp, "is_complete", lambda _p: True)
+    monkeypatch.setattr(dcp, "read_header", lambda _p: {})
+    with expect_error(ValueError, "no ttml.jobs run saved"):
+        export_training_checkpoint(ckpt, tmp_path / "out")
+    monkeypatch.setattr(dcp, "read_header", lambda _p: {"job": {"custom_strategy": True}})
+    with expect_error(ValueError, "not saved by an SFT ttml.jobs run"):
+        export_training_checkpoint(ckpt, tmp_path / "out")
 
 
 # ── Device ──
 
 
+@pytest.mark.timeout(1800)
 @pytest.mark.requires_device
-def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(hf_dir, tmp_path, fresh_metal_env):
+def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(
+    hf_dir, tmp_path, fresh_metal_env, skip_if_host_too_small, monkeypatch
+):
     """Two devices, each with half of every weight and of every batch: the losses and the model one device gives."""
+    skip_if_host_too_small((1, 2), "an FSDP run")
 
     class Losses(JobCallback):
         def __init__(self) -> None:
@@ -113,6 +145,7 @@ def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(hf_dir,
     keys = dict(lora=False, max_steps=3, eval_on_start=False, eval_on_end=False, model_save_interval=3)
     _run(TrainingJob([one], dataset=_provider()), _config(hf_dir, tmp_path / "one", **keys))
     config = {**_config(hf_dir, tmp_path / "two", **keys), "device_config": FSDP}
+    _sft(config)["checkpoint"]["resume_state"] = True
     with fresh_metal_env((1, 2), what="an FSDP run"):
         _run(TrainingJob([two], dataset=_provider()), config)
     assert not any(one.sharded.values())
@@ -123,6 +156,13 @@ def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(hf_dir,
     for name in ones:
         a, b = ones[name].astype(np.float32), twos[name].astype(np.float32)
         assert np.linalg.norm(a - b) <= 2e-2 * np.linalg.norm(a), name
+    # Exporting the 2-device FSDP DCP state offline on the host matches its in-process HF checkpoint bit-for-bit.
+    monkeypatch.setattr(
+        ttml, "open_device_mesh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("opened device"))
+    )
+    offline = export_training_checkpoint(tmp_path / "two" / "ckpt-step-3", tmp_path / "two_exported")
+    off_tensors = _tensors(offline)
+    assert off_tensors.keys() == twos.keys() and all(np.array_equal(off_tensors[n], twos[n]) for n in twos)
 
 
 @pytest.mark.requires_device

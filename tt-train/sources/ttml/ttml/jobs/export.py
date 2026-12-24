@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
@@ -30,21 +31,41 @@ from .model import ModelSettings, build_model_provider
 from .plugins import load_plugins
 
 
-def _provider(identity: dict) -> Any:
+def _sft_blocks(identity: Any, state: Path) -> tuple[Mapping[str, Any], Mapping[str, Any], Mapping[str, Any]]:
+    if not isinstance(identity, Mapping):
+        raise ValueError(f"{state} header has invalid {IDENTITY!r} identity (expected a mapping)")
+    training = identity.get("training_config")
+    transformer = identity.get("transformer_config")
+    sft = training.get("sft_config") if isinstance(training, Mapping) else None
+    source = sft.get("model") if isinstance(sft, Mapping) else None
+    if not (
+        isinstance(training, Mapping)
+        and isinstance(transformer, Mapping)
+        and isinstance(sft, Mapping)
+        and isinstance(source, Mapping)
+        and "provider" in source
+        and "max_sequence_length" in transformer
+    ):
+        raise ValueError(
+            f"{state} was not saved by an SFT ttml.jobs run (header.{IDENTITY} is missing SFT model metadata)"
+        )
+    return training, sft, transformer
+
+
+def _provider(training: Mapping[str, Any], sft: Mapping[str, Any], transformer: Mapping[str, Any]) -> Any:
     """The provider of the model the run trained, as its state's header records it, made with no device."""
     from ttml.common.config import DeviceConfig
 
     from .device import plan_mesh
 
-    training, transformer = identity["training_config"], identity["transformer_config"]
-    source = training["sft_config"]["model"]
+    source = sft["model"]
     settings = ModelSettings(
         provider=source["provider"],
-        name=training["model_source"],
+        name=training.get("model_source"),
         max_sequence_length=transformer["max_sequence_length"],
-        revision=source["revision"],
-        options=dict(source["options"]),
-        model_type=transformer["model_type"],
+        revision=source.get("revision"),
+        options=dict(source.get("options") or {}),
+        model_type=transformer.get("model_type"),
     )
     return build_model_provider(settings, plan_mesh(DeviceConfig({})))
 
@@ -79,23 +100,23 @@ def export_training_checkpoint(
     identity = dcp.read_header(str(state)).get(IDENTITY)
     if identity is None:
         raise ValueError(f"no ttml.jobs run saved {state}")
-    if identity["training_config"]["sft_config"]["lora"] is not None:
+    training, sft, transformer = _sft_blocks(identity, state)
+    if sft.get("lora") is not None:
         raise ValueError(
             f"{checkpoint} is a LoRA run's: its state holds the adapters, not the model. A server merges its peft "
             "checkpoints into the base model"
         )
     load_plugins(plugins)
-    provider = _provider(identity)
-    if not getattr(provider, "exports_hf", False):
+    provider = _provider(training, sft, transformer)
+    if not getattr(provider, "exports_hf", False) or not callable(getattr(provider, "hf_spec", None)):
         raise ValueError(
-            f"the {identity['training_config']['sft_config']['model']['provider']!r} model provider has no HuggingFace "
-            "form to export the model to"
+            f"the {sft['model']['provider']!r} model provider has no HuggingFace form to export the model to"
         )
     return hf.export_from_checkpoint(
         state,
         provider.hf_spec,
         out_dir,
-        hf_source_dir=provider.hf_source_dir,
+        hf_source_dir=getattr(provider, "hf_source_dir", None),
         max_shard_size=max_shard_size,
         dtype=dtype,
     )

@@ -41,6 +41,10 @@ class MeshPlan:
         return list(self.device_config.fsdp_replicate_params)
 
     @property
+    def lazy_parameter_init(self) -> bool:
+        return bool(self.device_config.lazy_parameter_init)
+
+    @property
     def data_axis(self) -> str:
         """The axis each batch splits over: ``"fsdp"`` under FSDP, else ``"dp"``."""
         return "fsdp" if self.fsdp else "dp"
