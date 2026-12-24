@@ -86,6 +86,13 @@ pytest --disable-warnings models/experimental/swin_s/tests/pcc/test_ttnn_swin_tr
 ```sh
 pytest --disable-warnings models/experimental/swin_s/tests/pcc/
 ```
+- `tests/unit/` is not run in CI. Its test checks the window attention on non-square stage-1 maps
+  (128x64 and 64x128), whose height and width get different window padding; run it on changes
+  to the attention's padding or window partition:
+
+```sh
+pytest --disable-warnings models/experimental/swin_s/tests/unit/
+```
 
 ### Reduced grid
 
@@ -129,6 +136,8 @@ models/experimental/swin_s/
 │   │   ├── test_ttnn_shifted_window_attention.py   # Shifted window attention PCC
 │   │   ├── test_ttnn_mlp.py                        # MLP PCC
 │   │   └── test_ttnn_patchmerging.py               # Patch merging PCC
+│   ├── unit/
+│   │   └── test_nonsquare_attention.py             # Window attention on non-square maps, not in CI
 │   └── perf/
 │       ├── test_e2e_performant.py  # End-to-end throughput
 │       └── test_perf.py            # Device kernel throughput
