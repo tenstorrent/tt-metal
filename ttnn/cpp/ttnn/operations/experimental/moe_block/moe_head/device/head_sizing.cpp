@@ -1076,7 +1076,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             std::vector<std::vector<uint32_t>> widths, latent;
         };
         auto mixed = [&]() -> std::optional<MixedPasses> {
-            if (row_chunks == 1 || *sizing_args.latent < engine_columns) {
+            // A packed loop can run a single row chunk per block. Use the same
+            // pass order as the multi-chunk head for all live prefix lengths.
+            if ((row_chunks == 1 && !sizing_args.chunk_aligned) || *sizing_args.latent < engine_columns) {
                 return std::nullopt;
             }
             MixedPasses out;

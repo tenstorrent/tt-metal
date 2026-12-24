@@ -353,8 +353,7 @@ class TtPrefillBlock(LightweightModule):
     ):
         super().__init__()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
-        # attention half runs per chunk and keeps the per-chunk sizing; the FFN half (ffn_norm, MoE / dense
-        # FFN) runs once over all forward_chunks * seq_len tokens and is sized for them.
+        # attention half runs per chunk. The FFN runs once, with capacity reserved for the whole pack.
         assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
         self.forward_chunks = forward_chunks
         self.routing_use_l1_small_for_semaphores = routing_use_l1_small_for_semaphores
@@ -533,7 +532,7 @@ class TtPrefillBlock(LightweightModule):
                 **_dense_ffn_kwargs,
             )
             if self.ffn.fuses_tp_collectives:
-                # Over all forward_chunks chunks' rows at once.
+                # Prepare the largest gather here. Eager warmup prepares each shorter height before capture.
                 self.ffn.prepare_fused(seq_len * forward_chunks // mesh_device.shape[sp_axis])
 
     @staticmethod
@@ -849,13 +848,14 @@ class TtPrefillBlock(LightweightModule):
         active_chunks: Optional[int] = None,
         d2h_service=None,
         ack_records: Optional[list] = None,
+        residual_chunks: Optional[int] = None,
     ):
-        """One packed forward: ``chunks`` (PrefillChunk) back to back, ``x.shape[2] // len(chunks)`` rows each.
+        """One packed forward. The residual may omit trailing empty chunks while metadata retains every slot.
 
         The attention half (attn_norm, MLA, KV write, residual) runs once per non-empty chunk on that chunk's
-        rows, against its slot_id and actual_start; an empty chunk's rows pass through untouched. The FFN half
-        (ffn_norm, MoE or dense FFN, residual) then runs ONCE over all rows, with the MoE skipping each chunk's
-        pad rows. Eager by default; ``metadata`` selects the traced form.
+        rows, against its slot_id and actual_start. The FFN norm, dense layers and residual use the same
+        height as the input. Only the MoE plan requires restoring the original capacity. Eager by default,
+        with ``metadata`` selecting the traced form.
 
         on_layer_complete: host completion callback, fired as (global layer index, chunk) once per non-empty
             chunk after that chunk's KV is written, so a consumer can retire each chunk separately.
@@ -870,9 +870,11 @@ class TtPrefillBlock(LightweightModule):
             record ``ack_records[k]`` after its KV write and pad-zero.
         ack_layer_idx / ack_alias_layer_ids / force_kv_only: as in forward(), for the MTP block TtMTPPredictor
             replays once per level.
+        residual_chunks: the number of chunks retained across layers. Defaults to the full pack.
         active_chunks: traced form only. The forward's first ``active_chunks`` positions hold its real chunks and
             the rest are empty (validate_chunks puts empties at the tail): the empty positions' rows pass through
-            without the attention half, as in the eager form. None: every position runs its attention half.
+            without attention. The same bound limits the packed MoE on chunk-aligned plans. Without a bound
+            the trace must support every position. Eager calls infer the prefix from the host chunks.
 
         Returns:
             (x, kv_cache=None) or, with return_indexer_indices, (x, None, per-chunk indices list). x is None
@@ -887,8 +889,10 @@ class TtPrefillBlock(LightweightModule):
         assert d2h_service is None or (ack_records is not None and len(ack_records) == n)
         assert d2h_service is None or on_layer_complete is None, "d2h_service and on_layer_complete are exclusive"
         assert indexer_indices is None or len(indexer_indices) == n
-        rows = x.shape[2] // n
-        assert rows * n == x.shape[2], f"{x.shape[2]} rows do not split into {n} chunks"
+        count = n if residual_chunks is None else residual_chunks
+        assert 1 <= count <= n
+        rows = x.shape[2] // count
+        assert rows * count == x.shape[2], f"{x.shape[2]} rows do not split into {count} chunks"
         kv_only = self.kv_only or force_kv_only
         # Same TT_PREFILL_BLOCK_TIMING split as forward(): "mla" covers every chunk's attention half, "ffn"
         # the one FFN half over all rows.
@@ -899,18 +903,19 @@ class TtPrefillBlock(LightweightModule):
 
         # The sparse KV dispatch (shared layers) fills each attention step's buffer beside the step before it.
         runs = [k < active for k in range(n)] if traced else [not c.is_empty for c in chunks]
+        assert not any(runs[count:]), "the residual must include every running attention step"
         presend_targets = packed_presend_targets(runs)
         first_step = min(presend_targets, default=None)
         outs, chunk_indices = [], []
-        for k in range(n):
+        for k in range(count):
             chunk = None if traced else chunks[k]
             if traced and k >= active:
                 # The empty tail passes through as one slice: no attention, no KV write.
                 if k == active and not kv_only:
-                    outs.append(ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, n * rows, x.shape[-1])))
+                    outs.append(ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, count * rows, x.shape[-1])))
                 chunk_indices.append(None)
                 continue
-            x_k = ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, x.shape[-1]))
+            x_k = x if count == 1 else ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, x.shape[-1]))
             if not traced and chunk.is_empty:
                 outs.append(x_k)
                 chunk_indices.append(None)
@@ -948,7 +953,8 @@ class TtPrefillBlock(LightweightModule):
                 ack_layer_idx=ack_layer_idx,
                 ack_alias_layer_ids=ack_alias_layer_ids,
             )
-            ttnn.deallocate(x_k)
+            if count > 1:
+                ttnn.deallocate(x_k)
             outs.append(out_k)
             if (
                 idx_k is not None
@@ -960,6 +966,8 @@ class TtPrefillBlock(LightweightModule):
                 # all-gather buffer that the next chunk's gather overwrites; keep this chunk's copy.
                 idx_k = ttnn.clone(idx_k)
             chunk_indices.append(idx_k)
+        if count < n:
+            chunk_indices.extend([None] * (n - count))
 
         if kv_only:
             return (None, None, chunk_indices) if return_indexer_indices else (None, None)
@@ -976,6 +984,8 @@ class TtPrefillBlock(LightweightModule):
             return_intermediates=return_intermediates,
             packed=True,
             packed_padding_config=padding_config,
+            active_chunks=count if count < n else active_chunks,
+            residual_chunks=count,
         )
         if _timing:
             ttnn.synchronize_device(self.mesh_device)
@@ -1118,6 +1128,8 @@ class TtPrefillBlock(LightweightModule):
         cache_user_id: int = 0,
         packed: bool = False,
         packed_padding_config: Optional["MoEBlockPacking"] = None,
+        active_chunks: Optional[int] = None,
+        residual_chunks: Optional[int] = None,
     ) -> ttnn.Tensor:
         """ffn_norm -> MoE | dense FFN -> residual."""
         ffn_norm_out = self.ffn_norm(x)
@@ -1138,10 +1150,12 @@ class TtPrefillBlock(LightweightModule):
                 cache_user_id=cache_user_id,
                 packed=packed,
                 packed_padding_config=packed_padding_config,
+                active_chunks=active_chunks,
+                residual_chunks=residual_chunks,
                 residual=x if fold_residual else None,
             )
         else:
-            ffn_out = self._dense_ffn_path(ffn_norm_out)
+            ffn_out = self._dense_ffn_path(ffn_norm_out, packed=packed)
 
         ttnn.deallocate(ffn_norm_out)
         if fold_residual:
@@ -1163,6 +1177,8 @@ class TtPrefillBlock(LightweightModule):
         cache_user_id: int = 0,
         packed: bool = False,
         packed_padding_config: Optional["MoEBlockPacking"] = None,
+        active_chunks: Optional[int] = None,
+        residual_chunks: Optional[int] = None,
         residual: Optional[ttnn.Tensor] = None,
     ) -> ttnn.Tensor:
         """MoE FFN path: 4D TILE → 3D TILE → MoE → 3D TILE → 4D TILE.
@@ -1172,7 +1188,13 @@ class TtPrefillBlock(LightweightModule):
             assert packed_padding_config is not None and hasattr(
                 packed_padding_config, "ffn_kwargs"
             ), f"MoE block: a packed forward takes its MoEBlockPacking, got {type(packed_padding_config).__name__}"
-            return self.ffn(ffn_norm_out, forward_chunks=self.forward_chunks, **packed_padding_config.ffn_kwargs())
+            return self.ffn(
+                ffn_norm_out,
+                forward_chunks=self.forward_chunks,
+                active_chunks=active_chunks,
+                residual_chunks=residual_chunks,
+                **packed_padding_config.ffn_kwargs(),
+            )
         if self.moe_block:  # ([1, 1, S/SP, H/TP] in and out; padding tokens skipped as TtMoe's)
             return self.ffn(
                 ffn_norm_out,
@@ -1199,7 +1221,7 @@ class TtPrefillBlock(LightweightModule):
         moe_out = ttnn.unsqueeze(moe_out, dim=0)
         return moe_out
 
-    def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor) -> ttnn.Tensor:
+    def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor, *, packed: bool) -> ttnn.Tensor:
         """Dense FFN path: all_gather to get full emb_dim → TtFfn (does reduce_scatter internally). With
         fuse_tp_collectives TtFfn takes the TP-sharded input and runs both collectives inside its matmuls."""
         if self.mesh_device.shape[self.tp_axis] > 1 and not self.ffn.fuses_tp_collectives:
@@ -1213,5 +1235,5 @@ class TtPrefillBlock(LightweightModule):
             ffn_out = self.ffn(gathered)
             ttnn.deallocate(gathered)
         else:
-            ffn_out = self.ffn(ffn_norm_out)
+            ffn_out = self.ffn(ffn_norm_out, packed=packed)
         return ffn_out
