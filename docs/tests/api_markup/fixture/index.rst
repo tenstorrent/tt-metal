@@ -41,6 +41,35 @@ C++ page with a kernel API argument table (data type, valid range, required)
         -
         - False
 
+C++ page with a compute API table ("Param Type | Name | Description" first)
+---------------------------------------------------------------------------
+
+.. cpp:function:: template<bool reuse_dest> void tt_metal_add_tiles(int icb)
+
+   Adds two tiles.
+
+   .. list-table::
+      :header-rows: 1
+
+      * - Param Type
+        - Name
+        - Description
+        - Type
+        - Valid Range
+        - Required
+      * - Template
+        - reuse_dest
+        - whether to reuse the destination register
+        - bool
+        - true or false
+        - False
+      * - Function
+        - icb
+        - the input circular buffer
+        - uint32_t
+        - 0 - 31
+        - True
+
 C++ page (breathe-shaped parameter table)
 -----------------------------------------
 
