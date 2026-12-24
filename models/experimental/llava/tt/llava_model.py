@@ -504,6 +504,20 @@ class LlavaModel(LightweightModule):
         Returns:
             str: Generated text
         """
+        # One position per token: the prompt takes 0..total_len-1, each decode step feeds the next free one.
+        if total_len > self.llm_max_seq_len:
+            raise ValueError(
+                f"Prompt is {total_len} tokens, more than llm_max_seq_len={self.llm_max_seq_len}. "
+                "Shorten the prompt or raise llm_max_seq_len."
+            )
+        fits = self.llm_max_seq_len - total_len + 1
+        if max_new_tokens > fits:
+            logger.warning(
+                f"max_new_tokens={max_new_tokens} cut to {fits}: "
+                f"the prompt is {total_len} tokens and llm_max_seq_len={self.llm_max_seq_len}"
+            )
+            max_new_tokens = fits
+
         if self.llm_backbone == "qwen-moe":
             from models.experimental.llava.tt.llm_wrapper import create_qwen_moe_llm as create_llm
         else:
