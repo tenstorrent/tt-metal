@@ -60,13 +60,15 @@ FORMATS = InputOutputFormat(
 FIDELITY = MathFidelity.LoFi
 
 # How the weight tiles get their formats: one format for all of them, a random mix with zero tiles,
-# and a mix where every odd k-row has zero tiles only.
+# a mix where every odd k-row has zero tiles only, and zero tiles only. With zero tiles only nothing
+# is stored: the weight stream is empty and the op pushes no ARG FIFO entry.
 WEIGHT_ASSIGNMENTS = {
     "mxint8": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt8),
     "mxint4": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt4),
     "mxint2": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt2),
     "mixed": lambda kt, ct: assign_random(kt, ct, zero_fraction=0.25),
     "zero_rows": assign_with_zero_rows,
+    "all_zero": lambda kt, ct: [ZERO_TILE] * (kt * ct),
 }
 
 # (ct_dim, kt_dim, M): a single tile, the widest output that fits the Dest section with 8 and with 1
@@ -190,7 +192,8 @@ def run_compressed_custom_mm(
             buffer_A=in0_faces,
             stimuli_A_format=FORMATS.input_format,
             tile_count_A=kt_dim,
-            buffer_B=in1_stream,
+            # An empty stream has nothing to write, and the op reads nothing from its reserved tile.
+            buffer_B=in1_stream or None,
             stimuli_B_format=_RESERVATION_FORMAT,
             tile_count_B=_reserved_tiles(len(in1_stream), tile_dimensions),
             buffer_C=metadata,
