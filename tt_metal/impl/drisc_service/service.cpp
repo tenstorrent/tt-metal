@@ -52,9 +52,6 @@ bool below_pcie_direct_window_end(uint64_t iova, uint64_t size) {
     return iova <= pcie_direct_window_end && size <= pcie_direct_window_end - iova;
 }
 
-// The NoC the free-tile seat runs on (bank_seats).
-constexpr uint32_t free_tile_noc = 1;
-
 // Covers a launching client's whole attach, the longest any client holds the gate.
 constexpr std::chrono::milliseconds gate_timeout{4 * abi::BOOT_TIMEOUT_MS};
 
@@ -77,6 +74,8 @@ static_assert(stream_max_recv == abi::STREAM_MAX_RECV);
 static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
 static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
 static_assert(num_nocs == NUM_NOCS);
+static_assert(num_unicast_vcs == NOC_BCAST_VC_START);
+static_assert(noc_coord_bits == abi::NOC_COORD_BITS);
 static_assert(num_mpfe_ports == abi::MPFE_NUM_PORTS);
 static_assert(device_page_bytes == sizeof(abi::ControlPage));
 static_assert(device_page_done_word * sizeof(uint32_t) == offsetof(abi::ControlPage, done_count));
@@ -305,9 +304,9 @@ SeatClientImpl::SeatClientImpl(
             max_mpfe_weight);
     }
     if (device_page_.has_value() && device_page_->noc0_write_vc.has_value()) {
+        const bool noc0_in_stream_mode = (seat.noc2axi_mask & 1u) == 0;
         TT_FATAL(
-            seat.noc == free_tile_noc && (seat.noc2axi_mask & 1u) == 0 &&
-                *device_page_->noc0_write_vc < num_unicast_vcs,
+            seat.noc == free_tile_noc && noc0_in_stream_mode && *device_page_->noc0_write_vc < num_unicast_vcs,
             "drisc_service: chip {} bank {} NoC{} seat cannot write on NoC0 VC {}",
             seat.chip,
             seat.bank,
@@ -764,8 +763,6 @@ DeviceSeat SeatClient::device_seat() const { return impl_->device_seat(); }
 int32_t SeatClient::run_count() const { return impl_->run_count(); }
 bool SeatClient::detach() { return impl_->detach(); }
 
-uint32_t pack_noc_xy(uint32_t x, uint32_t y) { return abi::noc_xy(x, y); }
-
 int32_t SeatClientImpl::run_count() const {
     return static_cast<int32_t>(
         core_.read_l1_u32(abi::L1CommandBlockLayout::pacing_addr(slot_) + offsetof(abi::DevicePacing, run)));
@@ -809,6 +806,13 @@ DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint
         "drisc_service: list {:#x} must be {} B aligned",
         list_addr,
         abi::NOC_ALIGNMENT);
+    const uint64_t list_bytes = uint64_t{count} * sizeof(DeviceCommand);
+    TT_FATAL(
+        list_bytes <= seat.bank_size && list_addr <= seat.bank_size - list_bytes,
+        "drisc_service: list [{:#x}, +{:#x}) runs past the {:#x} B bank",
+        list_addr,
+        list_bytes,
+        seat.bank_size);
     return std::bit_cast<DeviceCommand>(
         abi::make_batch_command(abi::NocEndpoint{list_addr, seat.bank_noc_xy_addr}, count));
 }

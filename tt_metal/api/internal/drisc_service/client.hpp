@@ -56,7 +56,10 @@ inline constexpr uint32_t stream_max_txn_bytes = 48 * 1024;
 inline constexpr uint32_t stream_dram_alignment = 64;
 // NoCs of a chip; each bank has one seat on each.
 inline constexpr uint32_t num_nocs = 2;
-// VCs a unicast write may take.
+// The NoC the free-tile seat runs on.
+inline constexpr uint32_t free_tile_noc = 1;
+// VCs a unicast write may take: 0 to 3, as multicasts hold 4 and up. tt-metal's own unicast writes use 1, so any other
+// keeps a client's copies from queueing behind them.
 inline constexpr uint32_t num_unicast_vcs = 4;
 // GDDR6 MC MPFE ports per DRAM bank, one per tile, indexed by MpfePort.
 inline constexpr uint32_t num_mpfe_ports = 3;
@@ -109,8 +112,8 @@ inline constexpr uint32_t max_windows_per_chip = 16;
 class SeatClientImpl;
 
 // Attaches a seat for an issuer on the device, such as an X280, in place of the host. The issuer writes commands and
-// the doorbell at the addresses in the seat's DeviceSeat, and the kernel writes done_count to this page, in the
-// issuer's memory.
+// the doorbell at the addresses in the seat's DeviceSeat, and the kernel writes its counts to this page, in the
+// issuer's memory: device_page_bytes, 16 B aligned.
 //
 // Before the Client is destroyed, stop the issuer and wait until done_count reaches its doorbell. The destructor can
 // check neither, and a late command would land in a slot another client may hold by then. If the issuer cannot be
@@ -126,14 +129,21 @@ struct DeviceControlPage {
     std::optional<uint32_t> noc0_write_vc = std::nullopt;
 };
 // Packs a tile's virtual coordinates as noc_xy_addr.
-uint32_t pack_noc_xy(uint32_t x, uint32_t y);
+inline constexpr uint32_t noc_coord_bits = 6;
+constexpr uint32_t pack_noc_xy(uint32_t x, uint32_t y) { return (y << noc_coord_bits) | x; }
 inline constexpr uint32_t device_page_bytes = 64;
-// Words: commands done, holds acknowledged, bytes landed.
+// Words of the page. done: commands completed or discarded. holds_acked: the last holds the kernel stopped for.
+// retired: bytes landed, wrapping; a lower bound that is exact once holds_acked reaches holds.
 inline constexpr uint32_t device_page_done_word = 0;
 inline constexpr uint32_t device_page_holds_acked_word = 2;
 inline constexpr uint32_t device_page_retired_word = 3;
 
 // Where a device issuer reaches its slot. Addresses are in the L1 of DRISC (drisc_x, drisc_y).
+//
+// On a paced slot, commands run while the run word is positive. One issuer may write it as 1 or 0; several add 1 to
+// start and -1 to stop with NoC atomics. To stop, lower run and then raise holds, in that order: once holds_acked
+// reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
+// again. Other clients of the seat keep copying.
 struct DeviceSeat {
     uint32_t drisc_x = 0, drisc_y = 0;
     uint32_t noc = 0;
@@ -143,8 +153,8 @@ struct DeviceSeat {
     uint32_t bank_noc_xy_addr = 0;
     uint64_t bank_size = 0;
     uint32_t stream_desc_addr = 0;
-    uint32_t run_addr = 0;      // starts minus stops; copies while positive
-    uint32_t holds_addr = 0;    // stops; acknowledged once writes landed
+    uint32_t run_addr = 0;      // signed; copies while positive
+    uint32_t holds_addr = 0;    // stops so far
     uint32_t discard_addr = 0;  // commands below this index are dropped
 };
 
@@ -153,7 +163,8 @@ using DeviceCommand = std::array<uint32_t, 6>;
 // From `seat`'s bank to Tensix L1, virtual coordinates.
 DeviceCommand bank_copy_command(
     const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size);
-// Runs `count` bank_copy_command()s listed in `seat`'s bank.
+// Runs `count` bank_copy_command()s listed in `seat`'s bank. Throws when count is 0 or above max_list_copies, or the
+// list is not 64 B aligned or runs past the bank.
 DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint32_t count);
 
 // The UMD cluster of `device`'s own metal context.
