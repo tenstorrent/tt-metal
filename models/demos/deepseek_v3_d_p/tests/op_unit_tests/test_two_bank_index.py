@@ -24,7 +24,7 @@ def _u32(device, values):
 
 
 def test_prepare_two_bank_window(device):
-    """Check packed rows and both write bounds at the start, in padding, across a wrap and at a late resume."""
+    """Check window rows and both write bounds at the start, in padding, across a wrap and at a late resume."""
     # (start, real tokens, SP rank, TP rank)
     cases = [
         (0, CHUNK, 0, 0),
@@ -35,7 +35,7 @@ def test_prepare_two_bank_window(device):
     ]
     for start, length, s, t in cases:
         end = start + length
-        packed, left, right = ttnn.experimental.prepare_two_bank_window(
+        window_rows, left, right = ttnn.experimental.prepare_two_bank_window(
             _u32(device, torch.tensor([[[[start]]]])),
             _u32(device, torch.tensor([[[[end]]]])),
             _u32(device, torch.tensor([[[[s * LOCAL, t * ROWS]]]])),
@@ -52,18 +52,17 @@ def test_prepare_two_bank_window(device):
         col = torch.arange(WINDOW)
         keys = (pos + 1 - valid + col).clamp(max=end - 1)
         ids = BASE + (start % CHUNK + keys - start) % (2 * CHUNK)
-        expected = torch.cat((torch.where(col < valid, ids, -1), valid), dim=-1)
-        assert torch.equal(ttnn.to_torch(packed).int(), expected), (start, length, s, t)
+        expected = torch.where(col < valid, ids, -1)
+        assert torch.equal(ttnn.to_torch(window_rows).int(), expected), (start, length, s, t)
 
 
 def test_build_two_bank_indices(device):
     """Hand-built windows exercise early compaction, empty top-k, the first full window and long tails."""
     valid = [1, 2, 126, 127, 128, 128]
-    windows = torch.full((1, 1, len(valid), WINDOW + 1), -1, dtype=torch.int32)
+    windows = torch.full((1, 1, len(valid), WINDOW), -1, dtype=torch.int32)
     for row, count in enumerate(valid):
         windows[0, 0, row, :count] = BASE + torch.arange(count)
-        windows[0, 0, row, WINDOW] = count
-    packed = _u32(device, windows)
+    window_rows = _u32(device, windows)
     for k in (128, 8192):
         topk = torch.full((1, 1, len(valid), k), -1, dtype=torch.int32)
         expected = torch.full((1, 1, len(valid), WINDOW + k), -1, dtype=torch.int32)
@@ -71,16 +70,20 @@ def test_build_two_bank_indices(device):
             topk[0, 0, row, :n] = torch.arange(n)
             expected[0, 0, row, :count] = windows[0, 0, row, :count]
             expected[0, 0, row, count : count + n] = topk[0, 0, row, :n]
-        joint = ttnn.experimental.build_two_bank_indices(packed, _u32(device, topk))
+        joint = ttnn.experimental.build_two_bank_indices(window_rows, _u32(device, topk))
         assert torch.equal(ttnn.to_torch(joint).int(), expected), k
 
 
-def test_two_bank_index_rejects_invalid_shapes(device, expect_error):
+def test_two_bank_index_rejects_invalid_inputs(device, expect_error):
     start = _u32(device, torch.zeros(1, 1, 1, 1))
     end = _u32(device, torch.ones(1, 1, 1, 1))
     offsets = _u32(device, torch.zeros(1, 1, 1, 2))
     with expect_error(RuntimeError, "Invalid query row count"):
         ttnn.experimental.prepare_two_bank_window(start, end, offsets, rows=0, chunk=CHUNK, local=LOCAL, base=BASE)
-    windows = _u32(device, torch.ones(1, 1, 1, WINDOW + 1))
+    windows = _u32(device, torch.ones(1, 1, 1, WINDOW))
+    with expect_error(RuntimeError, "distinct buffers"):
+        ttnn.experimental.prepare_two_bank_window(
+            start, end, offsets, rows=1, chunk=CHUNK, local=LOCAL, base=BASE, output_tensors=(windows, start, end)
+        )
     with expect_error(RuntimeError, "32-aligned k"):
-        ttnn.experimental.build_two_bank_indices(windows, _u32(device, torch.zeros(1, 128)))
+        ttnn.experimental.build_two_bank_indices(windows, _u32(device, torch.zeros(1, 1, 1, 144)))

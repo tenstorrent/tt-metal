@@ -15,8 +15,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import torch
-
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex, window_kv_format
@@ -162,43 +160,26 @@ class TtGlm54LoopMLA(ttMLA):
         if tuple(indices.shape) != expected_shape:
             raise ValueError(f"pass-2 attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}")
         index = self._two_bank
-        # One path: an eager call builds the chunk's metadata triple and takes the trace-safe branch too.
-        host_metadata = metadata is None
+        local_layer = self.layer_idx - self.config.loop_first_layer
         host_bounds = None
-        if host_metadata:
+        if metadata is None:
             start = kv_actual_isl or 0
             end = start + seq_len_local * self.sp_factor if actual_end is None else actual_end
             if not 0 <= start < end <= start + index.chunk_global:
                 raise ValueError(f"invalid pass-2 chunk [{start}, {end})")
             host_bounds = (cache_user_id, start, end)
-            metadata = [
-                ttnn.from_torch(
-                    torch.tensor([[[[value]]]], dtype=torch.int32),
-                    device=self.mesh_device,
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                )
-                for value in (cache_user_id, start, end)
-            ]
-        local_layer = self.layer_idx - self.config.loop_first_layer
-        writer_metadata = index.writer_for_chunk(metadata, first=local_layer == 0, host_bounds=host_bounds)
+        chunk = index.chunk_for(metadata, first=local_layer == 0, host_bounds=host_bounds)
+        metadata = chunk.metadata
         if not window_prepared:
             self._sliding_window_cache.restore(metadata, local_layer)
-        self._sliding_window_cache.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
+        self._sliding_window_cache.write(tt_kvpe, chunk.writer, self.tp_shard_kv_axis)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
 
-        # The window part of the index list depends only on the chunk, the joint list and its dispatch plan only on the
-        # chunk and the pass-1 top-k set. The loop's first layer starts the chunk (dropping the held joint list); a
-        # layer whose top-k set has no held joint list builds it (and drops the planner's cached plan and any pass-1
-        # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
+        # Rebuilding overwrites the same buffer. Invalidate the address-keyed plan and pre-send record.
         joint, built = index.joint_for(index_set, indices)
         if built:
             self._dispatch.invalidate()
-        # The split is a constant row, so one plan serves every chunk's replay; the joint list's contents change per
-        # chunk but start_chunk rebuilds it, and a rebuild invalidates the plan.
         plan = self._pass2_plan(joint)
         # The previous layer pre-sent this layer's bank-A rows into a buffer iff it recorded this very plan (same set).
         entry = self._dispatch.prefetched.pop(self.layer_idx, None)
@@ -241,9 +222,6 @@ class TtGlm54LoopMLA(ttMLA):
         )
         if not overlap:
             self._sliding_window_cache.save(metadata, local_layer, prepare_next=prepare_next)
-        if host_metadata:
-            for t in metadata:
-                ttnn.deallocate(t)
         return out
 
     def _pass2_buffer(self, parity):
