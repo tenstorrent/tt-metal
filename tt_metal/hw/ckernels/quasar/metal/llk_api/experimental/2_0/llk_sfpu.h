@@ -129,6 +129,7 @@ constexpr bool llk_sfpu_supported() {
 #include "ckernel_sfpu_xielu.h"
 #include "cpack_common.h"
 #include "llk_assert.h"
+#include "llk_compute_api_claim.h"
 #include "llk_sfpu_common.h"
 #include "llk_sfpu_srcs_api.h"
 
@@ -186,9 +187,13 @@ template <typename OP_TYPE>
 inline char sfpu_init_key = 0;
 #endif
 
-/** @brief Record that the init of OP_TYPE set up the SFPU thread (debug only). */
+/**
+ * @brief Record that the init of OP_TYPE set up the SFPU thread (debug only). Every 2.0 SFPU init passes here, so it
+ * also claims the SFPU thread for the 2.0 API (llk_compute_api_claim.h; emits no code).
+ */
 template <typename OP_TYPE>
 inline void sfpu_note_init() {
+    LLK_COMPUTE_API_CLAIM(2_0, legacy);
 #if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
     sfpu_last_init = &sfpu_init_key<OP_TYPE>;
 #endif
