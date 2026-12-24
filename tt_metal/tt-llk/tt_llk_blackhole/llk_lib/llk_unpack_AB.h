@@ -190,10 +190,6 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, cons
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_init_", tensor_shape_b);
     const bool within_face_16x16_transpose = transpose == ckernel::Transpose::IntraFace || transpose == ckernel::Transpose::Both;
     const bool transpose_of_faces          = transpose == ckernel::Transpose::InterFace || transpose == ckernel::Transpose::Both;
-
-    // After a chip reset, unpacker 1's first L1 unpack gives zeros if queued SrcB clears (e.g. from a datacopy)
-    // are still pending, so let them drain first.
-    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::UNPACK1);
     // transpose within the face
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0>(within_face_16x16_transpose);
 

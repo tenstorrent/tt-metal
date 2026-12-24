@@ -90,6 +90,12 @@ inline void _llk_unpack_hw_configure_(
     hal_lib::configure_unpack_AB<is_fp32_dest_acc_en, false, false, false>(
         unpA_src_format, unpB_src_format, unpA_dst_format, unpB_dst_format, unpA_face_r_dim, unpB_face_r_dim, 0, unpA_num_faces, unpB_num_faces);
 
+    // After a chip reset, unpacker 1's first L1 unpack gives zeros if SrcB clears are queued ahead of it (e.g. from a
+    // datacopy, #62995). Spend that first unpack here: one row, from wherever the base address points, into a SrcB bank
+    // that is not handed to math. Every op's init sets the datum counts it uses, so x_end is not restored.
+    hal_lib::config_unpacker_x_end<p_setadc::UNP_B>(1);
+    hal::unpack::Unpacker1.transfer<hal::unpack::Transfer {.handoff = hal::unpack::SrcHandoff::Keep}>();
+
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(unpA_tile_size));
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_B>(), LOWER_HALFWORD(unpB_tile_size));
 }
