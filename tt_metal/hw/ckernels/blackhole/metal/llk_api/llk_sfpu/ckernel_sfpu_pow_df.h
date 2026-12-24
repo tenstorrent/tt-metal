@@ -34,7 +34,10 @@ namespace sfpu {
 //  - the shape of _sfpu_exp2_fp32_accurate_ (#46024) for the final step, a degree-6 polynomial in the
 //    reduced f, so there is no f*ln2 product (the binary path used to go through
 //    _sfpu_exp_fp32_accurate_). The coefficients are refitted, see pow_df::E1.
-// The programmable constants are not used: the bf16 paths share the init and read vConstFloatPrgm0..2.
+// The functions of this file read no programmable constant; the bf16 paths share the init and read
+// vConstFloatPrgm0/1. The Blackhole rpow keeps there what it computes once per call: th and tl in
+// vConstFloatPrgm0/1 on an fp32 Dest, which it passes to _sfpu_pow_z_from_log2x2_df_ as arguments, and log2|base|
+// in vConstFloatPrgm2 on a 16-bit Dest (ckernel_sfpu_rpow.h).
 //
 // Registers: the binary path keeps base and pow live across the core, and at its peak (inside
 // _sfpu_log2x2_df_) the core needs the other 6 LRegs, so all 8 are in use. The order of operations
