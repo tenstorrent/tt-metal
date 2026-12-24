@@ -1,4 +1,6 @@
 dest_acc: true
+# Perf builds overflow the Blackhole TRISC code regions,
+# even at loop_factor 1.
 skip_for_perf: true
 
 indexes:
