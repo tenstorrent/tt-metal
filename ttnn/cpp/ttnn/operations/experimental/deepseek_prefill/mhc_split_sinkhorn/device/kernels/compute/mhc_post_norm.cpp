@@ -32,37 +32,46 @@ template <int C>
 ALWI void norm_apply_col() {
     STATS_SFPU(stats_sfpu::norm_apply<C>);
 }
+constexpr bool engram = get_named_compile_time_arg_val("engram");
+constexpr uint32_t raw_tiles = engram ? 2 : 3;
+constexpr uint32_t coef_tiles = engram ? 1 : 2 * cf;
+
 ALWI void build_coefficient_tiles() {
-    cb_wait_front(raw, 3);
-    cb_reserve_back(coefficients, 2 * cf);
+    cb_wait_front(raw, raw_tiles);
+    cb_reserve_back(coefficients, coef_tiles);
     tile_regs_acquire();
     reconfig_data_format_srca(raw);
     copy_init(raw);
     copy_tile(raw, 0, 0);
-    copy_tile(raw, 1, 1);
-    STATS_SFPU(stats_sfpu::build_cf);
+    if constexpr (engram) {
+        // Gates have the same four columns as pre, so reuse its row broadcast.
+        STATS_SFPU(stats_sfpu::build_pb);
+    } else {
+        copy_tile(raw, 1, 1);
+        STATS_SFPU(stats_sfpu::build_cf);
+    }
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(coefficients);
-    for (uint32_t j = 0; j < 2 * cf; ++j) {
-        pack_tile(2 + j, coefficients);
+    for (uint32_t j = 0; j < coef_tiles; ++j) {
+        pack_tile((engram ? 1 : 2) + j, coefficients);
     }
     tile_regs_release();
-    cb_push_back(coefficients, 2 * cf);
+    cb_push_back(coefficients, coef_tiles);
     cb_reserve_back(pre, 1);
     tile_regs_acquire();
-    copy_tile(raw, 2, 0);
+    copy_tile(raw, raw_tiles - 1, 0);
     STATS_SFPU(stats_sfpu::build_pb);
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(1, pre);
     tile_regs_release();
     cb_push_back(pre, 1);
-    cb_pop_front(raw, 3);
+    cb_pop_front(raw, raw_tiles);
 }
 
 void mix_and_collapse(uint32_t count) {
-    cb_wait_front(coefficients, 2 * cf);
+    cb_wait_front(coefficients, coef_tiles);
     cb_wait_front(pre, 1);
     cb_wait_front(streams, n * count);
     cb_wait_front(sublayer, count);
@@ -72,7 +81,7 @@ void mix_and_collapse(uint32_t count) {
         tile_regs_acquire();
         reconfig_data_format_srca(coefficients);
         copy_init(coefficients);
-        for (uint32_t t = 0; t < cf; ++t) {
+        for (uint32_t t = 0; t < (engram ? 1 : cf); ++t) {
             copy_tile(coefficients, t, t);
         }
         reconfig_data_format_srca(coefficients, sublayer);
@@ -83,13 +92,17 @@ void mix_and_collapse(uint32_t count) {
         for (uint32_t t = 1; t <= n; ++t) {
             copy_tile(streams, n * c + t - 1, cf + t);
         }
-        STATS_SFPU(stats_sfpu::mix_half<0>);
-        reconfig_data_format_srca(coefficients);
-        copy_init(coefficients);
-        for (uint32_t t = 0; t < cf; ++t) {
-            copy_tile(coefficients, cf + t, t);
+        if constexpr (engram) {
+            STATS_SFPU(stats_sfpu::gated_update);
+        } else {
+            STATS_SFPU(stats_sfpu::mix_half<0>);
+            reconfig_data_format_srca(coefficients);
+            copy_init(coefficients);
+            for (uint32_t t = 0; t < cf; ++t) {
+                copy_tile(coefficients, cf + t, t);
+            }
+            STATS_SFPU(stats_sfpu::mix_half<1>);
         }
-        STATS_SFPU(stats_sfpu::mix_half<1>);
         copy_init(pre);
         copy_tile(pre, 0, 0);
         STATS_SFPU(stats_sfpu::collapse);

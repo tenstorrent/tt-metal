@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(not is_blackhole(), reason="Flash mHC fusion tar
 EPS = 1e-20
 
 
-def _inputs(tokens, width, seed):
+def _inputs(tokens, width, seed, *, engram=False):
     rng = torch.Generator().manual_seed(seed)
 
     def rand(rows, channels):
@@ -38,11 +38,20 @@ def _inputs(tokens, width, seed):
     x[..., 1, :] = h[..., 1, :] = 0
     x[..., 2, :] *= 1e-4
     h[..., 2, :] *= 1e-4
+    if engram:
+        # Only the last group is the value. Distinct keys and gates catch wrong
+        # offsets in either token tile or stream. The first row keeps x intact.
+        h = torch.cat([rand(tokens, 4 * width).bfloat16(), h], -1)
+        comb = None
     return x, h, post, comb, pre, fn_t, weight
 
 
 def _reference(x, h, post, comb, pre, fn_t, weight, *, eps):
-    updated = torch.einsum("...ij,...ic->...jc", comb.unflatten(-1, (4, 4)), x.unflatten(-1, (4, -1)))
+    if comb is None:
+        h = h.chunk(5, -1)[-1]
+        updated = x.unflatten(-1, (4, -1)).clone()
+    else:
+        updated = torch.einsum("...ij,...ic->...jc", comb.unflatten(-1, (4, 4)), x.unflatten(-1, (4, -1)))
     updated += post.unsqueeze(-1) * h.float().unsqueeze(-2)
     collapsed = torch.einsum("...j,...jc->...c", pre, updated).bfloat16()
     normalized = F.rms_norm(collapsed.float(), (h.shape[-1],), weight.flatten().float(), eps)
@@ -52,7 +61,7 @@ def _reference(x, h, post, comb, pre, fn_t, weight, *, eps):
 
 
 def _upload(values, device=None):
-    return [ttnn.from_torch(x, device=device, layout=ttnn.TILE_LAYOUT) for x in values]
+    return [None if x is None else ttnn.from_torch(x, device=device, layout=ttnn.TILE_LAYOUT) for x in values]
 
 
 def _check(outputs, values, eps=EPS):
@@ -73,15 +82,19 @@ def _check(outputs, values, eps=EPS):
 
 
 @pytest.mark.parametrize("device_params", [dict(trace_region_size=4 << 20)], indirect=True)
-def test_mhc_post_norm(device):
+@pytest.mark.parametrize("engram", [False, True], ids=["mix", "engram"])
+def test_mhc_post_norm(device, engram):
     op = ttnn.experimental.deepseek_prefill.mhc_post_norm
-    a, b = (_inputs(160, 5120, seed) for seed in (1, 2))
+    a, b = (_inputs(160, 5120, seed, engram=engram) for seed in (1, 2))
     first, second = _upload(a, device), _upload(b, device)
     out_a = op(*first, norm_eps=EPS)
     count = device.num_program_cache_entries()
     out_b = op(*second, norm_eps=EPS)
     assert count > 0 and device.num_program_cache_entries() == count
     for left, right in zip((*first, *out_a), (*second, *out_b), strict=True):
+        if left is None:
+            assert right is None
+            continue
         assert left.buffer_address() != right.buffer_address()
     # Check A after B to catch cached writers still targeting the first outputs.
     eager = [_check(out_a, a), _check(out_b, b)]
@@ -94,7 +107,8 @@ def test_mhc_post_norm(device):
             ttnn.end_trace_capture(device, trace, cq_id=0)
         for i in (1, 0, 1):
             for src, dst in zip(_upload((a, b)[i]), first, strict=True):
-                ttnn.copy_host_to_device_tensor(src, dst)
+                if src is not None:
+                    ttnn.copy_host_to_device_tensor(src, dst)
             ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
             for output, expected in zip(replay, eager[i], strict=True):
                 assert torch.equal(ttnn.to_torch(output), expected)
@@ -138,6 +152,9 @@ def test_mhc_post_norm_validation(device, expect_error):
         reject(i, _upload([value[..., :-1].contiguous()], device)[0])
     reject(1, ttnn.from_torch(values[1], device=device, layout=ttnn.ROW_MAJOR_LAYOUT))
     reject(2, _upload([values[2][..., :31, :]], device)[0])
+    reject(3, None)  # Engram requires a packed projection, not a plain sublayer result.
+    packed = _upload(_inputs(32, 128, 5, engram=True), device)
+    reject(1, packed[1])  # A full comb requires a plain sublayer result.
     for eps in (0.0, -1.0, float("nan"), float("inf")):
         with expect_error(RuntimeError, "mhc_post_norm"):
             op(*tensors, norm_eps=eps)
