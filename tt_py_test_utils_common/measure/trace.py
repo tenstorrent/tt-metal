@@ -10,10 +10,10 @@ cleanup error never replaces the error in flight."""
 import time
 
 from loguru import logger
+from ttnn._sub_device_trace import SubDeviceTraceController
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free, time_untraced
-from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
+from tt_py_test_utils_common.measure.timing import free, time_untraced
 
 
 def drain(mesh_device) -> None:
@@ -105,7 +105,7 @@ def segmented_traced_us(mesh_device, fn, n=20):
 def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=None):
     """Untraced and traced host ms of `step` (time_untraced, then one replay) and the minimum per-device PCC of the
     traced output against the last timed eager output. An optional per-chip assertion runs before PCC."""
-    from models.common.utility_functions import comp_pcc
+    from tt_py_test_utils_common.utility_functions import comp_pcc
 
     def per_device(t):
         return [ttnn.to_torch(x) for x in ttnn.get_device_tensors(ttnn.from_device(t))]

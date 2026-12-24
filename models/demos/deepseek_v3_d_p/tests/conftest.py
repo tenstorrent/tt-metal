@@ -113,7 +113,7 @@ def pytest_addoption(parser):
             type=int,
             default=None,
             help="Eager forwards per chunk in test_mla_chunked_prefill's with_determinism rows, the first being the "
-            "reference (default tests/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
+            "reference (default tt_py_test_utils_common/measure/determinism.py RUNS). A soak raises it; trace replays stay at RUNS.",
         )
     except ValueError:
         pass

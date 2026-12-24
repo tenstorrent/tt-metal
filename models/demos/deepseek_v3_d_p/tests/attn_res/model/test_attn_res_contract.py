@@ -52,13 +52,9 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    device_mismatch_marker_is_set,
-    fold_mismatches,
-    mismatch_report,
-)
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
+from tt_py_test_utils_common.measure.determinism import device_mismatch_marker_is_set, fold_mismatches, mismatch_report
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 # The constructor makes two global semaphores: `attn_res_block_stats` counts its peers'
 # arrivals on one of the op's own (consumed by subtraction, so not one to share), and the
@@ -146,7 +142,7 @@ def test_read_repeats_exactly_without_disturbing_its_inputs(mesh_device, device_
     peer writing a buffer this chip is still reading, or a freed memo entry all show up as
     a run that disagrees with the first. The first run's reads stay on device as the
     reference and each later run's mismatch folds into one device marker, read back once at
-    the end, so the chips are free to drift apart (`tests/measure/determinism.py`).
+    the end, so the chips are free to drift apart (`tt_py_test_utils_common/measure/determinism.py`).
 
     Inputs are borrowed by both `inter_block` and `merge`, so they are also compared, on
     device, against copies made up front. The op reaches its operands through slices that

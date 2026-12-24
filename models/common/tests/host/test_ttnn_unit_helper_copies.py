@@ -44,7 +44,7 @@ _COPIES = (
     ),
     (
         "tests/ttnn/unit_tests/operations/experimental/device_determinism.py",
-        "models/demos/deepseek_v3_d_p/tests/measure/determinism.py",
+        "tt_py_test_utils_common/measure/determinism.py",
         (
             "deterministic_input",
             "device_mismatch_marker",

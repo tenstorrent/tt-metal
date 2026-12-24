@@ -36,6 +36,7 @@ and dense-FFN stand-in for the MoE from `synthetic.py`, as `test_kimi_k3_1_dsa_b
 import pytest
 import torch
 from loguru import logger
+from ttnn._sub_device_trace import SubDeviceTraceController
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
@@ -51,7 +52,6 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_kimi_k3_1_dsa_block import _shards
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
-from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 NUM_USERS = 2
 NUM_REQUESTS = 3
