@@ -113,7 +113,7 @@ class SeatClientImpl;
 
 // Attaches a seat for an issuer on the device, such as an X280, in place of the host. The issuer writes commands and
 // the doorbell at the addresses in the seat's DeviceSeat, and the kernel writes its counts to this page, in the
-// issuer's memory: device_page_bytes, 16 B aligned.
+// issuer's memory: device_page_bytes, 16 B aligned, or the Client throws.
 //
 // Before the Client is destroyed, stop the issuer and wait until done_count reaches its doorbell. The destructor can
 // check neither, and a late command would land in a slot another client may hold by then. If the issuer cannot be
@@ -144,6 +144,10 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // start and -1 to stop with NoC atomics. To stop, lower run and then raise holds, in that order: once holds_acked
 // reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
 // again. Other clients of the seat keep copying.
+//
+// Command i goes to command_queue_addr + (i % queue_capacity) * sizeof(DeviceCommand), and doorbell counts the commands
+// posted. A NoC write into L1 needs its source at the same offset within 16 B as its destination, and commands are 24 B
+// apart, so an issuer in L1 must keep a command for an odd entry 8 B past a 16 B boundary. The kernel checks nothing.
 struct DeviceSeat {
     uint32_t drisc_x = 0, drisc_y = 0;
     uint32_t noc = 0;
@@ -160,7 +164,7 @@ struct DeviceSeat {
 
 // A command's words, for a device seat's queue.
 using DeviceCommand = std::array<uint32_t, 6>;
-// From `seat`'s bank to Tensix L1, virtual coordinates.
+// From `seat`'s bank to Tensix L1, virtual coordinates. Throws when the source runs past the bank.
 DeviceCommand bank_copy_command(
     const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size);
 // Runs `count` bank_copy_command()s listed in `seat`'s bank. Throws when count is 0 or above max_list_copies, or the

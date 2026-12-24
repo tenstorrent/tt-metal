@@ -303,6 +303,11 @@ SeatClientImpl::SeatClientImpl(
             mpfe_weights_[p],
             max_mpfe_weight);
     }
+    TT_FATAL(
+        !device_page_.has_value() || device_page_->local_addr % NOC_L1_WRITE_ALIGNMENT_BYTES == 0,
+        "drisc_service: device control page {:#x} must be {} B aligned",
+        device_page_.has_value() ? device_page_->local_addr : 0,
+        NOC_L1_WRITE_ALIGNMENT_BYTES);
     if (device_page_.has_value() && device_page_->noc0_write_vc.has_value()) {
         const bool noc0_in_stream_mode = (seat.noc2axi_mask & 1u) == 0;
         TT_FATAL(
@@ -764,11 +769,23 @@ int32_t SeatClient::run_count() const { return impl_->run_count(); }
 bool SeatClient::detach() { return impl_->detach(); }
 
 int32_t SeatClientImpl::run_count() const {
+    TT_FATAL(
+        !detached_.has_value(),
+        "drisc_service: chip {} bank {} NoC{} seat is detached",
+        seat_.chip,
+        seat_.bank,
+        seat_.noc);
     return static_cast<int32_t>(
         core_.read_l1_u32(abi::L1CommandBlockLayout::pacing_addr(slot_) + offsetof(abi::DevicePacing, run)));
 }
 
 DeviceSeat SeatClientImpl::device_seat() const {
+    TT_FATAL(
+        !detached_.has_value(),
+        "drisc_service: chip {} bank {} NoC{} seat is detached",
+        seat_.chip,
+        seat_.bank,
+        seat_.noc);
     const uint32_t pacing = abi::L1CommandBlockLayout::pacing_addr(slot_);
     return DeviceSeat{
         .drisc_x = static_cast<uint32_t>(seat_.translated.x),
@@ -787,11 +804,23 @@ DeviceSeat SeatClientImpl::device_seat() const {
     };
 }
 
+namespace {
+void check_in_bank(const DeviceSeat& seat, uint64_t addr, uint64_t bytes) {
+    TT_FATAL(
+        bytes <= seat.bank_size && addr <= seat.bank_size - bytes,
+        "drisc_service: [{:#x}, +{:#x}) runs past the {:#x} B bank",
+        addr,
+        bytes,
+        seat.bank_size);
+}
+}  // namespace
+
 DeviceCommand bank_copy_command(
     const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size) {
     const abi::KernelCommand command = abi::make_single_command(
         abi::NocEndpoint{src_addr, seat.bank_noc_xy_addr}, abi::NocEndpoint{dst_addr, abi::noc_xy(dst_x, dst_y)}, size);
     validate_command(command);
+    check_in_bank(seat, src_addr, size);
     return std::bit_cast<DeviceCommand>(command);
 }
 
@@ -806,13 +835,7 @@ DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint
         "drisc_service: list {:#x} must be {} B aligned",
         list_addr,
         abi::NOC_ALIGNMENT);
-    const uint64_t list_bytes = uint64_t{count} * sizeof(DeviceCommand);
-    TT_FATAL(
-        list_bytes <= seat.bank_size && list_addr <= seat.bank_size - list_bytes,
-        "drisc_service: list [{:#x}, +{:#x}) runs past the {:#x} B bank",
-        list_addr,
-        list_bytes,
-        seat.bank_size);
+    check_in_bank(seat, list_addr, uint64_t{count} * sizeof(DeviceCommand));
     return std::bit_cast<DeviceCommand>(
         abi::make_batch_command(abi::NocEndpoint{list_addr, seat.bank_noc_xy_addr}, count));
 }

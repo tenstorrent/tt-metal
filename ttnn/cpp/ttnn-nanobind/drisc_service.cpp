@@ -43,7 +43,7 @@ void py_module(nb::module_& mod) {
             chip_id (int): the chip.
             banks (list[int]): the DRAM banks; the client takes both seats of each.
             control_page (Callable[[int, int], tuple[int, int, int]]): gives a (bank, noc) seat's control page in
-                Tensix L1 as (address, virtual x, virtual y).
+                Tensix L1, ``PAGE_BYTES`` long and 16 B aligned, as (address, virtual x, virtual y).
             noc0_write_vcs (list[int], optional): one VC per bank; the NoC1 seats then write copies on NoC0.
     )doc")
         .def(
@@ -90,12 +90,12 @@ void py_module(nb::module_& mod) {
             [](ds::Client& client, uint32_t bank, uint32_t noc) { return client.seat(bank, noc).run_count(); },
             nb::arg("bank"),
             nb::arg("noc"),
-            "The seat's starts minus its stops.")
+            "The seat's run word: it copies while this is positive.")
         .def(
             "detach",
             &ds::Client::detach,
             nb::call_guard<nb::gil_scoped_release>(),
-            "Detaches every seat; True once nothing they issued is in flight. The client is then unusable.");
+            "Detaches every seat; True once nothing they issued is in flight. ``seat`` and ``run_count`` then raise.");
 
     mod.attr("QUEUE_CAPACITY") = ds::queue_capacity;
     mod.attr("MAX_LIST_COPIES") = ds::max_list_copies;
