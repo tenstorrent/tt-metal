@@ -196,14 +196,19 @@ dump. It is run by hand at deployment, so the fleet harness
   1 GiB in 32 KiB pages, where `pcie_read`/`pcie_write` measure chip 0 alone.
   They are judged like `pcie_read`.
 - **Skips fail.** A gtest step with any skipped testcase is a FAIL, as the
-  deployment test graded it (`Tier.skipped_fails`). The other tiers pass a step
-  with at least one pass and no failure.
+  deployment test graded it (`Tier.skipped_fails`), with `data.skipped_only`:
+  it names no part and no fault row, and the repair is to read its details and
+  log. The other tiers pass a step with at least one pass and no failure.
 - **Every test must run.** A test that could not run (a setup error, such as
   `mem_bench` not built or a DIDT step that does not collect) fails the run,
   with exit code 1, and ends the boots (`Tier.incomplete_fails`). Its check
   stays a setup error, not a fault of the unit, and the report lists it under
-  `incomplete`. On the other tiers it is a WARN. Intended skips such as
-  `--skip-reset`'s are not setup errors.
+  `incomplete`. The same goes for the resets: a reset the `--reset-gate`
+  refuses before the first boot's tests, or before a repeat boot, fails the run
+  (the reset's check, or `retest_reset_ok`, carries the setup error), since the
+  boot it was to start never ran, and a rerun that could not run ends the
+  boots. A FAIL in the snapshot after the first boot's reset ends them too. On the other tiers it is a WARN, and a refused retest reset a SKIP.
+  Intended skips such as `--skip-reset`'s are not setup errors.
 - **Mesh.** `--mgd PATH` names the mesh graph descriptor for every test and
   for the DIDT runner (as its `--mgd`). Without it the tests use the caller's
   `TT_MESH_GRAPH_DESC_PATH`, else the single BH galaxy descriptor, and the DIDT
@@ -214,7 +219,7 @@ dump. It is run by hand at deployment, so the fleet harness
 
 | `test_runner.sh` | `run_diag.sh install` |
 |---|---|
-| `--output DIR` (one log per run) | `--output DIR/diag_report.json`: the JSON report, the per-test logs in `DIR/logs/`. The shim also keeps the console in `DIR/deployment_<host>_<date>.log`. |
+| `--output DIR` (one log per run) | `--output RUN/diag_report.json`: the JSON report, the per-test logs in `RUN/logs/`. The shim makes `RUN` a new `DIR/deployment_<host>_<date>/` per run, and keeps the console in `DIR/deployment_<host>_<date>.log`. |
 | `--iterations N` (default 5) | `--boots N` (default 5) |
 | `--skip-reset` | `--skip-reset`: one boot, and no DIDT, since its runner resets |
 | `--continue-on-failure` | not supported: a failing boot ends the rounds. The shim warns and ignores it. |
@@ -342,7 +347,8 @@ check does. A run that passed and failed nothing (no match, all skipped, suite
 setup or conftest failed) is `not run: <reason>` with the counts, a FAIL (nothing was tested). The verdict names no part for it.
 A test that started and never ended counts as failed.
 
-Every gtest and pytest step has a wall-clock limit, far above a healthy run: 30 min (`STEP_TIMEOUT_S`), 90 min for
+Every gtest, pytest and `mem_bench` step has a wall-clock limit, far above a healthy run: 30 min (`STEP_TIMEOUT_S`, and
+`MEM_BENCH_TIMEOUT_S` for `mem_bench`), 90 min for
 `gddr_act_all` (above its own 60 min pytest timeout, so a slow screen still fails through pytest and writes its report),
 and 90 min for the DramDeployment gtests at the default 32 MB and one loop, plus 3 min for each further 32 MB loop of
 `--gddr-mbytes` (or `DRAM_TEST_MBYTES`, read and clamped as the test reads and clamps it) times `DRAM_TEST_LOOPS`. The
@@ -437,7 +443,7 @@ GDDR ACT screen (pytest, `tests/dram/test_dram_act_patterns.py`):
 - `Tier.retest_boots` gives a retest test more boots than 2. Each extra boot is one more round: reset,
   snapshot validation, and a rerun of only the tests that want another boot, as `<check>_after_reset_<n>`.
   Rounds stop at a reset that leaves the unit degraded or that the reset gate refuses, and after a round whose
-  snapshot or tests failed.
+  snapshot or tests failed (for `install`, also after a rerun that could not run).
   `gddr_retention` gets 5 boots in `weekly` and `full`.
 
 Output, per hit:

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 
 # The deployment test suite is now the health check's install tier:
 #     tools/scaleout/exabox/health_check_test_suite/run_diag.sh install
@@ -7,7 +7,7 @@
 
 set -u
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "$0")/../../../.." && pwd)" || exit 1
 RUN_DIAG="$REPO_ROOT/tools/scaleout/exabox/health_check_test_suite/run_diag.sh"
 
 LOGDIR="."
@@ -29,8 +29,9 @@ snapshot, stopping at the first failure. NOC and DIDT (tests/didt/didt_runner.py
 config) run once. Every chip must have 10 Ethernet links up.
 
 Options, and what they become:
-    --output <logdir>       --output <logdir>/diag_report.json: the JSON report, with the
-                            per-test logs under <logdir>/logs. The console is also kept in
+    --output <logdir>       Each run gets <logdir>/deployment_<host>_<date>/ (the --output
+                            of run_diag.sh is diag_report.json there, with the per-test
+                            logs under logs/), and its console in
                             <logdir>/deployment_<host>_<date>.log.
     --iterations <n>        --boots <n>: boots each per-boot test runs on (default: 5).
     --skip-reset            --skip-reset: one boot, no resets, and no DIDT (its runner resets).
@@ -99,19 +100,34 @@ case "$MGD" in
 esac
 
 mkdir -p "$LOGDIR" || exit 1
-LOGDIR="$(cd "$LOGDIR" && pwd)"
-RUN_LOG="$LOGDIR/deployment_$(hostname)_$(date +%Y-%m-%d-%H-%M-%S).log"
+LOGDIR="$(cd "$LOGDIR" && pwd)" || exit 1
+# One directory per run, as the old runner wrote one log per run: a second run into the same --output keeps the first.
+RUN_DIR="$LOGDIR/deployment_$(hostname)_$(date +%Y-%m-%d-%H-%M-%S)"
+# Another run that started in the same second (a shared log directory) keeps its directory: this one adds its PID.
+mkdir "$RUN_DIR" 2>/dev/null || { RUN_DIR="${RUN_DIR}_$$"; mkdir "$RUN_DIR"; } || exit 1
+RUN_LOG="$RUN_DIR.log"
 
 # The old runner tested the checkout it was run from; so does this, whatever TT_METAL_HOME the caller's shell set.
 export TT_METAL_HOME="$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export LD_LIBRARY_PATH="$REPO_ROOT/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-args=(install --tt-metal-path "$REPO_ROOT" --output "$LOGDIR/diag_report.json" --snapshot-out "$LOGDIR/diag_snapshot.json")
-if [ -n "$ITERATIONS" ]; then args+=(--boots "$ITERATIONS"); fi
-if [ "$SKIP_RESET" -eq 1 ]; then args+=(--skip-reset); fi
-if [ "$NO_ETH_LINKS" -eq 1 ]; then args+=(--eth-expected-links 0); fi
-args+=(--mgd "$MGD")
+# POSIX sh, as the old runner was: the arguments are built in "$@", which the option loop above has emptied.
+set -- install --tt-metal-path "$REPO_ROOT" --output "$RUN_DIR/diag_report.json" --snapshot-out "$RUN_DIR/diag_snapshot.json"
+if [ -n "$ITERATIONS" ]; then set -- "$@" --boots "$ITERATIONS"; fi
+if [ "$SKIP_RESET" -eq 1 ]; then set -- "$@" --skip-reset; fi
+if [ "$NO_ETH_LINKS" -eq 1 ]; then set -- "$@" --eth-expected-links 0; fi
+set -- "$@" --mgd "$MGD"
 
-echo "test_runner.sh is deprecated; running: $RUN_DIAG ${args[*]}" | tee "$RUN_LOG"
-"$RUN_DIAG" "${args[@]}" 2>&1 | tee -a "$RUN_LOG"
-exit "${PIPESTATUS[0]}"
+# As the old runner did, an interrupted run exits 130, never the 1 of a failed check.
+trap 'exit 130' HUP INT TERM
+echo "test_runner.sh is deprecated; running: $RUN_DIAG $*" | tee "$RUN_LOG"
+# The run's exit status, through the pipe into tee (sh has no PIPESTATUS).
+STATUS_FILE="$RUN_DIR/.exit_status"
+{
+	"$RUN_DIAG" "$@" 2>&1
+	echo $? > "$STATUS_FILE"
+} | tee -a "$RUN_LOG"
+rc="$(cat "$STATUS_FILE" 2>/dev/null)"
+rm -f "$STATUS_FILE"
+exit "${rc:-1}"

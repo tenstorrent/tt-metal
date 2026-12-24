@@ -256,6 +256,7 @@ ETH_FAILING_RE = re.compile(r"Sender device (\d+), receiver device (\d+),")
 DETAIL_LINKS = 2  # links named in a check's details; data["links"] has them all
 
 
+SKIPPED_ONLY = "skipped_only"  # data key: a step that failed only because testcases skipped (Tier.skipped_fails)
 MEM_BENCH_TIMEOUT_S = 1800  # far above a healthy run's minutes
 
 # A TESTS or PYTESTS step's wall-clock limit, unless its entry sets timeout_s: far above a healthy run's minutes.
@@ -1034,6 +1035,8 @@ def run_tests(
         }
         if data_missing:
             data["missing_links"] = data_missing
+        if skips_only:
+            data[SKIPPED_ONLY] = True  # a FAIL of the qualification's rules, no fault of the unit: no verdict row
         parts: list[str] = []
         if status == FAIL and not details.startswith("not run:") and not skips_only:
             details, parts = name_faults(log_path, details, data)
@@ -1082,12 +1085,21 @@ def run_bench(
     out_path.unlink(missing_ok=True)
     t0 = time.time()
     with log_path.open("w") as logf:
-        try:
-            rc = subprocess.run(
-                cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, cwd=str(tt_metal), timeout=MEM_BENCH_TIMEOUT_S
-            ).returncode
-        except subprocess.TimeoutExpired:
-            rc = 124  # a hung chip: a FAIL, and the run goes on
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            text=True,
+            errors="replace",
+            env=env,
+            cwd=str(tt_metal),
+            start_new_session=True,  # a group of its own, so a timeout stops its children too (stop_step)
+        )
+        with step_group_follows_suite(proc):
+            rc, timeout_note = run_step_output(
+                proc, MEM_BENCH_TIMEOUT_S, logf.write
+            )  # a hung chip: a FAIL, run goes on
     dt = time.time() - t0
     try:
         runs = json.loads(out_path.read_text()).get("benchmarks") or []
@@ -1099,11 +1111,19 @@ def run_bench(
     }  # the chip's kernels' rate, bytes/s
     status = PASS if rc == 0 and runs and not errors else FAIL
     telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
-    data.update(rc=rc, duration_s=dt, result_file=str(out_path), gbps=gbps, errors=errors)
+    data.update(
+        rc=rc,
+        duration_s=dt,
+        timeout_s=MEM_BENCH_TIMEOUT_S,
+        timed_out=bool(timeout_note),
+        result_file=str(out_path),
+        gbps=gbps,
+        errors=errors,
+    )
     rate = ", ".join(f"{v} GB/s" for v in gbps.values()) or "no result"
     emit_result(name, status, suffix=f"({dt:.1f}s)  {where}: {rate}")
     details = (
-        f"{'; '.join(errors) + ' ' if errors else ''}{where}: {rate} rc={rc} dur={dt:.1f}s "
+        f"{'; '.join(errors) + ' ' if errors else ''}{where}: {rate} rc={rc} dur={dt:.1f}s{timeout_note} "
         f"passed={len(runs) - len(errors)} failed={len(errors)} log={log_path}"
     )
     if not runs and (why := mesh_placement_failure(log_path)):

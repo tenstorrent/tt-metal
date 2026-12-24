@@ -70,6 +70,7 @@ from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase  # noqa
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
 from diag import hooks, resets  # noqa: E402
 from diag.resets import (  # noqa: E402
+    REFUSED,
     RESET_FLAGS,
     fold_post_reset_snapshots,
     recount_chips,
@@ -729,6 +730,11 @@ def run_diag(
             )
 
         _guarded(reset_phase, "reset_loop", FAIL, _resets)
+        if plan.incomplete_fails:
+            # A qualification whose reset the gate refused did not test the boot it was to test: a setup error.
+            for c in reset_phase.checks:
+                if c.status == SKIP and c.details.startswith(REFUSED):
+                    c.data[SETUP_ERROR] = f"reset refused: {c.details.removeprefix(REFUSED)}"
     # reset_loop prints its own per-reset lines as they run; rollup line only.
     _finish(report, reset_phase, t0, summary=False)
     _end("reset", reset_phase)
@@ -812,7 +818,12 @@ def run_diag(
         elif plan.stop_at_failure and (
             failed := [
                 c.name
-                for c in (*reset_phase.checks, *test_phase.checks)
+                # The last snapshot after the resets is the one the verdict judges.
+                for c in (
+                    *reset_phase.checks,
+                    *(post_reset_phases[-1][1].checks if post_reset_phases else ()),
+                    *test_phase.checks,
+                )
                 if c.status == FAIL or (plan.incomplete_fails and c.data.get(SETUP_ERROR))
             ]
         ):
@@ -835,6 +846,7 @@ def run_diag(
                     hook=hook,
                     boots=retest_boots,
                     around_reset=aer_reset,
+                    incomplete_fails=plan.incomplete_fails,
                     **test_settings,
                 )
                 # In round order: normalize_health_report() judges the run on the last.
@@ -1181,7 +1193,7 @@ def run_diag(
         # A qualification that did not run every test is no pass, whatever the unit did: its setup errors fail it.
         incomplete = [
             c["name"]
-            for name in ("tests", "retest")
+            for name in ("reset_loop", "tests", "retest")
             for c in report["phases"].get(name, {}).get("checks", [])
             if (c.get("data") or {}).get(SETUP_ERROR)
         ]

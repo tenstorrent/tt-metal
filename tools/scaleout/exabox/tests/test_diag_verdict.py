@@ -153,6 +153,13 @@ def _emitted(sources: list[str]) -> set[str]:
 
 
 class TestRows(unittest.TestCase):
+    def test_the_all_chip_pcie_runs_are_pcie_bandwidth(self):
+        from diag.verdict import row_of
+
+        for name in ("pcie_read_all", "pcie_write_all", "pcie_write_all_after_reset_2"):
+            with self.subTest(name):
+                self.assertEqual(row_of({"name": name, "status": FAIL, "details": "x"})[0], "F11")
+
     def test_a_timeout_outside_the_device_steps_is_not_a_hung_step(self):
         from diag.verdict import row_of
 
@@ -161,6 +168,23 @@ class TestRows(unittest.TestCase):
                 self.assertNotEqual(
                     row_of({"name": name, "status": FAIL, "details": "x", "data": {"timed_out": True}})[0], "F37"
                 )
+
+    def test_a_hung_mem_bench_is_a_hung_step(self):
+        from diag.verdict import row_of
+
+        for name in ("pcie_read", "pcie_write_all"):
+            with self.subTest(name):
+                self.assertEqual(
+                    row_of({"name": name, "status": FAIL, "details": "x", "data": {"timed_out": True}})[0], "F37"
+                )
+
+    def test_a_step_that_failed_only_for_its_skips_names_no_fault(self):
+        from diag.verdict import DEFAULT_DO, _repair, row_of
+
+        check = {"name": "gddr_full", "status": FAIL, "details": "1 testcase(s) skipped", "ip": "gddr"}
+        check["data"] = {"skipped_only": True}
+        self.assertEqual(row_of(check), ("", None))
+        self.assertEqual(_repair(check, None), DEFAULT_DO)
 
     def test_every_row_has_a_case(self):
         self.assertEqual(set(CASES), set(ROWS))

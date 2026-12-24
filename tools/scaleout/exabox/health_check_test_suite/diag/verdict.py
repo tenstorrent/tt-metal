@@ -26,6 +26,7 @@ from .busbar import (
 )
 from .captures import PSU_AC_LOST, SEL_THERMAL
 from .device_tests import (
+    BENCHES,
     DIDT_RUNNERS,
     ETH_BANDWIDTH,
     ETH_DATA_INTEGRITY,
@@ -36,8 +37,11 @@ from .device_tests import (
     GDDR_FULL,
     NOC_INTEGRITY,
     PCIE_READ,
+    PCIE_READ_ALL,
     PCIE_WRITE,
+    PCIE_WRITE_ALL,
     PYTESTS,
+    SKIPPED_ONLY,
     TESTS,
 )
 from .end_open import END_FABRIC
@@ -247,7 +251,7 @@ ROWS: dict[str, Row] = {
     ),
     "F11": Row(
         "PCIe bandwidth low",
-        _tests(PCIE_READ, PCIE_WRITE),
+        _tests(PCIE_READ, PCIE_WRITE, PCIE_READ_ALL, PCIE_WRITE_ALL),
         "PCIE/LINK",
         f"check the link width and speed, then {_PCIE}",
         why="the PCIe link carries less than it should: wrong width, speed or a noisy path",
@@ -429,7 +433,7 @@ ROWS: dict[str, Row] = {
     ),
     "F37": Row(
         "test step hung",
-        _tests(*TESTS, *PYTESTS),
+        _tests(*TESTS, *PYTESTS, *BENCHES),
         "",
         "reset the boards (tt-smi -glx_reset) and re-run the step; if it hangs again, capture tt-triage while it "
         "hangs, before any reset",
@@ -463,10 +467,15 @@ def _named(names: tuple[str, ...], name: str) -> bool:
     return any(name == n or (n.endswith("*") and name.startswith(n[:-1])) for n in names)
 
 
+def _no_fault(check: dict) -> bool:
+    """A check that names no fault of the unit: its test did not run, or failed only because testcases skipped."""
+    return check.get("details", "").startswith("not run:") or bool((check.get("data") or {}).get(SKIPPED_ONLY))
+
+
 def row_of(check: dict) -> tuple[str, Row | None]:
     """(id, row) of the fault a WARN/FAIL check reports, else ("", None); rows with a test go first.
-    A test that did not run reports no fault."""
-    if check.get("details", "").startswith("not run:"):
+    A test that did not run, or failed only for its skipped testcases, reports no fault."""
+    if _no_fault(check):
         return "", None
     for tested in (True, False):
         for rid, row in ROWS.items():
@@ -523,9 +532,8 @@ def attribute_causes(report: dict, causes: dict[int, TrayCause]) -> None:
 def _repair(check: dict, row: Row | None) -> str:
     """The repair (an external check's own, else its row's), with 'that tray' made the tray when every chip at fault
     is on one."""
-    not_run = check.get("details", "").startswith("not run:")
     do = check.get("repair") or (
-        row.do if row else DEFAULT_DO if not_run else DO_BY_IP.get(check.get("ip", "other"), DEFAULT_DO)
+        row.do if row else DEFAULT_DO if _no_fault(check) else DO_BY_IP.get(check.get("ip", "other"), DEFAULT_DO)
     )
     trays = _trays(check)
     return do.replace("that tray", f"UBB{next(iter(trays))}") if len(trays) == 1 else do

@@ -339,6 +339,50 @@ class TestDiagRunnerCli(unittest.TestCase):
         retest = report["phases"]["retest"]
         self.assertIn("pcie_read_all failed or did not run on the first boot", retest["checks"][0]["details"])
 
+    def test_a_refused_repeat_boot_reset_fails_the_run(self):
+        # The reset gate refusing the reset before boot 2: those boots never ran, so the qualification is no pass.
+        from diag.model import Check
+
+        def refused(tt_smi, plan, phase, *a, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="SKIP", details="reset gate: busy"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag.retest.reset_loop", refused):
+            rc, report = self._dry_install(Path(tmp), with_rc=True)
+        self.assertEqual((report["overall_status"], rc), ("FAIL", 1))
+        self.assertEqual(report["incomplete"], ["retest_reset_ok"])
+        (ok,) = [c for c in report["phases"]["retest"]["checks"] if c["name"] == "retest_reset_ok"]
+        self.assertIn("reset gate: busy", ok["data"]["setup_error"])
+
+    def test_a_refused_first_reset_fails_the_run_and_ends_the_boots(self):
+        # The gate refusing the reset before the first boot's tests: the boot under test was never reset into.
+        from diag.model import Check
+        from diag.resets import REFUSED
+
+        def refused(tt_smi, plan, phase, *a, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="SKIP", details=f"{REFUSED}reset gate: busy"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.reset_loop", refused):
+            rc, report = self._dry_install(Path(tmp), with_rc=True)
+        self.assertEqual((report["overall_status"], rc), ("FAIL", 1))
+        self.assertIn("reset_1_glx_reset", report["incomplete"])
+        (check,) = report["phases"]["reset_loop"]["checks"]
+        self.assertEqual(check["data"]["setup_error"], "reset refused: reset gate: busy")
+        self.assertIn("reset_1_glx_reset failed or did not run", report["phases"]["retest"]["checks"][0]["details"])
+
+    def test_a_failed_snapshot_after_the_first_reset_ends_the_boots(self):
+        from diag.model import Check, Phase
+
+        def lost_chip(tt_smi, plan, phase, *a, post_reset_phases=None, **kw):
+            phase.add(Check(name="reset_1_glx_reset", status="PASS"))
+            snap = Phase(name="snapshot_after_reset_1")
+            snap.add(Check(name="pcie_device_count", status="FAIL"))
+            snap.rollup()
+            post_reset_phases.append((snap.name, snap))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("diag_runner.reset_loop", lost_chip):
+            report = self._dry_install(Path(tmp))
+        self.assertIn("pcie_device_count failed or did not run", report["phases"]["retest"]["checks"][0]["details"])
+
     def test_only_install_fails_an_incomplete_run(self):
         self.assertEqual({name for name, tier in TIERS.items() if tier.incomplete_fails}, {"install"})
 

@@ -226,6 +226,7 @@ class TestFaultParts(unittest.TestCase):
 FAKE_MEM_BENCH = """\
 #!/bin/sh
 for a in "$@"; do case "$a" in --benchmark_out=*) out="${a#--benchmark_out=}";; esac; done
+[ -n "$FAKE_HANG" ] && sleep 30
 if [ -n "$FAKE_ERROR" ]; then
     echo '{"benchmarks": [{"name": "b", "error_occurred": true, "error_message": "no device"}]}' > "$out"
 else
@@ -235,7 +236,7 @@ fi
 
 
 class TestMemBench(unittest.TestCase):
-    def run_fake(self, error=""):
+    def run_fake(self, error="", hang=""):
         with tempfile.TemporaryDirectory() as tmp:
             tt_metal = Path(tmp)
             binary = tt_metal / MEM_BENCH_CANDIDATES[0]
@@ -243,9 +244,20 @@ class TestMemBench(unittest.TestCase):
             binary.write_text(FAKE_MEM_BENCH)
             binary.chmod(0o755)
             phase = Phase(name="tests")
-            with mock.patch.dict(os.environ, {"FAKE_ERROR": error}), redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {"FAKE_ERROR": error, "FAKE_HANG": hang}), redirect_stdout(io.StringIO()):
                 run_tests(tt_metal, ["pcie_read"], phase, dry_run=False, logs_dir=tt_metal / "logs")
         return phase.checks[0]
+
+    def test_a_hung_bench_is_stopped_at_its_limit(self):
+        with mock.patch("diag.device_tests.MEM_BENCH_TIMEOUT_S", 1), mock.patch(
+            "diag.device_tests.STEP_KILL_GRACE_S", 2
+        ):
+            t0 = time.monotonic()
+            check = self.run_fake(hang="1")
+        self.assertLess(time.monotonic() - t0, 20, "the bench was not stopped at its limit")
+        self.assertEqual((check.status, check.data["rc"], check.data["timed_out"]), (FAIL, 124, True))
+        self.assertIn("timeout after 1 s", check.details)
+        self.assertEqual(VERDICT_ROWS["F37"].when(asdict(check)), True)
 
     def test_bandwidth_is_recorded(self):
         check = self.run_fake()
@@ -952,6 +964,8 @@ class TestInstallSettings(unittest.TestCase):
         self.assertEqual(check.status, FAIL)
         self.assertTrue(check.details.startswith("1 testcase(s) skipped"), check.details)
         self.assertEqual(check.parts, [], "a skip is no fault of the unit")
+        self.assertTrue(check.data["skipped_only"])
+        self.assertFalse(self.run_partial("gddr_full").data.get("skipped_only"))
 
     def test_a_noc_run_that_left_chips_wedged_says_to_reset(self):
         check = self.run_partial("noc_integrity", rc=2)
