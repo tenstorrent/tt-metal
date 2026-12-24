@@ -1,0 +1,253 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// relu2_expert_ffn writer (BRISC / NoC1).
+//
+// prep cores:    multicast each owned tilized x block [M_BLK x KB] from cb_x_tilized into cb_x slot
+//                (round % X_DEPTH) of every compute core (ttnn.Mcast rotating sender over the prep cores).
+// compute cores, per chunk n:
+//   gather_a_block        S rotating multicast rounds inside my group: in round s I send my cb_a_local slice
+//                         to slot s of every member's cb_a_gathered; in the other rounds I receive.
+//   reduce_scatter_block  as owner: reserve my cb_red_in slot, publish "ready" to the G contributors;
+//                         as contributor: write each owner's T_OWN partial tiles into its slot, then bump its
+//                         arrival counter; as owner: wait G arrivals, push cb_red_in to compute.
+//   store_y_block         write my T_OWN summed tiles (valid rows only) to DRAM.
+//
+// Raw NoC for the partial gather: the kernel_lib multicast helper is a one-payload broadcast
+// (mcast/kernel/mcast_args.hpp); this is a many-to-one gather with a distinct payload per owner and no
+// kernel_lib gather helper exists. Counters are monotonic (n-th chunk waits for G*(n+1)).
+
+#include <stdint.h>
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/semaphore.h"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+#include "api/debug/kernel_profiler.hpp"
+#ifndef MaybeDeviceZoneScope
+#define MaybeDeviceZoneScope(name) DeviceZoneScopedN(name)
+#endif
+
+using namespace dataflow_kernel_lib;
+
+namespace {
+
+constexpr uint32_t N_EXPERTS = 16;
+constexpr uint32_t TILE_ROWS = 32;
+
+constexpr uint32_t M_BLK = get_named_compile_time_arg_val("block_m_tiles");
+constexpr uint32_t KB = get_named_compile_time_arg_val("block_k_tiles");
+constexpr uint32_t LT = get_named_compile_time_arg_val("lt");
+constexpr uint32_t N1 = get_named_compile_time_arg_val("n1");
+constexpr uint32_t LJ = get_named_compile_time_arg_val("lj");
+constexpr uint32_t S = get_named_compile_time_arg_val("group_size");
+constexpr uint32_t G = get_named_compile_time_arg_val("n_groups");
+constexpr uint32_t T_OWN = get_named_compile_time_arg_val("t_own");
+constexpr uint32_t X_DEPTH = get_named_compile_time_arg_val("x_depth");
+constexpr uint32_t N_PREP = get_named_compile_time_arg_val("n_prep");
+constexpr uint32_t NKB = LT / KB;
+constexpr uint32_t XBLK = M_BLK * KB;
+constexpr uint32_t A_LOCAL_TILES = M_BLK * N1;
+constexpr uint32_t PARTIAL_TILES = M_BLK * LJ;
+constexpr uint32_t RED_BLOCK_TILES = T_OWN * G;
+constexpr uint32_t RED_DEPTH_BLOCKS = 2;
+
+constexpr uint32_t cb_meta_id = get_named_compile_time_arg_val("cb_meta");
+constexpr uint32_t cb_x_id = get_named_compile_time_arg_val("cb_x");
+constexpr uint32_t cb_a_local_id = get_named_compile_time_arg_val("cb_a_local");
+constexpr uint32_t cb_a_gathered_id = get_named_compile_time_arg_val("cb_a_gathered");
+constexpr uint32_t cb_partial_id = get_named_compile_time_arg_val("cb_partial");
+constexpr uint32_t cb_red_in_id = get_named_compile_time_arg_val("cb_red_in");
+constexpr uint32_t cb_y_id = get_named_compile_time_arg_val("cb_y");
+constexpr uint32_t cb_x_tilized_id = get_named_compile_time_arg_val("cb_x_tilized");
+constexpr uint32_t sem_red_ready_id = get_named_compile_time_arg_val("sem_red_ready");
+constexpr uint32_t sem_red_arrived_id = get_named_compile_time_arg_val("sem_red_arrived");
+
+constexpr auto x_args = TensorAccessorArgs<0>();
+constexpr auto off_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+constexpr auto cnt_args = TensorAccessorArgs<off_args.next_compile_time_args_offset()>();
+constexpr auto w1_args = TensorAccessorArgs<cnt_args.next_compile_time_args_offset()>();
+constexpr auto w2_args = TensorAccessorArgs<w1_args.next_compile_time_args_offset()>();
+constexpr auto y_args = TensorAccessorArgs<w2_args.next_compile_time_args_offset()>();
+
+struct ExpertTable {
+    uint32_t off[N_EXPERTS];
+    uint32_t cnt[N_EXPERTS];
+    uint32_t row_tiles(uint32_t e) const { return (cnt[e] + TILE_ROWS - 1) / TILE_ROWS; }
+    uint32_t chunks(uint32_t e) const { return (row_tiles(e) + M_BLK - 1) / M_BLK; }
+    uint32_t next_nonempty(uint32_t e) const {
+        while (e < N_EXPERTS && cnt[e] == 0) {
+            ++e;
+        }
+        return e;
+    }
+};
+
+// The writer reads its own copy of the device-resident offsets / counts (cb_meta is the reader->compute
+// channel; a CB has one consumer). Compute cores use the first page of cb_partial as scratch: compute cannot
+// pack into it before this writer has finished the first gather, which comes after this load.
+FORCE_INLINE void load_expert_table(ExpertTable& t, uint32_t scratch_l1) {
+    constexpr uint32_t PAGE = N_EXPERTS * sizeof(uint32_t);
+    const auto off_acc = TensorAccessor(off_args, get_common_arg_val<uint32_t>(1), PAGE);
+    const auto cnt_acc = TensorAccessor(cnt_args, get_common_arg_val<uint32_t>(2), PAGE);
+    noc_async_read(off_acc.get_noc_addr(0), scratch_l1, PAGE);
+    noc_async_read(cnt_acc.get_noc_addr(0), scratch_l1 + PAGE, PAGE);
+    noc_async_read_barrier();
+    volatile tt_l1_ptr uint32_t* meta = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch_l1);
+    for (uint32_t e = 0; e < N_EXPERTS; ++e) {
+        t.off[e] = meta[e];
+        t.cnt[e] = meta[N_EXPERTS + e];
+    }
+}
+
+template <bool IS_PREP>
+void run() {
+    constexpr auto xmc = McastArgs<
+        get_named_compile_time_arg_val("xmc_ct_offset") + (IS_PREP ? 0 : 0),
+        get_named_compile_time_arg_val("xmc_rt_offset")>();
+    constexpr auto amc = McastArgs<
+        get_named_compile_time_arg_val("amc_ct_offset") + (IS_PREP ? 0 : 0),
+        get_named_compile_time_arg_val("amc_rt_offset")>();
+    Noc noc;
+    ExpertTable table;
+
+    if constexpr (IS_PREP) {
+        // ---------------- prep core: x block multicast ----------------
+        CircularBuffer cb_x_tilized(cb_x_tilized_id);
+        CircularBuffer cb_x(cb_x_id);
+        // cb_x exists on prep cores only to pin its address (the compute cores' landing zone); nothing on a
+        // prep core uses its storage, so it doubles as the expert-table scratch.
+        const uint32_t x_landing_base = cb_x.get_write_ptr();  // identical on every compute core
+        load_expert_table(table, x_landing_base);
+        const uint32_t q = get_arg_val<uint32_t>(2);
+        const uint32_t xblk_bytes = XBLK * get_tile_size(cb_x_id);
+        auto x_sender = xmc.sender(noc);
+        auto x_receiver = xmc.receiver(noc);
+        uint32_t round = 0;
+        for (uint32_t e = table.next_nonempty(0); e < N_EXPERTS; e = table.next_nonempty(e + 1)) {
+            const uint32_t n_chunks = table.chunks(e);
+            for (uint32_t c = 0; c < n_chunks; ++c) {
+                for (uint32_t b = 0; b < NKB; ++b, ++round) {
+                    const uint32_t landing = x_landing_base + (round % X_DEPTH) * xblk_bytes;
+                    if (round % N_PREP != q) {
+                        // prep cores sit inside the x receiver rectangle: take the other senders' rounds
+                        // (the data lands in this core's otherwise unused cb_x and is dropped).
+                        x_receiver.receive(round);
+                        continue;
+                    }
+                    MaybeDeviceZoneScope("prep-x-mcast");
+                    cb_x_tilized.wait_front(XBLK);
+                    x_sender.send(cb_x_tilized.get_read_ptr(), landing, xblk_bytes);
+                    cb_x_tilized.pop_front(XBLK);
+                }
+            }
+        }
+    } else {
+        // ---------------- compute core ----------------
+        const uint32_t g = get_arg_val<uint32_t>(0);
+        const uint32_t s = get_arg_val<uint32_t>(1);
+        CircularBuffer cb_partial(cb_partial_id);
+        load_expert_table(table, cb_partial.get_write_ptr());
+
+        CircularBuffer cb_a_local(cb_a_local_id);
+        CircularBuffer cb_a_gathered(cb_a_gathered_id);
+        CircularBuffer cb_red_in(cb_red_in_id);
+        CircularBuffer cb_y(cb_y_id);
+        Semaphore<> red_ready(sem_red_ready_id);
+        Semaphore<> red_arrived(sem_red_arrived_id);
+        auto a_sender = amc.sender(noc);
+        auto a_receiver = amc.receiver(noc);
+
+        const uint32_t a_slice_bytes = A_LOCAL_TILES * get_tile_size(cb_a_local_id);
+        const uint32_t part_tile_bytes = get_tile_size(cb_partial_id);
+        const uint32_t y_tile_bytes = get_tile_size(cb_y_id);
+        const uint32_t red_base = cb_red_in.get_write_ptr();  // identical on every compute core
+        const uint32_t red_block_bytes = RED_BLOCK_TILES * part_tile_bytes;
+        const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(3), y_tile_bytes);
+
+        uint32_t n = 0;  // global chunk counter
+        for (uint32_t e = table.next_nonempty(0); e < N_EXPERTS; e = table.next_nonempty(e + 1)) {
+            const uint32_t m_e = table.row_tiles(e);
+            const uint32_t n_chunks = table.chunks(e);
+            const uint32_t region_tile_row = table.off[e] / TILE_ROWS;
+            for (uint32_t c = 0; c < n_chunks; ++c, ++n) {
+                // ---- gather_a_block ----
+                {
+                    MaybeDeviceZoneScope("w-gather-a");
+                    cb_a_gathered.reserve_back(S * A_LOCAL_TILES);
+                    const uint32_t gathered_l1 = cb_a_gathered.get_write_ptr();
+                    cb_a_local.wait_front(A_LOCAL_TILES);
+                    for (uint32_t r = 0; r < S; ++r) {
+                        if (r == s) {
+                            a_sender.send(cb_a_local.get_read_ptr(), gathered_l1 + s * a_slice_bytes, a_slice_bytes);
+                        } else {
+                            a_receiver.receive(n * S + r);
+                        }
+                    }
+                    cb_a_local.pop_front(A_LOCAL_TILES);
+                    cb_a_gathered.push_back(S * A_LOCAL_TILES);
+                }
+                // ---- reduce_scatter_block ----
+                {
+                    MaybeDeviceZoneScope("w-owner-ready");
+                    cb_red_in.reserve_back(RED_BLOCK_TILES);
+                    for (uint32_t g2 = 0; g2 < G; ++g2) {
+                        red_ready.up(noc, get_arg_val<uint32_t>(3 + 2 * g2), get_arg_val<uint32_t>(4 + 2 * g2), 1);
+                    }
+                }
+                {
+                    MaybeDeviceZoneScope("w-contribute");
+                    cb_partial.wait_front(PARTIAL_TILES);
+                    const uint32_t part_l1 = cb_partial.get_read_ptr();
+                    red_ready.wait_min(G * (n + 1));
+                    const uint32_t slot = red_base + (n % RED_DEPTH_BLOCKS) * red_block_bytes;
+                    for (uint32_t g2 = 0; g2 < G; ++g2) {
+                        const uint32_t ox = get_arg_val<uint32_t>(3 + 2 * g2);
+                        const uint32_t oy = get_arg_val<uint32_t>(4 + 2 * g2);
+                        for (uint32_t t = 0; t < T_OWN; ++t) {
+                            const uint32_t o = g2 * T_OWN + t;
+                            if (o < PARTIAL_TILES) {
+                                noc_async_write(
+                                    part_l1 + o * part_tile_bytes,
+                                    get_noc_addr(ox, oy, slot + (t * G + g) * part_tile_bytes),
+                                    part_tile_bytes);
+                            }
+                        }
+                    }
+                    noc_async_write_barrier();
+                    for (uint32_t g2 = 0; g2 < G; ++g2) {
+                        red_arrived.up(noc, get_arg_val<uint32_t>(3 + 2 * g2), get_arg_val<uint32_t>(4 + 2 * g2), 1);
+                    }
+                    cb_partial.pop_front(PARTIAL_TILES);
+                }
+                {
+                    MaybeDeviceZoneScope("w-owner-arrive");
+                    red_arrived.wait_min(G * (n + 1));
+                    cb_red_in.push_back(RED_BLOCK_TILES);
+                }
+                // ---- store_y_block ----
+                {
+                    MaybeDeviceZoneScope("w-store-y");
+                    cb_y.wait_front(T_OWN);
+                    const uint32_t y_l1 = cb_y.get_read_ptr();
+                    for (uint32_t t = 0; t < T_OWN; ++t) {
+                        const uint32_t o = g * T_OWN + t;
+                        const uint32_t m = o / LJ;
+                        const uint32_t l = o % LJ;
+                        if (o < PARTIAL_TILES && c * M_BLK + m < m_e) {
+                            const uint32_t tile_row = region_tile_row + c * M_BLK + m;
+                            noc_async_write(
+                                y_l1 + t * y_tile_bytes, y_acc.get_noc_addr(tile_row * LT + s * LJ + l), y_tile_bytes);
+                        }
+                    }
+                    noc_async_write_barrier();
+                    cb_y.pop_front(T_OWN);
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void kernel_main() { run<get_named_compile_time_arg_val("is_prep") != 0>(); }

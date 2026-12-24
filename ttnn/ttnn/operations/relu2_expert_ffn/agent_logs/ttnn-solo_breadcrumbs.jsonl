@@ -2,3 +2,6 @@
 {"event":"stage","stage":"design","status":"start","ts":"2026-12-24T03:05:41+00:00"}
 {"event":"tool_use","tool":"Agent","subagent":"Explore","description":"Summarize reference MoE op design","ts":"2026-12-24T03:05:41+00:00"}
 {"event":"stage","stage":"design","status":"end","ts":"2026-12-24T03:49:14+00:00"}
+{"event":"stage","stage":"build","status":"start","ts":"2026-12-24T03:49:34+00:00"}
+{"event":"test_run","status":"pass","test":"acceptance","detail":"4/4 dev + non-dev","ts":"2026-12-24T04:02:42+00:00"}
+{"event":"stage","stage":"build","status":"end","ts":"2026-12-24T04:02:42+00:00"}
