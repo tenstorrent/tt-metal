@@ -215,8 +215,8 @@ def build_and_serialize_kv_chunk_table(
     caches — config 0 = the KVPE cache, config 1 = the index-key cache — sharing one device-group
     side table. None (dense models) → the usual single-config table over the KVPE cache alone.
 
-    ``window_snapshot`` adds GLM-5.4's saved window as config 02. Pass the sliding window cache and
-    its pass positions together. The MLA and index row maps use that same pass-position axis.
+    ``window_snapshot`` adds GLM-5.4's saved window as config 02. Pass the window layout,
+    pass positions and gathered owner. The MLA and index row maps use that same pass-position axis.
 
     ``dflash_spec`` with ``kind == "mla"`` (:func:`dflash_mla_spec`): the MLA (DFlash2) drafter's single latent
     cache, published as ONE block-cyclic config named :data:`DFLASH_LATENT_CONFIG_NAME` on rows
@@ -629,15 +629,16 @@ def _build_and_serialize_merged_kv_chunk_table(
         ), f"index_layer_ids reaches layer {max(index_layer_ids)} but the table spans {global_layers} layers"
         configs[index_config_name].num_layers = global_layers
     if window_snapshot is not None:
-        window, window_ids = window_snapshot
+        window, window_ids, window_stage = window_snapshot
         window_name = config_name(len(configs), len(configs) + 1)
         cfg = disagg.KvChunkAddressTableConfig()
         cfg.num_layers = configs[kvpe_config_name].num_layers
         cfg.num_slots = num_users
-        cfg.max_sequence_length = window.layout.window
+        cfg.max_sequence_length = window.window
         # Each saved token is one snapshot entry, including the DRAM page alignment.
         cfg.chunk_n_tokens = 1
-        cfg.chunk_size_bytes = window.saved_kv.buffer_aligned_page_size()
+        # Saved rows use the same scaled FP8 allocation as MLA, checked on the window owner.
+        cfg.chunk_size_bytes = configs[kvpe_config_name].chunk_size_bytes // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
         cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
         configs[window_name] = cfg
     table = disagg.KvChunkAddressTable(configs)
@@ -736,6 +737,6 @@ def _build_and_serialize_merged_kv_chunk_table(
         )
 
     if window_snapshot is not None:
-        window.populate_snapshot(table, table.config_id_of(window_name), window_ids, mesh_device)
+        window.populate_snapshot(table, table.config_id_of(window_name), window_ids, window_stage, sp_axis)
 
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

@@ -305,8 +305,12 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
-GLM-5.4 exports a complete 106-position trunk on one rank with scaled FP8 and no MTP
-or drafter. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`.
+GLM-5.4 exports the complete 106-position trunk with scaled FP8 and no MTP or
+drafter. Use one 8×4 stage (SC1, six slots) or four 8×4 stages (SC4, 36 slots)
+split into 26, 28, 28 and 24 passes. Enable live publication or set
+`PREFILL_MIGRATION_EXPORT_TO_FILE=1` for file export. With both off this
+model skips table construction. G2 exports only its saved windows. G1 owns
+the first pass MLA and index rows. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`.
 The inherited GLM-5.3 golden reference lacks pass-2 state. Use prompt lengths divisible
 by 32 to check every MLA and index block.
 
