@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from triage import ScriptConfig, triage_field, run_script
 from ttexalens.context import Context
 from ttexalens.device import Device
-from triage_hw_utils import read_tag, device_has_firmware
+from triage_hw_utils import read_tag, device_has_firmware, decode_wormhole_eth_fw_version
 
 from run_checks import run as get_run_checks
 
@@ -40,8 +40,9 @@ def get_firmware_versions(device: Device) -> FirmwareVersionsRow | None:
     if not device_has_firmware(device):
         return None
     device_id = device.id
+    eth_decoder = decode_wormhole_eth_fw_version if device.is_wormhole() else None
     return FirmwareVersionsRow(
-        eth_fw=read_tag(device_id, "ETH_FW_VERSION"),
+        eth_fw=read_tag(device_id, "ETH_FW_VERSION", eth_decoder),
         dm_app_fw=read_tag(device_id, "DM_APP_FW_VERSION"),
         dm_bl_fw=read_tag(device_id, "DM_BL_FW_VERSION"),
         flash_bundle=read_tag(device_id, "FLASH_BUNDLE_VERSION"),
