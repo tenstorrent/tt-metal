@@ -26,6 +26,7 @@ pub mod negative;
 pub mod relu;
 pub mod square;
 pub mod threshold;
+pub mod unary_shift;
 
 /// LReg `lreg` takes vector `index` past the row counter (sfpi's `dst_reg[index]`), converted from the format the
 /// thread is configured to read Dst in (`SfpFormat::SrcB`: FP32 when the SFPU is set to a 32-bit Dst, else FP16 or
