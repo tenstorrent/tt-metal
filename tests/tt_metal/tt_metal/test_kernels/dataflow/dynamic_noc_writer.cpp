@@ -161,7 +161,7 @@ void kernel_main() {
 
     // DRAM sharded read API
     uint64_t src_addr_0 = get_noc_addr_from_bank_id<true>(0, DRAM_ALIGNMENT);
-    uint64_t src_addr_1 = get_noc_addr_from_bank_id<true>(0, DRAM_ALIGNMENT);
+    uint64_t src_addr_1 = get_noc_addr_from_bank_id<true>(0, DRAM_ALIGNMENT, 1 - noc_index);
     noc_async_read_one_packet_set_state<true>(src_addr_0, page_size, vc, noc_index);
     noc_async_read_one_packet_set_state<true>(src_addr_1, page_size, vc, 1 - noc_index);
     for (uint32_t i = 0; i < iteration; i++) {
