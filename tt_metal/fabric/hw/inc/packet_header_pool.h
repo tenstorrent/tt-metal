@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include "hostdev/fabric_edm_packet_header.hpp"
+#include "hostdev/fabric_a2a_packet_header.hpp"
 #include "dev_mem_map.h"
 #include "api/debug/assert.h"
 #include "api/debug/dprint.h"

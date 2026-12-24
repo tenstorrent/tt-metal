@@ -218,7 +218,7 @@ ManifestFacts make_facts_with_every_part() {
     const FabricNodeId other_mesh_node{MeshId{1}, 0};
     const FabricNodeId node = get_fabric_node_id(mesh, mesh.chips.at(0));
     auto& chip = *mesh.chips.at(0).local;
-    chip.z_port_role = ZPortRole::INTERMESH_BOUNDARY;
+    chip.z_port_role = ZPortRole::BOUNDARY;
     chip.local_sync->num_routers = 2;
     chip.local_sync->router_channels_mask = 0b11;
     chip.routers.push_back(make_intermesh_router(other_mesh_node));

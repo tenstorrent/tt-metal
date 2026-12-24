@@ -206,6 +206,7 @@ DB_SCHEMA = [
     Column("sdpa_input_tile_offset", "int64", True, "configuration"),
     Column("sdpa_row_stride", "int64", True, "configuration"),
     Column("sfpu_bcast_dim", "string", True, "configuration"),
+    Column("sfpu_bcast_normalize", "string", True, "configuration"),
     Column("sign_magnitude", "bool", True, "configuration"),
     Column("sfpu_reduce_dispatch", "string", True, "configuration"),
     Column("signal_granularity", "int64", True, "configuration"),

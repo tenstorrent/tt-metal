@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""PEFT adapter export under FSDP and 2-D FSDP x TP meshes.
+
+Its own module because ``test_peft_adapters.py`` holds the module-scoped ``tp_mesh`` fixture open, whereas these tests
+open ``("dp", "fsdp")`` and ``("fsdp", "tp")`` meshes through ``fresh_device_mesh``.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import ttml
+import ttml.distributed_checkpointing as dcp
+import ttnn
+from llama_safetensors_helpers import SEQ_LEN, VOCAB, e2e_config, hf_tensors, write_hf_checkpoint
+from lora_test_helpers import assert_same_adapter_dir, randomize_adapters
+from ttml.common.utils import build_causal_mask
+from ttml.formats.peft import export_peft, lora_layers, lora_targets
+from ttml.fsdp import _ShardedState
+from ttml.models import EmbeddingPlacement
+from ttml.models.llama import Llama, load_from_safetensors
+from ttml.modules import LoraConfig, LoraModel
+from ttml.parallel import TPStrategy
+
+pytestmark = [
+    pytest.mark.requires_device,
+    pytest.mark.timeout(1800),
+    pytest.mark.usefixtures("strict_ccl_topology"),
+]
+
+TARGETS = ["q_proj", "v_proj", "o_proj", "gate_proj"]
+FSDP_RANK = 8
+
+
+def _forward_tokens(model) -> None:
+    ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
+    model(
+        ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
+        build_causal_mask(SEQ_LEN, device=True),
+    )
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
+def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect_error):
+    """Under FSDP with ``reshard_after_forward=False``:
+    - ``export_peft`` refuses while modules are gathered.
+    - After ``reshard()``, ``export_peft`` matches an unsharded model with the same canonical adapter weights bit-for-bit.
+    """
+    with fresh_device_mesh((1, 2), ("dp", "fsdp"), what="PEFT FSDP export"):
+        source = tmp_path / "source"
+        source.mkdir()
+        write_hf_checkpoint(source, hf_tensors())
+
+        model = Llama(e2e_config(TPStrategy.NONE, EmbeddingPlacement.Replicated))
+        load_from_safetensors(model, source)
+        spec = Llama.hf_spec(model.config, model.parameters())
+        targets, blocks = lora_targets(spec, TARGETS)
+        lora = LoraModel(
+            model, LoraConfig(rank=FSDP_RANK, alpha=2.0 * FSDP_RANK, target_modules=targets, target_blocks=blocks)
+        )
+        layers = lora_layers(lora, spec)
+        saved = randomize_adapters(lora, layers, seed=101)
+        unsharded_out = export_peft(lora, spec, tmp_path / "unsharded_ref", base_model_name_or_path="base")
+
+        for block in model.blocks:
+            ttml.fsdp.fully_shard(block, reshard_after_forward=False)
+
+        _forward_tokens(lora)
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+            assert block._fsdp_state._cached_shards, "precondition"
+
+        # Pure-read export refuses while unsharded.
+        with expect_error(dcp.CheckpointError, "reshard"):
+            export_peft(lora, spec, tmp_path / "unsharded_out", base_model_name_or_path="base")
+        assert not (tmp_path / "unsharded_out").exists()
+
+        for block in model.blocks:
+            block.reshard()
+        assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in model.blocks)
+
+        fsdp_out = export_peft(lora, spec, tmp_path / "fsdp_out", base_model_name_or_path="base")
+        assert_same_adapter_dir(unsharded_out, fsdp_out)
+        assert sorted(saved) == sorted(n for layer in layers for n in (layer.a, layer.b))
+
+
+def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
+    """On a 2x2 ``("fsdp", "tp")`` mesh, column-parallel ``lora_B`` is sharded on TP (dim -2) AND FSDP (dim -1,
+    halving the local rank dim). Verifies ``export_peft`` recovers the exact canonical rank and weights bit-for-bit
+    matching a replicated model, and runs a forward + backward + ``sync_gradients`` + ``reshard`` step."""
+    with fresh_device_mesh((2, 2), ("fsdp", "tp"), what="PEFT FSDP x TP export and backward", require_mgd=True):
+        source = tmp_path / "source"
+        source.mkdir()
+        write_hf_checkpoint(source, hf_tensors())
+
+        def _build(*, strategy: TPStrategy = TPStrategy.TENSOR, use_fsdp: bool = True):
+            model = Llama(e2e_config(strategy, EmbeddingPlacement.Replicated))
+            load_from_safetensors(model, source)
+            spec = Llama.hf_spec(model.config, model.parameters())
+            targets, blocks = lora_targets(spec, TARGETS)
+            lora = LoraModel(
+                model,
+                LoraConfig(rank=FSDP_RANK, alpha=2.0 * FSDP_RANK, target_modules=targets, target_blocks=blocks),
+            )
+            if use_fsdp:
+                for block in model.blocks:
+                    ttml.fsdp.fully_shard(block)
+            return model, lora, spec
+
+        model, lora, spec = _build()
+        # Precondition: FSDP sharded column-parallel lora_B along its rank dimension (-1).
+        local_qkv_b_shape = tuple(int(d) for d in model.blocks[0].attention.qkv_linear.lora_B.tensor.shape())
+        assert local_qkv_b_shape[-1] == FSDP_RANK // 2, f"expected FSDP rank-dim shard, got {local_qkv_b_shape}"
+
+        layers = lora_layers(lora, spec)
+        assert all(layer.rank == FSDP_RANK for layer in layers)
+        saved = randomize_adapters(lora, layers, seed=303)
+
+        live_out = export_peft(lora, spec, tmp_path / "live", base_model_name_or_path="base")
+
+        # Replicated (unsharded) model loaded from the same generated canonical arrays exports the exact same files.
+        _, rep_lora, rep_spec = _build(strategy=TPStrategy.NONE, use_fsdp=False)
+        dcp.assign_canonical(rep_lora, saved)
+        rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
+        assert_same_adapter_dir(rep_out, live_out)
+
+        # Forward + backward + sync_gradients step on the 2x2 FSDP x TP LoRA model.
+        ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
+        logits = lora(
+            ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
+            build_causal_mask(SEQ_LEN, device=True),
+        )
+        loss = ttml.ops.unary.mean(logits)
+        loss.backward(False)
+        ttml.sync_gradients(lora.parameters())
+        assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in model.blocks)
+        device = ttml.autograd.AutoContext.get_instance().get_device()
+        composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
+        params = lora.parameters()
+        for layer in layers:
+            for name in (layer.a, layer.b):
+                assert params[name].is_grad_initialized(), f"{name}: missing grad"
+                grad = ttml.autograd.Tensor(params[name].get_grad(), False).to_numpy(
+                    ttnn.DataType.FLOAT32, composer=composer
+                )
+                assert np.all(np.isfinite(grad)) and np.any(grad != 0.0), f"{name}: non-finite or zero grad"
+        ttml.autograd.AutoContext.get_instance().reset_graph()

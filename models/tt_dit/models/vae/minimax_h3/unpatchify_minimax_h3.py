@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import ttnn
 
+from ....utils.generic_op import accessor_args, cb_descriptor, core_grid, kernel_descriptor
+
 KERNEL_DIR = "models/tt_dit/models/vae/minimax_h3/kernels"
 _CB = 0
 _programs: dict = {}
@@ -26,9 +28,8 @@ def _build(
     reader_acc: tuple,
     writer_acc: tuple,
 ):
-    grid = mesh_device.compute_with_storage_grid_size()
-    cores = [(cx, cy) for cy in range(grid.y) for cx in range(grid.x)]
-    core_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+    grid_x, grid_y, grid = core_grid(mesh_device)
+    cores = [(cx, cy) for cy in range(grid_y) for cx in range(grid_x)]
     units = num_frames * height
     base, rem = divmod(units, len(cores))
     rt = ttnn.RuntimeArgs()
@@ -41,17 +42,12 @@ def _build(
     d_tiles = d // 32
     ct = [_CB, d_tiles, height, num_frames, out_channels, pt, p]
     unit_bytes = d_tiles * 2048
-    cb = ttnn.CBDescriptor(
-        total_size=2 * unit_bytes,
-        core_ranges=core_grid,
-        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=_CB, data_format=ttnn.float32, page_size=unit_bytes)],
-    )
     return dict(
-        core_grid=core_grid,
+        core_grid=grid,
         rt=rt,
         reader_ct=ct + list(reader_acc),
         writer_ct=ct + list(writer_acc),
-        cbs=[cb],
+        cbs=[cb_descriptor(_CB, 2, grid, unit_bytes, ttnn.float32)],
         hash=(0xC13 << 52)
         | (
             hash((s_pad, d, num_frames, height, out_channels, pt, p, tuple(ct), reader_acc, writer_acc, len(cores)))
@@ -85,8 +81,8 @@ def unpatchify_tiled(
         mesh_device,
         ttnn.DRAM_MEMORY_CONFIG,
     )
-    reader_acc = tuple(ttnn.TensorAccessorArgs(tokens).get_compile_time_args())
-    writer_acc = tuple(ttnn.TensorAccessorArgs(out).get_compile_time_args())
+    reader_acc = tuple(accessor_args(tokens))
+    writer_acc = tuple(accessor_args(out))
     key = (
         id(mesh_device),
         s_pad,
@@ -114,22 +110,22 @@ def unpatchify_tiled(
             writer_acc=writer_acc,
         )
         _programs[key] = built
-    common = dict(core_ranges=built["core_grid"], runtime_args=built["rt"])
-    reader = ttnn.KernelDescriptor(
-        kernel_source=f"{KERNEL_DIR}/unpatchify_reader.cpp",
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        compile_time_args=built["reader_ct"],
-        common_runtime_args=[tokens.buffer_address()],
-        config=ttnn.ReaderConfigDescriptor(),
-        **common,
+    grid, rt = built["core_grid"], built["rt"]
+    reader = kernel_descriptor(
+        f"{KERNEL_DIR}/unpatchify_reader.cpp",
+        grid,
+        built["reader_ct"],
+        [tokens.buffer_address()],
+        ttnn.ReaderConfigDescriptor(),
+        runtime_args=rt,
     )
-    writer = ttnn.KernelDescriptor(
-        kernel_source=f"{KERNEL_DIR}/unpatchify_writer.cpp",
-        source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
-        compile_time_args=built["writer_ct"],
-        common_runtime_args=[out.buffer_address()],
-        config=ttnn.WriterConfigDescriptor(),
-        **common,
+    writer = kernel_descriptor(
+        f"{KERNEL_DIR}/unpatchify_writer.cpp",
+        grid,
+        built["writer_ct"],
+        [out.buffer_address()],
+        ttnn.WriterConfigDescriptor(),
+        runtime_args=rt,
     )
     program = ttnn.ProgramDescriptor(kernels=[reader, writer], semaphores=[], cbs=built["cbs"])
     program.custom_program_hash = built["hash"]

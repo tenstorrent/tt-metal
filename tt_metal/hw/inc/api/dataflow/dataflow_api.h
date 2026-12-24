@@ -542,6 +542,7 @@ FORCE_INLINE void noc_async_read_one_packet(
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB                           | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1                           | False    |
  * | max_page_size (template argument) | Maximum size of a single transaction in bytes      | uint32_t  | Any uint32_t number              | False    |
+ * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
 // clang-format on
 template <uint32_t max_page_size = NOC_MAX_BURST_SIZE + 1, bool enable_noc_tracing = true>
@@ -638,6 +639,10 @@ FORCE_INLINE void noc_async_read_one_packet_with_state(
  *
  * The source node can be either a DRAM bank, a Tensix core or a PCIe controller.
  *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                              | required |
@@ -717,7 +722,7 @@ FORCE_INLINE void noc_async_read_with_state(
  * Returns a command buffer to non-PCIe routing by clearing NOC_TARG_ADDR_MID. Call this once at the end of
  * a batch opened with \a noc_async_read_set_pcie_state. The \a noc_async_read_set_state and
  * \a noc_async_read_one_packet_set_state functions also set MID when given a PCIe-routed address, so they
- * need this too. Nothing else clears MID, since the \a _with_state issuers never write it.
+ * need this too. The \a _with_state issuers never write MID.
  *
  * Waits for NOC_CMD_CTRL to be ready, nothing else; no preceding barrier is required. No-op on
  * architectures that do not encode PCIe routing in the NOC address.
@@ -745,8 +750,9 @@ inline void noc_async_read_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd
  * accepts a PCIe-routed address and already sets NOC_TARG_ADDR_MID. It exists so that the PCIe setup and
  * its teardown, \a noc_async_read_clear_pcie_state, read as a pair.
  *
- * Always follow a batch with \a noc_async_read_clear_pcie_state. NOC_TARG_ADDR_MID is sticky, so if it is
- * left set the next ordinary on-chip read on read_cmd_buf is misrouted to host memory.
+ * Always follow a batch with \a noc_async_read_clear_pcie_state. On architectures that encode PCIe routing in the
+ * NOC address, NOC_TARG_ADDR_MID is sticky, so if it is left set the next ordinary on-chip read on read_cmd_buf is
+ * misrouted to host memory.
  *
  *     noc_async_read_set_pcie_state(pcie_src_noc_addr);
  *     for (...) { noc_async_read_with_state(src_lo, l1_dst, size); }
@@ -972,6 +978,10 @@ inline void noc_async_write_multicast(
  * needed. Also, see \a noc_async_write_barrier.
  *
  * The destination node can be either a DRAM bank, a Tensix core or a PCIe controller.
+ *
+ * If dst_noc_addr is PCIe-routed, call \a noc_async_write_clear_pcie_state after the last write of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_RET_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary write on write_cmd_buf.
  *
  * Return value: None
  *
@@ -2157,7 +2167,7 @@ void noc_semaphore_wait(volatile tt_l1_ptr uint32_t* sem_addr, uint32_t val) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | uint32_t | 0..1MB             | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
@@ -2716,7 +2726,7 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_set_state(
  * | trid                               | Transaction ID to be used for the transaction      | uint32_t  | 0-15          | True     |
  * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t   | 0-3           | False    |
  * | noc                                | NOC to use for the transaction                     | uint8_t   | 0 or 1        | False    |
- * | update_counter (template argument) | Whether to update write counters or not            | bool      | true or false | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool | true or false | False    |
  * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool      | true or false | False    |
  */
 // clang-format on
