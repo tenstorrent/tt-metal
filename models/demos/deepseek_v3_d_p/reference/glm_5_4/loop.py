@@ -159,6 +159,7 @@ def glm54_stack_reference(
     hidden_states: torch.Tensor,
     *,
     chunk_size: int | None = None,
+    rotary_freqs: torch.Tensor | None = None,
 ) -> Glm54StackResult:
     """GLM-5.4 decoder stack on CPU: prelude, loop pass 1 + gate 1, loop pass 2 + gate 2, coda.
 
@@ -171,6 +172,7 @@ def glm54_stack_reference(
             ``shared_expert_weights``). Loop layers have one weight set, used by both passes.
         gate_weights: per loop pass, ``{"norm_weight", "proj_weight", "proj_bias"}`` (A1b).
         hidden_states: stack input [1, S, hidden].
+        rotary_freqs: optional [S, rope_dim/2] complex64 phases in prompt order, shared by all layers.
         chunk_size: run chunked prefill with this many tokens per chunk; None = one chunk.
     """
     num_layers = config.num_hidden_layers
@@ -189,7 +191,9 @@ def glm54_stack_reference(
     seq_len = hidden_states.shape[-2]
     chunk_size = seq_len if chunk_size is None else chunk_size
     mla = {
-        i: SparseMLAReference(config, mla_weights_with_indexer(config, w["mla_weights"]), seq_len=seq_len)
+        i: SparseMLAReference(
+            config, mla_weights_with_indexer(config, w["mla_weights"]), seq_len=seq_len, rotary_freqs=rotary_freqs
+        )
         for i, w in enumerate(layer_weights)
     }
     pass2 = {

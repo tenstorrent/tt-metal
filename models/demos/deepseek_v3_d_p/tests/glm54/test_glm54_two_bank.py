@@ -26,6 +26,7 @@ from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import LoopPass2MLAReference
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image, frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config, stage_indexer_types
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
@@ -43,6 +44,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImageGrid, ImagePositions
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -69,6 +71,8 @@ SAVED_KV_SENTINEL_BYTE = 0xFF  # each saved KV byte: NaN in bf16 and in the FP8 
 
 # (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
 SCHEDULES = {
+    # Slot 0 splits a 16x24 image across the boundary. Slot 1 is a fresh text request.
+    "images": [(0, 0, CHUNK), (1, 0, CHUNK), (0, CHUNK, CHUNK + 2048)],
     # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the active buffer span 10240) whose
     # end 11999 is ragged (not a multiple of the 32-row tile): its last tile is part real rows, part padding.
     # Slot 1: a 96-token chunk, then chunks starting mid-slab (rotated layout, partial carry at 96).
@@ -413,7 +417,13 @@ def test_two_bank_device(mesh_device, window_format, schedule):
     # Read each layer’s active KV before the next layer overwrites it.
     active_kv_rows = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
     set_rows = {(slot, k): [] for slot in range(NUM_SLOTS) for k in range(len(LOOP_LAYERS))}
+    image = ImageGrid(CHUNK - 96, 16, 24)
+    tables = None
+    if schedule == "images":
+        tables = ChunkRotaryTables(mesh_device, SP_AXIS, CHUNK, stage.rope)
     for slot, start, end in SCHEDULES[schedule]:
+        if tables is not None:
+            tables.stage(start, ImagePositions(grids=(image,) if slot == 0 else ()))
         sets = stage.pass1_chunk(slot, start, end)
         for k, s in enumerate(sets):
             set_rows[(slot, k)].append(stage.indices(s, start)[: end - start])
@@ -466,7 +476,11 @@ def test_two_bank_device(mesh_device, window_format, schedule):
             )
     config = window_config(window_format)
     for c in cases:
-        _check_vs_single_shot(config, **c)
+        rotary_freqs = None
+        if tables is not None and c["slot"] == 0:
+            full = Image(image.start, image.end, image.height, image.width)
+            rotary_freqs = frequencies(position_ids(MAX_POSITIONS, [full])[0])
+        _check_vs_single_shot(config, rotary_freqs=rotary_freqs, **c)
 
 
 def _check_last_chunk_determinism(stage, chunk, prefix):
@@ -517,7 +531,7 @@ def _window_failures(got, exp, window) -> list[str]:
     return failures
 
 
-def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, bank_a, indices):
+def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, bank_a, indices, rotary_freqs=None):
     """LoopPass2MLAReference single-shot over the slot's prompt (positions 0 .. end of its last chunk) on the device's
     bank A and top-k vs the chunked device output, per chunk (two_bank.output, which gates the fitted gain) and over the
     first W rows from each SP shard start (``_windows``: the carry readers and the halo readers), and vs the active buffer's
@@ -525,7 +539,7 @@ def _check_vs_single_shot(config, case, layer, slot, chunks, *, out, window_kv, 
     SCALE_FAULTS must fail the output bar."""
     window, total = config.loop_window_size, chunks[-1][1]
     mla_ref = SparseMLAReference(
-        config, glm_random_mla_weights(config, layer, GLM54_SYNTHETIC_SEED), seq_len=MAX_POSITIONS
+        config, glm_random_mla_weights(config, layer, GLM54_SYNTHETIC_SEED), seq_len=MAX_POSITIONS, rotary_freqs=rotary_freqs
     )
     ref = LoopPass2MLAReference(mla_ref, window=window, latent_dim=config.kv_lora_rank).forward(
         _prompt(slot, layer, 2, total), kvpe_a=bank_a, indices_a=indices, actual_start=0

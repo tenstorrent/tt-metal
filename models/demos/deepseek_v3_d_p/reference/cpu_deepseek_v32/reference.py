@@ -190,6 +190,7 @@ class SparseMLAReference:
         seq_len: int,
         simulate_fp8: bool = False,
         indexer_precision: IndexerPrecision = IndexerPrecision(),
+        rotary_freqs: torch.Tensor | None = None,
     ) -> None:
         """By default the indexer uses BF16 projections and keys. BFP keys require FP32
         projections and a Hadamard indexer. The MLA computation itself is unchanged."""
@@ -207,7 +208,13 @@ class SparseMLAReference:
         cpu_weights = {name_map[c]: t for c, t in weights.items() if c in name_map}
         self._mla.load_state_dict(cpu_weights, strict=True)
 
-        self._freqs = precompute_freqs_cis(self._args)
+        # Both MLA passes and the sparse indexer consume the same rows. A
+        # caller-supplied multimodal table is indexed by physical cache slot.
+        if rotary_freqs is not None:
+            shape = (self._seq_len, self._args.qk_rope_head_dim // 2)
+            if rotary_freqs.shape != shape or rotary_freqs.dtype != torch.complex64:
+                raise ValueError(f"rotary_freqs must be complex64 with shape {shape}")
+        self._freqs = precompute_freqs_cis(self._args) if rotary_freqs is None else rotary_freqs
         self._filled = 0  # highest end position written into the caches (across chunked calls)
         self._last_topk: torch.Tensor | None = None
         self._last_logits: torch.Tensor | None = None
