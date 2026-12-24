@@ -74,6 +74,12 @@ void kernel_main() {
     // LAB (flag 32 too): a batch that found room in the ring at once (the compute is catching up with the reads) goes
     // over NoC 1; one that waited for room (the ring was full) goes over NoC 0, off the h exchange's NoC
     constexpr bool adaptive = reads_noc1 && (flat_options::lab_flags & 32) != 0;
+    // Bits 10-13 (sub-blocks, 0: off) with bit 14: NoC 1 only for a call whose experts average fewer sub-blocks than
+    // that. Short experts wait on their weights, and two NoCs deliver them faster at a low clock. Long experts wait on
+    // h, which has NoC 1 to itself when these reads stay on NoC 0.
+    constexpr uint32_t long_expert = (flat_options::lab_flags >> 10) & 15;
+    constexpr bool by_average = (flat_options::lab_flags & (1u << 14)) != 0;
+    static_assert(long_expert == 0 || by_average);
     uint8_t read_noc = reads_noc1 ? 1 : noc_index;
     constexpr uint32_t kReadTrid = 8;
     auto block_source = [&](uint32_t block) {
@@ -132,6 +138,9 @@ void kernel_main() {
         }
     };
 
+    if constexpr (reads_noc1 && long_expert != 0) {
+        read_noc = schedule.total_sub_blocks < long_expert * schedule.entries ? 1 : noc_index;
+    }
     if constexpr (reads_noc1) {
         while (*get_cb_tiles_received_ptr(tt::CBIndex::c_6) == 0) {
             invalidate_l1_cache();

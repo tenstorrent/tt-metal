@@ -1504,9 +1504,9 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 90 * 60 ))  # the bh_sc4 timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (GLM-5.3-744B) MTP KV share 8x[4,4] [RING,RING] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 1 ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share || echo "run failed ($?): line 1507" >> "${PREFILL_PERF_MISSES}"
     echo "===== [2/2] (GLM-5.3-744B) MTP KV share 8x[4,4] [RING,RING] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 4 (packed) ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share_packed || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc4_rr --variant mtp_kv_share_packed || echo "run failed ($?): line 1509" >> "${PREFILL_PERF_MISSES}"
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc
@@ -1613,9 +1613,9 @@
     export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 100 * 60 ))  # the bh_sc1_high_power timeout below
     export PREFILL_PERF_MISSES=$(mktemp)  # perf-gate misses; later launches still run, checked at the end
     echo "===== [1/2] (GLM-5.3-744B) MTP KV share 2x[4,4] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 1 ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share || echo "run failed ($?): line 1616" >> "${PREFILL_PERF_MISSES}"
     echo "===== [2/2] (GLM-5.3-744B) MTP KV share 2x[4,4] KV accuracy 1M tail@2.5k + perf 1M@2.5k, batch 4 (packed) ====="
-    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share_packed || exit $?
+    bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm53 sc1_4x4 --variant mtp_kv_share_packed || echo "run failed ($?): line 1618" >> "${PREFILL_PERF_MISSES}"
     if [ -s "${PREFILL_PERF_MISSES}" ]; then echo "===== perf gates missed:"; cat "${PREFILL_PERF_MISSES}"; exit 1; fi
     echo "===== both runs passed ====="
   test_type: prefill_runner_kv_pcc

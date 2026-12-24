@@ -413,8 +413,12 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["rs_arg_base"] = 0;  // (LAB K-split: the reduce-scatter args, down_weight_reader's)
     options["lab_flags"] = [&] {
         const char* e = std::getenv("FLAT_LAB_FLAGS");
-        // (16: the down weight reads on NoC 1, the default with a K-split)
-        const uint32_t dflt = p.down_ksplit > 1 ? 16u : 0u;
+        // 16: the down weight reads on NoC 1, the default with a K-split. Without one, on 16-chip stages streaming to
+        // the combine: NoC 1 only for calls averaging under 4 sub-blocks an expert (down_weight_reader.cpp). Not on 32
+        // chips, where a skewed 5K chunk averages under 4 yet waits on h (GLM 5.3 8x4: +4% to +12%).
+        constexpr uint32_t kReadsNoc1 = 16u, kUnder4SubBlocks = (4u << 10) | (1u << 14);
+        const bool pick = fused_bfp4 && mesh_device.num_devices() == 16 && MT == 2;
+        const uint32_t dflt = p.down_ksplit > 1 ? kReadsNoc1 : pick ? kReadsNoc1 | kUnder4SubBlocks : 0u;
         return e != nullptr && *e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : dflt;
     }();
     options["lab_prof"] = [] {
