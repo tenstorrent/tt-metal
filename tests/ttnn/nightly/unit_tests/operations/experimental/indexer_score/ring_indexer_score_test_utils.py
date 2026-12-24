@@ -368,8 +368,10 @@ def _check_paired_keys_trace_replay(shape, expect_error):
         ttnn.synchronize_device(mesh, sub_device_ids=stall)
         ttnn.deallocate(warm)
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-        result = score()
-        ttnn.end_trace_capture(mesh, trace)
+        try:
+            result = score()
+        finally:
+            ttnn.end_trace_capture(mesh, trace)
         concat = ttnn.ConcatMeshToTensor(mesh, dim=2)
         for offset, stop in ((64, 64 + tokens), (0, 127), (0, 63)):
             ttnn.copy_host_to_device_tensor(scalar(offset), start)
@@ -391,6 +393,8 @@ def _check_paired_keys_trace_replay(shape, expect_error):
                 torch.testing.assert_close(actual_max, expected_max, atol=0, rtol=0)
             assert (blocks[..., committed // 32 :] == -123).all(), "an incomplete or stale block was published"
     finally:
-        if trace is not None:
-            ttnn.release_trace(mesh, trace)
-        close_mesh_ccl(mesh)
+        try:
+            if trace is not None:
+                ttnn.release_trace(mesh, trace)
+        finally:
+            close_mesh_ccl(mesh)
