@@ -151,7 +151,7 @@ inline void calculate_binary_max_min(
     }
 }
 
-/** @brief Dest max / min op type: the row body is recorded once and replayed; its ADDR_MOD_6 store advances Dest. */
+/** @brief Dest max / min op type: an unrolled row body whose ADDR_MOD_6 store advances Dest. */
 template <bool IS_MAX_OP, typename VALUE, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_SHAPE>, 2 /*ARITY*/> {
@@ -159,9 +159,6 @@ struct SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_S
         std::is_same_v<VALUE, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
     static constexpr bool is_int = std::is_same_v<VALUE, sfpi::vInt>;
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
-    // Replayed body: 2 SFPLOAD + SFPSWAP + 2 SFPSETCC + SFPMOV + SFPENCC + SFPSTORE. Recheck the disassembly after
-    // an edit.
-    static constexpr std::uint32_t replay_len = 8;
     static void init_op() { _init_binary_max_min_(); }
     static void calculate(
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
@@ -187,13 +184,12 @@ struct SfpuDestOp<BinaryMaxMinMath<IS_MAX_OP, VALUE>, LAYOUT, ITERATIONS, TILE_S
         const Input in1{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)};
         const Output out{static_cast<int>(dst_index_out * dst_tile_size_sfpi)};
 
-        TTI_REPLAY(0, replay_len, 0, 0, 0, 1);
         using Math = BinaryMaxMinMath<IS_MAX_OP, Value>;
-        calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), out, in0, in1);
-
+        const auto setup = math_setup<Math>();
+        // The ADDR_MOD_6 store advances Dest, so every row has the same offsets and the compiler replays one.
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            TTI_REPLAY(0, replay_len, 0, 0, 0, 0);
+            calculate_operands<Math, 1 /*ITERATIONS*/>(setup, out, in0, in1);
         }
     }
 };

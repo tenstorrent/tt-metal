@@ -124,56 +124,28 @@ struct math_for<op::Sigmoid, LAYOUT> {
     using type = SigmoidMath;
 };
 
-/** @brief Advances the Dest row counter by ROWS SFPU rows (1 to 4). */
-template <int ROWS>
-sfpi_inline void _advance_dest_rows_() {
-    static_assert(ROWS >= 1 && ROWS <= 4, "one or two dst_reg steps");
-    // sfpi's dst_reg += n takes at most 3 rows in one step.
-    if constexpr (ROWS == 4) {
-        sfpi::dst_reg += 2;
-        sfpi::dst_reg += 2;
-    } else {
-        sfpi::dst_reg += ROWS;
-    }
-}
-
 /**
- * @brief Sigmoid of ROWS Dest rows in place, issued stage by stage, then one Dest advance.
+ * @brief Sigmoid of ROWS Dest rows in place, issued stage by stage; the stores advance Dest (ADDR_MOD_6).
  *
  * Same per-row sequence as @ref SigmoidMath::apply. Rows are independent, so each stage runs for every row before
  * the next stage starts: a row's SFPNONLINEAR / SFPADD result is not read by the instruction that follows it.
  */
-template <int ROWS, sfpi::DataLayout LAYOUT>
-sfpi_inline void _sigmoid_rows_() {
+template <int ROWS, sfpi::DataLayout LAYOUT, typename... ROW>
+sfpi_inline void _sigmoid_rows_(ROW... v) {
     static_assert(ROWS >= 1 && ROWS <= 4, "one LREG per row plus its exp input");
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const Operand io{};
-    sfpi::vFloat v[ROWS];
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = io.load(r);
+    if constexpr (sizeof...(ROW) < ROWS) {
+        // Load the next row; the rows are function arguments, since an array of SFPU registers is not always
+        // kept out of memory.
+        const SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>> in{};
+        _sigmoid_rows_<ROWS, LAYOUT>(v..., in.load(sizeof...(ROW)));
+    } else {
+        const SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>> out{};
+        ((v = -v), ...);
+        ((v = sfpi::approx_exp(v)), ...);
+        ((v = v + 1.0f), ...);
+        ((v = sfpi::approx_recip(v)), ...);
+        (out.store(0, v), ...);  // each store steps Dest to the next row
     }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = -v[r];
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = sfpi::approx_exp(v[r]);
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = v[r] + 1.0f;
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = sfpi::approx_recip(v[r]);
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        io.store_noinc(r, v[r]);
-    }
-    _advance_dest_rows_<ROWS>();
 }
 
 /** @brief Dest sigmoid op type: @ref SigmoidMath four rows at a time (@ref _sigmoid_rows_), then the leftover rows. */

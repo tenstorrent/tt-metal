@@ -108,10 +108,10 @@ struct Rsqrt {};
 /** @brief Cube root of x. */
 struct Cbrt {};
 
-/** @brief fmod(x, divisor); init_fmod programs the divisor and its reciprocal. */
+/** @brief fmod(x, divisor). Init values: the divisor and its reciprocal, fp32 bits. */
 struct Fmod {};
 
-/** @brief x mod divisor, with the divisor's sign; init_remainder programs the divisor and its reciprocal. */
+/** @brief x mod divisor, with the divisor's sign. Init values: the divisor and its reciprocal, fp32 bits. */
 struct Remainder {};
 
 /** @brief in0 - trunc(in0 / in1) * in1: float on a float layout, Int32 on an I32 or SM32 layout. */
@@ -235,17 +235,14 @@ struct BinaryMax {};
 /** @brief min(in0, in1) on a float or SM32 layout. */
 struct BinaryMin {};
 
-/** @brief max(x, value) on a float, I32 or SM32 layout. Values: the scalar, fp32 bits or a two's-complement int32. */
+/** @brief max(x, value), also relu_min, on a float, I32 or SM32 layout. Values: fp32 bits or two's-complement int32. */
 struct UnaryMax {};
 
 /** @brief min(x, value), as op::UnaryMax. */
 struct UnaryMin {};
 
-/** @brief min(max(x, min), max). Values: min, max as fp32 bit patterns. */
+/** @brief min(max(x, min), max), also hardtanh; min above max gives max. Values: min, max as fp32 bit patterns. */
 struct Clamp {};
-
-/** @brief min(max(x, min), max). Values: min, max as fp32 bit patterns. */
-struct Hardtanh {};
 
 /** @brief value where x <= threshold, else x. Values: threshold, value as fp32 bit patterns. */
 struct Threshold {};
@@ -359,9 +356,6 @@ struct Relu {};
 
 /** @brief x where the sign bit is clear, else x * slope. Values: slope as an fp32 bit pattern. */
 struct LeakyRelu {};
-
-/** @brief max(x, threshold). Values: threshold as an fp32 bit pattern. */
-struct ReluMin {};
 
 /** @brief max(0, min(x, threshold)). Values: threshold as an fp32 bit pattern. */
 struct ReluMax {};
@@ -498,14 +492,20 @@ struct CastFp32ToFp16a {};
 
 // Quantization.
 
-/** @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS). */
+/**
+ * @brief round(in0 * in1) + zero point, saturated to int8; in0 fp32, in1 the fp32 scale. TO: I32, or SM32 (SrcS).
+ *        Init value: the zero point, fp32 bits.
+ */
 template <sfpi::DataLayout TO>
 struct Quant {};
 
-/** @brief round(in0 * in1 + zero point) + output zero point, saturated to int8; in0 Int32, in1 the fp32 scale. Dest. */
+/**
+ * @brief round(in0 * in1 + zero point) + output zero point, saturated to int8; in0 Int32, in1 the fp32 scale. Dest.
+ *        Init values: the zero point and the output zero point, fp32 bits.
+ */
 struct Requant {};
 
-/** @brief (in0 - zero point) * in1 as fp32, in0 Int32, in1 the fp32 scale. Dest. */
+/** @brief (in0 + value) * in1 as fp32; in0 Int32, in1 the fp32 scale. Dest. Init value: -zero point, fp32 bits. */
 struct Dequant {};
 
 }  // namespace ckernel::op
