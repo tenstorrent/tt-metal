@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Runs the DRISC service on chip 0, or the chip DRISC_SERVICE_TEST_CHIP names, through a bare UMD cluster, as a client
-// process would, with no metal device in this process (metal would take the seat locks itself). Copies are checked
-// through UMD's own DRAM reads and writes, never through the service, with a pattern unique to each (nonce, bank,
-// address).
+// process would, with no metal device in this process (metal would take the seat locks itself);
+// DriscServiceTensixDriven opens one with its DRAM cores off. Copies are checked through UMD's own DRAM reads and
+// writes, never through the service, with a pattern unique to each (nonce, bank, address).
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -30,19 +30,27 @@
 
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/cleanup.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/driver_atomics.hpp>
 
 #include "hostdev/remote_dfb_config_layout.h"
+#include "impl/context/metal_env_accessor.hpp"
 #include "impl/drisc_service/drisc_core.hpp"
 #include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "impl/drisc_service/service.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
+#include "llrt/tt_cluster.hpp"
 #include "llrt/tt_elffile.hpp"
 
 namespace tt::tt_metal {
@@ -60,9 +68,11 @@ using internal::drisc_service::DeviceControlPage;
 using internal::drisc_service::DeviceSeat;
 using internal::drisc_service::DriscCore;
 using internal::drisc_service::IssuePath;
+using internal::drisc_service::max_list_copies;
 using internal::drisc_service::max_mpfe_weight;
 using internal::drisc_service::MpfeWeights;
 using internal::drisc_service::num_nocs;
+using internal::drisc_service::pack_noc_xy;
 using internal::drisc_service::queue_capacity;
 using internal::drisc_service::Seat;
 using internal::drisc_service::seat_of;
@@ -2059,12 +2069,12 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     constexpr uint32_t short_entries = 8;
     constexpr uint32_t short_bytes = 4 * 1024;
     constexpr uint32_t short_total = short_entries * short_bytes;
-    // More entries than a byte counts.
-    constexpr uint32_t long_entries = 1024;
-    constexpr uint32_t long_bytes = abi::CHUNK_SIZE;
-    constexpr uint32_t long_total = long_entries * long_bytes;
+    // Copies one range over and over: about half a second, so a stop right after a start always lands inside it.
+    constexpr uint32_t long_entries = max_list_copies;
+    constexpr uint32_t long_bytes = 20 * abi::CHUNK_SIZE;
+    constexpr uint64_t long_total = uint64_t{long_entries} * long_bytes;
     constexpr uint64_t long_src = dram_test_offset + short_total;
-    constexpr uint64_t short_list_addr = long_src + long_total;
+    constexpr uint64_t short_list_addr = long_src + long_bytes;
     constexpr uint64_t long_list_addr = short_list_addr + short_entries * sizeof(DeviceCommand);
     constexpr std::chrono::milliseconds quiet{20};
 
@@ -2090,18 +2100,18 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     const DeviceSeat slot = seat.device_seat();
     EXPECT_ANY_THROW((void)seat.issue({client.dram(bank, 0), client.l1(tensix, dst_addr), short_bytes}));
 
-    // Entries of the long list share one destination.
+    // Entry i copies `stride` * i bytes further on.
     const uint64_t bank_base = device().bank_offset(bank);
-    const auto list = [&](uint64_t src, uint32_t entries, uint32_t bytes, bool one_destination) {
+    const auto list = [&](uint64_t src, uint32_t entries, uint32_t bytes, uint32_t stride) {
         std::vector<DeviceCommand> commands;
         commands.reserve(entries);
         for (uint32_t i = 0; i < entries; i++) {
             commands.push_back(bank_copy_command(
                 slot,
-                bank_base + src + uint64_t{i} * bytes,
+                bank_base + src + uint64_t{i} * stride,
                 tensix.x,
                 tensix.y,
-                dst_addr + (one_destination ? 0 : i * bytes),
+                dst_addr + uint64_t{i} * stride,
                 bytes));
         }
         return commands;
@@ -2110,8 +2120,8 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     std::vector<uint32_t> words(short_total / sizeof(uint32_t));
     fill_pattern(words.data(), short_total, nonce, bank, dram_test_offset);
     device().write_dram(bank, dram_test_offset, words.data(), short_total);
-    const std::vector<DeviceCommand> short_list = list(dram_test_offset, short_entries, short_bytes, false);
-    const std::vector<DeviceCommand> long_list = list(long_src, long_entries, long_bytes, true);
+    const std::vector<DeviceCommand> short_list = list(dram_test_offset, short_entries, short_bytes, short_bytes);
+    const std::vector<DeviceCommand> long_list = list(long_src, long_entries, long_bytes, 0);
     device().write_dram(bank, short_list_addr, short_list.data(), short_entries * sizeof(DeviceCommand));
     device().write_dram(bank, long_list_addr, long_list.data(), long_entries * sizeof(DeviceCommand));
     const DeviceCommand run_short = bank_list_command(slot, bank_base + short_list_addr, short_entries);
@@ -2140,36 +2150,53 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
         return wait_until(reply_timeout, [&] { return page(device_page_holds_acked_word) == holds; });
     };
     const auto landed = [&] { return page(device_page_retired_word); };
+    const auto niu_count = [&](uint32_t niu, uint32_t counter) {
+        uint32_t value = 0;
+        device().umd.read_from_device_reg(
+            &value, chip_id, seat_of(seat).translated, NOC_STATUS(counter) + niu * NOC_INSTANCE_OFFSET, sizeof(value));
+        return value;
+    };
+    const auto list_reads = [&] { return niu_count(noc, NIU_MST_RD_REQ_SENT); };
     const auto check_short = [&] {
         read_tensix(words.data(), dst_addr, short_total);
         EXPECT_EQ(pattern_mismatch(words.data(), short_total, nonce, bank, dram_test_offset), "");
     };
 
+    const uint32_t reads_at_attach = list_reads();
     post(run_short);
     std::this_thread::sleep_for(quiet);
     ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(list_reads(), reads_at_attach) << "read a list before a start";
     EXPECT_EQ(page(device_page_done_word), 0u);
     read_tensix(words.data(), dst_addr, short_total);
     EXPECT_TRUE(std::ranges::all_of(words, [](uint32_t w) { return w == 0; })) << "copied before a start";
     EXPECT_EQ(landed(), 0u);
 
+    const uint32_t noc0_writes = niu_count(0, NIU_MST_NONPOSTED_WR_REQ_SENT);
     start();
     EXPECT_EQ(seat.run_count(), 1);
     ASSERT_TRUE(done(posted)) << seat.describe_state();
     check_short();
     EXPECT_EQ(landed(), short_total);
+    static_assert(short_bytes <= NOC_MAX_BURST_SIZE, "one packet per entry");
+    EXPECT_EQ(niu_count(0, NIU_MST_NONPOSTED_WR_REQ_SENT) - noc0_writes, GetParam().has_value() ? short_entries : 0u);
 
-    // Stop part way: only whole copies landed.
-    post(run_long);
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    // Stop part way: the acked stop leaves nothing in flight, so what landed is exact and stays.
     ASSERT_TRUE(stop()) << seat.describe_state();
+    post(run_long);
+    ASSERT_TRUE(wait_until(reply_timeout, [&] {
+        start();
+        return stop() && landed() != short_total;
+    })) << seat.describe_state();
     const uint32_t stopped_at = landed();
-    EXPECT_GT(stopped_at, short_total);
-    EXPECT_LT(stopped_at, short_total + long_total) << "the stop came after the list ended";
-    EXPECT_EQ((stopped_at - short_total) % long_bytes, 0u);
+    const uint32_t reads_at_stop = list_reads();
     EXPECT_EQ(page(device_page_done_word), posted - 1);
+    EXPECT_TRUE(wait_until(reply_timeout, [&] {
+        return core.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr) == abi::PULL_TRIDS;
+    })) << "a list read outlived its hold";
     std::this_thread::sleep_for(quiet);
     EXPECT_EQ(landed(), stopped_at) << "copied after a stop";
+    EXPECT_EQ(list_reads(), reads_at_stop) << "read a list after a stop";
 
     core.write_l1_u32(slot.discard_addr, posted);
     ASSERT_TRUE(done(posted)) << seat.describe_state();
@@ -2186,7 +2213,103 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
 
     post(run_long);
     ASSERT_TRUE(done(posted)) << seat.describe_state();
-    EXPECT_EQ(landed(), stopped_at + short_total + long_total);
+    EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
+
+    // One entry too many for the bank.
+    const uint64_t last_list_addr = slot.bank_size - abi::NOC_ALIGNMENT;
+    EXPECT_NO_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand)));
+    EXPECT_ANY_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand) + 1));
+}
+
+// A data movement kernel drives a paced slot of each seat, with the chip open as a metal device beside the service.
+TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
+    // Leaves every DRISC to the service.
+    constexpr const char* dram_cores_var = "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES";
+    const char* const dram_cores = std::getenv(dram_cores_var);
+    const std::optional<std::string> saved = dram_cores ? std::optional<std::string>(dram_cores) : std::nullopt;
+    setenv(dram_cores_var, "0", /*overwrite=*/1);
+    const auto restore = ttsl::make_cleanup([&] {
+        if (saved.has_value()) {
+            setenv(dram_cores_var, saved->c_str(), /*overwrite=*/1);
+        } else {
+            unsetenv(dram_cores_var);
+        }
+    });
+
+    MetalEnv env;
+    const auto& cluster = MetalEnvAccessor(env).impl().get_cluster();
+    if (cluster.arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "The DRISC service is Blackhole-only";
+    }
+    const std::shared_ptr<distributed::MeshDevice> mesh = distributed::MeshDevice::open_unit_mesh(env, chip_id);
+    tt::umd::Cluster& umd = *cluster.get_driver();
+    const metal_SocDescriptor soc = internal::drisc_service::soc_descriptor(umd, chip_id);
+
+    constexpr uint32_t bank = 0;
+    constexpr uint32_t bytes = 128 * 1024;
+    constexpr CoreCoord logical{0, 0};
+    const CoreCoord tensix = mesh->worker_core_from_logical_core(logical);
+    const tt::umd::CoreCoord tensix_core{tensix.x, tensix.y, tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED};
+    const auto l1_base =
+        static_cast<uint32_t>(align(mesh->allocator()->get_base_allocator_addr(HalMemType::L1), device_page_bytes));
+    const auto page_addr = [&](uint32_t noc) { return l1_base + noc * device_page_bytes; };
+    const uint32_t command_addr = page_addr(num_nocs);
+    const uint32_t dst_addr = command_addr + device_page_bytes;
+    const std::vector<uint32_t> zeros((dst_addr + bytes - l1_base) / sizeof(uint32_t));
+    umd.write_to_device(zeros.data(), dst_addr + bytes - l1_base, chip_id, tensix_core, l1_base);
+
+    Client client(umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t noc) {
+        return DeviceControlPage{
+            .local_addr = page_addr(noc), .noc_xy_addr = pack_noc_xy(tensix.x, tensix.y), .paced = true};
+    });
+    const uint64_t src_addr = soc.get_address_offset(bank) + dram_test_offset;
+    const CoreCoord dram = soc.get_preferred_worker_core_for_dram_view(bank, 0);
+    const tt::umd::CoreCoord dram_core{dram.x, dram.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED};
+    std::vector<uint32_t> words(bytes / sizeof(uint32_t));
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        const uint64_t nonce = next_nonce();
+        fill_pattern(words.data(), bytes, nonce, bank, dram_test_offset);
+        umd.write_to_device(words.data(), bytes, chip_id, dram_core, src_addr);
+
+        const DeviceSeat seat = client.seat(bank, noc).device_seat();
+        const DeviceCommand command = bank_copy_command(seat, src_addr, tensix.x, tensix.y, dst_addr, bytes);
+        umd.write_to_device(command.data(), sizeof(command), chip_id, tensix_core, command_addr);
+
+        Program program = CreateProgram();
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/drisc_service_issuer.cpp",
+            logical,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = noc == 0 ? NOC::NOC_0 : NOC::NOC_1,
+                .compile_args = {
+                    seat.drisc_x,
+                    seat.drisc_y,
+                    seat.command_queue_addr,
+                    seat.doorbell_addr,
+                    seat.run_addr,
+                    seat.holds_addr,
+                    command_addr,
+                    static_cast<uint32_t>(sizeof(command)),
+                    page_addr(noc) + device_page_done_word * static_cast<uint32_t>(sizeof(uint32_t)),
+                    page_addr(noc) + device_page_holds_acked_word * static_cast<uint32_t>(sizeof(uint32_t))}});
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
+        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, /*blocking=*/true);
+
+        umd.read_from_device(words.data(), chip_id, tensix_core, dst_addr, bytes);
+        EXPECT_EQ(pattern_mismatch(words.data(), bytes, nonce, bank, dram_test_offset), "") << "NoC" << noc;
+        uint32_t landed = 0;
+        umd.read_from_device(
+            &landed,
+            chip_id,
+            tensix_core,
+            page_addr(noc) + device_page_retired_word * sizeof(uint32_t),
+            sizeof(landed));
+        EXPECT_EQ(landed, bytes) << "NoC" << noc;
+        EXPECT_EQ(client.seat(bank, noc).run_count(), 0) << "NoC" << noc;
+    }
 }
 
 }  // namespace
