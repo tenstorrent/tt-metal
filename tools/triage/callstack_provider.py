@@ -88,8 +88,6 @@ def read_pc(risc_debug: RiscDebug, rewind_pc_for_ebreak: bool, detect_ebreak: bo
     if detect_ebreak and not isinstance(risc_debug, RocketCoreDebug):
         try:
             halted_on_ebreak = risc_debug.is_halted() and risc_debug.is_ebreak_hit()
-        except TimeoutDeviceRegisterError:
-            raise
         except Exception:
             halted_on_ebreak = False  # e.g. a core without debug hardware, whose PC get_pc() still reads
         if halted_on_ebreak:
