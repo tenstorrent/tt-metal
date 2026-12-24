@@ -21,7 +21,10 @@ use crate::llk::helpers::isa_llk::*;
 
 pub mod abs;
 pub mod activations;
+pub mod add1;
+pub mod cast_fp32_to_fp16a;
 pub mod fill;
+pub mod identity;
 pub mod negative;
 pub mod relu;
 pub mod square;
