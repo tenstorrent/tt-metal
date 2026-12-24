@@ -1,0 +1,12 @@
+# run_pipeline_prefill.sh derives rank_bindings and mesh_graph_desc_path from the host list (1, 2, 4 or 8 ranks, else set PREFILL_MGD).
+global_env:
+  PREFILL_FABRIC_MODE: "2d_torus_xy"
+  PREFILL_MAX_SEQ_LEN: "81920"
+  PREFILL_H2D_SERVICE_ID: "ds_prefill"
+  PREFILL_GATE_FALLBACK_MODE: "DEVICE_FP32"
+
+  PREFILL_ENABLE_MIGRATION: "0"
+  PREFILL_MIGRATION_CMD_QUEUE: "/mig_ep1_cmd"
+  PREFILL_MIGRATION_TABLE_QUEUE: "/mig_ep1_table"
+  PREFILL_MIGRATION_RESP_QUEUE: "/mig_ep1_resp"
+  LOGURU_LEVEL: "INFO"
