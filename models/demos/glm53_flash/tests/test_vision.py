@@ -339,3 +339,18 @@ def test_vision_tower_6144_synthetic(mesh_device, ref_6144, tower_kw):
     ps = [pcc(a, b) for a, b in zip(got, r["features"])]
     logger.info(f"6144 tower on synthetic weights, PCC vs HF fp32 per image: {ps}")
     assert all(p >= PCC_BAR for p in ps), ps
+
+
+@pytest.mark.parametrize("limit", ["absent", None, 10.0], ids=["absent", "null", "flash_10"])
+def test_swiglu_limit_from_config_json(tmp_path, limit):
+    """GLM-5.4's ``vision_config`` has no ``swiglu_limit``: absent or null loads as None (no clamp); Flash's 10 stays."""
+    d = GLM53VisionConfig()
+    keys = ("depth", "hidden_size", "num_heads", "intermediate_size", "out_hidden_size", "projection_intermediate_size")
+    keys += ("patch_size", "temporal_patch_size", "in_channels", "spatial_merge_size", "rms_norm_eps")
+    vision = {k: getattr(d, k) for k in keys}
+    if limit != "absent":
+        vision["swiglu_limit"] = limit
+    tokens = {k: getattr(d, k) for k in ("image_token_id", "image_start_token_id", "image_end_token_id")}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"vision_config": vision, **tokens}))
+    assert GLM53VisionConfig.from_hf_config_json(path).swiglu_limit == (None if limit == "absent" else limit)
