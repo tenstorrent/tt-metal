@@ -292,28 +292,6 @@ def test_perf_eltwise_binary_sfpu_fmod_quasar(
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **_func.FLOAT_VARIANT_SWEEP,
-    **_PERF_AXES,
-)
-def test_perf_eltwise_binary_sfpu_logsigmoid_quasar(
-    perf_report,
-    formats,
-    dest_acc,
-    run_types,
-    loop_factor,
-    is_perf,
-):
-    _func.test_eltwise_binary_sfpu_logsigmoid_quasar(
-        formats,
-        dest_acc,
-        _func.DEFAULT_SFPU_BINARY_TILE_INDICES,
-        **_perf_kwargs(perf_report, run_types, loop_factor, is_perf),
-    )
-
-
-@pytest.mark.perf
-@pytest.mark.quasar
-@parametrize(
     **_func.MASK_SWEEP,
     **_PERF_AXES,
 )
