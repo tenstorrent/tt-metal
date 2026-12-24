@@ -300,11 +300,19 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
     return done_changed;
 }
 
-// Issues writes for reading transactions in ring order up to the first whose read has not landed, then publishes the
-// done_count of each client in done_changed (what a done_count guarantees: abi::ControlPage). A detaching client's NoC
+// Publishes the done_count of each client in done_changed (what a done_count guarantees: abi::ControlPage), then issues
+// writes for reading transactions in ring order up to the first whose read has not landed. A detaching client's NoC
 // writes are dropped: its host memory may already be unpinned.
 FORCE_INLINE void issue_writes(
     TransactionRing& txn_ring, const BounceArena& bounce_arena, DmaInFlight& dma, uint32_t done_changed) {
+    // Before the data writes: after them, a publish would wait for their packets to leave write_cmd_buf.
+    for (uint32_t s = 0; done_changed != 0; s++, done_changed >>= 1) {
+        const Client& client = clients[s];
+        if ((done_changed & 1) == 0 || client.state != SLOT_ATTACHED) {
+            continue;
+        }
+        publish_control_page(client);
+    }
     uint32_t hw_dma_reads = ~0u;
     bool krow_issued = false;
     while (txn_ring.has_reading()) {
@@ -429,13 +437,6 @@ FORCE_INLINE void issue_writes(
             break;
         }
         txn_ring.mark_write_issued();
-    }
-    for (uint32_t s = 0; done_changed != 0; s++, done_changed >>= 1) {
-        const Client& client = clients[s];
-        if ((done_changed & 1) == 0 || client.state != SLOT_ATTACHED) {
-            continue;
-        }
-        publish_control_page(client);
     }
 }
 
