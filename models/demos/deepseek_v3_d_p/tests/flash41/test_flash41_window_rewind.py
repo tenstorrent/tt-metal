@@ -6,15 +6,23 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import Window
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
-    [dict(trace_region_size=64 << 20, l1_small_size=24576, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    [
+        moe_block_device_params(
+            FlashConfig,
+            dict(trace_region_size=64 << 20, l1_small_size=24576, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY),
+            moe_impl="block",
+        )
+    ],
     indirect=True,
 )
 @pytest.mark.parametrize(("slots", "layer"), [(1, 0), (2, 0), (2, 2)])
