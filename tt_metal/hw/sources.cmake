@@ -265,6 +265,7 @@ set(HW_JIT_API_HEADERS
     inc/hostdev/rta_constants.h
     inc/hostdev/socket.h
     inc/hostdev/fabric_edm_packet_header.hpp
+    inc/hostdev/fabric_a2a_packet_header.hpp
     inc/hostdev/fabric_routing_path_interface.h
     inc/internal/hw_thread.h
     inc/internal/profiler/capture_hold_back.hpp
@@ -295,6 +296,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/llk_metadata.h
     inc/internal/mod_div_lib.h
     inc/internal/pch.h
+    inc/internal/pch_compute.h
     inc/internal/risc_attribs.h
     inc/internal/runtime_reload.h
     inc/internal/scoped_lock_cache_ops.h

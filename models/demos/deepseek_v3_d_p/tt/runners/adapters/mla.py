@@ -79,6 +79,12 @@ class MLAPrefillAdapter(PrefillModelAdapter):
         files the cache-populate run wrote:
           $PREFILL_TTNN_CACHE / {name}_{arch}_{N}dev / weight_cache_key(mesh_shape, sp_axis)
         Defaults to ``ttnn_cache_default``; None only if explicitly empty."""
+        path = self._weight_cache_directory(mesh_shape, sp_axis)
+        if path is not None:
+            path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _weight_cache_directory(self, mesh_shape: tuple, sp_axis: int) -> Optional[Path]:
         env_cache = os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default)
         if not env_cache:
             return None
@@ -91,9 +97,7 @@ class MLAPrefillAdapter(PrefillModelAdapter):
             # chips; the cache is keyed by the stage mesh, which every stage of the run shares.
             num_devices = int(mesh_shape[0]) * int(mesh_shape[1])
         model = self.weight_cache_model or self.name
-        path = Path(env_cache) / f"{model}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
-        path.mkdir(parents=True, exist_ok=True)
-        return path
+        return Path(env_cache) / f"{model}_{arch}_{num_devices}dev" / self.weight_cache_key(mesh_shape, sp_axis)
 
     def weight_cache_key(self, mesh_shape: tuple, sp_axis: int) -> Path:
         """The cache's path below the model directory: ``{rows}x{cols}[_sp1]`` (``mesh_cache_key``; ``mesh_shape``

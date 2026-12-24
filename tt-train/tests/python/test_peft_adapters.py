@@ -684,7 +684,9 @@ def test_a_b_whose_declared_rows_disagree_with_the_spec_is_refused(tmp_path, exp
     )
 
     q_rows, kv_rows = N_HEADS * MODEL_HEAD_DIM, N_KV_HEADS * MODEL_HEAD_DIM
-    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
+    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {
+        "fused": (2, (("k", kv_rows), ("q", q_rows), ("v", kv_rows)))
+    }
 
     with expect_error(ValueError, "disagree"):
         export_peft(lora, spec, tmp_path / "live", base_model_name_or_path="base")
