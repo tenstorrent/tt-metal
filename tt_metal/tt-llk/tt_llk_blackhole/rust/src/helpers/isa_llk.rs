@@ -696,3 +696,6 @@ pub const SFPCONFIG_DEST_MACRO_INST0: u32 = 0;
 
 /// SFPLUT: the result keeps the sign of the looked-up value (LReg 3), rather than the sign the segment's line gives.
 pub const SFPLUT_SGN_RETAIN: u32 = 4;
+
+/// SFPOR: `dest = LReg[imm] | src` rather than `dest | src`.
+pub const SFPOR_USE_VB: u32 = 1;

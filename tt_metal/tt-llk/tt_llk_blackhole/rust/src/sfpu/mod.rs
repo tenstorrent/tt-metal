@@ -35,6 +35,7 @@ pub mod hardshrink;
 pub mod hardtanh;
 pub mod heaviside;
 pub mod identity;
+pub mod inverse_trigonometry;
 pub mod isinf_isnan;
 pub mod log;
 pub mod log1p;
