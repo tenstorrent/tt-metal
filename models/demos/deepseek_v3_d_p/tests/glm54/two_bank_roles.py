@@ -6,7 +6,7 @@
 from models.common.ci_failure import PerfGateFailure, assert_perf_gate
 from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
-from tt_py_test_utils_common.measure.trace import measure_host
+from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 
 
 def measure_roles(case, roles, *, transformer_block=False):

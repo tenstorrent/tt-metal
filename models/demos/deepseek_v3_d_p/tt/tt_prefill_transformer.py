@@ -464,7 +464,7 @@ class TtPrefillTransformer(LightweightModule):
     def set_trace_controller(self, controller):
         """Attach (or clear with None) a SubDeviceTraceController on every layer's MoE, so a ttnn
         trace captured over forward() is split at the shared-expert/dispatch sub-device boundaries
-        (see ttnn/ttnn/_sub_device_trace.py). Pass None to restore plain eager load/clear.
+        (see utils/sub_device_trace.py). Pass None to restore plain eager load/clear.
 
         Both dense-MLA and sparse/DSA (indexer) models are traceable: the indexer ops
         (ring_indexer_score_dsa, topk_large_indices) read their per-chunk scalars on-device from the

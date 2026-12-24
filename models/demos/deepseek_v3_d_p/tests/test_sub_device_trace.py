@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-from ttnn import _sub_device_trace as sub_device_trace
+from models.demos.deepseek_v3_d_p.utils import sub_device_trace
 
 
 class _FakeMeshDevice:

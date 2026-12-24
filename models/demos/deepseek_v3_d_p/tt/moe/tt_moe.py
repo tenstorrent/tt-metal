@@ -609,7 +609,7 @@ class TtMoe(LightweightModule):
     def set_trace_controller(self, controller):
         """Attach (or clear with None) a SubDeviceTraceController. While set, the shared-expert/
         dispatch overlap routes its sub-device load/clear through the controller so a ttnn trace can
-        be split at those boundaries (see ttnn/ttnn/_sub_device_trace.py)."""
+        be split at those boundaries (see utils/sub_device_trace.py)."""
         self._trace_controller = controller
 
     def release_sub_device_manager(self):

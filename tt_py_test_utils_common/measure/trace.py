@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A traced step through SubDeviceTraceController, which also captures models that load sub-device managers
-mid-forward. capture(): attach the controller, run `compile_runs` untimed calls, then capture one call into `output`.
+"""Capture one TTNN step for replay. A caller can supply its own trace controller.
+capture(): attach the controller, run `compile_runs` untimed calls, then capture one call into `output`.
 Allocate anything a replay writes into before capture(): a buffer allocated while the trace is live can land on its
 scratch. Leaving the `with` ends an open capture, syncs, releases and frees `output`; a
 cleanup error never replaces the error in flight."""
@@ -10,7 +10,6 @@ cleanup error never replaces the error in flight."""
 import time
 
 from loguru import logger
-from ttnn._sub_device_trace import SubDeviceTraceController
 
 import ttnn
 from tt_py_test_utils_common.measure.timing import free, time_untraced
@@ -24,11 +23,39 @@ def drain(mesh_device) -> None:
         logger.debug(f"drain before cleanup failed: {e}")
 
 
+class _SingleTrace:
+    """One TTNN trace on the default command queue."""
+
+    def __init__(self, mesh_device):
+        self.mesh_device = mesh_device
+        self._trace_id = None
+        self._open = False
+
+    def begin_capture(self):
+        self._trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
+        self._open = True
+
+    def end_capture(self):
+        if self._open:
+            self._open = False  # Even a failed end registers the trace. Cleanup must not end it twice.
+            ttnn.end_trace_capture(self.mesh_device, self._trace_id, cq_id=0)
+
+    def replay(self, sync=True):
+        ttnn.execute_trace(self.mesh_device, self._trace_id, cq_id=0, blocking=False)
+        if sync:
+            ttnn.synchronize_device(self.mesh_device)
+
+    def release(self):
+        if self._trace_id is not None:
+            ttnn.release_trace(self.mesh_device, self._trace_id)
+            self._trace_id = None
+
+
 class TracedStep:
-    def __init__(self, mesh_device, step, *, attach=None, detach=None, compile_runs=1):
+    def __init__(self, mesh_device, step, *, attach=None, detach=None, compile_runs=1, controller_factory=_SingleTrace):
         self.mesh_device, self.step, self.compile_runs = mesh_device, step, compile_runs
         self._attach, self._detach = attach, detach
-        self.controller = SubDeviceTraceController(mesh_device)
+        self.controller = controller_factory(mesh_device)
         self.output, self._capturing = None, False
 
     def __enter__(self):
@@ -83,26 +110,7 @@ def time_traced(traced):
     return [(time.perf_counter() - t0) * 1e3]
 
 
-def segmented_traced_us(mesh_device, fn, n=20):
-    """Mean host time in microseconds over back-to-back segmented replays of fn(controller)."""
-
-    def capture_step():
-        # Dispatch may return a borrowed buffer. Keep it out of TracedStep's output cleanup.
-        fn(controller)
-
-    with TracedStep(mesh_device, capture_step, compile_runs=0) as traced:
-        controller = traced.controller
-        fn(None)  # Compile eagerly before attaching a controller to the captured call.
-        traced.capture()
-        controller.replay()
-        t0 = time.perf_counter()
-        for _ in range(n):
-            controller.replay(sync=False)
-        ttnn.synchronize_device(mesh_device)
-        return (time.perf_counter() - t0) / n * 1e6
-
-
-def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=None):
+def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=None, controller_factory=_SingleTrace):
     """Untraced and traced host ms of `step` (time_untraced, then one replay) and the minimum per-device PCC of the
     traced output against the last timed eager output. An optional per-chip assertion runs before PCC."""
     from tt_py_test_utils_common.utility_functions import comp_pcc
@@ -115,7 +123,7 @@ def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=No
         eager = per_device(out)
     finally:
         ttnn.deallocate(out)
-    with TracedStep(mesh_device, step, attach=attach, detach=detach) as traced:
+    with TracedStep(mesh_device, step, attach=attach, detach=detach, controller_factory=controller_factory) as traced:
         traced.capture()
         traced_ms = time_traced(traced)
         replayed = per_device(traced.output)

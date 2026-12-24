@@ -14,7 +14,6 @@ from typing import Optional, Tuple, Union
 import torch
 from loguru import logger
 from transformers.configuration_utils import PretrainedConfig
-from ttnn._sub_device_trace import SubDeviceTraceController
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
@@ -56,6 +55,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     allocate_dflash_mla_kv_cache,
     allocate_dflash_mla_sliding_window_kv_cache,
 )
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import per_rank_cache_dumps
 
 

@@ -15,7 +15,6 @@ from typing import Optional
 import torch
 from loguru import logger
 from ttnn._host_rdma_services import HostRdmaServices
-from ttnn._sub_device_trace import CapturedCall
 from ttnn.stream_hang_detection import StreamHangDetector
 
 import ttnn
@@ -82,6 +81,7 @@ from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_si
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
 
 
 def _apply_manifest_env():
