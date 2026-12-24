@@ -31,14 +31,6 @@ inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
            (!is_fp32_dest_acc_en && !acc_to_dest && !int8 && (bcast_type == BroadcastType::SCALAR || (bcast_type == BroadcastType::COL && exact_col_bcast)));
 }
 
-// WH MOVB2D takes its exponent width from SrcA, so SrcA must hold the broadcast operand's format, not TF32.
-inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
-{
-    return dst_format == to_underlying(DataFormat::UInt16) || math::src_zero_flag_srca_fmt == math::src_zero_flag_fmt_untracked ||
-           (masked_data_format(math::src_zero_flag_srca_fmt) != to_underlying(DataFormat::Tf32) &&
-            IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format));
-}
-
 // A ROW broadcast into an FP32 Dst moves with MOVB2D, which takes the Dst datum width from the SrcA format: only TF32
 // addresses 32-bit datums. The copy therefore reads SrcA as TF32 (ALU_FORMAT_SPEC_REG_SrcA_override) for a float with
 // an 8-bit exponent. UInt16 has its own override in the copy.
@@ -52,6 +44,14 @@ inline bool eltwise_unary_b2d_row_needs_tf32_srca(const std::uint32_t dst_format
     const std::uint32_t fmt = masked_data_format(dst_format);
     return fmt == to_underlying(DataFormat::Float16_b) || fmt == to_underlying(DataFormat::Tf32) || fmt == to_underlying(DataFormat::Float32) ||
            fmt == to_underlying(DataFormat::Bfp8_b) || fmt == to_underlying(DataFormat::Bfp4_b) || fmt == to_underlying(DataFormat::Bfp2_b);
+}
+
+// WH MOVB2D takes its exponent width from SrcA, so SrcA must hold the broadcast operand's format, not TF32.
+inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
+{
+    return dst_format == to_underlying(DataFormat::UInt16) || math::src_zero_flag_srca_fmt == math::src_zero_flag_fmt_untracked ||
+           (masked_data_format(math::src_zero_flag_srca_fmt) != to_underlying(DataFormat::Tf32) &&
+            IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format));
 }
 
 /**
