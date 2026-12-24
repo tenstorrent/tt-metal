@@ -28,6 +28,7 @@ import time
 import torch
 
 import ttnn
+from models.experimental.glm53.tests.conftest import FABRIC
 from models.experimental.glm53.tt.decode.model import rank_socket
 
 D = 6144  # one hidden row, as the decode stages pass
@@ -36,7 +37,7 @@ ROUNDS = int(os.environ.get("GLM53_LINK_ROUNDS", 100))
 
 def main() -> int:
     shape = tuple(int(v) for v in os.environ.get("GLM53_MESH_SHAPE", "8x4").lower().split("x"))
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    ttnn.set_fabric_config(FABRIC)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
     rank, world = int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())
     tag = f"[link rank {rank}]"

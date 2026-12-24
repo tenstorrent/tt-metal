@@ -20,6 +20,10 @@ MESH_SHAPE = tuple(int(v) for v in os.environ.get("GLM53_MESH_SHAPE", "8x4").low
 # flash_mqa_decode's (33 KB) do not fit the default 69 KB together, so the second loaded only once the first was done
 # (~9 us per attention). 0: the default.
 WORKER_L1 = int(os.environ.get("GLM53_WORKER_L1", 1345000))
+# GLM53_FABRIC=ring closes the 8-long mesh axis (the TP8 columns) into a ring: at most 4 hops instead of 7.
+FABRIC = {"line": ttnn.FabricConfig.FABRIC_2D, "ring": ttnn.FabricConfig.FABRIC_2D_TORUS_Y}[
+    os.environ.get("GLM53_FABRIC", "line")
+]
 TRACE_REGION = int(os.environ.get("GLM_PP_TRACE_REGION", 128 << 20))  # bytes per chip, for the traced decode
 
 
@@ -32,7 +36,7 @@ def open_galaxy():
 def galaxy():
     if ttnn.get_num_devices() < MESH_SHAPE[0] * MESH_SHAPE[1]:
         pytest.skip(f"needs a {MESH_SHAPE[0]} x {MESH_SHAPE[1]} Galaxy")
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    ttnn.set_fabric_config(FABRIC)
     mesh = open_galaxy()
     yield mesh
     ttnn.close_mesh_device(mesh)
