@@ -138,6 +138,7 @@ DB_SCHEMA = [
     Column("output_tile_cnt", "int64", True, "configuration"),
     Column("overlapped_workload", "bool", True, "configuration"),
     Column("pool_type", "string", True, "configuration"),
+    Column("quant_scale_bits", "int64", True, "configuration"),
     Column("quasar_variant", "string", True, "configuration"),
     Column("r_dimm", "int64", True, "configuration"),
     Column("reduce_block_ct_dim", "int64", True, "configuration"),

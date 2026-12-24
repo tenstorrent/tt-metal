@@ -127,6 +127,12 @@ enum class BinaryOp : std::uint8_t
     REQUANT_INT8_IN_UINT8_OUT,
     REQUANT_INT8_IN_INT8_OUT,
     DEQUANT_INT8,
+    // Per-tensor scale parked by the init instead of read from operand B, which drops one
+    // SFPLOAD per row. Int32 output; the scale is the only thing that differs from QUANT /
+    // REQUANT / DEQUANT above.
+    QUANT_SCALAR,
+    REQUANT_SCALAR,
+    DEQUANT_SCALAR,
 };
 
 enum class DataLayout

@@ -1901,22 +1901,30 @@ constexpr bool quasar_binary_op_is_max_min(ckernel::BinaryOp op)
 
 constexpr bool quasar_binary_op_is_quant(ckernel::BinaryOp op)
 {
-    return op == ckernel::BinaryOp::QUANT || op == ckernel::BinaryOp::REQUANT || op == ckernel::BinaryOp::DEQUANT;
+    return op == ckernel::BinaryOp::QUANT || op == ckernel::BinaryOp::REQUANT || op == ckernel::BinaryOp::DEQUANT || op == ckernel::BinaryOp::QUANT_SCALAR ||
+           op == ckernel::BinaryOp::REQUANT_SCALAR || op == ckernel::BinaryOp::DEQUANT_SCALAR;
+}
+
+// The *_SCALAR ids run the same kernels with a per-tensor scale parked by the init, so the
+// calculate step loads no operand B.
+constexpr bool quasar_binary_op_is_scalar_scale(ckernel::BinaryOp op)
+{
+    return op == ckernel::BinaryOp::QUANT_SCALAR || op == ckernel::BinaryOp::REQUANT_SCALAR || op == ckernel::BinaryOp::DEQUANT_SCALAR;
 }
 
 // Map the shared BinaryOp enum onto the quant kernel's op-templated QuantVariant.
 template <ckernel::BinaryOp OP>
 constexpr ckernel::sfpu::QuantVariant quant_variant_of()
 {
-    if constexpr (OP == ckernel::BinaryOp::QUANT)
+    if constexpr (OP == ckernel::BinaryOp::QUANT || OP == ckernel::BinaryOp::QUANT_SCALAR)
     {
         return ckernel::sfpu::QuantVariant::Quant;
     }
-    else if constexpr (OP == ckernel::BinaryOp::REQUANT)
+    else if constexpr (OP == ckernel::BinaryOp::REQUANT || OP == ckernel::BinaryOp::REQUANT_SCALAR)
     {
         return ckernel::sfpu::QuantVariant::Requant;
     }
-    else if constexpr (OP == ckernel::BinaryOp::DEQUANT)
+    else if constexpr (OP == ckernel::BinaryOp::DEQUANT || OP == ckernel::BinaryOp::DEQUANT_SCALAR)
     {
         return ckernel::sfpu::QuantVariant::Dequant;
     }
@@ -1940,6 +1948,8 @@ constexpr ckernel::sfpu::QuantVariant quant_variant_of()
  * @param zero_point fp32 bit-pattern of the zero-point loaded once by the quant
  *        family init (DEQUANT expects the bits of -zero_point); ignored by the
  *        other ops, which have no runtime init argument.
+ * @param scale fp32 bit-pattern of the per-tensor scale, parked by the *_SCALAR quant
+ *        inits; ignored by every other op, which reads the scale from operand B.
  * @note Pair with @ref call_binary_sfpu_operation_quasar for the calculate step.
  */
 template <
@@ -1948,7 +1958,7 @@ template <
     bool SIGN_MAGNITUDE_FORMAT        = false,
     bool APPROXIMATION_MODE           = false,
     ckernel::BroadcastType BCAST_TYPE = ckernel::BroadcastType::NONE>
-void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point = 0)
+void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point = 0, [[maybe_unused]] std::uint32_t scale = 0)
 {
     if constexpr (BCAST_TYPE != BroadcastType::NONE)
     {
@@ -1976,18 +1986,41 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     else if constexpr (quasar_binary_op_is_quant(OP))
     {
         // quant/requant/dequant_tile_init; DEQUANT's caller passes bits of -zero_point.
-        constexpr auto variant = quant_variant_of<OP>();
+        constexpr auto variant      = quant_variant_of<OP>();
+        constexpr bool scalar_scale = quasar_binary_op_is_scalar_scale(OP);
         if constexpr (variant == ckernel::sfpu::QuantVariant::Quant)
         {
-            quant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT>(zero_point);
+            if constexpr (scalar_scale)
+            {
+                quant_scalar_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32>(zero_point, scale);
+            }
+            else
+            {
+                quant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32>(zero_point);
+            }
         }
         else if constexpr (variant == ckernel::sfpu::QuantVariant::Requant)
         {
-            requant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT>(zero_point);
+            if constexpr (scalar_scale)
+            {
+                requant_scalar_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, false /*INT8_INPUT*/>(
+                    zero_point, scale, 0u /*out_zero_point*/);
+            }
+            else
+            {
+                requant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, false /*INT8_INPUT*/>(zero_point, 0u /*out_zero_point*/);
+            }
         }
         else
         {
-            dequant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT>(zero_point);
+            if constexpr (scalar_scale)
+            {
+                dequant_scalar_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, false /*INT8_INPUT*/>(zero_point, scale);
+            }
+            else
+            {
+                dequant_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, false /*INT8_INPUT*/>(zero_point);
+            }
         }
     }
     // The 8-bit quantization.h entry points, through the *_tile_init wrappers' init macro. The function
@@ -2561,8 +2594,10 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
     }
     else if constexpr (quasar_binary_op_is_quant(OP))
     {
-        // quant/requant/dequant_tile's functors.
-        constexpr auto variant = quant_variant_of<OP>();
+        // quant/requant/dequant_tile's functors. Under a *_SCALAR id the init parked the scale,
+        // so src1_tile goes unread.
+        constexpr auto variant      = quant_variant_of<OP>();
+        constexpr bool scalar_scale = quasar_binary_op_is_scalar_scale(OP);
         if constexpr (variant == ckernel::sfpu::QuantVariant::Quant)
         {
             SFPU_BINARY_CALL_TINY_TILE(
@@ -2570,7 +2605,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
                 calculate_quant_int32,
-                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT),
+                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, scalar_scale),
                 src0_tile,
                 src1_tile,
                 dst_tile,
@@ -2583,7 +2618,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
                 calculate_requant_int32,
-                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, false /* INT8_INPUT */),
+                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, false /* INT8_INPUT */, scalar_scale),
                 src0_tile,
                 src1_tile,
                 dst_tile,
@@ -2596,7 +2631,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
                 calculate_dequant_int32,
-                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, false /* INT8_INPUT */),
+                (APPROXIMATION_MODE, ITERATIONS, SIGN_MAGNITUDE_FORMAT, false /* INT8_INPUT */, scalar_scale),
                 src0_tile,
                 src1_tile,
                 dst_tile,

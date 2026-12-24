@@ -346,6 +346,10 @@ class MathOperation(Enum):
         "REQUANT_INT8_IN_INT8_OUT", MathOpType.SFPU_BINARY
     )
     SfpuDequantInt8 = OpSpec("DEQUANT_INT8", MathOpType.SFPU_BINARY)
+    # Per-tensor scale parked by the init, so the kernel loads no operand B.
+    SfpuQuantScalar = OpSpec("QUANT_SCALAR", MathOpType.SFPU_BINARY)
+    SfpuRequantScalar = OpSpec("REQUANT_SCALAR", MathOpType.SFPU_BINARY)
+    SfpuDequantScalar = OpSpec("DEQUANT_SCALAR", MathOpType.SFPU_BINARY)
     SfpuFloatToInt32Positive = OpSpec("FLOAT_TO_INT32_POSITIVE", MathOpType.SFPU_BINARY)
     # Integer / format-typed binary SFPU ops. cpp_enum_value matches the BinaryOp
     # enumerator (and, lowercased, the SfpuType) so both the dispatch and the coverage

@@ -205,6 +205,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t SRC1_TILE_IDX   = params.SRC1_TILE_IDX;
     const std::uint32_t DST_TILE_IDX    = params.DST_TILE_IDX;
     const std::uint32_t ZERO_POINT      = params.ZERO_POINT;
+    const std::uint32_t SCALE           = params.SCALE;
 #endif
     const std::uint32_t tiles_per_block = binary_sfpu_tiles_per_block(SRC0_TILE_IDX, SRC1_TILE_IDX, DST_TILE_IDX);
     const std::uint32_t num_passes      = LOOP_FACTOR * (TILE_CNT / tiles_per_block);
@@ -242,7 +243,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
         // the INIT zone before the measured TILE_LOOP.
         _llk_math_eltwise_sfpu_init_();
-        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(ZERO_POINT);
+        test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(
+            ZERO_POINT, SCALE);
 #ifdef ELTWISE_BCAST_HIFI_INIT
         // A HiFi3 Float32 Elwmul broadcast init after the SFPU init, as a flow with one init per op has it. Unpack-to-Dest stages the operands, so no FPU
         // datacopy MOP shares bank 0 with it. The multiply is not issued, so the SFPU calculate must replay the body its own init recorded, which the broadcast
