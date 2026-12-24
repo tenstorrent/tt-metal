@@ -399,3 +399,31 @@ def test_missing_expert_file_is_an_error(ops, files, tmp_path, expect_error):
         with expect_error(AssertionError, "no layer_"):
             cache.load()
     assert sorted(p.name for p in tmp_path.iterdir()) == before and not files
+
+
+def test_reject_oversized_pack_before_device_setup(expect_error):
+    ffn = object.__new__(mbf.TtMoEBlockFfn)
+    with expect_error(ValueError, "1..8 chunks"):
+        ffn._block(9 * 2560, forward_chunks=9)
+
+
+@pytest.mark.parametrize("rows, aligned", [(640, True), (480, False)])
+@pytest.mark.parametrize("record", [PrefillChunk, lambda *args: args], ids=["chunk", "tuple"])
+def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch, expect_error):
+    ffn = _ffn(False)
+    block = object.__new__(mbf.MoEBlock)
+    block.resources = SimpleNamespace(config=SimpleNamespace(forward_chunks=4))
+    block.chunk_aligned, block.chunks_per_split, block.split_rows = aligned, 4, 4 * rows
+    monkeypatch.setattr(ffn, "_block", lambda *args: block)
+    monkeypatch.setattr(ffn, "_weights", lambda block: None)
+    monkeypatch.setattr(mbf, "pad_activation", lambda x, rows, consume: x)
+    x = SimpleNamespace(shape=(1, 1, rows, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    chunks = [record(i, 0, rows * 8) for i in range(3)] + [record(0, 0, 0)]
+    with expect_error(ValueError, "active prefix must cover every live chunk"):
+        ffn(x, chunks=chunks, active_chunks=1, residual_chunks=1)
+
+
+def test_reject_conflicting_packed_metadata(expect_error):
+    ffn = _ffn(False)
+    with expect_error(ValueError, "either chunks or forward_metadata"):
+        ffn(None, chunks=[(0, 0, 2560)], forward_metadata=object())

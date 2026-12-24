@@ -38,6 +38,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import gate_bias_cache_name, gate_bias_centered
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
+from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 
 # What each TT module reads out of a layer's state dict. Kept here rather than inline so the map
