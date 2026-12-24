@@ -87,7 +87,7 @@ inline void calculate_silu_bf16_dest() {
         sfpi::vFloat xln = na * log2e + biasr;
         sfpi::vFloat rr = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
         xln = sfpi::max(xln, 0.0f);
-        sfpi::dst_reg[-1] = rr;
+        sfpi::dst_reg[sfpi::SFP_DESTREG_COUNT - 1] = rr;
         xl = xln;
     }
 }
