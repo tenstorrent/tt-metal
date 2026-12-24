@@ -204,9 +204,7 @@ void run_scenario(
         return benchmark_utils::time_device_avg_us(device, num_warmup, num_measure, [&]() { (void)run(cfg); });
     };
 
-    const metal::SDPAForwardProgramConfig uncut = kDefaultRows.back().second;
-    const double uncut_us = time_cfg(uncut);
-    const xt::xarray<float> uncut_out = core::to_xtensor(run(uncut));
+    const xt::xarray<float> uncut_out = core::to_xtensor(run(kDefaultRows.back().second));
 
     auto measure = [&](const std::string& label, const metal::SDPAForwardProgramConfig& cfg) {
         Row row{.label = label};
@@ -217,7 +215,6 @@ void run_scenario(
             static_cast<double>(benchmark_utils::capture_dram_peak(sc.name + "_" + label, [&]() { (void)run(cfg); })) /
             (1024.0 * 1024.0);
         row.device_us = time_cfg(cfg);
-        row.speedup = benchmark_utils::speedup_x(uncut_us, row.device_us);
         const xt::xarray<float> out = core::to_xtensor(run(cfg));
         row.max_abs_diff = static_cast<float>(xt::amax(xt::abs(out - uncut_out))());
         return row;
@@ -230,6 +227,8 @@ void run_scenario(
     for (const auto& [label, cfg] : kDefaultRows) {
         rows.push_back(measure(label, cfg));
     }
+    // Against the uncut row as measured in this loop, after its own warmup.
+    const double uncut_us = rows.back().device_us;
     for (const auto& cfg : extra_configs) {
         const std::string label = fmt::format(
             "q{} k{} h{} p{} c{}{}",
@@ -246,6 +245,9 @@ void run_scenario(
         }
     }
 
+    for (Row& row : rows) {
+        row.speedup = row.skipped.empty() ? benchmark_utils::speedup_x(uncut_us, row.device_us) : 0.0;
+    }
     fmt::print(
         "\n== {}: B={} Hq={} Hkv={} S={} D={} Dv={} mask={} ==\n",
         sc.name,
