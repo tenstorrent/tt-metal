@@ -24,7 +24,8 @@ inline void llk_math_eltwise_mul_reduce_scalar_init(
         EltwiseBinaryType::ELWMUL,
         BroadcastType::NONE,
         math_fidelity,
-        EltwiseBinaryReuseDestType::NONE>(tensor_shape, acc_to_dest);
+        EltwiseBinaryReuseDestType::NONE,
+        DST_ACCUM_MODE>(tensor_shape, acc_to_dest);
 }
 
 template <bool is_fp32_dest_acc_en, MathFidelity math_fidelity>

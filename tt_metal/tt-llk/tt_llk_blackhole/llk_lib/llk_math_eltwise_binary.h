@@ -189,15 +189,86 @@ inline void program_eltwise_binary_mop(
  * @param acc_to_dest: Accumulate result to destination register instead of overwriting
  * @param tensor_shape: Tensor shape describing tile dimensions
  */
-template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi>
+template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi, bool is_fp32_dest_acc_en = false>
 inline void eltwise_binary_configure_mop_standard(const std::uint32_t acc_to_dest, const ckernel::TensorShape tensor_shape)
 {
     static_assert(
         math_fidelity == MathFidelity::LoFi || eltwise_binary_type == EltwiseBinaryType::ELWMUL,
         "Math fidelity larger than LoFi only works with Eltwise multiply");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("eltwise_binary_configure_mop_standard", tensor_shape);
+    const std::uint32_t face_r_dim      = tensor_shape.face_r_dim;
     const std::uint32_t num_faces       = tensor_shape.total_num_faces();
     const std::uint32_t num_faces_c_dim = tensor_shape.num_faces_c_dim;
+
+    if constexpr (bcast_type == BroadcastType::NONE && !is_fp32_dest_acc_en)
+    {
+        constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
+        constexpr auto CLR_SRC = CLR_SRC_RELEASE<bcast_type>;
+        constexpr std::uint32_t end_op =
+            rwc::MathCounter {.src_a = rwc::AdvanceAndReset(0), .src_b = rwc::AdvanceAndReset(0), .flip = CLR_SRC_FLIP<bcast_type>}.operation();
+
+        if (face_r_dim == FACE_R_DIM)
+        {
+            const std::uint8_t full_innerloop = num_faces * (face_r_dim >> MAX_FPU_ROWS_LOG2);
+            if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
+            {
+                const std::uint32_t elw =
+                    eltwise_binary_func<eltwise_binary_type, bcast_type>(hal::fpu::SourceRelease::None, acc_to_dest, hal::AddressModifier::AddrMod0);
+                hal::mop::program(hal::mop::loop(1, hal::nop::thread_operation(), hal::mop::loop(full_innerloop, elw, hal::nop::thread_operation()), end_op));
+            }
+            else
+            {
+                const std::uint32_t elw =
+                    eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod0);
+                if constexpr (high_fidelity)
+                {
+                    hal::mop::program(hal::mop::loop(to_underlying(math_fidelity), hal::mop::loop(full_innerloop, elw))
+                                          .patch(
+                                              hal::mop::last_outer,
+                                              eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(CLR_SRC, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod3))
+                                          .patch(
+                                              hal::mop::last_inner,
+                                              eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(
+                                                  hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod2)));
+                }
+                else
+                {
+                    hal::mop::program(hal::mop::loop(1, hal::mop::loop(full_innerloop, elw, hal::nop::thread_operation()), end_op));
+                }
+            }
+            return;
+        }
+        else if (face_r_dim <= MAX_FPU_ROWS)
+        {
+            if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
+            {
+                const std::uint32_t elw =
+                    eltwise_binary_func<eltwise_binary_type, bcast_type>(hal::fpu::SourceRelease::None, acc_to_dest, hal::AddressModifier::AddrMod0);
+                hal::mop::program(hal::mop::loop(num_faces, hal::nop::thread_operation(), hal::mop::loop(1, elw, detail::PARTIAL_FACE_INCRWC), hal::nop::thread_operation()));
+            }
+            else
+            {
+                const std::uint32_t elw =
+                    eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod0);
+                if constexpr (high_fidelity)
+                {
+                    hal::mop::program(hal::mop::loop(to_underlying(math_fidelity), hal::mop::loop(1, elw))
+                                          .patch(
+                                              hal::mop::last_outer,
+                                              eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod3))
+                                          .patch(
+                                              hal::mop::last_inner,
+                                              eltwise_binary_func<EltwiseBinaryType::ELWMUL, bcast_type>(
+                                                  hal::fpu::SourceRelease::None, 0 /*acc_to_dest*/, hal::AddressModifier::AddrMod2)));
+                }
+                else
+                {
+                    hal::mop::program(hal::mop::loop(num_faces, hal::mop::loop(1, elw, detail::PARTIAL_FACE_INCRWC), hal::nop::thread_operation()));
+                }
+            }
+            return;
+        }
+    }
 
     // Outer loop depends on broadcast type:
     // - COL broadcast: MOP processes num_faces_c_dim faces (one row of faces); runtime calls MOP num_faces_r_dim times
@@ -217,13 +288,13 @@ inline void eltwise_binary_configure_mop_standard(const std::uint32_t acc_to_des
  * @param acc_to_dest: Accumulate result to destination register instead of overwriting
  * @note @ref _llk_math_eltwise_binary_standard_ runs the configured op with matching template args.
  */
-template <EltwiseBinaryType eltwise_binary_type, BroadcastType src_b_bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi>
+template <EltwiseBinaryType eltwise_binary_type, BroadcastType src_b_bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi, bool is_fp32_dest_acc_en = false>
 inline void _llk_math_eltwise_binary_standard_init_(const ckernel::TensorShape tensor_shape, const std::uint32_t acc_to_dest)
 {
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_binary_standard_init_", tensor_shape);
 
     eltwise_binary_configure_addrmod<eltwise_binary_type, src_b_bcast_type, math_fidelity>();
-    eltwise_binary_configure_mop_standard<eltwise_binary_type, src_b_bcast_type, math_fidelity>(acc_to_dest, tensor_shape);
+    eltwise_binary_configure_mop_standard<eltwise_binary_type, src_b_bcast_type, math_fidelity, is_fp32_dest_acc_en>(acc_to_dest, tensor_shape);
 
     enable_src_dvalid_clear();
 
@@ -266,7 +337,20 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
 
     if constexpr ((eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB))
     {
-        if constexpr (src_b_bcast_type == BroadcastType::COL)
+        if constexpr (src_b_bcast_type == BroadcastType::NONE && !is_fp32_dest_acc_en)
+        {
+            const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+            if (face_r_dim == FACE_R_DIM)
+            {
+                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+            }
+            else
+            {
+                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+                rwc::set<rwc::MathCounter {.flip = rwc::Src::A | rwc::Src::B}>();
+            }
+        }
+        else if constexpr (src_b_bcast_type == BroadcastType::COL)
         {
             // COL broadcast: MOP processes num_faces_c_dim faces (one row of faces); runtime calls it once per row of
             // faces, with CLR_B after each row to allow the next B column to be loaded
@@ -289,7 +373,34 @@ inline void _llk_math_eltwise_binary_standard_(const ckernel::TensorShape tensor
     }
     else if constexpr (eltwise_binary_type == EltwiseBinaryType::ELWMUL)
     {
-        if constexpr (src_b_bcast_type == BroadcastType::COL)
+        if constexpr (src_b_bcast_type == BroadcastType::NONE && !is_fp32_dest_acc_en)
+        {
+            const std::uint32_t face_r_dim = tensor_shape.face_r_dim;
+            if (face_r_dim == FACE_R_DIM)
+            {
+                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+            }
+            else
+            {
+                if constexpr (high_fidelity)
+                {
+                    const std::uint32_t num_faces = tensor_shape.total_num_faces();
+#pragma GCC unroll 0
+                    for (std::uint32_t i = 0; i < num_faces; i++)
+                    {
+                        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+                        rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(MAX_FPU_ROWS), .flexible = rwc::Encoding::Incrwc}>();
+                    }
+                    rwc::set<rwc::MathCounter {.flip = rwc::Src::A | rwc::Src::B}>();
+                }
+                else
+                {
+                    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+                    rwc::set<rwc::MathCounter {.flip = rwc::Src::A | rwc::Src::B}>();
+                }
+            }
+        }
+        else if constexpr (src_b_bcast_type == BroadcastType::COL)
         {
             // COL broadcast: MOP processes fidelity phases for one face (HiFi) or all face columns (LoFi)
             const std::uint32_t num_faces_c_dim = tensor_shape.num_faces_c_dim;
@@ -672,12 +783,13 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity                   = MathFidelity::LoFi,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    bool is_fp32_dest_acc_en                     = false>
 inline void _llk_math_eltwise_binary_init_(const ckernel::TensorShape tensor_shape, const std::uint32_t acc_to_dest)
 {
     if constexpr (binary_reuse_dest == EltwiseBinaryReuseDestType::NONE)
     {
-        hal_lib::_llk_math_eltwise_binary_standard_init_<eltwise_binary_type, src_b_bcast_type, math_fidelity>(tensor_shape, acc_to_dest);
+        hal_lib::_llk_math_eltwise_binary_standard_init_<eltwise_binary_type, src_b_bcast_type, math_fidelity, is_fp32_dest_acc_en>(tensor_shape, acc_to_dest);
     }
     else
     {

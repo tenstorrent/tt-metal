@@ -45,10 +45,11 @@ class EltwiseFpu(Fpu):
         broadcast_type = compute_unit.broadcast_type.cpp_enum_value
         reuse_dest = compute_unit.reuse_dest.cpp_enum_value
         acc_to_dest = compute_unit.acc_to_dest.cpp_enum_value
+        dest_acc = config.dest_acc.cpp_enum_value
 
         return (
             f"// Operation {stage}: Eltwise {op} FPU\n"
-            f"_llk_math_eltwise_binary_init_<ckernel::EltwiseBinaryType::{op}, {broadcast_type}, {math_fidelity}, {reuse_dest}>"
+            f"_llk_math_eltwise_binary_init_<ckernel::EltwiseBinaryType::{op}, {broadcast_type}, {math_fidelity}, {reuse_dest}, {dest_acc}>"
             f"({tensor_shape}, {acc_to_dest});\n"
         )
 

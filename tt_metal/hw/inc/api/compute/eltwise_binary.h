@@ -235,7 +235,11 @@ ALWI void mul_tiles(
     // mul_tiles_initf();
     // first = false;
 
+#if defined(ARCH_BLACKHOLE)
+    UNPACK((llk_unpack_AB<BroadcastType::NONE, is_fp32_dest_acc_en>(icb0, icb1, itile0, itile1)));
+#else
     UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+#endif
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWMUL,
           BroadcastType::NONE,
@@ -265,7 +269,11 @@ ALWI void mul_tiles(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void add_tiles(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
+#if defined(ARCH_BLACKHOLE)
+    UNPACK((llk_unpack_AB<BroadcastType::NONE, is_fp32_dest_acc_en>(icb0, icb1, itile0, itile1)));
+#else
     UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+#endif
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWADD,
           BroadcastType::NONE,
@@ -295,7 +303,11 @@ ALWI void add_tiles(
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void sub_tiles(
     std::uint32_t icb0, std::uint32_t icb1, std::uint32_t itile0, std::uint32_t itile1, std::uint32_t idst) {
+#if defined(ARCH_BLACKHOLE)
+    UNPACK((llk_unpack_AB<BroadcastType::NONE, is_fp32_dest_acc_en>(icb0, icb1, itile0, itile1)));
+#else
     UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+#endif
     MATH((llk_math_eltwise_binary<
           EltwiseBinaryType::ELWSUB,
           BroadcastType::NONE,
