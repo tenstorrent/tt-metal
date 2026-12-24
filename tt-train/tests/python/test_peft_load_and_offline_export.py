@@ -961,7 +961,9 @@ def test_tp_offline_export_load_and_fused_layout_refusal(tmp_path, expect_error)
 
     # Corrupted checkpoint_layout refused on both offline export and load_peft.
     q_rows, kv_rows = N_HEADS * MODEL_HEAD_DIM, N_KV_HEADS * MODEL_HEAD_DIM
-    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
+    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {
+        "fused": (2, (("k", kv_rows), ("q", q_rows), ("v", kv_rows)))
+    }
     dcp.save(str(tmp_path / "bad_ckpt"), model=lora, trainable_only=True)
     with expect_error(ValueError, "disagree"):
         export_peft_from_checkpoint(
