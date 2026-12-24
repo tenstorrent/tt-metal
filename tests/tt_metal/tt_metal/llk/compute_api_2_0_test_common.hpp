@@ -290,8 +290,9 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         }
         compute.dfb_bindings.push_back(bind(io.pattern, /*producer=*/false, dfb, dfb));
         if (one_reader) {
-            // The reader pushes the streams one after the other, so each DFB holds its whole stream.
-            dfbs.push_back(dfb_spec(dfb, std::max(tiles / io.entry_tiles, 1u), fmt));
+            // The reader pushes the streams one after the other, so every DFB but the last holds its whole stream.
+            const bool last = i + 1 == io.inputs.size();
+            dfbs.push_back(dfb_spec(dfb, last ? io.in_depth[i] : std::max(tiles / io.entry_tiles, 1u), fmt));
             if (i == 0) {
                 kernels.push_back(KernelSpec{
                     .unique_id = KernelSpecName{"reader"},

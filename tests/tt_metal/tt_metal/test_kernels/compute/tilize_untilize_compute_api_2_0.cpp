@@ -43,6 +43,9 @@ void kernel_main() {
     constexpr std::uint32_t off = get_arg(args::off);
     static_assert(full % block == 0, "no tails: block must divide the row width");
     static_assert(block % entry == 0, "a block is whole DFB entries");
+#ifdef ARCH_QUASAR
+    static_assert(op != 2, "op 2 (untilize from L1) is Blackhole-only: its body is empty on Quasar");
+#endif
 
     DataflowBuffer in(dfb::in0);
     DataflowBuffer out(dfb::out0);

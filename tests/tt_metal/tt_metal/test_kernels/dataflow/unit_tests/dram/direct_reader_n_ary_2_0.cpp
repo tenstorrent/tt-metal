@@ -30,6 +30,8 @@ void feed(Token token, uint32_t addr, uint32_t num_tiles) {
     dfb.finish();
 }
 
+static_assert(NUM_IN >= 1 && NUM_IN <= 3, "this reader feeds out0 .. out2");
+
 void kernel_main() {
     feed(dfb::out0, get_arg(args::src_addr0), get_arg(args::num_tiles0));
 #if NUM_IN > 1

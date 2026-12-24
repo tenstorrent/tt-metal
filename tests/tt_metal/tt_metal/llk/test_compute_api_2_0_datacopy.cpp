@@ -212,13 +212,15 @@ std::vector<std::uint32_t> words_of(const Tiles& t) {
 // Random floats in [-10, 10) as `tiles` L1 tiles of format f: the uint16 halves of the L1 words.
 Tiles random_l1(tt::DataFormat f, std::uint32_t tiles) {
     const std::uint32_t bytes = tiles * tt::tile_size(f);
+    const int rand_max_float = 20, seed = 42;
+    const float offset = -10.0f;
     std::vector<std::uint32_t> words;
     if (f == tt::DataFormat::Bfp8_b) {
-        words = tt::test_utils::create_random_vector_of_bfp8(bytes, /*is_exp_a=*/false, 20, /*seed=*/42, -10.0f);
+        words = tt::test_utils::create_random_vector_of_bfp8(bytes, /*is_exp_a=*/false, rand_max_float, seed, offset);
     } else if (f == tt::DataFormat::Fp8_e4m3) {
-        words = create_random_vector_of_float8_e4m3(bytes, 20, /*seed=*/42, -10.0f);
+        words = create_random_vector_of_float8_e4m3(bytes, rand_max_float, seed, offset);
     } else {
-        words = create_random_vector_of_bfloat16(bytes, 20, /*seed=*/42, -10.0f);
+        words = create_random_vector_of_bfloat16(bytes, rand_max_float, seed, offset);
     }
     Tiles t;
     for (std::uint32_t w : words) {
