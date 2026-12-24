@@ -13,8 +13,11 @@
 #include "api/compute/tilize.h"
 #include "ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/operations/experimental/deepseek/flash_mqa_decode/device/kernels/flash_mqa_decode_common.hpp"
+#ifdef VALUE_PROJ_TOKEN_TILES  // value_proj_decode follows in this program
+#include "ttnn/operations/experimental/deepseek/value_proj_decode/device/kernels/compute/value_proj_compute.hpp"
+#endif
 
-void kernel_main() {
+static void attend() {
     constexpr uint32_t DHt = get_named_compile_time_arg_val("DHt");
     constexpr uint32_t vDHt = get_named_compile_time_arg_val("vDHt");
     constexpr uint32_t Sk_chunk_t = get_named_compile_time_arg_val("Sk_chunk_t");
@@ -63,7 +66,8 @@ void kernel_main() {
         return;
     }
     const uint32_t num_active = total_chunks < num_s_blocks ? total_chunks : num_s_blocks;
-    // S-block 0 also merges the sink peer.
+    // S-block 0 also merges the sink peer, neutral without a sink: normalizing in the last tree merge instead saves
+    // ~1.2 us but is less accurate (GLM-5.3's attention vs HF: 5.9% -> 6.1%).
     const uint32_t num_rounds =
         flash_mqa_decode::num_received(s_block, num_active, num_tree_steps) + (s_block == 0 ? 1 : 0);
 
@@ -258,4 +262,11 @@ void kernel_main() {
         sdpa_tail<exp_approx_mode, false, block_size, num_blocks, scale_fp32, VectorMode::C>(
             cb_ms_in, cb_interm_ms, cb_out_ms, cb_out_in, cb_interm_out, cb_out_o);
     }
+}
+
+void kernel_main() {
+    attend();
+#ifdef VALUE_PROJ_TOKEN_TILES
+    value_proj_decode::run_compute();
+#endif
 }

@@ -72,6 +72,7 @@ add_subdirectory(deepseek/mla/qkv_decode)
 add_subdirectory(deepseek/moe/deepseek_moe_gate)
 add_subdirectory(deepseek/moe/fused_experts)
 add_subdirectory(deepseek/fused_lightning_select_kv)
+add_subdirectory(deepseek/value_proj_decode)
 add_subdirectory(deepseek/width_sharded_all_reduce)
 add_subdirectory(deepseek/sharded_rmsnorm)
 add_subdirectory(deepseek/flash_mqa_decode)
@@ -133,6 +134,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::DeepSeek::MoE::DeepSeekMoeGate
         TTNN::Ops::Experimental::DeepSeek::MoE::FusedExperts
         TTNN::Ops::Experimental::DeepSeek::FusedLightningSelectKv
+        TTNN::Ops::Experimental::DeepSeek::ValueProjDecode
         TTNN::Ops::Experimental::DeepSeek::WidthShardedAllReduce
         TTNN::Ops::Experimental::DeepSeek::ShardedRmsNorm
         TTNN::Ops::Experimental::DeepSeek::FlashMqaDecode
@@ -199,6 +201,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::MoE::DeepSeekMoeGate>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::MoE::FusedExperts>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::FusedLightningSelectKv>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::ValueProjDecode>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::WidthShardedAllReduce>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::ShardedRmsNorm>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::DeepSeek::FlashMqaDecode>

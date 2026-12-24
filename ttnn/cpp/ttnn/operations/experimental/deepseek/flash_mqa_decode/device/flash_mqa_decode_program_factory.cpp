@@ -4,6 +4,8 @@
 
 #include "flash_mqa_decode_device_operation.hpp"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <variant>
 #include <vector>
@@ -13,6 +15,8 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 #include <tt-metalium/utils/math.hpp>
+
+#include "ttnn/operations/experimental/deepseek/value_proj_decode/device/value_proj_decode_program.hpp"
 
 namespace ttnn::operations::experimental::deepseek::flash_mqa_decode {
 
@@ -43,13 +47,25 @@ constexpr const char* kRowsComputeKernelPath =
 constexpr uint32_t kDstSize = 8;
 constexpr uint32_t kReducerSemaphoreId = 0;
 
-}  // namespace
+// The first circular buffer and semaphore past the attention's own.
+constexpr uint8_t kValueProjCb = tt::CBIndex::c_19;
+constexpr uint32_t kQSemaphoreId = kReducerSemaphoreId + 1;
+constexpr uint32_t kValueProjSem = kQSemaphoreId + 1;
 
-tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::create_descriptor(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output) {
-    if (args.num_rows > 1 && tensor_args.new_kv.has_value()) {
-        return create_rows_descriptor(args, tensor_args, output);
-    }
+// value_proj_decode behind the attention, on one chip.
+struct ValueProj {
+    ttnn::MeshCoordinate coord;
+    const value_proj_decode::Plan& plan;
+    const value_proj_decode::Persistent& keep;
+};
+
+using OperationType = FlashMqaDecodeDeviceOperation;
+
+ProgramDescriptor build_descriptor(
+    const OperationType::operation_attributes_t& args,
+    const OperationType::tensor_args_t& tensor_args,
+    const Tensor& output,
+    const ValueProj* value_proj) {
     // Token rows (num_rows R > 1 without new_kv): token j's head groups on core rows [j * groups, (j + 1) * groups).
     const uint32_t num_tokens = args.num_rows;
     const auto& q = tensor_args.q;
@@ -165,12 +181,10 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
     // Double-buffered so the next chunk's DRAM read overlaps this chunk's compute.
     const uint32_t max_block_chunks = (ring_capacity / args.k_chunk_size + num_s_blocks - 1) / num_s_blocks;
     add_cb(cb_k_in, (kv_rm ? max_block_chunks : 2) * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);
-    if (kv_rm) {
-        // 32 rows a tile row of pages; kv_rows: all of the core's chunks, in place
-        add_cb(cb_k_rm, (has_kv_rows ? max_block_chunks : 2) * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);
-        if (has_kv_rows) {
-            desc.cbs.back().buffer = tensor_args.kv_rows->buffer();
-        }
+    if (has_kv_rows) {
+        desc.cbs.back().buffer = tensor_args.kv_rows->buffer();  // all of the core's chunks, tilized in place
+    } else if (kv_rm) {
+        add_cb(cb_k_rm, 2 * Sk_chunk_t * DHt, kv_df, k_tile_bytes, full_desc);  // 32 rows a tile row of pages
     }
     add_cb(cb_mask, 2, bf16_df, tiny_tile_bytes, std::nullopt);
     add_cb(cb_ms_in, receive_slots, bf16_df, tiny_tile_bytes, tiny_desc);
@@ -206,6 +220,21 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
 
     desc.semaphores.push_back(SemaphoreDescriptor{
         .id = kReducerSemaphoreId, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+
+    // TILE q, whole grid rows a head group: S-block 0 reads the group's q and multicasts it (all of a group's cores
+    // reading the same few L1 pages queue on their banks)
+    const auto group_box = [&](uint32_t group) {
+        return CoreRange(cores[group * num_s_blocks], cores[(group + 1) * num_s_blocks - 1]);
+    };
+    bool q_mcast = io_tile && num_s_blocks > 1;
+    for (uint32_t g = 0; q_mcast && g < num_groups; ++g) {
+        const auto &first = cores[g * num_s_blocks], &last = cores[(g + 1) * num_s_blocks - 1];
+        q_mcast = first.x <= last.x && first.y <= last.y && group_box(g).size() == num_s_blocks;
+    }
+    if (q_mcast) {
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = kQSemaphoreId, .core_type = tt::CoreType::WORKER, .core_ranges = all_cores, .initial_value = 0});
+    }
 
     Buffer* selected_buffer = has_selected ? tensor_args.selected_kv->buffer() : nullptr;
     Buffer* sink_buffer = has_sink ? tensor_args.attention_sink->buffer() : nullptr;
@@ -256,6 +285,15 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"num_tokens", num_tokens},
         {"vDHt", vDHt},
         {"cb_out_rm", cb_out_rm},
+        {"reducer_semaphore_id", kReducerSemaphoreId},
+        {"q_mcast", q_mcast ? 1u : 0u},
+        // q's pages one after another in one core's L1
+        {"q_one_core",
+         q.memory_config().is_sharded() && q.memory_config().shard_spec().has_value() &&
+                 q.memory_config().shard_spec()->grid.num_cores() == 1
+             ? 1u
+             : 0u},
+        {"q_semaphore_id", kQSemaphoreId},
     };
     TensorAccessorArgs(q.buffer()).append_to(reader_desc.compile_time_args);
     TensorAccessorArgs(kv.buffer()).append_to(reader_desc.compile_time_args);
@@ -278,6 +316,7 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"k_chunk_size", args.k_chunk_size},
         {"num_s_blocks", num_s_blocks},
         {"num_tree_steps", num_tree_steps},
+        {"dst_size", kDstSize},  // tiles a merge packs at a time
         {"heads_per_core", kHeadsPerCore},
         {"heads", heads},
         {"num_tokens", num_tokens},
@@ -286,6 +325,8 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"ring_capacity", ring_capacity},
         {"selected_capacity", selected_capacity},
         {"has_sink", has_sink ? 1u : 0u},
+        {"has_kv_rows", has_kv_rows ? 1u : 0u},
+        {"picks_row_words", picks_row_words},
         {"reducer_semaphore_id", kReducerSemaphoreId},
         {"cb_ms_in", cb_ms_in},
         {"cb_out_in", cb_out_in},
@@ -332,7 +373,7 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"cb_q_in", cb_q_in},
         {"cb_q_rm", cb_q_rm},
         {"cb_k_in", cb_k_in},
-        {"kv_rm", kv_rm ? 1u : 0u},
+        {"kv_rm", kv_rm && !has_kv_rows ? 1u : 0u},
         {"cb_k_rm", cb_k_rm},
         {"cb_mask", cb_mask},
         {"cb_ms_in", cb_ms_in},
@@ -346,33 +387,36 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
         {"cb_cs", cb_cs},
     };
 
+    std::vector<std::vector<std::variant<uint32_t, Buffer*>>> reader_args_of, writer_args_of;  // per core
     for (uint32_t i = 0; i < cores.size(); ++i) {
-        const auto& core = cores[i];
         const uint32_t s_block = i % num_s_blocks;
         const uint32_t group = i / num_s_blocks;
         const uint32_t token = group / num_head_groups;
         const uint32_t head_group = group % num_head_groups;
-        reader_desc.emplace_runtime_args(
-            core,
-            std::vector<std::variant<uint32_t, Buffer*>>{
-                q.buffer(),
-                kv.buffer(),
-                selected_buffer != nullptr ? std::variant<uint32_t, Buffer*>{selected_buffer}
-                                           : std::variant<uint32_t, Buffer*>{0u},
-                lengths.buffer(),
-                cos_buffer != nullptr ? std::variant<uint32_t, Buffer*>{cos_buffer}
-                                      : std::variant<uint32_t, Buffer*>{0u},
-                sin_buffer != nullptr ? std::variant<uint32_t, Buffer*>{sin_buffer}
-                                      : std::variant<uint32_t, Buffer*>{0u},
-                s_block,
-                head_group,
-                token,
-                token * ring_capacity / TILE_HEIGHT,
-                picks_buffer != nullptr ? std::variant<uint32_t, Buffer*>{picks_buffer}
+        const auto box = q_mcast ? group_box(group) : CoreRange(cores[i]);
+        const auto box_start = device->worker_core_from_logical_core(box.start_coord);
+        const auto box_end = device->worker_core_from_logical_core(box.end_coord);
+        reader_args_of.push_back(
+            {q.buffer(),
+             kv.buffer(),
+             selected_buffer != nullptr ? std::variant<uint32_t, Buffer*>{selected_buffer}
                                         : std::variant<uint32_t, Buffer*>{0u},
-                page_table_buffer != nullptr ? std::variant<uint32_t, Buffer*>{page_table_buffer}
-                                             : std::variant<uint32_t, Buffer*>{0u},
-                output.buffer()});
+             lengths.buffer(),
+             cos_buffer != nullptr ? std::variant<uint32_t, Buffer*>{cos_buffer} : std::variant<uint32_t, Buffer*>{0u},
+             sin_buffer != nullptr ? std::variant<uint32_t, Buffer*>{sin_buffer} : std::variant<uint32_t, Buffer*>{0u},
+             s_block,
+             head_group,
+             token,
+             token * ring_capacity / TILE_HEIGHT,
+             picks_buffer != nullptr ? std::variant<uint32_t, Buffer*>{picks_buffer}
+                                     : std::variant<uint32_t, Buffer*>{0u},
+             page_table_buffer != nullptr ? std::variant<uint32_t, Buffer*>{page_table_buffer}
+                                          : std::variant<uint32_t, Buffer*>{0u},
+             output.buffer(),
+             static_cast<uint32_t>(box_start.x),
+             static_cast<uint32_t>(box_start.y),
+             static_cast<uint32_t>(box_end.x),
+             static_cast<uint32_t>(box_end.y)});
 
         std::vector<std::variant<uint32_t, Buffer*>> writer_args{
             output.buffer(),
@@ -380,21 +424,122 @@ tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::c
             sink_buffer != nullptr ? std::variant<uint32_t, Buffer*>{sink_buffer} : std::variant<uint32_t, Buffer*>{0u},
             s_block,
             head_group,
-            token};
+            token,
+            picks_buffer != nullptr ? std::variant<uint32_t, Buffer*>{picks_buffer}
+                                    : std::variant<uint32_t, Buffer*>{0u}};
         for (uint32_t b = 0; b < num_s_blocks; ++b) {
             const auto noc = device->worker_core_from_logical_core(cores[group * num_s_blocks + b]);
             writer_args.emplace_back(static_cast<uint32_t>(noc.x));
             writer_args.emplace_back(static_cast<uint32_t>(noc.y));
         }
-        writer_desc.emplace_runtime_args(core, writer_args);
-
-        compute_desc.emplace_runtime_args(core, {s_block});
+        writer_args_of.push_back(std::move(writer_args));
     }
 
+    if (value_proj != nullptr) {
+        // The projections' cores hold the attention's; those run its kernels first and the projections' part after
+        // them (the kernels include it), the others value_proj_decode's own.
+        const auto& plan = value_proj->plan;
+        TT_FATAL(
+            plan.grid.contains(all_cores),
+            "flash_mqa_decode: the attention's cores {} must be among the projections' {}",
+            all_cores.str(),
+            plan.grid.str());
+        const auto pieces = value_proj_decode::add_program(
+            desc,
+            *args.value_proj,
+            /*input=*/nullptr,
+            *tensor_args.w_uv,
+            *tensor_args.w_o,
+            output,
+            value_proj->coord,
+            plan,
+            value_proj->keep,
+            kValueProjCb,
+            kValueProjSem);
+        const auto box = plan.grid.bounding_box();
+        const auto start = device->worker_core_from_logical_core(box.start_coord);
+        const auto end = device->worker_core_from_logical_core(box.end_coord);
+        for (const bool reduces : {true, false}) {
+            const CoreRangeSet role = reduces ? plan.reducers : plan.grid.subtract(plan.reducers);
+            const CoreRangeSet merged = role.intersection(all_cores);
+            if (!merged.empty()) {
+                std::array<KernelDescriptor, 3> kernels{reader_desc, writer_desc, compute_desc};
+                for (auto& k : kernels) {
+                    k.core_ranges = merged;
+                    auto& named = k.named_compile_time_args;
+                    named.insert(named.end(), pieces.named_args.begin(), pieces.named_args.end());
+                    named.emplace_back("proj_start_x", start.x);
+                    named.emplace_back("proj_start_y", start.y);
+                    named.emplace_back("proj_end_x", end.x);
+                    named.emplace_back("proj_end_y", end.y);
+                    named.emplace_back("value_proj_first_arg", 0u);
+                    k.defines.emplace_back("VALUE_PROJ_TOKEN_TILES", "1");
+                    if (reduces) {
+                        k.defines.emplace_back("REDUCES", "1");
+                    }
+                }
+                kernels[0].named_compile_time_args.back().second = reader_args_of[0].size();
+                kernels[1].named_compile_time_args.back().second = writer_args_of[0].size();
+                for (uint32_t i = 0; i < cores.size(); ++i) {
+                    if (!merged.contains(cores[i])) {
+                        continue;
+                    }
+                    const auto at = std::find(plan.core_list.begin(), plan.core_list.end(), cores[i]);
+                    const size_t p = at - plan.core_list.begin();
+                    auto reader_args = reader_args_of[i];
+                    reader_args.insert(reader_args.end(), pieces.reader_args[p].begin(), pieces.reader_args[p].end());
+                    auto writer_args = writer_args_of[i];
+                    writer_args.insert(writer_args.end(), pieces.writer_args[p].begin(), pieces.writer_args[p].end());
+                    kernels[0].emplace_runtime_args(cores[i], reader_args);
+                    kernels[1].emplace_runtime_args(cores[i], writer_args);
+                    kernels[2].emplace_runtime_args(cores[i], {i % num_s_blocks});
+                }
+                for (auto& k : kernels) {
+                    desc.kernels.push_back(std::move(k));
+                }
+            }
+            value_proj_decode::add_kernels(
+                desc, *args.value_proj, pieces, plan, role.subtract(all_cores), reduces, /*token_tiles=*/true);
+        }
+        return desc;
+    }
+    for (uint32_t i = 0; i < cores.size(); ++i) {
+        reader_desc.emplace_runtime_args(cores[i], reader_args_of[i]);
+        writer_desc.emplace_runtime_args(cores[i], writer_args_of[i]);
+        compute_desc.emplace_runtime_args(cores[i], {i % num_s_blocks});
+    }
     desc.kernels.push_back(std::move(reader_desc));
     desc.kernels.push_back(std::move(writer_desc));
     desc.kernels.push_back(std::move(compute_desc));
     return desc;
+}
+
+}  // namespace
+
+tt::tt_metal::ProgramDescriptor FlashMqaDecodeDeviceOperation::ProgramFactory::create_descriptor(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output) {
+    if (args.num_rows > 1 && tensor_args.new_kv.has_value()) {
+        return create_rows_descriptor(args, tensor_args, output);
+    }
+    return build_descriptor(args, tensor_args, output, nullptr);
+}
+
+tt::tt_metal::WorkloadDescriptor FlashMqaDecodeDeviceOperation::ValueProjFactory::create_workload_descriptor(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    const auto& vp = *args.value_proj;
+    const auto plan = value_proj_decode::make_plan(
+        vp, *tensor_args.w_uv, *tensor_args.w_o, tensor_args.q.logical_shape()[2] / args.num_rows, args.num_rows);
+    tt::tt_metal::WorkloadDescriptor workload;
+    const auto keep = value_proj_decode::make_persistent(workload, tensor_args.q.device(), plan, vp.ring_size);
+    for (const auto& coord : tensor_coords.coords()) {
+        const ValueProj value_proj{.coord = coord, .plan = plan, .keep = keep};
+        workload.programs.push_back(
+            {ttnn::MeshCoordinateRange(coord), build_descriptor(args, tensor_args, output, &value_proj)});
+    }
+    return workload;
 }
 
 // Block mode (num_rows R > 1): an S-block x (head group, row group) grid; see the rows kernels for the per-row plan.

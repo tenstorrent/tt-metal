@@ -91,6 +91,13 @@ Tensor flash_mqa_decode(
     const std::optional<Tensor>& picks = std::nullopt,
     const std::optional<Tensor>& page_table = std::nullopt,
     // with picks: the rows are already here (mla.qkv_decode's mqa_rows), in L1 on this op's cores
-    const std::optional<Tensor>& kv_rows = std::nullopt);
+    const std::optional<Tensor>& kv_rows = std::nullopt,
+    // token rows: value_proj_decode's weights and its options; it then runs behind the attention in the same program,
+    // whose output this returns
+    const std::optional<Tensor>& w_uv = std::nullopt,
+    const std::optional<Tensor>& w_o = std::nullopt,
+    uint32_t cluster_axis = 0,
+    uint32_t num_links = 1,
+    uint32_t max_packet_bytes = 2048);
 
 }  // namespace ttnn::experimental::deepseek

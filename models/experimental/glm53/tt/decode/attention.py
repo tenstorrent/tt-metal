@@ -99,10 +99,12 @@ FLASH_MQA_S_BLOCKS = 8
 MQA_PICKS = os.environ.get("GLM53_MQA_PICKS", "1") not in ("0", "", "false")
 # the verify step's qkv_decode fetches a shared layer's picked kv rows into L1 for flash_mqa_decode (needs MQA_PICKS)
 MQA_AHEAD = os.environ.get("GLM53_MQA_AHEAD", "1") not in ("0", "", "false")
-VERIFY_S_BLOCKS = int(os.environ.get("GLM53_VERIFY_S_BLOCKS", "16"))  # per token, where the grid holds them
+VERIFY_S_BLOCKS = int(os.environ.get("GLM53_VERIFY_S_BLOCKS", "32"))  # per token, where the grid holds them
 # The verify step's all-reduce: links, and packets of one 32x32 tile (what a reducer core adds in one operation).
 ALL_REDUCE_LINKS = int(os.environ.get("GLM53_ATTN_AR_LINKS", "4"))
 ALL_REDUCE_PACKET = 2048
+# the verify step's W_uv, o_proj and all-reduce in flash_mqa_decode's program (prefetched weights)
+MERGED_OUT = os.environ.get("GLM53_MERGED_OUT", "1") not in ("0", "", "false")
 # The verify step's shared layers gather the rows their indexer layer picked (its select leaves the picks in L1, 16 KB a
 # core at 2 tokens) instead of scoring and selecting the same keys again. GLM53_REUSE_PICKS=0: every layer selects.
 REUSE_PICKS = os.environ.get("GLM53_REUSE_PICKS", "1") not in ("0", "", "false")
@@ -700,12 +702,19 @@ class GLM53MLADecode:
             self.idx_state.verify_buffers(tokens)
         else:  # the source's (a mirror's are filled by nothing yet: the verify step runs on one stage)
             self.indexer_source.verify_buffers(tokens)
-        # the MQA query, row t * heads + h = token t's head h (padding rows 0): in L1 (18 tiles over as many cores), one
+        # the MQA query, row t * heads + h = token t's head h (padding rows 0): on one L1 core (read in one go), one
         # buffer for the stage's layers, as it lives from qkv_decode to flash_mqa_decode only
         queries = ctx.__dict__.setdefault("mqa_queries", {})
         shape = (1, 1, tokens * self.heads, self.kvl + self.rope)
         if shape not in queries:
-            queries[shape] = ttnn.to_memory_config(ctx.upload(torch.zeros(shape)), ttnn.L1_MEMORY_CONFIG)
+            mem = ttnn.create_sharded_memory_config(
+                (-(-shape[2] // TILE) * TILE, shape[3]),
+                core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(0, 4))}),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                orientation=ttnn.ShardOrientation.ROW_MAJOR,
+                use_height_and_width_as_shard_shape=True,
+            )
+            queries[shape] = ttnn.to_memory_config(ctx.upload(torch.zeros(shape)), mem)
         self.q_mqa_v = queries[shape]
         # token t's selected rows at [t * topk, (t + 1) * topk)
         self.selected_v = ctx.upload(torch.zeros(1, 1, tokens * self.topk, self.kvl + self.rope), ttnn.bfloat16, RM)
@@ -942,13 +951,16 @@ class GLM53MLADecode:
         return self._attend(q, kv, step, reduce)
 
     def _mqa_rows(self, s, t: int, s_blocks: int) -> Optional[ttnn.Tensor]:
-        """The stage's L1 buffer for the rows a shared layer attends: on flash_mqa_decode's cores, whole rows of cores
-        below the first (which runs qkv_decode's fabric gather). None past two tokens or where those do not fit."""
+        """The stage's L1 buffer for the rows a shared layer attends: on flash_mqa_decode's cores, whole rows of cores,
+        below the first (which runs qkv_decode's fabric gather) where value_proj_decode's grid (all but the last row)
+        leaves room. None past two tokens or where those do not fit."""
         ctx = self.ctx
         grid = ctx.device.compute_with_storage_grid_size()
         cores = t * (self.heads // 8) * s_blocks
-        if t > 2 or cores % grid.x or cores // grid.x >= grid.y:
+        rows = cores // grid.x
+        if t > 2 or cores % grid.x or rows >= grid.y:
             return None
+        first = 1 if rows + 1 < grid.y else 0
         buffers = ctx.__dict__.setdefault("mqa_kv_rows", {})
         if (t, s_blocks) not in buffers:
             chunks = -(-self.topk // FLASH_MQA_K_CHUNK // s_blocks)
@@ -956,7 +968,7 @@ class GLM53MLADecode:
             mem = ttnn.create_sharded_memory_config(
                 shard,
                 core_grid=ttnn.CoreRangeSet(
-                    {ttnn.CoreRange(ttnn.CoreCoord(0, 1), ttnn.CoreCoord(grid.x - 1, cores // grid.x))}
+                    {ttnn.CoreRange(ttnn.CoreCoord(0, first), ttnn.CoreCoord(grid.x - 1, first + rows - 1))}
                 ),
                 strategy=ttnn.ShardStrategy.HEIGHT,
                 orientation=ttnn.ShardOrientation.ROW_MAJOR,
@@ -965,7 +977,7 @@ class GLM53MLADecode:
             buffers[t, s_blocks] = ttnn.from_torch(
                 torch.zeros(1, 1, cores * shard[0], shard[1], dtype=torch.bfloat16),
                 dtype=ttnn.bfloat16,
-                layout=RM,
+                layout=TL,  # qkv_decode tilizes them as they land
                 device=ctx.device,
                 memory_config=mem,
                 mesh_mapper=ctx.replicate(),
@@ -1009,7 +1021,9 @@ class GLM53MLADecode:
                 idx_q_replica=s.q_buf_v,
             )
         from_cache = MQA_PICKS and s.picks_v is not None and not self.own_indexer
-        s_blocks = min(VERIFY_S_BLOCKS, s.n_cores // (t * (h // 8)))
+        s_blocks = VERIFY_S_BLOCKS
+        while s_blocks * t * (h // 8) > s.n_cores:
+            s_blocks //= 2
         kv_rows = self._mqa_rows(s, t, s_blocks) if from_cache and MQA_AHEAD else None
         if kv_rows is not None:
             s.check_verify()
@@ -1066,6 +1080,17 @@ class GLM53MLADecode:
             kv = self.kv_pool
         else:
             kv = self.selected_v if FLASH_MQA_RM_KV else ttnn.to_layout(self.selected_v, TL)
+        merged = MERGED_OUT and self.prefetched and reduce and ctx.tp > 1 and t == 2 and h == 8
+        if merged:
+            out_kw = dict(
+                w_uv=self.l1_uv,
+                w_o=self.l1_o,
+                cluster_axis=ctx.axis,
+                num_links=ALL_REDUCE_LINKS,
+                max_packet_bytes=ALL_REDUCE_PACKET,
+            )
+        else:
+            out_kw = dict(memory_config=self.uv_v.a_mem(t))
         o_lat = ttnn.experimental.deepseek.flash_mqa_decode(
             self.q_mqa_v,
             kv,
@@ -1076,11 +1101,13 @@ class GLM53MLADecode:
             head_dim_v=self.kvl,
             num_rows=t,
             **(dict(picks=s.picks_v, page_table=self.page_table, kv_rows=kv_rows) if from_cache else {}),
-            memory_config=self.uv_v.a_mem(t),
             compute_kernel_config=self.flash_mqa_ckc,
+            **out_kw,
         )  # [1, h, T, kv_lora] in [T, 32] tiles, written as W_uv's A: [h * T, kv_lora] WIDTH_SHARDED in L1
         if not FLASH_MQA_RM_KV and not from_cache:
             ttnn.deallocate(kv)
+        if merged:
+            return o_lat  # already the step's output: all of step 4 ran behind the attention
         # per head o_lat[h] @ W_uv[h], folded to the token-major [T, h * vd] row and multicast to o_proj's cores
         o = self.uv_v(o_lat, output_core_grid=self.o_v.b_grid, w_l1=self.l1_uv)
         ttnn.deallocate(o_lat)

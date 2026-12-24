@@ -12,7 +12,11 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 
+#include <tt-metalium/experimental/fabric/fabric.hpp>
+
 #include "ttnn/device_operation.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/experimental/deepseek/value_proj_decode/device/value_proj_decode_program.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 
 namespace ttnn::operations::experimental::deepseek::flash_mqa_decode {
@@ -20,7 +24,10 @@ namespace ttnn::operations::experimental::deepseek::flash_mqa_decode {
 using namespace tt::tt_metal;
 
 FlashMqaDecodeDeviceOperation::program_factory_t FlashMqaDecodeDeviceOperation::select_program_factory(
-    const operation_attributes_t&, const tensor_args_t&) {
+    const operation_attributes_t& args, const tensor_args_t&) {
+    if (args.value_proj.has_value()) {
+        return ValueProjFactory{};
+    }
     return ProgramFactory{};
 }
 
@@ -145,13 +152,13 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
                 tt::div_up((shard.shape[1] - kPicksHeaderWords) / args.k_chunk_size, args.num_s_blocks);
             const uint32_t n = q.logical_shape()[2] / kHeadsPerCore * args.num_s_blocks;
             TT_FATAL(
-                ahead.layout() == Layout::ROW_MAJOR && ahead.dtype() == DataType::BFLOAT16 &&
+                ahead.layout() == Layout::TILE && ahead.dtype() == DataType::BFLOAT16 &&
                     ahead.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
                     ahead.buffer()->buffer_type() == BufferType::L1 && ahead.memory_config().shard_spec().has_value() &&
                     ahead.memory_config().shard_spec()->grid.num_cores() == n &&
                     ahead.memory_config().shard_spec()->shape[0] == chunks * args.k_chunk_size &&
                     ahead.memory_config().shard_spec()->shape[1] == head_dim,
-                "flash_mqa_decode: kv_rows must be bf16 ROW_MAJOR HEIGHT_SHARDED in L1, [{}, {}] on each of {} cores, "
+                "flash_mqa_decode: kv_rows must be bf16 TILE HEIGHT_SHARDED in L1, [{}, {}] on each of {} cores, "
                 "got {}",
                 chunks * args.k_chunk_size,
                 head_dim,
@@ -343,10 +350,26 @@ void FlashMqaDecodeDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         !fp32_dest_acc_en && !dst_full_sync_en,
         "flash_mqa_decode: fp32_dest_acc_en and dst_full_sync_en are not supported");
+
+    TT_FATAL(
+        tensor_args.w_uv.has_value() == args.value_proj.has_value() &&
+            tensor_args.w_o.has_value() == args.value_proj.has_value(),
+        "flash_mqa_decode: w_uv and w_o go together");
+    if (args.value_proj.has_value()) {
+        TT_FATAL(
+            tokens && rows == 2 && heads == kHeadsPerCore && q.layout() == Layout::TILE,
+            "flash_mqa_decode: w_uv / w_o need two token rows of {} heads and a TILE q",
+            kHeadsPerCore);
+        value_proj_decode::validate_weights(
+            *args.value_proj, *tensor_args.w_uv, *tensor_args.w_o, heads, head_dim_v, /*a_rows=*/rows);
+    }
 }
 
 FlashMqaDecodeDeviceOperation::spec_return_value_t FlashMqaDecodeDeviceOperation::compute_output_specs(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    if (args.value_proj.has_value()) {
+        return value_proj_decode::output_spec(*tensor_args.w_o, args.num_rows);
+    }
     if (token_rows(args, tensor_args)) {
         const auto& q_shape = tensor_args.q.logical_shape();
         const uint32_t heads = q_shape[2] / args.num_rows;
@@ -411,7 +434,12 @@ ttnn::Tensor flash_mqa_decode(
     uint32_t head_dim_v,
     const std::optional<ttnn::Tensor>& picks,
     const std::optional<ttnn::Tensor>& page_table,
-    const std::optional<ttnn::Tensor>& kv_rows) {
+    const std::optional<ttnn::Tensor>& kv_rows,
+    const std::optional<ttnn::Tensor>& w_uv,
+    const std::optional<ttnn::Tensor>& w_o,
+    uint32_t cluster_axis,
+    uint32_t num_links,
+    uint32_t max_packet_bytes) {
     using OperationType = ttnn::operations::experimental::deepseek::flash_mqa_decode::FlashMqaDecodeDeviceOperation;
     auto kernel_config_val = init_device_compute_kernel_config(
         q.device()->arch(),
@@ -467,6 +495,17 @@ ttnn::Tensor flash_mqa_decode(
         .output_mem_config = output_mem_config,
         .compute_kernel_config = kernel_config_val,
     };
+    if (w_uv.has_value()) {
+        attrs.value_proj = ttnn::operations::experimental::deepseek::value_proj_decode::operation_attributes_t{
+            .cluster_axis = cluster_axis,
+            .ring_size = static_cast<uint32_t>(::ttnn::ccl::get_topological_dimension(q, cluster_axis)),
+            .num_links = num_links,
+            .max_packet_bytes = max_packet_bytes,
+            .topology = ::ttnn::ccl::convert_2d_to_1d_topology(
+                ::ttnn::ccl::get_usable_topology(q, tt::tt_fabric::get_fabric_topology(*q.device()), cluster_axis)),
+            .compute_kernel_config = kernel_config_val,
+        };
+    }
     auto tensor_args = OperationType::tensor_args_t{
         .q = q,
         .kv = kv,
@@ -479,6 +518,8 @@ ttnn::Tensor flash_mqa_decode(
         .picks = picks,
         .page_table = page_table,
         .kv_rows = kv_rows,
+        .w_uv = w_uv,
+        .w_o = w_o,
     };
     return ttnn::device_operation::launch<OperationType>(attrs, tensor_args);
 }

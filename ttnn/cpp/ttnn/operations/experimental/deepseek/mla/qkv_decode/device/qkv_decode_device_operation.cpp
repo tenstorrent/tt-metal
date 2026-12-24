@@ -376,15 +376,18 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             if (!out->has_value()) {
                 continue;
             }
-            // written page by page: interleaved in DRAM (the op's own allocation) or L1
+            // written page by page: interleaved in DRAM (the op's own allocation) or L1, or all on one L1 core
             const auto& mem = (*out)->memory_config();
             const auto& layout = spec->tensor_layout();
             const tt::tt_metal::TensorSpec want(
                 spec->logical_shape(),
                 tt::tt_metal::TensorLayout(layout.get_data_type(), layout.get_page_config(), mem));
             TT_FATAL(
-                mem.memory_layout() == TensorMemoryLayout::INTERLEAVED && (*out)->tensor_spec() == want,
-                "mla.qkv_decode: {} must be {} (or the same in L1), got {}",
+                (mem.memory_layout() == TensorMemoryLayout::INTERLEAVED ||
+                 (mem.buffer_type() == BufferType::L1 && mem.shard_spec().has_value() &&
+                  mem.shard_spec()->grid.num_cores() == 1)) &&
+                    (*out)->tensor_spec() == want,
+                "mla.qkv_decode: {} must be {} (or the same in L1, interleaved or on one core), got {}",
                 name,
                 *spec,
                 (*out)->tensor_spec());
@@ -401,12 +404,12 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             a.num_tokens > 1 && !a.idx_key && a.mqa_s_blocks > 0,
             "mla.qkv_decode: mqa_rows needs num_tokens > 1, mqa_s_blocks and no indexer key (its picks come later)");
         TT_FATAL(
-            rows.layout() == Layout::ROW_MAJOR && rows.dtype() == DataType::BFLOAT16 &&
+            rows.layout() == Layout::TILE && rows.dtype() == DataType::BFLOAT16 &&
                 rows.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED &&
                 rows.buffer()->buffer_type() == BufferType::L1 && rows.memory_config().shard_spec().has_value() &&
                 rows.memory_config().shard_spec()->shape[1] == head_dim &&
                 rows.memory_config().shard_spec()->grid.num_cores() % (a.num_tokens * a.mqa_s_blocks) == 0,
-            "mla.qkv_decode: mqa_rows must be bf16 ROW_MAJOR [rows, {}] HEIGHT_SHARDED in L1 on flash_mqa_decode's "
+            "mla.qkv_decode: mqa_rows must be bf16 TILE [rows, {}] HEIGHT_SHARDED in L1 on flash_mqa_decode's "
             "cores ({} tokens x {} S-blocks x head groups), got {}",
             head_dim,
             a.num_tokens,
