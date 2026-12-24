@@ -31,7 +31,7 @@ from dcp_oracle import Loader, advance_generators, host_draws
 
 # ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
 from dcp_harness import ranks_in_lockstep, two_rank_world
-from dcp_shards import assert_same_shards, model_shards, optimizer_shards
+from dcp_shards import assert_same_shards, assert_shards_unchanged, model_shards, optimizer_shards
 from tp_block import TPBlock, fresh_tp, train_step
 
 import ttml
@@ -193,12 +193,10 @@ def test_truncated_file_on_one_rank_stops_all(two_ranks, expect_error):
         os.truncate(os.path.join(path, victim), 100)
     ttnn.distributed_context_barrier()
     fresh, fresh_params, _ = fresh_tp(DIM)
-    before = model_shards(fresh_params, local)
-    with expect_error(
+    with assert_shards_unchanged(fresh_params, local, "no rank placed anything"), expect_error(
         dcp.IncompleteCheckpointError, r"planning the load failed on rank\(s\) \[(0, )?1\] of 2: .* is 100 bytes but"
     ):
         dcp.load(path, model=fresh)
-    assert_same_shards(model_shards(fresh_params, local), before, "no rank placed anything")
 
 
 def test_a_directory_the_ranks_do_not_share_is_refused_before_any_write(two_ranks, monkeypatch, expect_error):
@@ -248,10 +246,10 @@ def test_ranks_reading_different_checkpoints_at_one_path_are_refused(two_ranks, 
 
         monkeypatch.setattr(_load, "read_index", older_copy)
     fresh, fresh_params, _ = fresh_tp(DIM)
-    before = model_shards(fresh_params, local)
-    with expect_error(dcp.CheckpointError, r"the ranks disagree on the checkpoint \(its id and creation time\): rank "):
+    with assert_shards_unchanged(fresh_params, local, "no rank placed anything"), expect_error(
+        dcp.CheckpointError, r"the ranks disagree on the checkpoint \(its id and creation time\): rank "
+    ):
         dcp.load(path, model=fresh)
-    assert_same_shards(model_shards(fresh_params, local), before, "no rank placed anything")
 
 
 def test_a_rank_that_placed_its_tensors_says_so_when_another_rank_fails(two_ranks, monkeypatch, expect_error):

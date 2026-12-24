@@ -750,8 +750,9 @@ inline void noc_async_read_clear_pcie_state(uint8_t noc = noc_index, uint8_t cmd
  * accepts a PCIe-routed address and already sets NOC_TARG_ADDR_MID. It exists so that the PCIe setup and
  * its teardown, \a noc_async_read_clear_pcie_state, read as a pair.
  *
- * Always follow a batch with \a noc_async_read_clear_pcie_state. NOC_TARG_ADDR_MID is sticky, so if it is
- * left set the next ordinary on-chip read on read_cmd_buf is misrouted to host memory.
+ * Always follow a batch with \a noc_async_read_clear_pcie_state. On architectures that encode PCIe routing in the
+ * NOC address, NOC_TARG_ADDR_MID is sticky, so if it is left set the next ordinary on-chip read on read_cmd_buf is
+ * misrouted to host memory.
  *
  *     noc_async_read_set_pcie_state(pcie_src_noc_addr);
  *     for (...) { noc_async_read_with_state(src_lo, l1_dst, size); }
@@ -2725,7 +2726,7 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_set_state(
  * | trid                               | Transaction ID to be used for the transaction      | uint32_t  | 0-15          | True     |
  * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t   | 0-3           | False    |
  * | noc                                | NOC to use for the transaction                     | uint8_t   | 0 or 1        | False    |
- * | update_counter (template argument) | Whether to update write counters or not            | bool      | true or false | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool | true or false | False    |
  * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool      | true or false | False    |
  */
 // clang-format on
