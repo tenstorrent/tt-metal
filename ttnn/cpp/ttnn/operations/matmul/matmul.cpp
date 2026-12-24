@@ -425,6 +425,15 @@ static ttnn::Tensor bound_matmul(
             input_tensor_b.logical_shape());
     }
 
+    // A post-processed bias is added after the product has been written into the output, so a shared buffer
+    // would add the product twice.
+    if (optional_output_tensor.has_value() && bias.has_value() && optional_output_tensor->is_allocated() &&
+        bias->is_allocated()) {
+        TT_FATAL(
+            optional_output_tensor->buffer() != bias->buffer(),
+            "linear: optional_output_tensor must not alias the bias buffer");
+    }
+
     // Auto-generated program configs read a sharded operand's 2D shard spec, which an ND shard spec
     // only has when its shards flatten to a height-, width- or block-sharded layout.
     if (!parameters.program_config.has_value()) {
