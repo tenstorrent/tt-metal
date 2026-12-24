@@ -61,8 +61,8 @@ std::uint32_t* const unpack0_arg_fifo_push_four = reinterpret_cast<std::uint32_t
 inline void _llk_unpack_face_compressed_custom_mm_init_(
     const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
 {
-    // The init of the tile version, with one UNPACR0_TILE per face instead of one per tile.
-    _llk_unpack_compressed_custom_mm_init_<COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*SRC_A_REPLAY_LEN*/>(buf_desc_id_0, buf_desc_id_1, src_b_shape);
+    // What the init of the tile version does, with one UNPACR0_TILE per face instead of one per tile.
+    _llk_unpack_compressed_custom_mm_init_common_<COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*SRC_A_REPLAY_LEN*/>(buf_desc_id_0, buf_desc_id_1, src_b_shape);
 }
 
 /**

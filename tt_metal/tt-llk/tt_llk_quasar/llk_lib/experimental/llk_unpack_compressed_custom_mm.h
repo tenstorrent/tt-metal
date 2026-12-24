@@ -22,7 +22,7 @@
 //
 // Replay buffer:
 //   [0, n)       n x UNPACR0_TILE, one weight tile -> SrcA. n is 1 here and the number of faces in the face version,
-//                llk_unpack_face_compressed_custom_mm.h, which shares the init with this one.
+//                llk_unpack_face_compressed_custom_mm.h. The inits of both call the same function for it.
 //   [n, n + len) one Input0 tile -> SrcB, run by the MOP
 
 constexpr std::uint32_t COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX = 0;
@@ -73,24 +73,24 @@ inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
 }
 
 /**
- * @brief Initializes the unpacker for compressed matrix multiply: Input0 -> SrcB, compressed Input1 -> SrcA.
+ * @brief The init that the tile version and the face version of compressed matrix multiply share.
  *
- * @tparam SRC_A_REPLAY_LEN: Number of UNPACR0_TILE instructions that fill SrcA with one weight tile, each with its own
- *         ARG FIFO entry, values = <1/NUM_FACES>: one for the tile, or one for each of its faces.
+ * The two versions differ in how many UNPACR0_TILE instructions fill SrcA with one weight tile.
+ *
+ * @tparam SRC_A_REPLAY_LEN: Number of those instructions, each with its own ARG FIFO entry, values = <1/NUM_FACES>:
+ *         one for the tile, or one for each of its faces.
  * @param buf_desc_id_0: Buffer descriptor ID for Input 0/SrcB, values = 0 - 16.
  * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe what one of those
  *        instructions unpacks, a full 32x32 tile or one 16x16 face. Its address and format are not used, the ARG FIFO
  *        supplies them.
  * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
- * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
- *       @ref _llk_pack_matmul_init_ (T2).
- * @note @ref _llk_unpack_compressed_custom_mm_ is the matching execute call on this thread.
- * @note The init leaves the UNPACR0 ARG FIFO on, and no other init turns it off. Call
- *       @ref _llk_unpack_compressed_custom_mm_uninit_ after the last execute call and before the init of the next
- *       unpack op, and run no other unpack op in between. The uninit says what happens otherwise.
+ * @note Not an init to call from a kernel: every execute pushes the number of entries per tile that its own init
+ *       recorded instructions for. Call @ref _llk_unpack_compressed_custom_mm_init_ or
+ *       @ref _llk_unpack_face_compressed_custom_mm_init_.
  */
-template <std::uint32_t SRC_A_REPLAY_LEN = COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN>
-inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
+template <std::uint32_t SRC_A_REPLAY_LEN>
+inline void _llk_unpack_compressed_custom_mm_init_common_(
+    const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
 {
     static_assert(
         SRC_A_REPLAY_LEN == COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN || SRC_A_REPLAY_LEN == ckernel::trisc::NUM_FACES,
@@ -128,6 +128,25 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
         MOP_INNER_LOOP,
         TT_OP_REPLAY(SRC_B_REPLAY_IDX, src_b_replay_len, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.program_bank0_sw_cntl(ckernel::instrn_buffer);
+}
+
+/**
+ * @brief Initializes the unpacker for compressed matrix multiply: Input0 -> SrcB, compressed Input1 -> SrcA.
+ *
+ * @param buf_desc_id_0: Buffer descriptor ID for Input 0/SrcB, values = 0 - 16.
+ * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe a full 32x32 tile.
+ *        Its address and format are not used, the ARG FIFO supplies them for every tile.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
+ * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
+ *       @ref _llk_pack_matmul_init_ (T2).
+ * @note @ref _llk_unpack_compressed_custom_mm_ is the matching execute call on this thread.
+ * @note The init leaves the UNPACR0 ARG FIFO on, and no other init turns it off. Call
+ *       @ref _llk_unpack_compressed_custom_mm_uninit_ after the last execute call and before the init of the next
+ *       unpack op, and run no other unpack op in between. The uninit says what happens otherwise.
+ */
+inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
+{
+    _llk_unpack_compressed_custom_mm_init_common_<COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN>(buf_desc_id_0, buf_desc_id_1, src_b_shape);
 }
 
 /**
