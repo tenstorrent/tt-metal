@@ -177,7 +177,7 @@ def _common_root(names: Sequence[str]) -> tuple[str, ...]:
     common: list[str] = []
     for i in range(max_len):
         seg = dirs[0][i]
-        if all(d[i] == seg for d in dirs[1:]):
+        if seg.isidentifier() and all(d[i] == seg for d in dirs[1:]):
             common.append(seg)
         else:
             break
@@ -201,12 +201,22 @@ def _relative_rule_index(entries: Sequence[tuple[str, WeightRule]]) -> dict[str,
 
 
 def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[str, ...] | None:
-    """Infer a single wrapper root shared by every LoRA prefix in a ``trainable_only=True`` checkpoint."""
+    """Infer a single wrapper root shared by every LoRA prefix in a ``trainable_only=True`` checkpoint.
+
+    Matches only against top-level-root-stripped spec paths (``kparts[1:]``) and rejects roots containing
+    non-identifier segments (e.g. ``ModuleList`` indices), so a ``trainable_only`` checkpoint from a mismatched
+    block or submodule (``blocks/1`` vs ``blocks/0``, ``decoder`` vs ``encoder``) never silently aliases another rule.
+    """
     if not prefixes:
         return None
     entries = _single_tensor_rules(spec)
     exact_keys = {key for key, _ in entries}
-    by_rel = _relative_rule_index(entries)
+    by_top_rel: dict[str, list[tuple[str, WeightRule]]] = {}
+    for key, rule in entries:
+        kparts = key.split("/")
+        if len(kparts) < 3:
+            continue
+        by_top_rel.setdefault("/".join(kparts[1:]), []).append((key, rule))
     per_prefix_roots: list[set[tuple[str, ...]]] = []
     for prefix in prefixes:
         target = f"{prefix}/weight"
@@ -215,10 +225,13 @@ def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[st
         parts = target.split("/")
         roots: set[tuple[str, ...]] = set()
         for cut in range(1, len(parts) - 1):
+            root = tuple(parts[:cut])
+            if not all(seg.isidentifier() for seg in root):
+                break
             rel = "/".join(parts[cut:])
-            matches = by_rel.get(rel)
+            matches = by_top_rel.get(rel)
             if matches is not None and len(matches) == 1:
-                roots.add(tuple(parts[:cut]))
+                roots.add(root)
         if not roots:
             return None
         per_prefix_roots.append(roots)
@@ -230,7 +243,7 @@ def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[st
     ordered = sorted(shared, key=len)
     for prefix in prefixes:
         parts = f"{prefix}/weight".split("/")
-        resolved_keys = {by_rel["/".join(parts[len(root) :])][0][0] for root in ordered}
+        resolved_keys = {by_top_rel["/".join(parts[len(root) :])][0][0] for root in ordered}
         if len(resolved_keys) != 1:
             return None
     return ordered[0]
@@ -397,6 +410,14 @@ def _check_peft_array_dtype(key: str, value: Any) -> np.ndarray:
     return arr.astype(np.float32, copy=False)
 
 
+def _check_shared_a_equal(layer: LoraLayer, shared_names: Sequence[str], first: np.ndarray, other: np.ndarray) -> None:
+    if not np.array_equal(first, other):
+        raise ValueError(
+            f"{list(shared_names)}: the adapter has a different A per projection, but {layer.a} is one A for all of "
+            f"them; load it into a model with LoraBlocks on this layer (target_blocks)"
+        )
+
+
 def peft_to_lora(tensors: Mapping[str, np.ndarray], layer: LoraLayer) -> tuple[np.ndarray, np.ndarray]:
     """The PEFT tensors of the HF projections one LoRA layer adapts -> its canonical ``(lora_A, lora_B)``, float32.
 
@@ -420,12 +441,9 @@ def peft_to_lora(tensors: Mapping[str, np.ndarray], layer: LoraLayer) -> tuple[n
         a_blocks.append(a_i)
         b_blocks.append(b_i)
     if layer.shared_a:
-        if any(not np.array_equal(a_blocks[0], other) for other in a_blocks[1:]):
-            names = [ref.name for ref, has in zip(target_refs, layer.adapted, strict=True) if has]
-            raise ValueError(
-                f"{names}: the adapter has a different A per projection, but {layer.a} is one A for all of them; "
-                f"load it into a model with LoraBlocks on this layer (target_blocks)"
-            )
+        shared_names = [ref.name for ref, has in zip(target_refs, layer.adapted, strict=True) if has]
+        for other in a_blocks[1:]:
+            _check_shared_a_equal(layer, shared_names, a_blocks[0], other)
         a = a_blocks[0]
     else:
         a = np.concatenate(a_blocks, axis=0)
@@ -543,14 +561,6 @@ def _normalize_peft_key_map(keys: Iterable[str]) -> dict[str, str]:
             raise ValueError(f"{key!r}: collides with another tensor already mapped to {normalized!r}")
         out[normalized] = key
     return out
-
-
-def with_peft_prefix(tensors: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """*tensors* named as ``save_pretrained`` names them: some tools leave off the ``base_model.model.`` prefix."""
-    if not isinstance(tensors, Mapping):
-        raise TypeError(f"tensors must be a Mapping, got {type(tensors).__name__}")
-    key_map = _normalize_peft_key_map(tensors)
-    return {normalized: tensors[raw] for normalized, raw in key_map.items()}
 
 
 def _check_config(config: Any, layers: Sequence[LoraLayer], base_model: str | None) -> None:

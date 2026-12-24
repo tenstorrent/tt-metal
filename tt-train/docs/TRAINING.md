@@ -304,9 +304,9 @@ The pieces the `hf` provider and the checkpoints use work on their own:
   `qwen3`), its LoRA, and its `hf_spec`, loading every base weight through `ttml.formats.hf.load`.
 - `ttml.formats.hf.export(model, out_dir, hf_source_dir=base_hf_dir)`: any DP/FSDP/TP model as a HuggingFace directory
   (passing `hf_source_dir` copies `config.json` and tokenizer files alongside the weights).
-- `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)` and `load_peft(...)`: PEFT
-  adapters.
+- `ttml.formats.peft.export_peft(model, hf_spec, out_dir, base_model_name_or_path=...)` and
+  `load_peft(model, hf_spec, adapter_dir, base_model_name_or_path=None)`: PEFT adapters.
 - `ttml.formats.hf.export_from_checkpoint(ckpt_dir, (ModelClass, config), out_dir, hf_source_dir=base_hf_dir)`: a dcp
   checkpoint as HF, on the host with no device.
-- `ttml.formats.peft.export_peft_from_checkpoint(ckpt_dir, hf_spec, out_dir, ...)`: a LoRA run's dcp checkpoint as a
-  PEFT adapter, on the host with no device.
+- `ttml.formats.peft.export_peft_from_checkpoint(ckpt_dir, hf_spec, out_dir, base_model_name_or_path, target_modules, lora_alpha)`:
+  a LoRA run's dcp checkpoint as a PEFT adapter, on the host with no device.

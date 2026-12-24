@@ -513,6 +513,17 @@ def test_export_peft_guards_dtypes_overflow_and_atomic_overwrite(tmp_path, monke
     with expect_error(ValueError, "trainable non-LoRA"):
         export_peft(biased_model, spec, tmp_path / "live_bias", "base")
 
+    # Non-float (I32) stored parameter in model metadata is refused before writing.
+    i32_infos = {
+        a_name: make_fake_tensor_info(a_name, (1, 1, PEFT_TEST_RANK, 64), dtype="I32"),
+        b_name: make_fake_tensor_info(b_name, (1, 1, 64, PEFT_TEST_RANK), dtype="BF16"),
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(dcp, "inspect_model", lambda _m, roles=("param",): i32_infos)
+        with expect_error(ValueError, "supports BF16, F32 parameters, not I32"):
+            export_peft(live_model, spec, tmp_path / "live_i32", "base")
+    assert not (tmp_path / "live_i32").exists()
+
     # All three export dtypes write cleanly, and overwriting an existing directory replaces weights atomically.
     monkeypatch.setattr(dcp, "canonical_parameters", lambda _m, names: [(n, arrays[n]) for n in names])
     o_a_key = peft_keys("model.layers.0.self_attn.o_proj.weight")[0]

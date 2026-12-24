@@ -32,6 +32,7 @@ from ._spec import (
     LoraLayer,
     _check_config,
     _check_peft_array_dtype,
+    _check_shared_a_equal,
     _normalize_peft_key_map,
     lora_layers,
     peft_keys,
@@ -154,12 +155,8 @@ def load_peft(
                 if norm_key in shared_a_owner:
                     owner_layer, shared_names = shared_a_owner[norm_key]
                     first_key = shared_a_first.setdefault(owner_layer.a, norm_key)
-                    if first_key != norm_key and not np.array_equal(validated_tensors[first_key], value):
-                        raise ValueError(
-                            f"{shared_names}: the adapter has a different A per projection, but {owner_layer.a} is "
-                            f"one A for all of them; load it into a model with LoraBlocks on this layer "
-                            f"(target_blocks)"
-                        )
+                    if first_key != norm_key:
+                        _check_shared_a_equal(owner_layer, shared_names, validated_tensors[first_key], value)
                 validated_tensors[norm_key] = value
 
         logical_dir = os.path.abspath(os.fspath(adapter_path))
