@@ -305,6 +305,17 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
+GLM-5.4 exports a complete 106-position trunk on one rank with scaled FP8 and no MTP
+or drafter. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`.
+The inherited GLM-5.3 golden reference lacks pass-2 state. Use prompt lengths divisible
+by 32 to check every MLA and index block.
+
+Both endpoints must use the same pass positions. Configs `00` (MLA) and `01` (index)
+use positions 0–53 and 82–105, with index rows only for full indexers. Config `02`
+uses positions 54–81 for the second pass over layers 26–53. Each snapshot exposes
+128 one-token rows in ring order (`position % 128`). A decoder that places these
+windows after the coda uses incompatible IDs even when the table dimensions match.
+
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is
 skipped as described below.

@@ -2140,8 +2140,8 @@ def _serve_request(
         PASS_SCHEDULE,
         migration_requested=migration_publish_enabled() or migration_file_export_enabled(),
         model_name=ADAPTER.name,
+        num_ranks=layout.num_ranks,
     ):
-        # A looped model: G2's copy of pass 1's KV (bank A) can never be published as a layer's KV.
         logger.info(f"[migration] rank {rank}: looped model, no KV chunk table")
         migration_endpoint = None
     else:

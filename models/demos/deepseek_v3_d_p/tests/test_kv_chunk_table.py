@@ -606,3 +606,206 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
             layout = stage_layouts[config_id][rank]
             offset, bank = divmod((dense - layout["first_layer"]) * 5, 8)
             assert locs[0][0] == (bank << 32) | (layout["base_addr"] + offset * chunk_bytes), (config_id, layer)
+
+
+@pytest.fixture
+def glm54_table(tmp_path, monkeypatch):
+    from models.demos.common.prefill.runners import prefill_producer
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+    from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
+    from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache, SlidingWindowLayout
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+
+    adapter = GLM54Adapter()
+    config = adapter.load_hf_config()
+    layers = migration_layers(config)
+    monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
+    monkeypatch.setattr(prefill_producer, "NUM_LAYERS", 106)
+    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)
+    monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
+    layout = SimpleNamespace(mesh=(8, 4))
+    stage = _k31_stage(layout, 0, 0, 78, 0x1000_0000)
+    index = _k31_stage(layout, 0, 0, len(layers.index), 0x2000_0000)
+    mesh = SimpleNamespace(shape=layout.mesh, get_fabric_node_id=lambda coord: stage["fnids"][coord[0]][coord[1]])
+
+    def storage(base, shape):
+        return SimpleNamespace(
+            shape=shape,
+            dtype=ttnn.fp8_e4m3,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            buffer_aligned_page_size=lambda: 704,
+            buffer_address=lambda: base,
+        )
+
+    # Two 4,096-token chunks give 256 rows per chip, one 32-row stripe per bank.
+    window = SlidingWindowCache.__new__(SlidingWindowCache)
+    window.layout = SlidingWindowLayout(2, 28, 4096)
+    window.sp_axis = 0
+    window.saved_kv = storage(0x3000_0000, (1, 1, 256, 656))
+    mesh.dram_grid_size = lambda: SimpleNamespace(x=8)
+    runtime = object.__new__(TtGlm54Runtime)
+    runtime.mesh_device = mesh
+    runtime.hf_config = config
+    runtime.model = SimpleNamespace(num_layer_passes=106, sliding_window_cache=window)
+    runtime.config = SimpleNamespace(
+        first_layer_idx=0,
+        num_layers=78,
+        is_last_rank=True,
+        mtp_levels=0,
+        dflash_enabled=False,
+        max_seq_len=8192,
+        mesh_shape=layout.mesh,
+        sp_axis=0,
+        tp_axis=1,
+        num_users=2,
+        cache_num_users=2,
+        chunk_size=4096,
+    )
+    caches = SimpleNamespace(
+        kvpe=SimpleNamespace(storage=storage(stage["base_addr"], (156, 1, 256, 656))),
+        index=SimpleNamespace(
+            shape=(2 * len(layers.index), 1, 256, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: index["base_addr"]
+        ),
+    )
+    assert runtime.kv_migration_stages(caches, 0, 106) == [
+        (stage["base_addr"], 0, 78),
+        (index["base_addr"], 0, len(layers.index)),
+    ]
+    path = runtime.build_kv_chunk_table(
+        caches, str(tmp_path / "glm54.pb"), num_my_layers=106, stage_layouts=[[stage], [index]]
+    )
+    d = ttnn.experimental.disaggregation
+    table = d.import_from_protobuf_file(path)
+    return table, config, layers, adapter
+
+
+def test_glm54_106_positions_and_window_snapshot(glm54_table):
+    from models.demos.common.prefill.runners.migration_driver import _cache_plan, _layer_runs
+
+    table, config, layers, adapter = glm54_table
+    d = ttnn.experimental.disaggregation
+    assert layers.mla == (*range(54), *range(82, 106))
+    assert layers.window == tuple(range(54, 82))
+    assert layers.index == tuple(
+        i if i < 54 else i + 28 for i, t in enumerate(config.indexer_types[:78]) if t == "full"
+    )
+    for idx, ids in enumerate((layers.mla, layers.index, layers.window)):
+        assert adapter.cache_layer_rows(idx, 106) == {i: i for i in ids}
+    assert [adapter.layer_position_range(i, 5216) for i in (53, 54, 81, 82)] == [
+        (0, 5216),
+        (0, 128),
+        (0, 128),
+        (0, 5216),
+    ]
+
+    assert _layer_runs(range(106), 5216, adapter.layer_position_range) == [
+        (0, 54, 0, 5216),
+        (54, 82, 0, 128),
+        (82, 106, 0, 5216),
+    ]
+    plan = _cache_plan(table, None)
+    assert [(item["kind"], tuple(item["rows"])) for item in plan] == [
+        ("kvpe", layers.mla),
+        ("index", layers.index),
+        ("window", layers.window),
+    ]
+    for i, ids in enumerate((layers.mla, layers.index, layers.window)):
+        assert table.config_name(i) == f"{i:02d}" and table.config(i).num_layers == 106
+        assert tuple(p for p in range(106) if table.lookup(p, 0, 0, i).size_bytes) == ids
+    assert table.config(2).tensor_type == d.KvChunkTensorType.Snapshot
+    assert table.config(2).max_sequence_length == 128
+    assert [table.config(i).chunk_n_tokens for i in range(3)] == [32, 32, 1]
+    assert table.config(2).chunk_size_bytes == 704
+    assert table.num_position_chunks(2) == 128
+    # Each physical layer has a single 32-row stripe in bank 0. The coda starts at
+    # pass 82 but uses cache row 54, and only full indexers consume index rows.
+    for cfg, ids, base in [(0, layers.mla, 0x1000_0000), (1, layers.index, 0x2000_0000)]:
+        for physical, layer in enumerate(ids):
+            assert table.lookup(layer, 0, 0, cfg).noc_addr == base + physical * table.config(cfg).chunk_size_bytes
+    for layer in layers.window:
+        for slot in (0, 1):
+            for pos in range(128):
+                loc = table.lookup(layer, pos, slot, 2)
+                bank = slot * 4 + pos // 32
+                assert loc.noc_addr == (bank << 32) | (0x3000_0000 + pos % 32 * 704)
+                assert loc.size_bytes == 704
+                assert int(table.get_device_group(loc.device_group_index).fabric_node_ids[0].chip_id) == layer - 54
+
+
+def test_glm54_verify_migrated_window_and_token_caches(glm54_table, monkeypatch):
+    from models.demos.common.prefill.runners.migration_driver import _verify_dst_vs_src_bytes
+
+    table, _, layers, _ = glm54_table
+    layer = layers.index[0]
+    devices = {(0, chip): chip for chip in range(32)}
+    reads = []
+    corrupt = None
+
+    def read(uid, addr, size):
+        reads.append((uid, addr, size))
+        return bytes([int(addr == corrupt)]) * size
+
+    monkeypatch.setattr(ttnn.experimental.disaggregation, "read_dram_umd", read)
+
+    def verify():
+        return _verify_dst_vs_src_bytes(table, devices, [(0, 1, 32)], [layer, 54])
+
+    assert verify()
+    assert len(reads) == 2 * (2 + 128)
+    for cfg, row, pos in [(0, layer, 0), (1, layer, 0), (2, 54, 127)]:
+        corrupt = table.lookup(row, pos, 1, cfg).noc_addr
+        assert not verify()
+
+
+def test_glm54_migration_contract(expect_error, monkeypatch):
+    from models.demos.common.prefill.runners import prefill_producer
+    from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
+
+    runtime = object.__new__(TtGlm54Runtime)
+    runtime.config = SimpleNamespace(
+        first_layer_idx=0, num_layers=78, mtp_levels=0, dflash_enabled=False, max_seq_len=8192
+    )
+    runtime.hf_config = GLM54Adapter().load_hf_config()
+    runtime.mesh_device = SimpleNamespace(dram_grid_size=lambda: SimpleNamespace(x=8))
+    history = SimpleNamespace(dtype=ttnn.fp8_e4m3)
+    runtime.model = SimpleNamespace(num_layer_passes=106, sliding_window_cache=SimpleNamespace(saved_kv=history))
+    storage = SimpleNamespace(dtype=ttnn.fp8_e4m3, shape=(78, 1, 256, 656))
+    caches = SimpleNamespace(kvpe=SimpleNamespace(storage=storage), index=object())
+    with expect_error(ValueError, "one complete trunk"):
+        runtime.kv_migration_stages(caches, 0, 105)
+    for obj, key, value, message in [
+        (runtime.config, "mtp_levels", 1, "one complete trunk"),
+        (runtime.config, "dflash_enabled", True, "one complete trunk"),
+        (runtime.model, "sliding_window_cache", None, "shared windows"),
+        (history, "dtype", ttnn.bfloat16, "scaled FP8"),
+        (storage, "dtype", ttnn.bfloat16, "scaled FP8"),
+        (caches, "index", None, "index cache"),
+        (storage, "shape", (78, 1, 160, 656), "DRAM bank 0"),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            with expect_error(ValueError, message):
+                runtime.build_kv_chunk_table(caches, "unused")
+    monkeypatch.setattr(prefill_producer, "PASS_SCHEDULE", GLM54Adapter().pipeline_schedule())
+    monkeypatch.setenv("PREFILL_PRODUCER_CHECK_PCC", "1")
+    with expect_error(ValueError, "dst-bytes"):
+        prefill_producer._config_from_env()
+
+
+@pytest.mark.parametrize("chips,banks", [(32, 8), (32, 7), (16, 8)])
+def test_glm54_window_snapshot_sources(chips, banks):
+    from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
+
+    layout = SlidingWindowLayout(6, 28, 160 * chips, chips=chips)
+    seen = set()
+    for slot in range(layout.slots):
+        for layer in range(layout.layers):
+            rows = layout.snapshot_rows(slot, layer, banks=banks, address=4096, stride=704)
+            for expected, (pos, chip, bank, addr) in zip(range(128), rows, strict=True):
+                assert pos == expected and chip == layer % chips
+                offset, row = divmod((addr - 4096) // 704, 32)
+                local_layer = slot if chips == 32 else slot * 2 + layer // 16
+                assert (offset * banks + bank) * 32 + row == local_layer * 128 + pos
+                assert (chip, bank, addr) not in seen
+                seen.add((chip, bank, addr))

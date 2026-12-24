@@ -594,7 +594,18 @@ class ProducerConfig:
     forward_chunks: int = 1
 
 
+def _require_golden_support() -> None:
+    if PASS_SCHEDULE is not None:
+        raise ValueError(
+            "Golden KV checks require one physical layer per position. For GLM-5.4 use "
+            "PREFILL_PRODUCER_CHECK_PCC=0 and --verify-migration=dst-bytes."
+        )
+
+
 def _config_from_env() -> ProducerConfig:
+    verify = os.environ.get("PREFILL_PRODUCER_CHECK_PCC", "0") == "1"
+    if verify:
+        _require_golden_support()
     max_chunks = MAX_SEQ_LEN // CHUNK_SIZE
     chunk_bounds = [int(x) for x in os.environ.get("PREFILL_PRODUCER_CHUNKS", "11").split(",")]
     chunks_max = min(chunk_bounds[-1], max_chunks)
@@ -623,7 +634,7 @@ def _config_from_env() -> ProducerConfig:
         gap_ms=(gap_lo, gap_hi),
         mid_chunk_end_prob=float(os.environ.get("PREFILL_PRODUCER_MID_END_PROB", "0.0")),
         seed=int(os.environ.get("PREFILL_PRODUCER_SEED", "1234")),
-        verify=os.environ.get("PREFILL_PRODUCER_CHECK_PCC", "0") == "1",
+        verify=verify,
         drain_acks=os.environ.get("PREFILL_PRODUCER_DRAIN_ACKS", "0") == "1",
         pcc_threshold=float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.93")),
         interleave=interleave,
