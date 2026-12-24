@@ -111,15 +111,16 @@ class HistoryScratch:
         )
         ttnn.experimental.deepseek_prefill.attach_flash_window(metadata, plan.compact_indices, selected, slots)
 
-    def rank_and_gather(self, scores):
+    def rank_history(self, scores, *, gather):
         resources = self.overlap
         if resources is None:
             ranked = rank_pairs(scores, self.rank_length, block_max=self.block_max)
-            self.gather()
+            if gather:
+                self.gather()
             return ranked
 
-        # GLM's closed overlap region. NoC0 reads scores while the fabric
-        # routers write KV on NoC1. Clearing the manager joins both branches.
+        # Keep rank on the same core grid and NoC in both delivery modes.
+        # Only the gather route uses NoC1 concurrently for history transfer.
         try:
             self.controller.sub_device_load(resources.manager_id)
             try:
@@ -131,12 +132,13 @@ class HistoryScratch:
                     sub_core_grids=resources.topk_core_grid,
                     dram_read_noc=ttnn.NOC.NOC_0,
                 )
-                self.gather(
-                    subdevice_id=resources.gather_subdevice_id,
-                    sub_core_grids=resources.gather_core_grid,
-                    ready_semaphore=resources.ready_semaphore,
-                    data_valid_semaphore=resources.data_valid_semaphore,
-                )
+                if gather:
+                    self.gather(
+                        subdevice_id=resources.gather_subdevice_id,
+                        sub_core_grids=resources.gather_core_grid,
+                        ready_semaphore=resources.ready_semaphore,
+                        data_valid_semaphore=resources.data_valid_semaphore,
+                    )
             finally:
                 self.controller.sub_device_clear()
         except BaseException:
@@ -231,13 +233,12 @@ class PairSource:
         scratch = self.history.scratch
         maxima = scratch.block_max
         scores = self.score(q, self.history.active_keys, weights, metadata, block_max=maxima)
+        ranked = scratch.rank_history(scores, gather=not scratch.dispatching)
         if scratch.dispatching:
-            ranked = rank_pairs(scores, scratch.rank_length, block_max=maxima)
             scratch.dispatch(
                 metadata, scores, ranked, self.selected, self.history.slots, native_ties=ranked.shape[-1] == 512
             )
         else:
-            ranked = scratch.rank_and_gather(scores)
             ttnn.experimental.deepseek_prefill.compose_flash_indices(
                 metadata,
                 scores,
