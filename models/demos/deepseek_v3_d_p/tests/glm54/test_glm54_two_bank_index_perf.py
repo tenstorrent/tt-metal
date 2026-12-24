@@ -125,8 +125,7 @@ def test_glm54_two_bank_joint_list_perf(request, mesh_device, device_params):
 def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params):
     """Time the window setup that runs once per chunk.
 
-    Since start_chunk returns nothing, the timing includes a [query rows, 256]
-    uint32 copy of the permutation for the trace comparison.
+    The timing includes a copy of the packed window rows for the trace comparison.
     """
     require_high_power("GLM-5.4 two-bank start_chunk perf")
     clock = hold_full_cpu_clock()
@@ -135,7 +134,7 @@ def test_glm54_two_bank_start_chunk_perf(request, mesh_device, device_params):
 
     def step():
         case.start_chunk()
-        return ttnn.clone(case.index._perm)
+        return ttnn.clone(case.index._window_rows)
 
     _report_index_build(device_params, mesh_device, "start_chunk", step)
     case.free()
