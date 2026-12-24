@@ -1144,7 +1144,9 @@ FORCE_INLINE void noc_async_write_with_state(
  *
  * On Blackhole, it waits for NOC_CMD_CTRL to be ready, nothing else, so no preceding barrier is required. On
  * Wormhole and Quasar, it does nothing. It never waits for the writes themselves: before reusing their source
- * buffers, call \a noc_async_writes_flushed (or \a noc_async_write_barrier).
+ * buffers, call \a noc_async_writes_flushed for non-posted writes or \a noc_async_posted_writes_flushed for posted
+ * ones, with the same \a noc. On Wormhole, Blackhole and Quasar NoC API v1, both compare against the issued-write
+ * counts, so they work only when the writes were issued with \a update_counter = true (the default).
  *
  * Return value: None
  *
