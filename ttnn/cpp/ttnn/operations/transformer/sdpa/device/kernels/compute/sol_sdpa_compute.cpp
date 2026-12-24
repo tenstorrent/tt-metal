@@ -35,6 +35,7 @@ void kernel_main() {
     constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
     constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
+    constexpr bool use_direct_passes = get_named_compile_time_arg_val("use_direct_passes") == 1;
 
     constexpr uint32_t cb_q_in = get_named_compile_time_arg_val("cb_q_in");
     constexpr uint32_t cb_kt_in = get_named_compile_time_arg_val("cb_kt_in");
@@ -71,12 +72,23 @@ void kernel_main() {
     const uint32_t forward_writes_expected = get_common_arg_val<uint32_t>(3);
     const uint32_t backward_writes_expected = get_common_arg_val<uint32_t>(4);
 
-    // Per-core runtime args (head-grouped wave-contiguous Q-block assignment).
-    const uint32_t head_start = get_arg_val<uint32_t>(0);
-    const uint32_t head_stride = get_arg_val<uint32_t>(1);
-    const uint32_t q_start = get_arg_val<uint32_t>(2);
-    const uint32_t q_stride = get_arg_val<uint32_t>(3);
-    const uint32_t waves_per_pass = get_arg_val<uint32_t>(4);
+    // Per-core runtime args (direct per-pass descriptors or cyclic multi-head fallback).
+    uint32_t argidx = 0;
+    uint32_t total_passes = 0u;
+    uint32_t direct_rt_base = 0u;
+    [[maybe_unused]] uint32_t fb_head_start = NH;
+    [[maybe_unused]] uint32_t fb_head_stride = 1u;
+    [[maybe_unused]] uint32_t fb_q_start = 0u;
+    [[maybe_unused]] uint32_t fb_q_stride = 1u;
+    if constexpr (use_direct_passes) {
+        total_passes = get_arg_val<uint32_t>(argidx++);
+        direct_rt_base = argidx;
+    } else {
+        fb_head_start = get_arg_val<uint32_t>(argidx++);
+        fb_head_stride = get_arg_val<uint32_t>(argidx++);
+        fb_q_start = get_arg_val<uint32_t>(argidx++);
+        fb_q_stride = get_arg_val<uint32_t>(argidx++);
+    }
 
     // Hardware startup & canonical format state: unpacker=(cb_qkt_im, cb_qkt_im), packer=cb_qkt_im.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q_in, cb_kt_in, cb_qkt_im);
@@ -100,20 +112,35 @@ void kernel_main() {
         CircularBuffer(cb_meta).pop_front(1);
     }
 
-    const uint32_t n_passes = sol_work::compute_head_n_passes(nb, q_stride, resident_slots);
-    const uint32_t q_count = sol_work::compute_core_total_q(nb, q_start, q_stride, n_passes, waves_per_pass);
+    [[maybe_unused]] uint32_t fb_n_passes = 0u;
+    [[maybe_unused]] uint32_t fb_q_count = 0u;
+    if constexpr (!use_direct_passes) {
+        fb_n_passes = sol_work::compute_head_n_passes(nb, fb_q_stride, resident_slots);
+        fb_q_count = sol_work::compute_core_total_q(nb, fb_q_start, fb_q_stride);
+        if (fb_q_count > 0u && fb_head_start < NH) {
+            const uint32_t n_heads = 1u + (NH - 1u - fb_head_start) / fb_head_stride;
+            total_passes = n_heads * fb_n_passes;
+        }
+    }
 
-    for (uint32_t h = head_start; h < NH; h += head_stride) {
-        if (q_count == 0u) {
+    [[maybe_unused]] uint32_t fb_pass = 0u;
+    for (uint32_t pidx_outer = 0; pidx_outer < total_passes; ++pidx_outer) {
+        uint32_t h_unused = 0u;
+        uint16_t pass_qbs[sol_sdpa_compute::kMaxResidentSlots];
+        uint32_t n_res = 0u;
+        if constexpr (use_direct_passes) {
+            const uint32_t w0 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer);
+            const uint32_t w1 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer + 1u);
+            n_res = sol_work::build_pass_qbs_direct(w0, w1, h_unused, pass_qbs);
+        } else {
+            n_res = sol_work::build_pass_qbs_cyclic(fb_q_count, fb_q_start, fb_q_stride, fb_n_passes, fb_pass, pass_qbs);
+            if (++fb_pass == fb_n_passes) {
+                fb_pass = 0u;
+            }
+        }
+        if (n_res == 0u) {
             continue;
         }
-        for (uint32_t pass = 0; pass < n_passes; ++pass) {
-            uint16_t pass_qbs[sol_sdpa_compute::kMaxResidentSlots];
-            const uint32_t n_res =
-                sol_work::build_pass_qbs(nb, q_start, q_stride, n_passes, waves_per_pass, pass, pass_qbs);
-            if (n_res == 0u) {
-                continue;
-            }
             ASSERT(n_res >= 1 && n_res <= resident_slots);
 
             // Identify which resident slots (at most one) have a partial tail Q length (0 < q_len < 64).
@@ -248,7 +275,6 @@ void kernel_main() {
             }
             sdpa_cb_pop_front_out_of_line(cb_max_in, kStatsCap);
             sdpa_cb_pop_front_out_of_line(cb_q_in, resident_slots * q_chunk_tiles);
-        }
     }
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
     DeviceTimestampedData("C_STEP1", sol_sdpa_compute::g_sol_cprof.step1);

@@ -130,50 +130,361 @@ uint32_t build_sol_active_ring_iter_mask(
     return mask;
 }
 
-struct CoreAssignment {
-    uint32_t head_start = 0;
-    uint32_t head_stride = 1;
-    uint32_t q_start = 0;
-    uint32_t q_stride = 1;
-    uint32_t max_q_per_head = 0;
-    uint32_t waves_per_pass = 1;
+struct CorePass {
+    uint32_t head = 0;
+    uint32_t q0 = 0;
+    uint32_t q_step = 1;
+    uint32_t n_res = 0;
 };
 
-CoreAssignment assign_core_work(uint32_t core_idx, uint32_t num_cores, uint32_t NH, uint32_t nb) {
-    CoreAssignment a{};
+struct CoreWorkPlan {
+    // Direct per-pass mode when !passes.empty(); otherwise fallback cyclic (fb_* fields).
+    std::vector<CorePass> passes;
+    bool single_head_mcast_ok = false;
+    uint32_t mcast_head = 0;
+    uint32_t fb_head_start = 0;
+    uint32_t fb_head_stride = 1;
+    uint32_t fb_q_start = 0;
+    uint32_t fb_q_stride = 1;
+};
+
+std::vector<CoreWorkPlan> build_baseline_work_plan(
+    uint32_t num_cores, uint32_t NH, uint32_t nb, uint32_t resident_slots) {
+    std::vector<CoreWorkPlan> plans(num_cores);
     if (num_cores >= NH) {
-        // Head-grouped wave-contiguous Q-block assignment: head h owns G_h cores, and each pass
-        // deals balanced contiguous subchunks across the G_h cores (see sol_sdpa_work.hpp).
         const uint32_t base_g = num_cores / NH;
         const uint32_t rem = num_cores % NH;
         const uint32_t split = rem * (base_g + 1u);
-        uint32_t h = 0;
-        uint32_t g_idx = 0;
-        uint32_t g_size = 0;
-        if (core_idx < split) {
-            g_size = base_g + 1u;
-            h = core_idx / g_size;
-            g_idx = core_idx - h * g_size;
-        } else {
-            g_size = base_g;
-            const uint32_t off = core_idx - split;
-            h = rem + off / g_size;
-            g_idx = off - (h - rem) * g_size;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            uint32_t h = 0, g_idx = 0, g_size = 0;
+            if (c < split) {
+                g_size = base_g + 1u;
+                h = c / g_size;
+                g_idx = c - h * g_size;
+            } else {
+                g_size = base_g;
+                const uint32_t off = c - split;
+                h = rem + off / g_size;
+                g_idx = off - (h - rem) * g_size;
+            }
+            const uint32_t n_passes = sol_work::compute_head_n_passes(nb, g_size, resident_slots);
+            const uint32_t q_count = sol_work::compute_core_total_q(nb, g_idx, g_size);
+            auto& cp = plans[c];
+            cp.fb_head_start = h;
+            cp.fb_head_stride = NH;
+            cp.fb_q_start = g_idx;
+            cp.fb_q_stride = g_size;
+            if (q_count == 0u || n_passes == 0u) {
+                cp.fb_head_start = NH;  // idle core
+            } else if (n_passes <= sol_work::kMaxDirectPasses) {
+                bool all_nonempty = true;
+                for (uint32_t p = 0; p < n_passes; ++p) {
+                    const uint32_t p_lo = (p * q_count) / n_passes;
+                    const uint32_t p_hi = ((p + 1u) * q_count) / n_passes;
+                    const uint32_t nr = p_hi - p_lo;
+                    if (nr == 0u) {
+                        all_nonempty = false;
+                    } else {
+                        cp.passes.push_back(CorePass{h, g_idx + p_lo * g_size, g_size, nr});
+                    }
+                }
+                cp.single_head_mcast_ok = all_nonempty && (cp.passes.size() == n_passes);
+                cp.mcast_head = h;
+            }
         }
-        a.head_start = h;
-        a.head_stride = NH;  // single head per core
-        a.q_start = g_idx;
-        a.q_stride = g_size;
-        a.max_q_per_head = (nb > 0u) ? ((nb + g_size - 1u) / g_size) : 0u;
     } else {
-        // More heads than cores: core c owns heads h = c, c + num_cores, ... and all their Q blocks.
-        a.head_start = core_idx;
-        a.head_stride = num_cores;
-        a.q_start = 0;
-        a.q_stride = 1;
-        a.max_q_per_head = (core_idx < NH) ? nb : 0u;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            auto& cp = plans[c];
+            cp.fb_head_start = c;
+            cp.fb_head_stride = num_cores;
+            cp.fb_q_start = 0;
+            cp.fb_q_stride = 1;
+            if (c >= NH || nb == 0u) {
+                cp.fb_head_start = NH;
+            }
+        }
     }
-    return a;
+    return plans;
+}
+
+bool build_pass_slot_work_plan(
+    uint32_t num_cores,
+    uint32_t NH,
+    uint32_t nb,
+    uint32_t n_passes,
+    uint32_t resident_slots,
+    std::vector<CoreWorkPlan>& out_plans) {
+    if (num_cores < NH || num_cores % NH == 0u || nb == 0u || n_passes < 2u || n_passes > sol_work::kMaxDirectPasses) {
+        return false;
+    }
+    const uint32_t T = num_cores * n_passes;
+    const uint32_t base_s = T / NH;
+    const uint32_t rem_s = T % NH;
+    if (base_s < n_passes || tt::div_up(nb, base_s) > resident_slots) {
+        return false;
+    }
+    std::vector<uint32_t> S_list(NH);
+    for (uint32_t h = 0; h < NH; ++h) {
+        S_list[h] = base_s + (h < rem_s ? 1u : 0u);
+    }
+    // Group heads with (S_h % n_passes == 0) first so full-core heads occupy contiguous core runs.
+    std::sort(S_list.begin(), S_list.end(), [n_passes](uint32_t a, uint32_t b) {
+        const bool a_rem = (a % n_passes) != 0u;
+        const bool b_rem = (b % n_passes) != 0u;
+        if (a_rem != b_rem) {
+            return !a_rem;
+        }
+        return a > b;
+    });
+
+    out_plans.clear();
+    out_plans.reserve(num_cores);
+    std::vector<CorePass> leftovers;
+
+    for (uint32_t h = 0; h < NH; ++h) {
+        const uint32_t sh = S_list[h];
+        const uint32_t g_min = sh / n_passes;
+        std::vector<std::vector<CorePass>> full_passes(g_min);
+        std::vector<uint32_t> full_load(g_min, 0u);
+
+        for (uint32_t w = 0; w < n_passes; ++w) {
+            const uint32_t cum0 = (w * sh) / n_passes;
+            const uint32_t cum1 = ((w + 1u) * sh) / n_passes;
+            const uint32_t gw_cnt = cum1 - cum0;
+            const uint32_t w_lo = (cum0 * nb) / sh;
+            const uint32_t w_hi = (cum1 * nb) / sh;
+            const uint32_t wlen = w_hi - w_lo;
+
+            std::vector<CorePass> core_slots;
+            core_slots.reserve(g_min);
+            for (uint32_t gw = 0; gw < gw_cnt; ++gw) {
+                const uint32_t nr = (gw < wlen) ? (1u + (wlen - 1u - gw) / gw_cnt) : 0u;
+                if (nr > resident_slots) {
+                    return false;
+                }
+                CorePass cp{h, w_lo + gw, gw_cnt, nr};
+                if (gw < g_min) {
+                    core_slots.push_back(cp);
+                } else {
+                    leftovers.push_back(cp);
+                }
+            }
+            // Greedy LPT pairing across waves so +1 remainders never stack on the same core.
+            std::sort(core_slots.begin(), core_slots.end(), [](const CorePass& a, const CorePass& b) {
+                return a.n_res > b.n_res;
+            });
+            std::vector<uint32_t> order(g_min);
+            for (uint32_t ci = 0; ci < g_min; ++ci) {
+                order[ci] = ci;
+            }
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return full_load[a] < full_load[b]; });
+            for (uint32_t i = 0; i < g_min; ++i) {
+                const uint32_t ci = order[i];
+                full_passes[ci].push_back(core_slots[i]);
+                full_load[ci] += core_slots[i].n_res;
+            }
+        }
+        for (uint32_t ci = 0; ci < g_min; ++ci) {
+            CoreWorkPlan plan{};
+            plan.fb_head_start = NH;
+            bool all_nonempty = true;
+            for (const auto& ps : full_passes[ci]) {
+                if (ps.n_res == 0u) {
+                    all_nonempty = false;
+                } else {
+                    plan.passes.push_back(ps);
+                }
+            }
+            plan.single_head_mcast_ok = all_nonempty && (plan.passes.size() == n_passes);
+            plan.mcast_head = h;
+            out_plans.push_back(std::move(plan));
+        }
+    }
+
+    if (leftovers.size() % n_passes != 0u) {
+        return false;
+    }
+    const uint32_t L = static_cast<uint32_t>(leftovers.size()) / n_passes;
+    if (out_plans.size() + L != num_cores) {
+        return false;
+    }
+    if (L > 0u) {
+        std::sort(leftovers.begin(), leftovers.end(), [](const CorePass& a, const CorePass& b) {
+            if (a.n_res != b.n_res) {
+                return a.n_res > b.n_res;
+            }
+            return a.head < b.head;
+        });
+        std::vector<std::vector<CorePass>> lo_cores(L);
+        std::vector<uint32_t> lo_loads(L, 0u);
+        for (const auto& ps : leftovers) {
+            uint32_t best_c = L;
+            for (uint32_t c = 0; c < L; ++c) {
+                if (lo_cores[c].size() < n_passes) {
+                    if (best_c == L || lo_loads[c] < lo_loads[best_c] ||
+                        (lo_loads[c] == lo_loads[best_c] && lo_cores[c].size() < lo_cores[best_c].size())) {
+                        best_c = c;
+                    }
+                }
+            }
+            if (best_c == L) {
+                return false;
+            }
+            lo_cores[best_c].push_back(ps);
+            lo_loads[best_c] += ps.n_res;
+        }
+        for (uint32_t c = 0; c < L; ++c) {
+            std::sort(lo_cores[c].begin(), lo_cores[c].end(), [](const CorePass& a, const CorePass& b) {
+                return a.head < b.head;
+            });
+            CoreWorkPlan plan{};
+            plan.fb_head_start = NH;
+            for (const auto& ps : lo_cores[c]) {
+                if (ps.n_res > 0u) {
+                    plan.passes.push_back(ps);
+                }
+            }
+            plan.single_head_mcast_ok = false;
+            out_plans.push_back(std::move(plan));
+        }
+    }
+    return out_plans.size() == num_cores;
+}
+
+bool build_leftover_work_plan(
+    uint32_t num_cores,
+    uint32_t NH,
+    uint32_t nb,
+    uint32_t n_passes,
+    uint32_t resident_slots,
+    std::vector<CoreWorkPlan>& out_plans) {
+    if (num_cores < NH || num_cores % NH == 0u || nb == 0u || n_passes == 0u ||
+        n_passes > sol_work::kMaxDirectPasses) {
+        return false;
+    }
+    const uint32_t base_g = num_cores / NH;
+    const uint32_t rem_cores = num_cores % NH;
+    const uint32_t cur_max = tt::div_up(nb, base_g);
+    const uint32_t opt_q = tt::div_up(NH * nb, num_cores);
+    if (opt_q >= cur_max || opt_q > n_passes * resident_slots) {
+        return false;
+    }
+    const uint32_t cap = base_g * opt_q;
+    if (nb <= cap) {
+        return false;
+    }
+    const uint32_t rem_per_head = nb - cap;
+
+    // Pick largest n_hi in [0, rem_cores - 1] such that L = rem_cores - n_hi leftover cores have headroom
+    // (<= opt_q - 2 blocks/core) to hide any extra KC/VC pass.
+    int32_t chosen_n_hi = -1;
+    for (int32_t n_hi = static_cast<int32_t>(rem_cores) - 1; n_hi >= 0; --n_hi) {
+        const uint32_t L = rem_cores - static_cast<uint32_t>(n_hi);
+        const uint32_t n_lo = NH - static_cast<uint32_t>(n_hi);
+        const uint32_t max_lo_q = tt::div_up(n_lo * rem_per_head, L);
+        if (max_lo_q <= std::max(1u, opt_q > 2u ? (opt_q - 2u) : 1u)) {
+            chosen_n_hi = n_hi;
+            break;
+        }
+        if (chosen_n_hi < 0 && max_lo_q <= opt_q) {
+            chosen_n_hi = n_hi;
+        }
+    }
+    if (chosen_n_hi < 0) {
+        return false;
+    }
+    const uint32_t n_hi = static_cast<uint32_t>(chosen_n_hi);
+    const uint32_t n_lo = NH - n_hi;
+    const uint32_t L = rem_cores - n_hi;
+    const uint32_t tot_rem = n_lo * rem_per_head;
+
+    out_plans.clear();
+    out_plans.reserve(num_cores);
+
+    // 1. n_hi heads with (base_g + 1) full cores.
+    for (uint32_t h = 0; h < n_hi; ++h) {
+        const uint32_t g_sz = base_g + 1u;
+        for (uint32_t g = 0; g < g_sz; ++g) {
+            const uint32_t q_cnt = sol_work::compute_core_total_q(nb, g, g_sz);
+            CoreWorkPlan plan{};
+            plan.fb_head_start = NH;
+            bool all_nonempty = true;
+            for (uint32_t p = 0; p < n_passes; ++p) {
+                const uint32_t p_lo = (p * q_cnt) / n_passes;
+                const uint32_t p_hi = ((p + 1u) * q_cnt) / n_passes;
+                const uint32_t nr = p_hi - p_lo;
+                if (nr > resident_slots) {
+                    return false;
+                }
+                if (nr == 0u) {
+                    all_nonempty = false;
+                } else {
+                    plan.passes.push_back(CorePass{h, g + p_lo * g_sz, g_sz, nr});
+                }
+            }
+            plan.single_head_mcast_ok = all_nonempty && (plan.passes.size() == n_passes);
+            plan.mcast_head = h;
+            out_plans.push_back(std::move(plan));
+        }
+    }
+
+    // 2. n_lo heads with base_g full cores covering [0, cap) cyclically + leftover [cap, nb).
+    for (uint32_t h = n_hi; h < NH; ++h) {
+        for (uint32_t g = 0; g < base_g; ++g) {
+            const uint32_t q_cnt = sol_work::compute_core_total_q(cap, g, base_g);
+            CoreWorkPlan plan{};
+            plan.fb_head_start = NH;
+            bool all_nonempty = true;
+            for (uint32_t p = 0; p < n_passes; ++p) {
+                const uint32_t p_lo = (p * q_cnt) / n_passes;
+                const uint32_t p_hi = ((p + 1u) * q_cnt) / n_passes;
+                const uint32_t nr = p_hi - p_lo;
+                if (nr > resident_slots) {
+                    return false;
+                }
+                if (nr == 0u) {
+                    all_nonempty = false;
+                } else {
+                    plan.passes.push_back(CorePass{h, g + p_lo * base_g, base_g, nr});
+                }
+            }
+            plan.single_head_mcast_ok = all_nonempty && (plan.passes.size() == n_passes);
+            plan.mcast_head = h;
+            out_plans.push_back(std::move(plan));
+        }
+    }
+
+    // 3. L leftover cores covering all n_lo * rem_per_head leftover blocks.
+    for (uint32_t cl = 0; cl < L; ++cl) {
+        const uint32_t fl_lo = (cl * tot_rem) / L;
+        const uint32_t fl_hi = ((cl + 1u) * tot_rem) / L;
+        CoreWorkPlan plan{};
+        plan.fb_head_start = NH;
+        plan.single_head_mcast_ok = false;
+        uint32_t off = 0u;
+        for (uint32_t h = n_hi; h < NH; ++h) {
+            const uint32_t p_lo = std::max(fl_lo, off);
+            const uint32_t p_hi = std::min(fl_hi, off + rem_per_head);
+            if (p_hi > p_lo) {
+                const uint32_t plen = p_hi - p_lo;
+                const uint32_t q_base = cap + (p_lo - off);
+                const uint32_t np_piece = tt::div_up(plen, resident_slots);
+                for (uint32_t p = 0; p < np_piece; ++p) {
+                    const uint32_t sub_lo = (p * plen) / np_piece;
+                    const uint32_t sub_hi = ((p + 1u) * plen) / np_piece;
+                    if (sub_hi > sub_lo) {
+                        plan.passes.push_back(CorePass{h, q_base + sub_lo, 1u, sub_hi - sub_lo});
+                    }
+                }
+            }
+            off += rem_per_head;
+        }
+        if (plan.passes.size() > sol_work::kMaxDirectPasses) {
+            return false;
+        }
+        out_plans.push_back(std::move(plan));
+    }
+    return out_plans.size() == num_cores;
 }
 
 struct SolCbLayout {
@@ -264,18 +575,9 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         grid_size,
         mesh_device->compute_with_storage_grid_size());
 
-    // Build cyclic head-grouped core assignments and find max Q blocks per core per head.
-    std::vector<CoreAssignment> assignments(num_cores);
-    uint32_t max_q_per_core_per_head = 0;
-    uint32_t num_active_cores = 0;
-    for (uint32_t c = 0; c < num_cores; ++c) {
-        assignments[c] = assign_core_work(c, num_cores, NH, nb);
-        max_q_per_core_per_head = std::max(max_q_per_core_per_head, assignments[c].max_q_per_head);
-        if (assignments[c].max_q_per_head > 0) {
-            ++num_active_cores;
-        }
-    }
-    num_active_cores = std::max(1u, num_active_cores);
+    const uint32_t max_g_size = (num_cores >= NH) ? tt::div_up(num_cores, NH) : 1u;
+    const uint32_t max_q_baseline =
+        (nb == 0u) ? 0u : ((num_cores >= NH) ? tt::div_up(nb, num_cores / NH) : nb);
 
     // Data formats and tile sizes.
     const tt::DataFormat q_df = tt::tt_metal::datatype_to_dataformat_converter(input_q.dtype());
@@ -299,10 +601,6 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t exact_mask_cb_bytes = has_exact_block_mask ? tt::round_up(exact_mask_bytes, 64u) : 0u;
 
     const uint32_t q_block_tiles = kSolBlockTiles * DHt;
-    uint32_t max_g_size = 1u;
-    for (uint32_t c = 0; c < num_cores; ++c) {
-        max_g_size = std::max(max_g_size, assignments[c].q_stride);
-    }
     const uint32_t mcast_union_bytes = tt::round_up(max_g_size * 16u, 64u);
 
     const auto calc_exp_diff_cap = [&](uint32_t mg_slots) -> uint32_t {
@@ -419,10 +717,10 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         uint32_t qk_cap = 0;
         uint32_t exp_diff_cap = 0;
     };
-    const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
-    const auto plan_l1_for_b = [&](uint32_t cand_b) -> SolL1Plan {
+    const auto plan_l1_for_b = [&](uint32_t cand_b, uint32_t max_q_target) -> SolL1Plan {
         SolL1Plan p{};
         p.max_exact_blocks = cand_b;
+        const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_target));
         uint32_t fit_slots = max_candidate_slots;
         while (fit_slots > 0) {
             const uint32_t min_pg = std::min(fit_slots, kSolMinProxyGroupSlots);
@@ -436,9 +734,9 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         }
         p.valid = true;
         p.resident_slots = fit_slots;
-        p.num_passes = (max_q_per_core_per_head > 0) ? tt::div_up(max_q_per_core_per_head, fit_slots) : 1u;
-        if (max_q_per_core_per_head > 0) {
-            p.resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, p.num_passes));
+        p.num_passes = (max_q_target > 0) ? tt::div_up(max_q_target, fit_slots) : 1u;
+        if (max_q_target > 0) {
+            p.resident_slots = std::min(fit_slots, tt::div_up(max_q_target, p.num_passes));
         }
 
         const uint32_t min_pg = std::min(p.resident_slots, kSolMinProxyGroupSlots);
@@ -495,7 +793,42 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         return p;
     };
 
-    SolL1Plan l1_plan = plan_l1_for_b(kSolMaxExactBlocks);
+    const auto plan_for_max_q = [&](uint32_t max_q_target) -> SolL1Plan {
+        SolL1Plan plan = plan_l1_for_b(kSolMaxExactBlocks, max_q_target);
+        if (!plan.valid) {
+            return plan;
+        }
+        // Adaptive exact batch width:
+        // - Compact K/V formats (bf8, multi-pass): widen to B=16 when it achieves 1 Step 1+3 wave with 2x K
+        //   buffering; else widen to B=12 with 2x K buffering; else B=16 with 1x K buffering.
+        // - Wide K/V formats (bf16, L1-constrained with >=3 Step 1+3 waves): tighten to B=6 when doing so keeps
+        //   the same pass count while cutting Step 1+3 waves and widening max_group_slots/qk_cap.
+        if (k_tile_size < bf16_tile_size && plan.num_passes >= 2u) {
+            const SolL1Plan wide16 = plan_l1_for_b(16u, max_q_target);
+            if (wide16.valid && wide16.num_pg_groups == 1u && wide16.kt_buf_mult >= 2u &&
+                wide16.num_passes <= plan.num_passes + 1u) {
+                return wide16;
+            }
+            const SolL1Plan wide12 = plan_l1_for_b(12u, max_q_target);
+            if (wide12.valid && wide12.num_pg_groups == 1u && wide12.kt_buf_mult >= 2u &&
+                wide12.num_passes <= plan.num_passes) {
+                return wide12;
+            }
+            if (wide16.valid && wide16.num_pg_groups == 1u && wide16.num_passes <= plan.num_passes + 1u) {
+                return wide16;
+            }
+        } else if (k_tile_size >= bf16_tile_size && (plan.num_pg_groups >= 3u || plan.kt_buf_mult < 2u)) {
+            const SolL1Plan tight = plan_l1_for_b(6u, max_q_target);
+            if (tight.valid && tight.num_passes == plan.num_passes &&
+                (tight.kt_buf_mult > plan.kt_buf_mult || tight.num_pg_groups < plan.num_pg_groups ||
+                 (tight.max_group_slots > plan.max_group_slots && tight.qk_cap > plan.qk_cap))) {
+                return tight;
+            }
+        }
+        return plan;
+    };
+
+    SolL1Plan l1_plan = plan_for_max_q(max_q_baseline);
     TT_FATAL(
         l1_plan.valid,
         "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
@@ -504,20 +837,49 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         avail_l1,
         total_l1);
 
-    // Adaptive exact batch width:
-    // - Compact K/V formats (bf8, multi-pass): widen to B=16 when it achieves 1 Step 1+3 wave (halves batch count
-    //   and S2/S2b/sync overhead while filling DEST cleanly).
-    // - Wide K/V formats (bf16, L1-constrained with >=3 Step 1+3 waves): tighten to B=6 when doing so keeps the
-    //   same pass count while cutting Step 1+3 waves and widening max_group_slots/qk_cap.
-    if (k_tile_size < bf16_tile_size && l1_plan.num_passes >= 2u) {
-        const SolL1Plan wide = plan_l1_for_b(16u);
-        if (wide.valid && wide.num_pg_groups == 1u && wide.num_passes <= l1_plan.num_passes + 1u) {
-            l1_plan = wide;
+    // Cross-head static load balancing when num_cores >= NH and num_cores % NH != 0 (e.g. 110/14 or 120/14):
+    // - >=3 passes (sc_32768): Leftover-Split cuts max Q/core to ceil(NH*nb/num_cores) and unlocks 2x K buffering.
+    // - 2 passes (15s, 10s bf16): Pass-Slot Cyclic keeps exact 2 passes on every core, eliminates 7-core straggler
+    //   heads (31->29 Q/core at 15s, 21->20 at 10s), and drops resident_slots (16->15) to unlock 2x K buffering.
+    // - 1 pass (5s, 10s bf8): keep single-pass head-grouped assignment to avoid extra KC/VC passes.
+    std::vector<CoreWorkPlan> core_plans;
+    bool built_balanced = false;
+    if (num_cores >= NH && (num_cores % NH) != 0u && nb > 0u) {
+        const uint32_t opt_q = tt::div_up(NH * nb, num_cores);
+        const SolL1Plan est_plan = plan_for_max_q(opt_q);
+        if (est_plan.valid && est_plan.num_passes >= 2u) {
+            if (est_plan.num_passes >= 3u) {
+                if (build_leftover_work_plan(
+                        num_cores, NH, nb, est_plan.num_passes, est_plan.resident_slots, core_plans)) {
+                    l1_plan = est_plan;
+                    built_balanced = true;
+                }
+            }
+            if (!built_balanced) {
+                const uint32_t T = num_cores * est_plan.num_passes;
+                const uint32_t s_min = T / NH;
+                const uint32_t max_pass_q = tt::div_up(nb, s_min);
+                const SolL1Plan ps_plan = plan_for_max_q(max_pass_q * est_plan.num_passes);
+                if (ps_plan.valid && ps_plan.num_passes == est_plan.num_passes &&
+                    ps_plan.resident_slots >= max_pass_q) {
+                    if (build_pass_slot_work_plan(
+                            num_cores, NH, nb, ps_plan.num_passes, ps_plan.resident_slots, core_plans)) {
+                        l1_plan = ps_plan;
+                        built_balanced = true;
+                    }
+                }
+            }
         }
-    } else if (k_tile_size >= bf16_tile_size && l1_plan.num_pg_groups >= 3u) {
-        const SolL1Plan tight = plan_l1_for_b(6u);
-        if (tight.valid && tight.num_passes == l1_plan.num_passes && tight.num_pg_groups < l1_plan.num_pg_groups) {
-            l1_plan = tight;
+    }
+    if (!built_balanced) {
+        core_plans = build_baseline_work_plan(num_cores, NH, nb, l1_plan.resident_slots);
+    }
+
+    bool use_direct_passes = true;
+    for (const auto& cp : core_plans) {
+        if (cp.passes.empty() && cp.fb_head_start < NH) {
+            use_direct_passes = false;
+            break;
         }
     }
 
@@ -532,9 +894,15 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     const uint32_t qk_cap = l1_plan.qk_cap;
     const uint32_t exp_diff_cap = l1_plan.exp_diff_cap;
 
+    uint32_t num_active_cores = 0;
     for (uint32_t c = 0; c < num_cores; ++c) {
-        assignments[c].waves_per_pass = 1u;
+        const auto& cp = core_plans[c];
+        if (!cp.passes.empty() ||
+            (cp.fb_head_start < NH && sol_work::compute_core_total_q(nb, cp.fb_q_start, cp.fb_q_stride) > 0u)) {
+            ++num_active_cores;
+        }
     }
+    num_active_cores = std::max(1u, num_active_cores);
 
     log_debug(
         tt::LogOp,
@@ -769,6 +1137,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         {"mcast_ack_sem_id", mcast_ack_sem_id},
         {"mcast_recv_sem_id", mcast_recv_sem_id},
         {"mcast_valid_sem_id", mcast_valid_sem_id},
+        {"use_direct_passes", use_direct_passes ? 1u : 0u},
     };
 
     // Kernel defines (matching sdpa_streaming_common.hpp expectations).
@@ -883,31 +1252,43 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     // - Multi-pass with 2x K buffering: 3-core sub-groups balance 3x DRAM savings against low union inflation.
     // - 1x K buffering (L1-tight long-seq bf16 & bf8): 2-core pairwise unicast cuts DRAM 2x with minimal lockstep
     //   barrier and adjacent-Q union inflation.
-    const uint32_t mcast_max_group =
-        (num_passes_plan == 1u && kt_buf_mult >= 2u) ? max_g_size : ((kt_buf_mult >= 2u) ? 3u : 2u);
+    uint32_t mcast_max_group = 2u;
+    if (num_passes_plan == 1u && kt_buf_mult >= 2u) {
+        // Small single-pass (5s, <=14 slots): full head-group mcast; large single-pass (10s bf8, >14 slots):
+        // cap at 3-core sub-groups to avoid 8-core union explosion.
+        mcast_max_group = (resident_slots <= 14u) ? max_g_size : 3u;
+    } else if (num_passes_plan == 2u) {
+        // 2-pass workloads: 4-core sub-groups when fully 2x K/V double-buffered and compact (10s bf16, <=12 slots);
+        // 3-core sub-groups otherwise (15s bf16 & bf8), cutting DRAM contention 3x with minimal union inflation.
+        mcast_max_group = (kt_buf_mult >= 2u && v_buf_mult >= 2u && resident_slots <= 12u) ? 4u : 3u;
+    } else {
+        // >=3 passes (sc_32768) or 1x K buffering: 2-core pairwise unicast minimizes union inflation & lockstep tax.
+        mcast_max_group = 2u;
+    }
     if (mcast_max_group >= 2u && num_cores >= NH && nb > 0u) {
         uint32_t c0 = 0;
         while (c0 < num_cores) {
-            const uint32_t g_size = assignments[c0].q_stride;
-            if (g_size >= 2u && c0 + g_size <= num_cores) {
-                const uint32_t n_passes = sol_work::compute_head_n_passes(nb, g_size, resident_slots);
+            if (!core_plans[c0].single_head_mcast_ok || core_plans[c0].passes.empty()) {
+                ++c0;
+                continue;
+            }
+            const uint32_t run_head = core_plans[c0].mcast_head;
+            const uint32_t run_passes = static_cast<uint32_t>(core_plans[c0].passes.size());
+            uint32_t c1 = c0 + 1u;
+            while (c1 < num_cores && core_plans[c1].single_head_mcast_ok &&
+                   core_plans[c1].mcast_head == run_head && core_plans[c1].passes.size() == run_passes) {
+                ++c1;
+            }
+            const uint32_t g_size = c1 - c0;
+            if (g_size >= 2u) {
                 const uint32_t n_sub = tt::div_up(g_size, mcast_max_group);
                 for (uint32_t s_idx = 0; s_idx < n_sub; ++s_idx) {
                     const uint32_t g_lo = (s_idx * g_size) / n_sub;
                     const uint32_t g_hi = ((s_idx + 1u) * g_size) / n_sub;
                     const uint32_t sub_size = g_hi - g_lo;
                     const uint32_t sub_c0 = c0 + g_lo;
-                    if (sub_size < 2u) {
+                    if (sub_size < 2u || sub_size > max_g_size) {
                         continue;
-                    }
-                    bool ok = (n_passes > 0u);
-                    for (uint32_t g = g_lo; g < g_hi && ok; ++g) {
-                        for (uint32_t p = 0; p < n_passes; ++p) {
-                            if (sol_work::compute_pass_q_count(nb, g, g_size, n_passes, 1u, p) == 0u) {
-                                ok = false;
-                                break;
-                            }
-                        }
                     }
                     // Group follower cores c = sub_c0 + 1 .. sub_c0 + sub_size - 1 into horizontal contiguous segments.
                     struct Seg {
@@ -916,7 +1297,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
                         uint32_t n = 0;
                     };
                     std::vector<Seg> segs;
-                    if (ok) {
+                    bool ok = true;
+                    {
                         uint32_t f = sub_c0 + 1u;
                         while (f < sub_c0 + sub_size) {
                             const uint32_t row_y = f / grid_size.x;
@@ -960,18 +1342,33 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
                     }
                 }
             }
-            c0 += std::max(1u, g_size);
+            c0 = c1;
         }
     }
 
-    // Per-core runtime args (pack mcast coords into 4 words to keep Tensix kernel config buffer compact).
+    // Per-core runtime args (pack mcast coords into 4 words and each pass into 2 words).
     std::vector<uint32_t> reader_signaler_args;
     if (ring_size > 1) {
         sdpa_fused_op_signaler->push_ring_sdpa_fused_op_rt_args(reader_signaler_args);
     }
+    const auto append_work_args = [use_direct_passes](KernelDescriptor::RTArgList& out, const CoreWorkPlan& cp) {
+        if (use_direct_passes) {
+            const uint32_t ndp = static_cast<uint32_t>(cp.passes.size());
+            out.push_back(ndp);
+            for (const auto& ps : cp.passes) {
+                out.push_back(sol_work::pack_pass_w0(ps.head, ps.n_res));
+                out.push_back(sol_work::pack_pass_w1(ps.q0, ps.q_step));
+            }
+        } else {
+            out.push_back(cp.fb_head_start);
+            out.push_back(cp.fb_head_stride);
+            out.push_back(cp.fb_q_start);
+            out.push_back(cp.fb_q_stride);
+        }
+    };
     for (uint32_t c = 0; c < num_cores; ++c) {
         const CoreCoord core = {c % grid_size.x, c / grid_size.x};
-        const auto& a = assignments[c];
+        const auto& cp = core_plans[c];
         const auto& mc = mcast_cfgs[c];
 
         const uint32_t mc_meta = (mc.enabled & 1u) | ((mc.is_leader & 1u) << 1u) | ((mc.n_followers & 0x3Fu) << 2u) |
@@ -985,34 +1382,22 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
 
         KernelDescriptor::RTArgList r_args;
         r_args.push_back(c);
-        r_args.push_back(a.head_start);
-        r_args.push_back(a.head_stride);
-        r_args.push_back(a.q_start);
-        r_args.push_back(a.q_stride);
-        r_args.push_back(a.waves_per_pass);
         r_args.push_back(mc_meta);
         r_args.push_back(mc_leader);
         r_args.push_back(mc_seg0);
         r_args.push_back(mc_seg1);
+        append_work_args(r_args, cp);
         if (ring_size > 1) {
             r_args.append(reader_signaler_args);
         }
         reader_kernel.emplace_runtime_args(core, r_args);
 
         KernelDescriptor::RTArgList w_args;
-        w_args.push_back(a.head_start);
-        w_args.push_back(a.head_stride);
-        w_args.push_back(a.q_start);
-        w_args.push_back(a.q_stride);
-        w_args.push_back(a.waves_per_pass);
+        append_work_args(w_args, cp);
         writer_kernel.emplace_runtime_args(core, w_args);
 
         KernelDescriptor::RTArgList c_args;
-        c_args.push_back(a.head_start);
-        c_args.push_back(a.head_stride);
-        c_args.push_back(a.q_start);
-        c_args.push_back(a.q_stride);
-        c_args.push_back(a.waves_per_pass);
+        append_work_args(c_args, cp);
         compute_kernel.emplace_runtime_args(core, c_args);
     }
 

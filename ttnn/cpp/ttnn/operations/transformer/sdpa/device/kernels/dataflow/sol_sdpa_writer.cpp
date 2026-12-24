@@ -73,6 +73,7 @@ void kernel_main() {
     constexpr uint32_t identity_scalar_packed = get_named_compile_time_arg_val("identity_scalar_packed");
     constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
     constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
+    constexpr bool use_direct_passes = get_named_compile_time_arg_val("use_direct_passes") == 1;
 
     constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
     constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
@@ -89,11 +90,22 @@ void kernel_main() {
     const uint32_t my_ring_id = get_common_arg_val<uint32_t>(2);
 
     // Per-core runtime args.
-    const uint32_t head_start = get_arg_val<uint32_t>(0);
-    const uint32_t head_stride = get_arg_val<uint32_t>(1);
-    const uint32_t q_start = get_arg_val<uint32_t>(2);
-    const uint32_t q_stride = get_arg_val<uint32_t>(3);
-    const uint32_t waves_per_pass = get_arg_val<uint32_t>(4);
+    uint32_t argidx = 0;
+    uint32_t total_passes = 0u;
+    uint32_t direct_rt_base = 0u;
+    [[maybe_unused]] uint32_t fb_head_start = NH;
+    [[maybe_unused]] uint32_t fb_head_stride = 1u;
+    [[maybe_unused]] uint32_t fb_q_start = 0u;
+    [[maybe_unused]] uint32_t fb_q_stride = 1u;
+    if constexpr (use_direct_passes) {
+        total_passes = get_arg_val<uint32_t>(argidx++);
+        direct_rt_base = argidx;
+    } else {
+        fb_head_start = get_arg_val<uint32_t>(argidx++);
+        fb_head_stride = get_arg_val<uint32_t>(argidx++);
+        fb_q_start = get_arg_val<uint32_t>(argidx++);
+        fb_q_stride = get_arg_val<uint32_t>(argidx++);
+    }
 
     Noc noc;
 
@@ -146,27 +158,44 @@ void kernel_main() {
     constexpr bool output_has_no_padding = (q_local_padded_Nt % Sq_chunk_t) == 0;
     const auto out_generator = PaddedAddrGenerator(out_writer, StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt>());
 
-    const uint32_t n_passes = sol_work::compute_head_n_passes(nb, q_stride, resident_slots);
-    const uint32_t q_count = sol_work::compute_core_total_q(nb, q_start, q_stride, n_passes, waves_per_pass);
+    [[maybe_unused]] uint32_t fb_n_passes = 0u;
+    [[maybe_unused]] uint32_t fb_q_count = 0u;
+    if constexpr (!use_direct_passes) {
+        fb_n_passes = sol_work::compute_head_n_passes(nb, fb_q_stride, resident_slots);
+        fb_q_count = sol_work::compute_core_total_q(nb, fb_q_start, fb_q_stride);
+        if (fb_q_count > 0u && fb_head_start < NH) {
+            const uint32_t n_heads = 1u + (NH - 1u - fb_head_start) / fb_head_stride;
+            total_passes = n_heads * fb_n_passes;
+        }
+    }
 
-    for (uint32_t h = head_start; h < NH; h += head_stride) {
-        if (q_count == 0u) {
+    [[maybe_unused]] uint32_t fb_h = fb_head_start;
+    [[maybe_unused]] uint32_t fb_pass = 0u;
+    for (uint32_t pidx_outer = 0; pidx_outer < total_passes; ++pidx_outer) {
+        uint32_t h = 0u;
+        uint16_t pass_qbs[32];
+        uint32_t n_res = 0u;
+        if constexpr (use_direct_passes) {
+            const uint32_t w0 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer);
+            const uint32_t w1 = get_arg_val<uint32_t>(direct_rt_base + 2u * pidx_outer + 1u);
+            n_res = sol_work::build_pass_qbs_direct(w0, w1, h, pass_qbs);
+        } else {
+            h = fb_h;
+            n_res = sol_work::build_pass_qbs_cyclic(fb_q_count, fb_q_start, fb_q_stride, fb_n_passes, fb_pass, pass_qbs);
+            if (++fb_pass == fb_n_passes) {
+                fb_pass = 0u;
+                fb_h += fb_head_stride;
+            }
+        }
+        if (n_res == 0u) {
             continue;
         }
-        for (uint32_t pass = 0; pass < n_passes; ++pass) {
-            uint16_t pass_qbs[32];
-            const uint32_t n_res =
-                sol_work::build_pass_qbs(nb, q_start, q_stride, n_passes, waves_per_pass, pass, pass_qbs);
-            if (n_res == 0u) {
-                continue;
-            }
-            for (uint32_t g = 0; g < n_res; ++g) {
-                const uint32_t qb = static_cast<uint32_t>(pass_qbs[g]);
-                const Slice dst_slice(0, h, qb * Sq_chunk_t, qb * Sq_chunk_t + Sq_chunk_t, 0, DHt);
-                write_block_row_grouped_trid<output_has_no_padding>(
-                    noc, out_generator, dst_slice, q_local_padded_Nt, cb_out, tile_bytes, /*sbh=*/1, /*flush_trid=*/0);
-            }
-            noc.async_write_barrier();
+        for (uint32_t g = 0; g < n_res; ++g) {
+            const uint32_t qb = static_cast<uint32_t>(pass_qbs[g]);
+            const Slice dst_slice(0, h, qb * Sq_chunk_t, qb * Sq_chunk_t + Sq_chunk_t, 0, DHt);
+            write_block_row_grouped_trid<output_has_no_padding>(
+                noc, out_generator, dst_slice, q_local_padded_Nt, cb_out, tile_bytes, /*sbh=*/1, /*flush_trid=*/0);
         }
+        noc.async_write_barrier();
     }
 }
