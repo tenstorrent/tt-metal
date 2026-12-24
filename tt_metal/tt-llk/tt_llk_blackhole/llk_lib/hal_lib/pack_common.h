@@ -207,13 +207,8 @@ inline void set_packer_config(
     const std::uint32_t config_word2 =
         place<R1.Disable_zero_compress>(1 /*uncompress*/) | place<R1.Out_data_format>(pack_output_dst_format) | place<R1.In_data_format>(pack_hw_src_format);
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
-
     cfg::write<cfg::Access::MMIO, R1.Row_start_section_size, cfg::Sec::S0, 1 /*Count*/>(std::array<std::uint32_t, 1> {config_word0});
     cfg::write<cfg::Access::MMIO, R1.Disable_zero_compress, cfg::Sec::S0, 1 /*Count*/>(std::array<std::uint32_t, 1> {config_word2});
-
-    // Reset L1 accumulation flag
-    reconfigure_packer_l1_acc<0>();
 
     const bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
                                pack_src_format == to_underlying(DataFormat::Float32);
@@ -223,9 +218,20 @@ inline void set_packer_config(
     const bool read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
     const bool read_unsigned = pack_dst_format == to_underlying(DataFormat::UInt8);
 
-    // Round to 10 bit mantissa from fp32 dest
-    const bool round_10b_mant = (is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
-                                (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3));
+    // Branchless round_10b_mant (GEN-04: bit tests avoid cold-fetch branch detour on Float16_b/Float32 dest_acc:Yes)
+    const std::uint32_t is_fp8_e4m3_dst = ((pack_dst_format & 0x1Fu) == to_underlying(DataFormat::Fp8_e4m3)) ? 1u : 0u;
+    const std::uint32_t is_not_a_format = ((0x0c0eu >> (pack_src_format & 0xfu)) & 1u) ^ 1u;
+    const std::uint32_t fp8_round       = is_not_a_format & is_fp8_e4m3_dst;
+    std::uint32_t round_10b_mant        = 0;
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        const std::uint32_t is_fp16_src = (pack_src_format == to_underlying(DataFormat::Float16)) ? 1u : 0u;
+        round_10b_mant                  = is_fp16_src | fp8_round;
+    }
+    else
+    {
+        round_10b_mant = fp8_round;
+    }
 
     const std::uint32_t dest_rd_ctrl_word = place<cfg::PckDestRdCtrl::Read_32b_data>(read_32b_data) | place<cfg::PckDestRdCtrl::Read_unsigned>(read_unsigned) |
                                             place<cfg::PckDestRdCtrl::Read_int8>(read_int8) | place<cfg::PckDestRdCtrl::Round_10b_mant>(round_10b_mant);
@@ -264,6 +270,7 @@ inline void configure_pack(
     sync::wait::thread_idle();
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
+    const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
 
     set_packer_strides<pack_mode>(pack_src_format, tile_c_dim);
 
@@ -271,30 +278,7 @@ inline void configure_pack(
     // owned by _llk_pack_init_, which runs after hw-configure and sets its own value per the
     // "inits own SETADCXX" contract.
 
-    sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
-
-    // Set Fp8 E4M3 mode for packer
-    const bool is_fp8_e4m3 = (pack_dst_format & 0x1F) == static_cast<std::uint32_t>(DataFormat::Fp8_e4m3);
-    cfg::write<cfg::Access::TensixCfgUnit, R1.Pac_LF8_4b_exp, cfg::Sec::S0>(is_fp8_e4m3 ? 1 : 0);
-
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
-        is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
-
-    // Establish the no-override baseline for the Dstacc ALU format-select fields (ADDR32=0), consumed
-    // by the packer: clear Dstacc_val/override so the base REG2_Dstacc format programmed above is
-    // used. The SrcA/SrcB override fields in the same word are owned by the math thread
-    // (_llk_math_hw_configure_); the two writers touch disjoint bits and rely on per-byte RMWCIB
-    // atomicity, so this write does not depend on the surrounding REG_RMW mutex for cross-thread safety.
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::AluFormatSpecReg::Dstacc_val, cfg::Sec::S0, 0>(), cfg::set<cfg::AluFormatSpecReg::Dstacc_override, cfg::Sec::S0, 0>());
-
-    // Config RELU
-    cfg::write<cfg::Access::TensixCfgUnit>(
-        cfg::set<cfg::StaccRelu::ApplyRelu, cfg::Sec::S0>(relu_config & 0xf),
-        cfg::set<cfg::StaccRelu::ReluThreshold, cfg::Sec::S0>((relu_config >> 16) & 0xffff));
-
-    sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
-
+    // Execute all MMIO cfg[] stores immediately while Tensix is already idle (zero Auto-TTSync stalls)
     set_packer_config<is_fp32_dest_acc_en>(pack_src_format, pack_dst_format, num_faces, partial_face);
 
     // Number of reads per face used for resetting tile position generator for edge masks.
@@ -314,6 +298,46 @@ inline void configure_pack(
     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 1>(), 0);
     scalar::set<scalar::Access::MMIO>(hal::gpr<p_gpr_pack::TILE_HEADER + 2>(), 0);
     scalar::set<scalar::Access::MMIO, scalar::Completion::Wait>(hal::gpr<p_gpr_pack::TILE_HEADER + 3>(), 0);
+
+    sync::mutex::acquire<sync::Mutex::M0>(); // mutex::REG_RMW
+
+    const bool is_fp8_e4m3             = (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3);
+    const std::uint32_t pac_lf8_4b_exp = is_fp8_e4m3 ? 1u : 0u;
+
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        const std::uint32_t exp_enable    = (0x080Cu >> (pack_output_dst_format & 0xFu)) & 1u;
+        const std::uint32_t exp_threshold = exp_enable * 113u;
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<R1.Pack_L1_Acc, cfg::Sec::S0, 0>(),
+            cfg::set<R1.Exp_threshold_en, cfg::Sec::S0>(exp_enable),
+            cfg::set<R1.Pac_LF8_4b_exp, cfg::Sec::S0>(pac_lf8_4b_exp),
+            cfg::set<R1.Exp_threshold, cfg::Sec::S0>(exp_threshold));
+    }
+    else
+    {
+        cfg::write<cfg::Access::TensixCfgUnit>(
+            cfg::set<R1.Pack_L1_Acc, cfg::Sec::S0, 0>(),
+            cfg::set<R1.Exp_threshold_en, cfg::Sec::S0, 0>(),
+            cfg::set<R1.Pac_LF8_4b_exp, cfg::Sec::S0>(pac_lf8_4b_exp),
+            cfg::set<R1.Exp_threshold, cfg::Sec::S0, 0>());
+    }
+
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
+        is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);
+
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::AluFormatSpecReg::Dstacc_val, cfg::Sec::S0, 0>(), cfg::set<cfg::AluFormatSpecReg::Dstacc_override, cfg::Sec::S0, 0>());
+
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        cfg::set<cfg::StaccRelu::ApplyRelu, cfg::Sec::S0>(relu_config & 0xf),
+        cfg::set<cfg::StaccRelu::ReluThreshold, cfg::Sec::S0>((relu_config >> 16) & 0xffff));
+
+    sync::mutex::release<sync::Mutex::M0>(); // mutex::REG_RMW
+
+#if !defined(TT_METAL_TTSIM)
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::PackGlobalCfgCtl::pack_disable_fast_tile_end_drain, cfg::Sec::S0, 0>();
+#endif
 }
 
 /**
