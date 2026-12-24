@@ -309,6 +309,7 @@ def test_pack_untilize_quasar(
     is_perf=False,
     perf_report=None,
     pack_shape_at_compile_time=False,
+    block_ct_dim=None,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -341,7 +342,10 @@ def test_pack_untilize_quasar(
     templates = [
         LOOP_FACTOR(loop_factor),
         generate_input_dim(
-            input_dimensions, input_dimensions, tile_dimensions=tile_dimensions
+            input_dimensions,
+            input_dimensions,
+            block_ct_dim=block_ct_dim,
+            tile_dimensions=tile_dimensions,
         ),
         DEST_SYNC(dest_sync),
         UNPACKER_ENGINE_SEL(),
@@ -458,4 +462,41 @@ def test_pack_untilize_compile_time_shape_quasar(
         [PerfRunType.L1_TO_L1],
         loop_factor=1,
         pack_shape_at_compile_time=True,
+    )
+
+
+# Single-column blocks of a wider tensor: the 16x16 and 32x16 strided MOP folds its L1 row-group step into PACR_STRIDE
+# only when 4 * FULL_CT_DIM is a power of two <= 128 (FULL_CT_DIM 2, 32 fold; 3 and 64 take the start/end-op path),
+# and each block after the first packs at a nonzero tile column offset.
+PACK_UNTILIZE_SINGLE_COLUMN_BLOCK_COMBINATIONS = [
+    (
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        DestSync.Half,
+        [2 * tile_dims[0], full_ct_dim * tile_dims[1]],
+        tile_dims,
+    )
+    for tile_dims in [(16, 16), (32, 16)]
+    for full_ct_dim in [2, 3, 32, 64]
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        PACK_UNTILIZE_FLAT_NAMES, PACK_UNTILIZE_SINGLE_COLUMN_BLOCK_COMBINATIONS
+    ),
+)
+def test_pack_untilize_single_column_blocks_quasar(
+    formats, dest_acc, dest_sync, input_dimensions, tile_dimensions
+):
+    test_pack_untilize_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        block_ct_dim=1,
     )

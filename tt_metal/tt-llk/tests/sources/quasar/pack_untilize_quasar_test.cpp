@@ -109,20 +109,25 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
-                    // Unpack one tile row at a time for double-buffering with packer (SyncHalf).
-                    // Writing all tiles at once would cause pack's section done ZEROACC to wipe
-                    // subsequent tile rows after packing the first one.
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    // One block_ct tile block (Dest section) at a time; FULL_CT_DIM / BLOCK_CT_DIM blocks per tile row.
+                    for (std::uint32_t col_block = 0; col_block < FULL_CT_DIM / BLOCK_CT_DIM; col_block++)
                     {
-                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                    }
-                    for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
-                    {
-                        _llk_unpack_unary_operand_to_dest_tile_(block_rt * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
-                    }
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                        // Unpack one block at a time for double-buffering with packer (SyncHalf).
+                        // Writing all tiles at once would cause pack's section done ZEROACC to wipe
+                        // subsequent blocks after packing the first one.
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                        }
+                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                        {
+                            _llk_unpack_unary_operand_to_dest_tile_(
+                                block_rt * FULL_CT_DIM + col_block * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
+                        }
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                        }
                     }
                 }
             }
@@ -134,9 +139,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // pack_untilize_block unpacks one tile at a time, row by row.
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
-                    for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                    for (std::uint32_t col_block = 0; col_block < FULL_CT_DIM / BLOCK_CT_DIM; col_block++)
                     {
-                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, tensor_shape_A);
+                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                        {
+                            _llk_unpack_unary_operand_<SELECTED_UNPACKER>(
+                                block_rt * FULL_CT_DIM + col_block * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, tensor_shape_A);
+                        }
                     }
                 }
             }
@@ -227,12 +236,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                     {
-                        _llk_math_wait_for_dest_available_();
-                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                        for (std::uint32_t col_block = 0; col_block < FULL_CT_DIM / BLOCK_CT_DIM; col_block++)
                         {
-                            _llk_math_eltwise_unary_datacopy_(block_ct);
+                            _llk_math_wait_for_dest_available_();
+                            for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
+                            {
+                                _llk_math_eltwise_unary_datacopy_(block_ct);
+                            }
+                            _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                         }
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }
@@ -242,7 +254,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Math owns each Dest section and lends it to the unpack-to-dest copy.
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
+                for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM * (FULL_CT_DIM / BLOCK_CT_DIM); block_rt++)
                 {
                     _llk_math_wait_for_dest_available_();
                     _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
@@ -361,9 +373,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                 {
-                    _llk_packer_wait_for_math_done_();
-                    _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape);
-                    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    for (std::uint32_t col_block = 0; col_block < FULL_CT_DIM / BLOCK_CT_DIM; col_block++)
+                    {
+                        _llk_packer_wait_for_math_done_();
+                        _llk_pack_untilize_(0 /*dest_idx*/, y * y_stride_external + col_block * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
