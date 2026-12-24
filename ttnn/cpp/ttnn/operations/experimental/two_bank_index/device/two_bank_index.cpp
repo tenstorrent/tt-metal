@@ -59,10 +59,10 @@ ProgramDescriptor row_program(
 }
 
 struct Geometry {
-    uint32_t chunk, local, base, window;
+    uint32_t rows, chunk, local, base, window;
 };
 struct Metadata {
-    Tensor start, end, offsets, source;
+    Tensor start, end, offsets;
 };
 struct Prepare {
     using operation_attributes_t = Geometry;
@@ -81,43 +81,38 @@ struct Prepare {
                 {"local", g.local},
                 {"base", g.base},
                 {"window", g.window},
-                {"width", m.source.logical_shape()[3] - 1},
-                {"stride", m.source.buffer()->aligned_page_size()}};
+                {"stride", out[0].buffer()->aligned_page_size()}};
             return row_program(
                 m.start,
-                m.source.logical_shape()[2],
-                256 + 3 * g.window * 4,
+                g.rows,
+                320 + g.window * 4,
                 std::move(k),
-                {&m.start, &m.end, &m.offsets, &m.source, &out[0], &out[1], &out[2]});
+                {&m.start, &m.end, &m.offsets, &out[0], &out[1], &out[2]});
         }
     };
     using program_factory_t = std::variant<Factory>;
     static void validate_on_program_cache_miss(const Geometry& g, const Metadata& m) {
-        for (const auto* x : {&m.start, &m.end, &m.offsets, &m.source}) {
+        for (const auto* x : {&m.start, &m.end, &m.offsets}) {
             check_tensor(*x, m.start);
         }
         TT_FATAL(
             m.start.logical_volume() == 1 && m.end.logical_volume() == 1 &&
                 m.offsets.logical_shape() == Shape({1, 1, 1, 2}),
             "Expected scalar bounds and a pair of per-chip offsets");
-        const auto& s = m.source.logical_shape();
         TT_FATAL(
             g.local && g.chunk && g.chunk % g.local == 0 && g.base % g.chunk == 0 && g.window == 128 &&
                 g.chunk >= g.window && uint64_t{g.base} + 2ull * g.chunk <= UINT32_MAX,
             "Invalid two-bank geometry");
-        TT_FATAL(
-            s.rank() == 4 && s[0] == 1 && s[1] == 1 && s[2] && s[2] <= g.local && s[3] > 2 * g.window,
-            "Expected [1,1,rows,window+topk+1] source");
+        TT_FATAL(g.rows && g.rows <= g.local && g.local % g.rows == 0, "Invalid query row count");
     }
     static spec_return_value_t compute_output_specs(const Geometry& g, const Metadata& m) {
         return {
-            TensorSpec(
-                Shape({1, 1, m.source.logical_shape()[2], 2 * g.window}), m.source.tensor_spec().tensor_layout()),
+            TensorSpec(Shape({1, 1, g.rows, g.window + 1}), m.offsets.tensor_spec().tensor_layout()),
             m.start.tensor_spec(),
             m.end.tensor_spec()};
     }
     static topology_return_value_t compute_output_topologies(const Geometry&, const Metadata& m) {
-        return {m.source.tensor_topology(), m.start.tensor_topology(), m.end.tensor_topology()};
+        return {m.offsets.tensor_topology(), m.start.tensor_topology(), m.end.tensor_topology()};
     }
     static tensor_return_value_t create_output_tensors(const Geometry& g, const Metadata& m) {
         const auto specs = compute_output_specs(g, m);
@@ -128,18 +123,75 @@ struct Prepare {
             create_device_tensor(specs[2], mesh)};
     }
 };
+
+struct MergeInputs {
+    Tensor window_rows, topk;
+};
+struct Merge {
+    struct Params {};
+    using operation_attributes_t = Params;
+    using tensor_args_t = MergeInputs;
+    using spec_return_value_t = TensorSpec;
+    using topology_return_value_t = std::vector<TensorTopology>;
+    using tensor_return_value_t = Tensor;
+    struct Factory {
+        static ProgramDescriptor create_descriptor(const Params&, const MergeInputs& m, Tensor& out) {
+            KernelDescriptor k;
+            k.kernel_source =
+                "ttnn/cpp/ttnn/operations/experimental/two_bank_index/device/kernels/build_two_bank_indices.cpp";
+            TensorAccessorArgs(m.topk.mesh_tensor()).append_to(k.compile_time_args);
+            const uint32_t topk = m.topk.logical_shape()[3];
+            k.named_compile_time_args = {{"topk", topk}, {"stride", m.window_rows.buffer()->aligned_page_size()}};
+            // One aligned output row, one length word, and alignment slack.
+            return row_program(
+                m.topk,
+                m.topk.logical_shape()[2],
+                (topk + 128) * 4 + 128,
+                std::move(k),
+                {&m.window_rows, &m.topk, &out});
+        }
+    };
+    using program_factory_t = std::variant<Factory>;
+    static void validate_on_program_cache_miss(const Params&, const MergeInputs& m) {
+        check_tensor(m.window_rows, m.topk);
+        check_tensor(m.topk, m.topk);
+        const auto& shape = m.topk.logical_shape();
+        TT_FATAL(
+            shape.rank() == 4 && shape[0] == 1 && shape[1] == 1 && shape[2] && shape[3] >= 128 && shape[3] <= 8192 &&
+                shape[3] % 32 == 0,
+            "Expected [1,1,rows,k] with 32-aligned k in [128,8192]");
+        TT_FATAL(
+            m.window_rows.logical_shape() == Shape({1, 1, shape[2], 129}),
+            "Expected 128 IDs and one valid length per query");
+    }
+    static TensorSpec compute_output_specs(const Params&, const MergeInputs& m) {
+        const auto& s = m.topk.logical_shape();
+        return TensorSpec(Shape({1, 1, s[2], 128 + s[3]}), m.topk.tensor_spec().tensor_layout());
+    }
+    static topology_return_value_t compute_output_topologies(const Params&, const MergeInputs& m) {
+        return {m.topk.tensor_topology()};
+    }
+    static Tensor create_output_tensors(const Params& p, const MergeInputs& m) {
+        return create_device_tensor(compute_output_specs(p, m), m.topk.device());
+    }
+};
 }  // namespace two_bank
 
 std::array<Tensor, 3> prepare_two_bank_window(
     const Tensor& start,
     const Tensor& end,
     const Tensor& offsets,
-    const Tensor& source,
+    uint32_t rows,
     uint32_t chunk,
     uint32_t local,
     uint32_t base,
     uint32_t window) {
     return ttnn::device_operation::launch<two_bank::Prepare>(
-        two_bank::Geometry{chunk, local, base, window}, two_bank::Metadata{start, end, offsets, source});
+        two_bank::Geometry{rows, chunk, local, base, window}, two_bank::Metadata{start, end, offsets});
+}
+
+Tensor build_two_bank_indices(const Tensor& window_rows, const Tensor& topk) {
+    return ttnn::device_operation::launch<two_bank::Merge>(
+        two_bank::Merge::Params{}, two_bank::MergeInputs{window_rows, topk});
 }
 }  // namespace ttnn::experimental

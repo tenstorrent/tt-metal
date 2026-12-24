@@ -15,8 +15,8 @@ Each layer saves its last 128 rows before the workspace is reused.
 Each query lists the window first and the injected top-k second. Sparse SDPA
 stops at the first sentinel. For early queries, compact away window positions
 before zero so that sentinels form a single tail. Causality bounds the number
-of valid top-k entries there by W - 1, so only the first 2W columns need a
-gather. Clamp padding queries to the last valid key to avoid reading stale KV.
+of valid top-k entries there by W - 1, so only the first 2W columns need
+compaction. Clamp padding queries to the last valid key to avoid reading stale KV.
 """
 
 from __future__ import annotations
@@ -106,16 +106,6 @@ class TwoBankIndex:
         dims[sp_axis], dims[1 - sp_axis] = 0, 1
         mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims))
 
-        def per_chip(host, dtype, layout):
-            return ttnn.from_torch(
-                host.to(torch.float32 if dtype == ttnn.float32 else torch.int32),
-                device=mesh_device,
-                dtype=dtype,
-                layout=layout,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=mapper,
-            )
-
         # Query row r of chip (s, t) is SP-shard row i = t * query_rows + r (TP-sequence-sharded queries) or r.
         s_idx = torch.arange(sp).view(sp, 1, 1, 1)
         t_idx = (
@@ -125,15 +115,17 @@ class TwoBankIndex:
         offsets = torch.cat(
             (s_idx.expand(sp, tp, 1, 1) * self.chunk_local, t_idx.expand(sp, tp, 1, 1) * query_rows), dim=-1
         )
-        self._offsets = per_chip(offsets, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        self._offsets = ttnn.from_torch(
+            offsets.to(torch.int32),
+            device=mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mapper,
+        )
+        self.query_rows = query_rows
         self.writer_metadata = None
-        # Source of the compacting gather: [window ids | top-k | sentinel column], ids written per chunk.
-        source = torch.zeros(sp, tp, query_rows, self.width + 1, dtype=torch.int64)
-        source[..., -1] = -1  # 0xFFFFFFFF through int32
-        self._source = per_chip(source, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-        self._perm = None  # the current chunk's compacting permutation (start_chunk), its first compacted columns
-        # Columns the compaction can change (see the module docstring): the rest of a row is a copy.
-        self.compacted = min(self.width, 2 * self.window)
+        self._window_rows = None  # [1, 1, rows, W + 1], packed IDs followed by a valid length per row
         self._joint = None  # (pass-1 top-k set number, index list) held for the set's other pass-2 layers
 
     def start_chunk(self, chunk_start: ttnn.Tensor, chunk_end: ttnn.Tensor):
@@ -141,11 +133,11 @@ class TwoBankIndex:
         if self._joint is not None:
             ttnn.deallocate(self._joint[1])
             self._joint = None
-        self._perm, start, end = ttnn.experimental.prepare_two_bank_window(
+        self._window_rows, start, end = ttnn.experimental.prepare_two_bank_window(
             chunk_start,
             chunk_end,
             self._offsets,
-            self._source,
+            rows=self.query_rows,
             chunk=self.chunk_global,
             local=self.chunk_local,
             base=self.active_kv_base,
@@ -170,16 +162,8 @@ class TwoBankIndex:
     def joint_list(self, topk_indices: ttnn.Tensor) -> ttnn.Tensor:
         """The chunk's index list for one pass-1 top-k set ``[1, 1, query_rows, top-k]``: ``[window ids | top-k]``
         compacted (see the module docstring), after ``start_chunk`` for the chunk. A new tensor."""
-        if self._perm is None:
+        if self._window_rows is None:
             raise ValueError("joint_list needs the chunk's window: call start_chunk first")
-        rows = self._source.shape[2]
-        ttnn.experimental.slice_write(
-            topk_indices, self._source, start=[0, 0, 0, self.window], end=[1, 1, rows, self.width], step=[1, 1, 1, 1]
-        )
-        joint = ttnn.slice(self._source, [0, 0, 0, 0], [1, 1, rows, self.width])
-        compacted = ttnn.gather(self._source, -1, self._perm)
-        ttnn.experimental.slice_write(
-            compacted, joint, start=[0, 0, 0, 0], end=[1, 1, rows, self.compacted], step=[1, 1, 1, 1]
-        )
-        ttnn.deallocate(compacted)
-        return joint
+        if topk_indices.shape[-1] != self.width - self.window:
+            raise ValueError(f"expected {self.width - self.window} top-k entries")
+        return ttnn.experimental.build_two_bank_indices(self._window_rows, topk_indices)

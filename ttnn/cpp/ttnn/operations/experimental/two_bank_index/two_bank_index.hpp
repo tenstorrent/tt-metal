@@ -10,9 +10,10 @@ std::array<Tensor, 3> prepare_two_bank_window(
     const Tensor& start,
     const Tensor& end,
     const Tensor& offsets,
-    const Tensor& source,
+    uint32_t rows,
     uint32_t chunk,
     uint32_t local,
     uint32_t base,
     uint32_t window);
+Tensor build_two_bank_indices(const Tensor& window_rows, const Tensor& topk);
 }  // namespace ttnn::experimental
