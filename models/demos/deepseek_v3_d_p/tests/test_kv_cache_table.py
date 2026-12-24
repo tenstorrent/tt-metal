@@ -306,7 +306,6 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
         native_state_from_global,
         write_slab_layer,
     )
-    from models.demos.deepseek_v3_d_p.tests.measure import accuracy
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
         assemble_convolution,
         assemble_recurrent,
@@ -316,6 +315,7 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
     from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_position, kda_segments_per_layer
     from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
+    from tt_py_test_utils_common.measure import accuracy
 
     tp_axis = 1 - sp_axis
     mesh_shape = tuple(mesh_device.shape)

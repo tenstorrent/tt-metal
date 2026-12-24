@@ -23,7 +23,6 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     median_device_us,
     pack_complement,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.kda.config import kimi_k3_program_config
@@ -34,6 +33,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import (
     SlabEntry,
     reset_persistent_semaphores,
 )
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 
 pytestmark = run_for_blackhole()

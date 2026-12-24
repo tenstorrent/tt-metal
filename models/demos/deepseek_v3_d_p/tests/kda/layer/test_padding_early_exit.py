@@ -22,7 +22,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
 )
 from models.demos.deepseek_v3_d_p.tests.kda.utils import reference_case as _reference_case
 from models.demos.deepseek_v3_d_p.tests.kda.utils import to_sp_input as _to_sp_input
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 
