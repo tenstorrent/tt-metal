@@ -4,30 +4,33 @@
 
 """
 Local conftest that enables HYBRID allocator mode for all tests in this directory.
-The env var is set before device creation and removed on teardown.
+The env var is set before the MetalEnv is requested, which takes the allocator mode from it when created, and
+restored on teardown.
 """
 
-import os
 import pytest
 import ttnn
 
+from conftest import open_single_device
+from tt_py_test_utils_common.metal_env_provider import HYBRID_ALLOCATOR_ENV
+
 
 @pytest.fixture(scope="module")
-def device(request):
+def device(request, metal_env_provider):
     """Module-scoped device with HYBRID allocator mode enabled via env var."""
-    os.environ["TT_METAL_ALLOCATOR_MODE_HYBRID"] = "1"
+    with pytest.MonkeyPatch.context() as env_vars:
+        env_vars.setenv(HYBRID_ALLOCATOR_ENV, "1")
 
-    original_default_device = ttnn.GetDefaultDevice()
+        original_default_device = ttnn.GetDefaultDevice()
 
-    device_id = request.config.getoption("device_id")
-    device = ttnn.CreateDevice(device_id=device_id)
-    ttnn.SetDefaultDevice(device)
+        device_id = request.config.getoption("device_id")
+        device, _ = open_single_device(metal_env_provider, device_id, {})
+        ttnn.SetDefaultDevice(device)
 
-    yield device
+        yield device
 
-    ttnn.SetDefaultDevice(original_default_device)
-    ttnn.close_device(device)
-    os.environ.pop("TT_METAL_ALLOCATOR_MODE_HYBRID", None)
+        ttnn.SetDefaultDevice(original_default_device)
+        ttnn.close_device(device)
 
 
 def _width_sharded_config(grid_start, grid_end, shard_shape):
@@ -64,7 +67,7 @@ def per_core_width_sharded_config():
 
 
 @pytest.fixture(scope="function")
-def per_core_mesh_device():
+def per_core_mesh_device(monkeypatch, metal_env_provider):
     """Single-device 1x1 mesh with HYBRID allocator mode.
 
     A mesh_mapper is what selects the on-device construction branch in
@@ -72,22 +75,21 @@ def per_core_mesh_device():
     via is_data_transformation_required. Tests that need that branch therefore need a mesh,
     but not more than one device -- unlike `mesh_device` below, which requires two.
     """
-    os.environ["TT_METAL_ALLOCATOR_MODE_HYBRID"] = "1"
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+    monkeypatch.setenv(HYBRID_ALLOCATOR_ENV, "1")
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     yield mesh
     ttnn.close_mesh_device(mesh)
-    os.environ.pop("TT_METAL_ALLOCATOR_MODE_HYBRID", None)
 
 
 @pytest.fixture(scope="function")
-def mesh_device():
+def mesh_device(monkeypatch, metal_env_provider):
     """Function-scoped mesh device with HYBRID allocator mode for multi-device tests."""
-    os.environ["TT_METAL_ALLOCATOR_MODE_HYBRID"] = "1"
+    monkeypatch.setenv(HYBRID_ALLOCATOR_ENV, "1")
+    metal_env = metal_env_provider.env()
 
-    num_devices = ttnn.get_num_devices()
+    num_devices = metal_env.get_num_available_devices()
     if num_devices < 2:
         pytest.skip("Multi-device per-core allocation tests require at least 2 devices")
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, min(num_devices, 2)))
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, min(num_devices, 2)), env=metal_env)
     yield mesh
     ttnn.close_mesh_device(mesh)
-    os.environ.pop("TT_METAL_ALLOCATOR_MODE_HYBRID", None)

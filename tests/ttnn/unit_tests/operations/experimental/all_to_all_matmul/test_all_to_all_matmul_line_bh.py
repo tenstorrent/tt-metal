@@ -44,30 +44,29 @@ def line_descriptor_set():
 
 
 @pytest.fixture(scope="module")
-def mesh_device():
+def mesh_device(metal_env_provider):
     if not line_descriptor_set():
         pytest.skip(f"needs TT_MESH_GRAPH_DESC_PATH=<...>/{LINE_DESCRIPTOR} (a 1x4 line)")
     from tt_py_test_utils_common.device_params import get_updated_device_params
+    from tt_py_test_utils_common.metal_env_provider import fabric_request
 
-    params = get_updated_device_params(line_device_params(trace_region_size=TRACE_REGION_BYTES))
-    params.pop("require_exact_physical_num_devices", None)
-    fabric_config = params.pop("fabric_config")
-    fabric_router_config = params.pop("fabric_router_config")
-    ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        fabric_router_config,
+    device_params = line_device_params(trace_region_size=TRACE_REGION_BYTES)
+    env = metal_env_provider.env(
+        fabric_request(
+            device_params["fabric_config"],
+            reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT,
+            router_config=device_params["fabric_router_config"],
+        )
     )
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*fwd.MESH), **params)
+    params = get_updated_device_params(device_params, env)
+    params.pop("require_exact_physical_num_devices", None)
+    params.pop("fabric_config")
+    params.pop("fabric_router_config")
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*fwd.MESH), env=env, **params)
     try:
         yield mesh
     finally:
         ttnn.close_mesh_device(mesh)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
 @pytest.fixture

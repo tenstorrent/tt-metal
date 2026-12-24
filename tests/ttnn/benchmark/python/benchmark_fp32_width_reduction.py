@@ -44,7 +44,8 @@ def main():
     args = parser.parse_args()
     shapes = [tuple(map(int, shape.lower().split("x"))) for shape in args.shapes] if args.shapes else SHAPES
     torch.manual_seed(69121)
-    device = ttnn.open_device(device_id=args.device, l1_small_size=0)
+    env = ttnn.MetalEnv()
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[args.device], env=env, l1_small_size=0)
     try:
         kwargs = {}
         if args.existing_path:
@@ -70,7 +71,7 @@ def main():
                 print(f"{key}: {statistics.median(results[key]):.2f} us", flush=True)
         args.output.write_text(json.dumps(results, indent=2) + "\n")
     finally:
-        ttnn.close_device(device)
+        ttnn.close_mesh_device(device)
 
 
 if __name__ == "__main__":

@@ -221,8 +221,9 @@ maybe_fault("after_init")
 
 # ---- open: the control plane's distributed init ----
 fabric_on = FABRIC_RANK != "-1" and RANK == int(FABRIC_RANK)
+metal_env = ttnn.MetalEnv()
 if fabric_on:
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    metal_env.configure_fabric(ttnn.FabricConfig.FABRIC_2D)
     mark("fabric_config_set FABRIC_2D")
 rows, cols = int(env("PROBE_MESH_ROWS", "8")), int(env("PROBE_MESH_COLS", "4"))
 if is_victim() and env("PROBE_MESH_SHAPE_VICTIM", ""):
@@ -235,7 +236,7 @@ if SCENARIO in ("raise", "abort", "exit_nofinalize") and is_victim() and PHASE =
 t = time.time()
 mark(f"open_enter shape={rows}x{cols}")
 _touch("open_enter")  # the parent waits on this to signal a rank precisely while it is inside open
-mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(rows, cols))
+mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(rows, cols), env=metal_env)
 mark(f"open_done dt={time.time() - t:.3f}")
 timed("barrier_open", ttnn.distributed_context_barrier)
 
@@ -302,8 +303,6 @@ finally:
     mark("close_enter")
     ttnn.close_mesh_device(mesh)
     mark(f"close_done dt={time.time() - t:.3f}")
-if fabric_on:
-    ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 timed("barrier_close", ttnn.distributed_context_barrier)
 if SCENARIO == "slow_exit" and is_victim():
     # A rank that is still busy after the others have finished and exited 0 (a slow driver teardown, a log flush):

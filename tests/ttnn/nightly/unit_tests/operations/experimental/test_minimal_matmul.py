@@ -1381,7 +1381,9 @@ def post_process_ops_log(
         "LoFi_bf4b_bf16_acc",
     ],
 )
-def test_create_perf_table(fidelity, dtype, fp32_acc):
+def test_create_perf_table(fidelity, dtype, fp32_acc, metal_env_provider):
+    # The device work runs in a new process, which waits for the devices while this process holds them.
+    metal_env_provider.release()
     fidelity_div = {
         "HiFi2": 2,
         "HiFi4": 4,

@@ -35,7 +35,12 @@ from tests.ttnn.unit_tests.operations.ccl.blackhole_CI.box.nightly.test_matmul_r
     quantize_like_device,
     ring_device_params,
 )
-from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
+from tt_py_test_utils_common.utility_functions import (
+    run_for_blackhole,
+    run_for_n_dev,
+    skip_with_llk_assert,
+    skip_with_watcher,
+)
 
 REPLAYS = 10
 MARGIN = 0.05
@@ -266,10 +271,7 @@ def ring_ring_4x4_ceiling_ns(case_name):
 
 
 @run_for_blackhole("matmul_reduce_scatter_prefill perf gates are Blackhole numbers")
-@pytest.mark.skipif(
-    ttnn.get_num_devices() != 16,
-    reason="needs a 16-chip stage mesh (TT_VISIBLE_DEVICES + a 4x4 descriptor: run_subtorus_4x4_tests.sh)",
-)
+@run_for_n_dev(16, "needs a 16-chip stage mesh (TT_VISIBLE_DEVICES + a 4x4 descriptor: run_subtorus_4x4_tests.sh)")
 @skip_with_llk_assert("LLK asserts perturb kernel timing; perf checks are not meaningful with them.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
 @pytest.mark.parametrize("device_params", [perf_device_params(ring_device_params())], indirect=True)

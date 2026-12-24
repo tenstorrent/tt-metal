@@ -51,6 +51,8 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 

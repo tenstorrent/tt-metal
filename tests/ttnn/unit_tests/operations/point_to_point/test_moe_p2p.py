@@ -9,6 +9,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal
+from tt_py_test_utils_common.utility_functions import run_for_n_dev, skip_for_n_dev
 
 
 def _linear_coord(coord, mesh_shape):
@@ -37,11 +38,14 @@ def compare_mesh_row(col_dim_idx, ref_tensor_torch, test_tensor_tt, mesh_device,
     assert_equal(ref_tensor_torch, test_tensor_torch[lrow_start_idx:lrow_end_idx, :, :, :])
 
 
-MESH_SHAPE = (4, 2) if ttnn.get_num_devices() == 8 else (4, 8)
+MESH_SHAPES = [
+    pytest.param((4, 2), marks=run_for_n_dev(8, "4x2 is the 8-chip mesh")),
+    pytest.param((4, 8), marks=skip_for_n_dev(8, "an 8-chip machine runs the 4x2 mesh")),
+]
 
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_SHAPES, indirect=True)
 @pytest.mark.parametrize("batches_per_col_device", [8])
 @pytest.mark.parametrize("hidden_size", [7168])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -101,7 +105,7 @@ def _check_col(source_col_dim_idx, row_dim_index, data_tensor_tt, mesh_device, m
 
 
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}], indirect=True)
-@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("mesh_device", MESH_SHAPES, indirect=True)
 @pytest.mark.parametrize("source_col_dim_idx", [0, 1, 2])
 @pytest.mark.parametrize("batches_per_col_device", [8])
 @pytest.mark.parametrize("hidden_size", [7168])

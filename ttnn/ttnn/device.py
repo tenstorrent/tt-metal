@@ -8,6 +8,11 @@ from typing import Optional, List
 
 import ttnn
 from loguru import logger
+from ttnn._deprecation import warn_deprecated
+
+_OPEN_IN_ENV = (
+    "ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env) with a ttnn.MetalEnv"
+)
 
 
 # TODO: Device = ttnn._ttnn.Device
@@ -40,18 +45,30 @@ class DispatchCoreConfig(_DispatchCoreConfig):
 
         For a mesh opened in a MetalEnv, pass ``dispatch_core_type`` and ``dispatch_core_axis`` to
         ``ttnn.open_mesh_device(env=env)`` instead, and read the resolved values from ``mesh.dispatch_core_config``.
+
+        .. deprecated:: 0.86
+           Pass ``dispatch_core_type`` and ``dispatch_core_axis`` to ``ttnn.open_mesh_device(env=env)`` instead.
         """
+        warn_deprecated(
+            "ttnn.DispatchCoreConfig",
+            "the dispatch_core_type and dispatch_core_axis arguments of ttnn.open_mesh_device(env=env)",
+        )
         resolved_config = ttnn._ttnn.device.create_dispatch_core_config(
             type=type, axis=axis, fabric_tensix_config=fabric_tensix_config
         )
         super().__init__(resolved_config.type, resolved_config.axis)
 
 
-@functools.wraps(ttnn._ttnn.device.open_device)
-def open_device(*args, **kwargs):
+def _open_device(*args, **kwargs):
     # Fetch the matmul config model if it was turned on but isn't there yet (ttnn/ttnn/matmul_model/__init__.py)
     ttnn.matmul_model.download_if_enabled()
     return ttnn._ttnn.device.open_device(*args, **kwargs)
+
+
+@functools.wraps(ttnn._ttnn.device.open_device)
+def open_device(*args, **kwargs):
+    warn_deprecated("ttnn.open_device", _OPEN_IN_ENV)
+    return _open_device(*args, **kwargs)
 
 
 init_device_compute_kernel_config = ttnn._ttnn.operations.core.init_device_compute_kernel_config
@@ -91,7 +108,16 @@ SetRootDir = ttnn._ttnn.device.SetRootDir
 GetDefaultDevice = ttnn._ttnn.device.GetDefaultDevice
 SetDefaultDevice = ttnn._ttnn.device.SetDefaultDevice
 GetPCIeDeviceID = ttnn._ttnn.device.GetPCIeDeviceID
-GetNumPCIeDevices = ttnn._ttnn.device.GetNumPCIeDevices
+
+
+def GetNumPCIeDevices() -> int:
+    """Returns the number of PCIe-connected devices in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``ttnn.MetalEnv.get_num_pcie_devices`` instead.
+    """
+    warn_deprecated("ttnn.GetNumPCIeDevices", "ttnn.MetalEnv.get_num_pcie_devices")
+    return ttnn._ttnn.device.GetNumPCIeDevices()
 
 
 def is_wormhole_b0(device=None):
@@ -117,6 +143,12 @@ def CreateDevice(
     *,
     worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
 ):
+    """Creates the unit mesh of device ``device_id`` in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)`` instead.
+    """
+    warn_deprecated("ttnn.CreateDevice", _OPEN_IN_ENV)
     return ttnn._ttnn.device.CreateDevice(
         device_id,
         num_command_queues,
@@ -136,6 +168,15 @@ def CreateDevices(
     *,
     worker_l1_size: int = ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
 ):
+    """Creates the unit meshes of devices ``device_ids`` in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``ttnn.open_mesh_device(..., env=env)`` with a ``ttnn.MetalEnv``, and its ``create_submeshes``, instead.
+    """
+    warn_deprecated(
+        "ttnn.CreateDevices",
+        "ttnn.open_mesh_device(mesh_shape, physical_device_ids=device_ids, env=env) with a ttnn.MetalEnv",
+    )
     return ttnn._ttnn.device.CreateDevices(
         device_ids,
         num_command_queues,
@@ -154,7 +195,16 @@ def ReadDeviceProfiler(device):
     ttnn._ttnn.device.ReadDeviceProfiler(device)
 
 
-GetNumAvailableDevices = ttnn._ttnn.device.GetNumAvailableDevices
+def GetNumAvailableDevices() -> int:
+    """Returns the number of devices in the process-default context.
+
+    .. deprecated:: 0.86
+       Use ``ttnn.MetalEnv.get_num_available_devices`` instead.
+    """
+    warn_deprecated("ttnn.GetNumAvailableDevices", "ttnn.MetalEnv.get_num_available_devices")
+    return ttnn._ttnn.device.GetNumAvailableDevices()
+
+
 ClearKernelCache = ttnn._ttnn.device.ClearKernelCache
 GetOperationTimeoutSeconds = ttnn._ttnn.device.GetOperationTimeoutSeconds
 SetOperationTimeoutSeconds = ttnn._ttnn.device.SetOperationTimeoutSeconds
@@ -163,8 +213,7 @@ DisableMemoryReports = ttnn._ttnn.device.DisableMemoryReports
 DeallocateBuffers = ttnn._ttnn.device.deallocate_buffers
 
 
-@contextlib.contextmanager
-def manage_device(device_id: int) -> "ttnn.device.Device":
+def manage_device(device_id: int) -> "contextlib.AbstractContextManager[ttnn.device.Device]":
     """
     Context manager for opening and closing a device.
 
@@ -180,8 +229,21 @@ def manage_device(device_id: int) -> "ttnn.device.Device":
             >>> tensor = ttnn.zeros((2, 3), device=device)
             >>> print(tensor)
         ttnn.Tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+
+    .. deprecated:: 0.86
+       Use ``ttnn.create_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)`` instead.
     """
-    device = open_device(device_id=device_id)
+    # Warns here rather than in the generator, which runs from contextlib's frames instead of the caller's.
+    warn_deprecated(
+        "ttnn.manage_device",
+        "ttnn.create_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env) with a ttnn.MetalEnv",
+    )
+    return _manage_device(device_id)
+
+
+@contextlib.contextmanager
+def _manage_device(device_id: int):
+    device = _open_device(device_id=device_id)
     try:
         yield device
     finally:

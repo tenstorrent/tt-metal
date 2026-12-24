@@ -16,6 +16,8 @@ from tracy.process_model_log import (
 from tests.ttnn.nightly.unit_tests.operations.experimental.test_moe_mm import SHAPE2TIME
 from tt_py_test_utils_common.utility_functions import is_wormhole_b0
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 
 @pytest.mark.parametrize(
     "M, K, N, L, C",

@@ -310,7 +310,8 @@ def benchmark_ttnn(x_np: np.ndarray, warmup: int, iters: int, dtype: str, mode: 
     """
     import ttnn
 
-    device = ttnn.open_device(device_id=device_id)
+    env = ttnn.MetalEnv()
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)
     device.enable_program_cache()
     try:
         tt_re = _upload_real(x_np, device, _tt_dtype(dtype))
@@ -352,7 +353,7 @@ def benchmark_ttnn(x_np: np.ndarray, warmup: int, iters: int, dtype: str, mode: 
             times_ms=times_ms,
         )
     finally:
-        ttnn.close_device(device)
+        ttnn.close_mesh_device(device)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -379,7 +380,8 @@ def check_accuracy(x_np: np.ndarray, dtype: str, mode: str, device_id: int) -> d
     ref_im = np.fft.fft(x_im_np.astype(np.float64), axis=-1)
     ref = ref_re + 1j * ref_im  # shape (batch, n)
 
-    device = ttnn.open_device(device_id=device_id)
+    env = ttnn.MetalEnv()
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)
     device.enable_program_cache()
     try:
         tt_re_in = _upload_real(x_np, device, _tt_dtype(dtype))
@@ -393,7 +395,7 @@ def check_accuracy(x_np: np.ndarray, dtype: str, mode: str, device_id: int) -> d
         wh_im_re = ttnn.to_torch(out_im_re).float().numpy()
         wh_im_im = ttnn.to_torch(out_im_im).float().numpy()
     finally:
-        ttnn.close_device(device)
+        ttnn.close_mesh_device(device)
 
     # Reconstruct complex output: FFT(x_re + j*x_im) = FFT(x_re) + j*FFT(x_im)
     wh_out = (wh_re_re + 1j * wh_re_im) + 1j * (wh_im_re + 1j * wh_im_im)

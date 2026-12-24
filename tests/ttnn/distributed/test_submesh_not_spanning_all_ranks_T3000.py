@@ -8,13 +8,13 @@ import pytest
 
 
 # This test is meant to run on a T3000 system, with devices split across two ranks.
-def test_submesh_not_spanning_all_ranks_T3000():
+def test_submesh_not_spanning_all_ranks_T3000(metal_env_provider):
     if not ttnn.using_distributed_env():
         pytest.skip("This test only makes sense in a distributed environment")
 
     # Create a mesh device that fits on one rank
     mesh_shape = ttnn.MeshShape(2, 2)
-    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape)
+    mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=metal_env_provider.env())
 
     # Allocate tensors on the mesh device, confirming that allocation works on active and inactive ranks
     a_0 = ttnn.from_torch(torch.randn(1024, 1024), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=mesh_device)
@@ -29,3 +29,5 @@ def test_submesh_not_spanning_all_ranks_T3000():
     # ranks, but it needs to return a result that can be used by following operations (they'll also be a nop on the
     # inactive ranks).
     ttnn.experimental.minimal_matmul(res, res)
+
+    ttnn.close_mesh_device(mesh_device)

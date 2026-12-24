@@ -17,11 +17,14 @@ from ttnn._experimental.layer_completion import LayerCompletionQueue
 pytestmark = [
     skip_for_slow_dispatch(),
     skip_with_llk_assert("D2HStreamService fails to pin host DMA buffers. Issue: #47909"),
-    pytest.mark.skipif(
-        ttnn.cluster.get_cluster_type() != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY,
-        reason="D2HStreamService runs on Blackhole Galaxy clusters only (#47750)",
-    ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _skip_unsupported_cluster(metal_env_provider):
+    if metal_env_provider.current().cluster_type != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY:
+        pytest.skip("D2HStreamService runs on Blackhole Galaxy clusters only (#47750)")
+
 
 RECORD_BYTES = 12  # {slot_id, pos_start, pos_end}
 FIRST_RECORD = 3  # second rank of a hybrid stack with three KV-writing layers per rank

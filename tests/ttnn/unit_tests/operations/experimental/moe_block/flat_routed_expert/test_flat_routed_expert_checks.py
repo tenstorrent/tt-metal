@@ -558,7 +558,7 @@ def test_flat_expert_determinism(device, case):
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("case", _params(CASES, routings=PERF_ROUTINGS))
-def test_flat_expert_perf(device, case):
+def test_flat_expert_perf(device, case, metal_env_provider):
     _skip_unless_supported(device)
     op, args, _, _ = _setup(case, device)
     ttnn.deallocate(op(*args))  # (warm: program build)
@@ -579,5 +579,6 @@ def test_flat_expert_perf(device, case):
         f"PERF {case.id}: flat_routed_expert median {us:.1f} us (min {min(t) / 1e3:.1f}, max {max(t) / 1e3:.1f})"
     )
     op.close()
-    baseline = FLAT_US.get(case.id) if machine() == "BLACKHOLE_GALAXY" else None
-    check_perf(f"flat expert {case.id}", us, baseline, case.perf_margin, where=f'FLAT_US["{case.id}"]')
+    env = metal_env_provider.current()
+    baseline = FLAT_US.get(case.id) if machine(env) == "BLACKHOLE_GALAXY" else None
+    check_perf(f"flat expert {case.id}", us, baseline, case.perf_margin, where=f'FLAT_US["{case.id}"]', env=env)

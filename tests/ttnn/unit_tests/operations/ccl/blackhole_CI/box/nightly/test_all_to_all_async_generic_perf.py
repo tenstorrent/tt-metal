@@ -206,10 +206,10 @@ def _run_reshard(mesh_device, case):
 @pytest.mark.parametrize("mesh_device", [(4, 1), (8, 1)], ids=["quietbox_4x1", "loudbox_8x1"], indirect=True)
 @pytest.mark.parametrize("device_params", [_DEVICE_PARAMS], indirect=True)
 @pytest.mark.timeout(0)
-def test_all_to_all_async_generic_production_perf_and_accuracy(mesh_device):
+def test_all_to_all_async_generic_production_perf_and_accuracy(mesh_device, metal_env_provider):
     """Verify both GLM reshards on the complete physical Ring and gate their traced device bandwidth."""
     require_realtime_profiler("generic all-to-all production perf checks")
-    assert ttnn.get_num_devices() == math.prod(mesh_device.shape)
+    assert metal_env_provider.current().get_num_available_devices() == math.prod(mesh_device.shape)
     assert ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     assert ttnn.get_tt_fabric_max_payload_size_bytes() == _MAX_PACKET_PAYLOAD_SIZE
 

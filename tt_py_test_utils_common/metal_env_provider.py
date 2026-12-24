@@ -1,0 +1,200 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""The MetalEnv that test fixtures open devices in."""
+
+import builtins
+import dataclasses
+import gc
+import os
+import sys
+import traceback
+from typing import Any, Optional
+
+
+def _snapshot_router_config(router_config):
+    if router_config is None:
+        return None
+    if hasattr(router_config, "max_packet_payload_size_bytes"):
+        return ("FabricRouterConfig", router_config.max_packet_payload_size_bytes)
+    return router_config
+
+
+def _materialize_router_config(snapshot):
+    if isinstance(snapshot, tuple) and len(snapshot) == 2 and snapshot[0] == "FabricRouterConfig":
+        import ttnn
+
+        config = ttnn.FabricRouterConfig()
+        config.max_packet_payload_size_bytes = snapshot[1]
+        return config
+    return snapshot
+
+
+@dataclasses.dataclass(frozen=True)
+class FabricRequest:
+    """The arguments of ttnn.MetalEnv.configure_fabric that a test asks for."""
+
+    config: Any
+    reliability_mode: Any
+    fabric_tensix_config: Any
+    fabric_udm_mode: Any
+    fabric_manager_mode: Any
+    router_config: dataclasses.InitVar[Any] = None
+    num_planes: Optional[int] = None
+    router_config_snapshot: Any = dataclasses.field(init=False)
+
+    def __post_init__(self, router_config):
+        object.__setattr__(self, "router_config_snapshot", _snapshot_router_config(router_config))
+
+    def apply(self, env):
+        kwargs = dict(
+            reliability_mode=self.reliability_mode,
+            num_planes=self.num_planes,
+            fabric_tensix_config=self.fabric_tensix_config,
+            fabric_udm_mode=self.fabric_udm_mode,
+            fabric_manager_mode=self.fabric_manager_mode,
+        )
+        if self.router_config_snapshot is not None:
+            kwargs["router_config"] = _materialize_router_config(self.router_config_snapshot)
+        env.configure_fabric(self.config, **kwargs)
+
+
+def fabric_request(
+    config,
+    reliability_mode=None,
+    fabric_tensix_config=None,
+    fabric_manager_mode=None,
+    router_config=None,
+    fabric_udm_mode=None,
+    num_planes=None,
+) -> Optional[FabricRequest]:
+    """A FabricRequest with the defaults of the device fixtures, or None when fabric stays disabled."""
+    import ttnn
+
+    if config is None or config == ttnn.FabricConfig.DISABLED:
+        return None
+    return FabricRequest(
+        config=config,
+        reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT if reliability_mode is None else reliability_mode,
+        fabric_tensix_config=(
+            ttnn.FabricTensixConfig.DISABLED if fabric_tensix_config is None else fabric_tensix_config
+        ),
+        fabric_udm_mode=ttnn.FabricUDMMode.DISABLED if fabric_udm_mode is None else fabric_udm_mode,
+        fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT if fabric_manager_mode is None else fabric_manager_mode,
+        router_config=router_config,
+        num_planes=num_planes,
+    )
+
+
+HYBRID_ALLOCATOR_ENV = "TT_METAL_ALLOCATOR_MODE_HYBRID"
+
+
+def _exception_group_types():
+    builtin_group = getattr(builtins, "BaseExceptionGroup", None)
+    if builtin_group is not None:
+        return (builtin_group,)
+    try:
+        import exceptiongroup
+    except ImportError:
+        return ()
+    return (exceptiongroup.BaseExceptionGroup,)
+
+
+_EXCEPTION_GROUP_TYPES = _exception_group_types()
+
+
+def _clear_last_failure_frames():
+    """Clears the frames of the failure pytest keeps in sys.last_value until the next test runs, and of the exceptions
+    chained to it. They can hold the env, or a mesh, which keeps its env alive."""
+    pending = [getattr(sys, "last_value", None)]
+    pending_tracebacks = [getattr(sys, "last_traceback", None)]
+    seen = set()
+    while pending:
+        exception = pending.pop()
+        if exception is None or id(exception) in seen:
+            continue
+        seen.add(id(exception))
+        pending_tracebacks.append(exception.__traceback__)
+        pending.append(exception.__cause__)
+        pending.append(exception.__context__)
+        if isinstance(exception, _EXCEPTION_GROUP_TYPES):
+            pending.extend(exception.exceptions)
+    for tb in pending_tracebacks:
+        traceback.clear_frames(tb)
+        # Clearing a frame leaves the locals dict that formatting the failure read; reading f_locals again drops the
+        # cleared names from it.
+        while tb is not None:
+            tb.tb_frame.f_locals
+            tb = tb.tb_next
+
+
+class MetalEnvProvider:
+    """Hands out the MetalEnv that test fixtures open devices in, shared by consecutive tests.
+
+    A MetalEnv fixes its fabric configuration when its first mesh opens, and its allocator mode
+    (TT_METAL_ALLOCATOR_MODE_HYBRID) when it is created, so a request for a different fabric configuration, or after
+    that variable changed, gets a new MetalEnv. Only one physical MetalEnv may exist in a process, so the previous one
+    is dropped first. A mesh, submesh or device tensor that a test still holds keeps it alive, and then creating the
+    new one raises instead of waiting on the device lock.
+    """
+
+    def __init__(self, mock_cluster_desc_path: Optional[str] = None):
+        self._mock_cluster_desc_path = mock_cluster_desc_path
+        self._env = None
+        self._fabric = None
+        self._hybrid_allocator = None
+
+    def env(self, fabric: Optional[FabricRequest] = None):
+        """The MetalEnv with fabric configured as ``fabric``, or disabled when it is None."""
+        hybrid_allocator = os.environ.get(HYBRID_ALLOCATOR_ENV)
+        if self._env is not None and self._fabric == fabric and self._hybrid_allocator == hybrid_allocator:
+            return self._env
+        self.release()
+        import ttnn
+
+        env = ttnn.MetalEnv(mock_cluster_desc_path=self._mock_cluster_desc_path)
+        if fabric is not None:
+            fabric.apply(env)
+        # Reading the system mesh before any mesh opens makes the env own its MetalContext for its whole life. A mesh
+        # opened first owns a context of its own instead, and the system mesh cannot be read while it is open, so
+        # without this a test could read it or not depending on which tests ran before it in the same env.
+        ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
+        self._env, self._fabric, self._hybrid_allocator = env, fabric, hybrid_allocator
+        return env
+
+    @property
+    def active_env(self):
+        """The currently live MetalEnv, or None if none has been created yet."""
+        return self._env
+
+    def current(self, fabric: Optional[FabricRequest] = None):
+        """The MetalEnv in use, whatever its fabric configuration, for queries that do not depend on fabric.
+
+        When no MetalEnv exists yet, creates one with ``fabric`` so a subsequent device fixture requesting that fabric
+        can reuse it without an extra cluster startup.
+        """
+        return self._env if self._env is not None else self.env(fabric)
+
+    def release(self):
+        self._env = None
+        self._fabric = None
+        self._hybrid_allocator = None
+        _clear_last_failure_frames()
+        # A mesh left in a reference cycle (a test's frame or traceback, for example) keeps the env alive until the
+        # cycle collector frees it.
+        gc.collect()
+
+
+_shared_provider: Optional[MetalEnvProvider] = None
+
+
+def shared_provider() -> MetalEnvProvider:
+    """The MetalEnvProvider of this process, which the metal_env_provider fixture of a migrated test tree hands out.
+
+    Code that runs before any fixture, such as parametrization at collection, reads the MetalEnv from it too, so the
+    tests reuse that MetalEnv instead of opening the cluster again."""
+    global _shared_provider
+    if _shared_provider is None:
+        _shared_provider = MetalEnvProvider()
+    return _shared_provider

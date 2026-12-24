@@ -9,10 +9,9 @@ import ttnn
 import os
 from tracy import signpost
 
-from tt_py_test_utils_common.utility_functions import skip_for_blackhole, skip_for_wormhole_b0
+from tt_py_test_utils_common.utility_functions import run_for_6u, skip_for_6u, skip_for_blackhole, skip_for_wormhole_b0
 
 
-from conftest import is_6u
 from tests.ttnn.unit_tests.operations.llama_galaxy_fixtures import PREFETCHER_NOC1_GRID
 from tests.tt_eager.python_api_testing.sweep_tests.comparison_funcs import comp_equal, comp_pcc
 
@@ -31,7 +30,6 @@ from tests.ttnn.unit_tests.operations.ccl.fusion_subtests.concat_fuse_test impor
 )
 
 from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
-from conftest import is_6u
 
 
 def run_allgather_only_with_trace(
@@ -289,7 +287,7 @@ def run_all_gather_impl(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, output_shape, dim, layout, input_shard_shape, input_shard_grid, output_shard_shape, output_shard_grid, tensor_mem_layout",
     [
@@ -466,7 +464,7 @@ def test_bh_trace_ag(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -541,7 +539,7 @@ def test_tg_trace_rms_fuse(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -615,7 +613,7 @@ def test_tg_trace_rms_fuse_qwen(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -679,7 +677,7 @@ def test_6u_trace_rms_fuse_deepseek(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -754,7 +752,7 @@ def test_6u_trace_rms_fuse(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -971,7 +969,7 @@ def test_rms_fuse(
 
 
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is for N300 (2-chip WH)")
+@skip_for_6u("This test is for N300 (2-chip WH)")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -1053,7 +1051,7 @@ def test_rms_fuse_n300(
 
 
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is for N300 (2-chip WH)")
+@skip_for_6u("This test is for N300 (2-chip WH)")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid",
     [(2, 2048, ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 7))}))],
@@ -1106,7 +1104,7 @@ def test_rms_fuse_n300_program_cache(
 
 
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is for N300 (2-chip WH)")
+@skip_for_6u("This test is for N300 (2-chip WH)")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid",
     [(2, 2048, ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 7))}))],
@@ -1152,7 +1150,7 @@ def test_rms_fuse_n300_program_cache_aliased_residual(
 
 # Enumerate the post-commit cases explicitly
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.parametrize(
     "num_devices, elements_per_batch, input_shard_grid, output_shard_grid",
     [
@@ -1228,7 +1226,7 @@ def test_rms_fuse_qwen(
 
 
 @skip_for_blackhole("This is a wormhole test")
-@pytest.mark.skipif(not is_6u(), reason="skip when not 6u")
+@run_for_6u("skip when not 6u")
 @pytest.mark.parametrize(
     "num_devices, output_shape, dim, layout, input_shard_shape, input_shard_grid, output_shard_shape, output_shard_grid, tensor_mem_layout",
     [

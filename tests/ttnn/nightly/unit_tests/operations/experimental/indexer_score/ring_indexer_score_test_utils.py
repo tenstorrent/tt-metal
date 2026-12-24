@@ -12,6 +12,7 @@ invocation, reference and output helpers that `test_ring_indexer_score_dsa.py` a
 import torch
 
 import ttnn
+from tt_py_test_utils_common.metal_env_provider import fabric_request
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     QB_HISTORY,
@@ -28,10 +29,10 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
 RING = 4
 
 
-def ring_parent_shape():
-    """The system mesh shape, as a (rows, cols) tuple. Total -- a box too small for the ring reports its real
-    shape rather than raising, so this is safe in a collection-time `skipif` condition."""
-    shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
+def ring_parent_shape(env):
+    """The system mesh shape of `env`, as a (rows, cols) tuple. Total -- a box too small for the ring reports its
+    real shape rather than raising. Building the descriptor freezes the env's fabric configuration."""
+    shape = ttnn._ttnn.multi_device.SystemMeshDescriptor(env).shape()
     return shape[0], shape[1]
 
 
@@ -75,26 +76,29 @@ def _to_tp_inner_reconstructed(k_natural, *, sp, tp, chunk_local):
     return reconstructed
 
 
-def _open_ring4_ccl(trace_region_size: int = 0):
+def _open_ring4_ccl(metal_env_provider, trace_region_size: int = 0):
     """Open the full system mesh with 2D fabric, carve a 1x4 submesh, load a worker sub-device, make 2 CCL
     semaphores (the two ring directions, as ring_attention_all_gather_async needs). Returns
     (submesh, parent, ccl_semaphores, worker_sub_device_id, stall_group).
 
     trace_region_size > 0 reserves the DRAM a ttnn trace capture needs (0 = no tracing, the default, so every
     existing caller is unchanged)."""
-    rows, cols = ring_parent_shape()
-    assert cols >= RING, f"ring-of-4 needs a system mesh with axis-1 >= {RING}; got {rows}x{cols}"
-    ttnn.set_fabric_config(
-        ttnn.FabricConfig.FABRIC_2D,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
+    env = metal_env_provider.env(
+        fabric_request(
+            ttnn.FabricConfig.FABRIC_2D,
+            reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT,
+            fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED,
+            fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+            fabric_udm_mode=ttnn.FabricUDMMode.DISABLED,
+        )
     )
+    rows, cols = ring_parent_shape(env)
+    assert cols >= RING, f"ring-of-4 needs a system mesh with axis-1 >= {RING}; got {rows}x{cols}"
     parent = None
     try:
-        parent = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(rows, cols), trace_region_size=trace_region_size)
+        parent = ttnn.open_mesh_device(
+            mesh_shape=ttnn.MeshShape(rows, cols), env=env, trace_region_size=trace_region_size
+        )
         submesh = parent.create_submesh(ttnn.MeshShape(1, RING))
 
         grid = submesh.compute_with_storage_grid_size()
@@ -111,19 +115,15 @@ def _open_ring4_ccl(trace_region_size: int = 0):
     except Exception:
         if parent is not None:
             ttnn.close_mesh_device(parent)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         raise
 
 
 def _close_ring4_ccl(parent, submesh, stall_group):
     try:
-        try:
-            submesh.reset_sub_device_stall_group()
-            submesh.clear_loaded_sub_device_manager()
-        finally:
-            ttnn.close_mesh_device(parent)
+        submesh.reset_sub_device_stall_group()
+        submesh.clear_loaded_sub_device_manager()
     finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+        ttnn.close_mesh_device(parent)
 
 
 def _shard_k(submesh, k_host, dtype=ttnn.bfloat16):
@@ -149,20 +149,25 @@ def _persistent_buffer(submesh, fill, dtype=ttnn.bfloat16):
     )
 
 
-def open_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY, trace_region_size=0):
+def open_mesh_ccl(
+    metal_env_provider, mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY, trace_region_size=0
+):
     """Open `mesh_shape` directly (no submesh carve) with the requested fabric, load a worker sub-device and make
     2 CCL semaphores (the two ring directions). Returns (mesh, ccl_semaphores, worker_sub_device_id, stall_group)."""
-    ttnn.set_fabric_config(
-        fabric_config,
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
+    env = metal_env_provider.env(
+        fabric_request(
+            fabric_config,
+            reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT,
+            fabric_tensix_config=ttnn.FabricTensixConfig.DISABLED,
+            fabric_manager_mode=ttnn.FabricManagerMode.DEFAULT,
+            fabric_udm_mode=ttnn.FabricUDMMode.DISABLED,
+        )
     )
     mesh = None
     try:
-        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), trace_region_size=trace_region_size)
+        mesh = ttnn.open_mesh_device(
+            mesh_shape=ttnn.MeshShape(*mesh_shape), env=env, trace_region_size=trace_region_size
+        )
         grid = mesh.compute_with_storage_grid_size()
         ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
         worker_sub_device = ttnn.SubDevice([ccl_crs])
@@ -176,19 +181,15 @@ def open_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS
     except Exception:
         if mesh is not None:
             ttnn.close_mesh_device(mesh)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         raise
 
 
 def close_mesh_ccl(mesh):
     try:
-        try:
-            mesh.reset_sub_device_stall_group()
-            mesh.clear_loaded_sub_device_manager()
-        finally:
-            ttnn.close_mesh_device(mesh)
+        mesh.reset_sub_device_stall_group()
+        mesh.clear_loaded_sub_device_manager()
     finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+        ttnn.close_mesh_device(mesh)
 
 
 def sptp_inputs(mesh, k_capacity, seed, *, sp, tp, sp_axis, tp_axis, chunk_global, heads=32):

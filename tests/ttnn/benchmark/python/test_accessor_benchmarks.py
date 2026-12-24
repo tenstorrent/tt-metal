@@ -13,6 +13,8 @@ from pathlib import Path
 from tracy.process_device_log import import_log_run_stats
 import tracy.device_post_proc_config as device_post_proc_config
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 
 # Helper function to sort strings naturally
 def natural_key_from_path(s):

@@ -77,13 +77,20 @@ def test_get_device_properties_keeps_env_alive():
     not (HAS_PHYSICAL_HARDWARE or HAS_DEFAULT_MOCK),
     reason="needs Tenstorrent hardware in /dev/tenstorrent or TT_METAL_MOCK_CLUSTER_DESC_PATH",
 )
-def test_open_mesh_device_without_env_is_unchanged():
-    """env=None keeps opening the mesh in the process-default context."""
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
-    try:
-        assert mesh.get_num_devices() == 1
-    finally:
-        ttnn.close_mesh_device(mesh)
+def test_open_mesh_device_without_env_is_unchanged(default_context_process):
+    """env=None keeps opening the mesh in the process-default context, and warns that it is deprecated."""
+    default_context_process(
+        """
+        import pytest
+        import ttnn
+        with pytest.warns(FutureWarning, match="ttnn.open_mesh_device without env is deprecated"):
+            mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1))
+        try:
+            assert mesh.get_num_devices() == 1
+        finally:
+            ttnn.close_mesh_device(mesh)
+        """
+    )
 
 
 def test_open_mesh_device_rejects_too_many_command_queues(expect_error):
@@ -96,38 +103,31 @@ def test_open_mesh_device_rejects_too_many_command_queues(expect_error):
         )
 
 
-# Opt-in: these tests need a physical MetalEnv. A physical default context (for example from
-# test_open_mesh_device_without_env_is_unchanged on hardware) in the same process holds the chips and makes them fail,
-# so run them alone:  TTNN_TEST_PHYSICAL_METAL_ENV=1 pytest <this file> -k physical
-PHYSICAL_METAL_ENV_OPT_IN = os.environ.get("TTNN_TEST_PHYSICAL_METAL_ENV") == "1"
+needs_physical_hardware = pytest.mark.skipif(
+    not HAS_PHYSICAL_HARDWARE, reason="needs Tenstorrent hardware in /dev/tenstorrent"
+)
 
 
-def needs_physical_metal_env(test):
-    test = pytest.mark.skipif(not HAS_PHYSICAL_HARDWARE, reason="needs Tenstorrent hardware in /dev/tenstorrent")(test)
-    return pytest.mark.skipif(
-        not PHYSICAL_METAL_ENV_OPT_IN,
-        reason="needs a physical MetalEnv; set TTNN_TEST_PHYSICAL_METAL_ENV=1 and run these tests alone",
-    )(test)
-
-
-@needs_physical_metal_env
-def test_second_physical_env_raises_instead_of_blocking(expect_error):
+@needs_physical_hardware
+def test_second_physical_env_raises_instead_of_blocking(metal_env_provider, expect_error):
+    metal_env_provider.release()
     real_env = ttnn.MetalEnv()
     with expect_error(RuntimeError, "already holds the physical devices"):
         ttnn.MetalEnv()
     # The process-default context counts as a physical MetalEnv too.
-    with expect_error(RuntimeError, "already holds the physical devices"):
-        ttnn.DispatchCoreConfig()
+    with pytest.warns(FutureWarning, match="ttnn.DispatchCoreConfig is deprecated"):
+        with expect_error(RuntimeError, "already holds the physical devices"):
+            ttnn.DispatchCoreConfig()
     del real_env
     gc.collect()
     # Once the first one is gone, the devices can be claimed again.
     assert not ttnn.MetalEnv().is_mock_device
 
 
-@needs_physical_metal_env
-def test_real_and_mock_env_meshes_in_one_process():
+@needs_physical_hardware
+def test_real_and_mock_env_meshes_in_one_process(metal_env):
     """A mesh on the physical cluster and a mesh on a mock cluster can be open in the same process."""
-    real_env = ttnn.MetalEnv()
+    real_env = metal_env
     mock_env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
     assert not real_env.is_mock_device
     assert mock_env.is_mock_device
@@ -145,9 +145,10 @@ def test_real_and_mock_env_meshes_in_one_process():
 
 
 @pytest.fixture
-def mesh_owned_context_env():
+def mesh_owned_context_env(metal_env_provider):
     """A physical MetalEnv whose first mesh opens before anything reads its system mesh, so the mesh owns the
-    MetalContext and destroys it on close."""
+    MetalContext and destroys it on close. The shared test env always owns its context instead."""
+    metal_env_provider.release()
     env = ttnn.MetalEnv()
     yield env
     del env
@@ -159,7 +160,7 @@ def _run_cached_op(device):
     assert ttnn.to_torch(ttnn.add(tensor, tensor))[0, 0] == 2
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_closed_mesh_with_cached_programs_can_be_released(mesh_owned_context_env):
     """Closing a mesh that owns its MetalContext frees its devices; its cached programs must not outlive them."""
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=mesh_owned_context_env)
@@ -169,7 +170,7 @@ def test_closed_mesh_with_cached_programs_can_be_released(mesh_owned_context_env
     gc.collect()
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_closed_mesh_with_uncached_programs_can_be_released(mesh_owned_context_env):
     """With the program cache disabled, the command queues hold the programs they ran until the mesh closes; they must
     not outlive the devices either."""
@@ -226,7 +227,7 @@ def _compile_copy(mesh):
     return ttnn.experimental.compile_generic_op(tensors, descriptor)
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_closed_mesh_with_compiled_programs_can_be_released(mesh_owned_context_env):
     """TTNN caches compiled programs per mesh, apart from the program cache; closing the mesh drops them before the
     MetalContext deletes the devices."""
@@ -238,7 +239,7 @@ def test_closed_mesh_with_compiled_programs_can_be_released(mesh_owned_context_e
     gc.collect()
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_mesh_with_compiled_programs_closes_with_a_sub_device_manager_loaded(mesh_owned_context_env):
     """Closing a mesh does not require the default sub-device manager, even when it has compiled programs."""
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=mesh_owned_context_env)
@@ -251,7 +252,7 @@ def test_mesh_with_compiled_programs_closes_with_a_sub_device_manager_loaded(mes
     gc.collect()
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_dispatch_core_config_is_readable_after_the_mesh_closes(mesh_owned_context_env):
     """A mesh that owns its MetalContext destroys it on close; the mesh still reports how it dispatched."""
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=mesh_owned_context_env)
@@ -263,7 +264,7 @@ def test_dispatch_core_config_is_readable_after_the_mesh_closes(mesh_owned_conte
     gc.collect()
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_compiled_program_outliving_its_closed_mesh_can_be_released(mesh_owned_context_env):
     """A caller may hold a compiled program past the close of a mesh that owned its MetalContext, which deleted the
     devices. Releasing it then must not touch them: the CBs went with the devices, so it frees none."""
@@ -281,7 +282,7 @@ def test_compiled_program_outliving_its_closed_mesh_can_be_released(mesh_owned_c
     assert not any(node["node_type"] == "circular_buffer_deallocate_all" for node in graph)
 
 
-@needs_physical_metal_env
+@needs_physical_hardware
 def test_submesh_outliving_its_closed_parent_can_be_released(mesh_owned_context_env):
     """A submesh that outlives the close of its parent is closed with it, so releasing it later is safe."""
     if mesh_owned_context_env.get_num_available_devices() < 2:
@@ -310,15 +311,18 @@ def _all_gather_matches_input(mesh):
         assert torch.equal(ttnn.to_torch(device_tensor), torch_input)
 
 
-@needs_physical_metal_env
-def test_fabric_mesh_reopened_in_same_env_runs_ccl():
+@needs_physical_hardware
+@pytest.mark.parametrize("env_owns_context", [False, True], ids=["mesh_owned_context", "env_owned_context"])
+def test_fabric_mesh_reopened_in_same_env_runs_ccl(mesh_owned_context_env, env_owns_context):
     """Closing a fabric mesh tears its fabric down. The next mesh opened in the env gets the configured fabric back;
     without it, its CCL ops waited forever."""
-    env = ttnn.MetalEnv()
+    env = mesh_owned_context_env
     num_devices = env.get_num_available_devices()
     if num_devices < 2:
         pytest.skip("needs 2 devices")
     env.configure_fabric(ttnn.FabricConfig.FABRIC_1D)
+    if env_owns_context:
+        ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
     for _ in range(2):
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(num_devices, 1), env=env)
         try:

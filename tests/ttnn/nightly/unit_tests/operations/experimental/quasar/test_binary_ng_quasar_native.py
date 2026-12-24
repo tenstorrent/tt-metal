@@ -63,6 +63,13 @@ def _native_enabled():
     return is_quasar() and os.environ.get("TTNN_QSR_NATIVE", "") != "0"
 
 
+@pytest.fixture(autouse=True)
+def _release_devices_for_arms(request, metal_env_provider):
+    # A test without the device fixture may run an arm, whose process waits for the devices while this one holds them.
+    if "device" not in request.fixturenames:
+        metal_env_provider.release()
+
+
 # The rule's value of every knob left unset. Mirrors resolve_native_config in binary_ng_utils.cpp: a test whose
 # prediction disagrees with the device is how a change on either side shows up. The DM batch is the max batch size (8
 # on the FPU kernel, 4 and 2 on the SFPU kernel), in rings of twice that; no prediction reads it, and the log test
@@ -295,7 +302,8 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
 TILE_COUNTS = json.loads(os.environ["ARM_TILE_COUNTS"])
 
 mismatches = []
-device = ttnn.open_device(device_id=0)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=env)
 try:
     for tiles in TILE_COUNTS:
         torch.manual_seed(tiles)
@@ -315,7 +323,7 @@ try:
             wrong = int(differ.reshape(-1, h // 32, 32, w // 32, 32).any(dim=4).any(dim=2).sum())
             mismatches.append("{} tiles: {} of {} tiles differ".format(tiles, wrong, differ.numel() // 1024))
 finally:
-    ttnn.close_device(device)
+    ttnn.close_mesh_device(device)
 
 if mismatches:
     print("FAIL")
@@ -963,7 +971,8 @@ def memory_config(strategy, shard_shape, rng, orientation="row"):
 mismatches, failures = [], []
 keep, seen = {}, set()
 specs = [json.dumps(entry[1:]) for entry in SHARDS]
-device = ttnn.open_device(device_id=0)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=env)
 try:
     for i, entry in enumerate(SHARDS):
         name, strategy, shard_shape, rng, shape = entry[:5]
@@ -1068,7 +1077,7 @@ try:
         # Free this entry's tensors before the next entry allocates its own; `keep` holds the ones a repeat needs.
         del ta, tb, out, op_kwargs
 finally:
-    ttnn.close_device(device)
+    ttnn.close_mesh_device(device)
 
 if EXPECT_NEOS or EXPECT_DMS or EXPECT_ANY_CORES:
     # A Neo ran the compute on a core when one of its TRISCs recorded a kernel zone there, and a DM core
@@ -4692,7 +4701,8 @@ _WHERE_ARM_SRC = """
 import torch, ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import _matches_none
 
-device = ttnn.open_device(device_id=0)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[0], env=env)
 try:
     cfg = dict(dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     g = torch.Generator().manual_seed(0)
@@ -4704,7 +4714,7 @@ try:
     golden = torch.where(c_held != 0, torch.tensor(2.5), t_held).to(got.dtype)
     differ = int(_matches_none(got, [golden]).sum())
 finally:
-    ttnn.close_device(device)
+    ttnn.close_mesh_device(device)
 print("RAN, {} elements differ".format(differ))
 """
 _WHERE_BATCH_ARMS = [

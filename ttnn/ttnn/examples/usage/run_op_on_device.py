@@ -6,7 +6,8 @@ import torch
 import ttnn
 
 device_id = 0
-device = ttnn.open_device(device_id=device_id)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)
 
 torch_input_tensor_a = torch.rand(4, 7, dtype=torch.float32)
 input_tensor_a = ttnn.from_torch(torch_input_tensor_a, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
@@ -20,4 +21,4 @@ torch_matmul_output_tensor = ttnn.to_torch(matmul_output_tensor)
 
 print(torch_matmul_output_tensor)
 
-ttnn.close_device(device)
+ttnn.close_mesh_device(device)

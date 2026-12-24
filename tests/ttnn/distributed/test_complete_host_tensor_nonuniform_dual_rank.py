@@ -16,25 +16,27 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.metal_env_provider import fabric_request
 
 
 @pytest.fixture(scope="module")
-def co_owned_mesh():
+def co_owned_mesh(metal_env_provider):
     if not ttnn.using_distributed_env():
         pytest.skip("Requires two ranks that co-own a 1x4 mesh; launch with tt-run")
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    env = metal_env_provider.env(
+        fabric_request(
+            ttnn.FabricConfig.FABRIC_2D, reliability_mode=ttnn.FabricReliabilityMode.STRICT_SYSTEM_HEALTH_SETUP_MODE
+        )
+    )
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), env=env)
     try:
-        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4))
-        try:
-            assert int(ttnn.distributed_context_get_size()) == 2
-            rank = int(ttnn.distributed_context_get_rank())
-            owned = [(coord[0], coord[1]) for coord in mesh.get_view().get_local_mesh_coord_range()]
-            assert owned == [(0, 2 * rank), (0, 2 * rank + 1)], owned
-            yield mesh, rank
-        finally:
-            ttnn.close_mesh_device(mesh)
+        assert int(ttnn.distributed_context_get_size()) == 2
+        rank = int(ttnn.distributed_context_get_rank())
+        owned = [(coord[0], coord[1]) for coord in mesh.get_view().get_local_mesh_coord_range()]
+        assert owned == [(0, 2 * rank), (0, 2 * rank + 1)], owned
+        yield mesh, rank
     finally:
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+        ttnn.close_mesh_device(mesh)
 
 
 def _populated_coords(tensor):

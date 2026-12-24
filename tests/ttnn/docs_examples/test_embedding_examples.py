@@ -8,8 +8,8 @@ from loguru import logger
 
 
 def test_embedding(device):
-    # device_id = 0
-    # device = ttnn.open_device(device_id=device_id)
+    # env = ttnn.MetalEnv()
+    # device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
 
     # Create a tensor containing indices into the embedding matrix
     tensor = ttnn.to_device(

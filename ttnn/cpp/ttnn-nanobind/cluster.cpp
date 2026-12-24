@@ -16,6 +16,7 @@
 #include <internal/cluster_noc_helpers.hpp>
 
 #include "ttnn/cluster.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 
 namespace ttnn::cluster {
 
@@ -30,9 +31,15 @@ ttsl::Span<const std::byte> as_bytes(const nb::bytes& data) {
 void bind_ttnn_cluster(nb::module_& mod) {
     mod.def(
         "get_cluster_type",
-        &ttnn::cluster::get_cluster_type,
+        []() {
+            ttnn::warn_deprecated("ttnn.cluster.get_cluster_type", "ttnn.MetalEnv.cluster_type");
+            return ttnn::cluster::get_cluster_type();
+        },
         R"doc(
             Get the cluster type of the current cluster.
+
+            .. deprecated:: 0.86
+               Use ``ttnn.MetalEnv.cluster_type`` instead.
 
             Returns:
                 ttnn.cluster.ClusterType: The type of the current cluster.
