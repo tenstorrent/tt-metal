@@ -1368,9 +1368,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
         for env in (runner, producer):
-            self.assertEqual(
-                env["GLM54_HF_MODEL"], "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d"
-            )
+            self.assertEqual(env["GLM54_HF_MODEL"], "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16")
             self.assertNotIn("PREFILL_TTNN_CACHE", env)
             self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
         summary = self.one_record(records, "summary")["args"]

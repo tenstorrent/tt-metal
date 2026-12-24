@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Selective CPU reads from the official GLM-5.4 MXFP8 checkpoint."""
+"""Selective CPU reads from the official GLM-5.4 BF16 and MXFP8 checkpoints."""
 
 import hashlib
 import json
@@ -18,16 +18,20 @@ class GLM54Checkpoint:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         config = json.loads((self.path / "config.json").read_text())
-        quant = config.get("quantization_config", {})
-        if config.get("model_type") != "glm_loop" or (
+        quant = config.get("quantization_config")
+        is_bf16 = quant is None and config.get("text_config", {}).get("dtype") == "bfloat16"
+        is_mxfp8 = isinstance(quant, dict) and (
             quant.get("quant_method"),
             quant.get("scale_fmt"),
             quant.get("weight_block_size"),
-        ) != ("mxfp8", "ue8m0", [1, 32]):
-            raise ValueError(f"Expected a GLM-5.4 MXFP8 (1 x 32, UE8M0) checkpoint at {self.path}")
+        ) == ("mxfp8", "ue8m0", [1, 32])
+        if config.get("model_type") != "glm_loop" or not (is_bf16 or is_mxfp8):
+            raise ValueError(f"Expected a GLM-5.4 BF16 or MXFP8 (1 x 32, UE8M0) checkpoint at {self.path}")
         self.config = config["text_config"]
         self.quantization_config = quant
         self.keys = checkpoint_keys(self.path)
+        if is_bf16 and any(key.endswith("_scale_inv") for key in self.keys):
+            raise ValueError(f"Unexpected quantization scales in GLM-5.4 BF16 checkpoint at {self.path}")
 
     def _source_files(self) -> set[str]:
         index = self.path / "model.safetensors.index.json"
@@ -73,7 +77,19 @@ class GLM54Checkpoint:
                     raise ValueError(f"GLM-5.4 checkpoint {name} differs from the prepared cache")
 
     def tensors(self, names: dict[str, str], *, dtype: torch.dtype | None = None) -> dict[str, torch.Tensor]:
-        """Read each requested tensor together with its scale, preserving unquantized dtypes by default."""
+        """Preserve native dtypes unless a cast is requested. Only MXFP8 weights need scales."""
+        if self.quantization_config is None:
+            weights = load_tensors(self.path, names)
+            for alias, key in names.items():
+                weight = weights[alias]
+                # The BF16 release keeps the MoE router correction biases in FP32.
+                is_router_bias = key.endswith(".gate.e_score_correction_bias") and weight.dtype == torch.float32
+                if weight.dtype != torch.bfloat16 and not is_router_bias:
+                    raise ValueError(f"{key}: unexpected {weight.dtype} in GLM-5.4 BF16 checkpoint")
+                if dtype is not None:
+                    weights[alias] = weight.to(dtype)
+            return weights
+
         scales = {
             alias + "_scale_inv": key + "_scale_inv" for alias, key in names.items() if key + "_scale_inv" in self.keys
         }

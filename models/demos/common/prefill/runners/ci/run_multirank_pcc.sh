@@ -253,10 +253,10 @@ case "${MODEL}" in
     # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
     # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
     # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
-    # Use the released MXFP8 checkpoint and learned loop gates on both scales. The adapter verifies the
+    # Use the released BF16 checkpoint and learned loop gates on both scales. The adapter verifies the
     # matching GLM-5.4 cache, which includes MTP. GLM-5.3's trace supplies only the 1M prompt tokens.
     if [[ -z "${GLM54_HF_MODEL:-}" && -z "${PREFILL_HF_MODEL:-}" ]]; then
-      GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
+      GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
     fi
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/glm54_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/glm54.json"
