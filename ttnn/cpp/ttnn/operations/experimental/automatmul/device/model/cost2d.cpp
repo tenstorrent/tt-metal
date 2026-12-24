@@ -43,6 +43,7 @@
 #pragma STDC FP_CONTRACT OFF
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <deque>
 #include <cstdlib>
@@ -6573,7 +6574,8 @@ struct L1Links {
 // T = max_l occ_l(T), the fixed point from the plain link load up. flows: (noc, src, dst, flits, packets). Offline
 // (DESIGN 2.43 L1SAT): measured / bound 0.79-1.10 over the 12 link-bound probes of 286127 / 289046 / 289292 / 290512
 // (tt-metal's own reuse program modelled as it places and routes included); the plain busiest link is 1.2-2.7x short.
-static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
+// (PLAN2: cancel, when given and set, ends it early with NaN: a bound priced ahead that is no longer wanted)
+static double l1_wormhole(const std::vector<L1Links::Flow>& flows, const std::atomic<bool>* cancel = nullptr) {
     constexpr int NX = noc::GX, NY = noc::GY;
     auto lid = [](int nc, int kind, int x, int y) { return ((nc * 4 + kind) * NY + y) * NX + x; };
     const size_t NL = size_t(2 * 4 * NX * NY);
@@ -6609,6 +6611,9 @@ static double l1_wormhole(const std::vector<L1Links::Flow>& flows) {
     }
     std::vector<double> occ(NL), w(NL);
     for (int it = 0; it < 40; ++it) {
+        if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
         for (size_t l = 0; l < NL; ++l) {
             const double rho = std::min(0.98, load[l] / T);
             w[l] = npk[l] > 0.0 ? rho / (1.0 - rho) * (load[l] / npk[l]) / 2.0 : 0.0;
@@ -6667,7 +6672,10 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
     constexpr int NXY = NX * NY;
     static thread_local std::vector<double> cnt;  // (all zero between calls: the touched entries are reset below)
     cnt.resize(size_t(3 * 2 * NXY * NXY), 0.0);
-    std::vector<uint32_t> touched;
+    // (PLAN2: the touched entries as a bitmap, scanned in index order below: all zero between calls too)
+    static thread_local std::vector<uint64_t> touched;
+    touched.resize((cnt.size() + 63) / 64, 0);
+    size_t ntouched = 0;
     int cls = 0;
     auto xy = [&](int64_t core) { return std::pair<int, int>{px[size_t(core % gx)], int(core / gx) + 2}; };
     const int n1 = 1 - n0;
@@ -6694,7 +6702,8 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
         const int ck = (cls == 1 && same_wa) ? 0 : cls;
         const size_t ci = size_t(((ck * 2 + noc) * NXY + a.second * NX + a.first) * NXY + b.second * NX + b.first);
         if (cnt[ci] == 0.0) {
-            touched.push_back(uint32_t(ci));
+            touched[ci >> 6] |= uint64_t(1) << (ci & 63);
+            ++ntouched;
         }
         cnt[ci] += 1.0;
     };
@@ -6750,14 +6759,17 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
     }
     L1Links r;
     const double fcls[3] = {fw, fa, fo};
-    std::sort(touched.begin(), touched.end());  // (the order of the flows: deterministic, as the dense scan)
-    for (const uint32_t ti : touched) {
-        const size_t i = ti;
-        const int d = int(i % NXY), sn = int((i / NXY) % NXY), nc = int((i / NXY / NXY) % 2), k = int(i / NXY / NXY / 2);
-        cur = k == 2 ? &lw : &ld;
-        walk(nc, {sn % NX, sn / NX}, {d % NX, d / NX}, cnt[i] * fcls[k]);
-        r.flows.push_back({nc, sn % NX, sn / NX, d % NX, d / NX, int(fcls[k]), cnt[i]});
-        cnt[i] = 0.0;
+    r.flows.reserve(ntouched);
+    for (size_t wd = 0; wd < touched.size(); ++wd) {  // (the order of the flows: deterministic, as the dense scan)
+        for (uint64_t bits = touched[wd]; bits != 0; bits &= bits - 1) {
+            const size_t i = wd * 64 + size_t(__builtin_ctzll(bits));
+            const int d = int(i % NXY), sn = int((i / NXY) % NXY), nc = int((i / NXY / NXY) % 2), k = int(i / NXY / NXY / 2);
+            cur = k == 2 ? &lw : &ld;
+            walk(nc, {sn % NX, sn / NX}, {d % NX, d / NX}, cnt[i] * fcls[k]);
+            r.flows.push_back({nc, sn % NX, sn / NX, d % NX, d / NX, int(fcls[k]), cnt[i]});
+            cnt[i] = 0.0;
+        }
+        touched[wd] = 0;
     }
     for (size_t i = 0; i < ld.size(); ++i) {
         r.rd = std::max(r.rd, ld[i]);
@@ -6778,9 +6790,66 @@ static L1Links l1_link_flits(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t N
 // (L_PAGE_DRAM / L_RD_IN1); period() for the launch.
 // Note: priced at F_MAX with no clock solve (f below; CLK: at the pinned clock when one is set, clk::price_clock).
 // DESIGN §2.24 (NAT round 3, NAT-14, NAT-15), §2.47.
-std::optional<std::pair<double, Chunk>> plan_batched(
+// PLAN2 (DESIGN 2.118): an L1 weight's link loads (l1_link_flits) and wormhole bounds (l1_wormhole) priced ahead. A
+// first walk (collect) lists the keys of link_cache below in the order the search meets them (every one: no price);
+// the pool then prices each key's loads, and in a second pass its wormhole bound, in that order, while the search
+// walks as before and takes each value where it computed it (a pure function of the key), or computes it itself when
+// no worker holds it. The search reads a bound only where it did (its lazy test), so its prices are the same.
+struct L1Args {
+    int64_t pcn, G, ibw;
+    bool w_routed, split;
+    int n0;
+    bool v_in, dg, st;
+};
+using L1Key = std::tuple<int64_t, int64_t, int64_t, bool, bool, bool, bool, bool>;
+struct L1Ahead {
+    bool collect = true;
+    std::vector<L1Args> args;  // per key, in the walk's order
+    std::map<L1Key, size_t> idx;
+    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+    // a key's flows from its load worker, for its wormhole worker (side_ok[k] once set)
+    std::vector<std::vector<L1Links::Flow>> side;
+    std::unique_ptr<std::atomic<bool>[]> side_ok;
+    std::unique_ptr<plan_pool::Ahead<L1Links>> lf;
+    std::unique_ptr<plan_pool::Ahead<double>> wh;
+    void note(const L1Key& k, const L1Args& a) {
+        if (idx.emplace(k, args.size()).second) {
+            args.push_back(a);
+        }
+    }
+    // a worker's value of key k (waiting while one holds it); false: none had taken it (the caller computes it)
+    bool take_links(const L1Key& k, L1Links& out) {
+        const auto i = idx.find(k);
+        if (!lf || i == idx.end() || !lf->wait_or_skip(i->second)) {
+            return false;
+        }
+        out = lf->take(i->second);
+        return true;
+    }
+    bool take_wh(const L1Key& k, double& out) {
+        const auto i = idx.find(k);
+        if (!wh || i == idx.end() || !wh->wait_or_skip(i->second)) {
+            return false;
+        }
+        out = wh->take(i->second);
+        return true;
+    }
+    ~L1Ahead() {
+        cancel->store(true);  // (the workers' bounds still running stop; the Aheads then wait for them)
+        wh.reset();
+        lf.reset();
+    }
+};
+static L1Links l1_links_of(const CandKw& kw, int64_t Mt, int64_t Kt, int64_t Nt, int64_t B, const Io& io, uint32_t w_tb,
+                           int64_t gy, const L1Args& a) {
+    return l1_link_flits(kw, Mt, Kt, Nt, B, a.pcn, a.G, a.ibw, a.w_routed, !io.din && !io.in_mh, !io.dout, a.split,
+                         kw.trb, double(w_tb), double(kw.atb), double(kw.ocb), a.n0, a.v_in, gy, a.dg, a.st);
+}
+
+static std::optional<std::pair<double, Chunk>> plan_batched_walk(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
-    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw,
+    L1Ahead* la) {
     const double f = clk::price_clock(), fk = f * 1e3;  // CLK: F_MAX unless pinned
     const int64_t ncores = int64_t(grid.first) * grid.second;
     const double atb = double(kw.atb), ocb = double(kw.ocb);
@@ -6947,11 +7016,16 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             if (it == link_cache.end()) {
                                 // (PV: a batch-sharded weight read by TT2 / SPLIT is routed from its shard cores)
                                 const bool w_routed = !v_in && (kw.l1wil || (kw.l1bps && kw.l1_cores && !kw.l1_cores->empty()));
-                                it = link_cache.emplace(key, l1_link_flits(kw, Mt, Kt, Nt, B, pcn, G, ibw, w_routed,
-                                                                           !io.din && !io.in_mh, !io.dout, v_split,
-                                                                           kw.trb, double(w_tb), atb, ocb,
-                                                                           v_n0 ? 0 : 1, v_in, int64_t(grid.second),
-                                                                           v_dg, v_st)).first;
+                                const L1Args a{pcn, G, ibw, w_routed, v_split, v_n0 ? 0 : 1, v_in, v_dg, v_st};
+                                if (la != nullptr && la->collect) {  // (PLAN2: the first walk lists the keys only)
+                                    la->note(key, a);
+                                    return std::numeric_limits<double>::infinity();
+                                }
+                                L1Links lk;
+                                if (la == nullptr || !la->take_links(key, lk)) {
+                                    lk = l1_links_of(kw, Mt, Kt, Nt, B, io, w_tb, int64_t(grid.second), a);
+                                }
+                                it = link_cache.emplace(key, std::move(lk)).first;
                             }
                             // the cores run their batches in step (one program launch, the same block schedule):
                             // per batch a read phase (its share of the reads' busiest link, the compute of all but
@@ -6967,7 +7041,8 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // (lazily: only while it can still win; the plain link load is its floor)
                             if (lk.wh < 0.0 && (!best || batched_period(std::max(tc, lat + lk.all + comp), fk,
                                                                         uint32_t(cores), 4) < best->first * (1 - TIE))) {
-                                lk.wh = l1_wormhole(lk.flows);
+                                double v = 0.0;
+                                lk.wh = (la != nullptr && la->take_wh(key, v)) ? v : l1_wormhole(lk.flows);
                             }
                             tc = std::max(tc, lat + std::max(lk.wh, lk.all) + comp);
                         }
@@ -7183,6 +7258,54 @@ std::optional<std::pair<double, Chunk>> plan_batched(
         }
     }
     return best;
+}
+
+std::optional<std::pair<double, Chunk>> plan_batched(
+    uint32_t Mt, uint32_t Kt, uint32_t Nt, uint32_t B, const std::string& dtype, const std::string& fid, Io io,
+    std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, double act_cyc, const CandKw& kw) {
+    const unsigned nth = plan_pool::plan_threads();
+    if (!kw.l1b || nth <= 1 || !kw.l1_bank_core || kw.l1_bank_core->empty() || !kw.gx) {
+        return plan_batched_walk(Mt, Kt, Nt, B, dtype, fid, io, grid, budget, w_tb, act_cyc, kw, nullptr);
+    }
+    L1Ahead la;
+    (void)plan_batched_walk(Mt, Kt, Nt, B, dtype, fid, io, grid, budget, w_tb, act_cyc, kw, &la);
+    la.collect = false;
+    const size_t n = la.args.size();
+    if (n > 0) {
+        const int64_t gy = int64_t(grid.second);
+        L1Ahead* lp = &la;
+        la.side.resize(n);
+        la.side_ok = std::make_unique<std::atomic<bool>[]>(n);
+        for (size_t k = 0; k < n; ++k) {
+            la.side_ok[k].store(false);
+        }
+        auto never = [](size_t) { return -std::numeric_limits<double>::infinity(); };
+        la.lf = std::make_unique<plan_pool::Ahead<L1Links>>(
+            n,
+            [&kw, &io, lp, Mt, Kt, Nt, B, w_tb, gy](size_t k) {
+                L1Links r = l1_links_of(kw, Mt, Kt, Nt, B, io, w_tb, gy, lp->args[k]);
+                lp->side[k] = r.flows;
+                lp->side_ok[k].store(true, std::memory_order_release);
+                return r;
+            },
+            never, [](const L1Links&) { return std::numeric_limits<double>::infinity(); },
+            std::numeric_limits<double>::infinity(), 1.0, nth);
+        auto cancel = la.cancel;
+        la.wh = std::make_unique<plan_pool::Ahead<double>>(
+            n,
+            [&kw, &io, lp, Mt, Kt, Nt, B, w_tb, gy, cancel](size_t k) {
+                if (cancel->load(std::memory_order_relaxed)) {
+                    return std::numeric_limits<double>::quiet_NaN();
+                }
+                if (lp->side_ok[k].load(std::memory_order_acquire)) {
+                    return l1_wormhole(lp->side[k], cancel.get());
+                }
+                return l1_wormhole(l1_links_of(kw, Mt, Kt, Nt, B, io, w_tb, gy, lp->args[k]).flows, cancel.get());
+            },
+            never, [](const double&) { return std::numeric_limits<double>::infinity(); },
+            std::numeric_limits<double>::infinity(), 1.0, nth);
+    }
+    return plan_batched_walk(Mt, Kt, Nt, B, dtype, fid, io, grid, budget, w_tb, act_cyc, kw, &la);
 }
 
 // NWT R1: sparse_matmul (MoE) on the batched mode's program shape. T items (b-sparse: (in0 batch, expert) pairs;
