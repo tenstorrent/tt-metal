@@ -12,6 +12,14 @@
 
 namespace ttnn::prim {
 
+// Returns true when a SliceTileProgramFactory program can serve another row
+// count. That needs runtime_rows, an interleaved TILE input of rank 2 or more, an interleaved
+// output, unit steps, bounds given as attributes, no sub_core_grids and no
+// preallocated output. Everything that follows the shapes and bounds is then a
+// runtime argument, so the program hash leaves the input's rows and the row
+// bounds out.
+bool slice_tile_program_is_row_free(const SliceParams& args, const SliceInputs& tensor_args);
+
 struct SliceTileProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const SliceParams& args, const SliceInputs& tensor_args, Tensor& output);
@@ -19,6 +27,9 @@ struct SliceTileProgramFactory {
     struct shared_variables_t {
         // Keep the named scalar assignments, not pointers into enqueue/trace runtime storage.
         tt::tt_metal::ProgramRunArgs run_args;
+        // The cores the program was built for. A row-free hit recomputes the
+        // work split and checks that it lands on the same cores.
+        CoreRangeSet all_cores;
     };
     using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
 
