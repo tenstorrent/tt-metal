@@ -531,7 +531,7 @@ Let's run a simple gelu operation on a single-device:
 
 ```py
 # Open a single device
-device = ttnn.open_device(0)
+device = ttnn.open_device(device_id=0)
 
 # Create test tensor of data
 torch_tensor = torch.rand((1,1,32,32), dtype=torch.bfloat16)
@@ -699,6 +699,7 @@ Let's start by creating a simple MLP model in TT-NN on a single-device and scale
 
 ```py
 import ttnn
+import ttnn.model_preprocessing
 
 class TtFalconMLP:
     def __init__(self, parameters):
@@ -717,6 +718,10 @@ class TtFalconMLP:
 2. **Instantiate torch model for comparison**
 
 ```py
+import torch
+import transformers
+from tests.ttnn.utils_for_testing import assert_with_pcc
+
 # Load Falcon MLP model from huggingface
 config = transformers.FalconConfig.from_pretrained("tiiuae/falcon-7b-instruct")
 model = transformers.models.falcon.modeling_falcon.FalconMLP(config).eval()
@@ -727,7 +732,7 @@ model = transformers.models.falcon.modeling_falcon.FalconMLP(config).eval()
 ```py
 
 # Device Initialization
-device = ttnn.open_device(0)
+device = ttnn.open_device(device_id=0)
 
 # Convert torch input activations to ttnn.Tensor and move to device
 
@@ -750,7 +755,7 @@ ttnn_model = TtFalconMLP(parameters) # Initialize Model
 ttnn_output = ttnn_model(hidden_states)
 
 assert_with_pcc(
-    torch_model.forward(torch_hidden_states),
+    model.forward(torch_hidden_states),
     ttnn.to_torch(ttnn_output),
     0.98
 )
@@ -763,6 +768,10 @@ ttnn.close_device(device)
 Full code example can be found in `tests/ttnn/distributed/test_data_parallel_example_TG.py`
 
 ```py
+import torch
+import transformers
+from tests.ttnn.utils_for_testing import assert_with_pcc
+
 # Load Falcon MLP model from huggingface
 config = transformers.FalconConfig.from_pretrained("tiiuae/falcon-7b-instruct")
 model = transformers.models.falcon.modeling_falcon.FalconMLP(config).eval()
@@ -820,6 +829,7 @@ Let's reuse the same example as the data-parallel example above, but this time w
 
 ```py
 import ttnn
+import ttnn.model_preprocessing
 
 class TtFalconMLP:
     def __init__(self, parameters):
@@ -842,6 +852,10 @@ class TtFalconMLP:
 2. **Instantiate torch model for comparison**
 
 ```py
+import torch
+import transformers
+from tests.ttnn.utils_for_testing import assert_with_pcc
+
 # Load Falcon MLP model from huggingface
 config = transformers.FalconConfig.from_pretrained("tiiuae/falcon-7b-instruct")
 model = transformers.models.falcon.modeling_falcon.FalconMLP(config).eval()
