@@ -439,6 +439,11 @@ def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str], list[str
     passed, failed, failures, not_run = 0, 0, [], []
     for step in doc.get("steps", []):
         status, reason = step.get("status"), str(step.get("reason", ""))
+        # A per-chip step has one "device N ...: cause" line per failed chip; its reason has the cause only when
+        # several chips share it.
+        chips = [d for d in step.get("details", []) if d.startswith("device ")]
+        if chips and not SETUP_ERR.search(reason) and all(SETUP_ERR.search(d) for d in chips):
+            reason += f" ({chips[0]})"
         line = f"{step.get('key')}: {status} {reason}".rstrip()
         if status in ("PASS", "WARN"):
             passed += 1
