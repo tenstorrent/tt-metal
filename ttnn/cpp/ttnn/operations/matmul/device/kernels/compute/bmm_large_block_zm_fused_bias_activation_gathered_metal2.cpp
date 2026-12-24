@@ -215,7 +215,18 @@ void kernel_main() {
                 }
 
                 if (last_out) {
+#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
+                    pack_reconfig_data_format(mm_out_dfb_id);
+#endif
+
+#ifdef PACKER_L1_ACC
+                    pack_reconfig_l1_acc(0);
+#endif
                     if constexpr (untilize_out) {
+                        // pack_reconfig_data_format reprograms the packer strides, which clears what
+                        // the untilize init programs (tile Z stride, L1 row Y stride), so it runs
+                        // before that init, not between the init and the pack. It also gives the init
+                        // the output format it derives the row stride from.
                         pack_untilize_dest_init<out_subblock_num_tiles>(mm_out_dfb_id);
                     }
                     tile_regs_commit();
@@ -230,14 +241,6 @@ void kernel_main() {
                         activation_param2>(out_subblock_num_tiles);
 #else
                     tile_regs_wait();
-#endif
-
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                    pack_reconfig_data_format(mm_out_dfb_id);
-#endif
-
-#ifdef PACKER_L1_ACC
-                    pack_reconfig_l1_acc(0);
 #endif
 
                     const uint32_t start_dst_index = 0;

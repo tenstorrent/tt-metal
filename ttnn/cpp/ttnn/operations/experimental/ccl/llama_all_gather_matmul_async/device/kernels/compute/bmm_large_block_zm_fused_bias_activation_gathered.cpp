@@ -335,14 +335,6 @@ void kernel_main() {
                             SFPU_OP_FUNC_ACTIVATION
                         }
 #endif
-                        if constexpr (untilize_out) {
-                            pack_untilize_dest_init<out_subblock_num_tiles>(mm_out_cb_id);
-                        }
-                        tile_regs_commit();
-                        // Pack out to output buffer
-                        cb_mm_out.reserve_back(out_subblock_num_tiles);
-                        tile_regs_wait();
-
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
                         PACK((pack_reconfig_data_format(mm_out_cb_id)));
 #endif
@@ -351,6 +343,17 @@ void kernel_main() {
 
                         PACK((llk_pack_reconfig_l1_acc(0)));
 #endif
+                        if constexpr (untilize_out) {
+                            // pack_reconfig_data_format reprograms the packer strides, which clears what
+                            // the untilize init programs (tile Z stride, L1 row Y stride), so it runs
+                            // before that init, not between the init and the pack. It also gives the init
+                            // the output format it derives the row stride from.
+                            pack_untilize_dest_init<out_subblock_num_tiles>(mm_out_cb_id);
+                        }
+                        tile_regs_commit();
+                        // Pack out to output buffer
+                        cb_mm_out.reserve_back(out_subblock_num_tiles);
+                        tile_regs_wait();
 
                         uint32_t start_dst_index = 0;
                         if constexpr (untilize_out) {
