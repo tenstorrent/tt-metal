@@ -10,6 +10,9 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
+#if defined(ROW_BCAST_CACHE_BYTES)
+#include "api/scratchpad.h"
+#endif
 #include "ttnn/operations/eltwise/binary_ng/device/kernels/dataflow/fill_tile_utils.hpp"
 #include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/reader_rm_stride.hpp"
 
@@ -73,6 +76,51 @@ void kernel_main() {
     const uint32_t s_d_b = (bD == 1) ? 0 : bN * bC * bHt;
     const uint32_t s_nd_b = (bND == 1) ? 0 : bD * bN * bC * bHt;
 
+#if SRC_BCAST
+    const auto& bcast_src = src;
+#else
+    const auto& bcast_src = src_b;
+#endif
+
+#if defined(ROW_BCAST_CACHE_BYTES)
+    const Scratchpad<uint32_t> row_cache(scratch::rm_row_cache);
+    const uint32_t row_cache_addr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(row_cache.local_mem()));
+    const uint32_t bcast_page_size = bcast_src.get_aligned_page_size();
+#if SRC_BCAST
+    const bool use_row_cache = s_h_a == 0 && bcast_page_size <= ROW_BCAST_CACHE_BYTES;
+#else
+    const bool use_row_cache = s_h_b == 0 && bcast_page_size <= ROW_BCAST_CACHE_BYTES;
+#endif
+    uint32_t cached_page = 0xFFFFFFFFu;
+#endif
+
+    const auto read_bcast = [&](uint32_t page_id, uint32_t offset_bytes, uint32_t read_bytes, uint32_t dst_addr) {
+#if defined(ROW_BCAST_CACHE_BYTES)
+        if (use_row_cache) {
+            // Refill only when the broadcast page changes. All chunks use the same L1 copy.
+            if (cached_page != page_id) {
+                noc.async_read(bcast_src, row_cache, bcast_page_size, {.page_id = page_id}, {});
+                noc.async_read_barrier();
+                cached_page = page_id;
+            }
+            noc.async_read(
+                CoreLocalMem<uint32_t>(row_cache_addr + offset_bytes),
+                CoreLocalMem<uint32_t>(dst_addr),
+                read_bytes,
+                {},
+                {});
+            return;
+        }
+#endif
+        noc.async_read(
+            bcast_src,
+            CoreLocalMem<uint32_t>(dst_addr),
+            read_bytes,
+            {.page_id = page_id, .offset_bytes = offset_bytes},
+            {});
+    };
+
     const uint32_t row_blocks_per_channel = (outHt + rows_per_tile - 1) / rows_per_tile;
 
     uint32_t tmp = current_block_start;
@@ -129,12 +177,7 @@ void kernel_main() {
                             const uint32_t l1_write_addr_src_b = cb_src_b.get_write_ptr();
 
 #if SRC_BCAST
-                            noc.async_read(
-                                src,
-                                CoreLocalMem<uint32_t>(l1_write_addr_src),
-                                chunk.read_len_a,
-                                {.page_id = row_block_a, .offset_bytes = chunk.offset_a},
-                                {});
+                            read_bcast(row_block_a, chunk.offset_a, chunk.read_len_a, l1_write_addr_src);
 
                             uint32_t curr_l1_b = l1_write_addr_src_b;
                             for (uint32_t k = 0; k < limit; ++k) {
@@ -162,12 +205,7 @@ void kernel_main() {
                                 curr_l1_a += chunk.bytes_a;
                             }
 
-                            noc.async_read(
-                                src_b,
-                                CoreLocalMem<uint32_t>(l1_write_addr_src_b),
-                                chunk.read_len_b,
-                                {.page_id = row_block_b, .offset_bytes = chunk.offset_b},
-                                {});
+                            read_bcast(row_block_b, chunk.offset_b, chunk.read_len_b, l1_write_addr_src_b);
 
                             noc.async_read_barrier();
                             FILL_TILE_WITH_FIRST_ROW_RM_B(l1_write_addr_src_b, chunk.elements, limit);
