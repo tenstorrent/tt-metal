@@ -2091,6 +2091,7 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     const uint64_t bank_base = device().bank_offset(bank);
     const auto list = [&](uint64_t src, uint32_t entries, uint32_t bytes, bool one_destination) {
         std::vector<DeviceCommand> commands;
+        commands.reserve(entries);
         for (uint32_t i = 0; i < entries; i++) {
             commands.push_back(bank_copy_command(
                 slot,
