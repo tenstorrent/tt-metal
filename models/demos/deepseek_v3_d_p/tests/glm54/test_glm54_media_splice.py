@@ -106,7 +106,6 @@ def _runtime(mesh_device, device_params, config, state_dict, reader, mtp_levels)
             **cache,
         ),
     )
-    rt.model.mtp_media_rows = bool(mtp_levels)  # warm the MTP splices too; this non-last rank gets no union
     rt.compile(caches)  # warms the splice too (TtGlm54Runtime._warm_media)
     return rt, caches
 
@@ -188,6 +187,8 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, 
             rt.prefill_chunk(
                 rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=refs_in(start, end), **mtp
             )
+        ttnn.synchronize_device(mesh_device)
+        served = mesh_device.num_program_cache_entries()
         for start, end in chunks if mtp_levels else ():
             union = from_ids(
                 rt.make_chunk_input(ids[start : start + CHUNK].tolist()),
@@ -199,8 +200,6 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, 
             chunk = [PrefillChunk(0, start, end)]
             rt.model._splice_media(union.trunk, chunk, refs_in(start, end), union=union, provided_levels=provided)
             spliced.append([rows_of(part) for part in union.parts])
-        ttnn.synchronize_device(mesh_device)
-        served = mesh_device.num_program_cache_entries()
     finally:
         rt.release_trace()
         rt.model.release_sub_device_managers()
