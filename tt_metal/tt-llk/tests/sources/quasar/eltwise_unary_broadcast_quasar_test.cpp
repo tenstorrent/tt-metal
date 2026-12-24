@@ -318,7 +318,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && !unpack_to_dest)
     {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        _llk_pack_dest_init_<dest_sync>();
     }
     {
         START_PERF_MEASURE("INIT")
@@ -387,7 +387,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     else
                     {
-                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                        _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }

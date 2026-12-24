@@ -194,7 +194,7 @@ inline void llk_pack_hw_configure() {
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         ckernel::experimental::llk_detail::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(),
         ckernel::ReluConfig::none());
-    _llk_pack_dest_init_<p_pacr::PACK0, DST_SYNC_MODE>();
+    _llk_pack_dest_init_<DST_SYNC_MODE>();
     _llk_pack_reduce_mask_clear_();
 }
 #endif
