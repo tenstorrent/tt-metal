@@ -68,9 +68,10 @@ class SFTConfig:
             ``on_train_end``, unless the run already validated at that step via
             ``eval_interval``. Without an eval dataloader (or when 0 steps run)
             it does nothing.
-        save_on_end: Also save after the last training step (when ``step > 0``),
-            after its validation and before ``on_train_end``, unless the run
-            already saved at that step via ``save_interval``.
+        save_on_end: Also save after the last training step, after its
+            validation and before ``on_train_end``, unless the run already
+            saved at that step via ``save_interval``. When 0 steps run, it
+            does nothing.
     """
 
     # ---- loop ----
@@ -210,10 +211,11 @@ class SFTTrainer:
             ``runner_type`` is switched to ``MemoryEfficient``, which
             recomputes activations during backward instead of caching them.
         """
-        if (config.save_interval > 0 or config.save_on_end) and (
-            not config.checkpoint_dir or (isinstance(config.checkpoint_dir, str) and not config.checkpoint_dir.strip())
-        ):
-            raise ValueError("checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True")
+        if config.save_interval > 0 or config.save_on_end:
+            if config.checkpoint_dir is None or not resolve_str_path(config.checkpoint_dir, "checkpoint_dir").strip():
+                raise ValueError(
+                    "checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True"
+                )
 
         if config.seed is not None:
             ttml.autograd.AutoContext.get_instance().set_seed(config.seed)
@@ -372,9 +374,9 @@ class SFTTrainer:
                     refresh=False,
                 )
 
-            should_save = (
-                (cfg.save_interval > 0 and self.step % cfg.save_interval == 0) or (is_last and cfg.save_on_end)
-            ) and self.step > 0
+            should_save = (cfg.save_interval > 0 and self.step % cfg.save_interval == 0) or (
+                is_last and cfg.save_on_end
+            )
             if should_save:
                 self._save()
 

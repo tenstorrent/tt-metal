@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared tiny-Llama and causal-LM dataloader builders for SFTTrainer tests."""
+"""Shared device-free stubs and tiny-Llama / causal-LM builders for SFTTrainer tests."""
 
 from __future__ import annotations
 
@@ -13,11 +13,66 @@ import numpy as np
 import ttml
 from ttml.datasets import InMemoryDataloader, causal_lm_collate_fn
 from ttml.models.llama import Llama, LlamaConfig
-from ttml.modules import LoraConfig, LoraModel
+from ttml.modules import AbstractModuleBase, LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
 
 VOCAB = 64
 SEQ = 32
+
+
+class FakeTensor:
+    """Minimal stand-in for ``ttml.autograd.Tensor`` used in device-free dataloader and trainer tests."""
+
+    def __init__(self, arr):
+        self._arr = np.asarray(arr, dtype=np.float32)
+
+    @staticmethod
+    def from_numpy(arr, layout, dtype, mapper=None):
+        return FakeTensor(arr)
+
+    def to_numpy(self, dtype=None, composer=None):
+        return self._arr
+
+    def __mul__(self, other):
+        v = other._arr if isinstance(other, FakeTensor) else other
+        return FakeTensor(self._arr * v)
+
+    __rmul__ = __mul__
+
+    def backward(self, retain_graph):
+        pass
+
+
+class NoParamsModel(AbstractModuleBase):
+    """Zero-parameter module for device-free ``SFTTrainer`` control-flow tests."""
+
+    def __init__(self, output=None) -> None:
+        super().__init__()
+        self._output = output
+
+    def forward(self, input_ids, attention_mask):
+        return self._output
+
+
+class MockOptimizer(ttml.optimizers.OptimizerBase):
+    """Single param-group stub optimizer recording the LR applied at each ``step()``."""
+
+    def __init__(self, lr: float = 1e-3) -> None:
+        super().__init__(ttml.NamedParameters())
+        self.lr = lr
+        self.stepped_lrs: list[float] = []
+
+    def zero_grad(self):
+        pass
+
+    def step(self):
+        self.stepped_lrs.append(self.lr)
+
+    def get_group_lrs(self):
+        return [self.lr]
+
+    def set_group_lrs(self, lrs):
+        (self.lr,) = lrs
 
 
 def causal_lm_dataset(n: int = 24, *, seq_len: int = SEQ, vocab_size: int = VOCAB, seed: int = 0) -> list[dict]:
