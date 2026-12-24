@@ -5,6 +5,7 @@ Data Movement APIs
   device_api_migration_guide
   noc_async_read
   noc_async_read_set_state
+  noc_async_read_set_pcie_state
   noc_async_read_with_state
   noc_async_read_clear_pcie_state
   noc_async_read_one_packet
