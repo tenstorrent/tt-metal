@@ -44,11 +44,17 @@ FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t src_k = t.l1_addr;
     const uint32_t dst_base = static_cast<uint32_t>(t.dst.local_addr);
     const uint16_t* const xys = krow_scatter_xy[trid] + t.stream_recv;
+    // Each packet writes only the registers that change; rewriting them all slows KRowMajor.
+    NOC_CMD_BUF_WRITE_REG(s_noc, write_reg_cmd_buf, NOC_AT_LEN_BE, rbytes);
     for (uint32_t k = 0u; k < count; ++k) {
         uint32_t src = src_k;
         uint32_t dst = dst_base;
         for (uint32_t j = 0u; j < cur_rows; ++j) {
-            noc_posted_write_packet<CQ_NOC_WAIT>(src, xys[k], dst, rbytes, s_noc);
+            if (j == 0u) {
+                noc_posted_write_packet<CQ_NOC_WAIT, CQ_NOC_SNDl>(src, xys[k], dst, rbytes, s_noc);
+            } else {
+                noc_posted_write_packet<CQ_NOC_WAIT, CQ_NOC_SnDl>(src, xys[k], dst, rbytes, s_noc);
+            }
             src += row_stride;
             dst += rbytes;
         }

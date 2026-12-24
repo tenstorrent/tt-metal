@@ -116,13 +116,14 @@ inline uint32_t noc_try_write_packet_with_trid(
 }
 
 // Issues one posted packet of at most NOC_MAX_BURST_SIZE to an on-chip L1 endpoint, whose upper address is 0.
-template <enum CQNocWait wait>
+// `fields` picks the registers to write; the others keep their current values.
+template <enum CQNocWait wait, enum CQNocFlags fields = CQ_NOC_SNDL>
 FORCE_INLINE void noc_posted_write_packet(
     uint32_t src_l1, uint32_t dst_noc_xy, uint32_t dst_l1_addr, uint32_t len_bytes, uint32_t noc) {
     noc_wwrite_with_state<
         DM_DEDICATED_NOC,
         write_reg_cmd_buf,
-        CQ_NOC_SNDL,
+        fields,
         CQ_NOC_SEND,
         wait,
         true /*update_counter*/,
