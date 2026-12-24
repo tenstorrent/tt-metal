@@ -946,12 +946,23 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
 
     const uint32_t page_bytes = input.mesh_buffer().aligned_page_size();
     const uint32_t fabric_payload_bytes = static_cast<uint32_t>(args.packet_size);
+    const uint32_t num_dram_banks = mesh_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     // a page larger than the payload is a chunk of its own, sent as several packets
-    const uint32_t pages_per_fabric_chunk = std::max<uint32_t>(1, fabric_payload_bytes / page_bytes);
+    uint32_t pages_per_fabric_chunk = std::max<uint32_t>(1, fabric_payload_bytes / page_bytes);
+    if (tensor_args.window_metadata) {
+        // Select a bank run that tiles both the 160-row shard and the 5248-row circular destination.
+        // At 6208 bytes with eight banks the six-page payload admits a four-page contiguous run.
+        while (pages_per_fabric_chunk > 1) {
+            const uint32_t block_rows = num_dram_banks * pages_per_fabric_chunk;
+            if (160 % block_rows == 0 && 5248 % block_rows == 0) {
+                break;
+            }
+            --pages_per_fabric_chunk;
+        }
+    }
     const uint32_t fabric_chunk_bytes = pages_per_fabric_chunk * page_bytes;
     const uint32_t chunks_per_cb_batch = std::max<uint32_t>(
         1, std::min<uint32_t>(kMaxChunksPerCbBatch, kFabricChunkCbBudgetBytes / (2 * fabric_chunk_bytes)));
-    const uint32_t num_dram_banks = mesh_device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     const uint32_t L = plan.num_links;
     // the link workers of one (ring, link) own chunk numbers ring * L + link, + num_rings * L, ... in each direction
     const uint32_t owned_chunk_stride = plan.num_rings * L;
