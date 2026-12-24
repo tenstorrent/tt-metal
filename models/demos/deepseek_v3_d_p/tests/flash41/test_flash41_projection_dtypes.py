@@ -9,7 +9,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.bfp4 import rounded_index_rows
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles, TtV41RoPE
 from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
 
 
@@ -93,4 +93,24 @@ def test_flash_rotary_round_bfp4(device):
 
     check_rebind_and_replay(
         device, inputs, reference, lambda q: rope.forward(q, input_heads_per_group=32, round_bfp4=True)
+    )
+
+
+@pytest.mark.parametrize("device_params", [dict(trace_region_size=8 << 20)], indirect=True)
+def test_flash_window_rotary_row_major(device):
+    if device.arch() != ttnn.Arch.BLACKHOLE:
+        pytest.skip("Flash production uses Blackhole")
+    rows = 160
+    positions = ttnn.from_torch(torch.arange(rows).reshape(1, rows), dtype=ttnn.uint32, device=device)
+    rope = FlashAngles(device, rows, theta=10000)(positions)
+    generator = torch.Generator().manual_seed(51)
+    inputs = [
+        ttnn.from_torch(torch.randn(1, 1, rows, 512, generator=generator).bfloat16(), layout=ttnn.TILE_LAYOUT)
+        for _ in range(2)
+    ]
+    check_rebind_and_replay(
+        device,
+        inputs,
+        lambda kv: ttnn.to_layout(rope.forward(kv), ttnn.ROW_MAJOR_LAYOUT),
+        lambda kv: rope.forward(kv, row_major_output=True),
     )

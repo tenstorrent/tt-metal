@@ -302,10 +302,16 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(args.rotary_offset % TILE_WIDTH == 0, "rotary_offset must be tile-aligned");
     // Omitted dimensions preserve the legacy full padded-width operation. Explicit regions
     // must stay inside the supplied logical data, including both frequency tensors.
-    const bool split_to_rows = args.row_major_output && args.input_heads_per_group > 1;
+    const auto input_width =
+        (args.rotary_dim_explicit ? input.logical_shape()[-1] : input_shape[-1]) / args.input_heads_per_group;
+    const bool flash_tail = input_width == 512 && args.rotary_offset == 448 && args.rotary_dim == 64;
+    // A 512-channel Flash head uses the same tiled prefix and rotary tail assembler
+    // whether the input contains one head (window KV) or several (attention Q).
+    const bool tail_to_rows = args.row_major_output && !tensor_args.concat_prefix && args.output_heads_per_group == 1 &&
+                              (args.input_heads_per_group > 1 || flash_tail);
     if (args.input_heads_per_group != 1 || args.output_heads_per_group != 1) {
         TT_FATAL(
-            !tensor_args.concat_prefix && (!args.row_major_output || split_to_rows),
+            !tensor_args.concat_prefix && (!args.row_major_output || tail_to_rows),
             "head grouping requires no external prefix");
         TT_FATAL(
             input.logical_shape() == input_shape && input_shape[-1] / TILE_WIDTH % args.input_heads_per_group == 0,
@@ -319,8 +325,6 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
             "output group width too large");
         TT_FATAL(cos_shape[1] == 1 || cos_shape[1] == heads, "expected shared or per-head frequencies");
     }
-    const auto input_width =
-        (args.rotary_dim_explicit ? input.logical_shape()[-1] : input_shape[-1]) / args.input_heads_per_group;
     TT_FATAL(
         args.rotary_dim <= input_width && args.rotary_offset <= input_width - args.rotary_dim,
         "rotary region must fit within input head dim");
@@ -342,21 +346,23 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
                 args.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
             "round_bfp4 requires tiled interleaved Blackhole BF16 index heads with a 64-channel rotary tail");
     }
-    if (args.pack_bfp8 || rm_input || split_to_rows) {
+    if (tail_to_rows) {
+        TT_FATAL(input.logical_shape() == input_shape, "tail-to-row output requires unpadded input");
+    }
+    if (args.pack_bfp8 || rm_input || tail_to_rows) {
         const bool pack_heads = args.input_heads_per_group == 1 && args.output_heads_per_group > 1;
         TT_FATAL(
             input.device()->arch() == tt::ARCH::BLACKHOLE && input.dtype() == DataType::BFLOAT16 &&
                 cos.dtype() == input.dtype() && trans_mat.dtype() == input.dtype() &&
                 input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
-                (pack_heads || (split_to_rows && !args.pack_bfp8 && !rm_input && args.output_heads_per_group == 1)) &&
-                input_width == 512 && args.rotary_offset == 448 && args.rotary_dim == 64 &&
-                args.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+                (pack_heads || (tail_to_rows && !args.pack_bfp8 && !rm_input && args.output_heads_per_group == 1)) &&
+                flash_tail && args.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
             "row layout conversion or pack_bfp8 requires Blackhole BF16 head grouping and a 64-channel tail of a "
             "512-channel head");
     }
     const uint32_t input_seq = input_shape[-2];
     TT_FATAL(input_seq % TILE_HEIGHT == 0, "input seq dim ({}) must be tile-aligned", input_seq);
-    if (args.row_major_output && !split_to_rows) {
+    if (args.row_major_output && !tail_to_rows) {
         TT_FATAL(
             tensor_args.concat_prefix.has_value(), "rotary_embedding_indexed row_major_output needs concat_prefix");
         TT_FATAL(
