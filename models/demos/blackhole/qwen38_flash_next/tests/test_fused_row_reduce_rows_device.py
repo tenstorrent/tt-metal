@@ -214,3 +214,40 @@ def test_row_reduce_into_the_pinned_rows_output_is_the_padded_stock_result(mesh_
         ttnn.release_trace(mesh, tid)
     print("ROW_REDUCE_PINNED_MISMATCH", bad, flush=True)
     assert bad == 0
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [base.DEVICE_PARAMS], indirect=True)
+def test_row_reduce_of_a_live_rows_view_of_the_tile_partial_is_bitwise_the_slice(mesh_device):
+    """A ``[1, 1, R, W]`` metadata view of a 32-row partial (``ttnn.reshape`` with the tile's padded shape; DRAM and L1 width
+    sharded) reduces bit for bit as the ``ttnn.slice`` copy of its first R rows does, and as the stock reduce-scatter.
+    """
+
+    mesh = mesh_device
+    mesh.enable_program_cache()
+    rr.prepare(mesh)
+    bad = 0
+    for sharded in (False, True):
+        for rows in (3, 4, 5, 8):
+            x = base._partials("bf16", rows, seed=1200 + rows)
+            partial = base._to_mesh(mesh, x, "bf16", sharded)
+            width = int(partial.shape[3])
+            view = ttnn.reshape(partial, (1, 1, rows, width), partial.padded_shape)
+            assert tuple(int(v) for v in view.shape) == (1, 1, rows, width)
+            assert rr.admits(view), "the live-rows view must be admitted"
+            sliced = ttnn.slice(partial, (0, 0, 0, 0), (1, 1, rows, width), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            stock = base._from_mesh(mesh, rr.composed(sliced), rows)
+            for _ in range(3):
+                got = base._from_mesh(mesh, rr.row_reduce(view, cluster_axis=1), rows)
+                bad += base._mismatches(got, stock, "bf16")
+                got = base._from_mesh(mesh, rr.row_reduce(sliced, cluster_axis=1), rows)
+                bad += base._mismatches(got, stock, "bf16")
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            out = rr.row_reduce(view, cluster_axis=1)
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            for _ in range(3):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                bad += base._mismatches(base._from_mesh(mesh, out, rows), stock, "bf16")
+            ttnn.release_trace(mesh, tid)
+    print("ROW_REDUCE_VIEW_MISMATCH", bad, flush=True)
+    assert bad == 0

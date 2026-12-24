@@ -6844,10 +6844,8 @@ class Qwen38TTNNQSA:
         )
         reduce_rows = rows if live is None else live
         source = local_partial
-        if live is not None:  # a metadata view cannot drop rows (reshape keeps the volume): the R rows are a slice
-            source = ttnn.slice(
-                local_partial, (0, 0, 0, 0), (1, 1, live, HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
+        if live is not None:  # the R rows as a metadata view of the partial's tile (its dead rows are exact zeros)
+            source = ttnn.reshape(local_partial, (1, 1, live, HIDDEN_SIZE), local_partial.padded_shape)
         local_partial_fp32 = ttnn.typecast(source, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         if source is not local_partial and not same_buffer(source, local_partial):  # a first-tile slice may alias
             _deallocate(source)

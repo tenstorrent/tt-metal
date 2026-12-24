@@ -3173,10 +3173,9 @@ class Qwen38TTNNGDN:
             expected_shape=(1, 1, CHUNK_SIZE, HIDDEN_SIZE),
         )
         if live_rows is not None and live_rows < CHUNK_SIZE and fused.row_reduce.admits_rows(partial_ws, live_rows):
-            # a metadata view cannot drop rows (reshape keeps the volume): the first R rows are one slice copy
-            live = ttnn.slice(
-                partial_ws, (0, 0, 0, 0), (1, 1, live_rows, HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
+            # the first R rows as a metadata view of the partial's tile (logical R rows over the same 32-row padded tile
+            # pages; ``row_reduce`` reads only the live rows): no slice program
+            live = ttnn.reshape(partial_ws, (1, 1, live_rows, HIDDEN_SIZE), partial_ws.padded_shape)
             # the shared zero-padded output tile: the program writes only the R live rows, rows R..31 stay exact zeros
             # (no pad program); where it cannot be had (first asked inside a capture) the reduce allocates and the pad runs
             pinned = fused.row_reduce.pinned_output(live)

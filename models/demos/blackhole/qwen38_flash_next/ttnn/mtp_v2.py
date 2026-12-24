@@ -1293,12 +1293,17 @@ def _forward_layer_verify(
         moe_input = mlp_input
     else:
         moe_rows = layer_verify.moe.rows
-        landed = ttnn.slice(
-            mlp_input, (0, 0, 0, 0), (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), output_tensor=layer_verify.moe_input
-        )
-        if landed is not None and _tensor_key(landed) != _tensor_key(layer_verify.moe_input):
-            raise RuntimeError("verify MoE input slice did not land in its persistent buffer")
-        moe_input = layer_verify.moe_input
+        if mlp_input.layout == ttnn.TILE_LAYOUT and int(mlp_input.padded_shape[2]) == CHUNK_ROWS:
+            # the first ``moe_rows`` rows of the GR read's 32-row tile as a metadata view (the padded tile stays, its dead
+            # rows zero as the slice copy's were): no slice program; the MoE reads the live rows of the same tile pages
+            moe_input = ttnn.reshape(mlp_input, (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), mlp_input.padded_shape)
+        else:
+            landed = ttnn.slice(
+                mlp_input, (0, 0, 0, 0), (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), output_tensor=layer_verify.moe_input
+            )
+            if landed is not None and _tensor_key(landed) != _tensor_key(layer_verify.moe_input):
+                raise RuntimeError("verify MoE input slice did not land in its persistent buffer")
+            moe_input = layer_verify.moe_input
         moe_input.update_tensor_topology(mlp_input.tensor_topology())
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
         if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
