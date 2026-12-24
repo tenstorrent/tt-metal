@@ -70,9 +70,6 @@ sc4_rr_layout() {
   RUNNER_ENV+=" export TT_METAL_SOCKET_COOWNERS_MIRROR=1;"
   # Layer acks take the manifest's transport (D2H), as on sc1 and sc4: a seam stage's leader host reports its layers
   # and the other host mirrors the D2H records and discards them, packed or one chunk per forward.
-  # dit_fused_distributed_rmsnorm resolves every chip of the mesh, which a seam host cannot; use the unfused norm.
-  # The adapter's L1_SMALL, sized for the MoE block's words slab, also covers its extra all-gather semaphores.
-  RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
   PRODUCER_ENV+=" export PREFILL_STAGE_HOSTS=1,2,1,2,1,2,1,2;"
 }
 
@@ -240,8 +237,6 @@ case "${MODEL}" in
           PP_RANKS=1
           SC1_NUM_LAYERS=38
           RUNNER_ENV+=" export PREFILL_FABRIC_MODE=2d_torus_xy;"
-          # The same unfused norm as the SC4 [RING,RING] stages.
-          RUNNER_ENV+=" export PREFILL_FUSED_RMSNORM=0;"
         elif [ "${CONFIG}" = sc4_rr ]; then
           sc4_rr_layout
         fi

@@ -207,7 +207,6 @@ class TtPrefillBlock(LightweightModule):
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
         kv_only: bool = False,
-        use_fused_rmsnorm: Optional[bool] = None,
     ):
         """
         Build TTNN cache for this block (norms + MLA + FFN/MoE) without device copy.
@@ -237,12 +236,6 @@ class TtPrefillBlock(LightweightModule):
         )
 
         # Build MLA cache
-        if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = (
-                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                and is_blackhole()
-                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-            )
         ttMLA.build_ttnn_cache(
             state_dict=state_dict.get("mla_weights", {}),
             cache_path=cache_path,
@@ -253,7 +246,6 @@ class TtPrefillBlock(LightweightModule):
             sp_axis=sp_axis,
             tp_axis=tp_axis,
             kv_only=kv_only,
-            use_fused_rmsnorm=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -355,7 +347,6 @@ class TtPrefillBlock(LightweightModule):
         overlap_shared_expert_with_dispatch: bool = True,
         first_layer_idx: Optional[int] = None,
         ssmax_terms_cache: Optional[dict] = None,
-        use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
         mla_cls: Optional[type] = None,
@@ -400,16 +391,6 @@ class TtPrefillBlock(LightweightModule):
             f"({'MoE' if self.is_moe else 'dense'}, kv_only={kv_only})"
         )
 
-        # A caller can enable fusion for any model or override its default.
-        # Eager execution and trace capture use the same operator; the op validates shapes.
-        if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = (
-                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                and is_blackhole()
-                and is_chunked
-                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-            )
-
         # --- Attention norm ---
         use_glm53_l1_attn_norm = (
             is_blackhole()
@@ -429,7 +410,7 @@ class TtPrefillBlock(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
-            use_fused=use_fused_rmsnorm,
+            use_fused=True,
             output_memcfg=ttnn.L1_MEMORY_CONFIG if use_glm53_l1_attn_norm else None,
         )
 
@@ -464,7 +445,6 @@ class TtPrefillBlock(LightweightModule):
             first_layer_idx=first_layer_idx,
             ssmax_terms_cache=ssmax_terms_cache,
             tp_shard_kv=tp_shard_kv,
-            use_fused_rmsnorm=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -482,7 +462,7 @@ class TtPrefillBlock(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
-            use_fused=use_fused_rmsnorm,
+            use_fused=True,
             # The 2D split is tuned for 640 rows per device; a packed forward's FFN half has more.
         )
 

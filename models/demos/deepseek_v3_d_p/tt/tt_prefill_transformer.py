@@ -12,7 +12,6 @@ Equivalent to the reference Transformer class (models/demos/deepseek_v3/referenc
 but targeting the TT prefill path with SP+TP parallelism.
 """
 
-import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -23,7 +22,6 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -214,7 +212,6 @@ class TtPrefillTransformer(LightweightModule):
         moe_impl: Optional[str] = None,
         lm_head_is_column_parallel: bool = True,
         mtp_predictor=None,
-        use_fused_rmsnorm: Optional[bool] = None,
         forward_chunks: int = 1,
         kv_cache_seq_len: Optional[int] = None,
     ):
@@ -337,7 +334,6 @@ class TtPrefillTransformer(LightweightModule):
                 moe_impl=moe_impl,
                 first_layer_idx=first_layer_idx,
                 ssmax_terms_cache=self._ssmax_terms_cache,
-                use_fused_rmsnorm=use_fused_rmsnorm,
                 forward_chunks=forward_chunks,
                 mla_cls=self._layer_mla_cls(layer_idx),
             )
@@ -355,14 +351,7 @@ class TtPrefillTransformer(LightweightModule):
                 topology=tp_topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix="norm",
-                use_fused=(
-                    use_fused_rmsnorm
-                    if use_fused_rmsnorm is not None
-                    else getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                    and is_blackhole()
-                    and is_chunked
-                    and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-                ),
+                use_fused=True,
             )
             if build_tail
             else None
