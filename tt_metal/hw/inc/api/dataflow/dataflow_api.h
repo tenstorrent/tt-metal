@@ -2629,7 +2629,7 @@ FORCE_INLINE void noc_async_read_one_packet_with_state_with_trid(
  * | Argument | Description                                        | Data type | Valid range | Required |
  * |----------|----------------------------------------------------|-----------|-------------|----------|
  * | trid     | Transaction id for the transaction                 | uint32_t  | 0x0 - 0xF   | False    |
- * | noc      | Which NOC to use for the transaction               | uint32_t  | 0 or 1      | False    |
+ * | noc      | Which NOC to use for the transaction               | uint8_t   | 0 or 1      | False    |
  */
 // clang-format on
 FORCE_INLINE
