@@ -8,6 +8,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "cmath_common.h"
 #include "sanitizer/api.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -23,6 +24,8 @@ public:
     static void init() {
         SAN_HOOK(unsupported());
         reset_sfpu_config();
+        // execute walks from wherever the Dest counter is, and a hand-written SFPU walk can leave it moved.
+        ckernel::math::reset_counters(ckernel::p_setrwc::SET_ABD_F);
     }
 
     /**

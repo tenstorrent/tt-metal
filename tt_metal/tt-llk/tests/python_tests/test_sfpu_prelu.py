@@ -12,6 +12,7 @@ In place, a positive lane that Prelu fails to store still holds the right value.
 """
 
 import torch
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat
 from helpers.llk_params import DestAccumulation, format_dict
 from helpers.param_config import input_output_formats, parametrize
@@ -26,6 +27,9 @@ from helpers.test_variant_parameters import (
     fp32_bits,
 )
 from helpers.utils import passed_test
+
+# Quasar has no llk::sfpu::Prelu.
+pytestmark = [skip_for_quasar]
 
 # As in sources/sfpu_prelu_test.cpp.
 OUTPUT_TILE = 2
