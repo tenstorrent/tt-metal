@@ -172,6 +172,18 @@ def read_tag(device_id, tag: str) -> str:
         return f"error: {e} {raw}"
 
 
+# THERM_TRIP_COUNT is published by Blackhole firmware from 18.5.1. A Wormhole firmware may not publish it, and then
+# the read fails.
+THERM_TRIP_COUNT_SINCE = FirmwareVersion(18, 5, 1)
+
+
+def read_therm_trips(device: Device) -> str:
+    """How often the chip tripped its thermal limit, where the firmware reports it."""
+    if not device.is_blackhole() or device.firmware_version < THERM_TRIP_COUNT_SINCE:
+        return "N/A"
+    return read_tag(device.id, "THERM_TRIP_COUNT")
+
+
 # ---------------------------------------------------------------------------
 # System / package helpers
 # ---------------------------------------------------------------------------
