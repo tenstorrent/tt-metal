@@ -40,6 +40,7 @@ constexpr uint32_t LJ = get_named_compile_time_arg_val("lj");
 constexpr uint32_t S = get_named_compile_time_arg_val("group_size");
 constexpr uint32_t N_PREP = get_named_compile_time_arg_val("n_prep");
 constexpr uint32_t ROW_BYTES = get_named_compile_time_arg_val("row_bytes");
+constexpr uint32_t WEIGHT_ISSUE_SPREAD = get_named_compile_time_arg_val("weight_issue_spread");
 constexpr uint32_t I_I = S * N1;
 constexpr uint32_t NKB = LT / KB;
 constexpr uint32_t XBLK = M_BLK * KB;    // tiles per x K-block
@@ -157,24 +158,30 @@ void run() {
         Noc noc;
         auto x_receiver = xmc.receiver(noc);
 
-        // load_weights_block: one async batch per expert (barrier issued by the caller).
-        auto issue_weights = [&](uint32_t e) {
-            const auto w1 = TensorAccessor(w1_args, get_common_arg_val<uint32_t>(4 + e), w_tile_bytes);
-            const auto w2 = TensorAccessor(w2_args, get_common_arg_val<uint32_t>(4 + N_EXPERTS + e), w_tile_bytes);
+        // load_weights_block: one async batch per expert (barrier issued by the caller). Tiles are numbered
+        // linearly over [W1 slice | W2 slice] so the batch can be issued in pieces between x rounds.
+        constexpr uint32_t W_TILES = W1_TILES + W2_TILES;
+        uint32_t w1_l1 = 0, w2_l1 = 0, w1_base = 0, w2_base = 0;
+        auto reserve_weights = [&](uint32_t e) {
             cb_w1.reserve_back(W1_TILES);
             cb_w2.reserve_back(W2_TILES);
-            uint32_t l1 = cb_w1.get_write_ptr();
-            for (uint32_t k = 0; k < LT; ++k) {
-                for (uint32_t n = 0; n < N1; ++n) {
-                    noc_async_read(w1.get_noc_addr(k * IT + mm1_col0 + n), l1, w_tile_bytes);
-                    l1 += w_tile_bytes;
-                }
-            }
-            l1 = cb_w2.get_write_ptr();
-            for (uint32_t k = 0; k < I_I; ++k) {
-                for (uint32_t l = 0; l < LJ; ++l) {
-                    noc_async_read(w2.get_noc_addr((mm2_row0 + k) * LT + mm2_col0 + l), l1, w_tile_bytes);
-                    l1 += w_tile_bytes;
+            w1_l1 = cb_w1.get_write_ptr();
+            w2_l1 = cb_w2.get_write_ptr();
+            w1_base = get_common_arg_val<uint32_t>(4 + e);
+            w2_base = get_common_arg_val<uint32_t>(4 + N_EXPERTS + e);
+        };
+        auto issue_weights = [&](uint32_t t0, uint32_t t1) {
+            const auto w1 = TensorAccessor(w1_args, w1_base, w_tile_bytes);
+            const auto w2 = TensorAccessor(w2_args, w2_base, w_tile_bytes);
+            for (uint32_t t = t0; t < t1; ++t) {
+                if (t < W1_TILES) {
+                    const uint32_t k = t / N1, n = t % N1;
+                    noc_async_read(w1.get_noc_addr(k * IT + mm1_col0 + n), w1_l1 + t * w_tile_bytes, w_tile_bytes);
+                } else {
+                    const uint32_t u = t - W1_TILES;
+                    const uint32_t k = u / LJ, l = u % LJ;
+                    noc_async_read(
+                        w2.get_noc_addr((mm2_row0 + k) * LT + mm2_col0 + l), w2_l1 + u * w_tile_bytes, w_tile_bytes);
                 }
             }
         };
@@ -182,7 +189,8 @@ void run() {
         uint32_t e = table.next_nonempty(0);
         if (e < N_EXPERTS) {
             MaybeDeviceZoneScope("w-first");
-            issue_weights(e);
+            reserve_weights(e);
+            issue_weights(0, W_TILES);
             noc_async_read_barrier();
             cb_w1.push_back(W1_TILES);
             cb_w2.push_back(W2_TILES);
@@ -190,20 +198,37 @@ void run() {
         uint32_t round = 0;
         while (e < N_EXPERTS) {
             const uint32_t next = table.next_nonempty(e + 1);
+            const uint32_t n_chunks = table.chunks(e);
+            // WEIGHT_ISSUE_SPREAD: issue the next expert's reads in one piece per x round of this expert, so the
+            // (bandwidth-paced) issue loop does not hold back this expert's x acks; 0 = all up front.
+            const uint32_t n_rounds = WEIGHT_ISSUE_SPREAD ? n_chunks * NKB : 1;
+            const uint32_t piece = (W_TILES + n_rounds - 1) / n_rounds;
+            uint32_t issued = 0;
             if (next < N_EXPERTS) {
                 MaybeDeviceZoneScope("w-prefetch-issue");
-                issue_weights(next);  // blocks until compute released expert e-1's slices
+                reserve_weights(next);  // never blocks with W_DEPTH >= 3
+                if (!WEIGHT_ISSUE_SPREAD) {
+                    issue_weights(0, W_TILES);
+                    issued = W_TILES;
+                }
             }
-            const uint32_t n_chunks = table.chunks(e);
             for (uint32_t c = 0; c < n_chunks; ++c) {
                 for (uint32_t b = 0; b < NKB; ++b, ++round) {
                     {
                         MaybeDeviceZoneScope("x-recv-slot-wait");
                         cb_x.reserve_back(XBLK);
                     }
-                    MaybeDeviceZoneScope("x-recv");
-                    x_receiver.receive(round);
+                    {
+                        MaybeDeviceZoneScope("x-recv");
+                        x_receiver.receive(round);
+                    }
                     cb_x.push_back(XBLK);
+                    if (next < N_EXPERTS && issued < W_TILES) {
+                        MaybeDeviceZoneScope("w-prefetch-issue");
+                        const uint32_t end = issued + piece < W_TILES ? issued + piece : W_TILES;
+                        issue_weights(issued, end);
+                        issued = end;
+                    }
                 }
             }
             if (next < N_EXPERTS) {

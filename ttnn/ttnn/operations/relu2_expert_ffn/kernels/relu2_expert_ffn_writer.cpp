@@ -45,6 +45,7 @@ constexpr uint32_t G = get_named_compile_time_arg_val("n_groups");
 constexpr uint32_t T_OWN = get_named_compile_time_arg_val("t_own");
 constexpr uint32_t X_DEPTH = get_named_compile_time_arg_val("x_depth");
 constexpr uint32_t N_PREP = get_named_compile_time_arg_val("n_prep");
+constexpr uint32_t MM2_LAG = get_named_compile_time_arg_val("mm2_lag");
 constexpr uint32_t NKB = LT / KB;
 constexpr uint32_t XBLK = M_BLK * KB;
 constexpr uint32_t A_LOCAL_TILES = M_BLK * N1;
@@ -169,85 +170,118 @@ void run() {
         const uint32_t red_block_bytes = RED_BLOCK_TILES * part_tile_bytes;
         const auto y_acc = TensorAccessor(y_args, get_common_arg_val<uint32_t>(3), y_tile_bytes);
 
+        // gather_a_block(n) for chunk n; reduce/store of chunk n - MM2_LAG follow (compute runs mm2 + owner sum
+        // of the previous chunk after mm1 of this one).
+        // Owner side: reserve my landing slot and tell the G contributors it is free.
+        auto publish_ready = [&](uint32_t reserve_tiles) {
+            MaybeDeviceZoneScope("w-owner-ready");
+            cb_red_in.reserve_back(reserve_tiles);
+            for (uint32_t g2 = 0; g2 < G; ++g2) {
+                red_ready.up(noc, get_arg_val<uint32_t>(3 + 2 * g2), get_arg_val<uint32_t>(4 + 2 * g2), 1);
+            }
+        };
+        auto gather = [&](uint32_t n) {
+            if constexpr (MM2_LAG != 0) {
+                // Publish ready for chunk n before its gather: chunk n-1's slot is still reserved (pushed later in
+                // this iteration), so reserve the whole ring — that proves chunk n-2's slot has been consumed.
+                static_assert(RED_DEPTH_BLOCKS == 2, "lagged reduce assumes a two-slot landing ring");
+                publish_ready(RED_DEPTH_BLOCKS * RED_BLOCK_TILES);
+            }
+            // ---- gather_a_block ----
+            {
+                MaybeDeviceZoneScope("w-gather-a");
+                cb_a_gathered.reserve_back(S * A_LOCAL_TILES);
+                const uint32_t gathered_l1 = cb_a_gathered.get_write_ptr();
+                cb_a_local.wait_front(A_LOCAL_TILES);
+                for (uint32_t r = 0; r < S; ++r) {
+                    if (r == s) {
+                        a_sender.send(cb_a_local.get_read_ptr(), gathered_l1 + s * a_slice_bytes, a_slice_bytes);
+                    } else {
+                        a_receiver.receive(n * S + r);
+                    }
+                }
+                cb_a_local.pop_front(A_LOCAL_TILES);
+                cb_a_gathered.push_back(S * A_LOCAL_TILES);
+            }
+        };
+        auto reduce_store = [&](uint32_t n, uint32_t c, uint32_t m_e, uint32_t region_tile_row) {
+            // ---- reduce_scatter_block ----
+            if constexpr (MM2_LAG == 0) {
+                publish_ready(RED_BLOCK_TILES);
+            }
+            {
+                MaybeDeviceZoneScope("w-contribute");
+                cb_partial.wait_front(PARTIAL_TILES);
+                const uint32_t part_l1 = cb_partial.get_read_ptr();
+                red_ready.wait_min(G * (n + 1));
+                const uint32_t slot = red_base + (n % RED_DEPTH_BLOCKS) * red_block_bytes;
+                for (uint32_t g2 = 0; g2 < G; ++g2) {
+                    const uint32_t ox = get_arg_val<uint32_t>(3 + 2 * g2);
+                    const uint32_t oy = get_arg_val<uint32_t>(4 + 2 * g2);
+                    for (uint32_t t = 0; t < T_OWN; ++t) {
+                        const uint32_t o = g2 * T_OWN + t;
+                        if (o < PARTIAL_TILES) {
+                            noc_async_write(
+                                part_l1 + o * part_tile_bytes,
+                                get_noc_addr(ox, oy, slot + (t * G + g) * part_tile_bytes),
+                                part_tile_bytes);
+                        }
+                    }
+                }
+                noc_async_write_barrier();
+                for (uint32_t g2 = 0; g2 < G; ++g2) {
+                    red_arrived.up(noc, get_arg_val<uint32_t>(3 + 2 * g2), get_arg_val<uint32_t>(4 + 2 * g2), 1);
+                }
+                cb_partial.pop_front(PARTIAL_TILES);
+            }
+            {
+                MaybeDeviceZoneScope("w-owner-arrive");
+                red_arrived.wait_min(G * (n + 1));
+                cb_red_in.push_back(RED_BLOCK_TILES);
+            }
+            // ---- store_y_block ----
+            {
+                MaybeDeviceZoneScope("w-store-y");
+                cb_y.wait_front(T_OWN);
+                const uint32_t y_l1 = cb_y.get_read_ptr();
+                for (uint32_t t = 0; t < T_OWN; ++t) {
+                    const uint32_t o = g * T_OWN + t;
+                    const uint32_t m = o / LJ;
+                    const uint32_t l = o % LJ;
+                    if (o < PARTIAL_TILES && c * M_BLK + m < m_e) {
+                        const uint32_t tile_row = region_tile_row + c * M_BLK + m;
+                        noc_async_write(
+                            y_l1 + t * y_tile_bytes, y_acc.get_noc_addr(tile_row * LT + s * LJ + l), y_tile_bytes);
+                    }
+                }
+                noc_async_write_barrier();
+                cb_y.pop_front(T_OWN);
+            }
+        };
         uint32_t n = 0;  // global chunk counter
+        bool have_prev = false;
+        uint32_t prev_c = 0, prev_m = 0, prev_row = 0;
         for (uint32_t e = table.next_nonempty(0); e < N_EXPERTS; e = table.next_nonempty(e + 1)) {
             const uint32_t m_e = table.row_tiles(e);
             const uint32_t n_chunks = table.chunks(e);
             const uint32_t region_tile_row = table.off[e] / TILE_ROWS;
             for (uint32_t c = 0; c < n_chunks; ++c, ++n) {
-                // ---- gather_a_block ----
-                {
-                    MaybeDeviceZoneScope("w-gather-a");
-                    cb_a_gathered.reserve_back(S * A_LOCAL_TILES);
-                    const uint32_t gathered_l1 = cb_a_gathered.get_write_ptr();
-                    cb_a_local.wait_front(A_LOCAL_TILES);
-                    for (uint32_t r = 0; r < S; ++r) {
-                        if (r == s) {
-                            a_sender.send(cb_a_local.get_read_ptr(), gathered_l1 + s * a_slice_bytes, a_slice_bytes);
-                        } else {
-                            a_receiver.receive(n * S + r);
-                        }
+                gather(n);
+                if constexpr (MM2_LAG == 0) {
+                    reduce_store(n, c, m_e, region_tile_row);
+                } else {
+                    if (have_prev) {
+                        reduce_store(n - 1, prev_c, prev_m, prev_row);
                     }
-                    cb_a_local.pop_front(A_LOCAL_TILES);
-                    cb_a_gathered.push_back(S * A_LOCAL_TILES);
-                }
-                // ---- reduce_scatter_block ----
-                {
-                    MaybeDeviceZoneScope("w-owner-ready");
-                    cb_red_in.reserve_back(RED_BLOCK_TILES);
-                    for (uint32_t g2 = 0; g2 < G; ++g2) {
-                        red_ready.up(noc, get_arg_val<uint32_t>(3 + 2 * g2), get_arg_val<uint32_t>(4 + 2 * g2), 1);
-                    }
-                }
-                {
-                    MaybeDeviceZoneScope("w-contribute");
-                    cb_partial.wait_front(PARTIAL_TILES);
-                    const uint32_t part_l1 = cb_partial.get_read_ptr();
-                    red_ready.wait_min(G * (n + 1));
-                    const uint32_t slot = red_base + (n % RED_DEPTH_BLOCKS) * red_block_bytes;
-                    for (uint32_t g2 = 0; g2 < G; ++g2) {
-                        const uint32_t ox = get_arg_val<uint32_t>(3 + 2 * g2);
-                        const uint32_t oy = get_arg_val<uint32_t>(4 + 2 * g2);
-                        for (uint32_t t = 0; t < T_OWN; ++t) {
-                            const uint32_t o = g2 * T_OWN + t;
-                            if (o < PARTIAL_TILES) {
-                                noc_async_write(
-                                    part_l1 + o * part_tile_bytes,
-                                    get_noc_addr(ox, oy, slot + (t * G + g) * part_tile_bytes),
-                                    part_tile_bytes);
-                            }
-                        }
-                    }
-                    noc_async_write_barrier();
-                    for (uint32_t g2 = 0; g2 < G; ++g2) {
-                        red_arrived.up(noc, get_arg_val<uint32_t>(3 + 2 * g2), get_arg_val<uint32_t>(4 + 2 * g2), 1);
-                    }
-                    cb_partial.pop_front(PARTIAL_TILES);
-                }
-                {
-                    MaybeDeviceZoneScope("w-owner-arrive");
-                    red_arrived.wait_min(G * (n + 1));
-                    cb_red_in.push_back(RED_BLOCK_TILES);
-                }
-                // ---- store_y_block ----
-                {
-                    MaybeDeviceZoneScope("w-store-y");
-                    cb_y.wait_front(T_OWN);
-                    const uint32_t y_l1 = cb_y.get_read_ptr();
-                    for (uint32_t t = 0; t < T_OWN; ++t) {
-                        const uint32_t o = g * T_OWN + t;
-                        const uint32_t m = o / LJ;
-                        const uint32_t l = o % LJ;
-                        if (o < PARTIAL_TILES && c * M_BLK + m < m_e) {
-                            const uint32_t tile_row = region_tile_row + c * M_BLK + m;
-                            noc_async_write(
-                                y_l1 + t * y_tile_bytes, y_acc.get_noc_addr(tile_row * LT + s * LJ + l), y_tile_bytes);
-                        }
-                    }
-                    noc_async_write_barrier();
-                    cb_y.pop_front(T_OWN);
+                    have_prev = true;
+                    prev_c = c;
+                    prev_m = m_e;
+                    prev_row = region_tile_row;
                 }
             }
+        }
+        if (have_prev) {
+            reduce_store(n - 1, prev_c, prev_m, prev_row);
         }
     }
 }

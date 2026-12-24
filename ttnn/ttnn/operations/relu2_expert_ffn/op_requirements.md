@@ -45,13 +45,15 @@ perf-flagged LOOSE_CASES (typical 1600 rows: 2.0 ms → target ≤ 1.333 ms; hot
 
 **Outcome**: typical 1 790 → 1 264 µs (target ≤ 1 333 met), hot 2 620 → 1 972 µs, model 32-each 1 630 → 1 130 µs, single-expert 2048 760 → 685 µs (golden metrics plugin). Levers kept: W_DEPTH 2→3 (reader never blocks on the next expert's slot, so x rounds keep flowing; −440 µs typical) and KB 8→16 (3 instead of 6 lockstep x rounds per chunk; −75 µs typical). Now: mm1 still waits on x (~45 µs/chunk incl. wait vs ~25 µs compute) and the weights-only diagnostic shows weight streaming at ~330 GB/s; next levers are R2 (per-chunk compute/rendezvous) and R3 (DRAM efficiency). X_DEPTH=3 not tried: it exceeds the L1 budget at KB=16 (1.36 MB).
 
-### [ ] Refinement 2 — Per-chunk compute and rendezvous cost (hot profile)
+### [x] Refinement 2 — Per-chunk compute and rendezvous cost (hot profile)
 
 **Type**: perf
 
 **Goal**: `feature_spec.LOOSE_CASES` flags `((1536, 7168, 4000), counts=(1500, 80, 0, …, 70))` (achievable 4.4 ms → ≤ 2.933 ms; measured 2.62 ms, 3.8× its 685 µs SOL). A chunk costs ≈ 48 µs (mm1 25, mm2 11-19, owner sum 12 µs mostly rendezvous wait) for 768 tile matmuls per core ≈ 70 cycles per tile matmul (LoFi ideal 16). Levers: a larger row block `M_BLK` (amortizes the S gather rounds, the G-way reduce and the inits; needs L1 — A_DEPTH=1 frees 70 KB), `matmul_block_k` / Blackhole row MOP (`matmul_block_k` entry), DEST full-sync for larger subblocks, and lagging the owner sum by one chunk so the reduce-scatter rendezvous overlaps the next chunk's mm1. Patterns: `matmul_block_k`, `compute_block_size`, `matmul_output_subblock`, `tensix_all_reduce` in master.md. No SUPPORTED change.
 
 **Done when**: measured device-ns improves on the flagged hot shape, precision gate holds, golden green, no regression on the guard set (typical 1600, model 32-each, small path).
+
+**Outcome**: hot 1 972 → 1 807 µs, typical 1 264 → 1 157 µs (golden metrics; zone spans 1 789 / 1 158). The win came from the reader, not the compute: issuing the next expert's 192 weight reads is bandwidth-paced (≈ 200 µs of blocked issue per expert), which held back the x acks; WEIGHT_ISSUE_SPREAD=1 issues them in one piece per x round (kept, default on). The lag-1 software pipeline of mm2 + owner sum (MM2_LAG knob, writer publishes "ready" before the gather) is correct but measured neutral-to-worse (typical 1 193 vs 1 158, hot 1 752 vs 1 789 µs: noise band) → parked at MM2_LAG=0. Larger M_BLK not tried: 8 tile-rows needs ≈ 1.5 MB per core with W_DEPTH=3 (over budget). Bottleneck now: mm1 still waits on x (prep cores spend ~90 % receiving other rounds; x rounds are lockstep over 120 cores) and the owner-sum rendezvous (≈ 440 µs on hot, mostly arrival wait); compute itself runs ≈ 70 cycles per tile matmul vs 16 ideal.
 
 ### [ ] Refinement 3 — Weight streaming DRAM efficiency
 

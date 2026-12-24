@@ -13,3 +13,8 @@
 {"event":"hypothesis","text":"W_DEPTH=2 makes reader block on next-expert weight reserve so x acks stall at each expert boundary; W_DEPTH=3 removes it","ts":"2026-12-24T04:11:45+00:00"}
 {"event":"perf_measurement","lever":"W_DEPTH=3","typical_ns":1351056,"hot_ns":2153081,"before":[1790000,2620000],"ts":"2026-12-24T04:13:13+00:00"}
 {"event":"perf_measurement","lever":"KB=16","typical_ns":1275632,"hot_ns":1986214,"ts":"2026-12-24T04:13:59+00:00"}
+{"event":"stage","stage":"extend","status":"start","refinement":2,"ts":"2026-12-24T04:16:48+00:00"}
+{"event":"hypothesis","text":"per-chunk chain mm1->gather->mm2->reduce->sum is serial across global syncs; lag-1 software pipelining hides gather/reduce latency behind next mm1","ts":"2026-12-24T04:16:48+00:00"}
+{"event":"perf_measurement","lever":"MM2_LAG=1","typical_ns":1581284,"hot_ns":2086315,"verdict":"regression vs 1275632/1986214, parked at 0","ts":"2026-12-24T05:39:38+00:00"}
+{"event":"perf_measurement","lever":"WEIGHT_ISSUE_SPREAD=1","typical_ns":1158400,"hot_ns":1789400,"ts":"2026-12-24T05:41:57+00:00"}
+{"event":"perf_measurement","lever":"MM2_LAG=1 + spread","typical_ns":1193000,"hot_ns":1751900,"verdict":"noise; parked at 0","ts":"2026-12-24T05:42:43+00:00"}

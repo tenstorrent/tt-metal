@@ -33,6 +33,8 @@ W_DEPTH = 3  # expert weight buffers (prefetch one expert ahead without blocking
 X_DEPTH = 2  # x K-block buffers
 A_DEPTH = 2  # gathered-a chunk buffers
 RED_DEPTH = 2  # reduce-scatter landing buffers
+WEIGHT_ISSUE_SPREAD = 1  # 1: next expert's weight reads issued in pieces between x rounds; 0: all at once
+MM2_LAG = 0  # 0: mm2 + owner sum right after mm1 of the same chunk; 1: one chunk behind (overlaps gather/reduce)
 DEST_TILES = 8  # 16-bit DEST, half sync
 L1_BUDGET_BYTES = 1_300_000
 
@@ -236,6 +238,8 @@ def create_program_descriptor(x, expert_offsets, expert_counts, w1s, w2s, output
             ("sb_h", SB_H),
             ("x_depth", X_DEPTH),
             ("red_depth", RED_DEPTH),
+            ("mm2_lag", MM2_LAG),
+            ("weight_issue_spread", WEIGHT_ISSUE_SPREAD),
             ("n_prep", N_PREP),
             ("row_bytes", L * 2),
             ("cb_meta", CB_META),

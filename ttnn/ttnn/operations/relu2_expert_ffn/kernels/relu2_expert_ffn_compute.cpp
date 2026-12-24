@@ -53,6 +53,7 @@ constexpr uint32_t G = get_named_compile_time_arg_val("n_groups");
 constexpr uint32_t T_OWN = get_named_compile_time_arg_val("t_own");
 constexpr uint32_t SB_H = get_named_compile_time_arg_val("sb_h");
 constexpr uint32_t N_PREP = get_named_compile_time_arg_val("n_prep");
+constexpr uint32_t MM2_LAG = get_named_compile_time_arg_val("mm2_lag");
 constexpr uint32_t I_I = S * N1;
 constexpr uint32_t NKB = LT / KB;
 constexpr uint32_t W1_TILES = LT * N1;
@@ -161,18 +162,15 @@ void run() {
         load_counts(cnt);
         CircularBuffer x_buf(cb_x), w1_buf(cb_w1), a_local_buf(cb_a_local), h_acc_buf(cb_h_acc);
         constexpr auto mm1_shape = compute_kernel_lib::MatmulBlockShape::of(M_BLK / SB_H, 1, SB_H, N1, KB, NKB);
-        for (uint32_t e = 0; e < N_EXPERTS; ++e) {
-            const uint32_t m_e = row_tiles_of(cnt[e]);
-            if (m_e == 0) {
-                continue;
-            }
-            const uint32_t n_chunks = (m_e + M_BLK - 1) / M_BLK;
-            {
-                MaybeDeviceZoneScope("c-wait-weights");
-                cb_wait_front(cb_w1, W1_TILES);  // caller-owned in1 for the whole expert
-                cb_wait_front(cb_w2, W2_TILES);
-            }
-            for (uint32_t c = 0; c < n_chunks; ++c) {
+        // Stage 1 of chunk i (mm1 + activation) runs before stage 2 of chunk i - MM2_LAG (mm2 + owner sum), so
+        // the group gather and the cross-group reduce of the previous chunk overlap this chunk's mm1. W1 and W2
+        // slots are fronted / released independently (an expert's W1 is done before its last W2 use).
+        auto stage1 =
+            [&](uint32_t c, uint32_t n_chunks) {
+                if (c == 0) {
+                    MaybeDeviceZoneScope("c-wait-w1");
+                    cb_wait_front(cb_w1, W1_TILES);  // caller-owned in1 for the whole expert
+                }
                 {
                     MaybeDeviceZoneScope("c-mm1-act");
                     compute_kernel_lib::matmul_block<
@@ -204,6 +202,16 @@ void run() {
                         compute_kernel_lib::NoIn0Source{},
                         W1KBlockOffset{});
                 }
+                if (c + 1 == n_chunks) {
+                    cb_pop_front(cb_w1, W1_TILES);
+                }
+            };
+        auto stage2 =
+            [&](uint32_t c, uint32_t n_chunks) {
+                if (c == 0) {
+                    MaybeDeviceZoneScope("c-wait-w2");
+                    cb_wait_front(cb_w2, W2_TILES);
+                }
                 {
                     MaybeDeviceZoneScope("c-mm2");
                     mm2_partial_block();
@@ -223,9 +231,34 @@ void run() {
                         compute_kernel_lib::ReduceWithinTile::Skip>(
                         compute_kernel_lib::ReduceInputBlockShape::of(T_OWN, G));
                 }
+                if (c + 1 == n_chunks) {
+                    cb_pop_front(cb_w2, W2_TILES);
+                }
+            };
+        bool have_prev = false;
+        uint32_t prev_c = 0, prev_n = 0;
+        for (uint32_t e = 0; e < N_EXPERTS; ++e) {
+            const uint32_t m_e = row_tiles_of(cnt[e]);
+            if (m_e == 0) {
+                continue;
             }
-            cb_pop_front(cb_w1, W1_TILES);
-            cb_pop_front(cb_w2, W2_TILES);
+            const uint32_t n_chunks = (m_e + M_BLK - 1) / M_BLK;
+            for (uint32_t c = 0; c < n_chunks; ++c) {
+                stage1(c, n_chunks);
+                if constexpr (MM2_LAG == 0) {
+                    stage2(c, n_chunks);
+                } else {
+                    if (have_prev) {
+                        stage2(prev_c, prev_n);
+                    }
+                    have_prev = true;
+                    prev_c = c;
+                    prev_n = n_chunks;
+                }
+            }
+        }
+        if (have_prev) {
+            stage2(prev_c, prev_n);
         }
     }
 }
