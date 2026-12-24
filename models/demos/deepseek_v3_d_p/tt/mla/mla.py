@@ -2592,7 +2592,7 @@ class ttMLA:
         return_indexer_indices: bool = False,
         metadata: Optional[ttnn.Tensor] = None,
         force_kv_only: bool = False,
-        next_step: "PresendStep | str | None" = SAME_CHUNK_NEXT_LAYER,
+        next_step: "PresendStep | Callable | str | None" = SAME_CHUNK_NEXT_LAYER,
         new_indices: Optional[bool] = None,
         attention: Optional[Callable] = None,
         kv_record: Optional[ttnn.Tensor] = None,
@@ -2604,6 +2604,7 @@ class ttMLA:
         # next_step: the attention step after this one, whose prefix rows this step sends beside its attention when
         # that step is a dispatched (shared) one. SAME_CHUNK_NEXT_LAYER (one chunk per forward): the next layer's step
         # on this chunk. A packed forward passes its next step (PresendStep), or None for no pre-send.
+        # A caller that already knows the target plan can supply the prepared send directly.
         # new_indices: whether injected indices are new to the dispatch planner. A pipeline stage's first layer
         # receives new ones per forward; in a packed forward only its first step does (None: every call).
         # kv_record: this chunk's KV record of the layer this one attends to (kv_sharing.py), exactly when this layer
@@ -3218,6 +3219,8 @@ class ttMLA:
         Records it in the planner's `prefetched`, so that step sends only the rest, into the same buffer."""
         if not self._presends(next_step):
             return None
+        if callable(next_step):
+            return next_step
         if next_step == SAME_CHUNK_NEXT_LAYER:
             # Cache slots are user-major, one per layer of the stage, so the next layer's slot is this one + 1.
             if cache_batch_idx % self.layer_num != self.layer_idx - self._first_layer_idx:
@@ -3254,6 +3257,8 @@ class ttMLA:
             or not self._dispatch.presend
         ):
             return False
+        if callable(next_step):
+            return True
         if next_step == SAME_CHUNK_NEXT_LAYER:
             return self._dispatch_next_layer
         if next_step.layer_offset == 0:

@@ -177,19 +177,6 @@ class TtGlm54LoopMLA(ttMLA):
                 return out
         return super()._beside_prefetch(prefetch, attention)
 
-    def _presends(self, next_step):
-        if isinstance(next_step, BankA):
-            return self._dispatch.presend and (self._dispatch_own_layer or self._dispatch_next_layer)
-        return super()._presends(next_step)
-
-    def _presend(self, next_step, **kwargs):
-        # Last pass-1 attention seeds the first pass-2 layer across the damp gate.
-        if isinstance(next_step, BankA):
-            if not self._presends(next_step):
-                return None
-            return next_step.presend(self, kwargs["kvpe_cache"], kwargs["cache_user_id"], kwargs["metadata"])
-        return super()._presend(next_step, **kwargs)
-
     def _plan_window(self, rows):
         # Bank A keeps its original compact addresses. Place the window after its maximum extent.
         offset = min(self.max_seq_len, self._dispatch_geometry["distinct_rows"])
@@ -341,7 +328,11 @@ class TtGlm54LoopMLA(ttMLA):
 
     def _pass2_presends(self, next_step, cache_layer_idx):
         if isinstance(next_step, BankA):
-            return self._presends(next_step) and next_step.cache_layer_idx == cache_layer_idx + 1
+            return (
+                self._dispatch.presend
+                and (self._dispatch_own_layer or self._dispatch_next_layer)
+                and next_step.cache_layer_idx == cache_layer_idx + 1
+            )
         # Pass 2 follows the injected top-k sets, which can differ from the stage's indexer map.
         return (
             isinstance(next_step, PresendStep)

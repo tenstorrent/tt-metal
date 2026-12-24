@@ -39,6 +39,12 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SAME_CHUNK_NE
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
+def _handoff_split():
+    """G1 uses the seed producer's SDPA grid to keep split-K reductions bit-identical to SC1.
+    The next mesh dispatches its own bank A after the handoff, so G1 sends no rows here.
+    """
+
+
 def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple]) -> list:
     """The GLM-5.4 loop layers this stage (layers [first_layer_idx, first_layer_idx + num_layers), ``loop_passes``)
     runs in loop pass 2 (two-bank attention, A2-A6): all of its loop layers when it runs pass 2 (every pass, or G2),
@@ -312,13 +318,13 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 prepared = prepare_next
             else:
                 mode = self.indexer_types[step.layer] if reuse else "full"
-                if (
-                    step.loop_pass == 1
-                    and self._pass2_layers
-                    and step.layer == self._model_config.loop_last_layer
-                    and plans
-                ):
-                    incoming = self._bank_a(self._model_config.loop_first_layer, plans)
+                next_step = SAME_CHUNK_NEXT_LAYER
+                if step.loop_pass == 1 and step.layer == self._model_config.loop_last_layer:
+                    if plans:
+                        incoming = self._bank_a(self._model_config.loop_first_layer, plans)
+                        next_step = incoming.presend(layer.mla, kvpe_cache, kw["cache_user_id"], kw["metadata"])
+                    elif self.sends_loop_handoff and step.layer != self._model_config.loop_first_layer:
+                        next_step = _handoff_split
                 ret = layer(
                     h,
                     rope_tensors,
@@ -327,7 +333,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
                     indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
                     return_indexer_indices=reuse,
-                    next_step=incoming or SAME_CHUNK_NEXT_LAYER,
+                    next_step=next_step,
                     **kw,
                 )
                 if reuse:
