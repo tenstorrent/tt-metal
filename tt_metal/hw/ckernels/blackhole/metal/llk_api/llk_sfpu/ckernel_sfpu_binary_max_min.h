@@ -54,16 +54,13 @@ inline void calculate_binary_max_min(const uint dst_index_in0, const uint dst_in
         const uint offset_a = offset2;
         const uint offset_b = dst_index_out == dst_index_in0 ? offset1 : offset0;
 
+        static_assert(ITERATIONS % 2 == 0, "calculate_binary_max_min processes rows in pairs");
 #pragma GCC unroll 16
         for (int i = 0; i < ITERATIONS / 2; ++i) {
             TT_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_b);
             TT_SFPLOADMACRO((2 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_a);
             TT_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_b);
             TT_SFPLOADMACRO((3 << 2) | p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_a);
-        }
-        if constexpr (ITERATIONS & 1) {
-            TT_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_b);
-            TT_SFPLOADMACRO((2 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_a);
         }
     } else {
         // The output is a third tile. This uses macros 0 and 1 to achieve a throughput of 3 cycles per input row.
@@ -150,7 +147,7 @@ inline void calculate_binary_max_min_int32(
     constexpr int b1 = p_sfpu::LREG3;
     constexpr int c = p_sfpu::LREG7;
 
-    // The replay buffer holds two rows of four words; an odd last row replays the first half.
+    // The replay buffer holds two rows of four words.
     constexpr uint REPLAY_LEN = 8;
 
     load_replay_buf(0, REPLAY_LEN, [offset0, offset1, offset2] {
@@ -167,13 +164,10 @@ inline void calculate_binary_max_min_int32(
         TTI_SFPENCC(0, 0, 0, 0);
     });
 
+    static_assert(ITERATIONS % 2 == 0, "calculate_binary_max_min_int32 processes rows in pairs");
 #pragma GCC unroll 4
     for (int i = 0; i < ITERATIONS / 2; ++i) {
         TTI_REPLAY(0, REPLAY_LEN, 0, 0);
-    }
-
-    if constexpr (ITERATIONS & 1) {
-        TTI_REPLAY(0, REPLAY_LEN / 2, 0, 0);
     }
 
     // The scheduled words of the last row are counted by the next four SFPU words: three SFPNOPs where the next

@@ -2634,9 +2634,9 @@ void call_binary_sfpu_operation(
             dst_index_out,
             vector_mode);
     }
-    // Integer max/min via SFPSWAP. IS_UNSIGNED selects int32 vs uint32 handling; the
-    // sign-magnitude dest only round-trips non-negative results, so the tests keep
-    // operands non-negative.
+    // Integer max/min via SFPSWAP. IS_UNSIGNED selects int32 vs uint32 handling. The sweeps keep
+    // operands non-negative, which the default sign-magnitude packing round-trips; the Blackhole
+    // test_eltwise_binary_sfpu_max_min_int_sign_bit packs two's complement and sets the sign bit.
     else if constexpr (BINOP == BinaryOp::MAX_INT32 || BINOP == BinaryOp::MIN_INT32 || BINOP == BinaryOp::MAX_UINT32 || BINOP == BinaryOp::MIN_UINT32)
     {
         constexpr bool IS_MAX      = (BINOP == BinaryOp::MAX_INT32 || BINOP == BinaryOp::MAX_UINT32);

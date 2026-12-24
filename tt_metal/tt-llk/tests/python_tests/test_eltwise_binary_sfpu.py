@@ -2564,6 +2564,55 @@ def test_eltwise_binary_sfpu_max_min_int_out_tile(mathop, dest_acc, out_tile_off
     )
 
 
+# Operands with the sign bit set for the integer max/min kernels, which the non-negative
+# _INT_BINARY_STIMULI range never produces. The Blackhole kernels order with SFPSWAP, a
+# sign-magnitude compare, and pick the result from one sign test, so every ordered pair of these
+# values runs: for Int32 mixed-sign and both-negative pairs and INT32_MIN against 0, for UInt32
+# values on both sides of 2**31 and 0x80000000 against 0.
+_MAX_MIN_INT32_SIGN_BIT_VALUES = [-(2**31), -(2**31) + 1, -2, -1, 0, 1, 2**31 - 1]
+_MAX_MIN_UINT32_SIGN_BIT_VALUES = [
+    0,
+    1,
+    2**31 - 1,
+    2**31,
+    2**31 + 1,
+    2**32 - 2,
+    2**32 - 1,
+]
+
+
+@skip_for_quasar
+@skip_for_wormhole
+@parametrize(
+    mathop=_OUT_TILE_OFFSET_INT_OPS,
+    dest_acc=[DestAccumulation.Yes],
+    out_tile_offset=[0, 1, 2],
+)
+def test_eltwise_binary_sfpu_max_min_int_sign_bit(mathop, dest_acc, out_tile_offset):
+    """The sign-bit pairs at every output placement: over in0 (0), over in1 (1), a third (2).
+
+    twos_complement=True is required: the Int32 kernel orders two's complement values, and
+    the default sign-magnitude packing hands it other bits for a negative one and clips
+    INT32_MIN. UInt32 is packed as it is either way. The values go in as a raw override
+    because a StimuliSpec clamps INT32_MIN.
+    """
+    unsigned = mathop in _UINT32_BINARY_OPS
+    int_format = DataFormat.UInt32 if unsigned else DataFormat.Int32
+    values = (
+        _MAX_MIN_UINT32_SIGN_BIT_VALUES if unsigned else _MAX_MIN_INT32_SIGN_BIT_VALUES
+    )
+    sfpu_binary(
+        InputOutputFormat(int_format, int_format),
+        dest_acc,
+        mathop,
+        src_A_override=_build_paired_tile_override(
+            list(itertools.product(values, repeat=2)), format_dict[int_format]
+        ),
+        twos_complement=True,
+        out_tile_offset=out_tile_offset,
+    )
+
+
 _MUL_INT32_EDGE_VALUES = [
     0,
     1,
