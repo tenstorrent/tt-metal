@@ -9,6 +9,18 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
+# Five token tiles by 40 latent tiles. Multicast over 5 rows of 10 cores.
+_WQ_A_160 = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+    compute_with_storage_grid_size=(11, 10),
+    in0_block_w=16,
+    out_subblock_h=1,
+    out_subblock_w=4,
+    per_core_M=1,
+    per_core_N=4,
+    transpose_mcast=False,
+    fuse_batch=False,
+)
+
 
 class TtV41Query(LightweightModule):
     """Local Flash attention projections from decoded checkpoint matrices in [out, in] order."""
@@ -36,7 +48,10 @@ class TtV41Query(LightweightModule):
             or x.dtype != ttnn.bfloat16
         ):
             raise ValueError("Expected BF16 attention input [1,1,tokens,hidden]")
-        latent = self.norm(ttnn.matmul(x, self.wq_a, compute_kernel_config=self.compute))
+        program = _WQ_A_160 if x.shape[2] == 160 and tuple(self.wq_a.shape) == (5120, 1280) else None
+        latent = self.norm(ttnn.matmul(x, self.wq_a, program_config=program, compute_kernel_config=self.compute))
         q = ttnn.matmul(latent, self.wq_b, compute_kernel_config=self.compute)
-        q = ttnn.transpose(ttnn.reshape(q, (1, x.shape[2], self.heads, 512)), 1, 2)
+        q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+            q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
+        )
         return latent, rope.forward(q)

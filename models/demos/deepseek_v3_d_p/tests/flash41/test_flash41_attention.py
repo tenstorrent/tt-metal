@@ -39,6 +39,46 @@ def test_output_projection_weights():
     assert not output.compute.packer_l1_acc
 
 
+def test_query_head_order_and_rotation(device):
+    """A one-hot token selects its own projected row. Odd rows rotate only the final 64 channels."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.index_query import TtV41IndexQuery
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.query import TtV41Query
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+
+    def upload(x):
+        return ttnn.from_torch(x, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    eye = torch.eye(64)
+    x = eye.reshape(1, 1, 64, 64)
+    sin = (torch.arange(64) % 2).float().reshape(1, 1, 64, 1).expand(1, 1, 64, 64)
+    rope = TtV41RoPE(upload(torch.cat([1 - sin, sin], dim=-1)), upload(get_rot_transformation_mat()))
+    rng = torch.Generator().manual_seed(34)
+
+    def projection(heads, width):
+        rows = torch.randint(-31, 32, (heads, 64, width), generator=rng).float()
+        rows[..., ::16] = 16  # Every BFP4 group has peak in [16, 32), hence step 4.
+        weight = rows.permute(0, 2, 1).reshape(heads * width, 64)
+        expected = rows.clone()
+        expected[:, 1::2, -64::2] = -rows[:, 1::2, -63::2]
+        expected[:, 1::2, -63::2] = rows[:, 1::2, -64::2]
+        return weight, expected.unsqueeze(0)
+
+    # The RMS of each one-hot row is 1/8, so the learned scale restores the input.
+    wq, expected = projection(2, 512)
+    query = TtV41Query(device, wq_a=eye, q_norm=torch.full((64,), 1 / 8), wq_b=wq, norm_eps=1e-20)
+    latent, q = query(upload(x), rope)
+    assert torch.equal(ttnn.to_torch(latent), x)
+    assert torch.equal(ttnn.to_torch(q), expected)
+
+    wi, expected = projection(32, 128)
+    scores = torch.randint(-127, 128, (32, 64), generator=rng).float()
+    index = TtV41IndexQuery(device, wq_b=wi, weights_proj=scores)
+    q, weights = index(latent, upload(-x), rope)
+    assert torch.equal(ttnn.to_torch(q), (expected / 4).round().clamp(-7, 7) * 4)
+    assert torch.equal(ttnn.to_torch(weights), -scores.T.reshape(1, 1, 64, 32) / 64)
+
+
 def test_grouped_inverse_output(device):
     """Read both ends of every head through WO-A and an identity WO-B."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE

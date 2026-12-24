@@ -83,32 +83,26 @@ class TtV41RoPE:
         """Rotate adjacent pairs in the last 64 channels of [1, heads, tokens, 128 or 512]."""
         return self._rotate(x, inverse=False)
 
-    def inverse(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def inverse(self, x: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | None = None) -> ttnn.Tensor:
         """Undo the rotation before the output projection."""
-        return self._rotate(x, inverse=True)
+        return self._rotate(x, inverse=True, memory_config=memory_config)
 
-    def _rotate(self, x: ttnn.Tensor, *, inverse: bool) -> ttnn.Tensor:
-        batch, heads, rows, width = x.shape
+    def _rotate(self, x: ttnn.Tensor, *, inverse: bool, memory_config: ttnn.MemoryConfig | None = None) -> ttnn.Tensor:
+        batch, _, rows, width = x.shape
         if batch != 1 or rows != self._rows or width not in (128, 512):
             raise ValueError(f"Expected [1, heads, {self._rows}, 128 or 512], got {x.shape}")
         split = width - _ROTARY_DIM
-        if inverse:
-            # Each chip already gathered its own angle rows by absolute position.
-            # A zero offset reads them from row zero on every chip while the
-            # indexed kernel copies the non-rotary prefix to the output.
-            return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
-                x,
-                self._cos,
-                ttnn.neg(self._sin),
-                self._transform,
-                kv_actual_global=0,
-                cluster_axis=0,
-                rotary_dim=_ROTARY_DIM,
-                rotary_offset=split,
-            )
-        prefix = ttnn.slice(x, [0, 0, 0, 0], [batch, heads, rows, split])
-        tail = ttnn.slice(x, [0, 0, 0, split], [batch, heads, rows, width])
-        rotated = ttnn.experimental.rotary_embedding_llama(
-            tail, self._cos, self._sin, self._transform, is_decode_mode=False
+        # Each chip already gathered its own angle rows by absolute position.
+        # A zero offset reads them from row zero on every chip while the
+        # indexed kernel copies the non-rotary prefix to the output.
+        return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            x,
+            self._cos,
+            ttnn.neg(self._sin) if inverse else self._sin,
+            self._transform,
+            kv_actual_global=0,
+            cluster_axis=0,
+            rotary_dim=_ROTARY_DIM,
+            rotary_offset=split,
+            memory_config=memory_config,
         )
-        return ttnn.concat([prefix, rotated], dim=-1)
