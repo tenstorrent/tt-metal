@@ -59,12 +59,12 @@ _TARGETS_MS = {
         CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
     },
 }
-# Captures average two local runs. For the seven faster readings in Blaze 51029154018,
-# use the midpoint of that CI sample and the local median (two runs, three for L42 shared_last at 512k).
+# Capture targets average two local runs or use the midpoint of the local median and Blaze 51029154018.
+# At 512k, traced shared_last for both layers and traced L42 first_full use Blaze 51620258669 directly.
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.328), "L42-max": (5.961, 2.075, 7.516, 3.678)},
-    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.044), "L42-max": (1.433, 1.071, None, 1.127)},
+    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.328), "L42-max": (5.961, 2.075, 7.516, 3.544)},
+    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.005), "L42-max": (1.433, 1.071, None, 1.082)},
     CASE["full"]: {"L58-median": (2.334, 1.479, 2.729, 1.880), "L42-max": (2.494, 1.614, 4.034, 3.142)},
 }
 PERF_TARGETS_MS = {
