@@ -6,6 +6,7 @@ import pytest
 import ttnn
 
 from tests.sweep_framework.sweep_utils.op_kwargs_utils import _parse_unary_with_param
+from tests.sweep_framework.sweeps.model_traced.conv2d_model_traced import _parse_conv_config
 
 
 @pytest.mark.parametrize(
@@ -50,3 +51,10 @@ def test_sweep_replay_keeps_integer_params_as_int(args):
 def test_sweep_replay_accepts_legacy_param_format():
     traced = {"type": "UnaryWithParam", "value": "UnaryWithParam(op_type=UnaryOpType::LEAKY_RELU, param=0.25)"}
     assert _parse_unary_with_param(traced).params == [0.25]
+
+
+@pytest.mark.parametrize("op, args", [("RELU", ()), ("GELU", (1.0,)), ("SILU", ()), ("SIGMOID", (4.0, 1.0))])
+def test_conv2d_replay_keeps_activation_params(op, args):
+    config = ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, op), *args))
+    replayed = _parse_conv_config({"type": "Conv2dConfig", "value": repr(config)})
+    assert repr(replayed.activation) == repr(config.activation)
