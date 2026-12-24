@@ -3,6 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Unary SFPU kernel shared by the functional, perf and accuracy tests.
+//
+// On Blackhole part of this test is written in Rust: sources/rust/eltwise_unary_sfpu_test.rs, on the kernels in
+// tt_llk_blackhole/rust. Where that applies (LLK_RS_SFPU_TEST below) the C++ kernels of this file are the fall-back
+// for the variants the Rust test has no port for, and the end of the file picks between the two. The Rust code comes
+// in as the assembly tt_llk_blackhole/rust/build.sh wrote (rust/gen/, one file per TRISC):
+//
+//     tt_llk_blackhole/rust/build.sh tests/sources/rust/eltwise_unary_sfpu_test.rs
+//
+// run before pytest whenever the Rust sources change. LLK_EXTRA_DEFINES=LLK_NO_RUST in pytest's environment builds
+// the C++ test alone.
 
 #include <algorithm>
 #include <cstdint>
@@ -24,6 +34,13 @@ std::uint32_t pack_sync_tile_dst_ptr                   = 0;
 std::uint32_t math_sync_tile_dst_index                 = 0;
 static constexpr std::uint32_t MAX_TILES_DEST          = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
 static constexpr ckernel::BroadcastType BROADCAST_TYPE = ckernel::BroadcastType::NONE;
+
+// The Rust test covers functional builds; a throttled matmul's ADDR_MOD_6 pattern stays with the C++ kernel.
+#if defined(ARCH_BLACKHOLE) && !defined(LLK_NO_RUST) && !defined(LLK_PROFILER) && !defined(SPEED_OF_LIGHT) && !(defined(MM_THROTTLE) && MM_THROTTLE > 0)
+#define LLK_RS_SFPU_TEST
+// The kernels below become the fall-back; run_kernel itself is at the end of the file.
+#define run_kernel run_cpp_kernel
+#endif
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -337,3 +354,138 @@ void run_kernel(RUNTIME_PARAMETERS params)
 }
 
 #endif // LLK_TRISC_PACK
+
+#ifdef LLK_RS_SFPU_TEST
+#undef run_kernel
+
+#if !__has_include("rust/gen/eltwise_unary_sfpu_test_unpack.inc")
+#error "no rust/gen/: run tt_llk_blackhole/rust/build.sh tests/sources/rust/eltwise_unary_sfpu_test.rs"
+#endif
+
+// The operations the Rust test has a port for, by its numbers (`op` in rust/eltwise_unary_sfpu_test.rs); 0: none.
+constexpr std::uint32_t llk_rs_sfpu_op = SFPU_UNARY_OPERATION == SfpuType::abs           ? 1
+                                         : SFPU_UNARY_OPERATION == SfpuType::negative    ? 2
+                                         : SFPU_UNARY_OPERATION == SfpuType::fill        ? 3
+                                         : SFPU_UNARY_OPERATION == SfpuType::square      ? 4
+                                         : SFPU_UNARY_OPERATION == SfpuType::threshold   ? 5
+                                         : SFPU_UNARY_OPERATION == SfpuType::relu_max    ? 6
+                                         : SFPU_UNARY_OPERATION == SfpuType::relu_min    ? 7
+                                         : SFPU_UNARY_OPERATION == SfpuType::hardsigmoid ? 8
+                                                                                         : 0;
+
+// The variants it covers: one of those operations, called once for a whole tile, on the whole path.
+constexpr bool llk_rs_sfpu_variant =
+    llk_rs_sfpu_op != 0 && ITERATIONS == 32 && VECTOR_MODE == ckernel::VectorMode::None && PERF_RUN_TYPE == PerfRunType::L1_TO_L1;
+
+// The operations' operands as FP32 bits, the values call_unary_sfpu_operation passes (sfpu_operations.h): the two
+// must move together. 5.0 is the fill value, the threshold and the relu_min bound; relu_max takes the variant's bound.
+#ifdef SFPU_RELU_MAX_THRESHOLD
+constexpr std::uint32_t llk_rs_sfpu_relu_max_bound = SFPU_RELU_MAX_THRESHOLD;
+#else
+constexpr std::uint32_t llk_rs_sfpu_relu_max_bound = 0x40A00000u; // 5.0f
+#endif
+constexpr std::uint32_t llk_rs_sfpu_operand0 = SFPU_UNARY_OPERATION == SfpuType::relu_max ? llk_rs_sfpu_relu_max_bound : 0x40A00000u /* 5.0f */;
+constexpr std::uint32_t llk_rs_sfpu_operand1 = 0x41200000u; // 10.0f: what threshold writes
+
+// `Config` in rust/eltwise_unary_sfpu_test.rs: the two must agree field by field.
+struct LlkRsSfpuConfig
+{
+    std::uint32_t unpack_a_src;
+    std::uint32_t unpack_b_src;
+    std::uint32_t unpack_a_dst;
+    std::uint32_t unpack_b_dst;
+    std::uint32_t math;
+    std::uint32_t pack_src;
+    std::uint32_t pack_dst;
+    std::uint32_t num_faces;
+    std::uint32_t tile_cnt;
+    std::uint32_t buffer_a;
+    std::uint32_t buffer_a_tile_size;
+    std::uint32_t buffer_res;
+    std::uint32_t buffer_res_tile_size;
+    std::uint32_t loop_factor;
+    std::uint32_t is_fp32_dest_acc_en;
+    std::uint32_t unpack_to_dest;
+    std::uint32_t dest_sync_full;
+    std::uint32_t unpack_transpose_within_face;
+    std::uint32_t operation;
+    std::uint32_t iterations;
+    std::uint32_t operand0;
+    std::uint32_t operand1;
+    std::uint32_t llk_asserts;
+};
+
+extern "C"
+{
+    void llk_rs_sfpu_init(const LlkRsSfpuConfig* config);
+    void llk_rs_sfpu_tile_loop(const LlkRsSfpuConfig* config);
+}
+
+#if defined(LLK_TRISC_UNPACK)
+#include "rust/gen/eltwise_unary_sfpu_test_unpack.inc"
+#elif defined(LLK_TRISC_MATH)
+#include "rust/gen/eltwise_unary_sfpu_test_math.inc"
+#elif defined(LLK_TRISC_PACK)
+#include "rust/gen/eltwise_unary_sfpu_test_pack.inc"
+#endif
+
+void run_kernel(RUNTIME_PARAMETERS params)
+{
+#if defined(RUNTIME_FORMATS)
+    const FormatConfig& formats = params.formats;
+#endif
+
+    // The ports are the operations' float kernels, and the Rust unpack does not swap faces: integer data and a
+    // transpose of faces take the C++ test. The three threads see the same arguments, so they agree.
+    const bool integer_data = formats.math == ckernel::to_underlying(DataFormat::Int32) || formats.math == ckernel::to_underlying(DataFormat::UInt32) ||
+                              formats.math == ckernel::to_underlying(DataFormat::UInt16) || formats.math == ckernel::to_underlying(DataFormat::Int8) ||
+                              formats.math == ckernel::to_underlying(DataFormat::UInt8);
+    if (!llk_rs_sfpu_variant || integer_data || params.UNPACK_TRANSPOSE_FACES)
+    {
+        run_cpp_kernel(params);
+        return;
+    }
+
+    // Static, not on the stack: a TRISC's stack is 512 bytes, and the kernels' frames come on top of the harness's.
+    static LlkRsSfpuConfig config;
+    config.unpack_a_src                 = formats.unpack_A_src;
+    config.unpack_b_src                 = formats.unpack_B_src;
+    config.unpack_a_dst                 = formats.unpack_A_dst;
+    config.unpack_b_dst                 = formats.unpack_B_dst;
+    config.math                         = formats.math;
+    config.pack_src                     = formats.pack_src;
+    config.pack_dst                     = formats.pack_dst;
+    config.num_faces                    = params.num_faces;
+    config.tile_cnt                     = params.TILE_CNT;
+    config.buffer_a                     = params.buffer_A[0];
+    config.buffer_a_tile_size           = params.buffer_A[1] - params.buffer_A[0];
+    config.buffer_res                   = params.buffer_Res[0];
+    config.buffer_res_tile_size         = params.buffer_Res[1] - params.buffer_Res[0];
+    config.loop_factor                  = LOOP_FACTOR;
+    config.is_fp32_dest_acc_en          = is_fp32_dest_acc_en;
+    config.unpack_to_dest               = unpack_to_dest;
+    config.dest_sync_full               = dest_sync == ckernel::DstSync::SyncFull;
+    config.unpack_transpose_within_face = params.UNPACK_TRANSPOSE_WITHIN_FACE;
+    config.operation                    = llk_rs_sfpu_op;
+    config.iterations                   = ITERATIONS;
+    config.operand0                     = llk_rs_sfpu_operand0;
+    config.operand1                     = llk_rs_sfpu_operand1;
+#ifdef ENABLE_LLK_ASSERT
+    config.llk_asserts = true;
+#else
+    config.llk_asserts = false;
+#endif
+
+    {
+        START_PERF_MEASURE("INIT")
+        llk_rs_sfpu_init(&config);
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        llk_rs_sfpu_tile_loop(&config);
+        PROFILER_SYNC();
+    }
+}
+
+#endif // LLK_RS_SFPU_TEST
