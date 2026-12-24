@@ -180,12 +180,8 @@ void kernel_main() {
                     if ((bounced_rows >> k) & 1u) {
                         const uint32_t l1_dst = src_buffer_l1_addr + k * input_cb_page_size;
                         const uint32_t bounce_src = bounce_window + k * bounce_slot_bytes + bounce_offsets[k];
-#ifdef ARCH_QUASAR
-                        tt::data_movement::common::copy_via_memmove<false>(l1_dst, bounce_src, w_read_size_bytes);
-#else
                         tt::data_movement::common::tt_memmove<false, true, false, w_block_size_bytes>(
                             noc, l1_dst, bounce_src, w_read_size_bytes);
-#endif
                     }
                 }
                 noc.async_write_barrier();
