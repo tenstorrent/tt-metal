@@ -480,7 +480,10 @@ class SFTStrategy:
             else build_dataset_provider(config.data, tokenizer, config.model.max_sequence_length)
         )
         if checkpoints is not None:
+            from ..checkpoint import _read_dataset_metadata
+
             checkpoints.dataset = data_provider
+            _read_dataset_metadata(data_provider)
         examples = load_examples(data_provider, config.data)
         if examples.validation:
             mesh.check_batch(
