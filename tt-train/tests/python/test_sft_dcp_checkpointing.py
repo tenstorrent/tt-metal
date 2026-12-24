@@ -107,10 +107,7 @@ def test_save_header_precedence_stateless_warning_and_version_fallback(tmp_path,
 
     def _fake_save(*args, **kwargs):
         calls.append((args, kwargs))
-        p = Path(args[0])
-        p.mkdir(parents=True, exist_ok=True)
-        (p / "index.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(path=str(p))
+        Path(args[0]).mkdir(parents=True, exist_ok=True)
 
     monkeypatch.setattr(dcp, "save", _fake_save)
 
@@ -184,7 +181,7 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
         trainable_only=True,
     )
 
-    def _write_ckpt(name: str, user_header: dict, train_state: dict | None = None) -> Path:
+    def _write_ckpt(name: str, user_header: dict) -> Path:
         ckpt = tmp_path / name
         ckpt.mkdir()
         _index.write_index(
@@ -198,7 +195,7 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
                 "version": _index.VERSION,
                 "checkpoint_id": name,
                 "user": user_header,
-                "train_state": {} if train_state is None else train_state,
+                "train_state": {},
             },
         )
         return ckpt

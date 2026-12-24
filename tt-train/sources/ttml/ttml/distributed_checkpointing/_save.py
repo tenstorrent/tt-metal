@@ -19,6 +19,7 @@ import shutil
 import threading
 import time
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -285,7 +286,7 @@ def save(
     *,
     model=None,
     optimizer=None,
-    header: dict | None = None,
+    header: Mapping[str, Any] | None = None,
     scheduler=None,
     dataloader=None,
     rng: bool = True,
@@ -337,7 +338,7 @@ def save(
             raise TypeError("save needs a model and/or an optimizer")
         if optimizer is not None and model is None:
             raise TypeError("optimizer state is keyed by the model's parameters; pass model= as well")
-        if header is not None and not isinstance(header, dict):
+        if header is not None and not isinstance(header, Mapping):
             raise TypeError(f"header must be a dict, not {type(header).__name__}")
         check_threads(threads)
         if int(max_inflight_bytes) <= 0:

@@ -521,6 +521,7 @@ def check_target_dir(final_dir: str, overwrite: bool) -> None:
     complete checkpoint (``is_complete``) or an empty directory may be replaced — symlinks, regular files, and
     non-empty non-checkpoint directories are refused so a misdirected path cannot be wiped.
     """
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
     if not os.path.lexists(final_dir):
         return
     if not overwrite:

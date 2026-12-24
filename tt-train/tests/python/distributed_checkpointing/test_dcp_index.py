@@ -666,4 +666,9 @@ def test_overwrite_replaces_only_complete_checkpoints_or_empty_dirs(tmp_path, ex
         with expect_error(CheckpointError, "refusing to overwrite a file or symlink"):
             finalize_staging(st, str(target), overwrite=True)
         assert os.path.lexists(str(target))
+    st_no_ow = begin_staging(str(dangling_link), nonce=16)
+    write_index(st_no_ow, _index())
+    with expect_error(CheckpointError, "already exists"):
+        finalize_staging(st_no_ow, str(dangling_link), overwrite=False)
+    assert os.path.lexists(str(dangling_link))
     assert reg.read_text(encoding="utf-8") == "data" and is_complete(str(empty))

@@ -431,7 +431,7 @@ class SFTTrainer:
         than the path it is given (a directory, say) returns that path (a ``str``
         or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
         that returns ``None`` wrote to the given path.
-        ``ttml.trainers.DcpCheckpointing`` is a saver and loader that resume a run
+        ``ttml.trainers.DcpCheckpointing`` saves and loads full resumable checkpoints
         across meshes (bit-exact on the same mesh).
 
         .. note::

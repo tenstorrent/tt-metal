@@ -1282,9 +1282,10 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
 
 
 def test_validate_header_fails_collectively_before_any_device_work(tmp_path, monkeypatch):
-    """A ``validate_header`` hook failing on one rank stops every rank with ``CheckpointError`` before any FSDP
-    resharding or tensor placement; a non-callable hook or ``bytes`` path fails every rank during argument checking.
-    Passing a validator that mutates top-level or nested header fields does not mutate ``LoadResult.header``."""
+    """Collective pre-load/pre-save validation: ``validate_header`` failure or non-callable hook, bad/empty/reserved
+    ``ckpt_dir`` paths, unsafe ``overwrite=True`` targets, and bad or disagreeing ``trainer.step`` in
+    ``DcpCheckpointing.save`` all fail every rank with ``CheckpointError`` before FSDP resharding or staging.
+    Passing a header validator that mutates top-level or nested fields does not mutate ``LoadResult.header``."""
     _, path, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
     header_path = os.path.join(path, "header.json")
     raw_header = json.loads(open(header_path, encoding="utf-8").read())
@@ -1410,8 +1411,9 @@ def test_validate_header_fails_collectively_before_any_device_work(tmp_path, mon
         assert type(err) is CheckpointError, (rank, type(err))
         assert "non-empty directory that is not a complete checkpoint" in str(err), (rank, str(err))
     assert (non_ckpt_dir / "keep.txt").read_text(encoding="utf-8") == "important"
+    assert not [p for p in tmp_path.iterdir() if ".partial-" in p.name]
 
-    # DcpCheckpointing.save() validates trainer.step collectively across ranks before calling dcp.save().
+    # DcpCheckpointing.save() validates trainer.step and checks cross-rank agreement before calling dcp.save().
     from ttml.trainers import DcpCheckpointing
 
     monkeypatch.setattr(_coordinator, "current_group", lambda ranks=None: this.group)
@@ -1435,6 +1437,22 @@ def test_validate_header_fails_collectively_before_any_device_work(tmp_path, mon
         assert type(err) is CheckpointError, (rank, type(err))
         assert "preparing the checkpoint failed on rank(s) [3] of 4" in str(err), (rank, str(err))
         assert "trainer.step must be non-negative" in str(err), (rank, str(err))
+
+    def _dcp_save_disagreeing_step(group, _fake):
+        this.group = group
+        tr = SimpleNamespace(
+            model=object(),
+            optimizer=None,
+            train_dataloader=None,
+            step=3 if group.rank == 1 else 2,
+        )
+        return io.save(tr, save_path)
+
+    _, disagree_errors = _run_ranks(4, _dcp_save_disagreeing_step)
+    assert set(disagree_errors) == {0, 1, 2, 3}, disagree_errors
+    for rank, err in disagree_errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "disagree on trainer.step" in str(err), (rank, str(err))
     assert dcp_save_called == []
 
     # Re-bind load_body's current_group for the deep-copy isolation check.
