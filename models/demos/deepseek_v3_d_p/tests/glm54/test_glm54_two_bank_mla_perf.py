@@ -56,16 +56,16 @@ CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
 # Fused first_full and full targets are provisional local medians of three timing batches.
 _TARGETS_MS = {
     "Galaxy": {
-        CASE["first_full"]: (1.958, 1.438, 1.992, 1.541),
+        CASE["first_full"]: (1.831, 1.430, 1.910, 1.555),
         CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
     },
 }
 # Shared layers use the base branch targets, including Blaze 51620258669 for traced shared_last at 512k.
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (2.008, 1.510, 2.392, 1.920), "L42-max": (2.148, 1.666, 3.680, 3.187)},
+    CASE["first_full"]: {"L58-median": (1.922, 1.523, 2.302, 1.909), "L42-max": (2.073, 1.674, 3.586, 3.198)},
     CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.005), "L42-max": (1.433, 1.071, None, 1.082)},
-    CASE["full"]: {"L58-median": (1.912, 1.444, 2.289, 1.838), "L42-max": (2.060, 1.585, 3.609, 3.145)},
+    CASE["full"]: {"L58-median": (1.871, 1.466, 2.249, 1.856), "L42-max": (1.995, 1.615, 3.558, 3.142)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
