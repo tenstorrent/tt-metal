@@ -124,7 +124,10 @@ def report_flash_roofline(q_shape, host_ids, grid, median_us):
 def _measured_median_us(sysfs=Path("/sys/class/tenstorrent")):
     # KMD tt_card_type distinguishes P150 revisions. Require a homogeneous host
     # so an unrelated card cannot supply the target for the device under test.
-    card_types = {path.read_text().strip() for path in sysfs.glob("*/tt_card_type")}
+    try:
+        card_types = {(card / "tt_card_type").read_text().strip() for card in sysfs.glob("tenstorrent!*")}
+    except OSError:
+        return None
     return MEASURED_MEDIAN_US.get(next(iter(card_types))) if len(card_types) == 1 else None
 
 
@@ -137,6 +140,10 @@ def test_sparse_sdpa_performance_board_selection(tmp_path):
         assert _measured_median_us(tmp_path) == expected
     other = tmp_path / "tenstorrent!1"
     other.mkdir()
+    assert _measured_median_us(tmp_path) is None  # second card has no telemetry attribute
+    (other / "tt_card_type").mkdir()
+    assert _measured_median_us(tmp_path) is None  # read failure
+    (other / "tt_card_type").rmdir()
     (other / "tt_card_type").write_text("p150a")
     assert _measured_median_us(tmp_path) is None
 
