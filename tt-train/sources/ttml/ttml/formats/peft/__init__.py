@@ -37,7 +37,6 @@ from ._spec import (
     lora_to_peft,
     peft_keys,
     peft_to_lora,
-    with_peft_prefix,
 )
 from ._writer import export_peft, export_peft_from_checkpoint
 
@@ -55,5 +54,4 @@ __all__ = [
     "lora_to_peft",
     "peft_keys",
     "peft_to_lora",
-    "with_peft_prefix",
 ]

@@ -33,7 +33,7 @@ from ttml.formats import (
     check_canonical_shape,
     hf as hf_format,
 )
-from ttml.formats.hf import HfCheckpoint, HfLoadPlan, HfSpec, _reader as reader_mod
+from ttml.formats.hf import HfCheckpoint, HfLoadPlan, HfSpec
 from ttml.models.llama import Llama
 
 
@@ -569,6 +569,7 @@ def test_multirank_hf_load_same_path_divergent_bytes_caught_by_crc(multirank_hf_
 
 
 def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backstop(multirank_hf_env):
+    from ttml.formats import rule_agreement_sig
     from ttml.formats._io import _transform_sig
 
     env = multirank_hf_env
@@ -576,7 +577,7 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
     # Built-in transforms sign their fields; distinct named CustomTransform functions sign distinct qualnames.
     r_rope_2 = WeightRule.one_to_one("p1", "a", (8, 2), transforms=(RopePermute(2),))
     r_rope_4 = WeightRule.one_to_one("p1", "a", (8, 2), transforms=(RopePermute(4),))
-    assert reader_mod._rule_agreement_sig(r_rope_2) != reader_mod._rule_agreement_sig(r_rope_4)
+    assert rule_agreement_sig(r_rope_2) != rule_agreement_sig(r_rope_4)
     assert _transform_sig(AddOffset(1.0)) != _transform_sig(AddOffset(2.0))
     assert _transform_sig(Transpose()) == ("Transpose", [])
 
@@ -588,8 +589,8 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
 
     r_fn_a = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(CustomTransform(fn_a, fn_a),))
     r_fn_b = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(CustomTransform(fn_b, fn_b),))
-    assert reader_mod._rule_agreement_sig(r_fn_a) != reader_mod._rule_agreement_sig(r_fn_b)
-    assert "0x" not in str(reader_mod._rule_agreement_sig(r_fn_a))
+    assert rule_agreement_sig(r_fn_a) != rule_agreement_sig(r_fn_b)
+    assert "0x" not in str(rule_agreement_sig(r_fn_a))
 
     # Non-dataclass TensorTransform, dataclass TensorTransform holding a callable, and dataclass subclass of a built-in
     # transform holding a non-JSON-serializable field all work on 1-rank & 2-rank hf.load.

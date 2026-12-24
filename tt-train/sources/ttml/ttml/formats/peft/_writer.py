@@ -15,7 +15,7 @@ from typing import Any
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import STORED_FLOAT_DTYPES, validate_finite_float, validate_positive_int
+from ttml.common.utils import STORED_FLOAT_DTYPES, resolve_str_path, validate_finite_float, validate_positive_int
 from ttml.formats import (
     FormatSpec,
     cast_for_export,
@@ -181,10 +181,11 @@ def export_peft_from_checkpoint(
         raise ValueError("target_modules must be non-empty")
     alpha = validate_finite_float(lora_alpha, name="lora_alpha")
     written = _resolve_peft_dtype(dtype)
+    ckpt_path = resolve_str_path(ckpt_dir, "ckpt_dir")
     out_path = Path(out_dir)
     resolved_out = _validate_adapter_out_dir(out_path)
 
-    index = dcp.read_index(str(ckpt_dir))
+    index = dcp.read_index(ckpt_path)
     entries = {
         key[len("model/") :]: entry
         for key, entry in index.entries.items()
@@ -263,7 +264,7 @@ def export_peft_from_checkpoint(
     config = adapter_config(layers, base_model_name_or_path, use_rslora, lora_dropout, revision, spec=spec)
     arrays = dict(
         dcp.iter_canonical(
-            str(ckpt_dir),
+            ckpt_path,
             names=[name for layer in layers for name in (layer.a, layer.b)],
             role="param",
             index=index,

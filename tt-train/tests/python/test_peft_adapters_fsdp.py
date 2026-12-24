@@ -36,13 +36,16 @@ TARGETS = ["q_proj", "v_proj", "o_proj", "gate_proj"]
 FSDP_RANK = 8
 
 
-def _forward_tokens(model) -> None:
+def _forward_tokens(model) -> np.ndarray:
     ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
-    model(
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
+    logits = model(
         ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
         build_causal_mask(SEQ_LEN, device=True),
-    )
+    ).to_numpy(ttnn.DataType.FLOAT32, composer=composer)
     ttml.autograd.AutoContext.get_instance().reset_graph()
+    return logits
 
 
 def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect_error):
@@ -70,7 +73,8 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
         for block in model.blocks:
             ttml.fsdp.fully_shard(block, reshard_after_forward=False)
 
-        _forward_tokens(lora)
+        ref_logits = _forward_tokens(lora)
+        assert np.all(np.isfinite(ref_logits)) and np.linalg.norm(ref_logits) > 1e-3
         for block in model.blocks:
             assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
             assert block._fsdp_state._cached_shards, "precondition"
@@ -151,7 +155,8 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
             assert not block._fsdp_state._cached_shards
         assert_same_tensors(dict(dcp.canonical_parameters(lora, names=list(saved))), saved)
 
-        _forward_tokens(lora)
+        restored_logits = _forward_tokens(lora)
+        np.testing.assert_array_equal(restored_logits, ref_logits)
         for block in model.blocks:
             block.reshard()
 
@@ -199,23 +204,29 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         dcp.assign_canonical(rep_lora, saved)
         rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
         assert_same_adapter_dir(rep_out, live_out)
+        rep_logits = _forward_tokens(rep_lora)
+        assert np.all(np.isfinite(rep_logits)) and np.linalg.norm(rep_logits) > 1e-3
 
         fresh_model, fresh_lora, fresh_spec = _build()
         load_peft(fresh_lora, fresh_spec, live_out, base_model_name_or_path="base")
         assert_same_tensors(dict(dcp.canonical_parameters(fresh_lora, names=list(saved))), saved)
 
-        # Forward + backward + sync_gradients step on the load_peft-restored 2x2 FSDP x TP LoRA model.
+        # Forward (matching replicated reference) + backward + sync_gradients on load_peft-restored 2x2 FSDP x TP.
         ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
         logits = fresh_lora(
             ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
             build_causal_mask(SEQ_LEN, device=True),
         )
+        device = ttml.autograd.AutoContext.get_instance().get_device()
+        composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
+        fresh_logits = logits.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
+        assert np.all(np.isfinite(fresh_logits))
+        rel_err = float(np.linalg.norm(fresh_logits - rep_logits) / np.linalg.norm(rep_logits))
+        assert rel_err < 2e-2, f"FSDP x TP restored logits drifted {rel_err:.2%} from replicated reference"
         loss = ttml.ops.unary.mean(logits)
         loss.backward(False)
         ttml.sync_gradients(fresh_lora.parameters())
         assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in fresh_model.blocks)
-        device = ttml.autograd.AutoContext.get_instance().get_device()
-        composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
         params = fresh_lora.parameters()
         for layer in layers:
             for name in (layer.a, layer.b):

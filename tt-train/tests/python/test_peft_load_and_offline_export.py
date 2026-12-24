@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for ``ttml.formats.peft.load_peft``, ``peft_to_lora``, ``with_peft_prefix``, and
-``export_peft_from_checkpoint`` (host/device-free, multi-rank loopback, and device round-trips)."""
+"""Tests for ``ttml.formats.peft.load_peft``, ``peft_to_lora``, and ``export_peft_from_checkpoint``
+(host/device-free, multi-rank loopback, and device round-trips)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import pytest
 
 import ttml.distributed_checkpointing as dcp
 import ttnn
-from dcp_test_helpers import make_fake_dcp_entry, make_fake_tensor_info
+from dcp_test_helpers import make_fake_dcp_entry, make_fake_tensor_info, stub_canonical_model
 from llama_safetensors_helpers import (
     MODEL_HEAD_DIM,
     N_HEADS,
@@ -43,7 +43,7 @@ from lora_test_helpers import (
     small_llama_spec as _small_llama_spec,
 )
 from thread_ranks import run_ranks
-from ttml.formats import FormatSpec, RopePermute, apply_to_ttml
+from ttml.formats import FormatSpec, RopePermute, TensorRef, WeightRule, apply_to_ttml
 from ttml.formats.peft import (
     ADAPTER_CONFIG_NAME,
     ADAPTER_WEIGHTS_NAME,
@@ -57,16 +57,24 @@ from ttml.formats.peft import (
     lora_to_peft,
     peft_keys,
     peft_to_lora,
-    with_peft_prefix,
 )
-from ttml.formats.peft._spec import _check_config
+from ttml.formats.peft._spec import _check_config, _normalize_peft_key_map
 from ttml.formats.peft._writer import _write_adapter_validated
-from ttml.modules import LoraConfig, LoraModel
+from ttml.modules import LoraBlocks, LoraConfig, LoraModel
 
 
 def _write_test_adapter(layers, arrays, config, out_dir, dtype=np.float32):
     out_dir.mkdir(parents=True, exist_ok=True)
     return _write_adapter_validated(layers, arrays, config, out_dir, out_dir.resolve(), np.dtype(dtype))
+
+
+def _write_raw_adapter(out_dir: Path, config_text: str, tensors: dict[str, np.ndarray]) -> Path:
+    from safetensors.numpy import save_file
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / ADAPTER_CONFIG_NAME).write_text(config_text, encoding="utf-8")
+    save_file(tensors, str(out_dir / ADAPTER_WEIGHTS_NAME))
+    return out_dir
 
 
 def test_peft_to_lora_round_trips_and_validates_shared_a_and_inputs(expect_error):
@@ -92,7 +100,7 @@ def test_peft_to_lora_round_trips_and_validates_shared_a_and_inputs(expect_error
     with expect_error(ValueError, "a different A per projection"):
         peft_to_lora(shared_tensors, shared)
 
-    # Dtype, shape, Mapping, and key normalization guards.
+    # Dtype, shape, and key normalization guards (including unprefixed & mixed keys).
     key_a, key_b = peft_keys("m.q_proj.weight")
     single = _qkv_layer(adapted=(True, False, False))
     for bad_dtype in (np.int32, np.bool_, np.float64):
@@ -106,18 +114,20 @@ def test_peft_to_lora_round_trips_and_validates_shared_a_and_inputs(expect_error
             {key_a: np.zeros((RANK, 99), dtype=np.float32), key_b: np.zeros((16, RANK), dtype=np.float32)},
             single,
         )
-    for bad_map in ([], "", set(), ["a"]):
-        with expect_error(TypeError, "must be a Mapping"):
-            with_peft_prefix(bad_map)  # type: ignore[arg-type]
+    assert _normalize_peft_key_map(["m.q_proj.lora_A.weight", key_b]) == {
+        key_a: "m.q_proj.lora_A.weight",
+        key_b: key_b,
+    }
     with expect_error(ValueError, "collides"):
-        with_peft_prefix({"m.q_proj.lora_A.weight": np.zeros((1,)), key_a: np.zeros((1,))})
+        _normalize_peft_key_map(["m.q_proj.lora_A.weight", key_a])
     with expect_error(ValueError, "non-empty"):
-        with_peft_prefix({"": np.zeros((1,))})
+        _normalize_peft_key_map([""])
 
 
-def test_peft_to_lora_matches_peft_merge_and_unload_on_host(tmp_path):
+def test_peft_to_lora_and_load_peft_match_peft_merge_and_unload_on_host(tmp_path, monkeypatch):
     """Host-only check against real ``peft`` + ``transformers``: ``peft.get_peft_model`` -> ``save_pretrained`` ->
-    ``peft_to_lora`` produces the exact same effective TTML weights as ``merge_and_unload()``."""
+    ``load_peft`` (including ``LoraBlocks`` / partial ``adapted``) produces the exact same effective TTML weights as
+    ``merge_and_unload()``."""
     torch = pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     peft_lib = pytest.importorskip("peft")
@@ -152,11 +162,14 @@ def test_peft_to_lora_matches_peft_merge_and_unload_on_host(tmp_path):
     merged_state = {k: v.detach().cpu().numpy() for k, v in merged.state_dict().items()}
 
     spec = _small_llama_spec()
-    peft_tensors = with_peft_prefix(load_file(str(adapter_dir / ADAPTER_WEIGHTS_NAME)))
-    adapter_cfg = json.loads((adapter_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
+    peft_tensors = load_file(str(adapter_dir / ADAPTER_WEIGHTS_NAME))
     scaling = 8.0 / RANK
 
+    # Build a host stub model whose LoRA layers match the real peft adapter (including fused LoraBlocks).
     layers: list[LoraLayer] = []
+    params: dict[str, object] = {}
+    named_mods: list[tuple[str, object]] = []
+    param_shapes: dict[str, tuple[int, ...]] = {}
     for rule in spec.rules:
         if len(rule.ttml.tensors) != 1:
             continue
@@ -164,28 +177,54 @@ def test_peft_to_lora_matches_peft_merge_and_unload_on_host(tmp_path):
         if not any(adapted):
             continue
         key = rule.ttml.tensors[0].name
-        prefix = key[: -len("/weight")]
-        layer = LoraLayer(
-            f"{prefix}/lora_A", f"{prefix}/lora_B", rule, adapted, len(rule.target.tensors) == 1, RANK, scaling
+        rel_prefix = key.split("/", 1)[1][: -len("/weight")]
+        prefix = f"LoraModel/model/{rel_prefix}"
+        rows = tuple(ref.shape[0] for ref in rule.target.tensors)
+        in_features = rule.target.tensors[0].shape[1]
+        shared = len(rule.target.tensors) == 1
+        a_rows = RANK if shared else sum(adapted) * RANK
+        blocks = None if shared else LoraBlocks(rows, adapted)
+        mod = _fake_lora_module(
+            (1, 1, a_rows, in_features), (1, 1, sum(rows), RANK), rank=RANK, scaling=scaling, blocks=blocks
         )
-        layers.append(layer)
-        a, b = peft_to_lora(peft_tensors, layer)
+        a_name, b_name = f"{prefix}/lora_A", f"{prefix}/lora_B"
+        params[a_name] = mod.lora_A.tensor
+        params[b_name] = mod.lora_B.tensor
+        param_shapes[a_name] = (1, 1, a_rows, in_features)
+        param_shapes[b_name] = (1, 1, sum(rows), RANK)
+        named_mods.append(("model." + rel_prefix.replace("/", "."), mod))
+        layers.append(LoraLayer(a_name, b_name, rule, adapted, shared, RANK, scaling))
+
+    assert len(layers) == 6
+    stub = stub_canonical_model(
+        monkeypatch,
+        param_shapes=param_shapes,
+        dtypes={name: "F32" for name in param_shapes},
+        has_hf_spec=False,
+    )
+    fake_model = SimpleNamespace(parameters=lambda: params, named_modules=lambda: named_mods)
+    load_peft(fake_model, spec, adapter_dir)
+    assert stub.reshard_calls == [1] and not stub.cached_shards
+
+    for layer in layers:
+        a = stub.placed[layer.a].reshape(param_shapes[layer.a][-2:])
+        b = stub.placed[layer.b].reshape(param_shapes[layer.b][-2:])
         for k, v in lora_to_peft(a, b, layer).items():
             np.testing.assert_array_equal(v, peft_tensors[k], err_msg=k)
 
-        w_base = apply_to_ttml({ref.name: base_state[ref.name] for ref in rule.target.tensors}, rule)[key]
-        w_merged = apply_to_ttml({ref.name: merged_state[ref.name] for ref in rule.target.tensors}, rule)[key]
+        key = layer.rule.ttml.tensors[0].name
+        w_base = apply_to_ttml({ref.name: base_state[ref.name] for ref in layer.rule.target.tensors}, layer.rule)[key]
+        w_merged = apply_to_ttml({ref.name: merged_state[ref.name] for ref in layer.rule.target.tensors}, layer.rule)[
+            key
+        ]
         if layer.shared_a:
             w_lora = w_base + scaling * (b @ a)
         else:
-            rows = tuple(ref.shape[0] for ref in rule.target.tensors)
-            b_bd = np.tile(b, (1, sum(adapted))) * block_diagonal_mask(rows, adapted, RANK)
+            rows = tuple(ref.shape[0] for ref in layer.rule.target.tensors)
+            b_bd = np.tile(b, (1, sum(layer.adapted))) * block_diagonal_mask(rows, layer.adapted, RANK)
             w_lora = w_base + scaling * (b_bd @ a)
         assert np.linalg.norm(w_merged - w_base) > 1e-3, f"{key}: premise"
         np.testing.assert_allclose(w_lora, w_merged, rtol=1e-5, atol=1e-5, err_msg=key)
-
-    assert len(layers) == 6
-    _check_config(adapter_cfg, layers, None)
 
 
 def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_error):
@@ -233,12 +272,14 @@ def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_erro
     with expect_error(ValueError, "use_rslora"):
         _check_config({**valid, "use_rslora": "false"}, [layer], None)
 
-    # base_model_name_or_path validation rejects non-str / bool / Path / blank strings.
+    # base_model_name_or_path validation rejects non-str / bool / Path / blank strings and mismatches.
     for bad_base in (True, np.bool_(True), Path("base")):
         with expect_error(TypeError, "base_model_name_or_path must be a str"):
             _check_config({**valid, "base_model_name_or_path": 1}, [layer], bad_base)  # type: ignore[arg-type]
     with expect_error(ValueError, "base_model_name_or_path must be a non-empty string"):
         _check_config({**valid, "base_model_name_or_path": ""}, [layer], "")
+    with expect_error(ValueError, "is for 'base'"):
+        _check_config(valid, [layer], "other-base")
 
     for bad_init in ("pissa", "pissa_niter_4", "olora", "corda", "eva", "loftq", "loftq_4bit"):
         with expect_error(ValueError, "init_lora_weights"):
@@ -265,9 +306,11 @@ def test_check_config_rejects_malformed_and_unsupported_peft_configs(expect_erro
             _check_config({**valid, **bad_field}, [layer], None)
 
 
-def test_load_peft_stream_guards_dtypes_and_atomicity(tmp_path, monkeypatch, expect_error):
-    from safetensors.numpy import save_file
+# ── Host: load_peft validation, single-pass I/O, and FSDP atomicity via real assign_canonical_stream ──
 
+
+@pytest.fixture
+def peft_load_env(tmp_path, monkeypatch):
     spec = _small_llama_spec()
     qkv_rule = next(r for r in spec.rules if r.ttml.tensors[0].name.endswith("blocks/0/attention/qkv_linear/weight"))
     layer = LoraLayer(
@@ -285,6 +328,7 @@ def test_load_peft_stream_guards_dtypes_and_atomicity(tmp_path, monkeypatch, exp
     b_arr = rng.integers(-8, 8, (128, RANK)).astype(np.float32) * 0.125
     cfg = adapter_config([layer], "base", spec=spec)
     adapter_dir = _write_test_adapter([layer], {layer.a: a_arr, layer.b: b_arr}, cfg, tmp_path / "adapter")
+    peft_dict = lora_to_peft(a_arr, b_arr, layer)
 
     mod = _fake_lora_module((1, 1, RANK, 64), (1, 1, 128, RANK))
     fake_model = SimpleNamespace(
@@ -292,224 +336,197 @@ def test_load_peft_stream_guards_dtypes_and_atomicity(tmp_path, monkeypatch, exp
         named_modules=lambda: [("model.blocks.0.attention.qkv_linear", mod)],
     )
 
-    # 1. File / directory / symlink / base_model_name_or_path guards.
+    def wire_stub(*, a_dtype: str = "BF16", b_dtype: str = "BF16", b_tp_split=None, b_transform=None):
+        tp_splits = {layer.b: b_tp_split} if b_tp_split is not None else None
+        transforms = {layer.b: b_transform} if b_transform is not None else None
+        return stub_canonical_model(
+            monkeypatch,
+            param_shapes={layer.a: (1, 1, RANK, 64), layer.b: (1, 1, 128, RANK)},
+            dtypes={layer.a: a_dtype, layer.b: b_dtype},
+            tp_splits=tp_splits,
+            transforms=transforms,
+            has_hf_spec=False,
+        )
+
+    return SimpleNamespace(
+        spec=spec,
+        layer=layer,
+        a_arr=a_arr,
+        b_arr=b_arr,
+        cfg=cfg,
+        cfg_json=json.dumps(cfg),
+        adapter_dir=adapter_dir,
+        peft_dict=peft_dict,
+        fake_model=fake_model,
+        wire_stub=wire_stub,
+    )
+
+
+def test_load_peft_rejects_bad_paths_keys_shapes_and_config_before_reshard(tmp_path, peft_load_env, expect_error):
+    env = peft_load_env
+    stub = env.wire_stub()
+
     with expect_error(TypeError, "base_model_name_or_path must be a str"):
-        load_peft(fake_model, spec, adapter_dir, base_model_name_or_path=True)  # type: ignore[arg-type]
+        load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path=True)  # type: ignore[arg-type]
     with expect_error(ValueError, "base_model_name_or_path must be a non-empty string"):
-        load_peft(fake_model, spec, adapter_dir, base_model_name_or_path="")
+        load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path="")
     with expect_error(FileNotFoundError, "does not exist"):
-        load_peft(fake_model, spec, tmp_path / "missing", base_model_name_or_path="base")
+        load_peft(env.fake_model, env.spec, tmp_path / "missing", base_model_name_or_path="base")
     not_dir = tmp_path / "a_file"
     not_dir.write_text("hi", encoding="utf-8")
     with expect_error(NotADirectoryError, "not a directory"):
-        load_peft(fake_model, spec, not_dir, base_model_name_or_path="base")
+        load_peft(env.fake_model, env.spec, not_dir, base_model_name_or_path="base")
     no_cfg = tmp_path / "no_cfg"
     no_cfg.mkdir()
     with expect_error(FileNotFoundError, ADAPTER_CONFIG_NAME):
-        load_peft(fake_model, spec, no_cfg, base_model_name_or_path="base")
+        load_peft(env.fake_model, env.spec, no_cfg, base_model_name_or_path="base")
     broken_sym = tmp_path / "broken_sym"
     broken_sym.mkdir()
     (broken_sym / ADAPTER_CONFIG_NAME).symlink_to(tmp_path / "dangling")
     with expect_error(FileNotFoundError, "Broken PEFT adapter symlink"):
-        load_peft(fake_model, spec, broken_sym, base_model_name_or_path="base")
+        load_peft(env.fake_model, env.spec, broken_sym, base_model_name_or_path="base")
 
-    # 2. Missing tensor key, unexpected tensor key, wrong shape, and NaN JSON constant are refused before streaming.
-    peft_dict = lora_to_peft(a_arr, b_arr, layer)
-    missing_key_dir = tmp_path / "missing_key"
-    missing_key_dir.mkdir()
-    (missing_key_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-    save_file(dict(list(peft_dict.items())[:-1]), str(missing_key_dir / ADAPTER_WEIGHTS_NAME))
-    with expect_error(ValueError, "missing"):
-        load_peft(fake_model, spec, missing_key_dir, base_model_name_or_path="base")
-
-    extra_key_dir = tmp_path / "extra_key"
-    extra_key_dir.mkdir()
-    (extra_key_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-    save_file({**peft_dict, "base_model.model.extra.lora_A.weight": a_arr}, str(extra_key_dir / ADAPTER_WEIGHTS_NAME))
-    with expect_error(ValueError, "unexpected"):
-        load_peft(fake_model, spec, extra_key_dir, base_model_name_or_path="base")
-
-    bad_shape_dir = tmp_path / "bad_shape"
-    bad_shape_dir.mkdir()
-    (bad_shape_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-    first_k = next(iter(peft_dict))
-    save_file({**peft_dict, first_k: np.zeros((RANK, 32), dtype=np.float32)}, str(bad_shape_dir / ADAPTER_WEIGHTS_NAME))
-    with expect_error(ValueError, "shape"):
-        load_peft(fake_model, spec, bad_shape_dir, base_model_name_or_path="base")
-
-    nan_cfg_dir = tmp_path / "nan_cfg"
-    nan_cfg_dir.mkdir()
-    (nan_cfg_dir / ADAPTER_CONFIG_NAME).write_text('{"peft_type": "LORA", "r": 4, "lora_alpha": NaN}', encoding="utf-8")
-    save_file(peft_dict, str(nan_cfg_dir / ADAPTER_WEIGHTS_NAME))
-    with expect_error(ValueError, "non-standard JSON constant"):
-        load_peft(fake_model, spec, nan_cfg_dir, base_model_name_or_path="base")
-
-    # Unsupported stored safetensors dtype (F64) and divergent shared-A fail in prepare() before streaming.
-    f64_dir = tmp_path / "f64_dir"
-    f64_dir.mkdir()
-    (f64_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-    save_file({**peft_dict, first_k: peft_dict[first_k].astype(np.float64)}, str(f64_dir / ADAPTER_WEIGHTS_NAME))
-    with expect_error(ValueError, "stored as F64"):
-        load_peft(fake_model, spec, f64_dir, base_model_name_or_path="base")
-
-    div_a_dir = tmp_path / "div_a_dir"
-    div_a_dir.mkdir()
-    (div_a_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
+    first_k = next(iter(env.peft_dict))
     v_a_key = peft_keys("model.layers.0.self_attn.v_proj.weight")[0]
-    save_file({**peft_dict, v_a_key: peft_dict[v_a_key] + 1.0}, str(div_a_dir / ADAPTER_WEIGHTS_NAME))
-    with expect_error(ValueError, "a different A per projection"):
-        load_peft(fake_model, spec, div_a_dir, base_model_name_or_path="base")
+    cases = [
+        ("missing_key", env.cfg_json, dict(list(env.peft_dict.items())[:-1]), "missing"),
+        ("extra_key", env.cfg_json, {**env.peft_dict, "base_model.model.extra.lora_A.weight": env.a_arr}, "unexpected"),
+        ("bad_shape", env.cfg_json, {**env.peft_dict, first_k: np.zeros((RANK, 32), dtype=np.float32)}, "shape"),
+        ("nan_cfg", '{"peft_type": "LORA", "r": 4, "lora_alpha": NaN}', env.peft_dict, "non-standard JSON constant"),
+        ("f64", env.cfg_json, {**env.peft_dict, first_k: env.peft_dict[first_k].astype(np.float64)}, "stored as F64"),
+        (
+            "div_a",
+            env.cfg_json,
+            {**env.peft_dict, v_a_key: env.peft_dict[v_a_key] + 1.0},
+            "a different A per projection",
+        ),
+    ]
+    for name, cfg_text, tensors, msg in cases:
+        bad_dir = _write_raw_adapter(tmp_path / name, cfg_text, tensors)
+        with expect_error(ValueError, msg):
+            load_peft(env.fake_model, env.spec, bad_dir, base_model_name_or_path="base")
 
-    # 3. Fusion layout disagreement, unsupported model dtype, non-finite B, and BF16 overflow fail before streaming.
-    from contextlib import ExitStack
+    assert stub.reshard_calls == [0] and stub.cached_shards and not stub.placed
 
-    def _mock_stream(a_info, b_info, *, captured=None, seen_ranks=None):
-        def fake_stream(model, prepare, *, roles=("param",), wording=None, ranks=None):
-            if seen_ranks is not None:
-                seen_ranks.append(ranks)
-            with ExitStack() as stack:
-                plan = prepare(stack)
-                plan.validate_model({layer.a: a_info, layer.b: b_info})
-                for name, arr in plan.stream():
-                    if captured is not None:
-                        captured[name] = arr.copy()
 
-        monkeypatch.setattr(dcp, "assign_canonical_stream", fake_stream)
+def test_load_peft_rejects_bad_model_layout_and_dtype_after_reshard_without_writes(peft_load_env, expect_error):
+    env = peft_load_env
 
-    bad_b_info = make_fake_tensor_info(layer.b, (1, 1, 128, RANK))
-    bad_b_info = dcp.TensorInfo(
-        **{**bad_b_info.__dict__, "tp_split": (1, 1, 2, 1), "transform": dcp.fused_segments(2, (32, 64, 32), 2)}
-    )
-    _mock_stream(make_fake_tensor_info(layer.a, (1, 1, RANK, 64)), bad_b_info)
+    stub_layout = env.wire_stub(b_tp_split=(1, 1, 2, 1), b_transform=dcp.fused_segments(2, (32, 64, 32), 2))
     with expect_error(ValueError, "disagree"):
-        load_peft(fake_model, spec, adapter_dir, base_model_name_or_path="base")
+        load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path="base")
+    assert stub_layout.reshard_calls == [1] and stub_layout.cached_shards and not stub_layout.placed
 
-    _mock_stream(
-        make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
-        make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="I32"),
-    )
+    stub_dtype = env.wire_stub(a_dtype="BF16", b_dtype="I32")
     with expect_error(ValueError, "supports BF16, F32"):
-        load_peft(fake_model, spec, adapter_dir, base_model_name_or_path="base")
+        load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path="base")
+    assert stub_dtype.reshard_calls == [1] and stub_dtype.cached_shards and not stub_dtype.placed
 
-    # 4. Unprefixed keys and non-constant BF16 / FP16 adapters preserve RopePermute, exact bit values, and single-pass I/O.
-    import safetensors
 
-    real_safe_open = safetensors.safe_open
-    for tag, dt, strip_prefix in (
+@pytest.mark.parametrize(
+    ("tag", "dt", "strip_prefix"),
+    [
         ("unprefixed_f32", np.float32, True),
         ("bf16", ml_dtypes.bfloat16, False),
         ("f16", np.float16, False),
-    ):
-        sub = tmp_path / f"ok_{tag}"
-        sub.mkdir()
-        (sub / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-        out_tensors = {
-            (k.removeprefix("base_model.model.") if strip_prefix else k): v.astype(dt) for k, v in peft_dict.items()
-        }
-        save_file(out_tensors, str(sub / ADAPTER_WEIGHTS_NAME))
-        captured: dict[str, np.ndarray] = {}
-        seen_ranks: list = []
-        read_counts: dict[str, int] = {}
+    ],
+)
+def test_load_peft_loads_unprefixed_and_all_float_dtypes_in_single_pass(
+    tmp_path, monkeypatch, peft_load_env, tag, dt, strip_prefix
+):
+    import safetensors
 
-        class _CountingHandle:
-            def __init__(self, inner):
-                self._inner = inner
+    env = peft_load_env
+    out_tensors = {
+        (k.removeprefix("base_model.model.") if strip_prefix else k): v.astype(dt) for k, v in env.peft_dict.items()
+    }
+    sub = _write_raw_adapter(tmp_path / f"ok_{tag}", env.cfg_json, out_tensors)
 
-            def __enter__(self):
-                self._inner.__enter__()
-                return self
+    read_counts: dict[str, int] = {}
+    real_safe_open = safetensors.safe_open
 
-            def __exit__(self, *args):
-                return self._inner.__exit__(*args)
+    class _CountingHandle:
+        def __init__(self, inner):
+            self._inner = inner
 
-            def keys(self):
-                return self._inner.keys()
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
 
-            def get_slice(self, key):
-                return self._inner.get_slice(key)
+        def __exit__(self, *args):
+            return self._inner.__exit__(*args)
 
-            def get_tensor(self, key):
-                read_counts[key] = read_counts.get(key, 0) + 1
-                return self._inner.get_tensor(key)
+        def keys(self):
+            return self._inner.keys()
 
-        _mock_stream(
-            make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
-            make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16"),
-            captured=captured,
-            seen_ranks=seen_ranks,
-        )
-        with monkeypatch.context() as mp:
-            mp.setattr(safetensors, "safe_open", lambda p, **kw: _CountingHandle(real_safe_open(p, **kw)))
-            load_peft(fake_model, spec, sub, base_model_name_or_path="base", ranks=[0])
-        assert seen_ranks == [[0]]
-        assert read_counts == {k: 1 for k in out_tensors}, f"expected single read per tensor, got {read_counts}"
-        np.testing.assert_array_equal(captured[layer.a], a_arr)
-        np.testing.assert_array_equal(captured[layer.b], b_arr)
+        def get_slice(self, key):
+            return self._inner.get_slice(key)
 
-    # 5. Finite A + NaN B fails in prepare() before streaming A; BF16 overflow fails in validate_model before streaming.
-    nan_b_dir = tmp_path / "nan_b"
-    nan_b_dir.mkdir()
-    (nan_b_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
+        def get_tensor(self, key):
+            read_counts[key] = read_counts.get(key, 0) + 1
+            return self._inner.get_tensor(key)
+
+    stub = env.wire_stub(a_dtype="BF16", b_dtype="BF16")
+    with monkeypatch.context() as mp:
+        mp.setattr(safetensors, "safe_open", lambda p, **kw: _CountingHandle(real_safe_open(p, **kw)))
+        load_peft(env.fake_model, env.spec, sub, base_model_name_or_path="base", ranks=[0])
+
+    assert stub.reshard_calls == [1] and not stub.cached_shards
+    assert read_counts == {k: 1 for k in out_tensors}, f"expected single read per tensor, got {read_counts}"
+    assert stub.placed[env.layer.a].shape == (1, 1, RANK, 64) and stub.placed[env.layer.a].dtype == ml_dtypes.bfloat16
+    assert stub.placed[env.layer.b].shape == (1, 1, 128, RANK) and stub.placed[env.layer.b].dtype == ml_dtypes.bfloat16
+    np.testing.assert_array_equal(stub.placed[env.layer.a].astype(np.float32).reshape(RANK, 64), env.a_arr)
+    np.testing.assert_array_equal(stub.placed[env.layer.b].astype(np.float32).reshape(128, RANK), env.b_arr)
+
+
+def test_load_peft_enforces_finiteness_before_reshard_and_bf16_overflow_before_writes(
+    tmp_path, peft_load_env, expect_error
+):
+    env = peft_load_env
     bad_b_key = peft_keys("model.layers.0.self_attn.v_proj.weight")[1]
-    bad_b_arr = peft_dict[bad_b_key].copy()
-    bad_b_arr[0, 0] = np.nan
-    save_file({**peft_dict, bad_b_key: bad_b_arr}, str(nan_b_dir / ADAPTER_WEIGHTS_NAME))
-    streamed: dict[str, np.ndarray] = {}
-    _mock_stream(
-        make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
-        make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16"),
-        captured=streamed,
-    )
-    with expect_error(ValueError, "non-finite"):
-        load_peft(fake_model, spec, nan_b_dir, base_model_name_or_path="base")
-    assert not streamed
 
-    ovf_dir = tmp_path / "bf16_ovf"
-    ovf_dir.mkdir()
-    (ovf_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-    ovf_b = peft_dict[bad_b_key].copy()
+    # Finite A + NaN B fails in prepare() before FSDP resharding or writes.
+    bad_b_arr = env.peft_dict[bad_b_key].copy()
+    bad_b_arr[0, 0] = np.nan
+    nan_b_dir = _write_raw_adapter(tmp_path / "nan_b", env.cfg_json, {**env.peft_dict, bad_b_key: bad_b_arr})
+    stub_nan = env.wire_stub(a_dtype="BF16", b_dtype="BF16")
+    with expect_error(ValueError, "non-finite"):
+        load_peft(env.fake_model, env.spec, nan_b_dir, base_model_name_or_path="base")
+    assert stub_nan.reshard_calls == [0] and stub_nan.cached_shards and not stub_nan.placed
+
+    # F32 -> BF16 overflow on key_b fails in validate_model after resharding, before clearing _cached_shards or writing.
+    ovf_b = env.peft_dict[bad_b_key].copy()
     ovf_b[0, 0] = np.float32(3.4e38)
-    save_file({**peft_dict, bad_b_key: ovf_b}, str(ovf_dir / ADAPTER_WEIGHTS_NAME))
-    _mock_stream(
-        make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
-        make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16"),
-        captured=streamed,
-    )
+    ovf_dir = _write_raw_adapter(tmp_path / "bf16_ovf", env.cfg_json, {**env.peft_dict, bad_b_key: ovf_b})
+    stub_ovf_b = env.wire_stub(a_dtype="BF16", b_dtype="BF16")
     with expect_error(ValueError, "overflows to non-finite"):
-        load_peft(fake_model, spec, ovf_dir, base_model_name_or_path="base")
-    assert not streamed
+        load_peft(env.fake_model, env.spec, ovf_dir, base_model_name_or_path="base")
+    assert stub_ovf_b.reshard_calls == [1] and stub_ovf_b.cached_shards and not stub_ovf_b.placed
 
     # The exact same 3.4e38 F32 adapter succeeds when the model's parameters are F32.
-    f32_captured: dict[str, np.ndarray] = {}
-    _mock_stream(
-        make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="F32"),
-        make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="F32"),
-        captured=f32_captured,
-    )
-    load_peft(fake_model, spec, ovf_dir, base_model_name_or_path="base")
-    assert f32_captured[layer.b][96, 0] == np.float32(3.4e38)
+    stub_f32 = env.wire_stub(a_dtype="F32", b_dtype="F32")
+    load_peft(env.fake_model, env.spec, ovf_dir, base_model_name_or_path="base")
+    assert stub_f32.reshard_calls == [1] and not stub_f32.cached_shards
+    assert stub_f32.placed[env.layer.b].reshape(128, RANK)[96, 0] == np.float32(3.4e38)
 
-    # Overflow on key_a also refuses BF16 target before streaming.
-    ovf_a_dir = tmp_path / "bf16_ovf_a"
-    ovf_a_dir.mkdir()
-    (ovf_a_dir / ADAPTER_CONFIG_NAME).write_text(json.dumps(cfg), encoding="utf-8")
-    ovf_a = a_arr.copy()
+    # Overflow on key_a also refuses BF16 target before clearing _cached_shards or writing.
+    ovf_a = env.a_arr.copy()
     ovf_a[0, 0] = np.float32(3.4e38)
-    save_file(lora_to_peft(ovf_a, b_arr, layer), str(ovf_a_dir / ADAPTER_WEIGHTS_NAME))
-    _mock_stream(
-        make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
-        make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16"),
-        captured=streamed,
-    )
+    ovf_a_dir = _write_raw_adapter(tmp_path / "bf16_ovf_a", env.cfg_json, lora_to_peft(ovf_a, env.b_arr, env.layer))
+    stub_ovf_a = env.wire_stub(a_dtype="BF16", b_dtype="BF16")
     with expect_error(ValueError, "overflows to non-finite"):
-        load_peft(fake_model, spec, ovf_a_dir, base_model_name_or_path="base")
-    assert not streamed
+        load_peft(env.fake_model, env.spec, ovf_a_dir, base_model_name_or_path="base")
+    assert stub_ovf_a.reshard_calls == [1] and stub_ovf_a.cached_shards and not stub_ovf_a.placed
 
 
-def test_load_peft_multirank_loopback_catches_spec_and_byte_disagreement(tmp_path, monkeypatch):
+# ── Host: multi-rank loopback agreement and two-phase FSDP atomicity ──
+
+
+@pytest.fixture
+def multirank_peft_env(tmp_path, monkeypatch):
     from ttml.distributed_checkpointing import _canonical as canonical_mod
+    from ttml.distributed_checkpointing._coordinator import Group, LoopbackTransport
     from ttml.distributed_checkpointing._state_dict import LiveTensor
-    from ttml.formats import TensorRef, WeightRule
 
     spec_a = _small_llama_spec(num_hidden_layers=1)
     qkv_rule_a = next(
@@ -550,19 +567,27 @@ def test_load_peft_multirank_loopback_catches_spec_and_byte_disagreement(tmp_pat
         parameters=lambda: {layer.a: mod.lora_A.tensor, layer.b: mod.lora_B.tensor},
         named_modules=lambda: [("model.blocks.0.attention.qkv_linear", mod)],
     )
-    fake_infos = {
-        layer.a: make_fake_tensor_info(layer.a, (1, 1, RANK, 64), dtype="BF16"),
-        layer.b: make_fake_tensor_info(layer.b, (1, 1, 128, RANK), dtype="BF16"),
-    }
     fake_live = [
-        LiveTensor(key=f"model/{n}", tensor=None, info=info, fused_name=False) for n, info in fake_infos.items()
+        LiveTensor(
+            key=f"model/{n}",
+            tensor=None,
+            info=make_fake_tensor_info(n, shape, dtype="BF16"),
+            fused_name=False,
+        )
+        for n, shape in ((layer.a, (1, 1, RANK, 64)), (layer.b, (1, 1, 128, RANK)))
     ]
-    from ttml.distributed_checkpointing._coordinator import Group, LoopbackTransport
 
     tls = threading.local()
     reshards = [0, 0]
     placed = [0, 0]
+    fsdp_states = [SimpleNamespace(_cached_shards={"s": object()}), SimpleNamespace(_cached_shards={"s": object()})]
 
+    stub_canonical_model(
+        monkeypatch,
+        live_tensors=fake_live,
+        has_hf_spec=False,
+        place_fn=lambda *_a, **_kw: placed.__setitem__(tls.rank, placed[tls.rank] + 1),
+    )
     monkeypatch.setattr(
         canonical_mod,
         "current_group",
@@ -571,19 +596,22 @@ def test_load_peft_multirank_loopback_catches_spec_and_byte_disagreement(tmp_pat
         ),
     )
     monkeypatch.setattr(canonical_mod, "mesh_holding", lambda: (0, 1, 1))
-    monkeypatch.setattr(canonical_mod, "collect_model", lambda _m: fake_live)
-    monkeypatch.setattr(canonical_mod, "mesh_device", lambda: SimpleNamespace(shape=(1,)))
-    monkeypatch.setattr(canonical_mod, "local_coords", lambda: [(0,)])
-    monkeypatch.setattr(canonical_mod, "check_label_unchanged", lambda *_a, **_kw: None)
-    monkeypatch.setattr(canonical_mod, "_place", lambda *_a, **_kw: placed.__setitem__(tls.rank, placed[tls.rank] + 1))
 
     def _reshard(_m):
         reshards[tls.rank] += 1
-        return []
+        return [fsdp_states[tls.rank]]
 
     monkeypatch.setattr(canonical_mod, "reshard_fsdp_modules", _reshard)
 
-    def _run(specs, dirs, *, ranks=None):
+    def reset():
+        reshards[:] = [0, 0]
+        placed[:] = [0, 0]
+        for state in fsdp_states:
+            state._cached_shards = {"s": object()}
+
+    def run(specs, dirs, *, ranks=None):
+        reset()
+
         def body(group, _fake):
             tls.rank = group.rank
             tls.group = group
@@ -593,82 +621,123 @@ def test_load_peft_multirank_loopback_catches_spec_and_byte_disagreement(tmp_pat
 
         return run_ranks(2, body)
 
-    _, ok_err = _run([spec_a, spec_a], [adapter_dir, adapter_dir])
-    assert not ok_err and reshards == [1, 1]
+    return SimpleNamespace(
+        spec_a=spec_a,
+        spec_b=spec_b,
+        adapter_dir=adapter_dir,
+        adapter_dir_alt=adapter_dir_alt,
+        fake_model=fake_model,
+        tls=tls,
+        reshards=reshards,
+        placed=placed,
+        fsdp_states=fsdp_states,
+        reset=reset,
+        run=run,
+    )
 
-    reshards[:] = [0, 0]
-    _, dis_err = _run([spec_a, spec_b], [adapter_dir, adapter_dir])
+
+def test_load_peft_multirank_happy_path_and_rank_subset(multirank_peft_env):
+    env = multirank_peft_env
+
+    _, ok_err = env.run([env.spec_a, env.spec_a], [env.adapter_dir, env.adapter_dir])
+    assert not ok_err and env.reshards == [1, 1] and env.placed == [2, 2]
+    assert all(not state._cached_shards for state in env.fsdp_states)
+
+    env.reset()
+
+    def rank0_only(group, _fake):
+        env.tls.rank = group.rank
+        env.tls.group = group
+        if group.rank == 0:
+            load_peft(env.fake_model, env.spec_a, env.adapter_dir, base_model_name_or_path="base", ranks=[0])
+
+    _, r0_err = run_ranks(2, rank0_only)
+    assert not r0_err and env.reshards == [1, 0] and env.placed == [2, 0]
+    assert not env.fsdp_states[0]._cached_shards and env.fsdp_states[1]._cached_shards
+
+
+def test_load_peft_multirank_catches_spec_path_and_same_path_byte_disagreement(
+    tmp_path, monkeypatch, multirank_peft_env
+):
+    import safetensors
+
+    env = multirank_peft_env
+
+    _, dis_err = env.run([env.spec_a, env.spec_b], [env.adapter_dir, env.adapter_dir])
     assert set(dis_err) == {0, 1} and all(
         isinstance(v, dcp.CheckpointError) and "disagree" in str(v) for v in dis_err.values()
     )
-    assert reshards == [0, 0]
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
 
-    # Isolate per-tensor CRC32 by making both ranks report the exact same logical_dir while reading different bytes.
-    from ttml.formats.peft import _reader as peft_reader_mod
+    # Isolate per-tensor CRC32: both ranks receive the exact same adapter_dir path, while rank 1's safetensors read
+    # is redirected to adapter_dir_alt (different tensor bytes, identical logical path, config, shapes, and dtypes).
+    real_safe_open = safetensors.safe_open
+    alt_weights = str(env.adapter_dir_alt / ADAPTER_WEIGHTS_NAME)
 
-    reshards[:] = [0, 0]
+    def _redirect_rank1_open(path, *args, **kwargs):
+        return real_safe_open(alt_weights if env.tls.rank == 1 else path, *args, **kwargs)
+
     with monkeypatch.context() as mp:
-        mp.setattr(peft_reader_mod.os.path, "abspath", lambda _p: "/shared/peft_adapter")
-        _, bytes_err = _run([spec_a, spec_a], [adapter_dir, adapter_dir_alt])
+        mp.setattr(safetensors, "safe_open", _redirect_rank1_open)
+        _, bytes_err = env.run([env.spec_a, env.spec_a], [env.adapter_dir, env.adapter_dir])
     assert set(bytes_err) == {0, 1} and all(
         isinstance(v, dcp.CheckpointError) and "disagree" in str(v) for v in bytes_err.values()
     )
-    assert reshards == [0, 0]
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
 
-    reshards[:] = [0, 0]
-    _, fail_err = _run([spec_a, spec_a], [adapter_dir, tmp_path / "missing"])
+    _, fail_err = env.run([env.spec_a, env.spec_a], [env.adapter_dir, tmp_path / "missing"])
     assert set(fail_err) == {0, 1} and all(isinstance(v, dcp.CheckpointError) for v in fail_err.values())
-    assert reshards == [0, 0]
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
 
-    from safetensors.numpy import load_file, save_file
 
-    reshards[:] = [0, 0]
-    placed[:] = [0, 0]
-    nan_dir = tmp_path / "adapter_nan"
-    nan_dir.mkdir()
-    (nan_dir / ADAPTER_CONFIG_NAME).write_bytes((adapter_dir / ADAPTER_CONFIG_NAME).read_bytes())
-    raw_tensors = load_file(str(adapter_dir / ADAPTER_WEIGHTS_NAME))
+def test_load_peft_multirank_atomicity_pre_and_post_reshard(tmp_path, multirank_peft_env):
+    from safetensors.numpy import load_file
+
+    env = multirank_peft_env
+    cfg_text = (env.adapter_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8")
+    raw_tensors = load_file(str(env.adapter_dir / ADAPTER_WEIGHTS_NAME))
     b_key = next(k for k in sorted(raw_tensors) if k.endswith(".lora_B.weight"))
+
+    # Pre-reshard failure (NaN weight) stops before resharding or clearing _cached_shards.
     nan_tensor = raw_tensors[b_key].copy()
     nan_tensor[0, 0] = np.nan
-    save_file({**raw_tensors, b_key: nan_tensor}, str(nan_dir / ADAPTER_WEIGHTS_NAME))
-    _, nan_err = _run([spec_a, spec_a], [nan_dir, nan_dir])
+    nan_dir = _write_raw_adapter(tmp_path / "adapter_nan", cfg_text, {**raw_tensors, b_key: nan_tensor})
+    _, nan_err = env.run([env.spec_a, env.spec_a], [nan_dir, nan_dir])
     assert set(nan_err) == {0, 1} and all(
         isinstance(v, dcp.CheckpointError) and "non-finite" in str(v) for v in nan_err.values()
     )
-    assert reshards == [0, 0] and placed == [0, 0]
+    assert env.reshards == [0, 0] and env.placed == [0, 0]
+    assert all(state._cached_shards for state in env.fsdp_states)
 
-    # Post-reshard validate_model failure (F32 -> BF16 overflow) reshards as documented but writes zero parameters.
-    reshards[:] = [0, 0]
-    placed[:] = [0, 0]
-    ovf_dir = tmp_path / "adapter_ovf"
-    ovf_dir.mkdir()
-    (ovf_dir / ADAPTER_CONFIG_NAME).write_bytes((adapter_dir / ADAPTER_CONFIG_NAME).read_bytes())
+    # Post-reshard validate_model failure (F32 -> BF16 overflow) reshards as documented, leaves _cached_shards intact,
+    # and writes zero parameters.
     ovf_tensor = raw_tensors[b_key].copy()
     ovf_tensor[0, 0] = np.float32(3.4e38)
-    save_file({**raw_tensors, b_key: ovf_tensor}, str(ovf_dir / ADAPTER_WEIGHTS_NAME))
-    _, ovf_err = _run([spec_a, spec_a], [ovf_dir, ovf_dir])
+    ovf_dir = _write_raw_adapter(tmp_path / "adapter_ovf", cfg_text, {**raw_tensors, b_key: ovf_tensor})
+    _, ovf_err = env.run([env.spec_a, env.spec_a], [ovf_dir, ovf_dir])
     assert set(ovf_err) == {0, 1} and all(
         isinstance(v, dcp.CheckpointError) and "overflows to non-finite" in str(v) for v in ovf_err.values()
     )
-    assert reshards == [1, 1] and placed == [0, 0]
-
-    reshards[:] = [0, 0]
-
-    def rank0_only(group, _fake):
-        tls.rank = group.rank
-        tls.group = group
-        if group.rank == 0:
-            load_peft(fake_model, spec_a, adapter_dir, base_model_name_or_path="base", ranks=[0])
-
-    _, r0_err = run_ranks(2, rank0_only)
-    assert not r0_err and reshards == [1, 0]
+    assert env.reshards == [1, 1] and env.placed == [0, 0]
+    assert all(state._cached_shards for state in env.fsdp_states)
 
 
-def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monkeypatch, expect_error):
-    from safetensors.numpy import load_file
+# ── Host: export_peft_from_checkpoint guards and layout modes ──
 
+
+def _mock_offline_checkpoint(monkeypatch, index, arrays):
+    monkeypatch.setattr(dcp, "read_index", lambda _d: index)
+
+    def _iter_canonical(_d, *, names, role, index):
+        assert role == "param", f"expected role='param', got {role!r}"
+        return [(n, arrays[n]) for n in names]
+
+    monkeypatch.setattr(dcp, "iter_canonical", _iter_canonical)
+
+
+def test_export_peft_from_checkpoint_rejects_bad_args_and_malformed_checkpoints(tmp_path, monkeypatch, expect_error):
     spec = _small_llama_spec()
+
     # Non-rank-0 guard.
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
     monkeypatch.setattr(ttnn, "distributed_context_get_size", lambda: 2)
@@ -677,7 +746,10 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["q_proj"], 8.0)
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
 
-    # Argument / check_export / orphan / empty / extra-trainable / 1-D guards.
+    # Path-type validation on ckpt_dir, revision type, and spec.check_export().
+    for bad_ckpt in (None, 123, b"/tmp/ckpt"):
+        with expect_error(TypeError, "ckpt_dir|PathLike|expected"):
+            export_peft_from_checkpoint(bad_ckpt, spec, tmp_path / "bad_ckpt", "base", ["o_proj"], 8.0)  # type: ignore[arg-type]
     with expect_error(TypeError, "revision"):
         export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "bad_rev", "base", ["o_proj"], 8.0, revision=123)  # type: ignore[arg-type]
 
@@ -690,32 +762,16 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
             tmp_path / "ckpt", _UnexportableSpec(spec.rules), tmp_path / "bad_s", "base", ["o_proj"], 8.0
         )
 
+    out_a = "model/Llama/blocks/0/attention/out_linear/lora_A"
+    out_b = "model/Llama/blocks/0/attention/out_linear/lora_B"
     for fake_entries, msg in (
-        (
-            {
-                "model/Llama/blocks/0/attention/out_linear/lora_B": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/lora_B", (1, 1, 64, RANK)
-                )
-            },
-            "no matching lora_A",
-        ),
-        (
-            {
-                "model/Llama/blocks/0/attention/out_linear/lora_A": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/lora_A", (1, 1, RANK, 64)
-                )
-            },
-            "no lora_B",
-        ),
+        ({out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK))}, "no matching lora_A"),
+        ({out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64))}, "no lora_B"),
         ({}, "no LoRA adapters"),
         (
             {
-                "model/Llama/blocks/0/attention/out_linear/lora_A": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/lora_A", (1, 1, RANK, 64)
-                ),
-                "model/Llama/blocks/0/attention/out_linear/lora_B": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/lora_B", (1, 1, 64, RANK)
-                ),
+                out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
+                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
                 "model/Llama/blocks/0/attention/out_linear/bias": make_fake_dcp_entry(
                     "model/Llama/blocks/0/attention/out_linear/bias", (1, 1, 1, 64)
                 ),
@@ -724,14 +780,24 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         ),
         (
             {
-                "model/Llama/blocks/0/attention/out_linear/lora_A": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/lora_A", (64,)
-                ),
-                "model/Llama/blocks/0/attention/out_linear/lora_B": make_fake_dcp_entry(
-                    "model/Llama/blocks/0/attention/out_linear/lora_B", (1, 1, 64, RANK)
-                ),
+                out_a: make_fake_dcp_entry(out_a, (64,)),
+                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
             },
             "2-D canonical shape",
+        ),
+        (
+            {
+                out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64), dtype="I32"),
+                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK), dtype="I32"),
+            },
+            "supports BF16, F32 parameters, not I32",
+        ),
+        (
+            {
+                out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
+                out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
+            },
+            "too large to compute scaling",
         ),
     ):
         monkeypatch.setattr(
@@ -740,7 +806,86 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         with expect_error(ValueError, msg):
             export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["o_proj"], 8.0)
 
-    # Per-layer qualified targets: layer 0 adapts q_proj only, layer 1 adapts v_proj only.
+    # Also verify huge rank overflow with use_rslora=True.
+    huge_entries = {
+        out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
+        out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
+    }
+    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=huge_entries))
+    with expect_error(ValueError, "too large to compute scaling"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", spec, tmp_path / "huge_rs", "base", ["o_proj"], 8.0, use_rslora=True
+        )
+
+
+def test_export_peft_from_checkpoint_refuses_cross_block_and_cross_submodule_aliasing(
+    tmp_path, monkeypatch, expect_error
+):
+    """``_infer_trainable_root`` must never swallow block indices or mismatched submodule names on
+    ``trainable_only=True`` checkpoints."""
+    one_block_spec = FormatSpec(
+        (
+            WeightRule.one_to_one(
+                "Model/blocks/0/attn/q_proj/weight", "model.layers.0.self_attn.q_proj.weight", (16, 16)
+            ),
+            WeightRule.one_to_one(
+                "Model/blocks/0/mlp/down_proj/weight", "model.layers.0.mlp.down_proj.weight", (16, 16)
+            ),
+        )
+    )
+    block1_entries = {
+        "model/LoraModel/model/blocks/1/attn/q_proj/lora_A": make_fake_dcp_entry(
+            "model/LoraModel/model/blocks/1/attn/q_proj/lora_A", (1, 1, RANK, 16)
+        ),
+        "model/LoraModel/model/blocks/1/attn/q_proj/lora_B": make_fake_dcp_entry(
+            "model/LoraModel/model/blocks/1/attn/q_proj/lora_B", (1, 1, 16, RANK)
+        ),
+        "model/LoraModel/model/blocks/1/mlp/down_proj/lora_A": make_fake_dcp_entry(
+            "model/LoraModel/model/blocks/1/mlp/down_proj/lora_A", (1, 1, RANK, 16)
+        ),
+        "model/LoraModel/model/blocks/1/mlp/down_proj/lora_B": make_fake_dcp_entry(
+            "model/LoraModel/model/blocks/1/mlp/down_proj/lora_B", (1, 1, 16, RANK)
+        ),
+    }
+    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=block1_entries))
+    with expect_error(ValueError, "does not map"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", one_block_spec, tmp_path / "bad_blk", "base", ["q_proj", "down_proj"], 8.0
+        )
+
+    encoder_spec = FormatSpec(
+        (
+            WeightRule.one_to_one("Model/encoder/q_proj/weight", "model.encoder.q_proj.weight", (16, 16)),
+            WeightRule.one_to_one("Model/encoder/v_proj/weight", "model.encoder.v_proj.weight", (16, 16)),
+        )
+    )
+    decoder_entries = {
+        "model/LoraModel/model/decoder/q_proj/lora_A": make_fake_dcp_entry(
+            "model/LoraModel/model/decoder/q_proj/lora_A", (1, 1, RANK, 16)
+        ),
+        "model/LoraModel/model/decoder/q_proj/lora_B": make_fake_dcp_entry(
+            "model/LoraModel/model/decoder/q_proj/lora_B", (1, 1, 16, RANK)
+        ),
+        "model/LoraModel/model/decoder/v_proj/lora_A": make_fake_dcp_entry(
+            "model/LoraModel/model/decoder/v_proj/lora_A", (1, 1, RANK, 16)
+        ),
+        "model/LoraModel/model/decoder/v_proj/lora_B": make_fake_dcp_entry(
+            "model/LoraModel/model/decoder/v_proj/lora_B", (1, 1, 16, RANK)
+        ),
+    }
+    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=decoder_entries))
+    with expect_error(ValueError, "does not map"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", encoder_spec, tmp_path / "bad_sub", "base", ["q_proj", "v_proj"], 8.0
+        )
+
+
+def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(tmp_path, monkeypatch, expect_error):
+    from safetensors.numpy import load_file
+
+    spec = _small_llama_spec()
+
+    # 1. Per-layer qualified targets + ignores role="buffer" and "optimizer/..." entries while passing role="param".
     l0_a = "LoraModel/model/blocks/0/attention/qkv_linear/lora_A"
     l0_b = "LoraModel/model/blocks/0/attention/qkv_linear/lora_B"
     l1_a = "LoraModel/model/blocks/1/attention/qkv_linear/lora_A"
@@ -752,6 +897,10 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
             f"model/{l0_b}": make_fake_dcp_entry(f"model/{l0_b}", (1, 1, 128, RANK)),
             f"model/{l1_a}": make_fake_dcp_entry(f"model/{l1_a}", (1, 1, RANK, 64)),
             f"model/{l1_b}": make_fake_dcp_entry(f"model/{l1_b}", (1, 1, 128, RANK)),
+            "model/LoraModel/model/rope_freqs": make_fake_dcp_entry(
+                "model/LoraModel/model/rope_freqs", (1, 1, 1, 32), role="buffer"
+            ),
+            f"optimizer/{l0_a}/exp_avg": make_fake_dcp_entry(f"optimizer/{l0_a}/exp_avg", (1, 1, RANK, 64), role="opt"),
         },
     )
     rng = np.random.default_rng(9)
@@ -765,10 +914,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         l1_a: rng.standard_normal((RANK, 64)).astype(np.float32),
         l1_b: b1,
     }
-    monkeypatch.setattr(dcp, "read_index", lambda _d: per_layer_idx)
-    monkeypatch.setattr(
-        dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, per_layer_arrays[n]) for n in names]
-    )
+    _mock_offline_checkpoint(monkeypatch, per_layer_idx, per_layer_arrays)
     qual_targets = ["model.layers.0.self_attn.q_proj", "model.layers.1.self_attn.v_proj"]
     qual_out = export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "qual_out", "base", qual_targets, 8.0)
     assert json.loads((qual_out / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))["target_modules"] == sorted(
@@ -783,7 +929,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
     np.testing.assert_array_equal(qual_tensors[v1_a_key], per_layer_arrays[l1_a])
     np.testing.assert_array_equal(qual_tensors[v1_b_key], b1[96:])
 
-    # Multi-level wrapped trainable_only checkpoint resolves against a multi-segment spec_root.
+    # 2. Multi-level wrapped trainable_only checkpoint resolves against a multi-segment spec_root.
     deep_a = "Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/lora_A"
     deep_b = "Outer/Inner/LoraModel/model/backbone/blocks/0/attention/out_linear/lora_B"
     deep_idx = SimpleNamespace(
@@ -794,8 +940,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         },
     )
     deep_arrays = {deep_a: np.ones((RANK, 64), dtype=np.float32), deep_b: np.full((64, RANK), 0.5, dtype=np.float32)}
-    monkeypatch.setattr(dcp, "read_index", lambda _d: deep_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, deep_arrays[n]) for n in names])
+    _mock_offline_checkpoint(monkeypatch, deep_idx, deep_arrays)
     deep_out = export_peft_from_checkpoint(
         tmp_path / "ckpt", _small_llama_spec(root="Wrapper/backbone"), tmp_path / "deep_out", "base", ["o_proj"], 8.0
     )
@@ -804,7 +949,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         deep_arrays[deep_b],
     )
 
-    # Single-slot lora_A on a fused multi-projection layer requires per_projection=False.
+    # 3. Single-slot lora_A on a fused multi-projection layer requires per_projection=False, and unknown targets fail.
     shared_idx = SimpleNamespace(
         trainable_only=True,
         entries={
@@ -813,8 +958,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         },
     )
     shared_arrays = {l0_a: np.ones((RANK, 64), dtype=np.float32), l0_b: np.ones((128, RANK), dtype=np.float32)}
-    monkeypatch.setattr(dcp, "read_index", lambda _d: shared_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, shared_arrays[n]) for n in names])
+    _mock_offline_checkpoint(monkeypatch, shared_idx, shared_arrays)
     with expect_error(ValueError, "per_projection=False"):
         export_peft_from_checkpoint(
             tmp_path / "ckpt", spec, tmp_path / "shared_refused", "base", ["q_proj", "k_proj", "v_proj"], 8.0
@@ -833,9 +977,6 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         np.testing.assert_array_equal(
             shared_tensors[peft_keys(f"model.layers.0.self_attn.{proj}.weight")[0]], shared_arrays[l0_a]
         )
-
-    # Unknown target_modules, full checkpoint (trainable_only=False with frozen base weights), use_rslora=True, and
-    # huge checkpoint rank OverflowError -> ValueError guard.
     with expect_error(ValueError, "no adapter in the checkpoint adapts"):
         export_peft_from_checkpoint(
             tmp_path / "ckpt",
@@ -847,6 +988,7 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
             per_projection=False,
         )
 
+    # 4. Full checkpoint (trainable_only=False with frozen base weights) + use_rslora=True.
     full_a = "LoraModel/model/blocks/0/attention/out_linear/lora_A"
     full_b = "LoraModel/model/blocks/0/attention/out_linear/lora_B"
     full_idx = SimpleNamespace(
@@ -860,43 +1002,12 @@ def test_export_peft_from_checkpoint_guards_and_qualified_targets(tmp_path, monk
         },
     )
     full_arrays = {full_a: np.ones((5, 64), dtype=np.float32), full_b: np.full((64, 5), 0.5, dtype=np.float32)}
-    monkeypatch.setattr(dcp, "read_index", lambda _d: full_idx)
-    monkeypatch.setattr(dcp, "iter_canonical", lambda _d, names, index, **_kw: [(n, full_arrays[n]) for n in names])
+    _mock_offline_checkpoint(monkeypatch, full_idx, full_arrays)
     rs_out = export_peft_from_checkpoint(
         tmp_path / "ckpt", spec, tmp_path / "full_rslora", "base", ["o_proj"], 10.0, use_rslora=True
     )
     rs_cfg = json.loads((rs_out / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
     assert rs_cfg["use_rslora"] is True and rs_cfg["r"] == 5 and rs_cfg["lora_alpha"] == 10
-
-    huge_idx = SimpleNamespace(
-        trainable_only=True,
-        entries={
-            f"model/{full_a}": make_fake_dcp_entry(f"model/{full_a}", (1, 1, 10**400, 64)),
-            f"model/{full_b}": make_fake_dcp_entry(f"model/{full_b}", (1, 1, 64, 10**400)),
-        },
-    )
-    monkeypatch.setattr(dcp, "read_index", lambda _d: huge_idx)
-    for use_rs in (False, True):
-        with expect_error(ValueError, "too large to compute scaling"):
-            export_peft_from_checkpoint(
-                tmp_path / "ckpt", spec, tmp_path / f"huge_{use_rs}", "base", ["o_proj"], 8.0, use_rslora=use_rs
-            )
-
-    # Non-float (I32) LoRA checkpoint entries are refused instead of lossily cast to float32.
-    i32_idx = SimpleNamespace(
-        trainable_only=True,
-        entries={
-            "model/Llama/blocks/0/attention/out_linear/lora_A": make_fake_dcp_entry(
-                "model/Llama/blocks/0/attention/out_linear/lora_A", (1, 1, RANK, 64), dtype="I32"
-            ),
-            "model/Llama/blocks/0/attention/out_linear/lora_B": make_fake_dcp_entry(
-                "model/Llama/blocks/0/attention/out_linear/lora_B", (1, 1, 64, RANK), dtype="I32"
-            ),
-        },
-    )
-    monkeypatch.setattr(dcp, "read_index", lambda _d: i32_idx)
-    with expect_error(ValueError, "supports BF16, F32 parameters, not I32"):
-        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "i32_out", "base", ["o_proj"], 8.0)
 
 
 # ── Device: load_peft and export_peft_from_checkpoint round-trips ──
