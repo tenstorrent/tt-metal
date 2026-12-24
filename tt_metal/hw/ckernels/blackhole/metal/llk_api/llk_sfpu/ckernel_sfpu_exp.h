@@ -747,8 +747,9 @@ inline void _sfpu_exp_fp32_accurate_tti_(const std::uint32_t exp_base_scale_fact
         load_scale();
         load_replay_buf<Exec>(0 /*start*/, HEAD_LEN, head, A{}, B{});
         rest(A{}, B{});
-        // unroll 3 divides the trip counts of the two calls in use (3 trips for 8 vectors, 15 for 32), so no remainder
-        // copies are emitted; every trip starts with the replay of the head.
+        // unroll 3 emits no remainder copies for a call with up to 8 vectors or with 32 (sfpi 8.7.0). Up to 8 vectors
+        // are at most 3 trips (8 vectors: 3, fewer: 0 to 2), unrolled completely, one copy per trip. 32 vectors are
+        // 15 trips, a multiple of 3: 5 passes over 3 copies. Every trip starts with the replay of the head.
 #pragma GCC unroll 3
         for (int p = 1; p < PAIRS; p++) {
             load_scale();
