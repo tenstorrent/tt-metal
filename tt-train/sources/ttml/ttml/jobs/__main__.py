@@ -17,9 +17,16 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Mapping
 from typing import Optional, Sequence
 
 from . import JobCallback, TrainingJob, load_plugins
+from .config import _load_yaml_file
+
+
+def _step_label(trainer, step) -> str:
+    total = getattr(getattr(trainer, "config", None), "max_steps", None)
+    return f"step {step}/{total}" if total is not None else f"step {step}"
 
 
 class Progress(JobCallback):
@@ -29,11 +36,16 @@ class Progress(JobCallback):
         self.model_name = model_name
 
     def on_train_begin(self, trainer):
-        print(f"training {self.model_name} for {trainer.config.max_steps} steps", flush=True)
+        total = getattr(getattr(trainer, "config", None), "max_steps", None)
+        if total is not None:
+            print(f"training {self.model_name} for {total} steps", flush=True)
+        else:
+            print(f"training {self.model_name}", flush=True)
 
     def on_step_end(self, trainer, step, *args, **kwargs):
-        loss, lr = (args + (None, None))[:2]
-        line = f"step {step}/{trainer.config.max_steps}"
+        loss = args[0] if len(args) > 0 else kwargs.get("loss")
+        lr = args[1] if len(args) > 1 else kwargs.get("lr")
+        line = _step_label(trainer, step)
         if loss is not None:
             line += f"  loss {float(loss):.4f}"
         if lr is not None:
@@ -41,10 +53,10 @@ class Progress(JobCallback):
         print(line, flush=True)
 
     def on_eval_end(self, trainer, step, eval_loss):
-        print(f"step {step}/{trainer.config.max_steps}  validation loss {float(eval_loss):.4f}", flush=True)
+        print(f"{_step_label(trainer, step)}  validation loss {float(eval_loss):.4f}", flush=True)
 
     def on_save(self, trainer, step, path):
-        print(f"step {step}/{trainer.config.max_steps}  saved {path}", flush=True)
+        print(f"{_step_label(trainer, step)}  saved {path}", flush=True)
 
     def on_setup_error(self, job, exception):
         print(f"setup failed: {exception}", file=sys.stderr, flush=True)
@@ -55,10 +67,22 @@ class Progress(JobCallback):
 
 def load_config(path: str, max_steps: Optional[int] = None, output_dir: Optional[str] = None) -> dict:
     """The config in the YAML file *path*, with the command line's overrides."""
-    from ttml.common.config import load_config as load_yaml
-
-    raw = load_yaml(path) or {}
-    training = raw.setdefault("training_config", {})
+    loaded = _load_yaml_file(path)
+    if loaded is None:
+        raw: dict = {}
+    elif isinstance(loaded, Mapping):
+        raw = dict(loaded)
+    else:
+        raise ValueError(f"{path} must contain a YAML mapping, got {type(loaded).__name__}")
+    raw_training = raw.get("training_config")
+    if raw_training is None:
+        training: dict = {}
+        raw["training_config"] = training
+    elif isinstance(raw_training, Mapping):
+        training = dict(raw_training)
+        raw["training_config"] = training
+    else:
+        raise ValueError(f"training_config in {path} must be a mapping, got {type(raw_training).__name__}")
     if max_steps is not None:
         training.pop("num_epochs", None)
         training["max_steps"] = max_steps
@@ -84,7 +108,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     load_plugins(args.plugin)
     config = load_config(args.config, args.max_steps, args.output_dir)
-    job = TrainingJob([Progress(str(config["training_config"].get("model_source")))])
+    model_name = config["training_config"].get("model_source") or "model"
+    job = TrainingJob([Progress(str(model_name))])
     try:
         job.setup(config)
         job.train()

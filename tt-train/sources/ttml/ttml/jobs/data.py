@@ -22,7 +22,6 @@ import numpy as np
 
 from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX, validate_int_arg, validate_positive_int
 
-from ._block import read_block
 from ._registry import Registry
 
 logger = logging.getLogger(__name__)

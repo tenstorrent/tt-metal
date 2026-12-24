@@ -89,7 +89,7 @@ def test_a_custom_file_is_read_through_its_column_mapping(tmp_path, expect_error
 def test_examples_longer_than_the_model_takes_are_dropped(tmp_path, caplog):
     rows = [{"instruction": "add two numbers", "output": "3"}]
     provider = CustomProvider({"train_path": str(_jsonl(tmp_path / "t.jsonl", rows))}, word_tokenizer(), 8)
-    with caplog.at_level(logging.WARNING, logger="ttml.training.sft.data"):
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.sft_data"):
         assert provider.train_examples() == []
     assert (
         "custom data: dropped 1 of the 1 train examples read, longer than transformer_config.max_sequence_length "
@@ -163,9 +163,94 @@ def test_the_command_line_loads_the_plugins_it_is_given_first(tmp_path, monkeypa
         main([str(tmp_path / "unread.yaml"), "--plugin", "broken_bringup"])
 
 
+def test_sft_data_and_cli_edge_cases(tmp_path, monkeypatch, capsys, expect_error):
+    """Guards for tokenize_example, _carve, Alpaca/SST2/Custom providers, strict options, and CLI load_config."""
+    from types import SimpleNamespace
+
+    from ttml.jobs.__main__ import Progress, load_config
+    from ttml.jobs.sft_data import AlpacaProvider, SST2Provider, _carve
+
+    tok = word_tokenizer()
+    # Empty prompt and missing eos_token_id are refused instead of misaligning labels or crashing.
+    with expect_error(ValueError, "zero tokens"):
+        tokenize_example(tok, "", "3")
+    with expect_error(ValueError, "eos_token_id"):
+        tokenize_example(SimpleNamespace(eos_token_id=None), "add", "3")
+
+    # AlpacaProvider tolerates input=None; SST2Provider formats sentiment label.
+    assert "### Input" not in alpaca_prompt("Add", None)
+    alp = AlpacaProvider({}, tok, 128)
+    p, r = alp.prompt_and_response({"instruction": "Add", "input": None, "output": "3"})
+    assert "### Input" not in p and r == "3"
+    sst = SST2Provider({}, tok, 128)
+    assert sst.prompt_and_response({"sentence": "good", "label": 1}) == (
+        "Review: good\nOutput:",
+        '{"label": "positive"}',
+    )
+    with expect_error(ValueError, "needs the model's tokenizer"):
+        SST2Provider({}, None, 128)
+
+    # _carve refuses empty splits.
+    class _FakeDS:
+        def __init__(self, items):
+            self._items = list(items)
+
+        def __len__(self):
+            return len(self._items)
+
+        def shuffle(self, seed):
+            return self
+
+        def select(self, indices):
+            return [self._items[i] for i in indices]
+
+    tr_s, val_s = _carve(_FakeDS(range(10)), 0.2)
+    assert len(tr_s) == 8 and len(val_s) == 2
+    with expect_error(ValueError, "empty split"):
+        _carve(_FakeDS(range(10)), 0.01)
+
+    # CustomProvider handles validation_path omitting optional input and refuses null output / strict option types.
+    train_p = _jsonl(tmp_path / "tr.jsonl", [{"instruction": "add two numbers", "input": "1 2", "output": "3"}])
+    val_p = _jsonl(tmp_path / "va.jsonl", [{"instruction": "add two numbers", "output": "3"}])
+    prov = CustomProvider({"train_path": str(train_p), "validation_path": str(val_p)}, tok, 128)
+    assert len(prov.train_examples()) == 1 and len(prov.validation_examples()) == 1
+
+    bad_null = _jsonl(tmp_path / "null_out.jsonl", [{"instruction": "add two numbers", "output": None}])
+    with expect_error(ValueError, "null output"):
+        CustomProvider({"train_path": str(bad_null)}, tok, 128).train_examples()
+
+    for bad_data, pat in [
+        (_data("sst2", max_train_examples=True), r"max_train_examples"),
+        (_data("custom", train_path="json"), r"extension is not a type"),
+        (_data("custom", train_path="t.jsonl", file_type="   "), r"file_type"),
+        (_data("custom", train_path="t.jsonl", validation_path="   "), r"validation_path"),
+    ]:
+        with expect_error(ValueError, pat):
+            check_dataset_options(bad_data)
+
+    # CLI load_config works without TT_METAL_RUNTIME_ROOT, handles null training_config, and drops num_epochs.
+    monkeypatch.delenv("TT_METAL_RUNTIME_ROOT", raising=False)
+    cfg_p = tmp_path / "cfg.yaml"
+    cfg_p.write_text("training_config: null\n")
+    loaded = load_config(str(cfg_p), max_steps=5, output_dir=str(tmp_path / "o"))
+    assert loaded["training_config"]["max_steps"] == 5 and loaded["training_config"]["checkpoint_dir"] == str(
+        tmp_path / "o"
+    )
+    bad_p = tmp_path / "list.yaml"
+    bad_p.write_text("- 1\n- 2\n")
+    with expect_error(ValueError, "must contain a YAML mapping"):
+        load_config(str(bad_p))
+
+    # Progress tolerates custom trainers without config.max_steps and keyword loss/lr.
+    prog = Progress("tiny")
+    prog.on_train_begin(SimpleNamespace())
+    prog.on_step_end(SimpleNamespace(), 1, loss=0.5, lr=1e-3)
+    assert "training tiny" in capsys.readouterr().out
+
+
 @pytest.mark.requires_device
 def test_the_command_line_runs_a_config(tmp_path, release_metal_env, capsys):
-    from test_llama_safetensors_loader import hf_llama
+    from llama_safetensors_helpers import hf_llama
 
     from ttml.jobs.__main__ import main
 

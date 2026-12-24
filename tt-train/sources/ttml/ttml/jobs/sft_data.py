@@ -26,12 +26,13 @@ The templates are the inference contract: tt-inference-server sends these exact 
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from string import Template
 from typing import Any, Mapping, Optional, Sequence
 
 from pydantic import Field, field_validator, model_validator
 
-from ._block import Block, read_block
+from ._block import Block, FiniteFloat, NonEmptyStr, OptionalNonEmptyStr, StrictInt, read_block
 from .data import DATA_OPTIONS, Example, register_dataset_provider
 
 logger = logging.getLogger(__name__)
@@ -54,12 +55,11 @@ ALPACA_PROMPT_INTRO_NO_INPUT = (
 )
 
 
-def alpaca_prompt(instruction: str, input_text: str = "") -> str:
+def alpaca_prompt(instruction: str, input_text: Optional[str] = "") -> str:
     """The Alpaca prompt of *instruction*, with *input_text* as its input unless it is blank."""
-    if input_text.strip():
-        return (
-            f"{ALPACA_PROMPT_INTRO}\n\n### Instruction:\n{instruction}\n\n### Input:\n{input_text}\n\n### Response:\n"
-        )
+    text = "" if input_text is None else input_text
+    if text.strip():
+        return f"{ALPACA_PROMPT_INTRO}\n\n### Instruction:\n{instruction}\n\n### Input:\n{text}\n\n### Response:\n"
     return f"{ALPACA_PROMPT_INTRO_NO_INPUT}\n\n### Instruction:\n{instruction}\n\n### Response:\n"
 
 
@@ -69,10 +69,15 @@ def tokenize_example(tokenizer: Any, prompt: str, response: str) -> Example:
     ``labels[t]`` is the next-token target of position ``t``, as ``sft_collate_fn`` scores it: the response's tokens
     and its EOS, each at the position before it (the prompt's last position predicts the response's first token);
     ``-100`` where the target is a prompt token, and at the last position, which has no next token."""
-    prompt_ids = tokenizer(prompt, truncation=False, padding=False)["input_ids"]
-    # The response adds no special tokens: the prompt's stay only at the start.
-    response_ids = tokenizer(response + tokenizer.eos_token, truncation=False, padding=False, add_special_tokens=False)[
-        "input_ids"
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is None:
+        raise ValueError("tokenizer must define eos_token_id to tokenize prompt/response examples")
+    prompt_ids = list(tokenizer(prompt, truncation=False, padding=False)["input_ids"])
+    if not prompt_ids:
+        raise ValueError("prompt tokenized to zero tokens; cannot align next-token response labels")
+    # The response adds no special tokens: the prompt's stay only at the start; append EOS id directly.
+    response_ids = list(tokenizer(response, truncation=False, padding=False, add_special_tokens=False)["input_ids"]) + [
+        int(eos_id)
     ]
     labels = [IGNORED_INDEX] * (len(prompt_ids) - 1) + response_ids + [IGNORED_INDEX]
     return {"input_ids": prompt_ids + response_ids, "labels": labels}
@@ -82,8 +87,8 @@ class PromptResponseOptions(Block):
     """The options every prompt/response provider takes: keep only the first so many examples of a split that fit the
     sequence length."""
 
-    max_train_examples: Optional[int] = Field(default=None, gt=0)
-    max_validation_examples: Optional[int] = Field(default=None, gt=0)
+    max_train_examples: Optional[StrictInt] = Field(default=None, gt=0)
+    max_validation_examples: Optional[StrictInt] = Field(default=None, gt=0)
 
 
 class PromptResponseProvider:
@@ -139,8 +144,10 @@ class PromptResponseProvider:
     def _load(self) -> None:
         if self._train is None:
             train, validation = self.raw_splits()
-            self._train = self._examples(train, "train")
-            self._validation = self._examples(validation, "validation") if validation is not None else None
+            train_ex = self._examples(train, "train")
+            val_ex = self._examples(validation, "validation") if validation is not None else None
+            self._train = train_ex
+            self._validation = val_ex
 
     def train_examples(self) -> Sequence[Example]:
         self._load()
@@ -160,6 +167,10 @@ def _carve(dataset: Any, validation_ratio: float) -> tuple[Any, Any]:
         raise ValueError(f"validation_ratio must be in (0, 1), got {validation_ratio}")
     shuffled = dataset.shuffle(seed=SPLIT_SEED)
     end = int(round((1.0 - validation_ratio) * len(shuffled)))
+    if end <= 0 or end >= len(shuffled):
+        raise ValueError(
+            f"validation_ratio {validation_ratio} produces an empty split for dataset of length {len(shuffled)}"
+        )
     return shuffled.select(range(end)), shuffled.select(range(end, len(shuffled)))
 
 
@@ -184,7 +195,7 @@ class SST2Provider(PromptResponseProvider):
 class AlpacaOptions(PromptResponseOptions):
     """The ``alpaca`` data's options: also the share of it held out for validation."""
 
-    validation_ratio: float = Field(default=0.02, gt=0.0, lt=1.0)
+    validation_ratio: FiniteFloat = Field(default=0.02, gt=0.0, lt=1.0)
 
 
 class AlpacaProvider(PromptResponseProvider):
@@ -200,7 +211,7 @@ class AlpacaProvider(PromptResponseProvider):
         return _carve(load_dataset("tatsu-lab/alpaca", split="train"), self.settings.validation_ratio)
 
     def prompt_and_response(self, example):
-        return alpaca_prompt(example["instruction"], example.get("input", "")), example["output"]
+        return alpaca_prompt(example["instruction"], example.get("input") or ""), example["output"]
 
 
 # The example fields each custom template reads; a column mapping maps them to dataset columns.
@@ -239,14 +250,14 @@ def resolve_column_mapping(template: str, column_mapping: Optional[Mapping[str, 
 
 class CustomOptions(PromptResponseOptions):
     """The ``custom`` data's options: a file per split (``validation_path`` optional), their type (json, jsonl, csv or
-    parquet; by default the train file's extension), the template the rows are rendered with (``alpaca``), and the
+    parquet; by default each file's extension), the template the rows are rendered with (``alpaca``), and the
     column holding each of its fields, for columns not named like them. The type and the template may be in any
     case."""
 
-    train_path: str = Field(min_length=1)
-    validation_path: Optional[str] = None
-    file_type: Optional[str] = None
-    template: str = "alpaca"
+    train_path: NonEmptyStr
+    validation_path: OptionalNonEmptyStr = None
+    file_type: OptionalNonEmptyStr = None
+    template: NonEmptyStr = "alpaca"
     column_mapping: Optional[dict[str, str]] = None
 
     @field_validator("file_type", "template", mode="before")
@@ -261,17 +272,27 @@ class CustomOptions(PromptResponseOptions):
             raise ValueError(f"{value!r} is not one of {sorted(CUSTOM_TEMPLATES)}")
         return value
 
+    def reader_for(self, path: str) -> Optional[str]:
+        if self.file_type is not None:
+            return FILE_TYPES.get(self.file_type)
+        ext = Path(path).suffix.lstrip(".").lower()
+        return FILE_TYPES.get(ext)
+
     @model_validator(mode="after")
     def _known_file_type(self) -> "CustomOptions":
         if self.reader is None:
-            which = f"file_type {self.file_type!r}" if self.file_type else "the train file's extension"
+            which = f"file_type {self.file_type!r}" if self.file_type is not None else "the train file's extension"
             raise ValueError(f"{which} is not a type the custom data reads, one of {sorted(FILE_TYPES)}")
+        if self.validation_path is not None and self.reader_for(self.validation_path) is None:
+            raise ValueError(
+                f"the validation file's extension is not a type the custom data reads, one of {sorted(FILE_TYPES)}"
+            )
         return self
 
     @property
     def reader(self) -> Optional[str]:
-        """The ``datasets`` builder that reads the files, from ``file_type`` or else the train file's extension."""
-        return FILE_TYPES.get(self.file_type or self.train_path.rsplit(".", 1)[-1].lower())
+        """The ``datasets`` builder that reads the train file, from ``file_type`` or else its extension."""
+        return self.reader_for(self.train_path)
 
 
 class CustomProvider(PromptResponseProvider):
@@ -288,7 +309,7 @@ class CustomProvider(PromptResponseProvider):
     def _read(self, path: str):
         from datasets import load_dataset
 
-        return load_dataset(self.settings.reader, data_files={"split": str(path)}, split="split")
+        return load_dataset(self.settings.reader_for(path), data_files={"split": str(path)}, split="split")
 
     def raw_splits(self):
         settings = self.settings
@@ -297,16 +318,29 @@ class CustomProvider(PromptResponseProvider):
         self.column_mapping = resolve_column_mapping(
             settings.template, settings.column_mapping, set(train.column_names)
         )
+        if validation is not None:
+            val_cols = set(validation.column_names)
+            required = CUSTOM_TEMPLATES[settings.template]["required"]
+            missing = {self.column_mapping[k] for k in required if self.column_mapping[k] not in val_cols}
+            if missing:
+                raise ValueError(
+                    f"validation file {settings.validation_path!r} is missing required columns {sorted(missing)}; "
+                    f"it has {sorted(val_cols)}"
+                )
         return train, validation
 
     def prompt_and_response(self, example):
         mapping = self.column_mapping
+        instruction = example[mapping["instruction"]]
+        output = example[mapping["output"]]
+        if instruction is None:
+            raise ValueError(f"custom dataset row has null instruction in column {mapping['instruction']!r}")
+        if output is None:
+            raise ValueError(f"custom dataset row has null output in column {mapping['output']!r}")
         input_column = mapping.get("input", "")
-        # Rows without the optional input load as None once any row of the file has it.
-        input_text = example[input_column] if input_column else ""
-        return alpaca_prompt(example[mapping["instruction"]], "" if input_text is None else str(input_text)), str(
-            example[mapping["output"]]
-        )
+        # Rows (or validation splits) without the optional input load as None / absent.
+        input_text = example.get(input_column) if input_column else ""
+        return alpaca_prompt(str(instruction), "" if input_text is None else str(input_text)), str(output)
 
 
 register_dataset_provider("sst2", SST2Provider)
