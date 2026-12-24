@@ -4,8 +4,7 @@
 
 /**
  * Reads border tiles from the local L1 shard into dfb::data_in using NOC
- * reads addressed to this core's own L1 (on Quasar the RISC copies each tile
- * instead, see read_shard_tile). No cross-core NOC access.
+ * reads addressed to this core's own L1. No cross-core NOC access.
  *
  * Metal 2.0 named resources:
  *   CTAs:  W_tiles (shard width in tiles), has_right_pad, elem_size (elem_size unused).
@@ -30,37 +29,6 @@
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
-
-/**
- * Copy one tile of this core's shard, starting `shard_offset_bytes` into the shard, into the entry that the
- * caller reserved in `dfb`.
- *
- * Wormhole / Blackhole: a NOC read whose source is this core's own SRAM (a loopback).
- * Quasar: on the Quasar emulator a NOC transfer from a core to itself can stall or lose the data (see
- * local_l1_copy.hpp), so the RISC copies the tile. The scoped locks keep the copy coherent with the data cache and
- * order the stores before the caller's push_back.
- */
-template <typename DFB_T>
-FORCE_INLINE void read_shard_tile(
-    [[maybe_unused]] const Noc& noc,
-    const LocalTensorAccessor<std::uint32_t>& shard,
-    DFB_T& dfb,
-    std::uint32_t shard_offset_bytes,
-    std::uint32_t tile_bytes) {
-#ifdef ARCH_QUASAR
-    const std::uint32_t first_word = shard_offset_bytes / sizeof(std::uint32_t);
-    const std::uint32_t num_words = tile_bytes / sizeof(std::uint32_t);
-    const auto shard_lock = shard.scoped_lock(first_word, num_words);
-    const auto entry_lock = dfb.scoped_write_lock(1);
-    const auto entry = entry_lock.template get_ptr<std::uint32_t>();
-    for (std::uint32_t i = 0; i < num_words; i++) {
-        entry[i] = shard[first_word + i];
-    }
-#else
-    noc.async_read(shard, dfb, tile_bytes, {.offset_bytes = shard_offset_bytes}, {.offset_bytes = 0});
-    noc.async_read_barrier();
-#endif
-}
 
 void kernel_main() {
     constexpr auto W_tiles = get_arg(args::W_tiles);
@@ -90,7 +58,8 @@ void kernel_main() {
             std::uint32_t offset = local_right_col * tile_bytes;
             for (std::uint32_t r = 0; r < shard_H_tiles - 1u; r++) {
                 dfb_data_in.reserve_back(1);
-                read_shard_tile(noc, s, dfb_data_in, offset, tile_bytes);
+                noc.async_read(s, dfb_data_in, tile_bytes, {.offset_bytes = offset}, {.offset_bytes = 0});
+                noc.async_read_barrier();
                 dfb_data_in.push_back(1);
                 offset += row_stride_bytes;
             }
@@ -102,7 +71,8 @@ void kernel_main() {
             std::uint32_t offset = (shard_H_tiles - 1u) * row_stride_bytes;
             for (std::uint32_t c = 0; c <= local_right_col; c++) {
                 dfb_data_in.reserve_back(1);
-                read_shard_tile(noc, s, dfb_data_in, offset, tile_bytes);
+                noc.async_read(s, dfb_data_in, tile_bytes, {.offset_bytes = offset}, {.offset_bytes = 0});
+                noc.async_read_barrier();
                 dfb_data_in.push_back(1);
                 offset += tile_bytes;
             }
@@ -115,7 +85,8 @@ void kernel_main() {
             std::uint32_t offset = local_right_col * tile_bytes;
             for (std::uint32_t r = 0; r < shard_H_tiles; r++) {
                 dfb_data_in.reserve_back(1);
-                read_shard_tile(noc, s, dfb_data_in, offset, tile_bytes);
+                noc.async_read(s, dfb_data_in, tile_bytes, {.offset_bytes = offset}, {.offset_bytes = 0});
+                noc.async_read_barrier();
                 dfb_data_in.push_back(1);
                 offset += row_stride_bytes;
             }

@@ -51,6 +51,7 @@ Decode reuses kernel types directly wherever reflection can read them, and only 
 - **Never throws on device contents:** Arbitrary bit patterns from a corrupted or hung chip must still render cleanly. Unknown enumerators serialize as their numeric value (with a top-level region finding); unrecognized `FabricTelemetry` versions serialize as a distinct raw-words variant alternative.
 - **Shared meaning stays typed:** Any semantic helper needed by both interpretation and analysis (such as `find_enum_name` or `read_erisc_sync`) lives as a named C++ function returning a typed value. Analyses never inspect JSON.
 - **Compile-time drift checks:** A `static_assert` over `manifest::RegisteredTypes` fails the build if any registered type lacks both a serializer rule and an `Interpreter<T>`. Mirror wire/view structs carry `sizeof` / member-count `static_assert`s against their kernel structs, and sparse enum tables use default-free `switch` statements so new enumerators trigger compiler errors.
+- **Router ring buffer headers:** Each type in `manifest::PacketHeaderTypes` requires an interpreter that returns `PacketHeaderView`.
 
 ---
 
