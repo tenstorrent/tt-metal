@@ -13,10 +13,11 @@
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include <optional>
@@ -428,6 +429,8 @@ void inject_fabric_kernel_defines(
     }
     if (fabric_context.is_2D_routing_enabled()) {
         add_kernel_defines({{"FABRIC_2D", "1"}});
+    } else if (fabric_context.is_all_to_all_routing_enabled()) {
+        add_kernel_defines({{"FABRIC_ALL_TO_ALL", "1"}});
     }
 }
 
@@ -671,6 +674,10 @@ bool is_2d_fabric_config(tt::tt_fabric::FabricConfig fabric_config) {
            fabric_config == tt::tt_fabric::FabricConfig::MGD_DEFAULT;
 }
 
+bool is_all_to_all_fabric_config(tt::tt_fabric::FabricConfig fabric_config) {
+    return fabric_config == tt::tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL;
+}
+
 namespace experimental {
 
 size_t get_number_of_available_routing_planes(
@@ -832,6 +839,8 @@ std::vector<std::pair<std::string, std::string>> fabric_kernel_defines(
         // api_type. Exact mesh shape is read from routing_l1_info_t by route-producing workers, while
         // configuration-wide header sizing and express capacity are injected by CreateKernel.
         defines.push_back({"FABRIC_2D", "1"});
+    } else if (fabric_context.is_all_to_all_routing_enabled()) {
+        defines.push_back({"FABRIC_ALL_TO_ALL", "1"});
     }
     return defines;
 }

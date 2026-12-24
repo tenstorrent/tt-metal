@@ -91,9 +91,8 @@ void bind_tensor_prefetcher(nb::module_& mod) {
 
             On Blackhole, the GDDR Memory Controller Multi-Port Front End (MPFE) uses
             weighted round-robin arbitration. Weights are in [0, 7], and higher relative
-            values receive more service. The hardware slots P1/P2/P3 correspond to DRAM
-            tiles D0/D1/D2; the arguments below name traffic roles, which Metal maps to
-            each bank's D tiles using its worker_endpoint assignment.
+            values receive more service. The arguments below name traffic roles, which
+            Metal maps to each bank's D tiles using its worker_endpoint assignment.
 
             Args:
                 mesh_device (ttnn.MeshDevice): the mesh device to launch on.
@@ -128,7 +127,8 @@ void bind_tensor_prefetcher(nb::module_& mod) {
             Queue one prefetch request. Non-blocking. Each pipe's write cursors are
             preserved across requests, so successive Queue calls against the same pipes
             resume where the previous call left off. Successive Queue calls can target
-            different pipe sets.
+            different pipe sets. Inside ``with ttnn.CommandListBuilder(...)`` the request is recorded
+            instead, and every replay of a built list re-sends it.
 
             Args:
                 mesh_device (ttnn.MeshDevice): the mesh device whose prefetcher to queue on.

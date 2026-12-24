@@ -24,34 +24,28 @@ class AllCloseThresholds:
 PAD_VALUE = -42
 
 
-@pytest.mark.parametrize("sharded", [False, True])
-@pytest.mark.parametrize("legacy_reduction", [False, True])
-@pytest.mark.parametrize("use_welford", [False, True])
-@pytest.mark.parametrize("legacy_rsqrt", [False, True])
-def test_layer_norm_deprecated_legacy_rsqrt(sharded, legacy_reduction, use_welford, legacy_rsqrt):
-    config_type = ttnn.LayerNormDefaultProgramConfig
+def _layer_norm_config_kwargs(sharded, legacy_reduction, use_welford):
     kwargs = {"legacy_reduction": legacy_reduction, "use_welford": use_welford}
-    if sharded:
-        config_type = ttnn.LayerNormShardedMultiCoreProgramConfig
-        kwargs.update(
-            compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
-            subblock_w=1,
-            block_h=1,
-            block_w=1,
-            inplace=False,
-        )
-    expected = config_type(**kwargs)
-    config = config_type(**kwargs, legacy_rsqrt=legacy_rsqrt)
-    assert config.legacy_rsqrt is False
-    assert config.legacy_reduction is legacy_reduction
-    assert config.use_welford is use_welford
-    assert repr(config) == repr(expected)
-    config.legacy_rsqrt = True
-    assert config.legacy_rsqrt is False
-    assert repr(config) == repr(expected)
-    config.legacy_rsqrt = False
-    assert repr(config) == repr(expected)
-    assert "deprecated" in config_type.__init__.__doc__.lower()
+    if not sharded:
+        return ttnn.LayerNormDefaultProgramConfig, kwargs
+    kwargs.update(
+        compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
+        subblock_w=1,
+        block_h=1,
+        block_w=1,
+        inplace=False,
+    )
+    return ttnn.LayerNormShardedMultiCoreProgramConfig, kwargs
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_layer_norm_legacy_rsqrt_removed(sharded, expect_error):
+    """legacy_rsqrt is removed (#56336): neither constructor accepts it and neither config has the attribute."""
+    config_type, kwargs = _layer_norm_config_kwargs(sharded, False, False)
+    with expect_error(TypeError, "incompatible function arguments"):
+        config_type(**kwargs, legacy_rsqrt=False)
+    assert not hasattr(config_type(**kwargs), "legacy_rsqrt")
+    assert ".. versionchanged:: 0.85" in config_type.__init__.__doc__
 
 
 def assert_output_accuracy(torch_output, ttnn_output, use_welford=False):
@@ -226,6 +220,42 @@ def test_layer_norm_welford_fp32_single_tile_after_nan_op(device, w):
     output_tensor = ttnn.to_torch(output_tensor)
 
     assert_output_accuracy(torch_output_tensor, output_tensor, use_welford=True)
+
+
+@run_for_blackhole("Blackhole takes the FP32 two-pass statistics by default")
+@pytest.mark.parametrize("w", [128, 1024])
+@pytest.mark.parametrize("offset", [100, 1000])
+def test_layer_norm_fp32_large_row_mean_default_config(device, w, offset):
+    # The default config must not lose variation below a large row mean.
+    torch.manual_seed(0)
+    torch_input_tensor = torch.randn((32, w), dtype=torch.float32) + offset
+    torch_output_tensor = torch.nn.functional.layer_norm(torch_input_tensor.double(), [w], eps=1e-5)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    output_tensor = ttnn.to_torch(ttnn.layer_norm(input_tensor, epsilon=1e-5)).double()
+
+    assert (output_tensor - torch_output_tensor).abs().max().item() < 1e-2
+
+
+@run_for_blackhole("Blackhole takes the FP32 two-pass statistics by default")
+@pytest.mark.parametrize("provide_reciprocal", [False, True])
+def test_layer_norm_fp32_large_row_mean_default_config_wide(device, provide_reciprocal):
+    # Rows this wide stream through L1; the two-pass path then needs the reciprocal table.
+    torch.manual_seed(0)
+    w, offset = 16384, 100
+    torch_input_tensor = torch.randn((32, w), dtype=torch.float32) + offset
+    torch_output_tensor = torch.nn.functional.layer_norm(torch_input_tensor.double(), [w], eps=1e-5)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    recip_tensor = create_recip_tensor(device, w, provide_reciprocal)
+    output_tensor = ttnn.to_torch(ttnn.layer_norm(input_tensor, epsilon=1e-5, recip_tensor=recip_tensor)).double()
+
+    max_error = (output_tensor - torch_output_tensor).abs().max().item()
+    if provide_reciprocal:
+        assert max_error < 1e-2
+    else:
+        # Without the table the call still runs, on the tile reducer.
+        assert max_error < 0.2
 
 
 @pytest.mark.parametrize("tile_shape", [(16, 32), (32, 16)])

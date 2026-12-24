@@ -5,7 +5,6 @@
 #include "transpose_utils.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include "ttnn/operations/common/overpadded_tile.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
@@ -56,6 +55,10 @@ TransposedShapes transposed_shapes(const Tensor& input_tensor, TransposeOpDim di
         case TransposeOpDim::WH:
             std::swap(output_shape[2], output_shape[3]);
             std::swap(output_padded_shape[2], output_padded_shape[3]);
+            if (input_tensor.layout() == Layout::ROW_MAJOR) {
+                // The kernels stride by logical rows, so the swapped-in column padding must not become row padding.
+                output_padded_shape[2] = output_shape[2];
+            }
             break;
         default: TT_THROW("Unsupported transpose dim"); break;
     }
@@ -337,10 +340,12 @@ TransposeDeviceOperation::program_factory_t TransposeDeviceOperation::select_pro
         native && ((input_width_and_height_fully_in_shard && output_width_and_height_fully_in_shard) ||
                    (N == 1 && C == 1 && input_height_sharded && output_width_sharded));
     // RM factory hardcodes num_hw_blocks_per_core = shard_height/H and writes each core's output shard from its own
-    // input shard, so RM demands the fully-in-shard subset with both shards assigned to cores in the same order.
+    // input shard, so RM demands the fully-in-shard subset with both shards assigned to cores in the same order. Its
+    // reader steps by logical row bytes, so a padded input row pitch must take the interleaved factory.
     bool use_sharded_wh_rm = native && input_width_and_height_fully_in_shard &&
                              output_width_and_height_fully_in_shard &&
-                             input_tensor.shard_spec()->orientation == output_memory_config.shard_spec()->orientation;
+                             input_tensor.shard_spec()->orientation == output_memory_config.shard_spec()->orientation &&
+                             input_tensor.logical_shape()[-1] == input_padded_shape[-1];
     // The HC sharded factory writes output shard i on the core that holds input shard i, so it needs the output
     // sharded like the input: native already requires the same grid, and this adds shard shape and orientation.
     bool output_shards_match_input =
@@ -393,9 +398,6 @@ void TransposeDeviceOperation::validate_on_program_cache_miss(
     const auto& dim = operation_attributes.dim;
     const float pad_value = operation_attributes.pad_value;
 
-    if (dim == TransposeOpDim::HC) {
-        ttnn::device_operation::detail::validate_no_overpadded_tile_input(input_tensor, "transpose");
-    }
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Operands to transpose need to be on device!");
     TT_FATAL(input_tensor.is_allocated(), "Operands to transpose need to be allocated in buffers on device!");
     operations::data_movement::validate_default_tile(input_tensor, "Transpose");

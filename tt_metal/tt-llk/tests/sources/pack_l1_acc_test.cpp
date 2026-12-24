@@ -244,16 +244,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 
-// The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), and
-// the Blackhole tilize MOP handles one tile per invocation. Both pack one tile per call instead.
+constexpr bool same_tile = L1_ACC_DST == PackL1AccDst::SameTile;
+
+// The multi-tile pack MOP supports only full 4-face tiles (LLK_ASSERT in _llk_pack_mop_config_), the
+// Blackhole tilize MOP handles one tile per invocation, and same-tile mode writes one L1 address. All
+// three pack one tile per call instead.
 inline bool pack_one_tile_per_call(std::uint32_t num_faces)
 {
-    return tilize_en || num_faces != 4;
+    return tilize_en || same_tile || num_faces != 4;
 }
 
 void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, std::uint32_t num_tiles_in_block, std::uint32_t num_faces)
 {
-    if (pack_one_tile_per_call(num_faces))
+    if constexpr (same_tile)
+    {
+        // SDPA's reduce sequence: the first tile overwrites L1 tile `block`, the rest accumulate into it.
+        _llk_pack_reconfig_l1_acc_(0 /* enable */);
+        for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
+        {
+            LLK_ASSERT(
+                (dst_index + tile < ckernel::get_dest_max_tiles<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>()),
+                "tile exceeds max dest tiles");
+            if (tile == 1)
+            {
+                _llk_pack_reconfig_l1_acc_(1 /* enable */);
+            }
+            _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index + tile, L1_ADDRESS(buffer_Res[block]));
+        }
+    }
+    else if (pack_one_tile_per_call(num_faces))
     {
         for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
         {
@@ -267,6 +286,24 @@ void pack_dest_bank_block(const Operand& buffer_Res, int dst_index, int block, s
     else
     {
         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(dst_index, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]));
+    }
+}
+
+// PackReconfig::L1Acc: one pass over the blocks is one conv2d K loop (pack_reconfig_l1_acc before every
+// block, reset to 0 after it). Block 0 overwrites L1, later blocks accumulate onto it when L1_ACC is set.
+inline void pack_l1_acc_block_reconfig(int block, int l1_acc)
+{
+    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+    {
+        _llk_pack_reconfig_l1_acc_(block == 0 ? 0 /* enable */ : l1_acc);
+    }
+}
+
+inline void pack_l1_acc_reset()
+{
+    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
+    {
+        _llk_pack_reconfig_l1_acc_(0 /* enable */);
     }
 }
 
@@ -301,11 +338,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             false /* narrow_tile */,
             pack_one_tile_per_call(num_faces) ? 1 : NUM_TILES_IN_BLOCK /* num_tiles */);
         _llk_pack_dest_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-        reconfigure_packer_l1_acc(L1_ACC);
+        _llk_pack_reconfig_l1_acc_(L1_ACC);
         PROFILER_SYNC();
     }
     {
         static_assert(PACK_RECONFIG == PackReconfig::No || PACK_RECONFIG == PackReconfig::L1Acc, "This kernel times only the L1 accumulation reconfiguration");
+        static_assert(!(same_tile && PACK_RECONFIG == PackReconfig::L1Acc), "Same-tile mode already toggles L1 accumulation in every block");
         START_PERF_MEASURE("TILE_LOOP")
         if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -316,10 +354,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
-                    {
-                        _llk_pack_reconfig_l1_acc_(L1_ACC);
-                    }
+                    pack_l1_acc_block_reconfig(block, L1_ACC);
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
                     if constexpr (PERF_PACK_SECTION_RELEASE)
@@ -327,6 +362,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                     }
                 }
+                pack_l1_acc_reset();
             }
         }
         else
@@ -336,13 +372,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
                     _llk_packer_wait_for_math_done_();
-                    if constexpr (PACK_RECONFIG == PackReconfig::L1Acc)
-                    {
-                        _llk_pack_reconfig_l1_acc_(L1_ACC);
-                    }
+                    pack_l1_acc_block_reconfig(block, L1_ACC);
                     pack_dest_bank_block(buffer_Res, DST_INDEX, block, NUM_TILES_IN_BLOCK, num_faces);
                     _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
+                pack_l1_acc_reset();
             }
         }
         PROFILER_SYNC();

@@ -189,11 +189,18 @@ def test_fast_reduce_nc_with_prgm_caching(dims, device):
 
 @pytest.mark.parametrize("shape,dim,split", [((1, 4, 640, 576), 1, 512), ((3, 2, 96, 192), 0, 128)])
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.float32])
-def test_fast_reduce_nc_split_with_prgm_caching(device, shape, dim, split, dtype):
+@pytest.mark.parametrize("cores", ["all", "sub_core_grids"])
+def test_fast_reduce_nc_split_with_prgm_caching(device, shape, dim, split, dtype, cores):
     device.disable_and_clear_program_cache()
     device.enable_program_cache()
     config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+    )
+    # sub_core_grids: an offset set of two ranges
+    sub_core_grids = (
+        ttnn.CoreRangeSet([ttnn.CoreRange((1, 0), (3, 1)), ttnn.CoreRange((5, 5), (6, 5))])
+        if cores == "sub_core_grids"
+        else None
     )
     keep_alive = []
     for seed in (13, 31):
@@ -210,7 +217,7 @@ def test_fast_reduce_nc_split_with_prgm_caching(device, shape, dim, split, dtype
         assert full.buffer_address() == output_buffer.buffer_address()
         ref = ttnn.to_torch(full)
         left, right = ttnn.experimental.fast_reduce_nc_split(
-            x, dim=dim, split_output_width=split, compute_kernel_config=config
+            x, dim=dim, split_output_width=split, compute_kernel_config=config, sub_core_grids=sub_core_grids
         )
         torch.testing.assert_close(ttnn.to_torch(left), ref[..., :split], rtol=0, atol=0)
         torch.testing.assert_close(ttnn.to_torch(right), ref[..., split:], rtol=0, atol=0)
@@ -332,3 +339,26 @@ def test_fast_reduce_nc_bf8b_partial_sums_cancel(device, preallocated):
 
     assert result.dtype == ttnn.bfloat8_b
     assert torch.equal(ttnn.to_torch(result).float(), torch.full((1, 1, 32, 32), 10.0))
+
+
+# With the default config a 16-bit DEST rounds each partial sum, and positive terms drift high (+14% at 256 terms).
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bfloat16", "bfloat8_b"])
+@pytest.mark.parametrize("n", [64, 256])
+def test_fast_reduce_nc_default_config_accumulates_in_fp32(device, n, dtype):
+    torch.manual_seed(0)
+    x = ttnn.from_torch(torch.rand(n, 1, 32, 32) + 1.0, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    exact = torch.sum(ttnn.to_torch(x).double(), dim=0, keepdim=True)
+    actual = ttnn.to_torch(ttnn.experimental.fast_reduce_nc(x, dims=[0])).double()
+    torch.testing.assert_close(actual, exact, rtol=1e-2, atol=0)
+
+
+# The split op too: with the default config a 16-bit DEST rounds each partial sum, and positive terms drift high.
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.bfloat8_b], ids=["bfloat16", "bfloat8_b"])
+@pytest.mark.parametrize("n", [64, 256])
+def test_fast_reduce_nc_split_default_config_accumulates_in_fp32(device, n, dtype):
+    torch.manual_seed(0)
+    x = ttnn.from_torch(torch.rand(n, 1, 32, 64) + 1.0, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    exact = torch.sum(ttnn.to_torch(x).double(), dim=0, keepdim=True)
+    left, right = ttnn.experimental.fast_reduce_nc_split(x, dim=0, split_output_width=32)
+    torch.testing.assert_close(ttnn.to_torch(left).double(), exact[..., :32], rtol=1e-2, atol=0)
+    torch.testing.assert_close(ttnn.to_torch(right).double(), exact[..., 32:], rtol=1e-2, atol=0)

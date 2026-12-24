@@ -1,0 +1,58 @@
+---
+# Merge Gate scaleout-unit-tests: fabric_merge_gate_tests.yaml's n300 leg, on
+# one n300 against release-build's tree. GitHub extracts the same tarball over
+# a full checkout, so the kernels and sources resolve from the checkout and the
+# libraries from the tarball.
+jobs:
+  - id: scaleout-unit-n300
+    name: Scaleout unit tests n300
+    description: "Run the Merge Gate scaleout unit tests on one n300 against the Release build"
+    # The test step's 10 min plus a few minutes for the rest of the job. Image
+    # pull and artifact restore happen before this clock starts.
+    timeout: 20m
+    needs: [release-build]
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: dev-image-2204
+          image: dev
+        accelerator:
+          type: n300
+          count: 1
+        resources:
+          requests:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 50Gi
+          limits:
+            cpu: '8'
+            memory: 32Gi
+            ephemeral-storage: 60Gi
+    artifacts:
+      restore:
+        - from-job: release-build
+          name: ttm-any-ubuntu-22.04-Release-clang-20-libstdcpp
+          path: ttm_any.tar.zst
+    env:
+      ARCH_NAME: wormhole_b0
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      LD_LIBRARY_PATH: /workspace/build/lib
+      PYTHONPATH: /workspace
+      TT_METAL_HOME: /workspace
+      GTEST_OUTPUT: xml:/workspace/generated/test_reports/
+    steps:
+      - id: extract
+        kind: shell
+        shell:
+          run:
+            - tar -I zstd -xf ttm_any.tar.zst
+      - id: scaleout
+        kind: shell
+        # Same limit as GitHub's leg, so a test over budget fails in both.
+        timeout: 10m
+        shell:
+          run:
+            - ./tests/scripts/run_cpp_fabric_tests.sh

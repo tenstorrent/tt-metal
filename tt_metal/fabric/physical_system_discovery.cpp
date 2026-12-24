@@ -11,8 +11,8 @@
 
 #include <tt_stl/fmt.hpp>
 #include "tt_metal/fabric/physical_system_discovery.hpp"
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include <tt-logger/tt-logger.hpp>
 

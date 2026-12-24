@@ -23,6 +23,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
+#include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tracy/Tracy.hpp>
 #include "ttnn/graph/graph_serialization.hpp"
@@ -432,7 +433,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
                 old_rank == 0 ? ttsl::SmallVector<uint32_t>{1, 1}
                               : ttsl::SmallVector<uint32_t>{1, old_nd_spec.shard_shape[-1]};
             output_memory_config =
-                MemoryConfig(input_memory_config.buffer_type(), old_nd_spec.with_shard_shape(Shape(new_shard_shape)));
+                input_memory_config.with_nd_shard_spec(old_nd_spec.with_shard_shape(Shape(new_shard_shape)));
         }
     } else {
         changing_last_dim = new_padded_shape[-1] != input_tensor.padded_shape()[-1];
@@ -454,8 +455,7 @@ Tensor view_device(const Tensor& input_tensor, const Shape& new_logical_shape, c
                 new_padded_shape);
             shard_spec.shape[1] = new_padded_shape[-1];
             shard_spec.shape[0] = shard_volume / shard_spec.shape[1];
-            output_memory_config =
-                MemoryConfig{input_memory_config.memory_layout(), input_memory_config.buffer_type(), shard_spec};
+            output_memory_config = input_memory_config.with_shard_spec(shard_spec);
         } else if (
             input_memory_config.created_with_nd_shard_spec() && input_memory_config.shard_spec().has_value() &&
             input_memory_config.nd_shard_spec().has_value() && new_padded_shape != input_tensor.padded_shape()) {
@@ -613,6 +613,33 @@ Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, Layout target_la
     }
 
     MeshTensor reinterpreted = mesh_tensor_from_buffer_with_topology(std::move(*new_mesh_buffer), new_spec, topology);
+    DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));
+    return Tensor(std::move(reinterpreted_storage));
+}
+
+Tensor unchecked_reinterpret_dtype(const Tensor& input_tensor, DataType target_dtype) {
+    TT_FATAL(!is_cpu_tensor(input_tensor), "unchecked_reinterpret_dtype takes a device tensor");
+    const auto& old_spec = input_tensor.tensor_spec();
+    const auto& old_layout = old_spec.tensor_layout();
+    TensorSpec new_spec(
+        old_spec.logical_shape(),
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+            target_dtype,
+            old_layout.get_page_config(),
+            old_layout.get_memory_config(),
+            old_spec.logical_shape(),
+            old_spec.padded_shape()));
+    const auto& source_buffer = input_tensor.device_storage().get_mesh_buffer();
+    TT_FATAL(
+        new_spec.compute_page_size_bytes() == source_buffer.page_size(),
+        "Reinterpreting a {} tensor as {} would change its page size from {} to {} bytes",
+        input_tensor.dtype(),
+        target_dtype,
+        source_buffer.page_size(),
+        new_spec.compute_page_size_bytes());
+    auto new_mesh_buffer = create_view_buffer(input_tensor, new_spec);
+    MeshTensor reinterpreted =
+        mesh_tensor_from_buffer_with_topology(std::move(*new_mesh_buffer), new_spec, input_tensor.tensor_topology());
     DeviceStorage reinterpreted_storage(input_tensor.device_storage(), std::move(reinterpreted));
     return Tensor(std::move(reinterpreted_storage));
 }

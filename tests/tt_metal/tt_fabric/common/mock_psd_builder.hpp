@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 
 namespace tt::tt_fabric::test {
 

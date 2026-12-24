@@ -145,6 +145,25 @@ def xfail_on_quasar(reason: str) -> None:
         pytest.xfail(reason)
 
 
+def xfail_if_l1_too_small(mesh_device, specs) -> None:
+    """xfail when the interleaved L1 tensors ``specs`` (``ttnn.TensorSpec``) can't all fit in L1 at once.
+
+    Each tensor's pages are spread over every L1 bank, so the check sums each tensor's share of one bank
+    and compares it with the largest free block in a bank. Quasar variants differ in L1 per core (e.g.
+    Trinity has 3 MB, Grendel 4 MB) and in core count, so a fixed test size can fit on one and not
+    another (#70436).
+    """
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1)
+    alignment = ttnn.get_l1_alignment(mesh_device)
+    needed = sum(spec.compute_consumed_memory_bytes_per_bank(alignment, view.num_banks) for spec in specs)
+    free = view.largest_contiguous_bytes_free_per_bank
+    if needed > free:
+        pytest.xfail(
+            f"L1 tensors need {needed} B per bank but only {free} B is free "
+            f"({view.num_banks} banks of {view.total_bytes_per_bank} B)"
+        )
+
+
 # =============================================================================
 # bfloat8_b stand-ins (Quasar has no block-float formats)
 # =============================================================================
@@ -197,6 +216,23 @@ def xfail_bf8_on_quasar(*names: str) -> None:
         xfail_on_quasar(
             "Quasar has no bfloat8_b format; set TTNN_GRAPH_OPS_BF8_AS_BF16, "
             "TTNN_GRAPH_OPS_BF8_AS_MXFP8R or TTNN_GRAPH_OPS_BF8_AS_MXFP8P to run it as a stand-in"
+        )
+
+
+def is_mx_stand_in(name: str) -> bool:
+    """True when ``DTYPES`` key ``name`` is bfloat8_b and the switch replaces it with an MX format."""
+    return name == "bfp8" and BF8_STAND_IN in (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)
+
+
+def xfail_bf16_mx_activation_on_quasar(a_dt: str, b_dt: str) -> None:
+    """xfail on Quasar for a bf16 + bfloat8_b binary op with a fused activation when bfloat8_b runs as MX.
+
+    Quasar binary_ng refuses a bf16 and an MX operand with an activation (#69692).
+    """
+    if sorted((a_dt, b_dt)) == ["bf16", "bfp8"] and is_mx_stand_in("bfp8"):
+        xfail_on_quasar(
+            "Quasar binary_ng refuses a bf16 + MX pair with a fused activation (#69692); "
+            "run it with TTNN_GRAPH_OPS_BF8_AS_BF16"
         )
 
 
@@ -322,14 +358,24 @@ def run_binary(
 
     ``a_mem`` / ``b_mem`` / ``out_mem`` are ``resolve_memcfg`` specs. ``relu`` fuses ReLU via
     ``activations`` (the ResNet residual adds ran with ``PACK_RELU``). ``b_transform`` maps the
-    random torch ``b`` into the op's valid domain (e.g. nonzero divisors).
+    random torch ``b`` into the op's valid domain (e.g. nonzero divisors). A ``"bfp8"`` operand
+    runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``bf8_dtype``).
     """
+    # The output takes the broadcast shape and the first input's dtype.
+    out_shape = tuple(torch.broadcast_shapes(a_shape, b_shape))
+    l1_specs = [
+        ttnn.TensorSpec(ttnn.Shape(list(shape)), bf8_dtype(dt), layout, buffer_type=ttnn.BufferType.L1)
+        for shape, dt, mem in ((a_shape, a_dt, a_mem), (b_shape, b_dt, b_mem), (out_shape, a_dt, out_mem))
+        if mem == "l1"
+    ]
+    xfail_if_l1_too_small(mesh, l1_specs)
+
     a_torch = torch_rand(a_shape)
     b_torch = torch_rand(b_shape)
     if b_transform is not None:
         b_torch = b_transform(b_torch)
-    a = to_tt_mem(a_torch, mesh, a_mem, dtype=DTYPES[a_dt], layout=layout)
-    b = to_tt_mem(b_torch, mesh, b_mem, dtype=DTYPES[b_dt], layout=layout)
+    a = to_tt_mem(a_torch, mesh, a_mem, dtype=bf8_dtype(a_dt), layout=layout)
+    b = to_tt_mem(b_torch, mesh, b_mem, dtype=bf8_dtype(b_dt), layout=layout)
 
     kwargs = {"memory_config": resolve_memcfg(out_mem, mesh)}
     if relu:

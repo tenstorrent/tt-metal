@@ -146,11 +146,9 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
 
     const auto in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     const auto in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
-    // Tiles whose size is not a multiple of the DRAM alignment (e.g. bfp8 32x16 = 544B on Blackhole's
-    // 64B alignment) are padded to it in DRAM. in0/in1 are interleaved here, so the reader copies
-    // tiles at the padded stride; the buffers must hold entries at the aligned stride and the unpacker
-    // walks tiles at the same stride. No-op when already aligned. Replaces the staging-buffer workaround.
-    const uint32_t dram_alignment = device_props.dram_alignment();
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to the NOC DRAM read alignment
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
+    const uint32_t dram_alignment = is_quasar ? 1u : device_props.dram_alignment();
     const uint32_t in0_aligned_tile_size = tt::align(in0_single_tile_size, dram_alignment);
     const uint32_t in1_aligned_tile_size = tt::align(in1_single_tile_size, dram_alignment);
     const auto output_single_tile_size = output_tile.get_tile_size(output_data_format);
@@ -239,22 +237,20 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
     // unnecessary overhead for reconfigs are added
     bool packer_l1_acc_en = packer_l1_acc && num_blocks > 1;
 
-    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1
-    const auto interm0_data_format = packer_l1_acc_en
-                                         ? (fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b)
-                                         : (fp32_dest_acc_en ? tt::DataFormat::Float32 : output_data_format);
+    // if fp32 enabled then we pack fp32 in l1, if not, then we pack fp16 in l1;
+    // MX output formats also keep Float16_b partials when interm0 is read back
+    // (multi-block reload or fused bias) so reload never re-quantizes to MX.
+    const bool mx_partials_read_back = tt::tt_metal::is_mx(out_mesh_tensor.dtype()) && (num_blocks > 1 || use_bias);
+    const auto interm0_data_format =
+        fp32_dest_acc_en ? tt::DataFormat::Float32
+                         : ((packer_l1_acc_en || mx_partials_read_back) ? tt::DataFormat::Float16_b
+                                                                        : output_data_format);
     // interm0 entry size follows interm0_data_format, not the output dtype.
     const auto interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
-    // Whether the cross-block reload of Float32 partials unpacks straight to DEST (see the unpack_modes
-    // setup of the compute kernel below).
-    //
-    // Not on Quasar: there unpack-to-dest is a mode of the whole compute kernel (UnpackToDestEn), not
-    // of one buffer. In that mode DEST is not cleared after each pack, and matmul_block adds into DEST,
-    // so each result would add onto the previous one. On Quasar the partials are reloaded through SrcA
-    // instead.
+    // Quasar cannot reposition the reload alias's read pointer, so fused bias still uses SrcA (#67010).
     const bool reload_partials_to_dest =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && !is_quasar;
+        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && !(is_quasar && use_bias);
 
     // The fused bias add reads the partials buffer as an FPU operand (SrcA), so UnpackToDest cannot be
     // set on it directly when bias is present. When the reload also unpacks to DEST
@@ -876,7 +872,7 @@ ttnn::device_operation::ProgramArtifacts SparseMatmulMultiCoreReuseMcast1DProgra
         // UnpackToDest, it is routed through SrcA and rounded to TF32 (10 mantissa bits), so the fp32
         // partial loses precision on every block boundary. The flag goes on the reload alias when the
         // fused bias forces a separate SrcA view of the partials buffer (see bias_reload_alias), else on
-        // the partials buffer itself. Quasar does not set the flag (see reload_partials_to_dest).
+        // the partials buffer itself. Quasar skips the flag only for fused bias.
         if (fp32_dest_acc_en) {
             const DFBSpecName& marked = bias_reload_alias ? INTERM0_ALIAS_DFB : INTERM0_DFB;
             auto add_if_float32 = [&](const DFBSpecName& name, tt::DataFormat fmt) {

@@ -107,7 +107,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const std::uint32_t in0_face_r_dim     = params.in0_face_r_dim;
@@ -227,7 +226,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t in0_face_r_dim = params.in0_face_r_dim;
 #endif
 
@@ -235,6 +233,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        // FPU_SFPU keeps whatever Value and Max the previous kernel on the core left; restore the reset state.
+        t6_semaphore_init(semaphore::FPU_SFPU, 0 /* min_value */, semaphore::SEMAPHORE_MAX_VALUE /* max_value */);
 
         if constexpr (SDPA_PRESERVE_SRC_ZERO_FLAG)
         {
@@ -314,7 +314,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
     const std::uint32_t in0_face_r_dim = params.in0_face_r_dim;
     const std::uint32_t num_faces      = params.num_faces;

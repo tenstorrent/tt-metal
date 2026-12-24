@@ -191,12 +191,27 @@ void kernel_main() {
             if constexpr (use_two_stage_reduce) {
                 l1_read_addr_ex = dfb_reduce_first_stage_obj.get_read_ptr();
             }
+            // The reads start at this core's own block to spread them over the NoC, but each partial lands
+            // in its block's slot, so compute combines the blocks in width order on every worker: the sum's
+            // rounding does not depend on which worker combines a row (on the shard height), and Welford
+            // weighs each slot as that block. The split exchange (Wormhole, not Welford) pushes the partials
+            // a few at a time and keeps the read order.
+            const uint32_t first_block =
+                df::first_remote_block<row_major, use_two_stage_reduce>(start_x, start_y, num_x, num_y);
+            const uint32_t partial_bytes = num_tiles_scaler * single_tile_size_bytes;
             for (uint32_t i = 0; i < num_tiles_to_read; i++) {
                 dfb_external_obj.reserve_back(static_cast<uint16_t>(num_blocks_first_stage * num_tiles_scaler));
                 uint32_t write_offset = 0;
                 uint32_t num_pushed = 0;
                 uint32_t num_read = 0;
+                uint32_t slot = first_block;
                 for (const auto& coord : remote_coords_first_stage) {
+                    if constexpr (!split_exchange) {
+                        write_offset = slot * partial_bytes;
+                        if (++slot == num_blocks_first_stage) {
+                            slot = 0;
+                        }
+                    }
                     if (read_half_tiles) {
                         noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
                             remote_ep,
@@ -219,13 +234,13 @@ void kernel_main() {
                         noc.async_read<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
                             remote_ep,
                             dfb_external_obj,
-                            num_tiles_scaler * single_tile_size_bytes,
+                            partial_bytes,
                             {.noc_x = coord.x, .noc_y = coord.y, .addr = l1_read_addr_ex_par},
                             {.offset_bytes = write_offset});
                     }
-                    write_offset += num_tiles_scaler * single_tile_size_bytes;
                     ++num_read;
                     if constexpr (split_exchange) {
+                        write_offset += partial_bytes;
                         if (num_read % partial_push_blocks == 0 && num_read < num_blocks_first_stage) {
                             noc.async_read_barrier();
                             dfb_external_obj.push_back(static_cast<uint16_t>(partial_push_blocks * num_tiles_scaler));

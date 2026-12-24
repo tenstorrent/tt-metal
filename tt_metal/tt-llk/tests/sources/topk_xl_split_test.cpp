@@ -66,9 +66,7 @@ inline void topk_xl_split_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
@@ -86,7 +84,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
     const std::uint32_t src_format = formats.unpack_A_src;
@@ -284,7 +281,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     const std::uint32_t math_format = formats.math;
 
@@ -353,7 +349,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     {

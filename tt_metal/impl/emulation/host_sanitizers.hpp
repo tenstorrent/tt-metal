@@ -36,6 +36,9 @@
 
 namespace tt::tt_metal {
 class Program;
+namespace experimental {
+class KernelConfigBufferImpl;
+}  // namespace experimental
 }  // namespace tt::tt_metal
 
 namespace tt::tt_metal::emule {
@@ -78,8 +81,10 @@ void check_buffer_allocated(const Buffer& buffer, const char* op);
 // metadata statically exceeds its reserved KERNEL_CONFIG L1 window. This is an
 // emule-only sanitizer (on a freshly-initialized emulated device the normal
 // CB/L1 validators don't fire); the caller wraps it so the throw is surfaced as
-// an ASAN panic via report_metadata_overflow. No-op on hardware.
-void check_program_metadata_size(Program& program);
+// an ASAN panic via report_metadata_overflow. No-op on hardware. With a
+// `kernel_config_buffer`, the Tensix kernel text runs from the buffer, so only
+// the block before it counts against the window.
+void check_program_metadata_size(Program& program, const experimental::KernelConfigBufferImpl* kernel_config_buffer);
 
 // Surfaces a Metadata Overflow as an ASAN panic (with the underlying exception
 // text) when emulating with ASAN on; the caller then rethrows. No-op otherwise.
@@ -94,7 +99,7 @@ void register_logical_size(const Buffer& buffer, DeviceAddr logical_size);
 #else  // !TT_METAL_USE_EMULE — inline no-ops so callers stay #ifdef-free.
 
 inline void check_buffer_allocated(const Buffer&, const char*) {}
-inline void check_program_metadata_size(Program&) {}
+inline void check_program_metadata_size(Program&, const experimental::KernelConfigBufferImpl*) {}
 inline void report_metadata_overflow(bool, const char*) {}
 inline void register_logical_size(const Buffer&, DeviceAddr) {}
 

@@ -5,6 +5,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include "ttnn/operation.hpp"  // tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/permute/permute.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/data_movement/slice/slice.hpp"
@@ -118,8 +119,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads_subtil
 }  // namespace
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads(
-    const Tensor& input_tensor_q,
-    const std::optional<Tensor>& input_tensor_kv,
+    const Tensor& original_input_q,
+    const std::optional<Tensor>& original_input_kv,
     const uint32_t num_q_heads,
     const std::optional<uint32_t> num_kv_heads,
     const bool transpose_k_heads,
@@ -128,6 +129,13 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> nlp_create_qkv_heads(
     const std::optional<std::vector<std::optional<Tensor>>>& optional_output_tensors,
     const bool runtime_rows) {
     TT_FATAL(num_q_heads > 0, "num_q_heads must be greater than 0");
+    // The kernels count their work from the padded shape and size the outputs from the logical shape, so rebuild
+    // inputs with whole padding tiles first.
+    const Tensor input_tensor_q = ttnn::operations::data_movement::with_default_tile_padding(original_input_q);
+    std::optional<Tensor> input_tensor_kv;
+    if (original_input_kv.has_value()) {
+        input_tensor_kv = ttnn::operations::data_movement::with_default_tile_padding(original_input_kv.value());
+    }
     const uint32_t num_kv_heads_val = num_kv_heads.value_or(num_q_heads);
     // Every head takes at least one column, so bounding the head counts by the width they split also keeps
     // the uint32_t section sums below from wrapping to 0.
@@ -258,7 +266,7 @@ std::tuple<Tensor, Tensor> nlp_create_q_heads_split(
         input.logical_shape()[3] == input.padded_shape()[3] && input.logical_shape()[3] % num_heads == 0,
         "Q width must be unpadded and divisible by num_heads");
     auto [first, second, unused] = ttnn::prim::nlp_create_qkv_heads(
-        input,
+        ttnn::operations::data_movement::with_default_tile_padding(input),
         std::nullopt,
         num_heads,
         0,

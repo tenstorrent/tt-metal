@@ -15,7 +15,7 @@ from tests.ttnn.unit_tests.operations.test_utils import (
 )
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_allclose
 from tests.ttnn.utils_for_testing import assert_equal as assert_tensors_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -1052,6 +1052,51 @@ def test_pad_tile_block_float_nonzero_fill_memory_config(dtype, placement, devic
     assert output.memory_config() == zero_fill.memory_config()
     torch_output = torch.nn.functional.pad(torch_input, [0, padding[3]], value=5)
     assert torch.equal(ttnn.to_torch(output), torch_output)
+
+
+@pytest.mark.parametrize(
+    "shape, extra_cores, pad_hw",
+    [
+        ((1, 1, 1, 33), (1, 1), (40, 0)),
+        ((1, 1, 1, 33), (1, 1), (31, 31)),
+        ((1, 1, 1, 33), (0, 0), (31, 31)),
+        ((1, 1, 33, 1), (0, 0), (31, 31)),
+    ],
+    ids=[
+        "1x2_shards_with_empty_cores_pad_h40",
+        "1x2_shards_with_empty_cores_pad_h31_w31",
+        "1x2_shards_pad_h31_w31",
+        "2x1_shards_pad_h31_w31",
+    ],
+)
+@pytest.mark.parametrize(
+    "orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR], ids=["row_major", "col_major"]
+)
+def test_pad_tile_block_sharded_orientations(device, shape, extra_cores, pad_hw, orientation):
+    """ttnn.pad first fills a TILE input's tile padding with the pad value, in place; the padded output then exposes it.
+    Two [32, 32] block shards in both shard orientations: COL_MAJOR places shard (row r, column c) on core (r, c),
+    ROW_MAJOR on core (c, r). extra_cores widens the grid by cores that hold no shard."""
+    shard_counts = (math.ceil(shape[-2] / 32), math.ceil(shape[-1] / 32))
+    x, y = shard_counts if orientation == ttnn.ShardOrientation.COL_MAJOR else shard_counts[::-1]
+    grid_x, grid_y = x + extra_cores[0], y + extra_cores[1]
+    grid_size = device.compute_with_storage_grid_size()
+    if grid_size.x < grid_x or grid_size.y < grid_y:
+        pytest.skip(f"needs a worker grid of at least {grid_x}x{grid_y}")
+    # Multiples of 1/8 are exact in bfloat16.
+    torch_input = ((torch.arange(math.prod(shape)) % 17 - 8) / 8).reshape(shape).to(torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(shard_grid, [32, 32], orientation)
+    )
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    pad_h, pad_w = pad_hw
+
+    output = ttnn.pad(input_tensor, [[0, 0], [0, 0], [0, pad_h], [0, pad_w]], -3.0)
+
+    expected = torch.nn.functional.pad(torch_input, (0, pad_w, 0, pad_h), value=-3.0)
+    assert torch.equal(ttnn.to_torch(output), expected)
 
 
 def pad_reference(input_torch, padded_shape, input_tensor_start, pad_value):
@@ -2423,6 +2468,18 @@ def test_pad_codegen_auto_keeps_execution_controls_on_native(device, controls):
     assert torch.equal(output, expected)
     msg = "auto routed a pad with an execution control to codegen"
     assert device.num_program_cache_entries() == entries_before, msg
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_pad_without_padding_honours_memory_config(device, layout):
+    torch_input = torch.randn(1, 1, 64, 64, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(torch_input, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    output = ttnn.pad(
+        input_tensor, padding=((0, 0), (0, 0), (0, 0), (0, 0)), value=0, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    assert output.memory_config().buffer_type == ttnn.BufferType.L1
+    assert torch.equal(ttnn.to_torch(output), torch_input)
 
 
 def test_pad_rank1_nd_sharded_input(device):

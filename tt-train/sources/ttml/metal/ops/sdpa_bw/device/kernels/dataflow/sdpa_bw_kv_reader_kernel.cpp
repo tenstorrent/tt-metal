@@ -7,6 +7,13 @@
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
 
+// V (for dP = dO @ V^T) and u_scaler are only read for grad_K; grad_V only needs Q, K, the mask, lse and dO.
+#ifdef COMPUTE_GRAD_KEY
+constexpr bool compute_grad_key = true;
+#else
+constexpr bool compute_grad_key = false;
+#endif
+
 void kernel_main() {
     uint32_t runtime_args_counter = 0;
     const uint32_t grad_output_addr = get_arg_val<uint32_t>(runtime_args_counter++);
@@ -27,7 +34,6 @@ void kernel_main() {
     constexpr uint32_t cb_attn_mask = tt::CBIndex::c_5;
 #endif
     constexpr uint32_t cb_intermediates = tt::CBIndex::c_6;
-    constexpr uint32_t cb_matmul_reduce = tt::CBIndex::c_7;
     constexpr uint32_t cb_u_scalar_row = tt::CBIndex::c_14;
 
     constexpr uint32_t qWt = get_compile_time_arg_val(0);              // Q/K width in tiles
@@ -36,8 +42,9 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(3);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(4);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(5);  // heads per group
+    constexpr uint32_t Kt = get_compile_time_arg_val(6);  // key/value sequence length in tiles; equals Ht for causal
 
-    constexpr auto grad_output_args = TensorAccessorArgs<6>();
+    constexpr auto grad_output_args = TensorAccessorArgs<7>();
     constexpr auto query_args = TensorAccessorArgs<grad_output_args.next_compile_time_args_offset()>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();
@@ -62,8 +69,6 @@ void kernel_main() {
         TensorAccessor(intermediates_args, intermediates_addr, interm_tile_bytes);
     const auto u_scaler_address_generator = TensorAccessor(u_scaler_args, u_scaler_addr);
 
-    generate_matmul_row_reduce_tile(cb_matmul_reduce);
-
     const uint32_t num_of_groups = q_heads / heads_per_group;
 
 #ifdef BALANCED_PARALLELISM
@@ -74,7 +79,9 @@ void kernel_main() {
         const uint32_t v_start_idx = global_row_idx * vWt;
 
         read_tiles_by_row(cb_key, key_address_generator, k_start_idx, kWt, tile_bytes, kWt);
-        read_tiles_by_row(cb_value, value_address_generator, v_start_idx, vWt, tile_bytes, vWt);
+        if constexpr (compute_grad_key) {
+            read_tiles_by_row(cb_value, value_address_generator, v_start_idx, vWt, tile_bytes, vWt);
+        }
 
         const uint32_t group_idx = (global_row_idx / Ht) % num_of_groups;
         const uint32_t batch_idx = global_row_idx / (Ht * num_of_groups);
@@ -111,7 +118,9 @@ void kernel_main() {
                 const uint32_t vo_start_idx = vo_offset + (q_head_idx * Ht + h) * vWt;
                 read_tiles_by_row(cb_grad_output, grad_output_address_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
-                read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+                if constexpr (compute_grad_key) {
+                    read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+                }
             }
             intermediates_offset += Ht * num_of_interm_tiles;
         }
@@ -140,16 +149,18 @@ void kernel_main() {
         const uint32_t v_start_idx = global_row_idx * vWt;
 
         read_tiles_by_row(cb_key, key_address_generator, k_start_idx, kWt, tile_bytes, kWt);
-        read_tiles_by_row(cb_value, value_address_generator, v_start_idx, vWt, tile_bytes, vWt);
+        if constexpr (compute_grad_key) {
+            read_tiles_by_row(cb_value, value_address_generator, v_start_idx, vWt, tile_bytes, vWt);
+        }
 
-        const uint32_t group_idx = (global_row_idx / Ht) % num_of_groups;
-        const uint32_t batch_idx = global_row_idx / (Ht * num_of_groups);
+        const uint32_t group_idx = (global_row_idx / Kt) % num_of_groups;
+        const uint32_t batch_idx = global_row_idx / (Kt * num_of_groups);
 
         const uint32_t first_q_head_idx = group_idx * heads_per_group;
         const uint32_t q_offset = (batch_idx * q_heads + first_q_head_idx) * Ht * qWt;
         const uint32_t vo_offset = (batch_idx * q_heads + first_q_head_idx) * Ht * vWt;
 
-        const uint32_t k_row_tile = global_row_idx % Ht;
+        const uint32_t k_row_tile = global_row_idx % Kt;
 
 #ifdef CAUSAL_MASK
         const uint32_t q_start_tile = k_row_tile;
@@ -175,7 +186,7 @@ void kernel_main() {
                 read_tiles_by_row(cb_query, query_address_generator, q_start_idx, qWt, tile_bytes, qWt);
 
 #ifdef USE_ATTN_MASK
-                read_one_tile(cb_attn_mask, mask_address_generator, mask_offset + h * Ht);
+                read_one_tile(cb_attn_mask, mask_address_generator, mask_offset + h * Kt);
 #endif
 
                 uint32_t intermediates_idx = intermediates_offset + h * num_of_interm_tiles;
@@ -190,7 +201,9 @@ void kernel_main() {
                 const uint32_t vo_start_idx = vo_offset + (q_head_idx * Ht + h) * vWt;
                 read_tiles_by_row(cb_grad_output, grad_output_address_generator, vo_start_idx, vWt, tile_bytes, vWt);
 
-                read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+                if constexpr (compute_grad_key) {
+                    read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
+                }
             }
             intermediates_offset += Ht * num_of_interm_tiles;
         }

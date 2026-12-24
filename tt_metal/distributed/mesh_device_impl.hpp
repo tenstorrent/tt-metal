@@ -16,6 +16,7 @@
 #include <ostream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,6 +58,7 @@ class ServiceCoreManagerImpl;
 
 namespace program_cache::detail {
 struct ProgramCache;
+struct CachedProgramFactory;
 }  // namespace program_cache::detail
 
 }  // namespace tt::tt_metal
@@ -83,6 +85,7 @@ class MeshDeviceView;
 struct MeshTraceBuffer;
 class MeshCommandQueueBase;
 class MeshDevice;
+class ReleasedWorkloads;
 class RealtimeProfilerManager;
 class TensorPrefetcherManager;
 
@@ -200,6 +203,19 @@ private:
     std::shared_ptr<ThreadPool> dispatch_thread_pool_;
     std::shared_ptr<ThreadPool> reader_thread_pool_;
     std::unique_ptr<program_cache::detail::ProgramCache> program_cache_;
+    // The workloads the command queues still held when this mesh closed. Like the program cache's entries, they
+    // outlive close_impl() and are destroyed with this object.
+    std::vector<program_cache::detail::CachedProgramFactory> closed_held_workloads_;
+    // Before a sub-device manager switch or a quiesce, with the API lock held: if any queue holds workloads, waits
+    // locally on those queues, runs a cross-host barrier on active ranks if the mesh spans hosts, and detaches held
+    // workloads into `released` (to be destroyed after releasing the API lock)
+    void drain_held_workloads_nolock(ReleasedWorkloads& released);
+    // With the API lock held: the CommandListBuilder and tracker preconditions shared by loading and clearing a
+    // sub-device manager. `action` completes "Cannot {action} while a CommandListBuilder is active".
+    void validate_sub_device_manager_switch_nolock(std::string_view action) const;
+    // With the API lock re-taken after destroying drained workloads: TT_FATALs if the active manager is no longer
+    // `outgoing` or any command queue holds a workload again. Never drains, so divergent ranks can't deadlock.
+    void validate_no_work_since_drain_nolock(SubDeviceManagerId outgoing, std::string_view caller) const;
 
     // Owns the real-time profiler subsystem (per-device sockets, receiver thread, Tracy
     // handler). Constructed by init_realtime_profiler_socket() and torn down in close_impl()
@@ -572,15 +588,13 @@ public:
 
     // This method will get removed once in favour of the ones in IDevice* and TT-Mesh bringup
     // These are prefixed with "mesh_" to avoid conflicts with the IDevice* methods
-    // If cq_id is not provided, the queue selected through the deprecated PushCurrentCommandQueueIdForThread is
-    // returned (command queue 0 if none). Prefer passing cq_id explicitly: TTNN and Metal-internal code always do,
-    // and the implicit selection will be removed together with the deprecated Push/Pop/Get functions.
-    MeshCommandQueue& mesh_command_queue(std::optional<uint8_t> cq_id = std::nullopt) const;
+    // The command queue id is always explicit.
+    MeshCommandQueue& mesh_command_queue(uint8_t cq_id) const;
 
-    // Same queue as mesh_command_queue() but returned as the internal
+    // Same queue as mesh_command_queue(cq_id) but returned as the internal
     // MeshCommandQueueBase, exposing dispatch-implementation methods (e.g.
     // enqueue_write_dram_core_counter) without a downcast.
-    MeshCommandQueueBase& mesh_command_queue_base(std::optional<uint8_t> cq_id = std::nullopt) const;
+    MeshCommandQueueBase& mesh_command_queue_base(uint8_t cq_id) const;
 
     // Currently expose users to the dispatch thread pool through the MeshDevice
     void enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f);

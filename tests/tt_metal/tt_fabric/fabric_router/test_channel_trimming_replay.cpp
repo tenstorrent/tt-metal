@@ -50,7 +50,7 @@
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
 #include "tt_metal/fabric/fabric_context.hpp"
@@ -580,7 +580,7 @@ std::optional<std::map<Role, FabricNodeId>> find_scenario_nodes(const ChannelTri
             if (scenario.last_hop_on_ring_axis) {
                 const auto last_hop_direction = control_plane.get_forwarding_direction(transit_node, dst_node);
                 if (!last_hop_direction.has_value() ||
-                    !fabric_context.need_deadlock_avoidance_support(
+                    !fabric_context.axis_has_protected_ring(
                         control_plane,
                         transit_node,
                         control_plane.routing_direction_to_eth_direction(*last_hop_direction))) {

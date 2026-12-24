@@ -6,20 +6,22 @@
 
 #include <optional>
 
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
 #include "slice_write_device_operation_types.hpp"
+#include "ttnn/device_operation.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
 struct SliceWriteRMInterleavedProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const SliceWriteParams& operation_attributes, const SliceWriteInputs& tensor_args, Tensor& tensor_return_value);
 
     // compute_program_hash keys this factory on the last-dim start only, so the outer-dim start offsets
     // baked into the writer's runtime args have to be recomputed on every cache hit.
-    static void override_runtime_arguments(
-        tt::tt_metal::Program& program,
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const SliceWriteParams& operation_attributes,
         const SliceWriteInputs& tensor_args,
         Tensor& tensor_return_value,

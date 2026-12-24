@@ -24,7 +24,7 @@ provides an init.
 
 import torch
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM, round_to_dest_width
 from helpers.llk_params import format_dict
@@ -144,6 +144,7 @@ def _run(
             test_name="sources/sfpu_clamped_silu_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 CLAMPED_SILU_PARAMS(
                     clamped_silu_op=op,
                     clamped_silu_scalar0=scalar0,
@@ -151,7 +152,6 @@ def _run(
                 ),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(1),
             ],
             variant_stimuli=StimuliConfig(
@@ -179,7 +179,7 @@ def _run(
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     op=ALL_OPS,
     scalars=lambda op: _op_scalars(op),
     input_range=lambda op: _op_ranges(op),

@@ -116,7 +116,7 @@ def test_fused_scalar_activation_formats(device, op_name, dtype, side):
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
 @pytest.mark.parametrize("side", ["none", "lhs", "rhs", "both"])
 def test_fused_activation_sharded_chunks(device, op_name, dtype, side):
-    # Matching dtypes: mixed a and b dtypes are not supported.
+    # Matching dtypes: a float32/bfloat16 pair takes no activation on Quasar.
     memory = ttnn.create_sharded_memory_config(
         _FULL, ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT, ttnn.ShardOrientation.ROW_MAJOR
     )

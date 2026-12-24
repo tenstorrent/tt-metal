@@ -6,21 +6,16 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    int i{0};
-    const auto output_addr = get_arg_val<uint32_t>(i++);
-
-    constexpr uint32_t cb_id_output = 16;
-
-    constexpr auto output_args = TensorAccessorArgs<0>();
-    const auto s = TensorAccessor(output_args, output_addr);
+    const auto s = TensorAccessor(tensor::output);
 
     constexpr uint32_t onetile = 1;
 
     Noc noc;
-    DataflowBuffer dfb_output(cb_id_output);
-    const auto output_tile_bytes = get_tile_size(cb_id_output);
+    DataflowBuffer dfb_output(dfb::output);
+    const auto output_tile_bytes = dfb_output.get_tile_size();
 
     dfb_output.wait_front(onetile);
     noc.async_write(dfb_output, s, output_tile_bytes, {.offset_bytes = 0}, {.page_id = 0});

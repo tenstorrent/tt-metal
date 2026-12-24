@@ -80,6 +80,10 @@ CASES = {
     "mac_tss": [[P(Op.MAC_TSS, a, b)] for a, b in ((2.0, 1.0), (3.0, 1.0), (-0.5, 2.0))],
     "bitwise_and": [[P(Op.BITWISE_AND, v)] for v in (0x0F, 0xF0, 0x3C)],
     "add": [[P(Op.ADD_UNARY_SFPU, v)] for v in (1, 77, 5000)],
+    # A Python int in [2^31, 2^32 - 1] is stored as uint32.
+    "mul_uint32_scalar": [[ttnn.UnaryWithParam(Op.MUL_UNARY_SFPU, v)] for v in (2**31 + 1, 2**32 - 1, 3000000001)],
+    # A Python int in int32 range is stored as int32, also on float data.
+    "mul_tuple_on_float": [[(Op.MUL_UNARY_SFPU, v)] for v in (3, -2, 5)],
 }
 
 
@@ -95,12 +99,47 @@ CASES = {
         ("bitwise_and", ttnn.uint16),
         ("add", ttnn.int32),
         ("add", ttnn.uint32),
+        ("mul_uint32_scalar", ttnn.uint32),
+        ("mul_tuple_on_float", ttnn.float32),
     ],
 )
 def test_runtime_scalars_reuse_program(device, case, dtype):
     if dtype == ttnn.uint32 and device.arch() == ttnn.device.Arch.QUASAR:
         pytest.skip("Quasar has no UInt32 data format")
     _check_runtime_scalars(device, dtype, CASES[case])
+
+
+def test_scalar_type_selects_program(device):
+    """An int32-, a uint32- and a float-backed scalar of one op each compile their own program."""
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("Quasar has no UInt32 data format")
+    torch_input = _input(ttnn.uint32)
+    device.enable_program_cache()
+    device.clear_program_cache()
+    entries = []
+    for op in (
+        ttnn.UnaryWithParam(Op.MUL_UNARY_SFPU, 3),
+        ttnn.UnaryWithParam(Op.MUL_UNARY_SFPU, 2**31),
+        P(Op.MUL_UNARY_SFPU, 3),
+    ):
+        _run(device, torch_input, ttnn.uint32, [op])
+        entries.append(device.num_program_cache_entries())
+    assert entries[0] < entries[1] < entries[2], f"scalar types shared a program ({entries} entries)"
+
+
+@pytest.mark.parametrize(
+    "as_int",
+    [(Op.MUL_UNARY_SFPU, 3), ttnn.UnaryWithParam(Op.XIELU, 2, 1)],
+    ids=["mul", "xielu"],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+def test_int_scalar_on_float_matches_float_scalar(device, dtype, as_int):
+    """An int-backed op on float data must give what the same op with float parameters gives."""
+    as_float = P(ttnn.UnaryWithParam(as_int).op_type, *ttnn.UnaryWithParam(as_int).params)
+    torch_input = _input(dtype)
+    int_out = _run(device, torch_input, dtype, [as_int])
+    float_out = _run(device, torch_input, dtype, [as_float])
+    assert torch.equal(int_out, float_out), f"int-backed {as_int} on float data differs from float-backed parameters"
 
 
 def test_sharded_relu_max_packer_threshold_stays_in_cache_key(device):

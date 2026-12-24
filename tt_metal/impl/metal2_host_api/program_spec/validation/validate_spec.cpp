@@ -12,6 +12,7 @@
 #include "impl/metal2_host_api/program_spec/validation/resource/resource.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
 #include "impl/context/metal_env_accessor.hpp"
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include "tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"
 
@@ -63,7 +64,8 @@ void ValidateProgramSpec(
     auto max_slots_per_core = get_max_slots_per_core(hal);
     auto arch = get_arch(hal);
 
-    const ValidationContext ctx{.spec = spec, .collected = collected};
+    const bool uses_flat_addressing = metal_ctx.get_control_plane().fabric_uses_flat_addressing();
+    const ValidationContext ctx{.spec = spec, .collected = collected, .uses_flat_addressing = uses_flat_addressing};
 
     // Order matters: later checks rely on earlier ones. Every local "> 0" / name-resolution check
     // passes before the structural checks that divide by or look up those values.

@@ -36,7 +36,7 @@ def check_patch_embed(mesh_device, sp_axis, config, reference, grid) -> None:
     tt.load_torch_state_dict(reference.vision_tower.patch_embed.state_dict())
 
     pixels, grid_thws = random_patches(config, grid)
-    h, w = check_grid(grid_thws, config)
+    _, h, w = check_grid(grid_thws, config)
     with torch.no_grad():
         golden = reference.vision_tower.patch_embed(pixels.to(torch.bfloat16), grid_thws)
     golden = host_prep.to_window_order(golden, h, w, config.merge_kernel_size)

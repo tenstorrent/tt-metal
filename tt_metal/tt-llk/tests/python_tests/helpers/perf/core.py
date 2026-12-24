@@ -22,7 +22,7 @@ from ..format_config import FormatConfig
 from ..llk_params import DestAccumulation, L1Accumulation, PerfRunType
 from ..logger import logger
 from ..metrics import compute_metrics, export_counters, export_metrics
-from ..profiler import Profiler, ProfilerData
+from ..profiler import QUASAR_ACCOUNTING_VERSION, Profiler, ProfilerData
 from ..stimuli_config import StimuliConfig
 from ..test_config import LLK_CODE_SHIFT, BuildMode, ProfilerBuild, TestConfig
 from ..test_variant_parameters import PERF_RUN_TYPE, RuntimeParameter, TemplateParameter
@@ -290,7 +290,11 @@ def get_unique_base_names(input_dir: Path):
 
     # Extract base names with regex that handles all patterns (.csv, .post.csv, .counters.csv)
     unique_bases = {
-        re.sub(r"\.(?:gw\d+|master)(?:\.post|\.counters)?\.csv$", "", report_file.name)
+        re.sub(
+            r"\.(?:gw\d+|master)(?:-\d+)?(?:\.post|\.counters)?\.csv$",
+            "",
+            report_file.name,
+        )
         for report_file in csv_files
     }
 
@@ -382,7 +386,8 @@ def _assert_combined_schema(dfs: list[pd.DataFrame], label: str):
 
 # Run mode, not a test parameter: identical for every test, and carried by the CSV
 # and DB_SCHEMA but deliberately not by the per-test catalog.
-NON_CATALOG_KEY_COLUMNS = frozenset({"speed_of_light"})
+ACCOUNTING_VERSION_COLUMN = "accounting_version"
+NON_CATALOG_KEY_COLUMNS = frozenset({"speed_of_light", ACCOUNTING_VERSION_COLUMN})
 
 
 def _assert_matches_catalog(frame: pd.DataFrame, base_name: str, label: str):
@@ -901,6 +906,11 @@ class PerfConfig(TestConfig):
         names.append("speed_of_light")
         values.append(TestConfig.SPEED_OF_LIGHT)
 
+        # Quasar only (its published table is separate). Other architectures never carried it.
+        if getattr(TestConfig, "CHIP_ARCH", None) == ChipArchitecture.QUASAR:
+            names.append(ACCOUNTING_VERSION_COLUMN)
+            values.append(QUASAR_ACCOUNTING_VERSION)
+
         for param in passed_templates + passed_runtimes:
             for name, value in PerfConfig._dataclass_name_and_values(param):
                 if value is not None:
@@ -1055,6 +1065,9 @@ class PerfConfig(TestConfig):
             return
 
         PerfConfig.TEST_COUNTER += 1
+
+        if self.variant_stimuli:
+            self.variant_stimuli.write(TestConfig.TENSIX_LOCATION)
 
         for templates, runtimes, run_type in self.run_configs:
             self.current_run_type = run_type

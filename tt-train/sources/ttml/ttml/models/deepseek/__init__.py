@@ -23,7 +23,6 @@ from ttml.common.utils import round_up_to_tile
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, LinearLayer, ModuleList
 
 from .. import RunnerType, memory_efficient_runner
-from ..llama.autograd_ops import SliceLastDim
 from .transformer import RMSNormLayer, DeepSeekBlock
 
 
@@ -49,6 +48,12 @@ class DeepSeekConfig:
     n_limited_groups: int = 1
     score_func: str = "sigmoid"
     route_scale: float = 2.5
+    # Activation of the routed experts under sparse_ep: "silu" (h = silu(gate) * up) or "swigluoai"
+    # (h = (clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit)). The shared expert and
+    # the dense layers run SiLU either way.
+    routed_expert_activation: Literal["silu", "swigluoai"] = "silu"
+    swiglu_alpha: float = 1.702
+    swiglu_limit: float = 7.0
     # MoE FFN variant:
     #   dense     — on-device masked experts, reference/debug path (no grouping)
     #   sparse_ep — moe_group/ungroup sparse dispatch with expert-parallel experts
@@ -177,7 +182,7 @@ class DeepSeek(AbstractModuleBase):
                     logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
                 )
             else:
-                logits = SliceLastDim.apply(logits, self.config.vocab_size)
+                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
         return logits
 
     def _vocab_pad_bias(self, dtype: ttnn.DataType) -> ttml.autograd.Tensor:

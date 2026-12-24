@@ -222,7 +222,7 @@
       "key": "nd:mla-soak",
       "runner": "pytest",
       "ids": [
-        "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill[blackhole-sp_only-with_determinism-scalar-k2_7-deep-200k+5k-func-torus-xy-8x4]"
+        "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill[blackhole-sp_only-with_determinism-scalar-k3-deep-200k+5k-func-torus-xy-8x4]"
       ],
       "opts": [
         "--mla-determinism-reps=2500",

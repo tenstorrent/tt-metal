@@ -3,28 +3,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Writer kernel for register-based argmax over a non-HW dim (NC-style).
-// Writes UINT32 output tiles produced by the compute kernel from cb_out0 to
+// Writes UINT32 output tiles produced by the compute kernel from dfb::out0 to
 // the interleaved output buffer (DRAM or L1).
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     // Runtime args
-    const uint32_t output_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(1);
-    const uint32_t start_id = get_arg_val<uint32_t>(2);
+    const uint32_t num_output_tiles = get_arg(args::num_output_tiles);
+    const uint32_t start_id = get_arg(args::start_id);
 
-    constexpr uint32_t dfb_out0 = 16;
     constexpr uint32_t onetile = 1;
 
-    constexpr auto output_tensor_args = TensorAccessorArgs<0>();
-    const auto s0 = TensorAccessor(output_tensor_args, output_addr);
+    const auto s0 = TensorAccessor(tensor::output);
 
     const Noc noc;
-    DataflowBuffer dfb(dfb_out0);
+    DataflowBuffer dfb(dfb::out0);
     const uint32_t tile_bytes = dfb.get_tile_size();
 
     for (uint32_t out_i = 0; out_i < num_output_tiles; ++out_i) {

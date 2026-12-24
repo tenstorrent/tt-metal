@@ -39,11 +39,7 @@ from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    moe_fabric_payload,
-    torus_x_device_params,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail
 from models.demos.deepseek_v3_d_p.tests.kda.utils import read_slab_layer
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
@@ -110,7 +106,7 @@ def _carry_as_global(mesh_device, geometry, carry, sp_axis: int = SP_AXIS):
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(KimiK3Config),
+                fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
                 l1_small_size=KimiK3Config.L1_SMALL_SIZE,
                 trace_region_size=256 * 1024 * 1024,
             ),
@@ -274,7 +270,7 @@ _MODELS_4X4 = {
             (4, 4),
             # Each model's own fabric payload and L1_SMALL pool, as its runner opens the mesh.
             torus_x_device_params(
-                fabric_payload_size=moe_fabric_payload(config),
+                fabric_payload_size=config.FABRIC_PAYLOAD_SIZE,
                 l1_small_size=get_adapter(model).l1_small_size,
                 trace_region_size=256 * 1024 * 1024,
             ),

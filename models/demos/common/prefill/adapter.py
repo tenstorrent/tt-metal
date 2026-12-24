@@ -16,7 +16,7 @@ Two layers:
     the model registry (``get_adapter`` / ``ADAPTER_PATHS``). Both are common.
   * A concrete adapter per model, living in that model's own package. The
     DeepSeek-V3 family ships a shared ``MLAPrefillAdapter`` base (MLA attention +
-    MoE) with thin ``DeepSeekV3Adapter`` / ``KimiK27Adapter`` subclasses; a
+    MoE) with thin ``GLM53Adapter`` / ``KimiK3Adapter`` subclasses; a
     different architecture subclasses ``PrefillModelAdapter`` directly with its own
     KV layout. See ``docs/ADDING_A_PREFILL_MODEL.md``.
 
@@ -98,6 +98,8 @@ class PrefillRunParams:
     loop_passes: Optional[tuple] = None
     # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
     media_max_refs: int = 0
+    # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
+    indexer_cache_dtype: Optional[ttnn.DataType] = None
 
     @property
     def sp_factor(self) -> int:
@@ -188,7 +190,7 @@ class PrefillModelAdapter(ABC):
     d2d_relay_default: bool = False
     # The MoE the model's prefill blocks build (deepseek_v3_d_p/tt/moe_impl.py): "ttmoe" (TtMoe) or "block" (the MoE
     # block, ttnn.experimental.moe_block: its dims from model_config's fields, its weights from the two methods below).
-    # $MOE_IMPL and a caller's moe_impl override it.
+    # Only explicit moe_impl arguments can select TtMoe for a block adapter.
     moe_impl: str = "ttmoe"
     # The MoE block's persistent words' slab a core (bytes, in L1_SMALL: the model's L1_SMALL_SIZE holds it); None:
     # MoEBlockConfig.words_slab_bytes.
@@ -196,9 +198,10 @@ class PrefillModelAdapter(ABC):
 
     def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
         """A MoE layer's non-routed weights for the MoE block, from the model's checkpoint, in the checkpoint's expert
-        order: float32 torch tensors router_weight [E, H], router_bias [E], the shared expert's gate / up [I, H] and
-        down [H, I]; a latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its
-        checkpoint implements it."""
+        order: float32 torch tensors router_weight [E, H], router_bias [E] (left out by a model whose router has no
+        score correction bias; a softmax router takes none), the shared expert's gate / up [I, H] and down [H, I]; a
+        latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its checkpoint implements
+        it."""
         raise NotImplementedError(f"{type(self).__name__}: the MoE block's non-routed weights")
 
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
@@ -256,6 +259,11 @@ class PrefillModelAdapter(ABC):
         """The checkpoint this model serves from: PREFILL_HF_MODEL, else ``hf_model_default``. An adapter that
         resolves its checkpoint another way overrides this with that precedence."""
         return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
+
+    @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        """Supported PREFILL_INDEXER_CACHE_DTYPE overrides. Empty for a fixed or absent index cache."""
+        return {}
 
     @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
@@ -324,10 +332,6 @@ class PrefillModelAdapter(ABC):
     mla_ref_cache_env: Optional[str] = None
     moe_pcc_threshold: float = 0.999
     mla_pcc_threshold: float = 0.999
-    # Gate hidden-state PCCs on the per-token RMS-normalised score instead of the raw one. Set True
-    # for a model with massive activation channels, where a raw whole-tensor PCC measures a few
-    # hundred outliers rather than the layer (Mistral Small 4: absmax/rms ~150 by layer 30).
-    gate_hidden_states_on_npcc: bool = False
     supports_pretrained: bool = True
     # Model layer whose ``self_attn.*`` holds the MLA weights; None if no checkpoint is reachable.
     pretrained_mla_layer: Optional[int] = 0
@@ -398,37 +402,49 @@ class PrefillModelAdapter(ABC):
 # model is one line here (plus the adapter class in that model's package). Keeping
 # these as strings means importing this common module never imports a model's
 # device/runtime stack — only the selected model is imported, at get_adapter time.
-DEFAULT_MODEL = "kimi_k2_7"
 
 ADAPTER_PATHS = {
     "llama_3p1_8b": "models.demos.llama_3p1_8b_d_p.tt.runners.adapters.llama_3p1_8b:Llama31PrefillAdapter",
-    # DeepSeek-V3.2-Exp: DSA, still test-only (config + sparse-MLA reference parity; serving not wired).
-    "deepseek_v32": "models.demos.deepseek_v3_d_p.tt.runners.adapters.sparse_mla:DeepSeekV32Adapter",
-    "deepseek_v3_d_p": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v3:DeepSeekV3Adapter",
-    # DeepSeek-V4: hyper-connection residual, per-layer SWA / HCA / CSA attention; serving is single-rank, eager.
-    "deepseek_v4_flash": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v4:DeepSeekV4FlashAdapter",
-    "deepseek_v4_pro": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v4:DeepSeekV4ProAdapter",
-    "gemma4_d_p": "models.demos.gemma4_d_p.tt.runners.adapters.gemma4:Gemma4PrefillAdapter",
-    # GLM-5.2: runnable through the runner only (no tests / CI); same architecture as GLM-5.3.
-    "glm_5_2": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_2:GLM52Adapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
     # GLM-5.4: GLM-5.3 with L27-54 looped twice (damp gates, two-bank pass 2); reads GLM-5.3's weights and cache.
     "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",
     # GPT-OSS-120B: GQA (not MLA) + attention sinks + sliding/full alternation + EP MoE.
     "gpt_oss_d_p": "models.demos.gpt_oss_d_p.tt.runners.adapters.gpt_oss:GptOssPrefillAdapter",
-    # Kimi-K2.7-Code: DeepSeek-V3 architecture (MLA + MoE), single expert group (adapters/kimi_k2_7.py).
-    "kimi_k2_7": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k2_7:KimiK27Adapter",
     "kimi_k3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3:KimiK3Adapter",
     # Kimi-K3.1: K3 + DSA indexer on its 24 MLA layers; selected through K3's stack (adapters/kimi_k3_1.py).
     "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
-    # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
-    "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
-    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4PrefillAdapter",
+    # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
+    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}
 _ADAPTERS_OF_CONFIG: dict = {}
+
+
+def validate_manifest_model(manifest: dict) -> None:
+    """Validate both manifest formats before applying any environment defaults."""
+    names = {
+        name
+        for name in (
+            os.environ.get("PREFILL_MODEL"),
+            (manifest.get("env") or {}).get("PREFILL_MODEL"),
+            (manifest.get("model") or {}).get("variant"),
+        )
+        if name
+    }
+    if len(names) > 1:
+        raise ValueError(f"Conflicting PREFILL_MODEL selections: {sorted(names)}")
+    if names and not names.issubset(ADAPTER_PATHS):
+        raise ValueError(f"Unknown PREFILL_MODEL {sorted(names)}. Choose from {sorted(ADAPTER_PATHS)}")
+
+
+def selected_adapter() -> PrefillModelAdapter:
+    """Resolve the launch selection without falling back to another checkpoint."""
+    name = os.environ.get("PREFILL_MODEL")
+    if not name:
+        raise ValueError(f"Set PREFILL_MODEL explicitly or select a manifest. Choices: {sorted(ADAPTER_PATHS)}")
+    return get_adapter(name)
 
 
 def get_adapter(name: str) -> PrefillModelAdapter:
@@ -446,8 +462,8 @@ def get_adapter(name: str) -> PrefillModelAdapter:
 
 
 def adapter_of_model_config(model_config) -> Optional[PrefillModelAdapter]:
-    """The registered adapter whose class declares this model_config (not one inheriting it, as GLM52Adapter does
-    GLM53Adapter's), memoized; None when no registered adapter declares it. Adapters in the config's own demo package
+    """The registered adapter whose class declares this model_config, or None if no adapter declares it.
+    Results are memoized. Adapters in the config's own demo package
     are looked at first; one that does not import here is skipped."""
     if not isinstance(model_config, type):  # (a test's stand-in config: no adapter)
         return None

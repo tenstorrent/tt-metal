@@ -27,7 +27,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const Operand& buffer_A         = params.buffer_A;
 #endif
@@ -48,12 +47,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest)
         {
             // Stand in for direct unpack: service math's mailbox/semaphore handshake without moving data.
-            for (std::uint32_t tile = 0; tile < LOOP_FACTOR * TILE_CNT; ++tile)
-            {
-                (void)mailbox_read(ThreadId::MathThreadId);
-                wait_for_dest_available();
-                t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-            }
+            _perf_unpack_to_dest_handshakes(LOOP_FACTOR * TILE_CNT);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
@@ -93,7 +87,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR          = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT             = params.TILE_CNT;
     const std::uint32_t GATED_SCALE_BITS     = params.GATED_SCALE_BITS;
     const std::uint32_t GATED_OUT_SCALE_BITS = params.GATED_OUT_SCALE_BITS;
@@ -197,7 +190,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif

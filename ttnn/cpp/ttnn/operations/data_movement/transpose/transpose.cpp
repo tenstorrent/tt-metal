@@ -50,8 +50,11 @@ inline bool rm_wh_exceeds_l1_budget(
     const auto factory = ttnn::prim::TransposeDeviceOperation::select_program_factory(attributes, tensor_args);
     uint64_t num_cb_tiles = 0;
     if (std::holds_alternative<ttnn::prim::TransposeWHShardedRMProgramFactory>(factory)) {
-        // Input/output CBs alias the shard buffers; the ht > 8 path adds untilize + staging CBs.
-        num_cb_tiles = 2 * Wt + Ht * Wt + (Ht > 8 ? 3 * Ht : 0);
+        // Input/output CBs alias the shard buffers; the staging path adds its double-buffered staging CB (2 * Ht
+        // tiles), counted as 3 * Ht to keep the estimate on the safe side.
+        const bool staging =
+            ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(a, a.element_size()).use_out_staging;
+        num_cb_tiles = 2 * Wt + Ht * Wt + (staging ? 3 * Ht : 0);
     } else {
         num_cb_tiles = 2 * Wt + 2 * Ht + Ht * Wt;
     }
@@ -411,8 +414,13 @@ ttnn::Tensor transpose_impl(
             {TransposeOpDim::NW, TransposeOpDim::CW, TransposeOpDim::WH, tod_default_value},  // dim1=3
         };
 
-        output = detail::transpose_(
-            input_typecasted, transpose_dims[normalized_dim1][normalized_dim2], work_memory_config, pad_value);
+        const TransposeOpDim op_dim = transpose_dims[normalized_dim1][normalized_dim2];
+        // The HC kernels count their work from the padded shape and size the output from the logical shape, so rebuild
+        // an input with whole padding tiles first.
+        if (op_dim == TransposeOpDim::HC) {
+            input_typecasted = with_default_tile_padding(input_typecasted);
+        }
+        output = detail::transpose_(input_typecasted, op_dim, work_memory_config, pad_value);
     }
     output = initial_rank < 4u ? ttnn::squeeze_from_4D(output, initial_rank) : output;
     if (mx_via_bf16) {

@@ -7,6 +7,7 @@
 #include <ckernel_proj_params.h>
 
 #include <cstdint>
+#include <limits>
 
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
@@ -100,9 +101,9 @@ tile_counter_u volatile* const tile_counters = reinterpret_cast<tile_counter_u v
 
 // Destination register offset, offset = 0 -> targets dest bank 0, offset = 512 for 16bit dest, 256 for 32bit dest -> targets dest bank 1
 #ifdef ENV_LLK_INFRA
-static std::uint32_t dest_register_offset = 0;
+static std::uint16_t dest_register_offset = 0;
 #else
-extern thread_local std::uint32_t dest_register_offset;
+extern thread_local std::uint16_t dest_register_offset;
 #endif
 
 // Tile-shape index (log2 Dest rows per tile) recorded by the last math init (_set_tile_shape_idx_gpr_) and read by the
@@ -111,9 +112,23 @@ extern thread_local std::uint32_t dest_register_offset;
 // dest_register_offset (tt-llk#1678): ENV_LLK_INFRA uses a plain static; the metal build defines it in
 // tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
 #ifdef ENV_LLK_INFRA
-static std::uint32_t dest_tile_shape_idx = 0;
+static std::uint16_t dest_tile_shape_idx = 0;
 #else
-extern thread_local std::uint32_t dest_tile_shape_idx;
+extern thread_local std::uint16_t dest_tile_shape_idx;
+#endif
+
+static_assert(
+    DEST_REGISTER_FULL_SIZE <= std::numeric_limits<std::uint16_t>::max(),
+    "every dest_register_offset value (0, DEST_REGISTER_HALF_SIZE >> 1 or DEST_REGISTER_HALF_SIZE) must fit in 16 bits");
+
+// Replay window recorded by the last no-MOP matmul init, packed as (replay_start_idx << 8) | replay_len, and read
+// by _llk_math_matmul_block_no_mop_. Deriving it from the tile shapes on every block call costs the math RISC
+// more than a block of up to four tiles spends in MVMULs. Per TRISC like dest_tile_shape_idx: the metal build
+// defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
+#ifdef ENV_LLK_INFRA
+[[maybe_unused]] static std::uint32_t matmul_no_mop_replay_window = 0;
+#else
+extern thread_local std::uint32_t matmul_no_mop_replay_window;
 #endif
 
 /**
@@ -294,7 +309,7 @@ template <bool EN_32BIT_DEST>
 inline void _update_dest_register_offset_()
 {
     constexpr std::uint32_t dest_bank1_offset = EN_32BIT_DEST ? DEST_REGISTER_HALF_SIZE >> 1 : DEST_REGISTER_HALF_SIZE;
-    dest_register_offset                      = (dest_register_offset == 0) ? dest_bank1_offset : 0;
+    dest_register_offset                      = static_cast<std::uint16_t>((dest_register_offset == 0) ? dest_bank1_offset : 0);
 }
 
 // Semaphores mapping and trisc space -> tensix space conversion
@@ -408,6 +423,21 @@ struct srcs_dims
 inline constexpr bool _is_srcs_32bit_mode_(const DataFormat unpack_S_dst_format)
 {
     return unpack_S_dst_format == DataFormat::Float32 || unpack_S_dst_format == DataFormat::Int32 || unpack_S_dst_format == DataFormat::Tf32;
+}
+
+/**
+ * @brief SFPLOAD/SFPSTORE format-select code (p_sfpu::sfpmem) for a Dest tile of @p FMT.
+ *
+ * Int32 is named explicitly (sfpmem::INT32); every other format uses sfpmem::DEFAULT, which lets SFPLOAD/SFPSTORE
+ * resolve the float format at runtime from ALU_ACC_CTRL_SFPU_Fp32_enabled and the SrcB format register that the
+ * unpacker programs from formats.math. Naming Int32 explicitly matters because implied formats are unreliable under
+ * unpack-to-dest (TEN-4674). DEFAULT is only meaningful for the float and MX formats; kernels that accept
+ * other formats must static_assert their own supported set.
+ */
+template <DataFormat FMT>
+inline constexpr std::uint32_t sfpu_dest_sfpmem_mode()
+{
+    return (FMT == DataFormat::Int32) ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::DEFAULT;
 }
 
 /**

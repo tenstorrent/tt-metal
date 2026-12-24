@@ -37,7 +37,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import _nearest_y
+from models.common.utility_functions import _nearest_y, is_quasar, is_ttsim
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
@@ -45,8 +45,43 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 # batch=1 (emulator / small-grid) PASSES: the stem fits L1 in one slice (num_slices=1 -> L1_FULL). batch=16
 # (the WH full-model config) does NOT fit, so the stem takes the DRAM height-slicing path -- which is where
 # the WH full-model stem diverges (op002 stem_conv1 PCC ~0.52). Run the batch-16 case on WH to reproduce.
-@pytest.mark.parametrize("batch_size", [1, 16])
-def test_quasar_conv2d_stem_model(mesh_device, batch_size):
+@pytest.mark.parametrize(
+    "batch_size",
+    [
+        # The stem's fold uses the sharded transpose, whose Quasar address-generator path ttsim doesn't model;
+        # ttsim aborts the whole pytest process, so skip there (an xfail can't catch the abort).
+        pytest.param(
+            1,
+            marks=pytest.mark.skipif(
+                is_ttsim() and is_quasar(),
+                reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
+            ),
+        ),
+        # On the 32-core ttsim grid batch 16 fits L1 and reaches the same sharded transpose, so skip it there too.
+        pytest.param(
+            16,
+            marks=[
+                pytest.mark.skipif(
+                    is_ttsim() and is_quasar(),
+                    reason="ttsim doesn't model the Quasar address generator used by the sharded transpose",
+                ),
+                pytest.mark.xfail(
+                    condition=is_quasar(),
+                    reason="Expected: Wormhole repro case; the batch-16 input doesn't fit L1 on the 2-core Quasar grid",
+                    strict=False,
+                ),
+            ],
+        ),
+    ],
+)
+# The model runs the stem with TT_METAL_QSR_CONV_SPLIT_PROGRAM set. On WH the 4x4 stem (full K = 8 tiles) keeps
+# the fused conv even then, so the split case checks that the op's output width follows the fused path.
+@pytest.mark.parametrize("split_program", [False, True], ids=["fused", "split_env"])
+def test_quasar_conv2d_stem_model(mesh_device, batch_size, split_program, monkeypatch):
+    if split_program:
+        monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")
+    else:
+        monkeypatch.delenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", raising=False)
     device = mesh_device
     torch.manual_seed(0)
 

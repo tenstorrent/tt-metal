@@ -4,10 +4,11 @@
 
 #include "typecast_device_op.hpp"
 #include "ttnn/device_operation.hpp"
-#include "ttnn/operations/common/overpadded_tile.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 using namespace tt::tt_metal;
 
@@ -51,7 +52,9 @@ bool can_use_sharded_optimized_factory(const TypecastParams& args, const Typecas
         return false;
     }
 
-    if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B) {
+    // BFP and MX tiles have no per-datum size (datum_size() throws); their shards are whole tiles.
+    if (args.input_dtype != DataType::BFLOAT8_B && args.input_dtype != DataType::BFLOAT4_B &&
+        !is_mx(args.input_dtype)) {
         const uint32_t l1_alignment =
             tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
         if ((shard_spec.shape[1] * tt::datum_size(act_df)) % l1_alignment != 0) {
@@ -99,8 +102,6 @@ TypecastDeviceOperation::program_factory_t TypecastDeviceOperation::select_progr
 void TypecastDeviceOperation::validate_on_program_cache_miss(
     const TypecastParams& args, const TypecastInputs& tensor_args) {
     const auto& input_tensor = tensor_args.input;
-    ttnn::device_operation::detail::validate_no_overpadded_tile_input(
-        input_tensor, "typecast", /*allow_trailing_padding=*/true);
     const auto& preallocated_output_tensor = tensor_args.preallocated_output;
 
     auto out_memory_config = args.output_memory_config;
@@ -128,6 +129,30 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
           (args.output_dtype == DataType::UINT32 || args.output_dtype == DataType::UINT16)),
         "Typecast to {} is not supported on Quasar (no uint32/uint16 LLK store mode); cast to INT32 instead.",
         args.output_dtype);
+
+    // MX data formats exist in TILE layout only, so both the input and the output must be TILE. The unpacker
+    // expands MX to Float16_b and the packer converts back (the same as bf16 <-> MX in binary_ng), so
+    // MX <-> bf16 / fp32 / MX goes through the plain copy + typecast_tile kernel. MX to or from an integer or
+    // fp8 type is not validated: reject it.
+    if (is_mx(args.input_dtype) || is_mx(args.output_dtype)) {
+        TT_FATAL(
+            input_tensor.layout() == Layout::TILE && args.output_layout.value_or(Layout::TILE) == Layout::TILE,
+            "Typecast with an MX data format requires TILE layout (input dtype {}, output dtype {}, input layout {}, "
+            "output layout {})",
+            args.input_dtype,
+            args.output_dtype,
+            input_tensor.layout(),
+            args.output_layout.value_or(input_tensor.layout()));
+        const auto mx_partner_ok = [](DataType dt) {
+            return is_mx(dt) || dt == DataType::BFLOAT16 || dt == DataType::FLOAT32;
+        };
+        TT_FATAL(
+            mx_partner_ok(args.input_dtype) && mx_partner_ok(args.output_dtype),
+            "Typecast supports an MX data format only to or from bfloat16, float32 or another MX format "
+            "(input dtype {}, output dtype {}); convert integer / fp8 types through bfloat16 first",
+            args.input_dtype,
+            args.output_dtype);
+    }
 
     if (args.output_layout.value_or(input_tensor.layout()) != input_tensor.layout()) {
         if (preallocated_output_tensor.has_value()) {
@@ -218,6 +243,15 @@ void TypecastDeviceOperation::validate_on_program_cache_miss(
             "Typecast operation requires input and output layouts to match. Input layout: {}, Output layout: {}",
             input_tensor.layout(),
             preallocated_output_tensor.value().layout());
+        TT_FATAL(
+            input_tensor.layout() != Layout::TILE || input_tensor.is_sharded() ||
+                preallocated_output_tensor.value().padded_shape() == input_tensor.padded_shape() ||
+                (!operations::data_movement::padding_tiles_precede_data(input_tensor) &&
+                 !operations::data_movement::has_non_default_tile_padding(preallocated_output_tensor.value())),
+            "Typecast operation copies tiles in order, so an interleaved preallocated TILE output needs the input's "
+            "padded shape. Input padded shape: {}, Preallocated output padded shape: {}",
+            input_tensor.padded_shape(),
+            preallocated_output_tensor.value().padded_shape());
     }
 }
 
@@ -230,8 +264,23 @@ tt::tt_metal::TensorSpec TypecastDeviceOperation::compute_output_specs(
     const Layout output_layout = args.output_layout.value_or(tensor_args.input.layout());
 
     const Shape output_shape = tensor_args.input.logical_shape();
+    // The row-major factory maps logical rows to padded pages on both sides, so only TILE needs this, and only when a
+    // whole padding tile comes before a data tile.
+    if (args.output_memory_config.is_sharded() || output_layout != Layout::TILE ||
+        !operations::data_movement::padding_tiles_precede_data(tensor_args.input)) {
+        return tt::tt_metal::TensorSpec(
+            output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
+    }
+    // Interleaved tiles are copied in order, so the output keeps the input's padded shape: whole padding tiles
+    // before data tiles would otherwise shift every later tile row.
     return tt::tt_metal::TensorSpec(
-        output_shape, TensorLayout(args.output_dtype, output_layout, args.output_memory_config));
+        output_shape,
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+            args.output_dtype,
+            PageConfig(output_layout),
+            args.output_memory_config,
+            output_shape,
+            tensor_args.input.padded_shape()));
 }
 
 Tensor TypecastDeviceOperation::create_output_tensors(const TypecastParams& args, const TypecastInputs& tensor_args) {

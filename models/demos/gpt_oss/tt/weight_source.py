@@ -14,6 +14,10 @@ directory, the file for a path ending in a file suffix. A checked file gets a st
 ~/.cache/tt_gpt_oss/verified), so later loads skip the hash. The revision is required and must be a full commit hash
 (40 hex digits), not a branch or tag: the weight caches are named by the location as given, so a revision that can
 move would leave caches built from other weights under the same name.
+
+With HF_HUB_OFFLINE=1 (CI, serving containers, air-gapped hosts) nothing is downloaded: a location that is not in the
+cache is an error that names the `hf download` command to fetch it. The caller decides whether to go online (CI's e2e
+leg sets HF_HUB_OFFLINE=0 on runs that may write the shared cache).
 """
 
 import functools
@@ -21,6 +25,9 @@ import os
 import re
 
 HUB_PREFIX = "hf://"
+SUMS_FILE = "SHA256SUMS"
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_PATH = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 
 def _parse(value):
@@ -32,10 +39,50 @@ def _parse(value):
         raise ValueError(f"{value!r}: expected hf://<owner>/<repo>@<revision>[/<path>]")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError(f"{value!r}: the revision must be a full commit hash (40 hex digits), not a branch or tag")
-    return f"{owner}/{name}", revision, path.strip("/")
+    path = path.strip("/")
+    # Hub repo ids and repo paths only: letters, digits, "-", "_", "." (and "/" between path parts), no ".." parts
+    if not (_NAME.fullmatch(owner) and _NAME.fullmatch(name)):
+        raise ValueError(f"{value!r}: the repo must be <owner>/<name> of letters, digits, '-', '_' and '.'")
+    if path and not (_PATH.fullmatch(path) and ".." not in path.split("/")):
+        raise ValueError(f"{value!r}: the path in the repo must be letters, digits, '-', '_', '.' and '/'")
+    return f"{owner}/{name}", revision, path
 
 
-SUMS_FILE = "SHA256SUMS"
+def _is_file(path):
+    """A file (fetched alone), not a directory: a path with a file suffix, or the SHA256SUMS file (no suffix)."""
+    return path == SUMS_FILE or (bool(path) and bool(os.path.splitext(path)[1]))
+
+
+def _download_command(repo, revision, path):
+    if _is_file(path):
+        return f"hf download {repo} {path} --revision {revision}"
+    include = f" --include '{path}/*'" if path else ""
+    return f"hf download {repo} --revision {revision}{include}"
+
+
+def _fetch(repo, revision, path):
+    """The local path of one Hub location (a file, or a directory with its files). Not in the cache and not
+    downloadable (offline, or the Hub unreachable): a RuntimeError naming the download command. Any other error (a
+    permission error, a bad cache entry) raises as it is."""
+    from huggingface_hub import hf_hub_download, snapshot_download
+
+    try:
+        from huggingface_hub.errors import LocalEntryNotFoundError, OfflineModeIsEnabled
+    except ImportError:  # huggingface_hub < 0.23
+        from huggingface_hub.utils import LocalEntryNotFoundError, OfflineModeIsEnabled
+
+    try:
+        if _is_file(path):
+            return hf_hub_download(repo, path, revision=revision)
+        root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
+        return os.path.join(root, path) if path else root
+    except (LocalEntryNotFoundError, OfflineModeIsEnabled) as e:  # not in the cache, and not downloadable here
+        where = f"{repo}@{revision}" + (f"/{path}" if path else "")
+        raise RuntimeError(
+            f"gpt-oss rounded weights {where} are not in the Hugging Face cache "
+            f"({os.environ.get('HF_HOME') or '~/.cache/huggingface'}) and cannot be downloaded ({e}). "
+            f"Fetch them into that cache with: {_download_command(repo, revision, path)}"
+        ) from e
 
 
 def _read_sums(path):
@@ -94,26 +141,23 @@ def resolve(value):
     if not value.startswith(HUB_PREFIX):
         return value
     repo, revision, path = _parse(value)
-    from huggingface_hub import hf_hub_download, snapshot_download
-
-    sums = _read_sums(hf_hub_download(repo, SUMS_FILE, revision=revision))
-    if path and os.path.splitext(path)[1]:  # one file
-        names = [path]
-        local = hf_hub_download(repo, path, revision=revision)
+    local = _fetch(repo, revision, path)
+    sums = _read_sums(_fetch(repo, revision, SUMS_FILE))
+    if _is_file(path):
         files = {path: local}
     else:
-        root = snapshot_download(repo, revision=revision, allow_patterns=[f"{path}/*"] if path else None)
-        local = os.path.join(root, path) if path else root
+        root = local[: -len(path)].rstrip("/") if path else local
         files = {}
         for d, _, fs in os.walk(local):
             for f in fs:
                 full = os.path.join(d, f)
-                files[os.path.relpath(full, root)] = full
-        names = [n for n in files if n not in (SUMS_FILE, ".gitattributes", "README.md")]
-    for name in names:
+                rel = os.path.relpath(full, root)
+                if rel not in (SUMS_FILE, ".gitattributes", "README.md"):
+                    files[rel] = full
+    for name, full in files.items():
         if name not in sums:
             raise ValueError(f"{value!r}: {name} is not listed in the revision's {SUMS_FILE}")
-        _verify(files[name], sums[name])
+        _verify(full, sums[name])
     return local
 
 

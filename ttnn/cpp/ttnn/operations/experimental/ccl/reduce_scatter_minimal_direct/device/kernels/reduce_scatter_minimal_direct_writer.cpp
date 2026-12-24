@@ -4,7 +4,9 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "experimental/kernel_args.h"
 #include "api/tensor/noc_traits.h"
 #include "api/core_local_mem.h"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
@@ -25,63 +27,51 @@ using address_t = uint32_t;
 // slice j to device j for every remote j, then writes the locally reduced output slice.
 //
 void kernel_main() {
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(0);
-    constexpr uint32_t tile_granularity = get_compile_time_arg_val(1);
-    constexpr uint32_t chunks_per_slice = get_compile_time_arg_val(2);
-    [[maybe_unused]] constexpr uint32_t pages_per_slice = get_compile_time_arg_val(3);
-    constexpr uint32_t num_devices = get_compile_time_arg_val(4);
-    constexpr uint32_t interm_tiles_per_packet = get_compile_time_arg_val(5);
-    constexpr uint32_t cb_send_id = get_compile_time_arg_val(6);
-    constexpr uint32_t cb_out_id = get_compile_time_arg_val(7);
-    // Send straight into the destination's reduce CB (its staging is an L1 shard aliased into that CB) --
-    // see the factory's CB comment. Off this path we write the interleaved staging tensor via its accessor.
-    constexpr bool arrivals_in_cb = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t half_stride_tiles = get_compile_time_arg_val(9);  // tiles in one parity half
-    constexpr bool needs_init_sync = get_compile_time_arg_val(10) != 0;
-    constexpr auto staging_args = TensorAccessorArgs<11>();
-    constexpr auto output_args = TensorAccessorArgs<staging_args.next_compile_time_args_offset()>();
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t tile_granularity = get_arg(args::tile_granularity);
+    constexpr uint32_t chunks_per_slice = get_arg(args::chunks_per_slice);
+    constexpr uint32_t num_devices = get_arg(args::num_devices);
+    constexpr uint32_t interm_tiles_per_packet = get_arg(args::interm_tiles_per_packet);
+    // Send straight into the destination's reduce DFB (its staging is an L1 shard the DFB borrows) --
+    // see the factory's DFB comment. Off this path we write the interleaved staging tensor via its accessor.
+    constexpr bool arrivals_in_cb = get_arg(args::arrivals_in_cb) != 0;
+    constexpr uint32_t half_stride_tiles = get_arg(args::half_stride_tiles);  // tiles in one parity half
+    constexpr bool needs_init_sync = get_arg(args::needs_init_sync) != 0;
 
     constexpr uint32_t num_dests = num_devices - 1;
 
-    size_t ai = 0;
-    const address_t staging_addr = get_arg_val<address_t>(ai++);
-    const address_t output_addr = get_arg_val<address_t>(ai++);
-    const uint32_t device_idx = get_arg_val<uint32_t>(ai++);
-    const uint32_t chunk_start = get_arg_val<uint32_t>(ai++);
-    const uint32_t chunk_count = get_arg_val<uint32_t>(ai++);
-    const uint32_t tile_start = get_arg_val<uint32_t>(ai++);
-    const uint32_t tile_count = get_arg_val<uint32_t>(ai++);
-    const address_t gen_addr = get_arg_val<uint32_t>(ai++);     // this core's private invocation counter
-    const address_t arrival_sem = get_arg_val<uint32_t>(ai++);  // our source slot's counter on every peer
-    const uint8_t peer_core_x = get_arg_val<uint32_t>(ai++);    // mirror core (deterministic placement)
-    const uint8_t peer_core_y = get_arg_val<uint32_t>(ai++);
-    const uint32_t num_connections = get_arg_val<uint32_t>(ai++);  // 1 (fwd only) or 2 (fwd + bwd)
-    const address_t init_sem = get_arg_val<uint32_t>(ai++);
-    const uint8_t fwd_mcast_range = static_cast<uint8_t>(get_arg_val<uint32_t>(ai++));
-    const uint8_t bwd_mcast_range = static_cast<uint8_t>(get_arg_val<uint32_t>(ai++));
-    // Per-destination route, in send order (shared order with the reader's cb_send production).
-    const size_t dest_conn = ai;
-    ai += num_dests;
-    const size_t dest_hops = ai;
-    ai += num_dests;
-    const size_t dest_block = ai;  // our block index inside that destination's reduce group (aliased path)
-    ai += num_dests;
+    const uint32_t device_idx = get_arg(args::device_idx);
+    const uint32_t chunk_start = get_arg(args::chunk_start);
+    const uint32_t chunk_count = get_arg(args::chunk_count);
+    const uint32_t tile_start = get_arg(args::tile_start);
+    const uint32_t tile_count = get_arg(args::tile_count);
+    GlobalSemaphore gen(global_sem::writer_gen);  // private invocation counter
+    // Arrival counters of even and odd invocations, same addresses on every peer.
+    const address_t arrival_sems[2] = {
+        GlobalSemaphore(global_sem::arrival_even).address(), GlobalSemaphore(global_sem::arrival_odd).address()};
+    const uint8_t peer_core_x = get_arg(args::peer_core_x);  // mirror core (deterministic placement)
+    const uint8_t peer_core_y = get_arg(args::peer_core_y);
+    const uint32_t staging_shard_id = get_arg(args::staging_shard_id);  // the mirror core's shard (aliased path)
+    GlobalSemaphore init_sem(global_sem::init_sync);
+    const uint8_t fwd_mcast_range = static_cast<uint8_t>(get_arg(args::fwd_mcast_range));
+    const uint8_t bwd_mcast_range = static_cast<uint8_t>(get_arg(args::bwd_mcast_range));
+    // Per-destination route, in send order (shared order with the reader's send DFB production).
+    const auto dest_conn = get_arg(args::dest_conn);
+    const auto dest_hops = get_arg(args::dest_hops);
+    const auto dest_block = get_arg(args::dest_block);  // our block index inside that destination's reduce group
     // Destination chip/mesh per destination -- only read on a 2D fabric, which routes by destination
     // node rather than by hop count. See set_route_2d below.
-    const size_t dest_chip = ai;
-    ai += num_dests;
-    const size_t dest_mesh = ai;
-    ai += num_dests;
-    size_t arg_for_fab = ai;  // fabric connection args are appended last
+    const auto dest_chip = get_arg(args::dest_chip);
+    const auto dest_mesh = get_arg(args::dest_mesh);
 
-    auto output_acc = TensorAccessor(output_args, output_addr);  // tiled (page = tile_bytes)
+    auto output_acc = TensorAccessor(tensor::output);    // tiled (page = tile_bytes)
+    auto staging_acc = TensorAccessor(tensor::staging);  // chunk-paged, or one shard per core
 
     Noc noc;
-    CircularBuffer cb_send(cb_send_id);
-    CircularBuffer cb_out(cb_out_id);
+    DataflowBuffer send_dfb(dfb::send);
+    DataflowBuffer out_dfb(dfb::out);
 
-    auto* gen_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gen_addr);
-    const uint32_t invocation = *gen_ptr;
+    const uint32_t invocation = gen.value();
     // Same parity the peers' readers (and reducers) will use for this invocation -- see the reader's
     // parity note. Every peer runs the identical chunk partition, so our local chunk index k is also the
     // destination's, and the only per-destination term is which block of its group we own.
@@ -94,14 +84,16 @@ void kernel_main() {
     // packet header's hop count, so a header can be reused across both directions. Only START the open
     // here: open_finish carries a barrier, so it is deferred until just before the first send, leaving the
     // handshake to overlap the header setup below (and the reader's first input read).
-    auto fabric_connection = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_args<
-        tt::tt_fabric::RoutingPlaneConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
-        arg_for_fab, num_connections);
+    auto fabric_connection = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_binding<
+        tt::tt_fabric::RoutingPlaneConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(fabric::routes);
 
     auto data_pkt = PacketHeaderPool::allocate_header(1);
     auto fused_pkt = PacketHeaderPool::allocate_header(1);
 
-    const uint64_t arrival_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, arrival_sem, 0);
+    const uint64_t arrival_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, arrival_sems[invocation & 1u], 0);
+    // Aliased path: the mirror core's staging shard, the destination's reduce CB.
+    const uint64_t staging_shard_noc_addr =
+        arrivals_in_cb ? ShardView(staging_acc).get_noc_addr(staging_shard_id, 0, 0) : 0u;
 
     // 1D routing takes the distance straight from the packet header's hop count, so a header is ready to
     // send once set_state has stamped num_hops on it. A 2D fabric instead routes by DESTINATION NODE:
@@ -111,8 +103,8 @@ void kernel_main() {
         if constexpr (std::is_base_of_v<tt::tt_fabric::HybridMeshPacketHeader, PACKET_HEADER_TYPE>) {
             fabric_set_unicast_route(
                 reinterpret_cast<volatile tt::tt_fabric::HybridMeshPacketHeader*>(hdr),
-                static_cast<uint16_t>(get_arg_val<uint32_t>(dest_chip + dst)),
-                static_cast<uint16_t>(get_arg_val<uint32_t>(dest_mesh + dst)));
+                static_cast<uint16_t>(dest_chip[dst]),
+                static_cast<uint16_t>(dest_mesh[dst]));
         }
     };
 
@@ -120,7 +112,7 @@ void kernel_main() {
 
     if constexpr (needs_init_sync) {
         auto init_pkt = PacketHeaderPool::allocate_header(1);
-        const uint64_t init_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, init_sem, 0);
+        const uint64_t init_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, init_sem.address(), 0);
         if constexpr (std::is_base_of_v<tt::tt_fabric::HybridMeshPacketHeader, PACKET_HEADER_TYPE>) {
             // 2D: a multicast would need fabric_set_mcast_route (a mcast START node plus per-direction hop
             // counts), and on a torus it is not obvious the wrap is even expressible. The barrier is one
@@ -128,12 +120,12 @@ void kernel_main() {
             // reuse the per-destination unicast routes the data path already programs correctly. Same
             // set_state -> set route -> with_state idiom as the payload loop below.
             for (uint32_t dst = 0; dst < num_dests; ++dst) {
-                auto* sender = &fabric_connection.get(get_arg_val<uint32_t>(dest_conn + dst)).sender;
+                auto* sender = &fabric_connection.get(dest_conn[dst]).sender;
                 fabric_api::fabric_unicast_noc_unicast_atomic_inc_set_state<
                     UnicastAtomicIncUpdateMask::DstAddr | UnicastAtomicIncUpdateMask::Val |
                     UnicastAtomicIncUpdateMask::Flush>(
                     init_pkt,
-                    static_cast<uint8_t>(get_arg_val<uint32_t>(dest_hops + dst)),
+                    static_cast<uint8_t>(dest_hops[dst]),
                     tt::tt_fabric::NocUnicastAtomicIncCommandHeader{init_noc_addr, 1u});
                 set_route_2d(init_pkt, dst);
                 fabric_api::fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::None>(
@@ -161,17 +153,14 @@ void kernel_main() {
                 noc.async_writes_flushed();
             }
         }
-        // Free function: init_sem arrives as a GlobalSemaphore address. See the reader's note.
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(init_sem), (invocation + 1) * num_dests);
+        init_sem.wait_min((invocation + 1) * num_dests);
     }
 
     for (uint32_t dst = 0; dst < num_dests; ++dst) {
-        const uint8_t hops = static_cast<uint8_t>(get_arg_val<uint32_t>(dest_hops + dst));
-        auto* sender = &fabric_connection.get(get_arg_val<uint32_t>(dest_conn + dst)).sender;
-        // Aliased path: our slot in the destination's reduce CB. The shard is height-sharded, so it sits
-        // at the same L1 address on the mirror core of every device -- our own staging address serves.
-        const uint32_t block_base =
-            arrivals_in_cb ? staging_addr + half_off_bytes + get_arg_val<uint32_t>(dest_block + dst) * chunk_bytes : 0u;
+        const uint8_t hops = static_cast<uint8_t>(dest_hops[dst]);
+        auto* sender = &fabric_connection.get(dest_conn[dst]).sender;
+        // Aliased path: our slot in the destination's reduce CB, as an offset into the staging shard.
+        const uint32_t block_offset = arrivals_in_cb ? half_off_bytes + dest_block[dst] * chunk_bytes : 0u;
 
         fabric_api::fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::None>(data_pkt, hops);
         fabric_api::fabric_unicast_noc_fused_unicast_with_atomic_inc_set_state<
@@ -189,8 +178,8 @@ void kernel_main() {
         uint32_t tiles_done = 0;
         for (uint32_t k = 0; k < chunk_count; ++k) {
             const uint32_t tiles_in_chunk = std::min(tile_granularity, tile_count - tiles_done);
-            cb_send.wait_front(tile_granularity);
-            const uint32_t rd = cb_send.get_read_ptr();
+            send_dfb.wait_front(tile_granularity);
+            const uint32_t rd = send_dfb.get_read_ptr();
 
             for (uint32_t t = 0; t < tiles_in_chunk; t += interm_tiles_per_packet) {
                 const uint32_t tiles_in_pkt = std::min(tiles_in_chunk - t, interm_tiles_per_packet);
@@ -199,10 +188,8 @@ void kernel_main() {
                 if constexpr (arrivals_in_cb) {
                     // Chunk-major within the half: the destination's CB read pointer advances one
                     // num_devices-block group per chunk, so consecutive chunks are a group apart.
-                    dst_noc = safe_get_noc_addr(
-                        peer_core_x, peer_core_y, block_base + k * num_devices * chunk_bytes + t * tile_bytes, 0);
+                    dst_noc = staging_shard_noc_addr + block_offset + k * num_devices * chunk_bytes + t * tile_bytes;
                 } else {
-                    auto staging_acc = TensorAccessor(staging_args, staging_addr);  // chunk-paged
                     dst_noc =
                         tt::tt_fabric::addrgen_detail::get_noc_address(staging_acc, dst_page_base + k, t * tile_bytes);
                 }
@@ -228,7 +215,7 @@ void kernel_main() {
                 noc.async_writes_flushed();
             }
 
-            cb_send.pop_front(tile_granularity);
+            send_dfb.pop_front(tile_granularity);
             tiles_done += tiles_in_chunk;
         }
     }
@@ -239,19 +226,19 @@ void kernel_main() {
         uint32_t tiles_done = 0;
         for (uint32_t k = 0; k < chunk_count; ++k) {
             const uint32_t tiles_in_chunk = std::min(tile_granularity, tile_count - tiles_done);
-            cb_out.wait_front(tile_granularity);
-            const uint32_t rd = cb_out.get_read_ptr();
+            out_dfb.wait_front(tile_granularity);
+            const uint32_t rd = out_dfb.get_read_ptr();
             for (uint32_t t = 0; t < tiles_in_chunk; ++t) {
                 noc.async_write(
                     CoreLocalMem<uint32_t>(rd + t * tile_bytes), output_acc, tile_bytes, {}, {.page_id = out_tile}, {});
                 ++out_tile;
             }
             noc.async_writes_flushed();
-            cb_out.pop_front(tile_granularity);
+            out_dfb.pop_front(tile_granularity);
             tiles_done += tiles_in_chunk;
         }
     }
-    noc_semaphore_set(gen_ptr, invocation + 1);
+    gen.set(invocation + 1);
 
     fabric_connection.close_start();
 

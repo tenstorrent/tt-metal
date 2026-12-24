@@ -24,8 +24,12 @@ import torch
 import ttnn
 from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
     a2amm,
+    check_forward,
     forward_inputs,
+    forward_reference,
     forward_to_mesh,
+    make_ready_semaphore,
+    ready_semaphore_for,
 )
 from tests.ttnn.unit_tests.operations.experimental.all_to_all_matmul.test_all_to_all_matmul_bh import (
     weight_to_mesh as forward_weight_to_mesh,
@@ -222,8 +226,8 @@ def test_converse_shapes(mesh_device, device_params, attn_shape, w_shape):
 @_blackhole
 @_mesh
 def test_converse_shapes_on_one_mesh(mesh_device, device_params):
-    """One mesh: 8 heads (one per worker core), then 256 (several per core: more block counters), then 8 again, each
-    with its own resources; every call stays correct."""
+    """One mesh: 8 heads (one per worker core), then 256 (several per core: more block counters), then 8 again, on the
+    mesh's one ready_semaphore; every call stays correct."""
     shapes = [
         ((1, 8, 32, 512), (1, 8, 512, 128)),
         ((1, 256, 32, 512), (1, 256, 512, 128)),
@@ -380,16 +384,13 @@ def test_converse_cache_configs(mesh_device, device_params):
     mesh_device.clear_program_cache()
     seq = [(None, 1), (compute_config(), 0), (None, 0), (compute_config(ttnn.MathFidelity.HiFi4), 1)]
     seq.append((compute_config(), 0))
-    # One resources object for every call: the semaphores do not depend on the compute config, so only it decides.
-    first = Case(mesh_device, 29, **SMALL)
-    resources = ttnn.experimental.all_to_all_matmul_resources(
-        first.attn_tt, first.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1
-    )
+    # One ready_semaphore for every call: only the compute config decides.
+    sem = ready_semaphore_for(mesh_device)
     for i, (cfg, want) in enumerate(seq):
         case = Case(mesh_device, 30 + i, **SMALL)
         before = mesh_device.num_program_cache_entries()
         kwargs = {} if cfg is None else {"compute_kernel_config": cfg}
-        out = converse(case.attn_tt, case.w_tt, resources=resources, **kwargs)
+        out = converse(case.attn_tt, case.w_tt, ready_semaphore=sem, **kwargs)
         assert mesh_device.num_program_cache_entries() - before == want, f"step {i}"
         check_output(out, case, tag=f"cfg step {i}")
     assert mesh_device.num_program_cache_entries() == 2
@@ -488,14 +489,14 @@ def test_converse_direction_and_mode_errors(mesh_device, device_params, expect_e
         a2amm(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=3, out_dim=1)
     with expect_error(ValueError, "q-stem"):
         converse(case.attn_tt, case.w_tt, qk_rope_head_dim=64)
-    x, w = forward_inputs(1, 4, 256, 64, 128, seed=0)
-    forward_resources = ttnn.experimental.all_to_all_matmul_resources(
-        forward_to_mesh(x, mesh_device),
-        forward_weight_to_mesh(w, mesh_device, ttnn.bfloat16),
-        cluster_axis=CLUSTER_AXIS,
-    )
-    with expect_error(ValueError, "resources were made for in_dim=1, out_dim=2"):
-        converse(case.attn_tt, case.w_tt, resources=forward_resources)
+    with expect_error(ValueError, "concat_heads needs the converse"):
+        a2amm(case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, concat_heads=True)
+    with expect_error(ValueError, "core_grid needs in_dim=1, out_dim=2"):
+        converse(case.attn_tt, case.w_tt, core_grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (7, 7))}))
+    grid = mesh_device.compute_with_storage_grid_size()
+    first_row = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, 0))})
+    with expect_error(ValueError, "ready_semaphore must be a GlobalSemaphore of the input's mesh"):
+        converse(case.attn_tt, case.w_tt, ready_semaphore=make_ready_semaphore(mesh_device, cores=first_row))
     # a warmed op still refuses, and the next valid call hits and is right
     out = converse(case.attn_tt, case.w_tt)
     check_output(out, case)
@@ -595,20 +596,56 @@ def test_converse_output_in_dram(mesh_device, device_params, attn_shape, w_shape
 
 @_blackhole
 @_mesh
-def test_converse_resources_from_larger_chunk(mesh_device, device_params):
-    """Resources made for a larger chunk (more tokens per chip) serve smaller converse calls: correct, and
-    bit-identical to the same call with its own resources."""
+@pytest.mark.parametrize("row_blocks", [1, 2], ids=["rb1", "rb2-T192"])
+@pytest.mark.parametrize("mem", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1", "dram"])
+@pytest.mark.parametrize(
+    "attn_shape, w_shape",
+    [((1, 96, 160, 512), (1, 96, 512, 128)), ((1, 64, 160, 512), (1, 64, 512, 256))],
+    ids=["kimi_k31", "glm_53"],
+)
+def test_converse_concat_heads(mesh_device, device_params, attn_shape, w_shape, mem, row_blocks):
+    """concat_heads=True: (1, 1, T*G, H/G*V), bit-identical to nlp_concat_heads of the per-head output, labelled
+    sharded along the width."""
+    if row_blocks == 2:  # T/32 must split into the row blocks
+        attn_shape = (*attn_shape[:2], 192, attn_shape[3])
+    case = Case(mesh_device, 100, attn_shape=attn_shape, w_shape=w_shape)
+    kw = dict(memory_config=mem, row_blocks=row_blocks)
+    per_head = converse(case.attn_tt, case.w_tt, **kw)
+    want = ttnn.experimental.nlp_concat_heads(per_head, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    out = converse(case.attn_tt, case.w_tt, concat_heads=True, **kw)
+    hpc, rows = attn_shape[1] // N, attn_shape[2] * N
+    assert list(out.shape) == [1, 1, rows, hpc * w_shape[-1]], list(out.shape)
+    assert out.dtype == ttnn.bfloat8_b and out.memory_config().buffer_type == mem.buffer_type
+    for chip, (a, b) in enumerate(zip(read_back(out), read_back(want))):
+        assert torch.equal(a, b), f"chip {chip}: differs from nlp_concat_heads of the per-head output"
+    placements = [repr(p) for p in out.tensor_topology().placements()]
+    labels = ["PlacementReplicate()"] * len(placements)
+    labels[CLUSTER_AXIS] = "PlacementShard(3)"
+    assert placements == labels, f"not labelled width-sharded along the ring: {placements}"
+    for t in (per_head, want, out):
+        ttnn.deallocate(t)
+
+
+@_blackhole
+@_mesh
+def test_one_semaphore_both_directions(mesh_device, device_params):
+    """One ready_semaphore serves converse calls of several chunks and forward calls, interleaved as a model's layers
+    run them (the ready fields are keyed by the sending chip, so neither direction can take the other's): every call
+    correct, and each converse bit-identical to the same call on a fresh semaphore."""
     kw = dict(cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1, compute_kernel_config=compute_config())
-    big = Case(mesh_device, 95, attn_shape=(1, 64, 320, 512), w_shape=(1, 64, 512, 256))
-    big_res = ttnn.experimental.all_to_all_matmul_resources(big.attn_tt, big.w_tt, **kw)
-    for t in (160, 64, 32):
+    sem = ready_semaphore_for(mesh_device)
+    x, w = forward_inputs(1, 4, 256, 64, 128, seed=0)
+    x_tt, w_tt = forward_to_mesh(x, mesh_device), forward_weight_to_mesh(w, mesh_device, ttnn.bfloat16)
+    for t in (320, 160, 64, 32):
+        out_f = a2amm(x_tt, w_tt, cluster_axis=CLUSTER_AXIS, ready_semaphore=sem)
+        check_forward(out_f, forward_reference(x, w, 4, 256), ttnn.bfloat16, f"forward before T={t}")
+        ttnn.deallocate(out_f)
         case = Case(mesh_device, 96, attn_shape=(1, 64, t, 512), w_shape=(1, 64, 512, 256))
-        own_res = ttnn.experimental.all_to_all_matmul_resources(case.attn_tt, case.w_tt, **kw)
-        want = read_back(ttnn.experimental.all_to_all_matmul(case.attn_tt, case.w_tt, resources=own_res, **kw))
-        out = ttnn.experimental.all_to_all_matmul(case.attn_tt, case.w_tt, resources=big_res, **kw)
-        got = check_output(out, case, tag=f"T={t} with larger resources")
+        want = read_back(a2amm(case.attn_tt, case.w_tt, ready_semaphore=make_ready_semaphore(mesh_device), **kw))
+        out = a2amm(case.attn_tt, case.w_tt, ready_semaphore=sem, **kw)
+        got = check_output(out, case, tag=f"T={t} on the shared semaphore")
         for chip, (a, b) in enumerate(zip(got, want)):
-            assert torch.equal(a, b), f"T={t} chip {chip}: differs from the call with its own resources"
+            assert torch.equal(a, b), f"T={t} chip {chip}: differs from the call on a fresh semaphore"
         ttnn.deallocate(out)
 
 
@@ -625,12 +662,9 @@ def test_converse_row_blocks(mesh_device, device_params, attn_shape, w_shape, ro
     pulled" counters return to zero) and from a replayed trace."""
     case = Case(mesh_device, 97, attn_shape=attn_shape, w_shape=w_shape)
     one = read_back(converse(case.attn_tt, case.w_tt))
-    resources = ttnn.experimental.all_to_all_matmul_resources(
-        case.attn_tt, case.w_tt, cluster_axis=CLUSTER_AXIS, in_dim=2, out_dim=1, row_blocks=row_blocks
-    )
 
     def run():
-        return converse(case.attn_tt, case.w_tt, resources=resources, row_blocks=row_blocks)
+        return converse(case.attn_tt, case.w_tt, row_blocks=row_blocks)
 
     def same_as_one(out, tag):
         got = check_output(out, case, tag=tag)

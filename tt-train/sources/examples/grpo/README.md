@@ -63,7 +63,11 @@ Notes:
   on a second rank (see [Remote rollout](#remote-rollout-two-ranks));
   for Qwen3 FSDP see [FSDP](../../../docs/GRPO_TRAINER.md#fsdp) in the trainer doc.
 - `model_source` in the training config selects the HuggingFace ID or local
-  path (default: `meta-llama/Llama-3.2-1B-Instruct`).
+  path (default: `meta-llama/Llama-3.2-1B-Instruct`). The single-device BoolQ
+  configs use `unsloth/Llama-3.2-1B-Instruct`, a public copy of the gated Meta
+  model, so they run without a Hugging Face token. Repos not published by the
+  model's author are pinned to a commit in `PINNED_REVISIONS`
+  (`ttml/trainers/grpo_trainer/grpo_ttml_model.py`).
 - **WandB logging**: set `report_to: wandb` (and optionally `run_name`) in
   `grpo_config`; project / entity / mode come from the `WANDB_PROJECT` /
   `WANDB_ENTITY` / `WANDB_MODE` env vars.
@@ -82,9 +86,9 @@ device / transformer config.
 python3 boolq/boolq_accuracy_example.py
 ```
 
-To evaluate a fine-tuned checkpoint, change `MODEL_ID` at the top of
-the script to a `GRPOTrainer` checkpoint directory (the one containing
-`checkpoint.pkl`).
+To evaluate a fine-tuned checkpoint, set `model_source` in
+`boolq_accuracy_example.yaml` to a `GRPOTrainer` checkpoint directory (the one
+containing `checkpoint.pkl`).
 
 A companion plotting helper
 ([`boolq/boolq_plot_example.py`](boolq/boolq_plot_example.py)) turns the

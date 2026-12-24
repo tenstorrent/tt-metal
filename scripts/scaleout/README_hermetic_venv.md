@@ -93,6 +93,7 @@ Environment variables in the launch shell are automatically forwarded when their
 - `ARCH_`
 - `WH_`
 - `TTNN_`
+- `RELIABILITY_MODE` (the fabric reliability-mode variable, the one runtime option without a `TT_` prefix)
 - `DEEPSEEK_`
 - `MESH_`
 
@@ -105,9 +106,17 @@ Some variables are intentionally blocked from automatic pass-through even if the
 - `TT_MESH_ID`
 - `TT_MESH_HOST_RANK`
 - `TT_MESH_GRAPH_DESC_PATH`
+- `TT_RUN_STOP_GRACE_S`
 - `TT_RUN_ORIGINAL_CWD`
+- `TT_RUN_RANK`
+- `TT_RUN_SUBCONTEXT_ID`
+- `TT_RUN_SUBCONTEXT_SIZES`
 - `TT_METAL_MOCK_CLUSTER_DESC_PATH`
+- `TT_METAL_FACTORY_SYSTEM_DESCRIPTOR_PATH`
+- `TT_METAL_CLUSTER_ID`
 - `TT_VISIBLE_DEVICES`
+
+The authoritative lists are `ENV_PASSTHROUGH_PREFIXES` and `ENV_BLOCKLIST` in `ttnn/ttnn/distributed/ttrun.py`.
 
 ### What `tt-run` always sets/passes for hermetic venv workflows
 

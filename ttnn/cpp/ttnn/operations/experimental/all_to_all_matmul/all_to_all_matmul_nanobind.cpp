@@ -14,6 +14,8 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+
 #include "ttnn/operations/experimental/all_to_all_matmul/all_to_all_matmul.hpp"
 #include "ttnn/operations/experimental/all_to_all_matmul/device/all_to_all_matmul_device_operation_types.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
@@ -39,7 +41,7 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
-    const ttnn::experimental::AllToAllMatmulResources& resources,
+    const tt::tt_metal::GlobalSemaphore& ready_semaphore,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
@@ -48,9 +50,14 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
     const std::optional<MemoryConfig>& rope_memory_config,
     int32_t in_dim,
     int32_t out_dim,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    bool concat_heads,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid) {
     if (qk_rope_head_dim.has_value() && (in_dim != 1 || out_dim != 2)) {
         throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
+    }
+    if (qk_rope_head_dim.has_value() && concat_heads) {
+        throw std::invalid_argument("all_to_all_matmul: concat_heads needs the converse (in_dim=2, out_dim=1)");
     }
     if (qk_rope_head_dim.has_value()) {
         return ttnn::experimental::all_to_all_matmul_qstem(
@@ -58,13 +65,14 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
             weight,
             cluster_axis,
             *qk_rope_head_dim,
-            resources,
+            ready_semaphore,
             topology,
             num_links,
             memory_config,
             compute_kernel_config,
             rope_memory_config,
-            row_blocks);
+            row_blocks,
+            core_grid);
     }
     if (rope_memory_config.has_value()) {
         throw std::invalid_argument("all_to_all_matmul: rope_memory_config needs qk_rope_head_dim");
@@ -73,14 +81,16 @@ std::variant<Tensor, std::tuple<Tensor, Tensor>> all_to_all_matmul_any(
         input_tensor,
         weight,
         cluster_axis,
-        resources,
+        ready_semaphore,
         topology,
         num_links,
         memory_config,
         compute_kernel_config,
         in_dim,
         out_dim,
-        row_blocks);
+        row_blocks,
+        concat_heads,
+        core_grid);
 }
 
 }  // namespace
@@ -93,17 +103,6 @@ void bind_all_to_all_matmul(nb::module_& mod) {
     using all_to_all_matmul::all_to_all_matmul_any;
     using all_to_all_matmul::translate_support_refusal;
     nb::register_exception_translator(&translate_support_refusal);
-
-    using Resources = ttnn::experimental::AllToAllMatmulResources;
-    nb::class_<Resources>(mod, "AllToAllMatmulResources", R"doc(
-        What calls of ``ttnn.experimental.all_to_all_matmul`` with one set of arguments keep between calls: the global
-        semaphores whose counts carry from one call to the next. Everything else a
-        call uses in L1 is a circular buffer of its program, held only while it runs. Made by
-        ``ttnn.experimental.all_to_all_matmul_resources``; dropping the last reference frees it.
-        )doc")
-        .def_ro("semaphores", &Resources::semaphores, "The global semaphores, in the order the op reads them.")
-        .def_ro("in_dim", &Resources::in_dim)
-        .def_ro("out_dim", &Resources::out_dim);
 
     ttnn::bind_function<"all_to_all_matmul", "ttnn.experimental.">(
         mod,
@@ -120,14 +119,23 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         Port cores send every remote quarter over the fabric straight into the L1 of the compute core that
         multiplies it; compute cores read their weights from DRAM while the rows are in flight.
 
+        The op's only state across calls is ``ready_semaphore``, the ready handshake of the cores that send over the
+        fabric (a neighbour's ready can land before this chip's program has started); everything else it uses in L1
+        (the landing ring, the arrival and done counters) is its own program's, set up at the start of every call.
+
         Args:
             input_tensor (ttnn.Tensor): (B, Hl, S, K) per device, bfloat16, TILE, DRAM interleaved.
             weight (ttnn.Tensor): (1, H, K, N) replicated, bfloat16 or bfloat8_b, TILE, interleaved.
 
         Keyword Args:
             cluster_axis (int): mesh axis of the exchange groups (0 or 1).
-            resources (ttnn.experimental.AllToAllMatmulResources): from ``ttnn.experimental.all_to_all_matmul_resources``
-                with this call's arguments, or with a larger chunk's (more tokens per device) (required).
+            ready_semaphore (ttnn.GlobalSemaphore): ``ttnn.create_global_semaphore(mesh_device, cores, 0)``, in L1
+                (default) or L1_SMALL, on cores covering the op's port cores (forward) and fabric_tx cores (converse),
+                e.g. every worker core of the sub-device the calls run on; dedicated to this op (required). Every call
+                returns it to zero. Its word holds one field per ring position, keyed by the chip that sends the ready,
+                so one semaphore serves every call on one ``cluster_axis`` of the mesh, both directions and any shape;
+                calls on the other axis need their own (or a device sync between them). Calls sharing it must not run
+                concurrently. Make it before ``begin_trace_capture`` (creating it writes to the device).
             topology (ttnn.Topology): of the devices along ``cluster_axis``: ``Ring`` when the fabric wraps that
                 axis, ``Linear`` when it does not. Defaults to ``ttnn.Topology.Ring``.
             num_links (int): links per ring direction. Defaults to 2.
@@ -160,14 +168,20 @@ void bind_all_to_all_matmul(nb::module_& mod) {
                 input, 2 with an L1 one); not on a line. The converse (in_dim=2, out_dim=1) also takes it: each core
                 then holds two row blocks of its output in L1 instead of all T tokens, so larger chunks fit (no faster:
                 the converse already streams one token tile row at a time); T/32 a multiple of row_blocks.
+            concat_heads (bool): converse only: return this chip's heads concatenated along the width,
+                (1, 1, T*G, H/G*V), as ``nlp_concat_heads`` of the per-head output would. Defaults to False.
+            core_grid (ttnn.CoreRangeSet, optional): in_dim=1, out_dim=2 only: the cores the call may use, e.g. one
+                sub-device's. Defaults to every worker core.
 
         Returns:
             ttnn.Tensor: (B, H, S/G, N) per device, the input's dtype, TILE. In q-stem mode a tuple
-            (prefix (1, H, S/G, N), rope_seq (1, H, S/G, R)).
+            (prefix (1, H, S/G, N), rope_seq (1, H, S/G, R)). The converse: (1, H/G, T*G, V), or (1, 1, T*G, H/G*V)
+            with ``concat_heads``, bfloat8_b.
 
         Raises:
             ValueError: inputs that do not fit together (ranks, heads, K, S % G, links, placement, a direction other
-                than (1, 2) or (2, 1)), or resources made for other arguments.
+                than (1, 2) or (2, 1)), or a ready_semaphore of another mesh, outside L1 / L1_SMALL or not covering the
+                cores the call uses.
             NotImplementedError: an input outside what the op supports (dtype, layout, placement, ring size,
                 cluster_axis, num_links, a converse call too large for L1).
             RuntimeError: the fabric payload is smaller than one tile, or the plan does not fit.
@@ -177,7 +191,7 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("weight"),
         nb::kw_only(),
         nb::arg("cluster_axis"),
-        nb::arg("resources"),
+        nb::arg("ready_semaphore"),
         nb::arg("topology") = tt::tt_fabric::Topology::Ring,
         nb::arg("num_links") = 2,
         nb::arg("memory_config") = nb::none(),
@@ -186,38 +200,9 @@ void bind_all_to_all_matmul(nb::module_& mod) {
         nb::arg("rope_memory_config") = nb::none(),
         nb::arg("in_dim") = 1,
         nb::arg("out_dim") = 2,
-        nb::arg("row_blocks") = 1);
-
-    ttnn::bind_function<"all_to_all_matmul_resources", "ttnn.experimental.">(
-        mod,
-        R"doc(
-        Allocates the global semaphores that ``ttnn.experimental.all_to_all_matmul`` with these arguments keeps between
-        calls and returns them as an
-        ``AllToAllMatmulResources``, to pass as ``resources`` to every such call, traced or not. Make it once per set of
-        arguments, before ``begin_trace_capture`` (making it writes to the device and synchronizes the mesh, which a
-        trace capture refuses). Calls sharing one object must not run concurrently. Resources made for a call site's
-        largest chunk (tokens per device) also serve its smaller chunks; a call refuses resources too small for it.
-
-        Takes the call's arguments: ``qk_rope_head_dim`` for a q-stem call, ``in_dim=2, out_dim=1`` for the converse.
-        Make them with the ``row_blocks`` of the calls they serve: a plan with more row blocks can need more counters,
-        and a call refuses resources that hold too few.
-        ``semaphore_buffer_type``: ``ttnn.BufferType.L1`` (default) or ``ttnn.BufferType.L1_SMALL``, for a caller that
-        sized its L1_SMALL region (``l1_small_size`` at device open) to hold them; the op only takes their addresses.
-        )doc",
-        &ttnn::experimental::all_to_all_matmul_resources,
-        nb::arg("input_tensor"),
-        nb::arg("weight"),
-        nb::kw_only(),
-        nb::arg("cluster_axis"),
-        nb::arg("topology") = tt::tt_fabric::Topology::Ring,
-        nb::arg("num_links") = 2,
-        nb::arg("memory_config") = nb::none(),
-        nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("qk_rope_head_dim") = nb::none(),
-        nb::arg("in_dim") = 1,
-        nb::arg("out_dim") = 2,
         nb::arg("row_blocks") = 1,
-        nb::arg("semaphore_buffer_type") = tt::tt_metal::BufferType::L1);
+        nb::arg("concat_heads") = false,
+        nb::arg("core_grid") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental

@@ -10,7 +10,7 @@
 
 #include <hostdevcommon/fabric_common.h>
 #include <tt-metalium/vocabulary/device_types.hpp>
-#include <tt-metalium/experimental/fabric/routing_table_generator.hpp>
+#include "tt_metal/fabric/routing_table_generator.hpp"
 
 namespace tt {
 class Cluster;

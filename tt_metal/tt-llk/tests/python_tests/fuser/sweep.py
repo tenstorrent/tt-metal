@@ -9,7 +9,9 @@ from itertools import product
 from typing import Callable, Iterable, Iterator, Mapping
 
 from helpers.chip_architecture import get_chip_architecture
+from helpers.llk_params import ReduceDimension
 from helpers.logger import logger
+from helpers.tile_shape import reduce_dense_output_tile_dims
 
 from .arch_common import _get_parser
 from .config_parser import FUSER_CONFIG_DIR, FuserConfigSchema
@@ -189,6 +191,14 @@ def _compatible_tile_shapes(definition: dict, shapes: dict) -> bool:
                 if src_a[1] != src_b[0]:
                     return False
                 outputs.append((src_a[0], src_b[1]))
+            elif node.get("operation") == "Reduce" and node.get("dense_tiles"):
+                if src_a != src_b:
+                    return False
+                outputs.append(
+                    reduce_dense_output_tile_dims(
+                        src_a, ReduceDimension(node["reduce_dim"])
+                    )
+                )
             else:
                 if src_a != src_b:
                     return False

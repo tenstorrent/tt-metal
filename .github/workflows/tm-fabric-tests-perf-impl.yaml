@@ -128,7 +128,7 @@ jobs:
         working-directory: /work
     steps:
       - name: 🧬 Checkout Repository
-        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
         timeout-minutes: 20
         with:
           submodules: recursive
@@ -158,6 +158,14 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           prefix: "test_reports_"
+      # Summary CSVs on every ref, for regenerating goldens.
+      - name: Upload fabric perf summary csvs
+        uses: ./docker-job/.github/actions/upload-artifact-with-job-uuid
+        timeout-minutes: 10
+        if: ${{ !cancelled() && matrix.test-group.upload_benchmarks == true }}
+        with:
+          prefix: fabric-perf-csv-${{ matrix.test-group.sku }}-
+          path: /work/generated/fabric
       # Coverage: entries that emit fabric BW / latency CSVs opt in via
       # `upload_benchmarks: true` (see fabric_perf_tests.yaml). On main,
       # check for the generated files and SFTP them to the perf dashboard.

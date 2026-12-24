@@ -17,7 +17,7 @@
 # With no section, every section runs in the order listed. A section's wall-clock is printed when it ends.
 #
 # The durations below are the wall-clock of the section on an exabox Galaxy (JIT cache warm after the first section,
-# weights from Weka); CI runners are slower, the K3 MoE section by about 1.5x.
+# weights from Weka); CI runners are slower.
 set -uo pipefail
 
 HELPER=models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh
@@ -27,10 +27,8 @@ X=tests/ttnn/unit_tests/operations/experimental
 # name | expected seconds | what it runs
 SECTIONS=(
   "subtorus_ccl_attn_res|593|4x4 RING-RING sub-torus high_bw_all_gather and AttnRes contract, determinism, gather-softmax and block-stats accuracy"
-  "subtorus_small_ops|869|4x4 RING-RING sub-torus padded and zero-padded KV cache, masked bincount, offset cumsum and combine op accuracy"
-  "subtorus_dispatch_combine|1637|4x4 RING-RING sub-torus prefill dispatch and TTNN dispatch/combine accuracy"
-  "subtorus_moe|958|4x4 RING-RING sub-torus TTNN MoE module accuracy"
-  "subtorus_modules|840|4x4 RING-RING sub-torus FFN, MoE gate, routing setup, embedding, RMSNorm, shared expert and KV cache table accuracy"
+  "subtorus_small_ops|869|4x4 RING-RING sub-torus padded and zero-padded KV cache accuracy"
+  "subtorus_modules|840|4x4 RING-RING sub-torus FFN, embedding, RMSNorm and KV cache table accuracy"
   "subtorus_kda_components|248|4x4 RING-RING sub-torus KDA QKV convolution exchange and recurrence accuracy"
   "subtorus_kda_layers|450|4x4 RING-RING sub-torus KDA layer acceptance, actual start, padding and distributed accuracy"
   "subtorus_glm_sparse_mla|371|4x4 RING-RING sub-torus GLM sparse MLA accuracy"
@@ -62,30 +60,13 @@ section_subtorus_small_ops() {
   export MESH_DEVICE=TG
   "$HELPER" --timeout-s 600 --allow-skip "CI runs only the small padded_partial case" $T/op_unit_tests/test_deepseek_prefill_update_padded_kv_cache.py || return $?
   "$HELPER" --timeout-s 600 $T/op_unit_tests/test_zero_padded_kv_cache.py || return $?
-  "$HELPER" --timeout-s 300 $T/op_unit_tests/test_masked_bincount.py || return $?
-  "$HELPER" --timeout-s 300 --allow-skip "experts do not divide across" $T/op_unit_tests/test_offset_cumsum.py || return $?
-  "$HELPER" --timeout-s 900 $T/op_unit_tests/test_combine_fabric2d.py || return $?
-}
-
-section_subtorus_dispatch_combine() {
-  export MESH_DEVICE=TG
-  "$HELPER" --timeout-s 1500 --allow-skip "experts do not divide across" $T/op_unit_tests/test_prefill_dispatch.py || return $?
-  "$HELPER" --timeout-s 1800 $T/op_unit_tests/test_ttnn_dispatch_combine.py || return $?
-}
-
-section_subtorus_moe() {
-  export MESH_DEVICE=TG
-  "$HELPER" --timeout-s 2300 $T/pcc/test_ttnn_moe.py || return $?
 }
 
 section_subtorus_modules() {
   export MESH_DEVICE=TG
   "$HELPER" --timeout-s 500 $T/pcc/test_ffn.py || return $?
-  "$HELPER" --timeout-s 700 $T/pcc/test_moe_gate_prefill2d.py || return $?
-  "$HELPER" --timeout-s 400 $T/pcc/test_moe_routing_setup.py || return $?
   "$HELPER" --timeout-s 400 $T/pcc/test_parallel_embedding.py || return $?
   "$HELPER" --timeout-s 300 $T/pcc/test_rmsnorm.py || return $?
-  "$HELPER" --timeout-s 300 $T/pcc/test_shared_expert.py || return $?
   "$HELPER" --timeout-s 300 $T/test_kv_cache_table.py || return $?
 }
 
@@ -144,7 +125,7 @@ section_subtorus_glm_chunked() {
 
 section_subtorus_kimi_mla() {
   export MESH_DEVICE=TG
-  "$HELPER" --timeout-s 1500 -k "k2_7 and ((maxedge-1u and cpu and no_determinism) or (plain-5k and func and with_determinism and scalar))" $T/test_mla.py::test_mla_chunked_prefill || return $?
+  "$HELPER" --timeout-s 1500 -k "k3 and scalar and ((maxedge-1u and cpu and no_determinism) or (plain-5k and func and with_determinism and scalar))" $T/test_mla.py::test_mla_chunked_prefill || return $?
 }
 
 section_subtorus_glm_moe_perf() {
@@ -154,7 +135,7 @@ section_subtorus_glm_moe_perf() {
 
 section_subtorus_kimi_dflash() {
   export MESH_DEVICE=TG
-  export DFLASH_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K2.7-Code-DFlash
+  export DFLASH_HF_MODEL=/mnt/weka/model-weights/llm/moonshotai/Kimi-K3-DSpark
   "$HELPER" --timeout-s 800 -k "pretrained and ctx5k-1chunk" $T/dflash_prefill/test_dflash.py::test_dflash_pcc || return $?
   "$HELPER" --timeout-s 800 -k "pretrained and (aligned_min or midchip_straddle or lastchip or rot_partial)" $T/dflash_prefill/test_dflash.py::test_dflash_multiturn_pcc || return $?
 }

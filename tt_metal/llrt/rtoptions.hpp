@@ -317,6 +317,9 @@ class RunTimeOptions {
 
     bool enable_host_transfer_stats = false;
 
+    // Generate the fabric manifest
+    bool generate_fabric_manifest = false;
+
     // HW can clear Blackhole's L1 data cache psuedo-randomly once every 128 transactions
     // This option will enable this feature to help flush out whether there is a missing cache invalidation
     bool enable_hw_cache_invalidation = false;
@@ -404,6 +407,9 @@ class RunTimeOptions {
     // Enable channel trimming resource usage capture
     bool enable_channel_trimming_capture = false;
 
+    // Fabric routers log each channel's progress to L1
+    bool enable_fabric_channel_progress_log = false;
+
     // Path to channel trimming profile YAML for import-driven router construction
     std::string fabric_trimming_profile_path;
 
@@ -412,6 +418,9 @@ class RunTimeOptions {
 
     // Enable fabric VC2 (neighbour exchange, single-hop)
     bool enable_fabric_vc2 = false;
+
+    // EXPERIMENTAL (Blackhole): bypass the Ethernet RX FEC decoder on fabric links while the fabric runs
+    bool fabric_eth_fec_decoder_bypass = false;
 
     // Add a host_rdma sender channel to every fabric router's VC0 (host-initiated RDMA)
     bool enable_fabric_host_rdma = false;
@@ -432,6 +441,11 @@ class RunTimeOptions {
     // Mock cluster initialization using a provided cluster descriptor
     std::string mock_cluster_desc_path;
 
+    // SoC descriptor of the emulated chip; empty means the architecture's default descriptor
+    std::string emule_soc_desc_path;
+    // TT_METAL_EMULE_MODE is set; the target is Emule unless TT_METAL_SIMULATOR is set too
+    bool emule_mode_requested = false;
+
     // Cluster id handed to UMD topology discovery; unset means UMD uses the OS hostname
     std::optional<std::string> cluster_id;
 
@@ -446,6 +460,9 @@ class RunTimeOptions {
 
     // Disable dispatch telemetry
     bool dispatch_telemetry_disabled = false;
+
+    // TT_METAL_WORKLOAD_FAN_OUT: write all devices in one parallel_for on the dispatch pool
+    bool workload_fan_out = false;
 
     // Using MGD 2.0 syntax for mesh graph descriptor
     bool use_mesh_graph_descriptor_2_0 = false;
@@ -477,9 +494,9 @@ class RunTimeOptions {
     // To be used for NUMA node based thread binding
     bool numa_based_affinity = false;
 
-    // Fabric router sync timeout configuration (in milliseconds)
+    // Fabric pre-router-sync barrier timeout configuration (in milliseconds)
     // If not set, fabric code will use its own default
-    std::optional<uint32_t> fabric_router_sync_timeout_ms = std::nullopt;
+    std::optional<uint32_t> fabric_pre_router_sync_barrier_timeout_ms = std::nullopt;
 
     // User override for fabric kernel compiler optimization level
     // If not set, automatic selection is used (O3 when VC1 inactive, Os when VC1 active)
@@ -615,6 +632,8 @@ public:
 
     bool get_socket_coowners_mirror() const { return socket_coowners_mirror; }
 
+    // TT_METAL_EXECUTOR_THREADS: the host executor pool size (unset: the CPUs in the affinity mask), process-wide.
+    static size_t get_executor_threads();
     static bool get_trace_allocation_tracking_enabled();
     static bool get_trace_allocation_diagnostics_enabled();
     static bool get_trace_allocation_skip_program_cache_enabled();
@@ -925,6 +944,9 @@ public:
     bool get_host_transfer_stats_enabled() const { return enable_host_transfer_stats; }
     void set_host_transfer_stats_enabled(bool enable) { enable_host_transfer_stats = enable; }
 
+    bool get_generate_fabric_manifest() const { return generate_fabric_manifest; }
+    void set_generate_fabric_manifest(bool enable) { generate_fabric_manifest = enable; }
+
     bool get_hw_cache_invalidation_enabled() const { return this->enable_hw_cache_invalidation; }
 
     bool get_relaxed_memory_ordering_disabled() const { return this->disable_relaxed_memory_ordering; }
@@ -1060,6 +1082,11 @@ public:
     bool get_enable_channel_trimming_capture() const { return enable_channel_trimming_capture; }
     void set_enable_channel_trimming_capture(bool enable) { enable_channel_trimming_capture = enable; }
 
+    // If true, fabric routers store each channel's progress (slot pointers and counts) into a block in their leftover
+    // L1, for the fabric debug visualizer to read
+    bool get_enable_fabric_channel_progress_log() const { return enable_fabric_channel_progress_log; }
+    void set_enable_fabric_channel_progress_log(bool enable) { enable_fabric_channel_progress_log = enable; }
+
     // Channel trimming profile import path
     bool has_fabric_trimming_profile() const { return !fabric_trimming_profile_path.empty(); }
     const std::string& get_fabric_trimming_profile_path() const { return fabric_trimming_profile_path; }
@@ -1072,6 +1099,8 @@ public:
 
     // Fabric VC2 enable
     bool get_enable_fabric_vc2() const { return enable_fabric_vc2; }
+    bool get_fabric_eth_fec_decoder_bypass() const { return fabric_eth_fec_decoder_bypass; }
+    void set_fabric_eth_fec_decoder_bypass(bool enable) { fabric_eth_fec_decoder_bypass = enable; }
     void set_enable_fabric_vc2(bool enable) { enable_fabric_vc2 = enable; }
 
     // Fabric host_rdma sender channel enable
@@ -1102,8 +1131,12 @@ public:
     const std::optional<std::string>& get_cluster_id() const { return cluster_id; }
 
     // Mock cluster accessors
-    bool get_mock_enabled() const { return !mock_cluster_desc_path.empty(); }
+    // A mock cluster has no device behind it. An emulated device takes its cluster shape from the same
+    // descriptor but runs kernels, so it is not mock.
+    bool get_mock_enabled() const { return has_mock_cluster_desc() && runtime_target_device_ != TargetDevice::Emule; }
+    bool has_mock_cluster_desc() const { return !mock_cluster_desc_path.empty(); }
     const std::string& get_mock_cluster_desc_path() const { return mock_cluster_desc_path; }
+    const std::string& get_emule_soc_desc_path() const { return emule_soc_desc_path; }
     // Set mock cluster descriptor from a filename.
     // Searches the tt-cluster-descriptors submodule first (these take precedence when
     // the same filename exists in both locations), then falls back to the UMD
@@ -1167,6 +1200,7 @@ public:
     uint32_t get_dispatch_progress_update_ms() const { return dispatch_progress_update_ms; }
 
     bool get_dispatch_telemetry_disabled() const { return dispatch_telemetry_disabled; }
+    bool get_workload_fan_out() const { return workload_fan_out; }
 
     // Mesh graph descriptor version accessor
     bool get_use_mesh_graph_descriptor_2_0() const { return use_mesh_graph_descriptor_2_0; }
@@ -1189,7 +1223,9 @@ public:
 
     uint32_t get_quasar_noc_api_version() const { return quasar_noc_api_version; }
 
-    std::optional<uint32_t> get_fabric_router_sync_timeout_ms() const { return fabric_router_sync_timeout_ms; }
+    std::optional<uint32_t> get_fabric_pre_router_sync_barrier_timeout_ms() const {
+        return fabric_pre_router_sync_barrier_timeout_ms;
+    }
 
     std::optional<tt_metal::KernelBuildOptLevel> get_fabric_kernel_opt_level() const { return fabric_kernel_opt_level; }
     void set_fabric_kernel_opt_level(std::optional<tt_metal::KernelBuildOptLevel> opt_level) {

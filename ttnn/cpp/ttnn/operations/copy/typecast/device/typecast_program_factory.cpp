@@ -38,10 +38,11 @@ constexpr const char* kComputeSource =
 // an UnpackToDest entry for the input DFB. Metal 2.0 additionally *requires* an explicit entry for a
 // consumed Float32 DFB when enable_32_bit_dest is set, where legacy silently defaulted — so supply
 // the legacy default (UnpackToSrc, which lowers to UnpackToDestMode::Default) in that case.
+// On Quasar an Int32 input must also unpack to Dest: SrcA cannot carry a 32-bit integer.
 ComputeHardwareConfig::ComputeUnpackModes make_unpack_modes(
-    const TypecastParams& args, const DFBSpecName& in_dfb, tt::DataFormat input_data_format) {
+    tt::ARCH arch, const TypecastParams& args, const DFBSpecName& in_dfb, tt::DataFormat input_data_format) {
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
-    if (args.preserve_fp32_precision) {
+    if (args.preserve_fp32_precision || (arch == tt::ARCH::QUASAR && input_data_format == tt::DataFormat::Int32)) {
         unpack_modes.emplace(in_dfb, tt::tt_metal::UnpackMode::UnpackToDest);
     } else if (args.fp32_dest_acc_en && input_data_format == tt::DataFormat::Float32) {
         unpack_modes.emplace(in_dfb, tt::tt_metal::UnpackMode::UnpackToSrc);
@@ -96,11 +97,14 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     const auto* device = input.device();
 
-    // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout). An interleaved TILE input can carry
-    // padding tiles after its logical ones, which do not fit in the output and are not copied.
-    const uint32_t num_pages = is_row_major || input.is_sharded()
-                                   ? input.mesh_buffer().num_pages()
-                                   : std::min(input.mesh_buffer().num_pages(), output.mesh_buffer().num_pages());
+    // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout). A TILE output can drop the input's
+    // trailing whole padding tiles (compute_output_specs), so only its pages are copied: the rest are padding. The
+    // output's tiles come from its shape, not its buffer, which for a view is the whole backing allocation.
+    const uint32_t num_pages =
+        is_row_major ? input.mesh_buffer().num_pages()
+                     : std::min(
+                           input.mesh_buffer().num_pages(),
+                           static_cast<uint32_t>(output.physical_volume() / tt::constants::TILE_HW));
 
     // Each DFB entry holds one tile, because the compute kernel unpacks and packs whole tiles.
     // A ROW_MAJOR page can be shorter or longer than a tile, so it takes as many entries as it needs.
@@ -202,8 +206,8 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
                  {"out_data_format",
                   typecast_kernel_data_format(
                       datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
-            .hw_config =
-                make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format_input)),
+            .hw_config = make_compute_config(
+                device->arch(), args, make_unpack_modes(device->arch(), args, IN_DFB, cb_data_format_input)),
         };
     };
 
@@ -283,7 +287,7 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
 
     const auto* device = input.device();
 
-    // Padding tiles after the logical ones do not fit in the output and are not copied.
+    // Bounded by the output, which can drop the input's trailing whole padding tiles.
     uint32_t ntiles = std::min(input.physical_volume(), output.physical_volume()) / tt::constants::TILE_HW;
     uint32_t ncores = sub_core_grids->num_cores();
 
@@ -368,7 +372,8 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
              {"out_data_format",
               typecast_kernel_data_format(
                   datatype_to_dataformat_converter(output.dtype()), input.device()->arch() == tt::ARCH::QUASAR)}},
-        .hw_config = make_compute_config(device->arch(), args, make_unpack_modes(args, IN_DFB, cb_data_format)),
+        .hw_config =
+            make_compute_config(device->arch(), args, make_unpack_modes(device->arch(), args, IN_DFB, cb_data_format)),
     };
 
     KernelRunArgs reader_run_args{.kernel = READER};

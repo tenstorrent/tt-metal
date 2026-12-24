@@ -386,8 +386,13 @@ class ModelArgs:
     WEIGHT_CACHE_FORMAT_VERSION = 1
     # Layout version of the fused decode (DRAM-streaming) weights; a marker from an older fused build is rejected.
     FUSED_DECODE_WEIGHTS_VERSION = 4  # 4: QKV stream in K/V-first slot order (wqkv_kvfirst)
-    # Layout version of the batched dense decode MoE weights (experts dense_decode_*).
-    DENSE_MOE_DECODE_WEIGHTS_VERSION = 1
+    # Layout version of the batched dense decode MoE weights (experts dense_decode_*). 2: each expert padded to whole
+    # tiles (dense_decode_p736_*, experts/dense_layout.py); the routed prefill reads them (no routed copy). 3: with
+    # GPT_OSS_DECODE_SPLIT_ROUND_DIR the GPTQ experts in transposed tiles (experts/weights.py dense_gptq_dir); the
+    # marker records that directory (_dense_moe_decode_version). 4: the experts' tiles interleaved
+    # (dense_decode_i736_*, dense_layout.py expert_tile) so the routed prefill reads every expert from all the banks.
+    DENSE_MOE_DECODE_WEIGHTS_VERSION = 4
+
     # Settings that choose which weight values or layouts the cache holds: the marker records them, so a run with other
     # values (another pinned revision of the rounded weights, say) loads the HF weights once and writes its own files
     # instead of trusting a marker for files it does not have. Each group only for the builds that read it: the dense
@@ -409,6 +414,11 @@ class ModelArgs:
     def _settings(names):
         """The variables of names that are set (recorded in the weight-cache marker)."""
         return {k: setting(k).strip() for k in names if setting(k).strip()}
+
+    def _dense_moe_decode_version(self):
+        """The marker's batched dense MoE weights entry: the layout version and the GPTQ source they were built from
+        (the raw GPT_OSS_DECODE_SPLIT_ROUND_DIR value, "" for the checkpoint values)."""
+        return f"{self.DENSE_MOE_DECODE_WEIGHTS_VERSION}:{setting('GPT_OSS_DECODE_SPLIT_ROUND_DIR').strip()}"
 
     @staticmethod
     def _built_with(meta, **fields):
@@ -465,12 +475,25 @@ class ModelArgs:
             fused_decode_weights=self.FUSED_DECODE_WEIGHTS_VERSION,
         ):
             return False
+        if not fused_decode and not meta.get("conventional_weights", True):
+            # Only fused (batch-1) builds wrote this cache: they read QKV, o_proj, the router and the LM head from
+            # their decode streams and do not write those weights' own files (wqkv, o_proj, router weight,
+            # lm_head_padded_pow2), which every other build loads. A marker without the entry predates that and
+            # every build then wrote them.
+            return False
+        if self._expert_prefill_weights_built(fused_decode, dense_moe) and not meta.get(
+            "expert_prefill_weights", self._legacy_expert_prefill_weights(meta)
+        ):
+            # The per-expert prefill weights (experts/weights.py load_expert_weights) are not written by a build whose
+            # prefill runs only on the routed GPTQ experts or the dense MoE (mlp.py routed_only_prefill), but this one
+            # loads them: e.g. the fused model with GPT_OSS_ROUTED_PREFILL=0 on a cache only routed GPTQ builds wrote.
+            return False
         decode_bf8 = self._routed_decode_bf8_layers(fused_decode)
         built = str(meta.get("routed_decode_bf8_layers", "")).split(";")
         if decode_bf8 and decode_bf8 not in built and "all" not in built:  # "all" wrote every layer's bf8 streams
             # bf8 decode expert streams (fused_decode/config.py) are extra cache files: cold-load once to write them
             return False
-        if dense_moe and meta.get("dense_moe_decode_weights") != self.DENSE_MOE_DECODE_WEIGHTS_VERSION:
+        if dense_moe and meta.get("dense_moe_decode_weights") != self._dense_moe_decode_version():
             return False
         if dense_moe and not self._dense_moe_weights_cached(cache_path):
             # A marker can vouch for weights the cache does not hold: it keeps the optional weight sets an earlier
@@ -479,26 +502,41 @@ class ModelArgs:
             # missing, and the batched model failed in ttnn.as_tensor(None, ...). Without the files, load the HF
             # weights so the build writes them.
             return False
-        routed_version = self._routed_prefill_weights_version()
-        if routed_version and not self._built_with(
-            meta,
-            routed_prefill_settings=self._settings(self.ROUTED_PREFILL_SETTING_VARS),
-            routed_prefill_weights=routed_version,
+        routed_version = self._routed_prefill_weights_version(fused_decode, dense_moe)
+        routed_settings = self._settings(self.ROUTED_PREFILL_SETTING_VARS)
+        if (
+            routed_version
+            and self._routed_prefill_reads_own_files(routed_version)
+            and not self._built_with(
+                meta, routed_prefill_settings=routed_settings, routed_prefill_weights=routed_version
+            )
+            and not self._legacy_routed_ep_built(meta, routed_version, routed_settings)
         ):
             # The routed prefill experts (experts/prefill_routed.py) cache their own weight layout; a cache built
-            # without them must cold-load once so they get written.
+            # without them must cold-load once so they get written. The version names the layout (_routed_prefill_mode):
+            # a build whose routed experts read the decode weights (TP modes) wrote no EP expert files.
             return False
         # Belt-and-suspenders: the cache dir must still actually hold tensor files.
         return any(cache_path.glob("*.tensorbin"))
 
-    DENSE_MOE_CACHED_WEIGHTS = ("dense_decode_gate", "dense_decode_up", "dense_decode_down")
+    def _dense_moe_weight_names(self):
+        """Cache names of the batched dense MoE weights gate / up / down this model builds, as
+        experts/weights.py load_dense_decode_expert_weights names them (fused_decode/config.py dense_moe_weight_tag):
+        the padded width per expert at the dense MoE's TP and the GPTQ source (GPT_OSS_DECODE_SPLIT_ROUND_DIR)."""
+        from models.demos.gpt_oss.tt.fused_decode.config import DENSE_MOE_TP, dense_moe_weight_tag
+
+        inter_local = self.hf_config.intermediate_size // DENSE_MOE_TP
+        inter_padded = -(-inter_local // 32) * 32  # experts/dense_layout.py padded_expert_width
+        tag = dense_moe_weight_tag(inter_padded, setting("GPT_OSS_DECODE_SPLIT_ROUND_DIR").strip())
+        return tuple(f"{tag}_{w}" for w in ("gate", "up", "down"))
 
     def _dense_moe_weights_cached(self, cache_path):
         """Whether every layer's batched dense MoE weights (experts/weights.py load_dense_decode_expert_weights) have a
         cache file: model.layers.<i>/mlp/experts/<name>_dtype_..._layout_TILE.tensorbin."""
+        names = self._dense_moe_weight_names()
         for i in range(self.n_layers):
             experts = cache_path / f"model.layers.{i}" / "mlp" / "experts"
-            for name in self.DENSE_MOE_CACHED_WEIGHTS:
+            for name in names:
                 if not any(experts.glob(f"{name}_dtype_*.tensorbin")):
                     return False
         return True
@@ -510,9 +548,66 @@ class ModelArgs:
 
         return routed_decode_bf8_layers() if fused_decode else ""
 
-    def _routed_prefill_weights_version(self):
-        """Routed prefill expert weight-cache version when this model builds them (env flag + mesh), else None."""
+    def _routed_prefill_weights_version(self, fused_decode=False, dense_moe=False):
+        """Routed prefill expert weight-cache version when this model builds them (env flag + mesh), else None: the
+        cached weights' version and settings, then the layout this build's routed experts use (_routed_prefill_mode)."""
+        base = self._routed_prefill_base_version()
+        return None if base is None else f"{base}:{self._routed_prefill_layout(fused_decode, dense_moe)}"
+
+    @staticmethod
+    def _routed_prefill_mode(fused_decode, dense_moe, gptq, tp_stream_layers, n_layers):
+        """The routed prefill experts' layout of a build (experts/prefill_routed.py RoutedPrefillExperts; mlp.py picks
+        it per layer), recorded in the marker as the end of the routed version:
+        "dense": the batched dense-decode model's experts read its dense MoE weights (dense TP mode, GPT_OSS_PREFILL_GPTQ:
+        routed_tp_dense_supported; no routed files; without GPTQ that model's prefill keeps EP weights, as below);
+        "tp": every layer reads the fused decode's expert streams (TP mode, GPT_OSS_PREFILL_GPTQ: routed_tp_stream_
+        supported); it caches only biases, which it rebuilds from the streams when missing (no HF weights needed);
+        "ep": every layer holds expert-parallel weights of its own (the experts_routed_ep files, written only when the
+        HF weights are loaded); "tp+ep=<layers>": TP mode except those layers (no rounded part in their streams),
+        which hold EP weights. A cache whose recorded builds only had another layout lacks this one's EP files."""
+        if dense_moe and gptq:
+            return "dense"
+        tp = set(tp_stream_layers) if fused_decode and gptq else set()
+        ep = [i for i in range(n_layers) if i not in tp]
+        if not ep:
+            return "tp"
+        if len(ep) == n_layers:
+            return "ep"
+        return "tp+ep=" + ",".join(str(i) for i in ep)
+
+    def _legacy_routed_ep_built(self, meta, routed_version, routed_settings):
+        """A marker from before the routed layout was recorded (version without it) covers an all-EP build of the
+        checkpoint values: only EP builds wrote routed files then (the TP modes need the GPTQ experts), so existing
+        caches, read-only CI ones included, are not reloaded. Its GPTQ versions are ambiguous (TP or EP): reloaded."""
+        base, _, layout = str(routed_version).rpartition(":")
+        return (
+            layout == "ep"
+            and ":gptq" not in base
+            and self._built_with(meta, routed_prefill_settings=routed_settings, routed_prefill_weights=base)
+        )
+
+    @staticmethod
+    def _routed_prefill_reads_own_files(routed_version):
+        """Whether routed experts of this version read cache files only a build with the HF weights writes (EP mode on
+        some layer): not the TP modes, which read the decode weights. A version without a layout (an older marker)
+        counts as reading them."""
+        return str(routed_version).rsplit(":", 1)[-1] not in ("tp", "dense")
+
+    def _routed_prefill_layout(self, fused_decode, dense_moe):
+        """_routed_prefill_mode of this model: the layers whose routed experts read the fused decode streams are those
+        whose streams both carry a rounded part (experts/prefill_routed.py decode_stream_kinds)."""
+        from models.demos.gpt_oss.tt.experts.prefill_routed import decode_stream_kinds, prefill_gptq_enabled
+
+        gptq = prefill_gptq_enabled()
+        tp_layers = []
+        if fused_decode and gptq:
+            tp_layers = [i for i in range(self.n_layers) if decode_stream_kinds(i) is not None]
+        return self._routed_prefill_mode(fused_decode, dense_moe, gptq, tp_layers, self.n_layers)
+
+    def _routed_prefill_base_version(self):
+        """The routed version without the layout (_routed_prefill_weights_version), else None."""
         from models.demos.gpt_oss.tt.experts.prefill_routed import (
+            ROUTED_GPTQ_CACHE_VERSION,
             ROUTED_PREFILL_NUM_EXPERTS,
             ROUTED_PREFILL_WEIGHTS_VERSION,
             prefill_gptq_enabled,
@@ -530,8 +625,24 @@ class ModelArgs:
             bf8 = routed_prefill_bf8_layers()
             # The bf8 layer set and the GPTQ switch change which routed caches must exist, so both are in the marker.
             version = f"{ROUTED_PREFILL_WEIGHTS_VERSION}:bf8={bf8}" if bf8 else ROUTED_PREFILL_WEIGHTS_VERSION
-            return f"{version}:gptq" if prefill_gptq_enabled() else version
+            return f"{version}:gptq{ROUTED_GPTQ_CACHE_VERSION}" if prefill_gptq_enabled() else version
         return None
+
+    def _expert_prefill_weights_built(self, fused_decode, dense_moe):
+        """Whether this build loads (and so writes) the per-expert prefill weights (Experts.weights,
+        experts/weights.py load_expert_weights). Not with the batched dense MoE, whose weights serve prefill, nor in the
+        fused decode model with the GPTQ routed prefill experts, which run every prefill (mlp.py
+        routed_only_prefill)."""
+        if dense_moe:
+            return False
+        routed = self._routed_prefill_weights_version(fused_decode, dense_moe)
+        return not (fused_decode and routed is not None and ":gptq" in routed)
+
+    @staticmethod
+    def _legacy_expert_prefill_weights(meta):
+        """For a marker without the "expert_prefill_weights" entry: whether its builds wrote the per-expert prefill
+        weights. Assumed unless it records GPTQ routed prefill experts, with which a fused build skips them."""
+        return ":gptq" not in str(meta.get("routed_prefill_weights", ""))
 
     def mark_weight_cache_complete(self, dtype, fused_decode=False, dense_moe=False):
         """Record that the ttnn weight cache for this (model, dtype, mesh shape) was fully
@@ -549,13 +660,19 @@ class ModelArgs:
             or previous.get("model_name") != self.model_name
         ):
             previous = {}
+        # The weight sets a build may skip (conventional, per-expert prefill) stay recorded from a previous build only
+        # if it covered the same layers with the same dense weight values (the conventional files are named by them).
+        same_files = previous.get("n_layers") == self.n_layers and previous.get("dense_settings", {}) == self._settings(
+            self.DENSE_SETTING_VARS
+        )
+
         # This build's settings, added to those of the earlier builds of the same files (complete_settings; see
         # _built_with). A build with another layer count wrote other files: its records are dropped.
         record = {"dense_settings": self._settings(self.DENSE_SETTING_VARS)}
         if fused_decode:
             record["fused_decode_settings"] = self._settings(self.FUSED_DECODE_SETTING_VARS)
             record["fused_decode_weights"] = self.FUSED_DECODE_WEIGHTS_VERSION
-        routed_version = self._routed_prefill_weights_version()
+        routed_version = self._routed_prefill_weights_version(fused_decode, dense_moe)
         if routed_version:
             record["routed_prefill_settings"] = self._settings(self.ROUTED_PREFILL_SETTING_VARS)
             record["routed_prefill_weights"] = routed_version
@@ -579,13 +696,27 @@ class ModelArgs:
                             else previous.get("fused_decode_weights", False)
                         ),
                         "dense_moe_decode_weights": (
-                            self.DENSE_MOE_DECODE_WEIGHTS_VERSION
+                            self._dense_moe_decode_version()
                             if dense_moe
                             else previous.get("dense_moe_decode_weights", False)
                         ),
-                        "routed_prefill_weights": (
-                            self._routed_prefill_weights_version() or previous.get("routed_prefill_weights", False)
+                        # whether a build wrote the conventional QKV / o_proj / router / LM-head weights (a fused
+                        # build does not, see weight_cache_is_complete); a previous marker without the entry predates
+                        # the fused builds that skip them
+                        "conventional_weights": (
+                            not fused_decode or (same_files and previous.get("conventional_weights", True))
                         ),
+                        # whether a build wrote the per-expert prefill weights (_expert_prefill_weights_built)
+                        "expert_prefill_weights": (
+                            self._expert_prefill_weights_built(fused_decode, dense_moe)
+                            or (
+                                same_files
+                                and previous.get(
+                                    "expert_prefill_weights", self._legacy_expert_prefill_weights(previous)
+                                )
+                            )
+                        ),
+                        "routed_prefill_weights": (routed_version or previous.get("routed_prefill_weights", False)),
                         "dense_settings": self._settings(self.DENSE_SETTING_VARS),
                         "fused_decode_settings": (
                             self._settings(self.FUSED_DECODE_SETTING_VARS)
@@ -594,7 +725,7 @@ class ModelArgs:
                         ),
                         "routed_prefill_settings": (
                             self._settings(self.ROUTED_PREFILL_SETTING_VARS)
-                            if self._routed_prefill_weights_version()
+                            if routed_version
                             else previous.get("routed_prefill_settings", {})
                         ),
                         # every bf8 decode expert layer set this cache has been built with (";"-separated)

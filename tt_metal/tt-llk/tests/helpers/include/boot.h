@@ -172,6 +172,13 @@ TT_ALWAYS_INLINE void device_setup()
     dvalid_cfg[MATH_DEST_DVALID_CTRL_wait_mask_ADDR32]      = 0;
     dvalid_cfg[SFPU_DEST_DVALID_CTRL_wait_mask_ADDR32]      = 0;
     dvalid_cfg[PACK_DEST_DVALID_CTRL_wait_mask_ADDR32]      = 0;
+    // A SyncHalf semaphore kernel can end on the upper Dest half: start the next one at Dest offset 0.
+    dvalid_cfg[DEST_TARGET_REG_CFG_MATH_SEC0_Offset_ADDR32] = 0;
+    dvalid_cfg[DEST_TARGET_REG_CFG_MATH_SEC1_Offset_ADDR32] = 0;
+    dvalid_cfg[DEST_TARGET_REG_CFG_MATH_SEC2_Offset_ADDR32] = 0;
+    dvalid_cfg[DEST_TARGET_REG_CFG_MATH_SEC3_Offset_ADDR32] = 0;
+    ckernel::cfg_rmw(THCON_PACKER0_REG0_SRC_ADDR_OFFSET_RMW, 0);
+    ckernel::cfg_rmw(THCON_PACKER1_REG0_SRC_ADDR_OFFSET_RMW, 0);
     TTI_SEMINIT(1, 0, 0, ckernel::trisc::semaphore::t6_sem(ckernel::trisc::semaphore::PACK_UNPACK_L1));
     TTI_SEMINIT(2, 0, 0, ckernel::trisc::semaphore::t6_sem(ckernel::trisc::semaphore::MATH_PACK));
     _llk_dest_borrow_init_();

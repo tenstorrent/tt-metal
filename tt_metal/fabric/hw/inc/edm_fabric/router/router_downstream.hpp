@@ -25,6 +25,7 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 
 #include "router_common.hpp"
+#include "router_progress_log.hpp"
 
 namespace fabric_router {
 
@@ -41,7 +42,7 @@ constexpr std::array<size_t, 3> DOWNSTREAM_EDM_COUNT_BY_VC = {
 // downstream entry (the host's compact order), holding the fabric position of the sender channel there that takes
 // traffic arriving from this router's direction (DOWNSTREAM_VC<n>_SENDER_POSITIONS). The host owns the placement: it
 // reads the channel off the downstream router's own producer-slot mapping, so the router does not derive it.
-constexpr uint32_t downstream_sender_position_bits = 4;
+using tt::tt_fabric::downstream_sender_position_bits;
 constexpr std::array<uint32_t, 3> DOWNSTREAM_SENDER_POSITIONS_BY_VC = {
     NAMED_CT_ARG("DOWNSTREAM_VC0_SENDER_POSITIONS"),
     NAMED_CT_ARG("DOWNSTREAM_VC1_SENDER_POSITIONS"),
@@ -121,8 +122,8 @@ struct DownstreamTraits {
     static constexpr size_t ranked_forwarding_position() {
         constexpr size_t first = VC == 0 ? 1 : VC == 1 ? VC1_FABRIC_POSITION_START : VC2_FABRIC_POSITION_START;
         if constexpr (is_2d) {
-            constexpr size_t facing = static_cast<size_t>(downstream_direction(ENTRY));
-            return first + compact_index_on(facing, static_cast<size_t>(my_direction));
+            constexpr eth_chan_directions facing = downstream_direction(ENTRY);
+            return first + Routing2DCodec::compact_index_on(facing, static_cast<eth_chan_directions>(my_direction));
         } else {
             return first;
         }
@@ -417,6 +418,7 @@ struct Relay {
         const uint32_t dst = progress.next_slot_addr;
         forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
         progress.next_slot_addr = slot_after(dst, link.first_slot_addr, last_slot_offset);
+        progress_log::log_relay_next_slot(progress.next_slot_addr);
         progress.free_slots--;
         increment_local_update_ptr_val<local_credit_stream>(-1);
     }
@@ -456,6 +458,7 @@ struct Downstreams {
         const uint32_t dst = downstream.next_slot_addr;
         ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
         downstream.next_slot_addr = slot_after(dst, links[entry].first_slot_addr, Traits::last_slot_offset);
+        progress_log::log_downstream_next_slot<VC, entry>(downstream.next_slot_addr);
         downstream.free_slots--;
         increment_local_update_ptr_val<Traits::template local_credit_stream<entry>>(-1);
     }
@@ -614,6 +617,7 @@ __attribute__((noinline)) void init_downstreams(Downstreams<VC, CREDIT_VC>& down
             dense++;
         }
         downstreams.progress[entry] = {/*free_slots=*/0, /*next_slot_addr=*/links[entry].first_slot_addr};
+        progress_log::log_downstream_next_slot<VC, entry>(downstreams.progress[entry].next_slot_addr);
     });
 }
 
@@ -665,6 +669,7 @@ __attribute__((noinline)) void init_relay(RelayT& relay, const Args& args) {
             get_stream_reg_write_addr(args.free_slots_stream),
             tt::tt_fabric::edm_to_downstream_noc);
         relay.progress = {/*free_slots=*/0, /*next_slot_addr=*/relay.link.first_slot_addr};
+        progress_log::log_relay_next_slot(relay.progress.next_slot_addr);
     }
 }
 

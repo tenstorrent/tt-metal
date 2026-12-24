@@ -18,6 +18,7 @@ import ttnn
 from models.common.rmsnorm import RMSNorm
 from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from models.demos.blackhole.qwen36.tt.decode_allreduce import get_decode_allreduce
+from models.demos.blackhole.qwen36.tt.kv_cache_spec import kv_cache_bf8_enabled
 from models.demos.blackhole.qwen36.tt.layer import Qwen36DecoderLayer
 from models.demos.blackhole.qwen36.tt.model_config import Qwen36ModelArgs
 from models.demos.blackhole.qwen36.tt.rope import Qwen36RoPESetup
@@ -4603,8 +4604,8 @@ class Qwen36Model:
         assert self._paged_kv_caches is None, "allocate_kv_caches already called; deallocate first"
         # GDN reset_state frees the spec ring/E_prev a prepared verify trace points at.
         self._vfy_prepared_key = None
-        # QWEN_SDPA_BF8: bf8 paged KV for SDPA; halves KV memory (gated — validate PCC at long ctx).
-        if os.environ.get("QWEN_SDPA_BF8", "0") == "1":
+        # bf8 paged KV (default; QWEN_SDPA_BF8=0 keeps the caller's dtype): halves KV memory.
+        if kv_cache_bf8_enabled():
             dtype = ttnn.bfloat8_b
         if self.num_devices > 1:
             return self._allocate_kv_caches_tp(kv_cache_shape, dtype, batch_size)

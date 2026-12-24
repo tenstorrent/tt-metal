@@ -12,7 +12,7 @@ changes to:
 - Set up each core to process a subset of the tiles.
 - What changes (and what doesn't change) in the API usage to achieve this.
 
-It is important to note that this example builds on top of the previous single core matmul example, so it is recommended to understand the single core matmul example first. The single core matmul example is available under the ``tt_metal/programming_examples/matmul_single_core/`` directory.
+It is important to note that this example builds on top of the previous single core matmul example, so it is recommended to understand the single core matmul example first. The single core matmul example is available under the ``tt_metal/programming_examples/matmul/matmul_single_core/`` directory.
 
 The full source code for this example is available under the ``tt_metal/programming_examples/matmul/matmul_multi_core/`` directory.
 
@@ -74,7 +74,7 @@ Device initialization and parameter setup are similar to the single core example
     src1_vec = tilize_nfaces(src1_vec, K, N);
 
     // Set up mesh command queue, workload, and program
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::MeshWorkload workload;
     distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
     Program program = CreateProgram(*mesh_device);

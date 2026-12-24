@@ -37,6 +37,7 @@
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_env_impl.hpp"
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_workload_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -52,6 +53,7 @@ using m2::test_helpers::BindTensorParameterToKernel;
 using m2::test_helpers::MakeMinimalDFB;
 using m2::test_helpers::MakeMinimalGen1DMKernel;
 using m2::test_helpers::MakeMinimalWorkUnit;
+using ::testing::AllOf;
 using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::Not;
@@ -1250,8 +1252,13 @@ void kernel_main() {
         EXPECT_NE(per_device, nullptr);
         return per_device != nullptr ? per_device->device_images.rebuilds : 0;
     };
+    // With TT_METAL_WORKLOAD_FAN_OUT=1 the workers patch each device's command and build no images, so only the
+    // values are checked.
+    const bool images = !mesh_device_->impl().metal_env().get_rtoptions().get_workload_fan_out();
     const uint64_t before = rebuilds();
-    ASSERT_GT(before, 0u) << "the per-device command images must exist for this test to mean anything";
+    if (images) {
+        ASSERT_GT(before, 0u) << "the per-device command images must exist for this test to mean anything";
+    }
 
     for (uint32_t round = 0; round < 3; ++round) {
         const uint32_t other = 900 + round;
@@ -1269,7 +1276,9 @@ void kernel_main() {
             EXPECT_EQ(read_l1(mesh_device_, coord, kAddressA + sizeof(uint32_t)), other)
                 << "Device coordinate: " << coord << ", round " << round;
         }
-        EXPECT_EQ(rebuilds(), before) << "round " << round;
+        if (images) {
+            EXPECT_EQ(rebuilds(), before) << "round " << round;
+        }
     }
 }
 
@@ -1896,6 +1905,39 @@ TEST_F(CommandListTest, RejectsWorkloadWithUnboundArenaScratchpad) {
     CommandListBuilder builder(*mesh_device_);
     EXPECT_THAT(
         [&] { builder.add(cq, workload); }, ThrowsMessage<std::runtime_error>(HasSubstr("has no bound SRAMArena")));
+}
+
+// A semaphore reaching another sub-device is refused when added to a command list, as when enqueued.
+TEST_F(CommandListTest, RefusesAProgramWhoseSemaphoreReachesAnotherSubDevice) {
+    auto spec = make_l1_write_spec("semaphore_in_another_sub_device");
+    spec.semaphores = {m2::SemaphoreSpec{
+        .unique_id = m2::SemaphoreSpecName{"spilled"},
+        .target_nodes = CoreRangeSet(std::vector{CoreRange(kNode, kNode), CoreRange({3, 3}, {3, 3})})}};
+    // Built before the manager is loaded.
+    distributed::MeshWorkload workload(*mesh_device_, spec);
+    m2::ProgramRunArgs args;
+    args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"value", kValueA}},
+    }};
+    workload.get_programs().begin()->second.set_program_run_args(args);
+    const auto split = mesh_device_->create_sub_device_manager(
+        {SubDevice(std::array{CoreRangeSet(CoreRange({0, 0}, {2, 2}))}),
+         SubDevice(std::array{CoreRangeSet(CoreRange({3, 3}, {4, 4}))})},
+        3200);
+    mesh_device_->load_sub_device_manager(split);
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    {
+        CommandListBuilder builder(*mesh_device_);
+        EXPECT_THAT(
+            [&] { builder.add(cq, workload); },
+            ThrowsMessage<std::runtime_error>(AllOf(
+                HasSubstr("Programs must be executed on a single sub-device"),
+                HasSubstr(": semaphore 0 on {[3-3 - 3-3]})"))));
+    }
+    mesh_device_->clear_loaded_sub_device_manager();
+    mesh_device_->remove_sub_device_manager(split);
 }
 
 TEST_F(CommandListTest, ReplaysCommandListsUnderTheirRecordedSubDeviceLayouts) {

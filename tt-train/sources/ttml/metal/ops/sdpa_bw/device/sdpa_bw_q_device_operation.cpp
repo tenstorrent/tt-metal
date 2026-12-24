@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <ttnn/tensor/tensor_utils.hpp>
 
+#include "metal/common/program_utils.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -42,9 +43,10 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
+    // The sequence lengths may differ (checked against the mask type below).
     TT_FATAL(
-        query_shape[0] == key_shape[0] && query_shape[2] == key_shape[2],
-        "Batch and sequence dimensions must match between query {} and key {}",
+        query_shape[0] == key_shape[0],
+        "Batch dimensions must match between query {} and key {}",
         query_shape,
         key_shape);
 
@@ -134,6 +136,13 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         kH);
 
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
+    // Queries may attend keys of another length unless the mask is causal (its diagonal pairs row i of Q with row i of
+    // K).
+    TT_FATAL(
+        qS == kS || operation_attributes.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got {} and {}. Pass an arbitrary mask instead.",
+        qS,
+        kS);
 
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
@@ -148,7 +157,7 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         grad_output_shape,
         value_shape);
 
-    // Validate mask shape if provided - must be (1, 1, S, S)
+    // Validate mask shape if provided - must be (1, 1, Sq, Sk)
     if (tensor_args.attn_mask.has_value()) {
         const auto& mask = tensor_args.attn_mask.value();
         check_device_tensor(mask, "SDPABackwardQ", "attn_mask", any_memory_layout);
@@ -158,24 +167,24 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
-            "Full (B, H, S, S) masks will be supported in a future PR.",
+            "Full (B, H, Sq, Sk) masks will be supported in a future PR.",
             mB,
             mH,
             mS1,
             mS2);
 
         TT_FATAL(
-            mS1 == qS && mS2 == qS,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qS && mS2 == kS,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qS,
-            qS);
+            kS);
     }
 
     // Validate mask type and mask tensor consistency
@@ -215,6 +224,25 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         tensor_args.gate.has_value() || !tensor_args.preallocated_grad_gate.has_value(),
         "preallocated_grad_gate requires a gate tensor.");
 
+    // Requested outputs.
+    TT_FATAL(
+        operation_attributes.outputs.grad_query || operation_attributes.outputs.u_scaler ||
+            operation_attributes.outputs.grad_gate || operation_attributes.outputs.gated_grad_output,
+        "SDPABackwardQ: at least one output must be requested");
+    TT_FATAL(
+        operation_attributes.has_gate ||
+            (!operation_attributes.outputs.grad_gate && !operation_attributes.outputs.gated_grad_output),
+        "SDPABackwardQ: outputs.grad_gate and outputs.gated_grad_output require a gate tensor");
+    TT_FATAL(
+        operation_attributes.outputs.grad_query || !tensor_args.preallocated_grad_query.has_value(),
+        "SDPABackwardQ: preallocated_grad_query given but outputs.grad_query is false");
+    TT_FATAL(
+        operation_attributes.outputs.u_scaler || !tensor_args.preallocated_u_scaler.has_value(),
+        "SDPABackwardQ: preallocated_u_scaler given but outputs.u_scaler is false");
+    TT_FATAL(
+        operation_attributes.outputs.grad_gate || !tensor_args.preallocated_grad_gate.has_value(),
+        "SDPABackwardQ: preallocated_grad_gate given but outputs.grad_gate is false");
+
     // The writer fills grad_gate with (B, H, S, vE) BFLOAT16 tiles, so a caller-provided buffer of another shape
     // or dtype would be overrun or misread.
     if (tensor_args.preallocated_grad_gate.has_value()) {
@@ -233,30 +261,37 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
 SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     // grad_query spec
-    tt::tt_metal::TensorSpec grad_query_spec =
-        tensor_args.preallocated_grad_query.has_value()
-            ? tensor_args.preallocated_grad_query->tensor_spec()
-            : tt::tt_metal::TensorSpec(
-                  tensor_args.query.logical_shape(),
-                  tt::tt_metal::TensorLayout(
-                      tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
+    std::optional<tt::tt_metal::TensorSpec> grad_query_spec = std::nullopt;
+    if (operation_attributes.outputs.grad_query) {
+        grad_query_spec =
+            tensor_args.preallocated_grad_query.has_value()
+                ? tensor_args.preallocated_grad_query->tensor_spec()
+                : tt::tt_metal::TensorSpec(
+                      tensor_args.query.logical_shape(),
+                      tt::tt_metal::TensorLayout(
+                          tensor_args.query.dtype(), tt::tt_metal::Layout::TILE, tensor_args.query.memory_config()));
+    }
 
     // u_scaler spec: one tile per query row, shape = (B*NH*St, 1) in tiles = (B*NH*S, 32) in elements
     // stored as Float32 DRAM interleaved
-    tt::tt_metal::TensorSpec u_scaler_spec =
-        tensor_args.preallocated_u_scaler.has_value() ? tensor_args.preallocated_u_scaler->tensor_spec() : [&]() {
-            const auto [B, NH, S, E] = tensor_args.query.padded_shape().to_array_4D();
-            auto u_scaler_shape = ttnn::Shape({1, 1, B * NH * S, tt::constants::TILE_WIDTH});
-            auto mem_config = tt::tt_metal::MemoryConfig(
-                tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM);
-            return tt::tt_metal::TensorSpec(
-                u_scaler_shape,
-                tt::tt_metal::TensorLayout(tt::tt_metal::DataType::FLOAT32, tt::tt_metal::Layout::TILE, mem_config));
-        }();
+    std::optional<tt::tt_metal::TensorSpec> u_scaler_spec = std::nullopt;
+    if (operation_attributes.outputs.u_scaler) {
+        u_scaler_spec =
+            tensor_args.preallocated_u_scaler.has_value() ? tensor_args.preallocated_u_scaler->tensor_spec() : [&]() {
+                const auto [B, NH, S, E] = tensor_args.query.padded_shape().to_array_4D();
+                auto u_scaler_shape = ttnn::Shape({1, 1, B * NH * S, tt::constants::TILE_WIDTH});
+                auto mem_config = tt::tt_metal::MemoryConfig(
+                    tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM);
+                return tt::tt_metal::TensorSpec(
+                    u_scaler_shape,
+                    tt::tt_metal::TensorLayout(
+                        tt::tt_metal::DataType::FLOAT32, tt::tt_metal::Layout::TILE, mem_config));
+            }();
+    }
 
     // Gate outputs: grad_gate = dY * Y * (1 - sigmoid(G)) and the gated upstream gradient
     // dO = dY * sigmoid(G) that the KV kernel consumes in place of grad_output. Both have
-    // grad_output's shape (B, H, S, vE) and are only produced when a gate is present.
+    // grad_output's shape (B, H, S, vE) and are only produced when a gate is present and they are requested.
     std::optional<tt::tt_metal::TensorSpec> grad_gate_spec = std::nullopt;
     std::optional<tt::tt_metal::TensorSpec> gated_grad_output_spec = std::nullopt;
     if (operation_attributes.has_gate) {
@@ -265,10 +300,14 @@ SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::
             grad_output.logical_shape(),
             tt::tt_metal::TensorLayout(grad_output.dtype(), tt::tt_metal::Layout::TILE, grad_output.memory_config()));
 
-        grad_gate_spec = tensor_args.preallocated_grad_gate.has_value()
-                             ? tensor_args.preallocated_grad_gate->tensor_spec()
-                             : grad_output_like_spec;
-        gated_grad_output_spec = grad_output_like_spec;
+        if (operation_attributes.outputs.grad_gate) {
+            grad_gate_spec = tensor_args.preallocated_grad_gate.has_value()
+                                 ? tensor_args.preallocated_grad_gate->tensor_spec()
+                                 : grad_output_like_spec;
+        }
+        if (operation_attributes.outputs.gated_grad_output) {
+            gated_grad_output_spec = grad_output_like_spec;
+        }
     }
 
     return {grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec};
@@ -281,24 +320,11 @@ SDPABackwardQDeviceOperation::tensor_return_value_t SDPABackwardQDeviceOperation
 
     auto* device = tensor_args.query.device();
 
-    ttnn::Tensor grad_query = tensor_args.preallocated_grad_query.has_value()
-                                  ? tensor_args.preallocated_grad_query.value()
-                                  : ttnn::create_device_tensor(grad_query_spec, device);
-
-    ttnn::Tensor u_scaler = tensor_args.preallocated_u_scaler.has_value()
-                                ? tensor_args.preallocated_u_scaler.value()
-                                : ttnn::create_device_tensor(u_scaler_spec, device);
-
-    std::optional<ttnn::Tensor> grad_gate = std::nullopt;
-    std::optional<ttnn::Tensor> gated_grad_output = std::nullopt;
-    if (operation_attributes.has_gate) {
-        grad_gate = tensor_args.preallocated_grad_gate.has_value()
-                        ? tensor_args.preallocated_grad_gate.value()
-                        : ttnn::create_device_tensor(grad_gate_spec.value(), device);
-        gated_grad_output = ttnn::create_device_tensor(gated_grad_output_spec.value(), device);
-    }
-
-    return {grad_query, u_scaler, grad_gate, gated_grad_output};
+    return {
+        create_optional_output_tensor(grad_query_spec, tensor_args.preallocated_grad_query, device),
+        create_optional_output_tensor(u_scaler_spec, tensor_args.preallocated_u_scaler, device),
+        create_optional_output_tensor(grad_gate_spec, tensor_args.preallocated_grad_gate, device),
+        create_optional_output_tensor(gated_grad_output_spec, /*preallocated=*/std::nullopt, device)};
 }
 
 }  // namespace ttml::metal::ops::sdpa_bw::device
@@ -315,14 +341,26 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& attn_mask,
     const ttnn::Tensor& intermediates,
     const float dropout_probability,
+    const std::optional<ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs>& outputs,
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
     const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
+    using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
+    // An unset `outputs` follows the gate: a gated caller gets grad_gate and the gated dO, which the KV op must then
+    // consume in place of grad_output. A gate output requested without a gate is rejected by validation rather than
+    // dropped.
     auto operation_attributes = OperationType::operation_attributes_t{
-        .mask_type = mask_type, .dropout_probability = dropout_probability, .has_gate = gate.has_value()};
+        .mask_type = mask_type,
+        .dropout_probability = dropout_probability,
+        .has_gate = gate.has_value(),
+        .outputs = outputs.value_or(Outputs{
+            .grad_query = true,
+            .u_scaler = true,
+            .grad_gate = gate.has_value(),
+            .gated_grad_output = gate.has_value()})};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

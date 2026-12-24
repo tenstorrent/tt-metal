@@ -32,7 +32,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include "tt-metalium/mesh/allocator.hpp"
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
 #include "dispatch/command_queue_common.hpp"
 #include "common/core_assignment.hpp"
@@ -42,7 +42,7 @@
 #include "memory_tracking/shm_tracking_processor.hpp"
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include "tt-metalium/mesh/legacy/device.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include "dispatch/dispatch_settings.hpp"
 #include "dispatch/dispatch_query_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -53,7 +53,7 @@
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "llrt/metal_soc_descriptor.hpp"
-#include "tt-metalium/workload/program.hpp"
+#include <tt-metalium/workload/program.hpp>
 #include "dispatch/cq_backing.hpp"
 #include "dispatch/host_cq.hpp"
 #include "tracy/Tracy.hpp"
@@ -61,7 +61,7 @@
 #include "tt_metal/impl/dispatch/hardware_command_queue.hpp"
 #include "tt_metal/impl/dispatch/topology.hpp"
 #include "tt_metal/impl/sub_device/sub_device_manager.hpp"
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric/fabric_builder_context.hpp"
 #include "fabric/fabric_context.hpp"
 #include "fabric/fabric_host_utils.hpp"
@@ -360,8 +360,17 @@ void Device::configure_command_queue_programs(DispatchTopology* dispatch_topolog
 void Device::init_command_queue_host() {
     create_host_cqs();
 
-    // For mock/emulated devices, skip HWCommandQueue creation (they don't need real command queues)
-    if (MetalEnvAccessor(*env_).impl().get_cluster().is_mock_or_emulated()) {
+    // Devices without dispatch firmware get no HWCommandQueues
+    auto& env_impl = MetalEnvAccessor(*env_).impl();
+    if (!env_impl.get_cluster().runs_dispatch_firmware()) {
+        // The fast-dispatch paths read the live option; with no dispatch firmware behind them they would accept
+        // workloads and never run them, so a dispatch mode changed after the cluster opened is an error.
+        TT_FATAL(
+            env_impl.get_cluster().get_target_device_type() == tt::TargetDevice::Mock ||
+                !env_impl.get_rtoptions().get_fast_dispatch(),
+            "Device {}: fast dispatch was enabled after the emulated cluster opened in slow dispatch. Unset "
+            "TT_METAL_SLOW_DISPATCH_MODE before startup for fast dispatch.",
+            this->id_);
         return;
     }
 
@@ -723,7 +732,7 @@ int Device::num_dram_channels() const {
 }
 
 uint32_t Device::l1_size_per_core() const {
-    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).worker_l1_size;
+    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_worker_l1_size();
 }
 uint32_t Device::dram_size_per_channel() const {
     return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).dram_view_size;
@@ -731,7 +740,9 @@ uint32_t Device::dram_size_per_channel() const {
 
 int Device::get_clock_rate_mhz() const { return MetalEnvAccessor(*env_).impl().get_cluster().get_device_aiclk(id_); }
 
-CoreCoord Device::grid_size() const { return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).grid_size; }
+CoreCoord Device::grid_size() const {
+    return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_grid_size();
+}
 
 CoreCoord Device::logical_grid_size() const {
     return MetalEnvAccessor(*env_).impl().get_cluster().get_soc_desc(id_).get_grid_size(CoreType::TENSIX);
@@ -899,14 +910,12 @@ std::optional<DeviceAddr> Device::lowest_occupied_compute_l1_address(
     return default_allocator_->get_lowest_occupied_l1_address(0);
 }
 
-HWCommandQueue& Device::command_queue(std::optional<uint8_t> cq_id) {
+HWCommandQueue& Device::command_queue(uint8_t cq_id) {
     MetalContext::instance(this->get_context_id()).device_manager()->check_dispatch_mode(using_fast_dispatch_);
     TT_FATAL(using_fast_dispatch_, "Fast dispatch must be enabled to use command_queue");
-    // An explicit id never consults the (deprecated) thread-local selection.
-    const uint8_t actual_cq_id = cq_id.has_value() ? *cq_id : MetalContext::current_command_queue_id_for_thread();
-    TT_FATAL(actual_cq_id < command_queues_.size(), "cq_id {} is out of range", actual_cq_id);
+    TT_FATAL(cq_id < command_queues_.size(), "cq_id {} is out of range", cq_id);
     TT_FATAL(this->is_initialized(), "Device has not been initialized, did you forget to call InitializeDevice?");
-    return *command_queues_[actual_cq_id];
+    return *command_queues_[cq_id];
 }
 
 void Device::create_host_cqs() {

@@ -20,7 +20,7 @@
 
 // The planner of the all_to_all_matmul converse direction (in_dim=2 -> out_dim=1): geometry, ring or line stream plan,
 // worker / fabric_tx core placement and the per-chip head assignment. The ring plan walks the fabric control plane; the
-// entry plans once per call to size and check the caller's resources, the factory once per program-cache miss.
+// entry plans once per call to check it (L1 fit, the ready_semaphore's cores), the factory once per program-cache miss.
 namespace ttnn::operations::experimental::all_to_all_matmul::converse {
 
 // Block and transport constants.

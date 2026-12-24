@@ -10,6 +10,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/pack.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 #include "topk_common_funcs.hpp"
 
@@ -93,30 +94,35 @@
 
 void kernel_main() {
     // Compile time args
-    constexpr std::uint32_t input_dfb_index = get_compile_time_arg_val(0);
-    constexpr std::uint32_t index_dfb_index = get_compile_time_arg_val(1);
-    constexpr std::uint32_t input_transposed_dfb_index = get_compile_time_arg_val(2);
-    constexpr std::uint32_t index_transposed_dfb_index = get_compile_time_arg_val(3);
-    constexpr std::uint32_t values_dfb_index = get_compile_time_arg_val(4);
-    constexpr std::uint32_t output_ind_dfb_index = get_compile_time_arg_val(5);
-    constexpr std::uint32_t Ht = get_compile_time_arg_val(6);
-    constexpr std::uint32_t Wt = get_compile_time_arg_val(7);
-    constexpr std::uint32_t K = get_compile_time_arg_val(8);
-    constexpr std::uint32_t Kt = get_compile_time_arg_val(9);
-    constexpr std::uint32_t logk = get_compile_time_arg_val(10);
-    constexpr std::uint32_t logWt = get_compile_time_arg_val(11);
-    constexpr std::uint32_t largest = get_compile_time_arg_val(12);
-    constexpr std::uint32_t sorted = get_compile_time_arg_val(13);
-    constexpr bool stable_sort = get_compile_time_arg_val(14) == 1;  // Ties keep the lowest index
+    constexpr std::uint32_t Ht = get_arg(args::Ht);
+    constexpr std::uint32_t Wt = get_arg(args::Wt);
+    constexpr std::uint32_t K = get_arg(args::K);
+    constexpr std::uint32_t Kt = get_arg(args::Kt);
+    constexpr std::uint32_t logk = get_arg(args::logk);
+    constexpr std::uint32_t logWt = get_arg(args::logWt);
+    constexpr std::uint32_t largest = get_arg(args::largest);
+    constexpr std::uint32_t sorted = get_arg(args::sorted);
+    constexpr bool stable_sort = get_arg(args::stable_sort) == 1;  // Ties keep the lowest index
 
     // Fused-key stable mode: sort packed [bf16|u16] keys with the unstable network instead of
     // running the comparator-stable network on separate value/index tiles.
-    constexpr bool fused_keys = get_compile_time_arg_val(15) == 1;
+    constexpr bool fused_keys = get_arg(args::fused_keys) == 1;
     // The packed key IS the stable tie-break; the network itself runs unstable in fused mode.
     constexpr bool network_stable = stable_sort && !fused_keys;
 
+    constexpr std::uint32_t input_dfb_index = dfb::input;
+    constexpr std::uint32_t index_dfb_index = dfb::index;
+    constexpr std::uint32_t input_transposed_dfb_index = dfb::input_transposed;
+    constexpr std::uint32_t values_dfb_index = dfb::values;
+    // Fused-key mode binds no index workspace or index output DFB here (the indices ride inside the
+    // packed value tiles); the value DFBs stand in for the ids it never touches.
+    constexpr std::uint32_t index_transposed_dfb_index =
+        fused_keys ? input_transposed_dfb_index : std::uint32_t{*dfb::get_token_if_present<"index_transposed">()};
+    constexpr std::uint32_t output_ind_dfb_index =
+        fused_keys ? values_dfb_index : std::uint32_t{*dfb::get_token_if_present<"output_ind">()};
+
     // Runtime args
-    const auto direction_init = get_arg_val<std::uint32_t>(0);
+    const auto direction_init = get_arg(args::direction_init);
 
     // Constants
     // Dest indices for where to unpack the tiles for the llk

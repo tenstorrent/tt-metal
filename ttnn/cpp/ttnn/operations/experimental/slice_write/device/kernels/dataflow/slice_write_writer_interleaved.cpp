@@ -5,29 +5,27 @@
 #include <stdint.h>
 #include <algorithm>
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t output_stick_size = get_arg_val<uint32_t>(1);
-    const uint32_t input_stick_size = get_arg_val<uint32_t>(2);
-    const uint32_t stick_size_offset = get_arg_val<uint32_t>(3);
-    const uint32_t num_dims = get_arg_val<uint32_t>(4);
-    const uint32_t start_id = get_arg_val<uint32_t>(5);
-    const uint32_t num_sticks_per_core = get_arg_val<uint32_t>(6);
-    const uint32_t num_sticks_per_core_read = get_arg_val<uint32_t>(7);
-    const uint32_t num_read_per_barrier = get_arg_val<uint32_t>(8);
-    // Byte offset applied to every output page; dst_addr stays the output buffer's own base address.
-    const uint32_t dst_page_offset = get_arg_val<uint32_t>(9);
-    // Per-dim arrays (3 * num_dims words) start at RTA 10.
-    constexpr uint32_t per_dim_args_idx = 10;
+    const uint32_t output_stick_size = get_arg(args::output_stick_size);
+    const uint32_t input_stick_size = get_arg(args::input_stick_size);
+    const uint32_t stick_size_offset = get_arg(args::stick_size_offset);
+    const uint32_t num_dims = get_arg(args::num_dims);
+    const uint32_t start_id = get_arg(args::start_id);
+    const uint32_t num_sticks_per_core = get_arg(args::num_sticks_per_core);
+    const uint32_t num_sticks_per_core_read = get_arg(args::num_sticks_per_core_read);
+    const uint32_t num_read_per_barrier = get_arg(args::num_read_per_barrier);
+    // Byte offset applied to every output page; the accessor's base stays the output buffer's own base address.
+    const uint32_t dst_page_offset = get_arg(args::dst_page_offset);
 
 #ifdef UNPAD_INPUT_WIDTH
-    const uint32_t padding_width_ntiles = get_arg_val<uint32_t>(per_dim_args_idx + 3 * num_dims);
+    const uint32_t padding_width_ntiles = get_arg(args::padding_width_ntiles);
 #endif
 
 #ifdef DEBUG
-    DPRINT("dst_addr: {}\n", dst_addr);
     DPRINT("output_stick_size: {}\n", output_stick_size);
     DPRINT("input_stick_size: {}\n", input_stick_size);
     DPRINT("stick_size_offset: {}\n", stick_size_offset);
@@ -42,32 +40,32 @@ void kernel_main() {
 #endif
 
 #endif
-    tt_l1_ptr uint32_t* num_unpadded_sticks = (tt_l1_ptr uint32_t*)(get_arg_addr(per_dim_args_idx));
-    volatile tt_l1_ptr uint32_t* num_padded_sticks = num_unpadded_sticks + num_dims;
-    volatile tt_l1_ptr uint32_t* id_per_dim_args = num_padded_sticks + num_dims;
-    // Copied out of the RTA block: Metal 2.0 runtime args are read-only (get_vararg is by value).
+    // per_dim_args holds 3 * num_dims words: the unpadded and padded stick counts per dim, then this
+    // core's starting index in each dim.
+    const tt_l1_ptr uint32_t* num_unpadded_sticks = get_arg(args::per_dim_args).begin();
+    const volatile tt_l1_ptr uint32_t* num_padded_sticks = num_unpadded_sticks + num_dims;
+    const volatile tt_l1_ptr uint32_t* id_per_dim_args = num_padded_sticks + num_dims;
+    // Copied out of the RTA block: Metal 2.0 runtime args are read-only.
     constexpr uint32_t max_num_dims = 8;  // ttnn::MAX_NUM_DIMENSIONS
     ASSERT(num_dims <= max_num_dims);
     uint32_t id_per_dim[max_num_dims];
     for (uint32_t j = 0; j < num_dims; j++) {
         id_per_dim[j] = id_per_dim_args[j];
     }
-    constexpr uint32_t cb_id_out0 = get_compile_time_arg_val(0);
-    constexpr uint32_t page_offset = get_compile_time_arg_val(1);
-    constexpr auto dst_args = TensorAccessorArgs<2>();
+    constexpr uint32_t page_offset = get_arg(args::page_offset);
 
-    // Third argument page_size from runtime args overrides TensorAccessorArgs::AlignedPageSize, which may be stale on
-    // program cache hits.
-    const auto s0 = TensorAccessor(dst_args, dst_addr, output_stick_size);
+    const auto s0 = TensorAccessor(tensor::dst);
     const uint32_t noc_write_size = std::min(output_stick_size, input_stick_size);
 
     Noc noc;
-    experimental::CB cb_out0(cb_id_out0);
+    DataflowBuffer dfb_out0(dfb::out0);
 
     uint32_t dst_stick_id = start_id;
     uint32_t sticks_read = 0;
     for (uint32_t iter = 0; iter < num_sticks_per_core_read and sticks_read < num_sticks_per_core; ++iter) {
-        cb_out0.wait_front(num_read_per_barrier);
+        dfb_out0.wait_front(num_read_per_barrier);
+        // The read pointer is taken once per batch; reading it through the DFB per stick costs ~1% on sharded inputs.
+        const CoreLocalMem<uint8_t> batch_src(dfb_out0.get_read_ptr());
         uint32_t src_offset = 0;
 
         for (uint32_t i = 0; i < num_read_per_barrier and sticks_read < num_sticks_per_core; ++i) {
@@ -75,7 +73,7 @@ void kernel_main() {
 #ifdef UNPAD_INPUT_WIDTH
             if ((id_per_dim[0] + padding_width_ntiles + 1) <= num_unpadded_sticks[0]) {
                 noc.async_write(
-                    cb_out0,
+                    batch_src,
                     s0,
                     noc_write_size,
                     {.offset_bytes = src_offset},
@@ -83,7 +81,7 @@ void kernel_main() {
             }
 #else
             noc.async_write(
-                cb_out0,
+                batch_src,
                 s0,
                 noc_write_size,
                 {.offset_bytes = src_offset + page_offset},
@@ -113,6 +111,6 @@ void kernel_main() {
             }
         }
         noc.async_write_barrier();
-        cb_out0.pop_front(num_read_per_barrier);
+        dfb_out0.pop_front(num_read_per_barrier);
     }
 }
