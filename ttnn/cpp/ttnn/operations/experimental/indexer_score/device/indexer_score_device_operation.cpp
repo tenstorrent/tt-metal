@@ -201,7 +201,7 @@ void validate_block_cyclic(const operation_attributes_t& attrs, const tensor_arg
         chunk_global,
         T);
     TT_FATAL(
-        Sq <= chunk_local * attrs.key_compression_ratio,
+        attrs.key_compression_ratio == 2 || Sq <= chunk_local * attrs.key_compression_ratio,
         "Sq ({}) must be <= block_cyclic_chunk_local ({}) query rows; a device's queries may cross at most one "
         "cache-slab "
         "boundary (one straddle). A coarser indexer SP (Sq > chunk_local) is not yet supported.",
@@ -309,9 +309,8 @@ void validate_chunk_start_metadata(const operation_attributes_t& attrs, const te
         "indexer_score: chunk_start_idx_tensor requires the block-cyclic layout (block_cyclic_chunk_local), "
         "whose sp/chunk_local are what the kernel derives kv_len and the causal rotation from");
     TT_FATAL(
-        attrs.key_compression_ratio == 1,
-        "indexer_score: chunk_start_idx_tensor / valid_end_tensor support key_compression_ratio 1 only (got {}); "
-        "the valid_end cap and the fused all-gather extent are still in token units",
+        attrs.key_compression_ratio == 1 || attrs.key_compression_ratio == 2,
+        "indexer_score: device metadata supports key_compression_ratio 1 or 2 (got {})",
         attrs.key_compression_ratio);
 
     validate_scalar_metadata_tensor(*t.chunk_start_idx_tensor, t.q, "chunk_start_idx_tensor");
@@ -697,8 +696,8 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const uint32_t D = q_shape[3];
     const uint32_t T = k_shape[2];
     TT_FATAL(
-        attrs.key_compression_ratio == 1 || attrs.key_compression_ratio == 4,
-        "indexer_score key_compression_ratio must be 1 or 4 (got {})",
+        attrs.key_compression_ratio == 1 || attrs.key_compression_ratio == 2 || attrs.key_compression_ratio == 4,
+        "indexer_score key_compression_ratio must be 1, 2 or 4 (got {})",
         attrs.key_compression_ratio);
     TT_FATAL(
         attrs.apply_relu || attrs.key_compression_ratio == 1,
@@ -1020,10 +1019,17 @@ ttnn::Tensor launch_indexer_score(
 
     const uint32_t Sq = q.logical_shape()[2];
     TT_FATAL(
-        key_compression_ratio == 1 || key_compression_ratio == 4,
-        "indexer_score: key_compression_ratio must be 1 or 4 (got {})",
+        key_compression_ratio == 1 || key_compression_ratio == 2 || key_compression_ratio == 4,
+        "indexer_score: key_compression_ratio must be 1, 2 or 4 (got {})",
         key_compression_ratio);
     const bool full_mesh = fused_ring.has_value() && fused_ring->full_mesh;
+    // Paired K stripes and contiguous Q shards have independent lengths. The real end, not
+    // the stripe width, determines how much of the cache to transport and score.
+    TT_FATAL(
+        key_compression_ratio != 2 || (full_mesh && block_cyclic_chunk_local.has_value() &&
+                                       chunk_start_idx_tensor.has_value() && valid_end_tensor.has_value()),
+        "indexer_score: ratio 2 requires a full-mesh block-cyclic ring with chunk_start_idx_tensor and "
+        "valid_end_tensor");
 
     // Block-cyclic (per-SP-shard) K layout -- interface matches ttnn.transformer.sparse_sdpa: the caller
     // names the MESH AXIS the cache was striped over (block_cyclic_sp_axis) and passes the per-shard chunk
@@ -1078,7 +1084,7 @@ ttnn::Tensor launch_indexer_score(
         const uint32_t sp = q.device()->get_view().shape().mesh_size();
         const uint32_t query_chunk_local = *block_cyclic_chunk_local;
         TT_FATAL(
-            query_chunk_local == Sq,
+            key_compression_ratio == 2 || query_chunk_local == Sq,
             "indexer_score fused full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
             query_chunk_local,
             Sq);

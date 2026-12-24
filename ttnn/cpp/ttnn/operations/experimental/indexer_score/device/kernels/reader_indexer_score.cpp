@@ -732,7 +732,7 @@ void kernel_main() {
         constexpr uint32_t geom_chunk_local_elems = bc_chunk_local * 32 * geom_split * key_compression_ratio;
         const auto geom = ttnn::operations::experimental::indexer_score::causal_geometry_tiles(
             chunk_start_idx,
-            block_cyclic,
+            block_cyclic && key_compression_ratio != 2,
             meta_rotation_exact != 0,
             geom_sp,
             geom_chunk_local_elems,
@@ -748,8 +748,7 @@ void kernel_main() {
         // rows (those keys sit at s > t and the causal edge masks them) but NOT for pad rows, whose top-k
         // then differs from the scalar path's. Reading actual_end here reproduces the scalar bound exactly,
         // and narrows the scored extent at the same time. ceil to the 32-row write grid, matching
-        // write_k's clamp and the scalar path's own rounding. Tokens equal cache rows only at ratio 1,
-        // which validate_chunk_start_metadata enforces on this path.
+        // write_k's clamp and the scalar path's own rounding. At ratio two, only whole paired tiles are committed.
         // 0 = no bound supplied (full chunk): the host zeroes this slot rather than compiling a second
         // variant, so presence costs a compare here instead of a program hash split.
         const uint32_t valid_end_addr = get_common_arg_val<uint32_t>(vend_rt_base);
@@ -758,9 +757,14 @@ void kernel_main() {
             // a local above, and the four mailbox words are not written until below, so the page is free.
             const uint32_t valid_end =
                 trace_metadata::read_metadata_scalar_u32(noc, vend_args, valid_end_addr, derived_l1);
-            const uint32_t valid_end_tiles = (valid_end + 31) / 32;
-            if (valid_end_tiles < derived_kv_len_tiles) {
-                derived_kv_len_tiles = valid_end_tiles;
+            if constexpr (key_compression_ratio == 2) {
+                // K stripes need not match a query chunk. Use the absolute committed end directly.
+                derived_kv_len_tiles = valid_end / (32 * key_compression_ratio);
+            } else {
+                const uint32_t valid_end_tiles = (valid_end + 31) / 32;
+                if (valid_end_tiles < derived_kv_len_tiles) {
+                    derived_kv_len_tiles = valid_end_tiles;
+                }
             }
         }
         kv_len_tiles = derived_kv_len_tiles < k_len_tiles ? derived_kv_len_tiles : k_len_tiles;
