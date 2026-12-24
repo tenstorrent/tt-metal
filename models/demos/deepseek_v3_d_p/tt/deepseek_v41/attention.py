@@ -30,8 +30,18 @@ class Window:
 
     def __call__(self, kv, metadata):
         # The row-major RoPE producer can feed the gather directly.
-        values = self.transfer.gather(ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT))
-        ttnn.experimental.deepseek_prefill.update_flash_window(metadata, values, self.cache, self.indices)
+        use_direct = (
+            tuple(metadata.shape) == (1, 1, 1, 3)
+            and tuple(kv.shape) == (1, 1, 160, 512)
+            and kv.layout == ttnn.ROW_MAJOR_LAYOUT
+            and kv.dtype == ttnn.bfloat16
+            and kv.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        )
+        if use_direct:
+            self.transfer.land(kv, metadata, self.cache, self.indices)
+        else:
+            values = self.transfer.gather(ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT))
+            ttnn.experimental.deepseek_prefill.update_flash_window(metadata, values, self.cache, self.indices)
         return self.cache, self.indices
 
 

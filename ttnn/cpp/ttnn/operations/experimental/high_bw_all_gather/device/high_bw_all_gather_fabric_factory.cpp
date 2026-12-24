@@ -757,7 +757,9 @@ ChipShardPageGeometry derive_shard_page_geometry(
                                                 ? tile_spec.get_width()
                                                 : (tile && dim == tensor_rank - 2 ? tile_spec.get_height() : 1);
     geometry.num_ranks = args.num_devices;
-    const uint32_t output_local_length = tensor_args.output_tensor.padded_shape()[dim] / args.num_devices;
+    const uint32_t output_local_length = tensor_args.window_metadata
+                                             ? geometry.local_gather_dim_length
+                                             : tensor_args.output_tensor.padded_shape()[dim] / args.num_devices;
     TT_FATAL(
         output_local_length % geometry.gather_dim_elements_per_page == 0 &&
             (uint64_t{output_local_length} * geometry.pages_per_outer_slice) % geometry.local_gather_dim_length == 0,
@@ -853,6 +855,14 @@ std::pair<std::vector<uint32_t>, std::vector<uint32_t>> common_args(
         geometry.output_pages_per_outer_slice};
     reader.insert(reader.end(), geometry_block.begin(), geometry_block.end());
     sender.insert(sender.end(), geometry_block.begin(), geometry_block.end());
+    if (tensor_args.window_metadata) {
+        reader.push_back(tensor_args.window_metadata->mesh_buffer().address());
+        sender.push_back(tensor_args.window_metadata->mesh_buffer().address());
+        const uint32_t slots = output.logical_shape()[2] / 5248;
+        reader.push_back(slots);
+        sender.push_back(slots);
+        reader.push_back(tensor_args.window_indices ? tensor_args.window_indices->mesh_buffer().address() : 0);
+    }
     return {std::move(reader), std::move(sender)};
 }
 
@@ -951,7 +961,16 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
 
     // Compile-time args, see the kernels. Absent metadata tensors pass the output's accessor as a placeholder.
     const Tensor& batch_index_tensor = cache_slot_from_metadata ? *tensor_args.input_batch_index_tensor : output_tensor;
-    const Tensor& prefix_tensor = valid_prefix_from_metadata ? *tensor_args.gathered_prefix_tensor : output_tensor;
+    std::map<std::string, std::string> window_defines;
+    if (tensor_args.window_metadata) {
+        window_defines.emplace("FLASH_WINDOW_LANDING", "1");
+        if (tensor_args.window_indices) {
+            window_defines.emplace("FLASH_WINDOW_INDICES", "1");
+        }
+    }
+    const Tensor& prefix_tensor = tensor_args.window_metadata  ? *tensor_args.window_metadata
+                                  : valid_prefix_from_metadata ? *tensor_args.gathered_prefix_tensor
+                                                               : output_tensor;
     auto append_accessor = [](std::vector<uint32_t>& compile_args, const Tensor& tensor) {
         tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(compile_args);
     };
@@ -973,7 +992,8 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
         return tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .noc = tt::tt_metal::NOC::RISCV_0_default,
-            .compile_args = compile_args};
+            .compile_args = compile_args,
+            .defines = window_defines};
     };
     std::vector<uint32_t> sender_compile_args{
         kFabricChunkCbIndex,
@@ -989,7 +1009,8 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
     const auto sender_config = tt::tt_metal::DataMovementConfig{
         .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
         .noc = tt::tt_metal::NOC::RISCV_1_default,
-        .compile_args = sender_compile_args};
+        .compile_args = sender_compile_args,
+        .defines = window_defines};
     auto local_copy_writer_config = [&]() {
         std::vector<uint32_t> compile_args{
             kFabricChunkCbIndex,
@@ -1001,10 +1022,14 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
             valid_prefix_from_metadata ? 1u : 0u};
         append_accessor(compile_args, output_tensor);
         append_accessor(compile_args, prefix_tensor);
+        if (tensor_args.window_indices) {
+            append_accessor(compile_args, *tensor_args.window_indices);
+        }
         return tt::tt_metal::DataMovementConfig{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
             .noc = tt::tt_metal::NOC::RISCV_1_default,
-            .compile_args = compile_args};
+            .compile_args = compile_args,
+            .defines = window_defines};
     };
 
     // the same for every program: one geometry and one pair of counters (global semaphores) for the whole mesh
@@ -1061,11 +1086,12 @@ HighBwAllGatherFabricFactory::cached_mesh_workload_t HighBwAllGatherFabricFactor
                 2 * chunks_per_cb_batch * fabric_chunk_bytes, {{kFabricChunkCbIndex, data_format}})
                 .set_page_size(kFabricChunkCbIndex, page_bytes));
         for (const uint32_t metadata_cb : {kReaderMetadataCbIndex, kWriterMetadataCbIndex}) {
+            const uint32_t metadata_bytes = tensor_args.window_indices ? 512 : kMetadataCbBytes;
             tt::tt_metal::CreateCircularBuffer(
                 program,
                 all_core_set,
-                tt::tt_metal::CircularBufferConfig(kMetadataCbBytes, {{metadata_cb, tt::DataFormat::UInt32}})
-                    .set_page_size(metadata_cb, kMetadataCbBytes));
+                tt::tt_metal::CircularBufferConfig(metadata_bytes, {{metadata_cb, tt::DataFormat::UInt32}})
+                    .set_page_size(metadata_cb, metadata_bytes));
         }
 
         // the fabric connection's teardown and buffer index semaphores (append_fabric_connection_rt_args), on every

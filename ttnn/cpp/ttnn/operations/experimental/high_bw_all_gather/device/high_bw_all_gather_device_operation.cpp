@@ -243,9 +243,9 @@ void validate_slot_extent_control_mix(const HighBwAllGatherParams& args, const H
 
 // Ranks read their input while others write into the output, so the two must not share memory. Interleaved buffers
 // take the same address range in every bank.
-void validate_output_disjoint_from_input(const HighBwAllGatherInputs& tensor_args) {
-    const auto* input = tensor_args.input_tensor.buffer();
-    const auto* output = tensor_args.output_tensor.buffer();
+void validate_disjoint(const Tensor& source, const Tensor& destination) {
+    const auto* input = source.buffer();
+    const auto* output = destination.buffer();
     if (input->buffer_type() != output->buffer_type()) {
         return;
     }
@@ -254,7 +254,7 @@ void validate_output_disjoint_from_input(const HighBwAllGatherInputs& tensor_arg
     TT_FATAL(
         input_begin + input->aligned_size_per_bank() <= output_begin ||
             output_begin + output->aligned_size_per_bank() <= input_begin,
-        "high_bw_all_gather output_tensor must not overlap input_tensor");
+        "high_bw_all_gather tensor buffers must not overlap");
 }
 
 }  // namespace
@@ -325,7 +325,7 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(output_tensor.storage_type() == StorageType::DEVICE, "Output tensor must be on device!");
         TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
-        validate_output_disjoint_from_input(tensor_args);
+        validate_disjoint(tensor_args.input_tensor, tensor_args.output_tensor);
         TT_FATAL(
             output_tensor.layout() == input_tensor.layout(),
             "Output tensor layout {} should be same as input tensor layout {}",
@@ -400,6 +400,9 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
         // r * output_shape[dim] / num_devices). Only a partial gather can fit it: the host extent, or the on-device
         // one, which the kernels clip to each rank's rows.
         const uint32_t output_dim_size = output_shape[args.dim];
+        if (tensor_args.window_metadata) {
+            expected_output_shape[args.dim] = output_shape[args.dim];
+        }
         auto bounded_output_shape = expected_output_shape;
         bounded_output_shape[args.dim] = output_dim_size;
         TT_FATAL(
@@ -461,7 +464,7 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
     const auto& output_tensor = tensor_args.output_tensor;
     TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
     validate_slot_extent_control_mix(args, tensor_args);
-    validate_output_disjoint_from_input(tensor_args);
+    validate_disjoint(tensor_args.input_tensor, tensor_args.output_tensor);
     // (the program key holds the prefix tensor's shape, not its mesh: a sibling mesh's tensor would hit)
     TT_FATAL(
         !tensor_args.has_gathered_prefix_metadata() ||
@@ -655,6 +658,82 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
             .output_tensor = output_tensor,
             .input_batch_index_tensor = input_batch_index_tensor,
             .gathered_prefix_tensor = gathered_prefix_tensor}};
+}
+
+Tensor gather_flash_window(
+    const Tensor& local,
+    const Tensor& metadata,
+    const Tensor& ring,
+    const std::optional<Tensor>& indices,
+    const GlobalSemaphore& ready,
+    const GlobalSemaphore& valid) {
+    TT_FATAL(
+        local.storage_type() == StorageType::DEVICE && local.is_allocated(),
+        "Flash window input must be an allocated device tensor");
+    auto validate = [&](const Tensor& t, DataType dtype, const ttnn::Shape& shape) {
+        TT_FATAL(
+            t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.device() == local.device() &&
+                t.device_storage().get_coords().size() == 32 && t.dtype() == dtype && t.layout() == Layout::ROW_MAJOR &&
+                t.logical_shape() == shape && t.padded_shape() == shape &&
+                t.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                t.memory_config().buffer_type() == BufferType::DRAM,
+            "Unexpected Flash window tensor specification");
+    };
+    TT_FATAL(
+        local.device()->shape()[0] == 8 && local.device()->shape()[1] == 4 &&
+            local.device()->arch() == tt::ARCH::BLACKHOLE,
+        "Flash window requires an 8x4 Blackhole mesh");
+    validate(local, DataType::BFLOAT16, ttnn::Shape{1, 1, 160, 512});
+    validate(metadata, DataType::UINT32, ttnn::Shape{1, 1, 1, 3});
+    TT_FATAL(ring.logical_shape().rank() == 4, "Flash window requires a rank-four ring");
+    const uint32_t ring_rows = ring.logical_shape()[2];
+    TT_FATAL(ring_rows && ring_rows % 5248 == 0, "Flash window ring must hold complete 5248-row slots");
+    validate(ring, DataType::BFLOAT16, ttnn::Shape{1, 1, ring_rows, 512});
+    auto require_replica = [](const Tensor& tensor) {
+        const auto& topology = tensor.tensor_topology();
+        const auto& placements = topology.placements();
+        TT_FATAL(
+            topology.distribution_shape().mesh_size() == 32 &&
+                placements.size() == topology.distribution_shape().dims() &&
+                std::all_of(
+                    placements.begin(),
+                    placements.end(),
+                    [](const auto& placement) {
+                        return std::holds_alternative<tt::tt_metal::distributed::MeshMapperConfig::Replicate>(
+                            placement);
+                    }),
+            "Flash window metadata and ring require replicated placement across the full mesh");
+    };
+    require_replica(metadata);
+    require_replica(ring);
+    validate_disjoint(metadata, ring);
+    if (indices) {
+        validate(*indices, DataType::UINT32, ttnn::Shape{1, 1, 160, 128});
+        validate_disjoint(local, *indices);
+        validate_disjoint(metadata, *indices);
+        validate_disjoint(ring, *indices);
+    }
+    auto [params, inputs] = high_bw_all_gather_build_operation_args(
+        local,
+        ring,
+        2,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        2,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        1,
+        0,
+        std::nullopt,
+        0,
+        ready,
+        valid,
+        0);
+    inputs.window_metadata = metadata;
+    inputs.window_indices = indices;
+    return ttnn::device_operation::launch<HighBwAllGatherDeviceOperation>(params, inputs);
 }
 
 }  // namespace ttnn::operations::experimental::high_bw_all_gather
