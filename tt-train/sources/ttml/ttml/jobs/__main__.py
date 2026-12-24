@@ -53,7 +53,8 @@ class Progress(JobCallback):
         print(line, flush=True)
 
     def on_eval_end(self, trainer, step, eval_loss):
-        print(f"{_step_label(trainer, step)}  validation loss {float(eval_loss):.4f}", flush=True)
+        if eval_loss is not None:
+            print(f"{_step_label(trainer, step)}  validation loss {float(eval_loss):.4f}", flush=True)
 
     def on_save(self, trainer, step, path):
         print(f"{_step_label(trainer, step)}  saved {path}", flush=True)
@@ -67,6 +68,8 @@ class Progress(JobCallback):
 
 def load_config(path: str, max_steps: Optional[int] = None, output_dir: Optional[str] = None) -> dict:
     """The config in the YAML file *path*, with the command line's overrides."""
+    from ttml.common.utils import validate_non_empty_str, validate_positive_int
+
     loaded = _load_yaml_file(path)
     if loaded is None:
         raw: dict = {}
@@ -84,9 +87,17 @@ def load_config(path: str, max_steps: Optional[int] = None, output_dir: Optional
     else:
         raise ValueError(f"training_config in {path} must be a mapping, got {type(raw_training).__name__}")
     if max_steps is not None:
+        try:
+            validated_steps = validate_positive_int(max_steps, what="--max-steps")
+        except TypeError as error:
+            raise ValueError(f"--max-steps must be a positive integer, got {max_steps!r}") from error
         training.pop("num_epochs", None)
-        training["max_steps"] = max_steps
+        training["max_steps"] = validated_steps
     if output_dir is not None:
+        try:
+            validate_non_empty_str(output_dir, name="--output-dir")
+        except TypeError as error:
+            raise ValueError(f"--output-dir must be a non-empty path, got {output_dir!r}") from error
         training["checkpoint_dir"] = output_dir
     return raw
 

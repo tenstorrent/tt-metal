@@ -290,6 +290,25 @@ def _apply_optimizer_config_scalars(optimizer: Any, scalars: dict[tuple[str, ...
         optimizer.set_state_dict(state)
 
 
+def _read_dataset_metadata(dataset: Any) -> Optional[dict[str, Any]]:
+    """Validate and return *dataset*'s JSON metadata dict, or ``None`` when it records none."""
+    meta_fn = getattr(dataset, "metadata", None)
+    if not callable(meta_fn):
+        return None
+    raw_meta = meta_fn()
+    if raw_meta is None:
+        return None
+    if not isinstance(raw_meta, Mapping):
+        raise ValueError(f"dataset provider metadata() must return a mapping or None, got {type(raw_meta).__name__}")
+    if not raw_meta:
+        return None
+    try:
+        return dcp.check_json("dataset_metadata", dict(raw_meta))
+    except dcp.CheckpointError as error:
+        raise ValueError(f"dataset_metadata is not valid JSON: {error}") from error
+
+
+
 def _unlink_if_file(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -560,6 +579,10 @@ class Checkpoints:
             _check_source_not_in_output_dir(built.hf_source_dir, self.output_dir)
         if settings.format == "hf" and built.model is not built.base:
             raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
+        meta_path = directory / DATASET_METADATA
+        if meta_path.is_dir() and not meta_path.is_symlink():
+            raise ValueError(f"dataset metadata target {str(meta_path)!r} exists and is a directory")
+        checked_meta = _read_dataset_metadata(self.dataset)
         state_marker = directory / TRAINER_STATE
         if state_marker.is_dir() and not state_marker.is_symlink():
             raise ValueError(f"checkpoint state marker target {str(state_marker)!r} exists and is a directory")
@@ -594,18 +617,7 @@ class Checkpoints:
             "base_model": self.base_model,
             "tt_metal_version": tt_metal_version(),
         }
-        meta_fn = getattr(self.dataset, "metadata", None)
-        raw_meta = meta_fn() if callable(meta_fn) else None
-        meta_path = directory / DATASET_METADATA
-        if raw_meta:
-            if not isinstance(raw_meta, Mapping):
-                raise ValueError(
-                    f"dataset provider metadata() must return a mapping or None, got {type(raw_meta).__name__}"
-                )
-            try:
-                checked_meta = dcp.check_json("dataset_metadata", dict(raw_meta))
-            except dcp.CheckpointError as error:
-                raise ValueError(f"dataset_metadata is not valid JSON: {error}") from error
+        if checked_meta is not None:
             _write_json_atomic(meta_path, checked_meta)
         elif meta_path.is_symlink() or meta_path.is_file():
             meta_path.unlink()

@@ -528,7 +528,10 @@ class SFTStrategy:
         # Re-check after building the dataset provider in case it mutated tokenizer.pad_token_id.
         _pad_token_id(tokenizer, vocab_size=vocab_size)
         if checkpoints is not None:
+            from ..checkpoint import _read_dataset_metadata
+
             checkpoints.dataset = data_provider
+            _read_dataset_metadata(data_provider)
         examples = load_examples(
             data_provider,
             config.data,

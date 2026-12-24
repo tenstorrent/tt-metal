@@ -69,15 +69,23 @@ def tokenize_example(tokenizer: Any, prompt: str, response: str) -> Example:
     ``labels[t]`` is the next-token target of position ``t``, as ``sft_collate_fn`` scores it: the response's tokens
     and its EOS, each at the position before it (the prompt's last position predicts the response's first token);
     ``-100`` where the target is a prompt token, and at the last position, which has no next token."""
-    eos_id = getattr(tokenizer, "eos_token_id", None)
-    if eos_id is None:
+    from ttml.common.utils import validate_int_arg
+
+    eos_raw = getattr(tokenizer, "eos_token_id", None)
+    if eos_raw is None:
         raise ValueError("tokenizer must define eos_token_id to tokenize prompt/response examples")
+    try:
+        eos_id = validate_int_arg(eos_raw, "eos_token_id")
+    except TypeError:
+        raise ValueError(f"tokenizer.eos_token_id must be an integer, got {eos_raw!r}") from None
+    if eos_id < 0 or eos_id > 2**32 - 1:
+        raise ValueError(f"tokenizer.eos_token_id must be in [0, {2**32 - 1}], got {eos_id}")
     prompt_ids = list(tokenizer(prompt, truncation=False, padding=False)["input_ids"])
     if not prompt_ids:
         raise ValueError("prompt tokenized to zero tokens; cannot align next-token response labels")
     # The response adds no special tokens: the prompt's stay only at the start; append EOS id directly.
     response_ids = list(tokenizer(response, truncation=False, padding=False, add_special_tokens=False)["input_ids"]) + [
-        int(eos_id)
+        eos_id
     ]
     labels = [IGNORED_INDEX] * (len(prompt_ids) - 1) + response_ids + [IGNORED_INDEX]
     return {"input_ids": prompt_ids + response_ids, "labels": labels}
@@ -188,8 +196,14 @@ class SST2Provider(PromptResponseProvider):
         )
 
     def prompt_and_response(self, example):
-        prompt = SST2_PROMPT_TEMPLATE.substitute(input=example["sentence"])
-        return prompt, SST2_RESPONSE_TEMPLATE.substitute(label=SST2_LABELS[example["label"]])
+        sentence = example["sentence"]
+        if sentence is None:
+            raise ValueError("sst2 dataset row has null 'sentence'")
+        label = example["label"]
+        if isinstance(label, bool) or label not in SST2_LABELS:
+            raise ValueError(f"sst2 dataset row has invalid 'label' {label!r}; expected one of {sorted(SST2_LABELS)}")
+        prompt = SST2_PROMPT_TEMPLATE.substitute(input=str(sentence))
+        return prompt, SST2_RESPONSE_TEMPLATE.substitute(label=SST2_LABELS[label])
 
 
 class AlpacaOptions(PromptResponseOptions):
@@ -211,7 +225,15 @@ class AlpacaProvider(PromptResponseProvider):
         return _carve(load_dataset("tatsu-lab/alpaca", split="train"), self.settings.validation_ratio)
 
     def prompt_and_response(self, example):
-        return alpaca_prompt(example["instruction"], example.get("input") or ""), example["output"]
+        instruction = example["instruction"]
+        output = example["output"]
+        if instruction is None:
+            raise ValueError("alpaca dataset row has null 'instruction'")
+        if output is None:
+            raise ValueError("alpaca dataset row has null 'output'")
+        raw_input = example.get("input")
+        input_text = "" if raw_input is None else str(raw_input)
+        return alpaca_prompt(str(instruction), input_text), str(output)
 
 
 # The example fields each custom template reads; a column mapping maps them to dataset columns.
@@ -229,14 +251,15 @@ def resolve_column_mapping(template: str, column_mapping: Optional[Mapping[str, 
         )
     required, optional = CUSTOM_TEMPLATES[template]["required"], CUSTOM_TEMPLATES[template]["optional"]
     resolved = dict(column_mapping or {})
-    if missing := set(resolved.values()) - columns:
-        raise ValueError(
-            f"training_config.sft_config.data.options.column_mapping: no dataset columns {sorted(missing)}; it has {sorted(columns)}"
-        )
     if unsupported := set(resolved) - required - optional:
         raise ValueError(
-            f"training_config.sft_config.data.options.column_mapping: template {template!r} reads no {sorted(unsupported)}; "
-            f"it reads {sorted(required | optional)}"
+            f"training_config.sft_config.data.options.column_mapping: template {template!r} reads no "
+            f"{sorted(unsupported, key=str)}; it reads {sorted(required | optional)}"
+        )
+    if missing := set(resolved.values()) - columns:
+        raise ValueError(
+            f"training_config.sft_config.data.options.column_mapping: no dataset columns "
+            f"{sorted(missing, key=repr)}; it has {sorted(columns)}"
         )
     for key in sorted(required | optional):
         if key in columns and key not in resolved:
@@ -258,7 +281,7 @@ class CustomOptions(PromptResponseOptions):
     validation_path: OptionalNonEmptyStr = None
     file_type: OptionalNonEmptyStr = None
     template: NonEmptyStr = "alpaca"
-    column_mapping: Optional[dict[str, str]] = None
+    column_mapping: Optional[dict[NonEmptyStr, NonEmptyStr]] = None
 
     @field_validator("file_type", "template", mode="before")
     @classmethod
@@ -279,20 +302,21 @@ class CustomOptions(PromptResponseOptions):
         return FILE_TYPES.get(ext)
 
     @model_validator(mode="after")
-    def _known_file_type(self) -> "CustomOptions":
-        if self.reader is None:
+    def _known_file_type_and_mapping(self) -> "CustomOptions":
+        if self.reader_for(self.train_path) is None:
             which = f"file_type {self.file_type!r}" if self.file_type is not None else "the train file's extension"
             raise ValueError(f"{which} is not a type the custom data reads, one of {sorted(FILE_TYPES)}")
         if self.validation_path is not None and self.reader_for(self.validation_path) is None:
             raise ValueError(
                 f"the validation file's extension is not a type the custom data reads, one of {sorted(FILE_TYPES)}"
             )
+        if self.column_mapping is not None:
+            allowed = CUSTOM_TEMPLATES[self.template]["required"] | CUSTOM_TEMPLATES[self.template]["optional"]
+            if unsupported := sorted(set(self.column_mapping) - allowed):
+                raise ValueError(
+                    f"column_mapping: template {self.template!r} reads no {unsupported}; it reads {sorted(allowed)}"
+                )
         return self
-
-    @property
-    def reader(self) -> Optional[str]:
-        """The ``datasets`` builder that reads the train file, from ``file_type`` or else its extension."""
-        return self.reader_for(self.train_path)
 
 
 class CustomProvider(PromptResponseProvider):
@@ -316,10 +340,10 @@ class CustomProvider(PromptResponseProvider):
         train = self._read(settings.train_path)
         validation = self._read(settings.validation_path) if settings.validation_path else None
         self.column_mapping = resolve_column_mapping(
-            settings.template, settings.column_mapping, set(train.column_names)
+            settings.template, settings.column_mapping, set(train.column_names or ())
         )
         if validation is not None:
-            val_cols = set(validation.column_names)
+            val_cols = set(validation.column_names or ())
             required = CUSTOM_TEMPLATES[settings.template]["required"]
             missing = {self.column_mapping[k] for k in required if self.column_mapping[k] not in val_cols}
             if missing:
@@ -327,6 +351,9 @@ class CustomProvider(PromptResponseProvider):
                     f"validation file {settings.validation_path!r} is missing required columns {sorted(missing)}; "
                     f"it has {sorted(val_cols)}"
                 )
+            for key in sorted(CUSTOM_TEMPLATES[settings.template]["optional"]):
+                if key in val_cols and key not in self.column_mapping:
+                    self.column_mapping[key] = key
         return train, validation
 
     def prompt_and_response(self, example):
