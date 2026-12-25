@@ -1,4 +1,4 @@
-"""All layers of the fused prefill against the fp32 reference. Usage: TEXT TOKENS R[,R2,..] [LAYERS]
+"""All layers of the fused prefill against the fp32 reference. Usage: TEXT TOKENS R[,R2,..] [LAYERS] [TIME_TOKENS]
 The embedding and all layers run on the device; the final norm and LM head run on the host in fp32 here (from the device's
 last hidden state), so the KL is that of the layers alone. Every bucket must give the same bits (resume == full)."""
 import os, sys, time
@@ -22,6 +22,7 @@ def kl(ref, got):
 def main():
     text, n, Rs = sys.argv[1], int(sys.argv[2]), [int(r) for r in sys.argv[3].split(",")]
     nl = int(sys.argv[4]) if len(sys.argv) > 4 else L.LAYERS
+    time_n = int(sys.argv[5]) if len(sys.argv) > 5 else 0  # also time a cold prompt of this many tokens (repeated text)
     ck = L.Checkpoint()
     g = safe_open(f"{WORK}/ref/goldens/{text}/common.safetensors", "pt")
     ids = g.get_tensor("ids")[:n]
@@ -35,9 +36,11 @@ def main():
         emb = ttnn.from_torch(ck.get("embed_tokens.weight")[None, None], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
         nb = -(-n // 128)
-        kv = {l: kv_tensor(mesh, nb + 8) for l in range(nl)}
-        pf = P.Prefill(mesh, ck, w, kv, embed=emb)
-        table = torch.randperm(nb + 8)[: nb + 1]
+        blocks = max(nb + 8, time_n // 128 + 8)
+        kv = {l: kv_tensor(mesh, blocks) for l in range(nl)}
+        pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=max(8192, time_n + 512))
+        perm = torch.randperm(blocks)
+        table = perm[: nb + 1]
         print(f"loaded {time.time() - t0:.1f} s", flush=True)
         first = None
         for R in Rs:
@@ -62,6 +65,26 @@ def main():
                 first = state
             else:
                 print(f"R {R} == R {Rs[0]} bit for bit (x, KV of 3 layers): {[torch.equal(p, q) for p, q in zip(first, state)]}", flush=True)
+            if R >= 2 and n >= 256:  # two users of different length and start in one call == the same positions alone
+                a0, other = (n - 1) // 128 * 128, perm[nb + 1 :]
+                last = pf.run(prog, [(ids[:100].tolist(), 0, other), (ids[a0:n].tolist(), a0, table)])
+                y = ttnn.to_torch(ttnn.get_device_tensors(xo)[0])[0, 0]
+                b = 128
+                same = [torch.equal(y[:100], x[:100]), torch.equal(y[b : b + n - a0], x[a0:n])]
+                print(f"R {R}: rows (100 tokens at 0, {n - a0} at {a0}) in one call == solo {same}; last rows {last}", flush=True)
+            if time_n and R == max(Rs):
+                tt, tab = (ids.tolist() * (time_n // n + 1))[:time_n], torch.arange(blocks)
+                ttnn.synchronize_device(mesh)
+                ms = []
+                for a in range(0, time_n, C):
+                    t0 = time.time()
+                    pf.run(prog, [(tt[a : a + C], a, tab)])
+                    ttnn.synchronize_device(mesh)
+                    ms.append((time.time() - t0) * 1e3)
+                cum = torch.tensor(ms).cumsum(0)
+                pts = [c for c in (4096, 8192, 16384, 32768, 65536, 131072) if c <= time_n and c % C == 0]
+                print("TIME seconds by prompt length", {c: round(cum[c // C - 1].item() / 1e3, 3) for c in pts})
+                print("TIME chunk ms at start", {c: round(ms[c // C], 1) for c in range(0, time_n, max(C, time_n // 8))}, flush=True)
             ttnn.deallocate(xo)
         x = first[0]
         if nl == L.LAYERS:
