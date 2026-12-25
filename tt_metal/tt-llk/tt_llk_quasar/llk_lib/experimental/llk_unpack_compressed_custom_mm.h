@@ -150,6 +150,43 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
 }
 
 /**
+ * @brief The start of the execute that the tile version and the face version of compressed matrix multiply share:
+ *        it checks the arguments and sets the counters of both unpackers.
+ *
+ * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
+ * @param kt_dim: Number of tiles in the common dimension, values >= 1.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
+ * @param src_b_shape: Input 0/SrcB tile shape, the one the init was called with.
+ * @note Not an execute to call from a kernel. Call @ref _llk_unpack_compressed_custom_mm_ or
+ *       @ref _llk_unpack_face_compressed_custom_mm_.
+ */
+TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_execute_common_(
+    const std::uint32_t base_address_in1,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim,
+    const std::uint32_t start_l1_tile_idx_0,
+    const ckernel::TensorShape src_b_shape)
+{
+    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
+    LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+
+    // A weight tile always unpacks to Dst tile 0, and in the face version its faces to Dst tiles 0 - 3, from the
+    // addresses the ARG FIFO gives. The unpacker still adds its face and row counters on both sides, so every counter
+    // of UNPACR0 is cleared and none is left to the op before.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    // The same for UNPACR1: the Input0 replay only sets its Dst tile counter, and the unpacker adds its face and row
+    // counters as well.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
+    // so the index is scaled as in _llk_unpack_matmul_.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(
+        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
+}
+
+/**
  * @brief Unpacks operands for compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1 [kt_dim, ct_dim] -> SrcA.
  *
  * For every k, unpacks Input0 tile k once and then the ct_dim weight tiles of row k. A zero weight tile is not read
@@ -174,27 +211,13 @@ inline void _llk_unpack_compressed_custom_mm_(
     const std::uint32_t start_l1_tile_idx_0,
     const ckernel::TensorShape src_b_shape)
 {
-    LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
-    LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+    _llk_unpack_compressed_custom_mm_execute_common_(base_address_in1, kt_dim, ct_dim, start_l1_tile_idx_0, src_b_shape);
 
     const std::uint32_t* const meta = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     const std::uint32_t num_tiles   = kt_dim * ct_dim;
     // A store to this address pushes one entry into the UNPACR0 ARG FIFO.
     volatile std::uint32_t* const arg_fifo_push =
         reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
-
-    // Weight tiles always unpack to Dst tile 0, from the address the ARG FIFO gives. The unpacker still adds its face
-    // and row counters on both sides, so every counter of UNPACR0 is cleared and none is left to the op before.
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
-    // The same for UNPACR1: the Input0 replay only sets its Dst tile counter, and the unpacker adds its face and row
-    // counters as well.
-    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
-    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
-    // so the index is scaled as in _llk_unpack_matmul_.
-    TT_SET_SRC_TILE_FACE_ROW_IDX(
-        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
 
     const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
     {
