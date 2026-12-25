@@ -280,8 +280,9 @@ def print_profile(pf, chips=(0,)):
     """stage boundaries stamped by dm.cpp (PROF): us from the program's first stamp, median and latest over the 104 cores"""
     for chip in chips:
         d = ttnn.to_torch(ttnn.get_device_tensors(pf.sync)[chip]).to(torch.int64).reshape(110, 512) & 0xFFFFFFFF
-        d = d[[ALL.index(c) for c in CORES.values()]]
-        n = int(d[0, 64])
+        d = d[d[:, 16] > 0]  # the matmul cores (word 16: number of stamps), whatever the shard order
+        n = int(d[0, 16])
+        assert len(d) == 104 and (d[:, 16] == n).all(), (len(d), n)
         t = d[:, 256 : 256 + 2 * n].reshape(104, n, 2)
         t0 = t[:, 0, 1].min()
         prev = 0.0
