@@ -7,8 +7,10 @@
 #
 # Chunking. A step is all prefill or all decode, so while prompts arrive each running user gets DECODE_STEPS tokens per
 # PREFILL_STEPS chunks:  tokens/s per user = DECODE_STEPS / (PREFILL_STEPS * CHUNK / prefill_rate + DECODE_STEPS * step).
-# The spec's floor under mixed load is 5 tokens/s; 4096 / 1 / 2 holds it for prefill rates above ~11,500 tokens/s at a
-# 25 ms step. A lone prompt runs its chunks back to back.
+# The spec's floor under mixed load is 5 tokens/s. On the stand-in at an assumed 12 ms step and 12,000 prefill tokens/s,
+# four 32K prompts at once: 4096 / 1 / 2 leaves the slowest user 4.4 tokens/s in its worst 5 s, 4096 / 1 / 4 leaves 8.8 and
+# costs the prompts 4 % of their first-token time. Set it again from the model's own rates. A lone prompt runs its chunks
+# back to back.
 set -eu
 M=$(cd "$(dirname "$0")/.." && pwd); CK=$(cd "$M/../../.." && pwd); W=$(dirname "$CK")
 MODE=model PORT=${PORT:-8000}
@@ -19,7 +21,7 @@ MODEL=${MODEL:-meta-models/Muse-Glimmer-1.5-30B}
 export HF_HOME=${HF_HOME:-$W/hf} HF_HUB_OFFLINE=1
 SNAP=${SNAP:-$(ls -d "$HF_HOME"/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/* | head -1)}
 CONTEXT=${CONTEXT:-1048576} USERS=${USERS:-16} BLOCK=${BLOCK:-128}
-CHUNK=${CHUNK:-4096} PREFILL_STEPS=${PREFILL_STEPS:-1} DECODE_STEPS=${DECODE_STEPS:-2}
+CHUNK=${CHUNK:-4096} PREFILL_STEPS=${PREFILL_STEPS:-1} DECODE_STEPS=${DECODE_STEPS:-4}
 TRACE_REGION=${TRACE_REGION:-200000000} L1_SMALL=${L1_SMALL:-0} # as tt/device.py
 HOST=${HOST:-127.0.0.1} HEALTH_S=${HEALTH_S:-2400} LIMIT_S=${LIMIT_S:-172800}
 RUN=${RUN:-$W/work/serve/run-$PORT}
