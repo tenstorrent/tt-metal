@@ -86,6 +86,8 @@ def main(layer, fid):
         start = t[..., 0].min(1)
         end = t[..., 3 + len(segs) - 1].max(1)
         us = (end - start) / 1350
+        rd = (t[..., 1].max(1) - start) / 1350
+        print(f"RES readers done after {np.round(rd, 1)} us")
         print(f"RES layer {layer} {fid}: {total * 32 / 1e6:.1f} MB per chip in {np.round(us, 1)} us = {np.round(total * 32 / us / 1e3)} GB/s")
         prev = t[..., 0]
         for j, s in enumerate(segs):
@@ -110,6 +112,7 @@ def main(layer, fid):
                 g = got[c, k, ooff[j] // 4 :][: nc * (32 if s.th == 32 else 512)]
                 if s.th == 16:  # 16x32 tiles of two faces: row 0 of each
                     g = np.concatenate([g.reshape(nc, 2, 16, 16)[:, 0, 0], g.reshape(nc, 2, 16, 16)[:, 1, 0]], 1).reshape(-1)
+                assert np.isfinite(g).all(), s.name
                 worst[s.name] = max(worst.get(s.name, 0), np.linalg.norm(g - want) / np.linalg.norm(want))
                 at += s.bytes
     print("RES worst relative error per segment:", {k: f"{v:.1e}" for k, v in worst.items()})

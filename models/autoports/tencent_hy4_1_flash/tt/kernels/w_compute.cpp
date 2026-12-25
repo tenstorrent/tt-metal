@@ -19,14 +19,21 @@ void kernel_main() {
     const uint32_t ring = get_common_arg_val<uint32_t>(0), in0 = get_common_arg_val<uint32_t>(1), out = get_common_arg_val<uint32_t>(2);
     [[maybe_unused]] volatile uint32_t* res = reinterpret_cast<volatile uint32_t*>(get_common_arg_val<uint32_t>(3));
     compute_kernel_hw_startup<SrcOrder::Reverse>(I0, W0, O0);
+    uint32_t shape = 0;  // tile height programmed now: 0 = 32 rows, 1 = 16
     uint32_t off = 0, freed = 0;  // stream position in bytes, bursts given back
     for (uint32_t s = 0; s < NSEG; ++s) {
         const uint32_t a = 4 + s * 8;
         const uint32_t nr = get_common_arg_val<uint32_t>(a), nc = get_common_arg_val<uint32_t>(a + 1), ct = get_common_arg_val<uint32_t>(a + 2);
         const uint32_t half = get_common_arg_val<uint32_t>(a + 3), f = get_common_arg_val<uint32_t>(a + 4) * 2 + half;
         const uint32_t w = W0 + f, i = I0 + half, o = O0 + half, tb = WBYTES[f], start = off;
-        reconfig_data_format(w, i);
-        pack_reconfig_data_format(o);
+        if (half != shape) {  // tile geometry changes too: the plain reconfig leaves it as it was (wrong values)
+            reconfig_full_operand<SrcOrder::Reverse>(i, w);
+            pack_reconfig_data_format<true>(o);
+            shape = half;
+        } else {
+            reconfig_data_format<SrcOrder::Reverse>(i, w);
+            pack_reconfig_data_format(o);
+        }
         UNPACK((get_local_cb_interface(i).fifo_rd_ptr = (in0 + get_common_arg_val<uint32_t>(a + 5)) >> 4));
         PACK((get_local_cb_interface(o).fifo_wr_ptr = (out + get_common_arg_val<uint32_t>(a + 6)) >> 4));
         uint32_t cur = 0;
@@ -59,6 +66,7 @@ void kernel_main() {
             cb_pop_front(SYNC, off / BURST - freed);
             freed = off / BURST;
         }
+        PACK((ckernel::tensix_sync()));  // the RISC runs ahead of the packer; stamp when it has finished
         PACK((res[4 + s] = now()));
     }
     if (off % BURST) {
