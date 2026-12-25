@@ -459,8 +459,7 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
 
         // Every counter the MOP reads is set here, so the call does not depend on what the pack thread ran
         // before it: X/Y and Z of channel 0 (dest row and tile), Y and Z of channel 1 (L1 row), then W (the
-        // block's first tile in dest). Three instructions, and the exit below drops one, so the call issues
-        // as many as it did before.
+        // block's first tile in dest).
         namespace adc = hal::counters::adc;
         adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
         set_dst_write_addr(tile_dst_offset);
