@@ -95,6 +95,101 @@ sfpi_inline sfpi::vFloat calculate_sfpu_binary_power(sfpi::vFloat base, sfpi::vF
     return result;
 }
 
+template <BinaryOp BINOP, int ITERATIONS>
+sfpi_inline void calculate_sfpu_binary_addr_mod(
+    const std::uint32_t offset_in0, const std::uint32_t offset_in1, const std::uint32_t offset_out) {
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_in0);
+        TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_in1);
+        if constexpr (BINOP == BinaryOp::MUL) {
+            TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+        } else if constexpr (BINOP == BinaryOp::ADD) {
+            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        } else if constexpr (BINOP == BinaryOp::SUB) {
+            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LREG0, 2);
+        } else if constexpr (BINOP == BinaryOp::RSUB) {
+            TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG0, p_sfpu::LREG0, 2);
+        }
+        TT_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_out);
+    }
+}
+
+template <BinaryOp BINOP, int ITERATIONS>
+sfpi_inline void calculate_sfpu_binary_fast(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    constexpr std::uint32_t dst_tile_size = 64;
+    const std::uint32_t offset_in0 = dst_index_in0 * dst_tile_size;
+    const std::uint32_t offset_in1 = dst_index_in1 * dst_tile_size;
+    const std::uint32_t offset_out = dst_index_out * dst_tile_size;
+
+#ifndef DISABLE_SFPLOADMACRO
+    if constexpr (ITERATIONS >= 4) {
+        // Self-contained SFPLOADMACRO setup (5 instructions, zero sfpu_binary_init() dependency):
+        // preserves compatibility with kernels that switch between SFPU ops without re-calling
+        // add/sub/mul/rsub_binary_tile_init().
+        // InstructionTemplate[0] (VD=12): op(VD, LREG0) -> VD.
+        if constexpr (BINOP == BinaryOp::MUL) {
+            TTI_SFPMUL(p_sfpu::LREG0, 0, p_sfpu::LCONST_0, 12, 0);
+        } else if constexpr (BINOP == BinaryOp::ADD) {
+            TTI_SFPADD(p_sfpu::LCONST_1, 0, p_sfpu::LREG0, 12, 0);
+        } else if constexpr (BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) {
+            TTI_SFPADD(p_sfpu::LCONST_1, 0, p_sfpu::LREG0, 12, 2);
+        }
+
+        const bool in_place_in0 = (BINOP != BinaryOp::RSUB) && (dst_index_out == dst_index_in0);
+        const bool in_place_in1 = (BINOP != BinaryOp::SUB) && (dst_index_out == dst_index_in1);
+
+        if (in_place_in0 || in_place_in1) {
+            // Macro 0: 2 cycles/row (Load LREG0; SFPLOADMACRO LREG1 -> MAD + Store).
+            constexpr std::uint32_t mad_bits = 0x80u | 0x40u | (0u << 3) | 4u;
+            constexpr std::uint32_t store_bits = 0x00u | 0x40u | (2u << 3) | 3u;
+            TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8));
+            TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8));
+            TTI_SFPCONFIG(0, 4 + 0, 0);
+            TTI_SFPCONFIG(0x110, 8, 1);
+
+            const std::uint32_t offset_macro = offset_out;
+            const std::uint32_t offset_other = in_place_in0 ? offset_in1 : offset_in0;
+
+#pragma GCC unroll 8
+            for (int d = 0; d < ITERATIONS; d++) {
+                TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_other);
+                TT_SFPLOADMACRO((0 << 2) | p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_macro);
+            }
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            TTI_SFPNOP;
+            return;
+        }
+
+        // Out-of-place (and SUB with out==in1, RSUB with out==in0):
+        // Macro 1: 3 cycles/row (Load LREG0; SFPLOADMACRO offset_out; Load LREG1 -> MAD + Store).
+        constexpr std::uint32_t mad_bits = 0x80u | 0x40u | (1u << 3) | 4u;
+        constexpr std::uint32_t store_bits = 0x00u | 0x40u | (3u << 3) | 3u;
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8));
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8));
+        TTI_SFPCONFIG(0, 4 + 1, 0);
+        TTI_SFPCONFIG(0x220, 8, 1);
+
+        const std::uint32_t offset_vd = (BINOP == BinaryOp::RSUB) ? offset_in1 : offset_in0;
+        const std::uint32_t offset_lreg0 = (BINOP == BinaryOp::RSUB) ? offset_in0 : offset_in1;
+
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            TT_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_lreg0);
+            TT_SFPLOADMACRO((1 << 2) | p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_out);
+            TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_vd);
+        }
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        return;
+    }
+#endif
+    calculate_sfpu_binary_addr_mod<BINOP, ITERATIONS>(offset_in0, offset_in1, offset_out);
+}
+
 template <
     bool APPROXIMATION_MODE,
     BinaryOp BINOP,
@@ -103,6 +198,15 @@ template <
     DstRoundingMode dst_rounding_mode = DstRoundingMode::Default>
 inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    if constexpr (
+        (is_fp32_dest_acc_en &&
+         (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::MUL || BINOP == BinaryOp::RSUB)) ||
+        (!is_fp32_dest_acc_en && dst_rounding_mode == DstRoundingMode::Default &&
+         (BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB))) {
+        calculate_sfpu_binary_fast<BINOP, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        return;
+    }
+
     static constexpr float nan = std::numeric_limits<float>::quiet_NaN();
     // XLOGY: the log body's two polynomial constants are bound here and held in LREGs across the
     // loop; as literals inside the loop they would be re-materialised on every row.
@@ -220,6 +324,11 @@ inline void calculate_sfpu_binary(
 template <bool APPROXIMATION_MODE, BinaryOp BINOP, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_mul(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    if constexpr (is_fp32_dest_acc_en) {
+        calculate_sfpu_binary_fast<BinaryOp::MUL, ITERATIONS>(dst_index_in0, dst_index_in1, dst_index_out);
+        return;
+    }
+
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
     for (int d = 0; d < ITERATIONS; d++) {
@@ -283,7 +392,8 @@ inline void calculate_sfpu_binary_div(
             // sign test on SFPIADD, and the compares narrow lanes without SFPAND.
             v_if(!(ea >= 1 && ea < 255 && eb >= -126 && eb < 128)) {
                 sfpi::vFloat scale = sfpi::setman(sfpi::as<sfpi::vFloat>(~sfpi::as<sfpi::vInt>(in1)), 0);
-                sfpi::vFloat nan_divisor = sfpi::as<sfpi::vFloat>(sfpi::mask(sfpi::setsgn(in1, 0) > std::numeric_limits<float>::infinity()));
+                sfpi::vFloat nan_divisor =
+                    sfpi::as<sfpi::vFloat>(sfpi::mask(sfpi::setsgn(in1, 0) > std::numeric_limits<float>::infinity()));
                 // Inverting in1 also inverts the scale's sign, so negate the product.
                 result = nan_divisor - in0 * scale;
             }
