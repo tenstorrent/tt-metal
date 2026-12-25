@@ -4,8 +4,10 @@
 """Time one GLM-5.4 pass-2 TransformerBlock on a 5,120-token chunk.
 
 Full TransformerBlocks use GLM-5.3 weights, captured inputs and pass-1 top-k.
-Shared blocks use random weights, which can change MoE routing. The boundary block
-uses the preceding group's indices and sends bank A to the measured leader.
+The shared and boundary roles use the same synthetic block for a given capture.
+Boundary attention consumes the other group's indices and sends bank A to the measured
+leader. Its attention output can still change MoE routing, so compare MLA timings to
+isolate dispatch costs.
 
 Run locally on a high-power 8x4 Galaxy with the GLM-5.3 checkpoint, prefill
 weight cache and prompt captures mounted. For example, from the repo root
@@ -13,6 +15,8 @@ weight cache and prompt captures mounted. For example, from the repo root
     MESH_DEVICE=TG python3 -m pytest models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank_transformer_block_perf.py -s
 
 All five roles have timing targets at 64k and 512k for L58 (median) and L42 (max).
+Use the median of three batches per mode at those depths to limit the effect of host jitter.
+Other depths run once.
 """
 
 import functools
@@ -63,14 +67,15 @@ NUM_LINKS = 2
 CASE = {role: f"glm_5_4-two_bank_transformer_block_{role}" for role in ROLES}
 # Local medians of three timing batches on a 14 kW Blackhole Galaxy (8x4).
 # Each row lists (untraced, traced) in ms at 64k and 512k. For boundary, the label names the receiving group.
-# At 512k use the observed midpoint for both L58 leader replays (5% spread) and L42 first_full
-# untraced (4.307–4.697 ms across four batches).
+# L58 traced at 512k has two repeatable timings for each leader. Center on the observed
+# three-batch median ranges (first_full 2.671–2.802 ms, full 2.597–2.740 ms).
+# L42 first_full untraced uses the median of five batches, including one slow batch at 4.697 ms.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (3.286, 2.530, 3.428, 2.753), "L42-max": (3.177, 2.393, 4.502, 3.587)},
+    CASE["first_full"]: {"L58-median": (3.286, 2.530, 3.428, 2.737), "L42-max": (3.177, 2.393, 4.344, 3.587)},
     CASE["shared_presend"]: {"L58-median": (3.209, 2.552, 4.378, 3.686), "L42-max": (3.374, 2.639, 4.365, 3.675)},
     CASE["shared_last"]: {"L58-median": (3.095, 2.488, 4.048, 3.463), "L42-max": (3.129, 2.535, 3.513, 2.922)},
-    CASE["boundary"]: {"L58-median": (3.221, 2.583, 3.406, 2.680), "L42-max": (3.316, 2.605, 4.325, 3.675)},
-    CASE["full"]: {"L58-median": (3.159, 2.454, 3.351, 2.657), "L42-max": (3.053, 2.333, 4.190, 3.518)},
+    CASE["boundary"]: {"L58-median": (3.091, 2.421, 4.475, 3.765), "L42-max": (3.363, 2.680, 4.341, 3.635)},
+    CASE["full"]: {"L58-median": (3.159, 2.454, 3.351, 2.669), "L42-max": (3.053, 2.333, 4.190, 3.518)},
 }
 PERF_TARGETS_MS = {
     (case, "Galaxy", f"real_{layer}_{data}", mode): ms
@@ -105,8 +110,10 @@ def _transformer_block(case, layer, kind):
         state_dict = {}
     else:
         cache = None
+        # Give the boundary and same-group senders identical router and attention weights.
+        follower = case.groups[case.timed_group][1]
         state_dict = glm_random_layer_state_dict(
-            case.p2, GLM54Config, layer, GLM54_SYNTHETIC_SEED, experts=_random_experts()
+            case.p2, GLM54Config, follower, GLM54_SYNTHETIC_SEED, experts=_random_experts()
         )
     return TtPrefillBlock(
         mesh_device=case.mesh,
@@ -158,11 +165,13 @@ def transformer_block_factory(kinds: dict):
     return factory
 
 
-def _report_transformer_block_roles(device_params, case, *, roles, scenario, weights):
+def _report_transformer_block_roles(device_params, case, *, roles, layer, data, weights):
     """Time each decoder role and check its targets."""
+    scenario = f"real_{layer}_{data}"
     distinct = case.distinct_rows_chip0(roles)
     print(f"{scenario}: top-k {case.topk_rows}, distinct rows on chip 0: {distinct}")
-    measured = measure_roles(case, roles, transformer_block=True)
+    batches = 3 if data in REAL_GATED else 1
+    measured = measure_roles(case, roles, transformer_block=True, batches=batches)
     report_roles(
         measured,
         names=CASE,
@@ -170,7 +179,7 @@ def _report_transformer_block_roles(device_params, case, *, roles, scenario, wei
         scenario=scenario,
         targets=PERF_TARGETS_MS,
         margins=MARGIN_OVERRIDES,
-        metadata=case.timing_metadata(device_params),
+        metadata={**case.timing_metadata(device_params), "timing_batches": batches},
         weights=weights,
         distinct_rows=distinct,
     )
@@ -214,7 +223,8 @@ def test_glm54_two_bank_transformer_block_first_full_and_shared_perf(
         device_params,
         case,
         roles=FIRST_ROLES,
-        scenario=f"real_{layer}_{data}",
+        layer=layer,
+        data=data,
         weights={
             "first_full": "pretrained",
             **dict.fromkeys(SHARED_ROLES, "random (MoE routes unlike the trained router)"),
@@ -244,6 +254,7 @@ def test_glm54_two_bank_transformer_block_full_perf(
         device_params,
         case,
         roles=BOUNDARY_ROLES,
-        scenario=f"real_{layer}_{data}",
+        layer=layer,
+        data=data,
         weights={"boundary": "random with previous group top-k", "full": "pretrained"},
     )

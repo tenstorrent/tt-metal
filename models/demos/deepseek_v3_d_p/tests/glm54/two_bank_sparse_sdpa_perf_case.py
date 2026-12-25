@@ -56,7 +56,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 SENTINEL = 0xFFFFFFFF
 LOOP_LAYERS = (1, 2)  # The dispatch comparison runs a single full/shared pair.
-FIRST_GROUP = (1, 2, 3)  # Full, shared sender, shared receiver.
+FIRST_GROUP = (1, 2, 3)  # Leader, timed follower, pre-send destination.
 LOOP_GROUPS = ((26, 27, 28, 29), (30, 31))  # Adjacent pass-1 groups for synthetic and 1M cases.
 KV_FORMAT = "scaled_fp8"
 CAPTURE_MODEL = "glm_5_3"
@@ -369,13 +369,24 @@ class TwoBankSparseSdpaPerfCase:
         h = read_sharded_rows(data.captured, data.captured.name, start, start + CHUNK_TOKENS)
         return self._to_device(h.reshape(1, 1, CHUNK_TOKENS, -1)[:, :, _flat_chip_order(self.sp, start)])
 
-    def distinct_rows_chip0(self, roles) -> dict[str, int]:
-        """Count the historical rows each role consumes. A boundary sends the next group's rows."""
+    def distinct_rows_chip0(self, roles) -> dict[str, dict[str, int]]:
+        """Count distinct bank A rows requested by chip 0, including the current chunk."""
         counts = {}
         for group, topk in self.topks.items():
             host = ttnn.to_torch(ttnn.get_device_tensors(topk)[0]).to(torch.int64) & 0xFFFFFFFF
-            counts[group] = int(host[host < self.prior].unique().numel())
-        return {role: counts[self.timed_group if role == "full" else 0] for role in roles}
+            rows = host[host < self.capacity].unique()
+            counts[group] = (int((rows < self.prior).sum()), rows.numel())
+
+        metrics = {}
+        for role in roles:
+            historical, consumed = counts[self.timed_group if role == "full" else 0]
+            sent = counts[self.timed_group][1] if role == "boundary" else consumed
+            metrics[role] = {
+                "distinct_historical_rows_chip0": historical,
+                "consumed_rows_chip0": consumed,
+                "presend_rows_chip0": 0 if role == "shared_last" else sent,
+            }
+        return metrics
 
     def _packed_rows(self, seed: int, *, shard=False) -> ttnn.Tensor:
         """Shard a full chunk for accuracy checks, or replicate a chip's rows for timing setup."""
@@ -576,7 +587,7 @@ class TwoBankSparseSdpaPerfCase:
         layer = {
             "first_full": first,
             "shared_presend": first + 1,
-            "shared_last": first + 1,
+            "shared_last": first + 1,  # Same follower weights, terminal schedule.
             "boundary": self.groups[0][-1],
             "full": self.groups[-1][0],
         }[role]
@@ -625,8 +636,10 @@ class TwoBankSparseSdpaPerfCase:
 
         def recording_send(storage, output, plan, part, slot):
             if part == SparseKvDispatchPart.ALL:
-                assert plan is outgoing.plan and plan.sp_axis is not None
+                assert outgoing is not None and plan is outgoing.plan and plan.sp_axis is not None
+                assert storage is self.cache.storage
                 assert slot["batch_slot_layer_idx"] == outgoing.cache_layer_idx
+                assert output.buffer_address() == mla._pass2_buffer(outgoing.parity).buffer_address()
             else:
                 assert plan is index._chunk.window_plan
             parts.append(part)
