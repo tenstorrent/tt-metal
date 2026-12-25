@@ -356,6 +356,31 @@ def test_a_layer_built_only_at_bf8_is_incomplete_at_the_default(monkeypatch, tmp
     assert load() == {}
 
 
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_an_expert_without_any_file_does_not_hide_the_others(tmp_path, missing):
+    """At the default precision, a layer with bfp8 files needs the bfp4 files of every expert, also when one expert has
+    no file at either precision."""
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    name = f"layer_{_MLA_LAYER}.routed_expert.local_{{}}_{{}}_dtype_{{}}_layout_TILE.tensorbin"
+    projections = ("gate", "up", "down")
+
+    def touch(experts, tag):
+        for le in experts:
+            for proj in projections:
+                (tmp_path / name.format(le, proj, tag)).touch()
+
+    cached = lambda n: layer_is_cached(tmp_path, _MLA_LAYER, experts_per_chip=n)  # noqa: E731
+    present = [le for le in range(3) if le != missing]
+    assert cached(3)  # no bfp8 file: the marker is enough
+    touch(present, "BFLOAT8_B")
+    assert not cached(3)
+    touch(present, "BFLOAT4_B")
+    assert not cached(3)
+    touch([missing], "BFLOAT4_B")
+    assert cached(3)
+    assert not cached(0)  # the number of experts is not known, so the files cannot vouch for all of them
+
+
 # --- One directory listing per check ---------------------------------------------------------
 #
 # The preflight answers from one FastCacheChecker listing instead of a Path.glob per tensorbin per layer (a full

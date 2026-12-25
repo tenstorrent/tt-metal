@@ -21,7 +21,6 @@ root is read off the index rather than guessed, and `language_model.model.` is t
 
 from __future__ import annotations
 
-import itertools
 import os
 from pathlib import Path
 
@@ -315,8 +314,9 @@ def _lacks_expert_files(
     root: Path | None, layer_idx: int, model_cfg: type, experts_per_chip: int, dtype, listing: FastCacheChecker | None
 ) -> bool:
     """A marked layer without all its routed experts at `dtype` (None: the default, bfp4). The marker does not record a
-    precision. Another one's files are all looked for. For the default the marker is enough, unless the layer has
-    experts at another precision: it may have been built at that one alone, so each of those needs its bfp4 file."""
+    precision. Another one's files are all looked for. For the default the marker is enough, unless the layer has any
+    expert file at another precision: it may have been built at that one alone, so every expert's bfp4 files are
+    looked for too."""
     default = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE
     dtype = default if dtype is None else dtype
     if layer_idx < model_cfg.NUM_DENSE_LAYERS or not _marker_exists(root, layer_idx):
@@ -331,13 +331,20 @@ def _lacks_expert_files(
     if dtype != default:
         assert experts_per_chip > 0, f"checking a layer's {dtype.name} expert files needs experts_per_chip"
         return not all(has(le, proj, dtype) for le in range(experts_per_chip) for proj in projections)
+    # The local index is the glob's one "*", so an expert missing at both precisions does not hide the ones after it.
     others = [d for d in (ttnn.bfloat4_b, ttnn.bfloat8_b) if d != default]
-    for le in itertools.count():
-        built = [proj for proj in projections if any(has(le, proj, d) for d in others)]
-        if not built:
-            return False
-        if not all(has(le, proj, default) for proj in built):
-            return True
+    if not any(
+        listing.pattern_exists(
+            f"layer_{layer_idx}.routed_expert.local_*_{proj}_dtype_{d.name}_layout_TILE.tensorbin", "K3 experts"
+        )
+        for d in others
+        for proj in projections
+    ):
+        return False
+    # Without `experts_per_chip` the last experts could be missing unnoticed: count the layer as incomplete.
+    return experts_per_chip <= 0 or not all(
+        has(le, proj, default) for le in range(experts_per_chip) for proj in projections
+    )
 
 
 def layer_is_cached(
