@@ -6,7 +6,7 @@
 // exchange.
 //
 // HeadModel is everything the build derives from the planned layout and the mesh, once a block (the engine's sizing,
-// the reduce-scatter plan, the gather's rings / ports / copy cores, the router cores and their layout, the routing
+// the reduce-scatter plan, the gather's rings and ports, the router cores and their layout, the routing
 // exchange's senders, paths and planner instances, the persistent words each piece needs). build_head_workload makes
 // the per-chip programs from a model, the persistent words' addresses and the tensors:
 //  * the arena is an L1 tensor given to the op (by default one the block's resources keep), not one allocated each
@@ -81,7 +81,8 @@ struct HeadWordsSpec {
     std::string name;
     CoreRangeSet cores;
     uint32_t words;
-    uint32_t align = 0;  // (bytes the words' address must be a multiple of; 0: 16 - MoEBlockResources::persistent_words)
+    uint32_t align =
+        0;  // (bytes the words' address must be a multiple of; 0: 16 - MoEBlockResources::persistent_words)
 };
 
 // The buffers the programs address. Every address argument is one of these plus an offset.
@@ -119,11 +120,9 @@ struct HeadBuffers {
     std::array<uint32_t, kHeadMaxSources> addresses{};
     // row blocks (the head's row blocks k): k, this call's block of its split, its split (chunk_splits)
     uint32_t row_blocks = 1, active_blocks = 1, block = 0, split = 0;
-    // row blocks in one program (merged, k > 1): the call runs every block of its split - x and y hold them
-    // all, block l's at l x stride a bank (B) further; the block words' address (kernels/row_block.hpp)
-    bool merged = false;
     // a padded forward given as the forward's metadata words (moe_head's metadata=, at SOURCE_START; SOURCE_END absent)
     bool padded_forward_metadata = false;
+    // One launch loops over all row blocks. Strides are bytes per bank.
     uint32_t x_stride = 0, y_stride = 0, row_block_words = 0;
     tt::tt_metal::Buffer* operator[](HeadSource source) const { return buffers[source]; }
 };
@@ -151,7 +150,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     tt::tt_metal::distributed::MeshDevice& mesh, const HeadProgramConfig& config, const PortLuts& luts);
 
 // The persistent words the model's programs need (create them in the resources before building).
-std::vector<HeadWordsSpec> head_words(const HeadModel& model);
+std::vector<HeadWordsSpec> head_words(const HeadModel& model, uint32_t mailbox_words = 0);
 
 // Shapes of the head's DRAM tensors (rows of uint32 / elements; see moe_head.cpp for the specs).
 struct HeadTensorShapes {
