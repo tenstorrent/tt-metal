@@ -124,6 +124,8 @@ struct MoEBlockConfig {
     uint32_t split_tokens() const { return plan_tokens() / splits(); }
 
     // Where the persistent words live
+    // Send BF16 activation rows to the expert tilizer without on-wire quantization.
+    bool dispatch_bf16 = false;
     bool persist_l1_small = false;  // in L1_SMALL (else L1)
     // With persist_l1_small: the persistent words (MoEBlockResources::persistent_words) packed into one L1_SMALL slab
     // of at most this many bytes a core, word sets on disjoint cores sharing bytes (0: one L1_SMALL tensor a word set,

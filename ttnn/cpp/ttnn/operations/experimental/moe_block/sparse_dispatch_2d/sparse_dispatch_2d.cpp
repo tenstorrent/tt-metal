@@ -30,11 +30,15 @@ const State& state_of(MoEBlockResources& resources) {
         const Tensor& sems = resources.persistent_words(
             "sparse_dispatch_2d/ports/sems", CoreRangeSet(port_cell_ranges(ports->cores)), SEM_WORDS);
         // One word-aligned page per global slot, shared across layers and trace replays.
-        const uint32_t words = packed_expert_rows::row_bytes(resources.dims().routed_width()) / sizeof(uint32_t);
+        const auto width = resources.dims().routed_width();
+        const bool bf16 = resources.config().dispatch_bf16;
+        const uint32_t columns = bf16 ? width : packed_expert_rows::row_bytes(width) / sizeof(uint32_t);
         const tt::tt_metal::TensorSpec spec(
-            ttnn::Shape({1, 1, resources.config().split_tokens(), words}),
+            ttnn::Shape({1, 1, resources.config().split_tokens(), columns}),
             tt::tt_metal::TensorLayout(
-                DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), DRAM_MEMORY_CONFIG));
+                bf16 ? DataType::BFLOAT16 : DataType::UINT32,
+                tt::tt_metal::PageConfig(Layout::ROW_MAJOR),
+                DRAM_MEMORY_CONFIG));
         const Tensor& packed = resources.persistent_tensor("sparse_dispatch_2d/packed", spec);
         return State{.ports = std::move(ports), .sems = sems, .packed = packed};
     });
