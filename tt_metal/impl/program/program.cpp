@@ -477,6 +477,7 @@ std::optional<std::string> ensure_kernel_binaries(
 
     auto build = [&] {
         try {
+            build_options.separate_format_tables = !kernel->get_shared_ops_source().empty();
             jit_build_genfiles_descriptors(build_env.build_env, build_options);
             kernel->generate_binaries(device, build_options);
         } catch (std::runtime_error& ex) {

@@ -267,8 +267,19 @@ void Kernel::add_defines(const std::map<std::string, std::string>& defines) {
 void Kernel::process_defines(
     const std::function<void(const std::string& define, const std::string& value)> callback) const {
     for (const auto& [define, value] : this->defines_) {
-        callback(define, value);
+        // A request to the build, which the kernel does not see: it must not tell apart kernels that could share their
+        // ops.
+        if (define != internal::SHARED_OPS_DEFINE) {
+            callback(define, value);
+        }
     }
+}
+
+std::string Kernel::get_shared_ops_source() const {
+    const bool requested = this->defines_.contains(internal::SHARED_OPS_DEFINE);
+    const bool supported = !this->is_metal2_kernel() && this->kernel_src_.source_type_ == KernelSource::FILE_PATH &&
+                           this->get_kernel_programmable_core_type() == HalProgrammableCoreType::TENSIX;
+    return requested && supported ? this->kernel_src_.path_.string() : std::string{};
 }
 
 void DataMovementKernel::process_defines(
@@ -281,7 +292,11 @@ void DataMovementKernel::process_defines(
 void ComputeKernel::process_defines(
     const std::function<void(const std::string& define, const std::string& value)> callback) const {
     for (const auto& [define, value] : this->defines_) {
-        callback(define, value);
+        // A request to the build, which the kernel does not see: it must not tell apart kernels that could share their
+        // ops.
+        if (define != internal::SHARED_OPS_DEFINE) {
+            callback(define, value);
+        }
     }
     // pass default noc mode as compute does not need it, just for compile to pass
     callback("NOC_MODE", std::to_string(NOC_MODE::DM_DEDICATED_NOC));

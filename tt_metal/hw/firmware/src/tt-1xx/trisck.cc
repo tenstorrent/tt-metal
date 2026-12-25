@@ -25,6 +25,9 @@
 
 #include "sanitizer/api.h"
 
+// A unit of shared ops (jit_build/shared_ops.hpp) is compiled through this file for its includes. Its kernel has the
+// rest.
+#if !defined(TT_METAL_SHARED_OPS_UNIT)
 // Global vars
 uint32_t unp_cfg_context = 0;
 uint32_t pack_sync_tile_dst_ptr = 0;
@@ -100,3 +103,4 @@ uint32_t _start() {
 #endif
     return measure_stack_usage();
 }
+#endif  // !TT_METAL_SHARED_OPS_UNIT

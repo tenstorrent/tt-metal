@@ -529,6 +529,7 @@ public:
     KernelCrtaLayout get_crta_layout() const override { return crta_layout_; }
     KernelRtaLayout get_rta_layout() const override { return rta_layout_; }
     bool is_metal2_kernel() const override { return is_metal2_kernel_; }
+    std::string get_shared_ops_source() const override;
     void process_include_paths(const std::function<void(const std::string& path)>&) const override;
 
     void validate_runtime_args_size(

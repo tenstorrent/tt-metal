@@ -30,6 +30,9 @@
 #include "tt_metal/fabric/hw/inc/udm/tt_fabric_udm.hpp"
 #endif
 
+// A unit of shared ops (jit_build/shared_ops.hpp) is compiled through this file for its includes. Its kernel has the
+// rest.
+#if !defined(TT_METAL_SHARED_OPS_UNIT)
 uint32_t noc_reads_num_issued[NUM_NOCS];
 uint32_t noc_nonposted_writes_num_issued[NUM_NOCS];
 uint32_t noc_nonposted_writes_acked[NUM_NOCS];
@@ -99,3 +102,4 @@ uint32_t _start() {
 #endif
     return measure_stack_usage();
 }
+#endif  // !TT_METAL_SHARED_OPS_UNIT

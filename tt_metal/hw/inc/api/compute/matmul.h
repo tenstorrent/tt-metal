@@ -29,7 +29,7 @@ namespace ckernel {
 volatile tt_l1_ptr std::uint32_t* throttle_ptr =
     reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(MEM_L1_ARC_FW_SCRATCH);
 // tracks the state of the currently programmed matmul MOP (0: default throttle level, 1: max throttle level)
-static std::uint32_t throttled_mop_status = 0;
+inline std::uint32_t throttled_mop_status = 0;
 
 // clang-format off
 /**

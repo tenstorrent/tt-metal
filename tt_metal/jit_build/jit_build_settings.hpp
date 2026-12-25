@@ -234,6 +234,9 @@ public:
     // Returns true when this compute kernel opted out of the SFPI compiler's replay optimization for its TRISC
     // compiles (internal::DISABLE_SFPU_REPLAY_OPTIMIZATION_DEFINE). Default off: the build recipe is unchanged.
     virtual bool get_sfpu_replay_optimization_disabled() const { return false; }
+    // Returns the path of the kernel's source when the kernel asks to share its ops with other kernels
+    // (internal::SHARED_OPS_DEFINE), else an empty string. Default off: the build is unchanged.
+    virtual std::string get_shared_ops_source() const { return {}; }
 
     // Called to process the user defines
     virtual void process_defines(std::function<void(const std::string& define, const std::string& value)>) const = 0;

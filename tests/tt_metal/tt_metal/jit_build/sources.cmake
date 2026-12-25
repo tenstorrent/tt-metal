@@ -18,6 +18,7 @@ set(UNIT_TESTS_JIT_BUILD_SRC
     test_remote_compile_coordinator.cpp
     test_riscv_pmc_build.cpp
     test_sfpu_replay_opt_out.cpp
+    test_shared_ops.cpp
     test_sync_build_steps.cpp
     test_trisc2_rvv.cpp
 )

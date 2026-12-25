@@ -51,6 +51,7 @@
 #include "llrt/rtoptions.hpp"
 #include "jit_build/kernel_args.hpp"
 #include "jit_build/depend.hpp"
+#include "jit_build/genfiles.hpp"
 #include "jit_build_settings.hpp"
 #include "jit_build_utils.hpp"
 #include "pch.hpp"
@@ -925,11 +926,90 @@ void JitBuildState::write_reuse_cache(std::string_view kernel_name) const {
     write_build_state_hash(out_dir);
 }
 
+jit_build::shared_ops::PrecompiledHeader JitBuildState::get_precompiled_header(
+    const std::string& opt_level, const std::string& cflags, const std::string& default_umbrella) const {
+    const fs::path pch_root = fs::path(env_.out_root_) / "pch";
+    // Blackhole compute kernels use the compute PCH (STL, ckernel.h and the HAL); everything else, or a failed build,
+    // uses the STL PCH. The JIT compile server only builds the recipe's STL PCH.
+    if (this->is_compute_ && !this->is_fw_ && env_.get_arch() == tt::ARCH::BLACKHOLE) {
+        const std::string umbrella = (fs::path(env_.root_) / jit_build::COMPUTE_PCH_UMBRELLA).string();
+        const std::string pch =
+            jit_build::ensure_pch(env_.gpp_, opt_level, cflags, umbrella, pch_root, includes_, defines_);
+        if (!pch.empty()) {
+            // Read before the compile, so a concurrent rebuild of the PCH cannot give this object the new hashes.
+            std::ifstream hashes(pch + std::string(jit_build::PCH_DEPHASH_SUFFIX));
+            return {pch, umbrella, {std::istreambuf_iterator<char>(hashes), std::istreambuf_iterator<char>()}};
+        }
+    }
+    return {jit_build::ensure_pch(env_.gpp_, opt_level, cflags, default_umbrella, pch_root), default_umbrella, {}};
+}
+
+bool JitBuildState::compile_with_shared_ops(
+    const std::string& out_dir,
+    size_t src_index,
+    const JitBuildSettings* settings,
+    const jit_build::TargetRecipe& recipe) const {
+    const std::string source = settings != nullptr ? settings->get_shared_ops_source() : "";
+    if (source.empty() || this->is_fw_ || env_.get_arch() != tt::ARCH::BLACKHOLE) {
+        return false;
+    }
+    // Debug tools that number or log what they find in a kernel's own source, or build it without LTO.
+    static constexpr std::string_view debug_defines[] = {
+        "-DPROFILE_STREAMING",
+        "-DPROFILE_NOC_EVENTS",
+        "-DWATCHER_",
+        "-DDEBUG_",
+        "-DNOC_LOGGING_ENABLED",
+        "-DDEVICE_DEBUG_DUMP",
+        "-DLLK_SAN_ENABLE",
+    };
+    const bool debugs = std::ranges::any_of(
+        debug_defines, [this](std::string_view define) { return defines_.find(define) != std::string::npos; });
+    if (debugs || env_.get_rtoptions().get_build_map_enabled() || settings->get_rvv_enabled()) {
+        return false;
+    }
+
+    const auto reason = jit_build::shared_ops::compile(
+        {.name = settings->get_full_kernel_name(),
+         .source = source,
+         .arg_structs = format_named_arg_structs(*settings),
+         .gpp = env_.gpp_,
+         .opt_level = recipe.compiler_opt_level,
+         .cflags = recipe.cflags,
+         .includes = recipe.includes,
+         .defines = recipe.defines,
+         .entry_source = this->srcs_[src_index],
+         .is_compute = this->is_compute_,
+         .precompiled_header =
+             [this, opt_level = recipe.compiler_opt_level, umbrella = recipe.pch_umbrella](const std::string& cflags) {
+                 return get_precompiled_header(opt_level, cflags, umbrella);
+             },
+         .generated_dir = env_.out_kernel_root_ + settings->get_full_kernel_name(),
+         .out_dir = out_dir,
+         .object = out_dir + this->temp_objs_[src_index],
+         .log = out_dir + this->objs_[src_index] + ".log",
+         .store_dir =
+             (fs::path(env_.out_kernel_root_).parent_path().parent_path() / "shared_ops" / target_name_).string()});
+    if (reason) {
+        log_warning(
+            tt::LogBuildKernels,
+            "Compiling {} for {} without shared ops: {}",
+            settings->get_full_kernel_name(),
+            this->target_name_,
+            *reason);
+    }
+    return !reason;
+}
+
 void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* settings, size_t src_index) const {
     TTZoneScopedD(JIT);
 
     // Use the shared recipe and argv builder to pass defines verbatim without shell escaping.
     const tt::jit_build::TargetRecipe recipe = export_target_recipe(settings);
+
+    if (compile_with_shared_ops(out_dir, src_index, settings, recipe)) {
+        return;
+    }
 
     std::string cflags = recipe.cflags;
     if (env_.get_rtoptions().get_build_map_enabled()) {
@@ -940,32 +1020,8 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
     // Add the machine-local PCH here so exported recipes remain portable.
     // Exclude build-map dump flags from the PCH profile.
-    // Blackhole compute kernels use the compute PCH (STL, ckernel.h and the HAL); everything else, or a failed build,
-    // uses the STL PCH. The JIT compile server only builds the recipe's STL PCH.
-    std::string pch;
-    std::string pch_umbrella = recipe.pch_umbrella;
-    std::string pch_header_hashes;
-    if (this->is_compute_ && !this->is_fw_ && env_.get_arch() == tt::ARCH::BLACKHOLE) {
-        const std::string umbrella = (fs::path(env_.root_) / jit_build::COMPUTE_PCH_UMBRELLA).string();
-        pch = tt::jit_build::ensure_pch(
-            env_.gpp_,
-            recipe.compiler_opt_level,
-            recipe.cflags,
-            umbrella,
-            fs::path(env_.out_root_) / "pch",
-            includes_,
-            defines_);
-        if (!pch.empty()) {
-            // Read before the compile, so a concurrent rebuild of the PCH cannot give this object the new hashes.
-            std::ifstream hashes(pch + std::string(jit_build::PCH_DEPHASH_SUFFIX));
-            pch_header_hashes.assign(std::istreambuf_iterator<char>(hashes), std::istreambuf_iterator<char>());
-            pch_umbrella = umbrella;
-        }
-    }
-    if (pch.empty()) {
-        pch = tt::jit_build::ensure_pch(
-            env_.gpp_, recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella, fs::path(env_.out_root_) / "pch");
-    }
+    const auto [pch, pch_umbrella, pch_header_hashes] =
+        get_precompiled_header(recipe.compiler_opt_level, recipe.cflags, recipe.pch_umbrella);
 
     // Preserve the recipe's defines for watcher logging.
     std::vector<std::string> defines = recipe.defines;
@@ -1030,7 +1086,7 @@ void JitBuildState::compile_one(const string& out_dir, const JitBuildSettings* s
 
 bool JitBuildState::need_compile(const string& out_dir, const string& obj) const {
     return env_.get_rtoptions().get_force_jit_compile() || !fs::exists(out_dir + obj) ||
-           !jit_build::dependencies_up_to_date(out_dir, obj);
+           !jit_build::dependencies_up_to_date(out_dir, obj) || !jit_build::shared_ops::objects_exist(out_dir + obj);
 }
 
 std::bitset<JitBuildState::kMaxBuildBitset> JitBuildState::compile(
@@ -1248,6 +1304,8 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
             }
             link_objs += temp_obj;
             link_objs += " ";
+            link_objs += jit_build::shared_ops::link_arguments(
+                compiled.test(i) ? temp_obj : out_dir + this->objs_[i], this->is_compute_);
         }
         if (reused_objs != 0) {
             BuildCacheTelemetry::inst().record_merge(reused_objs);
@@ -1303,6 +1361,15 @@ void JitBuildState::build(const JitBuildSettings* settings, std::span<const JitB
             src_path.replace_filename(this->temp_objs_[i]);
             dst_path.replace_filename(this->objs_[i]);
             if (compiled.test(i)) {
+                // A kernel that was built with shared ops and now is not leaves the list of its former build behind.
+                const std::string shared_objs = dst_path.string() + std::string(jit_build::shared_ops::OBJECTS_SUFFIX);
+                const std::string temp_shared_objs =
+                    src_path.string() + std::string(jit_build::shared_ops::OBJECTS_SUFFIX);
+                if (fs::exists(temp_shared_objs)) {
+                    fs::rename(temp_shared_objs, shared_objs);
+                } else {
+                    fs::remove(shared_objs);
+                }
                 fs::rename(src_path, dst_path);
                 src_path += ".dephash";
                 dst_path += ".dephash";
@@ -1483,6 +1550,7 @@ bool jit_build_once_no_wait(size_t hash, const std::function<void()>& build_fn) 
 void jit_build_cache_clear() {
     JitBuildCache::inst().clear();
     jit_build::clear_file_hash_cache();
+    jit_build::shared_ops::clear();
 }
 
 }  // namespace tt::tt_metal

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include "jit_build/shared_ops.hpp"
 #include "jit_build/types.hpp"
 #include "jit_build_options.hpp"
 #include <tt-umd/types/arch.hpp>
@@ -181,6 +182,16 @@ protected:
     std::bitset<kMaxBuildBitset> compile(
         const std::string& out_dir, const JitBuildSettings* settings, bool state_changed) const;
     void compile_one(const std::string& out_dir, const JitBuildSettings* settings, size_t src_index) const;
+    // The precompiled header for a compile with these flags, building it if there is none yet.
+    tt::jit_build::shared_ops::PrecompiledHeader get_precompiled_header(
+        const std::string& opt_level, const std::string& cflags, const std::string& default_umbrella) const;
+    // Compiles the kernel's object from ops shared with other kernels, if it asks for that and can be built that way
+    // (jit_build/shared_ops.hpp). Returns false if the caller has to compile it.
+    bool compile_with_shared_ops(
+        const std::string& out_dir,
+        size_t src_index,
+        const JitBuildSettings* settings,
+        const tt::jit_build::TargetRecipe& recipe) const;
     bool need_link(const std::string& out_dir) const;
     void link(const std::string& out_dir, const JitBuildSettings* settings, const std::string& link_objs) const;
     void weaken(const std::string& out_dir) const;
