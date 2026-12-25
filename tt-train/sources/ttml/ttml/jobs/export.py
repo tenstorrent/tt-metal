@@ -29,7 +29,7 @@ from typing import Any, Iterable, Optional, Sequence
 
 import numpy as np
 
-from ttml.common.utils import resolve_str_path
+from ttml.common.utils import resolve_str_path, validate_non_empty_str
 
 from .checkpoint import IDENTITY, STATE_DIR, TRAINER_STATE
 from .model import HfModelProvider, ModelSettings, build_model_provider, check_model_options
@@ -187,7 +187,11 @@ def export_training_checkpoint(
     from ttml.formats import check_rank_zero, hf
 
     check_rank_zero("export_training_checkpoint")
-    source_override = resolve_str_path(hf_source_dir, "hf_source_dir") if hf_source_dir is not None else None
+    source_override = (
+        validate_non_empty_str(resolve_str_path(hf_source_dir, "hf_source_dir"), name="hf_source_dir")
+        if hf_source_dir is not None
+        else None
+    )
     ckpt_root, state = _resolve_state_dir(checkpoint)
     identity = dcp.read_header(str(state)).get(IDENTITY)
     if identity is None:
@@ -201,7 +205,11 @@ def export_training_checkpoint(
         )
     if sft.get("lora") is not None:
         return _export_lora_checkpoint(state, ckpt_root, provider, training, sft, out_dir, dtype=dtype)
-    resolved_source = source_override if source_override is not None else getattr(provider, "hf_source_dir", None)
+    resolved_source = (
+        getattr(provider, "hf_source_dir", None)
+        if sft["model"]["provider"] == "hf" or source_override is None
+        else os.path.expanduser(source_override)
+    )
     return hf.export_from_checkpoint(
         state,
         provider.hf_spec,
