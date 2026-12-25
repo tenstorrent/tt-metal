@@ -340,6 +340,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
+            "glm54_mtp_kv_share.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -1342,6 +1343,25 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc4")
         self.assertIn("PCC GATE SKIPPED", result.stdout)
         self.assertNotIn("PCC GATE PASS", result.stdout)
+
+    def test_glm54_shared_mtp_publishes_seven_decode_levels(self):
+        result, records = self.run_harness("glm54", args=["--variant", "mtp_kv_share"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for role, key in (("runner", "PREFILL_MANIFEST"), ("producer", "PREFILL_PRODUCER_MANIFEST")):
+            env = self.one_record(records, role)["env"]
+            self.assertTrue(env[key].endswith("manifests/glm54_mtp_kv_share.json"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
+
+    def test_glm54_seven_levels_reject_the_four_level_golden(self):
+        result, _ = self.run_harness(
+            "glm54",
+            config="sc1",
+            hosts=self.SC4_HOSTS[:1],
+            args=["--variant", "mtp_kv_share"],
+            extra_env={"PREFILL_GLM54_GOLDEN_ID": "four-level"},
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("GLM-5.4 golden checks require four MTP levels", result.stderr)
 
     def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_six_slots(self):
         result, records = self.run_harness(

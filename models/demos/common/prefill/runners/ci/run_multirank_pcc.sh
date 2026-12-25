@@ -252,7 +252,7 @@ case "${MODEL}" in
     # GLM-5.4 (GLM-5.3 with layers 27-54 run twice) on its production placement: four 8x4 stages, one per galaxy, over
     # the adapter's 106 layer passes. The runner's default split is that placement: G0 = passes 0-25 (L1-26), G1 =
     # 26-53 (loop pass 1 + gate 1), G2 = 54-81 (loop pass 2 + gate 2, sent G1's loop handoff), G3 = 82-105 (L55-78),
-    # with MTP on G3 at GLM-5.3's production MTP settings (glm53_mtp_kv_share.json).
+    # G3 shares one MTP cache across four logical levels by default or seven for mtp_kv_share.
     # Use the released BF16 checkpoint and learned loop gates on both scales. The adapter verifies the
     # matching GLM-5.4 cache, which includes MTP. GLM-5.3's trace supplies only the 1M prompt tokens.
     if [[ -z "${GLM54_HF_MODEL:-}" && -z "${PREFILL_HF_MODEL:-}" ]]; then
@@ -262,9 +262,15 @@ case "${MODEL}" in
     MANIFEST="${MANIFEST_DIR}/glm54.json"
     PERF_ONLY=1
     READY_RANKS=4
+    MTP_MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json"
+    if [[ "${VARIANT}" = _mtp_kv_share ]]; then
+      [[ -z "${PREFILL_GLM54_GOLDEN_ID:-}" ]] || { echo "GLM-5.4 golden checks require four MTP levels" >&2; exit 2; }
+      MANIFEST="${MANIFEST_DIR}/${RUN_NAME}.json"
+      MTP_MANIFEST="${MANIFEST}"
+    fi
     MTP_ENV=""
     for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
-      MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
+      MTP_ENV+=" export ${k}=$(MANIFEST="${MTP_MANIFEST}" manifest_env "${k}");"
     done
     # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.

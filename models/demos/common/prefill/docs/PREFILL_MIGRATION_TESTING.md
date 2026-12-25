@@ -323,9 +323,14 @@ For shared MTP, set `PREFILL_MTP_LEVELS=1` and match `PREFILL_MTP_DECODE_LEVELS`
 to decode. As in GLM-5.3, prefill computes one predictor on the last stage. GLM-5.4
 revisits 28 layers, so the predictor at physical layer 78 occupies position 106.
 Config `01` adds just that index row. Config `00` aliases subsequent levels to
-the same MLA addresses. Four levels (CI) use positions 106–109. Seven use 106–112.
-Include the logical levels in the KV Manager layer count and use matching pass
-IDs on both endpoints. The migration driver includes these rows by default.
+the same MLA addresses. The migration driver includes these rows by default.
+
+For seven decode levels, use `glm54_mtp_kv_share.json` for both runner and producer
+or select `glm54 sc4 --variant mtp_kv_share` in the multirank launcher. The table
+has 113 positions. MLA rows 106–112 share the single prefill source, and only
+106 publishes an MTP index. Include all 113 positions in the KV Manager layer
+count and use matching IDs on decode. Default CI runs and named accuracy
+references keep four logical levels (106–109).
 
 A loopback byte check covers the state published for decode. To continue SC4
 prefill on a fresh slot, also restore G2's private pass-1 MLA prefix. The table
