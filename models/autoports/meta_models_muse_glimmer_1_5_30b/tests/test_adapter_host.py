@@ -120,7 +120,7 @@ def test_standin_catches_faults(model):
     with pytest.raises(AssertionError, match="null block"):
         one([256], [1, 2])
     prefill(m, [t], [[1, 2, 5]], start=256)
-    with pytest.raises(AssertionError, match="write block 3"):
+    with pytest.raises(AssertionError, match="writes? block 3"):
         one([300] * 2 + [-1] * 2, [1, 2, 3], [1, 2, 3], [], [])
 
 
