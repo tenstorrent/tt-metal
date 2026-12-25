@@ -3,7 +3,7 @@
 
 """GLM-5.4 media module for the encoder service: GLM-5.3-Flash's image processor and vision tower, projected to 6144.
 
-GLM-5.4's weights, tokenizer and processor are not published. Until they are, images go through Flash's processor
+GLM-5.4's own vision tower is not wired in yet. Until it is, images go through Flash's processor
 (HF ``Glm5NextImageProcessor``, whose defaults are Flash's ``processor_config.json``, with its token budget bound to
 the tower's cap) and Flash's tower with ``out_hidden_size=6144`` on seeded synthetic weights
 (``synthetic_vision_weights``), and the prompt uses Flash's image token: its chat template renders

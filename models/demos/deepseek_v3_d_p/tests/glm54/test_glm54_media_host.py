@@ -40,11 +40,13 @@ def test_only_glm54_takes_media():
     assert not GLM53Adapter.supports_media
 
 
-@pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL"])
+@pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])
 def test_released_checkpoint_refuses_media(monkeypatch, tmp_path, expect_error, env):
-    (tmp_path / "config.json").write_text('{"model_type": "glm_loop"}')
-    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
-    monkeypatch.setenv(env, str(tmp_path))
+    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    if env:
+        (tmp_path / "config.json").write_text('{"model_type": "glm_loop"}')
+        monkeypatch.setenv(env, str(tmp_path))
     with expect_error(ValueError, "released checkpoint takes no media"):
         GLM54Adapter()._new_runtime(mesh_device=None, hf_config=None, params=_params(), runtime_config=None)
 
@@ -78,10 +80,13 @@ def test_reader_is_mooncake_then_the_stub_then_refused(monkeypatch, expect_error
 def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(
     monkeypatch, tmp_path, expect_error, release, max_refs
 ):
-    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
-    monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
+    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL"):
+        monkeypatch.delenv(key, raising=False)
     if release:
         monkeypatch.setenv("GLM54_HF_MODEL", str(tmp_path))
+    else:
+        (tmp_path / "config.json").write_text('{"model_type": "glm_moe_dsa"}')
+        monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
     reader, built = Mock(), Mock()
     monkeypatch.setattr(glm_5_4, "_open_media_reader", lambda hf_config, params: reader)
     monkeypatch.setattr(glm54_runtime, "TtGlm54Runtime", built)
