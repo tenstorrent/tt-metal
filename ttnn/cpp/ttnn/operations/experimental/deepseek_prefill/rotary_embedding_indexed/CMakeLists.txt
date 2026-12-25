@@ -28,7 +28,7 @@ target_sources(
         FILE_SET kernels
         TYPE HEADERS
         BASE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}
-        FILES ${kernels}
+        FILES ${kernels} device/kernels/dataflow/head_row.hpp
     PRIVATE
         device/rotary_embedding_indexed_device_operation.cpp
         rotary_embedding_indexed.cpp

@@ -11,6 +11,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "experimental/kernel_args.h"
+#include "head_row.hpp"
 #include "internal/local_mem/address_access.h"
 
 // Forked from reader_rotary_embedding_llama_interleaved_start_id.cpp for KV-pad-aware indexed RoPE,
@@ -45,6 +46,7 @@ void kernel_main() {
     constexpr auto n_heads = get_arg(args::n_heads);
     constexpr auto Ht = get_arg(args::Ht);
     constexpr auto Wt = get_arg(args::Wt);
+    constexpr auto input_packing = get_arg(args::input_heads_per_group);
     constexpr auto input_Wt = get_arg(args::input_Wt);
     constexpr auto rotary_offset_t = get_arg(args::rotary_offset_t);
     constexpr bool freq_per_head = get_arg(args::freq_per_head) == 1;
@@ -117,7 +119,7 @@ void kernel_main() {
     const auto s3 = TensorAccessor(tensor::trans_mat);
 
     DataflowBuffer dfb_input(dfb::input);
-#if ROW_MAJOR_OUTPUT
+#if ROW_MAJOR_OUTPUT || (defined(INDEXED_PACK_HEADS) && !defined(INDEXED_RM_INPUT))
     // Row-major output: compute untilizes each tile row's prefix tiles with its rotated ones, so the reader fetches
     // them.
     constexpr auto prefix_Wt = get_arg(args::prefix_Wt);
@@ -166,10 +168,25 @@ void kernel_main() {
                 uint32_t cos_l1_write_addr = dfb_cos.get_write_ptr();
 #endif
 
-                dfb_input.reserve_back(Wt);
+                const uint32_t input_row = head_row(batch_id * n_heads + head_num, seq_tile, Ht, input_packing);
+#ifdef INDEXED_RM_INPUT
+                // Stage 32 physical rows in the space of one head's tile row.
+                constexpr uint32_t entries = input_Wt;
+                constexpr uint32_t pages = tile_height;
+                const uint32_t first_page = input_row * tile_height;
+#else
+                constexpr uint32_t entries = Wt;
+                constexpr uint32_t pages = Wt;
+                const uint32_t first_page = input_row * input_Wt + rotary_offset_t;
+#endif
+                dfb_input.reserve_back(entries);
+                const uint32_t page_bytes = input_tile_bytes * entries / pages;
                 uint32_t input_l1_write_addr = dfb_input.get_write_ptr();
-                uint32_t input_curr_idx =
-                    ((batch_id * n_heads + head_num) * Ht + seq_tile) * input_Wt + rotary_offset_t;
+                for (uint32_t j = 0; j < pages; ++j) {
+                    noc.async_read(
+                        s0, CoreLocalMem<uint32_t>(input_l1_write_addr), page_bytes, {.page_id = first_page + j}, {});
+                    input_l1_write_addr += page_bytes;
+                }
                 // Offset the cos/sin source index by update_idxt: the input local tile `seq_tile`
                 // is rotated by the value at shard row (update_idxt + seq_tile).
                 const uint32_t rope_seq_tile = update_idxt + seq_tile;
@@ -183,16 +200,6 @@ void kernel_main() {
                     sin_curr_idx = rope_seq_tile * Wt;
                 }
                 for (uint32_t j = 0; j < Wt; ++j) {
-                    // Read input into CB
-                    noc.async_read(
-                        s0,
-                        CoreLocalMem<uint32_t>(input_l1_write_addr),
-                        input_tile_bytes,
-                        {.page_id = input_curr_idx},
-                        {});
-                    input_curr_idx++;
-                    input_l1_write_addr += input_tile_bytes;
-
                     if (!done_sin_cos) {
                         noc.async_read(
                             s2,
@@ -214,11 +221,12 @@ void kernel_main() {
                 }
 
                 noc.async_read_barrier();
-                dfb_input.push_back(Wt);
-#if ROW_MAJOR_OUTPUT
+                dfb_input.push_back(entries);
+#if ROW_MAJOR_OUTPUT || (defined(INDEXED_PACK_HEADS) && !defined(INDEXED_RM_INPUT))
                 dfb_prefix.reserve_back(prefix_Wt);
                 uint32_t prefix_l1_write_addr = dfb_prefix.get_write_ptr();
-                const uint32_t prefix_first_page = ((batch_id * n_heads + head_num) * Ht + seq_tile) * prefix_Wt;
+                // When splitting packed heads the prefix aliases input.
+                const uint32_t prefix_first_page = input_row * (rotary_offset_t ? input_Wt : prefix_Wt);
                 for (uint32_t col = 0; col < prefix_Wt; ++col) {
                     noc.async_read(
                         s_prefix,

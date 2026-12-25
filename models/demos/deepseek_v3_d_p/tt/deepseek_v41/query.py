@@ -5,38 +5,51 @@ import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+
+from .norm import TtLocalRmsNorm
+from .projection import projection_compute_config, upload_banked_projection, upload_projection
 
 
 class TtV41Query(LightweightModule):
-    """Local Flash attention projections from decoded checkpoint matrices in [out, in] order."""
+    """Flash input projection shared by the window and attention heads."""
 
-    def __init__(
-        self, device: ttnn.MeshDevice, *, wq_a: torch.Tensor, q_norm: torch.Tensor, wq_b: torch.Tensor, norm_eps: float
-    ) -> None:
-        if wq_a.ndim != 2 or wq_b.ndim != 2 or wq_b.shape[1] != wq_a.shape[0] or q_norm.shape != (wq_a.shape[0],):
-            raise ValueError("Expected a common latent width for both projections and query normalization")
-        if not wq_b.shape[0] or wq_b.shape[0] % 512:
-            raise ValueError("Expected whole 512-channel Flash attention heads")
+    def __init__(self, device, *, wq_a, q_norm, wq_b, wkv, kv_norm, norm_eps, index_owner):
+        self.rank, hidden = wq_a.shape
+        if wkv.shape != (512, hidden) or wq_b.shape[1] != self.rank or wq_b.shape[0] % 512:
+            raise ValueError("Expected aligned query and window KV projections")
         self.heads = wq_b.shape[0] // 512
-        self.norm = TtLocalRmsNorm(device, weight=q_norm.bfloat16(), norm_eps=norm_eps)
+        self.index_owner = index_owner
+        self.scale = 512**-0.5
+        self.wq_kv = upload_projection(device, torch.cat((wq_a, wkv)), dtype=ttnn.bfloat8_b)
+        self.compute = projection_compute_config(ttnn.MathFidelity.HiFi2)
+        self.banked = tuple(wq_b.shape) == (32768, 1280)
+        self.wq_b = (
+            upload_banked_projection(device, wq_b)
+            if self.banked
+            else upload_projection(device, wq_b, dtype=ttnn.bfloat8_b)
+        )
+        gamma = q_norm.float() if index_owner else q_norm.float() * self.scale
+        self.norm = TtLocalRmsNorm(device, weight=gamma, norm_eps=norm_eps)
+        self.kv_norm = TtLocalRmsNorm(device, weight=kv_norm.float(), norm_eps=norm_eps)
 
-        self.wq_a = upload_projection(device, wq_a)
-        self.wq_b = upload_projection(device, wq_b)
-        self.compute = projection_compute_config()
-
-    def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Return the indexer's [1,1,S,rank] latent and rotated [1,heads,S,512] attention queries."""
-        if (
-            len(x.shape) != 4
-            or tuple(x.shape)[:2] != (1, 1)
-            or x.shape[-1] != self.wq_a.shape[0]
-            or x.dtype != ttnn.bfloat16
-        ):
-            raise ValueError("Expected BF16 attention input [1,1,tokens,hidden]")
-        latent = self.norm(ttnn.matmul(x, self.wq_a, compute_kernel_config=self.compute))
-        q = ttnn.matmul(latent, self.wq_b, compute_kernel_config=self.compute)
-        q = ttnn.transpose(ttnn.reshape(q, (1, x.shape[2], self.heads, 512)), 1, 2)
-        return latent, rope.forward(q)
+    def forward(self, x, rope, *, row_major_output=False):
+        fused = ttnn.matmul(
+            ttnn.typecast(x, ttnn.bfloat8_b), self.wq_kv, dtype=ttnn.bfloat16, compute_kernel_config=self.compute
+        )
+        # Keep full norm precision until each consumer's rounding boundary.
+        latent = self.norm(fused[..., : self.rank], dtype=ttnn.bfloat16 if self.index_owner else ttnn.bfloat8_b)
+        kv = rope.forward(self.kv_norm(fused[..., self.rank :]))
+        index_latent = None
+        if self.index_owner:
+            index_latent = latent
+            latent = ttnn.multiply(latent, self.scale, dtype=ttnn.bfloat8_b)
+        if self.banked:
+            q = ttnn.experimental.deepseek_prefill.banked_projection(latent, self.wq_b)
+            q = rope.forward(q, input_heads_per_group=self.heads, row_major_output=row_major_output)
+        else:
+            q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+            q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+                q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
+            )
+            q = rope.forward(q, row_major_output=row_major_output)
+        return index_latent, q, kv

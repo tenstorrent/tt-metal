@@ -328,6 +328,11 @@ void kernel_main() {
                 // activation will be applied after the gamma/beta multiplication/addition.
                 // Otherwise, we can apply the activation here.
                 ckl::Optional<activate_after_normalize, FusedActivation>{},
+#ifdef RMS_ROUND_BF16
+                ckl::Optional < do_gamma == 0 && do_beta == 0,
+                ckl::Typecast < static_cast<uint32_t>(DataFormat::Float32),
+                static_cast<uint32_t>(DataFormat::Float16_b) >> {},
+#endif
                 // pack either to intermediate (dfb_fusion or dfb_out)
                 // if no gamma/beta are provided, this will be passed on to the writer
                 ckl::PackTile<ckl::output(
@@ -370,6 +375,11 @@ void kernel_main() {
                 // activation will be applied after the beta addition.
                 // Otherwise, we can apply the activation here.
                 ckl::Optional<activate_after_gamma, FusedActivation>{},
+#ifdef RMS_ROUND_BF16
+                ckl::Optional < do_beta == 0,
+                ckl::Typecast < static_cast<uint32_t>(DataFormat::Float32),
+                static_cast<uint32_t>(DataFormat::Float16_b) >> {},
+#endif
                 // pack either to intermediate (dfb_fusion or dfb_out)
                 ckl::PackTile<ckl::output(
                     dfb_outg_id,
@@ -406,6 +416,13 @@ void kernel_main() {
                         ckl::DataFormatReconfig::Disabled,
                         ckl::TileAddressing::Offset)>{dfb_fusion, dfb_beta, 0u, block.start()},
                 ckl::Optional<fused_activation_enabled, FusedActivation>{},
+#ifdef RMS_ROUND_BF16
+                ckl::Optional<
+                    true,
+                    ckl::Typecast<
+                        static_cast<uint32_t>(DataFormat::Float32),
+                        static_cast<uint32_t>(DataFormat::Float16_b)>>{},
+#endif
                 ckl::PackTile<ckl::output(
                     dfb_out_id,
                     ckl::ReservePolicy::PerBlockSize,
