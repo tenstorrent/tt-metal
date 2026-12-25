@@ -89,7 +89,8 @@ class Sampler:
             core_ranges=self._grid(cores), compile_time_args=[], runtime_args=args, config=config,
         )  # fmt: skip
         scan, owner, hub = (t.buffer_address() for t in (self.scan_mem, self.owner_mem, self.hub_mem))
-        owner_lists = owner + DATA + len(self.cores) * MAXIMA + 128 * MAX_TOP_K + LIST
+        owner_values = owner + DATA + len(self.cores) * MAXIMA
+        owner_lists = owner_values + 128 * MAX_TOP_K + LIST
         mesh_program = ttnn.MeshProgramDescriptor()
         for c in range(chips):
             valid = [max(0, min(t, (self.vocab - c * self.vocab_chip - f) // 32)) for t, f in zip(self.tiles, self.first_id)]
@@ -108,7 +109,7 @@ class Sampler:
                 owner_args[x][y] = [
                     owner, r, logits, self.face, self.params.buffer_address(), self.positions.buffer_address(),
                     *xy(self.hub), hub, hub + DATA + (c * self.rows + r) * LIST, 4 * self.rows * LIST,
-                    self.tokens.buffer_address() + 4 * r, len(used), *sources,
+                    self.tokens.buffer_address() + 4 * r, len(used), owner_values, *sources,
                 ]  # fmt: skip
             hub_args = ttnn.RuntimeArgs()
             hx, hy = self.hub

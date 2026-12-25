@@ -21,9 +21,10 @@ void kernel_main() {
     const uint32_t hub_x = get_arg_val<uint32_t>(6), hub_y = get_arg_val<uint32_t>(7), hub = get_arg_val<uint32_t>(8);
     const uint32_t hub_list = get_arg_val<uint32_t>(9), hub_stride = get_arg_val<uint32_t>(10);  // + parity * stride
     const uint32_t token = get_arg_val<uint32_t>(11), sources = get_arg_val<uint32_t>(12);
-    const uint32_t source = get_arg_addr(13);  // per logits core: x, y, tiles, first id; ascending ids
+    const uint32_t values = get_arg_val<uint32_t>(13);  // scratch after the maxima: values, own list, the four lists
+    const uint32_t source = get_arg_addr(14);  // per logits core: x, y, tiles, first id; ascending ids
     const auto src = [&](uint32_t s, uint32_t i) { return at(source)[4 * s + i]; };
-    const uint32_t maxima = scratch + DATA, values = maxima + sources * MAXIMA, own = values + K * 128, lists = own + LIST;
+    const uint32_t maxima = scratch + DATA, own = values + K * 128, lists = own + LIST;
 
     invalidate_l1_cache();
     Params par;
