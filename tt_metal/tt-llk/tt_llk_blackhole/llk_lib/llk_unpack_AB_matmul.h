@@ -513,7 +513,7 @@ inline void _llk_unpack_AB_matmul_(
     // SyncHalf (where DestSync.Half k==1 timing and inlining budgets are sensitive).
     if constexpr (Dst == DstSync::SyncFull)
     {
-        if (ct_dim == 1 && rt_dim == 1)
+        if (__builtin_expect(ct_dim == 1 && rt_dim == 1, 0))
         {
             std::uint32_t offset_address_a = tile_size_a * tile_index_a;
             std::uint32_t offset_address_b = tile_size_b * tile_index_b;
@@ -593,7 +593,7 @@ inline void _llk_unpack_AB_matmul_(
         step_b    = reuse_a ? 0 : tile_size_b;
     }
 
-    for (std::uint32_t t = 0; t < t_dim; t++)
+    for (std::uint32_t t = 0; t < t_dim;)
     {
         if constexpr (!strength_reduce_addrs)
         {
@@ -656,6 +656,10 @@ inline void _llk_unpack_AB_matmul_(
         // Switch unpacker config context
         hal_lib::switch_config_context(unp_cfg_context);
 
+        if (++t == t_dim)
+        {
+            break;
+        }
         if constexpr (strength_reduce_addrs)
         {
             address_a += step_a;
