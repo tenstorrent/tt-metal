@@ -54,6 +54,19 @@ read_chip_shard_geometry(const Noc& noc, uint32_t landing_l1, const PrefixArgs& 
         (void)prefix_args;
         geometry.valid_pages_per_outer_slice = get_common_arg_val<uint32_t>(kFirstArg + 1);
     }
+#ifdef FLASH_WINDOW_LANDING
+    const auto record = TensorAccessor(prefix_args, get_common_arg_val<uint32_t>(kFirstArg + 9), 12);
+    noc.async_read(record, CoreLocalMem<uint32_t>(landing_l1), 12, {.page_id = 0}, {});
+    noc.async_read_barrier();
+    invalidate_l1_cache();
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landing_l1);
+    geometry.window_slot = words[0];
+    geometry.window_start = words[1];
+    geometry.window_end = words[2] / 64 * 64;
+    geometry.window_record_valid =
+        geometry.window_slot < get_common_arg_val<uint32_t>(kFirstArg + 10) &&
+        (geometry.window_end <= geometry.window_start || geometry.window_end - geometry.window_start <= 5120);
+#endif
     return geometry;
 }
 

@@ -21,6 +21,7 @@ class Window:
 
     def __init__(self, storage, layer):
         self.cache = storage.ring(layer)
+        self.transfer = storage.window_transfer
         self.indices = None
         if layer < 2:
             self.indices = ttnn.allocate_tensor_on_device(
@@ -28,11 +29,19 @@ class Window:
             )
 
     def __call__(self, kv, metadata):
-        # The column varies fastest in the logical token numbering.
-        row = ttnn.all_gather(kv, dim=2, cluster_axis=1)
-        gathered = ttnn.all_gather(row, dim=2, cluster_axis=0)
-        values = ttnn.to_layout(gathered, ttnn.ROW_MAJOR_LAYOUT)
-        ttnn.experimental.deepseek_prefill.update_flash_window(metadata, values, self.cache, self.indices)
+        # The row-major RoPE producer can feed the gather directly.
+        use_direct = (
+            tuple(metadata.shape) == (1, 1, 1, 3)
+            and tuple(kv.shape) == (1, 1, 160, 512)
+            and kv.layout == ttnn.ROW_MAJOR_LAYOUT
+            and kv.dtype == ttnn.bfloat16
+            and kv.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        )
+        if use_direct:
+            self.transfer.land(kv, metadata, self.cache, self.indices)
+        else:
+            values = self.transfer.gather(ttnn.to_layout(kv, ttnn.ROW_MAJOR_LAYOUT))
+            ttnn.experimental.deepseek_prefill.update_flash_window(metadata, values, self.cache, self.indices)
         return self.cache, self.indices
 
 

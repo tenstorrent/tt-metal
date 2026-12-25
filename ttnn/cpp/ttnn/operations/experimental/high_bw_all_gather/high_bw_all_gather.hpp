@@ -13,6 +13,14 @@
 
 namespace ttnn::operations::experimental::high_bw_all_gather {
 
+Tensor gather_flash_window(
+    const Tensor& local,
+    const Tensor& metadata,
+    const Tensor& ring,
+    const std::optional<Tensor>& indices,
+    const GlobalSemaphore& ready,
+    const GlobalSemaphore& valid);
+
 Tensor high_bw_all_gather(
     const Tensor& input_tensor,
     int32_t dim,

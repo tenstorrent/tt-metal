@@ -94,6 +94,8 @@ struct HighBwAllGatherInputs {
     // with the scalar `gathered_dim_size`. 1-element uint32 ROW_MAJOR DRAM tensor holding this chunk's
     // start position in the gathered dim.
     std::optional<Tensor> gathered_prefix_tensor{std::nullopt};
+    std::optional<Tensor> window_metadata{std::nullopt};
+    std::optional<Tensor> window_indices{std::nullopt};
     bool has_gathered_prefix_metadata() const { return gathered_prefix_tensor.has_value(); }
 };
 

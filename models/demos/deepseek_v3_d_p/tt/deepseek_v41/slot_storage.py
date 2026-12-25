@@ -11,6 +11,8 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, KV_HEAD, PAIR_LAYERS
 
+from .window_transfer import WindowTransfer
+
 DEPTH = CHUNK + 128
 KV_ROW_BYTES = 320
 STRIPE_ROWS = 32
@@ -59,6 +61,10 @@ class SlotStorage:
         self.mesh, self.slots, self.max_seq_len = mesh, slots, max_seq_len
         self._rings = {}
         self._histories = {}
+
+    @cached_property
+    def window_transfer(self):
+        return WindowTransfer(self.mesh)
 
     @cached_property
     def tokens(self):

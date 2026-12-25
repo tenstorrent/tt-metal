@@ -572,6 +572,7 @@ def test_flash_rotary_table(monkeypatch, factor):
 def test_private_slot_storage(monkeypatch, expect_error):
     from unittest.mock import Mock
 
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import window_transfer
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import Window
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
@@ -583,8 +584,11 @@ def test_private_slot_storage(monkeypatch, expect_error):
         allocations.append(tensor)
         return tensor
 
-    for op in ("allocate_tensor_on_device", "from_torch", "zeros"):
+    for op in ("allocate_tensor_on_device", "from_torch", "zeros", "empty"):
         monkeypatch.setattr(R.ttnn, op, allocate)
+    ccl = Mock()
+    ccl.get_mla_high_bw_gather_semaphores.return_value = (Mock(), Mock())
+    monkeypatch.setattr(window_transfer, "get_tt_ccl", lambda mesh: ccl)
     mesh = SimpleNamespace(shape=(8, 4))
     cache = S.ServedCache(mesh, 2, 10240)
     exports = list(cache.buffers)
@@ -602,7 +606,11 @@ def test_private_slot_storage(monkeypatch, expect_error):
     assert front.history is storage.tokens and front.committed is storage.committed
     private = {front.history, front.committed}
     scratch = {front.tokens, front.positions, front.preceding, front.compute_record, front.expert_span}
+    scratch.add(storage.window_transfer.staging)
+    assert storage.window_transfer.staging.shape == (1, 1, 5120, 512)
+    ccl.get_mla_high_bw_gather_semaphores.assert_called_once()
     for layer, window in enumerate(windows):
+        assert window.transfer is storage.window_transfer
         assert window.cache is storage.ring(layer)
         private.add(window.cache)
         if layer < 2:
@@ -631,8 +639,8 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert [p.dim for p in topology.placements()] == [2, 2]
         assert [tuple(c) for c in topology.mesh_coords()] == [(r, c) for r in range(8) for c in range(4)]
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 12
-    assert len(allocations) == len(set(exports) | private | scratch) == 45
+    assert len(private) == 28 and len(scratch) == 13
+    assert len(allocations) == len(set(exports) | private | scratch) == 46
     assert workspace.block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
     assert HistoryScratch(large).block_max is not None

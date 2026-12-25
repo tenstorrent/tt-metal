@@ -91,11 +91,46 @@ struct ChipShardGeometry {
     uint32_t pages_per_outer_slice;
     uint32_t num_ranks;
     uint32_t output_pages_per_outer_slice;
+#ifdef FLASH_WINDOW_LANDING
+    uint32_t window_slot;
+    uint32_t window_start;
+    uint32_t window_end;
+    bool window_record_valid;
+#endif
 };
 
 inline uint32_t output_page_index(
-    const ChipShardGeometry& geometry, uint32_t rank, uint32_t outer_slice, uint32_t page_in_slice) {
+    const ChipShardGeometry& geometry, uint32_t rank, [[maybe_unused]] uint32_t outer_slice, uint32_t page_in_slice) {
+#ifdef FLASH_WINDOW_LANDING
+    return geometry.window_slot * 5248 + (geometry.window_start % 5248 + rank * 160 + page_in_slice) % 5248;
+#else
     return (outer_slice * geometry.num_ranks + rank) * geometry.output_pages_per_outer_slice + page_in_slice;
+#endif
+}
+
+// The window cap is a prefix of all 5120 rows, so the forwarded rank selects its own count.
+inline ChipShardGeometry geometry_for_rank(ChipShardGeometry geometry, [[maybe_unused]] uint32_t rank) {
+#ifdef FLASH_WINDOW_LANDING
+    const uint32_t valid = geometry.window_record_valid && geometry.window_end > geometry.window_start
+                               ? geometry.window_end - geometry.window_start
+                               : 0;
+    const uint32_t first = rank * 160;
+    geometry.valid_pages_per_outer_slice = valid <= first ? 0 : (valid - first < 160 ? valid - first : 160);
+#endif
+    return geometry;
+}
+
+// A multi-page bank run can cross the circular boundary only if its row block straddles that
+// boundary. Keep the usual packet width for aligned records and walk individual pages otherwise.
+inline uint32_t contiguous_chunk_pages(
+    [[maybe_unused]] const ChipShardGeometry& geometry, [[maybe_unused]] uint32_t banks, uint32_t pages) {
+#ifdef FLASH_WINDOW_LANDING
+    const uint32_t block = banks * pages;
+    if (5248 % block || 160 % block || geometry.window_start % block) {
+        return 1;
+    }
+#endif
+    return pages;
 }
 
 // Chunk numbers per outer slice. Every row block but the last is whole (num_dram_banks chunks); the last one has a
