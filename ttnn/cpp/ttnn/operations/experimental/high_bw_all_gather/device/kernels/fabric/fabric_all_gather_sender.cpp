@@ -52,7 +52,7 @@ void kernel_main() {
     // Both counters are global semaphores (L1 addresses; the Device 2.0 Semaphore is built from a program semaphore id
     // only).
     constexpr uint32_t kGeometryCommonArgs = 3;
-    const ChipShardGeometry geometry = read_chip_shard_geometry<kValidPrefixFromMetadata, kGeometryCommonArgs>(
+    const ChipShardGeometry base_geometry = read_chip_shard_geometry<kValidPrefixFromMetadata, kGeometryCommonArgs>(
         noc, CircularBuffer(metadata_cb_id).get_write_ptr(), valid_prefix_args);
     const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(0), page_bytes);
     const uint32_t shards_arrived_addr = get_common_arg_val<uint32_t>(1);
@@ -124,10 +124,11 @@ void kernel_main() {
         };
         for (uint32_t outgoing_index = 0; outgoing_index < num_outgoing_shards; ++outgoing_index) {
             const uint32_t outgoing_shard = get_arg_val<uint32_t>(outgoing_shards_arg + outgoing_index);
+            const auto geometry = geometry_for_rank(base_geometry, outgoing_shard_rank(outgoing_shard));
             const uint32_t shard_fabric_chunks = count_fabric_chunks(
                 geometry,
                 num_dram_banks,
-                pages_per_fabric_chunk,
+                contiguous_chunk_pages(geometry, num_dram_banks, pages_per_fabric_chunk),
                 first_owned_chunk,
                 owned_chunk_stride,
                 outgoing_shard_chunk_half(outgoing_shard));
@@ -142,7 +143,7 @@ void kernel_main() {
             for_each_fabric_chunk(
                 geometry,
                 num_dram_banks,
-                pages_per_fabric_chunk,
+                contiguous_chunk_pages(geometry, num_dram_banks, pages_per_fabric_chunk),
                 first_owned_chunk,
                 owned_chunk_stride,
                 outgoing_shard_chunk_half(outgoing_shard),

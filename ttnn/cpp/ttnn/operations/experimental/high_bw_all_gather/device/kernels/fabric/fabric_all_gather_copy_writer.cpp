@@ -10,6 +10,9 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "fabric_all_gather_common.hpp"
+#ifdef FLASH_WINDOW_INDICES
+#include "ttnn/operations/experimental/deepseek_prefill/flash_cache/device/kernels/dataflow/compose_indices.hpp"
+#endif
 
 void kernel_main() {
     constexpr uint32_t chunk_cb_id = get_compile_time_arg_val(0);
@@ -29,13 +32,14 @@ void kernel_main() {
     Noc noc;
     CircularBuffer chunk_cb(chunk_cb_id);
     const uint32_t landing_l1 = CircularBuffer(metadata_cb_id).get_write_ptr();
-    const ChipShardGeometry geometry =
+    const ChipShardGeometry base_geometry =
         read_chip_shard_geometry<kValidPrefixFromMetadata, kGeometryCommonArgs>(noc, landing_l1, valid_prefix_args);
     const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(1), page_bytes);
     const uint32_t first_owned_chunk = get_arg_val<uint32_t>(0);
     const uint32_t owned_chunk_stride = get_arg_val<uint32_t>(1);
     const uint32_t rank = get_arg_val<uint32_t>(2);
 
+    const auto geometry = geometry_for_rank(base_geometry, rank);
     ChunkCbCursor<chunks_per_cb_batch> cb_cursor;
     uint32_t chunks_in_batch = 0;
     auto pop_batch = [&]() {
@@ -47,7 +51,7 @@ void kernel_main() {
     for_each_fabric_chunk(
         geometry,
         num_dram_banks,
-        pages_per_fabric_chunk,
+        contiguous_chunk_pages(geometry, num_dram_banks, pages_per_fabric_chunk),
         first_owned_chunk,
         owned_chunk_stride,
         kWholeChipShard,
@@ -66,4 +70,22 @@ void kernel_main() {
     if (chunks_in_batch > 0) {
         pop_batch();
     }
+#ifdef FLASH_WINDOW_INDICES
+    // The local copy workers partition all 160 query rows, including padded rows.
+    if (geometry.window_record_valid) {
+        constexpr auto indices_args = TensorAccessorArgs<valid_prefix_args.next_compile_time_args_offset()>();
+        const auto indices = TensorAccessor(indices_args, get_common_arg_val<uint32_t>(kGeometryCommonArgs + 11), 512);
+        auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(landing_l1);
+        for (uint32_t row = first_owned_chunk; row < 160; row += owned_chunk_stride) {
+            const uint32_t pos = geometry.window_start + rank * 160 + row;
+            const uint32_t count = flash_history::window_prefix(
+                words, geometry.window_slot, geometry.window_start, pos, geometry.window_end);
+            for (uint32_t k = count; k < 128; ++k) {
+                words[k] = flash_history::invalid;
+            }
+            noc_async_write(landing_l1, indices.get_noc_addr(row), 512);
+            noc_async_write_barrier();
+        }
+    }
+#endif
 }
