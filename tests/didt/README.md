@@ -72,6 +72,7 @@ Each run makes a new dir `<out>/LOG_<YYYY_MM_DD_HH_MM>_<host>_<commit>/` (suffix
 Fallbacks run only after a FAIL or HANG that their `on` list names (default both), in config order, each in its own
 `<dir>_<name>` folder.
 Status values: `PENDING RUN PASS WARN FAIL HANG SKIP`. A step's status is its first attempt; fallbacks never change it.
+A full-mesh pytest step that hangs after ND keeps `HANG`; its reason ends with `ND before the hang: <devices, cores>`.
 The `status.json` fields are listed in [runner/CLAUDE.md](runner/CLAUDE.md).
 
 ### How chips run and fallbacks
