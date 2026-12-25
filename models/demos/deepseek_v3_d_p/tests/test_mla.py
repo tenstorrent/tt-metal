@@ -31,6 +31,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
     window_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
+from models.demos.deepseek_v3_d_p.tests.measure.nd_localize import Localizer
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
 from models.demos.deepseek_v3_d_p.tests.ml4_cases import DIRECT_Q_CASES, ML4_FABRIC_PAYLOAD, ssmax_lerope_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -608,6 +609,9 @@ def _run_chunked_prefill(
                         detach=lambda: mla_tt.set_trace_controller(None),
                     ),
                     runs=det_runs,
+                    make_localizer=(
+                        (lambda: Localizer(mesh_device)) if request.config.getoption("--mla-nd-localize") else None
+                    ),
                 )
                 logger.info(f"  user {u} iter {i}: determinism {'FAIL' if failure else 'PASS'}")
                 if failure:
