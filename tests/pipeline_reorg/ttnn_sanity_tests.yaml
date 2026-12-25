@@ -201,17 +201,32 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
-- name: "ttnn matmul group"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/matmul -xv -m "not disable_fast_runtime_mode"'
+- name: "ttnn matmul group 1"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/matmul -xv --splits 2 --group 1 -m "not disable_fast_runtime_mode"'
   skus:
     bh_p100:
       timeout: 40
     bh_p150b_civ2:
       timeout: 40
     sim_wh_n150:
-      timeout: 60
+      timeout: 40
     sim_bh_p150:
-      timeout: 60
+      timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn matmul group 2"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/matmul -xv --splits 2 --group 2 -m "not disable_fast_runtime_mode"'
+  skus:
+    bh_p100:
+      timeout: 40
+    bh_p150b_civ2:
+      timeout: 40
+    sim_wh_n150:
+      timeout: 40
+    sim_bh_p150:
+      timeout: 40
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel

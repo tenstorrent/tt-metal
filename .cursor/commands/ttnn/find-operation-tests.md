@@ -71,7 +71,7 @@ CI test matrices live in `tests/pipeline_reorg/*.yaml`; each entry has a `name` 
 - `ttnn eltwise group 1-4` - runs `tests/ttnn/unit_tests/operations/eltwise`
 - `ttnn conv group` - runs `tests/ttnn/unit_tests/operations/conv`
 - `ttnn pool group` - runs `tests/ttnn/unit_tests/operations/pool`
-- `ttnn matmul group` - runs `tests/ttnn/unit_tests/operations/matmul`
+- `ttnn matmul group 1-2` - runs `tests/ttnn/unit_tests/operations/matmul`
 - `ttnn fused group 1-2` - runs `tests/ttnn/unit_tests/operations/fused`
 - `ttnn misc ops group` - runs `tests/ttnn/unit_tests/operations/debug`, `point_to_point`, `transformers`
 - `ttnn sdpa group` - runs `tests/ttnn/unit_tests/operations/sdpa`

@@ -80,13 +80,13 @@ ttnn:
     sim_quasar: 27
   sanity:
     wh_n300_civ2: 370  # eltwise 4 -> 6 groups, +2 x 40 min
-    bh_p100: 625  # eltwise 4 -> 6 groups, +2 x 40 min
-    bh_p150b_civ2: 678  # SDPA sanity 15 -> 20 min for LLK asserts; eltwise 4 -> 6 groups, +2 x 40 min
+    bh_p100: 665  # eltwise 4 -> 6 groups, +2 x 40 min; matmul 1 -> 2 groups of 40 min
+    bh_p150b_civ2: 718  # SDPA sanity 15 -> 20 min for LLK asserts; eltwise 4 -> 6 groups, +2 x 40 min; matmul 1 -> 2 groups of 40 min
     bh_quietbox_2: 65
     bh_p300: 15
     wh_llmbox_civ2: 40
-    sim_wh_n150: 835  # eltwise 4 -> 6 groups, +2 x 40 min
-    sim_bh_p150: 820  # eltwise 4 -> 6 groups, +2 x 40 min
+    sim_wh_n150: 855  # eltwise 4 -> 6 groups, +2 x 40 min; matmul 1 -> 2 groups of 40 min
+    sim_bh_p150: 840  # eltwise 4 -> 6 groups, +2 x 40 min; matmul 1 -> 2 groups of 40 min
     sim_quasar: 123
   unit:
     wh_llmbox: 50
