@@ -116,11 +116,13 @@ def build_model_provider(
     return _MODEL_PROVIDERS.get(settings.provider)(replace(settings, options=parsed_options), mesh)
 
 
-def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
-    """Delegate to :func:`ttml.formats.hf.resolve_hf_dir`."""
+def resolve_hf_dir(name: str, revision: Optional[str] = None, *, include_weights: bool = True) -> str:
+    """Delegate to :func:`ttml.formats.hf.resolve_hf_dir` (omitting ``*.safetensors`` when *include_weights* is
+    ``False``)."""
     from ttml.formats.hf import resolve_hf_dir as _resolve_hf_dir
 
-    return _resolve_hf_dir(name, revision)
+    patterns = None if include_weights else ("*.json", "*.model", "*.txt", "*.jinja")
+    return _resolve_hf_dir(name, revision, allow_patterns=patterns)
 
 
 def _hf_tokenizer(directory: str) -> Any:
@@ -221,6 +223,53 @@ class HfModelProvider:
         self.tokenizer = _hf_tokenizer(self.directory)
         self.base_model = settings.name.strip()
         self.vocab_size: Optional[int] = getattr(self.spec.config, "vocab_size", None)
+
+    @classmethod
+    def for_export(
+        cls,
+        settings: ModelSettings,
+        mesh: MeshPlan,
+        *,
+        hf_source_dir: Optional[str | Path] = None,
+    ) -> "HfModelProvider":
+        """Build a lightweight provider for offline checkpoint export: reads ``config.json`` only (never downloads or
+        validates base ``.safetensors`` weights and never loads ``AutoTokenizer``)."""
+        from ttml.models.builder import _resolve_spec
+
+        if settings.options:
+            raise ValueError(f"the hf model provider takes no model.options, got {sorted(settings.options)}")
+        if hf_source_dir is not None:
+            source = str(Path(hf_source_dir))
+            revision = None
+        else:
+            if not isinstance(settings.name, str) or not settings.name.strip():
+                raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
+            source = settings.name
+            revision = settings.revision
+        directory = resolve_hf_dir(source, revision, include_weights=False)
+        overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, directory)}
+        spec = _resolve_spec(
+            directory,
+            max_sequence_length=settings.max_sequence_length,
+            tp_strategy=mesh.tp_strategy,
+            tp_size=mesh.tp_size if mesh.tensor_parallel else None,
+            lora=None,
+            model_type=settings.model_type,
+            overrides=overrides,
+            require_tp_size=False,
+            check_checkpoint=False,
+        )
+        obj = cls.__new__(cls)
+        obj.settings, obj.mesh = settings, mesh
+        obj.directory = directory
+        obj.overrides = overrides
+        obj.lora = settings.lora
+        obj.spec = spec
+        obj.tokenizer = None
+        obj.base_model = (
+            settings.name.strip() if isinstance(settings.name, str) and settings.name.strip() else directory
+        )
+        return obj
 
     @property
     def hf_source_dir(self) -> str:

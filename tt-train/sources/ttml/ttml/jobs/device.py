@@ -47,6 +47,8 @@ class MeshPlan:
     @property
     def data_axis(self) -> str:
         """The axis each batch splits over: ``"fsdp"`` under FSDP, else ``"dp"``."""
+        if self.fsdp and self.device_config.enable_ddp:
+            raise ValueError("MeshPlan does not support enable_ddp with enable_fsdp (HSDP)")
         return "fsdp" if self.fsdp else "dp"
 
     @property
