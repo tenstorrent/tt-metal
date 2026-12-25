@@ -47,6 +47,7 @@ CB_XN = 8
 CB_GAMMA = 9
 CB_FUSION = 10
 CB_OUT = 11
+CB_EX2PE_B = 12
 # ---- port CB ----
 CB_CHUNKS = 0
 
@@ -429,6 +430,7 @@ def create_mesh_program_descriptor(
         cb(CB_ACCUMULATE, ttnn.float32, f32_tile, 1, worker_set),
         cb(CB_EX2, interm, i_tile, 2, worker_set),
         cb(CB_EX2PE, interm, i_tile, EX2PE_PAGES, worker_set),
+        cb(CB_EX2PE_B, interm, i_tile, 2, worker_set),
         cb(CB_RINV, interm, i_tile, max_norm_rows, worker_set),
         cb(CB_XN, x_dtype, x_tile, NORM_CB_BLOCKS * NORM_BLOCK, worker_set),
         cb(CB_GAMMA, gamma_dtype, g_tile, NORM_CB_BLOCKS * NORM_BLOCK, worker_set),
@@ -475,8 +477,9 @@ def create_mesh_program_descriptor(
         NORM_BLOCK,
         GWt,
         _f32_bits(1.0 / W),
+        CB_EX2PE_B,
     ]
-    writer_ct = [CB_EX2PE, CB_RINV, CB_OUT, GWt, NORM_BLOCK, SEM_RINV] + out_ct
+    writer_ct = [CB_EX2PE_B, CB_RINV, CB_OUT, GWt, NORM_BLOCK, SEM_RINV] + out_ct
     port_reader_ct = [CB_CHUNKS, out_page, run_pages, num_banks, group] + in_ct
     sender_ct = [CB_CHUNKS, out_page, run_pages, num_banks, group, G, SEM_GO] + out_ct
     sems = [

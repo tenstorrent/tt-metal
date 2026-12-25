@@ -1,1 +1,2 @@
 {"event":"stage","stage":"design","status":"start","ts":"2026-12-25T23:17:30+00:00"}
+{"event":"fix_applied","what":"writer picked up the column ex2pe tile before unary_bcast replaced it; broadcast into its own fp32 CB","ts":"2026-12-25T23:32:52+00:00"}

@@ -56,6 +56,7 @@ void kernel_main() {
     constexpr uint32_t norm_block = get_compile_time_arg_val(14);
     constexpr uint32_t Wt = get_compile_time_arg_val(15);          // tile-columns of the GATHERED row (stock's Wt)
     constexpr uint32_t inv_w_bits = get_compile_time_arg_val(16);  // bits of 1.0f / W, W = true gathered width
+    constexpr uint32_t cb_ex2pe_b = get_compile_time_arg_val(17);  // the broadcast 1/RMS tile, for the writer
 
     size_t a = 0;
     const uint32_t n_stats_rows = get_arg_val<uint32_t>(a++);
@@ -70,7 +71,7 @@ void kernel_main() {
 
     DataflowBuffer dfb_in(cb_in), dfb_scaler(cb_scaler), dfb_eps(cb_eps), dfb_xmm2(cb_xmm2),
         dfb_accumulate(cb_accumulate), dfb_ex2(cb_ex2), dfb_ex2pe(cb_ex2pe), dfb_rinv(cb_rinv), dfb_xn(cb_xn),
-        dfb_gamma(cb_gamma), dfb_fusion(cb_fusion), dfb_out(cb_out);
+        dfb_gamma(cb_gamma), dfb_fusion(cb_fusion), dfb_out(cb_out), dfb_ex2pe_b(cb_ex2pe_b);
 
     // ---------------------------------------------------------------- 1. statistics (stock copy)
     if (n_stats_rows > 0) {
@@ -139,8 +140,10 @@ void kernel_main() {
                     ckl::input(cb_eps, ckl::WaitPolicy::None, ckl::PopPolicy::None)>{dfb_ex2, dfb_eps},
                 ckl::Rsqrt<ckl::Approx::Exact, ckl::Dst::D0>{},
                 ckl::PackTile<ckl::output(cb_ex2pe, ckl::ReservePolicy::None, ckl::PushPolicy::AtEnd)>{dfb_ex2pe});
-            ckl::unary_bcast<ckl::BroadcastDim::Col, ckl::input(cb_ex2pe), ckl::output(cb_ex2pe)>(
-                ckl::IterationShape::one_tile(), dfb_ex2pe, dfb_ex2pe);
+            // stock broadcasts in place (output = dfb_ex2pe); here the broadcast tile goes to its own fp32 CB so the
+            // writer can never pick up the column tile before the broadcast replaced it (same op, same format)
+            ckl::unary_bcast<ckl::BroadcastDim::Col, ckl::input(cb_ex2pe), ckl::output(cb_ex2pe_b)>(
+                ckl::IterationShape::one_tile(), dfb_ex2pe, dfb_ex2pe_b);
             // the writer pops the broadcast tile once it has shipped it to the row's normalize workers
         }
         dfb_scaler.pop_front(1);
