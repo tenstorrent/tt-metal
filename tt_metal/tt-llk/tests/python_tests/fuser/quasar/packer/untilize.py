@@ -49,7 +49,7 @@ class PackUntilize(Packer):
             "{\n"
             + pack_node.output.program_bfd(BfdId.PACK0, mode, result_name="bfd_id")
             + f"_llk_pack_untilize_init_<{full_ct_dim}, {block_ct_dim}>"
-            f"(bfd_id, {tensor_shape});\n"
+            f"(bfd_id, {tensor_shape}, {pack_node.output.data_format.cpp_enum_value});\n"
             "}\n"
         )
 

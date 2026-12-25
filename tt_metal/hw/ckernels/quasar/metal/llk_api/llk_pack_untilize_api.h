@@ -50,7 +50,8 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
     } else {
         llk_pack_program_bfd(output_id);
     }
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape);
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(
+        ckernel::trisc::BFD_ID_PACK0, tensor_shape, static_cast<DataFormat>(pack_dst_format[output_id]));
 }
 
 /**
