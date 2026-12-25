@@ -80,21 +80,6 @@ def assign_with_zero_rows(kt_dim, ct_dim):
     return assignment
 
 
-def expand_tiles_to_faces(assignment, kt_dim, ct_dim):
-    """Give every face the entry of its tile.
-
-    ``assignment`` has one entry per tile in (k, c) order. Returns one entry per face of the
-    (2 * kt_dim) x (2 * ct_dim) face grid, row-major, which is what pack_face_compressed_in1 takes.
-    """
-    return [
-        assignment[
-            (face_row // FACES_PER_TILE_SIDE) * ct_dim + face_col // FACES_PER_TILE_SIDE
-        ]
-        for face_row in range(FACES_PER_TILE_SIDE * kt_dim)
-        for face_col in range(FACES_PER_TILE_SIDE * ct_dim)
-    ]
-
-
 def _metadata_entry(data_format, stream_offset):
     """Metadata word of a tile stored in ``data_format``, ``stream_offset`` bytes into the stream."""
     assert stream_offset % _L1_ALIGNMENT == 0, "tiles start on a 16 B boundary"
