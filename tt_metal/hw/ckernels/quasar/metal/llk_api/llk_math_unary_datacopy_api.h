@@ -77,8 +77,8 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
  * @tparam acc_to_dest Accumulate the broadcast into dest instead of overwriting it; broadcast path only, and must match
  * llk_unpack_A_init
  * @param operand Logical dataflow buffer id for the input operand
- * @note With EN_32BIT_DEST, an Int16 operand needs unpack_to_dest, including the B2D broadcast path.
- *       The FPU cannot datacopy Int16 into a 32-bit Dest. The check below is LLK_ASSERT-only.
+ * @note With EN_32BIT_DEST, an Int16 operand needs unpack_to_dest. The FPU cannot datacopy Int16 into a 32-bit
+ *       Dest, so an Int16 broadcast into a 32-bit Dest is not supported. The check below is LLK_ASSERT-only.
  */
 template <
     DataCopyType type,
