@@ -45,19 +45,27 @@ def main():
     sm = masks["sliding_attention"][0, 0] == 0
     want = torch.arange(T)[None] <= torch.arange(T)[:, None]
     want &= torch.arange(T)[None] > torch.arange(T)[:, None] - ref.CFG.window
-    print("sliding mask equals i-2047..i:", torch.equal(sm, want), "; full mask causal:",
-          torch.equal(masks["full_attention"][0, 0] == 0, torch.ones(T, T).tril().bool()))
+    print(
+        "sliding mask equals i-2047..i:",
+        torch.equal(sm, want),
+        "; full mask causal:",
+        torch.equal(masks["full_attention"][0, 0] == 0, torch.ones(T, T).tril().bool()),
+    )
     pe = hf.MuseGlimmerTextRotaryEmbedding(cfg)(hx, pos)
     x, t_ref, t_hf = x[0], 0, 0
     with torch.device("meta"):
         shells = [hf.MuseGlimmerTextDecoderLayer(cfg, i) for i in range(4)]
     for i in range(a.layers):
         w = W.layer(i)
-        sh = hf.MuseGlimmerTextDecoderLayer(cfg, i) if False else shells[i % 4]
+        sh = shells[i % 4]
         sh.load_state_dict({n: w[s] for s, n in ref.LAYER_TENSORS.items()}, assign=True)
         t = time.time()
-        hx = sh(hx, position_embeddings=pe if cfg.layer_rope_theta[i] else None,
-                attention_mask=masks[cfg.layer_types[i]], position_ids=pos)
+        hx = sh(
+            hx,
+            position_embeddings=pe if cfg.layer_rope_theta[i] else None,
+            attention_mask=masks[cfg.layer_types[i]],
+            position_ids=pos,
+        )
         t1 = time.time()
         x, _ = ref.decoder_layer(x, w, i)
         t_ref, t_hf = t_ref + time.time() - t1, t_hf + t1 - t
@@ -72,8 +80,10 @@ def main():
     l = ref.softcap(ref.raw_logits(x, nw, head))
     lp, lq = hl.log_softmax(-1), l.log_softmax(-1)
     kl = (lp.exp() * (lp - lq)).sum(-1)
-    print(f"logits: max abs diff {(hl - l).abs().max():.2e}, KL mean {kl.mean():.2e} max {kl.max():.2e}, "
-          f"top-1 agreement {(hl.argmax(-1) == l.argmax(-1)).float().mean():.4f}")
+    print(
+        f"logits: max abs diff {(hl - l).abs().max():.2e}, KL mean {kl.mean():.2e} max {kl.max():.2e}, "
+        f"top-1 agreement {(hl.argmax(-1) == l.argmax(-1)).float().mean():.4f}"
+    )
     tgt = ids[0, 1:]
     print("mean NLL of the text", -lp[:-1].gather(1, tgt[:, None]).mean().item())
     print(f"layer time: HF {T / t_hf * a.layers / 52:.1f} tok/s, ref {T / t_ref * a.layers / 52:.1f} tok/s (52 layers)")
@@ -82,8 +92,12 @@ def main():
     full, _ = m.prefill(ids[0], chunk=T, all_logits=True)
     c1, cache = m.prefill(ids[0, : T - 8], chunk=700, all_logits=True)
     steps = torch.cat([m.step([int(ids[0, j])], [cache]) for j in range(T - 8, T)])
-    print("KV cache path (4 layers): chunked prefill max diff", (c1 - full[: T - 8]).abs().max().item(),
-          "steps", (steps - full[T - 8 :]).abs().max().item())
+    print(
+        "KV cache path (4 layers): chunked prefill max diff",
+        (c1 - full[: T - 8]).abs().max().item(),
+        "steps",
+        (steps - full[T - 8 :]).abs().max().item(),
+    )
 
 
 main()

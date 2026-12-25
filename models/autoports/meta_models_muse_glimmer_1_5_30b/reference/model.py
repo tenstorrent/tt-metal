@@ -100,7 +100,6 @@ class Weights:
         return w
 
     def embed(self, ids):
-        f = self.map["model.language_model.embed_tokens.weight"]
         if not hasattr(self, "_emb"):
             self._emb = self.get("model.language_model.embed_tokens.weight", torch.bfloat16)
         x = self._emb[ids].float()

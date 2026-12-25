@@ -1,0 +1,60 @@
+# CPU fp32 reference
+
+Data: `/home/ttuser/bringup-muse-opus56/work/ref/` (not in git). Code: this folder, CPU torch only.
+
+| file | what |
+|---|---|
+| `model.py` | fp32 text decoder: `run_layerwise` (teacher forcing, one layer in RAM), `Model` (KV cache, prefill, batched steps) |
+| `verify_hf.py` | compares `model.py` with HF's decoder layers, all 52 layers |
+| `goldens.py` | writes the per-layer goldens |
+
+## Verified against HF (2400 tokens, real weights, fp32, all 52 layers)
+
+KL mean 2.4e-8, max 5.9e-6, top-1 agreement 100%. HF's masks equal ours:
+
+* full_attention layers (3, 7, ..., 51; no rope): token i sees 0..i.
+* sliding_attention layers (the rest; rope theta 500000): token i sees max(0, i-2047)..i: 2048 positions **including itself**.
+
+Chunked prefill (chunk 700) + single steps equal one-shot prefill to 1.6e-5 (logits, 4 layers).
+
+## Facts useful for the port
+
+* Attention scores are bounded: |q.k|/sqrt(128) <= 3.87*sqrt(128) = 43.8, so exp() cannot overflow fp32 and the softmax
+  needs no max subtraction in fp32 (sum of 1M such terms still fits). In bf16/fp16 exponent terms, exp(43.8) = 1e19
+  fits an 8-bit exponent, not a 5-bit one.
+* q is scaled by 3.87 before rope, k is not. Input and pre-ffn norms use eps 1e-5, the two post norms 1e-8; layer norm
+  weights are stored as (scale - 1), the final norm's as the scale.
+* The embedding is rms-normed after lookup (can be folded into the table: `x * (mean(x^2) + 1e-5)^-0.5`).
+* Logits = 20 * tanh(raw * 0.19611613513818404 / 20): monotonic, so top-1/top-k need no tanh, sampling does.
+* Rope in fp32 as HF: angle = float(pos) * inv_freq. HF layout: q[..., i] pairs with q[..., i+64].
+
+## Goldens: `/home/ttuser/bringup-muse-opus56/work/ref/goldens/{short,long}/`
+
+`short`: one chat (question, reasoning, answer), 256 tokens at most. `long`: 3008 tokens, the sliding window is active.
+`text.txt` is the decoded text. All fp32, positions start at 0. T = number of tokens.
+
+`common.safetensors`: `ids` [T], `embedding` [T, 6656] (normed; the input of layer 0), `last_hidden` (output of layer
+51), `final_norm`, `logits_raw` (lm_head output), `logits` (after multiplier and softcap). In `long` the two logits are
+the last 512 positions only.
+
+`short/all_layer_inputs.safetensors`: `layer_inputs` [52, T, 6656].
+
+`layer_XX.safetensors` for layers 0, 1, 2, 3, 7, 27, 51 (`goldens.py --layers` for others):
+
+| key | shape | meaning |
+|---|---|---|
+| `input` | [T, 6656] | layer input |
+| `attn_norm` | [T, 6656] | after input_layernorm |
+| `q` | [32, T, 128] | after qk-norm, 3.87 scale and rope (no rope in layers 3, 7, ...), HF rope layout |
+| `k` | [2, T, 128] | after qk-norm and rope: what the KV cache holds |
+| `v` | [2, T, 128] | values |
+| `attn_out` | [T, 4096] | attention output, heads concatenated, before the gate |
+| `attn_gate_logits` | [T, 4096] | self_attn.gate_proj(attn_norm), before sigmoid |
+| `attn_gated` | [T, 4096] | attn_out * sigmoid(gate) = o_proj input |
+| `attn_o` | [T, 6656] | after o_proj |
+| `resid_mid` | [T, 6656] | input + post_attention_layernorm(attn_o) |
+| `ffn_norm` | [T, 6656] | after pre_feedforward_layernorm |
+| `ffn_gate`, `ffn_up` | [T, 19968] | mlp.gate_proj (before silu), mlp.up_proj; `short` only |
+| `ffn_gated` | [T, 19968] | silu(gate) * up |
+| `ffn_down` | [T, 6656] | after down_proj |
+| `output` | [T, 6656] | resid_mid + post_feedforward_layernorm(ffn_down) |
