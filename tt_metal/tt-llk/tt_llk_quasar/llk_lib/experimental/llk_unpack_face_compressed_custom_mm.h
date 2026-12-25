@@ -72,8 +72,10 @@ std::uint32_t* const unpack0_arg_fifo_push_four = reinterpret_cast<std::uint32_t
  * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
  *       @ref _llk_pack_matmul_init_ (T2).
- * @note @ref _llk_unpack_face_compressed_custom_mm_ is the matching execute call on this thread. Call
- *       @ref _llk_unpack_face_compressed_custom_mm_uninit_ after the last one.
+ * @note @ref _llk_unpack_face_compressed_custom_mm_ is the matching execute call on this thread.
+ * @note The init leaves the UNPACR0 ARG FIFO on, as the init of the tile version does. Call
+ *       @ref _llk_unpack_face_compressed_custom_mm_uninit_ after the last execute call and before the init of the next
+ *       unpack op, and run no other unpack op in between.
  */
 inline void _llk_unpack_face_compressed_custom_mm_init_(
     const std::uint32_t buf_desc_id_0, const std::uint32_t buf_desc_id_1, const ckernel::TensorShape src_b_shape)
@@ -153,7 +155,8 @@ TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tile_(std::
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
  * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
  * @param src_b_shape: Input 0/SrcB tile shape, the one the init was called with.
- * @note Call @ref _llk_unpack_face_compressed_custom_mm_init_ before this function.
+ * @note Call @ref _llk_unpack_face_compressed_custom_mm_init_ before this function. Until
+ *       @ref _llk_unpack_face_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
  */
 inline void _llk_unpack_face_compressed_custom_mm_(
@@ -250,7 +253,9 @@ inline void _llk_unpack_face_compressed_custom_mm_(
 /**
  * @brief Turns the UNPACR0 ARG FIFO back off, so that later ops unpack from their buffer descriptors again.
  *
- * @note Call after the last @ref _llk_unpack_face_compressed_custom_mm_ of the op.
+ * Without this call a later op hangs, see @ref _llk_unpack_compressed_custom_mm_uninit_.
+ *
+ * @note Call after the last @ref _llk_unpack_face_compressed_custom_mm_, then call the next unpack op's init.
  */
 inline void _llk_unpack_face_compressed_custom_mm_uninit_()
 {
