@@ -146,8 +146,8 @@ inline void _llk_unpack_compressed_custom_mm_(
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
     LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
 
-    const std::uint32_t* meta     = reinterpret_cast<const std::uint32_t*>(base_address_meta);
-    const std::uint32_t num_tiles = kt_dim * ct_dim;
+    const std::uint32_t* const meta = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    const std::uint32_t num_tiles   = kt_dim * ct_dim;
     // A store to this address pushes one entry into the UNPACR0 ARG FIFO.
     volatile std::uint32_t* const arg_fifo_push =
         reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
