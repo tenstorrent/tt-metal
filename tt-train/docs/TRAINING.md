@@ -112,8 +112,9 @@ A model provider makes the model in two steps, so a bad request fails before a d
   optionally `vocab_size` for pre-device token-ID bounds checks).
 - `provider.build()` runs on the open device and returns a `BuiltModel`: the model that trains (a `LoraModel` with
   LoRA), the base model, its `hf_spec` (which the `peft` and `hf` formats need to export weights; without it a run
-  saves `tt` checkpoints), and optionally `hf_source_dir` (which the `hf` format uses to copy `config.json` and
-  tokenizer files alongside the exported weights).
+  saves `tt` checkpoints), optional `hf_source_dir` (which the `hf` format uses to copy `config.json` and tokenizer
+  files alongside the exported weights), and optional `loaded` (`ttml.formats.hf.LoadResult` so `ttml.jobs.bringup`
+  can verify every parameter was loaded).
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over

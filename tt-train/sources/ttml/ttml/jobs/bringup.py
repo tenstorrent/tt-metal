@@ -15,11 +15,11 @@ registered from its plug-in. ``check_bringup`` checks them on a checkpoint of th
   be dropped from every export); the tensor-parallel split of each preset that uses one; and each preset that covers
   the model applies to a job, and covers the checkpoint itself when it has an ``hf_config``;
 - on a device (``on_device=True``): the model builds on its mesh (one chip by default, or the mesh of ``preset``) with
-  every parameter loaded; its logits match ``transformers``' (when ``transformers`` has the architecture); its HF export
-  gives back the checkpoint, bit for bit (rounded to the dtype the model holds, for a checkpoint shipped in float32 or
-  float16); a PEFT adapter exported from it loads back into it; and with that adapter, its logits match ``peft``'s on
-  the ``transformers`` model (when ``peft`` is installed). The ``transformers`` model is held in float32 in host
-  memory: 4 bytes a parameter;
+  every parameter loaded (when the provider returns ``BuiltModel.loaded``); its logits match ``transformers``' (when
+  ``transformers`` has the architecture); its HF export gives back the checkpoint, bit for bit (rounded to the dtype
+  the model holds, for a checkpoint shipped in float32 or float16); a PEFT adapter exported from it loads back into it;
+  and with that adapter, its logits match ``peft``'s on the ``transformers`` model (when ``peft`` is installed). The
+  ``transformers`` model is held in float32 in host memory: 4 bytes a parameter;
 - worker reuse (``check_reuse=True``): runs two back-to-back ``TrainingJob`` runs on one instance (one aborted mid-step
   and one completing a step) with ``release_metal_env()`` between them, verifying the provider leaks no device state.
 
@@ -73,32 +73,41 @@ class _NotApplicable(Exception):
     pass
 
 
-def _ignored_checkpoint_keys(hf_dir: str, hf_spec: Any, names: set[str]) -> set[str]:
-    from ttml.formats.hf import read_hf_config
+def _resolve_source_mapping(checkpoint: Any, hf_spec: Any) -> tuple[dict[str, str], dict[str, int], set[str]]:
+    """Resolve ``(canonical_to_source, target_slices, ignored)`` via ``ttml.formats.hf``'s load plan."""
+    from ttml.formats.hf._reader import _resolve_load_plan, _validate_plan_overrides
+
+    active_rules, _, pad_allowed, slice_names, source = _resolve_load_plan(checkpoint, hf_spec, hf_spec.ttml_names)
+    ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
+    target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
+
+    canonical_to_source: dict[str, str] = {}
+    for rule in active_rules:
+        for ref in rule.target.tensors:
+            if (src := source(ref.name)) is not None:
+                canonical_to_source[ref.name] = src
+    consumed = set(canonical_to_source.values())
 
     ignored: set[str] = set()
     suffixes = getattr(hf_spec, "ignored_key_suffixes", ()) or ()
     if suffixes:
-        ignored.update(n for n in names if n.endswith(suffixes))
+        ignored.update(n for n in checkpoint.names if n.endswith(suffixes))
     tied = getattr(hf_spec, "tied_embeddings", None)
     if tied is not None:
-        head_key = tied[1]
-        cfg = read_hf_config(hf_dir)
-        if cfg.get("tie_word_embeddings", False) and head_key in names:
-            ignored.add(head_key)
-    return ignored
+        embed_key, head_key = tied
+        embed_src = source(embed_key)
+        head_src = source(head_key)
+        if embed_src is not None and embed_src in consumed and head_src is not None and head_src not in consumed:
+            ignored.add(head_src)
+    return canonical_to_source, target_slices, ignored
 
 
-def _unread_tensors(hf_dir: str, hf_spec: Any) -> list[str]:
+def _unread_tensors(source_dir: str, hf_spec: Any) -> list[str]:
     from ttml.formats.hf import HfCheckpoint
 
-    read = set(hf_spec.target_names)
-    for canonical, aliases in (getattr(hf_spec, "aliases", None) or {}).items():
-        if canonical in read:
-            read.update(aliases)
-    with HfCheckpoint(hf_dir, canonical_name=hf_spec.canonical_name) as checkpoint:
-        ignored = _ignored_checkpoint_keys(hf_dir, hf_spec, checkpoint.names)
-        return sorted(checkpoint.names - read - ignored)
+    with HfCheckpoint(source_dir, canonical_name=hf_spec.canonical_name) as checkpoint:
+        canonical_to_source, _, ignored = _resolve_source_mapping(checkpoint, hf_spec)
+        return sorted(checkpoint.names - set(canonical_to_source.values()) - ignored)
 
 
 def _provider_hf_spec(provider: Any) -> Any:
@@ -111,22 +120,24 @@ def _provider_hf_spec(provider: Any) -> Any:
 
 def _logits(model: Any, ids: np.ndarray, mesh: Any) -> np.ndarray:
     """The ttml model's float32 ``[seq, vocab]`` logits for one sequence *ids* (a causal LM's forward)."""
-    import ttnn
     import ttml
+    import ttnn
     from ttml.common.utils import build_causal_mask
 
     tokens = ttml.autograd.Tensor.from_numpy(
         ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
     )
-    with ttml.common.utils.no_grad():
-        logits = model(tokens, build_causal_mask(ids.size, device=True))
-    if math.prod(mesh.mesh.shape) > 1:
-        from ttml.sharding import Sharding
+    try:
+        with ttml.common.utils.no_grad():
+            logits = model(tokens, build_causal_mask(ids.size, device=True))
+        if math.prod(mesh.mesh.shape) > 1:
+            from ttml.sharding import Sharding
 
-        values = Sharding.from_tensor(logits).gather(logits).astype(np.float32, copy=False)
-    else:
-        values = logits.to_numpy(ttnn.DataType.FLOAT32)
-    ttml.autograd.AutoContext.get_instance().reset_graph()
+            values = Sharding.from_tensor(logits).gather(logits, verify_replicas=True).astype(np.float32, copy=False)
+        else:
+            values = logits.to_numpy(ttnn.DataType.FLOAT32)
+    finally:
+        ttml.autograd.AutoContext.get_instance().reset_graph()
     return values.reshape(ids.size, -1)
 
 
@@ -138,6 +149,8 @@ def _resolve_provider_defaults(
     model_type: Optional[str],
 ) -> tuple[str, dict[str, Any], Optional[str], Optional[str], Optional[str]]:
     """Resolve ``(provider, options, model_type, runner_type, embedding_placement)`` from explicit args and presets."""
+    from .presets import _thaw
+
     transformer = (selected_preset.config.get("transformer_config") or {}) if selected_preset is not None else {}
     resolved_type = model_type if model_type is not None else transformer.get("model_type")
     runner_type = transformer.get("runner_type")
@@ -152,11 +165,15 @@ def _resolve_provider_defaults(
         resolved_provider = next(iter(preset_providers)) if len(preset_providers) == 1 else "hf"
 
     if model_options is not None:
-        resolved_options = dict(model_options)
-    elif selected_preset is not None and selected_preset.model_options:
-        resolved_options = dict(selected_preset.model_options)
+        resolved_options = _thaw(model_options)
+    elif (
+        selected_preset is not None
+        and selected_preset.model_options
+        and (selected_preset.model_provider or "hf") == resolved_provider
+    ):
+        resolved_options = _thaw(selected_preset.model_options)
     else:
-        matching_opts = [dict(p.model_options) for p in covering if p.model_provider == resolved_provider]
+        matching_opts = [_thaw(p.model_options) for p in covering if (p.model_provider or "hf") == resolved_provider]
         resolved_options = (
             matching_opts[0] if matching_opts and all(o == matching_opts[0] for o in matching_opts) else {}
         )
@@ -186,17 +203,29 @@ def check_bringup(
     the device and reuse checks run on (for multi-chip models). Returns every check; ``ok`` is False for a failed one,
     None for one that didn't apply. ``on_device`` adds the checks that build the model on its mesh; ``check_reuse``
     adds a back-to-back ``TrainingJob`` lifecycle check with ``release_metal_env()`` between jobs."""
+    from ttml.common.utils import NON_SEQ_ITERABLES, validate_finite_float, validate_names
     from ttml.modules import LoraConfig
 
     from .config import _whole, read_device
     from .device import plan_mesh
     from .model import ModelSettings, build_model_provider, check_model_options
-    from .presets import apply_preset, get_preset, presets
+    from .presets import _thaw, apply_preset, get_preset, presets
 
     seq_len = _whole(max_sequence_length, "max_sequence_length", 32)
     if seq_len % 32:
         raise ValueError(f"max_sequence_length ({seq_len}) must be a multiple of 32")
     max_sequence_length = seq_len
+
+    tol = validate_finite_float(logits_tolerance, name="logits_tolerance")
+    if tol <= 0.0:
+        raise ValueError(f"logits_tolerance must be positive, got {tol}")
+    logits_tolerance = tol
+
+    if isinstance(lora_targets, NON_SEQ_ITERABLES) or not isinstance(lora_targets, Sequence):
+        raise TypeError(f"lora_targets must be a sequence of projection names, got {type(lora_targets).__name__}")
+    resolved_lora_targets = validate_names(
+        lora_targets, source="lora_targets", item_desc="HF projection names", reject_non_seq=True
+    )
 
     hf_dir = str(hf_dir)
     model_name = model_name or hf_dir
@@ -219,7 +248,7 @@ def check_bringup(
         covering, selected_preset, model_provider, model_options, model_type
     )
     raw_device_config = (
-        dict(selected_preset.config.get("device_config") or {})
+        _thaw(selected_preset.config.get("device_config") or {})
         if selected_preset is not None
         else {"mesh_shape": [1, 1]}
     )
@@ -229,7 +258,9 @@ def check_bringup(
     def checkpoint() -> str:
         device_cfg = read_device({"training_config": {}, "device_config": raw_device_config})
         mesh = plan_mesh(device_cfg)
-        lora = None if mesh.fsdp else LoraConfig(target_modules=list(lora_targets))
+        lora = (
+            None if (mesh.fsdp or not resolved_lora_targets) else LoraConfig(target_modules=list(resolved_lora_targets))
+        )
         settings = ModelSettings(
             provider=provider_name,
             name=hf_dir,
@@ -243,26 +274,35 @@ def check_bringup(
         check_model_options(settings)
         provider = build_model_provider(settings, mesh)
         hf_spec = _provider_hf_spec(provider)
-        state_holder.update(provider=provider, hf_spec=hf_spec, settings=settings, mesh=mesh, device_cfg=device_cfg)
+        source_dir = getattr(provider, "hf_source_dir", None) or hf_dir
+        state_holder.update(
+            provider=provider,
+            hf_spec=hf_spec,
+            source_dir=source_dir,
+            settings=settings,
+            mesh=mesh,
+            device_cfg=device_cfg,
+        )
         n_params = f"{len(hf_spec.ttml_names)} parameters" if hf_spec is not None else "no HF spec"
         who = (
             f"model_type {provider.spec.model_type}"
             if hasattr(provider, "spec") and hasattr(provider.spec, "model_type")
             else f"provider {provider_name!r}"
         )
-        lora_desc = f", LoRA on {list(lora_targets)}" if lora is not None else ", full fine-tune (FSDP)"
+        lora_desc = f", LoRA on {list(resolved_lora_targets)}" if lora is not None else ", full fine-tune"
         return f"{who}, {n_params}{lora_desc}"
 
     if not _run(checks, "check_hf takes the checkpoint", checkpoint):
         return checks
     hf_spec = state_holder["hf_spec"]
+    source_dir: str = state_holder["source_dir"]
     base_settings: ModelSettings = state_holder["settings"]
     mesh = state_holder["mesh"]
 
     def every_tensor_read() -> str:
         if hf_spec is None:
             raise _NotApplicable("the model provider exports no HF spec")
-        if unread := _unread_tensors(hf_dir, hf_spec):
+        if unread := _unread_tensors(source_dir, hf_spec):
             raise AssertionError(f"no parameter reads {unread}: every export would drop them")
         return "every tensor of the checkpoint has a parameter"
 
@@ -274,14 +314,21 @@ def check_bringup(
             raise _NotApplicable("no preset of the model uses tensor parallel")
         sizes = set()
         for p in tp_presets:
-            tp_device = read_device({"training_config": {}, "device_config": dict(p.config["device_config"])})
+            tp_device = read_device({"training_config": {}, "device_config": _thaw(p.config["device_config"])})
             tp_mesh = plan_mesh(tp_device)
             p_tf = p.config.get("transformer_config") or {}
+            p_provider = p.model_provider or provider_name
+            if p.model_options:
+                p_options = _thaw(p.model_options)
+            elif p.model_provider is None or p.model_provider == provider_name:
+                p_options = _thaw(provider_options)
+            else:
+                p_options = {}
             p_settings = ModelSettings(
-                provider=p.model_provider or provider_name,
+                provider=p_provider,
                 name=hf_dir,
                 max_sequence_length=max_sequence_length,
-                options=dict(p.model_options) if p.model_options else dict(provider_options),
+                options=p_options,
                 model_type=p_tf.get("model_type", resolved_type),
                 runner_type=p_tf.get("runner_type", runner_type),
                 lora=None,
@@ -302,11 +349,11 @@ def check_bringup(
         for p in covering:
             sft: dict[str, Any] = {"data": {"provider": "sst2"}}
             if p.model_provider is None and provider_name != "hf":
-                sft["model"] = {"provider": provider_name, "options": dict(provider_options)}
+                sft["model"] = {"provider": provider_name, "options": _thaw(provider_options)}
             if p.method == "lora":
-                sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(lora_targets)}
+                sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets)}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
-            for source in dict.fromkeys([model_name, hf_dir] if p.hf_config else [model_name]):
+            for source in dict.fromkeys([model_name, source_dir] if p.hf_config else [model_name]):
                 job = {
                     "training_config": {
                         "model_source": source,
@@ -322,9 +369,11 @@ def check_bringup(
 
     _run(checks, "its presets apply to a job", presets_apply)
     if on_device:
-        checks += _device_checks(hf_dir, base_settings, mesh, lora_targets, logits_tolerance)
+        checks += _device_checks(hf_dir, source_dir, base_settings, mesh, resolved_lora_targets, logits_tolerance)
     if check_reuse:
-        checks += _reuse_checks(hf_dir, base_settings, raw_device_config, mesh, lora_targets)
+        checks += _reuse_checks(
+            hf_dir, source_dir, base_settings, raw_device_config, mesh, resolved_lora_targets, selected_preset
+        )
     return checks
 
 
@@ -338,7 +387,11 @@ def _hf_logits(model: Any, ids: np.ndarray) -> np.ndarray:
 
 def _off(got: np.ndarray, expected: np.ndarray) -> float:
     """The relative error of ttml's logits *got* (its vocabulary padded past the checkpoint's) against *expected*."""
+    if got.ndim != 2 or got.shape[-1] < expected.shape[-1]:
+        raise AssertionError(f"ttml logits shape {got.shape} is incompatible with reference shape {expected.shape}")
     got = got[:, : expected.shape[-1]]
+    if got.shape != expected.shape:
+        raise AssertionError(f"ttml logits shape {got.shape} does not match reference shape {expected.shape}")
     if not np.isfinite(got).all():
         raise AssertionError("ttml logits contain non-finite values (NaN or Inf)")
     if not np.isfinite(expected).all():
@@ -351,13 +404,14 @@ def _off(got: np.ndarray, expected: np.ndarray) -> float:
 
 def _device_checks(
     hf_dir: str,
+    source_dir: str,
     base_settings: Any,
     mesh: Any,
     lora_targets: Sequence[str],
     tolerance: float,
 ) -> list[Check]:
     import ttml
-    from ttml.distributed_checkpointing import assign_canonical, canonical_parameters
+    from ttml.distributed_checkpointing import assign_canonical, inspect_model
     from ttml.formats import hf
     from ttml.formats.hf import HfCheckpoint
     from ttml.formats.peft import export_peft, load_peft, lora_layers
@@ -376,7 +430,7 @@ def _device_checks(
                 import torch
                 import transformers
 
-                model = transformers.AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float32).eval()
+                model = transformers.AutoModelForCausalLM.from_pretrained(source_dir, dtype=torch.float32).eval()
             except (ImportError, ValueError, KeyError, OSError) as error:
                 reference["error"] = f"transformers can't build it: {error}"
             else:
@@ -386,7 +440,9 @@ def _device_checks(
             raise _NotApplicable(reference["error"])
         return reference["model"], reference["ids"], reference["logits"]
 
-    mesh.open()
+    if not _run(checks, "the device mesh opens", lambda: (mesh.open(), f"mesh {list(mesh.mesh.shape)}")[1]):
+        return checks
+
     built_holder: dict[str, Any] = {}
     adapted_holder: dict[str, Any] = {}
     try:
@@ -394,12 +450,15 @@ def _device_checks(
         def builds() -> str:
             provider = build_model_provider(replace(base_settings, lora=None), mesh)
             built = provider.build()
-            loaded = getattr(built, "loaded", None)
-            if loaded is not None and loaded.left_at_init:
-                raise AssertionError(f"left at their initial values: {list(loaded.left_at_init)}")
             built_holder["built"] = built
-            n_loaded = len(loaded.loaded) if loaded is not None else len(built.base.parameters())
-            return f"{n_loaded} parameters loaded, none left at their initial value"
+            loaded = getattr(built, "loaded", None)
+            if loaded is None:
+                raise _NotApplicable(
+                    f"built {len(built.base.parameters())} parameters; provider did not return BuiltModel.loaded"
+                )
+            if loaded.left_at_init:
+                raise AssertionError(f"left at their initial values: {list(loaded.left_at_init)}")
+            return f"{len(loaded.loaded)} parameters loaded, none left at their initial value"
 
         if not _run(checks, "it builds with every parameter loaded", builds):
             return checks
@@ -419,27 +478,32 @@ def _device_checks(
         def round_trip() -> str:
             if built.hf_spec is None:
                 raise _NotApplicable("the model provider exports no HF spec")
-            source_dir = built.hf_source_dir or hf_dir
+            resolved_source = built.hf_source_dir or source_dir
             with tempfile.TemporaryDirectory() as out:
-                hf.export(built.base, out, hf_source_dir=source_dir, spec=built.hf_spec)
+                hf.export(built.base, out, hf_source_dir=resolved_source, spec=built.hf_spec)
                 canon = built.hf_spec.canonical_name
                 differ: list[str] = []
                 cast: set[str] = set()
                 with (
                     HfCheckpoint(out, canonical_name=canon) as written_ckpt,
-                    HfCheckpoint(source_dir, canonical_name=canon) as source_ckpt,
+                    HfCheckpoint(resolved_source, canonical_name=canon) as source_ckpt,
                 ):
-                    ignored = _ignored_checkpoint_keys(source_dir, built.hf_spec, source_ckpt.names)
-                    expected_names = source_ckpt.names - ignored
+                    canonical_to_source, target_slices, ignored = _resolve_source_mapping(source_ckpt, built.hf_spec)
+                    expected_canonical = {name for name, src in canonical_to_source.items() if src not in ignored}
                     written_names = written_ckpt.names
-                    if missing := sorted(expected_names - written_names):
+                    if missing := sorted(expected_canonical - written_names):
                         raise AssertionError(f"the export lacks {missing[:8]}")
-                    if extra := sorted(written_names - source_ckpt.names):
+                    if extra := sorted(written_names - set(canonical_to_source)):
                         raise AssertionError(f"the export differs from the checkpoint at {extra[:8]}")
                     # Stream one tensor at a time to avoid holding multiple full copies in host RAM.
                     for name in sorted(written_names):
+                        src = canonical_to_source[name]
                         w = written_ckpt[name]
-                        s = source_ckpt[name]
+                        s = (
+                            source_ckpt.slice(src, slice(0, target_slices[name]))
+                            if name in target_slices
+                            else source_ckpt[src]
+                        )
                         if s.dtype != w.dtype:
                             cast.add(f"{s.dtype} to {w.dtype}")
                         if not np.array_equal(w, s.astype(w.dtype)):
@@ -467,16 +531,25 @@ def _device_checks(
                     raise _NotApplicable("LoRA under FSDP isn't supported yet")
                 if not has_hf_spec:
                     raise _NotApplicable("the model provider exports no HF spec")
+                if not lora_targets:
+                    raise _NotApplicable("no lora_targets specified")
                 lora = LoraConfig(rank=4, alpha=8, target_modules=list(lora_targets))
                 lora_provider = build_model_provider(replace(base_settings, lora=lora), mesh)
                 adapted = lora_provider.build()
                 # Adapters that move the logits clearly, so that peft's logits tell a wrong mapping: A ~ N(0, 1/in) and
                 # B ~ N(0, 1/(4 rank)), which keep the scale of what they take. Unadapted rows of fused lora_B stay 0.
+                # Use inspect_model (metadata only) rather than canonical_parameters to avoid transferring base weights.
                 rng = np.random.default_rng(0)
-                adapters = {n: a for n, a in canonical_parameters(adapted.model) if n.endswith(("lora_A", "lora_B"))}
-                scale = {n: a.shape[-1] ** -0.5 * (0.5 if n.endswith("lora_B") else 1.0) for n, a in adapters.items()}
-                values = {n: (rng.standard_normal(a.shape) * scale[n]).astype(np.float32) for n, a in adapters.items()}
-                for layer in lora_layers(adapted.model, adapted.hf_spec):
+                infos = inspect_model(adapted.model, roles=("param",))
+                layers = lora_layers(adapted.model, adapted.hf_spec)
+                adapter_shapes = {n: infos[n].canonical_shape for layer in layers for n in (layer.a, layer.b)}
+                scale = {
+                    n: shape[-1] ** -0.5 * (0.5 if n.endswith("lora_B") else 1.0) for n, shape in adapter_shapes.items()
+                }
+                values = {
+                    n: (rng.standard_normal(shape) * scale[n]).astype(np.float32) for n, shape in adapter_shapes.items()
+                }
+                for layer in layers:
                     b_arr = values[layer.b]
                     offset = 0
                     for ref, has_adapter in zip(layer.rule.target.tensors, layer.adapted, strict=True):
@@ -508,7 +581,11 @@ def _device_checks(
                         gc.collect()
                     before = load_file(str(Path(adapter_dir) / "adapter_model.safetensors"))
                     after = load_file(str(Path(second) / "adapter_model.safetensors"))
-                if differ := sorted(n for n in before if n not in after or not np.array_equal(before[n], after[n])):
+                if differ := sorted(
+                    n
+                    for n in (before.keys() | after.keys())
+                    if n not in before or n not in after or not np.array_equal(before[n], after[n])
+                ):
                     raise AssertionError(f"the adapter differs after a PEFT round trip at {differ[:8]}")
                 if not any(np.any(tensor) for name, tensor in before.items() if "lora_B" in name):
                     raise AssertionError("the exported lora_B tensors are all zero")
@@ -561,16 +638,16 @@ class _AbortStep(Exception):
     """Sentinel raised inside ``on_after_forward`` to test mid-step failure recovery."""
 
 
-def _synthetic_dataset(hf_dir: str, max_sequence_length: int, count: int) -> Any:
+def _synthetic_dataset(source_dir: str, max_sequence_length: int, count: int) -> Any:
     """Small in-memory tokenized examples sized to the checkpoint's vocab, needing no tokenizer or hub download."""
     from .data import InMemoryProvider
 
     vocab_size = 256
-    config_path = Path(hf_dir) / "config.json"
+    config_path = Path(source_dir) / "config.json"
     if config_path.is_file():
         try:
             raw_vocab = json.loads(config_path.read_text(encoding="utf-8")).get("vocab_size")
-            if isinstance(raw_vocab, int) and raw_vocab >= 8:
+            if isinstance(raw_vocab, int) and not isinstance(raw_vocab, bool) and raw_vocab >= 8:
                 vocab_size = raw_vocab
         except (OSError, ValueError):
             pass
@@ -585,10 +662,12 @@ def _synthetic_dataset(hf_dir: str, max_sequence_length: int, count: int) -> Any
 
 def _reuse_checks(
     hf_dir: str,
+    source_dir: str,
     base_settings: Any,
     raw_device_config: Mapping[str, Any],
     mesh: Any,
     lora_targets: Sequence[str],
+    selected_preset: Any = None,
 ) -> list[Check]:
     """Run two back-to-back ``TrainingJob`` runs on one instance (one aborted mid-step, one completing a step) with
     ``release_metal_env()`` between them, matching how a long-lived training server worker reuses chips across jobs."""
@@ -596,6 +675,7 @@ def _reuse_checks(
 
     from .callbacks import JobCallback
     from .job import TrainingJob
+    from .presets import _thaw
 
     checks: list[Check] = []
 
@@ -618,12 +698,15 @@ def _reuse_checks(
 
         batch_size = max(1, mesh.dp_size)
         sft: dict[str, Any] = {
-            "model": {"provider": base_settings.provider, "options": dict(base_settings.options)},
+            "model": {"provider": base_settings.provider, "options": _thaw(base_settings.options)},
             "data": {"provider": "sst2"},
             "eval_on_start": False,
             "eval_on_end": False,
         }
-        if not mesh.fsdp:
+        use_lora = (
+            not mesh.fsdp and bool(lora_targets) and (selected_preset is None or selected_preset.method == "lora")
+        )
+        if use_lora:
             sft["lora"] = {"r": 4, "alpha": 8, "target_modules": list(lora_targets)}
         transformer: dict[str, Any] = {"max_sequence_length": base_settings.max_sequence_length}
         if base_settings.model_type is not None:
@@ -632,21 +715,26 @@ def _reuse_checks(
             transformer["runner_type"] = base_settings.runner_type
         if base_settings.embedding_placement is not None:
             transformer["embedding_placement"] = base_settings.embedding_placement
-        config = {
-            "training_config": {
-                "model_source": hf_dir,
-                "seed": 0,
-                "batch_size": batch_size,
-                "validation_batch_size": batch_size,
-                "max_steps": 1,
-                "eval_every": 0,
-                "optimizer": {"type": "AdamW", "lr": 1e-4},
-                "sft_config": sft,
-            },
-            "transformer_config": transformer,
-            "device_config": dict(raw_device_config),
+        training_cfg: dict[str, Any] = {
+            "model_source": hf_dir,
+            "seed": 0,
+            "batch_size": batch_size,
+            "validation_batch_size": batch_size,
+            "max_steps": 1,
+            "eval_every": 0,
+            "optimizer": {"type": "AdamW", "lr": 1e-4},
+            "sft_config": sft,
         }
-        dataset = _synthetic_dataset(hf_dir, base_settings.max_sequence_length, max(4, 2 * batch_size))
+        if selected_preset is not None:
+            preset_precision = (selected_preset.config.get("training_config") or {}).get("precision")
+            if preset_precision is not None:
+                training_cfg["precision"] = _thaw(preset_precision)
+        config = {
+            "training_config": training_cfg,
+            "transformer_config": transformer,
+            "device_config": _thaw(raw_device_config),
+        }
+        dataset = _synthetic_dataset(source_dir, base_settings.max_sequence_length, max(4, 2 * batch_size))
         probe = _Probe()
         job = TrainingJob(callbacks=[probe], dataset=dataset)
 
@@ -763,6 +851,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(report(checks), flush=True)
     return 0 if all(check.ok is not False for check in checks) else 1
 
+
+__all__ = [
+    "Check",
+    "check_bringup",
+    "main",
+    "report",
+]
 
 if __name__ == "__main__":
     sys.exit(main())
