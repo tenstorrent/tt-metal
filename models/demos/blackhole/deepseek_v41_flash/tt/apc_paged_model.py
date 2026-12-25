@@ -1099,13 +1099,15 @@ class PagedApc:
         """
         if self.tier is None:
             return 0
-        if not self.idx.tier_pending():
-            return 0
         k = self._tick_cfg
         t = time.perf_counter() if now is None else now
-        if k["live_dir"] and t >= self._tick_reload:
+        if (
+            k["live_dir"] and t >= self._tick_reload
+        ):  # (before the queue test: a knob such as the host retention must apply with nothing queued)
             self._tick_reload = t + 5.0
             self._tick_live(k)
+        if not self.idx.tier_pending():
+            return 0
         if not idle and t < self._tick_next:
             return 0
         n_max = k["idle_blocks"] if idle else k["blocks"]
@@ -1135,7 +1137,7 @@ class PagedApc:
         return n
 
     def _tick_live(self, k):
-        """``DSV41_TIER_LIVE_DIR`` (tests of the slice size on a booted server): a file ``<dir>/DSV41_TIER_FLUSH_BLOCKS | _BUDGET_MS | _DUTY | _DUTY_HI | _HIWATER`` (first line) replaces that knob, read at most every
+        """``DSV41_TIER_LIVE_DIR`` (tests of the slice size on a booted server): a file ``<dir>/DSV41_TIER_FLUSH_BLOCKS | _BUDGET_MS | _DUTY | _DUTY_HI | _HIWATER | DSV41_TIER_RETENTION_H`` (first line) replaces that knob, read at most every
         5 s; a missing or unreadable file keeps the value in force"""
         for key, name, conv in (
             ("blocks", "DSV41_TIER_FLUSH_BLOCKS", int),
@@ -1149,6 +1151,14 @@ class PagedApc:
                     k[key] = conv(f.read(64).strip())
             except (OSError, ValueError):
                 pass
+        try:  # host retention (hours) of the tier: a short one lets a test push entries whose SSD copy is ready out of the host tier (the SSD source of a hit)
+            with open(os.path.join(k["live_dir"], "DSV41_TIER_RETENTION_H")) as f:
+                h = float(f.read(64).strip())
+            if h > 0 and self.tier is not None and self.tier.cfg.host_retention_h != h:
+                self.tier.cfg.host_retention_h = h
+                self.log(f"APC tier: host retention set to {h:g} h (live knob)")
+        except (OSError, ValueError):
+            pass
 
     def set_pin(self, req_id, pin):
         """the request's pin hint in seconds (plugin ``mm_pin``, worker side; the scheduler's ``plan_hit(pin=)`` carries the same value when it asked the model): before the bind"""

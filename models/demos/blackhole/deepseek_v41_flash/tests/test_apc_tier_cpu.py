@@ -972,6 +972,36 @@ def test_ssd_source_hit_after_a_restart_is_bit_exact(monkeypatch, tmp_path):
     w2.close()
 
 
+def test_live_host_retention_knob_moves_a_hit_to_the_ssd_source_with_nothing_queued(monkeypatch, tmp_path):
+    """the gate's way to force an SSD-source hit on a booted server: ``<live dir>/DSV41_TIER_RETENTION_H`` shortens the host TTL; entries whose SSD copy is ready leave the host tier (the SSD copy
+    stays), and the next hit is restored from the SSD. The knob is read by a tick with NOTHING queued (t7b: the reload sat behind the queue test)
+    """
+    live = tmp_path / "live"
+    live.mkdir()
+    monkeypatch.setenv("DSV41_TIER_LIVE_DIR", str(live))
+    clk = [1000.0]
+    w = World(monkeypatch, tmp_path, tier=False)
+    w.attach(tcfg(tmp_path), clock=lambda: clk[0])
+    t = toks(61, 4200)
+    w.prefill(0, "A", t)
+    assert w.tier.flush_ssd(10.0)
+    assert w.idx.tier_pending() == 0
+    w.drop_device()
+    clk[0] += 0.6 * 3600  # (older than a 0.5 h retention, younger than the 1 h one)
+    w.tier.tick(clk[0])
+    assert w.tier.has("k", w.digests(t)[3]) and w.plan("B", torch.cat([t, toks(62, 900)])).tier
+    (live / "DSV41_TIER_RETENTION_H").write_text("0.5\n")
+    assert w.pa.tier_tick(now=5.0) == 0  # nothing queued: the knob is read all the same
+    assert w.tier.cfg.host_retention_h == 0.5 and any("host retention set to 0.5" in x for x in w.log_lines)
+    w.tier.tick(clk[0])
+    t2 = torch.cat([t, toks(63, 900)])
+    w.drop_device()
+    plan = w.plan("C", t2)
+    assert plan.tier and plan.hit_tokens == 8 * C
+    assert w.idx.tier_source("C").source == "ssd"  # (the host copies are gone; the SSD serves it)
+    w.close()
+
+
 def test_boot_prewarm_restores_the_pinned_chains_and_pins_them(monkeypatch, tmp_path):
     w = World(monkeypatch, tmp_path, pages=400, tier_cfg=tcfg(tmp_path), pin_frac=0.5)
     sysp = toks(52, 7 * 1024 + 90)  # a "15K" prefix scaled down: 14 blocks
