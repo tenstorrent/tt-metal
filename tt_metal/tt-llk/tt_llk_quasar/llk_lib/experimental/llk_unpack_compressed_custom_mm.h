@@ -39,11 +39,6 @@ constexpr std::uint32_t COMPRESSED_MM_GROUP = 8;
 constexpr std::uint32_t COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET = 0x30;
 constexpr std::uint32_t COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET     = 0x80;
 
-volatile std::uint32_t* const unpack0_arg_fifo_push =
-    reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
-volatile std::uint32_t* const unpack0_arg_fifo_empty =
-    reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET);
-
 /**
  * @brief Waits until the unpacker has taken every entry pushed into the UNPACR0 ARG FIFO.
  *
@@ -51,7 +46,9 @@ volatile std::uint32_t* const unpack0_arg_fifo_empty =
  */
 inline void _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_()
 {
-    while (*unpack0_arg_fifo_empty == 0)
+    volatile std::uint32_t* const arg_fifo_empty =
+        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET);
+    while (*arg_fifo_empty == 0)
     {
     }
 }
@@ -151,6 +148,9 @@ inline void _llk_unpack_compressed_custom_mm_(
 
     const std::uint32_t* meta     = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     const std::uint32_t num_tiles = kt_dim * ct_dim;
+    // A store to this address pushes one entry into the UNPACR0 ARG FIFO.
+    volatile std::uint32_t* const arg_fifo_push =
+        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
 
     // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
     // so the index is scaled as in _llk_unpack_matmul_.
@@ -189,7 +189,7 @@ inline void _llk_unpack_compressed_custom_mm_(
                 0 /*execute_while_loading*/,
                 0 /*load_mode*/);
             // An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the format field.
-            *unpack0_arg_fifo_push = entry + base_address_in1;
+            *arg_fifo_push = entry + base_address_in1;
         }
     };
 
