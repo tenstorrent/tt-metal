@@ -8,7 +8,7 @@
 
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
-#include "data_format_derive.h"  // ckernel::infer_unpack_dst_format -- register-format derivation (BH)
+#include "data_format_derive.h"  // ckernel::infer_unpack_src_format -- register-format derivation (BH)
 
 #ifdef TRISC_UNPACK
 // Raw UNPACK cores (_llk_unpack_reconfig_data_format_srca_impl_/_srcb_impl_); no id-free unpack reconfig LLK
@@ -51,8 +51,12 @@ namespace experimental {
 // clang-format off
 /**
  * Reprograms the SrcA unpacker/math data format for a new operand. Derives the SrcA register format from
- * `Format` via infer_unpack_dst_format, then reprograms the UNPACK format registers and the MATH INT8-enable
+ * `Format` via infer_unpack_src_format, then reprograms the UNPACK format registers and the MATH INT8-enable
  * bit. Tile/face geometry is not touched.
+ *
+ * A Float32 operand at a 32-bit Dest gets the Src register format (Tf32), as a buffer in the legacy API's default
+ * unpack mode does. To unpack it straight to Dest, call copy_direct_to_dest_init after this: that init programs the
+ * unpack-to-Dest format.
  *
  * | Param Type | Name  | Description                                   | Type       | Valid Range | Required |
  * |------------|-------|------------------------------------------------|------------|-------------|----------|
@@ -62,7 +66,7 @@ namespace experimental {
 template <DataFormat Format, TensorShape Shape>
 ALWI void reconfig_data_format_srca(LLKOperand<Format, Shape> /*new_a*/) {
     static_assert(is_legal_tile_shape(Shape), "reconfig_data_format_srca: illegal tile shape.");
-    constexpr std::uint8_t RegFmt = static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format(Format, DST_ACCUM_MODE));
+    constexpr std::uint8_t RegFmt = static_cast<std::uint8_t>(ckernel::infer_unpack_src_format(Format, DST_ACCUM_MODE));
     constexpr std::uint32_t tile_size = tile_stride_words(Format, Shape);
     UNPACK((_llk_unpack_reconfig_data_format_srca_impl_<DST_ACCUM_MODE, p_dim_stride_target::IGNORE, false>(
         static_cast<std::uint32_t>(Format),
@@ -80,7 +84,7 @@ ALWI void reconfig_data_format_srca(LLKOperand<Format, Shape> /*new_a*/) {
 // clang-format off
 /**
  * Reprograms the SrcB unpacker/math data format for a new operand. Mirrors reconfig_data_format_srca for
- * SrcB; tile/face geometry is not touched.
+ * SrcB (a Float32 operand at a 32-bit Dest gets Tf32); tile/face geometry is not touched.
  *
  * | Param Type | Name  | Description                                   | Type       | Valid Range | Required |
  * |------------|-------|------------------------------------------------|------------|-------------|----------|
@@ -90,7 +94,7 @@ ALWI void reconfig_data_format_srca(LLKOperand<Format, Shape> /*new_a*/) {
 template <DataFormat Format, TensorShape Shape>
 ALWI void reconfig_data_format_srcb(LLKOperand<Format, Shape> /*new_b*/) {
     static_assert(is_legal_tile_shape(Shape), "reconfig_data_format_srcb: illegal tile shape.");
-    constexpr std::uint8_t RegFmt = static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format(Format, DST_ACCUM_MODE));
+    constexpr std::uint8_t RegFmt = static_cast<std::uint8_t>(ckernel::infer_unpack_src_format(Format, DST_ACCUM_MODE));
     constexpr std::uint32_t tile_size = tile_stride_words(Format, Shape);
     UNPACK((_llk_unpack_reconfig_data_format_srcb_impl_<DST_ACCUM_MODE, p_dim_stride_target::IGNORE, false>(
         static_cast<std::uint32_t>(Format),

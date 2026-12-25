@@ -55,7 +55,7 @@ ALWI void hadamard_h128_init_short(
     static_assert(!(normalize && fp32_dest_acc_en), "hadamard_h128 normalize=true is not supported with fp32 dest");
     [[maybe_unused]] constexpr auto h16_descriptor = experimental::LLKOperand<FH, SH>::descriptor;
     [[maybe_unused]] constexpr auto h16_register_format =
-        static_cast<std::uint32_t>(infer_unpack_dst_format(FH, fp32_dest_acc_en));
+        static_cast<std::uint32_t>(infer_unpack_src_format(FH, fp32_dest_acc_en));
     [[maybe_unused]] constexpr std::uint32_t h16_tile_size = experimental::tile_stride_words(FH, SH);
 
     // The CB API's reconfig_full_operand(h16, h16): both sources take h16's format and geometry.
