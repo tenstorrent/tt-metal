@@ -132,6 +132,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                 single_program: one program for the mesh (the same cores on every chip) rather than a program per
                     chip: less host time on a large mesh, slower ports on some chips; a program per chip when the
                     chips' cores do not fit one placement.
+                scaled_fp8_vk: For SCALED_FP8_VK only. Transfer V, K and the four FP32 scales in a 656-byte
+                    FP8_E4M3 row. Output bytes after the first 528 are unspecified. The cache is unchanged.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
                     workers a port.
         )doc",
@@ -160,7 +162,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("single_program") = false);
+        nb::arg("single_program") = false,
+        nb::arg("scaled_fp8_vk") = false);
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

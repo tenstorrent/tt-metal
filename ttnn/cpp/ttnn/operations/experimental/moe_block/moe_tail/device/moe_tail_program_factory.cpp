@@ -455,8 +455,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     // Publish a half row early only if the first group ends on a panel boundary.
     // The default split has a different boundary on meshes with larger packets.
     const uint32_t panel_columns =
-        geometry.k_half_tiles == transport::kHalfTiles && engine_columns == transport::kColumns &&
-                geometry.share_k_ranges[transport::kPanelColumns - 1].second == transport::kPanelTiles
+        transport::panel_layout(plan.transport_mask, geometry.k_half_tiles) && engine_columns == transport::kColumns &&
+                geometry.share_k_ranges[transport::kPanelColumns - 1].second * 2 == geometry.k_half_tiles
             ? transport::kPanelColumns
             : engine_columns;
     // Move reduction off the six-tile column. Column seven sends no

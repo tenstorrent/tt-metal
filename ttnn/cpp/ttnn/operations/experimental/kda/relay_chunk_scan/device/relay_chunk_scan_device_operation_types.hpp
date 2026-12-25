@@ -24,7 +24,7 @@ struct RelayChunkScanParams {
     uint32_t num_links;
     // The same number of correction cores per head, head by head (core j of a head forms the output gate of and
     // corrects its j-th share of the chunks), then two sender cores per link: the relay's, and the final carry's
-    // second, then the relay cores (relay_chunk_scan_relay_slot: each runs the hop of up to two heads of one link).
+    // second, then the relay cores (RelayPlacement::slot: each runs the hop of up to two heads of one link).
     std::vector<tt::tt_metal::CoreCoord> cores;
     // The gated output norm: heads per batch (the output is [B, T, H*V]), the output gate's math fidelity, epsilon,
     // and the output's dtype and memory.
@@ -39,10 +39,11 @@ struct RelayChunkScanParams {
     std::array<uint32_t, relay_semaphores> semaphore_addresses{};
     uint32_t slab_index_scale = 1;
     uint32_t slab_index_offset = 0;
+    // Nonzero for head-major FP32 outputs before the model-specific gate and norm.
+    uint32_t raw_output_width = 0;
 };
 
-// The landing buffer's K x K states per head: entry state, final state (relay_chunk_scan_heads_per_relay_core of each
-// per relay core).
+// Each landing shard holds one or two heads, with an entry state and a final state per head.
 inline constexpr uint32_t relay_landing_slots = 2;
 
 struct RelayChunkScanInputs {
@@ -58,7 +59,7 @@ struct RelayChunkScanInputs {
     Tensor landing;
     // L1, height-sharded over the correction cores, the same bytes on each: the output gate's K blocks of x and W. Only
     // used within the call: allocated right before it, it lands in whatever L1 the layer has freed by then.
-    Tensor gate_workspace;
+    std::optional<Tensor> gate_workspace;
     // The rank's final transition in complement form, which the first rank applies to the relayed final state when
     // the interval ends in a separated tail, and the optional exclusive valid end that decides it.
     Tensor final_e;
@@ -66,10 +67,10 @@ struct RelayChunkScanInputs {
     std::optional<Tensor> actual_end;
     // The gated output norm: its gate x @ W from the [B, T, X] input x and the [X, H*V] weight W, and the [V] weight.
     // With gate_local, x's columns of this rank's TP slice are read from gate_local's [B, T, X / TP] instead.
-    Tensor gate_input;
+    std::optional<Tensor> gate_input;
     std::optional<Tensor> gate_local;
-    Tensor gate_weight;
-    Tensor norm_weight;
+    std::optional<Tensor> gate_weight;
+    std::optional<Tensor> norm_weight;
     // initial_state is then an SP-sharded [entries, H / SP, K, K] slab (SP rank r holds heads [r * H / SP, (r + 1) * H
     // / SP)), read at its entry (zeros at actual_start == 0); the final carry is written back into the same entry, in
     // place, and the slab is returned as the carry. The other ranks send their heads of the entry to the
@@ -77,8 +78,8 @@ struct RelayChunkScanInputs {
     std::optional<Tensor> slab_index;
 };
 
-// The heads and K of a relay: initial_state is [B*H, K, K], or with slab_index an SP-sharded [entries, H / SP, K, K]
-// slab; the relay's B*H heads are packed's [B*H, K, 2K] rows.
+// The heads and K of a relay. A slab may hold just the V live columns of a raw K x V state.
+// The K x K transition still acts on all K rows. Packed is always [B*H, K, 2K].
 struct RelayStateGeometry {
     uint32_t heads;
     uint32_t key_dim;
@@ -88,7 +89,7 @@ inline RelayStateGeometry relay_state_geometry(const RelayChunkScanInputs& in) {
     if (!in.slab_index) {
         return {state[0], state[1]};
     }
-    const uint32_t key_dim = state[-1];
+    const uint32_t key_dim = state[-2];
     return {static_cast<uint32_t>(in.packed.physical_volume() / (2ull * key_dim * key_dim)), key_dim};
 }
 

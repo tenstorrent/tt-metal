@@ -48,6 +48,7 @@ nb::list cores(const std::vector<CoreCoord>& cs) {
 nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     nb::dict d;
     d["gate_up_weight_slots"] = p.gate_up_weight_slots;
+    d["nongated"] = p.nongated;
     d["gate_up_pairs_per_core"] = p.gate_up_pairs_per_core;
     d["row_tiles_per_sub_block"] = p.row_tiles_per_sub_block;
     // (the ring's capacity in blocks of row_tiles_per_sub_block row tiles; with row passes the kernels move x in
@@ -57,8 +58,19 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["gate_up_row_passes"] = p.gate_up_row_passes && !p.gate_up_full_sync;
     d["column_groups_per_weight_slot"] = p.column_groups_per_weight_slot;
     d["units_per_core"] = p.units_per_core;
+    d["down_ksplit"] = p.down_ksplit;
+    d["down_k_tiles"] = p.down_k_tiles;
+    d["down_k_first"] = p.down_k_first;
+    d["down_out_first"] = p.down_out_first;
     d["gate_up_k_blocks"] = p.gate_up_k_blocks;
     d["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
+    d["pin_chunk_sub_blocks"] = p.pin;
+    d["pin_two_experts"] = p.pin_two_experts;
+    d["up_residual_experts"] = p.up_residual_experts;
+    d["up_residual_k_blocks"] = p.up_residual_k_blocks;
+    d["down_residual_k_blocks"] = p.down_residual_k_blocks;
+    d["down_weight_ring_experts"] = p.down_weight_ring_experts;
+    d["down_weights_per_load"] = p.down_weights_per_load();
     d["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     d["down_core_count"] = p.down_cores.size();
     d["down_columns_per_core"] = p.down_columns_per_core;
@@ -104,19 +116,55 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
+            relu2_softcap (bool): use two weights and squared ReLU with a tanh cap of 16.
+            split_down_k (bool): split a 1,536 x 7,168 two-matrix down projection eight ways. Requires row-major Y.
+            pin_two_experts (bool): use small loads during two long runs in succession. Requires split_down_k and pin=1.
+            up_residual_experts (int): leading local experts with an additional BFP4_B up matrix. Requires split_down_k.
+            up_residual_k_blocks (int): leading blocks of 256 inputs to correct. Zero uses the full input.
+            down_residual_k_blocks (int): leading blocks per split-down slice with a second BFP4_B term.
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16) {
-                new (self) FlatLayoutOptions{.arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16};
+            [](FlatLayoutOptions* self,
+               int32_t arena_bytes,
+               bool x_bf16,
+               bool h_bf16,
+               bool relu2_softcap,
+               bool split_down_k,
+               bool pin_two_experts,
+               uint32_t up_residual_experts,
+               uint32_t up_residual_k_blocks,
+               uint32_t down_residual_k_blocks) {
+                new (self) FlatLayoutOptions{
+                    .arena_bytes = arena_bytes,
+                    .x_bf16 = x_bf16,
+                    .h_bf16 = h_bf16,
+                    .relu2_softcap = relu2_softcap,
+                    .split_down_k = split_down_k,
+                    .pin_two_experts = pin_two_experts,
+                    .up_residual_experts = up_residual_experts,
+                    .up_residual_k_blocks = up_residual_k_blocks,
+                    .down_residual_k_blocks = down_residual_k_blocks};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
-            nb::arg("h_bf16") = false)
+            nb::arg("h_bf16") = false,
+            nb::arg("relu2_softcap") = false,
+            nb::arg("split_down_k") = false,
+            nb::arg("pin_two_experts") = false,
+            nb::arg("up_residual_experts") = 0,
+            nb::arg("up_residual_k_blocks") = 0,
+            nb::arg("down_residual_k_blocks") = 0)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
+        .def_rw("relu2_softcap", &FlatLayoutOptions::relu2_softcap)
+        .def_rw("split_down_k", &FlatLayoutOptions::split_down_k)
+        .def_rw("pin_two_experts", &FlatLayoutOptions::pin_two_experts)
+        .def_rw("up_residual_experts", &FlatLayoutOptions::up_residual_experts)
+        .def_rw("up_residual_k_blocks", &FlatLayoutOptions::up_residual_k_blocks)
+        .def_rw("down_residual_k_blocks", &FlatLayoutOptions::down_residual_k_blocks)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });
@@ -202,7 +250,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
             max_tokens_per_expert (int): the dispatch capacity per expert (>= 256).
 
         Keyword Args:
-            activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU.
+            activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU squared.
             pin (int): pin the largest expert's weights in chunks of >= pin sub-blocks (0: off).
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.

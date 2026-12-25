@@ -66,6 +66,8 @@ def _capture(monkeypatch, region_mb, full_mb, partial_mb, used_before_mb=0, plan
     )
     rt._controller = _Controller(region, full_mb * MB)
     rt._trace_d2h_service = None
+    # The dispatch warm-up checks both persistent outputs even when the fake forward returns None.
+    rt._trace_output = rt._trace_indices_out = None
     rt._controllers_by_real_count = {}
     rt._forward_traced = lambda kv: None
     rt._forward_traced_with_empty_tail = lambda kv, real, capture: None

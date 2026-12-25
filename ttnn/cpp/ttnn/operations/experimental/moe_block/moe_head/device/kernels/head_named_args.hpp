@@ -124,6 +124,9 @@ inline constexpr const char* kRouteWordsWrapY = "route_words_wrap_y";
 
 // ---- the shared expert's matmul cores (shared_expert.hpp, the engine's three kernels) ----
 inline constexpr const char* kGateUpKSteps = "gate_up_k_steps";
+inline constexpr const char* kSharedInputPasses = "shared_input_passes";
+inline constexpr const char* kSharedInputStepBytes = "shared_input_step_bytes";
+inline constexpr const char* kSharedInputOffset = "shared_input_offset";
 inline constexpr const char* kGateUpPasses = "gate_up_passes";
 inline constexpr const char* kMaxColumnPairs = "max_column_pairs";
 inline constexpr const char* kXReadySemaphoreId = "x_ready_semaphore_id";

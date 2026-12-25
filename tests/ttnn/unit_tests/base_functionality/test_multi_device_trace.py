@@ -16,6 +16,27 @@ from ttnn import ShardTensorToMesh, ReplicateTensorToMesh, ConcatMeshToTensor
 NUM_TRACE_LOOPS = int(os.getenv("NUM_TRACE_LOOPS", 15))
 
 
+@pytest.mark.skipif(
+    not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"), reason="Requires a mock mesh without kernel binaries"
+)
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 1 << 20}], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_capture_without_kernel_binary_buffer(mesh_device):
+    # The mock CQ can record commands, but has no binary buffer for the prefetcher.
+    x = ttnn.empty((1, 1, 32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    ttnn.neg(x)
+    ttnn.synchronize_device(mesh_device)
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    y = ttnn.neg(x)
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    try:
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+        ttnn.synchronize_device(mesh_device)
+        assert y.shape == x.shape
+    finally:
+        ttnn.release_trace(mesh_device, tid)
+
+
 @pytest.mark.parametrize(
     "shape", [(1, 1, 512, 512), (1, 1, 32, 32), (1, 3, 32, 32), (1, 1, 256, 256), (1, 3, 512, 512), (1, 3, 128, 128)]
 )

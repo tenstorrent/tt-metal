@@ -217,6 +217,12 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     }
     validate_runtime(p, t);
     validate_specs(t);
+    if (p.scaled_fp8_vk) {
+        TT_FATAL(
+            t.input_tensor.dtype() == DataType::FP8_E4M3 &&
+                t.input_tensor.logical_shape()[3] == SparseKvDispatchParams::vk_storage_bytes,
+            "sparse_kv_dispatch scaled_fp8_vk requires SCALED_FP8_VK rows (656 FP8_E4M3 bytes)");
+    }
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -248,6 +254,7 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.max_rows,
             p.num_links,
             p.single_program,
+            p.scaled_fp8_vk,
             p.core_grid,
             p.fabric_config,
             t.input_tensor.device()->shape(),
@@ -320,7 +327,8 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program) {
+    bool single_program,
+    bool scaled_fp8_vk) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
@@ -345,7 +353,8 @@ Tensor sparse_kv_dispatch(
             .sp_axis = sp_axis,
             .replay = replay,
             .replay_generation = replay_generation,
-            .single_program = single_program},
+            .single_program = single_program,
+            .scaled_fp8_vk = scaled_fp8_vk},
         SparseKvDispatchInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,

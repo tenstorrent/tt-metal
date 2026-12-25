@@ -563,6 +563,15 @@ ttnn::device_operation::MeshWorkloadArtifacts QkvCausalConv1dSiluProgramFactory:
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
+    // Both paths read the projected tensor. Keep history and Q/K/V outputs in
+    // logical order, including any empty lanes on uneven SP head partitions.
+    const bool mapped = !attrs.input_tile_indices.empty();
+    const auto input_tiles = mapped ? attrs.input_tile_indices : std::vector<uint32_t>{0};
+    for (auto* kernel : {&reader, &writer}) {
+        kernel->compile_time_args.insert({"mapped_input", static_cast<uint32_t>(mapped)});
+        kernel->compile_time_array_args = {{"input_tiles", input_tiles}};
+    }
+
     KernelSpec compute{
         .unique_id = compute_kernel_name,
         .source =

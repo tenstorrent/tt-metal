@@ -41,6 +41,7 @@ def prefill_descriptor(
     num_mtp_tokens: int,
     service_id: str,
     ack_shm_name: str,
+    dense_layer_acks: bool = False,
 ) -> dict:
     return {
         "schema_version": SCHEMA_VERSION,
@@ -59,6 +60,7 @@ def prefill_descriptor(
             "sp_factor": sp_factor,
             "max_chunks_per_batch": max_chunks_per_batch,
             "num_mtp_tokens": num_mtp_tokens,
+            **({"dense_layer_acks": True} if dense_layer_acks else {}),
         },
         "io": {"service_id": service_id, "ack_shm_name": ack_shm_name},
     }

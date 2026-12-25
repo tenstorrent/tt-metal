@@ -166,6 +166,33 @@ def tp_gather_resources(mesh_device: ttnn.MeshDevice, rows: int, width: int) -> 
     return _tp_gathers[key]
 
 
+def tp_gather_matmul_kwargs(mesh_device, rows, width, tuned, grid, topology, axis, num_links, *, k_block=None):
+    """Persistent TP gather and matmul arguments shared by KDA and Flash projections.
+
+    The ring must divide each local input shard into whole K blocks. Flash's
+    44-tile shard uses 11 per block where its standalone matmul used eight.
+    """
+    links = max(1, min(num_links, grid.y // 2))
+    return dict(
+        tp_gather_resources(mesh_device, rows, width),
+        config=ttnn.MinimalMatmulConfig(
+            M_block_size=tuned.per_core_M,
+            K_block_size=tuned.in0_block_w if k_block is None else k_block,
+            N_block_size=tuned.per_core_N,
+            subblock_h=tuned.out_subblock_h,
+            subblock_w=tuned.out_subblock_w,
+            compute_with_storage_grid_size=grid,
+        ),
+        topology=topology,
+        cluster_axis=axis,
+        num_links=links,
+        num_workers_per_link=-(-grid.y // links),
+        num_buffers_per_channel=tp_gather_mux_buffers(mesh_device),
+        force_transpose=False,
+        use_mcast=True,
+    )
+
+
 @dataclass(frozen=True)
 class KdaState:
     """Caller-owned KDA carries.
@@ -357,25 +384,15 @@ class ttKDA:
                 topology == ttnn.Topology.Linear or local_k_tiles % tuned.in0_block_w == 0
             )
         if fuse:
-            links = max(1, min(self._tp_num_links, self._matmul_grid.y // 2))
-            buffers = tp_gather_mux_buffers(mesh_device)
-            self._tp_gather_kwargs = dict(
-                tp_gather_resources(mesh_device, self.active_seq_len_local, config.hidden_size),
-                config=ttnn.MinimalMatmulConfig(
-                    M_block_size=tuned.per_core_M,
-                    K_block_size=tuned.in0_block_w,
-                    N_block_size=tuned.per_core_N,
-                    subblock_h=tuned.out_subblock_h,
-                    subblock_w=tuned.out_subblock_w,
-                    compute_with_storage_grid_size=self._matmul_grid,
-                ),
-                topology=topology,
-                cluster_axis=self.tensor_parallel_axis,
-                num_links=links,
-                num_workers_per_link=-(-self._matmul_grid.y // links),
-                num_buffers_per_channel=buffers,
-                force_transpose=False,
-                use_mcast=True,
+            self._tp_gather_kwargs = tp_gather_matmul_kwargs(
+                mesh_device,
+                self.active_seq_len_local,
+                config.hidden_size,
+                tuned,
+                self._matmul_grid,
+                topology,
+                self.tensor_parallel_axis,
+                self._tp_num_links,
             )
         decay_width = self.config.num_heads * self.config.head_k_dim
         self.decay_program_config = decay_projection_program_config(

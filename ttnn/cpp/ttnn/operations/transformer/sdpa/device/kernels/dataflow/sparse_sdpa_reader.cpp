@@ -266,8 +266,8 @@ struct KGather {
             bc_slab_stride_gap,
             fused_dequant,
             packed_row_bytes,
-            latent_row_bytes>(
-            noc, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
+            latent_row_bytes,
+            k_dim>(noc, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
         if (!solo) {
             kack_cb.wait_front(1);
             kack_cb.pop_front(1);

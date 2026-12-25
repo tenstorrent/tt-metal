@@ -25,6 +25,10 @@ constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(x_gather_names:
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(x_gather_names::kRowTilesPerCore);
 // the K steps of one chip's x shard
 constexpr uint32_t k_steps_per_shard = get_named_compile_time_arg_val(x_gather_names::kKStepsPerShard);
+// If nonzero, each X packet is followed by its shared-expert peer. The
+// watcher still signals once, after the complete segment of both inputs.
+constexpr uint32_t shared_input_offset = get_named_compile_time_arg_val(x_gather_names::kSharedInputOffset);
+constexpr uint32_t x_inputs = shared_input_offset != 0 ? 2 : 1;
 // a shard's x segments (HeadModel::x_segments_per_shard): the walk sends a shard segment by segment, the sender counts
 // each on the watcher
 constexpr uint32_t x_segments_per_shard = get_named_compile_time_arg_val(x_gather_names::kXSegmentsPerShard);
@@ -61,7 +65,7 @@ constexpr uint32_t reduce_scatter_passes = get_named_compile_time_arg_val(x_gath
 constexpr bool skip_padding_chunks = get_named_compile_time_arg_val(x_gather_names::kSkipPaddingChunks) != 0;
 
 constexpr uint32_t packets_per_k_step = (k_step_tiles + tiles_per_packet - 1) / tiles_per_packet;
-constexpr uint32_t packets_per_row_tile = k_steps_per_shard * packets_per_k_step;
+constexpr uint32_t packets_per_row_tile = x_inputs * k_steps_per_shard * packets_per_k_step;
 
 // a core's tiles of block `block` from its counts word: a byte a block, or past TP 4 two (block, count) pairs
 // (ReduceScatterPlan::counts_word)
@@ -193,8 +197,8 @@ constexpr uint32_t x_gather_link_rows(uint32_t link) {
 // its even / odd chunk-local rows), per K step of the segment, per packet of tiles_per_packet tiles - so a segment is
 // complete on the wire before the next one starts, while a row tile's steps still spread over their owner cores (a
 // K-step-major walk sends a run of packets into one owner: K3 8x4 gate / up +24 us). One segment a shard: row-major,
-// per K step. visit(row_tile, k_step, shard_tile, step_tile, num_tiles, packet_index): the row tile of the call, the K
-// step (the shard's steps after the earlier shards'), the packet's first tile within the shard's K and within the step,
+// per K step. visit(row_tile, k_step, input_offset, step_tile, num_tiles, packet_index): the row tile of the call,
+// K step in the gathered row, the input's byte offset in x-own, the packet's first tile within the step,
 // its tiles, and its index in the link's full (part 0) walk of the chunk's shard (increasing along any part's walk: a
 // relay waits on the upstream's arrivals by it); segment_done(segment) after each segment.
 template <typename Visit, typename SegmentDone>
@@ -214,14 +218,18 @@ FORCE_INLINE void x_gather_walk(
                     const uint32_t step = segment * x_segment_steps + segment_step;
                     for (uint32_t step_tile = 0, packet = 0; step_tile < k_step_tiles;
                          step_tile += tiles_per_packet, ++packet) {
-                        visit(
-                            row_tile,
-                            shard * k_steps_per_shard + step,
-                            step * k_step_tiles + step_tile,
-                            step_tile,
-                            k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile : tiles_per_packet,
-                            (segment * link_rows_total + link_rows) * packets_per_segment_row +
-                                segment_step * packets_per_k_step + packet);
+                        const uint32_t index = (segment * link_rows_total + link_rows) * packets_per_segment_row +
+                                               segment_step * packets_per_k_step + packet;
+                        for (uint32_t input = 0; input < x_inputs; ++input) {
+                            visit(
+                                row_tile,
+                                shard * k_steps_per_shard + step,
+                                input * shared_input_offset,
+                                step_tile,
+                                k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile
+                                                                            : tiles_per_packet,
+                                x_inputs * index + input);
+                        }
                     }
                 }
             }

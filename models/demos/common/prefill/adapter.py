@@ -183,8 +183,16 @@ class PrefillModelAdapter(ABC):
     supports_packed_forward_mtp: bool = False
     # Whether a pipeline split can hand indexer indices from one rank to the next (cross-layer indexer reuse).
     passes_indexer_indices: bool = False
-    # Fail PCC verification unless the producer drained exactly one completion per layer per chunk.
+    # Require the producer's drain check during verification.
     verify_layer_completions: bool = False
+    # Every live chunk must acknowledge each global layer in [0, num_layers).
+    dense_layer_acks: bool = False
+    # The runtime supplies the layer ID for each 3-word chunk identity in the D2H ring.
+    tagged_layer_acks: bool = False
+    # A padded physical allocation can extend beyond the model's usable context.
+    logical_context_tokens: int | None = None
+    # A recurrent snapshot can only continue at the last committed prefix.
+    requires_exact_prefix: bool = False
     # Send the D2D traffic between galaxies over the direct cables through relay cores, with the inter-mesh
     # fabric traffic on VC0 (fabric intermesh VC disabled). TT_METAL_FABRIC_DISABLE_INTERMESH_VC overrides.
     d2d_relay_default: bool = False
@@ -291,6 +299,14 @@ class PrefillModelAdapter(ABC):
         place a model's KV layout is defined; the engine OWNS the returned handle's lifetime (see
         ``KvCaches``). ``params`` carries the per-rank knobs (max_seq_len, mesh_shape, this rank's
         num_layers, num_users, …)."""
+
+    def check_output_finite(self, rank, kv_caches: KvCaches, mesh_device, *, cache_num_users, **kwargs):
+        """Validate the last stage after a timed run. Hybrid models can check their extra state here."""
+        from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+        kv = kv_caches.kvpe
+        num_layers = kv.storage.shape[0] // cache_num_users
+        output_check.check_output_finite(rank, kv, mesh_device, layer=num_layers - 1, num_layers=num_layers, **kwargs)
 
     def pipeline_schedule(self):
         """A looped model's pipeline positions, one per layer pass (``runners.pass_schedule.PassSchedule``), which
@@ -415,6 +431,7 @@ ADAPTER_PATHS = {
     "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
     # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
+    "mistral_5_flash": "models.demos.nemochonk_flash_422b_a24b_preview.tt.adapter:FlashAdapter",
     "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
 }
 

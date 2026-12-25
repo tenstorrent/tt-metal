@@ -37,13 +37,13 @@ def _unlink(shm_name: str) -> None:
         pass
 
 
-def _d2h_service(mesh_device):
+def _d2h_service(mesh_device, record_bytes=RECORD_BYTES):
     return ttnn.D2HStreamService(
         mesh_device,
         global_spec=None,
         fifo_size_bytes=4 * 64,
         worker_cores=ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0)),
-        metadata_size_bytes=RECORD_BYTES,
+        metadata_size_bytes=record_bytes,
         metadata_ring=True,
     )
 
@@ -102,6 +102,43 @@ def test_messages_carry_the_record_identity_and_the_mapped_layer(mesh_device):
                 assert (layer_start, layer_end) == (LAYER_IDS[j], LAYER_IDS[j] + 1)
                 assert host_timestamp_ns > 0
         service.check()
+    finally:
+        service.stop()
+        ring.shutdown()
+
+
+def test_tagged_acks_check_layer_after_warmup_and_cache_reuse(mesh_device):
+    """A repeated writer on all chips must never retire the next layer, even with a fresh claim."""
+    ring_name = f"/tt_lcq_tagged_{os.getpid()}"
+    _unlink(ring_name)
+    ring = LayerCompletionQueue.create(ring_name, RECORD_COUNT)
+    d2h = _d2h_service(mesh_device, record_bytes=20)
+    service = ttnn.LayerAckService(
+        d2h, ring_name, first_record=FIRST_RECORD, record_count=RECORD_COUNT, layer_ids=LAYER_IDS
+    )
+    record = _record(mesh_device, 12, 2560, 2561)
+    send = ttnn.experimental.deepseek_prefill.outbound_socket_service_sync
+    try:
+        for layer in LAYER_IDS:
+            send(d2h, metadata=record, ack_layer=layer)
+        for _ in LAYER_IDS:
+            d2h.read_metadata()
+        service.start(first_sequence=RECORD_COUNT)
+        for _ in range(4):
+            for layer in LAYER_IDS:
+                send(d2h, metadata=record, ack_layer=layer)
+            msgs = _pop(ring, RECORD_COUNT)
+            assert [m[:5] for m in msgs] == [(12, 2560, 2561, layer, layer + 1) for layer in LAYER_IDS]
+        for layer in (15, 15, 19, 23):
+            send(d2h, metadata=record, ack_layer=layer)
+        assert _pop(ring, 1)[0][3:5] == (15, 16)
+        ttnn.synchronize_device(mesh_device)
+        with pytest.raises(RuntimeError, match="invalid D2H layer"):  # allow-pytest.raises: host-side error
+            deadline = time.monotonic() + 60
+            while time.monotonic() < deadline:
+                service.check()
+                time.sleep(0.005)
+        assert ring.try_pop() is None
     finally:
         service.stop()
         ring.shutdown()

@@ -18,13 +18,12 @@ from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDA_LOCAL_PREFIX_MEMORY_CONFIG,
     KDA_OUTPUT_MEMORY_CONFIG,
     KDA_PREP_OUTPUT_BF16_MASK,
-    KDA_PREPARATION_L1_BYTES_PER_CORE,
     KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE,
     KDARecurrenceProgramConfig,
     l1_when_it_fits,
     preparation_bytes,
 )
-from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm, RelayChunkScan, SlabEntry
+from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm, RawOutput, RelayChunkScan, SlabEntry
 
 
 def _group_summary_memory_config(
@@ -113,6 +112,8 @@ def _prepare_chunk_terms(
     gate_scale: float,
     beta_logits_column_offset: int,
     memory_config: ttnn.MemoryConfig,
+    output_l1_mask: int = 0,
+    compact_gdp: bool = False,
 ) -> _PreparedChunks:
     # Chunk preparation reads each head's logit column in place from the token-major projection and activates it.
     outputs = ttnn.experimental.kda.prepare_chunk_recurrence(
@@ -125,6 +126,8 @@ def _prepare_chunk_terms(
         memory_config=memory_config,
         compute_kernel_config=compute_config.preparation,
         output_bf16_mask=KDA_PREP_OUTPUT_BF16_MASK,
+        output_l1_mask=output_l1_mask,
+        compact_gdp=compact_gdp,
         actual_start=actual_start,
         actual_end=actual_end,
         sequence_parallel_axis=sequence_parallel_axis,
@@ -332,7 +335,9 @@ def _scan_sp_chunks(
     actual_end: ttnn.Tensor | None,
     compute_config: _RecurrenceComputeConfig,
     affine_relay: RelayChunkScan,
-    output_norm: OutputNorm,
+    output_norm: OutputNorm | RawOutput,
+    parallel_paths: bool = False,
+    share_state_storage: bool = False,
 ) -> RecurrenceResult:
     """One group per head: the summary writes the packed transform the relay carries (the identity for a rank without a
     head) and each chunk's output terms, from which the relay forms the outputs once it has delivered the rank's entry
@@ -350,6 +355,8 @@ def _scan_sp_chunks(
         compute_kernel_config=compute_config.preparation,
         emit_outputs=True,
         emit_memory_config=affine_relay.terms_memory_config,
+        parallel_paths=parallel_paths,
+        share_state_storage=share_state_storage,
     )
     # The summary is the chunk terms' last reader: free their L1 before the relay.
     for tensor in grouped.as_kernel_args():
@@ -379,7 +386,18 @@ class KDARecurrence:
         value_dim: int,
         batch: int = 1,
         gate_scale: float = 1.0,
+        sequence_sharded: bool = True,
+        preparation_l1_mask: int = 0,
+        heads_per_relay_core: int = 2,
+        compact_gdp: bool = False,
     ) -> None:
+        # Keep selected outputs in interleaved L1 when all seven cannot fit together.
+        if not 0 <= preparation_l1_mask < 1 << 7:
+            raise ValueError("The preparation L1 mask has seven output bits")
+        self.preparation_l1_mask = preparation_l1_mask
+        # Opt in only for the 128-channel emitting summary with eight workers per head.
+        self.parallel_summary_paths = False
+        self.share_summary_state = False
         # Preparation multiplies the gate by gate_scale before its cumulative sum.
         self._gate_scale = gate_scale
         preparation = ttnn.init_device_compute_kernel_config(
@@ -421,8 +439,19 @@ class KDARecurrence:
             "v": ttnn.Shape([batch, local_rows, heads * value_dim]),
             "gate": key_shape,
         }
+        # GDP has three chronological updates per source token. Only the
+        # input layout changes. Bounds, prepared terms and state count updates.
+        self.compact_gdp = compact_gdp
+        if compact_gdp:
+            if (batch, heads, key_dim, value_dim) != (1, 12, 128, 128) or local_rows % (3 * KDA_CHUNK_SIZE):
+                raise ValueError("Compact GDP requires 12 heads, 128 square state and whole 32-token groups")
+            self._input_shapes = {
+                name: ttnn.Shape([1, local_rows // 3, width])
+                for name, width in (("q", 1536), ("k", 4608), ("v", 2304), ("gate", 32))
+            }
         self._sequence_parallel_axis = sequence_parallel_axis
-        self._sequence_parallel = (
+        # Head-sharded callers can hold complete, chronologically ordered sequences on each chip.
+        self._sequence_parallel = sequence_sharded and (
             isinstance(device, ttnn.MeshDevice) and tuple(device.shape)[sequence_parallel_axis] > 1
         )
         grouped = not self._sequence_parallel and program_config.local_scan_strategy == "grouped"
@@ -461,16 +490,19 @@ class KDARecurrence:
                 num_links=links,
                 local_rows=local_rows,
                 max_cores=program_config.relay_max_cores,
+                heads_per_relay_core=heads_per_relay_core,
                 math_fidelity=program_config.affine_prefix_math_fidelity or ttnn.MathFidelity.HiFi3,
             )
         # Both scans read the chunk terms chunk by chunk; keeping them in L1 when they fit spares those DRAM reads
         # and chunk preparation's DRAM writes.
         preparation_size = preparation_bytes(batch * heads, local_rows // KDA_CHUNK_SIZE, key_dim, value_dim)
         preparation_budget = (
-            KDA_PREPARATION_L1_BYTES_PER_CORE if self._affine_relay is None else KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
+            program_config.preparation_l1_bytes_per_core
+            if self._affine_relay is None
+            else KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
         )
         self._preparation_memory = l1_when_it_fits(device, preparation_size, preparation_budget)
-        if self._preparation_memory.buffer_type != ttnn.BufferType.L1:
+        if self._preparation_memory.buffer_type != ttnn.BufferType.L1 and not self.preparation_l1_mask:
             grid = device.compute_with_storage_grid_size()
             logger.warning(
                 f"KDA chunk terms need {preparation_size // (grid.x * grid.y) // 1024} KiB per core, over the "
@@ -504,11 +536,19 @@ class KDARecurrence:
         beta_shape = beta.shape
         if (
             beta_shape[0] != geometry.batch
-            or beta_shape[1] != geometry.local_rows
+            or beta_shape[1] != self._input_shapes["q"][1]
             or beta_shape[-1] < beta_logits_column_offset + geometry.heads
+            or (self.compact_gdp and (beta_shape[-1] != 96 or beta_logits_column_offset != 0))
         ):
             raise ValueError("recurrence beta shape does not match constructed geometry")
         for name, tensor in (("q", q), ("k", k), ("v", v), ("gate", gate)):
+            # Head-wise gates share a single log decay across all key channels.
+            if (
+                not self.compact_gdp
+                and name == "gate"
+                and tensor.shape == ttnn.Shape([1, geometry.local_rows, geometry.heads])
+            ):
+                continue
             if tensor.shape != self._input_shapes[name]:
                 raise ValueError(f"recurrence {name} shape does not match constructed geometry")
 
@@ -533,6 +573,8 @@ class KDARecurrence:
             gate_scale=self._gate_scale,
             beta_logits_column_offset=beta_logits_column_offset,
             memory_config=self._preparation_memory,
+            output_l1_mask=self.preparation_l1_mask,
+            compact_gdp=self.compact_gdp,
         )
         # Only chunk preparation reads them; freeing them here lowers L1 use during the scans.
         for tensor in ((q, k, v, gate) if release_inputs else ()) + ((beta,) if release_beta else ()):
@@ -562,7 +604,7 @@ class KDARecurrence:
         beta_logits_column_offset: int,
         release_inputs: bool = False,
         release_beta: bool = False,
-        output_norm: OutputNorm | None = None,
+        output_norm: OutputNorm | RawOutput | None = None,
     ) -> RecurrenceResult:
         """Execute the constructed graph using caller-owned state and chronology.
 
@@ -571,7 +613,7 @@ class KDARecurrence:
         With ``release_inputs`` the recurrence takes ownership of ``q``, ``k``, ``v`` and ``gate``, and with
         ``release_beta`` of ``beta``, and frees them once chunk preparation has read them. A :class:`SlabEntry`
         ``initial_state`` (SP > 1 only) is read and replaced in place. With sequence parallelism the relay applies
-        ``output_norm``, and the output is its token-major result; otherwise the output is [B*H, T, V].
+        the selected output policy (token-major OutputNorm or head-major RawOutput); otherwise the output is [B*H, T, V].
         """
         if (output_norm is not None) != self.applies_output_norm:
             raise ValueError("output_norm is required with sequence parallelism, and only then")
@@ -656,7 +698,7 @@ class KDARecurrence:
         state: ttnn.Tensor | SlabEntry,
         actual_start: ttnn.Tensor,
         actual_end: ttnn.Tensor | None,
-        output_norm: OutputNorm,
+        output_norm: OutputNorm | RawOutput,
     ) -> RecurrenceResult:
         return _scan_sp_chunks(
             prepared,
@@ -668,4 +710,6 @@ class KDARecurrence:
             sequence_parallel_axis=self._sequence_parallel_axis,
             affine_relay=self._affine_relay,
             output_norm=output_norm,
+            parallel_paths=self.parallel_summary_paths,
+            share_state_storage=self.share_summary_state,
         )

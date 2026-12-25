@@ -69,10 +69,12 @@ struct HeadProgramConfig {
     tt::tt_metal::DataType w_dtype = tt::tt_metal::DataType::BFLOAT8_B;
     float route_scale = 1.0f;
     RouterScoreFunc score_func = RouterScoreFunc::Sigmoid;  // the router's score (RouterSpec.score_func)
-    uint32_t handoff_bytes = 16;            // MoEBlockConfig.handoff_bytes()
+    uint32_t handoff_bytes = 16;                            // MoEBlockConfig.handoff_bytes()
     int64_t l1_free = kL1Free - kL1Margin;  // the free L1 the plan assumed (the engine sizes its arena under its cap)
     int64_t cb_floor = 0;                   // the other static CBs under the arena the plan assumed (arena_cap_of)
 
+    // The two inputs share the gather's ports, arrival counters and x-own L1.
+    bool gather_shared_input = false;
     bool operator==(const HeadProgramConfig&) const = default;
 };
 
@@ -81,7 +83,8 @@ struct HeadWordsSpec {
     std::string name;
     CoreRangeSet cores;
     uint32_t words;
-    uint32_t align = 0;  // (bytes the words' address must be a multiple of; 0: 16 - MoEBlockResources::persistent_words)
+    uint32_t align =
+        0;  // (bytes the words' address must be a multiple of; 0: 16 - MoEBlockResources::persistent_words)
 };
 
 // The buffers the programs address. Every address argument is one of these plus an offset.
@@ -104,10 +107,11 @@ enum HeadSource : uint16_t {
     SOURCE_ARENA,  // the arena (L1)
     SOURCE_START,  // a padded chunk's actual_start (main's chunk metadata scalar: one uint32, DRAM; absent: all real)
     SOURCE_END,    // its actual_end
-    SOURCE_FIRST_WORD,  // the persistent words, in head_words order
+    SOURCE_SHARED_INPUT,  // optional full-width activation for the shared expert
+    SOURCE_FIRST_WORD,    // the persistent words, in head_words order
 };
 
-inline constexpr size_t kHeadMaxSources = 40;  // SOURCE_FIRST_WORD + the persistent words, at most
+inline constexpr size_t kHeadMaxSources = 41;  // SOURCE_FIRST_WORD + the persistent words, at most
 // row blocks in one program (kernels/row_block.hpp): a core's block words - 5 done words, the go word, the
 // coordinator's count, 16 B apart (kernels/head_shared_words.hpp kWordsBytes; head_row_blocks.cpp checks it)
 inline constexpr uint32_t kHeadRowBlockWordsBytes = 112;
@@ -177,7 +181,8 @@ HeadDeviceWeights prepare_head_weights(
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b);
+    const std::vector<float>& router_b,
+    const std::vector<uint32_t>& router_to_expert);
 
 // The cores the arena spans (the matmul cores, the router cores, the ports, the watcher) and its bytes a core.
 CoreRangeSet head_arena_cores(const HeadModel& model);

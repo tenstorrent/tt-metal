@@ -252,6 +252,7 @@ def _run(
     memory_config: ttnn.MemoryConfig | None = None,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig | None = None,
     beta_logits_column_offset: int = 0,
+    output_l1_mask: int = 0,
 ) -> list[ttnn.Tensor]:
     with ttnn.manage_config("throw_exception_on_fallback", True):
         return ttnn.experimental.kda.prepare_chunk_recurrence(
@@ -261,6 +262,7 @@ def _run(
             memory_config=memory_config,
             compute_kernel_config=compute_kernel_config,
             beta_logits_column_offset=beta_logits_column_offset,
+            output_l1_mask=output_l1_mask,
         )
 
 
@@ -454,6 +456,42 @@ def test_prepare_chunk_recurrence_unbounded_legacy_call_matches_explicit_bounds(
         for tensor in explicit:
             ttnn.deallocate(tensor)
     for tensor in (*legacy, *inputs, start, end):
+        ttnn.deallocate(tensor)
+
+
+@pytest.mark.parametrize(
+    "heads,chunks,key_dim,value_dim,scale,mask",
+    [
+        (3, 3, 128, 64, 1.0, 0),
+        (35, 7, 64, 32, -5.0, _PRODUCTION_OUTPUT_BF16_MASK),
+        (12, 60, 128, 128, 1.0, _PRODUCTION_OUTPUT_BF16_MASK),
+    ],
+)
+def test_prepare_chunk_recurrence_scalar_gate(device, heads, chunks, key_dim, value_dim, scale, mask):
+    """Compare the compact head gate against an independent full-width FP64 decay oracle."""
+    q, k, v, g, beta = _host_inputs(heads, chunks, key_dim, value_dim, seed=1934)
+    gate = g[..., ::key_dim].contiguous()
+    if scale != 1:
+        gate = torch.round(gate * -64) / 8
+    # A Flash token decays at its first update only. Eleven -20 updates fit in one tile.
+    gate[..., 1::2] = 0
+    gate[:, ::3, 1::2] = -20 / scale
+    expanded = (gate * scale).repeat_interleave(key_dim, dim=-1)
+    expected = _oracle((q, k, v, expanded, beta), heads, mask)
+    inputs = _device_inputs((q, k, v, gate, beta), device)
+    config = _production_compute_config(device)
+
+    def run():
+        return tuple(
+            ttnn.experimental.kda.prepare_chunk_recurrence(
+                *inputs, heads, gate_scale=scale, output_bf16_mask=mask, compute_kernel_config=config
+            )
+        )
+
+    outputs, actual, mismatch_marker = collect_accuracy_and_determinism_results(device, run)
+    assert_equal(torch.zeros_like(mismatch_marker), mismatch_marker, name="scalar gate determinism")
+    _assert_outputs_accurate(expected, actual, context=f"head gate {heads=} {scale=}")
+    for tensor in (*outputs, *inputs):
         ttnn.deallocate(tensor)
 
 
@@ -758,7 +796,8 @@ def test_prepare_chunk_recurrence_rejects_host_inputs(
         ("layout", "k must use TILE layout"),
         ("rank", "rank 3 production-flat"),
         ("leading", "leading dimension 1"),
-        ("qkg_shape", "q, k, and g must have matching shapes"),
+        ("qkg_shape", "q and k must match and g needs one log gate per key channel or head"),
+        ("scalar_length", "q and k must match"),
         ("sequence", "matching sequence lengths"),
         ("sequence_chunk", "sequence length must be positive and divisible by 32"),
         ("head_divisibility", "flat widths must be divisible by num_heads"),
@@ -789,6 +828,8 @@ def test_prepare_chunk_recurrence_rejects_invalid_inputs(
         inputs[1] = _to_device(host_inputs[1].reshape(1, 2, 32, 64), device, ttnn.bfloat16)
     elif case == "leading":
         inputs[0] = _to_device(host_inputs[0].expand(2, -1, -1).clone(), device, ttnn.bfloat16)
+    elif case == "scalar_length":
+        inputs[3] = _to_device(host_inputs[3][:, :32, :2].contiguous(), device, ttnn.bfloat16)
     elif case == "qkg_shape":
         inputs[3] = _to_device(host_inputs[3][:, :, :32], device, ttnn.bfloat16)
     elif case == "sequence":
@@ -827,9 +868,62 @@ def test_prepare_chunk_recurrence_rejects_invalid_inputs(
         _run(tuple(inputs), num_heads, beta_logits_column_offset=beta_logits_column_offset)
 
 
+def test_prepare_chunk_recurrence_mixed_l1(device: ttnn.Device) -> None:
+    """The scan may use the same terms with different placements on successive cache hits."""
+    case = _UNIT_TEST_CASE
+    inputs = _device_inputs(_case_host_inputs(case, seed=52797), device)
+    precision = _PRODUCTION_OUTPUT_BF16_MASK
+    baseline = _run(inputs, case.num_heads, output_bf16_mask=precision)
+    for mask in (0x11, 0x26, 0x7F, 0, 0x11):
+        outputs = _run(inputs, case.num_heads, output_bf16_mask=precision, output_l1_mask=mask)
+        for i, (actual, expected) in enumerate(zip(outputs, baseline, strict=True)):
+            assert actual.memory_config() == (ttnn.L1_MEMORY_CONFIG if mask & (1 << i) else ttnn.DRAM_MEMORY_CONFIG)
+            assert actual.dtype == expected.dtype
+            torch.testing.assert_close(ttnn.to_torch(actual), ttnn.to_torch(expected), rtol=0, atol=0)
+
+
+def test_prepare_chunk_recurrence_compact_gdp_contract(device: ttnn.Device, expect_error: Callable) -> None:
+    """Only the explicit compact layout can reinterpret three updates as one row."""
+    prepare = ttnn.experimental.kda.prepare_chunk_recurrence
+    inputs = _device_inputs(tuple(torch.zeros(1, 64, w) for w in (1536, 4608, 2304, 32, 96)), device)
+    with expect_error(RuntimeError, "q and k must match"):
+        prepare(*inputs, 12)
+    with expect_error(RuntimeError, "compact GDP"):
+        prepare(*inputs, 12, compact_gdp=True, beta_logits_column_offset=32)
+    for i, width in enumerate((1152, 1536, 1536, 64, 128)):
+        malformed = list(inputs)
+        malformed[i] = _to_device(torch.zeros(1, 64, width), device, ttnn.bfloat16)
+        with expect_error(RuntimeError, "compact GDP"):
+            prepare(*malformed, 12, compact_gdp=True)
+    with expect_error(RuntimeError, "compact GDP"):
+        prepare(*inputs, 6, compact_gdp=True)
+    with expect_error(RuntimeError, "unpadded 32x32"):
+        gate = ttnn.from_torch(
+            torch.zeros(1, 64, 32),
+            dtype=ttnn.bfloat16,
+            device=device,
+            layout=ttnn.TILE_LAYOUT,
+            tile=ttnn.Tile([16, 32]),
+        )
+        prepare(*inputs[:3], gate, inputs[4], 12, compact_gdp=True)
+    for _ in range(2):
+        terms = prepare(*inputs, 12, compact_gdp=True, output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK)
+        assert [tuple(t.shape) for t in terms] == [
+            (12, 6, 32, 128),
+            (12, 6, 32, 128),
+            (12, 6, 32, 128),
+            (12, 6, 32, 32),
+            (12, 6, 128, 32),
+            (12, 6, 128, 1),
+            (12, 6, 32, 32),
+        ]
+
+
 def test_prepare_chunk_recurrence_rejects_invalid_options(device: ttnn.Device, expect_error: Callable) -> None:
     host_inputs = _host_inputs(2, 2, 32, 32)
     inputs = _device_inputs(host_inputs, device)
+    with expect_error(RuntimeError, "L1 mask must name only the seven outputs"):
+        _run(inputs, 2, output_l1_mask=0x80)
     with expect_error(RuntimeError, "num_heads must be positive"):
         _run(inputs, 0)
     for mask in (0x08, 0x40):

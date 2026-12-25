@@ -1,0 +1,142 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise Flash against the common producer without a socket or a second model."""
+
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from models.demos.common.prefill.prefill_chunk import decode_forward_metadata
+from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
+
+
+def flash_manifest(width):
+    if width not in (1, 4):
+        raise ValueError("Expected one or four chunks for Flash prefill")
+    manifests = Path(__file__).resolve().parents[2] / "deepseek_v3_d_p/tt/runners/manifests"
+    filename = "mistral_5_flash_4x4" + ("_packed" if width == 4 else "") + ".json"
+    return manifests / filename
+
+
+@contextmanager
+def flash_wire(width):
+    tests = Path(__file__).resolve().parent
+    try:
+        with patch.dict(os.environ):
+            for key in tuple(os.environ):
+                if key.startswith("PREFILL_"):
+                    del os.environ[key]
+            os.environ.update(
+                PREFILL_HF_MODEL=str(tests / "fixtures"),
+                PREFILL_PRODUCER_MAX_REQUESTS="16",
+                PREFILL_PRODUCER_INTERLEAVE="round_robin",
+            )
+            producer._apply_manifest_env(str(flash_manifest(width)))
+            producer._load_env_config()
+            config = vars(producer.ADAPTER.load_hf_config())
+            assert producer.FORWARD_CHUNKS == width and producer.NUM_ACK_LAYERS == 52
+            stages = [FlashStage.build(config, rank, forward_chunks=width, users=16) for rank in range(2)]
+            yield width, stages
+    finally:
+        producer._load_env_config(check_budget=False)
+
+
+def payload(wire, pushes, tokens, prefixes):
+    width, stages = wire
+    rows, mtp, raw = producer._forward_payload(pushes, tokens.__getitem__)
+    assert mtp is None and rows.shape == (4, 1, width * 640)
+    assert rows.nbytes == width * 10240 and len(raw) == (12 if width == 1 else 56)
+    chunks = decode_forward_metadata(np.frombuffer(raw, dtype="<i4").tolist(), width)
+    assert forward_words(chunks, width) == np.frombuffer(raw, dtype="<u4").tolist()
+    assert sorted((c.slot_id, c.actual_start, c.actual_end) for c in chunks if not c.is_empty) == sorted(
+        (p.slot_id, p.actual_start, p.actual_end) for p in pushes
+    )
+    for rank, stage in enumerate(stages):
+        prefixes[rank] = stage.validate_forward(chunks, prefix_lengths=prefixes[rank])
+    return chunks, rows.reshape(4, width, 640).transpose(1, 0, 2)
+
+
+def slot_tokens(slot, positions):
+    # A position- and slot-dependent pattern exposes cross-user and SP swaps.
+    return (positions + 12457 * slot) % 98303 + 2
+
+
+# This worker workload has 11 partials, then five full chunks before
+# the one-token continuation. The same prompts exercise packed scheduling.
+BOUNDARY_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
+
+
+def check_boundary_completions(records, *, lengths=BOUNDARY_LENGTHS):
+    """Check both rank spans, slot ownership and ordering, including any packed continuations."""
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+
+    # A packed forward can interleave chunks or users. Each chunk must progress
+    # through both ranks in order, and each layer must extend that slot's prefix.
+    layers = FlashConfig.NUM_LAYERS
+    ends = {(slot, start): min(start + CHUNK, n) for slot, n in enumerate(lengths) for start in range(0, n, CHUNK)}
+    next_layer = dict.fromkeys(ends, 0)
+    prefixes = [[0] * layers for _ in lengths]
+    for event in records:
+        slot, start, end = event.slot_id, event.pos_start, event.pos_end
+        layer = event.layer_start
+        if ends.get((slot, start)) != end:
+            raise ValueError(f"Unexpected boundary completion range {event}")
+        if not 0 <= layer < layers or event.layer_end != layer + 1:
+            raise ValueError(f"Invalid boundary completion span {event}")
+        if next_layer[slot, start] != layer or prefixes[slot][layer] != start:
+            raise ValueError(f"Out-of-order boundary completion {event}")
+        next_layer[slot, start] += 1
+        prefixes[slot][layer] = end
+    for chunk, layer in next_layer.items():
+        if layer != layers:
+            raise ValueError(f"Missing boundary completion for chunk {chunk} at layer {layer}")
+    return len(ends)
+
+
+def boundary_requests(width):
+    """Use explicit slot prompts if supplied, before flash_wire isolates the producer environment."""
+    traces = os.environ.get("PREFILL_PRODUCER_SLOT_TRACES")
+    with flash_wire(width) as wire:
+        return boundary_forwards(wire, traces)
+
+
+def boundary_forwards(wire, traces=None):
+    """Return the producer's actual records and uint32 rows in issue order."""
+    cfg = producer._config_from_env()
+    if traces:
+        with patch.dict(os.environ, PREFILL_PRODUCER_SLOT_TRACES=traces):
+            paths, lengths, pools = producer._resolve_slot_prompts(cfg)
+        if tuple(lengths[i] for i in range(16)) != BOUNDARY_LENGTHS:
+            raise ValueError("Expected all 16 boundary prompts in slot order")
+        tokens = {i: pools[p] for i, p in paths.items()}
+    else:
+        tokens = {i: slot_tokens(i, np.arange(n)).tolist() for i, n in enumerate(BOUNDARY_LENGTHS)}
+    cfg.slot_lengths = dict(enumerate(BOUNDARY_LENGTHS))
+    forwards = []
+    prefixes = [dict.fromkeys(tokens, 0) for _ in range(2)]
+
+    def push(pushes):
+        chunks, rows = payload(wire, pushes, tokens, prefixes)
+        for c, lane in zip(chunks, rows, strict=True):
+            if c.is_empty:
+                assert np.all(lane == 1)
+                continue
+            assert c.actual_start % CHUNK == 0
+            n = c.actual_end - c.actual_start
+            assert np.array_equal(lane.ravel()[:n], tokens[c.slot_id][c.actual_start : c.actual_end])
+            assert np.all(lane.ravel()[n:] == producer.MTP_PAD_TOKEN_ID)
+        # Restore the producer's [SP, 1, F * 640] payload, retaining the
+        # UINT32_MAX pad word as sent to the embedding.
+        forwards.append((chunks, rows.transpose(1, 0, 2).reshape(4, 1, -1)))
+        return 0.0
+
+    stats = producer.run_schedule(cfg, push_fn=push)
+    assert stats.completed == 16 and stats.total_chunks == 21
+    assert prefixes == [cfg.slot_lengths] * 2
+    return forwards

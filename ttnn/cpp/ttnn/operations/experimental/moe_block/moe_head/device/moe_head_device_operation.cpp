@@ -49,6 +49,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     bind_source(SOURCE_X, &args.x);
     bind_source(SOURCE_W, &args.w);
     bind_source(SOURCE_Y, &args.y);
+    bind_source(SOURCE_SHARED_INPUT, args.shared_input ? &*args.shared_input : nullptr);
     bind_source(SOURCE_ROWS, &args.rows);
     bind_source(SOURCE_DISPATCH_BUFFER, &args.dispatch_buffer);
     bind_source(SOURCE_ROUTE, &args.route);
@@ -118,6 +119,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,
+        config.gather_shared_input,
         config.shape.rows,
         config.shape.accumulators,
         config.fidelity,
@@ -129,6 +131,8 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.w_router.tensor_spec(),
         args.actual_start.has_value(),
         args.metadata.has_value(),
+        args.shared_input.has_value(),
+        args.shared_input ? args.shared_input->tensor_spec() : args.x.tensor_spec(),
         attrs.config.shape.row_blocks,
         attrs.split);
 }
@@ -143,6 +147,34 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(attrs.model != nullptr, "moe_head: the host model is missing");
     const auto shapes = head_tensor_shapes(*attrs.model);
     check_dram(args.x, "x");
+    const auto& index = args.router_index;
+    const auto& router = attrs.config.shape;
+    const uint32_t index_rows = router.router_candidates + (router.remap_experts ? 32 : 0);
+    TT_FATAL(
+        index.dtype() == DataType::UINT16 && index.layout() == Layout::TILE &&
+            index.logical_shape()[-2] == index_rows && index.logical_shape()[-1] == 32,
+        "moe_head: expected the router indices to be uint16 TILE [{}, 32], got {}",
+        index_rows,
+        index.logical_shape());
+    if (args.shared_input) {
+        const auto& shared = *args.shared_input;
+        const auto& shape = attrs.config.shape;
+        check_dram(shared, "shared_input");
+        const auto shared_width =
+            attrs.config.gather_shared_input ? shape.hidden_dim / shape.tp_size : shape.hidden_dim;
+        TT_FATAL(
+            shape.nongated && shape.latent.has_value(),
+            "moe_head: a separate shared input requires a non-gated latent MoE");
+        TT_FATAL(
+            shared.logical_shape().rank() == 4 && shared.logical_shape()[0] == 1 && shared.logical_shape()[1] == 1 &&
+                shared.logical_shape()[-2] == shape.rows * shape.row_blocks &&
+                shared.logical_shape()[-1] == shared_width && shared.layout() == Layout::TILE &&
+                shared.dtype() == DataType::BFLOAT16 && !shared.is_sharded() && shared.device() == args.x.device(),
+            "moe_head: shared_input must be interleaved bf16 TILE [1, 1, {}, {}] on x's mesh, got {}",
+            shape.rows * shape.row_blocks,
+            shared_width,
+            shared.logical_shape());
+    }
     const auto& x_shape = args.x.logical_shape();
     const uint32_t row_blocks = attrs.config.shape.row_blocks;  // (the blocks the call runs: x and y hold them all)
     TT_FATAL(

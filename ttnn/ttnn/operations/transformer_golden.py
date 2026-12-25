@@ -912,10 +912,18 @@ def sparse_sdpa_golden(
     packed_kv = execution_options.get("_ttnn_sparse_sdpa_packed_kv")
     scale = q.shape[-1] ** -0.5 if scale is None else scale
     cache_batch_idx = int(_scalar(cache_batch_idx, 0))
-    if getattr(kv_format, "name", kv_format) == "SCALED_FP8":
+    fmt = getattr(kv_format, "name", kv_format)
+    if fmt in ("SCALED_FP8", "SCALED_FP8_VK"):
         if packed_kv is not None:
             kv = packed_kv
-        kv = _unpack_scaled_fp8_kv(kv, int(v_dim), q.shape[-1] - int(v_dim))
+        if fmt == "SCALED_FP8_VK":
+            if q.shape[-1] != 256 or v_dim != 256 or attention_sink is not None:
+                raise ValueError("SCALED_FP8_VK requires separate 256-wide K and V and no sink")
+            # Score only K. The same leading value field feeds sparse_mla's PV contraction.
+            kv = _unpack_scaled_fp8_kv(kv, 512, 64)[..., :512]
+            q = torch.nn.functional.pad(q, (256, 0))
+        else:
+            kv = _unpack_scaled_fp8_kv(kv, int(v_dim), q.shape[-1] - int(v_dim))
     kvpe = kv[cache_batch_idx, 0]
     indices = _remap_block_cyclic_sparse_indices(
         indices,

@@ -23,6 +23,23 @@ def test_dense_model_records_are_its_layers():
     assert layout.rank_layer_ids == []
 
 
+@pytest.mark.parametrize("rank", [0, 1])
+def test_dense_ack_contract_rejects_missing_extra_or_remapped_layers(rank, expect_error):
+    stages = split([26, 26])
+    layout = layer_completion_layout(stages, rank)
+    layout.require_dense(52, *stages[rank])
+    explicit = layer_completion_layout(stages, rank, kv_slot_layer_ids=range(52))
+    explicit.require_dense(52, *stages[rank])
+    explicit.rank_layer_ids[-1] += 1
+    for invalid in (
+        explicit,
+        layer_completion_layout(stages, rank, kv_slot_layer_ids=range(51)),
+        layer_completion_layout(stages, rank, extra_layers=1),
+    ):
+        with expect_error(ValueError, "ordered completion"):
+            invalid.require_dense(52, *stages[rank])
+
+
 def test_hybrid_rank_counts_only_its_kv_writing_layers():
     ids = [3, 7, 11, 15, 19, 23]
     layout = layer_completion_layout(split([12, 12]), rank=1, kv_slot_layer_ids=ids)

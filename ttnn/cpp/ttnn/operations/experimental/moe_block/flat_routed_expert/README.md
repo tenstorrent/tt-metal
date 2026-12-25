@@ -66,6 +66,30 @@ chip's DRAM endpoints (firmware) and harvesting place the banks' anchors - so a 
 plan's packing fields (`down_bank_patterns`, `down_weight_region_bases`, `down_weight_regions_per_bank`), not on the
 layout options.
 
+## Flash two-matrix projection
+
+With `relu2_softcap`, each expert uses two matrices. Its intermediate is
+`relu(16 * tanh((x @ Wu) / 16)) ** 2`. The optional `split_down_k` layout adapts the
+[Flash experiment](https://github.com/tenstorrent/tt-metal/commit/25184ecc2111010f3c737cdbe31ffaf7c7d52d56)
+for the 1,536 × 7,168 BFP4_B weights, BFP8_B x and h, four row tiles, and row-major BF16 output.
+
+The 56 up cores feed six teams of eight down cores. Within a team, each core multiplies 28 of the
+224 K tiles by the team's eight output columns. The NCRISC in `ksplit_rs.hpp` exchanges BF16
+partials over NoC 0, with credits for two buffers. Each worker reduces one column. Four partners
+relay their reduced column to the four writers, which each emit two adjacent columns.
+This keeps the combine's row and trailer format. A different K slice changes the packed weights,
+so the packing keys include the starting tile and length for every worker.
+
+The split schedule orders experts by token count and pins the busiest one when its sub-block count
+reaches four times the other active experts' mean. The ordinary schedule orders by sub-block count
+with an eight-times threshold. Both schedules preserve each expert's dispatch rows and placement.
+
+The optional Flash `pin_two_experts` schedule uses the same trigger. When a second run has at
+least four 128-row sub-blocks and two other loads each have at most two sub-blocks, share the
+short loads between the long runs. The first run retires before the second takes over. This
+requires two resident regions in each projection and `pin=1`. The program key includes the
+option. The weight packing key is unchanged.
+
 ## Roles and kernels (`device/kernels`)
 
 | Role | Cores | Kernels |
@@ -100,6 +124,10 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 | Field | Default | Meaning |
 |---|---|---|
 | `arena_bytes` | -1 (the L1 bank) | the arena's L1 budget a core (the MoE block: the combine's arena, when the plan does not fit it as it is) |
+| `x_bf16`, `h_bf16` | false | Use BF16 for the tilized input or intermediate. |
+| `relu2_softcap` | false | Use the two-matrix clamped activation. |
+| `split_down_k` | false | Use the Flash eight-way down projection. |
+| `pin_two_experts` | false | Split two long expert runs on the Flash eight-way path. |
 
 ## Tests
 

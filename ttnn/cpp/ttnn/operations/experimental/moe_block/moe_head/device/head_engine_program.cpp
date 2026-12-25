@@ -385,6 +385,15 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     append_accessor(x_accessor_args, x_buffer);
     append_accessor(w_accessor_args, buffers[SOURCE_W]);
     append_accessor(y_accessor_args, buffers[SOURCE_Y]);
+    uint32_t shared_input_passes = 0;
+    if (buffers[SOURCE_SHARED_INPUT] != nullptr) {
+        const auto& widths = sizing.gate_up_pass_latent.front();
+        shared_input_passes =
+            u32(std::find_if(widths.begin(), widths.end(), [](auto w) { return w != 0; }) - widths.begin());
+        TT_FATAL(
+            shared_input_passes > 0 && shared_input_passes < widths.size(),
+            "moe_head: split shared and latent passes required");
+    }
     const auto shard_order = shard_order_args();
     // The gather ports, their X-loaded counter and the router-done word.
     const Arg router_done = sizing.router_overlay ? zone_free + kRouterDoneWord : Arg(0u);
@@ -428,6 +437,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             add(brisc_args, shard_order);
             add(brisc_args, tail);
             add(brisc_args, source_arg(SOURCE_Y));
+            if (shared_input_passes) {
+                add(brisc_args, source_arg(SOURCE_SHARED_INPUT));
+            }
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
             Args router_logits_args;
@@ -499,6 +511,9 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kGateUpKSteps, sizing.num_k_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},
+        {names::kSharedInputPasses, shared_input_passes},
+        {names::kSharedInputOffset, model.shared_input_offset},
+        {names::kSharedInputStepBytes, shared_input_passes > 1 ? sizing.shared_input_step_bytes(model.row_blocks) : 0},
         {names::kRowChunks, sizing.row_chunks},
         {names::kMaxColumnPairs, sizing.max_column_pairs},
         {names::kFamily0Columns, sizing.family0_size},

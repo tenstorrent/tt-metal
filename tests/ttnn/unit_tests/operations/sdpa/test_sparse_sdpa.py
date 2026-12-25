@@ -202,6 +202,32 @@ def test_sparse_sdpa_scaled_fp8_kv_multi_query_tile(device):
 
 
 @run_for_blackhole()
+def test_sparse_sdpa_scaled_fp8_vk(device, expect_error):
+    """The compact query scores K and returns V without reading the cache's BF16 field."""
+    H, S, T, TOPK = 32, 160, 4096, 2048
+    q, _, indices = make_inputs(H, S, T, TOPK, 256, lambda s: 1 + s * 31, seed=35)
+    packed, logical = make_scaled_kv_cache(device, 1, T, seed=36, block_amax=[8, 2, 1, 4])
+    fmt = ttnn.transformer.SparseKVFormat.SCALED_FP8_VK
+    tt_idx = idx_dev(indices, device)
+    tt_q = bf16_dev(q, device)
+
+    def run(cache):
+        return ttnn.to_torch(ttnn.transformer.sparse_sdpa(tt_q, cache, tt_idx, 256, k_chunk_size=128, kv_format=fmt))
+
+    actual = run(packed)
+    assert tuple(actual.shape) == (1, H, S, 256)
+    # Exercise both gather loops. Each row ends at the fourth FP32 scale, but
+    # every destination still starts at a full page stride, even across a NoC split.
+    torch.testing.assert_close(run(unstaged_kv(device, packed)), actual, atol=0, rtol=0)
+    padded = torch.nn.functional.pad(q, (256, 64))
+    control = scaled_sdpa(bf16_dev(padded, device), packed, tt_idx, 128, scale=256**-0.5)
+    torch.testing.assert_close(actual, ttnn.to_torch(control)[..., :256], atol=0, rtol=0)
+    assert pcc(actual, golden(padded, logical, indices, 256**-0.5, 256)) >= 0.999
+    with expect_error(RuntimeError, "SCALED_FP8_VK requires"):
+        ttnn.transformer.sparse_sdpa(tt_q, packed, tt_idx, 128, kv_format=fmt)
+
+
+@run_for_blackhole()
 def test_sparse_sdpa_scaled_fp8_rejects_malformed_packed_width(device, expect_error):
     H, S, T, TOPK = 32, 32, 128, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)

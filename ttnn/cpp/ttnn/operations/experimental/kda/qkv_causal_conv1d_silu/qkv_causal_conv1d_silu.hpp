@@ -16,6 +16,9 @@ namespace ttnn::experimental::kda {
 
 struct QkvCausalConv1dSiluProgramConfig {
     uint32_t channel_chunk_size;
+    // Optional input tile column for each logical Q/K/V tile column, relative
+    // to input_column_offset. Repeated indices can draw from a shared zero tile.
+    std::vector<uint32_t> input_tile_indices{};
 };
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> qkv_causal_conv1d_silu(

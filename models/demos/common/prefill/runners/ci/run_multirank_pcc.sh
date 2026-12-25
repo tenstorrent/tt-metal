@@ -26,7 +26,8 @@ RUN_NAME="${MODEL}${VARIANT}"
 # galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy, sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
   gptoss120b|minimax_m3) MODEL_CONFIGS="sc1" ;;
-  mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
+  mistral_large_4) MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
+  mistral_5_flash) MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf sc1_4x4_perf_1020k" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
@@ -391,6 +392,44 @@ case "${MODEL}" in
     # returns before reading the metrics, and a leg that measured nothing would pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
+  mistral_5_flash)
+    # Both halves of one Galaxy. The runner allocates sixteen slots, the timed producer sends one prompt.
+    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_5_flash_prefill_runner_kv}"
+    case "${VARIANT}" in
+      "") FLASH_BUDGET=2560 ;;
+      _packed) FLASH_BUDGET=10240 ;;
+      *) echo "Flash supports only the packed variant" >&2; exit 2 ;;
+    esac
+    MANIFEST="${MANIFEST_DIR}/mistral_5_flash_4x4${VARIANT}.json"
+    [ -f "${MANIFEST}" ] || { echo "no manifest for ${RUN_NAME} at ${MANIFEST}" >&2; exit 2; }
+    : "${PREFILL_HF_MODEL:?set PREFILL_HF_MODEL to the Flash checkpoint}"
+    : "${PREFILL_TRACE_DIR:?set PREFILL_TRACE_DIR to the Flash trace directory}"
+    : "${PREFILL_TTNN_CACHE:?set PREFILL_TTNN_CACHE to the prepared Flash weight cache root}"
+    PP_4X4_HOSTS=1
+    PP_RANKS=2
+    CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
+    SC1_NUM_USERS=$(manifest_env PREFILL_NUM_USERS)
+    PP_CACHE_DIR="${PREFILL_TTNN_CACHE}/mistral_5_flash/4x4_sp0"
+    printf -v RUNNER_ENV 'export PREFILL_HF_MODEL=%q; export PREFILL_TTNN_CACHE=%q;' "${PREFILL_HF_MODEL}" "${PREFILL_TTNN_CACHE}"
+    printf -v PRODUCER_ENV 'export PREFILL_HF_MODEL=%q; export PREFILL_TRACE_DIR=%q;' "${PREFILL_HF_MODEL}" "${PREFILL_TRACE_DIR}"
+    # F1 and F4 both replay fixed trace shapes. MEASURE_OVERRIDES can request eager diagnostics.
+    RUNNER_ENV+=" export PREFILL_USE_TRACE=1;"
+    EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
+    PCC_THRESHOLD=0.99
+    if [ "${CONFIG}" != sc1_4x4 ]; then
+      # The last stage checks live DSA 48 and GDP 51 state after drain. Different
+      # prompts and retirement windows need independent short and long baselines.
+      PERF_ONLY=1
+      READY_RANKS=2
+      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+      REQUEST_LEN=56320
+      if [ "${CONFIG}" = sc1_4x4_perf_1020k ]; then REQUEST_LEN=1044480; fi
+    else
+      # A fresh replay of the full 7680-token golden after a warmup in the same slot.
+      WARMUP_CHUNKS=3
+      REQUEST_LEN=7680
+    fi
+    ;;
   mistral_large_4)
     # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
     # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
@@ -451,8 +490,7 @@ case "${MODEL}" in
     ;;
 esac
 
-# A perf-only leg has no golden, but still gates its output: the last rank checks that every KV row of its last cache
-# layer it wrote is finite (deepseek_v3_d_p/tt/runners/output_check.py), and the output gate below demands that verdict.
+# A perf-only leg still gates the last rank's finite output verdict through its model adapter.
 if [ "${PERF_ONLY}" = 1 ]; then
   RUNNER_ENV+=" export PREFILL_CHECK_OUTPUT_FINITE=1;"
 fi
@@ -462,21 +500,22 @@ if [ -n "${VARIANT}" ]; then
     { echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2; }
   [ -f "${MANIFEST}" ] || { echo "no manifest for ${RUN_NAME} at ${MANIFEST}" >&2; exit 2; }
   export PIPELINE_DIR="${PIPELINE_DIR}${VARIANT}"
-  # A windowed (tail) golden rejects a length cap, so a model whose golden is the 1M tail (GLM-5.3, every variant)
-  # takes none.
-  [ "${TAIL_GOLDEN}" = 1 ] || PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
+  # The GLM tail and Flash recurrent state must be checked at the exact captured prefix.
+  if [ "${TAIL_GOLDEN}" != 1 ] && [ "${MODEL}" != mistral_5_flash ]; then
+    PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
+  fi
   PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=1; export PREFILL_PRODUCER_MULTI_TURN_PROB=0;"
   EXPECTED_TPS=""
   # Every variant is gated on its own baseline (perf_baselines.json <model>/<config><variant>, e.g. sc1_packed or
   # sc4_rr_mtp_kv_share), and must measure something even before it has one.
   PERF_CONFIG="${CONFIG}${VARIANT}"
-  REQUIRE_TPS=1
+  # Flash accuracy has one packed forward and therefore no steady retirement interval.
+  if [ "${MODEL}/${CONFIG}" != mistral_5_flash/sc1_4x4 ]; then REQUIRE_TPS=1; fi
 fi
-# Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs and Mistral-Large-4's perf leg are perf legs: one with no baseline fails (after
-# reporting what it measured, so the baseline can be taken from that run) rather than pass ungated. Mistral-Large-4's
-# sc1_4x4 checks accuracy only.
+# A required baseline is checked after measurement so calibration data survives a missing gate.
+# The two Mistral sc1_4x4 legs check accuracy only.
 case "${MODEL}/${CONFIG}" in
-  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
+  kimi_k3/*|kimi_k3_1/*|glm53/*|mistral_large_4/sc1_4x4_perf|mistral_5_flash/sc1_4x4_perf*) REQUIRE_BASELINE="${PREFILL_REQUIRE_BASELINE:-1}" ;;
   *) REQUIRE_BASELINE=0 ;;
 esac
 PRODUCER_ENV="export PREFILL_PRODUCER_MANIFEST='${MANIFEST}'; ${PRODUCER_ENV}"
@@ -573,6 +612,20 @@ if [ -n "${PREFILL_REQUEST_LEN:-}" ]; then
 fi
 echo "resolved shape for ${RUN_NAME}/${CONFIG}: max_seq_len=${MAX_SEQ_LEN} request_len=${REQUEST_LEN} num_users=${NUM_USERS}"
 
+if [ "${MODEL}" = mistral_5_flash ]; then
+  # Check the file contents as well as its name. Keep both processes on the measured width
+  # even when an interactive caller has a forward budget in its environment.
+  if [ "$(manifest_env PREFILL_MODEL)" != "${MODEL}" ] || [ "${CHUNK_SIZE}" != 2560 ] ||
+     [ "${FORWARD_TOKENS_BUDGET:-${CHUNK_SIZE}}" != "${FLASH_BUDGET}" ]; then
+    echo "Flash manifest does not match ${RUN_NAME} (expected forward budget ${FLASH_BUDGET})" >&2; exit 2
+  fi
+  RUNNER_ENV+=" export PREFILL_FORWARD_TOKENS_BUDGET=${FLASH_BUDGET};"
+  PRODUCER_ENV+=" export PREFILL_FORWARD_TOKENS_BUDGET=${FLASH_BUDGET};"
+  # The padded allocation is larger than the logical user context. Explicit lengths make the
+  # producer reject an undersized token file instead of looping its token pool.
+  [ "${REQUEST_LEN}" -le 1048576 ] || { echo "Flash request exceeds the 1M logical slot" >&2; exit 2; }
+  PRODUCER_ENV+=" export PREFILL_PRODUCER_SLOT_LENGTHS=${REQUEST_LEN};"
+fi
 REAL_CHUNKS=$((REQUEST_LEN / CHUNK_SIZE))
 
 SC1_CHUNKS=$((SC1_REQUEST_LEN / CHUNK_SIZE))
@@ -1084,7 +1137,7 @@ fi
 
 PCC_GATE_RC=0
 if [ "${PERF_ONLY}" = 1 ]; then
-  echo "PCC GATE SKIPPED: ${RUN_NAME} is a perf-only leg (no golden, no KV table)" | tee -a "${GATE_LOG}"
+  echo "PCC GATE SKIPPED: ${RUN_NAME} is a perf-only leg (no golden)" | tee -a "${GATE_LOG}"
   # Instead, the last rank's output must be finite: its verdict line, from the rank logs by content.
   python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
     --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
@@ -1136,7 +1189,7 @@ for f in files:
     kv_clauses = (
         (kv.get("file") == kv_bars, f"kv_error_bars does not echo {kv_bars}"),
         (not kv.get("failures"), f"KV error bars breached: {kv.get('failures')}"),
-    ) if kv_bars else ()
+    ) if kv_bars or kv else ()
     # A verdict is trusted only if it says so AND proves it did the work. Checked as a list so the
     # log names the clause that tripped -- "unvalidated" and "below threshold" need different fixes.
     reason = next(

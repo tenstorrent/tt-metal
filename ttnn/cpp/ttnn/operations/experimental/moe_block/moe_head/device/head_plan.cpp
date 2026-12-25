@@ -138,7 +138,7 @@ std::string cores_check(
             .size());
     const uint32_t expert_tiles = shape.router_candidates / 32;
     const auto [router_offsets, router_bytes] =
-        router_layout(tp_size, expert_tiles, shape.top_k, expert_tiles, shape.row_blocks > 1);
+        router_layout(tp_size, expert_tiles, shape.top_k, expert_tiles, shape.row_blocks > 1, shape.remap_experts);
     if (router_bytes > arena) {
         return "router cores: " + kilobytes(router_bytes) + " KB > the arena's " + kilobytes(arena) + " KB";
     }
@@ -442,7 +442,8 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
             shape.links,
             kWidePassTiles / layout.row_tiles_per_core,
             layout.compact_reduce_scatter_zones,
-            !shape.gate_up_holds_dest);
+            !shape.gate_up_holds_dest,
+            shape.nongated);
         SharedExpertArgs sizing_args;
         sizing_args.rows = shape.rows;
         sizing_args.hidden_dim = shape.hidden_dim;
@@ -462,6 +463,7 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
         sizing_args.arena_max = arena_cap;
         sizing_args.w_dtype = shape.w_dtype;
         sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
+        sizing_args.nongated = shape.nongated;
         sizing_args.whole_k_families = layout.whole_k_families;
         sizing.emplace(sizing_args);
     } catch (const ArenaTooLarge& error) {
@@ -473,7 +475,8 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
         const std::string why = error.what();
         return {std::nullopt, 0, why.empty() ? "sizing failed" : why};
     }
-    const int64_t need = align_to_64(router_min_bytes(shape.tp_size, shape.router_candidates, shape.top_k));
+    const int64_t need =
+        align_to_64(router_min_bytes(shape.tp_size, shape.router_candidates, shape.top_k, shape.remap_experts));
     if (need > arena_cap) {
         return {std::nullopt, need, "router cores' arena " + kilobytes(need) + " KB > " + kilobytes(arena_cap) + " KB"};
     }
@@ -517,7 +520,9 @@ std::pair<double, Parts> head_cost(
     int64_t gate_up_width = 0;  // (the busiest column's gate / up and latent tiles)
     for (uint32_t column = 0; column < sizing.column_pairs.size(); ++column) {
         gate_up_width = std::max<int64_t>(
-            gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
+            gate_up_width,
+            (shape.nongated ? 1 : 2) * sizing.column_pairs[column] +
+                (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
     int64_t down_width = 0;
     for (const auto& pass_widths : sizing.down_pass_widths) {
@@ -601,6 +606,14 @@ std::pair<double, Parts> head_cost(
         {"se", round_us(shared_expert_us)},
         {"chain", round_us(router_stage_us)},
         {"wring", int64_t(sizing.w_ring_slots)},
+        {"engine_weight_bytes", sizing.w_packed_tiles * sizing.w_tile_bytes},
+        {"engine_weight_reads", sizing.w_ring_slots ? row_chunks : 1},
+        {"shared_input_step_bytes", sizing.shared_input_step_bytes(shape.row_blocks)},
+        // Critical-path tile products before the cost model adds rounds,
+        // transport and other overhead. Count the widest column in each phase.
+        {"up_tile_products", row_chunks * row_tiles_per_core * hidden_tiles * gate_up_width},
+        {"down_tile_products", row_chunks * row_tiles_per_core * shared_expert_tiles * down_width},
+        {"router_tile_products", row_chunks * row_tiles_per_core * expert_tiles_per_column * hidden_tiles_per_chip},
     };
     return {total_us, parts};
 }

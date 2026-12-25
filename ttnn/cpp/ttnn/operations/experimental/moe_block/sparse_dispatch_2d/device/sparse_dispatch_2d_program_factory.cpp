@@ -176,9 +176,26 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
         offset += tt::round_up(bytes, alignment);
     };
 
-    // Remote senders address the manifest at the arena base. Double-buffer row handoffs.
-    const auto buffered_rows = 2 * batch.group;
+    // The manifest stays at the base. Flash F1 has room for four narrow groups,
+    // allowing the reader to overlap two transactions with the sender. Retain
+    // the normal double buffer when the caller supplies a smaller arena.
     add_cb(port_set, CB_MANIFEST, ml.total_entries * lay::kEntryBytes);
+    const bool flash = N == 16 && topo.R == 4 && topo.C == 4 && topo.wrap_x && !topo.wrap_y && plan.num_links == 2 &&
+                       S == 160 && encoded.half_tiles == 3 && encoded.pieces == 1 && batch.group == kGroups.back() &&
+                       payload == 7232;
+    uint32_t buffered_groups = 2;
+    if (flash) {
+        const Batches early{.group = batch.group};
+        const auto required = offset + tt::round_up(4 * batch.group * packed_bytes, alignment) +
+                              tt::round_up(4 * batch.group * lay::kEntryBytes, alignment) +
+                              tt::round_up(plan_bytes, alignment) + tt::round_up(early.stage_bytes(), alignment) +
+                              tt::round_up(ARGS_BYTES, alignment);
+        if (required <= space) {
+            buffered_groups = 4;
+            batch = early;
+        }
+    }
+    const auto buffered_rows = buffered_groups * batch.group;
     add_cb(port_set, CB_ROWS, buffered_rows * packed_bytes, packed_bytes);
     add_cb(port_set, CB_META, buffered_rows * lay::kEntryBytes, lay::kEntryBytes);
     add_cb(port_set, CB_PLAN, plan_bytes);
@@ -235,6 +252,7 @@ DispatchWorkload build_workload(const SparseDispatch2dParams& args, const Sparse
          {names::kMetaCb, CB_META},
          {names::kGroup, batch.group}});
     auto reader_args = port_args;
+    reader_args.emplace_back(names::kBufferedGroups, buffered_groups);
     reader_args.insert(reader_args.end(), {{names::kPlanCb, CB_PLAN}, {names::kPlanBytes, plan_bytes}});
     port_args.insert(
         port_args.end(),

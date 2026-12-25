@@ -383,7 +383,8 @@ void bind_sdpa(nb::module_& mod) {
     nb::enum_<ttnn::transformer::SparseKVFormat>(mod, "SparseKVFormat")
         .value("BF16", ttnn::transformer::SparseKVFormat::BF16)
         .value("FP8_E4M3", ttnn::transformer::SparseKVFormat::FP8_E4M3)
-        .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8);
+        .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8)
+        .value("SCALED_FP8_VK", ttnn::transformer::SparseKVFormat::SCALED_FP8_VK);
 
     const auto* const doc =
         R"doc(
@@ -471,7 +472,8 @@ void bind_sdpa(nb::module_& mod) {
             v_dim (int):           width of V (leading v_dim cols of the K_DIM-wide cache); the output width.
 
         Keyword args:
-            kv_format (SparseKVFormat): explicit physical/logical format of `kv`.
+            kv_format (SparseKVFormat): explicit physical/logical format of `kv`. SCALED_FP8_VK reads the 512+64
+                scaled cache as separate 256-wide V and K fields with no rotary contribution.
             attention_sink (ttnn.Tensor, optional): [1, 1, 1, H] unpadded interleaved ROW_MAJOR BF16
                 tensor in DRAM. One scalar per head, shared across tokens. As in classic SDPA, the sink
                 is multiplied by scale and contributes only to the softmax denominator. DeepSeek-V4

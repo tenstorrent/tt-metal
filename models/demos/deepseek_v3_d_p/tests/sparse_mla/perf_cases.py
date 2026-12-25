@@ -40,6 +40,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.stage_targets import LONG_CACHE_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -60,8 +61,6 @@ GALAXY_SP = 8
 # Galaxy-global scenario sizes: a 5k chunk over a 50k (warm) or 500k (long) cache. A 4x4 stage runs 2.5k chunks.
 CHUNK_TOKENS = 5120
 STAGE_4X4_CHUNK_TOKENS = 2560
-WARM_CACHE_TOKENS = 51200
-LONG_CACHE_TOKENS = 512000
 SCENARIO_CACHE_TOKENS = {"warm": WARM_CACHE_TOKENS, "long": LONG_CACHE_TOKENS}
 # Gate cases: (variant, shared_layer). GLM-5.3 also gates a shared layer, which reuses a full layer's top-k and runs
 # no indexer. Mistral Large 4 gates one full-indexer RoPE layer, on its own stage only (ML4_GATE_BOXES).

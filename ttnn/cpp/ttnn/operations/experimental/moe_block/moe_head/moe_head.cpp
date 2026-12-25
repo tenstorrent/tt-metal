@@ -65,6 +65,9 @@ HeadShape head_shape_of(
     shape.top_k = dims.top_k;
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
+    shape.remap_experts = dims.router.remap_experts;
+    shape.nongated =
+        dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Relu2Softcap;
     shape.gate_up_holds_dest =
         dims.shared_expert_activation.value_or(ExpertActivation{}).kind == ExpertActivationKind::Situ;
     shape.links = config.num_links;
@@ -109,8 +112,8 @@ int64_t cb_floor_of(const MoEBlockResources& resources, std::optional<int64_t> c
 }
 
 // The row-block counts a call's rows allow: whole tile rows a block, and (more than one block) whole pages of every
-// DRAM bank a block for x and the shared expert's output, which the kernels step a block's stride a bank. The test-only
-// MoEBlockConfig.force_head_row_blocks: that count alone.
+// DRAM bank a block for x and the shared expert's output, which the kernels step a block's stride a bank.
+// A nonzero force_head_row_blocks restricts the planner to the caller's chosen count.
 std::vector<uint32_t> row_block_counts(MoEBlockResources& resources) {
     const auto& config = resources.config();
     if (config.force_head_row_blocks) {
@@ -338,13 +341,19 @@ Tensor default_arena(MoEBlockResources& resources, const MoEHeadSetup& setup) {
 }  // namespace moe_head_entry_detail
 
 const MoEHeadSetup& setup_moe_head(
-    MoEBlockResources& resources, const MoEDtypes& dtypes, uint32_t accumulators, std::optional<int64_t> l1_free) {
+    MoEBlockResources& resources,
+    const MoEDtypes& dtypes,
+    uint32_t accumulators,
+    std::optional<int64_t> l1_free,
+    bool gather_shared_input) {
     ZoneScopedN("moe_head: setup lookup");
     using namespace moe_head_entry_detail;
     const int64_t free_l1 = moe_head_l1_free(resources, l1_free);
     const int64_t floor = moe_head_l1_detail::cb_floor_of(resources, std::nullopt);
     const std::string key = key_of(accumulators, free_l1, floor, dtypes.shared_weights);
-    return resources.plan<MoEHeadSetup>("moe_head/setup/" + key, [&] {
+    // Both input layouts use the same persistent tensors and semaphore slab.
+    // Cache the two programs separately, including when they alternate on a mesh.
+    return resources.plan<MoEHeadSetup>("moe_head/setup/" + key + (gather_shared_input ? "/two_inputs" : ""), [&] {
         const HeadFit& fit = plan_moe_head(resources, dtypes, accumulators, free_l1, floor);
         TT_FATAL(fit.ok, "moe_head: the head does not fit: {}", fit.reason);
         const auto& dims = resources.dims();
@@ -355,6 +364,11 @@ const MoEHeadSetup& setup_moe_head(
         program_config.shape =
             moe_head_plan_detail::head_shape_of(resources, accumulators, dtypes.shared_weights, fit.row_blocks);
         program_config.layout = fit.planned[0].layout;
+        if (gather_shared_input) {
+            TT_FATAL(!program_config.layout.whole_k_families, "moe_head: no spare x-own slots for two TP inputs");
+            program_config.gather_shared_input = true;
+            program_config.layout.whole_k_families = true;
+        }
         program_config.activation = dims.shared_expert_activation.value_or(ExpertActivation{});
         program_config.fidelity = dtypes.shared_fidelity;
         program_config.w_dtype = dtypes.shared_weights;
@@ -375,7 +389,7 @@ const MoEHeadSetup& setup_moe_head(
 }
 
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
+    const std::optional<Tensor>& gate,
     const Tensor& up,
     const Tensor& down,
     const std::optional<Tensor>& latent_down,
@@ -384,17 +398,22 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free) {
+    std::optional<int64_t> l1_free,
+    const std::vector<uint32_t>& router_to_expert) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
+    TT_FATAL(
+        gate.has_value() != setup.config.shape.nongated,
+        "moe_head: gate weights must be provided exactly for gated shared experts");
     auto device_weights = prepare_head_weights(
         *setup.model,
-        to_floats(gate, "moe_head"),
+        gate ? to_floats(*gate, "moe_head") : std::vector<float>{},
         to_floats(up, "moe_head"),
         to_floats(down, "moe_head"),
         latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
         to_floats(router_weight, "moe_head"),
-        to_floats(router_bias, "moe_head"));
+        to_floats(router_bias, "moe_head"),
+        router_to_expert);
     return MoEHeadWeights{
         .w = device_weights.w,
         .w_router = device_weights.router_w,
@@ -413,14 +432,17 @@ MoEHeadOutputs moe_head(
     const std::optional<Tensor>& actual_start,
     const std::optional<Tensor>& actual_end,
     uint32_t split,
-    const std::optional<Tensor>& metadata) {
+    const std::optional<Tensor>& metadata,
+    const std::optional<Tensor>& shared_input) {
     ZoneScopedN("moe_head: entry");
     using namespace moe_head_entry_detail;
     TT_FATAL(
         resources.config().pad_tokens == 0 || actual_start.has_value() || metadata.has_value(),
         "moe_head: a chunk with padding rows (MoEBlockConfig.pad_tokens) takes actual_start / actual_end");
     TT_FATAL(split < resources.config().splits(), "moe_head: split {} of {}", split, resources.config().splits());
-    const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
+    const bool gather_shared_input =
+        shared_input && resources.topology().C > 1 && shared_input->logical_shape() == x.logical_shape();
+    const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free, gather_shared_input);
     MoEHeadParams params{
         .config = setup.config,
         .plan_key = resources.plan_key(),
@@ -431,6 +453,7 @@ MoEHeadOutputs moe_head(
     auto inputs = call_inputs(setup, x, weights);
     inputs.actual_start = actual_start;
     inputs.metadata = metadata;
+    inputs.shared_input = shared_input;
     inputs.actual_end = actual_end;
     MoEHeadOutputs out{
         .shared_expert_output = inputs.y,

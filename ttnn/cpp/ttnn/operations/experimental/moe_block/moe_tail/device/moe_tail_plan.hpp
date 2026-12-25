@@ -200,13 +200,14 @@ struct TailEnginePlan {
     uint32_t tiles_per_packet = 0;  // tiles a gather packet
     float norm_eps = 0;             // the latent rmsnorm's eps
     std::map<std::pair<ChipCoord, TailDirection>, std::vector<uint32_t>> links;  // fabric link ids to each neighbour
-    // Nonzero only when eight columns transport seven tiles apiece. The physical
+    // Nonzero only when eight columns transport equal shares. The physical
     // packet still has the model's payload limit. Staging rounds up to whole pages.
     uint32_t transport_mask = 0;
     uint32_t landed_group_columns = kLandedGroupColumns;
     uint32_t poll_bytes() const { return (1 + geometry.engine_columns) * moe_tail_transport::kStepWordBytes; }
     uint32_t staging_pages() const {
-        return moe_tail_transport::kStagingPackets * moe_tail_transport::packet_pages(transport_mask, tiles_per_packet);
+        return moe_tail_transport::kStagingPackets *
+               moe_tail_transport::packet_pages(transport_mask, geometry.max_share_tiles, tiles_per_packet);
     }
     uint32_t resident_blocks = 1;  // independent landing windows on both engine and ports
 

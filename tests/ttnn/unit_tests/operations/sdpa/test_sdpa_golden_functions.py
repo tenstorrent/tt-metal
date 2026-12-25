@@ -279,6 +279,16 @@ def test_sparse_sdpa_golden_decodes_packed_scaled_fp8_kv():
     expected = golden(query, logical, indices, latent_dim, kv_format=ttnn.transformer.SparseKVFormat.BF16)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
+    # The same storage holds independent V and K. Check both sets of per-block scales
+    # and the default 256-wide softmax scale against a direct two-key reference.
+    q = query[..., :256]
+    separate = golden(q, packed, indices, 256, kv_format=ttnn.transformer.SparseKVFormat.SCALED_FP8_VK)
+    v, k = logical[0, 0, :, :512].chunk(2, dim=-1)
+    scores = q[0, :, 0] @ k[[0, 2]].T * (256**-0.5)
+    expected = scores.softmax(dim=-1, dtype=torch.float32).to(q.dtype) @ v[[0, 2]]
+    torch.testing.assert_close(separate[0, :, 0], expected)
+    torch.testing.assert_close(separate[0, :, 1], v[1].expand_as(expected), rtol=0, atol=0)
+
 
 @pytest.mark.parametrize("use_keyword_kv", [False, True], ids=["positional-kv", "keyword-kv"])
 def test_sparse_sdpa_wrapper_pipeline_preserves_packed_fp8_for_global_golden(use_keyword_kv, monkeypatch):

@@ -18,6 +18,9 @@ struct PrepareChunkRecurrenceParams {
     uint32_t key_dim;
     uint32_t value_dim;
     uint32_t output_bf16_mask = 0;
+    uint32_t output_l1_mask = 0;
+    // Expand three GDP updates per token inside the data movement kernels.
+    bool compact_gdp = false;
     // Multiplies the per-key log decay before its within-chunk cumulative sum.
     float gate_scale = 1.0F;
     // Beta's pre-sigmoid logits are num_heads columns of a token-major BF16 tensor, starting at this column;

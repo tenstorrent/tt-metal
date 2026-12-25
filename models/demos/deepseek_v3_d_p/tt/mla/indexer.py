@@ -118,6 +118,9 @@ class TtIndexerBase:
 
     key_only = False  # set per instance by the DSA constructor; variants with their own __init__ keep this
 
+    # NoPE variants can send each sequence stripe straight to its index cache owner.
+    _sequence_sharded_keys = False
+
     # --- DSA ownership: weight names, config-field detection, host/cache API. ttMLA routes all
     # indexer weight-name / config-field / cache-file / placeholder decisions through these so the
     # DSA facts live here, not in ttMLA. Mirrors dense ttMLA's check/build/convert cache pattern.
@@ -663,12 +666,23 @@ class TtIndexerBase:
                 num_links=ccl_num_links,
             )
 
-            if self._queries_from_hidden:
-                width = config.hidden_size // self.tp_factor
-                self._q_norm_resources = tt_ccl.get_layer_shared(
-                    ("indexer_q_layernorm", self.active_seq_len_local, width, tp_axis, ccl_num_links),
-                    lambda: self._build_q_norm_resources(width),
-                )
+        # Direct Q can use the shared TP LayerNorm even if the rest of
+        # indexer_fused is inapplicable (e.g. no SSMax or rotation).
+        self._use_fused_query_norm = self._queries_from_hidden and (
+            self._use_fused_stem
+            or (
+                getattr(config, "index_fused_query_norm", False)
+                and self._is_blackhole
+                and self.tp_factor > 1
+                and not key_only
+            )
+        )
+        if self._use_fused_query_norm:
+            width = config.hidden_size // self.tp_factor
+            self._q_norm_resources = tt_ccl.get_layer_shared(
+                ("indexer_q_layernorm", self.active_seq_len_local, width, tp_axis, ccl_num_links),
+                lambda: self._build_q_norm_resources(width),
+            )
 
     def _build_q_norm_resources(self, width):
         """Keep two sets of stats and semaphores across trace replays to absorb TP skew."""
@@ -700,10 +714,7 @@ class TtIndexerBase:
 
     @property
     def tp_shard_kv_axis(self):
-        """The tp_axis to hand the cache-write ops. Always set: the indexer exists only on the sparse (DSA)
-        path and that path always dedups its caches across SP*TP, so there is no TP-replicated variant to
-        return None for. Kept as a property (rather than inlining self.tp_axis) so every
-        update_padded_kv_cache call site keeps reading the axis from one place."""
+        """TP selects the local window of a gathered K slab. A row-scattered K is already local."""
         return self.tp_axis
 
     # Inlined TP/SP collectives — the indexer owns its own copy so it depends on tt_ccl, not on ttMLA
@@ -723,16 +734,19 @@ class TtIndexerBase:
             self.tt_ccl.mla_high_bw_all_gather_buffers[key] = output
         return output
 
-    def _tp_all_gather_k(self, t):
-        """All-gather the k columns that the fused wk + TP reduce-scatter left scattered on dim 3."""
-        assert tuple(t.shape) == (1, 1, self.active_seq_len_local, self.index_args.index_head_dim // self.tp_factor)
+    def _reserve_k_gather(self, device):
         self._k_all_gather_output = self._get_high_bw_all_gather_buffer(
             name="indexer_k_all_reduce",
             shape=[1, 1, self.active_seq_len_local, self.index_args.index_head_dim],
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            device=t.device(),
+            device=device,
         )
+
+    def _tp_all_gather_k(self, t):
+        """All-gather the k columns that the fused wk + TP reduce-scatter left scattered on dim 3."""
+        assert tuple(t.shape) == (1, 1, self.active_seq_len_local, self.index_args.index_head_dim // self.tp_factor)
+        self._reserve_k_gather(t.device())
         return ttnn.experimental.high_bw_all_gather(
             t,
             dim=3,
@@ -928,7 +942,7 @@ class TtIndexerBase:
         Each TP rank owns a slice of hidden and wq_b. The distributed LayerNorm shares row statistics
         across ranks in one program on the fused path. The matmul reduces the partial projections over
         TP and scatters the resulting rows to their owners."""
-        if self._use_fused_stem:
+        if self._use_fused_query_norm:
             recip, pairs = self._q_norm_resources
             semaphores, stats = next(pairs)
             normed = ttnn.experimental.dit_fused_distributed_layernorm(
@@ -956,7 +970,9 @@ class TtIndexerBase:
             topology=self.tp_ccl_topology,
             num_links=self.ccl_num_links,
             # Keep every matmul grid row for ML4's 640-row TP4 indexer projection.
-            use_column_major_ccl=self._use_fused_stem and self.tp_factor == 4 and self.active_seq_len_local == 640,
+            use_column_major_ccl=self._use_fused_query_norm
+            and self.tp_factor == 4
+            and self.active_seq_len_local == 640,
         )
         ttnn.deallocate(normed)
         return q
@@ -1037,16 +1053,32 @@ class TtIndexerBase:
         ``actual_end`` (end of the chunk's real tokens) clamps the write to them, so a chunk padding past
         the cache end needs only its real tokens to fit. forward() reads back the same prefix
         (``valid_pos``)."""
+        # On an aligned window the same sequence scatter as Q places all K
+        # columns on their cache owner. Only that chip needs to normalize
+        # them. A rotated window crosses TP boundaries and still gathers.
+        direct = (
+            self._sequence_sharded_keys
+            and self.tp_factor > 1
+            and self._index_rope_dim == 0
+            and self._index_hadamard is None
+            and start_pos % (seq_len * self.sp_factor) == 0
+        )
         if self.tp_factor > 1:
             k = ttnn.experimental.matmul_reduce_scatter_prefill(
                 hidden_states,
                 self._idx_wk,
                 cluster_axis=self.tp_axis,
-                scatter_dim=-1,
+                scatter_dim=-2 if direct else -1,
                 topology=self.tp_ccl_topology,
                 num_links=self.ccl_num_links,
             )
-            k = self._tp_all_gather_k(k)
+            if direct:
+                # Warm the shared fallback buffer on the projection's own mesh.
+                # Its first rotated use may be after a full trace was captured.
+                if self._k_all_gather_output is None:
+                    self._reserve_k_gather(k.device())
+            else:
+                k = self._tp_all_gather_k(k)
         else:
             wk_cfg = self._resolve_mm_cfg("indexer.wk", seq_len)
             k = ttnn.linear(
@@ -1096,6 +1128,14 @@ class TtIndexerBase:
         if k_cache is not k:
             ttnn.deallocate(k)
         k = k_cache
+        if direct:
+            if tuple(k.shape) != (1, 1, seq_len // self.tp_factor, self.index_args.index_head_dim):
+                raise ValueError("Expected one index-key stripe per chip")
+            # The socket or embedding can carry a replicated SP label. The
+            # SP slab and TP row scatter match the cache's full-mesh order.
+            k.update_tensor_topology(index_kbuf.tensor_topology())
+        cluster_axis = None if direct else self.sp_axis
+        tp_axis = None if direct else self.tp_shard_kv_axis
         if metadata is not None:
             # Trace-safe: slot_idx (metadata[0]) + kv_actual_global (metadata[1]) read on-device. num_layers
             # stays the compacted stride so the kernel recomposes the same (user, layer) slot as the scalar path.
@@ -1113,9 +1153,9 @@ class TtIndexerBase:
                 metadata[1],  # kv_actual_global tensor
                 layer_idx=cache_layer_idx,
                 num_layers=self._index_cache_layers,
-                cluster_axis=self.sp_axis,
+                cluster_axis=cluster_axis,
                 valid_global=metadata[2],  # actual_end tensor: real-token clamp, same as the dense path
-                tp_axis=self.tp_shard_kv_axis,  # KV dedup: write only this chip's 1/tp window
+                tp_axis=tp_axis,
             )
         else:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -1125,9 +1165,9 @@ class TtIndexerBase:
                 layer_idx=cache_layer_idx,
                 num_layers=self._index_cache_layers,
                 kv_actual_global=start_pos,
-                cluster_axis=self.sp_axis,
+                cluster_axis=cluster_axis,
                 valid_global=actual_end,
-                tp_axis=self.tp_shard_kv_axis,  # KV dedup: write only this chip's 1/tp window
+                tp_axis=tp_axis,
             )
         ttnn.deallocate(k)
 

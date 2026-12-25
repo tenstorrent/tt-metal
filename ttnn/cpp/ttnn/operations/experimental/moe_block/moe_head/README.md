@@ -71,8 +71,10 @@ the call's rows (`device/kernels/row_block.hpp`: every kernel's `kernel_main` ru
 picks k (`plan_moe_head`, `HeadFit.row_blocks`): 1 wherever the rows fit, else the count whose plan fits with the least
 predicted time; a pick of more than two row chunks a block gives way to the least predicted plan of at most two (any
 count, within 1.3x of its predicted time). The counts give every block whole tile rows and whole pages of every DRAM
-bank of x and the shared expert's output (the kernels step a block's stride a bank). Tests can force it
-(`MoEBlockConfig.force_head_row_blocks`, test only).
+bank of x and the shared expert's output (the kernels step a block's stride a bank).
+`MoEBlockConfig.force_head_row_blocks` defaults to zero for automatic planning. A caller that sets it must
+supply a legal count satisfying these tile and page constraints. Flash F4 selects four blocks of 640 local rows
+each to retain the F1 router's per-token TP ownership and sum order.
 
 The dispatch, the routed experts and the combine run once on the call's rows whatever k is, so every expert's weights
 are read once. The owner-order outputs are in the block layout: block b's owned tokens after block b - 1's (a chip owns

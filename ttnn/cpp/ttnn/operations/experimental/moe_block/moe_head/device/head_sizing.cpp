@@ -309,7 +309,8 @@ ReduceScatterPlan::ReduceScatterPlan(
     uint32_t links_,
     uint32_t max_pass_width_,
     bool compact_reduce_scatter_zones_,
-    bool defer_relay_finishes_) :
+    bool defer_relay_finishes_,
+    bool row_invariant_reduction) :
     tp_size(tp_size_),
     engine_columns(engine_columns_),
     engine_rows(engine_rows_),
@@ -351,15 +352,21 @@ ReduceScatterPlan::ReduceScatterPlan(
         core_block_tiles = row_tiles_per_core * max_of(column_widths);
     }
     pass_major = scatter == -2;
-    if (scatter == -2 && kind == ReduceScatterKind::RingBalanced && engine_columns > 1) {
+    // On an even TP ring the two directions accumulate the opposite rank in
+    // different orders. Splitting by rows makes the shared expert depend on
+    // the token's lane in a packed forward. Give every row of a column the
+    // same direction on Flash, including when it scatters the hidden width.
+    if ((scatter == -2 || row_invariant_reduction) && kind == ReduceScatterKind::RingBalanced && engine_columns > 1) {
+        const auto& widths = scatter == -2 ? column_widths : block_column_widths;
+        const uint32_t tiles = scatter == -2 ? hidden_tiles : block_columns;
         uint32_t best = 0;
         int64_t best_imbalance = -1;
         for (uint32_t i = 0; i + 1 < engine_columns; ++i) {
             int64_t prefix_tiles = 0;
             for (uint32_t column = 0; column <= i; ++column) {
-                prefix_tiles += column_widths[column];
+                prefix_tiles += widths[column];
             }
-            int64_t imbalance = std::abs(2 * prefix_tiles - int64_t(hidden_tiles));
+            int64_t imbalance = std::abs(2 * prefix_tiles - int64_t(tiles));
             if (best_imbalance < 0 || imbalance < best_imbalance) {
                 best_imbalance = imbalance;
                 best = i;
@@ -1053,12 +1060,14 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     const uint32_t dest_tiles = kDestTiles;
     gate_up_pass_width = (sizing_args.gate_up_holds_dest ? kDestTiles : kWidePassTiles) / row_tiles_per_core;
     const uint32_t even_gate_up_pass_width = gate_up_pass_width / 2 * 2;
+    const uint32_t projections = sizing_args.nongated ? 1 : 2;
     gate_up_passes = 0;
     for (uint32_t pair_count : pairs) {
-        gate_up_passes = std::max<uint32_t>(gate_up_passes, ceil_div(2 * pair_count, even_gate_up_pass_width));
+        gate_up_passes =
+            std::max<uint32_t>(gate_up_passes, ceil_div(projections * pair_count, even_gate_up_pass_width));
     }
     for (uint32_t pair_count : pairs) {
-        gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
+        gate_up_pass_widths.push_back(split_units_padded(projections * pair_count, gate_up_passes, projections));
         gate_up_pass_latent.push_back(std::vector<uint32_t>(gate_up_passes, 0));
     }
     // (several row chunks: a column's pairs and latent tiles share passes - fewer passes, so fewer x / W rounds a chunk
@@ -1076,7 +1085,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             std::vector<std::vector<uint32_t>> widths, latent;
         };
         auto mixed = [&]() -> std::optional<MixedPasses> {
-            if (row_chunks == 1 || *sizing_args.latent < engine_columns) {
+            // Non-gated Flash can read a different activation for the shared expert. Keep shared and
+            // latent passes disjoint, including when F4 spans several row chunks.
+            if (sizing_args.nongated || row_chunks == 1 || *sizing_args.latent < engine_columns) {
                 return std::nullopt;
             }
             MixedPasses out;
@@ -1084,8 +1095,8 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             for (uint32_t tile = engine_columns; tile < *sizing_args.latent; ++tile) {
                 uint32_t best = 0;
                 for (uint32_t column = 1; column < engine_columns; ++column) {
-                    if (2 * pairs[column] + out.latent_column_tiles[column] <
-                        2 * pairs[best] + out.latent_column_tiles[best]) {
+                    if (projections * pairs[column] + out.latent_column_tiles[column] <
+                        projections * pairs[best] + out.latent_column_tiles[best]) {
                         best = column;
                     }
                 }
@@ -1093,7 +1104,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
             }
             uint32_t most_tiles = 0;
             for (uint32_t column = 0; column < engine_columns; ++column) {
-                most_tiles = std::max(most_tiles, 2 * pairs[column] + out.latent_column_tiles[column]);
+                most_tiles = std::max(most_tiles, projections * pairs[column] + out.latent_column_tiles[column]);
             }
             out.passes = ceil_div(most_tiles, even_gate_up_pass_width);
             for (uint32_t column = 0; column < engine_columns; ++column) {
@@ -1103,9 +1114,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 for (uint32_t pass = 0; pass < out.passes; ++pass) {
                     const uint32_t passes_after = out.passes - 1 - pass;
                     uint32_t width = 0, latent_width = 0;
-                    while (pairs_left && width + 2 <= even_gate_up_pass_width &&
+                    while (pairs_left && width + projections <= even_gate_up_pass_width &&
                            pairs_left - 1 + latent_left >= passes_after) {
-                        width += 2;
+                        width += projections;
                         --pairs_left;
                     }
                     while (!pairs_left && latent_left && width < even_gate_up_pass_width &&
@@ -1223,7 +1234,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
         case WeightDtype::Bf4: w_tile_bytes = tt::tile_size(tt::DataFormat::Bfp4_b); break;
         case WeightDtype::Bf16: w_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b); break;
     }
-    w_own_tiles = 0;
+    w_own_tiles = w_packed_tiles = 0;
     for (uint32_t column = 0; column < engine_columns; ++column) {
         for (uint32_t core_y = 0; core_y < engine_rows; ++core_y) {
             int64_t sum = 0;
@@ -1231,6 +1242,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
                 sum += w_block_tiles(column, block);
             }
             w_own_tiles = std::max(w_own_tiles, sum);
+            w_packed_tiles += sum;
         }
     }
     uint32_t owned_steps_per_chunk = 0;
@@ -1239,6 +1251,11 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
     }
     x_own_tiles = int64_t(row_chunks) * owned_steps_per_chunk * row_tiles_per_core *
                   k_step_tiles;  // (every row chunk's x own resident)
+    if (sizing_args.gather_shared_input) {
+        // With whole-K placement each owner holds at most two steps instead of
+        // four. Keep the original slab size. Each input owns one half.
+        x_own_tiles *= 2;
+    }
     prep_full_column_tiles = sizing_args.latent ? max_latent_column_tiles : k_step_tiles;
     for (uint32_t divisor = 1; divisor <= kDestTiles; ++divisor) {
         if (prep_full_column_tiles % divisor == 0) {
@@ -1489,6 +1506,28 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args) :
 }
 
 int64_t SharedExpertSizing::at(const std::string& region_name) const { return region_bytes(offsets, region_name); }
+
+// A separate shared input is read once per shared projection pass. In a one-chunk call
+// the h exchange has no previous slot in flight. Its tail can hold one BF16 X step
+// per sender, provided the router's live buffers don't extend into that space.
+int64_t SharedExpertSizing::shared_input_step_bytes(uint32_t row_blocks) const {
+    if (!args.nongated || !args.latent || row_blocks != 1 || row_chunks != 1 || args.router_iterations != 1 ||
+        gate_up_pass_latent.front().size() < 2 || gate_up_pass_latent.front()[1] != 0) {
+        return 0;
+    }
+    // The two families occupy opposite ends of the row. A segment has at most
+    // k_steps_per_shard steps. Each sender must own at most one of them.
+    if (family0_size + family1_size > engine_columns || 2 * std::min(family0_size, family1_size) < k_steps_per_shard) {
+        return 0;
+    }
+    const int64_t step = int64_t(row_tiles_per_core) * k_step_tiles * kBf16TileBytes;
+    const int64_t end = at("xin");  // immediately follows hall
+    const int64_t router_end = at("ro") + int64_t(router_expert_tiles_per_column) * row_tiles_per_core * kFp32TileBytes;
+    if (end - step < at("hall") || (at("rx") < end && router_end > end - step)) {
+        return 0;
+    }
+    return step;
+}
 bool SharedExpertSizing::in_family0(uint32_t column) const {
     return std::find(family0_columns.begin(), family0_columns.end(), column) != family0_columns.end();
 }
@@ -1555,7 +1594,12 @@ bool SharedExpertSizing::final_rows() const {
 // the router cores / the routing exchange
 
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, uint32_t full_expert_tiles, bool arrivals_first) {
+    uint32_t tp_size,
+    uint32_t expert_tiles,
+    uint32_t top_k,
+    uint32_t full_expert_tiles,
+    bool arrivals_first,
+    bool remap_experts) {
     full_expert_tiles = full_expert_tiles ? full_expert_tiles : expert_tiles;
     // (bytes; the 16 B entries: flags / CB pages kFlagBytes each)
     constexpr size_t kBiasRegion = 4, kArrivalsRegion = 5;  // (layout's "bias" and "arr")
@@ -1580,6 +1624,10 @@ std::pair<Regions, int64_t> router_layout(
         {"route", 32 * 4 * 2},
         {"msync", kFlagBytes},  // (the PACK -> MATH word: router_math_sync_offset)
     };
+    if (remap_experts) {
+        // Keep the permutation live across all iterations and row blocks, outside the planner's scratch.
+        layout.emplace_back("remap", kBf16TileBytes);
+    }
     if (full_expert_tiles != expert_tiles) {
         layout.emplace_back("part", 2 * kFp32TileBytes);
     }
@@ -1595,9 +1643,9 @@ std::pair<Regions, int64_t> router_layout(
     return {offsets, end};
 }
 
-int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k) {
+int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k, bool remap_experts) {
     const uint32_t expert_tiles = experts / 32;
-    return router_layout(tp_size, expert_tiles, top_k, expert_tiles).second;
+    return router_layout(tp_size, expert_tiles, top_k, expert_tiles, false, remap_experts).second;
 }
 
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances) {

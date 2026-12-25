@@ -65,8 +65,9 @@
 //   pinned:  H H | c1 | H H | c2 | H H | c3  (c1's weights stream in while the first H chunk computes, and so on)
 //
 // The hot expert's gate/up weights are one load that stays in its ring region over all its chunks (pinned there);
-// the cold experts' loads cycle through the other regions. Experts too large to be weight-bound go after the last
-// chunk. Down weights are not pinned: each chunk reads the hot expert's down weights again, unless
+// the cold experts' loads cycle through the other regions. With pin_two_experts, a second long run can reuse
+// the same pair of regions after the first long run retires. Each additional entry needs a distinct cold load.
+// Down weights are not pinned: each chunk reads the hot expert's down weights again, unless
 // down_weights_per_load. Pinning applies only when the hot expert has at least pin_min_ratio times the other experts'
 // mean sub-blocks (below that the re-reads cost more than the overlap saves), and is dropped when the ring regions
 // cannot be assigned (below).
@@ -245,7 +246,7 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
         plain.expert[entry] = schedule.expert[entry];
     }
     constexpr uint32_t rows_per_sub_block = flat_options::rows_per_sub_block;
-    uint32_t placed = 0, hot_done = 0, next_other = 0;
+    uint32_t placed = 0, next_other = 0;
     auto put =
         [&](uint32_t source, uint32_t first_row, uint32_t tokens, uint32_t sub_blocks, uint32_t load, bool last_use) {
             schedule.expert[placed] = plain.expert[source];
@@ -256,30 +257,62 @@ inline void pin_hot_expert(ExpertSchedule& schedule) {
             schedule.last_use[placed] = last_use;
             ++placed;
         };
-    // the hot expert is load 0; other expert i (in the new order) is load 1 + i
-    auto put_other = [&](uint32_t i) {
-        const uint32_t source = others[i];
-        put(source, plain.first_row[source], plain.tokens[source], plain.sub_blocks[source], 1 + i, true);
+    // Flash K-split schedule from 25184ecc211. The plan checks pin=1 and both rings.
+    // With two resident slots the hot expert uses one and each cold expert uses the other.
+    // If a second long run would be left at the end, give it a share of the cold loads.
+    // The second long run can prefetch into the last cold load's region. Its first
+    // cold load then reuses the first long run's region after that run retires.
+    uint32_t next_load = 0;
+    auto emit = [&](uint32_t source) {
+        schedule.load_expert[next_load] = plain.expert[source];
+        put(source, plain.first_row[source], plain.tokens[source], plain.sub_blocks[source], next_load++, true);
     };
-    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
-        const uint32_t sub_blocks = hot_sub_blocks / chunks + (chunk < hot_sub_blocks % chunks ? 1 : 0);
-        const uint32_t tokens_left = plain.tokens[hot] - hot_done * rows_per_sub_block;
-        const uint32_t tokens =
-            tokens_left < sub_blocks * rows_per_sub_block ? tokens_left : sub_blocks * rows_per_sub_block;
-        put(hot, plain.first_row[hot] + hot_done * rows_per_sub_block, tokens, sub_blocks, 0, chunk + 1 == chunks);
-        hot_done += sub_blocks;
-        if (next_other < other_count) {
-            put_other(next_other++);
+    auto interleave = [&](uint32_t source, uint32_t groups, bool balance) {
+        const uint32_t load = next_load++;
+        schedule.load_expert[load] = plain.expert[source];
+        const uint32_t blocks = plain.sub_blocks[source];
+        uint32_t done = 0;
+        for (uint32_t group = 0; group < groups; ++group) {
+            // Evenly space rounding remainders across a pair of runs. Preserve the old
+            // front-loaded order when only one expert is split.
+            const uint32_t count = balance ? ((group + 1) * blocks + groups / 2) / groups - done
+                                           : blocks / groups + (group < blocks % groups ? 1 : 0);
+            const uint32_t left = plain.tokens[source] - done * rows_per_sub_block;
+            const uint32_t n = left < count * rows_per_sub_block ? left : count * rows_per_sub_block;
+            put(source, plain.first_row[source] + done * rows_per_sub_block, n, count, load, group + 1 == groups);
+            done += count;
+            if (group + 1 < groups) {
+                emit(others[next_other++]);
+            }
         }
+    };
+    uint32_t tail = cold;
+    if (flat_options::pin_two_experts && cold >= 2 && cold < other_count && plain.sub_blocks[others[cold]] >= 4) {
+        // Shortest cold runs first. Each intervening load adds at most one entry,
+        // so total entries stay below 2 * local_experts.
+        for (uint32_t j = 0; j < cold / 2; ++j) {
+            const uint8_t t = others[j];
+            others[j] = others[cold - 1 - j];
+            others[cold - 1 - j] = t;
+        }
+        const uint32_t second = others[tail++];
+        const uint32_t second_blocks = plain.sub_blocks[second];
+        const uint32_t total = hot_sub_blocks + second_blocks;
+        uint32_t share = (cold * second_blocks + total / 2) / total;
+        share = share < second_blocks ? share : second_blocks - 1;
+        const uint32_t first = cold - share < hot_sub_blocks ? cold - share : hot_sub_blocks - 1;
+        interleave(hot, first + 1, true);
+        interleave(second, share + 1, true);
+    } else {
+        interleave(hot, chunks, false);
     }
-    while (next_other < other_count) {
-        put_other(next_other++);
+    while (next_other < cold) {
+        emit(others[next_other++]);
+    }
+    while (tail < other_count) {
+        emit(others[tail++]);
     }
     schedule.entries = placed;
-    schedule.load_expert[0] = plain.expert[hot];
-    for (uint32_t i = 0; i < other_count; ++i) {
-        schedule.load_expert[1 + i] = plain.expert[others[i]];
-    }
     if (!assign_ring_regions(schedule)) {  // back to the plain order
         schedule.entries = plain.entries;
         for (uint32_t entry = 0; entry < plain.entries; ++entry) {
@@ -325,9 +358,12 @@ inline void build_schedule(
         schedule.max_tokens = tokens > schedule.max_tokens ? tokens : schedule.max_tokens;
     }
     schedule.loads = schedule.entries;
-    // most sub-blocks first (ties: local expert order; an insertion sort, stable)
+    // Stable insertion sort. The split down projection sends only active rows.
+    // Put the longer runs first within each sub-block count to limit the work
+    // left after the final weight read.
+    auto work = [&](uint32_t i) { return flat_options::down_ksplit > 1 ? schedule.tokens[i] : schedule.sub_blocks[i]; };
     for (uint32_t entry = 1; entry < schedule.entries; ++entry) {
-        for (uint32_t at = entry; at > 0 && schedule.sub_blocks[at] > schedule.sub_blocks[at - 1]; --at) {
+        for (uint32_t at = entry; at > 0 && work(at) > work(at - 1); --at) {
             const uint32_t first_row = schedule.first_row[at], tokens = schedule.tokens[at];
             const uint16_t sub_blocks = schedule.sub_blocks[at];
             const uint8_t expert = schedule.expert[at];
@@ -391,8 +427,14 @@ inline void publish_schedule(const ExpertSchedule& schedule, uint32_t page_cb) {
     for (uint32_t entry = 0; entry < schedule.entries; ++entry) {
         const uint32_t load = schedule.load[entry];
         page[schedule_page::kSubBlocks + entry] = schedule.sub_blocks[entry];
+        // Pinned runs can reuse one load in several entries. The local expert ID is
+        // invariant across those uses, while the load index and region are not.
+        bool up_residual = false;
+        if constexpr (flat_options::up_residual_experts != 0) {
+            up_residual = schedule.expert[entry] < flat_options::up_residual_experts;
+        }
         page[schedule_page::kLoadWord + entry] =
-            schedule_page::load_word(load, schedule.load_region[load], schedule.last_use[entry] != 0);
+            schedule_page::load_word(load, schedule.load_region[load], schedule.last_use[entry] != 0, up_residual);
         page[schedule_page::kLastRowTiles + entry] = last_sub_block_row_tiles(schedule, entry);
     }
     cb_push_back(page_cb, 1);

@@ -21,13 +21,13 @@ struct Panel {
 };
 
 // The writer publishes exactly the prefix that compute waits for. On short
-// projections columns 5..7 can square their inputs after six owners (42 tiles).
+// projections columns 5..7 can square their inputs after six owners (42 or 18 tiles).
 constexpr Panel first_panel(uint32_t column, uint32_t panel_columns, uint32_t half_tiles) {
     constexpr uint32_t early_columns = 8;
     constexpr uint32_t owners = __builtin_popcount(transport::kRectangular & ((1u << early_columns) - 1));
     if (transport::is_short_projection(transport_mask, row_blocks, max_steps) && column >= transport::kPanelColumns &&
         column < early_columns) {
-        return {early_columns, owners * transport::kShareTiles};
+        return {early_columns, owners * max_share_tiles};
     }
     return {panel_columns, panel_columns < engine_columns ? half_tiles / 2 : half_tiles};
 }

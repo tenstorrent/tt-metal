@@ -78,6 +78,8 @@ constexpr uint32_t rows_per_packet = get_named_compile_time_arg_val("rows_per_pa
 constexpr uint32_t pool = get_named_compile_time_arg_val("pool");
 constexpr uint32_t stage = get_named_compile_time_arg_val("stage");
 constexpr uint32_t row_bytes = get_named_compile_time_arg_val("row_bytes");
+constexpr uint32_t page_stride = get_named_compile_time_arg_val("page_stride");
+static_assert(row_bytes <= page_stride);
 constexpr uint32_t stripe = get_named_compile_time_arg_val("stripe");
 constexpr uint32_t cb_ctrl = get_named_compile_time_arg_val("cb_ctrl");
 constexpr uint32_t cb_stage = get_named_compile_time_arg_val("cb_stage");
@@ -185,7 +187,7 @@ struct WorkerBuffers {
         class_parity * (1 + (rows_per_packet > kCopyBatchRows ? rows_per_packet : kCopyBatchRows)) * rank_page_bytes;
     const volatile tt_l1_ptr uint32_t* run_bases = addr_to_l1_ptr(rank_l1);
     decltype(TensorAccessor(output_args, 0u, 0u)) output{
-        output_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::output), row_bytes};
+        output_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::output), page_stride};
     decltype(TensorAccessor(rank_args, 0u, 0u)) rank_table{
         rank_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::rank_table), rank_page_bytes};
     // Read rank-table page zero before translating any row into a compact output page.
@@ -492,7 +494,7 @@ struct OriginRows {
     volatile tt_l1_ptr OriginRoutingParameters* routing_params =
         reinterpret_cast<volatile tt_l1_ptr OriginRoutingParameters*>(origin_base);
     decltype(TensorAccessor(input_args, 0u, 0u)) input{
-        input_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::input), row_bytes};
+        input_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::input), page_stride};
     uint32_t slot_base = 0;
     uint32_t local_owner = 0;  // (this chip's owner index: from the params)
     uint32_t published_slots[kPortCount]{};

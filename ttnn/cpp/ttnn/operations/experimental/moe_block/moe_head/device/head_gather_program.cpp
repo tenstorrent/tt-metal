@@ -302,6 +302,7 @@ std::vector<KernelDescriptor> ChipProgram::gather(std::vector<CBDescriptor>& cbs
         {names::kKStepTiles, sizing.k_step_tiles},
         {names::kRowTilesPerCore, sizing.row_tiles_per_core},
         {names::kKStepsPerShard, model.k_steps_per_shard},
+        {names::kSharedInputOffset, model.shared_input_offset},
         {names::kXSegmentsPerShard, model.x_segments_per_shard},
         {names::kTilesPerPacket, model.tiles_per_packet},
         {names::kChunkRowTiles, sizing.chunk_row_tiles},

@@ -27,7 +27,7 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
                 interleaved TILE-layout device tensor with FLOAT32 or BFLOAT16 dtype.
             gate (ttnn.Tensor): Sigmoid gate ``[B, T, W]`` with ``W >= gate_column_offset + H*V``.
                 Must be an interleaved TILE-layout BFLOAT16 device tensor.
-            weight (ttnn.Tensor): Per-value RMSNorm weight ``[V]``. Must be an
+            weight (ttnn.Tensor): RMSNorm weight ``[V]`` or per-head ``[H, 1, V]``. Must be an
                 interleaved TILE-layout BFLOAT16 device tensor.
             num_heads (int): Number of heads ``H``. The input leading dimension
                 must be divisible by ``H``.
@@ -45,6 +45,10 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
                 be sliced out first. Defaults to 0.
             silu_gate (bool): if true, gate with silu(gate) = gate * sigmoid(gate) instead of
                 sigmoid(gate). Defaults to false.
+            gate_before_norm (bool): Apply the gate to the selected input rows before computing
+                RMSNorm. The default multiplies the normalized output by the gate.
+            input_row_stride (int): Number of consecutive scan updates per input token. Defaults to 1.
+            input_row_offset (int): Zero-based update to keep from each group. Defaults to 0.
 
         Returns:
             ttnn.Tensor: A new TILE-layout tensor with shape ``[B, T, H*V]``.
@@ -64,7 +68,10 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("output_dtype") = ttnn::DataType::FLOAT32,
         nb::arg("gate_column_offset") = 0,
-        nb::arg("silu_gate") = false);
+        nb::arg("silu_gate") = false,
+        nb::arg("gate_before_norm") = false,
+        nb::arg("input_row_stride") = 1,
+        nb::arg("input_row_offset") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::kda::sigmoid_gated_rms_norm::detail

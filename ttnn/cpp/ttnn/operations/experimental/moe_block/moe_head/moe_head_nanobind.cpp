@@ -34,7 +34,15 @@ void bind_head_plan(nb::module_& mod) {
         .def("__repr__", [](const HeadLayout& layout) { return describe_layout(layout); });
 
     nb::class_<HeadPlanned> planned(mod, "HeadPlanned", "A sized layout and its predicted time (us).");
-    planned.def_ro("layout", &HeadPlanned::layout).def_ro("predicted_us", &HeadPlanned::predicted_us);
+    planned.def_ro("layout", &HeadPlanned::layout)
+        .def_ro("predicted_us", &HeadPlanned::predicted_us)
+        .def_prop_ro("parts", [](const HeadPlanned& p) {
+            nb::dict parts;
+            for (const auto& [name, value] : p.parts) {
+                parts[name.c_str()] = value;
+            }
+            return parts;
+        });
 
     nb::class_<HeadFit> fit(mod, "HeadFit", R"doc(
         plan_moe_head's answer: ok, planned (best first), reason (the requirement that failed, with its numbers and
@@ -97,13 +105,15 @@ void bind_moe_head(nb::module_& mod) {
         The shared expert's and the router's weights in the MoE head's layouts (its planned engine), once a layer.
 
         Args:
-            gate, up: the shared expert's [Is, H] (host, float32 or bfloat16).
+            gate, up: the shared expert's [Is, H] (host, float32 or bfloat16). Pass None for gate with Relu2Softcap.
             down: [H, Is].
             latent_down: a latent model's [Hr, H] (None without).
             router_weight: [E, H] (E: the router's candidates, num_experts x fold); router_bias: [E].
 
         Keyword args:
             resources, dtypes, accumulators, l1_free: as moe_head.
+            router_to_expert: when remap_experts is set, the physical slot for each expert in router order.
+                Selection and normalization use the original router order. Supply a permutation of [0, num_experts).
 
         Returns:
             MoEHeadWeights (device tensors).
@@ -119,7 +129,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("resources"),
         nb::arg("dtypes"),
         nb::arg("accumulators"),
-        nb::arg("l1_free") = nb::none());
+        nb::arg("l1_free") = nb::none(),
+        nb::arg("router_to_expert") = std::vector<uint32_t>{});
 
     ttnn::bind_function<"moe_head", "ttnn.experimental.moe_block.">(
         mod,
@@ -148,6 +159,9 @@ void bind_moe_head(nb::module_& mod) {
                 computed by the routed experts, not combined (their combined rows are zero). None: every row is real.
             split: this call's piece of the chunk when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x:
                 the piece's rows of every chip; a padded chunk's real rows offset by it).
+            shared_input: optional BF16 full-width input to the non-gated shared expert. Flash F1
+                on a 4x4 line x ring can pass the same TP shape as x to gather both inputs together.
+                Router and latent projection still consume only x.
             metadata: a padded forward as the forward's metadata words (common/prefill/prefill_chunk.py: at
                 MoEBlockConfig.forward_chunks 1 (slot, start, end), above {num_chunks, 0} then forward_chunks
                 (slot, start, end) records, unused ones (INVALID, 0, 0)), one uint32 DRAM tensor of one page,
@@ -178,7 +192,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("actual_start") = nb::none(),
         nb::arg("actual_end") = nb::none(),
         nb::arg("split") = 0,
-        nb::arg("metadata") = nb::none());
+        nb::arg("metadata") = nb::none(),
+        nb::arg("shared_input") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

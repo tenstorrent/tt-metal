@@ -62,6 +62,9 @@ fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m,
         layout);
     cfg.x_packed = true;  // The first arena plan precedes the combine handoff configuration.
     cfg.activation = routed_activation_code(dims.routed_expert_activation);  // (the model's, from the resources)
+    TT_FATAL(
+        (cfg.activation == 4) == layout.relu2_softcap,
+        "routed_experts_combine: activation and two-weight layout must match");
     cfg.down_fp32 = true;
     return cfg;
 }
@@ -235,11 +238,36 @@ const CombineState& state(
     // (planned once per resources: a cache hit does a lookup, the hash and the address patches)
     const auto& st = res.plan<CombineState>(
         "routed_experts_combine/state", [&] { return make_state(res, m, layout, combine, rows_cap); });
+    // All positive counts use the same double-width CB slots and persistent
+    // words. Only the weight-bank extent and the local slot cutoff differ.
+    auto compatible = layout;
+    if (layout.up_residual_experts && st.layout.up_residual_experts) {
+        compatible.up_residual_experts = st.layout.up_residual_experts;
+    }
     TT_FATAL(
-        st.combine == combine && st.flat_config.max_tokens == (m + 31) / 32 * 32 && st.layout == layout &&
+        st.combine == combine && st.flat_config.max_tokens == (m + 31) / 32 * 32 && st.layout == compatible &&
             st.rows_cap == rows_cap,
         "routed_experts_combine: the resources' combine was planned for another config");
-    return st;
+    if (layout.up_residual_experts == st.layout.up_residual_experts) {
+        return st;
+    }
+    return res.plan<CombineState>("routed_experts_combine/up/" + std::to_string(layout.up_residual_experts), [&] {
+        // The caller can already hold the entire shared arena. Reuse its
+        // placement and the original budget, even on the first call at this count.
+        auto variant = st;
+        variant.layout = layout;
+        variant.flat_config.layout.up_residual_experts = layout.up_residual_experts;
+        variant.flat.plan = fre::flat_routed_expert_plan(res.mesh_device(), variant.flat_config);
+        const auto& p = *variant.flat.plan;
+        const auto& base = *st.flat.plan;
+        TT_FATAL(
+            p.gate_up_arena_bytes == base.gate_up_arena_bytes && p.down_arena_bytes == base.down_arena_bytes &&
+                p.relay_arena_bytes == base.relay_arena_bytes && p.arena_tiles == base.arena_tiles &&
+                p.schedule_page_offset == base.schedule_page_offset &&
+                p.dynamic_counts_offset == base.dynamic_counts_offset,
+            "routed_experts_combine: incompatible up residual arena");
+        return variant;
+    });
 }
 
 }  // namespace routed_experts_combine_detail

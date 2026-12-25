@@ -147,4 +147,54 @@ TEST(LayerAckDecoder, ARecordNamingNeitherAChunkNorAnEmptyPositionIsMalformed) {
     }
 }
 
+TEST(LayerAckDecoder, TaggedRecordCatchesUniformReplayBeforeItCanCountAsTheNextLayer) {
+    const TaggedAckRecord first{{12, 2560, 2561}, 0, 26};
+    for (auto second :
+         {first,
+          TaggedAckRecord{first.identity, 0, 27},
+          TaggedAckRecord{first.identity, 2, 27},
+          TaggedAckRecord{first.identity, 1, 28},
+          TaggedAckRecord{first.identity, 27, 27}}) {
+        LayerAckDecoder decoder({.record_count = 26});
+        EXPECT_EQ(decoded(decoder.decode_tagged(first, 26)).layer, 0u);
+        const auto result = decoder.decode_tagged(second, 27);
+        ASSERT_TRUE(std::holds_alternative<AckTagMismatch>(result));
+        const auto& bad = std::get<AckTagMismatch>(result);
+        EXPECT_EQ(bad.expected_sequence, 27u);
+        if (second.sequence == 27) {
+            EXPECT_EQ(bad.expected_layer, 1u);
+        }
+    }
+}
+
+TEST(LayerAckDecoder, TaggedSecondRankChecksWarmupOffsetAndDoesNotAcceptAReplayedRange) {
+    const AckIdentity chunk{7, 1047040, 1048512};
+    LayerAckDecoder decoder({.first_record = 26, .record_count = 26});
+    for (uint32_t layer = 26; layer < 52; ++layer) {
+        EXPECT_EQ(decoded(decoder.decode_tagged({chunk, layer, layer}, layer)).layer, layer);
+    }
+    EXPECT_TRUE(std::holds_alternative<AckTagMismatch>(decoder.decode_tagged({chunk, 26, 26}, 52)));
+    LayerAckDecoder other_rank({.first_record = 26, .record_count = 26});
+    EXPECT_TRUE(std::holds_alternative<AckTagMismatch>(other_rank.decode_tagged({chunk, 0, 26}, 26)));
+}
+
+TEST(LayerAckDecoder, TaggedPackHandlesSparseLayersEmptyPositionsAndRingCounterWrap) {
+    LayerAckDecoder decoder({.record_count = 2, .layer_ids = {31, 35}, .open_chunks = 4});
+    const AckIdentity packed[] = {{5, 0, 2560}, {kInvalidSlot, 0, 0}, {5, 2560, 5120}, {1, 0, 1}};
+    uint32_t sequence = UINT32_MAX - 2;
+    for (const uint32_t layer : {31u, 35u}) {
+        for (const auto& identity : packed) {
+            const auto result = decoder.decode_tagged({identity, layer, sequence}, sequence);
+            if (identity.slot_id == kInvalidSlot) {
+                EXPECT_TRUE(std::holds_alternative<EmptyChunkAck>(result));
+            } else {
+                EXPECT_EQ(decoded(result).layer, layer);
+                EXPECT_EQ(decoded(result).identity, identity);
+            }
+            ++sequence;
+        }
+    }
+    EXPECT_EQ(sequence, 5u);
+}
+
 }  // namespace tt::tt_metal::internal

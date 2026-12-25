@@ -45,9 +45,11 @@ struct HeadShape {
     uint32_t top_k = 0;
     std::optional<uint32_t> latent;
     uint32_t fold = 1;
+    bool remap_experts = false;
     uint32_t links = 2;
     // gate / up holds DEST over a shard's K (a SiTU activation, long enough to hide)
     bool gate_up_holds_dest = false;
+    bool nongated = false;
     bool ring = false;  // the TP axis wraps
     std::array<uint32_t, 2> grid = kHeadGrid;
     uint32_t sp_rows = 1;     // mesh rows

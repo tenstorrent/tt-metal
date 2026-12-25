@@ -521,25 +521,31 @@ std::shared_ptr<const TailEnginePlan> make_tail_engine_plan(
     const bool long_rows = g.row_tiles_per_chunk == 2 * g.num_pairs;
     // Seven BF16 tiles fit in two packets of 7,168 bytes at the model's
     // 7,232-byte payload limit. Eight owners cover both 28-tile panels.
-    const bool seven_tile_owners =
-        mesh.arch() == tt::ARCH::BLACKHOLE && grid.x == transport::kColumns + 1 && grid.y == 2 * transport::kPairs &&
-        topology.C == 4 && !topology.transposed && g.k_half_tiles == transport::kHalfTiles && g.output_tiles == 56 &&
-        w_tile_bytes == tt::tile_size(tt::DataFormat::Bfp8_b) && resources.fabric_max_payload_bytes() == 7232;
+    const bool eight_owners = mesh.arch() == tt::ARCH::BLACKHOLE && grid.x == transport::kColumns + 1 &&
+                              grid.y == 2 * transport::kPairs && topology.C == 4 && !topology.transposed &&
+                              w_tile_bytes == tt::tile_size(tt::DataFormat::Bfp8_b) &&
+                              resources.fabric_max_payload_bytes() == 7232;
+    const bool seven_tile_owners = eight_owners && g.k_half_tiles == transport::kHalfTiles && g.output_tiles == 56;
+    // Flash F1 uses the same eight rectangular owners. A 24-tile half splits into two
+    // panels of four 3-tile shares, so each share fits a single 6,144-byte packet.
+    const bool three_tile_owners = eight_owners && plan->ring && short_rows && one_block &&
+                                   g.k_half_tiles == transport::kCompactHalfTiles && g.output_tiles == 44;
     // Only a ring can split its opposite rank's rows across two directions.
     const bool folded = seven_tile_owners && plan->ring && blocks == 2 && long_rows && capacity_bytes >= finish_bytes &&
                         g.ring_slots >= 4 && g.finished_ring_pages == 6;
     // Repeated four-step blocks reuse the same landing window. Two
     // eight-step blocks on a line also use this rectangular layout.
     const bool rectangular =
-        seven_tile_owners && (short_rows || (long_rows && (one_block || (!plan->ring && blocks == 2))));
+        three_tile_owners ||
+        (seven_tile_owners && (short_rows || (long_rows && (one_block || (!plan->ring && blocks == 2)))));
     if (folded || rectangular) {
         auto wide = g;
-        wide.max_share_tiles = transport::kShareTiles;
+        wide.max_share_tiles = three_tile_owners ? transport::kCompactShareTiles : transport::kShareTiles;
         wide.arena_bytes = wide.arena_size_bytes(wide.ring_slots);
         if (wide.arena_bytes <= capacity_bytes) {
             // Bit i selects logical column i, counting from the low bit.
             plan->transport_mask = folded ? transport::kFolded : transport::kRectangular;
-            // Each rectangular owner can start when its second packet arrives.
+            // Each rectangular owner can start when its final packet arrives.
             // Folded streams amortize one flushed increment across two owners.
             plan->landed_group_columns = folded ? 2 : 1;
             uint32_t first = 0;

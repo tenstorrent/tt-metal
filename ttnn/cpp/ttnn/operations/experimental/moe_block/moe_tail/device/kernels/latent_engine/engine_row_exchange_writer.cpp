@@ -102,7 +102,7 @@ struct RowWriter {
         for (uint32_t step = 0; share_tiles && step < own_steps; ++step) {
             const uint32_t row_tile = step_row_tile(step, pair);
             const uint32_t destination = base + step * max_share_tiles * tile_bytes;
-            const uint32_t rotation = split_input ? pair + share_k_first / transport::kShareTiles : my_column;
+            const uint32_t rotation = split_input ? pair + share_k_first / max_share_tiles : my_column;
             read_input_share(
                 rows,
                 destination,

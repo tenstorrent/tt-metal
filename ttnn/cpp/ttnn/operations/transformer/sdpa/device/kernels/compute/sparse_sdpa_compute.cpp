@@ -210,20 +210,35 @@ __attribute__((flatten)) void blocked_matmul_and_pack_at(
     tile_regs_release();
 }
 
-// Accumulate Q times one transposed K field. Consecutive keys are field_width
-// tiles apart in K, while successive rows of Q always use its full row stride.
+// Accumulate Q times one transposed K field. A separate key follows the value tiles
+// in each decoded row. Its starting column and row stride both include that prefix.
 // q and k are template arguments for the same reason as in blocked_matmul_and_pack_at.
-template <MathFidelity fidelity, uint32_t q, uint32_t k, uint32_t keys, uint32_t rows, uint32_t cols>
+template <
+    MathFidelity fidelity,
+    uint32_t q,
+    uint32_t k,
+    uint32_t keys,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t key_offset = 0>
 void qk_field(
     uint32_t scores, uint32_t q_stride, uint32_t q_col, uint32_t field_width, uint32_t row_base, uint32_t group_rows) {
     mm_no_mop_init_short_fidelity<fidelity>(q, k, true, cols, rows, q_stride);
     if constexpr (cols > 1) {
-        matmul_set_in1_column_stride(k, field_width);
+        matmul_set_in1_column_stride(k, field_width + key_offset);
     }
     for (uint32_t row = row_base; row < row_base + group_rows; row += rows) {
         for (uint32_t key = 0; key < keys; key += cols) {
             blocked_matmul_and_pack_at<fidelity, true, q, k, 1, keys>(
-                scores, row * q_stride + q_col, key * field_width, row, key, cols, rows, field_width, q_stride);
+                scores,
+                row * q_stride + q_col,
+                key * (field_width + key_offset) + key_offset,
+                row,
+                key,
+                cols,
+                rows,
+                field_width,
+                q_stride);
         }
     }
     if constexpr (cols > 1) {
@@ -344,7 +359,7 @@ template <uint32_t q_rm_cb, uint32_t q_cb, uint32_t H, uint32_t DHt, uint32_t vD
 void tilize_q() {
     constexpr uint32_t Sqt = H / tt::constants::TILE_HEIGHT;
     compute_kernel_lib::tilize<DHt, q_rm_cb, q_cb>(/*num_blocks=*/Sqt, /*total_input_pages=*/H);
-    if constexpr (fused_dequant) {
+    if constexpr (fused_dequant && DHt > vDHt) {
         sparse_sdpa::fused_dequant::prescale_q_rope<q_cb, Sqt, DHt, vDHt>();
         pack_to_unpack_sync();  // in-place Q packs must be visible to the QK unpack
     }
@@ -485,9 +500,13 @@ void kernel_main() {
     static_assert(!split_k || qsb == Sqt, "split-K merges all query rows in one DST group");
     constexpr uint32_t KT_stride = Skt;  // cb_qk_im physical row width
     constexpr uint32_t k_chunk_keys = Skt * tt::constants::TILE_WIDTH;
-    // Scaled KV: cb_k_in holds only the latent (= V) columns; RoPE lives in cb_k_rope_tile.
+    // Scaled MLA shares the leading V columns with K. Separate K starts after V.
+    constexpr uint32_t latent_tiles = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::LATENT_TILES);
     constexpr uint32_t rope_DHt = DHt - vDHt;
-    constexpr uint32_t k_in_row_tiles = scaled_kv ? vDHt : DHt;
+    constexpr bool has_rope = scaled_kv && rope_DHt > 0;
+    constexpr uint32_t k_in_row_tiles = scaled_kv ? latent_tiles : DHt;
+    constexpr uint32_t key_offset = scaled_kv ? latent_tiles - vDHt : 0;
+    static_assert(key_offset == 0 || (DHt == vDHt && key_offset == vDHt && fused_dequant));
     constexpr uint32_t dst_size = compute_kernel_lib::DEST_AUTO_LIMIT;
     // sub_exp packs qsb*sbw tiles into DST: full Skt width when one group fits, else one key-tile column at a time.
     constexpr uint32_t exp_sbw = (qsb * Skt <= dst_size) ? Skt : 1;
@@ -549,14 +568,14 @@ void kernel_main() {
             if constexpr (scaled_kv) {
                 // Reconstruct only the scaled latent field (vDHt tiles) into persistent BFP8 tiles. RoPE stays in
                 // its separate BF16 tiled buffer, avoiding both a full BF16 K and the RoPE copy into it.
-                constexpr uint32_t latent_width = vDHt * tt::constants::TILE_WIDTH;
+                constexpr uint32_t latent_width = latent_tiles * tt::constants::TILE_WIDTH;
                 static_assert(
                     sparse_sdpa::SCALE_BLOCK_WIDTH % tt::constants::TILE_WIDTH == 0,
                     "scaled KV scale blocks must span an exact number of tiles");
                 constexpr uint32_t tiles_per_scale_block = sparse_sdpa::SCALE_BLOCK_WIDTH / tt::constants::TILE_WIDTH;
                 constexpr uint32_t scale_blocks = sparse_sdpa::scale_block_count(latent_width);
                 static_assert(
-                    !scaled_kv || scale_blocks * tiles_per_scale_block == vDHt,
+                    !scaled_kv || scale_blocks * tiles_per_scale_block == latent_tiles,
                     "scale blocks must tile the latent exactly");
                 constexpr uint32_t scale_bytes = sparse_sdpa::scaled_kv_scale_bytes(latent_width);
                 static_assert(
@@ -583,7 +602,7 @@ void kernel_main() {
                             latent_physical_ct,
                             scale_blocks,
                             tiles_per_scale_block,
-                            vDHt>(row_tile, dq_slab_group);
+                            latent_tiles>(row_tile, dq_slab_group);
                         sdpa_cb_pop_front_out_of_line(cb_k_scale_bcast, dq_slab_group * scale_blocks);
                     } else {
                         static_assert(fused_dequant || dq_slab_group == 1, "two-pass dequant consumes one slab");
@@ -620,14 +639,16 @@ void kernel_main() {
                             ckl::BinaryFpu<ckl::BinaryFpuOp::Mul, latent_in, scale_in>{latent, scales},
                             ckl::PackTile<k_in_out>{k_in, row_tile * vDHt});
                     }
-                    tilize_packed_field<
-                        cb_k_rm,
-                        cb_k_rope_rm,
-                        cb_k_rope_tile,
-                        rope_physical_ct,
-                        rope_DHt,
-                        rope_offset_16b,
-                        dq_slab_group>();
+                    if constexpr (has_rope) {
+                        tilize_packed_field<
+                            cb_k_rm,
+                            cb_k_rope_rm,
+                            cb_k_rope_tile,
+                            rope_physical_ct,
+                            rope_DHt,
+                            rope_offset_16b,
+                            dq_slab_group>();
+                    }
                     sdpa_cb_pop_front_out_of_line(cb_k_rm, dq_slab_group * tt::constants::TILE_HEIGHT);
                 }
                 sdpa_cb_push_back_out_of_line(cb_k_in, Skt * k_in_row_tiles);
@@ -643,7 +664,7 @@ void kernel_main() {
             // K tilize also leaves the packer on its last output: cb_k_in (bfp8 for fp8 K), or the BF16 RoPE tiles for
             // scaled KV. Restore bf16 once per chunk for the downstream packs (cb_qk_im/max/sum/out share its
             // geometry); configure_pack_width in the qg loop refreshes only the MOP.
-            pack_reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im);
+            pack_reconfig_data_format(has_rope ? cb_k_rope_tile : cb_k_in, cb_qk_im);
 
             const bool is_first = (chunk == 0);
             const bool is_last = (chunk == num_active_chunks - 1);
@@ -655,7 +676,7 @@ void kernel_main() {
             sum_cur.reserve_back(Sqt);
             out_cur.reserve_back(Sqt * vDHt);
             k_in_cb.wait_front(Skt * k_in_row_tiles);  // shared by every query group (QK + PV)
-            if constexpr (scaled_kv) {
+            if constexpr (has_rope) {
                 rope_tile_cb.wait_front(Skt * rope_DHt);
             }
             q_in_cb.wait_front(Sqt * DHt);
@@ -690,25 +711,27 @@ void kernel_main() {
                     if constexpr (scaled_kv) {
                         // The unpacker's 16-bit step counts 16-byte words. Both fields fit the
                         // BF16 upper bound of 128 words/tile. Wider fields keep single-column QK.
-                        constexpr bool stride_fits = vDHt <= 0xffff / 128 && rope_DHt <= 0xffff / 128;
+                        constexpr bool stride_fits = k_in_row_tiles <= 0xffff / 128 && rope_DHt <= 0xffff / 128;
                         constexpr uint32_t qk_rows =
                             stride_fits && key_cols_per_group < qsb && key_cols_per_row > 1 ? 1 : qsb;
                         constexpr uint32_t qk_cols =
                             stride_fits ? (qk_rows == 1 ? key_cols_per_row : key_cols_per_group) : 1;
                         configure_row_pack_width(cb_qk_im, qk_cols);
-                        qk_field<k_fidelity, cb_q_in, cb_k_in, Skt, qk_rows, qk_cols>(
+                        qk_field<k_fidelity, cb_q_in, cb_k_in, Skt, qk_rows, qk_cols, key_offset>(
                             cb_qk_im, DHt, 0, vDHt, row_base, qsb);
-                        pack_reconfig_l1_acc(1);
-                        // Only MATH receives the JIT fidelity and uses it in the matmul.
+                        if constexpr (has_rope) {
+                            pack_reconfig_l1_acc(1);
+                            // Only MATH receives the JIT fidelity and uses it in the matmul.
 #ifdef TRISC_MATH
-                        constexpr auto rope_fidelity = MATH_FIDELITY;
+                            constexpr auto rope_fidelity = MATH_FIDELITY;
 #else
-                        constexpr auto rope_fidelity = k_fidelity;
+                            constexpr auto rope_fidelity = k_fidelity;
 #endif
-                        reconfig_data_format_srca(cb_k_in, cb_k_rope_tile);
-                        qk_field<rope_fidelity, cb_q_in, cb_k_rope_tile, Skt, qk_rows, qk_cols>(
-                            cb_qk_im, DHt, vDHt, rope_DHt, row_base, qsb);
-                        pack_reconfig_l1_acc(0);
+                            reconfig_data_format_srca(cb_k_in, cb_k_rope_tile);
+                            qk_field<rope_fidelity, cb_q_in, cb_k_rope_tile, Skt, qk_rows, qk_cols>(
+                                cb_qk_im, DHt, vDHt, rope_DHt, row_base, qsb);
+                            pack_reconfig_l1_acc(0);
+                        }
                     } else {
                         configure_row_pack_width(cb_qk_im, 1);
                         qk_field<k_fidelity, cb_q_in, cb_k_in, Skt, qsb, 1>(cb_qk_im, DHt, 0, DHt, row_base, qsb);
@@ -720,7 +743,7 @@ void kernel_main() {
                 {
                     // QK left srcA on K (its RoPE tiles for scaled KV), srcB on Q. The mask/reduce/sub_exp read
                     // cb_qk_im (srcA) + bf16 scalers (srcB); restore both to bf16.
-                    reconfig_data_format(scaled_kv ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
+                    reconfig_data_format(has_rope ? cb_k_rope_tile : cb_k_in, cb_qk_im, cb_q_in, cb_scale);
                     if (has_mask) {
                         qk_cb.wait_front((qg + 1) * qsb * KT_stride);  // band visible before the in-place mask
                         // Same mask for every query row of this group. cb_mask_part stays until popped after the group
@@ -887,7 +910,7 @@ void kernel_main() {
             // Release the held cb_qk_im rows + this chunk's K (consumed by QK and PV).
             sdpa_cb_pop_front_out_of_line(cb_qk_im, Sqt * KT_stride);
             sdpa_cb_pop_front_out_of_line(cb_k_in, Skt * k_in_row_tiles);
-            if constexpr (scaled_kv) {
+            if constexpr (has_rope) {
                 sdpa_cb_pop_front_out_of_line(cb_k_rope_tile, Skt * rope_DHt);
             }
 

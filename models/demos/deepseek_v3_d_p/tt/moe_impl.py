@@ -76,7 +76,12 @@ def moe_impl_of(model=None, moe_impl: Optional[str] = None) -> str:
 # which has no score correction bias. The block's exp is unshifted: exact while a token's top-k logits stay inside
 # fp32 exp's range, (-87.3, 88.7). Measured on Mistral Large 4 over both vLLM golden traces (8192 rows each, all 71 MoE
 # layers): logits within [-8.5, 11.0], every token's top-1 logit at least 0.01)
-_SCORE_FUNCS = {"sigmoid": "Sigmoid", "sqrtsoftplus": "SqrtSoftplus", "softmax": "Softmax"}
+_SCORE_FUNCS = {
+    "sigmoid_logit_bias": "SigmoidLogitBias",
+    "sigmoid": "Sigmoid",
+    "sqrtsoftplus": "SqrtSoftplus",
+    "softmax": "Softmax",
+}
 
 
 def _expert_activation(cfg, name: str):
@@ -84,6 +89,8 @@ def _expert_activation(cfg, name: str):
     kinds = moe_block_utils.ExpertActivationKind
     if name == "silu":
         return moe_block_utils.ExpertActivation(kind=kinds.Silu)
+    if name == "relu2_softcap":
+        return moe_block_utils.ExpertActivation(kind=kinds.Relu2Softcap, limit=cfg.ACTIVATION_TANH_CLAMP_SCALE)
     if name == "situ":
         return moe_block_utils.ExpertActivation(
             kind=kinds.Situ, beta=cfg.ACTIVATION_SITU_BETA, linear_beta=cfg.ACTIVATION_SITU_LINEAR_BETA
@@ -92,7 +99,9 @@ def _expert_activation(cfg, name: str):
         return moe_block_utils.ExpertActivation(kind=kinds.ClampedSilu, limit=cfg.SWIGLU_LIMIT)
     if name == "swigluoai":
         return moe_block_utils.ExpertActivation(kind=kinds.SwigluOai, limit=cfg.SWIGLU_LIMIT, alpha=cfg.SWIGLU_ALPHA)
-    raise AssertionError(f"MoE block: no expert activation {name!r} (silu, situ, clamped_silu, swigluoai)")
+    raise AssertionError(
+        f"MoE block: no expert activation {name!r} (silu, situ, clamped_silu, swigluoai, relu2_softcap)"
+    )
 
 
 def moe_block_dims(model):

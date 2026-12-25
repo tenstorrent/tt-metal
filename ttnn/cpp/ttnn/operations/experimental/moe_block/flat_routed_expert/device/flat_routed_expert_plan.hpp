@@ -25,9 +25,9 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
-inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
-inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kKBlk = 8;               // K tiles per gate/up weight / x block
+inline constexpr uint32_t kRmChunks = 4;           // x relay: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;            // x relay: tilized super-blocks buffered
 inline constexpr uint32_t kRelayLandingSlots = 2;  // slots in each helper's ring on a primary relay
 // the tiles' bytes in the formats the op moves (x / h / weights / y)
 inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
@@ -69,7 +69,8 @@ struct FlatRoutedExpertPlan {
     // slot reading its region
     uint32_t gate_up_weight_slots = 8;
     // whole gate / up tile pairs a gate/up core (0 with 16-column units: units_per_core)
-    uint32_t gate_up_pairs_per_core = 1;
+    bool nongated = false;
+    uint32_t gate_up_pairs_per_core = 1;   // output tiles per core for a nongated plan
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
     uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles
     uint32_t gate_up_dst_tiles = 8;        // DST tiles a gate/up sub-block may use
@@ -85,6 +86,10 @@ struct FlatRoutedExpertPlan {
     // the pin chunk (the op's `pin`) where the gate/up ring holds two whole experts - the pinned schedule's regions -
     // else 0: a smaller ring has no region for a cycling expert, so the schedule stays in plain order
     uint32_t pin = 0;
+    bool pin_two_experts = false;
+    uint32_t up_residual_experts = 0;
+    uint32_t up_residual_k_blocks = 0;  // effective blocks per correction, zero if there are none
+    uint32_t gate_up_slot_tiles() const { return weight_block_tiles * (up_residual_experts ? 2 : 1); }
     // 16-column units in a full-sync DST: the gate/up compute runs one row tile in column passes of this many units in
     // a half-sync DST (the matmul costs ~30% less); 0: one pass
     uint32_t gate_up_col_pass_units = 0;
@@ -126,6 +131,18 @@ struct FlatRoutedExpertPlan {
     uint32_t down_h_buffers = 3;            // h buffers a down core
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
+    // A team of eight computes eight columns. Each member multiplies one K
+    // slice and reduces one column. The first four write two columns each.
+    uint32_t down_ksplit = 1, down_k_tiles = 0;
+    uint32_t down_residual_k_blocks = 0;
+    uint32_t down_weight_blocks(uint32_t columns) const {
+        return down_k_tiles / down_k_block_tiles(columns, down_k_tiles) + down_residual_k_blocks;
+    }
+    static constexpr uint32_t down_out_columns = 2, down_owners = 4, down_rs_depth = 2;
+    bool down_is_owner(uint32_t d) const { return down_ksplit == 1 || down_member.at(d) < down_owners; }
+    std::vector<uint32_t> down_k_first, down_member, down_team, down_out_first;
+    std::vector<std::vector<uint32_t>> down_teams;
+    uint32_t down_partial_offset = 0, down_reduce_offset = 0;
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
@@ -192,6 +209,8 @@ struct FlatRoutedExpertPlan {
     uint32_t rectangle_of(const Core& c) const;
     // a down core's K-block (tiles) at its output columns
     static uint32_t down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles);
+    // Both projection rings can retain the same pinned expert across schedule entries.
+    bool down_weights_per_load() const;
 };
 
 // The expert schedule's sizes, from one place for the plan (CBs 6 / 7 in its arena) and the program factory (the

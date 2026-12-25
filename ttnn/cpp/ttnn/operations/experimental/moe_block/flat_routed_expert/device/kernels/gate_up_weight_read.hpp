@@ -66,9 +66,23 @@ struct GateUpWeightReads {
             constexpr uint32_t ring_blocks = flat_options::gate_up_weight_ring_blocks;
             constexpr bool stream_ring = ring_blocks % flat_options::gate_up_blocks_per_expert != 0;
             const uint32_t slot = stream_ring ? (l * per_e + ce) % ring_blocks : ((v >> 8) & 0xFF) * per_e + ce;
-            const uint32_t dst = land + slot * blk + pc * pbytes;
+            constexpr uint32_t planes = flat_options::up_residual_experts == 0 ? 1 : 2;
+            const uint32_t dst = land + slot * blk * planes + pc * pbytes;
             noc_async_read_set_trid(kGateUpReadFirstTrid + ri);
             noc_async_read(get_noc_addr_from_bank_id<true>(bank, src), dst, pbytes);
+            if constexpr (flat_options::up_residual_experts != 0) {
+                // Residuals follow the primary matrices in this bank. Publish one slot
+                // only after both reads with the same transaction ID have landed.
+                constexpr uint32_t blocks = flat_options::up_residual_k_blocks;
+                static_assert(blocks <= flat_options::gate_up_blocks_per_expert);
+                const uint32_t expert = v & 0xFF;
+                if (ce < blocks && expert < flat_options::up_residual_experts) {
+                    const uint32_t offset = flat_options::local_experts * per_e + expert * blocks + ce;
+                    const uint32_t second = base + offset * chunk + pc * pbytes;
+                    noc_async_read_set_trid(kGateUpReadFirstTrid + ri);
+                    noc_async_read(get_noc_addr_from_bank_id<true>(bank, second), dst + blk, pbytes);
+                }
+            }
             ++iss;
             ri = ri + 1 == depth ? 0 : ri + 1;
             if (++pc == pieces) {

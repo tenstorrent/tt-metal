@@ -28,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.stage_targets import FFN_RING_RING_4X4_CEILING_US
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
@@ -396,7 +397,6 @@ def test_ffn_fused_rows_position_invariant(mesh_device, device_params, num_links
 # program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
 # Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
 FFN_PERF_SAMPLES = 7
-FFN_RING_RING_4X4_CEILING_US = 485
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")

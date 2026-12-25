@@ -304,8 +304,15 @@ FORCE_INLINE auto read_planner_args(
 // NCRISC (idle by then). L1 work only - the instance's BRISC did every NoC read (headers, entries, runs are in L1),
 // so the NCRISC reads no fabric-written DRAM. The rows are relative to the instance's first row; each range writes
 // its experts' rows only.
+// Flash F1 has up to 2,560 rows for a single expert. The ordinary split between
+// experts then leaves one planner RISC idle. Split that range by source instead.
+// Keep the ordinary path on multi-block and non-Flash plans.
+constexpr bool split_hot =
+    num_chips == 16 && top_k == 10 && experts_per_chip == 32 && planner_tokens == 160 && !per_block;
 struct Step6Block {  // (the BRISC -> NCRISC hand-off, in the instance's staging area: free once every packet is in)
-    uint32_t done;   // NCRISC -> BRISC: its range placed, its n_inj below
+    enum Phase : uint32_t { placing, placed, counts_ready, offsets_ready };
+    uint32_t done;  // helper status, including the prefix rendezvous for split sources
+    uint32_t split_sources;
     uint32_t region_base, first_expert, first_row, range_first, range_end;
     uint32_t injections[8];
     uint32_t expert_regions[experts_per_chip];
@@ -317,7 +324,8 @@ static_assert(
 // the experts [range_first, range_end) of the instance's [first_expert, ..): counts per (expert, token), the prefix
 // into row cursors, then every entry its row; n_inj into injections_by_port. local_counters: local_counter_words
 // uint16 of the calling RISC's local memory
-inline void step6_range(
+template <bool paired>
+inline void place_range(
     const InstanceArgs& args,
     uint32_t region_base,
     const PlannerLayout& layout,
@@ -327,14 +335,16 @@ inline void step6_range(
     uint32_t range_first,
     uint32_t range_end,
     uint32_t* injections_by_port,
-    uint16_t* local_counters) {
+    uint16_t* local_counters,
+    Step6Block* shared,
+    bool helper) {
     if (range_first >= range_end) {
         return;
     }
     const uint32_t range_experts = range_end - range_first, cells = range_experts * layout.tokens;
     // (the counters, a RISC's L1 loads being slow: local uint16 counts then cursors if they fit; else local byte
     // counts and L1 cursors; else both L1)
-    const bool local_rows = cells <= local_counter_words;
+    const bool local_rows = paired || cells <= local_counter_words;
     uint16_t* rows_cursor = local_rows ? local_counters
                                        : reinterpret_cast<uint16_t*>(region_base + layout.expert_token_offset) +
                                              (range_first - first_expert) * layout.tokens;
@@ -348,72 +358,196 @@ inline void step6_range(
         }
     }
     const uint32_t* runs = reinterpret_cast<const uint32_t*>(region_base + layout.runs_offset);
+
+    const uint32_t source_start = paired && helper ? num_chips / 2 : 0;
+    const uint32_t source_end = paired && !helper ? num_chips / 2 : num_chips;
     // my range's entries: sources in order, each source's slices in order, each slice's run of my experts (one
     // contiguous range: a slice is sorted by expert) cut to my range; an entry carries its token and expert
-    auto for_each_entry = [&](auto&& visit) __attribute__((always_inline)) {
-        for (uint32_t source = 0; source < num_chips; ++source) {
-            const uint32_t header = region_base + layout.headers_offset + source * header_bytes;
-            const uint32_t* slice_totals = reinterpret_cast<const uint32_t*>(header);
-            for (uint32_t slice = 0, slice_first = 0; slice < instances; slice_first += slice_totals[slice], ++slice) {
-                if (!runs[source * instances + slice]) {
-                    continue;
-                }
-                const uint32_t* run_entries = reinterpret_cast<const uint32_t*>(runs[source * instances + slice]);
-                const uint16_t* prefix = reinterpret_cast<const uint16_t*>(
-                    header + 64 + expert_count_block_bytes + slice * instance_block_bytes);
-                const uint32_t end_entry = slice_first + prefix[range_end];
-                for (uint32_t entry = slice_first + prefix[range_first]; entry < end_entry; ++entry) {
-                    visit(source, run_entries[entry]);
-                }
+    auto visit_source = [&](uint32_t source, auto&& visit) __attribute__((always_inline)) {
+        const uint32_t header = region_base + layout.headers_offset + source * header_bytes;
+        const uint32_t* slice_totals = reinterpret_cast<const uint32_t*>(header);
+        for (uint32_t slice = 0, slice_first = 0; slice < instances; slice_first += slice_totals[slice], ++slice) {
+            if (!runs[source * instances + slice]) {
+                continue;
+            }
+            const uint32_t* run_entries = reinterpret_cast<const uint32_t*>(runs[source * instances + slice]);
+            const uint16_t* prefix = reinterpret_cast<const uint16_t*>(
+                header + 64 + expert_count_block_bytes + slice * instance_block_bytes);
+            const uint32_t end_entry = slice_first + prefix[range_end];
+            for (uint32_t entry = slice_first + prefix[range_first]; entry < end_entry; ++entry) {
+                visit(source, run_entries[entry]);
             }
         }
     };
+    auto for_each_entry = [&](auto&& visit) __attribute__((always_inline)) {
+        for (uint32_t source = source_start; source < source_end; ++source) {
+            visit_source(source, visit);
+        }
+    };
     // rows: per expert, ordered by (token, home, k): count per (expert, token), prefix, then each entry its row
-    for_each_entry([&](uint32_t, uint32_t packed) __attribute__((always_inline)) {
-        const uint32_t expert = moe_head_routing_words::kEntryExpert.get(packed) - range_first,
-                       token = moe_head_routing_words::kEntryToken.get(packed);
-        if (expert >= range_experts || token >= layout.tokens) {
-            return;  // (a slice's run holds my experts' entries only: never - bounds the counts on bad data)
-        }
-        if (byte_counts) {
-            ++byte_counters[expert * layout.tokens + token];
-        } else {
-            ++rows_cursor[expert * layout.tokens + token];
-        }
-    });
-    for (uint32_t expert = range_first; expert < range_end; ++expert) {
-        uint16_t* token_rows = rows_cursor + (expert - range_first) * layout.tokens;
-        uint32_t next_row = expert_regions[expert] - first_row;
-        if (byte_counts) {
-            const uint8_t* token_counts = byte_counters + (expert - range_first) * layout.tokens;
-            for (uint32_t token = 0; token < layout.tokens; ++token) {
-                token_rows[token] = static_cast<uint16_t>(next_row);
-                next_row += token_counts[token];
+    namespace words = moe_head_routing_words;
+    // A single hot expert has no expert stride. Its packed expert and token
+    // form one contiguous index below the weight. Subtract the expert base:
+    // the unsigned range check rejects both other experts and excess tokens.
+    constexpr bool rotate_links = split_hot && accumulators % links == 0;
+    const bool single = paired && rotate_links && links == 2 && range_experts == 1;
+    const auto single_token = [&](uint32_t packed) __attribute__((always_inline)) {
+        constexpr uint32_t index_mask = (1u << words::kEntryWeight.shift) - 1;
+        return (packed & index_mask) - words::kEntryExpert.pack(range_first);
+    };
+    if (single) {
+        for_each_entry([&](uint32_t, uint32_t packed) __attribute__((always_inline)) {
+            const uint32_t token = single_token(packed);
+            if (token < planner_tokens) {
+                ++rows_cursor[token];
+            }
+        });
+    } else {
+        for_each_entry([&](uint32_t, uint32_t packed) __attribute__((always_inline)) {
+            const uint32_t expert = moe_head_routing_words::kEntryExpert.get(packed) - range_first,
+                           token = moe_head_routing_words::kEntryToken.get(packed);
+            if (expert >= range_experts || token >= layout.tokens) {
+                return;  // (a slice's run holds my experts' entries only: never - bounds the counts on bad data)
+            }
+            if (byte_counts) {
+                ++byte_counters[expert * layout.tokens + token];
+            } else {
+                ++rows_cursor[expert * layout.tokens + token];
+            }
+        });
+    }
+    if constexpr (paired) {
+        auto* phase = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&shared->done);
+        // The usual token cursors are in local memory. Exchange the helper's
+        // counts for the row offsets of the upper half of the sources in L1.
+        // Count pairs and row cursors fit in independent half words. Every
+        // Flash chip can hold at most 25,600 routed entries + 32 * 31 pad rows.
+        // The lower half of sources goes first for each token, so its count
+        // advances that token's cursor to the first row owned by the helper.
+        auto* upper = reinterpret_cast<uint32_t*>(region_base + layout.expert_token_offset);
+        auto* lower = reinterpret_cast<uint32_t*>(local_counters);
+        if (helper) {
+            for (uint32_t i = 0; i < cells / 2; ++i) {
+                upper[i] = lower[i];
+            }
+            asm volatile("fence" ::: "memory");
+            *phase = Step6Block::counts_ready;
+            while (*phase != Step6Block::offsets_ready) {
+                invalidate_l1_cache();
+            }
+            invalidate_l1_cache();
+            for (uint32_t i = 0; i < cells / 2; ++i) {
+                lower[i] = upper[i];
             }
         } else {
-            for (uint32_t token = 0; token < layout.tokens; ++token) {
-                const uint32_t count = token_rows[token];
-                token_rows[token] = static_cast<uint16_t>(next_row);
-                next_row += count;
+            while (*phase != Step6Block::counts_ready) {
+                invalidate_l1_cache();
+            }
+            invalidate_l1_cache();
+            for (uint32_t expert = range_first; expert < range_end; ++expert) {
+                uint32_t row = expert_regions[expert] - first_row;
+                for (uint32_t token = 0; token < layout.tokens; token += 2) {
+                    const uint32_t i = ((expert - range_first) * layout.tokens + token) / 2;
+                    const uint32_t lo = lower[i], counts = lo + upper[i];
+                    const uint32_t cursors = row | ((row + counts) << 16);
+                    lower[i] = cursors;
+                    upper[i] = cursors + lo;
+                    row += (counts & 65535) + (counts >> 16);
+                }
+            }
+            asm volatile("fence" ::: "memory");
+            *phase = Step6Block::offsets_ready;
+        }
+    } else {
+        for (uint32_t expert = range_first; expert < range_end; ++expert) {
+            uint16_t* token_rows = rows_cursor + (expert - range_first) * layout.tokens;
+            uint32_t next_row = expert_regions[expert] - first_row;
+            if (byte_counts) {
+                const uint8_t* token_counts = byte_counters + (expert - range_first) * layout.tokens;
+                for (uint32_t token = 0; token < layout.tokens; ++token) {
+                    token_rows[token] = static_cast<uint16_t>(next_row);
+                    next_row += token_counts[token];
+                }
+            } else {
+                for (uint32_t token = 0; token < layout.tokens; ++token) {
+                    const uint32_t count = token_rows[token];
+                    token_rows[token] = static_cast<uint16_t>(next_row);
+                    next_row += count;
+                }
             }
         }
     }
     uint32_t* token_index = reinterpret_cast<uint32_t*>(region_base + layout.token_index_offset);
     uint32_t* table_rows = reinterpret_cast<uint32_t*>(region_base + layout.table_offset);
+    const uint32_t available = first_row < layout.rows_capacity ? layout.rows_capacity - first_row : 0;
+    const uint32_t row_limit = layout.instance_rows < available ? layout.instance_rows : available;
+    // For an integral number of link groups, token % links is accumulator % links.
+    // Hoist the two chip offsets out of the loop that places each row.
     uint32_t home_port[num_chips][links];  // (the port toward home `source`, per link)
     for (uint32_t source = 0; source < num_chips; ++source) {
         for (uint32_t link = 0; link < links; ++link) {
-            home_port[source][link] = source == args.my_chip ? 0 : args.link_port(args.first_hop(source) * 2 + link);
+            const uint32_t port_link = rotate_links ? (link + source + args.my_chip) % links : link;
+            home_port[source][link] =
+                source == args.my_chip ? 0 : args.link_port(args.first_hop(source) * 2 + port_link);
         }
     }
+    auto write_row = [&](uint32_t row, uint32_t index, uint32_t header, uint32_t destination, uint32_t packed)
+                         __attribute__((always_inline)) {
+                             token_index[row] = index;
+                             table_rows[2 * row] = words::kRowDestination.pack(destination) |
+                                                   words::kRowWeight.pack(words::kEntryWeight.get(packed));
+                             table_rows[2 * row + 1] = header;
+                         };
+    if (single) {
+        // Each source is either local or remote for the whole run. On a
+        // remote run, accumulate the two link counts in separate half words.
+        // At most planner_tokens * top_k entries can originate on one chip.
+        static_assert(!split_hot || planner_tokens * top_k < (1u << 16));
+        const uint32_t header = words::kRowExpert.pack(range_first);
+        for (uint32_t source = source_start; source < source_end; ++source) {
+            const uint32_t tag = header | words::kRowSource.pack(source);
+            const uint32_t offset = source * planner_tokens;
+            auto place = [&](auto is_local) __attribute__((always_inline)) {
+                constexpr bool local = decltype(is_local)::value;
+                uint32_t injections = 0;
+                visit_source(source, [&](uint32_t, uint32_t packed) __attribute__((always_inline)) {
+                    const uint32_t token = single_token(packed);
+                    if (token >= planner_tokens) {
+                        return;
+                    }
+                    const uint32_t row = rows_cursor[token]++;
+                    if (row >= row_limit) {
+                        return;
+                    }
+                    uint32_t destination;
+                    if constexpr (local) {
+                        destination = args.chip_ports + token % accumulators;
+                    } else {
+                        destination = home_port[source][token & 1];
+                        injections += 1u << (16 * (token & 1));
+                    }
+                    write_row(row, offset + token, tag | words::kRowToken.pack(token), destination, packed);
+                });
+                if constexpr (!local && links == 2) {
+                    injections_by_port[home_port[source][0]] += injections & 0xffff;
+                    injections_by_port[home_port[source][1]] += injections >> 16;
+                }
+            };
+            if (source == args.my_chip) {
+                place(std::true_type{});
+            } else {
+                place(std::false_type{});
+            }
+        }
+        return;
+    }
     for_each_entry([&](uint32_t source, uint32_t packed) __attribute__((always_inline)) {
-        namespace words = moe_head_routing_words;
         const uint32_t token = words::kEntryToken.get(packed), expert = words::kEntryExpert.get(packed);
         if (expert - range_first >= range_experts || token >= layout.tokens) {
             return;  // (as the count above)
         }
         const uint32_t row = rows_cursor[(expert - range_first) * layout.tokens + token]++;
-        if (row >= layout.instance_rows || first_row + row >= layout.rows_capacity) {
+        if (row >= row_limit) {
             return;  // (past the worst case only: never)
         }
         const uint32_t accumulator = token % accumulators;
@@ -421,15 +555,24 @@ inline void step6_range(
         if (source == args.my_chip) {
             destination = args.chip_ports + accumulator;
         } else {
-            destination = home_port[source][(accumulator + args.my_chip + source) % links];
+            destination =
+                home_port[source][rotate_links ? token % links : (accumulator + args.my_chip + source) % links];
             ++injections_by_port[destination];
         }
-        token_index[row] = source * layout.tokens + token;
-        table_rows[2 * row] =
-            words::kRowDestination.pack(destination) | words::kRowWeight.pack(words::kEntryWeight.get(packed));
-        table_rows[2 * row + 1] =
+        const uint32_t tag =
             words::kRowSource.pack(source) | words::kRowToken.pack(token) | words::kRowExpert.pack(expert);
+        write_row(row, source * layout.tokens + token, tag, destination, packed);
     });
+}
+
+// Keep the local-counter path specialized while compiling the original expert split for all models.
+template <typename... Args>
+inline void step6_range(Step6Block* shared, bool helper, Args&&... args) {
+    if (split_hot && shared != nullptr) {
+        place_range<true>(args..., shared, helper);
+    } else {
+        place_range<false>(args..., nullptr, helper);
+    }
 }
 
 // (the router output writer: my NCRISC's polled word, if the host made it my step 6 helper - a template: with
@@ -463,6 +606,8 @@ inline void step6_helper(uint32_t word_address) {
             expert_regions[expert] = block->expert_regions[expert];
         }
         step6_range(
+            block->split_sources ? block : nullptr,
+            true,
             args,
             block->region_base,
             layout,
@@ -477,7 +622,7 @@ inline void step6_helper(uint32_t word_address) {
             block->injections[i] = injections[i];
         }
         asm volatile("fence" ::: "memory");
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&block->done) = 1;
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&block->done) = Step6Block::placed;
     }
 }
 
@@ -583,12 +728,29 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     }
     // (2) my per-destination totals to every planner core
     uint32_t* my_totals = reinterpret_cast<uint32_t*>(region_base + layout.my_totals_offset);
-    for (uint32_t destination = 0; destination < num_chips; ++destination) {
-        uint32_t sum = 0;
-        for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
-            sum += local_counters[destination * experts_per_chip + expert];
+    // Each packed word holds counts for two experts. The chip's 1,600 assignments
+    // fit in one half even if every assignment goes to the same destination.
+    constexpr bool pair_totals = split_hot && expert_count_block_bytes == 2 * experts_per_chip;
+    if constexpr (pair_totals) {
+        auto* counts = reinterpret_cast<uint32_t*>(region_base + layout.expert_counts_offset);
+        auto* pairs = reinterpret_cast<const uint32_t*>(local_counters);
+        for (uint32_t d = 0; d < num_chips; ++d) {
+            uint32_t sum = 0;
+            for (uint32_t i = d * (experts_per_chip / 2); i < (d + 1) * (experts_per_chip / 2); ++i) {
+                uint32_t v = pairs[i];
+                counts[i] = v;
+                sum += v;
+            }
+            my_totals[d] = (sum & 65535) + (sum >> 16);
         }
-        my_totals[destination] = sum;
+    } else {
+        for (uint32_t destination = 0; destination < num_chips; ++destination) {
+            uint32_t sum = 0;
+            for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
+                sum += local_counters[destination * experts_per_chip + expert];
+            }
+            my_totals[destination] = sum;
+        }
     }
     for (uint32_t other = 0; other < instances; ++other) {
         noc_async_write(
@@ -601,11 +763,13 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     }
     {  // my per-expert counts of destination d to its owner instance d % instances (slot `instance`): the owner sums
        // the instances' slices into the packet header's totals - the sender then only sends
-        uint16_t* expert_counts = reinterpret_cast<uint16_t*>(region_base + layout.expert_counts_offset);
-        for (uint32_t destination = 0; destination < num_chips; ++destination) {
-            for (uint32_t expert = 0; expert < expert_count_block_bytes / 2; ++expert) {
-                expert_counts[destination * (expert_count_block_bytes / 2) + expert] =
-                    expert < experts_per_chip ? local_counters[destination * experts_per_chip + expert] : 0;
+        if constexpr (!pair_totals) {
+            uint16_t* expert_counts = reinterpret_cast<uint16_t*>(region_base + layout.expert_counts_offset);
+            for (uint32_t destination = 0; destination < num_chips; ++destination) {
+                for (uint32_t expert = 0; expert < expert_count_block_bytes / 2; ++expert) {
+                    expert_counts[destination * (expert_count_block_bytes / 2) + expert] =
+                        expert < experts_per_chip ? local_counters[destination * experts_per_chip + expert] : 0;
+                }
             }
         }
         for (uint32_t destination = 0, owner = 0; destination < num_chips;
@@ -648,13 +812,25 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
             uint16_t* prefix =
                 reinterpret_cast<uint16_t*>(region_base + layout.prefix_offset + destination * instance_block_bytes);
             uint32_t count = 0, staging_word = (staging_pointer - (region_base + layout.staging_offset)) / 4;
-            for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
-                prefix[expert] = static_cast<uint16_t>(count);
-                const uint32_t entries = local_counters[destination * experts_per_chip + expert];
-                local_counters[destination * experts_per_chip + expert] =
-                    static_cast<uint16_t>(staging_word);  // (cursor: word index in the staging)
-                staging_word += entries;
-                count += entries;
+            if constexpr (pair_totals) {
+                uint32_t* local_pair = reinterpret_cast<uint32_t*>(local_counters + destination * experts_per_chip);
+                const uint32_t staged_pair = staging_word | (staging_word << 16);
+                for (uint32_t i = 0; i < experts_per_chip / 2; ++i) {
+                    uint32_t entries = local_pair[i];
+                    uint32_t p = count | ((count + entries) << 16);
+                    reinterpret_cast<uint32_t*>(prefix)[i] = p;
+                    local_pair[i] = staged_pair + p;
+                    count += (entries & 65535) + (entries >> 16);
+                }
+            } else {
+                for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
+                    prefix[expert] = static_cast<uint16_t>(count);
+                    const uint32_t entries = local_counters[destination * experts_per_chip + expert];
+                    local_counters[destination * experts_per_chip + expert] =
+                        static_cast<uint16_t>(staging_word);  // (cursor: word index in the staging)
+                    staging_word += entries;
+                    count += entries;
+                }
             }
             prefix[experts_per_chip] = static_cast<uint16_t>(count);
             staging_pointer += 4 * count;
@@ -935,6 +1111,8 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     // my experts: [first_expert, split_expert) here, the rest on the NCRISC (half my entries each) if it helps
     uint32_t injections_by_port[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // (n_inj)
     uint32_t split_expert = end_expert;
+    bool share_sources = false;
+    uint32_t start_active = first_expert, end_active = end_expert;
     Step6Block* block = nullptr;
     if (args.step6_helper_word) {
         block = reinterpret_cast<Step6Block*>(region_base + layout.staging_offset);
@@ -952,12 +1130,31 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
                 }
             }
         }
-        block->done = 0;
+        if constexpr (split_hot) {
+            // Trim the empty experts at the ends. Both RISC-local count arrays
+            // must fit. The L1 cursor buffer can then hold the exchanged prefix.
+            while (start_active < end_active && !expert_totals[start_active]) {
+                ++start_active;
+            }
+            while (end_active > start_active && !expert_totals[end_active - 1]) {
+                --end_active;
+            }
+            if ((end_active - start_active) * layout.tokens <= local_counter_words) {
+                // For smaller workloads the extra prefix handoff costs more than it saves.
+                constexpr uint32_t min_split_rows = 1024;
+                for (uint32_t e = start_active; e < end_active; ++e) {
+                    share_sources |= expert_totals[e] >= min_split_rows;
+                }
+            }
+        }
+        block->done = Step6Block::placing;
+        block->split_sources = share_sources;
         block->region_base = region_base;
         block->first_expert = first_expert;
         block->first_row = first_row;
-        block->range_first = split_expert;
-        block->range_end = end_expert;  // (empty past one expert: the NCRISC still answers)
+        block->range_first = share_sources ? start_active : split_expert;
+        block->range_end =
+            share_sources ? end_active : end_expert;  // (empty past one expert: the NCRISC still answers)
         for (uint32_t expert = 0; expert < experts_per_chip; ++expert) {
             block->expert_regions[expert] = expert_regions[expert];
         }
@@ -967,19 +1164,21 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.step6_helper_word) = reinterpret_cast<uint32_t>(block);
     }
     step6_range(
+        share_sources ? block : nullptr,
+        false,
         args,
         region_base,
         layout,
         first_expert,
         first_row,
         expert_regions,
-        first_expert,
-        split_expert,
+        share_sources ? start_active : first_expert,
+        share_sources ? end_active : split_expert,
         injections_by_port,
         local_counters);
     if (block) {
         volatile tt_l1_ptr uint32_t* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&block->done);
-        while (*done == 0) {
+        while (*done != Step6Block::placed) {
             invalidate_l1_cache();
         }
         invalidate_l1_cache();

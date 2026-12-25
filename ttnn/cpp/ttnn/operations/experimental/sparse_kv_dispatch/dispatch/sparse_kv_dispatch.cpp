@@ -34,7 +34,8 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program) {
+    bool single_program,
+    bool scaled_fp8_vk) {
     return ttnn::prim::sparse_kv_dispatch(
         input_tensor,
         output_tensor,
@@ -59,7 +60,8 @@ Tensor sparse_kv_dispatch(
         replay,
         replay_buffer,
         replay_generation,
-        single_program);
+        single_program,
+        scaled_fp8_vk);
 }
 
 bool is_sparse_kv_dispatch_supported(

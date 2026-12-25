@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The experts' GLU activation act(gate, up), shared by the shared expert (moe_head shared_expert_compute.cpp) and the
+// The experts' activation, shared by the shared expert (moe_head shared_expert_compute.cpp) and the
 // routed experts (flat_routed_expert gate_up_compute.cpp). It runs on the PACK thread's SFPU, between the matmul and
 // the pack, over a (gate, up) pair of DEST tiles: DEST gate_tile <- act(gate, up), up at gate_tile + 1.
 //
@@ -20,7 +20,9 @@
 //
 //     e.g. alpha 1.702: expert_activation_alpha_bits 0x3FD9DB23.
 //
+// Ungated experts use one DEST tile per output. The gate_tile argument addresses that tile.
 // The activations:
+//   Relu2Softcap relu(16 tanh(up / 16)) squared
 //   Silu         silu(gate) x up
 //   SwigluOai    (clamp(up, +-limit) + 1) x g sigmoid(alpha g), g = min(gate, limit) (GPT-OSS, MiniMax M3)
 //   Situ         beta tanh(gate / beta) sigmoid(gate) x linear_beta tanh(up / linear_beta) (Kimi K3)
@@ -59,6 +61,25 @@ struct ExpertActivationConstants {
     static constexpr float alpha =
         __builtin_bit_cast(float, get_named_compile_time_arg_val(moe_block_expert_activation_names::kAlphaBits));
 };
+#ifdef ARCH_BLACKHOLE
+// A whole up tile is independent of the adjacent tile. Preserve the same
+// FP32 softcap arithmetic and final DEST rounding as the SiTU path above.
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_relu2_softcap(const uint src_tile, const uint /*unused*/, const uint out_tile) {
+    constexpr uint tile_rows = 32;
+    for (int row = 0; row < ITERATIONS; ++row) {
+        const sfpi::vFloat up = sfpi::dst_reg[src_tile * tile_rows];
+        const sfpi::vFloat capped = _sfpu_softcap_(sfpi::max(up, 0.0f), 16.0f, 1.0f / 16.0f);
+        sfpi::vFloat result = capped * capped;
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[out_tile * tile_rows] = result;
+        sfpi::dst_reg++;
+    }
+}
+
+#endif
 }  // namespace ckernel::sfpu
 #endif
 
@@ -70,6 +91,7 @@ enum class Kind : uint32_t {
     SwigluOai = 1,
     Situ = 2,
     ClampedSilu = 3,
+    Relu2Softcap = 4,
 };
 
 // SiTU-GLU and the clamped SiLU-GLU build on softcap, whose SFPU functions exist on Blackhole only; SiLU and SwiGLU-OAI
@@ -79,7 +101,7 @@ constexpr bool supported() {
 #ifdef ARCH_BLACKHOLE
     return true;
 #else
-    return kind != Kind::Situ && kind != Kind::ClampedSilu;
+    return kind != Kind::Relu2Softcap && kind != Kind::Situ && kind != Kind::ClampedSilu;
 #endif
 }
 
@@ -88,7 +110,7 @@ template <Kind kind>
 ALWI void init() {
     static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
 #ifdef ARCH_BLACKHOLE
-    if constexpr (kind == Kind::Situ) {
+    if constexpr (kind == Kind::Situ || kind == Kind::Relu2Softcap) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
         return;
     }
@@ -108,6 +130,20 @@ ALWI void init() {
 // The activation of one (gate, up) DEST tile pair, in place: DEST gate_tile <- act(gate, up), up at gate_tile + 1
 template <Kind kind>
 ALWI void tile_pair(uint32_t gate_tile) {
+#ifdef ARCH_BLACKHOLE
+    if constexpr (kind == Kind::Relu2Softcap) {
+        PACK((SFPU_BINARY_CALL(
+            DST_SYNC_MODE,
+            DST_ACCUM_MODE,
+            calculate_relu2_softcap,
+            (DST_ACCUM_MODE, 8),
+            gate_tile,
+            gate_tile,
+            gate_tile,
+            VectorMode::RC)));
+        return;
+    }
+#endif
     static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
 #ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ) {
@@ -165,7 +201,7 @@ template <Kind kind>
 ALWI void tile_pairs_in_packer_half(uint32_t rows, uint32_t row_tiles, uint32_t pair_columns) {
     PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
     for (uint32_t row = 0; row < rows; ++row) {
-        for (uint32_t column = 0; column < pair_columns; column += 2) {
+        for (uint32_t column = 0; column < pair_columns; column += (kind == Kind::Relu2Softcap ? 1 : 2)) {
             tile_pair<kind>(row * row_tiles + column);
         }
     }

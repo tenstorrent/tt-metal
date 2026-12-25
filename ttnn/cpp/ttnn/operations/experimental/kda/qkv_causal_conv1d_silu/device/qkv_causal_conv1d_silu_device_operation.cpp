@@ -138,11 +138,21 @@ void QkvCausalConv1dSiluOperation::validate_on_program_cache_miss(
     const auto& history_shape = in.history.logical_shape();
     TT_FATAL(
         input_shape.rank() == 3 && input_shape[0] == 1 && input_shape[1] == attrs.sequence &&
-            input_shape[2] >= attrs.input_column_offset + channels,
+            input_shape[2] >= attrs.input_column_offset &&
+            (!attrs.input_tile_indices.empty() || input_shape[2] - attrs.input_column_offset >= channels),
         "qkv_causal_conv1d_silu: input must be [1,T,W] holding the convolution channels from input_column_offset");
     TT_FATAL(
         attrs.input_column_offset % tt::constants::TILE_WIDTH == 0,
         "qkv_causal_conv1d_silu: input_column_offset must be tile aligned");
+    if (!attrs.input_tile_indices.empty()) {
+        TT_FATAL(
+            attrs.input_tile_indices.size() == channels / tt::constants::TILE_WIDTH,
+            "qkv_causal_conv1d_silu: expected one input tile index per Q/K/V tile column");
+        const auto available = (input_shape[2] - attrs.input_column_offset) / tt::constants::TILE_WIDTH;
+        for (uint32_t index : attrs.input_tile_indices) {
+            TT_FATAL(index < available, "qkv_causal_conv1d_silu: input tile index out of range");
+        }
+    }
     if (in.exchange_buffer.has_value()) {
         const auto& buffer = *in.exchange_buffer;
         check_allocated_device_tensor(buffer, operation_name, "exchange_buffer");

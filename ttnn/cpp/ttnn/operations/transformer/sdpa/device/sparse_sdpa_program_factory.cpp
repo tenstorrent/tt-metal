@@ -82,7 +82,7 @@ struct OpDims {
     uint32_t S;      // query rows
     uint32_t topk;   // indices per query row
     uint32_t k_dim;  // head dim, from the tensor (e.g. 576)
-    uint32_t v_dim;  // V width (op arg; e.g. 512)
+    uint32_t latent_width;  // FP8 columns per scaled row, including any separate keys
     uint32_t k_chunk;
     uint32_t DHt;
     uint32_t vDHt;
@@ -108,7 +108,7 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .S = t.q.logical_shape()[2],
         .topk = t.indices.logical_shape()[3],
         .k_dim = k_dim,
-        .v_dim = attrs.v_dim,
+        .latent_width = attrs.latent_width(),
         .k_chunk = attrs.k_chunk_size,
         .DHt = k_dim / TILE_WIDTH,
         .vDHt = attrs.v_dim / TILE_WIDTH,
@@ -135,14 +135,14 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     constexpr tt::DataFormat bf = tt::DataFormat::Float16_b;
     constexpr tt::DataFormat fp32 = tt::DataFormat::Float32;
     constexpr uint32_t tile_bytes = tt::tile_size(bf);  // 2048
-    const uint32_t scale_blocks = ::sparse_sdpa::scale_block_count(d.v_dim);
+    const uint32_t scale_blocks = ::sparse_sdpa::scale_block_count(d.latent_width);
     // K and Q are read row-major in their native dtype (cb_k_rm / cb_q_rm) and tilized by compute. FP8 (and the
     // scaled cache's FP8 latent) tilizes into BFP8 (near-lossless, PCC 0.99998): it halves cb_k_in / cb_q_in L1 and
     // cheapens both matmuls (the HW within-face transpose works on block-float). BF16 stays BF16.
     const bool kv_is_fp8 = d.kv_df == tt::DataFormat::Fp8_e4m3;
     const tt::DataFormat k_in_df = (d.scaled_kv || kv_is_fp8) ? tt::DataFormat::Bfp8_b : bf;
     const uint32_t k_in_tile_bytes = tt::tile_size(k_in_df);
-    const uint32_t k_in_width_tiles = d.scaled_kv ? vDHt : DHt;
+    const uint32_t k_in_width_tiles = d.scaled_kv ? d.latent_width / tt::constants::TILE_WIDTH : DHt;
     const tt::DataFormat q_in_df = d.q_df == tt::DataFormat::Fp8_e4m3 ? tt::DataFormat::Bfp8_b : bf;
     const auto& core_grid = attrs.worker_core_grid;
     const auto cb = [&](uint32_t id, uint32_t page_size, uint32_t num_pages, tt::DataFormat df) {
@@ -213,7 +213,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
             cb(cb_k_scale_bcast, tt::tile_size(fp32), scale_pages, fp32);
             cb(cb_k_latent_tile, k_in_tile_bytes, vDHt, tt::DataFormat::Bfp8_b);
         }
-        cb(cb_k_rope_tile, tile_bytes, Skt * (DHt - vDHt), bf);
+        if (DHt > vDHt) {
+            cb(cb_k_rope_tile, tile_bytes, Skt * (DHt - vDHt), bf);
+        }
     }
     if (d.use_attention_sink) {
         cb(cb_attention_sink, tile_bytes, Sqt, bf);
@@ -390,7 +392,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     tt::tt_metal::ProgramDescriptor desc;
 
     const OpDims d = op_dims(attrs, t);
-    const uint32_t H = d.H, S = d.S, topk = d.topk, k_dim = d.k_dim, v_dim = d.v_dim, k_chunk = d.k_chunk;
+    const uint32_t H = d.H, S = d.S, topk = d.topk, k_dim = d.k_dim, k_chunk = d.k_chunk;
     const uint32_t DHt = d.DHt, vDHt = d.vDHt, Skt = d.Skt, Sqt = d.Sqt, packed_page_bytes = d.packed_page_bytes;
     const auto use_attention_sink = static_cast<uint32_t>(d.use_attention_sink);
     const auto scaled_kv = static_cast<uint32_t>(d.scaled_kv);
@@ -466,7 +468,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
     reader_ct.insert(
         reader_ct.end(),
-        {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
+        {scaled_kv, d.latent_width, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
     reader_ct.push_back(dq_slab_group);
     TT_FATAL(
@@ -501,7 +503,8 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          cb_recv_sum,
          cb_merge_ctrl,
          fused_dequant,
-         q_elem_bytes});
+         q_elem_bytes,
+         d.latent_width});
     writer_ct.insert(writer_ct.end(), stage_ct.begin(), stage_ct.end());
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
@@ -588,6 +591,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         cb_merge_ctrl,
         fused_dequant,
         static_cast<uint32_t>(k_matmul_fidelity),
+        d.latent_width / tt::constants::TILE_WIDTH,
         dq_slab_group};
     TT_FATAL(
         compute_ct.size() == ::sparse_sdpa::compute_ct_arg::END,

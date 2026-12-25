@@ -30,6 +30,7 @@ struct OutboundSocketServiceSyncParams {
     uint32_t scratch_cb_index = 0;
     uint32_t metadata_size_bytes = 0;  // 0 disables the metadata path
     bool metadata_only = false;        // true skip tensor copy
+    std::optional<uint32_t> ack_layer;  // D2H only, carried as a writer runtime argument
     tt::tt_metal::CoreRange worker_cores{tt::tt_metal::CoreCoord{0, 0}, tt::tt_metal::CoreCoord{0, 0}};
 
     // The service's words for every mesh coordinate, row-major. The sender service core (and thus the data-ready

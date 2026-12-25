@@ -117,19 +117,17 @@ jobs:
               exit 1
             fi
           done
-          if [ -z "$TEST_TYPE" ] || \
-            echo "$TEST_TYPE" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Fxq "all"; then
-            :
-          else
-            MATRIX=$(echo "$MATRIX" | jq -c --arg sel "$TEST_TYPE" '
-              ($sel | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $tokens
-              | [ .[] | . as $e | select(
-                    ($tokens | index($e.test_type))
-                    or ($tokens | index($e.test_group))
-                    or (($e.test_tags // []) | any(. as $f | $tokens | index($f)))
-                ) ]
-            ')
-          fi
+          # An opt-in leg needs its own test_type or tag. The default, 'all' and broad
+          # group selectors must not start a bring-up with unpublished inputs.
+          MATRIX=$(echo "$MATRIX" | jq -c --arg sel "$TEST_TYPE" '
+            ($sel | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))) as $tokens
+            | (($tokens | length == 0) or ($tokens | index("all"))) as $all
+            | [ .[] | . as $e | select(
+                  ($tokens | index($e.test_type))
+                  or (($e.test_tags // []) | any(. as $f | $tokens | index($f)))
+                  or (($e.opt_in != true) and ($all or ($tokens | index($e.test_group))))
+              ) ]
+          ')
           # Group routing runs after selection, and unconditionally: a test_tag selects entries
           # across groups, so a group this invocation does not own can enter on any selection,
           # not just "all". Both inputs take a list because an invocation can disown several.
@@ -240,6 +238,8 @@ jobs:
       - name: ${{ matrix.test-group.name }}
         id: run-test
         timeout-minutes: ${{ matrix.test-group.timeout }}
+        env:
+          M5_FLASH_CI_ROOT: ${{ vars.M5_FLASH_CI_ROOT }}
         uses: ./.github/actions/run-with-log
         with:
           working-directory: /home/user/tt-metal

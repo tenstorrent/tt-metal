@@ -15,12 +15,12 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> relay_chunk_scan(
     const ttnn::Tensor& initial_state,
     const ttnn::Tensor& final_e,
     const ttnn::Tensor& final_b,
-    const ttnn::Tensor& gate_input,
-    const ttnn::Tensor& gate_weight,
-    const ttnn::Tensor& norm_weight,
+    const std::optional<ttnn::Tensor>& gate_input,
+    const std::optional<ttnn::Tensor>& gate_weight,
+    const std::optional<ttnn::Tensor>& norm_weight,
     const ttnn::Tensor& actual_start,
     const ttnn::Tensor& landing,
-    const ttnn::Tensor& gate_workspace,
+    const std::optional<ttnn::Tensor>& gate_workspace,
     const std::vector<tt::tt_metal::GlobalSemaphore>& semaphores,
     uint32_t local_rows,
     uint32_t num_links,
@@ -36,7 +36,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> relay_chunk_scan(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<ttnn::Tensor>& slab_index,
     uint32_t slab_index_scale,
-    uint32_t slab_index_offset) {
+    uint32_t slab_index_offset,
+    uint32_t raw_output_width) {
     TT_FATAL(
         packed.storage_type() == StorageType::DEVICE && packed.is_allocated(),
         "relay_chunk_scan: packed must be an allocated device tensor");
@@ -92,7 +93,8 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> relay_chunk_scan(
         cores,
         slab_index,
         slab_index_scale,
-        slab_index_offset);
+        slab_index_offset,
+        raw_output_width);
 }
 
 }  // namespace ttnn::experimental::kda

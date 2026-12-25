@@ -42,6 +42,14 @@ def test_the_descriptor_carries_the_runners_settings():
     }
 
 
+def test_dense_layer_contract_is_explicit():
+    assert "dense_layer_acks" not in model_descriptor.prefill_descriptor(**ARGS)["prefill"]
+    args = dict(ARGS, num_layers=52, num_mtp_tokens=0, dense_layer_acks=True)
+    d = model_descriptor.prefill_descriptor(**args)
+    assert d["prefill"]["dense_layer_acks"] is True
+    assert (d["kv"]["layer_begin"], d["kv"]["layer_end"]) == (0, 52)
+
+
 def test_write_replaces_the_file_in_one_rename(tmp_path):
     path = tmp_path / "model.json"
     path.write_text("{}")

@@ -35,6 +35,19 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // Two projections per expert. The up projection uses relu(16*tanh(up/16)) squared.
+    bool relu2_softcap = false;
+    // The 1,536 x 7,168 two-matrix layout can split down K across eight cores.
+    // This changes the packed weights, and requires a row-major output.
+    bool split_down_k = false;
+    // Interleave small experts with two long runs in succession. Requires both weight rings.
+    bool pin_two_experts = false;
+    // The first N local experts have a second BFP4_B up matrix, accumulated before the activation.
+    uint32_t up_residual_experts = 0;
+    // Number of leading gate/up K blocks in each extra matrix. Zero preserves full-width corrections.
+    uint32_t up_residual_k_blocks = 0;
+    // Repeat this many leading K blocks of each split-down slice with separately rounded W2 errors.
+    uint32_t down_residual_k_blocks = 0;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }

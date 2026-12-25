@@ -104,7 +104,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                 args.gather_link,
                 [&](uint32_t row_tile,
                     uint32_t k_step,
-                    uint32_t,
+                    uint32_t input_offset,
                     uint32_t step_tile,
                     uint32_t packet_tiles,
                     uint32_t packet_index) {
@@ -122,7 +122,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                         }
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {  // (padding: no read)
                             const XGatherDestination source = args.destination_tables.destination(
-                                args.x_own_address, chunk, row_tile, k_step, step_tile);
+                                args.x_own_address + input_offset, chunk, row_tile, k_step, step_tile);
                             noc_async_read(
                                 get_noc_addr(source.noc_x, source.noc_y, source.address),
                                 cb_address,
@@ -135,7 +135,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
                                 packet_index / packets_per_arrival_increment + 1);
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
                             const XGatherDestination source = args.destination_tables.destination(
-                                args.x_own_address, chunk, row_tile, k_step, step_tile);
+                                args.x_own_address + input_offset, chunk, row_tile, k_step, step_tile);
                             noc_async_read(
                                 get_noc_addr(source.noc_x, source.noc_y, source.address),
                                 cb_address,

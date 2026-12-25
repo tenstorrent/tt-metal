@@ -3,12 +3,16 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/persistent_counter.hpp"
 
 constexpr uint32_t cb_eout = get_compile_time_arg_val(0);
 constexpr uint32_t cb_chron = get_compile_time_arg_val(1);
 constexpr uint32_t kt = get_compile_time_arg_val(2);
+constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+using State = kda_relay::StateLayout<kt, vt>;
 // Per head slot, the senders' releases of the head.
 constexpr uint32_t first_ack_semaphore_id = get_compile_time_arg_val(3);
 constexpr uint32_t relay_heads = get_compile_time_arg_val(4);  // the landing buffer's slots per state
@@ -22,7 +26,7 @@ constexpr uint32_t slab_scale = get_compile_time_arg_val(slab_ct + 2);
 constexpr uint32_t slab_offset = get_compile_time_arg_val(slab_ct + 3);
 constexpr uint32_t entry_tiles = get_compile_time_arg_val(slab_ct + 4);
 constexpr uint32_t slab_index_word = get_compile_time_arg_val(slab_ct + 5);
-constexpr uint32_t state_tiles = kt * kt;
+constexpr uint32_t state_tiles = State::tiles;
 // The slab is SP-sharded: this rank's entry holds heads [sp_rank * stored_heads, +stored_heads).
 constexpr uint32_t stored_heads = entry_tiles / state_tiles;
 
@@ -35,7 +39,8 @@ void kernel_main() {
     const uint32_t heads = get_arg_val<uint32_t>(0);
     const auto head_arg = [](uint32_t s, uint32_t i) { return get_arg_val<uint32_t>(1 + 5 * s + i); };
     // The landing buffer's final slots, and the persistent count of the columns landed there.
-    const uint32_t final_landing = get_common_arg_val<uint32_t>(1) + relay_heads * state_tiles * get_tile_size(cb_eout);
+    const uint32_t final_landing =
+        get_common_arg_val<uint32_t>(1) + State::final_begin(relay_heads) * kt * get_tile_size(cb_eout);
     const uint32_t final_semaphore = get_common_arg_val<uint32_t>(2);
     const uint32_t sp_rank = get_common_arg_val<uint32_t>(3);
     // Whether this rank holds head slot s's carry, and the head's place in this rank's carry output.
@@ -59,7 +64,7 @@ void kernel_main() {
         for (uint32_t s = 0; s < heads; ++s) {
             const uint32_t senders = senders_of(s, carry);
             const uint32_t notify_semaphore = get_semaphore(head_arg(s, 1));
-            for (uint32_t j = 0; j < kt; ++j) {
+            for (uint32_t j = 0; j < vt; ++j) {
                 cb_wait_front(cb_eout, s * state_tiles + (j + 1) * kt);
                 for (uint32_t sender = 0; sender < 2; ++sender) {
                     if (senders >> sender & 1) {
@@ -92,7 +97,7 @@ void kernel_main() {
             }
             for (uint32_t i = 0; i < state_tiles; ++i) {
                 noc_async_write_page(
-                    carry_base + stored(s) * state_tiles + (i % kt) * kt + i / kt,
+                    carry_base + State::slab_tile(stored(s), i % kt, i / kt),
                     carry,
                     source + (s * state_tiles + i) * tile);
             }
@@ -118,11 +123,11 @@ void kernel_main() {
             if (!owns(s)) {
                 continue;
             }
-            for (uint32_t j = 0; j < kt; ++j) {
+            for (uint32_t j = 0; j < vt; ++j) {
                 kda_counter::wait(final_semaphore, ++landed);
                 for (uint32_t r = 0; r < kt && writes_carry; ++r) {
                     noc_async_write_page(
-                        carry_base + stored(s) * state_tiles + r * kt + j,
+                        carry_base + State::slab_tile(stored(s), r, j),
                         carry,
                         final_landing + (s * state_tiles + j * kt + r) * tile);
                 }

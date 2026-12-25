@@ -349,7 +349,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                     args.gather_link,
                     [&](uint32_t row_tile,
                         uint32_t k_step,
-                        uint32_t,
+                        uint32_t input_offset,
                         uint32_t step_tile,
                         uint32_t packet_tiles,
                         uint32_t) {
@@ -386,7 +386,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                             (++packets_sent % packets_per_arrival_increment) == 0 || packets_sent == packets_per_chunk;
                         if ((real_row_tiles >> (row_tile - chunk * chunk_row_tiles)) & 1) {
                             const XGatherDestination destination = args.destination_tables.destination(
-                                args.x_own_address, chunk, row_tile, k_step, step_tile);
+                                args.x_own_address + input_offset, chunk, row_tile, k_step, step_tile);
                             const uint64_t destination_noc_address =
                                 get_noc_addr(destination.noc_x, destination.noc_y, destination.address);
                             volatile tt_l1_ptr PACKET_HEADER_TYPE* header = packet_headers[next_header];

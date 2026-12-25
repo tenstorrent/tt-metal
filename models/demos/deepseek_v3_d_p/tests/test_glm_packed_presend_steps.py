@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
     PresendStep,
@@ -39,6 +40,45 @@ def test_plan_cache_distinguishes_scalar_and_tensor_chunk_start(monkeypatch):
     assert planner.plan(indices, chunk_start=4096, **geometry) is scalar_plan
     assert planner.plan(indices, chunk_start_tensor=start_tensor, **geometry) is tensor_plan
     assert build.call_count == 2
+
+
+def test_dispatch_records_routes_only_for_a_reusable_plan(monkeypatch):
+    mesh = Mock()
+    mesh.get_num_devices.return_value = 16
+    planner = SparseKvDispatchPlanner(mesh, links=2)
+    indices = Mock()
+    indices.buffer_address.return_value = 8192
+    geometry = dict(stripe_chunk=160, max_rows=1064960)
+    record = Mock()
+    send = Mock()
+    monkeypatch.setattr(planner, "_replay_buffer", record)
+    monkeypatch.setattr(planner, "grids", Mock(return_value=(Mock(), Mock())))
+    monkeypatch.setattr(planner, "dispatch_semaphores", Mock(return_value=[Mock() for _ in range(4)]))
+    monkeypatch.setattr(ttnn.experimental, "sparse_kv_dispatch", send)
+    monkeypatch.setattr(ttnn.experimental, "sparse_kv_plan", Mock(return_value=(Mock(), Mock(), Mock())))
+    monkeypatch.setattr(ttnn.experimental, "sparse_kv_dispatch_inbox_slot_bytes", Mock(return_value=128))
+    monkeypatch.setattr("models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch._replicated", Mock())
+
+    def dispatch(plan):
+        planner.dispatch(Mock(), Mock(), plan, ttnn.experimental.SparseKvDispatchPart.ALL, query_rows=160, sp_axis=0)
+        return send.call_args.kwargs
+
+    independent = planner.plan(indices, record_routes=False, **geometry)
+    call = dispatch(independent)
+    assert call["replay"] == call["replay_generation"] == 0
+    assert call["replay_buffer"] is None and not call["skip_exchange"]
+    record.assert_not_called()
+
+    # The same addresses may serve a different layer which reuses its top-k.
+    shared = planner.plan(indices, **geometry)
+    assert shared is not independent and planner.plan(indices, **geometry) is shared
+    assert planner.plan(indices, record_routes=False, **geometry) is independent
+    first, second = dispatch(shared), dispatch(shared)
+    record.assert_called_once_with(1, geometry["max_rows"], geometry["stripe_chunk"])
+    assert first["replay"] == 1 and not first["skip_exchange"]
+    assert second["replay"] == 2 and second["skip_exchange"]
+    assert first["replay_buffer"] is second["replay_buffer"] is record.return_value
+    assert first["replay_generation"] == second["replay_generation"] == shared.generation
 
 
 @pytest.mark.parametrize(

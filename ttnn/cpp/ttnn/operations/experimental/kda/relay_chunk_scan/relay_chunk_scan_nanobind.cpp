@@ -46,6 +46,8 @@ void bind_relay_chunk_scan(nb::module_& mod) {
                 ``[B*H, 2, local_rows, K]``, streamed.
             initial_state (ttnn.Tensor): FLOAT32 TILE-layout interleaved ``[B*H, K, K]`` state the
                 chronologically first rank enters at, or with ``slab_index`` a ``[entries, H, K, K]`` DRAM slab.
+                Raw output also accepts a slab of shape ``[entries, H, K, raw_output_width]``. It relays only
+                those columns, preserving every K term and the full square summary and landing reservation.
             final_e (ttnn.Tensor): FLOAT32 TILE-layout interleaved ``[B*H, K, K]`` E of this rank's final
                 transition.
             final_b (ttnn.Tensor): FLOAT32 TILE-layout interleaved ``[B*H, K, K]`` B of the same transition.
@@ -89,6 +91,10 @@ void bind_relay_chunk_scan(nb::module_& mod) {
                 and every rank's final carry is written back into that entry, in place (nothing past the slab).
             slab_index_scale (int, optional): Defaults to 1.
             slab_index_offset (int, optional): Defaults to 0.
+            raw_output_width (int, optional): Set to a positive tile-aligned V <= K to return the first V
+                channels of the corrected rows before gating, as FLOAT32 [B*H, local_rows, V]. In this mode
+                pass None for gate_input, gate_weight, norm_weight and gate_workspace, omit gate_local,
+                and select FLOAT32 output. The recurrent state remains square. Defaults to 0 (gated norm).
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: TILE-layout ``[B, local_rows, H*K]`` gated-norm outputs, token-major,
@@ -105,12 +111,12 @@ void bind_relay_chunk_scan(nb::module_& mod) {
         nb::arg("initial_state").noconvert(),
         nb::arg("final_e").noconvert(),
         nb::arg("final_b").noconvert(),
-        nb::arg("gate_input").noconvert(),
-        nb::arg("gate_weight").noconvert(),
-        nb::arg("norm_weight").noconvert(),
+        nb::arg("gate_input").none().noconvert(),
+        nb::arg("gate_weight").none().noconvert(),
+        nb::arg("norm_weight").none().noconvert(),
         nb::arg("actual_start").noconvert(),
         nb::arg("landing").noconvert(),
-        nb::arg("gate_workspace").noconvert(),
+        nb::arg("gate_workspace").none().noconvert(),
         nb::arg("semaphores"),
         nb::kw_only(),
         nb::arg("local_rows"),
@@ -127,7 +133,8 @@ void bind_relay_chunk_scan(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("slab_index") = nb::none(),
         nb::arg("slab_index_scale") = 1,
-        nb::arg("slab_index_offset") = 0);
+        nb::arg("slab_index_offset") = 0,
+        nb::arg("raw_output_width") = 0);
 }
 
 }  // namespace ttnn::operations::experimental::kda::relay_chunk_scan::detail

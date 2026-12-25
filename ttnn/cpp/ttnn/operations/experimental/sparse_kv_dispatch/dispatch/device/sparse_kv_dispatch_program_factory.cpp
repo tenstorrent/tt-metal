@@ -721,7 +721,12 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     const uint32_t n_cores = static_cast<uint32_t>(all_cores.size());
 
     // geometry
-    const uint32_t row_bytes = t.input_tensor.buffer()->aligned_page_size();
+    const uint32_t page_stride = t.input_tensor.buffer()->aligned_page_size();
+    // SCALED_FP8_VK has no RoPE channels. SDPA reads only the first 528 bytes. Preserve
+    // the DRAM pitch on both sides and align each packet row, including its optional stamp.
+    const uint32_t row_bytes =
+        p.scaled_fp8_vk ? align64(SparseKvDispatchParams::vk_data_bytes + kStampTrailerBytes) : page_stride;
+    TT_FATAL(row_bytes <= page_stride, "sparse_kv_dispatch row exceeds the cache page");
     const auto max_payload = static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     uint32_t B = 0;
     while (slot_rows_offset(B + 1) + (B + 1) * row_bytes <= max_payload) {
@@ -745,12 +750,14 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     // trailer stamp lands last. Blackhole only (Wormhole's burst is 8 KB).
     bool seq = false;
     {
-        const uint32_t logical = std::max(
-            t.input_tensor.logical_shape()[-1] * t.input_tensor.element_size(),
-            t.output_tensor.logical_shape()[-1] * t.output_tensor.element_size());
+        const uint32_t logical = p.scaled_fp8_vk
+                                     ? SparseKvDispatchParams::vk_data_bytes
+                                     : std::max(
+                                           t.input_tensor.logical_shape()[-1] * t.input_tensor.element_size(),
+                                           t.output_tensor.logical_shape()[-1] * t.output_tensor.element_size());
         constexpr uint32_t kMaxNocBurstBlackhole = 16384;
         seq = t.input_tensor.device()->arch() == tt::ARCH::BLACKHOLE && max_payload <= kMaxNocBurstBlackhole &&
-              row_bytes >= logical + 16 && t.output_tensor.buffer()->aligned_page_size() == row_bytes;
+              row_bytes >= logical + kStampTrailerBytes && t.output_tensor.buffer()->aligned_page_size() == page_stride;
     }
     // The planner's line sets (one a dealt unit): the whole groups' share, plus 4 for the adaptive cold split (at most
     // ~2 units a planner) and the split hot groups. The kernel splits only within this.
@@ -889,6 +896,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"pool", pool},
         {"stage", stage},
         {"row_bytes", row_bytes},
+        {"page_stride", page_stride},
         {"stripe", p.stripe_chunk},
         {"cb_ctrl", kCtrl},
         {"cb_stage", kStage},

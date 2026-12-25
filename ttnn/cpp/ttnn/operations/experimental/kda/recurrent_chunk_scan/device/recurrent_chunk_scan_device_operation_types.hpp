@@ -36,6 +36,9 @@ struct RecurrentChunkScanParams {
     // The terms are [BH * blocks, 2, block_chunks * 32, V]: each block of a head's chunks holds its F(0) rows, then
     // its F(I) rows, so a height shard of one block holds both (emit_block_chunks).
     bool emit_outputs = false;
+    // Advance F(0) and F(I) on adjacent value workers and join their FP32 states at segment boundaries.
+    bool parallel_paths = false;
+    bool share_state_storage = false;
     // Memory of the emitted terms (default: output_mem_config), e.g. sharded one block per consumer core.
     std::optional<tt::tt_metal::MemoryConfig> emit_mem_config = std::nullopt;
     uint32_t sequence_parallel_axis;

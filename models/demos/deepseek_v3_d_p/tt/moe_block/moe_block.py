@@ -18,6 +18,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -46,6 +47,7 @@ class MoEBlockWeights:
     gate_up: ttnn.Tensor
     down: ttnn.Tensor
     w_up: Optional[ttnn.Tensor] = None
+    up_layout: Optional[object] = None  # per-layer BFP4_B correction count on shared resources
 
 
 class MoEBlock:
@@ -66,6 +68,9 @@ class MoEBlock:
     combine's landing pool / accumulator rings) runs the whole block as the fewest pieces that fit - each piece reads
     every routed expert's weights again, so it is loudly warned about. The resources are set for the splits here
     (set_chunk_splits), so prepare the weights after the block is made (resources / accumulators / expert_kw)."""
+
+    # Experimental Flash F1 path. Leave the existing gather in place by default.
+    gather_shared_input = False
 
     def __init__(
         self,
@@ -219,6 +224,7 @@ class MoEBlock:
         actual_end: Union[int, ttnn.Tensor, None] = None,
         metadata: Union[tuple, ttnn.Tensor, None] = None,
         chunks: Optional[list] = None,
+        shared_input: Optional[ttnn.Tensor] = None,
     ) -> ttnn.Tensor:
         """x: this chip's [1, 1, S/SP, H/TP] bfloat16 TILE, DRAM. Returns the residual's layout (moe_tail's).
 
@@ -239,9 +245,13 @@ class MoEBlock:
         call; or chunks = the forward's PrefillChunks (anything with slot_id / actual_start / actual_end, or
         (slot, start, end) tuples; empty ones at the tail), written to the block's persistent words (eager only)."""
         with _zone("MoEBlock forward"):
-            return self._call(x, weights, actual_start, actual_end, metadata, chunks)
+            if shared_input is not None and (
+                shared_input.shape != x.shape or shared_input.dtype != x.dtype or shared_input.layout != x.layout
+            ):
+                raise ValueError("The shared and shortcut tensors must have matching shapes, dtypes and layouts")
+            return self._call(x, weights, actual_start, actual_end, metadata, chunks, shared_input)
 
-    def _call(self, x, weights, actual_start, actual_end, metadata, chunks) -> ttnn.Tensor:
+    def _call(self, x, weights, actual_start, actual_end, metadata, chunks, shared_input=None) -> ttnn.Tensor:
         span = self._span(actual_start, actual_end, metadata, chunks)
         if self.pad_rows:  # (padding rows: each chip's rows padded up to whole 32 x TP rows; their output dropped)
             if not span:
@@ -256,13 +266,23 @@ class MoEBlock:
                 span = self.full_words
             rows = int(x.shape[-2])
             xp = ttnn.pad(x, [(0, 0), (0, 0), (0, self.pad_rows), (0, 0)], 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-            yp = self._forward_splits(xp, weights, span)
+            sp = None
+            if shared_input is not None:
+                sp = ttnn.pad(
+                    shared_input,
+                    [(0, 0), (0, 0), (0, self.pad_rows), (0, 0)],
+                    0.0,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            yp = self._forward_splits(xp, weights, span, sp)
+            if sp is not None:
+                ttnn.deallocate(sp)
             ttnn.deallocate(xp)
             y = ttnn.slice(yp, [0, 0, 0, 0], [1, 1, rows, int(yp.shape[-1])], [1, 1, 1, 1],
                            memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             ttnn.deallocate(yp)
             return y
-        return self._forward_splits(x, weights, span)
+        return self._forward_splits(x, weights, span, shared_input)
 
     def _span(self, actual_start, actual_end, metadata, chunks) -> dict:
         """the head's padded-forward kwargs: {} (every row real), actual_start / actual_end, or metadata (words)"""
@@ -302,10 +322,10 @@ class MoEBlock:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
-    def _forward_splits(self, x, weights, span) -> ttnn.Tensor:
+    def _forward_splits(self, x, weights, span, shared_input=None) -> ttnn.Tensor:
         """The chunk as the block's splits (one without)."""
         if self.splits == 1:
-            return self._forward(x, weights, span)
+            return self._forward(x, weights, span, shared_input=shared_input)
         # (splits: the whole block a piece of each chip's rows - every piece reads the experts' weights again)
         rows, width = int(x.shape[-2]), int(x.shape[-1])
         r = rows // self.splits
@@ -313,20 +333,40 @@ class MoEBlock:
         for j in range(self.splits):
             xj = ttnn.slice(x, [0, 0, j * r, 0], [1, 1, (j + 1) * r, width], [1, 1, 1, 1],
                             memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-            outs.append(self._forward(xj, weights, span, split=j))
+            sj = None
+            if shared_input is not None:
+                sj = ttnn.slice(
+                    shared_input,
+                    [0, 0, j * r, 0],
+                    [1, 1, (j + 1) * r, width],
+                    [1, 1, 1, 1],
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            outs.append(self._forward(xj, weights, span, split=j, shared_input=sj))
+            if sj is not None:
+                ttnn.deallocate(sj)
             ttnn.deallocate(xj)
         y = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for t in outs:
             ttnn.deallocate(t)
         return y
 
-    def _forward(self, x, weights, span, split: int = 0) -> ttnn.Tensor:
+    def _forward(self, x, weights, span, split: int = 0, shared_input=None) -> ttnn.Tensor:
         """One split (the whole chunk without splits): the head (its own row blocks), the dispatch, the routed experts,
         the combine and the tail (the head's row blocks) once."""
+        # Flash routes the shortcut and feeds a different residual to the shared expert.
+        # The two-input head gathers both TP shards. Otherwise the head consumes a
+        # borrowed full-width tensor before a later gather can overwrite the workspace.
+        shared = shared_input
+        if shared_input is not None and not self.gather_shared_input:
+            shared = get_tt_ccl(self.mesh_device).high_bw_all_gather_borrowed(
+                shared_input, name="moe_shared", dim=3, cluster_axis=self.tp_axis
+            )
         on_split = {"split": split} if self.splits > 1 else {}
         with _zone("MoEBlock arena"):
             arena = ttnn.allocate_tensor_on_device(self.arena_spec, self.mesh_device)
         self.arena_address = int(arena.buffer_address())
+
         with _zone("MoEBlock moe_head"):
             head = ttnn.experimental.moe_block.moe_head(
                 x,
@@ -335,6 +375,7 @@ class MoEBlock:
                 dtypes=self.dtypes,
                 accumulators=self.accumulators,
                 arena=arena,
+                shared_input=shared,
                 **span,
                 **on_split,
             )
@@ -348,6 +389,9 @@ class MoEBlock:
                 arena=arena,
             )
         with _zone("MoEBlock routed_experts_combine"):
+            expert_kw = self.expert_kw
+            if getattr(weights, "up_layout", None) is not None:
+                expert_kw = {**expert_kw, "layout": weights.up_layout}
             y_own = ttnn.experimental.moe_block.routed_experts_combine(
                 dispatched,
                 head.counts,
@@ -360,7 +404,7 @@ class MoEBlock:
                 weights.down,
                 self.resources,
                 arena=arena,
-                **self.expert_kw,
+                **expert_kw,
             )
         ttnn.deallocate(arena)
         # (the tail in the head's row-block layout; a padded forward's span and split, as the head's)

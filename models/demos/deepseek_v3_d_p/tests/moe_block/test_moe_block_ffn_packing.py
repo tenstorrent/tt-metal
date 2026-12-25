@@ -32,6 +32,12 @@ def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11):
 
 
 FLAT = dict(
+    nongated=False,
+    up_residual_experts=0,
+    up_residual_k_blocks=0,
+    down_residual_k_blocks=0,
+    down_k_first=[],
+    down_k_tiles=0,
     dram_banks=8,
     gate_up_weight_slots=8,
     column_groups_per_weight_slot=2,
@@ -228,3 +234,16 @@ def test_softmax_router_refuses_a_bias(ops, expect_error):
     with expect_error(AssertionError, "softmax router takes no score correction bias"):
         ffn._weights(_block(_lay()))
     assert not ops.heads
+
+
+def test_latent_mixed_pass_switch(ops):
+    """The Flash F1 and F4 plans share the same grid, MT and KB. Only F4 can mix latent columns."""
+    ffn = _ffn(True)
+    single = ffn._weights(_block(_lay(NCH=1)))
+    mixed = ffn._weights(_block(_lay(NCH=2)))
+    more = ffn._weights(_block(_lay(NCH=4)))
+    assert single.head is not mixed.head
+    assert more.head is mixed.head
+    assert single.gate_up is mixed.gate_up
+    assert single.w_up is mixed.w_up
+    assert len(ops.heads) == 2 and len(ops.routed) == 1 and ops.tails == 1

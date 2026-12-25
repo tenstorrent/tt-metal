@@ -60,6 +60,7 @@ struct MoEHeadInputs {
     // {num_chunks, 0} + forward_chunks (slot, start, end) records; one uint32 DRAM tensor, replicated), read on device
     // every call: MoEBlockConfig.forward_chunks chunks packed in the forward, each its own real rows.
     std::optional<Tensor> metadata;
+    std::optional<Tensor> shared_input;
 };
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

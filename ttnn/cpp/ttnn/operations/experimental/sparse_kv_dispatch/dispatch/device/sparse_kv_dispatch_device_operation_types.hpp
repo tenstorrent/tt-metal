@@ -60,6 +60,12 @@ struct SparseKvDispatchParams {
     // ports on chips whose Ethernet cores are elsewhere. Falls back to a program per chip when the chips' cores do not
     // fit one placement. Hashed.
     bool single_program = false;
+
+    // Hashed. SCALED_FP8_VK consumers read V, K and four scales. The cache and the
+    // compact output retain their original DRAM stride. Only the send is narrower.
+    bool scaled_fp8_vk = false;
+    static constexpr uint32_t vk_data_bytes = 2 * 256 + 4 * sizeof(float);
+    static constexpr uint32_t vk_storage_bytes = vk_data_bytes + 64 * sizeof(uint16_t);
 };
 
 // Reserve space for the largest set of recorder streams the factory can place.

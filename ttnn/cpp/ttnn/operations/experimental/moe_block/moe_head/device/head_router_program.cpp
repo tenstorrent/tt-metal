@@ -359,6 +359,13 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
     namespace names = moe_head_named_args;
     // (the router's kernels' values are named args; their positional compile-time args are the accessors' alone)
     auto router_named_args = [&](KernelDescriptor& kernel_descriptor) {
+        if (model.config.shape.remap_experts) {
+            // All four routing row builders already have the address of the best page.
+            define(
+                kernel_descriptor,
+                "ROUTER_REMAP_OFFSET",
+                integer_literal(u32(region_of_router("remap") - region_of_router("best"))));
+        }
         named_arg(kernel_descriptor, names::kExpertTiles, expert_tiles);
         named_arg(kernel_descriptor, names::kTpSize, tp_size);
         named_arg(kernel_descriptor, names::kTopK, top_k);
@@ -464,6 +471,8 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             define(router_compute, "INP_FLOAT32", "1");
         } else if (model.config.score_func == RouterScoreFunc::Softmax) {
             define(router_compute, "ROUTER_SOFTMAX");
+        } else if (model.config.score_func == RouterScoreFunc::SigmoidLogitBias) {
+            define(router_compute, "ROUTER_LOGIT_BIAS");
         }
         // (padded: its row tiles of padding only: no sums, top-K, rows or route words - router_compute.cpp)
         padded_chunk_args(router_compute, padded);

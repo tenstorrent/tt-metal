@@ -46,11 +46,11 @@ constexpr uint32_t STEP_LANDED = 0, STEP_SQUARES = 1, STEP_SHARES = 2;
 constexpr uint32_t SUM_READY_SLOT = 1, INPUT_READY_SLOT = 2, BLOCK_GO_SLOT = 3;
 
 #if defined(ARCH_BLACKHOLE)
-constexpr bool dual_noc_input = num_chunks == 4 && num_pairs == transport::kPairs &&
-                                engine_columns == transport::kColumns && k_half_tiles == transport::kHalfTiles &&
-                                exchange_tiles == 4 && ring_slots >= 3 && (max_steps == 4 || max_steps == 8) &&
-                                row_tiles_per_chunk * num_chunks == max_steps * num_pairs &&
-                                row_blocks == resident_blocks;
+constexpr bool dual_noc_input =
+    num_chunks == 4 && num_pairs == transport::kPairs && engine_columns == transport::kColumns &&
+    transport::panel_layout(transport_mask, k_half_tiles) && exchange_tiles == 4 && ring_slots >= 3 &&
+    (max_steps == 4 || max_steps == 8) && row_tiles_per_chunk * num_chunks == max_steps * num_pairs &&
+    row_blocks == resident_blocks;
 #else
 constexpr bool dual_noc_input = false;
 #endif
@@ -93,7 +93,7 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore(uint32_t id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
 }
 
-// The K3.1 transport skips columns 0 and 5 in the rectangle, 2 and 7 in the folded layout.
+// The eight-owner transport skips columns 0 and 5 in the rectangle, 2 and 7 in the folded layout.
 // Use their first three steps for five independent, aligned weight flags. The
 // reader clears the words before the start gate. No flag is reused within a call.
 constexpr bool linked_weights = dual_noc_input && transport_mask != 0;

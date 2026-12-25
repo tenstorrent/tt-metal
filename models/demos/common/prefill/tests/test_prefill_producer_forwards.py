@@ -522,3 +522,73 @@ def test_packed_shutdown_payload_has_every_mtp_block(env, monkeypatch):
     monkeypatch.setattr(producer, "MTP_LEVELS", 1)
     rows, mtp, _ = producer._shutdown_payload()
     assert mtp.shape == (8, 1, 4 * producer.num_mtp_tokens(1))
+
+
+@pytest.mark.parametrize("forward_chunks", [1, 4])
+@pytest.mark.parametrize("length,tail", [(1048512, 1472), (1048576, 1536)])
+def test_recurrent_tail_and_padded_depth(monkeypatch, forward_chunks, length, tail, expect_error):
+    # Both the 64-aligned prefill/decode cut and the direct prefill reach
+    # the same last window, with no overlap and a distinct logical end.
+    monkeypatch.setattr(producer, "CHUNK_SIZE", 2560)
+    monkeypatch.setattr(producer, "MAX_SEQ_LEN", 1064960)
+    cfg = make_cfg(
+        num_users=1,
+        max_requests=1,
+        forward_chunks=forward_chunks,
+        slot_lengths={0: length},
+        logical_context_tokens=1048576,
+        requires_exact_prefix=True,
+    )
+    forwards, stats = run(cfg)
+    chunks = [p for ps in forwards for p in ps]
+    assert len(chunks) == stats.total_chunks == 410
+    assert [p.actual_start for p in chunks] == list(range(0, length, 2560))
+    last = chunks[-1]
+    assert last.actual_end == stats.resident[0].real_len == length
+    assert last.actual_end - last.actual_start == tail
+    cfg.slot_lengths[0] = 1048577
+    with expect_error(ValueError, "logical context"):
+        run(cfg)
+
+
+@pytest.mark.parametrize("forward_chunks", [1, 4])
+def test_recurrent_turns_preserve_every_committed_token(env, forward_chunks, expect_error):
+    env(forward_chunks)
+    cfg = make_cfg(
+        num_users=1,
+        max_requests=24,
+        forward_chunks=forward_chunks,
+        chunks_min=1,
+        chunks_max=2,
+        multi_turn_prob=1.0,
+        mid_chunk_end_prob=1.0,
+        logical_context_tokens=4 * C + 128,
+        requires_exact_prefix=True,
+    )
+    forwards, stats = run(cfg)
+    previous = 0
+    resumed = False
+    for ps in forwards:
+        for p in ps:
+            assert p.actual_start in (0, previous)
+            assert p.actual_start < p.actual_end <= cfg.logical_context_tokens
+            assert p.actual_end % 32 == 0
+            resumed |= p.actual_start > 0 and p.chunk_idx == 0
+            previous = p.actual_end
+    assert resumed and stats.completed == cfg.max_requests
+    cfg.slot_lengths = {0: 2 * C + 32}
+    forwards, _ = run(cfg)
+    starts = [p.actual_start for ps in forwards for p in ps if p.chunk_idx == 0]
+    assert starts[:3] == [0, 2 * C + 32, 0]
+    cfg.slot_lengths = {0: C + 1}
+    with expect_error(ValueError, "32-token boundary"):
+        run(cfg)
+
+
+def test_recurrent_validator_rejects_capped_prefix(monkeypatch, expect_error):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(producer, "ADAPTER", SimpleNamespace(requires_exact_prefix=True))
+    monkeypatch.setenv("PREFILL_PCC_GOLDEN_LEN", "2560")
+    with expect_error(ValueError, "cannot rewind"):
+        producer._read_slot_kv_and_check_pcc(None, {}, 12, 2561, None)

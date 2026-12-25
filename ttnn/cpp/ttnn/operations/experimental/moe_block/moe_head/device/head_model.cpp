@@ -54,7 +54,8 @@ uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part) const {
             ++rows;
         }
     }
-    return rows * k_steps_per_shard * ceil_div(sizing->k_step_tiles, tiles_per_packet);
+    const uint32_t inputs = shared_input_offset ? 2 : 1;
+    return inputs * rows * k_steps_per_shard * ceil_div(sizing->k_step_tiles, tiles_per_packet);
 }
 
 HeadModel::PortPlan HeadModel::port_plan(const Coord& coord, XDirection direction, uint32_t link) const {
@@ -363,7 +364,8 @@ std::shared_ptr<const HeadModel> make_head_model(
         shape.links,
         kWidePassTiles / row_tiles_per_core,
         layout.compact_reduce_scatter_zones,
-        !shape.gate_up_holds_dest);
+        !shape.gate_up_holds_dest,
+        shape.nongated);
     SharedExpertArgs sizing_args;
     sizing_args.rows = shape.rows;
     sizing_args.hidden_dim = shape.hidden_dim;
@@ -383,9 +385,24 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.arena_max = arena_cap_of(config.l1_free, config.cb_floor);
     sizing_args.w_dtype = shape.w_dtype;
     sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
+    sizing_args.nongated = shape.nongated;
     sizing_args.whole_k_families = layout.whole_k_families;
+    sizing_args.gather_shared_input = config.gather_shared_input;
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
+    if (config.gather_shared_input) {
+        // Flash F1 only. Preserve the original 88-tile x-own slab and
+        // all weight, router, reduce-scatter and latent offsets.
+        TT_FATAL(
+            shape.nongated && shape.latent == 1536 && shape.hidden_dim == 5632 && shape.rows == 640 &&
+                shape.row_blocks == 1 && shape.forward_chunks == 1 && !shape.transposed && model.mesh_rows == 4 &&
+                model.mesh_columns == 4 && model.ring && !model.wrap_y && model.gather_links == 2 &&
+                layout.whole_k_families && engine_columns == 11 && engine_rows == 10 && row_tiles_per_core == 2 &&
+                layout.row_chunks == 1 && layout.k_step_tiles == 11 && sizing.x_own_tiles == 88 &&
+                sizing.family0_size == 8 && sizing.family1_size == 8,
+            "moe_head: a TP-sharded shared input requires the Flash F1 4x4 line x ring plan");
+        model.shared_input_offset = u32(sizing.x_own_tiles / 2 * kBf16TileBytes);
+    }
 
     // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
     model.router_iterations = layout.router_iterations;
@@ -555,7 +572,8 @@ std::shared_ptr<const HeadModel> make_head_model(
 
     // the arena: the engine's, grown to what the router cores need
     model.arena_bytes = sizing.arena_bytes;
-    const int64_t need = align_to_64(router_min_bytes(tp_size, shape.router_candidates, shape.top_k));
+    const int64_t need =
+        align_to_64(router_min_bytes(tp_size, shape.router_candidates, shape.top_k, shape.remap_experts));
     if (model.arena_bytes < need && need <= sizing.args.arena_max) {
         model.arena_bytes = need;
     }
@@ -589,8 +607,8 @@ std::shared_ptr<const HeadModel> make_head_model(
         model.router_row_tiles_per_iteration);
     model.router_cores.resize(model.router_row_tiles_per_iteration);
     {
-        std::tie(model.router_offsets, model.router_bytes) =
-            router_layout(tp_size, model.expert_tiles, model.top_k, model.expert_tiles, shape.row_blocks > 1);
+        std::tie(model.router_offsets, model.router_bytes) = router_layout(
+            tp_size, model.expert_tiles, model.top_k, model.expert_tiles, shape.row_blocks > 1, shape.remap_experts);
         TT_FATAL(
             model.router_bytes <= model.arena_bytes,
             "moe_head: router cores need {} B of the arena's {}",

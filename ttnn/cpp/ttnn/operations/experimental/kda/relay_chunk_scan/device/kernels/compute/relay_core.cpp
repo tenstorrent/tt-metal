@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -18,6 +20,8 @@ constexpr uint32_t cb_b = get_compile_time_arg_val(1);
 constexpr uint32_t cb_ein = get_compile_time_arg_val(2);
 constexpr uint32_t cb_eout = get_compile_time_arg_val(3);
 constexpr uint32_t kt = get_compile_time_arg_val(4);
+constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+using State = kda_relay::StateLayout<kt, vt>;
 // The same landed entry state as cb_ein, unpacked straight to DST (FP32, exact).
 constexpr uint32_t cb_ein_exact = get_compile_time_arg_val(5);
 // One BF16 identity tile: B enters the sum as I @ B.
@@ -31,7 +35,7 @@ constexpr uint32_t cb_p_exact = get_compile_time_arg_val(10);
 // The reader's {holder, split, heads}.
 constexpr uint32_t cb_ctl = get_compile_time_arg_val(11);
 constexpr uint32_t relay_heads = get_compile_time_arg_val(12);  // cb_eout's head slots
-constexpr uint32_t state_tiles = kt * kt;
+constexpr uint32_t state_tiles = State::tiles;
 constexpr uint32_t dst_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;
 // A tile column of the next state is formed in one DST pass (the op checks K against the DST).
 static_assert(kt <= dst_tiles);
@@ -46,10 +50,10 @@ constexpr uint32_t half_dst = kda::largest_divisor_at_most(kt, dst_tiles / 2);
 // only column j of S_in, so it is computed as soon as that column lands.
 void relay_hop() {
     pack_reconfig_data_format(cb_eout);
-    cb_wait_front(cb_e, state_tiles);
-    cb_wait_front(cb_b, state_tiles);
+    cb_wait_front(cb_e, State::summary_tiles);
+    cb_wait_front(cb_b, State::summary_tiles);
     cb_wait_front(cb_identity, 1);
-    for (uint32_t j = 0; j < kt; ++j) {
+    for (uint32_t j = 0; j < vt; ++j) {
         cb_reserve_back(cb_eout, kt);
         cb_wait_front(cb_ein, (j + 1) * kt);
         cb_wait_front(cb_ein_exact, (j + 1) * kt);
@@ -77,10 +81,10 @@ void relay_hop() {
         tile_regs_release();
         cb_push_back(cb_eout, kt);
     }
-    cb_pop_front(cb_e, state_tiles);
+    cb_pop_front(cb_e, State::summary_tiles);
     cb_pop_front(cb_ein, state_tiles);
     cb_pop_front(cb_ein_exact, state_tiles);
-    cb_pop_front(cb_b, state_tiles);
+    cb_pop_front(cb_b, State::summary_tiles);
 }
 
 // The final carry of the front head on the first rank: P + (E P + B) per column with the final transition when the
@@ -89,10 +93,10 @@ void relay_hop() {
 void carry_pass(bool split) {
     pack_reconfig_data_format(cb_eout);
     if (split) {
-        cb_wait_front(cb_fe, state_tiles);
-        cb_wait_front(cb_fb, state_tiles);
+        cb_wait_front(cb_fe, State::summary_tiles);
+        cb_wait_front(cb_fb, State::summary_tiles);
     }
-    for (uint32_t j = 0; j < kt; ++j) {
+    for (uint32_t j = 0; j < vt; ++j) {
         cb_reserve_back(cb_eout, kt);
         cb_wait_front(cb_p, (j + 1) * kt);
         cb_wait_front(cb_p_exact, (j + 1) * kt);
@@ -137,8 +141,8 @@ void carry_pass(bool split) {
     cb_pop_front(cb_p, state_tiles);
     cb_pop_front(cb_p_exact, state_tiles);
     if (split) {
-        cb_pop_front(cb_fe, state_tiles);
-        cb_pop_front(cb_fb, state_tiles);
+        cb_pop_front(cb_fe, State::summary_tiles);
+        cb_pop_front(cb_fb, State::summary_tiles);
     }
 }
 

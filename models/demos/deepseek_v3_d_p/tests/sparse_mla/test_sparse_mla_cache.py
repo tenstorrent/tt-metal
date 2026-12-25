@@ -490,15 +490,21 @@ def test_sparse_mla_overlap_profiles_fail_closed(profile, grid, expect_error):
         ccl.get_sparse_mla_overlap_resources(profile)
 
 
+@pytest.mark.parametrize("profile,width", [("qb2_rows2", 11), ("loudbox_rows2", 12)])
+def test_sparse_mla_overlap_rejects_unknown_two_row_profiles(profile, width, expect_error):
+    ccl = _bare_tt_ccl(_FakeOverlapMesh(width, 10))
+    with expect_error(ValueError, "unknown sparse MLA overlap profile"):
+        ccl.get_sparse_mla_overlap_resources(profile)
+
+
 @pytest.mark.parametrize(
     "profile,grid,gather_rows",
     [
         ("auto", (12, 10), 1),
         ("auto", (11, 10), 1),
         ("loudbox_rows1", (12, 10), 1),
-        ("loudbox_rows2", (12, 10), 2),
         ("galaxy_rows1", (12, 10), 1),
-        ("qb2_rows2", (11, 10), 2),
+        ("qb2_rows1", (11, 10), 1),
     ],
 )
 def test_sparse_mla_overlap_profile_row_split(monkeypatch, profile, grid, gather_rows):
@@ -696,6 +702,7 @@ def test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources(monke
         "output_tensor": "persistent_output",
         "num_links": 2,
         "cluster_axis": None,
+        "full_mesh_outer_axis": 0,
         "input_batch_index": 0,
         "gathered_dim_size": 128,
         "subdevice_id": "gather_sd",

@@ -412,9 +412,23 @@ class _PerChunkRuntime(_PackedRuntime):
 @pytest.mark.parametrize("forward_chunks, rank, size", [(4, 0, 12), (4, 1, 12), (1, 0, 12), (1, 1, 16)])
 def test_layer_ack_record_size(monkeypatch, forward_chunks, rank, size):
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(tagged_layer_acks=False))
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", 56 if forward_chunks > 1 else 12)
     monkeypatch.setattr(runner, "D2D_METADATA_SIZE_BYTES", 60 if forward_chunks > 1 else 16)
     assert runner._layer_ack_record_bytes(rank) == size
+
+
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("drained", [0, 26])
+def test_tagged_layer_ack_record_size_and_start(monkeypatch, width, drained):
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", width)
+    starts = []
+    service = SimpleNamespace(start=lambda **kw: starts.append(kw))
+    for tagged in [False, True]:
+        monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(tagged_layer_acks=tagged))
+        runner._start_layer_ack_service(service, drained)
+    assert starts == [{}, {"first_sequence": drained}]
+    assert runner._layer_ack_record_bytes(0) == runner._layer_ack_record_bytes(1) == 20
 
 
 @pytest.mark.parametrize(

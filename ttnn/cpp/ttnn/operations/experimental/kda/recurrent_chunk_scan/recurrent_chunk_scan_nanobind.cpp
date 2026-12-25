@@ -189,6 +189,10 @@ void bind_recurrent_chunk_scan(nb::module_& mod) {
                 FLOAT32: a chunk's output is ``F(0) + (F(I) - F(0)) @ entry`` and the final state
                 ``entry + (E @ entry + B)``, where entry is the group's entry state before the chronological
                 reset chunk and the tail's entry state from it on. Defaults to False.
+            parallel_paths (bool, optional): For an emitting summary with K = V = 128, use eight workers
+                per head. Each pair advances F(0) and F(I) for the same 32 channels. Defaults to False.
+            share_state_storage (bool, optional): For an emitting summary with K = V = 128, share each
+                worker's FP32 state between its matmul and exact export views. Defaults to False.
             emit_memory_config (ttnn.MemoryConfig, optional): Memory configuration of the
                 emitted terms. Height-sharded, a shard holds one block (``C`` is its height over
                 64); otherwise ``C = N``. Defaults to ``memory_config``.
@@ -225,8 +229,9 @@ void bind_recurrent_chunk_scan(nb::module_& mod) {
             bool tail,
             bool init,
             bool emit_outputs,
-            const std::optional<ttnn::MemoryConfig>& emit_memory_config)
-            -> std::variant<ttnn::Tensor, std::vector<ttnn::Tensor>> {
+            const std::optional<ttnn::MemoryConfig>& emit_memory_config,
+            bool parallel_paths,
+            bool share_state_storage) -> std::variant<ttnn::Tensor, std::vector<ttnn::Tensor>> {
             auto outputs = ttnn::experimental::kda::summarize_chunk_recurrence(
                 v_beta,
                 kd,
@@ -244,7 +249,9 @@ void bind_recurrent_chunk_scan(nb::module_& mod) {
                 tail,
                 init,
                 emit_outputs,
-                emit_memory_config);
+                emit_memory_config,
+                parallel_paths,
+                share_state_storage);
             if (emit_outputs) {
                 return outputs;
             }
@@ -269,7 +276,9 @@ void bind_recurrent_chunk_scan(nb::module_& mod) {
         nb::arg("tail") = false,
         nb::arg("init") = true,
         nb::arg("emit_outputs") = false,
-        nb::arg("emit_memory_config") = nb::none());
+        nb::arg("emit_memory_config") = nb::none(),
+        nb::arg("parallel_paths") = false,
+        nb::arg("share_state_storage") = false);
 }
 
 }  // namespace ttnn::operations::experimental::kda::recurrent_chunk_scan::detail

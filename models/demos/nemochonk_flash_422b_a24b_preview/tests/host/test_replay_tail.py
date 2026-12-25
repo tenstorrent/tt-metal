@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Exercise chronological chunk state and mandatory CPU records without a checkpoint."""
+
+import json
+from types import SimpleNamespace
+
+import torch
+from safetensors.torch import load_file
+
+from models.demos.nemochonk_flash_422b_a24b_preview.reference import golden
+from models.demos.nemochonk_flash_422b_a24b_preview.reference._bringup_interface import Step
+from models.demos.nemochonk_flash_422b_a24b_preview.scripts.compare_replays import margin_hits, terminal
+
+
+class TinyReference(golden.NemoChonkReference):
+    """Keep the real graph runner and recorder, with a small causal running sum."""
+
+    def __init__(self, spec):
+        self.dtype = torch.float32
+        self.S, self.H = 3, 2
+        self.cfg = {"max_position_embeddings": 8, "vocab_size": 5}
+        self.layer_ids = [0, 1]
+        self.ckpt = SimpleNamespace(close=lambda: None)
+        self.w = {i: {} for i in self.layer_ids}
+
+    def new_state(self, length):
+        return SimpleNamespace(layers={i: torch.zeros(2) for i in self.layer_ids})
+
+    def state_tensors(self, state, layer, length):
+        return {"sum": state.layers[layer].clone()}
+
+    def load_state(self, state, layer, tensors, length):
+        state.layers[layer].copy_(tensors["sum"])
+
+    def embed_weight(self):
+        return torch.arange(10).reshape(5, 2).float()
+
+    def block_graph(self, layer):
+        return [Step("mix", ("in",), "out", "attention")]
+
+    def component(self, layer, name):
+        def mix(ctx, x):
+            assert x.shape[0] == ctx.length * self.S
+            out = x.cumsum(dim=0) + ctx.state
+            ctx.state.copy_(out[-1])
+            return out
+
+        return mix
+
+    def final_norm(self, h):
+        return h.reshape(-1, self.S, self.H).mean(dim=1)
+
+    def logits(self, x):
+        return x @ self.embed_weight().T
+
+
+def test_layer_major_matches_every_retained_chunk_major_record(tmp_path, monkeypatch):
+    monkeypatch.setattr(golden, "NemoChonkReference", TinyReference)
+    full, tail = tmp_path / "all", tmp_path / "tail"
+    for path, retain in [(full, None), (tail, 2)]:
+        golden.record(tmp_path, path, [1, 2, 3, 4, 1], 2, layer_tail_chunks=retain, layer_records_only=True)
+    manifest = json.loads((tail / "manifest.json").read_text())
+    assert json.loads((tail / "metadata.json").read_text())["token_ids"] == manifest["tokens"]
+    assert manifest["layer_record_start"] == 2
+    assert len(manifest["records"]) == 3 * 3 + 2 * 2
+    assert not (tail / "0-L0.safetensors").exists()
+    for name in manifest["records"]:
+        f = name + ".safetensors"
+        torch.testing.assert_close(load_file(tail / f), load_file(full / f), atol=0, rtol=0)
+
+
+def test_tail_requires_explicit_coverage_and_hashes(tmp_path, expect_error):
+    path = tmp_path / "manifest.json"
+    records = {f"{s}-{k}" for s in (0, 2) for k in ("embed", "final_norm", "logits")}
+    records.update(f"2-L{i}" for i in range(52))
+    for name in records:
+        (tmp_path / f"{name}.safetensors").write_bytes(b"record")
+    digest = golden.fingerprint(tmp_path / "0-embed.safetensors")
+    data = dict(tokens=[1, 2, 3, 4], chunk_size=2, layer_record_start=2, records=dict.fromkeys(records, digest))
+    path.write_text(json.dumps(data))
+    assert terminal(tmp_path, layer_tail_chunks=1)[0] == data
+    for wrong in (None, 2, 0, 3, True):
+        with expect_error(ValueError, "coverage|Invalid requested"):
+            terminal(tmp_path, layer_tail_chunks=wrong)
+    for bad in (False, 0, 1, 2.0, 4):
+        path.write_text(json.dumps(dict(data, layer_record_start=bad)))
+        with expect_error(ValueError, "coverage"):
+            terminal(tmp_path, layer_tail_chunks=1)
+    for missing in ("0-logits", "0-final_norm", "0-embed", "2-L51"):
+        path.write_text(json.dumps(dict(data, records={k: v for k, v in data["records"].items() if k != missing})))
+        with expect_error(ValueError, "Incomplete"):
+            terminal(tmp_path, layer_tail_chunks=1)
+    path.write_text(json.dumps(data))
+    (tmp_path / "0-logits.safetensors").write_bytes(b"changed")
+    with expect_error(ValueError, "hash mismatch"):
+        terminal(tmp_path, layer_tail_chunks=1)
+
+
+def test_high_margin_uses_reference_gap_with_inclusive_boundary():
+    expected = torch.tensor([[1.0, 0.0], [0.9, 0.0], [1.0, 1.0], [-1.0, 2.0]])
+    actual = torch.tensor([[0.0, 0.1], [0.0, 5.0], [-5.0, 1.0], [1.0, 1.1]])
+    assert margin_hits(actual, expected) == (1, 2)
+
+
+def test_resume_verifies_prefix_then_matches_uninterrupted_replay(tmp_path, monkeypatch, expect_error):
+    seen = []
+
+    class Interrupted(TinyReference):
+        def forward_layer(self, i, h, start, state, rec):
+            if i == 1 and start == 2:
+                raise RuntimeError("interrupt layer")
+            return super().forward_layer(i, h, start, state, rec)
+
+    class Restarted(TinyReference):
+        def forward_layer(self, i, h, start, state, rec):
+            seen.append((i, start))
+            return super().forward_layer(i, h, start, state, rec)
+
+    tokens, dst = [1, 2, 3, 4, 1], tmp_path / "out"
+    options = dict(chunk_size=2, layer_tail_chunks=1, layer_records_only=True, checkpoint_layers=1)
+    monkeypatch.setattr(golden, "NemoChonkReference", Interrupted)
+    with expect_error(RuntimeError, "interrupt layer"):
+        golden.record(tmp_path, dst, tokens, **options)
+    assert not (dst / "manifest.json").exists()
+    progress = dst / ".progress.safetensors"
+    assert progress.exists()
+    monkeypatch.setattr(golden, "NemoChonkReference", Restarted)
+    with expect_error(ValueError, "identical prompt"):
+        golden.record(tmp_path, dst, tokens[::-1], resume=True, **options)
+    prefix = dst / "4-L0.safetensors"
+    old = prefix.read_bytes()
+    prefix.write_bytes(b"stale")
+    with expect_error(ValueError, "Changed replay record"):
+        golden.record(tmp_path, dst, tokens, resume=True, **options)
+    prefix.write_bytes(old)
+    old = progress.read_bytes()
+    progress.write_bytes(old[:-1] + bytes([old[-1] ^ 1]))
+    with expect_error(ValueError, "Changed hidden chunk"):
+        golden.record(tmp_path, dst, tokens, resume=True, **options)
+    progress.write_bytes(old)
+    golden.record(tmp_path, dst, tokens, resume=True, **options)
+    assert seen == [(1, 0), (1, 2), (1, 4)]
+    assert not progress.exists()
+    with expect_error(ValueError, "finished replay"):
+        golden.record(tmp_path, dst, tokens, resume=True, **options)
+    monkeypatch.setattr(golden, "NemoChonkReference", TinyReference)
+    baseline = tmp_path / "baseline"
+    golden.record(tmp_path, baseline, tokens, 2, layer_records_only=True, layer_tail_chunks=1)
+    for name in json.loads((baseline / "manifest.json").read_text())["records"]:
+        file = f"{name}.safetensors"
+        torch.testing.assert_close(load_file(dst / file), load_file(baseline / file), atol=0, rtol=0)
+
+
+def test_checkpoint_rejects_incompatible_modes(tmp_path, expect_error):
+    for args in (dict(checkpoint_layers=1), dict(resume=True), dict(checkpoint_layers=-1, layer_tail_chunks=1)):
+        with expect_error(ValueError, "Layer checkpoints"):
+            golden.record(tmp_path, tmp_path / "out", [1], 1, **args)

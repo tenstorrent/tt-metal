@@ -56,7 +56,7 @@ void kernel_main() {
     constexpr uint32_t h_pieces = get_named_compile_time_arg_val("h_pieces");
     constexpr uint32_t out_cb = get_named_compile_time_arg_val("out_cb");
     constexpr uint32_t out_tiles = get_named_compile_time_arg_val("out_tiles");
-    constexpr uint32_t n_slices = flat_options::gate_up_core_count;
+    constexpr uint32_t n_slices = flat_options::h_gather_slices;
     constexpr uint32_t n_down = flat_options::down_core_count;
     constexpr uint32_t harr_sem_id = flat_options::h_arrived_sem;
     constexpr uint32_t hsfree_sem_id = flat_options::h_slot_free_sem;
@@ -68,7 +68,10 @@ void kernel_main() {
     constexpr uint32_t ht = flat_options::hidden_tiles;
     static_assert(hbuf <= 4);
     const uint32_t gath_ids[4] = {
-        flat_options::h_gather_sem_0, flat_options::h_gather_sem_1, flat_options::h_gather_sem_2, 0};
+        flat_options::h_gather_sem_0,
+        flat_options::h_gather_sem_1,
+        flat_options::h_gather_sem_2,
+        flat_options::h_gather_sem_3};
     constexpr uint32_t h_bytes = h_all_tiles * h_tile_bytes;
     constexpr uint32_t piece_bytes = h_bytes / h_pieces;
     constexpr uint32_t link_depth = 3;

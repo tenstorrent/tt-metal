@@ -55,7 +55,13 @@ def record(kind):
 
 def shell_command():
     index = args.index("bash")
-    return subprocess.call(["bash", "-c", args[index + 2]], env=os.environ)
+    command = args[index + 2]
+    # The fake MPI ranks share the test host with live prefill jobs. Record the
+    # watchdog's requests without signalling processes or opening real chips.
+    if "pkill" in command or "tt-triage.py" in command:
+        record("watchdog_request")
+        return 0
+    return subprocess.call(["bash", "-c", command], env=os.environ)
 
 if name == "sleep":
     time.sleep(0.02)
@@ -238,6 +244,9 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_producer"):
         if rank == last:
             if mode == "false":
                 verdict["ok"] = False
+            elif mode == "state_error":
+                # Deliberately inconsistent success flag. Flash records built-in limits without an MLA bar file.
+                verdict["kv_error_bars"] = {"layers": [27], "failures": ["slot 0 L27 value NRMSE=0.1300000"]}
             elif mode == "truthy":
                 verdict["ok"] = "yes"
             elif mode == "empty":
@@ -299,6 +308,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         verdict="pass",
         runner_rc=0,
         missing_cache=False,
+        swap_flash_manifests=False,
         hosts=None,
         config=None,
         extra_env=None,
@@ -341,8 +351,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
             "mistral_large_4_4x4.json",
+            "mistral_5_flash_4x4.json",
+            "mistral_5_flash_4x4_packed.json",
         ):
-            shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
+            source = name
+            if swap_flash_manifests and name.startswith("mistral_5_flash_4x4"):
+                source = "mistral_5_flash_4x4" + (".json" if "_packed" in name else "_packed.json")
+            shutil.copyfile(REPO / MANIFESTS / source, manifest_dir / name)
         kv_bars = metal / KV_BARS
         kv_bars.parent.mkdir(parents=True)
         shutil.copyfile(REPO / KV_BARS, kv_bars)
@@ -365,6 +380,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
             (cache / "glm_5_3_bh_16dev" / "4x4" / "layer_0.tensorbin").touch()
             (cache / "mistral_large_4_bh_16dev/4x4").mkdir(parents=True)
             (cache / "mistral_large_4_bh_16dev/4x4/layer_0.tensorbin").touch()
+            (cache / "mistral_5_flash/4x4_sp0").mkdir(parents=True)
+            (cache / "mistral_5_flash/4x4_sp0/layer_0.tensorbin").touch()
         golden = root / "golden"
         golden.mkdir()
         harness = metal / "run_multirank_pcc.sh"
@@ -429,6 +446,113 @@ class MultirankPccHarnessTests(unittest.TestCase):
         matches = [record for record in records if record["kind"] == kind]
         self.assertEqual(len(matches), 1, (kind, records))
         return matches[0]
+
+    def test_flash_checks_all_52_layers_with_two_local_validators(self):
+        for args in ((), ("--variant", "packed")):
+            with self.subTest(args=args):
+                result, records = self.run_harness(
+                    "mistral_5_flash",
+                    hosts=self.SC4_HOSTS[:1],
+                    args=args,
+                    extra_env={"TEST_TPS": None, "PREFILL_FORWARD_TOKENS_BUDGET": "5120"},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                for env in (runner, producer):
+                    self.assertEqual(env["PREFILL_HF_MODEL"], str(self.checkpoint))
+                self.assertEqual(runner["PREFILL_MANIFEST"], producer["PREFILL_PRODUCER_MANIFEST"])
+                self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "16"))
+                self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
+                self.assertEqual(producer["PREFILL_TRACE_DIR"], f"{self.root}/golden")
+                self.assertEqual(producer["PREFILL_PRODUCER_SLOT_LENGTHS"], "7680")
+                self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "3")
+                self.assertEqual(producer["PREFILL_PRODUCER_WARMUP_CHUNKS"], "3")
+                self.assertEqual(producer["PREFILL_STANDALONE_CHUNKED_PCC"], "0.99")
+                self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "1")
+                manifest = json.loads(Path(runner["PREFILL_MANIFEST"]).read_text())["env"]
+                self.assertEqual(manifest["PREFILL_PP_LAYER_COUNTS"], "26,26")
+                self.assertEqual(manifest["PREFILL_FABRIC_MODE"], "2d_torus_x")
+                self.assertEqual(manifest["PREFILL_LAYER_ACK_D2H"], "1")
+                self.assertEqual(runner["PREFILL_USE_TRACE"], "1")
+                self.assertNotIn("PREFILL_PCC_GOLDEN_LEN", producer)
+                for env in (runner, producer):
+                    self.assertEqual(env["PREFILL_FORWARD_TOKENS_BUDGET"], "10240" if args else "2560")
+                self.assertIn("PCC GATE PASS: 2/2 ranks", result.stdout)
+
+    def test_flash_verdict_names_a_failed_state_even_if_pcc_passes(self):
+        result, _ = self.run_harness(
+            "mistral_5_flash", hosts=self.SC4_HOSTS[:1], extra_env={"TEST_VERDICT": "state_error"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("KV error bars breached", result.stdout + result.stderr)
+        self.assertIn("L27 value NRMSE=0.1300000", result.stdout + result.stderr)
+
+    def test_flash_perf_needs_finite_output_and_measured_throughput(self):
+        for args in ((), ("--variant", "packed")):
+            for extra, ok in (({}, True), ({"TEST_OUTPUT_CHECK": "FAIL"}, False), ({"TEST_TPS": None}, False)):
+                with self.subTest(extra=extra, args=args):
+                    result, records = self.run_harness(
+                        "mistral_5_flash",
+                        hosts=self.SC4_HOSTS[:1],
+                        args=args,
+                        config="sc1_4x4_perf",
+                        extra_env={"TEST_TPS": "37500", "TEST_READY_RANKS": "2", **extra},
+                    )
+                    self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+                    producer = self.one_record(records, "producer")["env"]
+                    self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
+                    self.assertEqual(producer["PREFILL_PRODUCER_DRAIN_ACKS"], "1")
+                    self.assertEqual(producer["PREFILL_PRODUCER_SLOT_LENGTHS"], "56320")
+                    self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "22")
+                    runner = self.one_record(records, "runner")["env"]
+                    self.assertEqual(runner["PREFILL_CHECK_OUTPUT_FINITE"], "1")
+                    self.assertEqual(runner["PREFILL_USE_TRACE"], "1")
+                    self.assertNotIn("PREFILL_PCC_GOLDEN_LEN", producer)
+                    suffix = "_packed" if args else ""
+                    directory = Path(self.root) / "prefill_summaries/pcc" / f"mistral_5_flash{suffix}_sc1_4x4_perf"
+                    self.assertTrue(directory.is_dir())
+
+    def test_flash_long_probe_keeps_its_own_baseline_and_evidence(self):
+        for args in ((), ("--variant", "packed")):
+            with self.subTest(args=args):
+                result, records = self.run_harness(
+                    "mistral_5_flash",
+                    hosts=self.SC4_HOSTS[:1],
+                    config="sc1_4x4_perf_1020k",
+                    args=args,
+                    extra_env={"TEST_TPS": "30000", "TEST_READY_RANKS": "2", "PREFILL_REQUIRE_BASELINE": None},
+                )
+                suffix = "_packed" if args else ""
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f"mistral_5_flash sc1_4x4_perf_1020k{suffix} has no baseline", result.stdout + result.stderr
+                )
+                producer = self.one_record(records, "producer")["env"]
+                self.assertEqual(producer["PREFILL_PRODUCER_SLOT_LENGTHS"], "1044480")
+                self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "408")
+                self.assertEqual(producer["PREFILL_PRODUCER_WARMUP_CHUNKS"], "10")
+                self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
+                directory = Path(self.root) / "prefill_summaries/pcc" / f"mistral_5_flash{suffix}_sc1_4x4_perf_1020k"
+                self.assertTrue(directory.is_dir())
+
+    def test_flash_rejects_swapped_manifests_before_launch(self):
+        for args in ((), ("--variant", "packed")):
+            with self.subTest(args=args):
+                result, records = self.run_harness(
+                    "mistral_5_flash", hosts=self.SC4_HOSTS[:1], args=args, swap_flash_manifests=True
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Flash manifest does not match", result.stderr)
+                self.assertFalse(any(r["kind"] in ("runner", "producer") for r in records))
+
+    def test_flash_rejects_a_whole_chunk_beyond_logical_depth(self):
+        result, records = self.run_harness(
+            "mistral_5_flash", hosts=self.SC4_HOSTS[:1], extra_env={"PREFILL_REQUEST_LEN": "1049600"}
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("logical slot", result.stderr)
+        self.assertFalse(records)
 
     def test_ml4_gates_every_layers_kv_error_bars_and_no_other_leg_sets_them(self):
         result, records = self.run_harness("mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
@@ -759,6 +883,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
             ),
             ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
             ("mistral_large_4", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4_perf"),
+            ("mistral_5_flash", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_5_flash sc1_4x4_perf"),
+            (
+                "mistral_5_flash",
+                dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"]),
+                "mistral_5_flash sc1_4x4_perf_packed",
+            ),
             (
                 "glm53",
                 dict(config="sc1_4x4", hosts=self.SC4_HOSTS[:1], args=["--variant", "mtp_kv_share"]),
@@ -1039,6 +1169,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
         signal = next(i for i, c in enumerate(commands) if "pkill -USR1" in c)
         triage = next(i for i, c in enumerate(commands) if "tt-triage.py" in c)
         self.assertLess(signal, triage)
+        self.assertEqual(
+            [r["args"][-1] for r in records if r["kind"] == "watchdog_request"],
+            [commands[signal], commands[triage]],
+        )
         self.assertIn(f"{summaries.name}/triage", commands[triage])
         self.assertIn("no log output for", (Path(summaries.name) / "pcc" / "glm53" / "stalled").read_text())
 

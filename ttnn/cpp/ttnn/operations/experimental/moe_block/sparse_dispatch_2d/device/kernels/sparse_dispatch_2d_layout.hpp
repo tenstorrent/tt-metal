@@ -85,7 +85,8 @@ constexpr uint32_t kMaxPages = kPendingBytes / sizeof(uint32_t);
 // 64 shared exponents, even when only the first two faces are sent.
 constexpr uint32_t kTileBytes = packed_expert_rows::kMantissas * sizeof(uint16_t);
 constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
-// Supported routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
+// Flash uses three half tiles (1536 BF16 values). The other supported
+// routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
 constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
 using packed_expert_rows::kBfpTile;
 constexpr uint32_t tiles(uint32_t half_tiles) { return (half_tiles + 1) / 2; }
@@ -105,7 +106,7 @@ constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
     }
     const uint32_t halves = row_bytes / kHalfTileBytes;
     const auto supported = [](uint32_t n) { return n >= kMinHalfTiles && n <= kMaxHalfTiles; };
-    if (!supported(halves) && !(halves % 2 == 0 && supported(halves / 2))) {
+    if (halves != 3 && !supported(halves) && !(halves % 2 == 0 && supported(halves / 2))) {
         return {};
     }
     if (wire_bytes(halves) <= payload) {
@@ -130,6 +131,9 @@ constexpr bool valid_packet_boundaries() {
     return true;
 }
 static_assert(valid_packet_boundaries());
+static_assert(wire_bytes(3) == 1664);
+static_assert(packet_plan(3072, 1664).pieces == 1 && packet_plan(3072, 1664).half_tiles == 3);
+static_assert(packet_plan(3072, 1663).pieces == 0);
 
 // Each wave needs one landing page per source chip on every worker.
 // Reuse the arena across passes without changing global slot numbers.

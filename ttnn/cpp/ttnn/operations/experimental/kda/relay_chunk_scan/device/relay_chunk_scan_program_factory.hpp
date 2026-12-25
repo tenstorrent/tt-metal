@@ -50,48 +50,48 @@ inline constexpr uint32_t relay_chunk_scan_max_heads_per_link =
 // The fabric connections a sender may open (the fewest RoutingPlaneConnectionManager::MaxConnections allows).
 inline constexpr uint32_t relay_chunk_scan_max_connections = 4;
 
-// The relay's hop runs on relay cores, each serving up to this many heads of one link, as far apart in the link's
-// order as the link's relay cores allow: a relay core's heads then arrive one at a time.
-inline constexpr uint32_t relay_chunk_scan_heads_per_relay_core = 2;
-
-// Head h's relay core and its slot there (its landing and next-state buffers): the relay cores are link 0's, then
-// link 1's, ...; the i-th head of a link (h = link + i * num_links) goes to its link's relay core i % cores, slot
-// i / cores.
+// A relay core handles one link's heads. The caller reserves one entry and one final
+// state per head slot in its landing shard. The shard shape uniquely identifies the
+// slot count and is already part of the program cache key.
 struct RelaySlot {
     uint32_t core;
     uint32_t slot;
 };
-// The relay cores of a link, and of links [0, links).
-inline uint32_t relay_chunk_scan_link_relay_cores(uint32_t heads, uint32_t num_links, uint32_t link) {
-    constexpr uint32_t per_core = relay_chunk_scan_heads_per_relay_core;
-    return link < heads ? ((heads - link + num_links - 1) / num_links + per_core - 1) / per_core : 0;
-}
-inline uint32_t relay_chunk_scan_relay_cores(uint32_t heads, uint32_t num_links, uint32_t links) {
-    uint32_t cores = 0;
-    for (uint32_t l = 0; l < links; ++l) {
-        cores += relay_chunk_scan_link_relay_cores(heads, num_links, l);
+
+struct RelayPlacement {
+    uint32_t heads;
+    uint32_t links;
+    uint32_t per_core;
+
+    uint32_t link_cores(uint32_t link) const {
+        return link < heads ? ((heads - link + links - 1) / links + per_core - 1) / per_core : 0;
     }
-    return cores;
-}
-inline uint32_t relay_chunk_scan_relay_cores(uint32_t heads, uint32_t num_links) {
-    return relay_chunk_scan_relay_cores(heads, num_links, num_links);
-}
-inline RelaySlot relay_chunk_scan_relay_slot(uint32_t head, uint32_t heads, uint32_t num_links) {
-    const uint32_t link = head % num_links;
-    const uint32_t index = head / num_links;
-    const uint32_t cores = relay_chunk_scan_link_relay_cores(heads, num_links, link);
-    return {relay_chunk_scan_relay_cores(heads, num_links, link) + index % cores, index / cores};
-}
+
+    uint32_t before(uint32_t link) const {
+        uint32_t count = 0;
+        for (uint32_t l = 0; l < link; ++l) {
+            count += link_cores(l);
+        }
+        return count;
+    }
+
+    uint32_t relay_cores() const { return before(links); }
+
+    // Heads of a link cycle over its relay cores before filling the next slot.
+    RelaySlot slot(uint32_t head) const {
+        const uint32_t link = head % links;
+        const uint32_t index = head / links;
+        const uint32_t cores = link_cores(link);
+        return {before(link) + index % cores, index / cores};
+    }
+
+    // The correction cores come first, then two senders per link and the relay cores.
+    uint32_t cores_per_head(size_t cores) const { return (cores - 2 * links - relay_cores()) / heads; }
+};
 
 // Heads whose correction cores share a grid column (kernels/correction_core.hpp).
 inline uint32_t relay_chunk_scan_heads_per_column(uint32_t grid_y, uint32_t first_row, uint32_t cores_per_head) {
     return (grid_y - first_row) / cores_per_head;
-}
-
-// The cores of each head: the op's cores are the heads' correction cores, head by head, then two senders per link,
-// then the relay cores.
-inline uint32_t relay_chunk_scan_cores_per_head(size_t cores, uint32_t heads, uint32_t num_links) {
-    return (cores - 2 * num_links - relay_chunk_scan_relay_cores(heads, num_links)) / heads;
 }
 
 // Legacy program descriptors: the metal2 ProgramSpec cannot yet open fabric connections.

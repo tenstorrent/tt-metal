@@ -62,6 +62,7 @@ public:
     bool ring = false, wrap_y = false;
     uint32_t gather_links = 0;  // links (the gather's)
     uint32_t payload = 0;
+    uint32_t shared_input_offset = 0;  // nonzero only when gathering both TP shards
     std::optional<ReduceScatterPlan> reduce_scatter;
     std::optional<SharedExpertSizing> sizing;
     // gather

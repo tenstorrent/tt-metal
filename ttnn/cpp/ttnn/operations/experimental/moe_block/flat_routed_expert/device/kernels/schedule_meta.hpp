@@ -43,9 +43,11 @@ constexpr uint32_t kLoadWord = kSubBlocks + kMaxEntries;
 constexpr uint32_t kLastRowTiles = kLoadWord + kMaxEntries;
 constexpr uint32_t kWords = kLastRowTiles + kMaxEntries;  // the page holds this many words (host: schedule_page_bytes)
 
-constexpr uint32_t load_word(uint32_t load, uint32_t ring_region, bool last_use) {
-    return load | (ring_region << 8) | (static_cast<uint32_t>(last_use) << 16);
+constexpr uint32_t load_word(uint32_t load, uint32_t ring_region, bool last_use, bool up_residual) {
+    return load | (ring_region << 8) | (static_cast<uint32_t>(last_use) << 16) |
+           (static_cast<uint32_t>(up_residual) << 17);
 }
+constexpr bool load_word_up_residual(uint32_t word) { return ((word >> 17) & 1u) != 0; }
 constexpr uint32_t load_word_load(uint32_t word) { return word & 0xFFu; }
 constexpr uint32_t load_word_ring_region(uint32_t word) { return (word >> 8) & 0xFFu; }
 constexpr bool load_word_last_use(uint32_t word) { return ((word >> 16) & 1u) != 0; }

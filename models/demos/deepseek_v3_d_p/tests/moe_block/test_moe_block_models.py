@@ -39,6 +39,7 @@ from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
+from models.demos.deepseek_v3_d_p.tests.measure.stage_targets import MOE_PERF_MARGIN, MOE_STAGE_BANDS, MOE_STAGE_US
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.moe_block_op_checks import (
@@ -67,7 +68,7 @@ class BlockCase:
     weights: str = "random"  # "random" | "weka" (Kimi-K3: the layer's real weights, the golden trace's activations)
     layer: int = 1  # (weka: the model layer)
     pcc: Optional[float] = None  # (None: the model's floor; weka: K3_GOLDEN_PCC)
-    perf_margin: float = 0.05  # (over the baselines in BLOCK_US)
+    perf_margin: float = MOE_PERF_MARGIN  # (over the baselines in BLOCK_US)
     calls: int = 10
     # a padded chunk (actual_start, actual_end): main's chunked-prefill metadata - the chunk's real tokens, in main's
     # rotated layout over the SP rows (chunk_layout.rotated_chunk_positions); None: every row real
@@ -166,6 +167,15 @@ CASES = [
     # packed forward), full and a partial chunk resumed mid-slab
     BlockCase("mistral_large_4_stage", "4x4", 2560),
     BlockCase("mistral_large_4_stage", "4x4", 2560, pad=(2560, 2560 + 1600)),
+    # Flash uses two different activations for its router and its shared expert.
+    BlockCase("mistral_5_flash", "4x4", 2560),
+    BlockCase("mistral_5_flash", "4x4", 2560, pad=(1600, 1600 + 1025)),
+    BlockCase(
+        "mistral_5_flash",
+        "4x4",
+        10240,
+        chunks=((0, 0, 2560), (0, 2560, 4160), (1, 640, 1280), (15, 2528, 2560)),
+    ),
     # Whole-Galaxy block benchmarks (independent of the stage layout).
     BlockCase("mistral_large_4", "8x4", 5120),
     BlockCase("minimax_m4", "8x4", 5120),
@@ -222,19 +232,22 @@ class _Run:
     pad_words: Optional[tuple] = None  # (... and the block's actual_start / actual_end device words: traceable)
     meta: Optional[object] = None  # (a packed forward: its metadata words, one uint32 device tensor)
     F: int = 1
+    shared_tt: Optional[object] = None
 
     def __call__(self, eager: bool = False):
         """One call through the model adapter (TtMoEBlockFfn) on the case's input, its padding as the model passes it:
         main's one-chunk contract - eager, actual_isl / actual_start (host-written words); else the metadata tuple of
         device scalars (traceable) - or a packed forward's metadata words."""
         if self.meta is not None:
-            return self.ffn(self.x_tt, forward_metadata=self.meta, forward_chunks=self.F)
+            return self.ffn(self.x_tt, shared_input=self.shared_tt, forward_metadata=self.meta, forward_chunks=self.F)
         if self.pad is None:
-            return self.ffn(self.x_tt)
+            return self.ffn(self.x_tt, shared_input=self.shared_tt)
         start, end = self.pad
         if eager:
-            return self.ffn(self.x_tt, actual_isl=end - start, actual_start=start)
-        return self.ffn(self.x_tt, actual_isl=end - start, metadata=(None, *self.pad_words))
+            return self.ffn(self.x_tt, shared_input=self.shared_tt, actual_isl=end - start, actual_start=start)
+        return self.ffn(
+            self.x_tt, shared_input=self.shared_tt, actual_isl=end - start, metadata=(None, *self.pad_words)
+        )
 
 
 def _real_rows(case: BlockCase, R: int) -> torch.Tensor:
@@ -314,16 +327,21 @@ def _setup(
         ffn = TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
         ffn._test_sd = sd
         pcc = case.pcc if case.pcc is not None else m.pcc
-    x_tt = ttnn.from_torch(
-        x.reshape(1, 1, case.chunk, H),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
-    )
+
+    def upload(rows):
+        return ttnn.from_torch(
+            rows.reshape(1, 1, case.chunk, H),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
+        )
+
     ffn._test_x = x
-    run = _Run(ffn, x_tt, want, pcc)
+    run = _Run(ffn, upload(x), want, pcc)
+    if m.shared_input is not None:
+        run.shared_tt = upload(m.shared_input(x))
     if case.pad is not None:
         assert case.weights == "random", "padded cases: random weights only"
         block = ffn._block(case.chunk)
@@ -404,7 +422,7 @@ BLOCK_US = {
     # (carve moe_head of the rows below: scaled by the local b07u02 A/B of half-sync DEST, mean of 2)
     "dsv41_flash-8x4-5120": (221.5, 178.7, 687.2, 43.8),
     "glm53-4x4-10240": (1068.8, 613.9, 1910.4, 193.2),
-    "glm53-4x4-2560": (317.3, 182.6, 998.2, 73.1),
+    **MOE_STAGE_US,
     "glm53-4x4-5120": (533.4, 323.1, 1158.5, 117.1),
     "glm53-4x4-xy-7680": (625.5, 343.1, 1294.5, 98.6),
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
@@ -414,7 +432,6 @@ BLOCK_US = {
     # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
     "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
-    "glm53-xy4-2560": (199.2, 135.3, 871.6, 52.2),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
@@ -432,13 +449,6 @@ BLOCK_US = {
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 145.7, 2432.6, 219.0),
-    "kimi_k3_1-xy4-2560": (373.1, 78.8, 2308.5, 126.4),
-    # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
-    # Mistral Large 4 tail: median of 35 traced replays on Blackhole 4x4 line x ring, 2026-12-19.
-    # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
-    # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
-    # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
-    "mistral_large_4_stage-4x4-2560": (290.8, 94.9, 1400.4, 41.2),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
     "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
@@ -456,14 +466,9 @@ BLOCK_US = {
 # Cases gated two-sided (measure/gate.py's band: faster than baseline - margin fails too, "re-centre it"), each op at its
 # own margin, from the measured run-to-run spread: (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail).
 # Every other case keeps perf_failure's one-sided limit (baseline + perf_margin + SLACK_US).
-BAND_MARGINS = {
-    # Dispatch round medians were 92.8-95.9 us with BFP8 (seven rounds of five replays).
-    # On the original 130 W Galaxy, 14 runs across both tray halves gave head 288.8-292.7,
-    # combine 1383.8-1417.1 and tail 54.8-61.4 us. Host differences can exceed these bands.
-    "mistral_large_4_stage-4x4-2560": (0.05, 0.05, 0.05, 0.10),
-}
-# test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
-PERF_CASES = [c for c in CASES if c.model != "mistral_large_4_stage" or c.id in BLOCK_US]
+BAND_MARGINS = MOE_STAGE_BANDS
+# Only calibrated stage cases enter this suite. Flash's real-input gates live in its test_blocks.py.
+PERF_CASES = [c for c in CASES if c.model not in ("mistral_large_4_stage", "mistral_5_flash") or c.id in BLOCK_US]
 
 
 def _spread(t):
@@ -475,7 +480,7 @@ def _spread(t):
     ) + (f" | other {len(t['other'])} programs {sum(t['other']) / 1e3:.0f} us" if t.get("other") else "")
 
 
-def _traced_times(run: _Run, mesh_device, out=None) -> dict:
+def _traced_times(run: _Run, mesh_device, out=None, *, on_records=None) -> dict:
     """{op: [ns]} of PERF_RUNS replays of one captured call, each op's slowest chip. A barrier ahead of the block in
     the trace (op_checks.MeshBarrier): every chip starts the head together - with it the head is 202 (199-204) us, with
     or without a long device lead ahead. MOE_PERF_BARRIER=0 measures without it. out: a list the captured call's output
@@ -493,7 +498,7 @@ def _traced_times(run: _Run, mesh_device, out=None) -> dict:
     y = run()
     ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
     ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # (a warm replay)
-    t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
+    t = traced_op_device_times(mesh_device, tid, PERF_RUNS, on_records=on_records)
     ttnn.release_trace(mesh_device, tid)
     if barrier is not None:
         barrier.close()
@@ -564,7 +569,7 @@ EAGER_RUNS = 5
 EAGER_FLUSH_BYTES = 256 << 20  # (past the host's last-level cache: a cold forward, as one between other layers' ops)
 
 
-@_parametrize([c for c in CASES if c.model != "mistral_large_4_stage"])  # (ML4: measured only, no consumer)
+@_parametrize([c for c in CASES if c.model not in ("mistral_large_4_stage", "mistral_5_flash")])
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_eager_time(case, mesh_device, device_params):
@@ -648,6 +653,54 @@ def _landing_params(stages=None):
                 )
             )
     return out
+
+
+@pytest.mark.parametrize(
+    "model, mesh, mesh_device, device_params",
+    _landing_params({m: ("4x4",) for m in ("glm53", "kimi_k3_1", "mistral_large_4_stage", "mistral_5_flash")}),
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+def test_head_plan_weight_traffic(model, mesh, mesh_device, device_params):
+    """Read the actual 4x4 shared-engine packing without running any kernels."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
+
+    m = MODELS[model]
+    try:
+        ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer)
+        block = ffn._block(2560)
+        plan = block.head_fit.planned[0]
+        d = ffn.dims
+        print(
+            "Head packing",
+            model,
+            plan.layout,
+            plan.predicted_us,
+            plan.parts,
+            d.emb_dim,
+            d.shared_expert_hidden_dim,
+            d.latent_dim,
+            block.dtypes.shared_weights,
+            m.mesh_params()["fabric_payload_size"],
+        )
+        assert plan.parts["engine_weight_reads"] in (1, plan.layout.row_chunks)
+        assert plan.parts["shared_input_step_bytes"] == (2 * 11 * 2048 if model == "mistral_5_flash" else 0)
+        assert block.dtypes.shared_weights == ttnn.bfloat8_b
+        assert block.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
+        assert block.dtypes.routed_weights == ttnn.bfloat4_b
+        # Up and down, plus gate on the gated models. Count the TP shard
+        # of the latent projection. K3.1 has padded passes in this layout.
+        matrices = 2 if model == "mistral_5_flash" else 3
+        width = matrices * d.shared_expert_hidden_dim + (d.latent_dim or 0)
+        logical_bytes = (d.emb_dim // 32) * (width // 4 // 32) * 1088
+        packed_bytes = plan.parts["engine_weight_bytes"]
+        if model == "kimi_k3_1":
+            assert packed_bytes >= logical_bytes
+        else:
+            assert packed_bytes == logical_bytes
+        assert all(plan.parts[k + "_tile_products"] > 0 for k in ("up", "down", "router"))
+    finally:
+        _release_blocks(mesh_device)
 
 
 @pytest.mark.parametrize(

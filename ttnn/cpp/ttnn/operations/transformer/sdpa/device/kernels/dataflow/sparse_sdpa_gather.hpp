@@ -157,6 +157,7 @@ template <
     uint32_t ShardStrideGap,
     uint32_t SlabStrideGap,
     uint32_t RingDepth,
+    uint32_t ReadBytes = 0,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather(
     Noc& noc,
@@ -181,7 +182,12 @@ FORCE_INLINE void trid_ring_gather(
         const uint32_t page =
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(
                 idx_ptr[base + p]);
-        noc.async_read(kv, local_l1, k_row_bytes, {.page_id = page_offset + page}, {.addr = dst_l1 + p * k_row_bytes});
+        noc.async_read(
+            kv,
+            local_l1,
+            ReadBytes == 0 ? k_row_bytes : ReadBytes,
+            {.page_id = page_offset + page},
+            {.addr = dst_l1 + p * k_row_bytes});
     }
     const uint32_t to_drain = (cnt < D) ? cnt : D;
     for (uint32_t d = 0; d < to_drain; ++d) {
@@ -286,6 +292,7 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    uint32_t ReadBytes,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather_staged(
@@ -327,7 +334,7 @@ FORCE_INLINE void trid_ring_gather_staged(
             coord = noc_coord_of(a);
             src = static_cast<uint32_t>(a);
         }
-        noc_async_read_one_packet_with_trid(coord, src, dst, k_row_bytes, trid);
+        noc_async_read_one_packet_with_trid(coord, src, dst, ReadBytes, trid);
         if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
             compiler_barrier();
             scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
@@ -363,6 +370,7 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    uint32_t KeyDim,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void gather_scaled_rows(
@@ -376,6 +384,13 @@ FORCE_INLINE void gather_scaled_rows(
     uint32_t hi,
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
+    // In SCALED_FP8_VK both V and K live in the FP8 field. Keep the cache, stage and compute
+    // strides intact, but stop each NoC read after the final FP32 scale. Ordinary MLA also uses
+    // the BF16 RoPE suffix and retains the full page read.
+    constexpr bool separate_kv = KeyDim < LatentRowBytes;
+    constexpr uint32_t read_bytes =
+        separate_kv ? LatentRowBytes + scaled_kv_scale_bytes(LatentRowBytes) : PackedRowBytes;
+    static_assert(read_bytes <= PackedRowBytes);
     if constexpr (Staging) {
         trid_ring_gather_staged<
             BlockCyclic,
@@ -386,10 +401,17 @@ FORCE_INLINE void gather_scaled_rows(
             tuning::SCALED_K_TRID_RING,
             FusedDequant,
             PackedRowBytes,
-            LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
+            LatentRowBytes,
+            read_bytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
     } else {
-        trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::SCALED_K_TRID_RING>(
-            noc, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
+        trid_ring_gather<
+            BlockCyclic,
+            ChunkLocal,
+            Sp,
+            ShardStrideGap,
+            SlabStrideGap,
+            tuning::SCALED_K_TRID_RING,
+            read_bytes>(noc, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
         scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
             dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
     }

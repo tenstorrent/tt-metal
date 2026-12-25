@@ -97,10 +97,10 @@ class MeshBarrier:
         ttnn.deallocate(self.tok)
 
 
-def op_device_times(mesh_device, run_fn, ops: dict = BLOCK_OPS):
+def op_device_times(mesh_device, run_fn, ops: dict = BLOCK_OPS, *, on_records=None):
     """run_fn's programs on the real-time profiler: {op: [device ns of each of its programs, in dispatch order]}
     (each program's slowest chip), plus the programs that matched no op under "other"."""
-    _, per_program = profile_realtime_program_merged(mesh_device, run_fn)
+    _, per_program = profile_realtime_program_merged(mesh_device, run_fn, on_records=on_records)
     out = {op: [] for op in ops}
     out["other"] = []
     for entry in per_program.values():
@@ -110,14 +110,24 @@ def op_device_times(mesh_device, run_fn, ops: dict = BLOCK_OPS):
     return out
 
 
-def traced_op_device_times(mesh_device, trace_id, replays: int, ops: dict = BLOCK_OPS, after_replay=None):
+def traced_op_device_times(
+    mesh_device, trace_id, replays: int, ops: dict = BLOCK_OPS, after_replay=None, *, on_records=None
+):
     """Each of `replays` executions of a captured trace on its own profiler window (a trace's programs keep one runtime
     id, so replays in one window merge into one record): {op: [device ns a replay]}. after_replay(): e.g. fold the
-    replay's outputs into a DeterminismMarker (outside the timed program set: its own programs land in "other")."""
+    replay's outputs into a DeterminismMarker (outside the timed program set: its own programs land in "other").
+    on_records receives one list of unmerged chip records per measured replay, excluding warmup."""
     out = {op: [] for op in ops}
     out["other"] = []
     for _ in range(PERF_WARMUP):
         ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+    if on_records is not None:
+        # The profiler delivers records asynchronously, even after a blocking
+        # warmup. Trace replays reuse runtime IDs. Drain one untimed window
+        # before requiring exactly one record per chip for each measured op.
+        profile_realtime_program_merged(
+            mesh_device, lambda: ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
+        )
     for _ in range(replays):
 
         def one():
@@ -125,7 +135,7 @@ def traced_op_device_times(mesh_device, trace_id, replays: int, ops: dict = BLOC
             if after_replay is not None:
                 after_replay()
 
-        t = op_device_times(mesh_device, one, ops)
+        t = op_device_times(mesh_device, one, ops, on_records=on_records)
         for op, v in t.items():
             out[op].extend(v)
     return out

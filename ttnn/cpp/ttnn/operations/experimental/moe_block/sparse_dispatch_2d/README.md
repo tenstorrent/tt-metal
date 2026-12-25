@@ -37,9 +37,15 @@ For GLM 5.3 with 10,240 slots and width 6,144, each chip on an 8×4 mesh holds
 320 BF16 rows (3.75 MiB) and 10,240 packed pages (63.75 MiB). On 4×4 the local
 input grows to 640 rows (7.5 MiB). The packed allocation stays the same size.
 
-Each port buffers two groups of packed rows in the shared L1 arena. At a group size
+Each port normally buffers two groups of packed rows in the shared L1 arena. At a group size
 of eight, GLM uses `2 * 8 * 6528` bytes (102 KiB) per port for rows. The arena
 also serves other ops, so reducing this buffer need not reduce the arena allocation.
+
+On the 4×4 line × ring, Flash F1 uses 160 rows per chip. With the 7,232-byte fabric
+profile and sufficient arena space, a port buffers four groups of eight 1,664-byte
+rows (52 KiB). The reader alternates two transaction IDs for payloads and polls
+wave counters on a third. It publishes rows and metadata together in FIFO order
+and drains before waiting for another port. The wire format stays the same.
 
 ## Program
 

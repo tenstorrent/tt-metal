@@ -207,8 +207,8 @@ constexpr uint32_t kHeaderEndFlag = 2;
 // last row (rows are aligned pages), or bytes 48-63 of a header-only END. The worker trusts the header once its stamp
 // is there, then reads the slot once the trailer stamp is there too (the write landed: a packet's bytes land in address
 // order). Before the credit goes back (and at start) it zeroes the header stamp, END's trailer word and every row's
-// stamp word, so a trailer not yet written reads 0. Stamps also reach the output's row padding (never its logical
-// bytes).
+// stamp word, so a trailer not yet written reads 0. Stamps also reach the unused output suffix
+// (row padding or, for SCALED_FP8_VK, the unused RoPE field).
 constexpr uint32_t kEndPacketBytes = 64;
 constexpr uint32_t kStampTrailerBytes = 16;
 constexpr uint32_t kHeaderSequenceStamp = 3;

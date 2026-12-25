@@ -115,6 +115,15 @@ void RecurrentChunkScanOperation::validate_on_program_cache_miss(
     const auto NC = attrs.num_chunks;
     const auto K = attrs.key_dim;
     const auto V = attrs.value_dim;
+    TT_FATAL(
+        !attrs.parallel_paths || (attrs.emit_outputs && K == 128 && V == 128),
+        "{}: parallel_paths requires an emitting summary with 128 key and value channels",
+        operation_name);
+    TT_FATAL(
+        !attrs.share_state_storage ||
+            (attrs.mode == RecurrentChunkScanMode::SUMMARY && attrs.emit_outputs && K == 128 && V == 128),
+        "{}: share_state_storage requires an emitting summary with 128 key and value channels",
+        operation_name);
     check_shape(in.v_beta, Shape({BH, NC, chunk_size, V}), "v_beta", operation_name);
     check_shape(in.kd, Shape({BH, NC, chunk_size, K}), "kd", operation_name);
     check_shape(in.q_decay, Shape({BH, NC, chunk_size, K}), "q_decay", operation_name);
@@ -142,8 +151,15 @@ void RecurrentChunkScanOperation::validate_on_program_cache_miss(
         check_summary_memory_layout(attrs.output_mem_config, operation_name, "memory_config");
         // Per-core value blocks wider than DST are not validated on device, and nothing checks that their FP32
         // state ring, carry and value buffers fit L1, so they stay rejected.
+        const auto value_tiles = V / tt::constants::TILE_WIDTH;
         const auto distribution = kda_factory_detail::distribute_value_blocks(
-            in.v_beta.device()->compute_with_storage_grid_size(), BH, V / tt::constants::TILE_WIDTH);
+            in.v_beta.device()->compute_with_storage_grid_size(),
+            BH,
+            attrs.parallel_paths ? 2 * value_tiles : value_tiles);
+        TT_FATAL(
+            !attrs.parallel_paths || distribution.value_tiles_per_core == 1,
+            "{}: parallel_paths needs eight workers in a line per head",
+            operation_name);
         const uint32_t dest_tiles = ttnn::get_dest_reg_count(attrs.compute_kernel_config);
         TT_FATAL(
             distribution.value_tiles_per_core <= dest_tiles,
@@ -241,6 +257,11 @@ RecurrentChunkScanOperation::create_op_performance_model(
             .fpu_multiply_ops = instances * 2.0 * key_dim * value_dim,
             .fpu_add_ops = instances * 2.0 * chunk * value_dim,
         };
+        if (attrs.emit_outputs) {
+            // compute_summary also emits q_decay @ S + intra @ v_new on both the zero and identity paths.
+            work.fpu_matrix_flops += instances * 4.0 * chunk * (key_dim + chunk) * value_dim;
+            work.fpu_add_ops += instances * 2.0 * chunk * value_dim;
+        }
     }
     std::vector<const Tensor*> inputs = {
         &in.v_beta, &in.kd, &in.q_decay, &in.intra, &in.k_dec_t, &in.final_decay, &in.t_inv};
@@ -274,7 +295,9 @@ std::vector<Tensor> recurrent_chunk_scan(
     bool tail,
     bool init,
     bool emit_outputs,
-    const std::optional<MemoryConfig>& emit_mem_config) {
+    const std::optional<MemoryConfig>& emit_mem_config,
+    bool parallel_paths,
+    bool share_state_storage) {
     const auto& value_shape = v_beta.logical_shape();
     const auto& key_shape = kd.logical_shape();
     const std::string_view operation_name =
@@ -291,6 +314,8 @@ std::vector<Tensor> recurrent_chunk_scan(
             .tail = tail,
             .init = init,
             .emit_outputs = emit_outputs,
+            .parallel_paths = parallel_paths,
+            .share_state_storage = share_state_storage,
             .emit_mem_config = emit_mem_config,
             .sequence_parallel_axis = sequence_parallel_axis,
             .output_mem_config = output_mem_config,

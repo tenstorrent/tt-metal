@@ -1628,6 +1628,129 @@
   sp_config: sc1
 
 
+# Flash uses the same two 4x4 halves for both widths. Keep explicit selection until
+# both checkpoint gates pass and the shared inputs and performance baselines are available.
+- name: "(Mistral-5-Flash) module suites on both 4×4 halves, SC1"
+  cmd: |
+    set -euo pipefail
+    mpirun --pernode --bind-to none --tag-output -x M5_FLASH_CI_ROOT -x PREFILL_SUMMARIES -x GITHUB_SHA bash -lc '
+      cd /home/user/tt-metal
+      exec bash models/demos/nemochonk_flash_422b_a24b_preview/scripts/blaze.sh blocks
+    '
+  test_type: m5_flash_blocks
+  test_tags: [mistral_5_flash]
+  opt_in: true
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 60
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash) 7,680-token KV accuracy F1 2x[4,4], SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1200
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 30 * 60 ))
+    exec bash models/demos/nemochonk_flash_422b_a24b_preview/scripts/blaze.sh accuracy
+  test_type: m5_flash_accuracy_f1
+  test_tags: [mistral_5_flash]
+  opt_in: true
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 30
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash) 7,680-token KV accuracy F4 2x[4,4], SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1200
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 30 * 60 ))
+    exec bash models/demos/nemochonk_flash_422b_a24b_preview/scripts/blaze.sh accuracy --variant packed
+  test_type: m5_flash_accuracy_f4
+  test_tags: [mistral_5_flash]
+  opt_in: true
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 30
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash) 56,320-token perf F1 2x[4,4], SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1200
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 30 * 60 ))
+    exec bash models/demos/nemochonk_flash_422b_a24b_preview/scripts/blaze.sh perf
+  test_type: m5_flash_perf_f1
+  test_tags: [mistral_5_flash]
+  opt_in: true
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 30
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash) 56,320-token perf F4 2x[4,4], SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export TABLE_WAIT_SECS=1200
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 30 * 60 ))
+    exec bash models/demos/nemochonk_flash_422b_a24b_preview/scripts/blaze.sh perf --variant packed
+  test_type: m5_flash_perf_f4
+  test_tags: [mistral_5_flash]
+  opt_in: true
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 30
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
 # Mistral Large 4 on one Galaxy, 35 + 37 layers. Each job can start with a cold 593 GB
 # weight cache on Weka. Only the 1M job uses the 14 kW performance baselines.
 - name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, batch 1, SC1"

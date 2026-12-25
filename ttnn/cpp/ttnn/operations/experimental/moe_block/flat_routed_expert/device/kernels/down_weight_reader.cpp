@@ -32,6 +32,7 @@
 #include "flat_options.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "y_row_major.hpp"
+#include "ksplit_rs.hpp"
 
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
@@ -102,7 +103,16 @@ void kernel_main() {
     CombineProgress<> combine_progress;
     combine_progress.init(schedule, local_experts, true);
     uint32_t sub_blocks_written = 0;
+    // (K-split: the team's reduce-scatter, polled here: RS args after the schedule args)
+    constexpr uint32_t ks = flat_options::down_ksplit;
+    TeamReduceScatter<ks, flat_options::row_tiles_per_sub_block> rs;
+    if constexpr (ks > 1) {
+        rs.init(flat_options::rs_arg_base, schedule.total_sub_blocks);
+    }
     auto poll_y = [&]() {
+        if constexpr (ks > 1) {
+            rs.poll(schedule);
+        }
         if constexpr (writes_y) {
             y_writer.issue(schedule);
             if (y_writer.retire(schedule)) {
@@ -142,7 +152,16 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         cb_push_back(in1_cb, count * block_tiles);
+        if constexpr (ks > 1) {
+            rs.poll(schedule);
+        }
         block += count;
+    }
+    if constexpr (ks > 1) {
+        while (!rs.done()) {
+            poll_y();  // (the y writer too: compute waits on both)
+        }
+        noc_async_write_set_trid(0);
     }
     if constexpr (writes_y) {
         while (sub_blocks_written < schedule.total_sub_blocks) {

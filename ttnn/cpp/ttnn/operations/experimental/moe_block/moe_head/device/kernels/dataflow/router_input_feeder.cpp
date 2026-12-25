@@ -126,6 +126,12 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
                 get_write_ptr(cb_expert_index) + tile * moe_block_tiles::kBf16TileBytes,
                 moe_block_tiles::kBf16TileBytes);
         }
+#ifdef ROUTER_REMAP_OFFSET
+        noc_async_read(
+            expert_index_accessor.get_noc_addr(expert_tiles),
+            args.best_page_l1 + ROUTER_REMAP_OFFSET,
+            moe_block_tiles::kBf16TileBytes);
+#endif
         noc_async_read_barrier();
         cb_push_back(cb_bias, expert_tiles);
         cb_push_back(cb_expert_index, expert_tiles);

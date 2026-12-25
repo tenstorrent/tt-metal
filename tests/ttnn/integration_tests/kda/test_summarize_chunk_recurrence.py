@@ -78,8 +78,8 @@ def _summarize_chunk_recurrence_ops(
     inputs: Sequence[torch.Tensor | ttnn.Tensor],
     outputs: Sequence[torch.Tensor | ttnn.Tensor],
 ) -> tuple[perf_model.FpuOps, perf_model.SfpuOps]:
-    if len(inputs) != 7 or len(outputs) != 1:
-        raise ValueError("chunk-recurrence summary requires seven inputs and one packed output")
+    if len(inputs) != 7 or len(outputs) not in (1, 4):
+        raise ValueError("summary requires seven inputs, one packed output and optional terms, final E and final B")
     tensors = (*inputs, *outputs)
     if any(any(dimension <= 0 for dimension in tensor.shape) for tensor in tensors):
         raise ValueError("chunk-recurrence summary tensor shapes must be positive")
@@ -107,12 +107,30 @@ def _summarize_chunk_recurrence_ops(
     ):
         raise ValueError("chunk-recurrence summary tensor shapes are inconsistent")
 
+    emit_outputs = len(outputs) == 4
+    if emit_outputs:
+        # Terms may be split among L1 correction cores, each with its own
+        # consecutive block of whole chunks for the two seed states.
+        _, terms, final_e, final_b = outputs
+        if (
+            len(terms.shape) != 4
+            or terms.shape[0] % batch_heads
+            or terms.shape[1] != 2
+            or terms.shape[2] % CHUNK_SIZE
+            or terms.shape[0] * terms.shape[2] != batch_heads * num_chunks * CHUNK_SIZE
+            or terms.shape[3] != value_dim
+            or any(tuple(t.shape) != (batch_heads, key_dim, value_dim) for t in (final_e, final_b))
+        ):
+            raise ValueError("inconsistent emitted summary tensors")
     instances = batch_heads * num_chunks
+    # On each path, the state update uses two C×K×V products and one
+    # C×C×V product. Emitting the outputs adds one of each plus a sum.
+    products = (2 + int(emit_outputs)) * key_dim + (1 + int(emit_outputs)) * CHUNK_SIZE
     return (
         perf_model.FpuOps(
-            matrix_flops=instances * (8 * CHUNK_SIZE * key_dim * value_dim + 4 * CHUNK_SIZE**2 * value_dim),
+            matrix_flops=instances * 4 * CHUNK_SIZE * value_dim * products,
             multiply_ops=instances * 2 * key_dim * value_dim,
-            add_ops=instances * 2 * CHUNK_SIZE * value_dim,
+            add_ops=instances * (4 if emit_outputs else 2) * CHUNK_SIZE * value_dim,
         ),
         perf_model.SfpuOps(),
     )
@@ -150,6 +168,28 @@ def test_summarize_chunk_recurrence_work_golden() -> None:
 
     assert fpu == perf_model.FpuOps(matrix_flops=9216, multiply_ops=8, add_ops=128)
     assert sfpu == perf_model.SfpuOps()
+
+    emitted = (torch.empty((1, 2, 32, 2)), torch.empty((1, 2, 2)), torch.empty((1, 2, 2)))
+    fpu, _ = _summarize_chunk_recurrence_ops(inputs, (torch.empty((1, 1, 2, 4)), *emitted))
+    assert fpu == perf_model.FpuOps(matrix_flops=17920, multiply_ops=8, add_ops=256)
+
+
+@pytest.mark.parametrize("blocks", [1, 6])
+def test_summarize_chunk_recurrence_work_gdp(blocks, expect_error):
+    # Flash on one Galaxy chip. Three updates for each of 640 tokens,
+    # twelve padded heads and 128-wide square affine transitions.
+    h, n, k, c = 12, 60, 128, CHUNK_SIZE
+    with torch.device("meta"):
+        x = torch.empty(h, n, c, k)
+        tri = torch.empty(h, n, c, c)
+        inputs = (x, x, x, tri, x.transpose(2, 3), torch.empty(h, n, k, 1), tri)
+        packed = torch.empty(1, h, k, 2 * k)
+        state = torch.empty(h, k, k)
+        terms = torch.empty(h * blocks, 2, n * c // blocks, k)
+    fpu, _ = _summarize_chunk_recurrence_ops(inputs, (packed, terms, state, state))
+    assert fpu == perf_model.FpuOps(matrix_flops=5284823040, multiply_ops=23592960, add_ops=11796480)
+    with expect_error(ValueError, "inconsistent emitted"):
+        _summarize_chunk_recurrence_ops(inputs, (packed, terms[:, :, :-1], state, state))
 
 
 @pytest.mark.parametrize(
@@ -711,6 +751,35 @@ def test_summarize_chunk_recurrence_rejects_invalid_inputs(
             memory_config=memory_config,
             compute_kernel_config=compute_kernel_config,
             actual_start=zero_actual_start,
+        )
+
+
+@pytest.mark.parametrize("channels,emit", [(64, True), (128, False)])
+def test_shared_summary_rejects_unsupported_shapes(zero_actual_start, device, expect_error, channels, emit):
+    inputs = device_protocol(host_protocol(2, 2, channels, channels), device)
+    with expect_error(RuntimeError, "share_state_storage requires an emitting summary"):
+        ttnn.experimental.kda.summarize_chunk_recurrence(
+            *inputs, actual_start=zero_actual_start, emit_outputs=emit, share_state_storage=True
+        )
+
+
+@pytest.mark.parametrize(
+    "channels,emit,crowded,message",
+    [
+        (128, False, False, "requires an emitting summary"),
+        (64, True, False, "128 key and value channels"),
+        (128, True, True, "eight workers in a line per head"),
+    ],
+)
+def test_parallel_summary_rejects_unsupported_shapes(
+    zero_actual_start, device, expect_error, channels, emit, crowded, message
+):
+    grid = device.compute_with_storage_grid_size()
+    heads = grid.x * grid.y // 8 + 1 if crowded else 2
+    inputs = device_protocol(host_protocol(heads, 2, channels, channels), device)
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.kda.summarize_chunk_recurrence(
+            *inputs, actual_start=zero_actual_start, emit_outputs=emit, parallel_paths=True
         )
 
 

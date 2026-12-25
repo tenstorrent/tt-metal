@@ -34,6 +34,13 @@ constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngin
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
 constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTiles);
 constexpr uint32_t gate_up_k_steps = get_named_compile_time_arg_val(names::kGateUpKSteps);
+constexpr uint32_t shared_input_passes = get_named_compile_time_arg_val(names::kSharedInputPasses);
+constexpr uint32_t shared_input_step_bytes = get_named_compile_time_arg_val(names::kSharedInputStepBytes);
+constexpr uint32_t shared_input_offset = get_named_compile_time_arg_val(names::kSharedInputOffset);
+static_assert(!shared_input_offset || (shared_input_passes == 2 && shared_input_step_bytes == 0));
+static_assert(
+    shared_input_step_bytes == 0 ||
+    shared_input_step_bytes == row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes);
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
 // (the x families: family 0 / 1 - the even / odd K step positions - each spread over its subset of the row's columns)
@@ -89,6 +96,7 @@ struct RowDataflowArgs {
     uint32_t family_0_index;       // [2] my index in x family 0 (engine_columns: not in it)
     uint32_t family_1_index;       // [3] my index in x family 1 (engine_columns: not in it)
     uint32_t row_noc_y;            // [4] my row's NoC y
+    uint32_t shared_input_address;
     uint32_t x_address;            // [5] x (row block 0's)
     uint32_t x_k_tiles;            // [6] x's K tiles (the chip's slice)
     uint32_t x_first_k_tile;       // [7] its first K tile
@@ -172,7 +180,10 @@ RowDataflowArgs read_row_dataflow_args() {
     args.ports = moe_block_args::arg(ports_at);
     args.x_loaded_word = moe_block_args::arg(ports_at + 1);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
-    const uint32_t handoffs_at = ports_at + 4 + 2 * args.ports;  // (past the router-done word and y's address)
+    uint32_t handoffs_at = ports_at + 4 + 2 * args.ports;  // (past the router-done word and y's address)
+    if constexpr (shared_input_passes != 0) {
+        args.shared_input_address = moe_block_args::arg(handoffs_at++);
+    }
     args.handoffs = moe_head_reduce_scatter_words::kHandoffCount.get(moe_block_args::arg(handoffs_at));
     args.deferred_handoffs = moe_head_reduce_scatter_words::kHandoffsDeferred.get(moe_block_args::arg(handoffs_at));
     args.handoff_mailbox_word = moe_block_args::arg(handoffs_at + 1);
@@ -345,12 +356,18 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
         }
         for (uint32_t row_tile = 0; row_tile < row_tiles_per_core; ++row_tile) {
             for (uint32_t k_tile = 0; k_tile < k_step_tiles; ++k_tile) {
-                noc_async_read(
-                    x_accessor.get_noc_addr(
-                        global_row_tile(chunk, args.row * row_tiles_per_core + row_tile) * args.x_k_tiles +
-                        step * k_step_tiles + k_tile - args.x_first_k_tile),
-                    own_address(chunk, position) + (row_tile * k_step_tiles + k_tile) * moe_block_tiles::kBf16TileBytes,
-                    moe_block_tiles::kBf16TileBytes);
+                constexpr uint32_t tile_bytes = moe_block_tiles::kBf16TileBytes;
+                const uint32_t tile =
+                    global_row_tile(chunk, args.row * row_tiles_per_core + row_tile) * args.x_k_tiles +
+                    step * k_step_tiles + k_tile - args.x_first_k_tile;
+                const uint32_t dst = own_address(chunk, position) + (row_tile * k_step_tiles + k_tile) * tile_bytes;
+                noc_async_read(x_accessor.get_noc_addr(tile), dst, tile_bytes);
+                if constexpr (shared_input_offset != 0) {
+                    // The second source has the same sharded shape and accessor.
+                    // The existing read barrier covers both before XLOADED.
+                    const auto shared = TensorAccessor(x_args, args.shared_input_address, tile_bytes);
+                    noc_async_read(shared.get_noc_addr(tile), dst + shared_input_offset, tile_bytes);
+                }
             }
         }
     };
@@ -417,7 +434,43 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                                                                                moe_block_tiles::kBf16TileBytes;
                         if (is_mine(position)) {  // (position: segment position / steps_per_shard must be in - my
                                                   // own shard's always are)
-                            if (shard >= x_segments_per_shard) {
+                            uint32_t source = own_address(chunk, position);
+                            if (shared_input_offset != 0 && pass < shared_input_passes) {
+                                source += shared_input_offset;
+                            }
+                            if (shared_input_offset == 0 && pass < shared_input_passes) {
+                                // A sender owns at most one step in this segment when the planner enables
+                                // reuse. Preserve that step across the shared passes. The normal X gather
+                                // still fills x-own for the separate latent projection.
+                                if constexpr (shared_input_step_bytes != 0) {
+                                    source = args.x_in_address - shared_input_step_bytes;
+                                } else {
+                                    source = x_destination;
+                                }
+                                if (shared_input_step_bytes == 0 || pass == 0) {
+                                    constexpr uint32_t block_rows = row_chunks *
+                                                                    get_named_compile_time_arg_val(names::kEngineRows) *
+                                                                    row_tiles_per_core;
+                                    constexpr uint32_t hidden_tiles = gate_up_k_steps * k_step_tiles;
+                                    const auto shared = TensorAccessor(
+                                        x_args, args.shared_input_address, moe_block_tiles::kBf16TileBytes);
+                                    for (uint32_t r = 0; r < row_tiles_per_core; ++r) {
+                                        const uint32_t row = block * block_rows +
+                                                             global_row_tile(chunk, args.row * row_tiles_per_core + r);
+                                        for (uint32_t k = 0; k < k_step_tiles; ++k) {
+                                            noc_async_read(
+                                                shared.get_noc_addr(
+                                                    row * hidden_tiles + step_of(position) * k_step_tiles + k),
+                                                source + (r * k_step_tiles + k) * moe_block_tiles::kBf16TileBytes,
+                                                moe_block_tiles::kBf16TileBytes);
+                                        }
+                                    }
+                                    noc_async_read_barrier();
+                                }
+                                // For a distinct source, send() waits for its loopback before publishing
+                                // cb_x. The next segment may then reuse the slot. The H exchange waits
+                                // for all X rounds before any receiver credits that multicast.
+                            } else if (shard >= x_segments_per_shard) {
                                 // (XREADY counts the peer segments in this order, a chunk's after the last's)
                                 noc_semaphore_wait_min(
                                     x_ready,
@@ -426,9 +479,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& ch
                             constexpr uint32_t x_step_bytes =
                                 row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes;
                             if (position & 1) {
-                                x_family_1_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                                x_family_1_sender->send(source, x_destination, x_step_bytes);
                             } else {
-                                x_family_0_sender->send(own_address(chunk, position), x_destination, x_step_bytes);
+                                x_family_0_sender->send(source, x_destination, x_step_bytes);
                             }
                         } else {
                             // (the owner to ack: its family step over the whole K. The x families use Flag

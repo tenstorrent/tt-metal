@@ -8,6 +8,7 @@
 #include <vector>
 #include "outbound_socket_service_sync_device_operation.hpp"
 
+#include <internal/disaggregation/layer_ack_decoder.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -198,6 +199,7 @@ ttsl::hash::hash_t OutboundSocketServiceSyncOperation::compute_program_hash(
         args.scratch_cb_index,
         args.metadata_size_bytes,
         args.metadata_only,
+        args.ack_layer,
         args.worker_cores,
         args.coords != nullptr ? args.coords->hash : 0,
         args.metadata_ring_slots,
@@ -248,7 +250,8 @@ ttnn::Tensor outbound_socket_service_sync_impl(
     const ServiceT& service,
     const std::optional<ttnn::Tensor>& input,
     const std::optional<ttnn::Tensor>& metadata,
-    const std::vector<ttnn::Tensor>& extra_inputs = {}) {
+    const std::vector<ttnn::Tensor>& extra_inputs = {},
+    std::optional<uint32_t> ack_layer = std::nullopt) {
     using OperationType = ttnn::experimental::prim::OutboundSocketServiceSyncOperation;
     TT_FATAL(
         input.has_value() || metadata.has_value(),
@@ -310,6 +313,17 @@ ttnn::Tensor outbound_socket_service_sync_impl(
             attrs.metadata_slot_stride = service.get_metadata_slot_stride();
             attrs.metadata_data_offset = service.get_metadata_data_offset();
         }
+        if (ack_layer) {
+            TT_FATAL(
+                metadata_only && attrs.metadata_ring_slots > 1 &&
+                    service.metadata_size_bytes() == sizeof(tt::tt_metal::internal::TaggedAckRecord),
+                "outbound_socket_service_sync: ack_layer requires a 20-byte metadata-only D2H ring");
+            TT_FATAL(
+                attrs.metadata_size_bytes == sizeof(tt::tt_metal::internal::AckIdentity) && attrs.num_pages == 1 &&
+                    metadata->dtype() == DataType::UINT32 && metadata->layout() == Layout::ROW_MAJOR,
+                "outbound_socket_service_sync: ack_layer requires one row of three uint32 words");
+            attrs.ack_layer = ack_layer;
+        }
     }
     attrs.coords = service.get_sender_coord_table();
     TT_FATAL(
@@ -345,8 +359,9 @@ std::vector<ttnn::Tensor> outbound_socket_service_sync(
 ttnn::Tensor outbound_socket_service_sync(
     const tt::tt_metal::D2HStreamService& service,
     const std::optional<ttnn::Tensor>& input,
-    const std::optional<ttnn::Tensor>& metadata) {
-    return outbound_socket_service_sync_impl(service, input, metadata);
+    const std::optional<ttnn::Tensor>& metadata,
+    std::optional<uint32_t> ack_layer) {
+    return outbound_socket_service_sync_impl(service, input, metadata, {}, ack_layer);
 }
 
 }  // namespace ttnn::prim

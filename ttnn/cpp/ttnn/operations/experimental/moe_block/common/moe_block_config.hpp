@@ -23,12 +23,12 @@
 
 namespace ttnn::operations::experimental::moe_block {
 
-enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
+enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai, Relu2Softcap };
 // The router's score of a logit. Softmax: the scores are exp(logits) - the top-K's weights, each score over the picks'
 // sum, are then the softmax over all experts renormalized over the picks, and its top-K the logits' (the softmax's
 // own denominator cancels). The exp is not shifted by the token's largest logit: the weights are the softmax's only
 // while a token's top-K logits stay inside fp32 exp's range, (-87.3, 88.7) - above it a score is inf, below it 0.
-enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax };
+enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax, SigmoidLogitBias };
 
 struct ExpertActivation {
     ExpertActivationKind kind = ExpertActivationKind::Silu;
@@ -45,6 +45,7 @@ struct RouterSpec {
     RouterScoreFunc score_func = RouterScoreFunc::Sigmoid;
     float route_scale = 1.0f;  // routed_scaling_factor
     uint32_t fold = 1;  // proxy: candidates num_experts x fold, candidate c is expert c / fold (the MoE head only)
+    bool remap_experts = false;  // keep router order for top-K and map the selected ids to physical expert slots
 
     void check() const;  // TT_FATAL on an invalid field
     bool operator==(const RouterSpec&) const = default;
@@ -107,8 +108,8 @@ struct MoEBlockConfig {
     // reads every expert's weights again, so only where the chunk does not fit in one call (MoEBlock warns). The ops
     // plan for one piece (split_tokens); a call names its piece (split) for a padded chunk's real rows. 0 is 1.
     uint32_t chunk_splits = 0;
-    // Test only: the MoE head's row blocks (its kernels' loop over the chunk's rows, a block's rows each). 0 (always,
-    // outside tests): the head's planner picks the count (plan_moe_head).
+    // Zero lets plan_moe_head choose. Packed forwards can request one legal row block per chunk
+    // to preserve the serial router's reduction order. Does not split dispatch or expert work.
     uint32_t force_head_row_blocks = 0;
     // Padding rows: the ops run the chunk with pad_tokens more tokens, pad_tokens / SP rows appended to each SP row's
     // (a chunk whose rows a mesh row are not a multiple of 32 x TP - the head's rows rule); they are padding tokens of
@@ -148,8 +149,9 @@ uint32_t snap_step_bits(float q);  // q: 0 (off) or a power of two in [2^-126, 2
 
 // The experts' GLU activation as the device kernels take it (common/kernels/expert_activation.hpp, the shared and the
 // routed experts alike): its kind as the named compile-time arg kExpertActivationArgName (expert_activation_code: 0
-// SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU) and its constants as named compile-time args holding fp32 bit patterns
-// (expert_activation_constant_args; a constant the model leaves unset: default_expert_activation's).
+// SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU squared) and its constants as named compile-time args
+// holding fp32 bit patterns (expert_activation_constant_args; a constant the model leaves unset:
+// default_expert_activation's).
 inline constexpr const char* kExpertActivationArgName = moe_block_expert_activation_names::kKind;
 uint32_t expert_activation_code(ExpertActivationKind kind);
 std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(const ExpertActivation& activation);

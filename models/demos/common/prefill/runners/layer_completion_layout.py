@@ -15,6 +15,16 @@ class LayerCompletionLayout:
     rank_record_count: int  # records this rank emits per chunk
     rank_layer_ids: list  # this rank's records as global layers, in emission order; [] when dense
 
+    def require_dense(self, num_layers: int, first: int, count: int) -> None:
+        """Verify one ordered report per local layer before advertising dense acknowledgments."""
+        if (
+            self.completions_per_chunk != num_layers
+            or self.rank_first_record != first
+            or self.rank_record_count != count
+            or (self.rank_layer_ids and self.rank_layer_ids != list(range(first, first + count)))
+        ):
+            raise ValueError("Expected one ordered completion per global layer on each live chunk")
+
 
 def layer_completion_layout(
     layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None

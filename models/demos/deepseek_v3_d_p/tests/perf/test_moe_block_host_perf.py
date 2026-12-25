@@ -36,6 +36,7 @@ import torch
 import ttnn
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, band_failure, gate
+from models.demos.deepseek_v3_d_p.tests.measure.stage_targets import MOE_STAGE_MS
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
@@ -77,11 +78,10 @@ CASES = [
 # and the mean traced time. Cases without targets only report measurements.
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (2.03, 1.93),
-    "kimi_k3_1-xy4-2560": (3.01, 2.94),
+    **MOE_STAGE_MS,
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.64, 3.54),
     "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.12, 4.84),
     "glm53-8x4-5120": (1.11, 1.02),
-    "glm53-xy4-2560": (1.29, 1.20),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.63, 1.52),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.53, 2.45),
     "mistral_large_4-8x4-5120": (1.44, 1.35),

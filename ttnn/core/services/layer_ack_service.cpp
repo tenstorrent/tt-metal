@@ -60,14 +60,21 @@ LayerAckService::LayerAckService(
 
 LayerAckService::~LayerAckService() { join(); }
 
-void LayerAckService::start() {
+void LayerAckService::start(std::optional<uint32_t> first_sequence) {
+    if (first_sequence) {
+        TT_FATAL(
+            d2h_service_.metadata_size_bytes() == sizeof(internal::TaggedAckRecord) &&
+                d2h_service_.get_metadata_ring_slots() > 1,
+            "LayerAckService: tagged records require a {}-byte metadata ring",
+            sizeof(internal::TaggedAckRecord));
+    }
     bool expected = false;
     if (!running_.compare_exchange_strong(expected, true)) {
         return;
     }
     try {
         producer_ = internal::LayerCompletionQueue::connect(ring_shm_name_, connect_timeout_ms_);
-        reader_ = std::thread([this] { reader_loop(); });
+        reader_ = std::thread([this, first_sequence] { reader_loop(first_sequence); });
     } catch (...) {
         running_.store(false, std::memory_order_release);
         throw;
@@ -110,7 +117,7 @@ void LayerAckService::fail(std::exception_ptr error) {
     failed_.store(true, std::memory_order_release);
 }
 
-void LayerAckService::reader_loop() {
+void LayerAckService::reader_loop(std::optional<uint32_t> next_sequence) {
     std::vector<std::byte> metadata(d2h_service_.metadata_size_bytes());
     const auto sockets = d2h_service_.get_sockets();
     internal::LayerAckDecoder decoder(layout_);
@@ -159,9 +166,28 @@ void LayerAckService::reader_loop() {
             continue;  // keep the FIFO drained so the device does not stall; emit nothing more
         }
 
-        internal::AckIdentity identity{};
-        std::memcpy(&identity, metadata.data(), kAckIdentityBytes);  // unaligned buffer
-        const auto result = decoder.decode(identity);
+        internal::DecodeResult result;
+        if (next_sequence) {
+            internal::TaggedAckRecord record{};
+            std::memcpy(&record, metadata.data(), sizeof(record));
+            result = decoder.decode_tagged(record, (*next_sequence)++);
+        } else {
+            internal::AckIdentity identity{};
+            std::memcpy(&identity, metadata.data(), kAckIdentityBytes);
+            result = decoder.decode(identity);
+        }
+        if (const auto* mismatch = std::get_if<internal::AckTagMismatch>(&result)) {
+            const bool sequence_error = mismatch->record.sequence != mismatch->expected_sequence;
+            fail(std::make_exception_ptr(std::runtime_error(fmt::format(
+                "LayerAckService: ring {} invalid D2H {} for slot {} at sequence {} (got {}, expected {})",
+                ring_shm_name_,
+                sequence_error ? "sequence" : "layer",
+                mismatch->record.identity.slot_id,
+                mismatch->expected_sequence,
+                sequence_error ? mismatch->record.sequence : mismatch->record.layer,
+                sequence_error ? mismatch->expected_sequence : mismatch->expected_layer))));
+            continue;
+        }
         if (std::holds_alternative<internal::EmptyChunkAck>(result)) {
             continue;
         }

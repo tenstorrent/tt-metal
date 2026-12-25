@@ -67,7 +67,7 @@ class SparseKvDispatchPlan:
     inbox: ttnn.Tensor
     # The plan's rank table: the dispatch lands rows at their compact pages.
     rank_table: ttnn.Tensor
-    replay_buffer: ttnn.Tensor
+    replay_buffer: ttnn.Tensor | None
     # The first dispatch records routes and exchanges slices for this axis. Later calls reuse both.
     sp_axis: int | None = None
     # this plan build's number: the record holds it, a replay of another build routes instead (exact)
@@ -198,11 +198,13 @@ class SparseKvDispatchPlanner:
         query_rows: int,
         sp_axis: int,
         single_program: bool = False,
+        scaled_fp8_vk: bool = False,
         **slot,
     ) -> ttnn.Tensor:
         """Moves the rows of `plan`'s `part` from `storage` into `output` (the compact buffer) with sparse_kv_dispatch
-        on the dispatch grid of grids(query_rows). Plan once, dispatch many: the first call on a plan build exchanges
-        its slices and records the routing of its own rows, later ones skip the exchange and replay the record.
+        on the dispatch grid of grids(query_rows). The first call exchanges slices and later calls reuse them. With a
+        routing record, that call also records the routing of its own rows for later dispatches on this plan.
+        scaled_fp8_vk omits the unused RoPE suffix for a SCALED_FP8_VK consumer only.
         single_program: one program for the mesh rather than one a chip (for the rest after a pre-send: its ports need
         little bandwidth, and per-chip programs cost more host time a call). `slot`: the cache slot
         kwargs (batch_index, or batch_index_tensor with batch_slot_num_layers / batch_slot_layer_idx)."""
@@ -213,6 +215,7 @@ class SparseKvDispatchPlanner:
         # (one set of persistent words a program variant: the single program puts its TX cores elsewhere than the
         # per-chip placement, so their fence words must differ)
         sems = self.dispatch_semaphores(grid_key=(single_program, query_rows))
+        replay = 0 if plan.replay_buffer is None else (2 if reuse_plan else 1)
         out = ttnn.experimental.sparse_kv_dispatch(
             storage,
             output_tensor=output,
@@ -231,9 +234,10 @@ class SparseKvDispatchPlanner:
             skip_exchange=reuse_plan,
             sp_axis=sp_axis,
             single_program=single_program,
-            replay=2 if reuse_plan else 1,
+            scaled_fp8_vk=scaled_fp8_vk,
+            replay=replay,
             replay_buffer=plan.replay_buffer,
-            replay_generation=plan.generation & 0xFFFFFFFF,
+            replay_generation=(plan.generation & 0xFFFFFFFF) if replay else 0,
             **slot,
         )
         # (marked only once the call is enqueued: a call that raised leaves the plan to exchange and record again)
@@ -327,17 +331,19 @@ class SparseKvDispatchPlanner:
         max_rows: int,
         chunk_start: int = 0,
         chunk_start_tensor: ttnn.Tensor | None = None,
+        record_routes: bool = True,
     ) -> SparseKvDispatchPlan:
         """The plan for `indices`, cached across the layers that reuse them, one per chunk of a packed forward. On a
         traced replay the plan op reads the chunk start from chunk_start_tensor on device, so one cached plan serves
-        any chunk at that metadata slot; eagerly it takes chunk_start as a runtime arg."""
+        any chunk at that metadata slot; eagerly it takes chunk_start as a runtime arg. For a single ALL send with
+        independent indices, record_routes=False skips the persistent route buffer and the device record writes."""
         # Keyed by buffer address: full layers rewrite the shared indices buffer in place and call invalidate(), as
         # does a pipeline stage's first layer, so an unchanged address means the same indices.
         if chunk_start_tensor is None:
             start_key = ("scalar", chunk_start)
         else:
             start_key = ("tensor", chunk_start_tensor.buffer_address())
-        key = (indices.buffer_address(), stripe_chunk, max_rows, start_key)
+        key = (indices.buffer_address(), stripe_chunk, max_rows, start_key, record_routes)
         plan = self._plans.get(key)
         if plan is None:
             plan = self._build(
@@ -347,11 +353,12 @@ class SparseKvDispatchPlanner:
                 max_rows,
                 chunk_start,
                 chunk_start_tensor,
+                record_routes,
             )
             self._plans[key] = plan
         return plan
 
-    def _build(self, slot, indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor):
+    def _build(self, slot, indices, stripe_chunk, max_rows, chunk_start, chunk_start_tensor, record_routes):
         n = self.mesh_device.get_num_devices()
         table, compact_indices, rank_table = ttnn.experimental.sparse_kv_plan(
             indices,
@@ -377,5 +384,5 @@ class SparseKvDispatchPlanner:
             max_rows=max_rows,
             inbox=self._inbox[slot],
             rank_table=rank_table,
-            replay_buffer=self._replay_buffer(slot, max_rows, stripe_chunk),
+            replay_buffer=self._replay_buffer(slot, max_rows, stripe_chunk) if record_routes else None,
         )

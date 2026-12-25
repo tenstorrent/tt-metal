@@ -24,7 +24,7 @@
 //
 // Compile-time args: named (sparse_dispatch_2d_names.hpp): manifest_cb (this port core's input rings, at the same
 // address on every port core of every chip: the program's first CB), rows_cb, meta_cb, plan_cb, row_bytes, group,
-// plan_bytes and the mesh constants; then the TensorAccessorArgs of plan after the span tables.
+// buffered_groups, plan_bytes and the mesh constants; then the TensorAccessorArgs of plan after the span tables.
 // Runtime args (sparse_dispatch_2d_layout.hpp reader_arg): plan, words (the port's semaphore words), ring_offs,
 // ring_mask, my_r, my_c, dir, link: the core's block in the DRAM args table (common/args_table.hpp).
 
@@ -116,30 +116,73 @@ struct RowBatch {
     uint32_t rows_w = 0;  // the open group's first row page / metadata page (L1)
     uint32_t meta_w = 0;
 
-    // pad the open group's unused metadata pages with SKIP, wait for its row reads, and push it to the sender
-    FORCE_INLINE void flush() {
-        if (filled) {
-            for (uint32_t i = filled; i < group; ++i) {
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[i * META_WORDS] = SKIP;
-            }
-            noc_async_read_barrier();
-            cb_push_back(cb_rows, group);
-            cb_push_back(cb_meta, group);
-            filled = 0;
+    // As in the tail's port staging reader, start reading the next group before
+    // publishing the previous one. Both CBs advance in the same order as the
+    // transaction IDs. The writer must never see metadata before its row lands.
+    static constexpr uint32_t slots = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kBufferedGroups);
+    static constexpr bool overlap = slots == 4;
+    static_assert(!overlap || passes == 1);
+    uint32_t first_rows = get_write_ptr(cb_rows), first_meta = get_write_ptr(cb_meta);
+    uint32_t next = 0, pending = 0;
+
+    FORCE_INLINE void push() {
+        cb_push_back(cb_rows, group);
+        cb_push_back(cb_meta, group);
+    }
+
+    FORCE_INLINE void publish() {
+        if (pending) {
+            noc_async_read_barrier_with_trid(pending);
+            push();
+            pending = 0;
         }
     }
-    // may block on the sender freeing a group: reserves both CBs' pages of a new group
+
+    FORCE_INLINE void finish_group() {
+        for (uint32_t i = filled; i < group; ++i) {
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[i * META_WORDS] = SKIP;
+        }
+        if constexpr (overlap) {
+            publish();
+            pending = 1 + next % 2;
+            ++next;
+        } else {
+            noc_async_read_barrier();
+            push();
+        }
+        filled = 0;
+    }
+
+    // Drain partial rows and END markers before polling another port or exiting.
+    FORCE_INLINE void flush() {
+        if (filled) {
+            finish_group();
+        }
+        if constexpr (overlap) {
+            publish();
+        }
+    }
+
     FORCE_INLINE void open_group() {
         if (filled == 0) {
-            cb_reserve_back(cb_rows, group);
-            rows_w = get_write_ptr(cb_rows);
-            cb_reserve_back(cb_meta, group);
-            meta_w = get_write_ptr(cb_meta);
+            const uint32_t reserved = overlap && pending ? 2 * group : group;
+            cb_reserve_back(cb_rows, reserved);
+            cb_reserve_back(cb_meta, reserved);
+            if constexpr (overlap) {
+                rows_w = first_rows + (next % slots) * group * packed_bytes;
+                meta_w = first_meta + (next % slots) * group * lay::kEntryBytes;
+            } else {
+                rows_w = get_write_ptr(cb_rows);
+                meta_w = get_write_ptr(cb_meta);
+            }
         }
     }
     // Local and forwarded tokens both come from the workers' packed L1 pages.
     FORCE_INLINE void put(uint32_t slot, uint32_t w0, uint32_t w1, bool local) {
         open_group();
+        if constexpr (overlap) {
+            noc_async_read_set_trid(1 + next % 2);
+        }
         for (uint32_t p = 0; p < pieces; ++p) {
             noc_async_read(
                 packet_address(base, slot, local, p, row_offset), rows_w + filled * packed_bytes + p * wire, wire);
@@ -148,7 +191,7 @@ struct RowBatch {
         mp[0] = w0;
         mp[1] = w1;
         if (++filled == group) {
-            flush();
+            finish_group();
         }
     }
     // an END(phase) entry (no row; its row page is not written)
@@ -156,7 +199,7 @@ struct RowBatch {
         open_group();
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(meta_w)[filled * META_WORDS] = lay::end_word0(phase);
         if (++filled == group) {
-            flush();
+            finish_group();
         }
     }
 };
@@ -207,6 +250,9 @@ void read(const ReaderArgs& args) {
             uint32_t m = 0, order = 0;
             // All ports wait once per wave, including ports with no sends in it.
             if (own_t % relay::kWorkers == 0) {
+                if constexpr (decltype(batch)::overlap) {
+                    noc_async_read_set_trid(3);  // Independent of both payloads.
+                }
                 do {
                     noc_async_read(
                         wave_counter(own_t / relay::kWorkers), get_semaphore(wave_read_sem), sizeof(uint32_t));

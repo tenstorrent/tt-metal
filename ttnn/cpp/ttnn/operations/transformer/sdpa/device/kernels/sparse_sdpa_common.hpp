@@ -312,6 +312,7 @@ enum : uint32_t {
     CB_MERGE_CTRL,
     FUSED_DEQUANT,
     Q_ELEM_BYTES,
+    LATENT_WIDTH,  // physical FP8 field in bytes, including any separate keys
     STAGE_PAGES,
     STAGE_NUM_CORES,
     CB_STAGE,
@@ -369,6 +370,7 @@ enum : uint32_t {
     CB_MERGE_CTRL,
     FUSED_DEQUANT,
     K_MATMUL_FIDELITY,  // MathFidelity of the matmuls with cb_k_in as an operand (QK's K, PV's V)
+    LATENT_TILES,       // physical FP8 field, in tile columns
     DQ_SLAB_GROUP,      // fused dequant: 32-row K slabs reconstructed per init (divides the chunk's slabs)
     END,
 };

@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/persistent_counter.hpp"
@@ -13,7 +15,9 @@
 // The chronology (relay_chronology.hpp), from common arg 0.
 using Chronology = kda_relay::Chronology<0, 0>;
 constexpr uint32_t correction_ct = Chronology::next_ct;
-constexpr uint32_t kt = get_compile_time_arg_val(correction_ct);  // key tiles; the state is kt x kt tiles
+constexpr uint32_t kt = get_compile_time_arg_val(correction_ct);  // key tiles
+constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+using State = kda_relay::StateLayout<kt, vt>;
 // The entry correction: the seeds its chunks start from (the entry state, and P for a separated tail), and the chunk
 // terms F(0) and F(I), interleaved and streamed a chunk row at a time, or in place in the core's shard.
 constexpr uint32_t cb_seed = get_compile_time_arg_val(correction_ct + 1);
@@ -27,6 +31,7 @@ constexpr uint32_t cores_per_head = get_compile_time_arg_val(correction_ct + 7);
 constexpr uint32_t heads_per_column = get_compile_time_arg_val(correction_ct + 8);
 constexpr uint32_t first_row = get_compile_time_arg_val(correction_ct + 9);
 constexpr auto terms_args = TensorAccessorArgs<correction_ct + 10>();
+#ifndef KDA_RAW_OUTPUT_TILES
 // The gated output norm: the mean's scaler, each chunk's gate rows (g of the head's chunks, formed by the matmul on
 // the core) and the weight.
 constexpr uint32_t norm_ct = terms_args.next_compile_time_args_offset();
@@ -37,7 +42,8 @@ constexpr uint32_t heads = get_compile_time_arg_val(norm_ct + 3);
 constexpr auto weight_args = TensorAccessorArgs<norm_ct + 4>();
 // The output gate's operands (gate_matmul_dataflow.hpp): this kernel moves the head's W, on NoC 0.
 using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset()>;
-constexpr uint32_t state_tiles = kt * kt;
+#endif
+constexpr uint32_t state_tiles = State::tiles;
 constexpr uint32_t num_chunks = Chronology::local_rows / tt::constants::TILE_HEIGHT;
 // The common args after the chronology's: the terms, then the norm weight.
 constexpr uint32_t terms_arg = Chronology::next_common;
@@ -71,6 +77,7 @@ void kernel_main() {
     ctl[1] = group_chunks;
     cb_push_back(Chronology::cb_ctl, 1);
 
+#ifndef KDA_RAW_OUTPUT_TILES
     // The head's W for the core's matmul.
     Gate::move_w(head);
 
@@ -90,6 +97,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(cb_weight, kt);
     }
+#endif
 
     // The chunks that start from the entry state. Their terms are in place, or streamed a chunk row at a time: head h's
     // F(0) rows are tile rows h * 2 * num_chunks + chunk of the terms, its F(I) rows num_chunks further.
@@ -112,11 +120,11 @@ void kernel_main() {
         cb_push_back(cb_terms, 2 * core_chunks * kt);
     }
     // A seed's tile columns (column-major by tile), as its relay core writes them here: the entry state's are counts
-    // 1..kt of the landed semaphore (a program semaphore, zero at launch), the tail's kt + 1..2 kt.
+    // 1..vt of the landed semaphore (a program semaphore, zero at launch), the tail's vt + 1..2 vt.
     const uint32_t landed = get_semaphore(landed_semaphore_id);
     const auto receive = [&](uint32_t cb, uint32_t counted) {
         cb_reserve_back(cb, state_tiles);
-        for (uint32_t j = 0; j < kt; ++j) {
+        for (uint32_t j = 0; j < vt; ++j) {
             kda_counter::wait(landed, counted + j + 1);
             cb_push_back(cb, kt);
         }
@@ -129,7 +137,7 @@ void kernel_main() {
     }
     // The separated tail's chunks start from P.
     if (chunks != group_chunks) {
-        receive(cb_tail, kt);
+        receive(cb_tail, vt);
     }
     if constexpr (streamed) {
         stream_terms(group_chunks, chunks);
