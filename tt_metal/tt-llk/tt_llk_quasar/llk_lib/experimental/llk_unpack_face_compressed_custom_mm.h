@@ -170,9 +170,6 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
     LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
 
-    constexpr std::uint32_t GROUP   = COMPRESSED_FACE_MM_GROUP;
-    constexpr std::uint32_t ENTRIES = COMPRESSED_FACE_MM_ENTRIES_PER_TILE;
-
     const std::uint32_t* meta         = reinterpret_cast<const std::uint32_t*>(base_address_meta);
     const std::uint32_t num_tiles     = kt_dim * ct_dim;
     const std::int32_t stream_address = static_cast<std::int32_t>(base_address_in1);
@@ -187,16 +184,16 @@ inline void _llk_unpack_face_compressed_custom_mm_(
 
     // The vector mode of the call. It is set here and not in init: the compiler uses the vector unit for its own
     // code, so the mode does not survive from one call to the next.
-    (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
+    (void)vsetvl<vdatasz::E32, vregmult::M1, COMPRESSED_FACE_MM_ENTRIES_PER_TILE>();
 
     // The stream address turns a metadata word into an ARG FIFO entry, so it is added to every register of a group
     // before the first one is stored. An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the
     // format field. A register is a template argument, so the eight tiles of a group are written out.
     std::uint32_t tiles_left_in_row = 0;
     std::uint32_t i                 = 0;
-    for (; i + GROUP <= num_tiles; i += GROUP)
+    for (; i + COMPRESSED_FACE_MM_GROUP <= num_tiles; i += COMPRESSED_FACE_MM_GROUP)
     {
-        _llk_unpack_face_compressed_custom_mm_load_group_(meta + i * ENTRIES);
+        _llk_unpack_face_compressed_custom_mm_load_group_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
         vector_add<vreg::V0, vreg::V0>(stream_address);
         vector_add<vreg::V1, vreg::V1>(stream_address);
         vector_add<vreg::V2, vreg::V2>(stream_address);
@@ -220,10 +217,10 @@ inline void _llk_unpack_face_compressed_custom_mm_(
         // so that nothing behind the metadata is read. It spans several registers, which takes the only two mode
         // switches of the call.
         const std::uint32_t tail = num_tiles - i;
-        (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * ENTRIES);
-        _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * ENTRIES);
+        (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
+        _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
         vector_add<vreg::V0, vreg::V0>(stream_address);
-        (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
+        (void)vsetvl<vdatasz::E32, vregmult::M1, COMPRESSED_FACE_MM_ENTRIES_PER_TILE>();
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
         if (tail > 1)
         {
