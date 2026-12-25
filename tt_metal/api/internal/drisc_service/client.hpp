@@ -147,6 +147,8 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
 // again. Other clients of the seat keep copying.
 //
+// To drop commands before a start, write discard and then raise run, in that order.
+//
 // With several issuers, the slot stops only once every start has its stop: an ack may wait for another core's stop. A
 // core that stops the slot for all of them raises holds and waits until holds_acked reaches the value it raised it to.
 //
@@ -172,7 +174,7 @@ struct DeviceSeat {
 // A command's words, for a device seat's queue.
 using DeviceCommand = std::array<uint32_t, 6>;
 // From `seat`'s bank to Tensix L1, virtual coordinates. Throws when size is 0, an address or the size is not 64 B
-// aligned, or the source runs past the bank.
+// aligned, a coordinate does not fit noc_coord_bits, or the source runs past the bank.
 DeviceCommand bank_copy_command(
     const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size);
 // Runs `count` bank_copy_command()s listed in `seat`'s bank. Throws when count is 0 or above max_list_copies, or the
