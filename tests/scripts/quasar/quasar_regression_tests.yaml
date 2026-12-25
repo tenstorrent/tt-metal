@@ -1023,6 +1023,14 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Stochastic rounding of Float32 to Float16_b: every datum rounds to a neighbour,
+  # and the round-up ratio follows the fraction.
+  - filter: "StochasticRoundingCompute/*:StochasticRoundingDistribution/*"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Exact exp on the columns of a Float32 tile unpacked straight into a 32-bit dest.
   - filter: "LLKMeshDeviceFixture.TensixSfpuExpExactColumnFp32"
     config: 1x3
