@@ -3,6 +3,7 @@
 
 
 import ttnn
+from models.demos.common.prefill.packed_activations import activation_prefix, pad_activation
 from models.demos.minimax_m3.utils.general_utils import (
     get_cache_file_name,
     is_dense_mlp_layer,
@@ -191,6 +192,7 @@ class DecoderLayer:
         kv_cache=None,
         indexed_rope=False,
         chunks=None,
+        residual_chunks=None,
     ):
         seqlen = hidden_states.shape[-2]
         if seqlen > 32 * 1024:
@@ -213,7 +215,7 @@ class DecoderLayer:
                     position_idx=position_idx,
                     kv_cache=kv_cache,
                     indexed_rope=indexed_rope,
-                    chunks=chunks,
+                    chunks=chunks if residual_chunks is None else chunks[:residual_chunks],
                 )
             hidden_states_post_norm.deallocate(True)
 
@@ -233,11 +235,15 @@ class DecoderLayer:
             with zone("mlp", COARSE):
                 # The chunks' real rows drive the MoE gate/dispatch padding config. The dense layers (0-2)
                 # have no router or dispatch, so DenseMLP takes no such argument.
-                hidden_states = (
-                    self.mlp(hidden_states_post_norm)
-                    if self.is_dense
-                    else self.mlp(hidden_states_post_norm, chunks=chunks)
-                )
+                if self.is_dense:
+                    hidden_states = self.mlp(hidden_states_post_norm)
+                else:
+                    if residual_chunks is not None:
+                        capacity = (seqlen // residual_chunks) * len(chunks)
+                        hidden_states_post_norm = pad_activation(hidden_states_post_norm, capacity)
+                    hidden_states = self.mlp(hidden_states_post_norm, chunks=chunks)
+                    if residual_chunks is not None:
+                        hidden_states = activation_prefix(hidden_states, seqlen, consume=True)
             hidden_states_post_norm.deallocate(True)
 
             # Both MLPs close with a reduce-scatter under a sharded residual (emb/tp, matching

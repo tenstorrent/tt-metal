@@ -161,6 +161,12 @@ inline void calculate_sqrt() {
     _calculate_sqrt_internal_<APPROXIMATION_MODE, ITERATIONS, fp32_dest_acc_en, false, FAST_APPROX>();
 }
 
+// The 23-bit sqrt's reciprocal-root seed and polynomial coefficients, which sqrt_init<false> loads into the
+// programmable constants. ckernel_sfpu_hypot.h runs the same algorithm with them.
+constexpr std::uint32_t sqrt_23_bit_seed = 0x5f1110a0;
+constexpr float sqrt_23_bit_c1 = 2.2825186f;
+constexpr float sqrt_23_bit_c2 = 2.2533049f;
+
 template <bool APPROXIMATION_MODE>
 void sqrt_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
@@ -168,9 +174,9 @@ void sqrt_init() {
         sfpi::vConstIntPrgm0 = 0x5f0b3892;
         sfpi::vConstFloatPrgm1 = 1.89099014875f;
     } else {
-        sfpi::vConstIntPrgm0 = 0x5f1110a0;
-        sfpi::vConstFloatPrgm1 = 2.2825186f;
-        sfpi::vConstFloatPrgm2 = 2.2533049f;
+        sfpi::vConstIntPrgm0 = sqrt_23_bit_seed;
+        sfpi::vConstFloatPrgm1 = sqrt_23_bit_c1;
+        sfpi::vConstFloatPrgm2 = sqrt_23_bit_c2;
     }
 }
 

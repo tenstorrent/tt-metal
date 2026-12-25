@@ -188,7 +188,8 @@ autograd::TensorPtr swiglu(
         auto dL_dprod = ttnn_fixed::matmul(dL_dout, w2->get_value());
         dL_dout.deallocate();
 
-        // Fused elemwise BW kernel: reads (linear1, gate, dL_dprod) once, produces (dL_dlinear1, dL_dgate)
+        // Fused elemwise BW kernel: reads (linear1, gate, dL_dprod) once, produces (dL_dlinear1, dL_dgate).
+        // The kernel names them after the branches: its gate is linear1 here, its up is gate here.
         auto [dL_dlinear1, dL_dgate] =
             ttml::metal::swiglu_elemwise_bw(linear1, gate, dL_dprod, /*activation=*/{}, linear1);
         gate.deallocate();
