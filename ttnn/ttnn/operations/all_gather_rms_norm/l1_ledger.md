@@ -13,6 +13,7 @@ Perf case: x bf16 (2,048 B tiles), fp32 intermediates (4,096 B), gamma bf16, NOR
 | cb_accumulate | 1 × 4,096 | 4,096 | stock's fp32 accumulator (UnpackToDestFp32) |
 | cb_ex2 | 2 × 4,096 | 8,192 | stock |
 | cb_ex2pe | 8 × 4,096 | 32,768 | stock's 8 (unary_bcast in place, ReservePolicy::None packing) |
+| cb_ex2pe_b | 2 × 4,096 | 8,192 | the broadcast 1/RMS tile for the writer (stock broadcasts in place; a separate CB keeps the writer off the column tile) |
 | cb_rinv | R × 4,096, R = max rows per normalize range (2 here) | 8,192 | remote landing; lifetime = normalize phase |
 | cb_xn | 8 × x tile | 16,384 | see cb_in |
 | cb_gamma | 8 × gamma tile | 16,384 | streamed per block |
@@ -20,7 +21,7 @@ Perf case: x bf16 (2,048 B tiles), fp32 intermediates (4,096 B), gamma bf16, NOR
 | cb_out | 8 × out tile | 16,384 | writer drain |
 
 Total ≈ 8·x + 2·2048 + 8·4096 (xmm2) + 4096 + 2·4096 + 8·4096 (ex2pe) + R·4096 + 8·x + 8·g + 8·4096 + 8·out
-= 188,416 B on the perf case (fp32 input: ~238 KB). Far below the 1.46 MB budget; nothing resident grows with the shape
++ 2·4096 = 196,608 B on the perf case (fp32 input: ~238 KB). Far below the 1.46 MB budget; nothing resident grows with the shape
 except R.
 
 ## Port cores

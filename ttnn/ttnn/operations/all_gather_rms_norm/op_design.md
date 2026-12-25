@@ -45,7 +45,7 @@ accumulated over the full row in stock's block order on one core — so the full
 | Calculator, chosen design | 246.7 µs (rank only; the model does not pipeline the row chains with the landings, and charges the whole normalize after the last landing) | `opgraph.py opgraph_problem.json opgraph_builder.py` |
 | Stock path replaced | 222.4 µs (all_gather 123-132 + rms_norm 90.6) | feature_spec |
 | Earlier pilot (norm-first, not bit-exact) | 155.2 µs fastest chip | its verification report |
-| **Measured, Phase 0** | see changelog / verification_report | `eval/golden_tests/all_gather_rms_norm/perf_measure.py` |
+| **Measured, Phase 0** | **fastest chip 176,985 ns, slowest 178,630 ns** (4.91x SOL; vs roofline 112.6 µs +64 µs: the tail after the last in-order landing) | `perf_focus_measure.py` (eval/ccl_perf protocol, 5 experiments; the golden `perf_measure.py` collects nothing on this 4x1 system mesh) |
 
 Calculator notes. `pipeline_spec.py --sweep` refuses (`tensor x: axis w has 44 tiles per chip, pipeline.axes says
 None`: no all-gather of a replicated output; the schema has no multicast pattern) — `pipeline_spec.json` keeps the
@@ -170,6 +170,7 @@ workers (same cores on every chip):
 | cb_accumulate | 4 | fp32 | 1 | fp32, UnpackToDestFp32 | compute → compute |
 | cb_ex2 | 5 | fp32 | 2 | fp32 | compute → compute |
 | cb_ex2pe | 6 | fp32 | 8 | fp32 | compute → writer |
+| cb_ex2pe_b | 12 | fp32 | 2 | fp32 | compute → writer (broadcast 1/RMS) |
 | cb_rinv | 7 | fp32 | max rows per normalize range | fp32 | remote writers (reader pushes) → compute |
 | cb_xn | 8 | x tile | 8 | x | reader → compute (normalize) |
 | cb_gamma | 9 | gamma tile | 8 | gamma | reader → compute |
