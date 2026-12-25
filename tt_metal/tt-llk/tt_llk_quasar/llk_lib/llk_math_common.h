@@ -9,6 +9,7 @@
 #include "cmath_common.h"
 #include "llk_defs.h"
 #include "llk_sync.h"
+#include "tensix.h"
 using namespace ckernel;
 using namespace ckernel::trisc;
 using namespace ckernel::math;
@@ -286,4 +287,28 @@ inline void _llk_math_dest_section_done_()
         std::uint32_t base_addr = _get_dest_buffer_base_();
         _set_dest_section_base_<TRISC_ID>(base_addr);
     }
+}
+
+/**
+ * @brief Read the shared sticky flags without clearing them.
+ *
+ * @return Raw STICKY_BITS snapshot, including the SFPU, FPU, and packer fields.
+ * @note The read does not wait for producers. Synchronize with PACK and any isolated SFPU
+ * thread so the work being sampled has been issued and completed. A free Dest section is
+ * not proof that PACK has finished the preceding section.
+ */
+inline std::uint32_t _llk_math_get_compute_special_value_flags_()
+{
+    return RISCV_DEBUG_REGS->STICKY_BITS;
+}
+
+/**
+ * @brief Clear all sticky flags, including the SFPU, FPU, and packer fields.
+ *
+ * @note The write does not wait for producers. Order the clear after all prior work has
+ * completed and before new work starts, including on PACK and any isolated SFPU thread.
+ */
+inline void _llk_math_clear_compute_special_value_flags_()
+{
+    RISCV_DEBUG_REGS->STICKY_BITS = 0;
 }

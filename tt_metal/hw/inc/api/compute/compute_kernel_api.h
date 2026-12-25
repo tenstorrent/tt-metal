@@ -18,7 +18,7 @@
 
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR)
 #include "llk_math_debug.h"
 #endif
 #include "llk_math_matmul_api.h"
@@ -1314,25 +1314,64 @@ ALWI void unary_min_tile(uint32_t idst, uint32_t param0) {
  */
 ALWI void unary_min_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary_max_min_init, (false /* IS_MAX */))); }
 
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE) || defined(ARCH_QUASAR)
+/**
+ * Reads the sticky special-value flags without clearing them. Returns the raw snapshot on MATH
+ * and zero on other threads. Pass the same snapshot to each field extractor.
+ *
+ * @note This is not a barrier. Before sampling, wait for the operations of interest to complete.
+ * On Quasar, synchronize MATH with PACK and the isolated SFPU thread (when used) to include their
+ * results. Draining MATH alone cannot account for work another thread has yet to issue.
+ */
 ALWI uint32_t get_compute_special_value_flags() {
     uint32_t ret_val = 0;
     MATH((ret_val = llk_math_get_compute_special_value_flags()));
     return ret_val;
 }
 
+/**
+ * Extracts the right-aligned FPU field from a get_compute_special_value_flags() snapshot:
+ * bits [6:4] on Wormhole and Blackhole, [7:4] on Quasar. Returns zero outside MATH.
+ */
 ALWI uint32_t get_compute_special_value_flags_fpu(uint32_t special_value_flags_reg) {
     uint32_t ret_val = 0;
     MATH((ret_val = llk_math_extract_compute_special_value_flags<true /* isFpu */>(special_value_flags_reg)));
     return ret_val;
 }
 
+/**
+ * Extracts the SFPU field (bits [3:0]) from a get_compute_special_value_flags() snapshot.
+ * Returns zero outside MATH.
+ */
 ALWI uint32_t get_compute_special_value_flags_sfpu(uint32_t special_value_flags_reg) {
     uint32_t ret_val = 0;
     MATH((ret_val = llk_math_extract_compute_special_value_flags<false /* isFpu */>(special_value_flags_reg)));
     return ret_val;
 }
 
+#ifdef ARCH_QUASAR
+/**
+ * Quasar only. Extracts the right-aligned packer field (bits [15:8]) from the raw snapshot
+ * returned by get_compute_special_value_flags(). Returns zero outside MATH.
+ *
+ * @note Synchronize MATH with PACK completion before capturing or clearing the flags.
+ * This helper only decodes the supplied value; it neither waits for PACK nor rereads the flags.
+ */
+ALWI uint32_t get_compute_special_value_flags_packer(uint32_t special_value_flags_reg) {
+    uint32_t ret_val = 0;
+    MATH((ret_val = llk_math_extract_compute_special_value_flags_packer(special_value_flags_reg)));
+    return ret_val;
+}
+#endif
+
+/**
+ * Clears all sticky special-value flags on MATH, including the packer field on Quasar.
+ * Does nothing on other threads.
+ *
+ * @note This is not a barrier. Complete prior work before clearing and order subsequent work
+ * after the clear. On Quasar this includes coordinating with PACK and the isolated SFPU thread
+ * (when used), not just waiting for MATH to become idle.
+ */
 ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
 #endif
 

@@ -5,6 +5,7 @@ set(UNIT_TESTS_LLK_SRC
     test_block_max8.cpp
     test_broadcast.cpp
     test_compute_kernel_sentinel.cpp
+    test_compute_special_value_flags.cpp
     test_copy_block_matmul_partials.cpp
     test_copy_dest_rows.cpp
     test_csa_index_remap_compute.cpp
