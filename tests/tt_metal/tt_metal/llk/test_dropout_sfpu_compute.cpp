@@ -306,16 +306,31 @@ void test_dropout(const std::shared_ptr<distributed::MeshDevice>& mesh_device, c
     uint32_t seed_0 = test_config.seed_0;
     uint32_t seed_1 = test_config.seed_1;
 
-    std::vector<bfloat16> res_0, res_1, res_2;
+    // p = 0 and p = 1 do not depend on the mask. The other probabilities repeat the same seed
+    // several times: one pair misses the Wormhole PRNG seed race often enough that a single
+    // nightly run is not decisive. See issue #71513.
+    const int same_seed_repeats = (probability == 0.0f || probability == 1.0f) ? 2 : 8;
+    std::vector<bfloat16> res_0, res_repeat, res_2;
     pass &= test_dropout_standalone(mesh_device, probability, seed_0, fill_constant, res_0, test_config.fpu_add_input);
-    pass &= test_dropout_standalone(mesh_device, probability, seed_0, fill_constant, res_1, test_config.fpu_add_input);
-    bool repeatable = std::equal(res_0.begin(), res_0.end(), res_1.begin());
-    if (!repeatable) {
-        log_error(tt::LogTest, "Same parameters gave different results probability={}, seed={}", probability, seed_0);
-    } else {
-        log_info(tt::LogTest, "Two attempts with same parameters matched");
+    for (int attempt = 1; attempt < same_seed_repeats; ++attempt) {
+        pass &= test_dropout_standalone(
+            mesh_device, probability, seed_0, fill_constant, res_repeat, test_config.fpu_add_input);
+        const bool repeatable =
+            res_0.size() == res_repeat.size() && std::equal(res_0.begin(), res_0.end(), res_repeat.begin());
+        if (!repeatable) {
+            log_error(
+                tt::LogTest,
+                "Same parameters gave different results probability={}, seed={}, attempt={}",
+                probability,
+                seed_0,
+                attempt);
+            pass = false;
+            break;
+        }
     }
-    pass &= repeatable;
+    if (pass) {
+        log_info(tt::LogTest, "Same parameters matched across {} attempts", same_seed_repeats);
+    }
 
     if (probability != 0.0 && probability != 1.0) {
         pass &=

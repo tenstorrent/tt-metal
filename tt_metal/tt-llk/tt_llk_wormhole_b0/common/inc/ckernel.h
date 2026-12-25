@@ -611,11 +611,16 @@ inline void record_kernel_runtime(std::uint64_t kernel_runtime)
 
 inline void init_prng_seed(const std::uint32_t seed)
 {
-    // The seed for PRNG should at least be initialized during chip boot-up time.
+    // SeedPRNGs starts when this store is processed, not when it is issued. The store and the
+    // SFPNOPs are different memory regions, so the NOPs can execute first. On Wormhole a lane
+    // takes its seed only while the Vector Unit clock runs, and that clock stays gated if the
+    // unit is idle, so a NOP that ran before the store does not count. TRISC_CFG is STALLWAIT
+    // C13: it holds the following SFPU instructions until the store has been processed. Lane 0
+    // arrives ~64 cycles later (wait at least 100). 600 SFPNOPs is the sweep the ISA specifies;
+    // it also covers the ~250 cycle window in which a second write makes every PRNG unpredictable.
     volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
     cfg[PRNG_SEED_Seed_Val_ADDR32]         = seed;
-
-    // TODO: ckernel::wait does not work properly. Use ckernel::wait when fixed.
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::TRISC_CFG);
     for (int i = 0; i < 600; i++)
     {
         TTI_SFPNOP;
