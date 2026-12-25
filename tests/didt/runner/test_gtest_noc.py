@@ -17,14 +17,20 @@ from tests.didt.runner.steps import run
 from tests.didt.runner.test_noc_hang import HANG_LINES
 from tests.didt.runner.test_noc_report import REPORT, SWEEP
 from tests.didt.runner.test_steps import CHIPS, TESTDATA, FakeShell
-from tests.didt.runner.test_vf_sweep import WEEKLY
+from tests.didt.runner.test_vf_sweep import WEEKLY, _run_gtest_steps
 
 # k15u02, NocEth.Eth next to the Python step: chip 9's L1 defect; bh-qbge-20, NocEth.EthTxns: a wait that timed out
 CPP_REPORT = (TESTDATA / "noc_link_report_cpp_k15u02.txt").read_text()
 CPP_FAILED = json.loads((TESTDATA / "gtest_noc_eth_k15u02.json").read_text())
 CPP_HANG = (TESTDATA / "noc_hang_cpp_qbge20.txt").read_text()
 
+# bh-qbge-20 chip 0, the tool's own lines: NocIntegrity.FromTensixUnicast, a fault injected into DRAM bank 3
+TOOL_REPORT = (TESTDATA / "noc_link_report_tool_qbge20.txt").read_text()
+TOOL_FAILED = json.loads((TESTDATA / "gtest_noc_tool_qbge20.json").read_text())
+
 ETH = "nd:noc-from-eth-unicast"
+TENSIX = "nd:noc-from-tensix-unicast"
+SIG = "vc 2, linked, 2048 B only (1 of 16 run)"
 MAXUTIL = "maxutil:all-devices"
 NOC_BINARY = "build/tools/diagnostics/noc_integrity/noc_integrity"
 PASSED = {"testsuites": [{"testsuite": [{"name": "FromEthUnicast", "result": "COMPLETED"}]}]}
@@ -164,3 +170,19 @@ def test_a_gtest_check_step_still_reads_no_nd_devices(tmp_path, monkeypatch):
     rc, steps, _ = _run_gtest(tmp_path, monkeypatch, [MAXUTIL], {"maxutil/all-devices": (REPORT, 1, FAILED)})
     s = steps[MAXUTIL]
     assert rc == 1 and s["status"] == "FAIL" and s["devices"] == []
+
+
+def test_the_tools_own_lines_name_the_device_and_the_dram_bank(tmp_path, monkeypatch):
+    out = {"nd/noc-from-tensix-unicast": (TOOL_REPORT, 1, TOOL_FAILED)}
+    rc, steps, _ = _run_gtest_steps(tmp_path, monkeypatch, [TENSIX], outcomes=out)
+    s = steps[TENSIX]
+    reason = "FromTensixUnicast: 1 of 1 devices non-deterministic: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0)"
+    assert rc == 1 and (s["status"], s["reason"]) == ("FAIL", reason)
+    (d,) = s["devices"]
+    assert (d["dev"], d["bdf"], d["failed_checks"], d["checks"]) == (0, "0000:01:00.0", 1, 1)
+    assert d["txn"] == {"mask": "0x0040", "types": "vc 2, linked, 2048 B only (1 of 16 run)"}
+    # the 20 senders to every destination are the ones that write to DRAM
+    assert [(e["noc"], e["fail"], e["pairs"]) for e in d["noc_links"]] == [(0, 20, 4200), (1, 20, 4200)]
+    assert d["noc_links"][0]["dst"] == {"gddr-endpoint": {"fail": 20, "pairs": 160, "mask": "0x0040", "types": SIG}}
+    (endpoint,) = d["noc_links"][0]["endpoints"]
+    assert (endpoint["endpoint"], endpoint["fail"], endpoint["pairs"]) == ("dram bank 3", 20, 20)

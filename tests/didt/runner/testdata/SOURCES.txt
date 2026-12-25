@@ -109,6 +109,13 @@ noc_mcast_link_report_qbge20.txt
 
 Trailing spaces are stripped from the qbge20 and k15u08 files (pre-commit trailing-whitespace).
 
+noc_link_report_tool_qbge20.txt, gtest_noc_tool_qbge20.json
+  bh-qbge-20 (QuietBox, 2x p300c) /localdev/avelickov/diag-tool/runs/r1/chip0/tensix-uni-tool-one.log lines 69-135 and
+  its JSON report: the NOC integrity tool (tools/diagnostics/noc_integrity NocIntegrity.FromTensixUnicast, the local
+  branch's 92a2608cb43) on chip 0 alone, 1 pass, with a test-only fault (NOC_TEST_INJECT_TXN=6
+  NOC_TEST_INJECT_DEST=65535-3: vc 2, linked, 2048 B into DRAM bank 3): the last 8 failure lines, FAILURE SUMMARY,
+  Chip map, ND report and summary, NOC link report, gtest's verdict. Trailing spaces stripped.
+
 noc_link_report_cpp_k15u02.txt, gtest_noc_eth_k15u02.json
   bh-glx-803-k15u02, ~/avelickov/eth-cpp/runs/LOG_2026_12_10_18_48_bh-glx-803-k15u02_0afe23148f8/nd/noc-integrity-eth-cpp:
   log lines 110-152 and its gtest.json. The C++ NOC test (tests/didt/noc_eth NocEth.Eth, run as a gtest step next to
