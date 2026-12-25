@@ -35,6 +35,14 @@
 //     in one vector mode, four 32-bit elements in one register, in which a register is the four entries of a tile.
 //   - Nothing counts the free space of the ARG FIFO: a store into a full FIFO is held by the hardware until the
 //     unpacker has taken four entries.
+//
+// The entries of a group stay in v0 - v7 from the load to the stores that push them, and the vector mode stays set
+// for the whole call. The compiler knows about neither: the vector code is assembly, because RVV intrinsics have no
+// whole-register load. With them a group load needs LMUL 8 and the stores LMUL 1, the two mode switches per group
+// this loop is built to avoid. Two things keep the registers and the mode safe:
+//   - The loads name v0 - v7 as clobbered, so the compiler keeps no values of its own in them across a load.
+//   - The execute call has nothing the compiler can turn into vector instructions behind the point where it sets the
+//     mode: only counters, branches and Tensix instructions. Keep it that way, no copies of structs or arrays there.
 
 // One metadata word, and one ARG FIFO entry, per face.
 constexpr std::uint32_t COMPRESSED_FACE_MM_ENTRIES_PER_TILE = ckernel::trisc::NUM_FACES;
@@ -86,7 +94,20 @@ inline void _llk_unpack_face_compressed_custom_mm_init_(
  */
 TT_ALWAYS_INLINE void _llk_unpack_face_compressed_custom_mm_load_group_(const std::uint32_t* group_meta)
 {
-    asm volatile("vl8re32.v v0, (%[addr]) \n" : : [addr] "r"(group_meta) : "memory");
+    asm volatile("vl8re32.v v0, (%[addr]) \n" : : [addr] "r"(group_meta) : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
+}
+
+/**
+ * @brief Loads the metadata of the tiles that do not fill a group into v0 - v6, with one load that spans the
+ *        registers.
+ *
+ * @param tail_meta: Address of the first metadata word of those tiles.
+ * @note Call with the vector mode set to 32-bit elements, LMUL 8 and the number of words to load as the vector
+ *       length.
+ */
+TT_ALWAYS_INLINE void _llk_unpack_face_compressed_custom_mm_load_tail_(const std::uint32_t* tail_meta)
+{
+    asm volatile("vle32.v v0, (%[addr]) \n" : : [addr] "r"(tail_meta) : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7");
 }
 
 /**
@@ -193,7 +214,7 @@ inline void _llk_unpack_face_compressed_custom_mm_(
         // switches of the call.
         const std::uint32_t tail = num_tiles - i;
         (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * ENTRIES);
-        vector_load<vreg::V0>(meta + i * ENTRIES);
+        _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * ENTRIES);
         vector_add<vreg::V0, vreg::V0>(stream_address);
         (void)vsetvl<vdatasz::E32, vregmult::M1, ENTRIES>();
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
