@@ -133,15 +133,16 @@ def run_compressed_custom_mm(
     source="sources/quasar/compressed_custom_mm_quasar_test.cpp",
     pack_in1=pack_compressed_in1,
     requires_vector_ext=False,
+    ttsim_skip_reason=TTSIM_SKIP_REASON,
 ):
     """Run one variant and check it against the golden.
 
     The keyword arguments select the kernel. Their defaults are the tile version of this module;
-    test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing and the build
-    option of the face version.
+    test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing, the build
+    option and the ttsim skip reason of the face version.
     """
     if TestTargetConfig().runs_on_ttsim():
-        pytest.skip(TTSIM_SKIP_REASON)
+        pytest.skip(ttsim_skip_reason)
 
     torch_format = format_dict[FORMATS.output_format]
 

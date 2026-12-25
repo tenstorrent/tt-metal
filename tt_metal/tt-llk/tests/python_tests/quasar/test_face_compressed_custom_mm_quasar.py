@@ -38,12 +38,21 @@ from quasar.test_compressed_custom_mm_quasar import (
     run_compressed_custom_mm,
 )
 
+# Quasar ttsim models neither the unpacker ARG FIFO nor the vector unit of the RISC-V. A build with the
+# vector extension stops there at its first vector instruction, so the op cannot run on ttsim.
+TTSIM_SKIP_REASON = (
+    "Quasar ttsim does not implement the unpacker ARG FIFO, and the vector unit of the RISC-V is out "
+    "of its scope (UnsupportedFunctionality: rv32_v_alu: babyrisc non-compliant V extension is "
+    "explicitly out of scope)."
+)
+
 # What the runner of the tile test needs to run this kernel instead. The unpack thread pushes its
 # ARG FIFO entries with vector stores.
 FACE_KERNEL = dict(
     source="sources/quasar/face_compressed_custom_mm_quasar_test.cpp",
     pack_in1=pack_face_compressed_in1,
     requires_vector_ext=True,
+    ttsim_skip_reason=TTSIM_SKIP_REASON,
 )
 
 
