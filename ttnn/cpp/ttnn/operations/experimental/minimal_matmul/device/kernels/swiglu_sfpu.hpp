@@ -4,9 +4,10 @@
 
 #pragma once
 
-// silu(gate) * up in one SFPU pass over a gate / up tile pair in DST, drivable from the MATH or the PACK thread
-// (minimal_matmul's fused SwiGLU runs it on the PACK thread, so it overlaps the math thread's next subblock). The
-// pattern follows ckernel_sfpu_clamped_silu_glu.h and moe_gpt's swiglu_sfpu.h, without their clamps / alpha / up + 1.
+// silu(gate) * up (or, with SWIGLU_GATE_GELU_TANH, gelu_tanh(gate) * up) in one SFPU pass over a gate / up tile pair in
+// DST, drivable from the MATH or the PACK thread (minimal_matmul's fused SwiGLU runs it on the PACK thread, so it
+// overlaps the math thread's next subblock). The pattern follows ckernel_sfpu_clamped_silu_glu.h and moe_gpt's
+// swiglu_sfpu.h, without their clamps / alpha / up + 1.
 //
 // The sigmoid depends on DST and the output format:
 // - fp32_dest_acc_en: silu_tile's accurate fp32 sigmoid (exp_accurate + 2 Newton steps).
@@ -48,18 +49,24 @@ inline void calculate_minimal_matmul_swiglu(const uint gate_tile_idx, const uint
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
+#ifdef SWIGLU_GATE_GELU_TANH
+        // GeGLU: gelu_tanh(g) = g * sigmoid(2 sqrt(2/pi) (g + 0.044715 g^3)), so only the sigmoid's argument changes
+        sfpi::vFloat z = gate * (1.5957691216057308f + 0.0713548162726f * (gate * gate));
+#else
+        sfpi::vFloat z = gate;
+#endif
         sfpi::vFloat result;
         if constexpr (is_fp32_dest_acc_en) {
-            result = up * (gate * _sfpu_sigmoid_<true>(gate));
+            result = up * (gate * _sfpu_sigmoid_<true>(z));
         } else if constexpr (block_float_output) {
             // xlog2 = -gate / ln2 + 127 (less the centring shift), clamped so the integer conversion cannot wrap: 0
             // gives exp = 0 (sigmoid 1), 255 gives +inf (sigmoid 0).
-            sfpi::vFloat xlog2 = sfpi::clamp(gate * -1.4426950216293334961f + 126.9570f, 0.0f, 255.0f);
+            sfpi::vFloat xlog2 = sfpi::clamp(z * -1.4426950216293334961f + 126.9570f, 0.0f, 255.0f);
             sfpi::vFloat exp_neg_gate = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
             result = up * (gate * swiglu_recip(1.0f + exp_neg_gate));
         } else {
             sfpi::vFloat silu =
-                sfpi::convert<sfpi::vFloat16b>(gate * _sfpu_sigmoid_<false>(gate), sfpi::RoundMode::Nearest);
+                sfpi::convert<sfpi::vFloat16b>(gate * _sfpu_sigmoid_<false>(z), sfpi::RoundMode::Nearest);
             result = sfpi::convert<sfpi::vFloat16b>(silu * up, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[out_tile_idx * dst_tile_size] = result;

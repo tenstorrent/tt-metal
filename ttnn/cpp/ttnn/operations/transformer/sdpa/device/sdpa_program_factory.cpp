@@ -8,6 +8,7 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/sliding_window_geometry.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include "ttnn/operations/gemma4_12b_p300_opt_in.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
@@ -19,9 +20,12 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <cmath>
+#include <cstdlib>
+#include "ttnn/operations/nanbeige_opt_in.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -216,9 +220,13 @@ struct WindowedSetup {
     uint32_t q_token_offset = 0;
 };
 
-// Chains need the K chunk counts of every zigzag pair to add up the same.
-bool causal_pairs_uniform(uint32_t q_num_chunks, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t, uint32_t Skt) {
-    auto needed = [&](uint32_t q) { return (std::min((q + 1) * Sq_chunk_t, Skt) + Sk_chunk_t - 1) / Sk_chunk_t; };
+// Chains need the K chunk counts of every zigzag pair to add up the same. q_chunk_offset: a chunked call's first Q
+// chunk in the K sequence (0 otherwise).
+bool causal_pairs_uniform(
+    uint32_t q_num_chunks, uint32_t Sq_chunk_t, uint32_t Sk_chunk_t, uint32_t Skt, uint32_t q_chunk_offset) {
+    auto needed = [&](uint32_t q) {
+        return (std::min((q_chunk_offset + q + 1) * Sq_chunk_t, Skt) + Sk_chunk_t - 1) / Sk_chunk_t;
+    };
     const uint32_t first = needed(0) + needed(q_num_chunks - 1);
     for (uint32_t j = 1; j < q_num_chunks / 2; ++j) {
         if (needed(j) + needed(q_num_chunks - 1 - j) != first) {
@@ -233,6 +241,70 @@ bool causal_chains_pay(uint32_t num_cores, uint32_t DHt, bool bf16_kv, bool fp32
     return num_cores >= 64 || (bf16_kv && !fp32_dest_acc_en && DHt >= 4 && num_cores >= 32);
 }
 
+// Opt-in switches for causal K/V prefix chains on chunked calls with one chunk start (chunk_start_idx, or a [1]
+// chunk_start_idx tensor). Read when the program is built and not part of the program hash, so set them before the
+// first call of a shape. Unset: chunked calls are built exactly as before (no chains).
+const char* sdpa_env(const char* name) { return std::getenv(name); }
+// TTNN_SDPA_CHUNKED_KV_CHAINS=1: build the chains.
+bool chunked_kv_chains_enabled() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// Chunked chains run their own configuration: the reader forwards (mode 2) at every Q chunk size up to 4 tiles, one
+// chain set per Q head (no pooling across the Q heads of a KV head), every Q chunk forwarded (behind a prefix the light
+// zigzag chunks read about as much K/V as the heavy ones). Blackhole, 16 Q heads x 1 KV head x 512, bf16 paged K/V,
+// fp32 accumulation, k128, against no chains: q64 512@32768 23.0 -> 10.0 ms (pooled 16.3), q128 4096@28672 86.8 ->
+// 61.1 ms (writer forwarding 95.9, pooled 68.9, heavy chunks only 80.8), q128 4096@0 6.3 -> 4.8 ms.
+// TTNN_SDPA_CHUNKED_KV_CHAINS_MODE=3: forward in the writer at 4 Q tiles (the unchunked rule) instead.
+uint32_t chunked_kv_chains_mode(uint32_t mode) {
+    if (mode < 2) {
+        return mode;
+    }
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_MODE");
+    return v != nullptr && std::string_view(v) == "3" && mode == 3 ? 3u : 2u;
+}
+// TTNN_SDPA_CHUNKED_KV_CHAINS_POOL=1: pool the Q heads of a KV head into one chain set.
+bool chunked_kv_chains_pool() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_POOL");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// TTNN_SDPA_LEGACY_SLIDING_NARROW=1: causal sliding-window calls on the fp32-accumulating (legacy) kernel start each
+// Q chunk's K loop at the first K chunk its window reaches, instead of at K chunk 0 (the streaming kernel already does
+// this). The skipped K chunks are fully masked for every row of the Q chunk. The reader sends each Q chunk's K range to
+// the compute over the K-range ctrl CB (as windowed mode does) and the writer generates masks for that range only.
+// Unset: programs are built exactly as before.
+bool legacy_sliding_narrow_enabled() {
+    const char* v = sdpa_env("TTNN_SDPA_LEGACY_SLIDING_NARROW");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// TTNN_SDPA_LEGACY_FP32_ROW_SUM=1: the fp32-accumulating (legacy) kernel keeps its running softmax row sum exact. The
+// sum CBs are Float32 already, but the stock kernel rescales and adds them on the FPU every K chunk, which unpacks them
+// as tf32 (10-bit mantissa, truncated): the row sum loses up to 2^-10 of itself per K chunk and the output, divided by
+// it, comes out too large (output gain 1.045 at 32K keys against fp32, measured; 1.011 at 8K). With the switch the sum
+// CBs are unpacked to DEST in fp32 and the per-chunk update, the final row reduction and the final 1/sum scaling run on
+// the SFPU (the stack's online-state helpers). The running output and the max/rescale statistics keep their formats.
+// Unset: programs are built exactly as before.
+bool legacy_fp32_row_sum_enabled() {
+    const char* v = sdpa_env("TTNN_SDPA_LEGACY_FP32_ROW_SUM");
+    return v != nullptr && std::string_view(v) == "1";
+}
+// TTNN_SDPA_LEGACY_FAST_EXP=1|2: score exponentiation of the fp32-accumulating (legacy) kernel without per-tile
+// re-inits (and without the multiply by a unit scale); 2 also uses the exp_21f body (about 3 fp32 ulp) in place of the
+// fp32-accurate one. 1 is bit-exact. Unset: programs are built exactly as before.
+uint32_t legacy_fast_exp_level() {
+    const char* v = sdpa_env("TTNN_SDPA_LEGACY_FAST_EXP");
+    if (v == nullptr) {
+        return 0;
+    }
+    const std::string_view s(v);
+    return s == "1" ? 1u : (s == "2" ? 2u : 0u);
+}
+// TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ=0: forward only the heavy zigzag Q chunks, as unchunked calls do.
+bool chunked_kv_chains_all_q() {
+    const char* v = sdpa_env("TTNN_SDPA_CHUNKED_KV_CHAINS_ALLQ");
+    return v == nullptr || std::string_view(v) != "0";
+}
+
 uint32_t kv_chain_mode_for(
     bool is_causal,
     bool blackhole,
@@ -244,7 +316,8 @@ uint32_t kv_chain_mode_for(
     uint32_t q_num_chunks,
     uint32_t Sq_chunk_t,
     uint32_t Sk_chunk_t,
-    uint32_t Skt) {
+    uint32_t Skt,
+    uint32_t q_chunk_offset) {
     if (!plain_kv_stream) {
         return 0;
     }
@@ -264,7 +337,7 @@ uint32_t kv_chain_mode_for(
     if (fp32_legacy_block_float_kv) {
         return 0;
     }
-    if (!(causal_pairs && causal_pairs_uniform(q_num_chunks, Sq_chunk_t, Sk_chunk_t, Skt))) {
+    if (!(causal_pairs && causal_pairs_uniform(q_num_chunks, Sq_chunk_t, Sk_chunk_t, Skt, q_chunk_offset))) {
         return 0;
     }
     // Measured on Blackhole: reader forwarding wins at 1-2 q tiles, writer at 4; from 8 a chain adds 1 to 5 percent.
@@ -1201,7 +1274,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t effective_kv_block_size = kv_geo.block_size;
     // Q-head crossing (gqa_crossing_factor): only the concatenated output layout needs the true head and sequence
     // length (writer args 28 / 29).
-    const bool crossing_eligible = !operation_attributes.is_causal && !is_windowed && !attn_mask.has_value() &&
+    // Softmax-statistics output (SDPAParams::return_stats). Off: no define, no extra CB, compile-time or
+    // runtime args, so the legacy kernels are unchanged.
+    const bool return_stats = operation_attributes.return_stats;
+    TT_FATAL(return_stats == tensor_args.stats_output.has_value(), "return_stats requires a stats_output tensor");
+    const bool crossing_eligible = !return_stats && !operation_attributes.is_causal && !is_windowed &&
+                                   !attn_mask.has_value() &&
                                    !page_table.has_value() && !attention_sink.has_value() &&
                                    !chunk_start_idx.has_value() && !tensor_args.chunk_start_idx_tensor.has_value() &&
                                    !sliding_window_size.has_value() && !use_mla && tensor_args.v.has_value() &&
@@ -1366,7 +1444,8 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Q-chunk space evenly across cores. Pair-distribute when causal + even q_num_chunks so every
     // core gets balanced light/heavy work after the shared zigzag remap (reader/writer/compute CT 32/20/29).
     const uint32_t total_q_chunks = B * NQH * q_num_chunks;
-    const bool global_q_pair_distribute = use_causal_kernel && (q_num_chunks % 2 == 0);
+    const bool chunked_single_q = is_chunked && use_causal_kernel && !is_windowed && ttnn::gemma4_12b_p300::chunked_single_q();
+    const bool global_q_pair_distribute = use_causal_kernel && (q_num_chunks % 2 == 0) && !chunked_single_q;
     uint32_t global_q_base_chunks_per_core = 0;
     uint32_t global_q_cores_doing_extra = 0;
     uint32_t global_q_extra_chunks_per_core = 0;
@@ -1396,8 +1475,25 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
     const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
+    // Opt-in (TTNN_NANBEIGE_PRECISION): preserve online attention state across long exact chunked prefill.
+    // inkling_2_mini's chunked_scaled_dot_product_attention_ext (return_stats, or an attn_mask, which chunked
+    // mode rejected before) keeps the program it was validated with under either switch.
+    const bool fp32_online_state = ttnn::nanbeige::precision() && fp32_dest_acc_en && !exp_approx_mode &&
+                                   flexible_chunked && !use_attention_sink && device->arch() == tt::ARCH::BLACKHOLE &&
+                                   !return_stats && !use_provided_mask;
+
+    // Opt-in exact running row sum on the legacy kernel (see legacy_fp32_row_sum_enabled). Its SFPU helpers are the
+    // online-state ones, so the same arch and feature limits apply; the fp32 online state already includes it.
+    const bool legacy_fp32_row_sum = legacy_fp32_row_sum_enabled() && fp32_dest_acc_en && !use_streaming_compute &&
+                                     !fp32_online_state && !use_attention_sink && !return_stats &&
+                                     device->arch() == tt::ARCH::BLACKHOLE;
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
+    // Opt-in K-loop narrowing of causal sliding-window chunked calls on the legacy kernel (see
+    // legacy_sliding_narrow_enabled). No K/V chains here: sliding-window calls never build them.
+    const bool legacy_sliding_narrow = legacy_sliding_narrow_enabled() && has_sliding_window && is_chunked &&
+                                       use_causal_kernel && !use_streaming_compute && !is_windowed &&
+                                       !use_mask_block_map && !use_provided_mask;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
     // (apply_provided_mask_streaming) and must win over the structured lightweight palette: forcing
     // lightweight_mask false (via !use_provided_mask below) routes cb_mask_in sizing/dtype to the
@@ -1415,21 +1511,38 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const bool lw_partial_active = (k_partial_col > 0);
     const uint32_t kv_retain =
         kv_retain_group(use_streaming_compute && !is_chunked && !use_mla, k_num_chunks, NQH, NKH, NVH);
+    // Causal chunked calls of one chunk start take the causal prefix chains when opted in (see
+    // chunked_kv_chains_enabled); the reader counts each Q chunk's K chunks from the chunk start (a chunk_start_idx
+    // tensor is read on the device, so pair uniformity is checked at start 0: with a start that is a multiple of the K
+    // chunk both counts of a pair shift by the same amount; otherwise only the balance of the pairs differs).
+    const bool chunked_kv_chains = is_chunked && use_causal_kernel && chunked_kv_chains_enabled() &&
+                                   !(flexible_chunked && tensor_args.chunk_start_idx_tensor->logical_shape()[0] > 1);
     // 0: no K/V chains, 1: the non causal lock step chain, 2 and 3: causal prefix chains (see build_causal_chains).
     const bool block_float_kv =
         input_tensor_k.dtype() == DataType::BFLOAT8_B || input_tensor_k.dtype() == DataType::BFLOAT4_B;
-    const uint32_t kv_chain_mode = kv_chain_mode_for(
+    // Opt-in causal chains for chunked (paged) calls: the reader forwards paged K/V chunks and shares every Q chunk's
+    // prefix (offset by the chunk start), not only the heavy zigzag halves. Measured (Blackhole, hd 512, 8 Q heads per
+    // KV head, bfp8 K/V, fp32 DEST, 4096 rows at a 28672 prefix): the re-reads cost ~14 of 37 ms without chains, so
+    // the fp32 DEST rule below (compute bound for a non-paged call) does not hold here.
+    const bool chunked_chains = is_chunked && use_causal_kernel && !has_sliding_window && !is_windowed &&
+                                !use_attention_sink && !use_mla && ttnn::gemma4_12b_p300::chunked_kv_chains();
+    // With TTNN_SDPA_CHUNKED_KV_CHAINS (chunked_kv_chains above) the chains take its rules instead (mode, pooling, Q
+    // chunks; the reader gets SDPA_CHUNKED_KV_CHAINS). Each switch is set by one adapter only, in its own process.
+    const uint32_t kv_chain_mode_default = kv_chain_mode_for(
         use_causal_kernel,
         device->arch() == tt::ARCH::BLACKHOLE,
         causal_chains_pay(num_cores, DHt, input_tensor_k.dtype() == DataType::BFLOAT16, fp32_dest_acc_en),
-        !is_chunked && !has_sliding_window && !is_windowed,
+        (!is_chunked || chunked_chains || chunked_kv_chains) && !has_sliding_window && !is_windowed,
         kv_retain != 0,
-        global_q_pair_distribute && !use_provided_mask,
-        fp32_dest_acc_en && !use_streaming_compute && block_float_kv,
+        (global_q_pair_distribute || chunked_chains) && !use_provided_mask,
+        fp32_dest_acc_en && !use_streaming_compute && block_float_kv && !chunked_chains,
         q_num_chunks,
         Sq_chunk_t,
         Sk_chunk_t,
-        Skt);
+        Skt,
+        chunked_kv_chains && is_chunked_legacy ? chunked_q_chunk_offset : 0u);
+    const uint32_t kv_chain_mode =
+        chunked_kv_chains ? chunked_kv_chains_mode(kv_chain_mode_default) : kv_chain_mode_default;
     const bool kv_chains_possible = kv_chain_mode != 0;
     const bool remainder_on_last_cores = remainder_goes_to_last_cores(
         use_causal_kernel,
@@ -1716,11 +1829,39 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         valid_Skt,                                    // arg 27: unpadded K tile count for streaming padded_k_tiles
         k_partial_col,                                // arg 28: K partial-tile col (0 = no partial)
         static_cast<uint32_t>(use_zigzag_balancing),  // arg 29: unified zigzag remap
-        static_cast<uint32_t>(use_k_range_ctrl),      // arg 28: K-range narrowing (windowed mode or a mask block map)
-        kv_retain,                                    // arg 29: K/V retention, Q heads per retention key (0 = off)
+        static_cast<uint32_t>(use_k_range_ctrl || legacy_sliding_narrow),  // arg 28: K-range narrowing (windowed
+                                                                           // mode, a mask block map, or legacy sliding)
+        kv_retain,  // arg 29: K/V retention, Q heads per retention key (0 = off)
     };
 
     std::map<std::string, std::string> defines_map;
+    // Per-row chunk starts: a [batch] chunk_start_idx tensor (validation accepted only [1] before).
+    const bool batched_chunk_start = flexible_chunked && tensor_args.chunk_start_idx_tensor->logical_shape()[0] > 1;
+    if (batched_chunk_start) {
+        defines_map["BATCHED_CHUNK_START"] = "1";
+    }
+    if (chunked_kv_chains && kv_chain_mode >= 2) {
+        // The reader's chunked chain rules for TTNN_SDPA_CHUNKED_KV_CHAINS (no minimum prefix; Q chunks per _ALLQ).
+        defines_map["SDPA_CHUNKED_KV_CHAINS"] = "1";
+        if (chunked_kv_chains_all_q()) {
+            defines_map["SDPA_CHAIN_ALL_Q_CHUNKS"] = "1";
+        }
+    }
+    if (legacy_sliding_narrow) {
+        defines_map["SDPA_LEGACY_SLIDING_NARROW"] = "1";
+    }
+    // Opt-in exp of the scores on the legacy kernel (see legacy_fast_exp_level); not with the fp32 score math.
+    if (const uint32_t fast_exp = legacy_fast_exp_level();
+        fast_exp != 0 && fp32_dest_acc_en && !use_streaming_compute && !exp_approx_mode && !fp32_online_state &&
+        device->arch() == tt::ARCH::BLACKHOLE) {
+        defines_map["SDPA_FAST_EXP"] = std::to_string(fast_exp);
+    }
+    if (legacy_fp32_row_sum) {
+        defines_map["SDPA_FP32_ROW_SUM"] = "1";
+        if (output_tensor.dtype() == DataType::BFLOAT16) {
+            defines_map["SDPA_FP32_ONLINE_BF16_OUTPUT"] = "1";
+        }
+    }
     defines_map["STATS_GRANULARITY"] = std::to_string(stats_granularity);
     defines_map["SUB_EXP_GRANULARITY"] = std::to_string(sub_exp_granularity);
     defines_map["DHT_GRANULARITY"] = std::to_string(dht_granularity);
@@ -1733,6 +1874,53 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     }
     if (program_config.has_value() && program_config->min_blocked_pack_tiles.has_value()) {
         defines_map["SDPA_MIN_BLOCKED_PACK_TILES"] = std::to_string(*program_config->min_blocked_pack_tiles);
+    }
+    if (fp32_online_state) {
+        // Opt-in FP32 online state and score math (TTNN_NANBEIGE_PRECISION). The fp32 max CBs
+        // below come with it, and its row max is reduced on the SFPU (reduce_max_row_fp32).
+        defines_map["SDPA_FP32_ONLINE_STATE"] = "1";
+        defines_map["SDPA_FP32_SCORE_MATH"] = "1";
+        if (output_tensor.dtype() == DataType::BFLOAT16) {
+            defines_map["SDPA_FP32_ONLINE_BF16_OUTPUT"] = "1";
+        }
+    }
+    // Chunked (paged, causal) SDPA with an additive mask: the reader streams, for every K chunk, the mask
+    // block of the local Q rows x virtual K columns with the causal mask stamped in (-inf above the
+    // diagonal), and the compute adds it to every K chunk. Mask geometry in tiles: rows = local Q rows,
+    // columns = page_table width x block_size.
+    const bool chunked_ext_mask = is_chunked && use_provided_mask;
+    if (chunked_ext_mask) {
+        TT_FATAL(!use_streaming_compute, "Chunked SDPA with attn_mask needs fp32_dest_acc_en=True");
+        TT_FATAL(use_causal_kernel, "Chunked SDPA with attn_mask must be causal");
+        TT_FATAL(!has_sliding_window && !use_attention_sink, "Chunked SDPA mask excludes sliding window / sink");
+        TT_FATAL(!batched_chunk_start, "Chunked SDPA with attn_mask takes a [1] chunk_start_idx tensor");
+        const auto& mask_padded = attn_mask.value().padded_shape();
+        TT_FATAL(
+            mask_padded[2] / TILE_HEIGHT == valid_Sqt,
+            "Chunked SDPA mask rows ({}) must match Q rows ({} tiles)",
+            mask_padded[2],
+            valid_Sqt);
+        defines_map["SDPA_EXT_MASK_SQT"] = std::to_string(mask_padded[2] / TILE_HEIGHT);
+        defines_map["SDPA_EXT_MASK_SKT"] = std::to_string(mask_padded[3] / TILE_WIDTH);
+    }
+    if (return_stats) {
+        TT_FATAL(!use_streaming_compute, "return_stats needs fp32_dest_acc_en=True (standard compute kernel)");
+        TT_FATAL(gqa_pack == 1 && !operation_attributes.output_concat_heads, "return_stats needs the plain layout");
+        TT_FATAL(!use_attention_sink && !use_mla, "return_stats does not support attention_sink or MLA");
+        TT_FATAL(!batched_chunk_start, "return_stats takes a [1] chunk_start_idx tensor");
+        const auto& stats_padded = tensor_args.stats_output->padded_shape();
+        TT_FATAL(
+            stats_padded[0] == B && stats_padded[1] == NQH && stats_padded[2] == valid_Sqt * TILE_HEIGHT &&
+                stats_padded[3] == 2 * TILE_WIDTH,
+            "stats_output padded shape {} does not match [{}, {}, {}, {}]",
+            stats_padded,
+            B,
+            NQH,
+            valid_Sqt * TILE_HEIGHT,
+            2 * TILE_WIDTH);
+        TT_FATAL(
+            fp32_dest_intermediate_dataformat(fp32_dest_acc_en) == tt::DataFormat::Float32,
+            "return_stats needs fp32 statistics CBs");
     }
     log_debug(tt::LogOp, "use_zigzag_balancing: {}", use_zigzag_balancing);
 
@@ -1755,8 +1943,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
     tt::DataFormat scalar_df =
         (input_tensor_q.dtype() == DataType::FLOAT32) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
-    tt::DataFormat im_df =
-        tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
+    tt::DataFormat im_df = fp32_online_state ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     tt::DataFormat stats_df = im_df;
     // The row max must keep the fp32 scores' peak exactly, or (score - max) * scale overflows exp.
     tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
@@ -1833,6 +2020,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     // Windowed (block-diagonal) CBs and runtime values; see setup_windowed_cbs above.
     const WindowedSetup windowed =
         setup_windowed_cbs(operation_attributes, tensor_args, cb_ids, allocate_tile_cb, allocate_cb);
+    if (legacy_sliding_narrow) {
+        // per Q chunk {k_lo, k_hi}, reader -> compute (the windowed mode's ctrl CB layout)
+        cb_ids.windowed_k_range = allocate_cb(16, 2, tt::DataFormat::Int32);
+    }
     tt::tt_metal::Buffer* const cu_window_buffer = windowed.cu_window_buffer;
     tt::tt_metal::Buffer* const windowed_q_offset_buffer = windowed.q_offset_buffer;
     const uint32_t cu_window_seqlens_eles = windowed.cu_window_seqlens_eles;
@@ -1846,7 +2037,11 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     }
     const uint32_t block_map_stick_size = allocate_mask_block_map_cb(tensor_args, cb_ids, allocate_cb);
     if (flexible_chunked) {
-        constexpr uint32_t chunk_start_idx_page_size = 32;
+        // A [batch] start vector is read whole; a [1] start keeps the 32-byte page.
+        const uint32_t chunk_start_idx_page_size =
+            batched_chunk_start
+                ? std::max<uint32_t>(32, tensor_args.chunk_start_idx_tensor->buffer()->aligned_page_size())
+                : 32;
         cb_ids.chunk_start_idx_compute = allocate_cb(chunk_start_idx_page_size, 1, tt::DataFormat::Int32);
         cb_ids.chunk_start_idx_writer = allocate_cb(chunk_start_idx_page_size, 1, tt::DataFormat::Int32);
     }
@@ -1875,6 +2070,12 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     cb_ids.sum_B = allocate_tile_cb(statistics_tiles, sum_tile_size, sum_df);
     cb_ids.exp_max_diff = allocate_tile_cb(statistics_tiles, stats_tile_size, stats_df);
     cb_ids.out = allocate_tile_cb(out0_t, out_tile_size, out_df);
+    // Softmax statistics: compute copies each Q chunk's final M tiles then L tiles (Sq_chunk_t each, fp32)
+    // one tile at a time through this 2-tile CB; the writer drains it to the stats tensor before the output.
+    if (return_stats) {
+        const uint32_t stats_out_cb = allocate_tile_cb(2, max_tile_size, max_df);
+        defines.emplace_back("SDPA_RETURN_STATS_CB", std::to_string(stats_out_cb));
+    }
 
     const auto reader_cb_compile_time_args = cb_ids.reader_compile_time_args();
     const auto writer_cb_compile_time_args = cb_ids.writer_compile_time_args();
@@ -1883,6 +2084,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         reader_compile_time_args.end(), reader_cb_compile_time_args.begin(), reader_cb_compile_time_args.end());
     writer_compile_time_args.insert(
         writer_compile_time_args.end(), writer_cb_compile_time_args.begin(), writer_cb_compile_time_args.end());
+    if (return_stats) {
+        // Read by the writer only under SDPA_RETURN_STATS_CB, right after the CB-id block.
+        TensorAccessorArgs(tensor_args.stats_output->buffer()).append_to(writer_compile_time_args);
+    }
     compute_compile_time_args.insert(
         compute_compile_time_args.end(), compute_cb_compile_time_args.begin(), compute_cb_compile_time_args.end());
     TensorAccessorArgs(output_tensor.buffer()).append_to(compute_compile_time_args);
@@ -1962,7 +2167,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             k_num_chunks,
             kv_retain != 0,
             use_causal_kernel,
-            Sq_chunk_t >= kMinQTilesToPool,
+            chunked_kv_chains ? chunked_kv_chains_pool() : Sq_chunk_t >= kMinQTilesToPool,
             global_q_range_for_core);
         {
             std::string lengths;
@@ -2018,10 +2223,26 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_compile_time_args;
     compute_desc.defines = defines;
+    std::vector<UnpackToDestMode> online_unpack_modes;
+    if (fp32_online_state) {
+        online_unpack_modes.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+        // These buffers are consumed exclusively by the SFPU online-state helpers.
+        // QK/max buffers retain their existing FPU intake; QK/PV matmuls are unchanged.
+        for (const auto cb : {cb_ids.out_im_A, cb_ids.out_im_B, cb_ids.sum_A, cb_ids.sum_B, cb_ids.exp_max_diff}) {
+            online_unpack_modes[cb] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    } else if (legacy_fp32_row_sum) {
+        online_unpack_modes.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
+        // The row-sum CBs are read only by the SFPU helpers under SDPA_FP32_ROW_SUM (copy_tile into DEST).
+        for (const auto cb : {cb_ids.sum_A, cb_ids.sum_B}) {
+            online_unpack_modes[cb] = UnpackToDestMode::UnpackToDestFp32;
+        }
+    }
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = dst_full_sync_en,
+        .unpack_to_dest_mode = online_unpack_modes,
         .math_approx_mode = math_approx_mode,
     };
 
@@ -2114,6 +2335,15 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
             writer_args.push_back(static_cast<uint32_t>(chain.participates));
             writer_args.push_back(static_cast<uint32_t>(chain.next_physical.x));
             writer_args.push_back(static_cast<uint32_t>(chain.next_physical.y));
+        }
+        if (return_stats) {
+            // Stats address at fixed slot 16 (BufferBinding, re-patched on cache hits).
+            if (kv_chain_mode < 2) {
+                writer_args.push_back(0u);  // 13..15: causal chain tail (unused)
+                writer_args.push_back(0u);
+                writer_args.push_back(0u);
+            }
+            writer_args.push_back(tensor_args.stats_output->buffer());  // 16
         }
         writer_desc.emplace_runtime_args(core, writer_args);
 

@@ -16,9 +16,9 @@
 //   latent engine, gather_port_staging_reader / gather_port_fabric_sender (gather_port_common.hpp): the gather port
 //     group, kRowBlocks
 //   all-to-all, the workers: kWorkerColumns, kHasSharedExpert (not the writer), kRowBlocks and the block strides of
-//     the buffers the kernel addresses, kSkipPadding
+//     the buffers the kernel addresses, kSkipPadding; the reader also kPaceRowTiles
 //   all-to-all, port_staging_reader / port_fabric_sender (port_common.hpp): the all-to-all port group, kRowBlocks (the
-//     sender also kOutputBlockStrideBytes), kSkipPadding
+//     sender also kOutputBlockStrideBytes, the reader kPaceRowTiles), kSkipPadding
 //   the all-to-all's dataflow kernels also read the padded forward's names of moe_head_named_args
 //     (padded_forward_chunks, padded_forward_metadata: moe_head's padded_rows.hpp, shared by both ops)
 //
@@ -64,6 +64,9 @@ inline constexpr const char* kLandingCb = "landing_cb";
 // ---- the all-to-all (the workers; port_common.hpp, the ports) ----
 inline constexpr const char* kWorkerColumns = "worker_columns";
 inline constexpr const char* kHasSharedExpert = "has_shared_expert";  // 1: the workers add the shared expert
+// (worker_input_reader, port_staging_reader) > 0: the workers read a live row tile only once every carrying port has
+// started the one pace_row_tiles live row tiles earlier (PACE_SEM); 0: no pacing (with a shared expert)
+inline constexpr const char* kPaceRowTiles = "pace_row_tiles";
 inline constexpr const char* kPageBytes = "page_bytes";               // the ports' pages: bfloat16 tiles
 inline constexpr const char* kPagesPerRun = "pages_per_run";
 inline constexpr const char* kNumDramBanks = "num_dram_banks";

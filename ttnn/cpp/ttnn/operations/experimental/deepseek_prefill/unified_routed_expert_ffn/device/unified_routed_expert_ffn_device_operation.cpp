@@ -68,12 +68,19 @@ void UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_miss(
     validate_compute_kernel_config(op.compute_kernel_config);
     // Scoped to Blackhole, matching ttnn::softcap / ttnn::situ_glu. The underlying SFPU
     // primitives exist on Wormhole, but that combination is unverified.
-    if (op.activation == RoutedExpertActivation::SituGlu || op.activation == RoutedExpertActivation::ClampedSiluGlu) {
+    if (op.activation == RoutedExpertActivation::SituGlu || op.activation == RoutedExpertActivation::ClampedSiluGlu ||
+        op.activation == RoutedExpertActivation::ReluSquaredSoftcap) {
         TT_FATAL(
             t.x.device()->arch() == tt::ARCH::BLACKHOLE,
             "unified_routed_expert_ffn: SiTU-GLU and clamped SiLU-GLU are implemented for Blackhole only, got arch {}",
             t.x.device()->arch());
     }
+    // Non-gated drops the up matmul, so only an activation that ignores up may run without it.
+    TT_FATAL(
+        !op.non_gated || op.activation == RoutedExpertActivation::ReluSquaredSoftcap,
+        "unified_routed_expert_ffn: non_gated needs activation ReluSquaredSoftcap, got {}",
+        static_cast<int>(op.activation));
+    TT_FATAL(!op.non_gated || !op.fuse_bias, "unified_routed_expert_ffn: non_gated does not take biases");
     // x layout/dtype depends on x_is_row_major:
     //   false (default): x is TILE BFLOAT8_B — the reader reads tile pages directly.
     //   true: x is ROW_MAJOR BFLOAT16 (the dispatch output) — the reader streams
@@ -485,7 +492,8 @@ ttnn::Tensor unified_routed_expert_moe(
     uint32_t max_active_tokens,
     uint32_t l1_end,
     const std::optional<ttnn::Tensor>& x_row_index,
-    uint32_t zero_output_row) {
+    uint32_t zero_output_row,
+    bool non_gated) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::unified_routed_expert_ffn::UnifiedRoutedExpertFfnDeviceOperation;
     // Checked here, not in validate_on_program_cache_miss, so it also runs on cache hits: the reader uses
@@ -544,7 +552,8 @@ ttnn::Tensor unified_routed_expert_moe(
             .x_indexed = x_row_index.has_value(),
             .output_row_major = output.layout() == tt::tt_metal::Layout::ROW_MAJOR,
             .zero_output_row = zero_output_row,
-            .weights_tile_transposed = weights_tile_transposed},
+            .weights_tile_transposed = weights_tile_transposed,
+            .non_gated = non_gated},
         OperationType::tensor_args_t{
             .x = x,
             .gate_projs = gate_projs,

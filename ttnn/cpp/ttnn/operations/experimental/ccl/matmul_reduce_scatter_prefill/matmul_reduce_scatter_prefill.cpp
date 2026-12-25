@@ -249,6 +249,7 @@ MatmulReduceScatterPrefillParams resolve_params(
         .split_width = split_width,
         .split_memory_config = split_mem,
         .plan_inputs = plan_inputs,
+        .dedicated_read_noc = false,
     };
 }
 
@@ -267,9 +268,10 @@ Tensor experimental::matmul_reduce_scatter_prefill(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::optional<uint32_t>& l1_headroom,
-    bool use_column_major_ccl) {
+    bool use_column_major_ccl,
+    bool dedicated_read_noc) {
     using namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill;
-    const MatmulReduceScatterPrefillParams params = resolve_params(
+    MatmulReduceScatterPrefillParams params = resolve_params(
         input_tensor,
         weight,
         cluster_axis,
@@ -283,6 +285,7 @@ Tensor experimental::matmul_reduce_scatter_prefill(
         /*split_width=*/0,
         /*split_memory_config=*/std::nullopt,
         output_tensor.has_value());
+    params.dedicated_read_noc = dedicated_read_noc;
     record_last_plan(params);
     return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, output_tensor, params).front();
 }

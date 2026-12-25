@@ -57,6 +57,8 @@ enum class RoutedExpertActivation : uint8_t {
     SituGlu = 2,
     // clamped SiLU-GLU: silu(min(gate,L)) * clamp(up,±L)  (DeepSeek V4)
     ClampedSiluGlu = 3,
+    // non-gated relu(cap*tanh(gate/cap))^2, cap = 16, `up` ignored (Mistral 5 Flash Preview)
+    ReluSquaredSoftcap = 4,
 };
 
 // Attributes (the constants known at host time).
@@ -128,6 +130,11 @@ struct UnifiedRoutedExpertFfnParams {
     // program (part of the cache key).
     bool weights_tile_transposed = false;
 
+    // Non-gated FFN (ReluSquaredSoftcap only): y = down(act(x @ gate)). The up weights are never read, multicast or
+    // multiplied, cb_in1_up / cb_mm_partials_up are not allocated (their L1 goes to a wider gate K-block) and the
+    // activation is a unary SFPU op on gate. Changes every kernel (NON_GATED define) and the CBs (part of the cache key).
+    bool non_gated = false;
+
     static constexpr auto attribute_names = std::forward_as_tuple(
         "m_tiles",
         "experts_per_chip",
@@ -140,7 +147,8 @@ struct UnifiedRoutedExpertFfnParams {
         "x_indexed",
         "output_row_major",
         "zero_output_row",
-        "weights_tile_transposed");
+        "weights_tile_transposed",
+        "non_gated");
     auto attribute_values() const {
         return std::forward_as_tuple(
             m_tiles,
@@ -154,7 +162,8 @@ struct UnifiedRoutedExpertFfnParams {
             x_indexed,
             output_row_major,
             zero_output_row,
-            weights_tile_transposed);
+            weights_tile_transposed,
+            non_gated);
     }
 };
 

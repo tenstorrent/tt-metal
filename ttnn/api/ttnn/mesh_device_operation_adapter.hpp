@@ -974,8 +974,18 @@ public:
                     } else {
                         const ttnn::MeshCoordinate mesh_coord = coordinate_range.start_coord();
                         const std::optional<ttnn::MeshCoordinate> mesh_dispatch_coordinate(mesh_coord);
-                        auto desc = invoke_per_coord(attrs, tensor_args, tensor_return_value, mesh_dispatch_coordinate);
-                        tt::tt_metal::apply_descriptor_runtime_args(program, desc);
+                        if constexpr (requires {
+                                          DescriptorFactory::descriptor_for(attrs, mesh_dispatch_coordinate);
+                                      }) {
+                            // The factory holds the caller's descriptor: apply it in place, without the copy that
+                            // create_descriptor returns.
+                            tt::tt_metal::apply_descriptor_runtime_args(
+                                program, DescriptorFactory::descriptor_for(attrs, mesh_dispatch_coordinate));
+                        } else {
+                            auto desc =
+                                invoke_per_coord(attrs, tensor_args, tensor_return_value, mesh_dispatch_coordinate);
+                            tt::tt_metal::apply_descriptor_runtime_args(program, desc);
+                        }
                     }
                 }
             }

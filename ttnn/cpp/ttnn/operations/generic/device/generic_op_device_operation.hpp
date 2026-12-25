@@ -26,7 +26,17 @@ struct GenericOpDeviceOperation {
     using tensor_args_t = generic::tensor_args_t;
     using spec_return_value_t = generic::spec_return_value_t;
     using tensor_return_value_t = generic::tensor_return_value_t;
-    using program_factory_t = std::variant<program::GenericMeshDescriptorFactory>;
+    using program_factory_t =
+        std::variant<
+            program::GenericMeshDescriptorFactory,
+            program::GenericSpmdDescriptorFactory,
+            program::GenericMergedMeshDescriptorFactory>;
+
+    // GenericSpmdDescriptorFactory when one descriptor covers the whole mesh (one program for the mesh);
+    // GenericMergedMeshDescriptorFactory when every entry is one device and sets custom_program_hash (one program with
+    // per-device runtime args where they merge); else GenericMeshDescriptorFactory (a program per device).
+    // TT_GENERIC_OP_PER_CHIP=1 forces the per-device factory.
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);
     static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t&);

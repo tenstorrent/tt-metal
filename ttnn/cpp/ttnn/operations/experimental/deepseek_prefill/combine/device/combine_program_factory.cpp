@@ -219,7 +219,26 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         subdevice_cores.size(),
         effective_num_links);
 
-    uint32_t num_cores = effective_num_links;
+    // senders_per_direction: each link (routing plane) gets TWO sender cores, one per direction along the
+    // line (side 0 = toward lower combine-axis coordinates, side 1 = toward higher), each opening ONE fabric
+    // connection, so no two cores attach to the same router channel. Sender s = senders_per_group * g + side
+    // serves untilizer group g (plane g); both senders of a group serve the same untilizers, and an untilizer
+    // hands each remote row to the sender of the row's side. Init/exit handshakes go per connection: sender
+    // (g, side) exchanges with the mirror sender (g, side ^ 1) of every peer on its side (see writer_combine).
+    const bool senders_per_direction = operation_attributes.senders_per_direction && !local_only;
+    TT_FATAL(
+        !senders_per_direction || (is_2d_fabric && topology == tt::tt_fabric::Topology::Linear &&
+                                   effective_num_links * 2 <= MAX_WORKER_CORES),
+        "senders_per_direction requires FABRIC_2D, Linear topology and num_links <= {} (got fabric_2d={} "
+        "topology={} num_links={})",
+        MAX_WORKER_CORES / 2,
+        is_2d_fabric,
+        topology,
+        num_links);
+    const uint32_t senders_per_group = senders_per_direction ? 2 : 1;
+    const uint32_t num_groups = effective_num_links;
+
+    uint32_t num_cores = effective_num_links * senders_per_group;
     uint32_t experts_per_core_range = tt::div_up(operation_attributes.experts_per_chip, num_cores);
 
     // Core layout depends on dispatched_buffer layout:
@@ -294,7 +313,9 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     std::vector<CoreCoord> sender_cores;
     sender_cores.reserve(num_cores);
-    std::vector<std::vector<CoreCoord>> sender_untilizer_groups(num_cores);
+    // Indexed by untilizer group g (== sender s when senders_per_group == 1); sender s serves group
+    // s / senders_per_group.  untilizer_sender_map holds the group index.
+    std::vector<std::vector<CoreCoord>> sender_untilizer_groups(num_groups);
     std::vector<CoreCoord> all_untilizer_cores;
     std::vector<uint32_t> untilizer_sender_map;
 
@@ -302,17 +323,18 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     // both use the same layout: divide the line into per-sender groups with the sender at the
     // start of each group (every untilizer sits to the sender's right).  In ROW_MAJOR the untilizer
     // reader page-copies rows into c_2 instead of untilizing, but the core layout is identical.
+    // senders_per_direction: the group's two senders take the group's first two cores.
     {
-        uint32_t base_group_size = total_row_cores / num_cores;
-        uint32_t extra_groups = total_row_cores % num_cores;
+        uint32_t base_group_size = total_row_cores / num_groups;
+        uint32_t extra_groups = total_row_cores % num_groups;
 
         uint32_t pos = 0;
-        for (uint32_t s = 0; s < num_cores; s++) {
-            uint32_t group_size = base_group_size + (s >= num_cores - extra_groups ? 1 : 0);
+        for (uint32_t s = 0; s < num_groups; s++) {
+            uint32_t group_size = base_group_size + (s >= num_groups - extra_groups ? 1 : 0);
             uint32_t sender_offset = 0;
 
             for (uint32_t j = 0; j < group_size; j++) {
-                if (j == sender_offset) {
+                if (j < sender_offset + senders_per_group) {
                     sender_cores.push_back(all_row_cores[pos]);
                 } else {
                     sender_untilizer_groups[s].push_back(all_row_cores[pos]);
@@ -333,10 +355,10 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     constexpr uint32_t MAX_UNTILIZERS_PER_SENDER = 4;
     {
         std::vector<CoreCoord> trimmed_all_untilizer_cores;
-        trimmed_all_untilizer_cores.reserve(num_cores * MAX_UNTILIZERS_PER_SENDER);
+        trimmed_all_untilizer_cores.reserve(num_groups * MAX_UNTILIZERS_PER_SENDER);
         std::vector<uint32_t> trimmed_untilizer_sender_map;
-        trimmed_untilizer_sender_map.reserve(num_cores * MAX_UNTILIZERS_PER_SENDER);
-        for (uint32_t s = 0; s < num_cores; s++) {
+        trimmed_untilizer_sender_map.reserve(num_groups * MAX_UNTILIZERS_PER_SENDER);
+        for (uint32_t s = 0; s < num_groups; s++) {
             if (sender_untilizer_groups[s].size() > MAX_UNTILIZERS_PER_SENDER) {
                 sender_untilizer_groups[s].resize(MAX_UNTILIZERS_PER_SENDER);
             }
@@ -351,12 +373,12 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     uint32_t num_untilizer_cores = static_cast<uint32_t>(all_untilizer_cores.size());
     TT_FATAL(
-        num_untilizer_cores >= num_cores,
+        num_untilizer_cores >= num_groups,
         "Worker line has only {} untilizer cores for {} senders — need at least one untilizer core per sender",
         num_untilizer_cores,
-        num_cores);
-    uint32_t untilizer_cores_per_sender = num_untilizer_cores / num_cores;
-    uint32_t senders_with_extra_untilizer = num_untilizer_cores % num_cores;
+        num_groups);
+    uint32_t untilizer_cores_per_sender = num_untilizer_cores / num_groups;
+    uint32_t senders_with_extra_untilizer = num_untilizer_cores % num_groups;
 
     // Build sender_core_grid from selected sender cores
     std::set<CoreRange> sender_ranges_set;
@@ -414,6 +436,9 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     uint32_t output_init_complete_semaphore_id = add_sema(sender_core_grid);
     uint32_t output_init_barrier_semaphore_id = add_sema(sender_core_grid);
+    // senders_per_direction: the side-1 sender of a group writes its c_18 / c_19 addresses into the side-0
+    // sender's counter trailer and bumps this sem there; the side-0 sender then multicasts both to the group.
+    uint32_t partner_ready_semaphore_id = senders_per_direction ? add_sema(sender_core_grid) : 0;
 
     // Rows per untilize batch.  Both layouts route through the untilizer pipeline and share the
     // same receive_buf ring / sender polling loop, so ROW_MAJOR uses the same batch size as TILE
@@ -468,7 +493,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         // Size depends on k_s, so allocate per sender on its single-core CRS.  Both layouts use the
         // untilizer pipeline, so c_18/c_19 are always allocated (no sender-side dispatched_buffer CB).
         for (uint32_t s = 0; s < num_cores; s++) {
-            uint32_t k_s = static_cast<uint32_t>(sender_untilizer_groups[s].size());
+            uint32_t k_s = static_cast<uint32_t>(sender_untilizer_groups[s / senders_per_group].size());
             CoreRangeSet single_sender_crs({CoreRange(sender_cores[s])});
             detail::create_tensor_cb(
                 desc,
@@ -652,6 +677,9 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     std::map<std::string, std::string> reader_defines = fabric_defines;
     reader_defines["INIT_ZEROS"] = operation_attributes.init_zeros ? "1" : "0";
     reader_defines["IS_TILE_LAYOUT"] = is_tile_layout ? "1" : "0";
+    if (senders_per_direction) {
+        reader_defines["SENDERS_PER_DIRECTION"] = "1";
+    }
 
     const bool init_zeros = operation_attributes.init_zeros;
     tt::tt_metal::KernelHandle writer_untilize_kernel_id = 0;
@@ -659,6 +687,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     uint32_t output_init_done_semaphore_id = 0;
     uint32_t pages_per_core = 0;
     uint32_t remainder_pages = 0;
+    uint32_t total_zeroing_senders = 0;
 
     // untilizer_row_cores: all same-row untilizer cores, ordered by sender group then by x.
     std::vector<CoreCoord>& untilizer_row_cores = all_untilizer_cores;
@@ -670,11 +699,12 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         uint32_t mcast_start_x, mcast_start_y, mcast_end_x, mcast_end_y;
         std::vector<std::pair<uint32_t, uint32_t>> untilizer_noc_coords;
     };
-    std::vector<SenderMcastCfg> sender_mcast_cfgs(num_cores);
+    // Indexed by untilizer group (shared by both senders of a group under senders_per_direction).
+    std::vector<SenderMcastCfg> sender_mcast_cfgs(num_groups);
     {
         // Compute per-sender NOC multicast bounding box (min/max x,y over untilizer cores)
         // and collect individual untilizer core NOC coordinates for semaphore signaling.
-        for (uint32_t s = 0; s < num_cores; s++) {
+        for (uint32_t s = 0; s < num_groups; s++) {
             TT_FATAL(!sender_untilizer_groups[s].empty(), "Sender {} has no untilizer cores assigned", s);
             auto& cfg = sender_mcast_cfgs[s];
 
@@ -736,11 +766,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         // Per-pair sems are scoped tightly so they don't burn one of the 16 per-core slots
         // on cores that don't need them.
         for (uint32_t s = 0; s < num_cores; s++) {
-            uint32_t k_s = static_cast<uint32_t>(sender_untilizer_groups[s].size());
+            const auto& group = sender_untilizer_groups[s / senders_per_group];
+            uint32_t k_s = static_cast<uint32_t>(group.size());
             for (uint32_t c = 0; c < k_s; c++) {
-                CoreRangeSet pair_grid(
-                    std::set<CoreRange>{CoreRange(sender_cores[s]), CoreRange(sender_untilizer_groups[s][c])});
-                CoreRangeSet untilizer_only_grid(std::set<CoreRange>{CoreRange(sender_untilizer_groups[s][c])});
+                CoreRangeSet pair_grid(std::set<CoreRange>{CoreRange(sender_cores[s]), CoreRange(group[c])});
+                CoreRangeSet untilizer_only_grid(std::set<CoreRange>{CoreRange(group[c])});
                 data_ready_semaphore_ids[s].push_back(add_sema(pair_grid));
                 credits_semaphore_ids[s].push_back(add_sema(untilizer_only_grid));
             }
@@ -878,7 +908,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         reader_untilize_kernel_ids.reserve(num_untilizer_cores);
 
         uint32_t global_untilizer_idx = 0;
-        for (uint32_t s = 0; s < num_cores; s++) {
+        for (uint32_t s = 0; s < num_groups; s++) {
             uint32_t k_s = static_cast<uint32_t>(sender_untilizer_groups[s].size());
             for (uint32_t j = 0; j < k_s; j++, global_untilizer_idx++) {
                 auto per_core_args = reader_untilize_compile_time_args_base;
@@ -916,6 +946,9 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
 
     std::map<std::string, std::string> writer_defines = fabric_defines;
     writer_defines["INIT_ZEROS"] = operation_attributes.init_zeros ? "1" : "0";
+    if (senders_per_direction) {
+        writer_defines["SENDERS_PER_DIRECTION"] = "1";
+    }
 
     // writer_untilize runs on untilizer cores for BOTH layouts now: it consumes cb_untilize_id
     // (c_2 — produced by the compute kernel in TILE, or directly by reader_untilize in ROW_MAJOR)
@@ -944,7 +977,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             }}},
         });
 
-        uint32_t total_init_cores = num_cores + num_untilizer_cores;
+        // senders_per_direction: the untilizers zero the whole output and the senders nothing, so "every
+        // untilizer zeroed" (which every sender reader waits for before its writer's init handshake) means
+        // the chip is zeroed: a peer hears the init of only the senders facing it, not of all of them.
+        total_zeroing_senders = senders_per_direction ? 0 : num_cores;
+        uint32_t total_init_cores = total_zeroing_senders + num_untilizer_cores;
         uint32_t total_output_pages = detail::get_num_pages(output_tensor);
         pages_per_core = total_output_pages / total_init_cores;
         remainder_pages = total_output_pages % total_init_cores;
@@ -1004,6 +1041,12 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         std::map<std::string, std::string> writer_untilize_defines;
         writer_untilize_defines["IS_TILE_LAYOUT"] = is_tile_layout ? "1" : "0";
         writer_untilize_defines["INIT_ZEROS"] = init_zeros ? "1" : "0";
+        if (senders_per_direction) {
+            // The side of a row's destination: its combine-axis coordinate vs this chip's.
+            writer_untilize_compile_time_args.push_back(mesh_cols);                         // mesh_cols
+            writer_untilize_compile_time_args.push_back(operation_attributes.axis.value());  // combine axis
+            writer_untilize_defines["SENDERS_PER_DIRECTION"] = "1";
+        }
 
         tt::tt_metal::KernelDescriptor writer_untilize_kd;
         writer_untilize_kd.kernel_source =
@@ -1040,7 +1083,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     for (uint32_t s = 0; s < num_cores; s++) {
         auto per_sender_compile_args = reader_compile_time_args_base;
         {
-            uint32_t k_s = static_cast<uint32_t>(sender_untilizer_groups[s].size());
+            uint32_t k_s = static_cast<uint32_t>(sender_untilizer_groups[s / senders_per_group].size());
             per_sender_compile_args.push_back(k_s);  // num_untilizer_cores (per-sender)
             per_sender_compile_args.push_back(static_cast<uint32_t>(tt::CBIndex::c_18));  // cb_untilize_id
             per_sender_compile_args.push_back(static_cast<uint32_t>(tt::CBIndex::c_19));  // cb_metadata_buf_id
@@ -1136,22 +1179,22 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     std::vector<uint32_t> untilizer_global_pos(num_untilizer_cores, 0);
     {
         uint32_t max_k = 0;
-        for (uint32_t s = 0; s < num_cores; s++) {
+        for (uint32_t s = 0; s < num_groups; s++) {
             max_k = std::max(max_k, static_cast<uint32_t>(sender_untilizer_groups[s].size()));
         }
-        std::vector<std::vector<uint32_t>> pos_by_sender_rank(num_cores);
-        for (uint32_t s = 0; s < num_cores; s++) {
+        std::vector<std::vector<uint32_t>> pos_by_sender_rank(num_groups);
+        for (uint32_t s = 0; s < num_groups; s++) {
             pos_by_sender_rank[s].resize(sender_untilizer_groups[s].size());
         }
         uint32_t pos = 0;
         for (uint32_t r = 0; r < max_k; r++) {
-            for (uint32_t s = 0; s < num_cores; s++) {
+            for (uint32_t s = 0; s < num_groups; s++) {
                 if (r < sender_untilizer_groups[s].size()) {
                     pos_by_sender_rank[s][r] = pos++;
                 }
             }
         }
-        std::vector<uint32_t> rank_counter(num_cores, 0);
+        std::vector<uint32_t> rank_counter(num_groups, 0);
         for (uint32_t idx = 0; idx < num_untilizer_cores; idx++) {
             uint32_t s = untilizer_sender_map[idx];
             uint32_t r = rank_counter[s]++;
@@ -1177,7 +1220,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             writer_untilize_runtime_args.push_back(output_tensor.buffer());
 
             if (init_zeros) {
-                uint32_t row_idx = num_cores + untilizer_idx;
+                uint32_t row_idx = total_zeroing_senders + untilizer_idx;
                 uint32_t page_start = (row_idx * pages_per_core) + std::min(row_idx, remainder_pages);
                 uint32_t page_end = page_start + pages_per_core + (row_idx < remainder_pages ? 1 : 0);
                 writer_untilize_runtime_args.push_back(page_start);
@@ -1193,7 +1236,10 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             // Append owning-sender info so writer_untilize can run its send loop.  Both layouts
             // forward c_2 rows to the sender, so these args are always pushed.
             {
-                uint32_t s = untilizer_sender_map[untilizer_idx];
+                uint32_t g = untilizer_sender_map[untilizer_idx];
+                // The group's first (side-0) sender; under senders_per_direction its side-1 sender s + 1
+                // is appended below.
+                uint32_t s = g * senders_per_group;
                 // Every sender now processes EVERY expert (full range); the per-expert work is
                 // split across senders by data instead — sender s handles batch-chunk s of each
                 // expert (see sender_idx / num_senders below).
@@ -1202,7 +1248,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 // core_id = this untilizer core's local index within sender s's group (0..k_s-1).
                 uint32_t local_core_id = 0;
                 for (uint32_t j = 0; j < untilizer_idx; j++) {
-                    if (untilizer_sender_map[j] == s) {
+                    if (untilizer_sender_map[j] == g) {
                         local_core_id++;
                     }
                 }
@@ -1216,6 +1262,13 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 writer_untilize_runtime_args.push_back(expert_end);    // expert_end_idx
                 writer_untilize_runtime_args.push_back(untilizer_global_pos[untilizer_idx]);  // global batch start
                 writer_untilize_runtime_args.push_back(num_untilizer_cores);                  // global batch stride (G)
+                if (senders_per_direction) {
+                    // Side-1 sender: its NOC coords and this untilizer's (data_ready, credits) pair with it.
+                    writer_untilize_runtime_args.push_back(sender_noc_coords[s + 1].first);
+                    writer_untilize_runtime_args.push_back(sender_noc_coords[s + 1].second);
+                    writer_untilize_runtime_args.push_back(data_ready_semaphore_ids[s + 1][local_core_id]);
+                    writer_untilize_runtime_args.push_back(credits_semaphore_ids[s + 1][local_core_id]);
+                }
             }
 
             desc.kernels[writer_untilize_kernel_id].emplace_runtime_args(
@@ -1247,13 +1300,16 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         if (init_zeros) {
             uint32_t sender_page_start = (core_idx * pages_per_core) + std::min(core_idx, remainder_pages);
             uint32_t sender_page_end = sender_page_start + pages_per_core + (core_idx < remainder_pages ? 1 : 0);
+            if (senders_per_direction) {
+                sender_page_start = sender_page_end = 0;  // the untilizers zero the whole output
+            }
             reader_runtime_args.push_back(sender_page_start);
             reader_runtime_args.push_back(sender_page_end);
             reader_runtime_args.push_back(output_init_done_semaphore_id);
         }
         {
             // Multicast targets only this sender's dedicated untilizer group
-            const auto& mcast_cfg = sender_mcast_cfgs[core_idx];
+            const auto& mcast_cfg = sender_mcast_cfgs[core_idx / senders_per_group];
             reader_runtime_args.push_back(counter_ready_semaphore_id);
             reader_runtime_args.push_back(mcast_cfg.mcast_start_x);
             reader_runtime_args.push_back(mcast_cfg.mcast_start_y);
@@ -1268,6 +1324,15 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 reader_runtime_args.push_back(per_sender_credits[c]);
                 reader_runtime_args.push_back(mcast_cfg.untilizer_noc_coords[c].first);
                 reader_runtime_args.push_back(mcast_cfg.untilizer_noc_coords[c].second);
+            }
+            if (senders_per_direction) {
+                // Side (0: multicasts the counters + both senders' ring addresses, 1: hands its ring
+                // addresses to side 0), the other sender of the group, and the partner_ready sem.
+                const uint32_t side = core_idx % senders_per_group;
+                reader_runtime_args.push_back(side);
+                reader_runtime_args.push_back(sender_noc_coords[core_idx ^ 1].first);
+                reader_runtime_args.push_back(sender_noc_coords[core_idx ^ 1].second);
+                reader_runtime_args.push_back(partner_ready_semaphore_id);
             }
         }
 
@@ -1302,7 +1367,35 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             // logical axis neighbors when the group turns through the physical mesh. Open one
             // connection per physical direction used by any combine-group peer.
             std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
-            if (is_2d_fabric) {
+            if (senders_per_direction) {
+                // One connection: toward the peers on this sender's side of the line (none at a line end).
+                // Every peer on one side must share one first-hop direction (and the two sides differ), so
+                // the writer's per-peer slot lookup reaches exactly the peers on its side.
+                const uint32_t side = core_idx % senders_per_group;
+                const uint32_t axis = operation_attributes.axis.value();
+                std::optional<tt::tt_fabric::eth_chan_directions> side_direction[2];
+                for (const auto& peer_coordinate : ttnn::MeshCoordinateRange(mesh_view.shape())) {
+                    if (peer_coordinate == mesh_coordinate || peer_coordinate[1 - axis] != mesh_coordinate[1 - axis]) {
+                        continue;
+                    }
+                    const auto peer_node = mesh_device->get_fabric_node_id(peer_coordinate);
+                    const auto direction =
+                        tt::tt_fabric::get_eth_forwarding_direction(*mesh_device, src_fabric_node_id, peer_node);
+                    const uint32_t peer_side = peer_coordinate[axis] > mesh_coordinate[axis] ? 1 : 0;
+                    TT_FATAL(
+                        direction.has_value() &&
+                            (!side_direction[peer_side].has_value() || side_direction[peer_side] == direction) &&
+                            side_direction[1 - peer_side] != direction,
+                        "senders_per_direction: combine peers of {} on one side of the line need one first-hop "
+                        "direction, distinct from the other side's (peer {})",
+                        src_fabric_node_id,
+                        peer_node);
+                    side_direction[peer_side] = direction;
+                    if (peer_side == side && dst_nodes.empty()) {
+                        dst_nodes.push_back(peer_node);
+                    }
+                }
+            } else if (is_2d_fabric) {
                 std::unordered_set<tt::tt_fabric::eth_chan_directions> used_directions;
                 for (const auto& peer_coordinate : ttnn::MeshCoordinateRange(mesh_view.shape())) {
                     if (peer_coordinate == mesh_coordinate) {
@@ -1335,7 +1428,22 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                     dst_nodes.push_back(mesh_device->get_fabric_node_id(neighbor_coordinate));
                 }
             }
-            const uint32_t core_link = core_idx % num_links;
+            // senders_per_direction: the group index picks the plane, so each (plane, direction) has one sender.
+            const uint32_t core_link = senders_per_direction ? core_idx / senders_per_group : core_idx % num_links;
+            if (senders_per_direction) {
+                for (const auto& dst_node : dst_nodes) {
+                    TT_FATAL(
+                        tt::tt_fabric::get_forwarding_link_indices(*mesh_device, src_fabric_node_id, dst_node).size() >=
+                            num_groups,
+                        "senders_per_direction: fewer than num_links={} routing planes from {} toward {}",
+                        num_groups,
+                        src_fabric_node_id,
+                        dst_node);
+                }
+                // The init / exit handshakes target the mirror sender (same plane, other side) on each peer.
+                writer_runtime_args_raw.push_back(sender_noc_coords[core_idx ^ 1].first);
+                writer_runtime_args_raw.push_back(sender_noc_coords[core_idx ^ 1].second);
+            }
             if (is_2d_fabric) {
                 // Portable RoutingPlaneConnectionManager path: one connection per physical first-hop
                 // direction used by the combine group, so traffic forwards across MULTIPLE hops. The

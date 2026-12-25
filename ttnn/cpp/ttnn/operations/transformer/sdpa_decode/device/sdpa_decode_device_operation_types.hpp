@@ -63,6 +63,13 @@ struct SdpaDecodeParams {
     // rows [0, NH) of each output row-tile are written (the padding rows NH..31 are left as
     // allocated). Requires Tg * S <= 32 and an interleaved output.
     uint32_t spec_pack_heads = 0;
+    // Softmax-statistics output (default off: kernels, compile-time args and runtime args are
+    // exactly those of the legacy op). When true, SdpaDecodeInputs::stats_output must hold a
+    // preallocated tensor with spec sdpa_decode_stats_spec(...) and the tree-root core of every
+    // (batch, kv-head group) writes, for each q head h of that group, the FINAL row max M and the
+    // FINAL row sum L (after the cross-core tree reduction, before normalisation, before the
+    // attention sink is folded in) into it. Layout: see sdpa_decode_stats_spec().
+    bool return_stats = false;
 };
 
 struct SdpaDecodeInputs {
@@ -78,6 +85,10 @@ struct SdpaDecodeInputs {
     std::optional<Tensor> page_table_tensor;
     std::optional<Tensor> attn_mask;
     std::optional<Tensor> attention_sink;
+
+    // Preallocated softmax-statistics output, written in place when
+    // SdpaDecodeParams::return_stats is set (must be absent otherwise).
+    std::optional<Tensor> stats_output;
 };
 
 }  // namespace ttnn::prim

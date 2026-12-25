@@ -34,6 +34,12 @@ struct SDPAParams {
     // ttnn::operations::transformer::PagedCacheGeometryOverride.
     ttnn::operations::transformer::PagedCacheGeometryOverride paged_cache_geometry;
     bool output_concat_heads = false;
+    // Softmax-statistics output (default off: no define, no extra CB, compile-time or runtime args, so the
+    // legacy kernels are unchanged). When true, SDPAInputs::stats_output holds a preallocated tensor with
+    // spec sdpa_stats_spec(...) and, for every (batch, q head, q row), the kernel writes the FINAL row max M
+    // of the unscaled logits and the FINAL row sum L = sum_j exp(scale * (s_j - M)) (the values the output
+    // was normalised with). Standard (fp32_dest_acc_en=True) compute kernel only. Layout: sdpa_stats_spec().
+    bool return_stats = false;
 };
 
 struct SDPAInputs {
@@ -54,6 +60,9 @@ struct SDPAInputs {
     std::optional<Tensor> windowed_q_token_offset_tensor;
     // [Bm, Hm, q chunks, k chunks] int32 or uint32, nonzero where that block of the dense attn_mask is not all masked.
     std::optional<Tensor> attn_mask_block_map;
+    // Preallocated softmax-statistics output, written in place when SDPAParams::return_stats is set
+    // (must be absent otherwise).
+    std::optional<Tensor> stats_output;
 };
 
 }  // namespace ttnn::prim

@@ -89,10 +89,10 @@ constexpr uint32_t kWeightsTranspose = 0;
 // in the op called. The program factory sets exactly one variant define; each variant
 // caches as a distinct program, so a stray second define would mean wrong numerics with no
 // host-side signal.
-#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU)) > 1
-#error "SWIGLU_OAI, SITU_GLU and CLAMPED_SILU_GLU are mutually exclusive activation variants"
+#if (defined(SWIGLU_OAI) + defined(SITU_GLU) + defined(CLAMPED_SILU_GLU) + defined(RELU2_SOFTCAP)) > 1
+#error "SWIGLU_OAI, SITU_GLU, CLAMPED_SILU_GLU and RELU2_SOFTCAP are mutually exclusive activation variants"
 #endif
-#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU)
+#if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(CLAMPED_SILU_GLU) || defined(RELU2_SOFTCAP)
 #define FUSED_BINARY_ACT 1
 #endif
 
@@ -104,6 +104,25 @@ constexpr uint32_t kWeightsTranspose = 0;
 // above). It could later move to a shared kernel-include dir, but the path is valid
 // as-is (verified on Blackhole via test_swigluoai_routed_expert.py).
 #include "ttnn/cpp/ttnn/operations/experimental/ccl/moe_gpt/device/kernels/swiglu_sfpu.h"
+#endif
+
+#ifdef RELU2_SOFTCAP
+// Computes relu(16*tanh(gate/16))^2; `up` is ignored (situ_glu.h shares the tanh init).
+#include "api/compute/situ_glu.h"
+#endif
+
+// NON_GATED (ReluSquaredSoftcap only): the up weights are never streamed, so the gate/up phase runs the gate matmul
+// alone (cb_in1_up / cb_mm_partials_up are not even allocated) and the activation phase applies the unary
+// relu2_softcap to the gate accumulator -- the same SFPU function the binary form runs, so bit-identical results.
+#ifdef NON_GATED
+#ifndef RELU2_SOFTCAP
+#error "NON_GATED needs RELU2_SOFTCAP (the only activation that ignores up)"
+#endif
+constexpr bool kNonGated = true;
+// The unary activation runs the hoisted-constant SFPU loop (bit-identical, fewer instructions; see the header).
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/unified_routed_expert_ffn/device/kernels/compute/relu2_softcap_sfpu.h"
+#else
+constexpr bool kNonGated = false;
 #endif
 
 #ifdef SITU_GLU
@@ -531,7 +550,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
     // the rest of the block is stale and is dropped downstream (the down matmul
     // MAC-skips rows >= per_core_M and the writer never emits them).
     partials_gu_cb.reserve_back(EFF_OUT_MAX);
-    partials_up_cb.reserve_back(EFF_OUT_MAX);
+    if constexpr (!kNonGated) {
+        partials_up_cb.reserve_back(EFF_OUT_MAX);
+    }
 
     // Row-major x, tilized ONCE per M-row: gate/up K-block b is tilized by one core
     // of the M-row, its owner (adaptive_chunk::x_owner_col), into x_tilized_cb (bf8_b
@@ -605,7 +626,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
         }
         x_cb.wait_front(X_BLOCK_TILES_MAX);
         gate_cb.wait_front(in1_block_num_tiles);
-        up_cb.wait_front(in1_block_num_tiles);
+        if constexpr (!kNonGated) {
+            up_cb.wait_front(in1_block_num_tiles);
+        }
 
         int in0_index_subblock_offset = 0;
         uint32_t partials_slot_idx = 0;
@@ -646,31 +669,33 @@ FORCE_INLINE void matmul_phase_fused_gu(
                     tile_regs_release();
 
                     // --- Up matmul: x * up -> partials_up (same x, different in1) ---
-                    tile_regs_acquire();
-                    {
-                        uint32_t in0_index = in0_index_subblock_offset;
-                        uint32_t in1_index = in1_index_subblock_offset;
-                        for (uint32_t inner_dim = 0; inner_dim < in0_block_w; ++inner_dim) {
-                            matmul_block(
-                                x_cb_id,
-                                up_cb_id,
-                                in0_index,
-                                in1_index,
-                                /*dst_index=*/0,
-                                /*transpose=*/kWeightsTranspose,
-                                out_subblock_w,
-                                out_subblock_h,
-                                in0_block_w);
-                            in0_index += 1;
-                            in1_index += in1_per_core_w;
+                    if constexpr (!kNonGated) {
+                        tile_regs_acquire();
+                        {
+                            uint32_t in0_index = in0_index_subblock_offset;
+                            uint32_t in1_index = in1_index_subblock_offset;
+                            for (uint32_t inner_dim = 0; inner_dim < in0_block_w; ++inner_dim) {
+                                matmul_block(
+                                    x_cb_id,
+                                    up_cb_id,
+                                    in0_index,
+                                    in1_index,
+                                    /*dst_index=*/0,
+                                    /*transpose=*/kWeightsTranspose,
+                                    out_subblock_w,
+                                    out_subblock_h,
+                                    in0_block_w);
+                                in0_index += 1;
+                                in1_index += in1_per_core_w;
+                            }
                         }
-                    }
-                    tile_regs_commit();
-                    tile_regs_wait();
-                    for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
-                        pack_tile<true>(i, partials_up_cb_id, partials_slot_idx + i);
-                    }
-                    tile_regs_release();
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
+                            pack_tile<true>(i, partials_up_cb_id, partials_slot_idx + i);
+                        }
+                        tile_regs_release();
+                    }  // !kNonGated
                 }
                 partials_slot_idx += out_subblock_num_tiles;
 
@@ -692,11 +717,15 @@ FORCE_INLINE void matmul_phase_fused_gu(
 
         x_cb.pop_front(X_BLOCK_TILES_MAX);
         gate_cb.pop_front(in1_block_num_tiles);
-        up_cb.pop_front(in1_block_num_tiles);
+        if constexpr (!kNonGated) {
+            up_cb.pop_front(in1_block_num_tiles);
+        }
     }
     // Make the accumulated partials visible to the second-pass copy loops.
     partials_gu_cb.push_back(EFF_OUT_MAX);
-    partials_up_cb.push_back(EFF_OUT_MAX);
+    if constexpr (!kNonGated) {
+        partials_up_cb.push_back(EFF_OUT_MAX);
+    }
 
     // After K-loop: partials_gu holds gate-matmul accumulator,
     // partials_up holds up-matmul accumulator. Copy each to its intermed
@@ -782,6 +811,9 @@ FORCE_INLINE void matmul_phase_fused_gu(
 // situ_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() situ_glu_tile_init()
 #define BINARY_ACT_TILE(fp32, g, u, o) situ_glu_tile(g, u, o)
+#elif defined(RELU2_SOFTCAP)
+#define BINARY_ACT_INIT() situ_glu_tile_init()
+#define BINARY_ACT_TILE(fp32, g, u, o) relu2_softcap_tile(g, u, o)
 #elif defined(CLAMPED_SILU_GLU)
 // clamped_silu_glu_tile takes its fp32-dest mode from DST_ACCUM_MODE and wraps itself in MATH().
 #define BINARY_ACT_INIT() clamped_silu_glu_tile_init()
@@ -832,7 +864,9 @@ FORCE_INLINE void binary_activation_phase(
     CircularBuffer activated_cb(activated_cb_id);
 
     gate_partials_cb.wait_front(EFF_OUT_MAX);
-    up_partials_cb.wait_front(EFF_OUT_MAX);
+    if constexpr (!kNonGated) {
+        up_partials_cb.wait_front(EFF_OUT_MAX);
+    }
 
     pack_reconfig_data_format(activated_cb_id);
     // SrcA was last configured for the up matmul's in1 weights (prev_srcA_cb_id,
@@ -862,6 +896,29 @@ FORCE_INLINE void binary_activation_phase(
     copy_init(gate_partials_cb_id);
 #endif
 
+#ifdef NON_GATED
+    // Non-gated: only gate sits in dst, so a whole dst half (kDstCapacity tiles) per acquire. The unary call runs the
+    // same SFPU function on the same gate value as the binary relu2_softcap_tile, in place.
+    for (uint32_t base = 0; base < EFF_OUT; base += kDstCapacity) {
+        const uint32_t remaining = EFF_OUT - base;
+        const uint32_t c = remaining < kDstCapacity ? remaining : kDstCapacity;
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < c; ++j) {
+            copy_tile(gate_partials_cb_id, base + j, j);
+        }
+        for (uint32_t j = 0; j < c; ++j) {
+            relu2_softcap_hoisted_tile(j);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        activated_cb.reserve_back(c);
+        for (uint32_t j = 0; j < c; ++j) {
+            pack_tile(j, activated_cb_id);
+        }
+        activated_cb.push_back(c);
+        tile_regs_release();
+    }
+#else
     for (uint32_t base = 0; base < EFF_OUT; base += kActChunk) {
         const uint32_t remaining = EFF_OUT - base;
         const uint32_t c = remaining < kActChunk ? remaining : kActChunk;
@@ -891,6 +948,7 @@ FORCE_INLINE void binary_activation_phase(
         activated_cb.push_back(c);
         tile_regs_release();
     }
+#endif  // NON_GATED
     // Pad cb_activated up to the constant block (pointer-only); the reader drains
     // the full max block and mcasts only the runtime rows.
     {
@@ -901,7 +959,9 @@ FORCE_INLINE void binary_activation_phase(
         }
     }
     gate_partials_cb.pop_front(EFF_OUT_MAX);
-    up_partials_cb.pop_front(EFF_OUT_MAX);
+    if constexpr (!kNonGated) {
+        up_partials_cb.pop_front(EFF_OUT_MAX);
+    }
 }
 #endif
 
@@ -1154,7 +1214,8 @@ void kernel_main() {
         const uint32_t count_tiles =
             adaptive_chunk::clamp_count_tiles(count_tiles_raw, chunk_M_max, num_chunks_max, m_tiles_full);
         ASSERT(count_tiles == count_tiles_raw);
-        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const uint32_t chunk_M_rt = adaptive_chunk::layout_chunk(count_tiles, chunk_M_max);
+        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_rt);
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller divisor
@@ -1163,7 +1224,7 @@ void kernel_main() {
             // rows >= per_core_M (see matmul_phase). re_eff_out_gu = per_core_M *
             // per_core_N_gu (g_in1_num_subblocks * gu_out_subblock_num_tiles ==
             // per_core_N_gu since gu_out_subblock_h == 1).
-            const uint32_t re_m_valid = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
+            const uint32_t re_m_valid = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_rt);
             const uint32_t re_eff_out_gu = re_m_valid * g_in1_num_subblocks * gu_out_subblock_num_tiles;
             //
             // matmul_block_init only re-programs addressing, not SrcA/SrcB formats. On
@@ -1217,8 +1278,15 @@ void kernel_main() {
             // Phase 3: fused activation on the raw bf16 accumulators -> cb_activated.
             // cb_in1_up is the unpacker's last SrcA operand, passed so the partials reconfig
             // (weights df -> Float16_b) actually fires.
+            // Non-gated: the gate weights (cb_in1_gate) are the last SrcA operand instead.
             binary_activation_phase<gu_out_block_num_tiles, g_in1_per_core_w>(
-                cb_in1_up, cb_partials_gu, cb_partials_up, cb_activated, re_eff_out_gu, cb_gate_bias, cb_up_bias);
+                kNonGated ? cb_in1_gate : cb_in1_up,
+                cb_partials_gu,
+                cb_partials_up,
+                cb_activated,
+                re_eff_out_gu,
+                cb_gate_bias,
+                cb_up_bias);
             (void)cb_gate_intermed;
             (void)cb_up_intermed;
 #else

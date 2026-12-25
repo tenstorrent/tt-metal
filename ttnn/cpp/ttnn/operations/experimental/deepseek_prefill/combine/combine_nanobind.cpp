@@ -68,6 +68,10 @@ void bind_combine(nb::module_& mod) {
                 Defaults to True.
             use_fp8_combine (bool, optional): When True, emit the combined output in fp8_e4m3.
                 Requires Blackhole hardware. Defaults to False.
+            senders_per_direction (bool, optional): FABRIC_2D Linear only, num_links 1 or 2. Use two
+                sender cores per link, each owning ONE fabric connection (one routing plane, one
+                direction along the line): rows go to the sender of their direction. Same output
+                bytes. Defaults to False.
 
         Returns:
             ttnn.Tensor:
@@ -94,7 +98,8 @@ void bind_combine(nb::module_& mod) {
         nb::arg("topology") = nb::cast(tt::tt_fabric::Topology::Linear),
         nb::arg("init_zeros") = true,
         nb::arg("use_l1_small_for_semaphores") = false,
-        nb::arg("use_fp8_combine") = false);
+        nb::arg("use_fp8_combine") = false,
+        nb::arg("senders_per_direction") = false);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::combine::detail

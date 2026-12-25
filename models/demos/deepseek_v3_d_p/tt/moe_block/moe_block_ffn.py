@@ -96,11 +96,21 @@ class MoEBlockFfnOptions:
         L1), "shared" (slot grants from one free list), "flat_cores" (rings in the flat expert cores' free L1),
         "shared_flat_cores" (shared's grants on flat_cores' slots); None: the planner's (rings or flat_cores, ranked).
     sp_axis: the mesh axis SP runs on (1: the 4x4 tray-half stage, SP on the axis-1 ring, TP on the axis-0 line); the
-        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis)."""
+        block's ops run on the transposed mesh (MoEBlockConfig.sp_axis).
+    head_row_blocks: test only - the MoE head's row blocks forced (MoEBlockConfig.force_head_row_blocks); 0: the head
+        planner's.
+    routed_weights: the routed experts' weight dtype, "bfloat4_b" (LoFi) or "bfloat8_b" (HiFi2: MoEDtypes.routed_weights).
+        bfloat8_b needs host weights (a state dict): TtMoe's routed cache holds bfp4.
+    routed_fidelity: the routed experts' matmul fidelity, a ttnn.MathFidelity name ("LoFi", "HiFi2", ...;
+        MoEDtypes.routed_fidelity); None: the weights' own (above). LoFi gives bfp8 weights that hold mxfp4 values
+        (e2m1 under a shared exponent) the HiFi2 result bit for bit."""
 
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    head_row_blocks: int = 0
+    routed_weights: str = "bfloat4_b"
+    routed_fidelity: Optional[str] = None
 
 
 @dataclass
@@ -251,6 +261,21 @@ class TtMoEBlockFfn:
         self._block_uses: set = set()  # (block key, its token): the cached blocks this layer uses (_BLOCK_USERS)
         self._by_block: dict = {}  # id(block) -> (block, its MoEBlockWeights): a call's lookup, no planning
 
+    def _routed_dtype(self):
+        """The routed experts' weight dtype (MoEBlockFfnOptions.routed_weights)."""
+        name = self.options.routed_weights
+        assert name in ("bfloat4_b", "bfloat8_b"), f"MoE block: routed_weights {name!r}: bfloat4_b or bfloat8_b"
+        assert name == "bfloat4_b" or self.host_sd is not None, "MoE block: bfloat8_b experts need host weights"
+        return getattr(ttnn, name)
+
+    def _routed_fidelity(self):
+        """The routed experts' matmul fidelity (MoEBlockFfnOptions.routed_fidelity): a ttnn.MathFidelity, or None."""
+        name = self.options.routed_fidelity
+        if name is None:
+            return None
+        assert hasattr(ttnn.MathFidelity, name), f"MoE block: routed_fidelity {name!r}: a ttnn.MathFidelity name"
+        return getattr(ttnn.MathFidelity, name)
+
     def _block(self, chunk, forward_chunks: int = 1):
         opts = self.options
         key = (id(self.mesh), chunk, int(forward_chunks), opts)
@@ -266,12 +291,16 @@ class TtMoEBlockFfn:
                 persist_l1_small=True,  # (the ops' words in L1_SMALL: MoEBlock)
             )
             cfg.sp_axis = opts.sp_axis
+            if opts.head_row_blocks:  # (test only)
+                cfg.force_head_row_blocks = int(opts.head_row_blocks)
             cfg.forward_chunks = int(forward_chunks)
             if opts.combine_snap is not None:  # (else the config's default snap)
                 cfg.combine_snap = opts.combine_snap
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
             cfg.words_slab_bytes = self.words_slab
             dtypes = moe_block_utils.MoEDtypes()
+            dtypes.routed_weights = self._routed_dtype()
+            dtypes.routed_fidelity = self._routed_fidelity()
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -329,7 +358,7 @@ class TtMoEBlockFfn:
             E // N,
             E,
             kw["max_tokens_per_expert"],
-            weights_bf8=False,
+            weights_bf8=self._routed_dtype() == ttnn.bfloat8_b,
             pin=1,
             layout=kw["layout"],
         ).as_dict()
@@ -382,7 +411,7 @@ class TtMoEBlockFfn:
             )
         shapes = fw.flat_weight_shapes(Hr, I, epc, lay)
         dst = {
-            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], ttnn.bfloat4_b, self.mesh)
+            n: fw.uninitialized_bank_sharded(*shapes[n], lay["dram_banks"], self._routed_dtype(), self.mesh)
             for n in ("w_gu", "w_d")
         }
         if sources is not None:
@@ -454,7 +483,7 @@ class TtMoEBlockFfn:
                 srcs.append(
                     ttnn.from_torch(
                         x,
-                        dtype=ttnn.bfloat4_b,
+                        dtype=self._routed_dtype(),
                         layout=ttnn.TILE_LAYOUT,
                         device=self.mesh,
                         memory_config=ttnn.DRAM_MEMORY_CONFIG,
@@ -467,14 +496,14 @@ class TtMoEBlockFfn:
     def _host_sd_weights(self):
         """The non-routed weights from the state dict (the model's expert order: no permutation), as host_weights."""
         sd = self.host_sd
-        g, s = sd["gate_weights"], sd["shared_expert_weights"]
+        g = sd["gate_weights"]
         w = {
             "router_weight": g["weight"].float().contiguous(),
             "router_bias": g["e_score_correction_bias"].float().contiguous(),
-            "gate": s["gate_proj"].float(),
-            "up": s["up_proj"].float(),
-            "down": s["down_proj"].float(),
         }
+        if self.dims.shared_expert_hidden_dim is not None:  # (a model without a shared expert: none)
+            s = sd["shared_expert_weights"]
+            w.update(gate=s["gate_proj"].float(), up=s["up_proj"].float(), down=s["down_proj"].float())
         lat = sd.get("latent_weights")
         if self.dims.latent_dim is not None:
             assert lat is not None, "MoE block: a latent model's state dict without latent_weights"
@@ -528,9 +557,9 @@ class TtMoEBlockFfn:
             host = lambda k: ttnn.from_torch(w[k], dtype=ttnn.float32)  # noqa: E731
             if head is None:
                 head = ttnn.experimental.moe_block.prepare_moe_head_weights(
-                    host("gate"),
-                    host("up"),
-                    host("down"),
+                    host("gate") if "gate" in w else None,  # (no shared expert: none of the three)
+                    host("up") if "up" in w else None,
+                    host("down") if "down" in w else None,
                     host("latent_down") if "latent_down" in w else None,
                     host("router_weight"),
                     host("router_bias"),
