@@ -239,5 +239,3 @@ tt/common.py
   PCC falls below 0.98.
 - Parameters: 49.6M; weights: 99 MB in bfloat16. The patch embedding's LayerNorm and the
   classifier are bfloat8_b.
-
-### Owner: [HariniMohan0102](https://github.com/HariniMohan0102)
