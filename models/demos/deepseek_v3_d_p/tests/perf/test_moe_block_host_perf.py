@@ -81,7 +81,7 @@ CASES = [
 # (4.199–4.641 ms) and keep the separate device gates on each op.
 # Cases without targets only report measurements.
 TARGETS_MS = {
-    "kimi_k3-8x4-5120": (1.92, 1.86),
+    "kimi_k3-8x4-5120": (1.90, 1.82),
     "kimi_k3_1-xy4-2560": (2.89, 2.85),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.32, 3.21),
     K3_PACKED_10K.id: (4.75, 4.42),
