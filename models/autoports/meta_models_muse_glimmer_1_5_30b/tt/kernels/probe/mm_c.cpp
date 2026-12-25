@@ -18,7 +18,7 @@ void kernel_main() {
         compute_kernel_hw_startup<SrcOrder::Reverse>(A, W, O);
         matmul_block_init(A, W, 0, CT, 1, KT);
     } else {
-        custom_mm_block_init<false, CustomMmDestLayout::Default, DST_ACCUM_MODE>(A, W, O);
+        custom_mm_block_init<false, CustomMmDestLayout::Default, DST_ACCUM_MODE>(A, W, O, CT);
     }
     cb_reserve_back(A, KT); cb_push_back(A, KT);
     cb_reserve_back(W, KT * CT); cb_push_back(W, KT * CT);
@@ -40,7 +40,7 @@ void kernel_main() {
         tile_regs_wait();
         for (uint32_t i = 0; i < CT; ++i) pack_tile(i, O);
         tile_regs_release();
-        cb_push_back(O, CT); cb_wait_front(O, CT); cb_pop_front(O, CT);
+        cb_push_back(O, CT); if (r + ACC < REP) { cb_wait_front(O, CT); cb_pop_front(O, CT); }
     }
     PACK(({ tensix_sync(); reinterpret_cast<volatile uint32_t*>(res)[1] = (uint32_t)ckernel::read_wall_clock(); }));
 }

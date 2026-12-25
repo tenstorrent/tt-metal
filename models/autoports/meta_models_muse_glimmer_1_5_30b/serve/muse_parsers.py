@@ -159,6 +159,7 @@ class MuseServedToolParser(MuseGlimmerToolParser):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._said = 0
+        self._in_call = False  # the stream's open message is a tool call
 
     def extract_tool_calls(self, model_output, request):
         said, rest = _split_commentary(model_output)
@@ -170,6 +171,18 @@ class MuseServedToolParser(MuseGlimmerToolParser):
     def extract_tool_calls_streaming(
         self, previous_text, current_text, delta_text, previous_token_ids, current_token_ids, delta_token_ids, request
     ):
+        # Inside a call nothing is emitted until it closes: do not rescan a long one on every delta.
+        new = current_text[max(0, len(previous_text) - 16) :]
+        if previous_text and self._in_call and "<|" not in new and "</atem:invoke>" not in new:
+            return None
+        last = None
+        for last in _CHANNEL_HEADER_RE.finditer(current_text):
+            pass
+        self._in_call = (
+            last is not None
+            and last.group("recipient") not in ("self", *_TEXT_CHANNELS)
+            and "<|" not in current_text[last.end() :]
+        )
         said, rest = _split_commentary(current_text)
         if not said:
             return super().extract_tool_calls_streaming(

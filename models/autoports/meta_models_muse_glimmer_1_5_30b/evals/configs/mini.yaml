@@ -1,0 +1,14 @@
+# Laid over mini-swe-agent 2.4.6's own mini.yaml (prompts, tool, 30 s command timeout, output elision unchanged).
+# harbor adds: agent.cost_limit 0, api_base, X-Session-ID.
+agent:
+  step_limit: 0   # none; the task's wall-time limit is the only limit, as in DeepSWE's Pier runs
+model:
+  model_class: litellm   # chat completions; litellm's hosted_vllm keeps reasoning_content on every past turn
+  model_kwargs:
+    temperature: 1.0
+    top_p: 0.95
+    top_k: 64
+    reasoning_effort: xhigh
+    max_tokens: 65536    # per call; stops a runaway loop, never the task
+    timeout: 10800       # litellm's 600 s default would cut long xhigh turns
+    max_retries: 0       # mini-swe-agent retries itself; two layers would resend a slow request
