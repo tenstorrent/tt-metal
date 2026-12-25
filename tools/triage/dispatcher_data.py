@@ -36,7 +36,9 @@ from ttexalens.hardware.risc_debug import RiscLocation
 from ttexalens.memory_access import create_l1_memory_access
 from ttexalens._native_ttexalens import MemoryAccess
 from ttexalens.context import Context
-from triage import TTTriageError, triage_field, hex_serializer
+from triage import TTTriageError, triage_field, hex_serializer, log_warning
+from parse_inspector_logs import get_log_directory
+from utils import resolve_mpi_rank
 from run_checks import run as get_run_checks
 from run_checks import RunChecks, BlockType
 
@@ -102,6 +104,52 @@ class DispatcherCoreData:
 
 ProcessorEnums = dict[str, dict[str, int | None]]
 
+# The Inspector log directory of this process (with the MPI rank suffix), set by run(): the source of the kernel list
+# when getPrograms fails.
+_kernels_log_directory: str | None = None
+
+
+@dataclass
+class LoggedKernel:
+    """A kernel as the Inspector logged it to kernels.yaml: the fields of KernelData that triage reads."""
+
+    watcherKernelId: int
+    name: str
+    path: str
+    source: str
+    programId: int
+
+
+def _kernels_from_inspector_log(directory: str | None) -> dict[int, LoggedKernel]:
+    """The kernels of ``directory``/kernels.yaml by watcher kernel id; empty when the file is missing or unreadable.
+    A kernel id that was logged more than once keeps its last entry, the most recent compile."""
+    if not directory:
+        return {}
+    path = os.path.join(directory, "kernels.yaml")
+    if not os.path.exists(path):
+        return {}
+    import yaml
+
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+    try:
+        with open(path) as f:
+            entries = yaml.load(f, Loader=loader) or []
+    except (OSError, yaml.YAMLError):
+        return {}
+    kernels: dict[int, LoggedKernel] = {}
+    for entry in entries:
+        kernel = entry.get("kernel") if isinstance(entry, dict) else None
+        if not isinstance(kernel, dict) or "watcher_kernel_id" not in kernel:
+            continue
+        kernels[int(kernel["watcher_kernel_id"])] = LoggedKernel(
+            watcherKernelId=int(kernel["watcher_kernel_id"]),
+            name=str(kernel.get("name", "")),
+            path=str(kernel.get("path", "")),
+            source=str(kernel.get("source", "")),
+            programId=int(kernel.get("program_id", -1)),
+        )
+    return kernels
+
 
 class DispatcherData:
     _dm0_elf: ElfFile
@@ -118,8 +166,22 @@ class DispatcherData:
     ):
         self.inspector_data = inspector_data
         self.metal_device_id_mapping = metal_device_id_mapping
-        self.programs = inspector_data.getPrograms().programs
-        self.kernels = {kernel.watcherKernelId: kernel for program in self.programs for kernel in program.kernels}
+        try:
+            self.programs = inspector_data.getPrograms().programs
+            self.kernels = {kernel.watcherKernelId: kernel for program in self.programs for kernel in program.kernels}
+        except Exception as e:
+            # getPrograms returns every program with every kernel in one message. On a large workload (for example
+            # a multi-rank ring with hundreds of programs) that answer is larger than the Cap'n Proto single-message
+            # limit of the Inspector server and the call fails. Go on with the kernels the Inspector logged to
+            # kernels.yaml, so cores still get kernel names and ELF paths. find_kernel still asks the RPC first.
+            self.programs = []
+            self.kernels = _kernels_from_inspector_log(_kernels_log_directory)
+            if not self.kernels:
+                raise
+            log_warning(
+                f"Inspector getPrograms failed ({str(e).splitlines()[0][:300]}). Using {len(self.kernels)} kernel(s) "
+                f"from {os.path.join(_kernels_log_directory or '', 'kernels.yaml')} instead; the program list is empty."
+            )
         self.use_rpc_kernel_find = True
 
         # Caches that are populated on demand
@@ -943,6 +1005,15 @@ def run(args, context: Context) -> DispatcherData:
     elfs_cache = get_elfs_cache(args, context)
     run_checks = get_run_checks(args, context)
     metal_device_id_mapping = get_metal_device_id_mapping(args, context)
+
+    global _kernels_log_directory
+    try:
+        _kernels_log_directory = get_log_directory(args["--inspector-log-path"])
+        rank = None if args["--inspector-disable-rank"] else resolve_mpi_rank()
+        if rank is not None:
+            _kernels_log_directory = os.path.join(_kernels_log_directory, f"_rank_{rank}")
+    except Exception:
+        _kernels_log_directory = None
 
     if not run_checks.devices:
         raise TTTriageError("No devices to inspect, so there is no generation to pick dispatcher data for.")
