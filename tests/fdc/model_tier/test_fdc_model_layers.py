@@ -28,7 +28,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params, torus_y_device_params
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_norm_weight, glm_random_moe_weights
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
@@ -60,7 +60,9 @@ def _glm_device_params() -> dict:
 
 
 def _kimi_device_params() -> dict:
-    params = torus_xy_device_params(
+    # Galaxies without X wrap cabling realize TorusY only; the K3 MoE block reads its wraps from the fabric config.
+    maker = torus_y_device_params if STAGE.name == "8x4" else torus_xy_device_params
+    params = maker(
         fabric_payload_size=KimiK31Config.FABRIC_PAYLOAD_SIZE,
         l1_small_size=KimiK31Config.L1_SMALL_SIZE,
         trace_region_size=TRACE_REGION_SIZE,
