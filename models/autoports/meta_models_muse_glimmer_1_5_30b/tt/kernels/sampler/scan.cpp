@@ -14,18 +14,10 @@ void kernel_main() {
     using namespace sampler;
     const uint32_t scratch = get_arg_val<uint32_t>(0), logits = get_arg_val<uint32_t>(1), tiles = get_arg_val<uint32_t>(2);
     const uint32_t rows = get_arg_val<uint32_t>(3), face = get_arg_val<uint32_t>(4);
-    constexpr uint32_t PARTS = 5;
-#if defined(COMPILE_FOR_BRISC)
-    constexpr uint32_t part = 0;
-#elif defined(COMPILE_FOR_NCRISC)
-    constexpr uint32_t part = 1;
-#else
-    constexpr uint32_t part = 2 + COMPILE_FOR_TRISC;
-#endif
     invalidate_l1_cache();
-    scan(logits, tiles, rows, face, scratch + DATA, part, PARTS);
+    scan(logits, tiles, rows, face, scratch + DATA, PART, PARTS);
 #ifndef COMPILE_FOR_BRISC
-    *at(scratch + DONE + 16 * part) = 1;
+    *at(scratch + DONE + 16 * PART) = 1;
 #else
     const uint32_t to = get_arg_val<uint32_t>(5);  // this core's place in the owners' scratch
     const uint32_t owner = get_arg_val<uint32_t>(6);  // the owners' scratch

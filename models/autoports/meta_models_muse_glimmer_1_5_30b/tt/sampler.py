@@ -111,6 +111,10 @@ class Sampler:
                     *xy(self.hub), hub, hub + DATA + (c * self.rows + r) * LIST, 4 * self.rows * LIST,
                     self.tokens.buffer_address() + 4 * r, len(used), owner_values, *sources,
                 ]  # fmt: skip
+            helper_args = [ttnn.RuntimeArgs() for _ in range(2)]
+            for rt in helper_args:
+                for x, y in self.owners:
+                    rt[x][y] = [owner, self.params.buffer_address(), owner_lists]
             hub_args = ttnn.RuntimeArgs()
             hx, hy = self.hub
             hub_args[hx][hy] = [
@@ -123,6 +127,8 @@ class Sampler:
                     kernel("scan.cpp", on, scan_args[1], ttnn.ReaderConfigDescriptor()),
                     kernel("scan.cpp", on, scan_args[2], ttnn.ComputeConfigDescriptor()),
                     kernel("owner.cpp", self.owners, owner_args, ttnn.WriterConfigDescriptor()),
+                    kernel("helper.cpp", self.owners, helper_args[0], ttnn.ReaderConfigDescriptor()),
+                    kernel("helper.cpp", self.owners, helper_args[1], ttnn.ComputeConfigDescriptor()),
                     kernel("hub.cpp", [self.hub], hub_args, ttnn.WriterConfigDescriptor()),
                 ],
                 semaphores=[],
@@ -130,7 +136,7 @@ class Sampler:
             )
             for peer in (c + 1, c + chips - 1):
                 fab = ttnn.setup_fabric_connection(self.mesh, node(c), node(peer), 0, prog, ttnn.CoreCoord(*self.hub))
-                prog.kernels[4].runtime_args[hx][hy].extend(fab)
+                prog.kernels[-1].runtime_args[hx][hy].extend(fab)
             m = ttnn.MeshCoordinate(0, c)
             mesh_program[ttnn.MeshCoordinateRange(m, m)] = prog
         return mesh_program

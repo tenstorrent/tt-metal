@@ -119,10 +119,12 @@ def speed(b, rng):
             ttnn.synchronize_device(b.mesh)
             us = (time.perf_counter() - t0) / 200 * 1e6
             ttnn.release_trace(b.mesh, tid)
-            hub = [ttnn.to_torch(t).reshape(-1)[64:68] / 1350 for t in ttnn.get_device_tensors(b.sampler.hub_mem)]
+            hub = [ttnn.to_torch(t).reshape(-1)[72:76] / 1350 for t in ttnn.get_device_tensors(b.sampler.hub_mem)]
             parts = " / ".join(f"{max(h[i].item() for h in hub):.1f}" for i in range(4))
+            own = np.stack([ttnn.to_torch(t).reshape(b.rows, -1)[:, 72:76].numpy() for t in ttnn.get_device_tensors(b.sampler.owner_mem)])
+            own = " / ".join(f"{x / 1350:.1f}" for x in own.reshape(-1, 4).max(0))
             print(f"SPEED rows={b.rows:2d} {kind:8s} t,k,p={recipe}: {us:6.1f} us per step in a trace; hub: rows in / "
-                  f"exchanged / tokens in / closed {parts} us", flush=True)  # fmt: skip
+                  f"exchanged / tokens in / closed {parts} us; slowest owner: tiles / values / sorted {own.rsplit(' / ', 1)[0]}, draw {own.rsplit(' / ', 1)[1]} us", flush=True)  # fmt: skip
 
 
 if __name__ == "__main__":

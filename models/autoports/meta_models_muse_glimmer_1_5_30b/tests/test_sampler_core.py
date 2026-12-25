@@ -25,9 +25,19 @@ uint32_t c_sample(const int32_t* v, uint32_t vocab, uint32_t chips, const uint32
     const uint32_t tiles = vocab / 32, per = (tiles + chips - 1) / chips;
     for (uint32_t c = 0; c < chips; c++) {
         Best t(cap), b(cap);
-        for (uint32_t i = c * per; i < (c + 1) * per && i < tiles; i++)
-            t.add({tile_row_max(v + 32 * i, v + 32 * i + 16), i});
-        const int32_t floor = t.floor();
+        static int32_t maxima[64][64];
+        uint32_t held[64], n = 0;
+        bool negative = false;
+        for (uint32_t i = c * per; i < (c + 1) * per && i < tiles; i++, n++)
+            maxima[n / 64][n % 64] = tile_row_max(v + 32 * i, v + 32 * i + 16, negative);
+        const uint32_t sources = (n + 63) / 64;
+        for (uint32_t s = 0; s < sources; s++) held[s] = s + 1 < sources ? 64 : n - 64 * s;
+        uint32_t count[256];
+        int32_t floor = threshold([&](uint32_t s) { return maxima[s]; }, [&](uint32_t s) { return held[s]; }, sources, cap, count);
+        for (uint32_t i = 0; i < n; i++)
+            if (maxima[i / 64][i % 64] >= floor && (t.n < cap || maxima[i / 64][i % 64] > t.h[0].key))
+                t.add({maxima[i / 64][i % 64], c * per + i});
+        floor = t.floor();
         for (uint32_t j = 0; j < t.n; j++)
             for (uint32_t i = 0; i < 32; i++) {
                 const int32_t k = key_of(v[32 * t.h[j].id + i]);
@@ -42,7 +52,9 @@ uint32_t c_sample(const int32_t* v, uint32_t vocab, uint32_t chips, const uint32
     const uint32_t n = merge(l, chips, cap, out);
     for (uint32_t i = 0; i < n; i++) ids[i] = out[i].id;
     const Params& p = *reinterpret_cast<const Params*>(par);
-    return p.k == 1 ? out[0].id : out[draw(out, n, p, pos)].id;
+    uint32_t w[K];
+    for (uint32_t i = 0; i < 5; i++) weights(out, n < p.k ? n : p.k, p, w, i, 5);
+    return p.k == 1 ? out[0].id : out[draw(w, n < p.k ? n : p.k, p, pos)].id;
 }
 }
 """

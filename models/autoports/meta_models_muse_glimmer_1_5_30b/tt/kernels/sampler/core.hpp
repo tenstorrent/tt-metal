@@ -28,29 +28,41 @@ struct Params {  // one row, 8 words, written by the host
 inline int32_t key_of(int32_t bits) { return bits ^ ((bits >> 31) & 0x7FFFFFFF); }
 inline bool worse(const Cand& a, const Cand& b) { return a.key != b.key ? a.key < b.key : a.id > b.id; }
 
-// Largest key of 16 consecutive fp32 words. Signed order of the raw bits is right as soon as one value is positive.
+// Largest key of a tile row's 32 fp32 words, from the raw bits. As signed integers they are in order once one value is
+// positive; as unsigned ones the smallest is the answer if all are negative. `negative` guesses which from the tile
+// before; each pass tells whether it was the right one.
 template <typename P>
-inline int32_t max16(P v, int32_t best) {  // best: raw bits so far
-    for (uint32_t i = 0; i < 16; i += 4) {
-        const int32_t a = v[i], b = v[i + 1], c = v[i + 2], d = v[i + 3];
-        if (a > best) best = a;
-        if (b > best) best = b;
-        if (c > best) best = c;
-        if (d > best) best = d;
+inline int32_t tile_row_max(P left, P right, bool& negative) {
+    for (;;) {
+        if (!negative) {
+            int32_t m = LOWEST;
+            for (P v = left;; v = right) {
+                for (uint32_t i = 0; i < 16; i += 4) {
+                    const int32_t a = v[i], b = v[i + 1], c = v[i + 2], d = v[i + 3];
+                    if (a > m) m = a;
+                    if (b > m) m = b;
+                    if (c > m) m = c;
+                    if (d > m) m = d;
+                }
+                if (v == right) break;
+            }
+            if (m >= 0) return m;
+        } else {
+            uint32_t m = 0xFFFFFFFF;
+            for (P v = left;; v = right) {
+                for (uint32_t i = 0; i < 16; i += 4) {
+                    const uint32_t a = v[i], b = v[i + 1], c = v[i + 2], d = v[i + 3];
+                    if (a < m) m = a;
+                    if (b < m) m = b;
+                    if (c < m) m = c;
+                    if (d < m) m = d;
+                }
+                if (v == right) break;
+            }
+            if (int32_t(m) < 0) return key_of(int32_t(m));
+        }
+        negative = !negative;
     }
-    return best;
-}
-template <typename P>
-inline int32_t min16(P v, int32_t best) {
-    for (uint32_t i = 0; i < 16; i++) {
-        if (v[i] < best) best = v[i];
-    }
-    return best;
-}
-template <typename P>
-inline int32_t tile_row_max(P left, P right) {
-    int32_t m = max16(right, max16(left, LOWEST));
-    return m >= 0 ? m : key_of(min16(right, min16(left, m)));  // all negative: the smallest magnitude
 }
 
 // The `cap` best seen so far; h[0] is the worst of them.
@@ -188,33 +200,43 @@ inline int32_t fixed_q20(int32_t bits) {
     return bits < 0 ? -int32_t(mag) : int32_t(mag);
 }
 
-// Index of the drawn candidate; c: n sorted candidates.
-inline uint32_t draw(const Cand* c, uint32_t n, const Params& par, uint32_t position) {
-    if (n > par.k) n = par.k;
-    uint32_t w[K];
-    const auto value = [&](uint32_t i) {
-        const int32_t q = fixed_q20(key_of(c[i].key));  // the mapping is its own inverse
-        if (!par.softcap) return q;
-        const uint64_t s = (uint64_t(q < 0 ? -uint32_t(q) : uint32_t(q)) * par.softcap) >> 24;
-        const int32_t x = s > 0x7FFFFFFF ? 0x7FFFFFFF : int32_t(s);
-        return tanh_q30(q < 0 ? -x : x);
-    };
+// A candidate's logit after the softcap: Q30 of the cap, or Q20 without one.
+inline int32_t level(int32_t key, uint32_t softcap) {
+    const int32_t q = fixed_q20(key_of(key));  // the mapping is its own inverse
+    if (!softcap) return q;
+    const uint64_t s = (uint64_t(q < 0 ? -uint32_t(q) : uint32_t(q)) * softcap) >> 24;
+    const int32_t x = s > 0x7FFFFFFF ? 0x7FFFFFFF : int32_t(s);
+    return tanh_q30(q < 0 ? -x : x);
+}
+
+// Weights (Q31) of candidates part, part + parts, ... of the n sorted ones; the best one's is 1.
+template <typename P>
+inline void weights(const Cand* c, uint32_t n, const Params& par, P w, uint32_t part, uint32_t parts) {
     const uint32_t shift = par.softcap ? 22 : 12;
-    const int32_t q0 = value(0);
-    uint64_t sum = 0;
-    uint32_t kept = 0;
-    for (; kept < n; kept++) {
-        const uint64_t y = (uint64_t(uint32_t(q0 - value(kept))) * par.gain) >> shift;
-        w[kept] = exp2neg(y > 0xFFFFFFFFu ? 0xFFFFFFFFu : uint32_t(y));
-        if (w[kept] == 0) break;  // and so are all after it
-        sum += w[kept];
+    const int32_t q0 = level(c[0].key, par.softcap);
+    bool zero = false;  // and so are all after it
+    for (uint32_t i = part; i < n; i += parts) {
+        uint32_t v = 0;
+        if (!zero) {
+            const uint64_t y = (uint64_t(uint32_t(q0 - level(c[i].key, par.softcap))) * par.gain) >> shift;
+            v = exp2neg(y > 0xFFFFFFFFu ? 0xFFFFFFFFu : uint32_t(y));
+            zero = v == 0;
+        }
+        w[i] = v;
     }
+}
+
+// Index of the drawn candidate from the weights of the n sorted ones.
+template <typename P>
+inline uint32_t draw(P w, uint32_t n, const Params& par, uint32_t position) {
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < n; i++) sum += w[i];
     if (par.p != 0xFFFFFFFFu) {
         const uint64_t limit = ((sum >> 6) * par.p) >> 26;
         uint64_t acc = 0;
-        for (uint32_t i = 0; i < kept; i++) {
+        for (uint32_t i = 0; i < n; i++) {
             if (i && acc >= limit) {
-                kept = i;
+                n = i;
                 break;
             }
             acc += w[i];
@@ -223,11 +245,43 @@ inline uint32_t draw(const Cand* c, uint32_t n, const Params& par, uint32_t posi
     }
     const uint64_t target = ((sum >> 6) * uniform(par.seed_lo, par.seed_hi, position)) >> 26;
     uint64_t acc = 0;
-    for (uint32_t i = 0; i < kept; i++) {
+    for (uint32_t i = 0; i < n; i++) {
         acc += w[i];
         if (target < acc) return i;
     }
     return 0;
+}
+
+// A key that at least `want` of the maxima reach, close below the want-th largest; LOWEST if they spread too far (then
+// every tile qualifies). m[s]: the tile maxima of source s, n[s] of them. count: 256 words of scratch.
+template <typename M, typename N>
+inline int32_t threshold(M m, N n, uint32_t sources, uint32_t want, uint32_t* count) {
+    int32_t top = LOWEST;
+    for (uint32_t s = 0; s < sources; s++) {
+        const auto* v = m(s);
+        for (uint32_t t = 0, e = n(s); t < e; t++) {
+            if (v[t] > top) top = v[t];
+        }
+    }
+    if (want == 1) return top;
+    for (uint32_t i = 0; i < 256; i++) count[i] = 0;
+    constexpr uint32_t SHIFT = 15;  // buckets of 1/16 for a top logit in [16, 32), finer below
+    for (uint32_t s = 0; s < sources; s++) {
+        const auto* v = m(s);
+        for (uint32_t t = 0, e = n(s); t < e; t++) {
+            const uint32_t d = (uint32_t(top) - uint32_t(v[t])) >> SHIFT;
+            if (d < 256) count[d]++;
+        }
+    }
+    uint32_t sum = 0;
+    for (uint32_t i = 0; i < 256; i++) {
+        sum += count[i];
+        if (sum >= want) {
+            const int64_t key = int64_t(top) - int64_t(((i + 1) << SHIFT) - 1);
+            return key < LOWEST + 1 ? LOWEST : int32_t(key);
+        }
+    }
+    return LOWEST;
 }
 
 }  // namespace sampler

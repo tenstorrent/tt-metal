@@ -33,21 +33,26 @@ void kernel_main() {
     const uint32_t run = *at(scratch + SEQ) + 1;
     *at(scratch + SEQ) = run;
 
+    const uint64_t t0 = get_timestamp();
+    const auto clock = [&]() { return uint32_t(get_timestamp() - t0); };
+    uint32_t time[4] = {};  // after the maxima arrived: tiles chosen / values chosen / sorted; weights and draw
     wait_and_clear(scratch + ARRIVED, sources);
+    time[3] = clock();
     static constinit Best best(1);  // too large for the stack
     best.cap = par.k;
     best.n = 0;
     if (pos >= 0) {
+        static uint32_t count[256];
+        const auto maxima_of = [&](uint32_t s) { return reinterpret_cast<const int32_t*>(maxima + s * MAXIMA); };
+        const auto tiles_of = [&](uint32_t s) { return src(s, 2); };
+        const int32_t enough = threshold(maxima_of, tiles_of, sources, best.cap, count);
         for (uint32_t s = 0; s < sources; s++) {
-            const auto* m = reinterpret_cast<const int32_t*>(maxima + s * MAXIMA);
-            int32_t floor = best.floor();
-            for (uint32_t t = 0, n = src(s, 2); t < n; t++) {
-                if (m[t] > floor || best.n < best.cap) {
-                    best.add({m[t], s << 8 | t});
-                    floor = best.floor();
-                }
+            const auto* m = maxima_of(s);
+            for (uint32_t t = 0, n = tiles_of(s); t < n; t++) {
+                if (m[t] >= enough && (best.n < best.cap || m[t] > best.h[0].key)) best.add({m[t], s << 8 | t});
             }
         }
+        time[0] = clock();
         const uint32_t n = best.n;
         const int32_t floor = best.floor();  // `top_k` values reach it: nothing below can be among the best
         uint32_t first[K];
@@ -74,8 +79,10 @@ void kernel_main() {
                 }
             }
         }
+        time[1] = clock();
         best.sort();
     }
+    time[2] = clock();
     auto* list = at<int32_t>(own);
     for (uint32_t i = 0; i < K; i++) {
         list[2 * i] = i < best.n ? best.h[i].key : LOWEST;
@@ -86,14 +93,31 @@ void kernel_main() {
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hub + ARRIVED), 1);
 
     wait_and_clear(scratch + LISTS, 1);
+    const uint32_t t1 = clock();
     uint32_t out = 0;
     if (pos >= 0) {
         const Cand* l[4];
         for (uint32_t c = 0; c < 4; c++) l[c] = reinterpret_cast<const Cand*>(lists + c * LIST);
         const uint32_t n = merge(l, 4, par.k, best.h);
-        out = best.h[n > 1 ? draw(best.h, n, par, pos + 1) : 0].id;
+        uint32_t drawn = 0;
+        if (n > 1) {  // the weights take five RISCs: the list goes where all can read it
+            auto* merged = reinterpret_cast<Cand*>(lists);
+            for (uint32_t i = 0; i < n; i++) merged[i] = best.h[i];
+            for (uint32_t i = 1; i < PARTS; i++) *at(scratch + GO + 16 * i) = 1 + n;
+            auto* w = reinterpret_cast<uint32_t*>(lists + LIST);
+            weights(best.h, n, par, w, 0, PARTS);
+            for (uint32_t i = 1; i < PARTS; i++) wait_and_clear(scratch + DONE + 16 * i, 1);
+            drawn = draw(w, n, par, pos + 1);
+        } else {
+            for (uint32_t i = 1; i < PARTS; i++) *at(scratch + GO + 16 * i) = 1;
+        }
+        out = best.h[drawn].id;
         *at<int32_t>(position) = pos + 1;
+    } else {
+        for (uint32_t i = 1; i < PARTS; i++) *at(scratch + GO + 16 * i) = 1;
     }
+    for (uint32_t i = 0; i < 3; i++) at(scratch + TIMES)[i] = time[i] - time[3];
+    at(scratch + TIMES)[3] = clock() - t1;
     const uint32_t word = own + (token & 15);  // same alignment on both sides; the list is not needed any more
     *at(word) = out;
     noc_async_write(word, get_noc_addr(hub_x, hub_y, token), 4);
