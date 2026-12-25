@@ -111,6 +111,7 @@ class TtFfn(TtSharedExpert):
         # The gather's fabric workers need a core column outside the matmul grid; its buffer is bf16.
         self.fuses_tp_collectives = (
             fuse_tp_collectives
+            and mesh_device.arch() == ttnn.Arch.BLACKHOLE  # matmul_reduce_scatter_prefill hangs on Wormhole
             and tp > 1
             and ttnn.get_fabric_config(mesh_device).name.startswith("FABRIC_2D")
             and fused_grid.x < grid.x

@@ -520,13 +520,18 @@ class TtMoEGateConfig:
         # entry tuned at the depth in use or misses and falls back to TTNN's default tiling. per_core_M
         # encodes the depth, so a foreign-depth entry is not merely mistuned -- the matmul rejects it
         # against a sharded in0. The surviving keys are normalized through gate_mm_config_key, the same
-        # call _device_matmul forms its lookup with.
+        # call _device_matmul forms its lookup with. The entries are Blackhole grids; Wormhole keeps those its 8x9 grid
+        # holds.
+        def fits(value):
+            grid = value.compute_with_storage_grid_size
+            return is_blackhole() or (grid.x <= 8 and grid.y <= 9)
+
         def resolve(configs):
             resolved = {}
             for key, value in configs.items():
                 if not isinstance(key, tuple):
                     resolved[key] = value
-                elif key[0] == self.sp_dim:
+                elif key[0] == self.sp_dim and fits(value):
                     resolved[gate_mm_config_key(*key)] = value
             return resolved
 

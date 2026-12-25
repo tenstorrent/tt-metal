@@ -991,7 +991,6 @@ def run_sparse_mla_rotated_case(
 # boundary, and a full chunk starting mid SP slab (4160 % 640 = 320) that straddles into the next slab.
 # The last one is where query ownership (SP rotation + TP window) and a per-device stripe rotation
 # disagree on a fused full-mesh ring (#58339).
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_rotated_chunked(
     mesh_device, seq_len, iters_isl, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo
@@ -1015,7 +1014,6 @@ def test_sparse_mla_rotated_chunked(
     SPARSE_ACCURACY_CASES,
     indirect=["variant", "mesh_device", "device_params"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_accuracy_chunked(
     mesh_device,
@@ -1119,7 +1117,6 @@ SPARSE_REUSE_CASES = _only(SPARSE_CHUNKED_CASES, "glm_5_3")
     SPARSE_REUSE_CASES,
     indirect=["variant", "mesh_device", "device_params"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_indexer_reuse_chunked(
     mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo
@@ -1142,8 +1139,10 @@ DISPATCH_LAYERS_CHUNK = 5120
     SPARSE_DISPATCH_LAYERS_CASES,
     indirect=["variant", "mesh_device", "device_params"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
+@pytest.mark.skipif(
+    not is_blackhole(), reason="the sparse KV dispatch is off on Wormhole (sparse_kv_dispatch_supported)"
+)
 def test_sparse_mla_dispatch_layers_chunked(
     mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo, monkeypatch
 ):
@@ -1291,7 +1290,6 @@ def _chunked_cases():
     [MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8],
     ids=["kv_bf16", "kv_scaled_fp8"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_chunked(
     mesh_device,
@@ -1357,7 +1355,6 @@ SPARSE_SP1_MESH_CASES = [
 )
 @pytest.mark.parametrize("seq_len", [5120], ids=["seq5120"])
 @pytest.mark.parametrize("chunk", [1024], ids=["c1k"])
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_chunked_sp_axis_1(
     mesh_device,
@@ -1412,7 +1409,6 @@ SPARSE_SP1_CASES = {
 )
 @pytest.mark.parametrize("case", SPARSE_SP1_CASES["glm_5_3"])
 @pytest.mark.uncollect_if(pred=lambda variant, case, **_: case not in SPARSE_SP1_CASES[variant])
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_sp_axis_1(
     mesh_device, device_params, case, variant, config_only, ds_layer, ds_checkpoint, ds_repo, ds_input, monkeypatch
@@ -1456,7 +1452,6 @@ SPARSE_PAD_OVERFLOW_CASES = _only(SPARSE_ANCHOR_CASES, "glm_5_3", "kimi_k3_1")
     [MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8],
     ids=["kv_bf16", "kv_scaled_fp8"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_pad_overflow_chunked(
     mesh_device,
@@ -1491,7 +1486,6 @@ SPARSE_KV_ONLY_CASES = _only(SPARSE_ANCHOR_CASES, "glm_5_3")
     [MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8],
     ids=["kv_bf16", "kv_scaled_fp8"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_kv_only_chunked(
     mesh_device, seq_len, chunk, cache_format, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo

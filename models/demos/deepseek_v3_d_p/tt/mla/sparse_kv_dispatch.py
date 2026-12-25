@@ -108,7 +108,10 @@ def packed_presend_targets(nonempty: list[bool]) -> dict[int, tuple[int, int]]:
 
 def sparse_kv_dispatch_supported(mesh_device, stripe_chunk: int, max_rows: int, links: int) -> bool:
     """Whether the dispatch can serve a cache of `max_rows` rows in blocks of `stripe_chunk` rows on this mesh with
-    `links` fabric links (the op's own check); otherwise shared layers gather the whole prefix."""
+    `links` fabric links (the op's own check); otherwise shared layers gather the whole prefix. Not on Wormhole: the op's
+    worker_routing_trisc kernel does not fit a Wormhole TRISC2's local memory."""
+    if mesh_device.arch() != ttnn.Arch.BLACKHOLE:
+        return False
     return ttnn.experimental.is_sparse_kv_dispatch_supported(mesh_device, stripe_chunk, max_rows, links)
 
 

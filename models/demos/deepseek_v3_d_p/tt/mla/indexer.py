@@ -26,6 +26,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.compressor import TtCSACompressor, rope
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk, get_matmul_config
 from models.demos.deepseek_v3_d_p.tt.mla.rope import interleaved_perm_matrix
 from models.demos.deepseek_v3_d_p.tt.mla.utils import l1_if_fits
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import matmul_reduce_scatter
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
@@ -770,7 +771,8 @@ class TtIndexerBase:
         the cache end needs only its real tokens to fit. forward() reads back the same prefix
         (``valid_pos``)."""
         if self.tp_factor > 1:
-            k = ttnn.experimental.matmul_reduce_scatter_prefill(
+            k = matmul_reduce_scatter(
+                self.tt_ccl,
                 hidden_states,
                 self._idx_wk,
                 cluster_axis=self.tp_axis,
@@ -978,7 +980,8 @@ class TtIndexerBase:
         # already folded into the persistent projection weight in _upload_weights().
         if self.tp_factor > 1:
             # Sum TP partials and scatter the sequence rows consumed by local scoring.
-            weights = ttnn.experimental.matmul_reduce_scatter_prefill(
+            weights = matmul_reduce_scatter(
+                self.tt_ccl,
                 hidden_states,
                 self._idx_wproj,
                 cluster_axis=self.tp_axis,

@@ -67,6 +67,9 @@ _FUSED_OP_ACTIVATIONS = (
     ttnn.RoutedExpertActivation.SwiGluOai,
 )
 
+# moe_fused_swiglu's grid on Wormhole: it needs at least eight columns and no more rows than columns.
+WORMHOLE_FUSED_CORE_GRID = ttnn.CoreCoord(8, 8)
+
 COMPUTE_KERNEL_CONFIG_LOFI = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.LoFi,
     math_approx_mode=False,
@@ -715,9 +718,10 @@ class TtRoutedExpert(LightweightModule):
         """
         On Blackhole, delegates the per-local-expert work to the
         `unified_routed_expert_moe` C++ composite (no Python per-expert loop,
-        no host-device count sync). On non-Blackhole archs (Wormhole), falls
-        back to the per-expert Python loop with extract → routed_expert_ffn
-        → insert.
+        no host-device count sync). On Wormhole a ROW_MAJOR buffer goes through
+        `moe_fused_swiglu`, which runs only each expert's real rows; a TILE buffer
+        falls back to the per-expert Python loop with extract → routed_expert_ffn
+        → insert, which runs every expert at max_tokens rows.
 
         Args:
             dispatched_buffer: Dispatched tokens
@@ -826,17 +830,37 @@ class TtRoutedExpert(LightweightModule):
         if self.gate_biases is not None:
             raise NotImplementedError("Expert bias is only supported on the Blackhole fused path")
 
-        # Wormhole fallback: the per-expert extract → FFN → insert loop needs a
-        # TILE activations_dtype buffer. A ROW_MAJOR input is tilized and cast in
-        # one to_layout; an already-TILE input only needs the dtype cast (to_layout
-        # would not cast a TILE→TILE tensor). expert_outputs aliases this buffer;
-        # the insert writes each expert's result back in place.
-        if dispatched_buffer.layout == ttnn.TILE_LAYOUT:
-            if dispatched_buffer.dtype != self.activations_dtype:
-                logger.warning(f"{dispatched_buffer.dtype=} typecasting to {self.activations_dtype}")
-                dispatched_buffer = ttnn.typecast(dispatched_buffer, self.activations_dtype)
-        else:
-            dispatched_buffer = ttnn.to_layout(dispatched_buffer, ttnn.TILE_LAYOUT, dtype=self.activations_dtype)
+        if dispatched_buffer.layout == ttnn.ROW_MAJOR_LAYOUT:
+            # Only the rows of each expert's own region are written; combine reads no others.
+            expert_outputs = ttnn.empty(
+                dispatched_buffer.shape,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
+                dispatched_buffer,
+                self.gate_projs,
+                self.up_projs,
+                self.down_projs,
+                expert_token_counts,
+                self.global_expert_idx_table,
+                input_m_tiles=self.max_tokens // ttnn.TILE_SIZE,
+                core_grid=WORMHOLE_FUSED_CORE_GRID,
+                compute_kernel_config=_fused_compute_config(self.compute_kernel_config),
+                activation=self.activation,
+                output=expert_outputs,
+                expert_region_offsets=expert_region_offsets,
+                read_x_at_offset=True,
+            )
+            return expert_outputs
+
+        # Wormhole fallback: the per-expert extract → FFN → insert loop, on a TILE activations_dtype
+        # buffer. expert_outputs aliases it; the insert writes each expert's result back in place.
+        if dispatched_buffer.dtype != self.activations_dtype:
+            logger.warning(f"{dispatched_buffer.dtype=} typecasting to {self.activations_dtype}")
+            dispatched_buffer = ttnn.typecast(dispatched_buffer, self.activations_dtype)
         expert_outputs = dispatched_buffer
         for local_expert in range(self.experts_per_chip):
             ttnn.tracy_message(f"`TT_SIGNPOST: Expert {local_expert+1}/{self.experts_per_chip}`")
