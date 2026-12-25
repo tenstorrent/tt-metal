@@ -2272,11 +2272,20 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     ASSERT_TRUE(done(posted)) << seat.describe_state();
     EXPECT_EQ(landed(), landed_so_far) << "copied a list discarded before it was posted";
 
+    // The same on a running slot, for more than one command.
+    const DeviceCommand copy_one =
+        bank_copy_command(slot, bank_base + dram_test_offset, tensix.x, tensix.y, dst_addr, short_bytes);
+    core.write_l1_u32(slot.discard_addr, posted + 2);
+    post(copy_one);
+    post(copy_one);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(landed(), landed_so_far) << "copied a command discarded before it was posted to a running slot";
+
     // Two starts and one stop leave the slot running, and a stop before its start leaves it stopped.
     const auto add_to_run = [&](int32_t steps) {
         core.write_l1_u32(slot.run_addr, static_cast<uint32_t>(seat.run_count() + steps));
     };
-    ASSERT_TRUE(stop()) << seat.describe_state();
     clear_tensix(dst_addr, short_total);
     add_to_run(2);
     add_to_run(-1);

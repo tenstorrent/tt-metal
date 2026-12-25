@@ -80,9 +80,11 @@ __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) 
             client.completed = keep_from;
             publish_control_page(client);
         }
-        if (!ahead) {
-            client.discarded = discard;
+        if (ahead) {
+            // All posted is dropped; carve_ready would load a later doorbell's command.
+            return false;
         }
+        client.discarded = discard;
     }
     if (running) {
         return true;
