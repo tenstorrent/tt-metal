@@ -106,6 +106,8 @@ _RESERVATION_FORMAT = DataFormat.Float16_b
 
 # Quasar ttsim does not model the unpacker ARG FIFO. It stops at the config write that turns the FIFO
 # on, which is the first thing the unpack init does, so the op cannot run there.
+# The skip goes when a ttsim release models the ARG FIFO: the tests then run there as they are. No
+# ttsim issue asks for that yet, so the reason carries the ttsim message and no issue number.
 TTSIM_SKIP_REASON = (
     "Quasar ttsim does not implement the unpacker ARG FIFO "
     "(UnimplementedFunctionality: tensix_cfg_wr32: THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO)."
