@@ -64,10 +64,20 @@ class _Ready:
         time.sleep(max(0.0, self.at - time.monotonic()))
 
 
+def _fabric():
+    import ttnn
+
+    if getattr(ttnn, "IS_FAKE", False):
+        return None
+    from .device import FABRIC  # on the boards the mesh opens as the model's does
+
+    return FABRIC
+
+
 class Generator:
     decode_batch_sizes = (1, 4, 8, 16)
     prefill_align = 32
-    fabric_config = None
+    fabric_config = _fabric()
 
     @classmethod
     def build(cls, hf_config, mesh_device, *, max_batch, max_seq_len):
