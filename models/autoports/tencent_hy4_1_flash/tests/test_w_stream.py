@@ -89,6 +89,11 @@ def main(layer, fid):
         rd = (t[..., 1].max(1) - start) / 1350
         print(f"RES readers done after {np.round(rd, 1)} us")
         print(f"RES layer {layer} {fid}: {total * 32 / 1e6:.1f} MB per chip in {np.round(us, 1)} us = {np.round(total * 32 / us / 1e3)} GB/s")
+        g = [s.name for s in segs].index("gate")
+        ge = ((t[..., 3 + g] - start[:, None]) / 1350).reshape(4, 8, 4)
+        ideal = sum(s.bytes for s in segs[: g + 1]) * 32 / 512e3
+        print(f"RES end of gate by reader, mean over banks (even split: {ideal:.1f} us), chips x readers: {np.round(ge.mean(1), 1).tolist()}")
+        print(f"RES end of gate by bank and reader, chip 0: {np.round(ge[0], 1).tolist()}")
         prev = t[..., 0]
         for j, s in enumerate(segs):
             e = t[..., 3 + j]
