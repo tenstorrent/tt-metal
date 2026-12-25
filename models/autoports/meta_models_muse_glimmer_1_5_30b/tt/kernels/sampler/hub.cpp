@@ -72,7 +72,10 @@ void kernel_main() {
         for (uint32_t c = 0; c < 4; c++) {
             noc_async_write(packets + c * bytes + r * LIST, get_noc_addr(ox, oy, owner_lists + c * LIST), LIST);
         }
-        noc_semaphore_inc(get_noc_addr(ox, oy, owner + LISTS), 1);
+    }
+    noc_async_writes_flushed();  // an increment leaves by another command buffer and would overtake a write
+    for (uint32_t r = 0; r < rows; r++) {
+        noc_semaphore_inc(get_noc_addr(at(owners)[2 * r], at(owners)[2 * r + 1], owner + LISTS), 1);
     }
     wait_for(scratch + TOKENS, rows);
     *at(scratch + TOKENS) = 0;

@@ -39,7 +39,10 @@ void kernel_main() {
     for (uint32_t r = 0; r < rows; r++) {
         const uint32_t x = get_arg_val<uint32_t>(7 + 2 * r), y = get_arg_val<uint32_t>(8 + 2 * r);
         noc_async_write(scratch + DATA + MAXIMA * r, get_noc_addr(x, y, to), (4 * tiles + 15) & ~15u);
-        noc_semaphore_inc(get_noc_addr(x, y, owner + ARRIVED), 1);
+    }
+    noc_async_writes_flushed();  // an increment leaves by another command buffer and would overtake a write
+    for (uint32_t r = 0; r < rows; r++) {
+        noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(7 + 2 * r), get_arg_val<uint32_t>(8 + 2 * r), owner + ARRIVED), 1);
     }
     noc_async_full_barrier();
 #endif

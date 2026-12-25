@@ -81,6 +81,7 @@ void kernel_main() {
         list[2 * i + 1] = i < best.n ? int32_t(best.h[i].id) : 0;
     }
     noc_async_write(own, get_noc_addr(hub_x, hub_y, hub_list + (run & 1) * hub_stride), LIST);
+    noc_async_writes_flushed();  // an increment leaves by another command buffer and would overtake the write
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hub + ARRIVED), 1);
 
     wait_and_clear(scratch + LISTS, 1);
@@ -95,6 +96,7 @@ void kernel_main() {
     const uint32_t word = own + (token & 15);  // same alignment on both sides; the list is not needed any more
     *at(word) = out;
     noc_async_write(word, get_noc_addr(hub_x, hub_y, token), 4);
+    noc_async_writes_flushed();
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hub + TOKENS), 1);
     noc_async_full_barrier();
 }
