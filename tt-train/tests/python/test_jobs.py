@@ -980,7 +980,7 @@ def test_checkpoints_rotation_and_find_resume_guards(tmp_path, monkeypatch, expe
     assert exported["revision"] == "rev-123"
     assert exported["use_rslora"] is True and exported["lora_dropout"] == pytest.approx(0.1)
     written = json.loads((tmp_path / "ckpt-step-2" / TRAINER_STATE).read_text())
-    assert written["train_loss"] is None
+    assert written["train_loss"] is None and written["metrics"]["train_loss"] is None
 
     # find_resume: uses real DCP index/header files on disk; skips uncommitted state/ (missing trainer_state.json)
     # and incomplete state/ (missing index.json).

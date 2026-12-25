@@ -403,9 +403,10 @@ from ttml.trainers import DcpCheckpointing
 io = DcpCheckpointing(header={"model": model_name}, trainable_only=True, keep_last=2, keep_best=1)
 trainer = SFTTrainer(
     ...,
-    config=SFTConfig(save_interval=100, checkpoint_dir="runs/a"),
+    eval_dataloader=val_loader,
+    config=SFTConfig(eval_interval=100, save_interval=100, checkpoint_dir="runs/a"),
     checkpoint_saver=io.saver,
-    checkpoint_loader=io.loader,
+    checkpoint_loader=io.load,
 )
 if (latest := io.latest("runs/a")) is not None:
     trainer.load_checkpoint(latest)
@@ -418,9 +419,12 @@ without automatic step-directory naming or rotation.
 Each header records the step, the tt-metal build and the trainer's `metrics` (`dcp.read_header(path)["metrics"]`).
 `keep_last=N` keeps the newest N checkpoints. `keep_best=N` also keeps the N with the best `best_metric` (`val_loss`
 by default, or a metric a callback sets; `best_mode="max"` when higher is better), each measured at its own step: a
-checkpoint saved between validations doesn't rank on the previous validation's loss. The newest is always kept. A
-`best_metric` the trainer doesn't record by the first save (`train_loss`, `val_loss`, or one a callback has set) is
-logged as a warning: no checkpoint would rank by it, so only the newest (and `keep_last`'s) would stay.
+checkpoint saved between validations doesn't rank on the previous validation's loss. A callback computing a custom
+metric less often than every step should also set `trainer.metrics[f"{name}_step"] = step` so stale values don't rank
+intervening saves (an unstamped custom metric is treated as measured at every save). The newest is always kept. A
+`best_metric` the trainer doesn't record by the first save (`train_loss`, `val_loss`, or one a callback has set), or
+`val_loss` when no saved step is validated, is logged as a warning: no checkpoint would rank by it, so only the newest
+(and `keep_last`'s) would stay.
 
 To run fine-tuning from one config, with HuggingFace models, PEFT adapters, plug-ins and a command line, see
 [Fine-tuning](TRAINING.md).

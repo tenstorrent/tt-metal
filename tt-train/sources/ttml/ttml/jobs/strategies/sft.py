@@ -503,9 +503,9 @@ class SFTStrategy:
                 config.run.eval_interval,
             )
         total_steps = run_length(config.run, examples.batches_per_epoch)
-        if checkpoints is not None:
-            checkpoints.check_ranking(config.run, bool(examples.validation), total_steps)
         resume_path = checkpoints.find_resume(total_steps) if checkpoints is not None else None
+        if checkpoints is not None:
+            checkpoints.check_ranking(config.run, bool(examples.validation), total_steps, resume_path=resume_path)
         return PreparedRun(
             strategy=self,
             config=config,

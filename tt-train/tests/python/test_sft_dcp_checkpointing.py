@@ -71,6 +71,13 @@ class _CustomPathLike:
 # ── Device-free unit tests ──
 
 
+def _make_complete_dcp_dir(parent: Path, name: str) -> Path:
+    p = parent / name
+    p.mkdir(parents=True, exist_ok=True)
+    (p / "index.json").write_text("{}", encoding="utf-8")
+    return p
+
+
 def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
     class _Mode(IntEnum):
         FAST = 2
@@ -95,19 +102,19 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         DcpCheckpointing(trainable_only=1)  # type: ignore[arg-type]
     with expect_error(TypeError, "overwrite must be a bool"):
         DcpCheckpointing(overwrite=1)  # type: ignore[arg-type]
+    for bad in (True, 2.5):
+        with expect_error(TypeError, "must be int"):
+            DcpCheckpointing(keep_last=bad)  # type: ignore[arg-type]
+    for bad in (0, -2):
+        with expect_error(ValueError, "must be positive"):
+            DcpCheckpointing(keep_last=bad)
 
 
 def test_latest_skips_incomplete_and_validates_path(tmp_path, expect_error):
-    def _make_complete(name: str) -> Path:
-        p = tmp_path / name
-        p.mkdir()
-        (p / "index.json").write_text("{}", encoding="utf-8")
-        return p
-
-    _make_complete(dcp.step_dir_name(2, "run"))
-    _make_complete(dcp.step_dir_name(4, "run"))
-    _make_complete(dcp.step_dir_name(1, "other"))
-    _make_complete(dcp.step_dir_name(3, ""))
+    _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(2, "run"))
+    _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(4, "run"))
+    _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(1, "other"))
+    _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(3, ""))
     (tmp_path / dcp.step_dir_name(9, "run")).mkdir()  # incomplete (no index.json)
 
     assert DcpCheckpointing.latest(tmp_path, "run") == str(tmp_path / dcp.step_dir_name(4, "run"))
@@ -130,22 +137,16 @@ def test_latest_skips_incomplete_and_validates_path(tmp_path, expect_error):
             DcpCheckpointing.latest(tmp_path, bad_prefix)
 
 
-def test_rotate_uses_active_context_coordinator_and_preserves_symlinks_and_keep(tmp_path, monkeypatch, expect_error):
+def test_rotate_uses_active_context_coordinator_and_preserves_symlinks_and_keep(tmp_path, monkeypatch):
     import ttnn
 
-    def _make_complete(name: str, parent: Path = tmp_path) -> Path:
-        p = parent / name
-        p.mkdir()
-        (p / "index.json").write_text("{}", encoding="utf-8")
-        return p
-
     for step in (1, 2, 3, 4):
-        _make_complete(dcp.step_dir_name(step, "run"))
-    _make_complete(dcp.step_dir_name(1, "other"))
+        _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(step, "run"))
+    _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(1, "other"))
     (tmp_path / dcp.step_dir_name(9, "run")).mkdir()  # incomplete
     ext = tmp_path / "external"
     ext.mkdir()
-    ext_ckpt = _make_complete("ext_ckpt", parent=ext)
+    ext_ckpt = _make_complete_dcp_dir(ext, "ext_ckpt")
     link_ckpt = tmp_path / dcp.step_dir_name(99, "run")
     link_ckpt.symlink_to(ext_ckpt)
 
@@ -168,16 +169,9 @@ def test_rotate_uses_active_context_coordinator_and_preserves_symlinks_and_keep(
     ]
     assert link_ckpt.is_symlink() and ext_ckpt.is_dir()
 
-    just_saved = _make_complete(dcp.step_dir_name(1, "run"))
+    just_saved = _make_complete_dcp_dir(tmp_path, dcp.step_dir_name(1, "run"))
     io._rotate(str(tmp_path), "run", keep=just_saved)
     assert just_saved.is_dir()
-
-    for bad in (True, 2.5):
-        with expect_error(TypeError, "must be int"):
-            DcpCheckpointing(keep_last=bad)  # type: ignore[arg-type]
-    for bad in (0, -2):
-        with expect_error(ValueError, "must be positive"):
-            DcpCheckpointing(keep_last=bad)
 
 
 def test_save_header_precedence_stateless_warning_and_version_fallback(tmp_path, monkeypatch, caplog, expect_error):
@@ -487,10 +481,11 @@ def test_the_header_records_the_trainer_metrics(tmp_path):
 @pytest.mark.requires_device
 def test_keep_best_ranks_the_validation_loss_only_where_it_was_measured(tmp_path):
     losses = _Losses()
-    # With keep_best=2 and eval_interval=2 (validated at steps 2 and 4), stale val_loss on step 3 would cause step 3
-    # to be kept if val_step freshness were not checked.
-    io = DcpCheckpointing(keep_best=2)
+    # With keep_best=3 and eval_interval=2 (validated at steps 2 and 4), stale val_loss on step 3 would keep all 3
+    # candidates {2, 3, 4} regardless of whether val_loss falls or rises if val_step freshness were not checked.
+    io = DcpCheckpointing(keep_best=3)
     _trainer(_model(seed=0), tmp_path, io, save_interval=1, callbacks=[losses], eval_interval=2).train()
+    assert sorted(losses.val) == [2, 4]
     assert sorted(os.listdir(tmp_path)) == [dcp.step_dir_name(2), dcp.step_dir_name(4)]
 
 

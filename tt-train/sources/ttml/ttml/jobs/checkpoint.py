@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import re
 import shutil
@@ -34,6 +33,13 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import resolve_str_path, tt_metal_version, validate_non_empty_str, validate_positive_int
 from ttml.trainers import DcpCheckpointing
+from ttml.trainers.dcp_checkpointing import (
+    measured_at,
+    recorded_metrics,
+    rotate_checkpoints,
+    unrecorded_metric,
+    validated_save,
+)
 
 if TYPE_CHECKING:
     from ttml.modules import LoraConfig
@@ -78,13 +84,14 @@ class CheckpointSettings:
     save_last: bool = True
     resume_state: bool = False
     keep_last: Optional[int] = None
-    # Also keep this many with the best best_metric, measured at their own step; the newest is always kept.
-    keep_best: Optional[int] = None
-    # The trainer metric that ranks them (val_loss, or one a callback sets in trainer.metrics), and which way is better.
-    best_metric: str = "val_loss"
-    best_mode: str = "min"  # "min" or "max"
     # The base model an adapter applies to, as adapter_config.json names it; by default the model provider's name.
     base_model_name_or_path: Optional[str] = None
+    # Also keep this many with the best best_metric, measured at their own step; the newest is always kept.
+    keep_best: Optional[int] = None
+    # The trainer metric that ranks them (val_loss, or one a callback sets in trainer.metrics — set <name>_step too
+    # when computed less often than every step), and which way is better.
+    best_metric: str = "val_loss"
+    best_mode: str = "min"  # "min" or "max"
 
     @property
     def saves_state(self) -> bool:
@@ -201,10 +208,16 @@ def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
     return []
 
 
-def _finite_or_none(value: Optional[float]) -> Optional[float]:
-    if value is None:
-        return None
-    return value if math.isfinite(value) else None
+def _read_state_metrics(path: str) -> Mapping[str, Any]:
+    """Read ``metrics`` from ``<path>/trainer_state.json``, returning ``{}`` when missing, corrupt, or non-object."""
+    try:
+        loaded = json.loads((Path(path) / TRAINER_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(loaded, Mapping):
+        return {}
+    raw = loaded.get("metrics")
+    return raw if isinstance(raw, Mapping) else {}
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -297,19 +310,6 @@ def _read_dataset_metadata(dataset: Any) -> Optional[dict[str, Any]]:
         return dcp.check_json("dataset_metadata", dict(raw_meta))
     except dcp.CheckpointError as error:
         raise ValueError(f"dataset_metadata is not valid JSON: {error}") from error
-
-
-def validated_save(
-    eval_interval: int, eval_on_end: bool, save_every: Optional[int], save_last: bool, total_steps: int
-) -> bool:
-    """Whether a run of *total_steps* validates a step it saves, which is where a ``val_loss`` ranks a checkpoint: a
-    step on both intervals, or the last step when it is both validated (at the end, or on the interval) and saved."""
-    every = save_every or 0
-    if eval_interval and every and math.lcm(eval_interval, every) <= total_steps:
-        return True
-    last_validated = eval_on_end or bool(eval_interval and total_steps % eval_interval == 0)
-    last_saved = save_last or bool(every and total_steps % every == 0)
-    return last_validated and last_saved
 
 
 class Checkpoints:
@@ -440,18 +440,45 @@ class Checkpoints:
             )
         return latest
 
-    def check_ranking(self, run: "RunSettings", validates: bool, total_steps: int) -> None:
+    def check_ranking(
+        self,
+        run: "RunSettings",
+        validates: bool,
+        total_steps: int,
+        *,
+        resume_path: Optional[str] = None,
+    ) -> None:
         """Refuse ``keep_best`` by ``val_loss`` when no checkpoint the run saves is validated (*validates*: the data
         has validation examples): none would rank, and each rotation would keep only the newest (and ``keep_last``'s),
         deleting the rest. Runs with no device open."""
         settings = self.settings
         if settings.keep_best is None or settings.best_metric != "val_loss":
             return
+        start_step = 1
+        if resume_path is not None:
+            # If an existing complete checkpoint already has a measured val_loss, resume can still rank against it.
+            if any(
+                measured_at(_read_state_metrics(str(p)), s, "val_loss") is not None
+                for s, p in self.checkpoints()
+                if self._is_complete_checkpoint(p)
+            ):
+                return
+            header = dcp.read_header(os.path.join(resume_path, STATE_DIR))
+            raw_step = header.get("step")
+            if isinstance(raw_step, int) and not isinstance(raw_step, bool) and raw_step >= 0:
+                start_step = raw_step + 1
         if not validates:
             why = "the data has no validation examples"
         elif not (run.eval_interval or run.eval_on_end):
             why = "it never validates: training_config.eval_every is 0 and sft_config.eval_on_end is false"
-        elif not validated_save(run.eval_interval, run.eval_on_end, settings.every, settings.save_last, total_steps):
+        elif not validated_save(
+            run.eval_interval,
+            run.eval_on_end,
+            settings.every,
+            settings.save_last,
+            total_steps,
+            start_step=start_step,
+        ):
             why = f"none of the steps it saves in its {total_steps} steps is one it validates"
         else:
             return
@@ -473,7 +500,6 @@ class Checkpoints:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
         from ttml.formats import hf
         from ttml.formats.peft import export_peft
-        from ttml.trainers.dcp_checkpointing import measured_at, recorded_metrics, unrecorded_metric
 
         settings, built = self.settings, self.built
         if settings.format in ("peft", "hf") and built is None:
@@ -488,7 +514,10 @@ class Checkpoints:
         if meta_path.is_dir() and not meta_path.is_symlink():
             raise ValueError(f"dataset metadata target {str(meta_path)!r} exists and is a directory")
         checked_meta = _read_dataset_metadata(self.dataset)
-        metrics = recorded_metrics(trainer)
+        try:
+            metrics = dcp.check_json("metrics", recorded_metrics(trainer))
+        except dcp.CheckpointError as error:
+            raise ValueError(f"trainer.metrics is not valid JSON: {error}") from error
         # Invalidate any prior commit marker before overwriting weights/state so a partial failure is never complete.
         state_marker = directory / TRAINER_STATE
         if state_marker.is_dir() and not state_marker.is_symlink():
@@ -518,9 +547,9 @@ class Checkpoints:
         state = {
             "step": step,
             "epoch": getattr(trainer, "epoch", None),
-            "train_loss": _finite_or_none(measured_at(metrics, step, "train_loss")),
-            "val_loss": _finite_or_none(measured_at(metrics, step, "val_loss")),  # None when this step wasn't validated
-            "metrics": {k: (_finite_or_none(v) if isinstance(v, float) else v) for k, v in metrics.items()},
+            "train_loss": measured_at(metrics, step, "train_loss"),
+            "val_loss": measured_at(metrics, step, "val_loss"),  # None when this step wasn't validated
+            "metrics": metrics,
             "format": settings.format,
             "base_model": self.base_model,
             "tt_metal_version": tt_metal_version(),
@@ -542,22 +571,17 @@ class Checkpoints:
     def _rotate(self, *, keep: Optional[Path] = None) -> None:
         """Delete the complete checkpoints ``select_checkpoints`` doesn't keep, ranked by ``best_metric`` as each
         recorded it at its own step. Never deletes *keep* (the just-saved checkpoint)."""
-        from ttml.trainers.dcp_checkpointing import measured_at, select_checkpoints
-
         settings = self.settings
-        keep_resolved = keep.resolve() if keep is not None else None
         checkpoints = [(s, p) for s, p in self.checkpoints() if self._is_complete_checkpoint(p)]
-        entries = []
-        for step, path in checkpoints:
-            try:
-                metrics = json.loads((path / TRAINER_STATE).read_text()).get("metrics") or {}
-            except (OSError, ValueError):
-                metrics = {}
-            entries.append((step, measured_at(metrics, step, settings.best_metric)))
-        selected = select_checkpoints(entries, settings.keep_last, settings.keep_best, settings.best_mode)
-        for step, path in checkpoints:
-            if step not in selected and (keep_resolved is None or path.resolve() != keep_resolved):
-                shutil.rmtree(path, ignore_errors=True)
+        rotate_checkpoints(
+            checkpoints,
+            keep_last=settings.keep_last,
+            keep_best=settings.keep_best,
+            best_metric=settings.best_metric,
+            best_mode=settings.best_mode,
+            read_metrics=_read_state_metrics,
+            keep=keep,
+        )
 
     def load(self, trainer: Any, path: str) -> int:
         """The trainer's ``checkpoint_loader``: restore the run from ``<path>/state`` and re-apply the new config's

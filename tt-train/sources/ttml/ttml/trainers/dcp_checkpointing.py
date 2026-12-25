@@ -8,13 +8,13 @@
 (``<checkpoint_dir>/<prefix>_step_<N>``) holding the model, the optimizer state, the dataloader's position (when the
 dataloader implements stateful ``get_state_dict`` / ``set_state_dict``) and every random generator, so a run resumes
 where it stopped, on the mesh it was saved on or another one (see the ``ttml.distributed_checkpointing`` docstring for
-the few layouts that reshard only between equal sizes). The header records the managed ``step`` and
-``tt_metal_version`` keys alongside whatever caller fields are in ``header`` (the run's config, the model's), and
-``load`` checks that every caller key in ``header`` (excluding ``step`` and ``tt_metal_version``) matches the
-checkpoint's stored header before mutating state.
+the few layouts that reshard only between equal sizes). The header records the managed ``step``,
+``tt_metal_version``, and ``metrics`` keys alongside whatever caller fields are in ``header`` (the run's config, the
+model's), and ``load`` checks that every caller key in ``header`` (excluding ``step``, ``tt_metal_version``, and
+``metrics``) matches the checkpoint's stored header before mutating state.
 
     io = DcpCheckpointing(header={"model_config": ...}, trainable_only=True, keep_last=2)
-    trainer = SFTTrainer(..., checkpoint_saver=io.saver, checkpoint_loader=io.loader)
+    trainer = SFTTrainer(..., checkpoint_saver=io.saver, checkpoint_loader=io.load)
     if (latest := io.latest(config.checkpoint_dir, config.checkpoint_prefix)) is not None:
         trainer.load_checkpoint(latest)
 
@@ -22,12 +22,13 @@ With ``trainable_only`` a run saves only the parameters that take a gradient, wi
 writes its adapters, not the frozen base it loads from elsewhere at every start.
 
 Each header also holds ``metrics``, the trainer's ``metrics`` when it saved: ``train_loss``, ``val_loss`` with the
-``val_step`` it was measured at, and whatever a callback adds. ``keep_best`` keeps the checkpoints with the best
-``best_metric`` measured at their own step, next to the newest ``keep_last``.
+``val_step`` it was measured at, and whatever a callback adds (a callback computing a metric less often than every step
+should also set ``<name>_step`` to the measured step so stale values do not rank intervening saves). ``keep_best``
+keeps the checkpoints with the best ``best_metric`` measured at their own step, next to the newest ``keep_last``.
 
-``saver`` and ``loader`` are ``save`` and ``load`` on the step directory. A caller that lays its checkpoints out
-another way (for example storing DCP state in a subdirectory next to exported adapter or model files) calls ``save``
-and ``load`` directly with its own directory.
+``saver`` is ``save`` on the step directory followed by rotation. A caller that lays its checkpoints out another way
+(for example storing DCP state in a subdirectory next to exported adapter or model files) calls ``save`` and ``load``
+directly with its own directory.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ import logging
 import math
 import os
 import shutil
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Literal, Optional
 
@@ -66,31 +67,43 @@ def _json_metric(value: Any) -> Any:
         value = value.item()
     if isinstance(value, float) and not math.isfinite(value):
         return None
+    if isinstance(value, Mapping):
+        return {k: _json_metric(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_metric(item) for item in value]
     return value
 
 
 def recorded_metrics(trainer: Any) -> dict:
-    """The trainer's ``metrics`` as a checkpoint records them: numpy scalars become Python numbers and non-finite floats
-    become ``None``, for strict JSON."""
+    """The trainer's ``metrics`` as a checkpoint records them: recursively converts numpy scalars to Python values and
+    non-finite floats to ``None``, for strict JSON."""
     metrics = getattr(trainer, "metrics", None) or {}
     return {name: _json_metric(value) for name, value in metrics.items()}
 
 
 def measured_at(metrics: Mapping[str, Any], step: int, name: str) -> Optional[float]:
-    """Metric *name* of a checkpoint of *step*, from the metrics it recorded; None when it has no number for it. A
-    validation loss counts only at the step it was measured at (``val_step``), and any custom metric paired with a
-    ``<name>_step`` stamp counts only at that step."""
+    """Metric *name* of a checkpoint of *step*, from the metrics it recorded; None when it has no finite number for
+    it. A validation loss counts only at the step it was measured at (``val_step``), and any custom metric paired with
+    a ``<name>_step`` stamp counts only at that step."""
     if not isinstance(metrics, Mapping):
         return None
     value = metrics.get(name)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if name == "val_loss" and metrics.get("val_step") != step:
-        return None
+    if name == "val_loss":
+        val_step = metrics.get("val_step")
+        if isinstance(val_step, bool) or val_step != step:
+            return None
     step_key = f"{name}_step"
-    if step_key in metrics and metrics.get(step_key) != step:
+    if step_key in metrics:
+        stamp = metrics.get(step_key)
+        if isinstance(stamp, bool) or stamp != step:
+            return None
+    try:
+        out = float(value)
+    except OverflowError:
         return None
-    return float(value)
+    return out if math.isfinite(out) else None
 
 
 def select_checkpoints(
@@ -115,10 +128,71 @@ def select_checkpoints(
     if keep_last is not None:
         keep.update(step for step, _ in entries[-keep_last:])
     if keep_best is not None:
-        measured = [(metric, step) for step, metric in entries if metric is not None and math.isfinite(metric)]
+        measured = [
+            (float(metric), step)
+            for step, metric in entries
+            if not isinstance(metric, bool) and isinstance(metric, (int, float)) and math.isfinite(metric)
+        ]
         measured.sort(key=lambda entry: entry[0], reverse=(mode == "max"))
         keep.update(step for _, step in measured[:keep_best])
     return keep
+
+
+def validated_save(
+    eval_interval: int,
+    eval_on_end: bool,
+    save_every: Optional[int],
+    save_last: bool,
+    total_steps: int,
+    *,
+    start_step: int = 1,
+) -> bool:
+    """Whether a run over steps ``[start_step, total_steps]`` validates a step it saves, which is where a ``val_loss``
+    ranks a checkpoint: a step on both intervals, or the last step when it is both validated (at the end, or on the
+    interval) and saved."""
+    if total_steps <= 0 or start_step > total_steps:
+        return False
+    every = save_every or 0
+    if eval_interval and every:
+        step_lcm = math.lcm(eval_interval, every)
+        first_hit = ((max(1, start_step) + step_lcm - 1) // step_lcm) * step_lcm
+        if first_hit <= total_steps:
+            return True
+    last_validated = eval_on_end or bool(eval_interval and total_steps % eval_interval == 0)
+    last_saved = save_last or bool(every and total_steps % every == 0)
+    return last_validated and last_saved
+
+
+def rotate_checkpoints(
+    step_paths: Iterable[tuple[int, str | os.PathLike[str]]],
+    *,
+    keep_last: Optional[int],
+    keep_best: Optional[int],
+    best_metric: str,
+    best_mode: Literal["min", "max"],
+    read_metrics: Callable[[str], Mapping[str, Any]],
+    keep: str | os.PathLike[str] | None = None,
+) -> None:
+    """Delete complete checkpoints that :func:`select_checkpoints` drops, deduplicating duplicate step directories and
+    skipping *read_metrics* when *keep_best* is ``None``. Never deletes *keep* (the just-saved checkpoint)."""
+    keep_abs = os.path.abspath(os.fspath(keep)) if keep is not None else None
+    paths: dict[int, list[str]] = {}
+    metrics_by_step: dict[int, Optional[float]] = {}
+    for step, raw_path in step_paths:
+        path = os.fspath(raw_path)
+        paths.setdefault(step, []).append(path)
+        if step in metrics_by_step:
+            continue
+        if keep_best is not None:
+            metrics_by_step[step] = measured_at(read_metrics(path), step, best_metric)
+        else:
+            metrics_by_step[step] = None
+    selected = select_checkpoints(metrics_by_step.items(), keep_last, keep_best, best_mode)
+    for step, candidates in paths.items():
+        if step not in selected:
+            for path in candidates:
+                if keep_abs is None or os.path.abspath(path) != keep_abs:
+                    shutil.rmtree(path, ignore_errors=True)
 
 
 def unrecorded_metric(trainer: Any, name: str) -> Optional[str]:
@@ -132,6 +206,33 @@ def unrecorded_metric(trainer: Any, name: str) -> Optional[str]:
         "callback sets it in trainer.metrics, no checkpoint ranks by it, so keep_best keeps none and only the newest "
         "(and keep_last's) stay"
     )
+
+
+def _unvalidated_val_loss_warning(trainer: Any) -> Optional[str]:
+    """Warning when standalone ``DcpCheckpointing`` ranks by ``val_loss`` on a trainer that never validates a saved
+    step (or has no ``eval_dataloader``)."""
+    if getattr(trainer, "eval_dataloader", None) is None:
+        return (
+            "best_metric 'val_loss' has no eval_dataloader on the trainer: no checkpoint will rank by val_loss, so "
+            "keep_best will keep only the newest (and keep_last's)"
+        )
+    cfg = getattr(trainer, "config", None)
+    if cfg is None:
+        return None
+    eval_interval = getattr(cfg, "eval_interval", 0) or 0
+    eval_on_end = bool(getattr(cfg, "eval_on_end", False))
+    save_interval = getattr(cfg, "save_interval", None)
+    save_on_end = bool(getattr(cfg, "save_on_end", True))
+    max_steps = getattr(cfg, "max_steps", None)
+    if isinstance(max_steps, int) and not isinstance(max_steps, bool) and max_steps > 0:
+        if not validated_save(eval_interval, eval_on_end, save_interval, save_on_end, max_steps):
+            return (
+                "best_metric 'val_loss' never overlaps a validated step with a saved step in this run "
+                f"(eval_interval={eval_interval}, eval_on_end={eval_on_end}, save_interval={save_interval}, "
+                f"save_on_end={save_on_end}, max_steps={max_steps}): no checkpoint will rank by val_loss, so "
+                "keep_best will keep only the newest (and keep_last's)"
+            )
+    return None
 
 
 def _stateful(loader: Any) -> Any:
@@ -198,7 +299,7 @@ def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], dire
 
 @dataclass
 class DcpCheckpointing:
-    """Save and resume ``SFTTrainer`` runs with dcp. Pass ``saver`` and ``loader`` to the trainer.
+    """Save and resume ``SFTTrainer`` runs with dcp. Pass ``saver`` and ``load`` to the trainer.
 
     Attributes:
         header: JSON-encodable fields every checkpoint's header carries (alongside the managed ``step``,
@@ -213,8 +314,9 @@ class DcpCheckpointing:
         keep_best: Also keep this many with the best ``best_metric``, measured at their own step; the newest is always
             kept.
         best_metric: The name in the trainer's ``metrics`` that ranks checkpoints: ``val_loss`` (the default), or one
-            a callback sets. One the trainer doesn't record by the first save is logged as a warning: no checkpoint
-            would rank by it.
+            a callback sets (a callback computing a metric less often than every step should also set
+            ``trainer.metrics[f"{name}_step"] = step``). One the trainer doesn't record by the first save—or
+            ``val_loss`` when no saved step is validated—is logged as a warning: no checkpoint would rank by it.
         best_mode: ``"min"`` when lower is better, ``"max"`` otherwise.
     """
 
@@ -245,7 +347,7 @@ class DcpCheckpointing:
         if self.best_mode not in ("min", "max"):
             raise ValueError(f"best_mode must be 'min' or 'max', got {self.best_mode!r}")
 
-    def directory(self, trainer: Any) -> str:
+    def _directory(self, trainer: Any) -> str:
         """Where the trainer's checkpoint of its current step goes."""
         step = _validate_step(trainer.step, what="trainer.step")
         ckpt_dir = resolve_str_path(trainer.config.checkpoint_dir, "checkpoint_dir")
@@ -256,7 +358,7 @@ class DcpCheckpointing:
 
     def _prepare_save(self, trainer: Any, directory: Any) -> tuple[str, Any, dict[str, Any]]:
         step = _validate_step(trainer.step, what="trainer.step")
-        target = self.directory(trainer) if directory is _AUTO_DIR else resolve_str_path(directory, "directory")
+        target = self._directory(trainer) if directory is _AUTO_DIR else resolve_str_path(directory, "directory")
         loader = _stateful(trainer.train_dataloader)
         header = {
             **self.header,
@@ -326,15 +428,14 @@ class DcpCheckpointing:
         directory = self._save_impl(trainer, _AUTO_DIR)
         if self.keep_best is not None and not self._metric_checked:
             self._metric_checked = True  # at the first save
-            if (problem := unrecorded_metric(trainer, self.best_metric)) is not None:
+            problem = unrecorded_metric(trainer, self.best_metric)
+            if problem is None and self.best_metric == "val_loss":
+                problem = _unvalidated_val_loss_warning(trainer)
+            if problem is not None:
                 logger.warning(problem)
         if self.keep_last is not None or self.keep_best is not None:
             self._rotate(trainer.config.checkpoint_dir, trainer.config.checkpoint_prefix, keep=directory)
         return directory
-
-    def loader(self, trainer: Any, path: str | os.PathLike[str]) -> int:
-        """The trainer's ``checkpoint_loader``: ``load`` from the checkpoint directory *path*; returns its step."""
-        return self.load(trainer, path)
 
     @staticmethod
     def latest(checkpoint_dir: str | os.PathLike[str], prefix: str | None = "") -> str | None:
@@ -355,8 +456,7 @@ class DcpCheckpointing:
         expected_prefix = prefix or ""
         keep_abs = os.path.abspath(os.fspath(keep)) if keep is not None else None
         scan_dir = os.path.dirname(keep_abs) if keep_abs is not None else (checkpoint_dir or ".")
-        paths: dict[int, list[str]] = {}
-        metrics_by_step: dict[int, Optional[float]] = {}
+        step_paths: list[tuple[int, str]] = []
         for name in sorted(os.listdir(scan_dir)):
             parsed = dcp.parse_dir_name(name)
             path = os.path.join(scan_dir, name)
@@ -366,19 +466,21 @@ class DcpCheckpointing:
                 and not os.path.islink(path)
                 and dcp.is_complete(path)
             ):
-                step = parsed[1]
-                paths.setdefault(step, []).append(path)
-                if self.keep_best is not None and step not in metrics_by_step:
-                    try:
-                        raw_metrics = dcp.read_header(path).get("metrics") or {}
-                    except (dcp.CheckpointError, OSError):
-                        raw_metrics = {}
-                    metrics_by_step[step] = measured_at(raw_metrics, step, self.best_metric)
-                elif step not in metrics_by_step:
-                    metrics_by_step[step] = None
-        selected = select_checkpoints(metrics_by_step.items(), self.keep_last, self.keep_best, self.best_mode)
-        for step, step_paths in paths.items():
-            if step not in selected:
-                for path in step_paths:
-                    if keep_abs is None or os.path.abspath(path) != keep_abs:
-                        shutil.rmtree(path, ignore_errors=True)
+                step_paths.append((parsed[1], path))
+
+        def _read_header_metrics(path: str) -> Mapping[str, Any]:
+            try:
+                raw = dcp.read_header(path).get("metrics")
+            except (dcp.CheckpointError, OSError):
+                return {}
+            return raw if isinstance(raw, Mapping) else {}
+
+        rotate_checkpoints(
+            step_paths,
+            keep_last=self.keep_last,
+            keep_best=self.keep_best,
+            best_metric=self.best_metric,
+            best_mode=self.best_mode,
+            read_metrics=_read_header_metrics,
+            keep=keep,
+        )
