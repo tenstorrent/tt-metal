@@ -64,3 +64,6 @@ inline void llk_unpack_A_to_dest(std::uint32_t base_ptr, [[maybe_unused]] std::u
     llk_unpack_A<DESC, is_fp32_dest_acc_en, BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, true>(
         base_ptr);
 }
+
+/** @brief No-op unpack. Blackhole needs no unpacker op between a wait and a pop, so this emits nothing. */
+inline void llk_unpack_nop([[maybe_unused]] const std::uint32_t bd_base) {}

@@ -39,15 +39,10 @@ ttnn.to_torch(out) is already [1, 1, N*Hout*Wout, C], so it compares directly ag
 (Max pooling pads with -inf, so the [1,1] padding does not pollute any window max; torch's
 implicit -inf padding matches ttnn's max-pool padding.)
 
-KNOWN QUASAR HANG (this is the point of the test -- LLK target)
----------------------------------------------------------------
-On Quasar today, max_pool2d HANGS in the pool-reduce dest handshake inside
-compute_pool_2d.cpp: the pack side's `tile_regs_wait`, the math WFD, and the unpack `UPTW`
-never rendezvous (a dest-sync / dest-register synchronization issue in the pool reduce LLK).
-So this test is EXPECTED to hang / fail on Quasar right now; getting it to PASS is the LLK
-team's target. It is marked xfail for documentation, but note that xfail does NOT rescue a
-true hang -- run it under a timeout (e.g. `timeout 300 pytest ...` or pytest-timeout) so CI
-does not block.
+RUN TIME
+--------
+Passes on Quasar (ttsim and the 1x3 emulator). On the emulator with the watcher on it takes
+about 6 minutes including bring-up, over pytest's 300 s default, hence the timeout mark.
 
 HOW TO RUN
 ----------
@@ -67,12 +62,7 @@ import ttnn
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
-# @pytest.mark.xfail(
-#    reason="Quasar max_pool2d hangs in the pool-reduce dest handshake in compute_pool_2d.cpp "
-#    "(pack tile_regs_wait / math WFD / unpack UPTW never rendezvous). LLK dest-sync target. "
-#    "NOTE: xfail does not rescue a true hang; run under a timeout.",
-#    strict=False,
-# )
+@pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_max_pool2d_resnet50_stem(mesh_device):
     torch.manual_seed(0)

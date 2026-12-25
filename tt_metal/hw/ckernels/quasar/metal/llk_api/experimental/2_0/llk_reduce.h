@@ -14,6 +14,7 @@
 
 #ifdef TRISC_UNPACK
 #include "llk_unpack_AB_reduce_api.h"
+#include "llk_unpack_reduce_col_tilizeA_strided.h"
 
 /**
  * @brief Init for the reduce unpack: Unp0 (data) / Unp1 (scaler) descriptors at the bases, Src formats, MOP.
@@ -50,6 +51,49 @@ inline void llk_unpack_AB_reduce(const std::uint32_t address_data, const std::ui
     qd::tdma_guard_note<qd::UNP0>();
     qd::tdma_guard_note<qd::UNP1>();
     _llk_unpack_reduce_<type, dim>(address_data, address_scaler, DATA_DESC.shape);
+}
+
+/**
+ * @brief Init for the column reduce with tilize-on-unpack of the data: Unp0 (row-major data, strided descriptor) /
+ * Unp1 (scaler) descriptors at the bases, Src formats, and the tilize MOP for rows `ct_dim` tiles wide. Float16_b
+ * data and scaler, 32x32 data tiles. The unpacker fills nothing: rows past the data must hold the pool identity.
+ */
+template <
+    ckernel::experimental::LLKMemDescriptor DATA_DESC,
+    ckernel::experimental::LLKMemDescriptor SCALER_DESC,
+    PoolType type>
+__attribute__((noinline)) void llk_unpack_reduce_tilize_init(
+    const std::uint32_t ct_dim, const std::uint32_t l1_base_data = 0, const std::uint32_t l1_base_scaler = 0) {
+    static_assert(
+        DATA_DESC.format == DataFormat::Float16_b && SCALER_DESC.format == DataFormat::Float16_b,
+        "reduce_tilize (Quasar 2.0): Float16_b data and scaler only.");
+    static_assert(ckernel::experimental::is_32x32(DATA_DESC.shape), "reduce_tilize (Quasar 2.0): 32x32 data tiles.");
+    namespace qd = ckernel::experimental::llk_detail;
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::L1AccessMode::Strided>(
+        DATA_DESC.shape, l1_base_data, static_cast<std::uint32_t>(DATA_DESC.format));
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
+        SCALER_DESC.shape, l1_base_scaler, static_cast<std::uint32_t>(SCALER_DESC.format));
+    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+        qd::src_format(DATA_DESC.format, DST_ACCUM_MODE), qd::src_format(SCALER_DESC.format, DST_ACCUM_MODE));
+    _llk_unpack_reduce_col_tilizeA_strided_init_<type>(
+        ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, ct_dim, DATA_DESC.shape);
+    qd::tdma_guard_set_base<qd::UNP0>(l1_base_data);
+    qd::tdma_guard_set_base<qd::UNP1>(l1_base_scaler);
+}
+
+/**
+ * @brief Tilize column tile `tile_index` of the row-major data block whose first tile is `base_tile` (relative to the
+ * init's base) into SrcA, and unpack scaler tile `address_scaler` into SrcB.
+ */
+template <ckernel::experimental::LLKMemDescriptor DATA_DESC>
+inline void llk_unpack_reduce_tilize(
+    const std::uint32_t base_tile, const std::uint32_t tile_index, const std::uint32_t address_scaler) {
+    namespace qd = ckernel::experimental::llk_detail;
+    // The strided index counts L1 rows one tile wide (32 datums); a tile holds tile_rows of them.
+    constexpr std::uint32_t tile_rows = DATA_DESC.shape.num_faces_r_dim * DATA_DESC.shape.face_r_dim;
+    qd::tdma_guard_note<qd::UNP0>();
+    qd::tdma_guard_note<qd::UNP1>();
+    _llk_unpack_reduce_col_tilizeA_strided_(DATA_DESC.shape, base_tile * tile_rows + tile_index, address_scaler);
 }
 #endif
 

@@ -131,3 +131,6 @@ template <ckernel::experimental::LLKMemDescriptor OUT_DESC, bool is_fp32_dest_ac
 inline void llk_pack_tilize_uninit() {
     llk_pack_init<OUT_DESC, is_fp32_dest_acc_en, PackMode::Default>();
 }
+
+/** @brief No-op pack. Blackhole needs no packer op between a reserve and a push, so this emits nothing. */
+inline void llk_pack_nop([[maybe_unused]] const std::uint32_t bd_base) {}

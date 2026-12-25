@@ -28,6 +28,27 @@ template <ckernel::experimental::LLKMemDescriptor DATA_DESC, PoolType type, Redu
 inline void llk_unpack_AB_reduce(const std::uint32_t address_data, const std::uint32_t address_scaler) {
     llk_unpack_AB_reduce_impl<type, dim>(address_data, address_scaler);
 }
+
+/** @brief Reduce with tilize-on-unpack of the data: not on Blackhole yet (Quasar only). */
+template <
+    ckernel::experimental::LLKMemDescriptor DATA_DESC,
+    ckernel::experimental::LLKMemDescriptor SCALER_DESC,
+    PoolType type>
+inline void llk_unpack_reduce_tilize_init(
+    [[maybe_unused]] const std::uint32_t ct_dim,
+    [[maybe_unused]] const std::uint32_t l1_base_data = 0,
+    [[maybe_unused]] const std::uint32_t l1_base_scaler = 0) {
+    static_assert(DATA_DESC.format != DATA_DESC.format, "reduce_tilize: not yet on Blackhole");
+}
+
+/** @brief Reduce with tilize-on-unpack of the data: not on Blackhole yet (Quasar only). */
+template <ckernel::experimental::LLKMemDescriptor DATA_DESC>
+inline void llk_unpack_reduce_tilize(
+    [[maybe_unused]] const std::uint32_t base_tile,
+    [[maybe_unused]] const std::uint32_t tile_index,
+    [[maybe_unused]] const std::uint32_t address_scaler) {
+    static_assert(DATA_DESC.format != DATA_DESC.format, "reduce_tilize: not yet on Blackhole");
+}
 #endif
 
 #ifdef TRISC_MATH
