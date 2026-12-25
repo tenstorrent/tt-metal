@@ -134,8 +134,8 @@ def test_weekly_steps_and_fallbacks():
     c = load(WEEKLY)
     keys = [s.key for s in c.steps]
     assert keys == [
-        "nd:minimal",
         "nd:ff1",
+        "nd:minimal",
         "nd:lm-head",
         "nd:duty-cycle-bursty-5",
         "nd:sdxl-conv-unet-resnet-2560x1280",
@@ -149,7 +149,9 @@ def test_weekly_steps_and_fallbacks():
         if s.check == "nd_report" and s.runner == "pytest" and s.key not in NOC_INTEGRITY_KEYS:
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
-    ff1 = c.steps[1]
+    ff1, minimal = c.steps[:2]
+    assert minimal.env == {"DIDT_ND_QUEUE": "10"}
+    assert "--didt-workload-iterations=3000" in minimal.opts and "--determinism-check-interval=1" in minimal.opts
     assert ff1.env == {"DIDT_ND_QUEUE": "100"}
     assert "--didt-workload-iterations=50000" in ff1.opts and "--determinism-check-interval=1" in ff1.opts
     throttle, sweep = c.steps[0].fallbacks
