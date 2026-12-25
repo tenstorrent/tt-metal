@@ -22,6 +22,7 @@
 #include "api/compute/tilize.h"
 #include "api/compute/transpose_dest.h"
 
+constexpr uint32_t R = PF_R, L0 = PF_L0;
 constexpr auto LOFI = ckernel::MathFidelity::LoFi, HIFI2 = ckernel::MathFidelity::HiFi2, HIFI4 = ckernel::MathFidelity::HiFi4;
 // tile indices of the arena regions
 constexpr uint32_t X = O_X / 4096, P = O_P / 4096, U = O_U / 4096, WT = O_WT / 4096, RED = O_RED / 4096, SQ = O_SQ / 4096;
@@ -247,7 +248,7 @@ void post_norm(uint32_t which) {
 }
 
 // q or k of the core's rows: rms over 128 dims, scale, rope -> Q2 (bf16) or KO (bfp8)
-template <uint32_t SCALE, uint32_t EPS>
+template <uint32_t QK_SCALE, uint32_t QK_EPS>
 void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
     token_sums(CB_A32, 4, [](uint32_t i, uint32_t c) { return QIN + i * 4 + c; });
     mm_init<HIFI4>(CB_A32, CB_A16, 0, 1, 1, 1);
@@ -255,7 +256,7 @@ void qk_norm(bool rope, uint32_t cb_out, uint32_t out) {
         tile_regs_acquire();
         mm<HIFI4>(CB_A32, CB_A16, SQ + i, J, 0, 1, 1, 1);
         add_rsqrt_tile_init();
-        add_rsqrt_tile<false, VectorMode::RC, 8, false, SCALE>(0, EPS);
+        add_rsqrt_tile<false, VectorMode::RC, 8, false, QK_SCALE>(0, QK_EPS);
         MATH((llk_math_matmul_init<HIFI4, MM_THROTTLE>(CB_A32, CB_A16, 0, 1, 1)));
         to_pack();
         put(0, CB_A32, BC + i);

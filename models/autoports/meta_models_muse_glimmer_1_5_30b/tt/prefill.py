@@ -178,7 +178,7 @@ class Prefill:
         assert self.layers == list(range(l0, l0 + nl))
         ctrl = self.rm(torch.zeros(1, 1, 1, plan.ctrl_bytes // 4, dtype=torch.int32), ttnn.uint32)
         lst = self.rm(torch.zeros(1, 1, 1, self.list_words, dtype=torch.int32), ttnn.uint32)
-        d = {"R": R, "NL": nl, "L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
+        d = {"PF_R": R, "NL": nl, "PF_L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
              "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words * 4, "PROF": int(prof),
              "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}

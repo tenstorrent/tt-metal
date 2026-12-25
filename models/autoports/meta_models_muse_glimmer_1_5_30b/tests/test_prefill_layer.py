@@ -43,7 +43,7 @@ def main():
     mesh = open_mesh()
     try:
         for l in layers:
-            w = {l: {k: L.upload(mesh, lambda k=k: L.layer_tensors(ck, l)[k], "bfp8", f"{WORK}/cache/l{l:02d}.{k}") for k in "AM"}}
+            w = {l: {k: L.upload(mesh, lambda k=k: L.layer_tensors(ck, l)[k], "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"}}
             nb = -(-n // 128)
             kv = {l: kv_tensor(mesh, max(64, nb + 8))}
             pf = P.Prefill(mesh, ck, w, kv)

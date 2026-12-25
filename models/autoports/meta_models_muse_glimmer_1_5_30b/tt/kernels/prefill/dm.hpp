@@ -5,6 +5,7 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 
+constexpr uint32_t R = PF_R, L0 = PF_L0;
 using vu32 = volatile tt_l1_ptr uint32_t;
 inline vu32* sem_ptr(uint32_t id) { return reinterpret_cast<vu32*>(get_semaphore(id)); }
 inline uint32_t rd_word(uint32_t a) { return *reinterpret_cast<vu32*>(a); }
