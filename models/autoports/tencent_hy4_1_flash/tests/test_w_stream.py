@@ -11,7 +11,7 @@ import os
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt/kernels/")
 SLOTS, APRON, BURST = 24, 4352, 16384
 # readers per bank on NoC0 / NoC1, bursts in flight on NoC0 / NoC1: "n0,n1,f0,f1"
-N0, N1, F0, F1 = map(int, (sys.argv[3] if len(sys.argv) > 3 else "3,1,3,3").split(","))
+N0, N1, F0, F1 = map(int, (sys.argv[3] if len(sys.argv) > 3 else "2,2,3,3").split(","))
 W = w_cores(N0, N1)
 W_LIST = [c for bank in W for c, _ in bank]
 

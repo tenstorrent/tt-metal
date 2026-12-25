@@ -34,8 +34,26 @@ One expert on one core: ~9.1k cycles of matmul against ~10.6k of reads. DRAM-bou
   2.1 us. So activations go to an address reserved on every core, and the whole grid receives them.
 - Barrier over 110 cores as a row tree: 0.55 us; flat over 50 cores 0.78 us. Gather of 31 pieces of 256 B: 0.65 us.
 
+## W stream (m, tests/test_w_stream.py): real weights, DRAM to ring to matmul in place, all chips, no other traffic
+| Layer | Static bytes per chip | Reads at 512 GB/s | Measured, HiFi4 | Matmul error |
+|---|---|---|---|---|
+| 2 (SWA + MoE) | 47.0 MB | 91.8 us | 93.8 us (HiFi2 93.2) | <= 6e-4 (HiFi2 ~5e-3) |
+| 5 (DSA + MoE) | 30.5 MB | 59.6 us | 61.7 us | <= 6e-4 |
+| 0 (DSA + dense) | 58.9 MB | 115.1 us | 118.1 us | <= 6e-4 |
+
+Dense weights use HiFi4: it costs under 1% here. Layers 2 and 0 were measured with 3+1 readers, layer 5 with both.
+Readers per bank: 2+2. With 3+1 the total is the same, but a bank splits its rate evenly between the NoCs, so the lone
+NoC1 reader runs at twice the others' rate: the slowest core ends the gate stage at ~35 us against 26 us with 2+2 (even
+split 24.3). Stages end with their slowest core, so that lag would be on the critical path.
+Routed experts (dynamic addresses) are not in this measurement.
+
+## Exchanges between chips (m, tools/probes/RESULTS.md)
+All-reduce of one hidden vector (3072 bf16) 2.31 us; 16 vectors 7.4-8.0 us, 2-2.6 of them adds on two cores, to be spread
+over more cores. All-gather of up to 1 KB per chip 1.76 us. The ring is 0-1-2-3-0 in mesh columns; fabric_config must be
+FABRIC_1D_RING (the plugin's default is FABRIC_1D).
+
 ## Roles
-- **W, 32 cores, 4 per DRAM bank (3 read on NoC0, 1 on NoC1).** One data-movement RISC streams weights in a fixed order into an L1 ring, ahead of the stage that
+- **W, 32 cores, 4 per DRAM bank (2 read on NoC0, 2 on NoC1).** One data-movement RISC streams weights in a fixed order into an L1 ring, ahead of the stage that
   uses them; TRISC multiplies in place; the other RISC moves activations. Expert weights are the only ones that wait for data
   (the router's top-16).
 - **Owners.** Hold the four residual streams in fp32 L1. One reduce and one broadcast cover post-norm, stream update,
@@ -58,5 +76,5 @@ A per-layer argument table drives a loop over the 42 layers, so there is no prog
 Tile height is the batch bucket (1 or 16), one row per user: a 1-row tile costs no more than an 8-row one (m).
 
 ## Open until measured
-Exchange time over Ethernet; the read rate while other cores use the NoC (the probe had it to itself); time of one
+The read rate while other cores use the NoC (the probe had it to itself); time of one
 reduce/broadcast round; precision table from the fp32 reference (bfp4 experts are an assumption until then).
