@@ -323,7 +323,7 @@ def _case_parts(mesh_device, fabric, split_slabs, replay, slabs, sp_axis):
     """part=PREFIX sends exactly the needed rows of blocks before the plan's split block, REST the others: each alone
     into a poisoned buffer (its rows exact, every other page still poison), then PREFIX + REST == ALL.
     replay: the first call records the routing of every part's own rows, every later one replays it (replay_model: as
-    GLM, on the top 3 rows, PREFIX a program per chip, REST one program; replay_fallback: replays from a record never
+    GLM, on the top 3 rows, PREFIX minimizes hops, REST packs TX cores; replay_fallback: replays from a record never
     written, so every chip routes; replay_stale: replays with another plan build's generation, so every chip routes).
     Each replaying call's recorders report replayed or routed. sp_axis 1: the cache's blocks stripe along mesh axis 1
     first, so a block's owner index is not its chip's row-major rank."""
@@ -369,11 +369,10 @@ def _case_parts(mesh_device, fabric, split_slabs, replay, slabs, sp_axis):
             stale = replay == "replay_stale" and exchanged and li < 2
             if stale:
                 kw["replay_generation"] = 8
-            if replay == "replay_model":  # (as GLM: the model's grid; REST one program, its own persistent words)
-                rest = name == "REST"
-                kw.update(
-                    core_grid=_top_rows(mesh_device), single_program=rest, **(d.variant("single") if rest else {})
-                )
+            if replay == "replay_model":
+                kw["core_grid"] = _top_rows(mesh_device)
+            if name == "REST":
+                kw.update(d.variant("packed"))
             if replay == "replay_fallback" and exchanged:
                 kw.update(replay=2, replay_buffer=blank)
             d(cache, plan, part={"ALL": 0, "PREFIX": 1, "REST": 2}[name], skip_exchange=exchanged, **kw)
@@ -392,7 +391,7 @@ def _case_parts(mesh_device, fabric, split_slabs, replay, slabs, sp_axis):
 
 def _case_traced(mesh_device, fabric):
     """Captured once as the model runs it (the plan reading the chunk start from a tensor, PREFIX recording on the
-    model's grid, REST replayed as one program, the cache slot read from a tensor), then replayed for three chunks
+    model's grid, REST replayed with packed ports, the cache slot read from a tensor), then replayed for three chunks
     whose top-k, chunk start and cache slot change in place: every replay lands every row, nothing else."""
     n = mesh_device.get_num_devices()
     max_rows = 8 * n * STRIPE
@@ -414,7 +413,7 @@ def _case_traced(mesh_device, fabric):
     idx, start_t, slot_t = _indices(mesh_device, natural), scalar(start), scalar(slot)
     rec = dict(replay_buffer=d.replay_buffer(), replay_generation=3, batch_index_tensor=slot_t)
     grid = dict(core_grid=_top_rows(mesh_device))
-    rest = dict(single_program=True, **d.variant("single"))
+    rest = d.variant("packed")
 
     def step():
         plan = Plan(idx, max_rows, chunk_start_tensor=start_t)
@@ -510,7 +509,7 @@ def _case_patterns(mesh_device, fabric, pattern):
 def _case_determinism(mesh_device, fabric, source):
     """The model's dispatches (on its grid), each RUNS times back to back and traced, compared bitwise on device against
     the first run (measure/determinism.check_determinism): PREFIX routed and recorded on every call (the TX's dynamic
-    slot choice against itself), then PREFIX + REST replayed (REST as one program), fp8 into the compact buffer. The
+    slot choice against itself), then PREFIX + REST replayed (REST with packed ports), fp8 into the compact buffer. The
     first run's rows are exact, nothing else written. source: random top-k, every top-k entry valid (dense: the pools
     and credits under pressure), or a _pattern_rows pattern."""
     n = mesh_device.get_num_devices()
@@ -536,7 +535,7 @@ def _case_determinism(mesh_device, fabric, source):
     rec = dict(replay_buffer=d.replay_buffer(), replay_generation=5, core_grid=_top_rows(mesh_device))
     if source == "workspace":
         rec["workspace"] = workspace
-    rest = dict(single_program=True, **d.variant("single"))
+    rest = d.variant("packed")
     poison = _poison(mesh_device, d.output)
 
     def bits():  # the buffer's bits (an exact typecast to bf16, as uint16: the compare is bitwise)
@@ -642,6 +641,32 @@ def test_dispatch_unsupported(mesh_device, submesh, links, error, expect_error):
         else mesh_device.create_submesh(ttnn.MeshShape(*submesh[0]), ttnn.MeshCoordinate(*submesh[1]))
     )
     _assert_unsupported(mesh, links, error, expect_error)
+
+
+@run_for_blackhole()
+@pytest.mark.parametrize("device_params", [_TORUS_XY], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+def test_dispatch_light_metal_after_warmup(mesh_device):
+    """Capture needs a per-chip workload even when a merged dispatch is already cached."""
+    n = mesh_device.get_num_devices()
+    max_rows = n * STRIPE
+    cache, width, dtype = _cache(mesh_device, 1, max_rows, "bf16", seed=1)
+    dispatch = Dispatch(mesh_device, max_rows, width, dtype)
+    plan = dispatch.plan(_indices(mesh_device, np.zeros((n, STRIPE, TOPK), dtype=np.int32)), chunk_start=0)
+    dispatch(cache, plan)
+    ttnn.synchronize_device(mesh_device)
+    entries = mesh_device.num_program_cache_entries()
+    ttnn.light_metal_begin_capture()
+    try:
+        dispatch(cache, plan)
+        ttnn.synchronize_device(mesh_device)
+    finally:
+        capture = ttnn.light_metal_end_capture()
+    if capture.is_empty():
+        pytest.skip("Light Metal capture disabled in this build")
+    assert mesh_device.num_program_cache_entries() == entries + 1
+    dispatch(cache, plan)
+    assert mesh_device.num_program_cache_entries() == entries + 1
 
 
 @run_for_blackhole()
@@ -800,7 +825,7 @@ def _stage_topk(source, n):
 @pytest.mark.parametrize("source", ["random", "14", "62"], ids=["random", "glm_l14", "glm_l62"])
 def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
     """Traced time of the plan and the dispatch (all rows, prefix, rest; replayed, on the model's grid with SP on axis
-    0, the rest one program) at a 4x4 stage's 1M cache on the 16-chip [RING, RING] carve, each step gated by its
+    0, REST with packed ports) at a 4x4 stage's 1M cache on the 16-chip [RING, RING] carve, each step gated by its
     ceiling."""
     require_high_power("[RING, RING] 4x4 sparse KV dispatch perf")
     n = mesh_device.get_num_devices()
@@ -814,7 +839,7 @@ def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
     d(cache, plan, part=0, replay=1, **rec, **grid)  # (exchange and record once; every timed call replays)
     ttnn.synchronize_device(mesh_device)
     replayed = dict(replay=2, skip_exchange=True, **rec, **grid)
-    rest = dict(replayed, single_program=True, **d.variant("single"))
+    rest = dict(replayed, **d.variant("packed"))
 
     def plan_step():
         p = d.plan(idx, chunk_start=_STAGE_CHUNK_START)
@@ -836,7 +861,7 @@ def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
 
 
 # Tiers (test_dispatch_tier's smoke / full): the cases of one fabric in one mesh open, cheapest first. smoke: the
-# model's paths (PREFIX routed + record, REST replayed as one program on the model grid; a plain replay),
+# model's paths (PREFIX routed + record, REST replayed with packed ports on the model grid; a plain replay),
 # determinism, one fabric with a line axis, and the 2D mesh fabric every box (Galaxy, LoudBox, QuietBox) has; full:
 # every exact / parts / patterns / traced / determinism case on torus XY, and the model paths, a bf16 exact case and the
 # routing patterns on the others.
