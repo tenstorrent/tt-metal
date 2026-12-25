@@ -31,10 +31,8 @@ def test_flash_moe_config(monkeypatch, tmp_path):
         n_shared_experts=1,
         swiglu_limit=10,
         routed_scaling_factor=1.5,
-        rms_norm_eps=1e-20,
     )
-    weights = SimpleNamespace(load=lambda name: {name: torch.ones(5120)})
-    monkeypatch.setattr(shared_experts, "TtLocalRmsNorm", lambda *args, **kwargs: None)
+    weights = SimpleNamespace()
     monkeypatch.setattr(shared_experts, "expert_cache", lambda *args: tmp_path)
     block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, None).ffn
     adapter = get_adapter("deepseek_v41_flash_d_p")
@@ -83,11 +81,13 @@ def test_stage_order(monkeypatch):
     stage.compressed = lambda positions: True
 
     def block(i):
-        def residual(x, pre, *, rows, attention, ffn):
+        def residual(x, pre, *, rows, attention, ffn, prepared, following):
             assert x == pre == i
+            assert prepared == (None if i in (0, 1, 14) else i)
+            assert following is (stage.blocks[i + 1][0] if i < 19 else None)
             assert rows == (i if i in (1, 14) else None)
             assert ffn(attention(x)) == i + 1
-            return x + 1, pre + 1
+            return x + 1, pre + 1, None if i in (0, 13, 19) else i + 1
 
         def attention(x, rope, meta, **kwargs):
             assert rope == (i >= 2)

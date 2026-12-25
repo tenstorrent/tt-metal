@@ -20,9 +20,8 @@ stream i at columns [i*C, (i+1)*C) and the T = B*S tokens down the tile rows. Bo
 are then tile-aligned, which is the point: giving n a dim of its own pads it 4 -> 32, so every
 stage tensor costs 8x its logical size (587 MB against 73.4 MB at T=640, C=7168, fp32) and the
 single stream handed to F pads 1 -> 32 for 32x. These stages are bandwidth-bound, so that
-padding is the cost. F is any callable [1,1,T,C] -> [1,1,T,C] (attention, MLP, ...) and owns
-its own pre-norm, exactly like DeepSeek's Block -- and [1,1,T,C] is already what every other
-ttnn sublayer takes, so F needs no reshape to contract over the sequence.
+padding is the cost. In the generic forward, F is a callable [1,1,T,C] -> [1,1,T,C] with
+its own pre-norm. Flash supplies already normalized rows to each sublayer via post_norm, with separate normalization only at stage entry.
 """
 
 from __future__ import annotations
@@ -40,10 +39,10 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 W = 32  # one tile wide; the packed Sinkhorn state requires n*n <= W
 
 
-def _compute_kernel_config():
-    """HiFi4 + fp32 accumulation -- the Sinkhorn is iterative and fp32-sensitive."""
+def _compute_kernel_config(fidelity=ttnn.MathFidelity.HiFi4):
+    """mHC projection fidelity; the Sinkhorn kernel configures its own math."""
     kwargs = dict(
-        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_fidelity=fidelity,
         math_approx_mode=False,
         fp32_dest_acc_en=True,
         packer_l1_acc=False,
@@ -202,6 +201,7 @@ class TtMHCWrap(LightweightModule):
         tp_axis: int | None = None,
         num_links: int | None = None,
         topology=ttnn.Topology.Linear,
+        projection_fidelity=ttnn.MathFidelity.HiFi4,
     ):
         # the fused parametrization op is fp32-only; reject here rather than fail deep in hc_pre
         assert dtype == ttnn.float32, f"TtMHCWrap is fp32-only (fused op requires FLOAT32), got {dtype}"
@@ -211,7 +211,7 @@ class TtMHCWrap(LightweightModule):
         self.iters = int(cfg.sinkhorn_iters)
         self.eps = float(cfg.eps)
         self.norm_eps = float(cfg.norm_eps)
-        self.ckc = _compute_kernel_config()
+        self.ckc = _compute_kernel_config(projection_fidelity)
         # tp_axis is None on a single device, where nothing is sharded and no reduction is needed.
         # fn_T is sharded along mesh axis 1 below, so that is the only TP axis supported.
         assert tp_axis in (None, 1), f"tp_axis must be None or 1 (fn_T is sharded along mesh axis 1), got {tp_axis}"
@@ -284,7 +284,7 @@ class TtMHCWrap(LightweightModule):
             fused_activation=None,
             fuse_batch=True,
         )
-        raw = ttnn.matmul(x, self.fn_T, compute_kernel_config=self.ckc, program_config=program)
+        raw = ttnn.matmul(x, self.fn_T, dtype=ttnn.float32, compute_kernel_config=self.ckc, program_config=program)
 
         # Split each row of tiles into independent groups of at most 32 tiles so
         # x^2 stays in L1. A group spans exactly one tile row, preserving tile order.
@@ -307,9 +307,24 @@ class TtMHCWrap(LightweightModule):
             ttnn.UnaryWithParam(ttnn.UnaryOpType.RSQRT),
         ]
         mixes = ttnn.multiply(raw, ss, input_tensor_b_activations=inv_rms)
-        return self._split_sinkhorn(mixes)
+        return self.split_sinkhorn(mixes)
 
-    def _split_sinkhorn(self, mixes):
+    def post_norm(self, streams, h, coefficients, norm_weight):
+        """Finish the preceding Flash sublayer and prepare this wrapper's inputs.
+
+        The preceding (pre, post, comb) updates the four BF16 or FP32 streams with BF16 h
+        and collapses them with pre. Return those updated streams, the normalized
+        BF16 collapse and this wrapper's projected logits for split_sinkhorn.
+        """
+        if self.tp_factor != 1 or self.n != 4:
+            raise ValueError("Flash post_norm requires four full local streams")
+        pre, post, comb = coefficients
+        return ttnn.experimental.deepseek_prefill.mhc_post_norm(
+            streams, h, post, comb, pre, self.fn_T, norm_weight, self.norm_eps
+        )
+
+    def split_sinkhorn(self, mixes):
+        """Apply this wrapper's learned constants to projected logits and return pre, post, comb."""
         T = mixes.shape[-2]
         pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
             mixes, self.consts, self.n, self.iters, self.eps
@@ -324,7 +339,7 @@ class TtMHCWrap(LightweightModule):
         y = sum_i pre_i * x_i is the single stream handed to F. The reduction uses the raw
         stream values; only the projection input is normalised.
         """
-        pre, post, comb = self._split_sinkhorn(self.project(x))
+        pre, post, comb = self.split_sinkhorn(self.project(x))
         return _mix(_streams(x, self.n), _cols(pre, self.n)), post, comb
 
     def forward_with_pre(

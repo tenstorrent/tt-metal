@@ -58,8 +58,8 @@ class FlashStage:
                 pairs[layer] = PairSource(mesh, weights, role, config, served, self.scratch)
             source = None if role.topk_source is None else pairs[role.topk_source]
             attention = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=role.runs_indexer)
-            residual = FlashResidual(mesh, weights, role, config)
             experts = SharedFlashExperts(mesh, weights, layer, config, cache)
+            residual = FlashResidual(mesh, weights, role, config)
             self.blocks.append((residual, attention, experts))
         self.head = TerminalKV(mesh, weights, roles[-1], config)
         logger.info("Loaded twenty full Flash blocks and the layer 20 KV head")
@@ -71,14 +71,22 @@ class FlashStage:
         expert_input = self.front.input.expert_span
         sliding = self.sliding(positions)
         compressed = self.compressed(positions)
+        prepared = None
         for layer, (residual, attention, experts) in enumerate(self.blocks):
+            following = self.blocks[layer + 1][0] if layer + 1 < len(self.blocks) else None
             rope = sliding if layer < 2 else compressed
 
             def attend(x):
                 return attention(x, rope, metadata, angles=self.compressed, positions=positions)
 
-            streams, pre = residual(
-                streams, pre, rows=rows.get(layer), attention=attend, ffn=lambda x: experts(x, expert_input)
+            streams, pre, prepared = residual(
+                streams,
+                pre,
+                rows=rows.get(layer),
+                attention=attend,
+                ffn=lambda x: experts(x, expert_input),
+                prepared=prepared,
+                following=following,
             )
             self.served.window(layer, metadata, attention.window.cache)
             if on_ready is not None:
