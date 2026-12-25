@@ -20,6 +20,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, get_cos_sin_matrix, rope_inv_freq
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
 
 def _case(start, size, sp, images):
@@ -60,15 +61,26 @@ def test_fresh_text_matches_original_indexed_tables(start):
 _IMAGE = ImagePositions(grids=(ImageGrid(48, 4, 8),))
 
 
+def _host_runtime():
+    runtime = object.__new__(TtGlm54Runtime)
+    runtime.config = SimpleNamespace(
+        num_users=2, chunk_size=64, forward_chunks=1, max_seq_len=256, use_trace=True, is_last_rank=True
+    )
+    runtime.model = SimpleNamespace(receives_loop_handoff=False, sends_loop_handoff=False)
+    runtime._image_tables = runtime._loop_sender = None
+    return runtime
+
+
 @pytest.mark.parametrize(
     "slot, start, end, positions, message",
     [
-        (2, 0, 64, _IMAGE, "Slot outside"),
+        (2, 0, 64, _IMAGE, "out of range"),
         (0, None, None, _IMAGE, "require host"),
         (0, 0, None, _IMAGE, "require host"),
-        (0, 1, 65, _IMAGE, "Invalid MRoPE"),
-        (0, 0, 65, _IMAGE, "Invalid MRoPE"),
-        (0, 96, 129, _IMAGE, "exceeds"),
+        (0, 1, 65, _IMAGE, "multiple of 32"),
+        (0, -32, 32, _IMAGE, "nonnegative"),
+        (0, 0, 65, _IMAGE, "not within one chunk"),
+        (0, 224, 257, _IMAGE, "past the per-user cache"),
         (0, 0, 48, _IMAGE, "out-of-chunk"),
         (0, 32, 96, ImagePositions(-33), "Invalid incoming"),
         (0, 32, 96, ImagePositions(1), "Invalid incoming"),
@@ -78,13 +90,45 @@ _IMAGE = ImagePositions(grids=(ImageGrid(48, 4, 8),))
     ],
 )
 def test_runtime_rejects_invalid_image_before_writing(slot, start, end, positions, message, expect_error):
-    runtime = object.__new__(TtGlm54Runtime)
-    runtime.config = SimpleNamespace(num_users=2, chunk_size=64, forward_chunks=1, max_seq_len=128)
-    runtime.model = SimpleNamespace(receives_loop_handoff=False)  # Any access to device tables must fail.
-    runtime._image_tables = None
-    with expect_error(ValueError, message):
+    runtime = _host_runtime()  # Any access to device tables must fail.
+    with expect_error((ValueError, AssertionError), message):
         runtime.prefill_chunk(None, None, slot, start, end, image_positions=positions)
     assert runtime._image_tables is None
+
+
+def test_text_restores_only_the_modified_rows_it_can_read(monkeypatch, expect_error):
+    """Text after an image: clean tables cost no writes and the accepted bounds do not depend on earlier images."""
+    runtime = _host_runtime()
+    forwards, writes = [], []
+    monkeypatch.setattr(
+        TtPrefillRuntime, "prefill_chunk", lambda self, x, caches, *bounds, **_: forwards.append(bounds)
+    )
+    tables = object.__new__(ChunkRotaryTables)
+    tables.chunk_size, tables._dirty = 64, set()
+    tables._write = lambda start, positions: writes.append((start, positions))
+
+    def run(*bounds, image=None):
+        writes.clear()
+        runtime.prefill_chunk(None, None, *bounds, image_positions=image)
+        assert forwards.pop() == bounds
+        return list(writes)
+
+    text = ImagePositions()
+    empty = (0, 64, 64)
+    assert run(*empty) == []  # before any image
+    runtime._image_tables = tables
+    assert run(0, 32, 96, image=_IMAGE) == [(32, _IMAGE)]  # modifies slabs 0 and 64
+    with expect_error(ValueError, "out-of-chunk"):
+        run(0, 0, 48, image=_IMAGE)
+    assert writes == []
+    assert run(1, 128, 192) == []  # reads neither slab
+    assert run(*empty) == [(64, text)]
+    assert run(*empty) == []
+    assert run(None, None, None) == [(0, text)]  # device-only replay
+    assert run(None, None, None) == []
+    # An image request's own unshifted text chunk restores like any other text.
+    run(0, 0, 64, image=ImagePositions(grids=(ImageGrid(0, 2, 4),)))
+    assert run(1, 0, 64, image=text) == [(0, text)]
 
 
 @pytest.mark.parametrize(

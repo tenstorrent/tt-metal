@@ -102,8 +102,8 @@ class ChunkRotaryTables:
     """Own modifications to one persistent indexed table pair, shared across user slots.
 
     Overwrite the padded chunk on CQ0 before the forward or replay. Remember the aligned
-    slabs touched, including both sides of a mid-slab write. A text read with an unknown
-    device-side start must restore all outstanding slabs. No device allocation or readback.
+    slabs touched, including both sides of a mid-slab write, until a text chunk restores them.
+    No device allocation or readback.
     """
 
     def __init__(self, setup: RotarySetup, chunk_size: int, tables: dict[str, ttnn.Tensor]) -> None:
@@ -122,22 +122,25 @@ class ChunkRotaryTables:
         self.tables = tables
         self._dirty: set[int] = set()
 
-    def stage(self, start: int | None, positions: ImagePositions | None) -> None:
+    def stage(self, start: int, positions: ImagePositions) -> None:
         """Write a full padded chunk after the runtime validates its real bounds and grids."""
-        if start is None:
-            if positions is not None:
-                raise ValueError("Image positions require host chunk bounds")
-            affected = self._dirty.copy()
-        else:
-            first = start // self.chunk_size
-            affected = {first, (start + self.chunk_size - 1) // self.chunk_size}
-            if positions is not None and (positions.grids or positions.offset):
-                self._dirty.update(affected)
-                self._write(start, positions)
-                return
-        for slab in self._dirty.intersection(affected):
+        if not (positions.grids or positions.offset):
+            self.restore(start)
+            return
+        self._dirty.update(self._slabs(start))
+        self._write(start, positions)
+
+    def restore(self, start: int | None) -> None:
+        """Return the modified slabs a text chunk reads to text rotations. A start known only on
+        device (None) may read any of them."""
+        if not self._dirty:
+            return
+        for slab in tuple(self._dirty) if start is None else self._dirty & self._slabs(start):
             self._write(slab * self.chunk_size, ImagePositions())
             self._dirty.remove(slab)
+
+    def _slabs(self, start: int) -> set[int]:
+        return {start // self.chunk_size, (start + self.chunk_size - 1) // self.chunk_size}
 
     def _write(self, start: int, positions: ImagePositions) -> None:
         offsets = [row * 64 * 2 for row in chunk_start_rows(start, self.sp, self.local)]
