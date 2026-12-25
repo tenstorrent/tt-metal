@@ -11,6 +11,7 @@ import torch
 
 import ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
+from ttnn._experimental.fabric_mux import KernelBuildOptLevel as OptLevel
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "prefill")
 CC = ttnn.CoreCoord
@@ -228,7 +229,7 @@ class Prefill:
             rs[KVCAST[0]][KVCAST[1]] = [a & 0xFF, a >> 8, b & 0xFF, b >> 8]
             mk = lambda f, cs, rt, cfg, common=(): ttnn.KernelDescriptor(  # noqa: E731
                 kernel_source=self.source(f), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs(cs),
-                opt_level=getattr(ttnn.KernelBuildOptLevel, opt) if cfg is cc else None, compile_time_args=[], defines=defs, runtime_args=rt, common_runtime_args=list(common), config=cfg)  # fmt: skip
+                opt_level=getattr(OptLevel, opt) if cfg is cc else None, compile_time_args=[], defines=defs, runtime_args=rt, common_runtime_args=list(common), config=cfg)  # fmt: skip
             prog = ttnn.ProgramDescriptor(kernels=[
                 mk("fabric.cpp", FABRIC, rf, NOC1), mk("weights.cpp", cores, rw, NOC0, wb + tb), mk("dm.cpp", cores, rd, NOC1, dm_common),
                 mk("compute.cpp", cores, rc, cc), mk("kv_read.cpp", [KVCAST], rk, NOC0, kvb + [lst.buffer_address()]),
