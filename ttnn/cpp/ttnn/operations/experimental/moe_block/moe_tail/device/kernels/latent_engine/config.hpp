@@ -25,7 +25,8 @@ enum : uint8_t {
     CB_PORT_PACKET_COUNTS = 14,
     CB_PORT_POLL = 15,
     CB_STEP_WORDS = 16,  // the engine's step words, this call's (zeroed each call): after the landing CB, one address
-    CB_ARGS = 17,        // the data-movement kernels' args blocks (one_program): the last CB, sized to them
+    CB_OUTPUT_FENCE = 17,
+    CB_ARGS = 18,  // the data-movement kernels' args blocks (one_program): the last CB, sized to them
 };
 }  // namespace engine_cb
 

@@ -7,6 +7,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/transport.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
+// The plan and its transport layout cover the entire pack. Only the live prefix executes.
+constexpr uint32_t block_capacity = get_named_compile_time_arg_val(moe_tail_named_args::kBlockCapacity);
 constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 constexpr uint32_t max_steps = get_named_compile_time_arg_val(moe_tail_named_args::kMaxSteps);
 constexpr uint32_t max_share_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kMaxShareTiles);
@@ -25,8 +27,8 @@ struct Panel {
 constexpr Panel first_panel(uint32_t column, uint32_t panel_columns, uint32_t half_tiles) {
     constexpr uint32_t early_columns = 8;
     constexpr uint32_t owners = __builtin_popcount(transport::kRectangular & ((1u << early_columns) - 1));
-    if (transport::is_short_projection(transport_mask, row_blocks, max_steps) && column >= transport::kPanelColumns &&
-        column < early_columns) {
+    if (transport::is_short_projection(transport_mask, block_capacity, max_steps) &&
+        column >= transport::kPanelColumns && column < early_columns) {
         return {early_columns, owners * transport::kShareTiles};
     }
     return {panel_columns, panel_columns < engine_columns ? half_tiles / 2 : half_tiles};

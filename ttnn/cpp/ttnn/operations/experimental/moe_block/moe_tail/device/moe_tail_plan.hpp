@@ -149,6 +149,7 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
 
 // ---- latent engine ----
 inline constexpr uint32_t kExchangeTiles = 4;  // a step's exchange: up to 3 partial tiles + the half's sum of squares
+inline constexpr uint32_t kOutputFenceBytes = 16 * 16;  // one aligned word for up to 16 DRAM banks
 inline constexpr uint32_t kMaxArenaBytes = 1400 * 1024;
 inline constexpr uint32_t kLandedGroupColumns = 3;  // one fused landed increment a 3 columns' shares
 

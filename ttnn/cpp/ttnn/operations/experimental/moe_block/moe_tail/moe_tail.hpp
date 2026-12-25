@@ -26,8 +26,7 @@ class MoEBlockResources;
 
 namespace ttnn::operations::experimental::moe_block::moe_tail {
 
-// The grouped schedule sets the largest all-to-all staging size. Its latent
-// counterpart is planned for BF8 W_up only.
+// The grouped latent schedule is planned for BF8 W_up only.
 inline constexpr const char* kGroupedRowBlocks = "moe_tail/grouped_row_blocks";
 
 // y_own: the combine's owner rows [1, 1, S/N, Hr] (bf16 ROW_MAJOR, DRAM). shared_expert: the shared expert's output,

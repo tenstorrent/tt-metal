@@ -3,16 +3,23 @@
 ```python
 ttnn.experimental.moe_block.moe_tail(
     y_own, shared_expert, *, resources, row_blocks, w_up=None, math_fidelity=HiFi2,
-    output=None, actual_start=None, actual_end=None, metadata=None, split=0,
+    output=None, actual_start=None, actual_end=None, metadata=None, split=0, active_blocks=0,
 )
 ```
 
 The last op of the MoE block returns the routed experts' combined rows to the residual layout
 `[1, 1, S/SP, H/TP]` and adds the shared expert's output when present. Each mesh row is a TP group.
 Pass the head's `row_blocks` to both weight preparation and the tail. Use one block for a standalone call.
+For a chunk-aligned pack, also pass the head's `active_blocks`. Zero selects all blocks.
+Both paths limit compute and communication to the live prefix. Output writers zero the
+remaining blocks so a reused residual buffer keeps its packed shape without stale rows.
 
 The optional grouped schedule for whole groups of live chunks plans the latent projection with BF8
 `W_up` weights. Use the primary schedule for BF16 weights. Activations and outputs remain BF16.
+
+Workers that read the shared expert and write output on the same NoC use posted DRAM writes.
+They flush before releasing each source page. After the last read, each worker rewrites the
+first word of its last tile in each touched bank on the same VC and waits for the acknowledgments.
 
 ## What it does
 

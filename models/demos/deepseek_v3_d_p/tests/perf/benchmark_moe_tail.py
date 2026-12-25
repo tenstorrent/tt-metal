@@ -17,7 +17,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_words_slab
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_utils, moe_block_words_slab
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.moe_block_op_checks import DeterminismMarker, MeshBarrier, traced_op_device_times
 
@@ -65,13 +65,12 @@ def tail_input(mesh, model, tokens, blocks, request):
     latent = getattr(model.cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None)
     width = latent or model.cfg.EMB_SIZE
     sp, tp = mesh.shape
-    m = ttnn._ttnn.operations.experimental.moe_block
     op = ttnn.experimental.moe_block
-    cfg = m.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
+    cfg = moe_block_utils.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
     cfg.sp_axis = 0
     cfg.forward_chunks = tokens // 2560 if latent else 1
     cfg.words_slab_bytes = moe_block_words_slab(model.cfg)
-    res = m.MoEBlockResources(mesh, moe_block_dims(model.cfg)[0], cfg, m.MoEDtypes())
+    res = moe_block_utils.MoEBlockResources(mesh, moe_block_dims(model.cfg)[0], cfg, moe_block_utils.MoEDtypes())
     request.addfinalizer(res.release)
     gen = torch.Generator().manual_seed(22)
 

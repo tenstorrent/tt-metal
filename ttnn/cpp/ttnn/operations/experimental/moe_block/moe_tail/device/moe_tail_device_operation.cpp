@@ -54,6 +54,8 @@ ttsl::hash::hash_t MoETailDeviceOperation::compute_program_hash(
         attributes.plan_key,
         attributes.math_fidelity,
         attributes.ring_slots,
+        attributes.engine_plan ? attributes.engine_plan->transport_mask : 0u,
+        attributes.engine_plan ? attributes.engine_plan->resident_blocks : 0u,
         attributes.row_blocks,
         attributes.active_blocks,
         attributes.first_block,

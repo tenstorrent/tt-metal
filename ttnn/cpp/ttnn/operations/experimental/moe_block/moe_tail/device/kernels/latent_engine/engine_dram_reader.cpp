@@ -17,6 +17,7 @@
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/engine_common.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/output_writer.hpp"
 #include "api/debug/kernel_profiler.hpp"
 
 // (the combine's output: this chip's owned rows, row-major)
@@ -149,15 +150,14 @@ FORCE_INLINE void exchange(
 }
 
 template <typename Accessor>
-FORCE_INLINE void write_output(const Accessor& output, uint32_t first, uint32_t finished_count) {
+FORCE_INLINE void write_output(
+    moe_tail_output::Writer& writer, const Accessor& output, uint32_t first, uint32_t finished_count) {
     cb_wait_front(CB_OUTPUT, finished_count);
     const uint32_t source = get_read_ptr(CB_OUTPUT);
     for (uint32_t j = 0; j < finished_count; ++j) {
-        noc_async_write(source + j * tile_bytes, output.get_noc_addr(first + j), tile_bytes);
+        writer.write(output, first + j, source + j * tile_bytes);
     }
-    // Source storage can be reused once the writes leave L1. Wait for
-    // the DRAM acknowledgments together at the block boundary.
-    noc_async_writes_flushed();
+    noc_async_posted_writes_flushed();
     cb_pop_front(CB_OUTPUT, finished_count);
 }
 
@@ -224,6 +224,7 @@ void kernel_main() {
         }
         cb_push_back(CB_ONES, 1);
     }
+    moe_tail_output::Writer writer{get_write_ptr(CB_OUTPUT_FENCE)};
     for (uint32_t block = 0; block < row_blocks; ++block) {
         const auto shared_expert = TensorAccessor(
             shared_expert_args, shared_expert_address + block * shared_expert_block_stride_bytes, tile_bytes);
@@ -360,14 +361,31 @@ void kernel_main() {
             // Compute finishes step g-1 after projecting g. The residual CB holds
             // at least two steps, so the next residual can always be queued first.
             if (step > 0) {
-                write_output(output, previous_tile, finished_count);
+                write_output(writer, output, previous_tile, finished_count);
             }
             previous_tile = first;
         }
         if (steps > 0) {
-            write_output(output, previous_tile, finished_count);
+            write_output(writer, output, previous_tile, finished_count);
         }
-        noc_async_write_barrier();
     }
+    if constexpr (row_blocks < block_capacity) {
+        if (!delegates_output(column, reduction_column)) {
+            // No live output pages remain. Reuse one for the skipped suffix.
+            const uint32_t zero = get_read_ptr(CB_OUTPUT);
+            moe_tail_output::zero_tile(zero);
+            for (uint32_t block = row_blocks; block < block_capacity; ++block) {
+                const auto output =
+                    TensorAccessor(output_args, output_address + block * output_block_stride_bytes, tile_bytes);
+                for (uint32_t step = 0; step < steps; ++step) {
+                    const uint32_t first = output_row(step, pair, gate.chunk_order) * output_tiles + finished_first;
+                    for (uint32_t j = 0; j < finished_count; ++j) {
+                        writer.write(output, first + j, zero);
+                    }
+                }
+            }
+        }
+    }
+    writer.finish();
     noc_async_atomic_barrier();
 }

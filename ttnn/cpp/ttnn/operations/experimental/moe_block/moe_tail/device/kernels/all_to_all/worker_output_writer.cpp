@@ -12,6 +12,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/output_writer.hpp"
 using namespace moe_tail_all_to_all;
 constexpr bool has_shared = get_named_compile_time_arg_val(moe_tail_named_args::kHasSharedExpert) != 0;
 constexpr uint32_t slots = get_named_compile_time_arg_val(moe_tail_named_args::kOutputSlots);
@@ -21,6 +22,7 @@ constexpr uint32_t worker_columns = get_named_compile_time_arg_val(moe_tail_name
 constexpr auto output_args = TensorAccessorArgs<0>();
 constexpr auto aux_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
 // row blocks: their count and, a block, the output's rows that much further in every bank (bytes)
+constexpr uint32_t block_capacity = get_named_compile_time_arg_val(moe_tail_named_args::kBlockCapacity);
 constexpr uint32_t row_blocks = get_named_compile_time_arg_val(moe_tail_named_args::kRowBlocks);
 constexpr uint32_t output_block_stride_bytes =
     get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
@@ -67,9 +69,13 @@ void kernel_main() {
     if constexpr (skip_padding) {
         padded_rows = read_padded_rows(padding_args, get_write_ptr(CB_PADDING_SCRATCH) + kWriterOffset);
     }
+    moe_tail_output::Writer writer{get_write_ptr(CB_OUTPUT_FENCE)};
     bool zero_tile_ready = false;
     uint32_t slot = 0;
-    for (uint32_t block = 0; block < row_blocks; ++block) {
+    static_assert(row_blocks == block_capacity || skip_padding);
+    // Only the output writer visits the skipped suffix, to zero its tiles.
+    for (uint32_t block = 0; block < block_capacity; ++block) {
+        const bool active = block < row_blocks;
         if constexpr (has_shared && !skip_padding) {
             if (block == 0 && start_delay != 0) {
                 riscv_wait(start_delay);
@@ -84,7 +90,7 @@ void kernel_main() {
         uint64_t live_mask = 0;
         if constexpr (skip_padding) {
             first_row = first_owned_row(padding_args, block);
-            live_mask = live_row_tile_mask(padded_rows, first_row, owned_row_tiles);
+            live_mask = active ? live_row_tile_mask(padded_rows, first_row, owned_row_tiles) : 0;
             if (has_shared && block == 0 && live_mask != 0 && start_delay != 0) {
                 riscv_wait(start_delay);
             }
@@ -114,10 +120,9 @@ void kernel_main() {
                 const uint32_t first_tile = (my_position * owned_row_tiles + row_tile) * block_tiles + first_column -
                                             my_block_owner * block_tiles;
                 for (uint32_t column = 0; column < worker_columns; ++column) {
-                    noc_async_write(
-                        tiles_l1 + column * tile_bytes, output.get_noc_addr(first_tile + column), tile_bytes);
+                    writer.write(output, first_tile + column, tiles_l1 + column * tile_bytes);
                 }
-                noc_async_write_barrier();
+                noc_async_posted_writes_flushed();
             } else {
                 const uint32_t counter = z_ready_address + sizeof(uint32_t) * (ready_words * slot + my_block_owner);
                 for (uint32_t i = 0; i < num_carrying_ports; ++i) {
@@ -152,22 +157,15 @@ void kernel_main() {
                 }
                 if (!zero_tile_ready) {
                     // The zero tile has its own scratch space and stays valid across row blocks.
-                    static_assert(tile_bytes % MEM_ZEROS_SIZE == 0);
-                    for (uint32_t offset = 0; offset < tile_bytes; offset += MEM_ZEROS_SIZE) {
-                        noc_async_read(get_noc_addr(MEM_ZEROS_BASE), zero_tile + offset, MEM_ZEROS_SIZE);
-                    }
-                    noc_async_read_barrier();
+                    moe_tail_output::zero_tile(zero_tile);
                     zero_tile_ready = true;
                 }
                 for (uint32_t column = 0; column < worker_columns; ++column) {
-                    noc_async_write(
-                        zero_tile,
-                        output.get_noc_addr(row_tile * block_tiles + column_group * worker_columns + column),
-                        tile_bytes);
+                    writer.write(output, row_tile * block_tiles + column_group * worker_columns + column, zero_tile);
                 }
             }
-            noc_async_write_barrier();
         }
         noc_async_atomic_barrier();
     }
+    writer.finish();
 }

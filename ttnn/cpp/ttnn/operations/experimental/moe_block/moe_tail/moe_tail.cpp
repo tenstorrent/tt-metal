@@ -115,6 +115,7 @@ Tensor moe_tail(
         .plan_key = resources.plan_key(),
         .math_fidelity = math_fidelity,
         .row_blocks = row_blocks,
+        .active_blocks = active_blocks ? active_blocks : row_blocks,
     };
     MoETailInputs inputs{.y_own = y_own, .shared_expert = shared_expert, .w_up = w_up, .output = output};
     // (a padded forward - moe_head's span: the all-to-all skips its padding row tiles; the engine runs whole active

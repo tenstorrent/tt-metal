@@ -17,7 +17,8 @@ enum : uint8_t {
     CB_Z_READY = 5,          // the z-ready words, a row tile's 16 B apart
     CB_PADDING_SCRATCH = 6,  // a padded forward: the span's words, the workers' zero tile (padded_row_tiles.hpp)
     CB_LIVE_ROW_TILES = 7,   // a padded forward: the workers' reader -> compute hand-off of a block's live row tiles
-    CB_ARGS = 8,             // the data-movement kernels' args blocks (one_program): the last CB, sized to them
+    CB_OUTPUT_FENCE = 8,
+    CB_ARGS = 9,  // the data-movement kernels' args blocks (one_program): the last CB, sized to them
 };
 
 inline constexpr uint32_t ZERO_GATE_SEM = 0;

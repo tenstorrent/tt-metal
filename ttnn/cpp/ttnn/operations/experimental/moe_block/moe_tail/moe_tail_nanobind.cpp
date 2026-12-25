@@ -42,8 +42,9 @@ void bind_moe_tail(nb::module_& python_module) {
             output: a preallocated output of the result's spec.
             actual_start, actual_end, metadata: a padded forward's span, as moe_head's (one chunk's scalars, or the
                 forward's metadata words). All-to-all skips and zeros wholly padded tiles of 32 rows. Partly live
-                tiles are computed in full. The latent engine computes every row.
+                tiles are computed in full. The latent engine computes every row in each active block.
             split: the call's piece of the chunk (MoEBlockConfig.chunk_splits), as moe_head's; with a span only.
+            active_blocks: process the same prefix as the head (0 runs all). Skipped blocks return zero.
 
         Returns:
             [1, 1, S/SP, H/TP] bfloat16 TILE, DRAM interleaved.

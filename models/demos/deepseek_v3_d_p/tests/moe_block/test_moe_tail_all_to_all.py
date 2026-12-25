@@ -12,7 +12,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_words_slab
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_utils, moe_block_words_slab
 
 
 class UnevenConfig(MODELS["mistral_large_4"].cfg):
@@ -62,12 +62,11 @@ def test_moe_tail_packed_replay(mesh_device, device_params, model, chunk, parts,
     sp, tp = mesh.shape
     width = model.cfg.EMB_SIZE
     tokens = chunk * parts
-    m = ttnn._ttnn.operations.experimental.moe_block
-    cfg = m.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
+    cfg = moe_block_utils.MoEBlockConfig(chunk_tokens=tokens, num_links=2, persist_l1_small=True)
     cfg.sp_axis = 0
     cfg.forward_chunks = parts
     cfg.words_slab_bytes = moe_block_words_slab(model.cfg)
-    res = m.MoEBlockResources(mesh, moe_block_dims(model.cfg)[0], cfg, m.MoEDtypes())
+    res = moe_block_utils.MoEBlockResources(mesh, moe_block_dims(model.cfg)[0], cfg, moe_block_utils.MoEDtypes())
     request.addfinalizer(res.release)
     generator = torch.Generator().manual_seed(42)
 

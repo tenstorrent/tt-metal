@@ -50,14 +50,15 @@ constexpr bool dual_noc_input = num_chunks == 4 && num_pairs == transport::kPair
                                 engine_columns == transport::kColumns && k_half_tiles == transport::kHalfTiles &&
                                 exchange_tiles == 4 && ring_slots >= 3 && (max_steps == 4 || max_steps == 8) &&
                                 row_tiles_per_chunk * num_chunks == max_steps * num_pairs &&
-                                row_blocks == resident_blocks;
+                                block_capacity == resident_blocks;
 #else
 constexpr bool dual_noc_input = false;
 #endif
 
 // First-block reads use the two NoCs on disjoint row ranges. On the
 // four-step layout, reverse the 6/26 split between K panels to balance traffic.
-constexpr bool split_input = dual_noc_input && transport::is_short_projection(transport_mask, row_blocks, max_steps);
+constexpr bool split_input =
+    dual_noc_input && transport::is_short_projection(transport_mask, block_capacity, max_steps);
 constexpr uint32_t tile_height = tt::constants::TILE_HEIGHT;
 FORCE_INLINE uint32_t reader_rows(uint32_t first, uint32_t pair) {
     if constexpr (split_input) {

@@ -6,6 +6,7 @@
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/finish_common.hpp"
 
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/output_writer.hpp"
 constexpr auto tensor_args = TensorAccessorArgs<0>();
 constexpr uint32_t stride = get_named_compile_time_arg_val(moe_tail_named_args::kOutputBlockStrideBytes);
 
@@ -24,7 +25,10 @@ void kernel_main() {
     }
     noc_async_write_barrier();
 
-    for (uint32_t block = 0; block < row_blocks; ++block) {
+    for (uint32_t block = 0; block < block_capacity; ++block) {
+        if (block == row_blocks) {
+            moe_tail_output::zero_tile(get_read_ptr(CB_OUTPUT));
+        }
         const auto tensor = TensorAccessor(tensor_args, base + block * stride, tile_bytes);
         for (uint32_t step = 0; step < max_steps; ++step) {
             const uint32_t row = output_row(step, pair, 2) * output_tiles;
@@ -33,16 +37,21 @@ void kernel_main() {
                 for (uint32_t half = 0; half < 2; ++half) {
                     // Keep three-page CB slots. The second column has only five tiles.
                     const uint32_t count = moe_tail_finish::tiles(group, half);
-                    cb_wait_front(CB_OUTPUT, moe_tail_finish::slot_tiles);
+                    const bool active = block < row_blocks;
+                    if (active) {
+                        cb_wait_front(CB_OUTPUT, moe_tail_finish::slot_tiles);
+                    }
                     const auto offset = get_read_ptr(CB_OUTPUT);
                     for (uint32_t j = 0; j < count; ++j) {
                         noc_async_write(
-                            offset + j * tile_bytes,
+                            offset + (active ? j * tile_bytes : 0),
                             tensor.get_noc_addr(first + half * moe_tail_finish::slot_tiles + j),
                             tile_bytes);
                     }
-                    noc_async_writes_flushed();
-                    cb_pop_front(CB_OUTPUT, moe_tail_finish::slot_tiles);
+                    if (active) {
+                        noc_async_writes_flushed();
+                        cb_pop_front(CB_OUTPUT, moe_tail_finish::slot_tiles);
+                    }
                 }
             }
         }

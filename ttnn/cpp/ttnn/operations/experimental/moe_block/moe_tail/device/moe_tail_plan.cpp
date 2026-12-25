@@ -273,7 +273,7 @@ std::shared_ptr<const TailAllToAllPlan> make_tail_all_to_all_plan(
     constexpr uint32_t overhead = 4096;
     static_assert(scratch_bytes <= overhead);
     const uint32_t available = free_cb_l1_bytes(mesh);
-    const uint32_t worker_bytes = 5 * geometry.worker_columns * kBf16TileBytes;
+    const uint32_t worker_bytes = 5 * geometry.worker_columns * kBf16TileBytes + kOutputFenceBytes;
     const uint32_t port_bytes = plan->staging_pages() * kBf16TileBytes;
     const uint32_t fixed = std::max(worker_bytes, port_bytes) + overhead + num_workers * sizeof(uint32_t);
     const uint32_t per_slot = geometry.worker_columns * kBf16TileBytes + plan->ready_words() * sizeof(uint32_t);
@@ -381,6 +381,7 @@ TailEngineGeometry TailEngineGeometry::make(
 uint32_t TailEngineGeometry::arena_size_bytes(uint32_t slots) const {
     auto align = [](uint32_t bytes) { return (bytes + 63) / 64 * 64; };
     const uint32_t sizes[] = {
+        kOutputFenceBytes,
         transport::step_words_bytes(max_steps, engine_columns),
         k_half_tiles * max_column_tiles * w_tile_bytes,    // up weights
         slots * k_half_tiles * kBf16TileBytes,             // ring
