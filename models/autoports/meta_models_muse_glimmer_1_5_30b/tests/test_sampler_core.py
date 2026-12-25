@@ -19,14 +19,15 @@ uint32_t c_uniform(uint32_t a, uint32_t b, uint32_t p) { return uniform(a, b, p)
 uint32_t c_exp(uint32_t y) { return exp2neg(y); }
 int32_t c_tanh(int32_t x) { return tanh_q30(x); }
 // The device's path: tile maxima -> K tiles -> their values -> K per chip -> merge -> draw.
-uint32_t c_sample(const int32_t* v, uint32_t vocab, uint32_t chips, const uint32_t* par, uint32_t pos, uint32_t* ids) {
+uint32_t c_sample(const int32_t* v, uint32_t vocab, uint32_t chips, const uint32_t* par, uint32_t pos, uint32_t* ids,
+                  uint32_t cap) {
     static Cand lists[8][K];
     const uint32_t tiles = vocab / 32, per = (tiles + chips - 1) / chips;
     for (uint32_t c = 0; c < chips; c++) {
-        Best t, b;
+        Best t(cap), b(cap);
         for (uint32_t i = c * per; i < (c + 1) * per && i < tiles; i++)
             t.add({tile_row_max(v + 32 * i, v + 32 * i + 16), i});
-        const int32_t floor = t.n == K ? t.h[0].key : LOWEST;
+        const int32_t floor = t.floor();
         for (uint32_t j = 0; j < t.n; j++)
             for (uint32_t i = 0; i < 32; i++) {
                 const int32_t k = key_of(v[32 * t.h[j].id + i]);
@@ -38,7 +39,7 @@ uint32_t c_sample(const int32_t* v, uint32_t vocab, uint32_t chips, const uint32
     const Cand* l[8];
     for (uint32_t c = 0; c < chips; c++) l[c] = lists[c];
     Cand out[K];
-    const uint32_t n = merge(l, chips, K, out);
+    const uint32_t n = merge(l, chips, cap, out);
     for (uint32_t i = 0; i < n; i++) ids[i] = out[i].id;
     const Params& p = *reinterpret_cast<const Params*>(par);
     return p.k == 1 ? out[0].id : out[draw(out, n, p, pos)].id;
@@ -100,8 +101,9 @@ def test_whole_path(lib, kind, softcap):
         seed, pos = int(rng.integers(0, 2**63)), int(rng.integers(0, 2**20))
         par = ref.RowParams.make(t, k, p, seed, softcap)
         words = np.array(par.words(softcap), np.uint32)
-        ids = np.zeros(64, np.uint32)
-        got = lib.c_sample(x.ctypes.data_as(ctypes.c_void_p), ref.VOCAB, 4, words.ctypes.data_as(ctypes.c_void_p), pos,
-                           ids.ctypes.data_as(ctypes.c_void_p))  # fmt: skip
-        assert ids.tolist() == ref.candidates(x).tolist()
-        assert got == ref.sample(x, par, pos, softcap)
+        for cap in (64, k):  # the device keeps only the row's top_k
+            ids = np.zeros(64, np.uint32)
+            got = lib.c_sample(x.ctypes.data_as(ctypes.c_void_p), ref.VOCAB, 4, words.ctypes.data_as(ctypes.c_void_p),
+                               pos, ids.ctypes.data_as(ctypes.c_void_p), cap)  # fmt: skip
+            assert ids[:cap].tolist() == ref.candidates(x)[:cap].tolist()
+            assert got == ref.sample(x, par, pos, softcap)

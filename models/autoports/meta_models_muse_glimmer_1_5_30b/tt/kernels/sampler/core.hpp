@@ -53,13 +53,15 @@ inline int32_t tile_row_max(P left, P right) {
     return m >= 0 ? m : key_of(min16(right, min16(left, m)));  // all negative: the smallest magnitude
 }
 
-// The K best seen so far; h[0] is the worst of them.
+// The `cap` best seen so far; h[0] is the worst of them.
 struct Best {
     Cand h[K];
-    uint32_t n = 0;
+    uint32_t cap, n = 0;
+    explicit Best(uint32_t cap) : cap(cap) {}
+    int32_t floor() const { return n == cap ? h[0].key : LOWEST; }  // nothing below it can still enter
 
     void add(Cand c) {
-        if (n < K) {
+        if (n < cap) {
             uint32_t i = n++;
             while (i) {
                 const uint32_t up = (i - 1) >> 1;
@@ -69,7 +71,7 @@ struct Best {
             }
             h[i] = c;
         } else if (worse(h[0], c)) {
-            sift(c, K);
+            sift(c, cap);
         }
     }
     void sift(Cand c, uint32_t size) {
