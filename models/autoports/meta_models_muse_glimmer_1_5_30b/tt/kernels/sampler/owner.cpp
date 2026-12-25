@@ -33,7 +33,7 @@ void kernel_main() {
     *at(scratch + SEQ) = run;
 
     wait_and_clear(scratch + ARRIVED, sources);
-    static Best best(1);  // too large for the stack
+    static constinit Best best(1);  // too large for the stack
     best.cap = par.k;
     best.n = 0;
     if (pos >= 0) {

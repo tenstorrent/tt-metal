@@ -3,6 +3,7 @@
 //
 // Logits core, all five RISCs: the maximum of every tile row of its logits; the BRISC sends each row's to its owner.
 #ifdef COMPILE_FOR_TRISC
+#include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #else
 #include "api/dataflow/dataflow_api.h"

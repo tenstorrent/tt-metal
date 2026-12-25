@@ -55,9 +55,9 @@ inline int32_t tile_row_max(P left, P right) {
 
 // The `cap` best seen so far; h[0] is the worst of them.
 struct Best {
-    Cand h[K];
+    Cand h[K] = {};
     uint32_t cap, n = 0;
-    explicit Best(uint32_t cap) : cap(cap) {}
+    constexpr explicit Best(uint32_t cap) : cap(cap) {}
     int32_t floor() const { return n == cap ? h[0].key : LOWEST; }  // nothing below it can still enter
 
     void add(Cand c) {
