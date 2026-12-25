@@ -52,7 +52,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 | tier | steps | used by |
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
-| `weekly` | every step; last the NOC data integrity steps `nd:noc-from-*` (the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in `test_noc_integrity.py`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
+| `weekly` | every step; last the NOC data integrity steps `nd:noc-from-*` (all five in the C++ tool `tools/diagnostics/noc_integrity`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
 | `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
 
 ### Results
@@ -175,15 +175,15 @@ unicast steps run every transaction type at burst 1 and then at burst 8 (how man
 acks), their failure lines naming the burst. In `nd:noc-from-tensix-unicast`, 20 Tensix cores, two in every row on two
 diagonals, write to every destination, and every other core to every Ethernet core and the next core in its row; with
 the Ethernet step that exercises every router path that every Tensix core writing to every destination would, which
-`tests/didt/test_noc_mcast_schedule.py` checks on a model of Blackhole's NOC routing. `nd:noc-from-tensix-multicast`
+the tool's `NocSchedule` tests check on a model of Blackhole's NOC routing. `nd:noc-from-tensix-multicast`
 adds launches in which one core per row, column or two-row band multicasts to it, so every router splits a multicast,
 and both multicast steps run each pass one at a time and then again back to back (several in flight, one barrier per
 chain); their failure lines say when a pair failed in one round only.
-`nd:noc-from-eth-unicast` and `nd:noc-from-eth-multicast` run `unit_tests_didt_noc_eth` (gtest runner, check
-`nd_report`, needs `--build-metal-tests`): the Ethernet-source cases of `test_noc_integrity.py` in C++, on Ethernet
-kernels the runtime does not offer through `ProgramDescriptor`. They take the same `--didt-*` flags and print the same
-lines, so the runner treats them as the Python steps, `vf_sweep` included; a wedged chip ends the run with its hang
-lines.
+All five run one binary, `build/tools/diagnostics/noc_integrity/noc_integrity` (`tools/diagnostics/noc_integrity`, gtest runner,
+check `nd_report`), one gtest per step (`NocIntegrity.FromEthUnicast` and so on). Every tt-metal build makes it, with
+or without `--build-metal-tests`. It takes the `--didt-*` flags OpTestBase takes and prints the `Chip map` and
+`ND summary` lines OpTestBase prints, so the runner treats its steps as it treats a pytest screen, `vf_sweep` included;
+a wedged chip ends the run with its hang lines.
 
 ### Env knobs
 
@@ -210,7 +210,8 @@ No device needed:
 ```bash
 python -m pytest -q --noconftest -p no:cacheprovider -p tests.perf.unit.expect tests/didt/runner \
   tests/didt/test_didt_chip.py tests/didt/test_mcast_ack_scan_dirs.py tests/didt/test_op_test_base_min_loop.py \
-  tests/didt/test_nd_core_map.py tests/didt/test_noc_mcast_schedule.py tests/didt/test_op_test_base_reference_from_loop.py
+  tests/didt/test_nd_core_map.py
+./build/tools/diagnostics/noc_integrity/noc_integrity --gtest_filter='NocSchedule.*'
 ```
 
 Expected: every test passes, none skipped. `-p tests.perf.unit.expect` provides the repository's `expect_error`

@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""A NOC integrity step run as a gtest (tests/didt/noc_eth, the C++ Ethernet cases, check nd_report): the runner reads
-its wedged-chip, ND summary and link report lines through the gtest path, as it does from the Python test. The logs
-are real: the C++ test's own (testdata/SOURCES.txt), and the Python test's, whose lines the C++ test prints the same."""
+"""A NOC integrity step run as a gtest (the tool tools/diagnostics/noc_integrity, check nd_report): the runner reads its
+wedged-chip, ND summary and link report lines through the gtest path. The logs are real (testdata/SOURCES.txt): the
+C++ test's own, and those of the Python test it replaced, whose lines it prints the same."""
 
 import copy
 import dataclasses
@@ -26,11 +26,11 @@ CPP_HANG = (TESTDATA / "noc_hang_cpp_qbge20.txt").read_text()
 
 ETH = "nd:noc-from-eth-unicast"
 MAXUTIL = "maxutil:all-devices"
-NOC_BINARY = "build/test/didt/unit_tests_didt_noc_eth"
-PASSED = {"testsuites": [{"testsuite": [{"name": "Unicast", "result": "COMPLETED"}]}]}
+NOC_BINARY = "build/tools/diagnostics/noc_integrity/noc_integrity"
+PASSED = {"testsuites": [{"testsuite": [{"name": "FromEthUnicast", "result": "COMPLETED"}]}]}
 FAILED = {
     "testsuites": [
-        {"testsuite": [{"name": "Unicast", "failures": [{"failure": "1 of 4 devices non-deterministic\nmore"}]}]}
+        {"testsuite": [{"name": "FromEthUnicast", "failures": [{"failure": "1 of 4 devices non-deterministic\nmore"}]}]}
     ]
 }
 
@@ -42,7 +42,7 @@ def _gtest_cfg(fallbacks=("noc_every_tensix",), **sweep):
     pool = {f.name: f for s in cfg.steps for f in s.fallbacks}
     for i, s in enumerate(cfg.steps):
         if s.key == ETH:
-            assert (s.runner, s.ids) == ("gtest", [f"{NOC_BINARY}::NocFromEth.Unicast"])
+            assert (s.runner, s.ids) == ("gtest", [f"{NOC_BINARY}::NocIntegrity.FromEthUnicast"])
             own = {f.name: f for f in s.fallbacks}
             cfg.steps[i] = dataclasses.replace(
                 s,
@@ -61,7 +61,9 @@ class GtestNocShell(FakeShell):
         if "--gtest_list_tests" in cmd:
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text(
-                "NocFromEth.\n  Unicast\n  Multicast\n" "MeshDispatchFixture.\n  MaxUtilWorkload_AllDevices\n"
+                "NocIntegrity.\n  FromEthUnicast\n  FromTensixUnicast\n  FromTensixMulticast\n  FromEthMulticast\n"
+                "  FromHostMulticast\nNocSchedule.\n  LaunchCounts\n"
+                "MeshDispatchFixture.\n  MaxUtilWorkload_AllDevices\n"
             )
             return 0
         report = re.search(r"--gtest_output=json:(\S+)", cmd)
@@ -125,11 +127,15 @@ def test_nd_names_the_device_with_its_link_report_then_the_env_rerun_runs(tmp_pa
     (endpoint,) = d["noc_links"][0]["endpoints"]
     assert (endpoint["endpoint"], endpoint["fail"], endpoint["pairs"]) == ("tensix [logical 8-5, virtual 11-7]", 2, 10)
     (first,) = shell.workload_calls("nd/noc-from-eth-unicast")
-    assert "--gtest_filter=NocFromEth.Unicast" in first["cmd"] and "--didt-workload-iterations=20" in first["cmd"]
+    assert (
+        "--gtest_filter=NocIntegrity.FromEthUnicast" in first["cmd"] and "--didt-workload-iterations=20" in first["cmd"]
+    )
     ((name, status),) = [(f["name"], f["status"]) for f in s["fallbacks"]]
     (rerun,) = shell.workload_calls("nd/noc-from-eth-unicast_noc_every_tensix")
     assert (name, status) == ("noc_every_tensix", "PASS") and rerun["env"]["NOC_TEST_EVERY_TENSIX"] == "1"
-    assert "--gtest_filter=NocFromEth.Unicast" in rerun["cmd"] and "--didt-workload-iterations=5" in rerun["cmd"]
+    assert (
+        "--gtest_filter=NocIntegrity.FromEthUnicast" in rerun["cmd"] and "--didt-workload-iterations=5" in rerun["cmd"]
+    )
 
 
 def test_the_sweep_reruns_the_binary_with_the_sweep_flags(tmp_path, monkeypatch):
@@ -141,7 +147,7 @@ def test_the_sweep_reruns_the_binary_with_the_sweep_flags(tmp_path, monkeypatch)
     _, steps, shell = _run_gtest(tmp_path, monkeypatch, [ETH], out, cfg)
     (sweep,) = shell.workload_calls("nd/noc-from-eth-unicast_vf_sweep/sweep")
     assert sweep["cmd"].startswith(
-        f"{tmp_path / 'repo' / NOC_BINARY} --gtest_filter=NocFromEth.Unicast --gtest_output=json:"
+        f"{tmp_path / 'repo' / NOC_BINARY} --gtest_filter=NocIntegrity.FromEthUnicast --gtest_output=json:"
     )
     assert sweep["cmd"].endswith(
         "--didt-workload-iterations=20 --determinism-check-interval=5 --didt-vf-sweep=800,1200 --sweep-iterations=10 "

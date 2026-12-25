@@ -6,9 +6,11 @@ from tests.didt.runner import test_steps
 from tests.didt.runner.chips import by_dev
 from tests.didt.runner.noc_hang import noc_hang_devices
 from tests.didt.runner.test_steps import CHIPS, TESTDATA
-from tests.didt.runner.test_vf_sweep import FREQS, _name, _run, hung_sweep_log, mesh_sweep_log
+from tests.didt.runner.test_vf_sweep import FREQS, _name, _run_gtest_steps, hung_sweep_log, mesh_sweep_log
 
-NOC = "nd:noc-from-tensix-unicast"  # a NOC integrity step of the Python test; the C++ steps: test_gtest_noc.py
+NOC = "nd:noc-from-tensix-unicast"  # a gtest step of the NOC integrity tool (tools/diagnostics/noc_integrity)
+# The lines below are the Python NOC test's, which the tool replaced: it prints the same messages after its own
+# tt-logger prefix (testdata/noc_hang_cpp_qbge20.txt is the C++ format)
 WHERE = "tests.didt.test_noc_integrity"
 # k15u08 install run, nd:noc-integrity-eth: the test's own lines when chip 25's NOC wedged (slow dispatch, no triage)
 HANG_LINES = (
@@ -29,6 +31,22 @@ CRASH = (
     "0 of 4 bytes remaining.\n"
     "=== 1 failed in 60.00s ===\n"
 )
+# The same crash in the tool: gtest's failure for an exception out of the test body, in its JSON report
+MMIO = "MMIO per-op timeout on PCIe device ID 17, NOC0: 4B load took 55524 us (budget=2 ms), 0 of 4 bytes remaining."
+CRASH_REPORT = {
+    "testsuites": [
+        {
+            "testsuite": [
+                {
+                    "name": "FromTensixUnicast",
+                    "failures": [
+                        {"failure": f'unknown file\nC++ exception with description "{MMIO}" thrown in the test body.'}
+                    ],
+                }
+            ]
+        }
+    ]
+}
 MISMATCH_LINES = (
     f"2026-12-03 22:44:57.700 | ERROR    | {WHERE}:check:552 - NOC mismatch: chip 25 "
     "(UBB3 ASIC2 /dev/tenstorrent/17 0000:c2:00.0) src eth ch 0 -> dst tensix (1,2) @0x20000 noc 0: 3 words in 1 "
@@ -41,8 +59,10 @@ MISMATCH_LINES = (
 )
 
 
-def test_noc_hang_line_is_hang_on_its_chip(tmp_path):
-    rc, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-from-tensix-unicast": (HANG_LINES + CRASH, 1)})
+def test_noc_hang_line_is_hang_on_its_chip(tmp_path, monkeypatch):
+    rc, steps, _ = _run_gtest_steps(
+        tmp_path, monkeypatch, [NOC], outcomes={"nd/noc-from-tensix-unicast": (HANG_LINES, 3, None)}
+    )
     s = steps[NOC]
     assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 25 (0000:c2:00.0)")
     assert s["devices"] == [{**CHIPS[25].as_dict(), "hung": True}]
@@ -72,8 +92,9 @@ ECC_HANG_LINES = (
 )
 
 
-def test_an_l1_ecc_halt_in_the_hang_lines_is_still_a_hang_on_its_chip(tmp_path):
-    rc, steps, _ = _run(tmp_path, [MCAST_STEP], outcomes={"nd/noc-from-tensix-multicast": (ECC_HANG_LINES, 3)})
+def test_an_l1_ecc_halt_in_the_hang_lines_is_still_a_hang_on_its_chip(tmp_path, monkeypatch):
+    out = {"nd/noc-from-tensix-multicast": (ECC_HANG_LINES, 3)}
+    rc, steps, _ = _run_gtest_steps(tmp_path, monkeypatch, [MCAST_STEP], outcomes=out)
     s = steps[MCAST_STEP]
     assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 9 (0000:42:00.0)")
     assert s["devices"] == [{**CHIPS[9].as_dict(), "hung": True}]
@@ -99,20 +120,22 @@ def test_noc_hang_without_location_joins_on_the_metal_id():
     assert noc_hang_devices(summary, by_dev(CHIPS)) == ([{"dev": 40, "hung": True}], [])
 
 
-def test_noc_mismatch_only_stays_fail(tmp_path):
+def test_noc_mismatch_only_stays_fail(tmp_path, monkeypatch):
     assert noc_hang_devices(MISMATCH_LINES, by_dev(CHIPS)) == ([], [])
-    rc, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-from-tensix-unicast": (MISMATCH_LINES, 1)})
+    out = {"nd/noc-from-tensix-unicast": (MISMATCH_LINES, 1)}
+    rc, steps, _ = _run_gtest_steps(tmp_path, monkeypatch, [NOC], outcomes=out)
     s = steps[NOC]
     assert rc == 1 and s["status"] == "FAIL" and not any(d.get("hung") for d in s["devices"])
 
 
-def test_no_noc_lines_unchanged(tmp_path):
+def test_no_noc_lines_unchanged(tmp_path, monkeypatch):
     assert noc_hang_devices((TESTDATA / "nd_report.txt").read_text(), by_dev(CHIPS)) == ([], [])
     # a plain MMIO crash without the test's hang lines stays the FAIL it was
-    rc, steps, _ = _run(tmp_path, [NOC], outcomes={"nd/noc-from-tensix-unicast": (CRASH, 1)})
+    out = {"nd/noc-from-tensix-unicast": ("", 1, CRASH_REPORT)}
+    rc, steps, _ = _run_gtest_steps(tmp_path, monkeypatch, [NOC], outcomes=out)
     s = steps[NOC]
     assert rc == 1 and (s["status"], s["devices"]) == ("FAIL", [])
-    assert s["reason"].startswith("RuntimeError: MMIO per-op timeout on PCIe device ID 17")
+    assert s["reason"] == f'FromTensixUnicast: C++ exception with description "{MMIO}" thrown in the test body.'
 
 
 def test_each_chip_noc_hang_is_hang_on_that_chip(tmp_path, monkeypatch):
@@ -130,13 +153,13 @@ def test_each_chip_noc_hang_is_hang_on_that_chip(tmp_path, monkeypatch):
     assert "chip 5 HANG NOC hang on chip 5 (0000:06:00.0)" in (run_dir / "nd/mcast-ack-duty/log").read_text()
 
 
-def test_a_noc_hang_in_a_sweep_pass_is_that_passes_hang_at_its_point(tmp_path):
+def test_a_noc_hang_in_a_sweep_pass_is_that_passes_hang_at_its_point(tmp_path, monkeypatch):
     # ND on chip 25 in the screen; its sweep wedges chip 25 in the second step (1000 MHz): the test names the chip in
     # its own lines and exits 3, with no triage CSV. Without these lines the pass looked like one with no summary.
     first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
     sweep = (hung_sweep_log(FREQS, 2) + HANG_LINES, 3)
     out = {"nd/noc-from-tensix-unicast": first, "nd/noc-from-tensix-unicast_vf_sweep/sweep": sweep}
-    _, steps, shell = _run(tmp_path, [NOC], outcomes=out)
+    _, steps, shell = _run_gtest_steps(tmp_path, monkeypatch, [NOC], outcomes=out)
     sw = steps[NOC]["fallbacks"][0]
     hung_at = {"mhz": 1000, "offset": 0, "pass": "sweep", "devices": [25], "chips": [_name(25)], "this_chip": True}
     assert (sw["name"], sw["status"], sw["verdict"], sw["hung_at"]) == ("vf_sweep", "HANG", "HANG", hung_at)
@@ -145,11 +168,11 @@ def test_a_noc_hang_in_a_sweep_pass_is_that_passes_hang_at_its_point(tmp_path):
     assert not shell.workload_calls("nd/noc-from-tensix-unicast_vf_sweep/margin")
 
 
-def test_a_noc_fail_runs_the_sweep_then_the_diagnostic_reruns(tmp_path):
+def test_a_noc_fail_runs_the_sweep_then_the_diagnostic_reruns(tmp_path, monkeypatch):
     first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
     clean_sweep = (mesh_sweep_log(FREQS, (0,), [25], failed=False), 0)
     out = {"nd/noc-from-tensix-unicast": first, "nd/noc-from-tensix-unicast_vf_sweep/sweep": clean_sweep}
-    _, steps, shell = _run(tmp_path, [NOC], outcomes=out)
+    _, steps, shell = _run_gtest_steps(tmp_path, monkeypatch, [NOC], outcomes=out)
     s = steps[NOC]
     assert s["status"] == "FAIL"  # the first attempt's: the diagnostic reruns never change it
     assert [(f["name"], f["status"]) for f in s["fallbacks"]] == [
@@ -162,7 +185,7 @@ def test_a_noc_fail_runs_the_sweep_then_the_diagnostic_reruns(tmp_path):
     assert every["cmd"].index("--didt-workload-iterations=20") < every["cmd"].index("--didt-workload-iterations=5")
 
 
-def test_the_hung_points_early_summary_is_no_measurement(tmp_path):
+def test_the_hung_points_early_summary_is_no_measurement(tmp_path, monkeypatch):
     # The test logs the steps that ran before it exits: the hung one (1000 MHz) with 0 checks, in the real line format
     summary = (
         "  AICLK   800 MHz VDD +  0 mV dev 25 | ND 0/20 [0%-16%] | VCORE set 713 mV | during step VCORE 712/713/713 mV, "
@@ -172,8 +195,9 @@ def test_the_hung_points_early_summary_is_no_measurement(tmp_path):
     )
     first = (mesh_sweep_log([800], (0,), [25], {(25, 800, 0): 1}), 1)
     sweep = (hung_sweep_log(FREQS, 2) + HANG_LINES + summary, 3)
-    _, steps, _ = _run(
+    _, steps, _ = _run_gtest_steps(
         tmp_path,
+        monkeypatch,
         [NOC],
         outcomes={
             "nd/noc-from-tensix-unicast": first,

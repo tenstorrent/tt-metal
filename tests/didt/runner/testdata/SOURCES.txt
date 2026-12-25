@@ -1,4 +1,6 @@
 Real logs the unit tests parse, cut to the lines they need. Runs live on /data/mbezulj.
+The NOC integrity logs come from tests/didt/test_noc_integrity.py and the C++ test tests/didt/noc_eth, which the tool
+tools/diagnostics/noc_integrity replaced; it prints the same lines (the C++ ones with tt-logger's prefix).
 
 crash_triage_chip5.csv
   didt-nd/20261126_0935_bh-glx-120-c02u08_d9006726d27_mcast-ack-duty-triage-50/chips/chip5/crash_triage.csv

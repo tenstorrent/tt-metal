@@ -2,9 +2,9 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""tests/didt/test_noc_integrity.py's end-of-run "NOC link report" lines: per chip and NOC the kernels ran on, the
-failing pairs counted per destination and source kind, the endpoints with 2 or more failing pairs, and the transaction
-types that failed. They become the noc_links and txn fields of that chip's nd_report device."""
+"""The NOC integrity tool's end-of-run "NOC link report" lines (tools/diagnostics/noc_integrity): per chip and NOC the
+kernels ran on, the failing pairs counted per destination and source kind, the endpoints with 2 or more failing pairs,
+and the transaction types that failed. They become the noc_links and txn fields of that chip's nd_report device."""
 
 import re
 
