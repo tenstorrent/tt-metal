@@ -147,6 +147,28 @@ _CHILD_FAILURE = (
 )
 
 
+_ND_LINE = re.compile(
+    r"\| WARNING +\| [^\n]* - Device (\d+) "
+    r"(?:PCC: |output failed its own check|tile hashes differ at iteration \d+: \d+ tiles; tiles per core: ([^\n]*))"
+)
+
+
+def nd_before_hang(log_text: str) -> str:
+    """The devices, and cores where logged, whose outputs already differed when the step hung; "" without any. A hung
+    test never reaches its end-of-run ND summary, so this reads the lines of the single checks."""
+    found: dict[int, set[tuple[int, int]]] = {}
+    for dev, where in _ND_LINE.findall(log_text):
+        cores = found.setdefault(int(dev), set())
+        cores.update((int(x), int(y)) for x, y in re.findall(r"\((\d+),(\d+)\)x\d+", where))
+    parts = []
+    for dev, cores in sorted(found.items()):
+        names = f"core{'s' * (len(cores) > 1)} " + " ".join(f"({x},{y})" for x, y in sorted(cores))
+        if len(cores) > 4:
+            names = f"{len(cores)} cores"
+        parts.append(f"device {dev}" + (f", {names}" if cores else ""))
+    return f"ND before the hang: {'; '.join(parts)}" if parts else ""
+
+
 def child_failure(log_text: str, rc: int) -> str:
     """Why a per-chip child failed without a triage CSV or ND lines. A killed child (Bus error, OOM) writes no
     diagnostic at all, so then the exit code is all there is."""

@@ -36,6 +36,7 @@ from .checks import (
     loop_seconds,
     margin_verdict,
     missing_node_ids,
+    nd_before_hang,
     read_tail,
     sweep_last_step,
     sweep_points,
@@ -620,10 +621,11 @@ class Runner:
         return by_dev(now), [change]
 
     def classify(self, step: StepCfg, rc: int, log: Path, csv: Path, chips: dict[int, Chip], n_ids: int):
+        text = read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:
             devices, warnings = triage_hang_devices(csv.read_text(errors="replace"), chips)
-            return Result(Status.HANG, f"triage {csv}"), devices, warnings, {}
-        text = read_tail(log) if log.is_file() else ""
+            nd = nd_before_hang(text)
+            return Result(Status.HANG, f"triage {csv}" + (f"; {nd}" if nd else "")), devices, warnings, {}
         hung, warnings = noc_hang_devices(text, chips)
         if hung:  # slow dispatch has no triage hook: the NOC integrity test names its wedged chip itself
             return Result(Status.HANG, noc_hang_reason(hung)), hung, warnings, {}
