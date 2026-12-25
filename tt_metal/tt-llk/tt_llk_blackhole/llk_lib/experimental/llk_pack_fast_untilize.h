@@ -266,9 +266,7 @@ inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, c
     adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<adc::Client::Packers>()>();
 
     // Strides for our row/block/phase advance scheme.
-    const std::uint32_t bytes_per_datum = (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float32)   ? 4
-                                          : (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float16) ? 2
-                                                                                                                   : 1;
+    const std::uint32_t bytes_per_datum = ckernel::packer::packer_src_datum_size_in_bytes(pack_src_format);
     // y_stride: 1 face-row of 16 datums per y+=1
     const std::uint32_t y_stride = FACE_C_DIM * bytes_per_datum;
     // z_stride: one block of four face-tile-groups per z+=1.

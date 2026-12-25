@@ -191,9 +191,7 @@ __attribute__((noinline)) void _llk_pack_fast_tilize_init_(
     // overrode pack_src cfg to Float16_b above, so use bf16 datum size (2) here
     // regardless of the caller's original pack_src_format param.
     const std::uint32_t effective_src = is_fp32_dest_acc_en ? ckernel::to_underlying(DataFormat::Float16_b) : pack_src_format;
-    const std::uint32_t x_stride      = (effective_src & 0x3) == ckernel::to_underlying(DataFormat::Float32)   ? 4
-                                        : (effective_src & 0x3) == ckernel::to_underlying(DataFormat::Float16) ? 2
-                                                                                                               : 1;
+    const std::uint32_t x_stride      = ckernel::packer::packer_src_datum_size_in_bytes(effective_src);
     std::uint32_t y_stride            = 64 * FACE_C_DIM * x_stride;
     std::uint32_t z_stride            = FACE_C_DIM * x_stride;
     std::uint32_t w_stride            = 2 * FACE_C_DIM * x_stride;

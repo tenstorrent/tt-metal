@@ -333,10 +333,16 @@ inline constexpr std::uint32_t normalize_pack_hw_src_format(const std::uint32_t 
     return masked_fmt ^ (mask & (to_underlying(DataFormat::Bfp8_b) ^ to_underlying(DataFormat::Float16_b)));
 }
 
+// Packer DEST stride datum width in bytes, matching normalize_pack_hw_src_format() (Bfp8_b -> 2-byte BF16).
+inline constexpr std::uint32_t packer_src_datum_size_in_bytes(const std::uint32_t pack_src_format)
+{
+    return 1u << ((0x06061606u >> ((pack_src_format & 0xfu) << 1)) & 0x3u);
+}
+
 template <PackMode pack_mode = PackMode::Default>
 inline void set_packer_strides(const std::uint32_t pack_src_format, const std::uint32_t tile_c_dim)
 {
-    const std::uint32_t x_stride = 1u << ((0x06061606u >> ((pack_src_format & 0xfu) << 1)) & 0x3u);
+    const std::uint32_t x_stride = packer_src_datum_size_in_bytes(pack_src_format);
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 

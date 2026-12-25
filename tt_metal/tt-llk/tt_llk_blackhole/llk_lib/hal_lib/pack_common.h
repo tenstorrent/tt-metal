@@ -39,6 +39,7 @@ namespace sync = hal::sync;
 namespace adc  = hal::counters::adc;
 
 using ckernel::packer::normalize_pack_hw_src_format;
+using ckernel::packer::packer_src_datum_size_in_bytes;
 
 // Place a value into field F of its CFG word, like the (v << SHAMT) & MASK of the raw defines.
 template <const cfg::Field& F, cfg::Sec S = cfg::Sec::S0>
@@ -86,27 +87,24 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     constexpr auto Ch0 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg0];
     constexpr auto Ch1 = cfg::Packer[0].AddrCtrl[cfg::PackerReg::Reg1];
 
-    constexpr auto get_packer_x_stride = [](const std::uint32_t fmt) constexpr -> std::uint32_t {
-        return 1u << ((0x06061606u >> ((fmt & 0xfu) << 1)) & 0x3u);
-    };
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Float32)) == 4);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Tf32)) == 4);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Int32)) == 4);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Float16)) == 2);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Float16_b)) == 2);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::UInt16)) == 2);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp8_b)) == 2);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp8)) == 1);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp4)) == 1);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Bfp4_b)) == 1);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Int8)) == 1);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::UInt8)) == 1);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Lf8)) == 1);
-    static_assert(get_packer_x_stride(to_underlying(DataFormat::Fp8_e4m3)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Float32)) == 4);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Tf32)) == 4);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Int32)) == 4);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Float16)) == 2);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Float16_b)) == 2);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::UInt16)) == 2);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Bfp8_b)) == 2);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Bfp8)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Bfp4)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Bfp4_b)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Int8)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::UInt8)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Lf8)) == 1);
+    static_assert(packer_src_datum_size_in_bytes(to_underlying(DataFormat::Fp8_e4m3)) == 1);
 
     // datum_size_in_bytes() as a 2-bit LUT: maps Bfp8_b (6) -> 2 (BF16 width in Dest) branchlessly,
     // avoiding cold-branch GCC cloning while keeping BytesPerDatum = 2 Dest addressing exact.
-    const std::uint32_t x_stride = 1u << ((0x06061606u >> ((pack_src_format & 0xfu) << 1)) & 0x3u);
+    const std::uint32_t x_stride = packer_src_datum_size_in_bytes(pack_src_format);
     std::uint32_t y_stride = FACE_C_DIM * x_stride;
     std::uint32_t w_stride = TILE_NUM_FACES * FACE_C_DIM * FACE_R_DIM * x_stride;
 
