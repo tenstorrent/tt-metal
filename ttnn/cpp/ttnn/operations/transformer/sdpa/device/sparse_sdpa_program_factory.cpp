@@ -115,7 +115,9 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .Skt = attrs.k_chunk_size / TILE_WIDTH,
         .Sqt = H / TILE_HEIGHT,
         .packed_page_bytes =
-            (scaled_kv || t.history) ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
+            (scaled_kv || t.history)
+                ? static_cast<uint32_t>((t.history ? *t.history : t.kv).mesh_buffer().aligned_page_size())
+                : 0u,
         .q_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype()),
         .kv_df = tt::tt_metal::datatype_to_dataformat_converter(t.kv.dtype()),
     };
@@ -179,6 +181,13 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
         });
     } else {
         cb(cb_k_rm, d.k_dim * t.kv.element_size(), d.k_chunk, d.kv_df);
+        if (attrs.kv_format == transformer::SparseKVFormat::ROW_BFP4) {
+            // Only cb_k_rm advances. Reuse the scaled path's format-only alias for the unpacker.
+            cbs.back().format_descriptors.push_back(tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_k_rope_rm),
+                .data_format = tt::DataFormat::Bfp4_b,
+                .page_size = static_cast<uint32_t>(d.k_dim * t.kv.element_size())});
+        }
     }
     cb(cb_k_in, k_in_tile_bytes, Skt * k_in_width_tiles, k_in_df);
     cb(cb_neginf, tile_bytes, 1, bf);
@@ -199,7 +208,11 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     }
     cb(cb_out_rm, tile_bytes, vDHt, bf);
     cb(cb_idx, d.topk * t.indices.element_size(), 1, bf);
-    cb(cb_ctrl, ::sparse_sdpa::control_message::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
+    const auto ctrl_bytes =
+        attrs.kv_format == transformer::SparseKVFormat::ROW_BFP4
+            ? ::sparse_sdpa::align_cb_page((::sparse_sdpa::control_message::WORD_COUNT + 1) * sizeof(uint32_t))
+            : ::sparse_sdpa::control_message::PAGE_BYTES;
+    cb(cb_ctrl, ctrl_bytes, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
     cb(cb_col_identity, tile_bytes, 1, bf);
     cb(cb_recip_scratch, tile_bytes, 1, bf);
     cb(cb_kreq, ::sparse_sdpa::gather_request::PAGE_BYTES, ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH, bf);
@@ -628,6 +641,11 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
             .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
             .math_approx_mode = math_approx});
 
+    if (attrs.kv_format == transformer::SparseKVFormat::ROW_BFP4) {
+        for (auto* kernel : {&reader_desc, &writer_desc, &compute_desc}) {
+            kernel->defines.emplace_back("SPARSE_SDPA_ROW_BFP4", std::to_string(k_chunk));
+        }
+    }
     // Indexed KV cache: the gather page ids are offset by cache_batch_idx * T to select the cache's batch
     // slot (0 when not indexed). The cache-hit override re-derives this from the current attrs/tensor T.
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];

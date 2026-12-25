@@ -136,11 +136,13 @@ def test_layer_zero_attention(mesh_device):
     [dict(l1_small_size=24576, trace_region_size=256 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-def test_sparse_owner_and_consumer(mesh_device):
+def test_sparse_owner_and_consumer(mesh_device, tmp_path):
     """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, decode_record
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import HistoryScratch, PairSource
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
     from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
+    from tt_py_test_utils_common.flash_bfp4_reference import decode_rows, encode_rows
 
     if not os.environ.get("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and final chunk at 51200")
@@ -179,7 +181,7 @@ def test_sparse_owner_and_consumer(mesh_device):
     def seed_history(destination, prefix):
         # Split the natural prefix into 32-pair stripes, then concatenate each chip's stripes.
         width = destination.shape[-1]
-        host = torch.zeros(32, 2, 1, source.history.stride, width, dtype=torch.bfloat16)
+        host = torch.zeros(32, 2, 1, source.history.stride, width, dtype=prefix.dtype)
         stripes = prefix.reshape(-1, 32, 32, width).transpose(0, 1).reshape(32, -1, width)
         host[:, 0, 0, : stripes.shape[1]] = stripes
         mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
@@ -187,8 +189,10 @@ def test_sparse_owner_and_consumer(mesh_device):
 
     prefix = slice(0, start // 2)
     with safe_open(cache / "layer_2.safetensors", framework="pt") as f:
-        seed_history(source.history.kv, f.get_slice("compress_kv_cache_layer_2")[prefix])
-        seed_history(source.history.keys, f.get_slice("index_k_cache_layer_2")[prefix])
+        # The saved prefix precedes the model's BFP4 round trip.
+        packed_prefix = encode_rows(f.get_slice("compress_kv_cache_layer_2")[prefix].bfloat16())
+        seed_history(source.history.kv, packed_prefix)
+        seed_history(source.history.keys, f.get_slice("index_k_cache_layer_2")[prefix].bfloat16())
 
     calls = []
     for layer in (2, 3):
@@ -244,6 +248,13 @@ def test_sparse_owner_and_consumer(mesh_device):
         assert scratch.planner.builds == before[0] + 1
         assert scratch.planner.dispatches["ALL"] == before[1] + 1
         gather.replay()
+        # Undo chip-major stripes and compare the live chunk with the original
+        # rounded BF16 rows exported to the decoder, independently of SDPA.
+        gathered = ttnn.to_torch(ttnn.get_device_tensors(scratch.kv_gather)[0])
+        natural = gathered.reshape(32, -1, 32, 320).transpose(0, 1).reshape(-1, 320)
+        assert torch.equal(natural[prefix], packed_prefix)
+        exported = b"".join(RecordReader(served, tmp_path).read(1, 2, 0, start, end))
+        assert torch.equal(decode_rows(natural[start // 2 : end // 2]), decode_record(exported, False).bfloat16())
         selected = read_shards(source.selected).reshape(5120, 640)
         assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
         ids = selected[:, 128:].contiguous() - 2 * DEPTH
@@ -277,7 +288,7 @@ def test_sparse_owner_and_consumer(mesh_device):
             for got, y in zip(actual, outputs, strict=True):
                 assert torch.equal(got, gather_rows(y).float())
         counts = [shard.unique().numel() for shard in ids.reshape(32, -1)]
-        print(f"[SC1] layer 2 start={start} distinct_rows={counts} landed_B={sum(counts) * 1024}", flush=True)
+        print(f"[SC1] layer 2 start={start} distinct_rows={counts} landed_B={sum(counts) * 320}", flush=True)
     finally:
         dispatch.release()
         gather.release()

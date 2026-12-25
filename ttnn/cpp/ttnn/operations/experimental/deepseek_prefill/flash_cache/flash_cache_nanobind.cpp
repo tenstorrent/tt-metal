@@ -10,6 +10,14 @@
 namespace ttnn::operations::experimental::deepseek_prefill::detail {
 
 void bind_flash_cache(nb::module_& mod) {
+    ttnn::bind_function<"pack_flash_bfp4_rows", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Pack interleaved row-major BF16 [1,1,n,512] in DRAM to UINT8 [1,1,n,320]. Each group of 16 shares a "
+        "biased exponent. The 32 exponents repeat, followed by 256 low-nibble-first sign-magnitude bytes. "
+        "Use finite groups with floor(log2(max(abs(x)))) in [-121, 106] or all zeros. "
+        "Rounds to nearest even and clips magnitudes at 7.",
+        &pack_flash_bfp4_rows,
+        nb::arg("values").noconvert());
     ttnn::bind_function<"prepare_flash_input", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Restore rotated input groups and update history, local IDs, positions, prefix, compute record and expert span "
@@ -34,7 +42,7 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("indices").noconvert() = nb::none());
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Commit 2560 incoming BF16 pair rows by stripe and stage the selected slot's local prefix. "
+        "Commit 2560 BF16 index or KV rows, or 320-byte packed KV rows, by stripe and stage the slot prefix. "
         "Capacity counts logical pairs. Prefix supplies the all-gather prefix or, with rank_bound, the positive top-k "
         "search length.",
         &stage_flash_history,

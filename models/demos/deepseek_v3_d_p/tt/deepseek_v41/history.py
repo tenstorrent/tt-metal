@@ -11,7 +11,7 @@ from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
 from .ring_score import RingScore
-from .slot_storage import SLAB_ROWS, STRIPE_ROWS, history_buffer, history_shard, history_stride, uint32_buffer
+from .slot_storage import KV_ROW_BYTES, SLAB_ROWS, STRIPE_ROWS, history_shard, history_stride, uint32_buffer
 
 
 def gather_projection(src, rows, width):
@@ -36,11 +36,15 @@ class HistoryScratch:
         self.stride = history_stride(self.capacity)
         self.prefix = uint32_buffer(mesh, 1, 1, 1, 1)
         self.rank_length = uint32_buffer(mesh, 1, 1, 1, 1)
-        self.kv_shard = history_shard(mesh, 1, self.stride, 512)
-        self.key_shard = history_shard(mesh, 1, self.stride, 128)
+        self.kv_shard = history_shard(mesh, 1, self.stride, KV_ROW_BYTES, ttnn.uint8)
+        self.key_shard = history_shard(mesh, 1, self.stride, 128, ttnn.bfloat16)
         width = self.stride * 32
         self.dispatching = dispatch_from == 0
-        self.kv_gather = None if self.dispatching else history_buffer(mesh, width, 512)
+        self.kv_gather = (
+            None
+            if self.dispatching
+            else ttnn.zeros((1, 1, width, KV_ROW_BYTES), dtype=ttnn.uint8, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+        )
         if dispatch_from is not None:
             if not ttnn.experimental.is_sparse_kv_dispatch_supported(mesh, STRIPE_ROWS, width, num_links):
                 raise ValueError(f"Unsupported Flash KV dispatch geometry: {width} pairs, {num_links} links")
@@ -162,16 +166,23 @@ class History:
     def write(self, kv, keys, metadata):
         # A 32-token resume shifts the first pair by 16 rows. Gather just the
         # incoming projections before routing by absolute pair ID on device.
-        def stage(src, dst, shard, bound, *, rank_bound=False):
-            gathered = gather_projection(src, 80, dst.shape[-1])
+        def stage(gathered, dst, shard, bound, *, rank_bound=False):
             ttnn.experimental.deepseek_prefill.stage_flash_history(
                 metadata, gathered, dst, shard, bound, self.capacity, rank_bound=rank_bound
             )
-            return gathered
 
-        return stage(kv, self.kv, self.scratch.kv_shard, self.scratch.prefix), stage(
-            keys, self.keys, self.active_keys, self.scratch.rank_length, rank_bound=True
+        # Publish the original rounded BF16 projection. Pack just these new
+        # rows for the private shards and both attention delivery routes.
+        current = gather_projection(kv, 80, 512)
+        stage(
+            ttnn.experimental.deepseek_prefill.pack_flash_bfp4_rows(current),
+            self.kv,
+            self.scratch.kv_shard,
+            self.scratch.prefix,
         )
+        index = gather_projection(keys, 80, 128)
+        stage(index, self.keys, self.active_keys, self.scratch.rank_length, rank_bound=True)
+        return current, index
 
 
 def rank_pairs(

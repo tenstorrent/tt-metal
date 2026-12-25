@@ -9,6 +9,9 @@
 
 namespace ttnn::operations::experimental::deepseek_prefill {
 
+// Pack local BF16 history rows into a newly allocated row-major UINT8 tensor.
+Tensor pack_flash_bfp4_rows(const Tensor& values);
+
 // All buffers are caller-owned. Each operation consumes one validated device record
 // [slot, start, end] on an 8x4 mesh and writes the indicated outputs in place.
 
