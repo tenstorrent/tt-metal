@@ -31,6 +31,13 @@ def has_reasoning(message: dict) -> bool:
 class Proxy:
     def __init__(self, upstream: str, model: str, log: Path):
         self.upstream, self.model, self.log = upstream, model, log
+        if log.exists():  # a crash can leave half a line, which was never a reply anyone read
+            data = log.read_bytes()
+            whole = data.rfind(b"\n") + 1
+            if whole < len(data):
+                print(f"{log}: dropping an unfinished last line of {len(data) - whole} bytes", file=sys.stderr)
+                with log.open("r+b") as f:
+                    f.truncate(whole)
 
     def write(self, row: dict) -> None:
         row["seconds"] = round(time.time() - row["start"], 3)

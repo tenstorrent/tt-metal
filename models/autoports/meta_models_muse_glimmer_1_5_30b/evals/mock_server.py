@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """A stand-in for the vLLM server, to test the harness without the model.
 
-With tools it plays a short mini-swe-agent run: look around, commit a file, submit. To Terminus 2 it answers in JSON.
+With tools it plays a short mini-swe-agent run: look around, commit a file, submit; with a tasksets folder as second
+argument it commits the task's reference patch instead, so a full run must come out solved. To Terminus 2 it answers in JSON.
 Without tools it answers a multiple-choice prompt with A, an Omniscience prompt with "I do not know", and a grader
 prompt with D. Every reply carries reasoning the way vLLM returns it (`reasoning`).
 """
+import base64
 import itertools
 import json
 import sys
 import uuid
+from pathlib import Path
 
 from aiohttp import web
 
@@ -20,6 +23,16 @@ COMMANDS = [
     "echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT",
 ]
 counter = itertools.count()
+patches = {}  # instruction -> reference patch
+
+
+def commit(prompt: str) -> str:
+    for instruction, patch in patches.items():
+        if instruction in prompt:
+            data = base64.b64encode(patch).decode()
+            who = "-c user.name=mock -c user.email=mock@example.com"
+            return f"echo {data} | base64 -d > /tmp/p; git apply /tmp/p && git add -A && git {who} commit -qm mock"
+    return COMMANDS[1]
 
 
 async def chat(request: web.Request) -> web.Response:
@@ -29,11 +42,12 @@ async def chat(request: web.Request) -> web.Response:
     finish = "stop"
     if body.get("tools"):
         turn = sum(m["role"] == "assistant" for m in body["messages"])
+        command = commit(body["messages"][1]["content"]) if turn == 1 else COMMANDS[min(turn, 2)]
         message["tool_calls"] = [
             {
                 "id": f"call_{n}",
                 "type": "function",
-                "function": {"name": "bash", "arguments": json.dumps({"command": COMMANDS[min(turn, 2)]})},
+                "function": {"name": "bash", "arguments": json.dumps({"command": command})},
             }
         ]
         finish = "tool_calls"
@@ -72,6 +86,9 @@ async def version(request: web.Request) -> web.Response:
 
 
 if __name__ == "__main__":
+    for patch in Path(sys.argv[2]).glob("*/*/solution/*.*") if len(sys.argv) > 2 else ():
+        if patch.suffix in (".patch", ".diff"):
+            patches[(patch.parents[1] / "instruction.md").read_text().strip()] = patch.read_bytes()
     app = web.Application(client_max_size=1 << 30)
     app.router.add_post("/v1/chat/completions", chat)
     app.router.add_get("/v1/models", models)

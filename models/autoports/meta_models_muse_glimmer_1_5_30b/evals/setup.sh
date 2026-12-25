@@ -18,7 +18,7 @@ venv() { # name, packages...
     [ -x "$v/bin/python" ] || "$UV" venv -q --python 3.12 "$v"
     "$UV" pip install -q --python "$v/bin/python" --exclude-newer 2026-12-22T00:00:00Z "$@"
 }
-venv harbor harbor==0.31.0
+venv harbor harbor==0.31.0 litellm==1.114.2
 # mini-swe-agent and litellm here are the versions the task containers install (harbor_agent.py); used by the tests.
 venv evals mini-swe-agent==2.4.6 'litellm[mcp]==1.114.2' orjson fastapi aiohttp pandas pyarrow huggingface_hub \
     transformers jinja2 pyyaml

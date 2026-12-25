@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.request
 from pathlib import Path
 
@@ -93,17 +94,14 @@ def harbor(cmd: list[str], log: Path) -> None:
             raise
 
 
+def errors(job: Path) -> list[str | None]:
+    """How each trial with a result ended; None is without an error."""
+    results = [json.loads(f.read_text()) for f in job.glob("*/result.json")]
+    return [(r.get("exception_info") or {}).get("exception_type") for r in results]
+
+
 def unfinished(job: Path, n_tasks: int) -> int:
-    return n_tasks - len(list(job.glob("*/result.json")))
-
-
-def harness_errors(job: Path) -> set[str]:
-    kinds = set()
-    for f in job.glob("*/result.json"):
-        error = json.loads(f.read_text()).get("exception_info")
-        if error and error["exception_type"] != "AgentTimeoutError":
-            kinds.add(error["exception_type"])
-    return kinds
+    return n_tasks - sum(e != "CancelledError" for e in errors(job))  # cancelled: cut by an interruption
 
 
 def main() -> None:
@@ -137,6 +135,11 @@ def main() -> None:
         "model": served["id"],
         "max_model_len": served["max_model_len"],
     }
+    if a.eval not in QA:
+        flags["agent_timeout_s"] = {
+            f.parent.name: tomllib.loads(f.read_text())["agent"]["timeout_sec"] * a.agent_timeout_multiplier
+            for f in sorted((WORK / "tasksets" / a.eval).glob("*/task.toml"))
+        }
     # What may change between two starts of the same run without changing its result.
     free = ("concurrency", "proxy_port", "starts")
     path = out / "flags.json"
@@ -174,10 +177,12 @@ def main() -> None:
             if not (job / "config.json").exists():
                 harbor(harbor_run(a.eval, out, flags, served["max_model_len"]), out / "harbor.log")
             else:
-                drop = sorted(harness_errors(job)) if a.rerun_errors else []
-                if drop or unfinished(job, n):
+                drop = {"CancelledError"}
+                if a.rerun_errors:
+                    drop |= set(errors(job)) - {None, "AgentTimeoutError"}
+                if len(drop) > 1 or unfinished(job, n):
                     cmd = [str(HARBOR), "job", "resume", "-y", "-p", str(job)]
-                    harbor(cmd + [x for kind in drop for x in ("-f", kind)], out / "harbor.log")
+                    harbor(cmd + [x for kind in sorted(drop) for x in ("-f", kind)], out / "harbor.log")
             complete = not unfinished(job, n)
             if complete and a.eval == "swe-bench-pro-short":
                 regrade(out)
