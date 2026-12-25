@@ -658,7 +658,7 @@ class BlockIndex:
             self._pin_hint = OrderedDict()  # req id -> (tokens, ttl_s) of a ``plan_hit(pin=)``, taken at ``bind``
             for k in (
                 "tier_plans", "tier_plan_tokens", "tier_nopages", "tier_done", "tier_failed", "tier_partial", "tier_halo_rescue", "tier_restored_tokens", "tier_forced", "tier_evict_unpersisted",
-                "tier_halo_free", "tier_queued", "tier_demoted", "tier_demote_halos", "tier_demote_fail", "tier_requeued", "tier_flush_wiped", "tier_wipes", "tier_plans_dropped", "tier_pins",
+                "tier_halo_free", "tier_queued", "tier_demoted", "tier_demote_halos", "tier_demote_fail", "tier_prefetch_fail", "tier_requeued", "tier_flush_wiped", "tier_wipes", "tier_plans_dropped", "tier_pins",
                 "tier_pin_refused", "tier_hits_host", "tier_hits_ssd", "tier_queue_overflow",
             ):  # fmt: skip
                 self.counters.setdefault(k, 0)
@@ -954,6 +954,14 @@ class BlockIndex:
             return 0
         t0 = time.perf_counter()
         gen, n, done = self.tier_gen, 0, []
+        pf = getattr(io, "prefetch", None)
+        if (
+            pf is not None and len(items) > 1
+        ):  # (the device IO reads the queued blocks ahead in batches; ``read_block`` below is then served from that copy)
+            try:
+                pf({d.digest: d.loc for d in items})
+            except Exception:  # noqa: BLE001 - the per-block reads below read them one by one
+                self.counters["tier_prefetch_fail"] += 1
         try:
             for d in items:
                 if budget_s is not None and done and time.perf_counter() - t0 > budget_s:

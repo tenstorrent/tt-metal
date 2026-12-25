@@ -2096,7 +2096,37 @@ class TierStore:
                 res.failed = plan.fetch[len(leases)] if len(leases) < len(plan.fetch) else None
                 self._inc("restore_fail")
                 return res
-            for ls in leases:
+            nb = int(getattr(io, "batch", 0) or 0) if hasattr(io, "write_blocks") else 0
+            k = 0
+            while (
+                nb > 1 and k < len(leases) and leases[k].key[0] == KIND_BLOCK
+            ):  # (the leading block leases in batches of the device IO: one upload / copy for up to ``nb`` blocks)
+                grp = []
+                while (
+                    k + len(grp) < len(leases)
+                    and len(grp) < nb
+                    and leases[k + len(grp)].key[0] == KIND_BLOCK
+                    and leases[k + len(grp)].valid
+                ):
+                    grp.append(leases[k + len(grp)])
+                if not grp:
+                    res.failed = leases[k].key
+                    break
+                try:
+                    got = int(io.write_blocks([(ls.key[1], ls.view, ls.meta) for ls in grp]))
+                except Exception as ex:  # noqa: BLE001
+                    log.warning("tier: device write failed: %r", ex)
+                    got = 0
+                res.blocks += got
+                k += got
+                if got < len(grp):
+                    res.failed = leases[k].key
+                    break
+            if res.failed is not None:
+                leases_rest = []
+            else:
+                leases_rest = leases[k:]
+            for ls in leases_rest:
                 if not ls.valid:
                     res.failed = ls.key
                     break

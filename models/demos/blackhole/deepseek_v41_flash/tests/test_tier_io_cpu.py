@@ -68,7 +68,7 @@ class FakeOps:
                 if i_[c0 + i] != SKIP:
                     out.arr[k][c0 + i] = a[i_[c0 + i]]
 
-    def copy(self, dst, src, ids, n, c0, dst_page_b=None, row_b=None):
+    def copy(self, dst, src, ids, n, c0, dst_page_b=None, row_b=None, max_cores=64):
         self.calls.append(("copy", n, c0))
         assert dst.arr[(0, 0)].shape[1] == src.shape[-1]
         for k, a in dst.arr.items():
@@ -81,17 +81,22 @@ class FakeOps:
         a = stage.arr[(row, col)].copy()
         return a if nrows is None else a[:nrows]
 
-    def upload(self, stage, arr, shard_cols=False):
-        w = stage.shape[-1]
-        a = np.ascontiguousarray(arr).reshape(-1, w)
+    def host_buffer(self, rows, width, shard_cols=False):
+        arr = np.zeros((rows, width), dtype=np.uint8)
+        return arr, (arr, shard_cols)
+
+    def push(self, stage, host):
+        arr, shard_cols = host
         for (r, c), x in stage.arr.items():
             if shard_cols:
                 n = x.shape[0]
-                x[:] = a[c * n : (c + 1) * n]
+                x[:] = arr[c * n : (c + 1) * n]
             else:
-                assert a.shape == x.shape, (a.shape, x.shape)
-                x[:] = a
-        return object()
+                assert arr.shape == x.shape, (arr.shape, x.shape)
+                x[:] = arr
+
+    def download_row(self, stage, row):
+        return [stage.arr[(row, c)].copy() for c in range(COLS)]
 
     def sync(self):
         pass
@@ -330,3 +335,117 @@ def test_make_tier_io_wires_the_io_and_refuses_a_non_fp8_pool():
         fake
     )  # (stores not built yet: build() comes with PoneApc.build, before the first capture)
     assert isinstance(io, TIO.PoneTierIO) and fake.tio is io and not io.built
+
+
+def _blocks(n, row=1):
+    """n blocks on distinct pages / slots of ``row`` (pages 4 i.., slot i)"""
+    return {f"d{i}": AP.TierLoc(row, tuple(range(4 * i, 4 * i + 4)), i % K, -1, -1) for i in range(n)}
+
+
+def test_prefetch_serves_read_block_with_the_bytes_of_a_direct_read(made):
+    io, apc, ops, pool = made
+    io.build()
+    locs = _blocks(NPAGES // 4)  # 6 blocks
+    io.set_locs(locs)
+    direct = {}
+    for d in locs:
+        b = bytearray(829440)
+        assert io.read_block(d, memoryview(b))
+        direct[d] = bytes(b)
+    io2 = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, batch=4)
+    io2.build()
+    io2.set_locs(locs)
+    n_gathers = len([c for c in ops.calls if c[0] == "gather"])
+    assert io2.prefetch(locs) == 6  # chunks of 4 + 2
+    assert len([c for c in ops.calls if c[0] == "gather"]) - n_gathers <= 2 * (
+        1 + 4
+    )  # one lat gather + 4 owner gathers a chunk
+    for d in locs:
+        b = bytearray(829440)
+        assert io2.read_block(d, memoryview(b))
+        assert bytes(b) == direct[d], d
+    assert io2.stats["read_block_prefetched"] == 6
+
+
+def test_write_blocks_batched_equals_single_writes_and_stops_at_a_bad_loc(made):
+    io, apc, ops, pool = made
+    io2 = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, batch=4)
+    io2.build()
+    rng = np.random.default_rng(9)
+    n = NPAGES // 4  # 6 blocks: 4 batched + 2 single
+    payload = {f"d{i}": rng.integers(0, 256, 829440, dtype=np.uint8).tobytes() for i in range(n)}
+    dst = _blocks(n, row=2)
+    io2.set_locs(dst)
+    assert io2.write_blocks([(d, memoryview(payload[d]), None) for d in dst]) == n
+    for d, l in dst.items():
+        a = np.frombuffer(payload[d], np.uint8)
+        for c in range(COLS):
+            got = np.concatenate([pool.arr[(2, c)][p * 320 : (p + 1) * 320] for p in l.pages])
+            assert np.array_equal(got, a[: 4 * 163840].reshape(1280, 512))
+        o = 4 * 163840
+        for c in range(COLS):
+            for L, np_ in sorted(OWNERS.items()):
+                seg = apc.ks.store[L].arr[(2, c)][l.key_slot * np_ : (l.key_slot + 1) * np_].reshape(-1)
+                assert np.array_equal(a[o : o + len(seg)], seg), (d, c, L)
+                o += len(seg)
+    # a block without a key slot stops the batch: the ones before it are written, the count says how many
+    bad = _blocks(3, row=3)
+    bad["d1"] = AP.TierLoc(3, (4, 5, 6, 7), -1, -1, -1)
+    io2.set_locs(bad)
+    assert io2.write_blocks([(d, memoryview(payload[d]), None) for d in bad]) == 1
+    # other mesh rows were never written
+    assert all(np.array_equal(pool.arr[(r, c)], make_apc()[3].arr[(r, c)]) for r in (0,) for c in range(COLS))
+
+
+def test_batch_layout_ids():
+    lay = TIO.TierLayout(COLS, OWNERS, {"A": 20})
+    ids = lay.latent_ids([(1, 2, 3, 4), (9, 8, 7, 6)], nb=3)
+    assert len(ids) == 3 * 1280 and (ids[2 * 1280 :] == SKIP).all() and ids[1280] == 9 * 320
+    k = lay.key_ids([5, 7], nb=3)
+    assert len(k) == 4 * 3 * 16
+    # owner o (sorted 2, 8, 14, 20), block b: rows (o * 3 + b) * 16 + i = slot * NP + i
+    for o, (L, np_) in enumerate(lay.owners):
+        for b, slot in enumerate((5, 7)):
+            r = (o * 3 + b) * 16
+            assert (
+                k[r : r + np_].tolist() == [slot * np_ + i for i in range(np_)] and (k[r + np_ : r + 16] == SKIP).all()
+            )
+        assert lay.key_c0(L, 3) == o * 3 * 16
+
+
+def test_tier_store_restore_uses_write_blocks_in_batches_and_keeps_the_order_and_counts(made):
+    io0, apc, ops, pool = made
+    io = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, batch=2)
+    io.build()
+    cfg = TS.TierConfig(
+        enabled=True, block_payload_bytes=829440, halo_payload_bytes=TS.HALO_PAYLOAD_BYTES, host_block_slots=8, host_halo_slots=4,
+        host_retention_h=1.0, ssd_retention_h=2.0, ssd_delay_s=0.0, ssd_min_free_gib=0.0, ssd_gib=0.0, fingerprint="fp-io2", io_threads=1,
+        tick_s=0.05, expire_every_s=0.0, pin_cap=8,
+    )  # fmt: skip
+    tier = TS.make_tier(cfg, mem_available=1 << 40)
+    calls = []
+    orig = io.write_blocks
+    io.write_blocks = lambda items: (calls.append(len(items)), orig(items))[1]
+    try:
+        src = {f"d{i}": AP.TierLoc(1, tuple(range(4 * i, 4 * i + 4)), i, 0, -1) for i in range(3)}
+        io.set_locs(src)
+        parent = None
+        for i in range(3):
+            assert tier.demote_block(io, f"d{i}", parent=parent, idx=i, tip=i == 2)
+            parent = f"d{i}"
+        assert tier.demote_halo(io, "a", "d2")
+        ref = {d: np.concatenate([pool.arr[(1, 0)][p * 320 : (p + 1) * 320] for p in l.pages]) for d, l in src.items()}
+        dst = {
+            f"d{i}": AP.TierLoc(3, tuple(range(8 + 4 * i, 12 + 4 * i)), 3 + i, 1 if i == 2 else -1, -1)
+            for i in range(3)
+        }
+        io.set_locs(dst)
+        plan = TS.RestorePlan(hit_tokens=1536, hit_blocks=3, fetch=[("k", "d0"), ("k", "d1"), ("k", "d2"), ("a", "d2")], tiers={k: "host" for k in [("k", "d0"), ("k", "d1"), ("k", "d2"), ("a", "d2")]}, epoch=0)  # fmt: skip
+        res = tier.restore(io, plan, timeout=5.0)
+        assert res.ok and res.blocks == 3 and res.halos == 1, res
+        assert calls == [2, 1], calls  # a batch of 2, then the last block
+        for d, l in dst.items():
+            got = np.concatenate([pool.arr[(3, 5)][p * 320 : (p + 1) * 320] for p in l.pages])
+            assert np.array_equal(got, ref[d])
+    finally:
+        tier.close()
