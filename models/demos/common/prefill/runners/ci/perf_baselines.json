@@ -459,8 +459,8 @@
         },
         "14kw": {
           "@2k": {
-            "throughput_tok_s": 45241,
-            "chunk_time_ms": 106
+            "throughput_tok_s": 47253,
+            "chunk_time_ms": 102
           },
           "@50k": {
             "throughput_tok_s": 33389,
@@ -694,12 +694,12 @@
         "14kw": {
           "@2k": {
             "throughput_tok_s": 43805,
-            "chunk_time_ms": 88
+            "chunk_time_ms": 84
           },
           "@50k": {
             "throughput_tok_s": 39885,
-            "ttft_s": 1.14,
-            "chunk_time_ms": 107
+            "ttft_s": 1.09,
+            "chunk_time_ms": 103
           },
           "@100k": {
             "throughput_tok_s": 27623,
