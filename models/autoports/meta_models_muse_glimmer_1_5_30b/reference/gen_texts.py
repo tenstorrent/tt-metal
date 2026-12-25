@@ -255,13 +255,24 @@ def sample(logits, g, top_k=64, top_p=0.95):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", default=str(WORK / "texts_short.json"))
+    p.add_argument("--resume", action="store_true")
     a = p.parse_args()
     torch.set_num_threads(8)
     tok = AutoTokenizer.from_pretrained(ref.snapshot_dir())
     g = torch.Generator().manual_seed(20261225)
     m = ref.Model(dtype=torch.bfloat16)
     streams = []
+    old = {t["name"]: t for t in json.loads(Path(a.out).read_text())} if a.resume else {}
     for c in CHATS:
+        if old:  # continue the texts of an interrupted run
+            for name in (c[0], c[0] + "_b") if c[5] is None else (c[0],):
+                s = Stream(tok, (name,) + c[1:])
+                s.ids, s.kinds = old[name]["ids"], old[name]["kinds"]
+                s.pending, s.written = list(s.ids), sum(k == MODEL for k in s.kinds)
+                s.turn = max(i for i, k in enumerate(s.kinds) if k != MODEL) + 1
+                s.done = s.written >= s.budget or s.ids[-1] in (EOS, EOT)
+                streams.append(s)
+            continue
         s = Stream(tok, c)
         streams.append(s)
         if c[5] is None:  # two samples of each chat without tools

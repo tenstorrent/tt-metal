@@ -7,6 +7,10 @@ Data: `/home/ttuser/bringup-muse-opus56/work/ref/` (not in git). Code: this fold
 | `model.py` | fp32 text decoder: `run_layerwise` (teacher forcing, one layer in RAM), `Model` (KV cache, prefill, batched steps) |
 | `verify_hf.py` | compares `model.py` with HF's decoder layers, all 52 layers |
 | `goldens.py` | writes the per-layer goldens |
+| `gen_texts.py`, `score.py` | the short teacher-forcing texts (written by the model itself) and their fp32 log-probs |
+| `compare.py` | TT logits against the reference: KL mean and p95, top-1, gain, per text and position bucket |
+| `long_context.py` | the same at 32768 / 131072 tokens of context |
+| `bfp.py`, `quant.py`, `gptq.py` | block-float simulation and the precision study: QUANT.md |
 
 ## Verified against HF (2400 tokens, real weights, fp32, all 52 layers)
 
@@ -58,3 +62,16 @@ the last 512 positions only.
 | `ffn_gated` | [T, 19968] | silu(gate) * up |
 | `ffn_down` | [T, 6656] | after down_proj |
 | `output` | [T, 6656] | resid_mid + post_feedforward_layernorm(ffn_down) |
+
+## Teacher-forcing sets
+
+`work/ref/short/`: 14 texts (reasoning, code, agentic with a real read-only tool loop), positions 0..2K, about 5.3K scored.
+`work/ref/long_N/`: one agentic text; prefill `ids[:N]`, then feed `ids[N:]` one token at a time.
+
+`texts.json`: [{name, kind, ids, kinds}]; `kinds` per token: 0 system, 1 user, 2 written by the model, 3 tool output (never
+scored). `<name>.safetensors`: `pos` [P] (row r is the distribution after `ids[:pos[r]+1]`), `logprobs` [P, 202048] fp16,
+`lse` [P] (softcapped logits = logprobs + lse).
+
+    python compare.py work/ref/short TT_DIR     # TT_DIR/<name>.safetensors: logits [P, V], or [Q, V] with pos [Q]
+
+or `compare.compare_text(set_dir, name, tt_logits, tt_pos)` and `compare.report({name: result})`.
