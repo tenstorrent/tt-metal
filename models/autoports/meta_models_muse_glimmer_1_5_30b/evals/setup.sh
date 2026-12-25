@@ -9,6 +9,8 @@ REPO=$(cd "$HERE/../../../.." && pwd)
 W=${EVALS_WORK:-$(dirname "$REPO")/work/evals}
 UV=${UV:-$REPO/python_env/bin/uv}
 export UV_CACHE_DIR=$W/uvcache
+# GPQA is gated: huggingface_hub uses the host's own login, wherever HF_HOME points.
+export HF_TOKEN_PATH=${HF_TOKEN_PATH:-$HOME/.cache/huggingface/token}
 mkdir -p "$W"/{src,venvs,data,results}
 
 venv() { # name, packages...

@@ -1,7 +1,9 @@
 {
   "about": "Drawn by pick_tasks.py before any model run; do not edit by hand except `excluded`.",
   "seed": 20261225,
-  "excluded": {},
+  "excluded": {
+    "mcmc-sampling-stan": "2026-12-25, reference solution fails: it installs rstan from CRAN, whose current RcppParallel needs cmake, which the image does not have"
+  },
   "deepswe": {
     "source": "github.com/datacurve-ai/deep-swe @ 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea (v1.1)",
     "stratified_by": "language (the benchmark publishes no difficulty)",
@@ -143,7 +145,7 @@
         "level": "medium"
       },
       {
-        "id": "model-extraction-relu-logits",
+        "id": "fix-code-vulnerability",
         "level": "hard"
       },
       {
@@ -171,7 +173,7 @@
         "level": "hard"
       },
       {
-        "id": "mcmc-sampling-stan",
+        "id": "model-extraction-relu-logits",
         "level": "hard"
       }
     ],
@@ -182,11 +184,11 @@
         "cobol-modernization"
       ],
       "hard": [
-        "fix-code-vulnerability",
         "circuit-fibsqrt",
         "cancel-async-tasks",
         "path-tracing-reverse",
-        "make-doom-for-mips"
+        "make-doom-for-mips",
+        "bn-fit-modify"
       ],
       "medium": [
         "schemelike-metacircular-eval",

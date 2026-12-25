@@ -54,6 +54,8 @@ def main(work: Path) -> None:
             "1f9cbcec472000b28f9782205f1ef9498b45bd21",
         ),
     ):
+        if (work / "data" / file).exists():
+            continue
         path = hf_hub_download(repo, file, repo_type="dataset", revision=rev, cache_dir=work / "data/hf")
         shutil.copy(path, work / "data" / file)
 
