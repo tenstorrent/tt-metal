@@ -508,13 +508,14 @@ def test_perf_custom_mm_transpose(
     )
 
 
-# HiFi2 production shapes, each with its LoFi twin (same shape, same layout), so the cost of the second fidelity phase
-# reads directly off the pair. Blaze runs these through blaze/kernels/custom_mm_hifi2.hpp (now this LLK's HiFi2 path):
+# HiFi2 production shapes from Blaze's Matmul, each with its LoFi twin (same shape, same layout), so the cost of the
+# second fidelity phase reads directly off the pair. Blaze runs HiFi2 through its own copy of this path today
+# (blaze/kernels/custom_mm_hifi2.hpp); these cells measure this LLK's HiFi2 path at the same shapes:
 #   kda: Kimi K3 KDA q/k/v projection, K = 7168 (kt 224), 64 columns per core (ct 2), Bfp8_b weights, fp32 DEST,
 #        DefaultSplitAcc layout (as Blaze op.hpp runs it), 1 and 8 token rows;
-#   lmh: LM head, 8-row blocks, 160 columns per core (ct 5), Bfp8_b weights, bf16 DEST,
-#        DenseSplitAcc; kt 112 (half of K = 7168)
-#        keeps the 5 x kt weight tiles within the harness L1; the per-k-tile cost is the same.
+#   lmh: LM head, 160 columns per core (ct 5), Bfp8_b weights, bf16 DEST, DenseSplitAcc with the HiFi2 phase-1 DEST
+#        scratch rows (hifi2_dest_scratch, as custom_mm_test.cpp opts in), 1 and 8 token rows; kt 112 (half of
+#        K = 7168) keeps the 5 x kt weight tiles within the harness L1, and the per-k-tile cost is the same.
 HIFI2_PERF_CASES = [
     pytest.param(
         M,

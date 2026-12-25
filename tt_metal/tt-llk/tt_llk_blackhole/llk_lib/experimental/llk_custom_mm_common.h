@@ -128,6 +128,15 @@ constexpr std::uint32_t custom_mm_replay_buf_len(
     return (operandB_face_r_dim == 8 ? 11 : 9) + (hifi2 ? CUSTOM_MM_HIFI2_NUM_MVMULS - CUSTOM_MM_MVMULS_PER_PHASE : 0);
 }
 
+// Longest math replay program an init of this fidelity records: full in1 with 8-row in0 faces, LoFi 11 and HiFi2 16
+// (with phase1_rows; 15 without).
+constexpr std::uint32_t custom_mm_max_replay_buf_len(const bool hifi2)
+{
+    const std::uint32_t full_in1 = custom_mm_replay_buf_len(8, MAX_NUM_FACES, hifi2);
+    const std::uint32_t rows     = custom_mm_replay_buf_len(8, MAX_NUM_FACES, hifi2, hifi2);
+    return full_in1 > rows ? full_in1 : rows;
+}
+
 // Widest ct_dim the unpack MOP covers: the full unpack and 8 reuses, two more runs of 8 reuses, then 9 reuses ending
 // in the final one. DEST capacity usually bounds it first.
 constexpr std::uint32_t CUSTOM_MM_MAX_CT_DIM = 34;

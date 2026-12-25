@@ -261,6 +261,32 @@ constexpr std::uint32_t custom_mm_math_mode(const MathFidelity fidelity, const b
     return static_cast<std::uint32_t>(fidelity) | (hifi2_dest_scratch ? 0x100 : 0);
 }
 
+// llk_assert_custom_mm_math_mode once another op's replay load overwrote part of the init's program: the next call
+// needs a new init (see llk_math_custom_mm_reuse_dest_srcb.h).
+constexpr std::uint32_t CUSTOM_MM_MATH_MODE_REPLAY_OVERWRITTEN = 0x200;
+
+// End of the math replay slots a program of this fidelity may take (its longest one).
+constexpr std::uint32_t custom_mm_replay_end(const MathFidelity fidelity)
+{
+    return ckernel::math::replay_buf_offset + custom_mm_max_replay_buf_len(fidelity == MathFidelity::HiFi2);
+}
+
+// The highest custom_mm_replay_end of any program load (an init, or a scratch call's restore of the init's schedule)
+// since custom_mm_reuse_dest_srcb last recorded its program at the top of the FPU replay half, so that op can assert
+// its program is still loaded. Assert-only, like the mode above.
+#ifdef ENABLE_LLK_ASSERT
+inline std::uint32_t llk_assert_custom_mm_replay_end = 0;
+#else
+extern std::uint32_t llk_assert_custom_mm_replay_end;
+#endif
+
+// Under LLK asserts: record that a program of this fidelity was just loaded at the window base.
+inline void custom_mm_note_replay_load(const MathFidelity fidelity)
+{
+    const std::uint32_t end         = custom_mm_replay_end(fidelity);
+    llk_assert_custom_mm_replay_end = llk_assert_custom_mm_replay_end > end ? llk_assert_custom_mm_replay_end : end;
+}
+
 // Compile-time checks shared by the math init and call.
 template <CustomMmDestLayout layout, MathFidelity fidelity, bool hifi2_dest_scratch>
 constexpr void custom_mm_check_fidelity()
@@ -458,6 +484,7 @@ inline void _llk_math_custom_mm_init_(
     custom_mm_check_fidelity<layout, fidelity, hifi2_dest_scratch>();
     LLK_ASSERT(!hifi2_dest_scratch || !llk_assert_fp32_dest_acc_en, "custom_mm: hifi2_dest_scratch needs a 16-bit DEST");
     LLK_ASSERT_BLOCK(llk_assert_custom_mm_math_mode = custom_mm_math_mode(fidelity, hifi2_dest_scratch));
+    LLK_ASSERT_BLOCK(custom_mm_note_replay_load(fidelity));
     custom_mm_configure_addrmod<transpose, layout>();
     if constexpr (fidelity == MathFidelity::HiFi2)
     {
@@ -539,6 +566,9 @@ inline void _llk_math_custom_mm_(
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
     custom_mm_check_fidelity<layout, fidelity, hifi2_dest_scratch>();
     LLK_ASSERT(fidelity == MathFidelity::LoFi || !custom_mm_narrow(in1_num_faces), "custom_mm: HiFi2 needs a 4-face in1");
+    LLK_ASSERT(
+        llk_assert_custom_mm_math_mode != CUSTOM_MM_MATH_MODE_REPLAY_OVERWRITTEN,
+        "custom_mm: custom_mm_reuse_dest_srcb loaded its replay program over this HiFi2 one; run the init again");
     LLK_ASSERT(
         llk_assert_custom_mm_math_mode == custom_mm_math_mode(fidelity, hifi2_dest_scratch),
         "custom_mm: fidelity and hifi2_dest_scratch must match the init, whose replay and MOP they select");
@@ -650,6 +680,7 @@ inline void _llk_math_custom_mm_(
             {
                 custom_mm_configure_hifi2_addrmod<layout>(true);
                 custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim, true);
+                LLK_ASSERT_BLOCK(custom_mm_note_replay_load(fidelity));
             }
             else
             {
