@@ -67,5 +67,6 @@ constexpr bool _llk_compressed_custom_mm_is_zero_tile_(const std::uint32_t entry
  */
 constexpr bool _llk_compressed_custom_mm_is_valid_src_b_shape_(const ckernel::TensorShape src_b_shape)
 {
-    return ckernel::validate_matmul_tensor_shapes_(src_b_shape, ckernel::DEFAULT_TENSOR_SHAPE) && src_b_shape.face_r_dim <= ckernel::MAX_FPU_ROWS;
+    return ckernel::validate_matmul_tensor_shapes_(src_b_shape, ckernel::DEFAULT_TENSOR_SHAPE /*src_a_shape*/) &&
+           src_b_shape.face_r_dim <= ckernel::MAX_FPU_ROWS;
 }
