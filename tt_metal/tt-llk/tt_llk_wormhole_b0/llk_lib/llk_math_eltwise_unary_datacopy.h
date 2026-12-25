@@ -37,7 +37,7 @@ inline bool eltwise_unary_b2d_uses_movb2d(const std::uint32_t dst_format)
 template <BroadcastType bcast_type, bool is_fp32_dest_acc_en, bool acc_to_dest>
 inline bool eltwise_unary_b2d_row_needs_tf32_srca(const std::uint32_t dst_format)
 {
-    if (!is_fp32_dest_acc_en || acc_to_dest || bcast_type != BroadcastType::ROW || dst_format == 255) // 255: unset
+    if (!is_fp32_dest_acc_en || acc_to_dest || bcast_type != BroadcastType::ROW || dst_format == to_underlying(DataFormat::Invalid)) // Invalid: unset
     {
         return false;
     }
@@ -58,7 +58,9 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
  * @brief Copy a tile into the destination register, optionally broadcasting source B.
  *
  * For the unpack-to-dest path with 32-bit data, applies the hi16/lo16 broadcast workarounds (Issue #449);
- * otherwise runs the preconfigured datacopy MOP.
+ * otherwise runs the preconfigured datacopy MOP. For a B2D ROW broadcast into an FP32 Dst
+ * (@ref eltwise_unary_b2d_row_needs_tf32_srca), it drains MATH, overrides the SrcA format to TF32, runs the MOP, drains
+ * MATH again, and leaves SrcA_val and the override at 0.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
@@ -278,6 +280,11 @@ inline void _llk_math_eltwise_unary_datacopy_(
                 LLK_ASSERT(
                     (!movb2d_16b_dst || eltwise_unary_movb2d_srca_format_ok(dst_format)),
                     "MOVB2D broadcast needs SrcA configured with the broadcast operand's exponent width, not TF32");
+                // A 5-bit exponent needs SrcA in its own format, but a 32-bit Dst needs TF32 (#68023).
+                LLK_ASSERT(
+                    !(is_fp32_dest_acc_en && !acc_to_dest && src_b_bcast_type == BroadcastType::ROW && dst_format != to_underlying(DataFormat::Invalid) &&
+                      IS_A_FORMAT(dst_format)),
+                    "ROW broadcast into an FP32 Dst does not support formats with a 5-bit exponent");
             }
             if constexpr (src_b_bcast_type == BroadcastType::COL)
             {

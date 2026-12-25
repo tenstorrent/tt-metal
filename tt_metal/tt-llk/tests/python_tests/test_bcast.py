@@ -59,6 +59,8 @@ supported_formats = [
     DataFormat.Float32,
     DataFormat.Float16_b,
     DataFormat.Bfp8_b,
+    DataFormat.Bfp4_b,
+    DataFormat.Bfp2_b,
 ]
 
 # Sweep tile dimensions from tiny ([1,32]..[16,32]) through full ([32,32]).
@@ -118,19 +120,23 @@ def get_valid_dest_acc_bcast(formats):
     return [DestAccumulation.Yes, DestAccumulation.No]
 
 
-def _bfp8_b_tile_filter(formats, tile_dimensions):
-    """Bfp8_b requires a minimum of 16 exponents per face (tile height >= 16)."""
-    if formats.input_format == DataFormat.Bfp8_b:
+def _bfp_tile_filter(formats, tile_dimensions):
+    """Block-float formats require a minimum of 16 exponents per face (tile height >= 16)."""
+    if formats.input_format in (
+        DataFormat.Bfp8_b,
+        DataFormat.Bfp4_b,
+        DataFormat.Bfp2_b,
+    ):
         return [dims for dims in tile_dimensions if dims[0] >= 16]
     return tile_dimensions
 
 
 def get_valid_tile_dimensions_bcast(formats):
-    return _bfp8_b_tile_filter(formats, BCAST_TILE_DIMENSIONS)
+    return _bfp_tile_filter(formats, BCAST_TILE_DIMENSIONS)
 
 
 def get_valid_perf_tile_dimensions_bcast(formats):
-    return _bfp8_b_tile_filter(formats, BCAST_PERF_TILE_DIMENSIONS)
+    return _bfp_tile_filter(formats, BCAST_PERF_TILE_DIMENSIONS)
 
 
 def get_valid_broadcast_types(formats, dest_acc, tile_dimensions):
