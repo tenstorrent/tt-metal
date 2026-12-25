@@ -11,8 +11,9 @@
 //      later chunks L1-accumulate onto the same reserved tiles (with or without packer_l1_acc). The last chunk
 //      seeds Dest with partials + bias row (a plain copy without bias; the bias row alone with one chunk), adds its
 //      matmul on top and packs to out with packer ReLU. There is no separate bias pass.
-// out is the borrowed output shard and this kernel is its only producer and consumer, so each block is popped
-// once it is packed (the data stays in place). skip_compute cores tilize and drain their activation only.
+// out is this node's shard of the output tensor (a LocalTensorAccessor): only this kernel writes it and nothing in
+// the program reads it, so it needs no DFB and no sync; block b packs at tile b * OUT_BLK.
+// skip_compute cores tilize and drain their activation only.
 // untilize_out untilizes the final subblocks from Dest straight into out.
 // SFPU_ACTIVATION_OP: the SFPU thread applies that op (with SFPU_ACTIVATION_INIT_ARGS / SFPU_ACTIVATION_TILE_ARGS,
 // the legacy SFPU_OP_*_ACTIVATION call arguments) to each final subblock in Dest under a MATH loan, before
@@ -35,6 +36,7 @@
 #include "api/compute/experimental/2_0/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
 namespace ex = ckernel::experimental;
@@ -130,10 +132,11 @@ void kernel_main() {
 #endif
     using In1 = LLKOperandFrom<dfb::weights>;
     using Part = LLKOperandFrom<dfb::matmul_partials>;
-    using Out = LLKOperandFrom<dfb::out>;
+    using Out = LLKOperandFrom<tensor::output>;
     DataflowBuffer in1(dfb::weights);
     DataflowBuffer part(dfb::matmul_partials);
-    DataflowBuffer out(dfb::out);
+    const Out out = LocalTensorAccessor<std::uint16_t>(tensor::output).operand<Out>();
+    std::uint32_t out_tile = 0;  // the current block's first output tile
 
 #ifdef FUSE_BIAS
     using Bias = LLKOperandFrom<dfb::bias>;
@@ -147,7 +150,7 @@ void kernel_main() {
 #endif
 
     // matmul: in0 -> SrcB, in1 -> SrcA.
-    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.template front<In0>(), in1.front<In1>(), out.back<Out>());
+    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.template front<In0>(), in1.front<In1>(), out);
 #ifdef SFPU_ACTIVATION_OP
     namespace op = ckernel::op;
     // No other SFPU init runs, so one init serves every call.
@@ -186,10 +189,9 @@ void kernel_main() {
                 }
                 if (last) {
                     if constexpr (UNTILIZE) {
-                        out.reserve_back(OUT_BLK);
-                        ex::pack_untilize_dest_init<SW, OUT_W>(out.back<Out>());
+                        ex::pack_untilize_dest_init<SW, OUT_W>(out);
                     } else {
-                        ex::pack_init<RELU>(out.back<Out>());  // also clears L1 acc
+                        ex::pack_init<RELU>(out);  // also clears L1 acc
                     }
                 } else {
                     ex::pack_init(part.back<Part>());
@@ -255,25 +257,19 @@ void kernel_main() {
                             ckernel::tile_regs_release();
                         } else if constexpr (UNTILIZE) {
                             // Row r of the subblock goes to output tile row sh * SH + r, column block sw.
-                            const Out ob = out.back<Out>();
                             ckernel::tile_regs_wait();
                             for (std::uint32_t r = 0; r < SH; ++r) {
                                 ex::pack_untilize_dest_block<SW, OUT_W>(
-                                    Out{ob.l1_address, ob.tile((sh * SH + r) * OUT_W), ob.stride_tiles}, sw, r * SW);
+                                    Out{out.l1_address, out.tile(out_tile + (sh * SH + r) * OUT_W), out.stride_tiles},
+                                    sw,
+                                    r * SW);
                             }
                             ckernel::tile_regs_release();
                         } else {
-                            out.reserve_back(SUB);
                             ckernel::tile_regs_wait();
-                            ex::pack_block<SW, SH>(out.back<Out>(), 0);
+                            ex::pack_block<SW, SH>(out, 0, out_tile + s * SUB);
                             ckernel::tile_regs_release();
-                            out.push_back(SUB);
                         }
-                    }
-                }
-                if constexpr (UNTILIZE) {
-                    if (last) {
-                        out.push_back(OUT_BLK);
                     }
                 }
                 if constexpr (NUM_K > 1) {
@@ -284,9 +280,7 @@ void kernel_main() {
                 in0.pop_front(in0_block_num_tiles);
                 in1.pop_front(in1_block_num_tiles);
             }
-            if (!skip_compute) {
-                drop_front<Out>(out, OUT_BLK);  // out self-loop: the block stays in place
-            }
+            out_tile += OUT_BLK;
         }
     }
 #ifdef FUSE_BIAS

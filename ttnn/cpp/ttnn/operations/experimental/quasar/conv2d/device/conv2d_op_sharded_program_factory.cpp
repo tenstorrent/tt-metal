@@ -216,7 +216,7 @@ const m2::DFBSpecName DFB_ACT_TILIZED{"act_tilized"};          // compute (tiliz
 const m2::DFBSpecName DFB_WEIGHTS{"weights"};                  // weights reader/writer -> compute
 const m2::DFBSpecName DFB_BIAS{"bias"};                        // weights writer -> compute (optional)
 const m2::DFBSpecName DFB_MATMUL_PARTIALS{"matmul_partials"};  // compute self-loop (borrows OUTPUT when aliased)
-const m2::DFBSpecName DFB_OUT{"out"};                          // compute packer -> OUTPUT (degenerate DM consumer)
+const m2::DFBSpecName DFB_OUT{"out"};                          // depthwise only: compute packer -> OUTPUT
 // Fresh L1 landing for the reader-indices slice (DRAM-config path only). A scratchpad, not a DFB: only the
 // act reader fills and reads it, and a DM kernel cannot self-loop a DFB on Quasar.
 const m2::ScratchpadSpecName SCRATCH_READER_INDICES{"reader_indices"};
@@ -1511,7 +1511,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     }
 
     // OUT: borrowed from the OUTPUT tensor — compute packs the conv result directly into the output shard.
-    {
+    // Depthwise only: conv_bmm_tilize_metal2.cpp writes the shard through tensor::output (a LocalTensorAccessor),
+    // with no DFB, because nothing in the program reads it back.
+    if (is_conv_1d_depthwise_conv) {
         m2::DataflowBufferSpec dfb = make_dfb(DFB_OUT, Conv2dCb::OUT);
         // QSR OUT headroom REMOVED (red herring): the borrowed-output exact-fill it guarded doesn't stall
         // (reserve waits free >= n; the last block has free == n, so it passes — same as WH/BH's borrowed
@@ -2091,12 +2093,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 .dfb_spec_name = DFB_MATMUL_PARTIALS,
                 .accessor_name = "matmul_partials",
                 .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
         };
-        // OUT: compute packs the borrowed OUTPUT shard in place (degenerate self-consumer).
-        compute_dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER});
         if (!block_sharded_skip_act_mcast) {
             compute_dfb_bindings.push_back(m2::DFBBinding{
                 .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER});
@@ -2149,6 +2146,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         .dfb_bindings = std::move(compute_dfb_bindings),
         .hw_config = std::move(compute_hw_config),
     };
+    if (!is_conv_1d_depthwise_conv) {
+        // The output shard, packed in place through LocalTensorAccessor(tensor::output).
+        compute_kernel_spec.tensor_bindings = {
+            m2::TensorBinding{.tensor_parameter_name = TP_OUTPUT, .accessor_name = "output"}};
+    }
 
     if (is_conv_1d_depthwise_conv) {
         compute_kernel_spec.compile_time_args = {
