@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ops/all_gather_minimal_matmul_outer_dim_async/all_gather_minimal_matmul_outer_dim_async.hpp"
+#include "ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.hpp"
 #include "ops/clip_grad_norm/clip_grad_norm.hpp"
 #include "ops/cross_entropy_bw/cross_entropy_bw.hpp"
 #include "ops/cross_entropy_fw/cross_entropy_fw.hpp"
@@ -31,6 +32,7 @@
 #include "ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
 #include "ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
+#include "ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.hpp"
 #include "ops/variable_matmul/variable_matmul.hpp"
 #include "optimizers/adamw/adamw.hpp"
 #include "optimizers/sgd/sgd.hpp"

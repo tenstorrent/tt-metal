@@ -74,6 +74,18 @@ count, within 1.3x of its predicted time). The counts give every block whole til
 bank of x and the shared expert's output (the kernels step a block's stride a bank). Tests can force it
 (`MoEBlockConfig.force_head_row_blocks`, test only).
 
+For packed forwards, `MoEBlockConfig.chunk_aligned` requests whole chunks per split and one or more
+equal row blocks per chunk. The head first tries one block per chunk. When that does not fit, it tries
+equal subdivisions before falling back to the ordinary masked schedule. `live_chunks` selects a prefix
+within a split. Omitting the count and passing the full count select the same program.
+
+The automatic schedule may group whole chunks when the prefix ends on a group boundary and both schedules
+can share the weights, router and planner cores, and persistent buffers. The planner can increase the router
+iteration count to retain the same cores. Both schedules use one arena sized to the larger requirement.
+Use `allow_grouping=False` to run the ungrouped reference. Pass both `MoEHeadOutputs.row_blocks` (layout
+capacity) and `active_blocks` (executed prefix) to the tail. The final active block clears unused routes
+before dispatch so a shorter replay can safely reuse the buffers.
+
 The dispatch, the routed experts and the combine run once on the call's rows whatever k is, so every expert's weights
 are read once. The owner-order outputs are in the block layout: block b's owned tokens after block b - 1's (a chip owns
 `S` tokens a block - `p S ..` of the block's `S C` rows of its SP row), in the routing rows, route words, dispatch rows
@@ -84,7 +96,7 @@ What moves from one block to the next - x / y (`row_block_x_stride_bytes` / `row
 bank), the dispatch rows (`row_block_dispatch_row_stride`), the padded span's first row (`row_block_padded_row_stride`,
 block b's first SP row = b S C), the router's owner page and route words (`row_block_router_page_stride` /
 `row_block_route_words_stride`) - each kernel adds `block x delta` itself. An earlier block's routing planner plans no
-token (`routing_planner_idle`: the exchange still runs empty); the last block's plans every block's tokens and overlays
+token (`routing_planner_idle`: the exchange still runs empty); the last active block plans every active block's tokens and overlays
 the router's dead buffers up to the bias (`router_layout(arr_first)`); the planner picks the earlier blocks' layout or
 the last's (`routing_planner_per_block`). A padded chunk's planner counts every block's real tokens
 (`padded_real_owned`: a prefix of the owned order `b S + t`). Heads with blocks also take planner-only cores

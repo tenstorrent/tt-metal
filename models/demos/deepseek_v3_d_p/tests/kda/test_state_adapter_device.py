@@ -32,7 +32,6 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     read_slab_layer,
     write_slab_layer,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
     KdaContractGeometry,
     KdaStates,
@@ -50,6 +49,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     kda_window,
     populate_kv_chunk_address_table_kda,
 )
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 

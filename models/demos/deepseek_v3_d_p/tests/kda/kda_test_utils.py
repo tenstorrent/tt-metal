@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """KDA test helpers: convolution-tail layouts, qkv inputs and references, device setup, and repeated-run collection.
 
-Accuracy assertions live in ``models/demos/deepseek_v3_d_p/tests/measure/accuracy.py``."""
+Accuracy assertions live in ``tt_py_test_utils_common/measure/accuracy.py``."""
 
 from __future__ import annotations
 
@@ -102,19 +102,6 @@ def collect_accuracy_and_determinism_results(
         ttnn.deallocate(scratch)
     ttnn.deallocate(mismatch_marker)
     return reference_outputs, reference_outputs_host, mismatch_marker_host
-
-
-def height_sharded_memory_config(
-    device: ttnn.Device, leading: int, matrix_height: int, matrix_width: int
-) -> ttnn.MemoryConfig:
-    cores = ttnn.num_cores_to_corerangeset(leading, device.compute_with_storage_grid_size(), row_wise=True)
-    return ttnn.create_sharded_memory_config(
-        (leading, matrix_height, matrix_width),
-        core_grid=cores,
-        strategy=ttnn.ShardStrategy.HEIGHT,
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
-    )
 
 
 def qkv_host_inputs(

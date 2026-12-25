@@ -93,8 +93,10 @@ FORCE_INLINE void idle_wait(uint32_t& gap, bool worked, Idle&& idle) {
     }
 }
 
-// Writes `size` bytes from L1 to host memory through write_cmd_buf, which is programmed once at relay init and which
-// nothing else on the core touches.
+// Writes `size` bytes from L1 to host memory through write_cmd_buf, which is programmed once at relay init. It leaves
+// NOC_RET_ADDR_MID routed to host: a caller that issues on-chip writes on write_cmd_buf afterwards must first call
+// noc_async_write_clear_pcie_state. On an idle eth core, noc_inline_dw_write to L1 is one such write: its Blackhole
+// emulation issues on NCRISC_WR_CMD_BUF, which is write_cmd_buf there.
 inline void write_to_host(uint32_t pcie_xy_enc, uint32_t src_l1, uint64_t dst_pcie, uint32_t size) {
     noc_wwrite_with_state<noc_mode, write_cmd_buf, CQ_NOC_SNDL, CQ_NOC_SEND, CQ_NOC_WAIT, true, false>(
         NOC_INDEX, src_l1, pcie_xy_enc, dst_pcie, size, 1);

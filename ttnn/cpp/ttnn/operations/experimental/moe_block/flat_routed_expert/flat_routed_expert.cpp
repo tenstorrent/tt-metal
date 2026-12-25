@@ -5,10 +5,10 @@
 #include "flat_routed_expert.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <tt-logger/tt-logger.hpp>
 #include <map>
 #include <mutex>
-#include <utility>
 
 #include <tt-metalium/mesh/mesh_device.hpp>
 
@@ -34,21 +34,15 @@ tt::tt_metal::TensorSpec l1_sharded_spec(const std::vector<CoreCoord>& cores, ui
         TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), mc));
 }
 
-// The per-launch scratch specs (arena, relay words) of a plan, built once: rect_ranges + the sharded spec cost tens
-// of us per call otherwise. Plans live in the never-freed plan cache, so their address is a stable key.
-const std::pair<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>& scratch_specs(const FlatRoutedExpertPlan& plan) {
+// Cache the sharded arena spec. Building its core ranges on each launch costs tens of microseconds.
+// Plans live in the plan cache, so their addresses are stable keys.
+const tt::tt_metal::TensorSpec& arena_spec(const FlatRoutedExpertPlan& plan) {
     static std::mutex mu;
-    static std::map<const FlatRoutedExpertPlan*, std::pair<tt::tt_metal::TensorSpec, tt::tt_metal::TensorSpec>> cache;
+    static std::map<const FlatRoutedExpertPlan*, tt::tt_metal::TensorSpec> cache;
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(&plan);
     if (it == cache.end()) {
-        it = cache
-                 .emplace(
-                     &plan,
-                     std::make_pair(
-                         l1_sharded_spec(plan.arena_cores(), plan.arena_tiles * 32),
-                         l1_sharded_spec(plan.relay_cores, 32)))
-                 .first;
+        it = cache.emplace(&plan, l1_sharded_spec(plan.arena_cores(), plan.arena_tiles * 32)).first;
     }
     return it->second;
 }
@@ -144,11 +138,8 @@ ttnn::Tensor flat_routed_expert(
                                                y_row_major ? Layout::ROW_MAJOR : Layout::TILE,
                                                device,
                                                MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
-    // per-launch scratch: the arena (every role's buffers) and the relays' freed words; freed right after the launch
-    // (the device reads them in order), so they never pin L1 against the next op's circular buffers
-    const auto& [arena_spec, words_spec] = host_detail::scratch_specs(*plan);
-    ttnn::Tensor arena = create_device_tensor(arena_spec, device);
-    ttnn::Tensor words = create_device_tensor(words_spec, device);
+    // Release the per-launch arena after enqueue so the next op can use its L1.
+    ttnn::Tensor arena = create_device_tensor(host_detail::arena_spec(*plan), device);
     auto y = ttnn::prim::moe_block_flat_routed_expert(
         cfg,
         FlatRoutedExpertInputs{
@@ -160,11 +151,9 @@ ttnn::Tensor flat_routed_expert(
             .down_weights = down_weights,
             .done_words = done_words,
             .arena = arena,
-            .words = words,
             .output = y_output,
             .token_index = token_index});
     arena.deallocate(true);
-    words.deallocate(true);
     return y;
 }
 
@@ -175,9 +164,6 @@ FlatRoutedExpertResources ensure_flat_routed_expert_resources(
     r.plan = flat_routed_expert_plan(mesh_device, config);
     r.done_words = resources.persistent_words(
         "flat_routed_expert/done", rect_ranges(r.plan->coordinator_cores), host_detail::done_words_per_core(*r.plan));
-    // (a relay's words: its snake's freed word)
-    r.relay_words = resources.persistent_words(
-        "flat_routed_expert/relay_words", rect_ranges(r.plan->relay_cores), kRelayWordsBytes / 4);
     return r;
 }
 

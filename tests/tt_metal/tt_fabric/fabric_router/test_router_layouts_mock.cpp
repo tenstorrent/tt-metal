@@ -99,6 +99,8 @@ TEST_F(RouterLayoutMockTest, Vc2BookkeepingAtRouterIndex) {
             control_plane.get_connected_mesh_chip_chan_ids(node, chan).first,
             config,
             std::vector<bool>(config.num_used_sender_channels, false),
+            fabric_context.router_needs_deadlock_avoidance(
+                control_plane, node, direction, EdgeCapability::INTRAMESH_CARDINAL),
             worker_connection_mode,
             direction,
             false,
@@ -161,6 +163,8 @@ TEST_F(RouterLayoutMockTest, HostRdmaChannelIsAWorkerChannel) {
         control_plane.get_connected_mesh_chip_chan_ids(node, chan).first,
         config,
         std::vector<bool>(config.num_used_sender_channels, false),
+        fabric_context.router_needs_deadlock_avoidance(
+            control_plane, node, direction, EdgeCapability::INTRAMESH_CARDINAL),
         /*build_in_worker_connection_mode=*/false,
         direction,
         false,

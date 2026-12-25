@@ -463,6 +463,7 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
         sizing_args.w_dtype = shape.w_dtype;
         sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
         sizing_args.whole_k_families = layout.whole_k_families;
+        sizing_args.chunk_aligned = shape.chunk_aligned;
         sizing.emplace(sizing_args);
     } catch (const ArenaTooLarge& error) {
         return {

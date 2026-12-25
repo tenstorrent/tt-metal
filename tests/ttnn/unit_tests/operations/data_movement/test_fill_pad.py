@@ -8,7 +8,7 @@ import re
 import pytest
 import torch
 import ttnn
-from tt_py_test_utils_common.utility_functions import torch_random
+from tt_py_test_utils_common.utility_functions import is_quasar, torch_random
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc, assert_with_ulp
 from tests.ttnn.utils.docstring_support import (
@@ -16,6 +16,7 @@ from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
     interleaved_memory_config,
 )
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
@@ -669,13 +670,24 @@ def _check_fill(input_tensor, fill_value, signed_zeros=True, **kwargs):
 
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.fill_implicit_tile_padding))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.fill_implicit_tile_padding))
-def test_fill_implicit_tile_padding_docstring_supported_inputs(dtype, layout, buffer_type, device):
+def test_fill_implicit_tile_padding_docstring_supported_inputs(dtype, layout, buffer_type, device, expect_error):
     """Runs every dtype, layout and interleaved buffer type the ttnn.fill_implicit_tile_padding docstring lists on
     inputs of rank 2, 3 and 4, also with ``memory_config`` and ``sub_core_grids``, and compares the padded output
-    exactly."""
+    exactly. On Quasar, a dtype that the docstring's Quasar sentence leaves out must raise."""
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
     fill_values = _docstring_fill_values(dtype)
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.fill_implicit_tile_padding, "input"):
+        input_tensor = ttnn.from_torch(
+            full_range_input((40, 16), dtype, nan=False),
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            memory_config=memory_config,
+        )
+        with expect_error(RuntimeError, "(?i)quasar"):
+            ttnn.fill_implicit_tile_padding(input_tensor, fill_values[0])
+        return
     # The rank-2 and rank-3 inputs are one tile wide, so every value, full_range_input's special values included,
     # passes through the fill. The rank-4 input also has inner tiles, and tiles with only right or only bottom padding.
     for shape in ((40, 16), (3, 40, 20), (1, 2, 70, 80)):
@@ -696,13 +708,16 @@ def test_fill_implicit_tile_padding_docstring_supported_inputs(dtype, layout, bu
             continue
         for fill_value in fill_values:
             _check_fill(input_tensor, fill_value, signed_zeros=signed_zeros)
-    _check_fill(
-        input_tensor,
-        fill_values[0],
-        signed_zeros=signed_zeros,
-        memory_config=memory_config,
-        sub_core_grids=SUB_CORE_GRIDS,
-    )
+    # SUB_CORE_GRIDS needs a grid of at least 5x4 cores; a smaller grid, such as a 2-core simulator's, runs the rest.
+    grid = device.compute_with_storage_grid_size()
+    if all(r.end.x < grid.x and r.end.y < grid.y for r in SUB_CORE_GRIDS.ranges()):
+        _check_fill(
+            input_tensor,
+            fill_values[0],
+            signed_zeros=signed_zeros,
+            memory_config=memory_config,
+            sub_core_grids=SUB_CORE_GRIDS,
+        )
 
 
 def _docstring_sharded_line():

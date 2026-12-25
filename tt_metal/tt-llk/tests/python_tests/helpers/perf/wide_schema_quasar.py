@@ -60,6 +60,7 @@ DB_SCHEMA = [
     # flags
     Column("dest_acc", "string", True, "flags"),
     Column("speed_of_light", "bool", True, "flags"),
+    Column("accounting_version", "int64", True, "flags"),
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
@@ -85,6 +86,7 @@ DB_SCHEMA = [
     Column("copy_block", "bool", True, "configuration"),
     Column("core_id", "int64", True, "configuration"),
     Column("data_copy_type", "string", True, "configuration"),
+    Column("dense_tiles", "bool", True, "configuration"),
     Column("dest_sync", "string", True, "configuration"),
     Column("dst_index", "int64", True, "configuration"),
     Column("dst_rounding", "string", True, "configuration"),

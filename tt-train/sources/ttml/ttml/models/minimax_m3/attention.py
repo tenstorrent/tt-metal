@@ -121,8 +121,8 @@ class MiniMaxM3Attention(Qwen3Attention):
     ``num_attention_heads / tp`` query heads in :func:`query_head_order`. Every device computes every KV head: the K|V
     projection and the QK-norms are copied on each device, and their gradients are partial sums across the ``tp`` axis
     (:func:`ttml.parallel.mark_partial`) until :func:`ttml.sync_gradients` adds them up, so a run calls it every step.
-    ``q_proj``'s rows and ``o_proj``'s columns are declared as one fused segment per KV head, so
-    ``ttml.distributed_checkpointing`` stores them in HF head order and loads them onto any TP size;
+    ``q_proj``'s rows and ``o_proj``'s columns are declared as one fused segment per KV head, with or without TP, so
+    ``ttml.distributed_checkpointing`` stores them in HF head order and loads them onto any TP size or none;
     ``ttml.checkpointing`` does not read the declaration and loads them correctly only onto the TP size they were
     saved from. LoRA adapters on them (``ttml.modules.LoraModel``) are split and declared the same way.
 
@@ -177,31 +177,35 @@ class MiniMaxM3Attention(Qwen3Attention):
                 mark_partial(copied, "tp")
 
     def _projections(self, config, q_out: int, kv_out: int):
+        # q_proj's rows and o_proj's columns are one segment per KV head, named for the KV head whose query heads it
+        # holds. Both configs declare them: their canonical order is HF's, so a checkpoint of either loads into the other.
+        rows_per_kv_head = q_out // config.num_key_value_heads
+        per_kv_head = tuple((f"kv_head{i}", rows_per_kv_head) for i in range(config.num_key_value_heads))
         if not config.tp_strategy.tensor_parallel:
-            return super()._projections(config, q_out, kv_out)
-        bias, init, zeros = config.attention_bias, ttml.init.normal(0.0, 0.02), ttml.init.zeros()
-        # Each device's rows of q_proj (and columns of o_proj) hold a piece of every KV head's query heads.
-        per_kv_head = (q_out // config.num_key_value_heads,) * config.num_key_value_heads
-        # forward() runs the input through replicate_for_tp once for q_proj and kv_proj, so one all-reduce sums the
-        # input gradients of both; a broadcast per projection would cost one more.
-        q_proj = ColumnParallelLinear(
-            self.hidden_size,
-            q_out,
-            bias,
-            weight_init=init,
-            bias_init=zeros,
-            fused_segments=per_kv_head,
-            replicate_input=False,
-        )
-        kv_proj = LinearLayer(self.hidden_size, 2 * kv_out, bias, weight_init=init, bias_init=zeros)
-        o_proj = RowParallelLinear(
-            q_out,
-            self.hidden_size,
-            bias,
-            weight_init=init,
-            bias_init=zeros,
-            sequence_parallel=config.tp_strategy.sequence_parallel,
-        )
+            q_proj, kv_proj, o_proj = super()._projections(config, q_out, kv_out, q_segments=per_kv_head)
+        else:
+            bias, init, zeros = config.attention_bias, ttml.init.normal(0.0, 0.02), ttml.init.zeros()
+            # Each device's rows of q_proj (and columns of o_proj) hold a piece of every KV head's query heads.
+            # forward() runs the input through replicate_for_tp once for q_proj and kv_proj, so one all-reduce sums
+            # the input gradients of both; a broadcast per projection would cost one more.
+            q_proj = ColumnParallelLinear(
+                self.hidden_size,
+                q_out,
+                bias,
+                weight_init=init,
+                bias_init=zeros,
+                fused_segments=per_kv_head,
+                replicate_input=False,
+            )
+            kv_proj = LinearLayer(self.hidden_size, 2 * kv_out, bias, weight_init=init, bias_init=zeros)
+            o_proj = RowParallelLinear(
+                q_out,
+                self.hidden_size,
+                bias,
+                weight_init=init,
+                bias_init=zeros,
+                sequence_parallel=config.tp_strategy.sequence_parallel,
+            )
         o_proj.weight.checkpoint_layout = {"fused": (3, per_kv_head)}
         return q_proj, kv_proj, o_proj
 

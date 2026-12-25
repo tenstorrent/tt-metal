@@ -58,6 +58,7 @@ from helpers.llk_params import (
     ReduceDimension,
     ReducePool,
 )
+from helpers.tile_shape import reduce_dense_output_tile_dims
 from pydantic import Field
 
 from .fpu.datacopy import DatacopyFpu
@@ -343,6 +344,13 @@ PACKER_MAP = {
     "PackUntilize": (PackUntilize, [PACK_NO_L1_ACC]),
 }
 
+
+def DENSE_REDUCE_DIMS(src_a, tile_dims, reduce_dim):
+    tile_r, tile_c = tile_dims
+    out_r, out_c = reduce_dense_output_tile_dims(tile_dims, reduce_dim)
+    return src_a[0] // tile_r * out_r, src_a[1] // tile_c * out_c
+
+
 OUTPUT_DIMS = {
     "Elwadd": ELTWISE_DIMS,
     "Elwmul": ELTWISE_DIMS,
@@ -446,6 +454,13 @@ UNARY_SFPU_OPS = {
     MathOperation.Rdiv,
     MathOperation.TiledProd,
     MathOperation.Ema,
+    MathOperation.Cumprod,
+    MathOperation.FillRows,
+    MathOperation.FillRowsCt,
+    MathOperation.AddRsqrt,
+    MathOperation.AddRsqrtScaled,
+    MathOperation.CsaIndexRemap,
+    MathOperation.CsaIndexRemapOffset,
     MathOperation.Identity,
     MathOperation.CastFp32ToFp16a,
     MathOperation.AltComplexRotate90,
@@ -485,6 +500,9 @@ BINARY_SFPU_OPS = {
     MathOperation.SfpuBinaryFmod,
     MathOperation.SfpuBinaryRemainder,
     MathOperation.SfpuElwpow,
+    MathOperation.SfpuXlogy,
+    MathOperation.SfpuNextafter,
+    MathOperation.SfpuNextafterBf16,
     MathOperation.SfpuBitwiseAnd,
     MathOperation.SfpuBitwiseOr,
     MathOperation.SfpuBitwiseXor,
@@ -508,6 +526,44 @@ BINARY_SFPU_OPS = {
     MathOperation.SfpuElwLeftShift,
     MathOperation.SfpuElwLogicalRightShift,
     MathOperation.SfpuReshuffleRows,
+    MathOperation.SfpuAbsBw,
+    MathOperation.SfpuAcosBw,
+    MathOperation.SfpuAsinBw,
+    MathOperation.SfpuAsinhBw,
+    MathOperation.SfpuAtanhBw,
+    MathOperation.SfpuCoshBw,
+    MathOperation.SfpuEluBw,
+    MathOperation.SfpuErfBw,
+    MathOperation.SfpuErfinvBw,
+    MathOperation.SfpuExp2Bw,
+    MathOperation.SfpuExpm1Bw,
+    MathOperation.SfpuHardshrinkBw,
+    MathOperation.SfpuHardsigmoidBw,
+    MathOperation.SfpuHardswishBw,
+    MathOperation.SfpuHardtanhBw,
+    MathOperation.SfpuLeakyReluBw,
+    MathOperation.SfpuLogBw,
+    MathOperation.SfpuLog10Bw,
+    MathOperation.SfpuLog1pBw,
+    MathOperation.SfpuLog2Bw,
+    MathOperation.SfpuLogSigmoidBw,
+    MathOperation.SfpuLogitBw,
+    MathOperation.SfpuMultigammalnBw,
+    MathOperation.SfpuReciprocalBw,
+    MathOperation.SfpuReluBw,
+    MathOperation.SfpuRelu6Bw,
+    MathOperation.SfpuRsqrtBw,
+    MathOperation.SfpuSeluBw,
+    MathOperation.SfpuSigmoidBw,
+    MathOperation.SfpuSiluBw,
+    MathOperation.SfpuSinhBw,
+    MathOperation.SfpuSoftplusBw,
+    MathOperation.SfpuSoftshrinkBw,
+    MathOperation.SfpuSqrtBw,
+    MathOperation.SfpuSquareBw,
+    MathOperation.SfpuTanhBw,
+    MathOperation.SfpuCopyDestRows,
+    MathOperation.SfpuCopyDestRow,
 }
 
 
@@ -527,6 +583,14 @@ class FpuMathSchema(FpuMathSchemaBase):
     _fpu_map: ClassVar = FPU_MAP
     _unpacker_map: ClassVar = UNPACKER_MAP
     _output_dims: ClassVar = OUTPUT_DIMS
+
+    def get_output_dimensions(self, operands):
+        if self.operation != "Reduce" or not self.dense_tiles:
+            return super().get_output_dimensions(operands)
+        src_a = operands.get(self.in0)
+        return DENSE_REDUCE_DIMS(
+            src_a.dimensions, src_a.tile_shape.tile_dims, self.reduce_dim
+        )
 
 
 class QuasarUnarySfpuMathSchema(UnarySfpuMathSchema):

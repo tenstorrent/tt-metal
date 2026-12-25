@@ -21,9 +21,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 
 namespace blocks {
-void sigmoid(uint32_t cb_in_scores, uint32_t cb_sigmoid_scores, uint32_t width_tiles) {
-    DataflowBuffer cb_scores(cb_in_scores);
-    DataflowBuffer cb_sigmoid(cb_sigmoid_scores);
+template <uint32_t cb_in_scores, uint32_t cb_sigmoid_scores, typename ScoresDFB, typename SigmoidDFB>
+void sigmoid(ScoresDFB& cb_scores, SigmoidDFB& cb_sigmoid, uint32_t width_tiles) {
     // Perform sigmoid on scores
     // Reconfigure pack/unpack for bfloat16 after topk operations used UInt16
     for (uint32_t width_tile = 0; width_tile < width_tiles; width_tile++) {
@@ -48,10 +47,14 @@ void sigmoid(uint32_t cb_in_scores, uint32_t cb_sigmoid_scores, uint32_t width_t
     }
 }
 
-void add_bias(uint32_t cb_sigmoid_scores, uint32_t cb_in_bias, uint32_t cb_biased_scores, uint32_t width_tiles) {
-    DataflowBuffer cb_sigmoid(cb_sigmoid_scores);
-    DataflowBuffer cb_bias(cb_in_bias);
-    DataflowBuffer cb_biased(cb_biased_scores);
+template <
+    uint32_t cb_sigmoid_scores,
+    uint32_t cb_in_bias,
+    uint32_t cb_biased_scores,
+    typename SigmoidDFB,
+    typename BiasDFB,
+    typename BiasedDFB>
+void add_bias(SigmoidDFB& cb_sigmoid, BiasDFB& cb_bias, BiasedDFB& cb_biased, uint32_t width_tiles) {
     // Perform add bias on sigmoid scores
     add_init(cb_sigmoid_scores, cb_in_bias, false);
     cb_sigmoid.wait_front(width_tiles);
@@ -70,19 +73,24 @@ void add_bias(uint32_t cb_sigmoid_scores, uint32_t cb_in_bias, uint32_t cb_biase
     }
 }
 
-void process_and_sort_tiles(
+template <
     uint32_t cb_biased_scores,
     uint32_t cb_expert_index_template,
     uint32_t cb_sorted_group_scores,
     uint32_t cb_sorted_expert_indices_temp,
+    typename BiasedDFB,
+    typename ExpertIndexDFB,
+    typename SortedScoresDFB,
+    typename SortedIndicesTempDFB>
+void process_and_sort_tiles(
+    BiasedDFB& cb_biased,
+    ExpertIndexDFB& cb_expert_index,
+    SortedScoresDFB& cb_sorted_scores,
+    SortedIndicesTempDFB& cb_sorted_indices_temp,
     uint32_t Wt,
     bool switch_dir,
     bool ascending,
     int end_phase) {
-    DataflowBuffer cb_biased(cb_biased_scores);
-    DataflowBuffer cb_expert_index(cb_expert_index_template);
-    DataflowBuffer cb_sorted_scores(cb_sorted_group_scores);
-    DataflowBuffer cb_sorted_indices_temp(cb_sorted_expert_indices_temp);
     topk_tile_init();
     // streaming in input and index tiles to transpose and bitonic local sort them, two tiles at a time
     cb_expert_index.wait_front(Wt);
@@ -134,10 +142,13 @@ void process_and_sort_tiles(
     }
 }
 
+template <
+    uint32_t cb_top_experts_per_group,
+    uint32_t cb_group_summed_scores,
+    typename TopExpertsDFB,
+    typename GroupSummedDFB>
 void sum_top_experts_per_group(
-    const uint32_t cb_top_experts_per_group, const uint32_t cb_group_summed_scores, uint32_t summed_experts_per_group) {
-    DataflowBuffer cb_top_experts(cb_top_experts_per_group);
-    DataflowBuffer cb_group_summed(cb_group_summed_scores);
+    TopExpertsDFB& cb_top_experts, GroupSummedDFB& cb_group_summed, uint32_t summed_experts_per_group) {
     // sum the top experts_per_group rows for each group
     reconfig_data_format(cb_top_experts_per_group, cb_top_experts_per_group);
     add_init(cb_top_experts_per_group, cb_top_experts_per_group, true);
@@ -161,16 +172,20 @@ void sum_top_experts_per_group(
     cb_group_summed.push_back(1);
 }
 
+template <
+    uint32_t cb_group_summed_scores,
+    uint32_t cb_group_index_template,
+    uint32_t cb_sorted_group_order,
+    typename GroupSummedDFB,
+    typename GroupIndexDFB,
+    typename SortedOrderDFB>
 void topk_group_scores(
-    const uint32_t cb_group_summed_scores,
-    const uint32_t cb_group_index_template,
-    const uint32_t cb_sorted_group_order,
+    GroupSummedDFB& cb_group_summed,
+    GroupIndexDFB& cb_group_index,
+    SortedOrderDFB& cb_sorted_order,
     bool switch_dir,
     bool ascending,
     int log_topk_groups) {
-    DataflowBuffer cb_group_summed(cb_group_summed_scores);
-    DataflowBuffer cb_group_index(cb_group_index_template);
-    DataflowBuffer cb_sorted_order(cb_sorted_group_order);
     topk_tile_init();
 
     // Sort single input and index tile that have already ben transposed.
@@ -205,9 +220,8 @@ void topk_group_scores(
     cb_sorted_order.push_back(1);
 }
 
-void transpose_and_pack(const uint32_t input_cb_index, const uint32_t output_cb_index, const uint32_t tiles) {
-    DataflowBuffer cb_input(input_cb_index);
-    DataflowBuffer cb_output(output_cb_index);
+template <uint32_t input_cb_index, uint32_t output_cb_index, typename InputDFB, typename OutputDFB>
+void transpose_and_pack(InputDFB& cb_input, OutputDFB& cb_output, const uint32_t tiles) {
     reconfig_data_format_srca(input_cb_index);
     transpose_init(input_cb_index);
     pack_reconfig_data_format(output_cb_index);
@@ -230,18 +244,25 @@ void transpose_and_pack(const uint32_t input_cb_index, const uint32_t output_cb_
     }
 }
 
-void topk(
-    const uint32_t cb_winning_group_scores,
-    const uint32_t cb_winning_group_indices,
-    const uint32_t cb_final_indices_transposed,
-    const uint32_t cb_out_indices,
+template <
+    uint32_t cb_winning_group_scores,
+    uint32_t cb_winning_group_indices,
+    uint32_t cb_final_indices_transposed,
+    uint32_t cb_out_indices,
+    typename WinningScoresDFB,
+    typename WinningIndicesDFB,
+    typename FinalIndicesDFB,
+    typename OutIndicesDFB>
+// Out of line, as main's untemplated topk was: inlined into the per-row loop it costs about 6% device time on WH.
+__attribute__((noinline)) void topk(
+    WinningScoresDFB& cb_winning_scores,
+    WinningIndicesDFB& cb_winning_indices,
+    FinalIndicesDFB& cb_final_indices,
+    OutIndicesDFB& cb_indices,
     const uint32_t tiles,
     const uint32_t log_tiles,
     const uint32_t k,
     const uint32_t logk) {
-    DataflowBuffer cb_winning_scores(cb_winning_group_scores);
-    DataflowBuffer cb_winning_indices(cb_winning_group_indices);
-    DataflowBuffer cb_final_indices(cb_final_indices_transposed);
     bool switch_dir = (k == 64);
     bool ascending = false;
     int end_phase = (tiles <= 2) ? log_tiles - 1 : 5;
@@ -297,7 +318,7 @@ void topk(
 
     cb_final_indices.push_back(1);
 
-    transpose_and_pack(cb_final_indices_transposed, cb_out_indices, 1);
+    transpose_and_pack<cb_final_indices_transposed, cb_out_indices>(cb_final_indices, cb_indices, 1);
 }
 
 template <
@@ -306,13 +327,20 @@ template <
     uint32_t cb_reduce_intermediate,
     uint32_t cb_reciprocal_sums,
     uint32_t cb_epsilon_scalar,
-    uint32_t cb_normalized_scores>
-void normalize_scores() {
-    DataflowBuffer cb_gathered(cb_gathered_sigmoid);
-    DataflowBuffer cb_reduce_inter(cb_reduce_intermediate);
-    DataflowBuffer cb_epsilon(cb_epsilon_scalar);
-    DataflowBuffer cb_reciprocal(cb_reciprocal_sums);
-    DataflowBuffer cb_normalized(cb_normalized_scores);
+    uint32_t cb_normalized_scores,
+    typename GatheredDFB,
+    typename ReduceOnesDFB,
+    typename ReduceInterDFB,
+    typename ReciprocalDFB,
+    typename EpsilonDFB,
+    typename NormalizedDFB>
+void normalize_scores(
+    GatheredDFB& cb_gathered,
+    ReduceOnesDFB& cb_reduce_ones,
+    ReduceInterDFB& cb_reduce_inter,
+    ReciprocalDFB& cb_reciprocal,
+    EpsilonDFB& cb_epsilon,
+    NormalizedDFB& cb_normalized) {
     // 1. Sum row (experts) to get row vector of sums [1, 32]
     compute_kernel_lib::reduce<
         PoolType::SUM,
@@ -320,7 +348,8 @@ void normalize_scores() {
         cb_gathered_sigmoid,
         cb_reduce_ones_scalar,
         cb_reduce_intermediate,
-        compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(compute_kernel_lib::ReduceInputBlockShape::single());
+        compute_kernel_lib::ReduceInputPolicy::WaitUpfrontNoPop>(
+        cb_gathered, cb_reduce_ones, cb_reduce_inter, compute_kernel_lib::ReduceInputBlockShape::single());
 
     // 2. Add epsilon to intermediate results
     cb_epsilon.wait_front(1);
@@ -370,10 +399,14 @@ void normalize_scores() {
     cb_normalized.push_back(1);
 }
 
-void scale(const uint32_t cb_normalized_scores, const uint32_t cb_route_scale_scalar, const uint32_t cb_out_weights) {
-    DataflowBuffer cb_normalized(cb_normalized_scores);
-    DataflowBuffer cb_route_scale(cb_route_scale_scalar);
-    DataflowBuffer cb_out(cb_out_weights);
+template <
+    uint32_t cb_normalized_scores,
+    uint32_t cb_route_scale_scalar,
+    uint32_t cb_out_weights,
+    typename NormalizedDFB,
+    typename RouteScaleDFB,
+    typename OutDFB>
+void scale(NormalizedDFB& cb_normalized, RouteScaleDFB& cb_route_scale, OutDFB& cb_out) {
     cb_normalized.wait_front(1);
     cb_route_scale.wait_front(1);
     mul_bcast_scalar_init(cb_normalized_scores, cb_route_scale_scalar);
@@ -441,32 +474,55 @@ void kernel_main() {
 
     const uint32_t start_height_tile = get_arg(args::start_height_tile);
     const uint32_t end_height_tile = get_arg(args::end_height_tile);
+
+    DataflowBuffer cb_scores(cb_in_scores);
+    DataflowBuffer cb_bias(cb_in_bias);
+    DataflowBuffer cb_sigmoid(cb_sigmoid_scores);
+    DataflowBuffer cb_biased(cb_biased_scores);
+    DataflowBuffer cb_out(cb_out_weights);
+    DataflowBuffer cb_indices(cb_out_indices);
+    DataflowBuffer cb_sorted_scores(cb_sorted_group_scores);
+    DataflowBuffer cb_sorted_indices_temp(cb_sorted_expert_indices_temp);
+    DataflowBuffer cb_expert_index(cb_expert_index_template);
+    DataflowBuffer cb_winning_scores(cb_winning_group_scores);
+    DataflowBuffer cb_winning_indices(cb_winning_group_indices);
+    DataflowBuffer cb_group_index(cb_group_index_template);
+    DataflowBuffer cb_top_experts(cb_top_experts_per_group);
+    DataflowBuffer cb_group_summed(cb_group_summed_scores);
+    DataflowBuffer cb_sorted_order(cb_sorted_group_order);
+    DataflowBuffer cb_reduce_inter(cb_reduce_intermediate);
+    DataflowBuffer cb_final_indices(cb_final_indices_transposed);
+    DataflowBuffer cb_reduce_ones(cb_reduce_ones_scalar);
+    DataflowBuffer cb_epsilon(cb_epsilon_scalar);
+    DataflowBuffer cb_route_scale(cb_route_scale_scalar);
+    DataflowBuffer cb_normalized(cb_normalized_scores);
+    DataflowBuffer cb_reciprocal(cb_reciprocal_sums);
+    DataflowBuffer cb_gathered(cb_gathered_sigmoid);
+
     compute_kernel_hw_startup(cb_in_scores, cb_in_bias, cb_biased_scores);
 
     for (uint32_t height_tile = start_height_tile; height_tile < end_height_tile; height_tile++) {
-        blocks::sigmoid(cb_in_scores, cb_sigmoid_scores, width_tiles);
+        blocks::sigmoid<cb_in_scores, cb_sigmoid_scores>(cb_scores, cb_sigmoid, width_tiles);
 
         // Perform add bias on sigmoid scores
-        blocks::add_bias(cb_sigmoid_scores, cb_in_bias, cb_biased_scores, width_tiles);
+        blocks::add_bias<cb_sigmoid_scores, cb_in_bias, cb_biased_scores>(cb_sigmoid, cb_bias, cb_biased, width_tiles);
         // Note: cb_sigmoid_scores is NOT popped here - writer will pop it after gather
         // Transpose tiles into dest and then perform topk_local_sort
-        blocks::process_and_sort_tiles(
+        blocks::process_and_sort_tiles<
             cb_biased_scores,
             cb_expert_index_template,
             cb_sorted_group_scores,
-            cb_sorted_expert_indices_temp,
-            width_tiles,
-            false,
-            false,
-            end_phase);
-        blocks::sum_top_experts_per_group(cb_top_experts_per_group, cb_group_summed_scores, summed_experts_per_group);
-        blocks::topk_group_scores(
-            cb_group_summed_scores, cb_group_index_template, cb_sorted_group_order, false, false, log_n_groups - 1);
-        blocks::topk(
-            cb_winning_group_scores,
-            cb_winning_group_indices,
-            cb_final_indices_transposed,
-            cb_out_indices,
+            cb_sorted_expert_indices_temp>(
+            cb_biased, cb_expert_index, cb_sorted_scores, cb_sorted_indices_temp, width_tiles, false, false, end_phase);
+        blocks::sum_top_experts_per_group<cb_top_experts_per_group, cb_group_summed_scores>(
+            cb_top_experts, cb_group_summed, summed_experts_per_group);
+        blocks::topk_group_scores<cb_group_summed_scores, cb_group_index_template, cb_sorted_group_order>(
+            cb_group_summed, cb_group_index, cb_sorted_order, false, false, log_n_groups - 1);
+        blocks::topk<cb_winning_group_scores, cb_winning_group_indices, cb_final_indices_transposed, cb_out_indices>(
+            cb_winning_scores,
+            cb_winning_indices,
+            cb_final_indices,
+            cb_indices,
             topk_groups,
             log_topk_groups,
             n_activated_experts,
@@ -477,16 +533,13 @@ void kernel_main() {
             cb_reduce_intermediate,
             cb_reciprocal_sums,
             cb_epsilon_scalar,
-            cb_normalized_scores>();
-        blocks::scale(cb_normalized_scores, cb_route_scale_scalar, cb_out_weights);
+            cb_normalized_scores>(
+            cb_gathered, cb_reduce_ones, cb_reduce_inter, cb_reciprocal, cb_epsilon, cb_normalized);
+        blocks::scale<cb_normalized_scores, cb_route_scale_scalar, cb_out_weights>(
+            cb_normalized, cb_route_scale, cb_out);
     }
 
     // The writer pushes the index templates and scalars once for every row: release them at exit so every DFB drains.
-    DataflowBuffer cb_expert_index(cb_expert_index_template);
-    DataflowBuffer cb_group_index(cb_group_index_template);
-    DataflowBuffer cb_reduce_ones(cb_reduce_ones_scalar);
-    DataflowBuffer cb_epsilon(cb_epsilon_scalar);
-    DataflowBuffer cb_route_scale(cb_route_scale_scalar);
     cb_expert_index.wait_front(width_tiles);
     cb_expert_index.pop_front(width_tiles);
     cb_group_index.wait_front(1);

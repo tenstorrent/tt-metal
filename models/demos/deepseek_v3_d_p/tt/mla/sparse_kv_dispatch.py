@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import attention_and_communication_grids
 from ttnn.core import divup
 
 # Which of a requester's needed rows a dispatch sends: ALL, PREFIX (rows earlier chunks wrote) or REST.
@@ -157,7 +158,7 @@ class SparseKvDispatchPlanner:
         self._inbox = {}
         self._replay = {}
         self._buffers = {}
-        self._managers = {}  # query rows -> sub-device manager of grids(query rows)
+        self._managers = {}  # query rows for prefix sends, or "history" for the history-only split
         self._join_tile = None  # see join_dispatch
         # layer index -> (plan, buffer parity): the plan whose prefix rows the previous attention step already sent,
         # beside its attention, into that buffer (None: the dense gather buffer)
@@ -197,22 +198,21 @@ class SparseKvDispatchPlanner:
         *,
         query_rows: int,
         sp_axis: int,
-        single_program: bool = False,
         **slot,
     ) -> ttnn.Tensor:
         """Moves the rows of `plan`'s `part` from `storage` into `output` (the compact buffer) with sparse_kv_dispatch
         on the dispatch grid of grids(query_rows). Plan once, dispatch many: the first call on a plan build exchanges
         its slices and records the routing of its own rows, later ones skip the exchange and replay the record.
-        single_program: one program for the mesh rather than one a chip (for the rest after a pre-send: its ports need
-        little bandwidth, and per-chip programs cost more host time a call). `slot`: the cache slot
-        kwargs (batch_index, or batch_index_tensor with batch_slot_num_layers / batch_slot_layer_idx)."""
+        The short REST transfer packs TX cores together to reduce launch time. ALL and PREFIX minimize NoC hops.
+        `slot`: the cache slot kwargs (batch_index, or batch_index_tensor with batch_slot_num_layers / batch_slot_layer_idx).
+        """
         reuse_plan = plan.sp_axis is not None
         if reuse_plan and plan.sp_axis != sp_axis:
             raise ValueError(f"a plan exchanged for sp_axis {plan.sp_axis} cannot be dispatched with sp_axis {sp_axis}")
         _, grid = self.grids(query_rows)
-        # (one set of persistent words a program variant: the single program puts its TX cores elsewhere than the
-        # per-chip placement, so their fence words must differ)
-        sems = self.dispatch_semaphores(grid_key=(single_program, query_rows))
+        # The two placements can use different TX cores and need independent fences.
+        is_rest = part == SparseKvDispatchPart.REST
+        sems = self.dispatch_semaphores(grid_key=(is_rest, query_rows))
         out = ttnn.experimental.sparse_kv_dispatch(
             storage,
             output_tensor=output,
@@ -230,7 +230,6 @@ class SparseKvDispatchPlanner:
             part=part,
             skip_exchange=reuse_plan,
             sp_axis=sp_axis,
-            single_program=single_program,
             replay=2 if reuse_plan else 1,
             replay_buffer=plan.replay_buffer,
             replay_generation=plan.generation & 0xFFFFFFFF,
@@ -272,6 +271,16 @@ class SparseKvDispatchPlanner:
                 mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
         return self._managers[query_rows]
+
+    def history_prefetch_manager(self):
+        """On the 12x10 grid a history-only transfer needs just the top row.
+        Keep its 108-core attention split with the other mesh-owned managers.
+        """
+        key = "history"
+        if key not in self._managers:
+            grids = attention_and_communication_grids(self.mesh_device.compute_with_storage_grid_size())
+            self._managers[key] = self.mesh_device.create_sub_device_manager([ttnn.SubDevice([g]) for g in grids], 0)
+        return self._managers[key]
 
     def join_dispatch(self, query_rows: int):
         """With prefetch_manager(query_rows) loaded: a one-tile op on one dispatch core. Launches go out in order, each
@@ -362,9 +371,11 @@ class SparseKvDispatchPlanner:
         )
         self.builds += 1
         slot_words = ttnn.experimental.sparse_kv_dispatch_inbox_slot_bytes(max_rows, stripe_chunk, n) // 4
-        # one inbox per cached plan slot: a later call on this plan reuses its exchanged slices
-        if slot not in self._inbox or self._inbox[slot].shape[3] != slot_words:
-            self._inbox[slot] = _replicated(
+        # A traced stage can alternate physical and virtual ranges in the same
+        # plan slot. Keep both inbox sizes alive from warm-up through replay.
+        inbox_key = (slot, slot_words)
+        if inbox_key not in self._inbox:
+            self._inbox[inbox_key] = _replicated(
                 self.mesh_device,
                 torch.zeros(1, 1, n, slot_words, dtype=torch.int32),
                 ttnn.uint32,
@@ -375,7 +386,7 @@ class SparseKvDispatchPlanner:
             compact_indices=compact_indices,
             stripe_chunk=stripe_chunk,
             max_rows=max_rows,
-            inbox=self._inbox[slot],
+            inbox=self._inbox[inbox_key],
             rank_table=rank_table,
             replay_buffer=self._replay_buffer(slot, max_rows, stripe_chunk),
         )

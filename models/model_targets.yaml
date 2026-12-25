@@ -2499,7 +2499,7 @@ targets:
             accuracy:
               top1: 75.375
               top1_tolerance: 0.01
-            owner_id: U085GDCAZTN # Pavle Josipovic
+            owner_id: U084B1CES7M # Borys Bradel
             team: ttnn
       wh_llmbox_perf:
         entries:
@@ -2514,7 +2514,7 @@ targets:
             accuracy:
               top1: 75.456
               top1_tolerance: 0.01
-            owner_id: U085GDCAZTN # Pavle Josipovic
+            owner_id: U084B1CES7M # Borys Bradel
             team: ttnn
 
   # Tier 3 is exempt from perf targets, but these three e2e tests measure throughput and

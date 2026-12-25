@@ -878,8 +878,8 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
         const size_t crta_words =
             static_cast<size_t>(layout.vararg_section_offset) + schema->num_common_runtime_varargs;
 
-        // Per-node RTAs: [ named | per-node tensor bindings | fabric connections | varargs ], with the vararg count
-        // from the schema.
+        // Per-node RTAs: [ named | per-node tensor bindings | fabric connections | fabric muxes | varargs ], with the
+        // vararg count from the schema.
         const size_t rta_vararg_offset = kernel->get_rta_layout().vararg_section_offset;
 
         // Reserve unique RTAs first so set_common_runtime_args can validate against
@@ -902,8 +902,10 @@ void ProgramImpl::reserve_runtime_arg_buffers() {
             std::vector<uint32_t> zeros(rta_words, 0u);
             kernel->set_runtime_args(core, zeros);
         }
-        // Fabric connection words are fixed at construction, so they do not depend on Program::set_program_run_args.
+        // Fabric connection and fabric mux words are fixed at construction, so they do not depend on
+        // Program::set_program_run_args.
         kernel->write_fabric_connection_runtime_args();
+        kernel->write_fabric_mux_runtime_args();
 
         if (crta_words == 0) {
             continue;
@@ -3561,6 +3563,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         Inspector::program_compile_already_exists(this, device, build_env.build_key());
         return;
     }
+    this->validate_dataflow_buffer_noc_api_version(device_context_id);
     ScopedBusyClock compile_busy(kProgramCompileBusy);
     // Forget sub-devices derived before the first compile, for every manager and device: they may predate the program's
     // last kernels and objects.
