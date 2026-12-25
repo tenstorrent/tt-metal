@@ -304,7 +304,8 @@
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/sdpa -xv -m "not disable_fast_runtime_mode"'
   skus:
     bh_p100:
-      timeout: 15
+      # 280 of 364 tests took 886s in L2 nightly on 2026-12-25; the full suite is estimated at 20-21 min.
+      timeout: 25
     bh_p150b_civ2:
       # LLK asserts took 846s on Ubuntu 24.04 and hit 900s on 22.04 in Sanity Debug #1082.
       timeout: 20
