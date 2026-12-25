@@ -207,14 +207,20 @@ def plan(mesh_device, *, cluster_axis, topology, num_links):
         raise ValueError(f"all_gather_rms_norm: cluster_axis={cluster_axis} has size {G}; a group needs >= 2 devices")
     node = lambda coord: mesh_device.get_fabric_node_id(ttnn.MeshCoordinate(*coord))
     want_ring = topology == ttnn.Topology.Ring
-    if want_ring:
+    if want_ring and G > 2:  # a 2-device ring is the line over the same link pair
         if not _fabric_wraps(fabric_config, cluster_axis):
             raise ValueError(
                 f"all_gather_rms_norm: Ring along cluster_axis={cluster_axis} needs a fabric config that wraps it "
                 f"(active: {fabric_config})"
             )
         for grp in groups:
-            if not ttnn.get_forwarding_link_indices(mesh_device, node(grp[-1]), node(grp[0])):
+            # Under a 2D fabric get_forwarding_link_indices also answers for a destination reached the long way round,
+            # so a wrap link is recognised by its direction: the hop last -> first must leave in the group's forward
+            # direction (the direction of first -> second), not back along the line.
+            fwd_dir = ttnn.get_eth_forwarding_direction(mesh_device, node(grp[0]), node(grp[1]))
+            wrap_dir = ttnn.get_eth_forwarding_direction(mesh_device, node(grp[-1]), node(grp[0]))
+            links = ttnn.get_forwarding_link_indices(mesh_device, node(grp[-1]), node(grp[0]))
+            if not links or wrap_dir != fwd_dir:
                 raise ValueError(
                     f"all_gather_rms_norm: Ring along cluster_axis={cluster_axis}: no wrap link {grp[-1]} -> {grp[0]}"
                 )
@@ -546,6 +552,10 @@ def create_mesh_program_descriptor(
         for i in range(NUM_SEMS)
     ]
     src = ttnn.KernelDescriptor.SourceType.FILE_PATH
+    # Stage zones (MaybeDeviceZoneScope) stay in the kernels; they are compiled in only for a per-stage breakdown run
+    # (AGRMS_ZONES=1). With the device profiler on, the whole-op timing protocol (eval/ccl_perf.py: 600 programs per
+    # profiler read) loses programs once every RISC also writes its stage markers, so whole-op runs build without them.
+    zone_defs = [] if os.environ.get("AGRMS_ZONES") == "1" else [("KERNEL_LIB_NO_PERF_ZONES", "1")]
 
     mesh_desc = ttnn.MeshProgramDescriptor()
     for coord, ch in chips.items():
@@ -651,6 +661,7 @@ def create_mesh_program_descriptor(
                 core_ranges=worker_set,
                 compile_time_args=reader_ct,
                 runtime_args=reader_rt,
+                defines=zone_defs,
                 config=dm("RISCV_1", NOC0),
             ),
             ttnn.KernelDescriptor(
@@ -659,6 +670,7 @@ def create_mesh_program_descriptor(
                 core_ranges=worker_set,
                 compile_time_args=writer_ct,
                 runtime_args=writer_rt,
+                defines=zone_defs,
                 config=dm("RISCV_0", NOC1),
             ),
             ttnn.KernelDescriptor(
@@ -667,6 +679,7 @@ def create_mesh_program_descriptor(
                 core_ranges=worker_set,
                 compile_time_args=compute_ct,
                 runtime_args=compute_rt,
+                defines=zone_defs,
                 config=compute_cfg,
             ),
             ttnn.KernelDescriptor(
@@ -682,6 +695,7 @@ def create_mesh_program_descriptor(
                     SEM_OWN_READY,
                 ],
                 runtime_args=hub_rt,
+                defines=zone_defs,
                 config=dm("RISCV_0", NOC0),
             ),
             ttnn.KernelDescriptor(
@@ -690,7 +704,7 @@ def create_mesh_program_descriptor(
                 core_ranges=port_set,
                 compile_time_args=port_reader_ct,
                 runtime_args=port_reader_rt,
-                defines=port_key,
+                defines=port_key + zone_defs,
                 config=dm("RISCV_1", NOC0),
             ),
         ]
@@ -720,7 +734,7 @@ def create_mesh_program_descriptor(
                     ]
                     + out_ct,
                     runtime_args=rt_l,
-                    defines=port_key,
+                    defines=port_key + zone_defs,
                     config=dm("RISCV_0", NOC1),
                 )
             )

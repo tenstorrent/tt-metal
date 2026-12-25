@@ -43,7 +43,7 @@
 | Calculator estimate, chosen design (norm_first) | 136.6 us slowest chip | `opgraph.py opgraph_problem.json opgraph_builder.py --opt scheme=norm_first` |
 | Calculator estimate, rejected (gather_first, unpipelined) | 178.3 us | `--opt scheme=gather_first` |
 | Stock path being replaced | 222.4 us slowest chip (all_gather 123-132 + rms_norm 90.6) | feature_spec perf case extras |
-| Measured, Phase 0 | see Perf baseline (Stage 3) below | |
+| **Measured, Phase 0** | **fastest chip 155.2 us, slowest 157.4 us** (4.31x / 4.37x SOL) | `perf_focus_measure.py` (eval/ccl_perf.py protocol, 5 experiments); breakdown: ~32 us local chain before the ~120 us transport |
 
 Calculator notes. `pipeline_spec.py --sweep` refuses this op: its `fabric.pattern` has `direct` (all-to-all) and
 `relay` (reduce-scatter) only, no all-gather of a replicated output (`x tensor gamma: axis wg has 176 tiles per chip,
@@ -144,7 +144,8 @@ fabric connection per port, one flush per batch.
 | partial -> hub | 32 x fp32 (128 B) | writer compacts col 0, NoC write to hub S[p][t][g] + sem inc | fp32 on the wire |
 | hub -> port -> fabric | fp32 block (Mt * NG * 128 B) | port reads S[p] into its landing slot L[p] (global L1 scratch, same address on every chip), one-hop packets, last packet fused inc of the peer's stats counter | relayed hop by hop like the data |
 | landed stats -> hub | fp32 | port NoC-writes L[q] to hub S[q] + inc | hub counts G-1 |
-| hub S -> worker stats tile | fp32 tile, column k = partial k | reader NoC-reads its rows, scatters into columns of a zeroed tile | UnpackToDestFp32 CB |
+| hub S -> every core | fp32 bytes | hub multicasts the whole stats scratch (G * Mt * NG * 128 B) to the grid, then sets every core's stats-ready semaphore (multicast) | same scratch address on every core |
+| scratch -> worker stats tile | fp32 tile, column k = partial k | reader scatters its rows' K vectors into columns of a zeroed tile (local L1) | UnpackToDestFp32 CB |
 | combine | fp32 | SFPU REDUCE_ROW (Accurate) x (1/W) -> cb_mean_sq | exact fp32 sum, same order on every core/chip |
 | rinv | fp32 | FPU add eps (bf16 col tile), SFPU rsqrt exact, unary bcast col | = stock EX2PE path |
 | normalize | fp32 (cb_normed) | FPU mul x * rinv_bcast | = stock XMM * EX2PE (XMM is x exactly) |
@@ -179,10 +180,14 @@ fabric connection per port, one flush per batch.
 | cb_rinv_bcast | 9 | fp32 tile | 1 | one per row, held across the row's blocks | fp32 | compute | compute | pass 2 |
 | cb_normed | 10 | fp32 tile | 2*compute_block | block pipeline into gamma mul | fp32 | compute | compute | pass 2 (gamma only) |
 | cb_out_tiles | 11 | out tile | 2*compute_block | double-buffered writer | out dtype | compute | writer | pass 2 |
-| cb_stats_stage | 12 | K*128 B | 1 | raw partial vectors of one row before the scatter | fp32 bytes | reader | reader (scratch) | pass 2 |
 
 Port cores: cb_chunks (index 0) 2 * group * run_pages pages of the output page size (reader -> sender), as the example.
-Stats landing (ports) and S (hub) live in one persistent L1 scratch tensor (same address on every chip), not CBs.
+Stats landing (ports), S (hub) and each worker's copy live in one persistent L1 scratch tensor sharded over the whole
+grid (same address on every core of every chip), not CBs.
+
+Stage zones: every kernel carries `MaybeDeviceZoneScope("AGR-...")` at its stage boundaries (waits split from work);
+they compile in for a breakdown run only (`AGRMS_ZONES=1` -> no `KERNEL_LIB_NO_PERF_ZONES` define), because the
+whole-op timing protocol (600 programs per profiler read) loses programs when every RISC also writes stage markers.
 
 ## Block Operation Realization / API Mapping
 

@@ -20,7 +20,7 @@ Page sizes: `Px` = x tile (2048 B bf16 / 4096 B fp32), `Po` = out tile (= Px), `
 | cb_rinv_bcast | 1 | 1 | {t: streams, c: held across the row's blocks} | Float32 | compute | compute | pass 2 | none: held for the whole row while cb_rinv is reused |
 | cb_normed | 2*B | B | {t: streams, c: streams -> 2B, blk: spans} | Float32 | compute | compute | pass 2 (gamma only) | none: live with cb_out_tiles; double-buffered |
 | cb_out_tiles | 2*B | B | {t: streams, c: streams -> 2B, blk: spans} | out dtype | compute | writer | pass 2 | none: compute -> writer handoff |
-| cb_stats_stage | 1 (K*128 B) | 1 | {k: spans} | raw fp32 bytes | reader | reader | pass 2 | could alias cb_stats_stage <-> cb_partial (disjoint) — different producers (reader vs compute), no |
+| stats scratch (not a CB) | G * Mt * NG * 128 B, persistent L1 tensor sharded over the whole grid | all G slots | {k: spans, t: spans (all rows)} | raw fp32 bytes | hub multicast (+ own writer slot) | reader | pass 2 | none: one address on every core of every chip (the ports' landing and the hub's S are the same tensor); a row-only copy would need per-worker unicasts from the hub (slower) |
 
 Page formats follow `fp32_dest_acc_en=True`: every intermediate is Float32 (stock's `interm_data_format`).
 
@@ -33,8 +33,9 @@ Page formats follow `fp32_dest_acc_en=True`: every intermediate is Float32 (stoc
 | K | G * NG <= 32 | NG = min(workers // n_row_groups, Wt, 32 // G) |
 | B | 4 | fp32 DEST half-sync |
 
-Per-worker footprint: `R*C*Px + 2*2048 + C*Pg + C*4096 + 2*4096 + 2*4096 + 3*4096 + 2B*4096 + 2B*Po + K*128`.
-Perf case (R=1, C=8, bf16 gamma TILE, K=24): 16 + 4 + 16 + 32 + 8 + 8 + 12 + 32 + 16 + 3 = 147 KiB.
+Per-worker footprint: `R*C*Px + 2*2048 + C*Pg + C*4096 + 2*4096 + 2*4096 + 3*4096 + 2B*4096 + 2B*Po` CBs, plus the
+stats scratch `G*Mt*NG*128` (51 KiB on the perf case).
+Perf case (R=1, C=9, bf16 gamma TILE, K=20): 18 + 4 + 18 + 36 + 8 + 8 + 12 + 32 + 16 = 152 KiB of CBs + 51 KiB scratch.
 Largest INPUTS case on the worker side: (2048, 1280) per chip -> Mt=64, NG=1, C=40: 80 + 4 + 80 + 160 + 8 + 8 + 12 + 32 + 16 = 400 KiB (fits; host check raises above the allocator budget).
 
 ## Port cores
@@ -55,10 +56,10 @@ Largest INPUTS case on the worker side: (2048, 1280) per chip -> Mt=64, NG=1, C=
 | Tensor | DRAM crossings | Cross-core | Notes |
 |---|---|---|---|
 | x | read once (880 tiles) | — | resident in worker L1 for both passes |
-| gamma | read once per worker (each worker its C tiles; 880 tile reads... = NG distinct tiles x row groups) | — | 44 distinct tiles; each read by the 20 row groups that own its column (reuse-shared: could be multicast, deferred: 1.8 MB of L1 reads vs 1.8 MB of x) |
+| gamma | each worker reads its C tiles once: 44 distinct tiles, each read by the 20 row groups that own its column (880 tile reads) | — | reuse-shared along rows: a multicast is deferred (off the critical path: it overlaps the x read) |
 | out own slice | written once (880), read once by the ports (880) | — | the read-back is the relay design's cost (perf lamp) |
 | out remote slices | written by the fabric (2640) | — | relays read landed slices back: chip p relays sum over its schedule (<= 1760 tiles) |
-| partials | none (L1) | 20 x 6 x 128 B to the hub, G-1 blocks from ports to the hub, K x 128 B per worker from the hub | fp32 on the wire |
+| partials | none (L1) | 20 x 5 x 128 B to the hub, G-1 blocks from ports to the hub, one multicast of G x 20 x 5 x 128 B (51 KiB) from the hub to the grid | fp32 on the wire |
 
 Cheapest-traffic split considered: R1 (normalize own slice, gather normalized slices) moves the minimum fabric bytes
 (the slices themselves, + M*NG*4 B of stats per chip) and the minimum local work (each element normalized once in the
