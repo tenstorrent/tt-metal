@@ -7,10 +7,16 @@
 // Per output block, for each K chunk (one filter row of the im2col window, or the whole window):
 //   1. Tilize the chunk's row-major activation sticks into act_tilized. Height-sharded: every chunk, from act.
 //      Block-sharded: every in0_nblocks_w_tilize chunks, from act_row_major; the reader mcasts it back as act.
-//   2. Matmul the chunk. Chunks before the last pack each subblock into the partials DFB: chunk 0 overwrites,
-//      later chunks L1-accumulate onto the same reserved tiles (with or without packer_l1_acc). The last chunk
+//   2. Matmul the chunk. Chunks before the last pack each subblock into the partials scratchpad: chunk 0
+//      overwrites, later chunks L1-accumulate onto the same tiles (with or without packer_l1_acc). The last chunk
 //      seeds Dest with partials + bias row (a plain copy without bias; the bias row alone with one chunk), adds its
 //      matmul on top and packs to out with packer ReLU. There is no separate bias pass.
+// L1 this kernel both packs and unpacks is a scratchpad, ordered by the compute semaphore `packed` (capacity 1)
+// instead of DFB tile counters:
+//   - act_tilized when the matmul reads it (every case but the block-sharded act mcast, where the reader consumes
+//     the act_tilized DFB): PACK wait_not_full, tilize, up; UNPACK wait_min, the chunk's unpacks, down. PACK runs in
+//     order, so a chunk's up also says the previous chunk's partials are packed.
+//   - the partials alone, under the act mcast: PACK ups after the last partials pack, UNPACK takes it for the reload.
 // out is this node's shard of the output tensor (a LocalTensorAccessor): only this kernel writes it and nothing in
 // the program reads it, so it needs no DFB and no sync; block b packs at tile b * OUT_BLK.
 // skip_compute cores tilize and drain their activation only.
@@ -36,6 +42,8 @@
 #include "api/compute/experimental/2_0/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/semaphore.h"
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
@@ -57,6 +65,17 @@ inline void tilize_rows(DIn& in, DOut& out) {
         out.reserve_back(KT);
         ex::tilize_block<KT>(in.template front<In>(), out.template back<Out>());  // the unpack between wait and pop
         out.push_back(KT);
+        in.pop_front(KT);
+    }
+}
+
+// Tilizes `rows` rows of KT row-major tiles from `in` into the L1 region `out`: row r lands at tile r * KT.
+template <std::uint32_t KT, std::uint32_t rows, class In, class Out, class DIn>
+inline void tilize_rows_into(DIn& in, Out out) {
+    ex::tilize_init<KT>(in.template front<In>(), out);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        in.wait_front(KT);
+        ex::tilize_block<KT>(in.template front<In>(), out, 0, r * KT);  // the unpack between wait and pop
         in.pop_front(KT);
     }
 }
@@ -111,6 +130,7 @@ void kernel_main() {
 
     // Tilize source -> act_tilized; the matmul reads act_tilized (height-sharded, or block-sharded without the act
     // mcast) or the mcast act (block-sharded).
+    Semaphore packed(sem::packed);
 #ifdef HAS_ACT_ROW_MAJOR
     static_assert(!height_sharded);
     using ActRM = LLKOperandFrom<dfb::act_row_major>;
@@ -120,21 +140,25 @@ void kernel_main() {
     using ActRM = LLKOperandFrom<dfb::act>;
     DataflowBuffer act_rm(dfb::act);
 #endif
-    using Tilized = LLKOperandFrom<dfb::act_tilized>;
-    DataflowBuffer tilized(dfb::act_tilized);
 #if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
+    using Tilized = LLKOperandFrom<dfb::act_tilized>;
     using In0 = LLKOperandFrom<dfb::act>;
+    DataflowBuffer tilized(dfb::act_tilized);
     DataflowBuffer act(dfb::act);
-    auto& in0 = act;
+    constexpr bool SELF_TILIZE = false;
+    const auto in0 = [&] { return act.front<In0>(); };
 #else
-    using In0 = Tilized;
-    auto& in0 = tilized;  // one object per buffer: the tilize producer and the matmul consumer share its state
+    static_assert(height_sharded || nchunks_per_tilize == 1, "2.0 conv: one tilized block per matmul chunk");
+    using In0 = LLKOperandFrom<scratch::act_tilized>;
+    const In0 tilized = Scratchpad<std::uint16_t>(scratch::act_tilized).operand<In0>();
+    constexpr bool SELF_TILIZE = true;
+    const auto in0 = [&] { return tilized; };
 #endif
     using In1 = LLKOperandFrom<dfb::weights>;
-    using Part = LLKOperandFrom<dfb::matmul_partials>;
+    using Part = LLKOperandFrom<scratch::matmul_partials>;
     using Out = LLKOperandFrom<tensor::output>;
     DataflowBuffer in1(dfb::weights);
-    DataflowBuffer part(dfb::matmul_partials);
+    const Part part = Scratchpad<std::uint16_t>(scratch::matmul_partials).operand<Part>();
     const Out out = LocalTensorAccessor<std::uint16_t>(tensor::output).operand<Out>();
     std::uint32_t out_tile = 0;  // the current block's first output tile
 
@@ -150,7 +174,7 @@ void kernel_main() {
 #endif
 
     // matmul: in0 -> SrcB, in1 -> SrcA.
-    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.template front<In0>(), in1.front<In1>(), out);
+    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0(), in1.front<In1>(), out);
 #ifdef SFPU_ACTIVATION_OP
     namespace op = ckernel::op;
     // No other SFPU init runs, so one init serves every call.
@@ -162,15 +186,32 @@ void kernel_main() {
         for (std::uint32_t bh = 0; bh < num_blocks_h; ++bh) {
             for (std::uint32_t k = 0; k < NUM_K; ++k) {
                 if (height_sharded || k % nchunks_per_tilize == 0) {
+#if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
                     tilize_rows<KT, tilize_rows_per_chunk, ActRM, Tilized>(act_rm, tilized);
+#else
+                    PACK((packed.wait_not_full()));  // the matmul is done with the previous chunk
+                    tilize_rows_into<KT, tilize_rows_per_chunk, ActRM>(act_rm, tilized);
+                    PACK((packed.up(1)));
+#endif
                 }
-                if (skip_compute) {
-                    drop_front<In0>(in0, in0_block_num_tiles);
+                if (skip_compute) {  // drop the chunk unread
+#if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
+                    drop_front<In0>(act, in0_block_num_tiles);
+#else
+                    UNPACK((packed.down(1)));
+#endif
                     continue;
                 }
                 const bool last = k == NUM_K - 1;
                 const bool reload = last && NUM_K > 1;
-                in0.wait_front(in0_block_num_tiles);
+                // This chunk's unpacks read L1 the PACK thread wrote: act_tilized, and the partials on a reload.
+                const bool gated = SELF_TILIZE || reload;
+#if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
+                act.wait_front(in0_block_num_tiles);
+#endif
+                if (gated) {
+                    UNPACK((packed.wait_min(1)));
+                }
                 in1.wait_front(in1_block_num_tiles);
 #ifdef FUSE_BIAS
                 // Pushed once, after the first block's last weights chunk; resident for every block.
@@ -178,15 +219,6 @@ void kernel_main() {
                     bias.wait_front(bias_ntiles);
                 }
 #endif
-                if constexpr (NUM_K > 1) {
-                    if (k == 0) {
-                        part.reserve_back(OUT_BLK);  // every chunk packs (and L1-accumulates) onto these tiles
-                    }
-                }
-                if (reload) {
-                    part.push_back(OUT_BLK);
-                    part.wait_front(OUT_BLK);
-                }
                 if (last) {
                     if constexpr (UNTILIZE) {
                         ex::pack_untilize_dest_init<SW, OUT_W>(out);
@@ -194,10 +226,10 @@ void kernel_main() {
                         ex::pack_init<RELU>(out);  // also clears L1 acc
                     }
                 } else {
-                    ex::pack_init(part.back<Part>());
+                    ex::pack_init(part);  // every chunk packs (and L1-accumulates) onto the same tiles
                     ex::pack_reconfig_l1_acc(k > 0);
                 }
-                ex::matmul_block_init<SW, SH, KT>(in0.template front<In0>(), in1.front<In1>(), 0);
+                ex::matmul_block_init<SW, SH, KT>(in0(), in1.front<In1>(), 0);
 
                 for (std::uint32_t sh = 0; sh < in0_num_subblocks; ++sh) {
                     for (std::uint32_t sw = 0; sw < in1_num_subblocks; ++sw) {
@@ -209,11 +241,10 @@ void kernel_main() {
 #ifdef FUSE_BIAS
                         const Bias bf = bias.front<Bias>();
                         if (reload) {  // partials + bias row of output column in1_off + c
-                            const Part pf = part.front<Part>();
-                            ex::bcast_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW>(pf, bf);
+                            ex::bcast_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW>(part, bf);
                             for (std::uint32_t i = 0; i < SUB; ++i) {
                                 ex::add_tiles_bcast<BroadcastType::ROW>(
-                                    pf, bf, s * SUB + i, bias_col + in1_off + i % SW, i);
+                                    part, bf, s * SUB + i, bias_col + in1_off + i % SW, i);
                             }
                         } else if (last) {  // one chunk: the bias row alone (the op reads src tile 0: window it)
                             ex::unary_bcast_init<BroadcastType::ROW>(bf);
@@ -225,20 +256,16 @@ void kernel_main() {
                         constexpr bool SEEDED = true;
 #else
                         if (reload) {  // partials
-                            copy_to_dest<SW, SH>(part.front<Part>(), s * SUB);
+                            copy_to_dest<SW, SH>(part, s * SUB);
                         }
                         constexpr bool SEEDED = false;
 #endif
                         if (last && (SEEDED || reload)) {
-                            ex::matmul_block_init<SW, SH, KT>(in0.template front<In0>(), in1.front<In1>(), 0);
+                            ex::matmul_block_init<SW, SH, KT>(in0(), in1.front<In1>(), 0);
                         }
                         for (std::uint32_t kt = 0; kt < KT; ++kt) {
                             ex::matmul_block<SW, SH, KT>(
-                                in0.template front<In0>(),
-                                in1.front<In1>(),
-                                in0_off + kt,
-                                in1_off + kt * in1_block_w,
-                                0);
+                                in0(), in1.front<In1>(), in0_off + kt, in1_off + kt * in1_block_w, 0);
                         }
 #ifdef SFPU_ACTIVATION_OP
                         if (last) {
@@ -253,7 +280,7 @@ void kernel_main() {
                         ckernel::tile_regs_commit();
                         if (!last) {
                             ckernel::tile_regs_wait();
-                            ex::pack_block<SW, SH>(part.back<Part>(), 0, s * SUB);
+                            ex::pack_block<SW, SH>(part, 0, s * SUB);
                             ckernel::tile_regs_release();
                         } else if constexpr (UNTILIZE) {
                             // Row r of the subblock goes to output tile row sh * SH + r, column block sw.
@@ -272,12 +299,17 @@ void kernel_main() {
                         }
                     }
                 }
-                if constexpr (NUM_K > 1) {
-                    if (last) {
-                        part.pop_front(OUT_BLK);  // the reload unpacks are the TDMA ops between wait and pop
+                if constexpr (!SELF_TILIZE && NUM_K > 1) {
+                    if (k == NUM_K - 2) {
+                        PACK((packed.up(1)));  // the partials are complete: the last chunk reloads them
                     }
                 }
-                in0.pop_front(in0_block_num_tiles);
+                if (gated) {
+                    UNPACK((packed.down(1)));  // after this chunk's unpacks
+                }
+#if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
+                act.pop_front(in0_block_num_tiles);
+#endif
                 in1.pop_front(in1_block_num_tiles);
             }
             out_tile += OUT_BLK;
