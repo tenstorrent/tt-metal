@@ -6,6 +6,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "mhc_split_sinkhorn.hpp"
@@ -72,9 +73,9 @@ void bind_experimental_mhc_split_sinkhorn_operation(nb::module_& mod) {
 
             Args:
                 streams: [T,4*C] FP32 or BF16. Updated streams retain this dtype.
-                h: [T,C] BF16 sublayer output.
-                post: [T,4] FP32 sublayer coefficients.
-                comb: [T,16] FP32.
+                h: [T,C] BF16 sublayer output, or [T,5*C] packed Engram keys and value when comb is None.
+                post: [T,4] FP32 sublayer coefficients or Engram gates.
+                comb: [T,16] FP32. None uses identity mixing and reads only the last C columns of h.
                 next_pre: [T,4] FP32 collapse coefficients.
                 fn_t: [4*C,24] FP32 projection.
                 norm_weight: [1,C] BF16 for FP32 streams, FP32 for BF16 streams.
@@ -89,7 +90,7 @@ void bind_experimental_mhc_split_sinkhorn_operation(nb::module_& mod) {
         nb::arg("streams").noconvert(),
         nb::arg("h").noconvert(),
         nb::arg("post").noconvert(),
-        nb::arg("comb").noconvert(),
+        nb::arg("comb").noconvert().none(),
         nb::arg("next_pre").noconvert(),
         nb::arg("fn_t").noconvert(),
         nb::arg("norm_weight").noconvert(),

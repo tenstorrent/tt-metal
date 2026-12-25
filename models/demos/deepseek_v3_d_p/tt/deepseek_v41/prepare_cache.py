@@ -32,7 +32,7 @@ def main():
     checkpoint = adapter.load_hf_config()
     cache = adapter.weight_cache_path(MESH)
     if args.adopt is not None:
-        cache.mkdir(parents=True, exist_ok=False)
+        cache.mkdir(parents=True, exist_ok=True)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH)) if build else None
     size = 0
     try:
