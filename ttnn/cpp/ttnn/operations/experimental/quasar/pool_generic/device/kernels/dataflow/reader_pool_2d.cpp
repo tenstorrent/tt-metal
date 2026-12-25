@@ -11,12 +11,6 @@
 #include "experimental/kernel_args.h"
 #include <ttnn/cpp/ttnn/operations/experimental/quasar/pool_generic/device/kernels/pool_kernels_common.hpp>
 
-#define ENABLE_DEBUG_PRINT 0
-
-#if ENABLE_DEBUG_PRINT == 1
-#include "api/debug/dprint.h"
-#include "api/debug/dprint_pages.h"
-#endif
 
 // Read kernel data for normal max/average pooling (without indices)
 template <
@@ -167,8 +161,6 @@ ALWI void read_kernel_with_top_left_index(
  * Pool 2D (Max pool 2D and Avg pool 2D)
  */
 void kernel_main() {
-#if ENABLE_DEBUG_PRINT == 1
-#endif
     constexpr uint32_t reader_nindices = get_arg(args::reader_nindices);
     constexpr uint32_t kernel_h = get_arg(args::kernel_h);
     constexpr uint32_t kernel_w = get_arg(args::kernel_w);
@@ -436,21 +428,6 @@ void kernel_main() {
                 in_cb_sz,
                 bf16_init_value,
                 max_tiles_per_reduction>(in_cb, clear_value_cb, ind, in_l1_read_base_addr);
-#if ENABLE_DEBUG_PRINT == 1
-            // [DIAG] Peek THIS reader's just-filled input CB (reader is producer; on DM get_read_ptr still
-            // points at the base page it filled, before compute pops). Tilized face0 row0 = first 16
-            // channels of the window's first row -> should read 1..16 for the deterministic input. If
-            // reader1's in_cb_1 reads 0 while reader0's in_cb_0 reads 1..16, the split reader1 input feed
-            // is the bug (not the pack). Only the first stick is reliable (rd_ptr stays at base after).
-            if (stick_idx == my_lane) {
-                volatile tt_l1_ptr uint16_t* ip = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(in_cb.get_read_ptr());
-                // face0 = tilized rows 0..15, each row = 16 channels; ip[r*16+0] = row r channel 0.
-                // Window rows (the 9 sticks) should read the input value (channel 0 -> 1); cleared/tail
-                // rows read the pool identity (-inf). Shows whether reader1 fills its window rows at all.
-                for (uint32_t r = 0; r < 16; ++r) {
-                }
-            }
-#endif
             // [DEBUG scratch->out workaround] We just fed the input for this output stick; compute reduces
             // it and packs the CORRECT full-tile reduced DEST into our scratch CB (row 0 = all channels).
             // write_out_stick (for the previous stick) wait_fronts that push (ordering for free via the SPSC
