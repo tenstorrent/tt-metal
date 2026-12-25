@@ -5,3 +5,4 @@
 | Weight packer, layout, layer image | 0.5 | 0.15 | - | byte-equal to ttnn, every element placed once |
 | W stream (DRAM to matmul in place) | 1.0 | 0.15 | within 1.1x of the read floor | 1.02-1.04x on layers 0, 2, 5 |
 | Reader split 2+2 against 3+1 | 0.1 | 0.05 | even stage ends | slowest core at end of gate 26 us, was 35 (layer 5) |
+| Layer boundary, 1 user (reduce over 32 cores x 4 chips, norm, streams, next mix and norm, broadcast) | 1.0 | 0.25 | ~9 us | 17.9 us, correct (errors <= 2e-3, replicas identical). Excess: lane hand-out 1.2, sums sent 2.6, root sums 1.6, root scalars 2.5 (RISC copies), root send 1.4 |
