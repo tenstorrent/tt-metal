@@ -104,8 +104,9 @@ A model provider makes the model in two steps, so a bad request fails before a d
   and checks it against the mesh (`MeshPlan`: its tensor-parallel size, say), and returns a `ModelProvider`: its
   `tokenizer`, the `base_model` name checkpoints record, whether it `exports_hf`.
 - `provider.build()` runs on the open device and returns a `BuiltModel`: the model that trains (a `LoraModel` with
-  LoRA), the base model, and its `hf_spec` (which the `peft` and `hf` formats need; without one a run saves `tt`
-  checkpoints).
+  LoRA), the base model, its `hf_spec` (which the `peft` and `hf` formats need; without one a run saves `tt`
+  checkpoints), optional `hf_source_dir`, and optional `loaded` (`ttml.formats.hf.LoadResult` so `ttml.jobs.bringup`
+  can verify every parameter was loaded).
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over
