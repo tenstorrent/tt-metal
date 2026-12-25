@@ -32,7 +32,7 @@ case "$1" in
                 *) files+=("$file") ;;
             esac
         done
-        export DSV41_GATE_MHC=1
+        export DSV41_GATE_MHC=bh_sc1
         scripts/run_safe_pytest.sh --run-all "${files[@]}" "$tests/pcc/test_mhc_mix.py" \
             "$tests/pcc/test_mhc.py::test_v41_pre_handoff" "$tests/pcc/test_mhc.py::test_v41_checkpoint_handoff" \
             "$tests/pcc/test_mhc.py::test_v41_trace_handoff" "$tests/perf/test_mhc_handoff.py" -vv \

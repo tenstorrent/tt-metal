@@ -29,6 +29,18 @@ ttnn::Tensor mhc_pre_mix(const ttnn::Tensor& streams, const ttnn::Tensor& pre);
 ttnn::Tensor mhc_post_mix(
     const ttnn::Tensor& streams, const ttnn::Tensor& sublayer, const ttnn::Tensor& post, const ttnn::Tensor& comb);
 
+// Update the streams, collapse them with the carried pre vector and return
+// {updated streams, learned RMSNorm output, normalized next Sinkhorn logits}.
+std::array<Tensor, 3> mhc_post_norm(
+    const Tensor& streams,
+    const Tensor& h,
+    const Tensor& post,
+    const Tensor& comb,
+    const Tensor& next_pre,
+    const Tensor& fn_t,
+    const Tensor& norm_weight,
+    float norm_eps);
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::mhc_split_sinkhorn
 
 namespace ttnn {

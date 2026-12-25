@@ -24,7 +24,25 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
 
+#if defined(MHC_SINKHORN_4X4) && defined(TRISC_MATH)
+#include "sfpi.h"
+#include "llk_math_eltwise_unary_sfpu_params.h"
+#endif
+
 namespace {
+
+#if defined(MHC_SINKHORN_4X4) && defined(TRISC_MATH)
+// Emulate the FP32 -> Tf32 conversion that copy_tile used to perform
+// between the FPU sum and reciprocal. Only the 16 left columns are live.
+void truncate_sum() {
+    using namespace sfpi;
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        dst_reg[i] = as<vFloat>(as<vUInt>(vFloat(dst_reg[i])) & 0xffffe000u);
+        dst_reg[16 + i] = as<vFloat>(as<vUInt>(vFloat(dst_reg[16 + i])) & 0xffffe000u);
+    }
+}
+#endif
 
 constexpr uint32_t CB_MIXES = 0;   // c_0  (mixes, streamed)
 constexpr uint32_t CB_CONSTS = 1;  // c_1  (8 resident tiles)
@@ -51,13 +69,26 @@ constexpr uint32_t TWO_BITS = 0x40000000u;  // 2.0f
 // there is no shared eltwise-helper layer to call into yet, so they are local.
 
 // out <- a @ consts[b_tile].  Reads a[0] and consts[b_tile]; pops neither.
-FORCE_INLINE void mm(uint32_t a, uint32_t b_tile, uint32_t out) {
+template <bool reciprocal = false>
+FORCE_INLINE void mm(uint32_t a, uint32_t b_tile, uint32_t out, bool use_eps = false, uint32_t eps_bits = 0) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
     reconfig_data_format(a, CB_CONSTS);
     matmul_init(a, CB_CONSTS);
     tile_regs_acquire();
     matmul_tiles(a, CB_CONSTS, 0, b_tile, 0);
+#ifdef MHC_SINKHORN_4X4
+    if constexpr (reciprocal) {
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(truncate_sum, 0, VectorMode::None)));
+        if (use_eps) {
+            binop_with_scalar_tile_init();
+            add_unary_tile(0, eps_bits);
+        }
+        recip_tile_init();
+        recip_tile(0);
+    }
+#endif
     tile_regs_commit();
     tile_regs_wait();
     cb_out.reserve_back(1);
@@ -152,9 +183,13 @@ FORCE_INLINE void unary(uint32_t a, uint32_t op, uint32_t scalar_bits, uint32_t 
 
 // m_out <- m_in / (m_in @ K [+ eps]).  m_in is popped (consumed by the final mul).
 FORCE_INLINE void normalize(uint32_t m_in, uint32_t k_tile, bool use_eps, uint32_t eps_bits, uint32_t m_out) {
+#ifdef MHC_SINKHORN_4X4
+    mm<true>(m_in, k_tile, CB_RECIP, use_eps, eps_bits);
+#else
     mm(m_in, k_tile, CB_RS);                                              // RS = m_in @ K
     unary(CB_RS, use_eps ? OP_RECIP_EPS : OP_RECIP, eps_bits, CB_RECIP);  // RECIP = 1/(RS[+eps])
-    mul(m_in, CB_RECIP, m_out);                                           // m_out = m_in * RECIP
+#endif
+    mul(m_in, CB_RECIP, m_out);  // m_out = m_in * RECIP
 }
 
 }  // namespace
