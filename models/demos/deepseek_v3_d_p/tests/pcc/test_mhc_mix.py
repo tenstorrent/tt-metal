@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Direct contracts for the native four-stream FP32 Blackhole mixers."""
+"""Direct contracts for the native four-stream Blackhole mixers."""
 
 import pytest
 import torch
@@ -9,7 +9,7 @@ import ttnn
 from models.common.utility_functions import run_for_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, recorded_call
 from models.demos.glm53_flash.custom_ops.mhc_post_mix.op import MhcPostMix
 
 pytestmark = [run_for_blackhole(), pytest.mark.use_module_device]
@@ -58,6 +58,63 @@ def test_mhc_mix_rebinding(device, tokens, width):
             host = ttnn.to_torch(actual)
             assert_accurate(expected, host, name=mode, pcc_threshold=0.999999, nrmse_threshold=2e-6)
             torch.testing.assert_close(host, expected, atol=3e-6, rtol=2e-6)
+
+
+def test_bf16_residual_storage(device, expect_error):
+    """The native collapse/update must match the old FP32 graph bit-for-bit, including ties."""
+    rng = torch.Generator().manual_seed(71)
+    tokens, width = 160, 5120
+
+    def inputs():
+        x, h, pre, comb = [torch.randn(1, 1, tokens, cols, generator=rng) for cols in (4 * width, width, 4, 16)]
+        x, h = x.bfloat16(), h.bfloat16()
+        # Ties on either parity of the BF16 significand, with both signs.
+        x[:, :, :4] = 0
+        x[:, :, :4, :width] = 1
+        h[:, :, :4] = 0
+        weights = torch.tensor([1 + 1 / 256, 1 + 3 / 256, -1 - 1 / 256, -1 - 3 / 256])
+        pre[:, :, :4] = 0
+        pre[0, 0, :4, 0] = weights
+        comb[:, :, :4] = 0
+        comb[0, 0, :4, :4] = weights[:, None]
+        x[0, 0, 4, :6] = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 2**-133])
+        return x, h, pre, comb
+
+    def native(tensors):
+        x, h, pre, comb = tensors
+        return ops.mhc_pre_mix(x, pre), ops.mhc_post_mix(x, h, pre, comb)
+
+    def reference(tensors):
+        x, h, pre, comb = tensors
+        results = native((ttnn.typecast(x, ttnn.float32), ttnn.typecast(h, ttnn.float32), pre, comb))
+        return [ttnn.to_torch(ttnn.typecast(y, ttnn.bfloat16)).view(torch.int16) for y in results]
+
+    def compare(outputs, expected):
+        for out, old in zip(outputs, expected, strict=True):
+            assert out.dtype == ttnn.bfloat16
+            assert torch.equal(ttnn.to_torch(out).view(torch.int16), old)
+
+    first, second = inputs(), inputs()
+    tensors = [upload(t, device) for t in first]
+    replacement = [ttnn.from_torch(t, layout=ttnn.TILE_LAYOUT) for t in second]
+    expected = reference(tensors)
+    expected_replay = reference([ttnn.to_device(t, device) for t in replacement])
+    compare(native(tensors), expected)
+    with recorded_call(device, native, tensors) as (trace, outputs):
+        for src, dst in zip(replacement, tensors, strict=True):
+            ttnn.copy_host_to_device_tensor(src, dst)
+        ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
+        compare(outputs, expected_replay)
+
+
+    x, h, pre, comb = tensors
+    with expect_error(RuntimeError, "BF16 32x32 tiles"):
+        ops.mhc_post_mix(x, ttnn.typecast(h, ttnn.float32), pre, comb)
+    with expect_error(RuntimeError, "FP32 32x32 tiles"):
+        ops.mhc_post_mix(ttnn.typecast(x, ttnn.float32), h, pre, comb)
+    transposed = upload(first[0], device, tile=ttnn.Tile([32, 32], transpose_tile=True))
+    with expect_error(RuntimeError, "BF16 32x32 tiles"):
+        ops.mhc_pre_mix(transposed, pre)
 
 
 _INVALID_INPUTS = [

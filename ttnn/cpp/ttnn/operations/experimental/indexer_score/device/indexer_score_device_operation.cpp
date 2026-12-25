@@ -13,6 +13,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>  // q.device()->get_view().shape() for block-cyclic sp derivation
 
 #include "kernels/indexer_score_work_split.hpp"  // banded grid mapping (banded_core_count)
@@ -32,6 +33,30 @@ bool is_replicated_across_complete_mesh(const Tensor& tensor) {
            std::all_of(placements.begin(), placements.end(), [](const auto& placement) {
                return std::holds_alternative<tt::tt_metal::distributed::MeshMapperConfig::Replicate>(placement);
            });
+}
+
+// The transposed scorer reads standard tile faces directly. Tile equality omits the transpose flags.
+void validate_packed_score_tiles(const tensor_args_t& tensors) {
+    if (tensors.q.dtype() != DataType::BFLOAT4_B) {
+        return;
+    }
+    auto validate = [](const Tensor& tensor) {
+        const auto& tile = tensor.tensor_spec().tile();
+        const auto& logical = tensor.logical_shape();
+        const auto& padded = tensor.padded_shape();
+        TT_FATAL(
+            tensor.layout() == Layout::TILE && tile == tt::tt_metal::Tile{} && !tile.get_transpose_within_face() &&
+                !tile.get_transpose_of_faces() && logical.rank() == 4 && padded.rank() == 4 &&
+                padded[0] == logical[0] && padded[1] == logical[1] &&
+                padded[2] == tt::round_up(logical[2], 32u) && padded[3] == tt::round_up(logical[3], 32u),
+            "transposed FP32 index scoring requires standard nontransposed 32x32 tiles and standard padding");
+    };
+    validate(tensors.q);
+    validate(tensors.k);
+    validate(tensors.weights);
+    if (tensors.k_local.has_value()) {
+        validate(*tensors.k_local);
+    }
 }
 
 // Largest linearized index of q's devices along the given mesh axis (0 on a single device). Used by the
@@ -520,6 +545,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
 
 void IndexerScoreDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    validate_packed_score_tiles(tensor_args);
     // chunk_start, cache slot, and exact kv_len are runtime values -> re-checked on hits.
     validate_runtime_values(attrs, tensor_args);
     validate_chunk_start(attrs, tensor_args);
@@ -530,6 +556,7 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_hit(
 
 void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    validate_packed_score_tiles(tensor_args);
     const auto& q = tensor_args.q;
     const auto& k = tensor_args.k;
     const auto& w = tensor_args.weights;
@@ -548,8 +575,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(arch, attrs.compute_kernel_config);
     TT_FATAL(
-        !fp32_dest_acc_en,
-        "indexer_score requires fp32_dest_acc_en=false (bf16 DEST; the kernel is not validated for fp32 DEST)");
+        !fp32_dest_acc_en ||
+            (attrs.has_fused_ring() && attrs.key_compression_ratio == 2 && q.dtype() == DataType::BFLOAT4_B &&
+             k.dtype() == DataType::BFLOAT8_B && q_shape.rank() == 4 && q_shape[1] == 32 && q_shape[3] == 128 &&
+             attrs.program_config.q_chunk_size == 32 && attrs.program_config.k_chunk_size == 32 &&
+             math_fidelity == tt::tt_metal::MathFidelity::HiFi2),
+        "indexer_score requires fp32_dest_acc_en=false outside the HiFi2 ratio-two fused ring with "
+        "32 BFP4 query heads, BFP8 keys, width 128, and 32 x 32 chunks");
     TT_FATAL(!dst_full_sync_en, "indexer_score requires dst_full_sync_en=false (the kernel is built half-sync)");
 
     // Placement/layout/same-device and the non-indexed k batch shape are hash-pinned (miss only); the
@@ -681,8 +713,8 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     }
 
     TT_FATAL(
-        q.dtype() == DataType::BFLOAT16 || q.dtype() == DataType::BFLOAT8_B,
-        "q must be bfloat16 or bfloat8_b (got {})",
+        q.dtype() == DataType::BFLOAT16 || q.dtype() == DataType::BFLOAT8_B || fp32_dest_acc_en,
+        "q must be bfloat16 or bfloat8_b, or bfloat4_b for transposed FP32 scoring (got {})",
         q.dtype());
     TT_FATAL(
         k.dtype() == DataType::BFLOAT16 || k.dtype() == DataType::BFLOAT8_B || k.dtype() == DataType::BFLOAT4_B,
@@ -803,7 +835,8 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
          program::matmul_input_format(k),
          attrs.apply_relu,
          bs / tt::constants::TILE_WIDTH,
-         attrs.key_compression_ratio});
+         attrs.key_compression_ratio,
+         fp32_dest_acc_en});
     const uint64_t l1_bytes = program::l1_bytes_for_cbs(q);
     TT_FATAL(
         cb_bytes < l1_bytes,
@@ -1433,10 +1466,11 @@ ttnn::Tensor ring_indexer_score_dsa(
             ttnn::operations::experimental::indexer_score::kMaxRingSize,
             mesh_shape);
         fused_ring.full_mesh = true;
-        // The route is proved on a program-cache miss (resolve_full_mesh_route in the program factory), not here,
-        // where it would walk the fabric control plane on every call. It decides closure (Ring or Linear); the
-        // caller's topology only asked for a full-mesh gather, so it is not kept and Ring and Linear share a program.
-        fused_ring.topology = ttnn::ccl::Topology::Ring;
+        // Transposed Flash scoring can request an open gather on a physically closed snake.
+        // Existing query formats continue to use the best available route and share a cache entry.
+        if (q.dtype() != DataType::BFLOAT4_B) {
+            fused_ring.topology = ttnn::ccl::Topology::Ring;
+        }
         fused_ring.mesh_rows = mesh_shape[0];
         fused_ring.mesh_cols = mesh_shape[1];
     } else {

@@ -45,6 +45,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
     _full_mesh_inputs,
     _check_paired_keys_trace_replay,
+    check_transposed_fp32_scores,
     close_mesh_ccl,
     gather_device_outputs,
     open_mesh_ccl,
@@ -1936,3 +1937,10 @@ def test_indexer_score_full_mesh_paired_keys_trace_replay(expect_error):
     if shape not in ((2, 4), (8, 4)):
         pytest.skip("paired-key replay requires a full 2x4 or 8x4 Blackhole mesh")
     _check_paired_keys_trace_replay(shape, expect_error)
+
+
+def test_indexer_score_full_mesh_transposed_fp32(expect_error):
+    shape = ring_parent_shape()
+    if shape not in ((2, 4), (8, 4)):
+        pytest.skip("requires a full 2x4 or 8x4 Blackhole mesh")
+    check_transposed_fp32_scores(shape, expect_error)

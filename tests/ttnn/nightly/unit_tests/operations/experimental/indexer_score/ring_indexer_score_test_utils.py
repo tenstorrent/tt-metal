@@ -9,6 +9,8 @@ invocation, reference and output helpers that `test_ring_indexer_score_dsa.py` a
 `test_ring_indexer_score_dsa_4d.py` share.
 """
 
+from contextlib import ExitStack
+
 import torch
 
 import ttnn
@@ -398,3 +400,105 @@ def _check_paired_keys_trace_replay(shape, expect_error):
                 ttnn.release_trace(mesh, trace)
         finally:
             close_mesh_ccl(mesh)
+
+
+def check_transposed_fp32_scores(shape, expect_error):
+    """Compare physical BFP4/BFP8 signed-head scoring and replayed causal bounds with a decoded host oracle."""
+    ranks = shape[0] * shape[1]
+    chunk = ranks * 160
+    with ExitStack() as cleanup:
+        mesh, semaphores, subdevice, stall = open_mesh_ccl(shape, trace_region_size=64 << 20)
+        cleanup.callback(close_mesh_ccl, mesh)
+        rng = torch.Generator().manual_seed(1799)
+        width = ranks * 192
+        query = torch.randn((1, 32, 160, 128), generator=rng)
+        keys = torch.randn((width, 128), generator=rng)
+        weights = torch.randn((1, 1, 160, 32), generator=rng).bfloat16()
+        tiled = dict(layout=ttnn.TILE_LAYOUT)
+        # Decode the actual packed operands on the host, independent of the device score implementation.
+        q_host = ttnn.from_torch(query, dtype=ttnn.bfloat4_b, **tiled)
+        query = ttnn.to_torch(q_host).float()[0]
+        keys = ttnn.to_torch(ttnn.from_torch(keys, dtype=ttnn.bfloat8_b, **tiled)).float()
+        ordered = keys.reshape(-1, ranks, 32, 128).transpose(0, 1).reshape(1, 1, width, 128)
+        local = ttnn.from_torch(
+            ordered, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2), dtype=ttnn.bfloat8_b, **tiled
+        )
+        q = ttnn.from_torch(query[None], dtype=ttnn.bfloat4_b, device=mesh, **tiled)
+        w = ttnn.from_torch(weights, device=mesh, **tiled)
+        gathered = ttnn.from_torch(
+            torch.zeros_like(ordered),
+            dtype=ttnn.bfloat8_b,
+            device=mesh,
+            layout=ttnn.TILE_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        maxima = ttnn.zeros((1, 1, 160, width // 32), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
+
+        def metadata(value):
+            return ttnn.from_torch(
+                torch.tensor([[[[value]]]]), dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)
+            )
+
+        start, end = [ttnn.to_device(metadata(i), mesh) for i in (0, chunk)]
+
+        def run(gates=w, **overrides):
+            options = dict(
+                ag_sub_device_id=subdevice,
+                cluster_axis=None,
+                num_links=2,
+                topology=ttnn.Topology.Linear,
+                key_compression_ratio=2,
+                block_cyclic_chunk_local=64,
+                full_mesh_outer_axis=0,
+                chunk_start_idx_tensor=start,
+                valid_end_tensor=end,
+                program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32),
+                compute_kernel_config=ttnn.types.BlackholeComputeKernelConfig(
+                    math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True, math_approx_mode=False
+                ),
+                block_max_output=maxima,
+            )
+            return ttnn.experimental.ring_indexer_score_dsa(
+                q, gathered, gates, local, semaphores, **(options | overrides)
+            )
+
+        with expect_error(RuntimeError, "requires fp32_dest_acc_en=false"):
+            run(program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64))
+        with expect_error(RuntimeError, "bfloat4_b for transposed FP32 scoring"):
+            run(compute_kernel_config=None)
+
+        warm = run()
+        ttnn.synchronize_device(mesh, sub_device_ids=stall)
+        ttnn.deallocate(warm)
+        for tile in (ttnn.Tile([32, 32], transpose_tile=True), ttnn.Tile([16, 32])):
+            bad_gates = ttnn.from_torch(weights, device=mesh, layout=ttnn.TILE_LAYOUT, tile=tile)
+            with expect_error(RuntimeError, "requires standard nontransposed 32x32 tiles"):
+                run(gates=bad_gates)
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        cleanup.callback(ttnn.release_trace, mesh, trace)
+        try:
+            scores = run()
+        finally:
+            ttnn.end_trace_capture(mesh, trace)
+        for pos in (0, chunk):
+            ttnn.copy_host_to_device_tensor(metadata(pos), start)
+            ttnn.copy_host_to_device_tensor(metadata(pos + chunk), end)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            # Both the first and a remote chip consume the independently packed keys.
+            for rank in (0, min(5, ranks - 1)):
+                row_base = pos + rank * 160
+                extent = ((row_base + 160) // 2 + 31) // 32 * 32
+                got = ttnn.to_torch(ttnn.get_device_tensors(scores)[rank])[0, 0, :, :extent].float()
+                mx = ttnn.to_torch(ttnn.get_device_tensors(maxima)[rank])[0, 0, :, : extent // 32].float()
+                ref = (torch.einsum("hqd,kd->qkh", query, keys[:extent]).relu() * weights[0, 0].float()[:, None]).sum(
+                    -1
+                )
+                valid = torch.arange(extent) < ((row_base + torch.arange(160) + 1) // 2)[:, None]
+                assert (got[valid] - ref[valid]).norm() <= 0.012 * ref[valid].norm()
+                # The ranker may ignore whole tiles beyond the active group's prefix.
+                last_block = ((row_base + torch.arange(160) + 1) // 2) // 32
+                written = torch.arange(extent) // 32 <= last_block[:, None]
+                assert torch.isneginf(got[written & ~valid]).all()
+                for block in range(extent // 32):
+                    used = block < last_block
+                    assert torch.equal(mx[used, block], got[used, 32 * block : 32 * (block + 1)].amax(-1))
