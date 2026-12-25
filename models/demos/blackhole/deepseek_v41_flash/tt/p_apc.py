@@ -956,6 +956,7 @@ class PoneApc(APM.PagedApc):
         self.ks = self.hs = None
         self.d2d = None
         self.xr = None  # PoneXrow (build, with DSV41_APC_PAGED_XROW=1)
+        self.tio = None  # tier_io.PoneTierIO (DSV41_TIER=1: made with the tier at set_signature, built in ``build``)
         self.stage = {}  # layer -> the carry restore's staging (build)
         # PONE_APC_CONTIG_ROWS (build): the one staging tensor [1, 1, cnl x 128, 512], layer j of a part at rows j x 128 (byte offsets coff)
         self.cstage, self.cnl, self.coff = None, None, None
@@ -973,6 +974,24 @@ class PoneApc(APM.PagedApc):
         self._resume_fn = None  # () -> bool: the store resumes P at a hit (ST-2 / ST-3); None = no
         self._head_ids = {}
         self.hook = PoneHook(self)
+
+    def make_tier_io(self):
+        """DSV41_TIER=1: the raw device IO of the tier (tt/tier_io.py ``PoneTierIO``). Made before the stores exist (``set_signature``); ``build`` allocates its staging and warms its programs
+        before the first trace capture. None (tier off, logged) when the latents are not the fp8 pool of 512 B rows"""
+        from models.demos.blackhole.deepseek_v41_flash.tt import tier_io as TIO
+
+        pool = getattr(self.model, "pool", None)
+        ttnn = _ttnn()
+        if pool is None or getattr(pool, "dtype", None) != ttnn.fp8_e4m3:
+            self.log("pone APC tier IO: the pool is not fp8_e4m3 (512 B rows): no raw tier IO")
+            return None
+        self.tio = TIO.PoneTierIO(self, log=self.log)
+        if self.ks is not None:  # (stores already built: stage now; the model must still be before its first capture)
+            try:
+                self.tio.build()
+            except Exception as ex:  # noqa: BLE001
+                self.log(f"pone APC tier IO: build FAILED, the tier cannot read or restore: {ex!r}")
+        return self.tio
 
     # ---- configuration
     def lane(self, user):
@@ -1058,6 +1077,13 @@ class PoneApc(APM.PagedApc):
             if xrow_on():
                 self.xr = PoneXrow(m, self.ks, self.hs, lat=xrow_lat)
                 self.xr.warm()
+            if self.tio is not None:  # (DSV41_TIER=1: the tier's staging and programs, before the first capture)
+                try:
+                    self.tio.build()
+                except (
+                    Exception
+                ) as ex:  # noqa: BLE001 - the tier then misses (its device IO answers False), the server serves
+                    self.log(f"pone APC tier IO: build FAILED, the tier cannot read or restore: {ex!r}")
         finally:
             ttnn.synchronize_device(m.md)
             for t in temps:
