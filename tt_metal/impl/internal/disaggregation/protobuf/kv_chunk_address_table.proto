@@ -98,4 +98,12 @@ message KvChunkAddressTable {
     uint32 format_version = 12;
     // Provenance: host that wrote the file (diagnostics only).
     string origin_host = 13;
+    // These destinations are private to prefill GET and local slot copy.
+    // They never add a config or a layer to the decode table.
+    message RestoreReplica {
+        string config_name = 1;
+        uint32 first_layer = 2;
+        KvChunkAddressTable locations = 3;
+    }
+    repeated RestoreReplica restore_replicas = 14;
 }

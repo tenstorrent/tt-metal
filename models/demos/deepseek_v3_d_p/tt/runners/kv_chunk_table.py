@@ -188,6 +188,7 @@ def build_and_serialize_kv_chunk_table(
     kda=None,
     kvpe_alias_rows=None,
     window_snapshot=None,
+    kvpe_restore_stage=None,
 ) -> str:
     """Build the MLA block-cyclic KV chunk address table and serialize it to ``path`` for the
     inference server's SET_TABLE. Returns the path on success.
@@ -254,6 +255,8 @@ def build_and_serialize_kv_chunk_table(
     KV dedup is read from the KVPE cache's declared topology (is_tp_deduped_kv_cache), so the table cannot
     disagree with the allocation. ``tp_axis`` is the dflash head-count geometry, not the dedup switch."""
 
+    if kvpe_restore_stage is not None and window_snapshot is None:
+        raise ValueError("Private pass-1 KV requires the pass-2 window owner")
     if window_snapshot is not None and (
         index_kv_cache is None
         or layer_rows is None
@@ -297,6 +300,7 @@ def build_and_serialize_kv_chunk_table(
             kvpe_layer_rows=layer_rows,
             kvpe_alias_rows=kvpe_alias_rows,
             window_snapshot=window_snapshot,
+            kvpe_restore_stage=kvpe_restore_stage,
         )
     assert kvpe_alias_rows is None, "kvpe_alias_rows is wired into the merged (DSA) table only"
 
@@ -353,6 +357,7 @@ def _build_and_serialize_merged_kv_chunk_table(
     kvpe_layer_rows=None,
     kvpe_alias_rows=None,
     window_snapshot=None,
+    kvpe_restore_stage=None,
 ) -> str:
     """Build ONE KvChunkAddressTable over every cache this rank owns and serialize it to ``path``.
     ``caches`` is a tagged list of ``(kind, payload)``: ``("kvpe", tensor)`` / ``("index", tensor)`` for
@@ -739,4 +744,30 @@ def _build_and_serialize_merged_kv_chunk_table(
     if window_snapshot is not None:
         window.populate_snapshot(table, table.config_id_of(window_name), window_ids, window_stage, sp_axis)
 
+    if kvpe_restore_stage is not None:
+        # Keep the public layer axis and the store object roster canonical.
+        cfg = disagg.KvChunkAddressTableConfig()
+        primary = configs[kvpe_config_name]
+        cfg.num_layers = kvpe_restore_stage["count"]
+        cfg.num_slots = primary.num_slots
+        cfg.max_sequence_length = primary.max_sequence_length
+        cfg.chunk_n_tokens = primary.chunk_n_tokens
+        cfg.chunk_size_bytes = primary.chunk_size_bytes
+        replica = disagg.KvChunkAddressTable(cfg)
+        populate_kv_chunk_address_table_block_cyclic(
+            lookup_table=replica,
+            config=cfg,
+            mesh_device=mesh_device,
+            mesh_shape=mesh_shape,
+            seq_len=seq_len,
+            sp_axis=sp_axis,
+            tt_kvpe_cache=caches[0][1],
+            chunk_size_bytes=cfg.chunk_size_bytes,
+            num_users=num_users,
+            config_id=0,
+            stage_layout=[dict(kvpe_restore_stage, first_layer=0)],
+            tp_axis=tp_axis if kv_dedup else None,
+            chunk_size_global=chunk_size_global,
+        )
+        table.add_restore_replica(table.config_id_of(kvpe_config_name), kvpe_restore_stage["first_layer"], replica)
     return serialize_prebuilt_kv_chunk_table(table=table, path=path)

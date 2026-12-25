@@ -99,7 +99,13 @@ class TtGlm54Runtime(TtPrefillRuntime):
         if part.loop_passes == (2,):
             # G2's Bank A is a copy. Its empty ranges start just past G1 in each dense cache.
             end = part.first_layer + part.num_layers
-            stages = [KvCacheStage(0, end, 0), KvCacheStage(0, full_indexer_rank(self.hf_config, end), 0)]
+            check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
+            if storage.shape[0] != c.cache_num_users * part.num_layers:
+                raise ValueError("Bank A allocation must contain all loop layers for every cache slot")
+            stages = [
+                KvCacheStage(storage.buffer_address(), end, 0),
+                KvCacheStage(0, full_indexer_rank(self.hf_config, end), 0),
+            ]
         else:
             if kv_caches.index is None:
                 raise ValueError("GLM-5.4 migration requires the index cache on every MLA owner")
@@ -134,6 +140,13 @@ class TtGlm54Runtime(TtPrefillRuntime):
         owners = [s for s in windows if s["count"]]
         if len(owners) != 1 or owners[0]["first_layer"] != 0 or owners[0]["count"] != len(layers.window):
             raise ValueError("Expected exactly one owner of all GLM-5.4 window snapshots")
+        replica = None
+        if len(mla) > 1:
+            # The same host owns the pass-2 snapshots and a private copy of pass-1 MLA.
+            bank_a = [stage for stage in mla if stage["rank"] == owners[0]["rank"]]
+            if len(bank_a) != 1 or bank_a[0]["count"] or not bank_a[0]["base_addr"]:
+                raise ValueError("Missing private Bank A location for the pass-2 owner")
+            replica = dict(bank_a[0], first_layer=self.hf_config.loop_first_layer, count=len(layers.window))
         return build_and_serialize_kv_chunk_table(
             mesh_device=self.mesh_device,
             kvpe_cache=kv_caches.kvpe,
@@ -151,6 +164,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             layer_rows=layers.mla,
             index_layer_ids=layers.index,
             window_snapshot=(self._window_layout(), layers.window, owners[0]),
+            kvpe_restore_stage=replica,
         )
 
     def warmup_ack_count(self) -> int:
