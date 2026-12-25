@@ -1199,5 +1199,55 @@ def test_overlapping_target_blocks_patterns_are_refused(expect_error):
         )
 
 
+# =============================================================================
+# Disabling Adapters
+# =============================================================================
+
+
+class TestLoraDisableAdapters:
+    """LoraModel.disable_adapters() runs the base model and puts the adapters back afterwards."""
+
+    def test_disable_adapters_matches_the_base_model(self, toy_llama_config):
+        model = Llama(toy_llama_config)
+        model.eval()
+        shape = (2, 1, 1, toy_llama_config.max_position_embeddings)
+        tokens = np.random.randint(0, toy_llama_config.vocab_size, size=shape).astype(np.uint32)
+        inputs = ttml.autograd.Tensor.from_numpy(tokens, layout=ttnn.Layout.ROW_MAJOR, new_type=ttnn.DataType.UINT32)
+
+        def logits(m):
+            with ttml.common.utils.no_grad():
+                return m(inputs, None).to_numpy(ttnn.DataType.FLOAT32)
+
+        base = logits(model)
+        lora_model = LoraModel(model, LoraConfig(rank=4, alpha=8.0, target_modules=["qkv_linear", "out_linear"]))
+        lora_model.eval()
+        # lora_B starts at zero, which leaves the output unchanged; fill it so that the adapters matter.
+        rng = np.random.default_rng(123)
+        for name, param in lora_model.parameters().items():
+            if name.endswith("lora_B"):
+                values = rng.normal(0.0, 0.2, size=tuple(param.shape())).astype(np.float32)
+                param.assign(ttml.autograd.Tensor.from_numpy(values, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16))
+
+        adapted = logits(lora_model)
+        assert not np.allclose(adapted, base, atol=1e-4)
+        with lora_model.disable_adapters():
+            np.testing.assert_array_equal(logits(lora_model), base)
+        np.testing.assert_array_equal(logits(lora_model), adapted)
+
+    def test_disable_adapters_restores_after_nesting_and_errors(self, toy_llama_config, expect_error):
+        lora_model = LoraModel(
+            Llama(toy_llama_config), LoraConfig(rank=4, alpha=8.0, target_modules=["qkv_linear", "out_linear"])
+        )
+        layers = [m for m in lora_model.modules() if isinstance(m, LoraLinear)]
+        assert layers and not any(layer._adapters_disabled for layer in layers)
+        with expect_error(RuntimeError, "boom"):
+            with lora_model.disable_adapters():
+                with lora_model.disable_adapters():
+                    pass
+                assert all(layer._adapters_disabled for layer in layers)
+                raise RuntimeError("boom")
+        assert not any(layer._adapters_disabled for layer in layers)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

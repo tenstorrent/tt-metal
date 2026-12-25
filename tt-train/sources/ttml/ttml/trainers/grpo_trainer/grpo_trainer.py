@@ -27,6 +27,7 @@ import ttnn
 from ttml.common.schedulers import CosineAnnealingScheduler, LambdaScheduler, LinearScheduler, SequentialScheduler
 from ttml import checkpointing
 from ttml.common.utils import (
+    apply_precision,
     build_causal_mask,
     create_optimizer,
     deallocate_tensors,
@@ -111,7 +112,7 @@ class RolloutSampler(ABC):
 
 @dataclass(frozen=True)
 class RolloutBackend:
-    sampler: str
+    sampler: Optional[str]  # None: the caller's own RolloutBatchSource provides the rollouts
     in_process: bool
     weight_push_before_training: bool
     num_command_queues: int = 1
@@ -123,6 +124,7 @@ ROLLOUT_BACKENDS = {
     "ttt_remote_async": RolloutBackend(
         sampler="ttt", in_process=False, weight_push_before_training=True, num_command_queues=2
     ),
+    "external": RolloutBackend(sampler=None, in_process=True, weight_push_before_training=True),
 }
 
 
@@ -223,6 +225,7 @@ class GRPOConfig:
     # "ttml_in_process_sync": TTMLRolloutSampler with the trainer's policy model, same process.
     # "ttt_remote_sync": tt-transformers on rank 1 of a 2-rank tt-run job, on request.
     # "ttt_remote_async": tt-transformers on rank 1, generating and scoring continuously with the newest pushed weights.
+    # "external": the rollout_batch_source passed to GRPOTrainer, which also decides when to push weights.
     rollout_backend: str
     # LR schedule; values follow TRL's ``lr_scheduler_type``:
     #   "constant"             -> flat at base_lr; ``warmup_steps`` is ignored.
@@ -383,7 +386,7 @@ class GRPOConfig:
         if self.backend.in_process and self.weight_sync_every != 1:
             raise ValueError(
                 f"grpo_config: 'weight_sync_every' does not apply to rollout_backend={self.rollout_backend!r}, "
-                f"which shares the trainer's model (got {self.weight_sync_every})."
+                f"only to the ttt_remote backends (got {self.weight_sync_every})."
             )
         if self.max_staleness is None:
             self.max_staleness = self.weight_sync_every
@@ -1225,19 +1228,68 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
         )
 
 
+def _validate_trainer_inputs(
+    config: GRPOConfig,
+    *,
+    transformer_config: Any,
+    device_config: Any,
+    model_source: Optional[str],
+    dataset_func: Optional[Callable[[], Any]],
+    has_rewards: bool,
+    model: Any,
+    tokenizer: Any,
+    rollout_batch_source: Optional[RolloutBatchSource],
+) -> None:
+    """Check that the model and the rollouts each come from exactly one place."""
+    if config is None:
+        raise ValueError("GRPOTrainer: 'config' is required.")
+
+    if (model is None) != (tokenizer is None):
+        raise ValueError("GRPOTrainer: pass 'model' and 'tokenizer' together.")
+    if model is None:
+        if transformer_config is None or device_config is None or model_source is None:
+            raise ValueError(
+                "GRPOTrainer: pass 'transformer_config', 'device_config' and 'model_source', "
+                "or a prebuilt 'model' with its 'tokenizer'."
+            )
+    elif not config.backend.in_process:
+        raise ValueError(
+            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support a prebuilt 'model'."
+        )
+
+    if config.rollout_backend != "external":
+        if rollout_batch_source is not None:
+            raise ValueError("GRPOTrainer: 'rollout_batch_source' needs rollout_backend='external'.")
+        if not callable(dataset_func):
+            raise TypeError("GRPOTrainer: 'dataset_func' must be a zero-argument callable returning the dataset.")
+        return
+    if rollout_batch_source is None:
+        raise ValueError("GRPOTrainer: rollout_backend='external' needs a 'rollout_batch_source'.")
+    if dataset_func is not None or has_rewards:
+        raise ValueError(
+            "GRPOTrainer: 'dataset_func', 'reward_func' and 'reward_funcs' do not apply to rollout_backend='external': "
+            "the source yields batches that are already scored."
+        )
+    if not hasattr(rollout_batch_source, "__len__"):
+        raise TypeError("GRPOTrainer: 'rollout_batch_source' must define __len__, the number of batches it yields.")
+
+
 class GRPOTrainer:
     def __init__(
         self,
-        transformer_config: Any,
-        device_config: Any,
-        model_source: str,
-        dataset_func: Callable[[], Any],
-        config: GRPOConfig,
+        transformer_config: Any = None,
+        device_config: Any = None,
+        model_source: Optional[str] = None,
+        dataset_func: Optional[Callable[[], Any]] = None,
+        config: Optional[GRPOConfig] = None,
         reward_func: Optional[Callable[..., List[float]]] = None,
         optimizer_dict: Optional[dict] = None,
         callbacks: Optional[List[Any]] = None,
         reward_funcs: Optional[List[Callable[..., List[float]]]] = None,
         ref_model: Optional[Any] = None,
+        model: Optional[Any] = None,
+        tokenizer: Optional[Any] = None,
+        rollout_batch_source: Optional[RolloutBatchSource] = None,
     ) -> None:
         """
         Args:
@@ -1252,6 +1304,16 @@ class GRPOTrainer:
             config: The run's :class:`GRPOConfig`. Its ``precision`` block is
                 applied once, right after the model is built and before its
                 weights or a trainer checkpoint load.
+            model: Prebuilt model in train mode, on the already-open device, e.g.
+                a ``LoraModel`` from ``ttml.models.from_hf``. Replaces
+                ``transformer_config`` and ``device_config``; ``model_source`` is
+                then optional and only names the HF config to save with
+                checkpoints. ``config.precision`` is applied to its loaded weights.
+            tokenizer: The tokenizer of ``model``; the two go together.
+            rollout_batch_source: Your own source of scored batches, for
+                ``rollout_backend="external"``. Replaces ``dataset_func`` and the
+                reward functions. Its ``len()`` is the number of batches to train
+                on, and the trainer closes it when training ends.
 
         The trainer opens the device and builds the policy model and tokenizer
         (``self.model`` / ``self.tokenizer``) with
@@ -1278,11 +1340,22 @@ class GRPOTrainer:
                 "would apply its training_config.precision a second time, after the weights load; that block belongs "
                 "in GRPOConfig.precision."
             )
-        if not callable(dataset_func):
-            raise TypeError("GRPOTrainer: 'dataset_func' must be a zero-argument callable returning the dataset.")
+        _validate_trainer_inputs(
+            config,
+            transformer_config=transformer_config,
+            device_config=device_config,
+            model_source=model_source,
+            dataset_func=dataset_func,
+            has_rewards=reward_func is not None or reward_funcs is not None,
+            model=model,
+            tokenizer=tokenizer,
+            rollout_batch_source=rollout_batch_source,
+        )
         _validate_remote_inputs(config, transformer_config, device_config, model_source)
 
-        self._init_rewards(reward_func, reward_funcs)
+        self.reward_funcs: List[Callable[..., List[float]]] = []
+        if rollout_batch_source is None:
+            self._init_rewards(reward_func, reward_funcs)
 
         # Constructor inputs (immutable during ``train``).
         self.config = config
@@ -1290,9 +1363,9 @@ class GRPOTrainer:
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source
 
-        self.model: Any = None
+        self.model: Any = model
         self._ref_model: Any = ref_model
-        self.tokenizer: Any = None
+        self.tokenizer: Any = tokenizer
         self.rollout_sampler: Optional[RolloutSampler] = None
 
         # Per-step accumulator, reset at the start of each rollout and of each
@@ -1318,7 +1391,7 @@ class GRPOTrainer:
         self._batch_layout: Optional[BatchLayout] = None
         self._completions_per_microbatch: int = 0
         self._num_generation_batches: int = 0
-        self.rollout_batch_source: Optional[RolloutBatchSource] = None
+        self.rollout_batch_source: Optional[RolloutBatchSource] = rollout_batch_source
         self._rollout_client: Any = None
         self._rollout_mesh: Any = None
         self._rollout_server: Any = None
@@ -1331,7 +1404,9 @@ class GRPOTrainer:
         else:
             self._build_policy(transformer_config, device_config, dataset_func)
 
-    def _build_policy(self, transformer_config: Any, device_config: Any, dataset_func: Callable[[], Any]) -> None:
+    def _build_policy(
+        self, transformer_config: Any, device_config: Any, dataset_func: Optional[Callable[[], Any]]
+    ) -> None:
         cfg = self.config
 
         # Auto-append the framework's default GRPOMonitor unless the config
@@ -1347,20 +1422,24 @@ class GRPOTrainer:
                 self.callbacks.append(GRPOMonitor(cfg))
 
         if cfg.backend.in_process:
-            self.model, self.tokenizer = setup_ttml_model(
-                transformer_config, device_config, self.model_source, precision=self.config.precision
-            )
+            if self.model is None:
+                self.model, self.tokenizer = setup_ttml_model(
+                    transformer_config, device_config, self.model_source, precision=self.config.precision
+                )
+            else:
+                apply_precision(self.model, self.config.precision)
             self._batch_layout = resolve_batch_layout()
-            self.rollout_sampler = build_rollout_sampler(
-                cfg.backend.sampler,
-                model=self.model,
-                tokenizer=self.tokenizer,
-                batch_layout=self._batch_layout,
-                max_completion_length=cfg.max_completion_length,
-                temperature=cfg.temperature,
-                completions_per_prompt=cfg.num_generations,
-            )
-            self._setup(dataset_func())
+            if cfg.backend.sampler is not None:
+                self.rollout_sampler = build_rollout_sampler(
+                    cfg.backend.sampler,
+                    model=self.model,
+                    tokenizer=self.tokenizer,
+                    batch_layout=self._batch_layout,
+                    max_completion_length=cfg.max_completion_length,
+                    temperature=cfg.temperature,
+                    completions_per_prompt=cfg.num_generations,
+                )
+            self._setup(dataset_func() if dataset_func is not None else None)
         else:
             # Rank 1 is blocked waiting for the handshake, terminating processes on a failure before handshake.
             with exit_on_error():
@@ -1594,7 +1673,8 @@ class GRPOTrainer:
 
     def _setup(self, dataset: Any) -> None:
         """One-shot training setup: validate config, build optimizer, resolve
-        the device-parallelism topology, and tokenize ``dataset``.
+        the device-parallelism topology, and tokenize ``dataset`` (``None`` with
+        ``rollout_backend="external"``, whose source is already built).
 
         Populates the ``self._foo`` attributes pre-declared in ``__init__`` (all
         the parallelism-topology and batching state that every phase helper
@@ -1613,28 +1693,31 @@ class GRPOTrainer:
                 "or an explicit ref_model."
             )
 
-        num_devices = self._batch_layout.num_shards
-        prompts, extra_columns, generation_batch_prompts = self._prompt_batches(dataset, tokenizer, num_devices)
-        completions_per_microbatch = grpo_cfg.per_device_train_batch_size * num_devices
-        total_prompts = len(prompts)
-        from .rollout_batch_source import build_rollout_batch_source
-
         # Publish outputs onto self for the per-batch helpers.
+        num_devices = self._batch_layout.num_shards
         self._pad_token = int(pad_token)
         self._optimizer = optimizer
-        self._completions_per_microbatch = completions_per_microbatch
-        self._num_generation_batches = total_prompts // generation_batch_prompts
+        self._completions_per_microbatch = grpo_cfg.per_device_train_batch_size * num_devices
         self._monitor_cb = next((cb for cb in self.callbacks if isinstance(cb, GRPOMonitor)), None)
-        self.rollout_batch_source = build_rollout_batch_source(
-            grpo_cfg,
-            sampler=self.rollout_sampler,
-            client=self._rollout_client,
-            prompts=prompts,
-            extra_columns=extra_columns,
-            batch_prompts=generation_batch_prompts,
-            tokenizer=tokenizer,
-            reward_funcs=self.reward_funcs,
-        )
+        if grpo_cfg.rollout_backend == "external":
+            self._num_generation_batches = len(self.rollout_batch_source)
+            if self._num_generation_batches <= 0:
+                raise ValueError("GRPOTrainer: 'rollout_batch_source' has no batches.")
+        else:
+            from .rollout_batch_source import build_rollout_batch_source
+
+            prompts, extra_columns, generation_batch_prompts = self._prompt_batches(dataset, tokenizer, num_devices)
+            self._num_generation_batches = len(prompts) // generation_batch_prompts
+            self.rollout_batch_source = build_rollout_batch_source(
+                grpo_cfg,
+                sampler=self.rollout_sampler,
+                client=self._rollout_client,
+                prompts=prompts,
+                extra_columns=extra_columns,
+                batch_prompts=generation_batch_prompts,
+                tokenizer=tokenizer,
+                reward_funcs=self.reward_funcs,
+            )
         total_optimizer_steps = self._num_generation_batches * grpo_cfg.num_iterations
         self._lr_scheduler = _build_lr_scheduler(optimizer, grpo_cfg, total_optimizer_steps)
 
@@ -1715,18 +1798,35 @@ class GRPOTrainer:
             scored = next(batches, None)
             if scored is None:
                 return
+            if self.config.rollout_backend == "external":
+                self._validate_external_batch(scored)
             self.metrics = {"weight_sync_time_s": self._weight_sync_time_s}
             self._step_start_time = start - self._weight_sync_time_s
             self._weight_sync_time_s = 0.0
             self._record_batch_metrics(scored, wait_s=time.perf_counter() - start)
             yield scored
 
+    def _validate_external_batch(self, scored: ScoredRolloutBatch) -> None:
+        """The checks the built-in sources make on their own batches, for a source the trainer did not build."""
+        from .rollout_batch_source import validate_rollout_batch
+
+        cfg = self.config
+        num_completions = self._completions_per_microbatch * cfg.gradient_accumulation_steps
+        validate_rollout_batch(
+            scored.rollout,
+            num_prompts=num_completions,
+            num_generations=1,  # the rows need not be grouped by prompt when they bring their own advantages
+            max_completion_length=cfg.max_completion_length,
+        )
+        if np.shape(scored.rewards) != (num_completions,):
+            raise RuntimeError(f"rewards must have shape [{num_completions}], got {np.shape(scored.rewards)}")
+
     def _record_batch_metrics(self, scored: ScoredRolloutBatch, wait_s: float) -> None:
         rollout, rewards = scored.rollout, scored.rewards
         self.metrics["generation_time_s"] = scored.generation_time_s
         self.metrics["reward_time_s"] = scored.reward_time_s
         self.metrics["rollout_wait_s"] = wait_s
-        if len(self.reward_funcs) > 1:
+        if len(scored.reward_components) > 1:
             for name, arr in scored.reward_components.items():
                 self.metrics[f"{name}_mean"] = float(arr.mean()) if arr.size else 0.0
 

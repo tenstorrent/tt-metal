@@ -131,8 +131,9 @@ backends are the keys of `ROLLOUT_BACKENDS`:
 | `"ttml_in_process_sync"` | `python script.py` | One process. `TTMLRolloutSampler` generates with the trainer's own model. |
 | `"ttt_remote_sync"` | `tt-run --rank-binding ... python script.py` | Rank 0 trains. Rank 1 generates with `TTTRolloutSampler` (tt-transformers, traced decode) behind `MPIRolloutServer`. |
 | `"ttt_remote_async"` | `tt-run --rank-binding ... python script.py` | Rank 0 trains on the batches rank 1 sends. Rank 1 generates and scores continuously with `TTTRolloutSampler` behind `AsyncRolloutServer`, using the newest weights it has received. |
+| `"external"` | `python script.py` | One process. Your own `RolloutBatchSource` provides scored batches; see [External rollouts](#external-rollouts). |
 
-The user script is the same in both modes:
+The user script is the same in every mode but `external`:
 
 ```python
 trainer = GRPOTrainer(
@@ -233,6 +234,30 @@ Rules and limitations of `ttt_remote_async`, on top of those of `ttt_remote_sync
 - **Shutdown waits for rank 1.** Rank 1 checks for the end of training only between
   batches. So a shutdown on rank 0 can wait for up to two rank 1 generations and one
   weight transfer.
+
+### External rollouts
+
+With `rollout_backend: "external"` the trainer trains on batches that were generated and scored elsewhere, for
+example by a game server:
+
+```python
+built = ttml.models.from_hf(model_dir, max_sequence_length=2048, lora=LoraConfig(...))
+trainer = GRPOTrainer(
+    model=built.model,
+    tokenizer=tokenizer,
+    rollout_batch_source=my_source,      # your RolloutBatchSource
+    config=config,                       # rollout_backend="external"
+    optimizer_dict=optimizer,
+)
+```
+
+- `len(my_source)` is the number of batches to train on; `prompts_to_train` is not used. Each batch holds
+  `per_device_train_batch_size * num_devices * gradient_accumulation_steps` completions, with log-probs taken at
+  `GRPOConfig.temperature`.
+- Without its own `advantages`, a batch gets them from the rewards, in groups of `num_generations` consecutive rows.
+- `update_weights(model, step)` is called before the first batch and after every batch but the last.
+- Open the device before building `model`, and leave the model in train mode. A `LoraModel` works only with
+  `external`, because `TTMLRolloutSampler` does not support it.
 
 ---
 
@@ -346,7 +371,7 @@ from ttml.trainers import GRPOConfig
 | `min_lr_rate` | `float \| None` | `None` | `lr_scheduler_kwargs={"min_lr_rate": ...}` | Final LR as a fraction of the base LR; required for `"cosine_with_min_lr"`, ignored otherwise. |
 | `use_clip_grad_norm` | `bool` | `False` | `max_grad_norm > 0` | Clip the gradient norm before `optimizer.step()`. TRL clips by default (`max_grad_norm=1.0`), so a ported config trains unclipped unless this is set. Clips after the gradient sync, by the norm of the whole model, FSDP shards included. |
 | `clip_grad_norm_max_norm` | `float` | `1.0` | `max_grad_norm` | Maximum gradient norm when `use_clip_grad_norm` is set. |
-| `rollout_backend` | `str` | — | *(no direct equivalent)* | Which sampler generates and where it runs: `"ttml_in_process_sync"`, `"ttt_remote_sync"` or `"ttt_remote_async"`; see [Rollout modes](#rollout-modes). Required in `grpo_config`. |
+| `rollout_backend` | `str` | — | *(no direct equivalent)* | Which sampler generates and where it runs: `"ttml_in_process_sync"`, `"ttt_remote_sync"`, `"ttt_remote_async"` or `"external"`; see [Rollout modes](#rollout-modes). Required in `grpo_config`. |
 | `max_staleness` | `int \| None` | `None` (`weight_sync_every`) | *(no direct equivalent)* | `ttt_remote_async` only: drop a batch generated with weights more than this many optimizer steps older than the policy. Must be >= `weight_sync_every - num_iterations`. |
 | `weight_sync_every` | `int` | `1` | *(no direct equivalent)* | `ttt_remote_sync` and `ttt_remote_async`: push the policy weights to the rollout rank at a generation-batch boundary once *N* optimizer steps have passed since the last push. On `ttt_remote_async`, must be a multiple of `num_iterations`. |
 | `remote_rollout` | `RemoteRolloutConfig \| None` | `None` | *(no direct equivalent)* | Rollout rank settings, required for `ttt_remote_sync` and `ttt_remote_async`. `get_grpo_config` reads it from the top-level `remote_rollout_config` YAML section: `mesh_shape`, `max_batch_size` (per tt-transformers model), `max_seq_len`, and optional `top_k` (default 32), `top_p` (default 1.0), `rollout_queue_capacity` (`ttt_remote_async` only, default 2). |
@@ -373,15 +398,19 @@ from ttml.trainers import GRPOTrainer
 
 ```python
 GRPOTrainer(
-    transformer_config,
-    device_config,
-    model_source,
-    dataset_func,
-    config,
+    transformer_config=None,
+    device_config=None,
+    model_source=None,
+    dataset_func=None,
+    config=None,
     reward_func=None,
     optimizer_dict=None,
     callbacks=None,
     reward_funcs=None,
+    ref_model=None,
+    model=None,
+    tokenizer=None,
+    rollout_batch_source=None,
 )
 ```
 
@@ -396,6 +425,10 @@ GRPOTrainer(
 | `optimizer_dict` | `dict` | Optimizer config dict passed to the [ttml optimizer registry](TTML_ONBOARDING.md). Must include a `"type"` key. |
 | `callbacks` | `list[TrainerCallback] \| None` | Hooks into the training loop (see [Callbacks](#callbacks)). |
 | `reward_funcs` | `list[Callable] \| None` | Reward functions summed per completion; with more than one, each one's mean is logged as `<name>_mean`. |
+| `model`, `tokenizer` | `Any` | Prebuilt model and its tokenizer, instead of `transformer_config` and `device_config` (see [External rollouts](#external-rollouts)). |
+| `rollout_batch_source` | `RolloutBatchSource` | Source of scored batches, instead of `dataset_func` and the reward functions. Needs `rollout_backend="external"`. |
+
+`config` and `optimizer_dict` are always required.
 
 The constructor opens the device, loads the model, builds the rollout
 sampler (in-process), the optimizer and the LR scheduler, tokenizes the

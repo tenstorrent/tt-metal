@@ -59,7 +59,7 @@ from transformers import AutoTokenizer, LlamaConfig as HFLlamaConfig, LlamaForCa
 from ttml.common.config import DeviceConfig, TransformerConfig, load_config
 from ttml.common.utils import build_mesh, repeat_interleave
 from ttml.models.llama import Llama, LlamaConfig, load_from_safetensors
-from ttml.modules import RunMode
+from ttml.modules import LoraConfig, LoraModel, RunMode
 from ttml.trainers import GRPOConfig, GRPOTrainer, RolloutBatch, RolloutSampler, TrainerCallback, get_grpo_config
 from ttml.trainers.grpo_trainer import (
     RemoteRolloutConfig,
@@ -1229,6 +1229,112 @@ def test_train_loop_uses_the_rollouts_advantages_and_extra_metrics(monkeypatch):
     assert metrics["mean_completion_len"] == 0.75
     # Every ratio is above the clip range, so a token is clipped when its advantage is positive: 2 of the 3 unmasked.
     assert metrics["clip_frac"] == pytest.approx(2 / 3)
+
+
+class _ExternalSource(RolloutBatchSource):
+    """A caller's own source: replays ``batches`` and records what the trainer asks of it."""
+
+    def __init__(self, batches):
+        self.batches = batches
+        self.pushed_steps = []
+        self.closed = False
+
+    def __len__(self):
+        return len(self.batches)
+
+    def __iter__(self):
+        return iter(self.batches)
+
+    def update_weights(self, model, step):
+        self.pushed_steps.append(step)
+        return 0.0
+
+    def close(self):
+        self.closed = True
+
+
+_PAD_TOKENIZER = SimpleNamespace(pad_token_id=0, eos_token_id=2)
+
+
+def _external_config(**overrides):
+    return GRPOConfig(
+        **{**_HOST_GRPO_CONFIG, "rollout_backend": "external", "disable_default_monitor": True, **overrides}
+    )
+
+
+def _external_trainer_on_host(monkeypatch, source, **config_overrides):
+    """A trainer on a fake prebuilt model and ``source``; the device and the training math are faked."""
+    monkeypatch.setattr(grpo_trainer_module, "init_distributed_training", lambda config, device_config: None)
+    monkeypatch.setattr(grpo_trainer_module, "is_rollout_rank", lambda config: False)
+    monkeypatch.setattr(grpo_trainer_module, "resolve_batch_layout", lambda: SimpleNamespace(num_shards=1))
+    monkeypatch.setattr(grpo_trainer_module, "apply_precision", lambda model, precision: None)
+    monkeypatch.setattr(grpo_trainer_module, "create_optimizer", lambda *args: object())
+    monkeypatch.setattr(grpo_trainer_module, "_build_lr_scheduler", lambda *args: None)
+    monkeypatch.setattr(GRPOTrainer, "_optimize", lambda self, batch, advantages: None)
+    monkeypatch.setattr(GRPOTrainer, "_apply_gradients", lambda self: None)
+    return GRPOTrainer(
+        model=SimpleNamespace(),
+        tokenizer=_PAD_TOKENIZER,
+        rollout_batch_source=source,
+        config=_external_config(**config_overrides),
+        optimizer_dict={"type": "AdamW"},
+    )
+
+
+def test_trainer_trains_on_an_external_source(monkeypatch):
+    source = _ExternalSource([_host_scored_batch(), _host_scored_batch()])
+    trainer = _external_trainer_on_host(monkeypatch, source)
+    trainer.train()
+    assert trainer.global_step == 2
+    assert source.pushed_steps == [0, 1]  # before training, then after every batch but the last
+    assert source.closed
+
+
+def test_trainer_rejects_a_bad_batch_from_an_external_source(monkeypatch, expect_error):
+    # The config asks for 8 completions per batch, this batch holds 4.
+    source = _ExternalSource([_host_scored_batch()])
+    trainer = _external_trainer_on_host(monkeypatch, source, gradient_accumulation_steps=2)
+    with expect_error(RuntimeError, "expected 8 rows"):
+        trainer.train()
+
+
+@pytest.mark.parametrize(
+    "backend, inputs, message",
+    [
+        ("external", {"tokenizer": None}, "pass 'model' and 'tokenizer' together"),
+        ("external", {"rollout_batch_source": None}, "needs a 'rollout_batch_source'"),
+        ("external", {"reward_func": len}, "do not apply to rollout_backend='external'"),
+        ("ttml_in_process_sync", {}, "needs rollout_backend='external'"),
+    ],
+)
+def test_trainer_rejects_conflicting_inputs(expect_error, backend, inputs, message):
+    valid = {"model": object(), "tokenizer": object(), "rollout_batch_source": _ExternalSource([])}
+    with expect_error(ValueError, message):
+        GRPOTrainer(
+            **{**valid, **inputs}, config=_external_config(rollout_backend=backend), optimizer_dict={"type": "AdamW"}
+        )
+
+
+@pytest.mark.requires_device
+def test_trainer_trains_only_the_adapters_of_a_prebuilt_lora_model():
+    config = LlamaConfig(
+        hidden_size=64, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1, vocab_size=64
+    )
+    model = LoraModel(Llama(config), LoraConfig(rank=4, alpha=8.0, target_modules=["qkv_linear", "out_linear"]))
+    before = {name: p.to_numpy(ttnn.DataType.FLOAT32).copy() for name, p in model.parameters().items()}
+    GRPOTrainer(
+        model=model,
+        tokenizer=_PAD_TOKENIZER,
+        rollout_batch_source=_ExternalSource([_host_scored_batch()]),
+        config=_external_config(kl_coef=0.01),
+        optimizer_dict={"type": "AdamW", "lr": 1.0e-2},
+    ).train()
+    changed = {
+        name
+        for name, p in model.parameters().items()
+        if not np.array_equal(before[name], p.to_numpy(ttnn.DataType.FLOAT32))
+    }
+    assert changed and all("lora_" in name for name in changed)
 
 
 def test_monitor_emits_the_interval_max_of_rollout_staleness_max():
