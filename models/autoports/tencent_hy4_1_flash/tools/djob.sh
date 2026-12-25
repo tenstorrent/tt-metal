@@ -29,7 +29,10 @@ while kill -0 $P 2>/dev/null; do
 done
 wait $P; RC=$?; [ -n "$WHY" ] && RC=124
 E=$(date +%s)
-if [ $RC -ne 0 ] && { [ $RC -ge 124 ] || grep -qE "TT_THROW|TT_FATAL|critical" "$LOG"; }; then
+# a kernel that does not compile never ran: if the process then exited by itself (it closed the devices), no reset
+NOTRUN=; [ $RC -eq 1 ] && grep -qE "(trisc|brisc|ncrisc)[0-9]* build failed|: error: " "$LOG" && ! grep -qE "device timeout|hang|TT_FATAL" "$LOG" && NOTRUN=1
+[ -n "$NOTRUN" ] && echo "djob: kernel compile error, no reset"
+if [ $RC -ne 0 ] && [ -z "$NOTRUN" ] && { [ $RC -ge 124 ] || grep -qE "TT_THROW|TT_FATAL|critical" "$LOG"; }; then
   echo "djob: unclean exit rc=$RC, reset"; sleep 1; "$SMI" -r >>"$LOG.reset" 2>&1 && echo "djob: reset ok" || { echo "djob: RESET FAILED, see $LOG.reset"; tail -5 "$LOG.reset"; }; sleep 60
 fi
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d @$S +%FT%TZ)" "$(date -u -d @$E +%FT%TZ)" $((E-S)) $RC "$(git rev-parse --short HEAD)" "$N" "$*" >> $WORK/jobs/jobs.tsv

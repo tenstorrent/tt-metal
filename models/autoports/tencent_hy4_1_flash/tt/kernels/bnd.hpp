@@ -41,7 +41,7 @@ sfpi_inline void rowsum2(vFloat& a, vFloat& e) {
     subvec_transp(a, b, c, d, e, f, g, h);
 }
 sfpi_inline vFloat rsqrt(vFloat x) {
-    vFloat y = reinterpret<vFloat>(vInt(0x5f3759df) - reinterpret<vInt>(reinterpret<vUInt>(x) >> 1));
+    vFloat y = as<vFloat>(vInt(0x5f3759df) - as<vInt>(as<vUInt>(x) >> 1));
     vFloat hx = x * 0.5f;
     y = y * (1.5f - hx * y * y);
     y = y * (1.5f - hx * y * y);
