@@ -16,6 +16,10 @@
 #include "counters.h"
 #include "profiler.h"
 
+#if defined(ARCH_QUASAR) && defined(LLK_TRISC_MATH)
+#include "ckernel_gpr_map.h"
+#endif
+
 #ifdef LLK_PROFILER
 
 namespace llk_profiler
@@ -94,7 +98,13 @@ int main(void)
     struct RuntimeParams temp_args;
     copy_runtimes_from_L1(&temp_args);
 
+#if defined(ARCH_QUASAR) && defined(LLK_TRISC_MATH)
+    // rand keeps its seed and launch counter in these two GPRs across kernel launches.
+    std::fill(ckernel::regfile, ckernel::regfile + ckernel::p_gpr_math::RNG_SEED, 0);
+    std::fill(ckernel::regfile + ckernel::p_gpr_math::RNG_LAUNCH_COUNTER + 1, ckernel::regfile + 64, 0);
+#else
     std::fill(ckernel::regfile, ckernel::regfile + 64, 0);
+#endif
 
 #ifndef ARCH_QUASAR
     ckernel::reset_cfg_state_id();
