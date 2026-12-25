@@ -219,6 +219,39 @@ def test_u2_budget_rule_and_design_sizes():
     assert T.read_mem_available() is None or T.read_mem_available() > 0
 
 
+def test_u2_cgroup_headroom_ignores_reclaimable_page_cache_and_the_engine_reserve(tmp_path, monkeypatch):
+    """a server that read 300 GB of weights has memory.current at the limit: the headroom counts anon + shmem, not the file cache; DSV41_TIER_ENGINE_GIB reserves the engine's growth"""
+    g = T.GiB
+    (tmp_path / "max").write_text(str(484 * g))
+    (tmp_path / "cur").write_text(str(484 * g))  # the cap is full ...
+    (tmp_path / "stat").write_text(
+        f"anon {40 * g}\nfile {440 * g}\nshmem {4 * g}\nkernel {4 * g}\n"
+    )  # ... of reclaimable file pages
+    monkeypatch.setattr(
+        T,
+        "_cgroup_files",
+        lambda: ((str(tmp_path / "max"), str(tmp_path / "cur"), str(tmp_path / "stat"), "file", "shmem"),),
+    )
+    assert T.read_cgroup_limit() == 484 * g
+    assert T.read_cgroup_headroom() == 484 * g - (484 * g - 436 * g)  # current - (file - shmem) = 48 GiB used
+    (tmp_path / "max").write_text("max")
+    assert T.read_cgroup_limit() is None and T.read_cgroup_headroom() is None
+    (tmp_path / "max").write_text(str(484 * g))
+    monkeypatch.setattr(T, "read_mem_available", lambda: 900 * g)
+    # engine reserve: cap 484 - engine 272 - 40 - 16 = 156 GiB room for a 96 GiB arena; a 334 GiB cap leaves 6 GiB
+    cfg = T.TierConfig(enabled=True, host_dram_gib=96)
+    t = T.TierStore(T.TierConfig(enabled=True, host_dram_gib=96, mem_engine_gib=272.0))
+    assert t.fit.host_bytes == 96 * g and not t.disabled
+    t.close()
+    (tmp_path / "max").write_text(str(334 * g))
+    t = T.TierStore(T.TierConfig(enabled=True, host_dram_gib=96, mem_engine_gib=272.0))
+    assert t.fit.host_bytes == 6 * g and any("does not fit" in w for w in t.warnings)
+    t.close()
+    t = T.TierStore(cfg)  # no engine reserve (default): the headroom today, 334 - 48 = 286 GiB
+    assert t.fit.host_bytes == 96 * g
+    t.close()
+
+
 # ===================================================================================================================================================================
 # U3 TTL, pin, pressure
 # ===================================================================================================================================================================

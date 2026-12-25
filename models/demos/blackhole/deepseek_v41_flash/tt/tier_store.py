@@ -155,22 +155,56 @@ def read_mem_available():
     return None
 
 
-def read_cgroup_headroom():
-    """-> bytes left under the container's memory limit (cgroup v2 then v1), or None when unlimited / unknown"""
-    for lim, cur in (
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-        ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-    ):
+def _cgroup_files():
+    return (
+        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "file", "shmem"),
+        (
+            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+            "/sys/fs/cgroup/memory/memory.stat",
+            "total_cache",
+            "total_shmem",
+        ),
+    )
+
+
+def read_cgroup_limit():
+    """-> the container's memory limit in bytes (cgroup v2 then v1), or None when unlimited / unknown"""
+    for lim, _cur, _stat, _f, _s in _cgroup_files():
         try:
             with open(lim) as f:
                 s = f.read().strip()
             if s == "max":
                 return None
             limit = int(s)
-            if limit >= 1 << 60:
+            return None if limit >= 1 << 60 else limit
+        except Exception:
+            continue
+    return None
+
+
+def read_cgroup_headroom():
+    """-> bytes left under the container's memory limit (cgroup v2 then v1), or None when unlimited / unknown. Page cache the kernel can reclaim (file pages that are not shmem) does not
+    count as used: ``memory.current`` of a server that read 300 GB of weights is at the limit, and counting it would size the arena to zero (sla_phost: cgroup current 519.6 GB = the cap,
+    anon 292.3 GB + file 225.4 GB reclaimable)"""
+    for lim, cur, stat, fkey, skey in _cgroup_files():
+        try:
+            limit = read_cgroup_limit()
+            if limit is None:
                 return None
             with open(cur) as f:
-                return max(0, limit - int(f.read().strip()))
+                used = int(f.read().strip())
+            try:
+                st = {}
+                with open(stat) as f:
+                    for ln in f:
+                        k, _, v = ln.partition(" ")
+                        if k in (fkey, skey):
+                            st[k] = int(v)
+                used -= max(0, st.get(fkey, 0) - st.get(skey, 0))
+            except Exception:
+                pass
+            return max(0, limit - used)
         except Exception:
             continue
     return None
@@ -256,6 +290,7 @@ class TierConfig:
     prefault: bool = False
     mem_reserve_gib: float = 40.0  # existing memcap rule
     mem_slack_gib: float = 16.0
+    mem_engine_gib: float = 0.0  # > 0: the process still grows to this many GiB of anonymous memory (Engram tables: 272 GiB at B=8) after the tier is built; the arena then fits under cap - engine - reserve - slack
     # SSD
     ssd_path: object = None
     ssd_gib: float = 1024.0
@@ -310,7 +345,7 @@ class TierConfig:
 
     @classmethod
     def from_env(cls, env=None, **over):
-        """DSV41_TIER (0/1), DSV41_TIER_HOST_GIB, DSV41_TIER_HALO_FRAC, DSV41_TIER_RETENTION_H (host), DSV41_TIER_SSD_PATH, DSV41_TIER_SSD_GIB, DSV41_TIER_SSD_TTL_H, DSV41_TIER_SSD_DELAY_S,
+        """DSV41_TIER (0/1), DSV41_TIER_HOST_GIB, DSV41_TIER_HALO_FRAC, DSV41_TIER_RETENTION_H (host), DSV41_TIER_ENGINE_GIB, DSV41_TIER_SSD_PATH, DSV41_TIER_SSD_GIB, DSV41_TIER_SSD_TTL_H, DSV41_TIER_SSD_DELAY_S,
         DSV41_TIER_PIN_CAP, DSV41_TIER_VERIFY, DSV41_TIER_PREFAULT, DSV41_TIER_IO_THREADS, DSV41_TIER_ODIRECT, DSV41_TIER_MIN_PREFIX, DSV41_TIER_HOST_POLICY / _SSD_POLICY / _DEVICE_POLICY,
         DSV41_TIER_BATCH. Read only here, only when called."""
         e = os.environ if env is None else env
@@ -321,6 +356,7 @@ class TierConfig:
             ("host_dram_gib", "DSV41_TIER_HOST_GIB", float),
             ("host_halo_fraction", "DSV41_TIER_HALO_FRAC", float),
             ("host_retention_h", "DSV41_TIER_RETENTION_H", float),
+            ("mem_engine_gib", "DSV41_TIER_ENGINE_GIB", float),
             ("ssd_path", "DSV41_TIER_SSD_PATH", str),
             ("ssd_gib", "DSV41_TIER_SSD_GIB", float),
             ("ssd_retention_h", "DSV41_TIER_SSD_TTL_H", float),
@@ -1167,6 +1203,13 @@ class TierStore:
             cfg = self.cfg = replace(cfg, fingerprint=fp)
         if mem_avail is None:
             mem_avail = mem_available_bytes()
+            if (
+                cfg.mem_engine_gib > 0
+            ):  # (the engine's own growth is not in MemAvailable yet when the tier is built early in the boot)
+                lim = read_cgroup_limit()
+                if lim is not None:
+                    left = lim - int(cfg.mem_engine_gib * GiB)
+                    mem_avail = left if mem_avail is None else min(mem_avail, left)
         ssd_free, own = None, 0
         root = None
         if cfg.ssd_path:
