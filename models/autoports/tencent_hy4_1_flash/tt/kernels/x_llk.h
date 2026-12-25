@@ -100,7 +100,7 @@ inline void down_block(uint32_t y, uint32_t w) {
 #endif
 
 #ifdef TRISC_PACK
-#include "ckernel_sfpu_converter.h"
+#include "sfpu/ckernel_sfpu_converter.h"
 #include "ckernel_sfpu_silu_glu.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
 namespace ckernel::sfpu {
@@ -117,7 +117,8 @@ inline void x_activation(const volatile uint32_t* weight) {
             vFloat b = Converter::as_float(weight[g * 4 + 1]);
             vFloat c = Converter::as_float(weight[g * 4 + 2]);
             vFloat d = Converter::as_float(weight[g * 4 + 3]);
-            subvec_transp(a, b, c, d);
+            vFloat z0 = 0.0f, z1 = 0.0f, z2 = 0.0f, z3 = 0.0f;
+            subvec_transp(a, b, c, d, z0, z1, z2, z3);
         }
         dst_reg[W + 2 * g] = a;
     }
@@ -128,7 +129,8 @@ inline void x_activation(const volatile uint32_t* weight) {
             // e^-|gate| and one Newton step for the reciprocal: the body of calculate_silu_glu
             vFloat mag = sfpi::setsgn(gate, 0);
             vFloat z = sfpi::max(mag * vConstFloatPrgm0 + 127.0f, 0.5f);
-            vInt s = sfpi::shft(sfpi::exman(z, MantissaMode::ImplicitOne), sfpi::exexp(z), ShiftMode::Logical);
+            vInt m = sfpi::exman(z, MantissaMode::ImplicitOne);
+            vInt s = sfpi::shft(m, sfpi::exexp(z), ShiftMode::Logical);
             vFloat y = sfpi::as<vFloat>(s);
             vFloat f = sfpi::convert<vFloat>(sfpi::exman(y), RoundMode::Nearest);
             vFloat e = 1.305414094153441e-22f;
