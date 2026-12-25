@@ -35,4 +35,19 @@ int64_t wpack(const uint16_t* src, int64_t stride, const int32_t* outs, int ntc,
     bits == 7 ? pack<7>(src, stride, outs, ntc, ins, ntr, th, dst) : pack<3>(src, stride, outs, ntc, ins, ntr, th, dst);
     return int64_t(ntr) * ntc * (2 * th + 2 * th * 2 * (bits + 1));
 }
+
+// The same for n matrices src + m * mat (elements), each to dst + m * dst_step (bytes), tiles in blocks of ct columns.
+int64_t wpack_many(const uint16_t* src, int64_t mat, int n, int64_t stride, const int32_t* outs, int ntc, const int32_t* ins, int ntr,
+                   int th, int bits, int ct, uint8_t* dst, int64_t dst_step) {
+    int64_t len = 0;
+    for (int m = 0; m < n; ++m) {
+        len = 0;
+        for (int c = 0; c < ntc; c += ct) {
+            const int64_t k = wpack(src + m * mat, stride, outs + c * 32, ntc - c < ct ? ntc - c : ct, ins, ntr, th, bits, dst + m * dst_step + len);
+            if (k < 0) return k;
+            len += k;
+        }
+    }
+    return len;
+}
 }

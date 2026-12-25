@@ -1,4 +1,4 @@
-Status: current: design of the fused decode stack | started at: 2026-12-25T23:22:43Z | next: weight image + first fused decode layer | decode DRAM utilization (b1, 32K): not measured yet
+Status: current: weight image (bank-sharded tiles) + first fused decode layer | started at: 2026-12-25T23:36:48Z | next: DSA layer kind, engram, head and sampler in the same program | decode DRAM utilization (b1, 32K): not measured yet
 
 # Hy4.1-flash on QB2: report (in progress)
 
