@@ -17,7 +17,7 @@ One MoE layer through the model adapter (TtMoEBlockFfn, the model's seeded rando
   the full Galaxy they skip.
 
 Host time from measure_host (untraced fastest of 10 after 10 warm-up, traced one replay, CPU clock held), gated
-two-sided against TARGETS_MS ± MARGIN[mode]; the traced output must match the untraced one. Per-op device time of the
+against a two-sided band around TARGETS_MS. The traced output must match the untraced one. Per-op device time of the
 same calls is test_moe_block_models.py::test_moe_block_perf (BLOCK_US).
 
     python3 -m pytest models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py -k "8x4"
@@ -64,24 +64,27 @@ class MoEPerfCase:
         return f"{self.model}-{self.mesh}-{self.chunk}{packed}"
 
 
+K3_PACKED_10K = MoEPerfCase("kimi_k3", "xy4", 10240, forward_chunks=4)
 CASES = [
     MoEPerfCase("kimi_k3", "8x4", 5120),
     MoEPerfCase("kimi_k3_1", "xy4", 2560),
-    *(MoEPerfCase("kimi_k3", "xy4", 2560 * f, forward_chunks=f) for f in (2, 4)),
+    MoEPerfCase("kimi_k3", "xy4", 5120, forward_chunks=2),
+    K3_PACKED_10K,
     MoEPerfCase("glm53", "8x4", 5120),
     MoEPerfCase("mistral_large_4", "8x4", 5120),
     MoEPerfCase("minimax_m4", "8x4", 5120),
     *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms per MoE layer on a 14 kW Galaxy (fastest untraced, one traced replay).
-# Kimi 4x4 host targets from Blaze run 51779685758. For 10k, center between the
-# 14 kW CI and local measurements because routed experts vary across hosts.
+# Blaze runs 51779685758 and 51782756275 measured 4.590 and 4.252 ms traced at K3 10k.
+# Routed experts varied by 292 us while the head varied by 1 us. Use 5% for this replay
+# (4.199–4.641 ms) and keep the separate device gates on each op.
 # Cases without targets only report measurements.
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (1.92, 1.86),
     "kimi_k3_1-xy4-2560": (2.89, 2.85),
     "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.32, 3.21),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (4.75, 4.51),
+    K3_PACKED_10K.id: (4.75, 4.42),
     "glm53-8x4-5120": (1.02, 0.95),
     "glm53-xy4-2560": (1.25, 1.20),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.57, 1.50),
@@ -161,7 +164,8 @@ def test_moe_block_host_perf(request, case, mesh_device, device_params):
     results = {}
     for mode in MODES:
         measured, target = min(samples[mode]), targets[mode]
-        results[mode] = (samples[mode], measured, target, MARGIN[mode])
+        margin = 0.05 if case == K3_PACKED_10K and mode == "traced" else MARGIN[mode]
+        results[mode] = (samples[mode], measured, target, margin)
         emit_perf_metrics(
             f"{case.id.replace('-', '_')}_moe_block_{mode}",
             f"{label} ({mode})",
@@ -177,8 +181,8 @@ def test_moe_block_host_perf(request, case, mesh_device, device_params):
                 "samples_ms": samples[mode],
                 "measured_ms": measured,
                 "target_ms": target,
-                "margin_pct": MARGIN[mode] * 100.0,
-                "within_band": target is not None and band_failure(mode, measured, target, MARGIN[mode]) is None,
+                "margin_pct": margin * 100.0,
+                "within_band": target is not None and band_failure(mode, measured, target, margin) is None,
             },
         )
     gate(label, results, trace_pcc)
