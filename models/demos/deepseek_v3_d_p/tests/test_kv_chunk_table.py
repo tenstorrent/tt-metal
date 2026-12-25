@@ -700,6 +700,21 @@ def glm54_table(tmp_path, monkeypatch, request):
     return table, config, layers, adapter
 
 
+def test_glm54_restore_requires_explicit_first_layer(glm54_table, tmp_path, expect_error):
+    table, *_ = glm54_table
+    if table.config(0).num_slots == 6:
+        return  # Single-host fixture has no replica.
+    path = tmp_path / "glm54.pb"
+    data = path.read_bytes()
+    # Preserve the full 28-row nested table. Relabel the first_layer varint
+    # as an unknown field so a proto3 reader would otherwise default to zero.
+    descriptor = b"\x0a\x02" + b"00" + b"\x10\x1a\x1a"
+    assert data.count(descriptor) == 1
+    path.write_bytes(data.replace(descriptor, descriptor[:4] + b"\x20" + descriptor[5:]))
+    with expect_error(RuntimeError, "Missing first layer"):
+        ttnn.experimental.disaggregation.import_from_protobuf_file(str(path))
+
+
 def test_glm54_106_positions_and_window_snapshot(glm54_table):
     from models.demos.common.prefill.runners.migration_driver import _cache_plan, _layer_runs
 
