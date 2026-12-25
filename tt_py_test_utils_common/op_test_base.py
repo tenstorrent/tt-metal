@@ -799,13 +799,13 @@ class OpTestBase:
         return readback
 
     def _start_sweep_step(self, clock, i, sweep_steps, base_vcore, num_devices):
-        """At the first iteration of a sweep step: close the previous step's telemetry, set this step's clock and VDD
-        and start its telemetry. Returns (this step's record, the firmware VCORE per device at its clock)."""
+        """At the first iteration of a sweep step: end the previous step, set this step's clock and VDD and start its
+        telemetry. Returns (this step's record, the firmware VCORE per device at its clock)."""
         # Drain once, then close the previous step's telemetry before any force changes
         for device_idx in self.device_ids:
             ttnn.device.synchronize_device(self.get_device(device_idx))
         if sweep_steps:
-            sweep_steps[-1]["tel"] = clock.stop_step_sampling()
+            self._end_sweep_step(clock, sweep_steps[-1])
         step_idx = i // self.sweep_iterations
         mhz, offset = self.vf_steps[step_idx]
         label = f"step {step_idx + 1}/{len(self.vf_steps)} (iterations {i}-{i + self.sweep_iterations - 1})"
@@ -828,6 +828,15 @@ class OpTestBase:
         sweep_steps.append(step)
         clock.start_step_sampling()
         return step, base_vcore
+
+    def _end_sweep_step(self, clock, step):
+        """Close a finished step's telemetry and log its result lines. The summary repeats them, but a hang at a later
+        point kills the process before it logs one."""
+        step["tel"] = clock.stop_step_sampling()
+        try:
+            logger.info("\n".join(["VF sweep step result:", *self._sweep_step_lines([step])]))
+        except Exception as e:  # diagnostics only: the sweep goes on
+            logger.error(f"VF sweep step result failed: {e!r}")
 
     def _run_op_test(self, clock):
         attribute = self.determinism_check_enabled and self.nd_attribution_enabled()
@@ -1029,7 +1038,7 @@ class OpTestBase:
         if clock is not None:
             try:
                 if sweep_steps:
-                    sweep_steps[-1]["tel"] = clock.stop_step_sampling()  # the last iteration synced the devices
+                    self._end_sweep_step(clock, sweep_steps[-1])  # the last iteration synced the devices
                 self._sweep_summary_logged = True
                 self._log_sweep_summary(sweep_steps, clock.therm_trips())
             except Exception as e:  # diagnostics only: the ND verdict below must still be reached
@@ -1062,6 +1071,19 @@ class OpTestBase:
             "during step = min/median/max over every telemetry update of the step, workload and host-side checks "
             "alike (the minimum VCORE and maximum TDC / temperature are the loaded values):"
         ]
+        lines += self._sweep_step_lines(sweep_steps)
+        if self.determinism_check_enabled:
+            lines += self._sweep_result_lines(sweep_steps)
+        trips = ", ".join(f"dev {d}: {a} -> {b}" for d, (a, b) in sorted(therm_trips.items()))
+        rose = any(a is not None and b is not None and b > a for a, b in therm_trips.values())
+        lines.append(
+            f"THERM_TRIP_COUNT start -> end: {trips}{' (ROSE: a step ended in a thermal reset)' if rose else ''}"
+        )
+        logger.info("\n".join(lines))
+
+    def _sweep_step_lines(self, sweep_steps):
+        """The result lines of these steps, in the format the didt runner reads (runner/checks.py sweep_points)."""
+        lines = []
         forced = set(self.vf_devices)
         # Every forced device gets a line at every point when they are few or a subset (the didt runner reads a swept
         # chip's points from its lines); a device that is not forced gets one only when it failed.
@@ -1096,14 +1118,7 @@ class OpTestBase:
                     f"  AICLK {step['mhz']:>5} MHz VDD +{step['offset']:>3} mV dev {device_idx} | {fail}"
                     f"VCORE set {step['vcore'][o]} mV | {self._step_telemetry_text(tel)}"
                 )
-        if self.determinism_check_enabled:
-            lines += self._sweep_result_lines(sweep_steps)
-        trips = ", ".join(f"dev {d}: {a} -> {b}" for d, (a, b) in sorted(therm_trips.items()))
-        rose = any(a is not None and b is not None and b > a for a, b in therm_trips.values())
-        lines.append(
-            f"THERM_TRIP_COUNT start -> end: {trips}{' (ROSE: a step ended in a thermal reset)' if rose else ''}"
-        )
-        logger.info("\n".join(lines))
+        return lines
 
     @staticmethod
     def _wilson(k, n, z=1.96):

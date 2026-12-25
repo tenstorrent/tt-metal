@@ -137,7 +137,7 @@ A chip is swept once per run: an ND chip already swept in an earlier step gets a
 `budget_s` (weekly: 3600 s) bounds all sweeping in a run: no pass starts with less than 600 s of it left (a reset and
 a mesh open alone take minutes), and each pass's timeout is the fallback's `timeout` (3600 s) cut to what is left. Chips it leaves out get a SKIP entry with `budget`; a
 margin pass it stops leaves `margin_skipped` and an `INCOMPLETE` verdict. A pass that reaches its timeout without a
-triage CSV is a FAIL (`no_summary`), not a hang. When triage names the hung devices, only those get the `HANG`
+triage CSV sets `no_summary` and is not a hang: a FAIL without any point, else judged on the points it finished. When triage names the hung devices, only those get the `HANG`
 verdict; the other chips of the run are judged on the points they have.
 
 Only ND in a first attempt that did not hang is swept: a throttled matmul takes more than twice as long, too slow for
@@ -155,7 +155,8 @@ chip set after that reset, and `forced` lists the devs it passed to `--vf-sweep-
 
 Each `vf_sweep` entry in `status.json` carries `points[]` (`pass`, `mhz`, `offset`, `vcore`, `vcore_min`, `k`, `n`,
 `result` PASS/ND/HANG), `margin` (clock -> verdict), `verdict`, `force` and `forced`. Each pass is one full-mesh run
-after a galaxy reset; every swept chip of the step reads its own points from that run's summary.
+after a galaxy reset; every swept chip of the step reads its own points from that run's log. Each point is logged when
+it ends, so a pass that hangs or times out keeps the points it finished.
 
 `maxutil:all-devices` runs `unit_tests_didt_max_util` (gtest runner, needs `--build-metal-tests`): full-grid compute
 at 92 % FPU with active-ETH DRAM streaming on every chip. It checks FPU utilization and bandwidth, not outputs, so it

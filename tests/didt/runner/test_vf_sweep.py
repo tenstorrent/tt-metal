@@ -8,8 +8,18 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from tests.didt.runner import steps as steps_mod
-from tests.didt.runner.checks import Status, classify_gtest, gtest_listed, margin_verdict, sweep_last_step, sweep_points
+from tests.didt.runner.checks import (
+    TAIL_BYTES,
+    Status,
+    classify_gtest,
+    gtest_listed,
+    margin_verdict,
+    sweep_last_step,
+    sweep_points,
+)
 from tests.didt.runner.config import load
 from tests.didt.runner.steps import run
 from tests.didt.runner.chips import Chip
@@ -75,6 +85,12 @@ def hung_sweep_log(clocks, steps_started: int) -> str:
         )
         + "\n"
     )
+
+
+def step_result_log(mhz, offset, forced, nd=None, **kw) -> str:
+    """What op_test_base logs when one step ends: the step's lines of the summary under their own header."""
+    lines = mesh_sweep_log([mhz], (offset,), forced, nd, **kw).splitlines()
+    return "\n".join(["VF sweep step result:", *(l for l in lines if l.startswith("  AICLK"))]) + "\n"
 
 
 FREQS = [800, 1000, 1200, 1350]
@@ -210,6 +226,33 @@ def test_sweep_points_per_device_and_from_the_all_devices_line():
     assert sweep_points(text, 3) == []
 
 
+def _points(text, dev):
+    return [(p["mhz"], p["offset"], p["k"], p["n"], p.get("vcore")) for p in sweep_points(text, dev)]
+
+
+def test_step_results_without_a_summary_are_points():
+    text = step_result_log(800, 0, [19, 26], {(19, 800, 0): 3}) + step_result_log(1000, 0, [19, 26])
+    assert _points(text, 19) == [(800, 0, 3, 20, 700), (1000, 0, 0, 20, 700)]
+    assert _points(text, 26) == [(800, 0, 0, 20, 700), (1000, 0, 0, 20, 700)]
+
+
+@pytest.mark.parametrize("all_line", [False, True], ids=["line per device", "all-devices line"])
+def test_a_point_in_a_step_result_and_the_summary_counts_once(all_line):
+    nd = {(19, 1350, 0): 4, (26, 800, 25): 2}
+    points = [(1350, 0), (1350, 25), (800, 0), (800, 25)]  # not in numeric order: the sweep's order is kept
+    summary = mesh_sweep_log([1350, 800], (0, 25), [19, 26], nd, all_line=all_line)
+    results = [
+        step_result_log(m, o, [19, 26], {k: v for k, v in nd.items() if k[1:] == (m, o)}, all_line=all_line)
+        for m, o in points
+    ]
+    for dev in (19, 26):
+        want = _points(summary, dev)
+        assert [(m, o, k) for m, o, k, *_ in want] == [(m, o, nd.get((dev, m, o), 0)) for m, o in points]
+        assert _points("".join(results) + summary, dev) == want
+        assert _points("".join(results), dev) == want
+        assert _points("".join(results[2:]) + summary, dev) == want  # a log tail that starts mid-sweep
+
+
 def test_nd_sweeps_failing_chips_on_the_full_mesh_then_margin(tmp_path):
     out = {
         "nd/minimal": "fail",  # ND on devices 19 and 26
@@ -323,6 +366,46 @@ def test_sweep_hang_names_the_point_and_the_hung_device(tmp_path):
     }
     assert sw26["reason"].endswith(f"; the sweep pass hung at 1000 MHz VDD +0 mV on {_name(27)}")
     assert not shell.workload_calls("nd/minimal_vf_sweep/margin")
+
+
+def test_sweep_hang_keeps_the_points_that_finished(tmp_path):
+    # 26 and 27 swept; 800 MHz finished, 1000 MHz hung and triage names 27
+    first = (mesh_sweep_log([800], (0,), [26, 27], {(26, 800, 0): 1, (27, 800, 0): 2}), 1)
+    step1, step2 = hung_sweep_log(FREQS, 2).splitlines(keepends=True)
+    debug = "x" * 127 + "\n"
+    for nd26, debug_lines in ((0, 0), (5, 0), (5, TAIL_BYTES // 64)):  # the last: both steps start above the log tail
+        result = step_result_log(800, 0, [26, 27], {(26, 800, 0): nd26, (27, 800, 0): 7})
+        out = {
+            "nd/minimal": first,
+            "nd/minimal_vf_sweep/sweep": (step1 + result + step2 + debug * debug_lines, 137),
+        }
+        d = tmp_path / f"{nd26}-{debug_lines}"
+        d.mkdir()
+        _, steps, shell = _run(d, ["nd:minimal"], outcomes=out)
+        sw26, sw27 = steps["nd:minimal"]["fallbacks"]
+        assert (sw27["status"], sw27["verdict"]) == ("HANG", "HANG")
+        assert [(p["mhz"], p["result"], p.get("k")) for p in sw27["points"]] == [(800, "ND", 7), (1000, "HANG", None)]
+        assert sw27["reason"] == f"hang in the sweep pass at 1000 MHz VDD +0 mV (triage: {_name(27)}); ND at [800] MHz"
+        # 26 did not hang: judged on 800 MHz, the only clock measured
+        hung = f"; the sweep pass hung at 1000 MHz VDD +0 mV on {_name(27)}"
+        if nd26:
+            assert (sw26["status"], sw26["verdict"]) == ("FAIL", "INCOMPLETE")
+        else:
+            assert (sw26["status"], sw26["verdict"]) == ("WARN", "NOT_REPRODUCED")
+            assert sw26["reason"] == f"no ND at [800] MHz in the sweep{hung}"
+        assert sw26["reason"].endswith(hung)
+        assert not shell.workload_calls("nd/minimal_vf_sweep/margin")
+
+
+def test_sweep_timeout_after_a_finished_point_says_so(tmp_path):
+    step1, step2 = hung_sweep_log(FREQS, 2).splitlines(keepends=True)
+    log = step1 + step_result_log(800, 0, [19, 26]) + step2
+    out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": (log, steps_mod.TIMEOUT_RC)}
+    _, steps, _ = _run(tmp_path, ["nd:minimal"], cfg=_cfg(budget_s=2700), outcomes=out)
+    for sw in steps["nd:minimal"]["fallbacks"]:
+        why = "timeout after 2700 s"
+        assert (sw["verdict"], sw["no_summary"]) == ("NOT_REPRODUCED", {"sweep": why}) and "hung_at" not in sw
+        assert sw["reason"] == f"no ND at [800] MHz in the sweep; no summary of the sweep pass ({why})"
 
 
 def test_sweep_timeout_is_no_data_not_hang(tmp_path):

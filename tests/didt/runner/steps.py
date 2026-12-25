@@ -39,6 +39,7 @@ from .checks import (
     nd_before_hang,
     read_tail,
     sweep_last_step,
+    sweep_lines,
     sweep_points,
     sweep_skipped_windows,
 )
@@ -999,7 +1000,7 @@ class Runner:
             cmd = _gtest_cmd(step.ids[0], opts, d / "gtest.json")
         rc = self.shell(cmd, log, env | triage_env(self.cfg, csv), REPO, timeout)
         self.shell(self.cfg.smi["cmd"], d / "tt-smi.json", base_env(), REPO, self.cfg.smi["timeout"])
-        text = read_tail(log) if log.is_file() else ""
+        text = sweep_lines(log) + read_tail(log) if log.is_file() else ""
         if csv.is_file() and csv.stat().st_size > 0:
             hung, warn = triage_hang_devices(csv.read_text(errors="replace"), chips)
             return SweepRun(Status.HANG, f"triage {csv}", text, log, hung, warnings + warn, dev_now, devs, opts)
@@ -1041,7 +1042,7 @@ class Runner:
             {**p, "pass": label, "result": "ND" if p["k"] else "PASS"} for p in sweep_points(run.text, dev) if p["n"]
         ]
         if run.status == Status.HANG:
-            # The killed process never logs its summary: the hang point is the last step it started.
+            # The killed process logged the points it finished, but no summary: it hung at the last step it started.
             steps = [(m, o) for m in clocks for o in offsets]
             last = sweep_last_step(run.text)
             hung = [x for x in run.devices if x.get("hung")]
@@ -1054,7 +1055,7 @@ class Runner:
                 points.append({"mhz": mhz, "offset": off, "pass": label, "result": "HANG"})
                 h = {"mhz": mhz, "offset": off} | h
             a.extra["hung_at"] = h
-        elif not points:
+        elif not points or "VF sweep summary. " not in run.text:  # a timeout kills it after the points it finished
             a.details.append(f"WARNING {label}: no VF sweep summary for {_chip_name(me)} in {run.log} ({run.why})")
             a.extra.setdefault("no_summary", {})[label] = run.why
         a.extra["points"] += points
@@ -1081,9 +1082,11 @@ class Runner:
             a.status, a.extra["verdict"] = Status.FAIL, "NO_DATA"
             a.reason = "no VF sweep summary in the log" + (f" ({why})" if why else "") + other
             return
+        for label, why in a.extra.get("no_summary", {}).items():
+            other += f"; no summary of the {label} pass ({why})"
         if not failing:
             a.status, a.extra["verdict"] = Status.WARN, "NOT_REPRODUCED"
-            a.reason = f"no ND at {a.extra['freqs']} MHz in the sweep{other}"
+            a.reason = f"no ND at {[p['mhz'] for p in sweep]} MHz in the sweep{other}"
             return
         if not margin:
             a.status, a.extra["verdict"] = Status.FAIL, "ND"
