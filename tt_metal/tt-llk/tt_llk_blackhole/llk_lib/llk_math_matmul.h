@@ -44,8 +44,7 @@ inline constexpr rwc::MathCounter matmul_reset_abd_f_release {
 
 // Reset SrcA/SrcB and the fidelity phase, releasing one source, preserving Dest counter and CR.
 template <rwc::Src Flip>
-inline constexpr rwc::MathCounter matmul_reset_ab_f_release {
-    .src_a = rwc::Set(0), .src_b = rwc::Set(0), .flip = Flip, .clear_fidelity = true};
+inline constexpr rwc::MathCounter matmul_reset_ab_f_release {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .flip = Flip, .clear_fidelity = true};
 
 } // namespace hal_lib
 
@@ -64,6 +63,52 @@ inline constexpr bool matmul_linear_dst_supports_tile(
     // Only 32x32 x 32x16 (!is_in0_16x32 && is_in1_32x16) advances dest.cr mid-tile (+16 in AddrMod4);
     // every other supported matmul tile shape keeps dest.cr pinned to the active tile base.
     return !is_in1_32x16 || is_in0_16x32;
+}
+
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP>
+inline constexpr bool matmul_use_linear_dst(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t in0_tile_r_dim,
+    const std::uint32_t in0_tile_c_dim,
+    const std::uint32_t in1_tile_r_dim,
+    const std::uint32_t in1_tile_c_dim,
+    const bool partial_face,
+    const std::uint32_t dest_tile_stride)
+{
+    if constexpr (ROW_MOP || THROTTLE_LEVEL != 0)
+    {
+        return false;
+    }
+    const std::uint32_t num_tiles = ct_dim * rt_dim;
+    if (num_tiles <= 1 || !matmul_linear_dst_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim) || dest_tile_stride > DEST_INCR_MASK)
+    {
+        return false;
+    }
+    const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
+    // On DestSync::SyncHalf with k=1 and Float32 output, eliminating per-tile set_dst_write_addr (SETC16)
+    // removes the 1-cycle inter-tile FPU gap that eases MVMUL/Packer Dest-bank contention when Math runs at
+    // <= 32 MVMUL cycles/tile (matching the 32-cycle Float32 Packer):
+    // - HiFi4 (64 cyc/tile): always Math-bound; enable for all supported tiles.
+    // - HiFi3 (48 cyc/tile full, 12 cyc/tile partial_face): skip only 2-face 16x32 (24 cyc/tile).
+    // - HiFi2 (32 cyc/tile full): enable for > 8 tiles (SyncFull-only) and <= 16x32 tiles (<= 16 cyc/tile).
+    // - LoFi (16 cyc/tile): enable for ct_dim >= 3 or > 8 tiles.
+    if constexpr (math_fidelity == MathFidelity::HiFi4)
+    {
+        return true;
+    }
+    else if constexpr (math_fidelity == MathFidelity::HiFi3)
+    {
+        return !(is_in0_16x32 && !partial_face);
+    }
+    else if constexpr (math_fidelity == MathFidelity::HiFi2)
+    {
+        return (num_tiles > 8) || is_in0_16x32;
+    }
+    else
+    {
+        return (ct_dim >= 3) || (num_tiles > 8);
+    }
 }
 
 template <MathFidelity math_fidelity>
@@ -184,20 +229,11 @@ inline void matmul_configure_addrmod(
             }
             matmul_linear_dst_set_next_tile_addrmod<math_fidelity>(linear_dst_stride);
         }
-        else if constexpr (is_high_fidelity(math_fidelity))
-        {
-            constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
-                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = 1}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();
-
-            constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
-                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
-            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, rewind_all_reset_fidelity>();
-        }
         else
         {
+            // reset all, increment fidelity if we have more fidelity phases
             constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
-                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 0}};
+                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = fidelity_increment}};
             hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();
         }
     }
@@ -384,12 +420,11 @@ inline void matmul_configure_mop(
     const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
     const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
-    const bool enable_linear_dst         = !ROW_MOP && (THROTTLE_LEVEL == 0) &&
-                                   matmul_linear_dst_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim) &&
-                                   (dest_tile_stride <= DEST_INCR_MASK);
-    const bool omit_last_mvmul = ROW_MOP || high_fidelity || enable_linear_dst;
+    const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, dest_tile_stride);
+    const bool omit_last_mvmul = ROW_MOP || (enable_linear_dst && high_fidelity);
 
-    // With ROW_MOP, high_fidelity, or enable_linear_dst, the tile's last MVMUL is issued by the MOP itself, not replayed
+    // With ROW_MOP or high-fidelity enable_linear_dst, the tile's last MVMUL is issued by the MOP itself, not replayed
     const std::uint32_t replay_buf_len =
         ((is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16)) -
         (omit_last_mvmul ? 1 : 0);
@@ -398,7 +433,7 @@ inline void matmul_configure_mop(
     hal::replay::record(
         replay_range,
         // Lambda function to load reply buffer
-        [omit_last_mvmul, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]
+        [omit_last_mvmul, enable_linear_dst, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]
         {
             if (is_in1_32x16)
             {
@@ -467,10 +502,25 @@ inline void matmul_configure_mop(
                 }
             }
 
-            // With ROW_MOP, high_fidelity, or enable_linear_dst, the tile's last MVMUL is issued by the MOP, not replayed
+            // With ROW_MOP or high-fidelity enable_linear_dst, the tile's last MVMUL is issued by the MOP, not replayed
             if (!omit_last_mvmul)
             {
-                if (reuse_a)
+                if constexpr (high_fidelity)
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment phase (addr_mod_5)
+                }
+                else if (enable_linear_dst)
+                {
+                    if (reuse_a)
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>();
+                    }
+                    else
+                    {
+                        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcB>();
+                    }
+                }
+                else if (reuse_a)
                 {
                     hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // B3A3 or B3A2 // reset srca/srcb/dest, increment
                                                                                                             // phase (addr_mod_5), clear src A
@@ -514,11 +564,11 @@ inline void matmul_configure_mop(
 
             if constexpr (math_fidelity == MathFidelity::LoFi)
             {
-                // Bit 0: non-last tile of reuse line (releases per-tile source).
-                // Bit 1: last tile of reuse line (releases both sources in the same MVMUL).
-                hal::mop::program(hal::mop::foreach_mask_bit(
-                    hal::mop::if_clear(replay_op, tile_release_op),
-                    hal::mop::otherwise(replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::Both>)));
+                // Bit 0: one full tile (replay ends in MVMUL(AddrMod3, SrcA/SrcB) stepping DEST).
+                // Bit 1: end of reuse line (releases reused source 1 cycle after per-tile source).
+                const std::uint32_t row_release_op = reuse_a ? hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::B>.operation()
+                                                             : hal_lib::matmul_reset_ab_f_release<hal::counters::rwc::Src::A>.operation();
+                hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(replay_op), hal::mop::otherwise(row_release_op)));
                 return;
             }
             else if constexpr (math_fidelity == MathFidelity::HiFi2)
@@ -542,12 +592,9 @@ inline void matmul_configure_mop(
 
     if constexpr (high_fidelity)
     {
-        const std::uint32_t last_phase_op = reuse_a
-            ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcA>
-            : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod3, hal::fpu::SourceRelease::SrcB>;
-        hal::mop::program(
-            hal::mop::loop(1 /* outer loop */, hal::mop::loop(inner_loops, replay_op, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>))
-                .patch(hal::mop::last_outer, last_phase_op));
+        const std::uint32_t end_op = reuse_a ? hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>.operation()
+                                             : hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::B>.operation();
+        hal::mop::program(hal::mop::loop(1 /* outer loop */, hal::mop::loop(inner_loops, replay_op), end_op));
     }
     else
     {
@@ -905,9 +952,8 @@ inline void _llk_math_matmul_init_(
 
     const bool reuse_a                   = ct_dim >= rt_dim;
     const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
-    const bool enable_linear_dst         = !ROW_MOP && (THROTTLE_LEVEL == 0) &&
-                                   matmul_linear_dst_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim) &&
-                                   (dest_tile_stride <= DEST_INCR_MASK);
+    const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, dest_tile_stride);
 
     ckernel::math::matmul_linear_dst_stride  = enable_linear_dst;
     ckernel::math::matmul_linear_dst_reuse_a = reuse_a;
@@ -1065,73 +1111,7 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
 
             const bool contiguous_block = reuse_a || (t_dim == 1);
 
-            if constexpr (math_fidelity == MathFidelity::LoFi)
-            {
-                if (contiguous_block)
-                {
-                    hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-                    const std::uint32_t count = t_dim * rut_dim;
-                    if (count <= 16)
-                    {
-                        std::uint32_t mask = 0;
-                        if (t_dim == 1)
-                        {
-                            mask = 1u << (rut_dim - 1);
-                        }
-                        else
-                        {
-                            for (std::uint32_t r = 0; r < t_dim; r++)
-                            {
-                                mask |= (1u << ((r + 1) * rut_dim - 1));
-                            }
-                        }
-                        for (std::uint32_t k = 0; k < k_steps; k++)
-                        {
-                            hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(count, mask);
-                            hal_lib::clear_dst_reg_addr();
-                        }
-                    }
-                    else
-                    {
-                        for (std::uint32_t k = 0; k < k_steps; k++)
-                        {
-                            for (std::uint32_t t = 0; t < t_dim; t++)
-                            {
-                                std::uint32_t rem = rut_dim;
-                                while (rem > 0)
-                                {
-                                    const std::uint32_t chunk = rem > 16 ? 16 : rem;
-                                    const std::uint32_t cmask = (rem <= 16) ? (1u << (chunk - 1)) : 0u;
-                                    hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk, cmask);
-                                    rem -= chunk;
-                                }
-                            }
-                            hal_lib::clear_dst_reg_addr();
-                        }
-                    }
-                }
-                else
-                {
-                    for (std::uint32_t k = 0; k < k_steps; k++)
-                    {
-                        for (std::uint32_t t = 0; t < t_dim; t++)
-                        {
-                            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + t);
-                            std::uint32_t rem = rut_dim;
-                            while (rem > 0)
-                            {
-                                const std::uint32_t chunk = rem > 16 ? 16 : rem;
-                                const std::uint32_t cmask = (rem <= 16) ? (1u << (chunk - 1)) : 0u;
-                                hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(chunk, cmask);
-                                rem -= chunk;
-                            }
-                            hal_lib::clear_dst_reg_addr();
-                        }
-                    }
-                }
-                return;
-            }
-            else if constexpr (math_fidelity == MathFidelity::HiFi2)
+            if constexpr (math_fidelity == MathFidelity::LoFi || math_fidelity == MathFidelity::HiFi2)
             {
                 if (contiguous_block)
                 {
