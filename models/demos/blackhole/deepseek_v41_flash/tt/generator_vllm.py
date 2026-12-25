@@ -2061,6 +2061,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             if out is not None:
                 if AS.ON:
                     AS.flush_must(self._admit_sync)
+                self._tier_tick(start_pos)
                 return out
         out = self._decode_forward_impl(tokens, start_pos, *args, **kwargs)
         if self.spec is not None and kwargs.get("spec_mode") is None and kwargs.get("num_valid_drafts") is None:
@@ -2084,7 +2085,23 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
         # pone (store lever 4): a deferred rebuild's next pieces between D's replays (no-op without one)
         if getattr(self, "pp", None) is not None:
             self.pp.rebuild_tick()
+        self._tier_tick(start_pos)
         return out
+
+    def _tier_tick(self, start_pos=None):
+        """DSV41_TIER=1: the write-through of the committed blocks (``PagedApc.tier_tick``: a bounded, paced device-to-host read) at the end of a decode step, on the model thread, with the step's output
+        already read back and no deferred tail in flight (no replay is running). Nothing happens without a tier (two attribute reads).
+        """
+        pa = getattr(self.m, "apc_paged", None)
+        if pa is None or getattr(pa, "tier", None) is None or getattr(self, "_tail_pending", None) is not None:
+            return
+        idle = False
+        if start_pos is not None:
+            try:
+                idle = not bool((start_pos >= 0).any())
+            except Exception:  # noqa: BLE001
+                idle = False
+        pa.tier_tick(idle=idle)
 
     def _decode_forward_impl(
         self,

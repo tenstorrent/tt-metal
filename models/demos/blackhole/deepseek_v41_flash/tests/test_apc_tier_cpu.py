@@ -370,6 +370,51 @@ def test_flush_budget_and_requeue_keep_order(mk):
     assert [w.tier.has("k", d) for d in ds] == [True] * 6
 
 
+def test_tier_tick_is_bounded_paced_and_idle_lifts_the_limit(mk, monkeypatch):
+    """the call site of the write-through (end of a decode step): at most DSV41_TIER_FLUSH_BLOCKS a call, paced by the duty, never raises, idle takes the big batch"""
+    monkeypatch.setenv("DSV41_TIER_FLUSH_BLOCKS", "4")
+    monkeypatch.setenv("DSV41_TIER_FLUSH_IDLE_BLOCKS", "64")
+    monkeypatch.setenv("DSV41_TIER_FLUSH_DUTY", "0.5")
+    w = mk()
+    assert w.pa.tier_tick() == 0  # nothing queued: free
+    t = toks(21, 6200)
+    w.prefill(0, "A", t, flush=False)
+    n0 = w.idx.tier_pending()
+    assert n0 == 12
+    assert w.pa.tier_tick(now=100.0) == 4  # the batch, not more
+    assert w.idx.tier_pending() == n0 - 4
+    nxt = w.pa._tick_next
+    assert nxt > 100.0  # paced: the next call waits for stall / duty
+    assert w.pa.tier_tick(now=100.0) == 0  # too early
+    assert w.pa.tier_tick(now=nxt + 1e-6) == 4
+    assert w.pa.tier_tick(now=100.0, idle=True) == n0 - 8  # idle: no pacing, the idle batch
+    assert w.idx.tier_pending() == 0 and w.pa.tier_tick(idle=True) == 0
+    ts = w.pa.tstats
+    assert ts["ticks"] == 3 and ts["tick_idle"] == 1 and ts["tick_blocks"] == 12 and ts["tick_errors"] == 0
+    assert "flush ticks 3 (idle 1) 12 blocks" in w.pa.tier_line()
+    ds = w.digests(t)
+    assert [w.tier.has("k", d) for d in ds] == [True] * len(ds)
+    w.idx.check()
+
+
+def test_tier_tick_swallows_a_failing_read_and_the_block_stays_a_miss(mk, monkeypatch):
+    w = mk()
+    t = toks(22, 3100)
+    w.prefill(0, "A", t, flush=False)
+
+    def boom(*a, **k):
+        raise RuntimeError("device read failed")
+
+    monkeypatch.setattr(w.idx, "tier_flush", boom)
+    assert w.pa.tier_tick(now=1.0) == 0
+    assert w.pa.tstats["tick_errors"] == 1 and w.pa.tstats["ticks"] == 1
+
+
+def test_tier_tick_is_a_noop_without_a_tier(mk):
+    w = mk(tier=False)
+    assert w.pa.tier_tick() == 0 and w.pa.tier_tick(idle=True) == 0
+
+
 def test_a_block_the_tier_holds_is_not_queued_again_and_a_late_halo_is_picked_up(mk):
     w = mk()
     t = toks(3, 2600)
@@ -1032,7 +1077,7 @@ def test_dsv41_tier_env_is_off_without_the_device_io(monkeypatch, tmp_path):
     w = World(monkeypatch, tmp_path, tier=False)
     w.pa.set_signature(("sig",))
     assert w.pa.tier is None and w.idx.tier is None
-    assert any("no device IO" in x for x in w.log_lines)
+    assert any("no device IO" in x for x in w.log_lines), w.log_lines
 
     class IOStub(APM.PagedApc):
         def make_tier_io(self):
@@ -1208,6 +1253,32 @@ def test_generator_reads_mm_pin_per_row():
     assert cls._mm_pin({"mm_pin": [[3600], None, [None, 60]]}, 1) is None
     assert cls._mm_pin({"mm_pin": [[3600], None, [None, 60]]}, 2) == 60
     assert cls._mm_pin({}, 0) is None and cls._mm_pin(None, 0) is None and cls._mm_pin({"mm_pin": [[3600]]}, 5) is None
+
+
+def test_generator_tier_tick_call_site(mk, monkeypatch):
+    """``_tier_tick`` (end of ``decode_forward``): nothing without a tier or while a deferred tail is in flight; idle when no row decodes"""
+    from types import SimpleNamespace
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import generator_vllm as G
+
+    cls = next(c for c in vars(G).values() if isinstance(c, type) and hasattr(c, "_tier_tick"))
+    monkeypatch.setenv("DSV41_TIER_FLUSH_BLOCKS", "2")
+    w = mk()
+    w.prefill(0, "A", toks(31, 3100), flush=False)
+    n0 = w.idx.tier_pending()
+    gen = SimpleNamespace(m=SimpleNamespace(apc_paged=w.pa), _tail_pending=None)
+    gen._tier_tick = lambda sp=None: cls._tier_tick(gen, sp)
+    gen._tail_pending = object()
+    gen._tier_tick(torch.tensor([5, -1]))
+    assert w.idx.tier_pending() == n0  # a tail in flight: the device is busy
+    gen._tail_pending = None
+    gen._tier_tick(torch.tensor([5, -1]))
+    assert w.idx.tier_pending() < n0 and w.pa.tstats["tick_idle"] == 0
+    gen._tier_tick(torch.tensor([-1, -1]))  # no decoding row: idle, the big batch, no pacing
+    assert w.idx.tier_pending() == 0 and w.pa.tstats["tick_idle"] == 1
+    off = SimpleNamespace(m=SimpleNamespace(apc_paged=mk(tier=False).pa), _tail_pending=None)
+    cls._tier_tick(off, torch.tensor([1]))  # no tier: a no-op
+    cls._tier_tick(SimpleNamespace(m=SimpleNamespace(), _tail_pending=None))  # no apc at all
 
 
 def test_tenant_salts_never_share_tier_entries(mk):

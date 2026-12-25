@@ -1054,6 +1054,21 @@ class PagedApc:
             prewarm_chains=0,
             prewarm_blocks=0,
             prewarm_s=0.0,
+            ticks=0,
+            tick_idle=0,
+            tick_blocks=0,
+            tick_s=0.0,
+            tick_max_s=0.0,
+            tick_errors=0,
+        )
+        self._tick_next = 0.0
+        self._tick_cfg = dict(
+            blocks=int(g("DSV41_TIER_FLUSH_BLOCKS", "16")),
+            idle_blocks=int(g("DSV41_TIER_FLUSH_IDLE_BLOCKS", "64")),
+            budget_s=float(g("DSV41_TIER_FLUSH_BUDGET_MS", "30")) / 1e3,
+            duty=float(g("DSV41_TIER_FLUSH_DUTY", "0.03")),
+            duty_hi=float(g("DSV41_TIER_FLUSH_DUTY_HI", "0.10")),
+            hiwater=int(g("DSV41_TIER_FLUSH_HIWATER", "128")),
         )
         self.idx.attach_tier(
             tier,
@@ -1071,6 +1086,41 @@ class PagedApc:
         if max_blocks is None:
             max_blocks = int(os.environ.get("DSV41_TIER_FLUSH_BLOCKS", "16"))
         return self.idx.tier_flush(max_blocks, budget_s)
+
+    def tier_tick(self, idle=False, now=None):
+        """The call site of the write-through: MODEL THREAD, at the end of a decode step (``generator_vllm.decode_forward``), after the round's output was read back (the device is idle, no replay is
+        in flight: a device-to-host read during a trace slows the round by 76-272 %, M3). Cheap when there is nothing to do (one attribute test and a length). A call reads at most
+        ``DSV41_TIER_FLUSH_BLOCKS`` blocks (default 16) and stops at ``DSV41_TIER_FLUSH_BUDGET_MS`` (default 30, at least one block), so the stall of one step is bounded (about 1.5 ms a block [M]).
+        The pacing keeps the share of model-thread time spent here at ``DSV41_TIER_FLUSH_DUTY`` (default 0.03): the next call waits ``stall / duty``; above ``DSV41_TIER_FLUSH_HIWATER`` queued
+        blocks (default 128) the share is ``DSV41_TIER_FLUSH_DUTY_HI`` (0.10); ``idle`` (no row is decoding: the step was empty) lifts the limit and takes ``DSV41_TIER_FLUSH_IDLE_BLOCKS`` (64).
+        -> blocks written. A step whose flush raised is counted (``tick_errors``) and never propagates: the write-through is best effort, the block stays a miss later.
+        """
+        if self.tier is None:
+            return 0
+        if not self.idx.tier_pending():
+            return 0
+        k = self._tick_cfg
+        t = time.perf_counter() if now is None else now
+        if not idle and t < self._tick_next:
+            return 0
+        n_max = k["idle_blocks"] if idle else k["blocks"]
+        t0 = time.perf_counter()
+        try:
+            n = self.idx.tier_flush(n_max, k["budget_s"])
+        except Exception:  # noqa: BLE001 - see the docstring
+            self.tstats["tick_errors"] += 1
+            n = 0
+        dt = time.perf_counter() - t0
+        ts = self.tstats
+        ts["ticks"] += 1
+        ts["tick_blocks"] += n
+        ts["tick_s"] += dt
+        ts["tick_max_s"] = max(ts["tick_max_s"], dt)
+        if idle:
+            ts["tick_idle"] += 1
+        duty = k["duty_hi"] if self.idx.tier_pending() > k["hiwater"] else k["duty"]
+        self._tick_next = t + dt + dt / max(duty, 1e-3)
+        return n
 
     def set_pin(self, req_id, pin):
         """the request's pin hint in seconds (plugin ``mm_pin``, worker side; the scheduler's ``plan_hit(pin=)`` carries the same value when it asked the model): before the bind"""
@@ -1269,7 +1319,8 @@ class PagedApc:
             f"{1e3 * ts['restore_s']:.1f} ms, failed {ts['failed']} partial {ts['partial']}, halo rescue {c['tier_halo_rescue']}, demoted {c['tier_demoted']} blocks + {c['tier_demote_halos']} records "
             f"(queued {c['tier_queued']}, forced evictions {c['tier_forced']}, unpersisted {c['tier_evict_unpersisted']}), pins {c['tier_pins']} refused {c['tier_pin_refused']}, "
             f"retention_shortfall {s.get('retention_shortfall', 0)}, host {s.get('arena_bytes', 0) / 2**30:.2f}/{s.get('arena_capacity', 0) / 2**30:.2f} GiB, ssd {s.get('ssd_bytes', 0) / 2**30:.2f} GiB, "
-            f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks"
+            f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks, "
+            f"flush ticks {ts['ticks']} (idle {ts['tick_idle']}) {ts['tick_blocks']} blocks {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms err {ts['tick_errors']} queue {self.idx.tier_pending()}"
         )
 
     # ---- lifecycle ---------------------------------------------------------------------------------------------------------------------
