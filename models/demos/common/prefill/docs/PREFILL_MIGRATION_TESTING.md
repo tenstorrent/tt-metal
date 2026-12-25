@@ -305,11 +305,10 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
-GLM-5.4 exports the complete 106-position trunk with scaled FP8 and no MTP or
-drafter. Use one 8×4 stage (SC1, six slots) or four 8×4 stages (SC4, 36 slots)
+GLM-5.4 exports the complete 106-position trunk with scaled FP8 and optional shared MTP. DFlash is unsupported. Use one 8×4 stage (SC1, six slots) or four 8×4 stages (SC4, 36 slots)
 split into 26, 28, 28 and 24 passes. Enable live publication or set
 `PREFILL_MIGRATION_EXPORT_TO_FILE=1` for file export. With both off this
-model skips table construction. G2 exports only its saved windows. G1 owns
+model skips table construction. G2 publishes its saved windows for decode. G1 owns
 the first pass MLA and index rows. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`.
 The inherited GLM-5.3 golden reference lacks pass-2 state. Use prompt lengths divisible
 by 32 to check every MLA and index block.
@@ -320,12 +319,20 @@ uses positions 54–81 for the second pass over layers 26–53. Each snapshot ex
 128 one-token rows in ring order (`position % 128`). A decoder that places these
 windows after the coda uses incompatible IDs even when the table dimensions match.
 
-A loopback byte check covers the state published for decode. To test SC4 prefill
-continuation, use the same chunk boundaries and a destination with the same
-pass-1 prefix already resident on G2. The G1-to-G2 handoff sends only the
-current chunk. Copying into a fresh slot leaves G2's private Bank A without
-the earlier prefix, so continuation can diverge even when every exported
-byte matches.
+For shared MTP, set `PREFILL_MTP_LEVELS=1` and match `PREFILL_MTP_DECODE_LEVELS`
+to decode. As in GLM-5.3, prefill computes one predictor on the last stage. GLM-5.4
+revisits 28 layers, so the predictor at physical layer 78 occupies position 106.
+Config `01` adds just that index row. Config `00` aliases subsequent levels to
+the same MLA addresses. Four levels (CI) use positions 106–109. Seven use 106–112.
+Include the logical levels in the KV Manager layer count and use matching pass
+IDs on both endpoints. The migration driver includes these rows by default.
+
+A loopback byte check covers the state published for decode. To continue SC4
+prefill on a fresh slot, also restore G2's private pass-1 MLA prefix. The table
+exposes that destination separately in `restore_replicas` for layers 26–53.
+Use a replica-aware KV Manager for store GET or local slot copy. A decoder-only
+copy leaves G2 without the earlier prefix, since the G1-to-G2 handoff carries
+just the current chunk.
 
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is

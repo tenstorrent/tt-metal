@@ -261,7 +261,6 @@ def build_and_serialize_kv_chunk_table(
         index_kv_cache is None
         or layer_rows is None
         or index_layer_ids is None
-        or kvpe_alias_rows is not None
         or kda is not None
         or dflash_caches is not None
         or dflash_spec is not None
