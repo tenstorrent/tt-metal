@@ -1,0 +1,425 @@
+{
+ "entries": [
+  {
+   "id": "985567ba",
+   "kind": "sweep",
+   "utc": "2026-12-25T21:41:23.743018+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "all_gather_rms_norm",
+    "case": "worker x read [640,1408] bf16 per chip",
+    "work_bytes": 1802240,
+    "top": 4,
+    "max_l1_bytes": 262144,
+    "candidates": [
+     {
+      "name": "x_read",
+      "family": "dram_read",
+      "placement": "interleaved",
+      "bytes": 2048
+     }
+    ],
+    "vary": {
+     "cores": [
+      20,
+      40,
+      60,
+      110
+     ],
+     "batch": [
+      2,
+      4,
+      8
+     ],
+     "noc": [
+      0,
+      "split"
+     ]
+    }
+   },
+   "result": {
+    "op": "all_gather_rms_norm",
+    "case": "worker x read [640,1408] bf16 per chip",
+    "work_bytes": 1802240,
+    "stats": {
+     "evaluated": 24,
+     "estimated": 24,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 2.4
+    },
+    "groups": [
+     {
+      "name": "x_read batch=8 cores=110 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 4393.333333333334,
+      "details": {
+       "pass_cycles": 5931.0,
+       "steady_cycles_per_pass": 5630.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 5630.0,
+        "dram_channel": 4840.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 110
+      },
+      "steady_ns_per_pass": 4170.37037037037,
+      "rank": 1,
+      "candidate_id": "0b8c22ac24ac1dd7",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 110,
+       "noc": 0,
+       "name": "x_read batch=8 cores=110 noc=0",
+       "pages_per_core": 8
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "x_read batch=8 cores=60 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 4915.555555555556,
+      "details": {
+       "pass_cycles": 6636.0,
+       "steady_cycles_per_pass": 6269.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 6270.000000000001,
+        "dram_channel": 5280.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 60
+      },
+      "steady_ns_per_pass": 4643.7037037037035,
+      "rank": 2,
+      "candidate_id": "dde70476602619ca",
+      "padding_pct": 9.090909090909083,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 60,
+       "noc": 0,
+       "name": "x_read batch=8 cores=60 noc=0",
+       "pages_per_core": 16
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "x_read batch=8 cores=40 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 4975.555555555556,
+      "details": {
+       "pass_cycles": 6717.0,
+       "steady_cycles_per_pass": 6336.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 6336.0,
+        "dram_channel": 5280.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 40
+      },
+      "steady_ns_per_pass": 4693.333333333333,
+      "rank": 3,
+      "candidate_id": "2c80432f42024fbb",
+      "padding_pct": 9.090909090909083,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 40,
+       "noc": 0,
+       "name": "x_read batch=8 cores=40 noc=0",
+       "pages_per_core": 24
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "x_read batch=8 cores=20 noc=0",
+      "family": "dram_read",
+      "status": "estimated",
+      "pass_ns": 5013.333333333334,
+      "details": {
+       "pass_cycles": 6768.0,
+       "steady_cycles_per_pass": 6385.0,
+       "binding": "NoC link ['link', 0, 0, 11, 1, 11]",
+       "lower_bounds_cycles": {
+        "noc_link": 6336.0,
+        "dram_channel": 5280.0
+       },
+       "issue_cycles_per_request": [
+        35.375,
+        0
+       ],
+       "noc": 0,
+       "cores": 20
+      },
+      "steady_ns_per_pass": 4729.62962962963,
+      "rank": 4,
+      "candidate_id": "5e5995545ac88ba5",
+      "padding_pct": 9.090909090909083,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_read",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 20,
+       "noc": 0,
+       "name": "x_read batch=8 cores=20 noc=0",
+       "pages_per_core": 48
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "b7fbc535c06dac99",
+   "measurements": []
+  },
+  {
+   "id": "453892e8",
+   "kind": "sweep",
+   "utc": "2026-12-25T21:41:26.231633+00:00",
+   "phase": "Planner",
+   "label": "sweep",
+   "schedule": {
+    "op": "all_gather_rms_norm",
+    "case": "worker own-slice write [640,1408] bf16 per chip",
+    "work_bytes": 1802240,
+    "top": 4,
+    "max_l1_bytes": 262144,
+    "candidates": [
+     {
+      "name": "own_write",
+      "family": "dram_write",
+      "placement": "interleaved",
+      "bytes": 2048
+     }
+    ],
+    "vary": {
+     "cores": [
+      20,
+      40,
+      60,
+      110
+     ],
+     "batch": [
+      2,
+      4,
+      8
+     ],
+     "noc": [
+      1
+     ]
+    }
+   },
+   "result": {
+    "op": "all_gather_rms_norm",
+    "case": "worker own-slice write [640,1408] bf16 per chip",
+    "work_bytes": 1802240,
+    "stats": {
+     "evaluated": 12,
+     "estimated": 12,
+     "refused": 0,
+     "over_l1_cap": 0,
+     "shortlisted": 4,
+     "wall_s": 2.36
+    },
+    "groups": [
+     {
+      "name": "own_write batch=8 cores=110 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 4576.141975308642,
+      "details": {
+       "pass_cycles": 6177.791666666666,
+       "steady_cycles_per_pass": 5594.25,
+       "binding": "NoC link ['link', 1, 1, 10, 0, 10]",
+       "lower_bounds_cycles": {
+        "noc_link": 5630.0,
+        "dram_channel": 4840.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        47.791666666666664
+       ],
+       "noc": 1,
+       "cores": 110
+      },
+      "steady_ns_per_pass": 4143.88888888889,
+      "rank": 1,
+      "candidate_id": "150b6e194d8296da",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 110,
+       "noc": 1,
+       "name": "own_write batch=8 cores=110 noc=1",
+       "pages_per_core": 8
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "own_write batch=2 cores=40 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 4847.623456790124,
+      "details": {
+       "pass_cycles": 6544.291666666667,
+       "steady_cycles_per_pass": 6189.67708333333,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 5862.0,
+        "dram_channel": 4840.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        47.791666666666664
+       ],
+       "noc": 1,
+       "cores": 40
+      },
+      "steady_ns_per_pass": 4584.945987654319,
+      "rank": 2,
+      "candidate_id": "d965eb00bb6965a2",
+      "padding_pct": 0.0,
+      "l1_bytes_per_core": 4096,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 2,
+       "cores": 40,
+       "noc": 1,
+       "name": "own_write batch=2 cores=40 noc=1",
+       "pages_per_core": 22
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "own_write batch=8 cores=60 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 4881.327160493827,
+      "details": {
+       "pass_cycles": 6589.791666666666,
+       "steady_cycles_per_pass": 6275.25,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 6310.0,
+        "dram_channel": 5280.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        47.791666666666664
+       ],
+       "noc": 1,
+       "cores": 60
+      },
+      "steady_ns_per_pass": 4648.333333333333,
+      "rank": 3,
+      "candidate_id": "67932f3ddb55ea5e",
+      "padding_pct": 9.090909090909083,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 60,
+       "noc": 1,
+       "name": "own_write batch=8 cores=60 noc=1",
+       "pages_per_core": 16
+      },
+      "tie_with_best": true,
+      "error_band_pct": 10.0
+     },
+     {
+      "name": "own_write batch=8 cores=40 noc=1",
+      "family": "dram_write",
+      "status": "estimated",
+      "pass_ns": 5110.956790123456,
+      "details": {
+       "pass_cycles": 6899.791666666666,
+       "steady_cycles_per_pass": 6382.979166666668,
+       "binding": "NoC link ['link', 1, 1, 4, 0, 4]",
+       "lower_bounds_cycles": {
+        "noc_link": 6396.0,
+        "dram_channel": 5280.0
+       },
+       "issue_cycles_per_request": [
+        0,
+        47.791666666666664
+       ],
+       "noc": 1,
+       "cores": 40
+      },
+      "steady_ns_per_pass": 4728.132716049384,
+      "rank": 4,
+      "candidate_id": "8ec90ef4e890e22a",
+      "padding_pct": 9.090909090909083,
+      "l1_bytes_per_core": 16384,
+      "config": {
+       "family": "dram_write",
+       "placement": "interleaved",
+       "bytes": 2048,
+       "batch": 8,
+       "cores": 40,
+       "noc": 1,
+       "name": "own_write batch=8 cores=40 noc=1",
+       "pages_per_core": 24
+      },
+      "tie_with_best": false,
+      "error_band_pct": 10.0
+     }
+    ],
+    "refusals": {},
+    "cross_family": false,
+    "note": "One family: the order is as reliable as that family's ranking."
+   },
+   "calculator": "b7fbc535c06dac99",
+   "measurements": []
+  }
+ ]
+}

@@ -1,0 +1,1 @@
+{"event":"stage","stage":"design","status":"end","choice":"R1 norm-first: fp32 stats relay then relay all-gather of normalized slices","calc":"opgraph norm_first 136.6us vs gather_first 178.3us; transport-only example 120.2us","ts":"2026-12-25T21:46:14+00:00"}
