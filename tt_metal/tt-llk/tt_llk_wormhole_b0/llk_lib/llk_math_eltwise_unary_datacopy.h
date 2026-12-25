@@ -58,9 +58,7 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
  * @brief Copy a tile into the destination register, optionally broadcasting source B.
  *
  * For the unpack-to-dest path with 32-bit data, applies the hi16/lo16 broadcast workarounds (Issue #449);
- * otherwise runs the preconfigured datacopy MOP. For a B2D ROW broadcast into an FP32 Dst
- * (@ref eltwise_unary_b2d_row_needs_tf32_srca), it drains MATH, overrides the SrcA format to TF32, runs the MOP, drains
- * MATH again, and leaves SrcA_val and the override at 0.
+ * otherwise runs the preconfigured datacopy MOP.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
@@ -77,6 +75,8 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
  *       @ref _llk_math_eltwise_unary_datacopy_uninit_ after it to restore modified state.
  * @note On the unpack thread, @ref _llk_unpack_A_ must feed the tile into SrcA/SrcB (or dest for unpack-to-dest),
  *       with the same acc_to_dest.
+ * @note A B2D ROW broadcast into an FP32 Dst (@ref eltwise_unary_b2d_row_needs_tf32_srca) drains MATH, overrides the SrcA
+ *       format to TF32, runs the MOP, drains MATH again, and leaves SrcA_val and the override at 0.
  */
 template <
     DataCopyType type,
