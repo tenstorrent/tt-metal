@@ -1,0 +1,72 @@
+#!/bin/bash
+# launch.sh [--standin | --standin-board] [--port N] [-- extra vllm flags]: start the server, return once it is healthy.
+#   default          the model, through tools/devjob.sh (it waits for the board lock and holds it until stop.sh)
+#   --standin        the toy model of tt/standin.py on a fake ttnn: the whole served path without touching the boards
+#   --standin-board  the toy model with the real ttnn: opens and closes the mesh, holds the board lock
+# Every setting below can be overridden from the environment. Files: $RUN (server.log, replies.jsonl, stats.json, ...).
+#
+# Chunking. A step is all prefill or all decode, so while prompts arrive each running user gets DECODE_STEPS tokens per
+# PREFILL_STEPS chunks:  tokens/s per user = DECODE_STEPS / (PREFILL_STEPS * CHUNK / prefill_rate + DECODE_STEPS * step).
+# The spec's floor under mixed load is 5 tokens/s; 4096 / 1 / 2 holds it for prefill rates above ~11,500 tokens/s at a
+# 25 ms step. A lone prompt runs its chunks back to back.
+set -eu
+M=$(cd "$(dirname "$0")/.." && pwd); CK=$(cd "$M/../../.." && pwd); W=$(dirname "$CK")
+MODE=model PORT=${PORT:-8000}
+while [ $# -gt 0 ]; do case $1 in
+  --standin) MODE=standin; shift;; --standin-board) MODE=standin-board; shift;;
+  --port) PORT=$2; shift 2;; --) shift; break;; *) echo "launch.sh: unknown option $1" >&2; exit 2;; esac; done
+MODEL=${MODEL:-meta-models/Muse-Glimmer-1.5-30B}
+export HF_HOME=${HF_HOME:-$W/hf} HF_HUB_OFFLINE=1
+SNAP=${SNAP:-$(ls -d "$HF_HOME"/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/* | head -1)}
+CONTEXT=${CONTEXT:-1048576} USERS=${USERS:-16} BLOCK=${BLOCK:-64}
+CHUNK=${CHUNK:-4096} PREFILL_STEPS=${PREFILL_STEPS:-1} DECODE_STEPS=${DECODE_STEPS:-2}
+TRACE_REGION=${TRACE_REGION:-200000000} L1_SMALL=${L1_SMALL:-24576}
+HOST=${HOST:-127.0.0.1} HEALTH_S=${HEALTH_S:-2400} LIMIT_S=${LIMIT_S:-172800}
+RUN=${RUN:-$W/work/serve/run-$PORT}
+mkdir -p "$RUN"
+if [ -f "$RUN/pid" ] && kill -0 "$(cat "$RUN/pid")" 2>/dev/null; then
+  echo "launch.sh: $RUN already has a server (pid $(cat "$RUN/pid")); stop.sh --port $PORT first" >&2; exit 1; fi
+if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then echo "launch.sh: port $PORT is taken" >&2; exit 1; fi
+
+A=models.autoports.meta_models_muse_glimmer_1_5_30b.tt
+export PYTHONPATH="$CK:$M/serve" MESH_DEVICE=P300x2 TT_METAL_HOME=$CK TT_METAL_TRACE_ALLOC_TRACKING=1
+export TT_MODEL_CLASS_OVERRIDES="MuseGlimmerTextForCausalLM=$A.generator_vllm:MuseGlimmerForCausalLM"
+export MUSE_KV_POOL_TOKENS=${MUSE_KV_POOL_TOKENS:-1048576}
+export MUSE_REPLY_LOG=${MUSE_REPLY_LOG:-$RUN/replies.jsonl} MUSE_STATS_FILE=${MUSE_STATS_FILE:-$RUN/stats.json}
+export VLLM_SERVER_DEV_MODE=1 VLLM_NO_USAGE_STATS=1 PYTHONUNBUFFERED=1 # /reset_prefix_cache; loopback only
+JOB=("$M/tools/devjob.sh" -t "$LIMIT_S" -w "$LIMIT_S" -n "serve-$PORT" --)
+case $MODE in
+  standin) JOB=(); export PYTHONPATH="$M/serve/fake_ttnn:$PYTHONPATH" MUSE_GENERATOR=$A.standin:Generator;;
+  standin-board) export MUSE_GENERATOR=$A.standin:Generator;;
+esac
+
+CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --served-model-name "$MODEL"
+  --host "$HOST" --port "$PORT"
+  --hf-overrides '{"architectures": ["MuseGlimmerTextForCausalLM"]}'
+  --max-model-len "$CONTEXT" --max-num-seqs "$USERS" --block-size "$BLOCK"
+  --enable-chunked-prefill --max-num-batched-tokens "$CHUNK"
+  --async-scheduling --enable-prefix-caching --enable-prompt-tokens-details --enable-force-include-usage
+  --chat-template "$M/serve/chat_template.jinja"
+  --reasoning-parser-plugin "$M/serve/muse_parsers.py" --reasoning-parser muse_served
+  --tool-parser-plugin "$M/serve/muse_parsers.py" --tool-call-parser muse_served --enable-auto-tool-choice
+  --middleware reply_log.ReplyLog
+  --additional-config "{\"tt\": {\"sample_on_device_mode\": \"all\", \"trace_mode\": \"all\", \"trace_region_size\": $TRACE_REGION, \"l1_small_size\": $L1_SMALL, \"decode_interleave_prefill_steps\": $PREFILL_STEPS, \"decode_interleave_decode_steps\": $DECODE_STEPS}}"
+  "$@")
+{ echo "# $(date -u +%FT%TZ) mode=$MODE commit=$(git -C "$CK" rev-parse --short HEAD) plugin=$(git -C "$W/vllm-tt-plugin" rev-parse --short HEAD)"
+  env | grep -E '^(MUSE_|TT_|MESH_DEVICE|VLLM_|HF_HOME|PYTHONPATH)' | sort; printf '%q ' "${CMD[@]}"; echo; } > "$RUN/command.txt"
+cd "$RUN"
+setsid "${JOB[@]}" "${CMD[@]}" > "$RUN/server.log" 2>&1 < /dev/null &
+P=$!; echo $P > "$RUN/pid"
+t0=$(date +%s)
+until curl -sf -m 5 "http://127.0.0.1:$PORT/health" > /dev/null; do
+  kill -0 $P 2>/dev/null || { echo "launch.sh: the server exited; $RUN/server.log:" >&2; tail -25 "$RUN/server.log" >&2; rm -f "$RUN/pid"; exit 1; }
+  [ $(($(date +%s) - t0)) -gt "$HEALTH_S" ] && { echo "launch.sh: not healthy after $HEALTH_S s" >&2; "$M/serve/stop.sh" --port "$PORT"; exit 1; }
+  sleep 2
+done
+grep -q "Applied TT_MODEL_CLASS_OVERRIDES: TTMuseGlimmerTextForCausalLM" "$RUN/server.log" || {
+  echo "launch.sh: the adapter override was not applied" >&2; "$M/serve/stop.sh" --port "$PORT"; exit 1; }
+now=$(cd "$M/tt" && find . -name '*.py' -o -name '*.cpp' -o -name '*.hpp' | sed 's|^\./||' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cat | sha256sum | cut -c1-16)
+grep -q "MUSE_SOURCE loaded $now warmed up $now" "$RUN/server.log" || { # see source_hash in tt/generator_vllm.py
+  echo "launch.sh: the server loaded other sources than tt/ holds now ($now): $(grep -o 'MUSE_SOURCE.*' "$RUN/server.log")" >&2
+  "$M/serve/stop.sh" --port "$PORT"; exit 1; }
+echo "serving $MODEL ($MODE) on port $PORT after $(($(date +%s) - t0)) s; files in $RUN"

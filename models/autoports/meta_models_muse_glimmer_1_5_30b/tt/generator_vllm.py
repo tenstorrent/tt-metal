@@ -9,12 +9,14 @@ Select it with TT_MODEL_CLASS_OVERRIDES (serve/launch.sh does). Environment:
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
 import secrets
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -55,6 +57,19 @@ class DecodeStep:
     dirty: list[tuple[int, int, int]]
     sampling: SamplingRows | None
     device_sampling: bool
+
+
+def source_hash() -> str:
+    """Of the model's sources as they are on disk now. In a checkout shared with others a commit's hook can take
+    unstaged edits away for seconds, so a server may load other code than the tree shows: launch.sh compares."""
+    h = hashlib.sha256()
+    root = Path(__file__).parent
+    for p in sorted(q.relative_to(root).as_posix() for q in root.rglob("*") if q.suffix in (".py", ".cpp", ".hpp")):
+        h.update((root / p).read_bytes())
+    return h.hexdigest()[:16]
+
+
+SOURCE_AT_IMPORT = source_hash()
 
 
 def generator_class():
@@ -195,6 +210,8 @@ class MuseGlimmerForCausalLM:
 
     def warmup_model_decode(self, kv_cache, enable_trace, **kwargs):
         self.gen.warmup_decode(bool(enable_trace))
+        if enable_trace:
+            logger.info("MUSE_SOURCE loaded {} warmed up {}", SOURCE_AT_IMPORT, source_hash())
 
     # ---- prefill
     def _seed(self, slot, requested):

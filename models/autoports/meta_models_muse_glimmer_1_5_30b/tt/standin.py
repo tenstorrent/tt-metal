@@ -77,7 +77,8 @@ class Generator:
         self.prefill_tps = float(os.environ.get("MUSE_STANDIN_PREFILL_TPS", 0))
         self.mean = int(os.environ.get("MUSE_STANDIN_WORDS", 24))
         self.busy_until = 0.0
-        self.words, self.copy_after = self._vocabulary()
+        words, self.copy_after = self._vocabulary()
+        self.favourites, self.words = words[:3], words[3:]
         self.checked = dict.fromkeys(
             "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows".split(), 0
         )
@@ -157,6 +158,9 @@ class Generator:
         r = np.random.Generator(np.random.PCG64(h))
         ids = r.choice(self.words, 200, replace=False)
         values = np.sort(r.gumbel(size=200))[::-1].astype(np.float32) * 1.5
+        # Three words it cannot stop saying: repetition for the penalties to reduce.
+        ids = np.concatenate([r.permutation(self.favourites), ids])
+        values = np.concatenate([values[0] + np.array([1.5, 1, 0.5], np.float32), values])
         if forced is not None:
             ids, values = np.concatenate([[forced], ids]), np.concatenate([[np.float32(20)], values - 10])
         return ids, values

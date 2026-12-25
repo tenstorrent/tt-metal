@@ -7,6 +7,7 @@ vLLM's own muse_glimmer parsers, with what serving needs on top:
     channel header. The stock parser then streams nothing at all; here the header is put back before parsing.
   * streaming cost: the stock parser decodes every output token and rescans the whole text on each delta (quadratic in
     the reply's length, on the API server's event loop). Here one state machine consumes only the new text.
+  * reasoning tokens are counted (usage.completion_tokens_details); the stock parser reports 0.
   * `to=commentary` text (user-visible, sent before a tool call) is returned as message content. The chat template
     renders content + tool_calls back to exactly that channel; the stock parser loses it.
 Without streaming the split of reasoning and answer is the stock parser's.
@@ -47,7 +48,10 @@ class MuseServedReasoningParser(MuseGlimmerReasoningParser):
         super().__init__(tokenizer, *args, **kwargs)
         self._start_id = tokenizer.convert_tokens_to_ids("<|start|>")
         self._user_tail = tokenizer.encode("<|start|>assistant " + USER_HEADER, add_special_tokens=False)
-        self._fed = 0  # characters of the stream's text consumed
+        self._streaming, self._count = False, (0, 0, False, None)
+        self._message_id = tokenizer.convert_tokens_to_ids("<|message|>")
+        self._closers = {self._start_id, *(tokenizer.convert_tokens_to_ids(m) for m in (_EOM, _EOT))}
+        self._self_ids = {tokenizer.encode(p + "to=self", add_special_tokens=False)[-1] for p in ("", " ")}
         self._buf = ""  # text not classified yet
         self._body: str | None = None  # the open message's recipient; None: looking for a header
         self._muted = False  # the open answer turned out to hold tool XML
@@ -77,6 +81,20 @@ class MuseServedReasoningParser(MuseGlimmerReasoningParser):
                 ids = ids[i:]
                 break
         return super().is_reasoning_end(ids)
+
+    def count_reasoning_tokens(self, token_ids) -> int:
+        # A stream (one parser per choice) is recounted on every chunk with its whole history: go on from last time.
+        seen, n, inside, before = self._count if self._streaming else (0, 0, False, None)
+        for t in token_ids[seen:]:
+            if t in self._closers:
+                inside = False
+            elif t == self._message_id:
+                inside = before in self._self_ids
+            else:
+                n += inside
+            before = t
+        self._count = (len(token_ids), n, inside, before)
+        return n
 
     # ---- complete replies
     def extract_reasoning(self, model_output, request):
@@ -135,6 +153,7 @@ class MuseServedReasoningParser(MuseGlimmerReasoningParser):
     def extract_reasoning_streaming(
         self, previous_text, current_text, delta_text, previous_token_ids, current_token_ids, delta_token_ids
     ):
+        self._streaming = True
         reasoning, content = self._feed(delta_text)
         if not self._handed_off and self._tool_text and any(m in self._tool_text for m in _INVOKE):
             self._handed_off = True

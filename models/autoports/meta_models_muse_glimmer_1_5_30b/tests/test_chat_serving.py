@@ -230,3 +230,18 @@ def stream_ids(tok, n, prompt):
         d = parser.parse_delta(head if j == 0 else " word", [1], req, prompt_token_ids=prompt, finished=j == n - 1)
         out += (d.reasoning or "") if d else ""
     return out, None, None
+
+
+def test_reasoning_tokens_are_counted(tok):
+    parser, _ = make(tok)
+    ids = lambda s: tok.encode(s, add_special_tokens=False)  # noqa: E731
+    body = "Let me think, twice."
+    for tail in ("", E, f"{E}{S} to=user{M}Paris."):
+        assert parser.count_reasoning_tokens(ids(f" to=self{M}{body}{tail}")) == len(ids(body))
+    assert parser.count_reasoning_tokens(ids(f" to=user{M}{body}")) == 0
+    p, reply = prompt_ids(tok), ids(f" to=self{M}{body}{E}{S} to=user{M}Paris.")
+    parser, req = make(tok)
+    for i, t in enumerate(reply):
+        parser.parse_delta(tok.decode([t]), [t], req, prompt_token_ids=p, finished=False)
+        n = parser.count_reasoning_tokens(tuple(reply[: i + 1]))
+    assert n == len(ids(body))
