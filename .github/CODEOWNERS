@@ -340,6 +340,7 @@ tests/tt_metal/tt_metal/dispatch/dispatch_util/test_dispatch_telemetry.cpp @abhu
 tests/tt_metal/tt_metal/misc/test_broadcast_ring.cpp @yusufbashiTT @mo-tenstorrent @abhullar-tt @aagarwalTT @jbaumanTT @tt-asaigal @tt-aho @cfjchu @sidnadTT
 tests/tt_metal/tt_metal/perf_microbenchmark/dispatch/ @tt-asaigal @tt-aho @tenstorrent/metalium-runtime-performance
 tests/tt_metal/tt_metal/sources.cmake @abhullar-tt @aagarwalTT @jbaumanTT @tt-asaigal @tt-aho @cfjchu @sidnadTT @riverwuTT @akerteszTT
+tests/tt_metal/tt_metal/test_kernels/dataflow/drisc_service_issuer.cpp @tenstorrent/metalium-runtime-performance
 tests/tt_metal/tt_metal/test_kernels/dataflow/command_list_l1_write.cpp @abhullar-tt @aagarwalTT @tt-asaigal @tt-aho @cfjchu @tenstorrent/metalium-runtime-performance
 tests/tt_metal/tt_metal/**/CMakeLists.txt @abhullar-tt @aagarwalTT @jbaumanTT @tt-asaigal @tt-aho @cfjchu @tenstorrent/metalium-developers-infra
 tests/tt_metal/tt_metal/api/metal2_host_api/ @tenstorrent/metalium-api-owners
@@ -788,6 +789,8 @@ ttnn/ttnn/_experimental/layer_completion.py @bzhangTT @yeongyunTT
 # Bindings and tests for the prefetcher and global circular buffers.
 ttnn/cpp/ttnn-nanobind/global_circular_buffer.* @nsextonTT @jbaumanTT @abhullar-tt
 ttnn/cpp/ttnn-nanobind/prefetcher_pipe.* @nsextonTT @jbaumanTT @abhullar-tt
+ttnn/cpp/ttnn-nanobind/drisc_service.* @nsextonTT @tenstorrent/metalium-runtime-performance
+tests/ttnn/unit_tests/base_functionality/test_drisc_service.py @nsextonTT @tenstorrent/metalium-runtime-performance
 tests/ttnn/unit_tests/base_functionality/*prefetcher* @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 tests/ttnn/unit_tests/base_functionality/test_global_circular_buffer.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-ops-leads
 # The prefetcher and global circular buffer code itself: owned by the people who build it.
