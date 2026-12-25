@@ -1061,8 +1061,9 @@ class PagedApc:
             tick_max_s=0.0,
             tick_errors=0,
         )
-        self._tick_next = 0.0
+        self._tick_next, self._tick_log = 0.0, 0.0
         self._tick_cfg = dict(
+            log_s=float(g("DSV41_TIER_FLUSH_LOG_S", "30")),
             blocks=int(g("DSV41_TIER_FLUSH_BLOCKS", "16")),
             idle_blocks=int(g("DSV41_TIER_FLUSH_IDLE_BLOCKS", "64")),
             budget_s=float(g("DSV41_TIER_FLUSH_BUDGET_MS", "30")) / 1e3,
@@ -1118,8 +1119,15 @@ class PagedApc:
         ts["tick_max_s"] = max(ts["tick_max_s"], dt)
         if idle:
             ts["tick_idle"] += 1
-        duty = k["duty_hi"] if self.idx.tier_pending() > k["hiwater"] else k["duty"]
+        left = self.idx.tier_pending()
+        duty = k["duty_hi"] if left > k["hiwater"] else k["duty"]
         self._tick_next = t + dt + dt / max(duty, 1e-3)
+        # (the stats line is logged by P calls only: a decode-only stretch would show nothing of the write-through, so the drain and a periodic summary are logged here)
+        if (n and left == 0) or (n and t >= self._tick_log):
+            self._tick_log = t + k["log_s"]
+            self.log(
+                f"APC tier flush: {'drained' if left == 0 else 'queue ' + str(left)}; ticks {ts['ticks']} blocks {ts['tick_blocks']} stall {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms; {self.tier_line()[2:]}"
+            )
         return n
 
     def set_pin(self, req_id, pin):

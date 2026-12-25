@@ -392,6 +392,9 @@ def test_tier_tick_is_bounded_paced_and_idle_lifts_the_limit(mk, monkeypatch):
     ts = w.pa.tstats
     assert ts["ticks"] == 3 and ts["tick_idle"] == 1 and ts["tick_blocks"] == 12 and ts["tick_errors"] == 0
     assert "flush ticks 3 (idle 1) 12 blocks" in w.pa.tier_line()
+    assert any(
+        "APC tier flush: drained" in x for x in w.log_lines
+    )  # (a decode-only stretch has no stats line: the drain is logged by the tick)
     ds = w.digests(t)
     assert [w.tier.has("k", d) for d in ds] == [True] * len(ds)
     w.idx.check()
