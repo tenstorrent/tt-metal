@@ -745,7 +745,9 @@ void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
             wedged_.try_emplace(w->chip, what);
         }
         if (waiting) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            // Every launch waits at least this long: 1 ms, as each chip's own poll, not 10 (from_tensix_multicast runs
+            // 37 launches a pass; at 10 ms its 20 passes took 7.5 s longer than in Python)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     for (const auto& w : waits) {
