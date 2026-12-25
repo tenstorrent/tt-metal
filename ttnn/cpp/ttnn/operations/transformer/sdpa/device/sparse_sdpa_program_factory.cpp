@@ -88,7 +88,7 @@ struct OpDims {
     uint32_t vDHt;
     uint32_t Skt;                // tiles per chunk along keys
     uint32_t Sqt;                // query tile-rows (32 heads each)
-    uint32_t packed_page_bytes;  // scaled FP8 packed row stride (0 otherwise)
+    uint32_t packed_page_bytes;  // DRAM stride for packed KV or history staging
     tt::DataFormat q_df;         // native (row-major) Q format
     tt::DataFormat kv_df;        // native (row-major) KV format
 };
@@ -114,7 +114,8 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .vDHt = attrs.v_dim / TILE_WIDTH,
         .Skt = attrs.k_chunk_size / TILE_WIDTH,
         .Sqt = H / TILE_HEIGHT,
-        .packed_page_bytes = scaled_kv ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
+        .packed_page_bytes =
+            (scaled_kv || t.history) ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
         .q_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype()),
         .kv_df = tt::tt_metal::datatype_to_dataformat_converter(t.kv.dtype()),
     };
@@ -315,19 +316,19 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         plan = Plan{.split_k = false, .num_used = num_cores};
     }
     plan.k_slabs = min_slabs;
-    if (!attrs.has_scaled_kv()) {
+    if (!attrs.has_scaled_kv() && !attrs.stage_history) {
         return plan;
     }
-    // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
-    // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
+    // KV staging uses the L1 left over after sizing the other CBs. It stages logical rows of scaled FP8 caches
+    // (including block-cyclic layouts) or BF16 history. The copy reads runs of one DRAM bank's consecutive
     // pages, so kv must be interleaved; staging is skipped when the cache or the L1 holds no whole block, or when the
     // grid is more worker rectangles than one hardware multicast covers (the staging plan is multicast to every core).
     namespace ks = ::sparse_sdpa::kv_stage;
     const bool bc = attrs.has_block_cyclic();
     const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
     const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
-    // kv's rows: the cache, or a dispatch buffer's capacity (at least the rows the picks span).
-    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    // With two sources only history is eligible. The window always stays in DRAM.
+    const uint32_t kv_rows = (t.history ? *t.history : t.kv).logical_shape()[2];
     const uint32_t shift = ks::block_shift(kv_rows);
     const bool can_stage =
         !t.kv.memory_config().is_sharded() &&
@@ -363,7 +364,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
             depths.push_back({slabs, stage_pages, blocks_for(stage_pages)});
         }
     };
-    const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
+    const uint32_t chunk_slabs = attrs.has_scaled_kv() ? attrs.k_chunk_size / tt::constants::TILE_HEIGHT : 0u;
     for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
         if (chunk_slabs % slabs == 0) {
             add_depth(slabs, false);
@@ -630,7 +631,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // Indexed KV cache: the gather page ids are offset by cache_batch_idx * T to select the cache's batch
     // slot (0 when not indexed). The cache-hit override re-derives this from the current attrs/tensor T.
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
-    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t window_rows = t.history ? t.kv.logical_shape()[2] : 0u;
+    reader_desc.named_compile_time_args.emplace_back("window_rows", window_rows);
+    writer_desc.named_compile_time_args.emplace_back("window_rows", window_rows);
+    const uint32_t kv_rows = t.kv_rows();
     reader_desc.emplace_common_runtime_args(
         {t.q.mesh_tensor(), t.kv.mesh_tensor(), t.indices.mesh_tensor(), kv_batch_page_offset, kv_rows});
     writer_desc.emplace_common_runtime_args(
@@ -640,6 +644,13 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          d.use_attention_sink ? t.attention_sink->buffer() : nullptr,
          t.q.buffer(),
          kv_rows});
+    for (auto* kernel : {&reader_desc, &writer_desc}) {
+        if (t.history) {
+            kernel->emplace_common_runtime_args({t.history->mesh_tensor()});
+        } else {
+            kernel->emplace_common_runtime_args({0u});
+        }
+    }
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
@@ -749,8 +760,10 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     writer_args[::sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS] =
         t.attention_sink.has_value() ? t.attention_sink->mesh_buffer().address() : 0u;
     writer_args[::sparse_sdpa::writer_common_arg::Q_ADDRESS] = t.q.mesh_buffer().address();
-    // kv's length rides on runtime args (it is not hashed for an interleaved kv) and bounds the KV staging.
-    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t history_addr = t.history ? t.history->mesh_buffer().address() : 0u;
+    reader_args[::sparse_sdpa::reader_common_arg::HISTORY_ADDRESS] = history_addr;
+    writer_args[::sparse_sdpa::writer_common_arg::HISTORY_ADDRESS] = history_addr;
+    const uint32_t kv_rows = t.kv_rows();
     reader_args[::sparse_sdpa::reader_common_arg::KV_ROWS] = kv_rows;
     writer_args[::sparse_sdpa::writer_common_arg::KV_ROWS] = kv_rows;
 }

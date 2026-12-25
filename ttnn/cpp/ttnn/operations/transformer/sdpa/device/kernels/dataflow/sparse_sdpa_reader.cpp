@@ -93,6 +93,8 @@ constexpr uint32_t cb_kreq = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg
 constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KACK);
 constexpr uint32_t stage_pages = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_PAGES);
 constexpr bool staging = stage_pages > 0;
+constexpr uint32_t window_rows = get_named_compile_time_arg_val("window_rows");
+static_assert(window_rows == 0 || (!scaled_kv && !block_cyclic && kv_elem_bytes == sizeof(uint16_t)));
 constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_CORES);
 constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_STAGE);
 constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_BANKS);
@@ -156,7 +158,8 @@ __attribute__((cold, noinline)) void stage_kv(
     constexpr uint32_t sample_slot = ks::sample_slot_bytes(stage_align);
     using Plan = sparse_sdpa::BlockPlan<samplers, sample_slot, stage_cap_blocks, stage_block_shift>;
     const uint32_t core = get_arg_val<uint32_t>(sparse_sdpa::split_rt_arg::STAGE_CORE_INDEX);
-    const uint32_t nblocks = get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS) >> stage_block_shift;
+    const uint32_t nblocks =
+        (get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::KV_ROWS) - window_rows) >> stage_block_shift;
     const uint32_t meta = experimental::CB(cb_stage).get_write_ptr();
     const uint32_t list_l1 = meta + ks::list_offset(stage_num_cores, stage_align);
     volatile tt_l1_ptr ks::BlockId* list = reinterpret_cast<volatile tt_l1_ptr ks::BlockId*>(list_l1);
@@ -170,7 +173,7 @@ __attribute__((cold, noinline)) void stage_kv(
         if (first_tok < end_tok) {  // this core has a token
             noc.async_read(idx, idx_cb, idx_row_bytes, {.page_id = first_tok}, {.offset_bytes = 0});
             noc.async_read_barrier();
-            sparse_sdpa::sample_picks<topk, stage_block_shift>(idx_ptr, slot);
+            sparse_sdpa::sample_picks<topk, stage_block_shift, window_rows>(idx_ptr, slot);
         }
         dataflow_kernel_lib::l1_stores_landed(scratch);  // slot[0] is stored last
         noc_async_write(
@@ -257,7 +260,7 @@ struct KGather {
 
         // Expands the scales of the rows that landed while the writer handles its own half. The two RISCs write
         // disjoint rows of the same scale broadcast tiles. With nothing staged every pick reads DRAM.
-        sparse_sdpa::gather_scaled_rows<
+        sparse_sdpa::gather_rows<
             staging,
             block_cyclic,
             bc_chunk_local,
@@ -266,8 +269,8 @@ struct KGather {
             bc_slab_stride_gap,
             fused_dequant,
             packed_row_bytes,
-            latent_row_bytes>(
-            noc, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
+            latent_row_bytes,
+            0>(noc, kv, kv, stage, k_write_ptr, idx_ptr, slab_base, split, rows, kv_page_offset, scale_write_ptr);
         if (!solo) {
             kack_cb.wait_front(1);
             kack_cb.pop_front(1);
@@ -303,6 +306,10 @@ void kernel_main() {
     experimental::CB scale_bcast_cb(cb_k_scale_bcast);
     const auto q = TensorAccessor(q_args, q_addr);
     const auto kv = TensorAccessor(kv_args, kv_addr);
+    const auto history =
+        window_rows == 0
+            ? kv
+            : TensorAccessor(kv_args, get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::HISTORY_ADDRESS));
     const auto idx = TensorAccessor(idx_args, idx_addr);
     // Reader-internal scratch for one token's index row (reserved once, reused).
     idx_cb.reserve_back(1);
@@ -314,7 +321,7 @@ void kernel_main() {
         stage_kv(
             stage,
             noc,
-            kv,
+            history,
             idx,
             idx_cb,
             idx_ptr,
@@ -435,14 +442,18 @@ void kernel_main() {
                      .dst_l1 = k_write_ptr,
                      .split = half});
                 // Reader gathers its half [half, valid) on its NoC (depth-4 trid ring, shared helper).
-                sparse_sdpa::trid_ring_gather<
+                sparse_sdpa::gather_rows<
+                    staging,
                     block_cyclic,
                     bc_chunk_local,
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::tuning::K_TRID_RING>(
-                    noc, kv, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, kv_batch_page_offset);
+                    false,
+                    k_row_bytes,
+                    0,
+                    window_rows>(
+                    noc, kv, history, stage, k_write_ptr, idx_ptr, base, half, valid, kv_batch_page_offset, 0);
                 kack_cb.wait_front(1);  // writer's half landed in cb_k_rm L1
                 kack_cb.pop_front(1);
                 // Zero-fill the sentinel suffix: masked-key scores become a defined 0 (compute adds -inf).
