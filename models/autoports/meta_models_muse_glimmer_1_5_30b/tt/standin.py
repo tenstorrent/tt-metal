@@ -1,0 +1,284 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""A toy model behind the vLLM adapter: implements tt/MODEL_API.md on the host and checks the caller's side of it.
+
+Each KV cell holds (token, position, hash of the text so far, reply state). The next token is a function of the hash in
+the previous cell, read through the page table as attention would. So a wrong block, position, prefix hit, resume or
+token feedback raises here, or changes the text, instead of passing silently. The text is a well-formed Muse reply
+(reasoning, then an answer made of words), so parsers, stop tokens, sampling parameters and usage counts work.
+
+  MUSE_STANDIN_STEP_MS       device time of a decode step (default 0)
+  MUSE_STANDIN_PREFILL_TPS   prefill tokens/s (default 0: instant)
+  MUSE_STANDIN_WORDS         mean length of the reasoning and of the answer (default 24)
+"""
+from __future__ import annotations
+
+import glob
+import os
+import time
+
+import numpy as np
+from loguru import logger
+
+from . import sampling_ref as ref
+
+START, MESSAGE, EOM, EOT, EOS = 200022, 200023, 200007, 200008, 200001
+ASSISTANT, TO, SELF, USER = 140680, 328, 19669, 76976
+# reply states
+TEXT, OPENED, HEAD, RECIPIENT, TO_SELF, TO_USER, THINK, ANSWER, CLOSED = range(9)
+M64 = (1 << 64) - 1
+
+
+def mix(h: int, token: int) -> int:
+    h = ((h ^ token) * 0x9E3779B97F4A7C15 + 0xD1B54A32D192ED03) & M64
+    return h ^ (h >> 29)
+
+
+def next_state(state: int, token: int) -> int:
+    """(what the text so far is waiting for) -> after one more token. Bits: mode | thought << 4 | count << 8."""
+    mode, thought, count = state & 15, (state >> 4) & 1, state >> 8
+    if token == START:
+        return OPENED | thought << 4
+    if mode == OPENED:
+        return HEAD | thought << 4 if token == ASSISTANT else TEXT
+    if mode == HEAD and token == TO:
+        return RECIPIENT | thought << 4
+    if mode == RECIPIENT and token in (SELF, USER):
+        return (TO_SELF if token == SELF else TO_USER) | thought << 4
+    if mode in (TO_SELF, TO_USER) and token == MESSAGE:
+        return THINK if mode == TO_SELF else ANSWER | thought << 4
+    if token == EOM:
+        return CLOSED | (1 << 4 if mode == THINK else thought << 4)
+    if mode in (THINK, ANSWER) and token != EOT:
+        return mode | thought << 4 | (count + 1) << 8
+    return TEXT
+
+
+class _Ready:
+    """A finished-at time standing in for a device event."""
+
+    def __init__(self, at):
+        self.at = at
+
+    def wait(self):
+        time.sleep(max(0.0, self.at - time.monotonic()))
+
+
+class Generator:
+    decode_batch_sizes = (1, 4, 8, 16)
+    prefill_align = 32
+    fabric_config = None
+
+    @classmethod
+    def build(cls, hf_config, mesh_device, *, max_batch, max_seq_len):
+        self = cls()
+        self.max_batch, self.max_seq_len = max_batch, max_seq_len
+        self.step_s = float(os.environ.get("MUSE_STANDIN_STEP_MS", 0)) / 1e3
+        self.prefill_tps = float(os.environ.get("MUSE_STANDIN_PREFILL_TPS", 0))
+        self.mean = int(os.environ.get("MUSE_STANDIN_WORDS", 24))
+        self.busy_until = 0.0
+        self.words, self.copy_after = self._vocabulary()
+        self.checked = dict.fromkeys(
+            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows".split(), 0
+        )
+        self._warm, self._said = set(), time.monotonic()
+        return self
+
+    @staticmethod
+    def _vocabulary():
+        from transformers import AutoTokenizer
+
+        snap = glob.glob(os.environ["HF_HOME"] + "/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/*")[0]
+        tok = AutoTokenizer.from_pretrained(snap)
+        words = [i for i in range(1000, 9000) if (w := tok.decode([i])).startswith(" ") and w[1:].isalpha()]
+        return np.array(words[:600]), tok.encode(" commentary:", add_special_tokens=False)
+
+    def allocate_kv(self, num_blocks, block, table_width):
+        self.block, self.num_blocks = block, num_blocks
+        self.tok = np.full((num_blocks, block), -1, np.int32)
+        self.pos = np.full((num_blocks, block), -1, np.int64)
+        self.hash = np.zeros((num_blocks, block), np.uint64)
+        self.state = np.zeros((num_blocks, block), np.int64)
+        self.table = np.zeros((self.max_batch, table_width), np.int32)
+        self.token_in = np.zeros(self.max_batch, np.int32)
+        self.position = np.full(self.max_batch, -1, np.int64)
+        self.params = [None] * self.max_batch
+        self.seed = [0] * self.max_batch
+        self.resident = None  # batch size whose inputs the device holds
+
+    def warmup_prefill(self, trace):
+        self._warm.add(("prefill", trace))
+
+    def warmup_decode(self, trace):
+        self._warm.add(("decode", trace))
+
+    # ---- the toy
+    def _write(self, block, off, token, position, h, state):
+        assert 0 < block < self.num_blocks, f"KV write to block {block} (0 is the null block) at position {position}"
+        self.tok[block, off], self.pos[block, off] = token, position
+        self.hash[block, off], self.state[block, off] = h, state
+
+    def _read_back(self, blocks, n, tokens=None):
+        """The row's KV [0, n) through its blocks must be that text, position by position."""
+        if n == 0:
+            return
+        b = blocks[: -(-n // self.block)]
+        assert (b > 0).all() and (b < self.num_blocks).all(), f"unallocated block in {b[:8]}.. for {n} tokens"
+        assert len(np.unique(b)) == len(b), "a block appears twice in one row"
+        at = np.flatnonzero(self.pos[b].reshape(-1)[:n] != np.arange(n))
+        assert not at.size, f"KV holds position {self.pos[b].reshape(-1)[at[0]]} at {at[0]} ({at.size} of {n} wrong)"
+        if tokens is not None:
+            at = np.flatnonzero(self.tok[b].reshape(-1)[:n] != tokens[:n])
+            assert not at.size, f"KV holds another request's token at {at[0]} ({at.size} of {n} wrong)"
+
+    def _candidates(self, blocks, p):
+        """ids, values of the next-token logits after position p (best first); every other id is at -30."""
+        cell = blocks[p // self.block], p % self.block
+        h, state = int(self.hash[cell]), int(self.state[cell])
+        mode, thought, count = state & 15, (state >> 4) & 1, state >> 8
+        forced = {
+            OPENED: ASSISTANT,
+            HEAD: TO,
+            RECIPIENT: USER if thought else SELF,
+            TO_SELF: MESSAGE,
+            TO_USER: MESSAGE,
+            CLOSED: START,
+        }.get(mode, None if mode in (THINK, ANSWER) else EOT)
+        if mode == ANSWER and p < 2000:
+            text = self.tok[blocks[: p // self.block + 1]].reshape(-1)[: p + 1]
+            n = len(self.copy_after)
+            at = [i for i in np.flatnonzero(text[: p + 1 - n] == self.copy_after[0])
+                  if (text[i : i + n] == self.copy_after).all()]  # fmt: skip
+            if at:
+                forced = int(text[at[-1] + n + count])
+        # Halves of the mean are always said; then each token ends the message with a fixed chance.
+        if forced is None and count > self.mean // 2 and (h >> 40) % max(1, self.mean // 2) == 0:
+            forced = EOM if mode == THINK else EOT
+        r = np.random.Generator(np.random.PCG64(h))
+        ids = r.choice(self.words, 200, replace=False)
+        values = np.sort(r.gumbel(size=200))[::-1].astype(np.float32) * 1.5
+        if forced is not None:
+            ids, values = np.concatenate([[forced], ids]), np.concatenate([[np.float32(20)], values - 10])
+        return ids, values
+
+    def _answer(self, blocks, p, params, seed):
+        ids, values = self._candidates(blocks, p)
+        if params is None:
+            out = np.full(ref.VOCAB, -30, np.float32)
+            out[ids] = values
+            return out
+        t, k, top_p = params
+        assert t == 0 or 1 <= k <= ref.MAX_TOP_K, f"top_k {k} sent to the device sampler"
+        par = ref.RowParams.make(t, k, top_p, seed, softcap=None)
+        if par.k == 1:
+            return int(ids[0])
+        w = ref.weights(values[: ref.MAX_TOP_K], par, softcap=None)
+        return int(ids[ref.draw(w, ref.uniform(par.seed, p + 1))])
+
+    # ---- MODEL_API
+    def prefill(self, rows, device_sampling):
+        out, writing = [], {}
+        for i, r in enumerate(rows):
+            assert r.start % self.prefill_align == 0 and r.start < r.end == len(r.tokens)
+            assert len(r.blocks) == -(-r.end // self.block)
+            assert (r.tokens >= 0).all() and (r.tokens < ref.VOCAB).all(), "placeholder token in a prefill"
+            self._read_back(r.blocks, r.start, r.tokens)
+            self.checked["prefix_tokens"] += r.start
+            self.checked["unaligned_ends"] += r.end % self.prefill_align != 0
+            for b in r.blocks[r.start // self.block :]:
+                assert writing.setdefault(int(b), i) == i, f"block {b} written by two rows of one prefill"
+        for r in rows:
+            h = state = 0
+            if r.start:
+                cell = r.blocks[(r.start - 1) // self.block], (r.start - 1) % self.block
+                h, state = int(self.hash[cell]), int(self.state[cell])
+            for p in range(r.start, r.end):
+                t = int(r.tokens[p])
+                h, state = mix(h, t), next_state(state, t)
+                self._write(r.blocks[p // self.block], p % self.block, t, p, h, state)
+            self._read_back(r.blocks, r.end, r.tokens)
+        for r in rows:
+            assert (r.params is not None) == device_sampling
+            out.append(self._answer(r.blocks, r.end - 1, r.params, r.seed) if r.sample else None)
+        self.resident = None  # the plugin reloads after a prefill
+        if self.prefill_tps:
+            self._occupy(sum(r.end - r.start for r in rows) / self.prefill_tps).wait()
+        self._report()
+        return out
+
+    def _occupy(self, seconds):
+        self.busy_until = max(self.busy_until, time.monotonic()) + seconds
+        return _Ready(self.busy_until)
+
+    def decode(self, step):
+        n = step.batch
+        assert n in self.decode_batch_sizes and ("decode", True) in self._warm
+        for row, a, b in step.dirty:
+            self.table[row, a:b] = step.table[row, a:b]
+        if step.inputs is not None:
+            self.position[:] = -1
+            self.token_in[:n], self.position[:n] = step.inputs
+            for row in np.flatnonzero(self.position >= 0):
+                assert 0 <= self.token_in[row] < ref.VOCAB, f"token {self.token_in[row]} loaded in row {row}"
+                self._read_back(self.table[row], int(self.position[row]))
+                self.checked["reload_tokens"] += int(self.position[row])
+        else:
+            assert self.resident == n, f"steady decode of {n} rows, but the device holds {self.resident}"
+            assert step.device_sampling, "a host-sampled step without inputs"
+            self.checked["steady_steps"] += 1
+        if step.sampling is not None:
+            s = step.sampling
+            self.params[:n] = [(float(t), int(k), float(p)) for t, k, p in zip(s.temperature, s.top_k, s.top_p)]
+            self.seed[:n] = [int(x) for x in s.seed]
+        live = [int(r) for r in np.flatnonzero(self.position[:n] >= 0)]
+        assert live, "a decode step without a live row"
+        cells = {}
+        for row in live:  # write every row first: a block written by two rows shows below
+            p, t, blocks = int(self.position[row]), int(self.token_in[row]), self.table[row]
+            assert p < self.max_seq_len
+            h = state = 0
+            if p:
+                prev = blocks[(p - 1) // self.block], (p - 1) % self.block
+                assert self.pos[prev] == p - 1, f"row {row}: KV before {p} holds position {self.pos[prev]}"
+                h, state = int(self.hash[prev]), int(self.state[prev])
+            b = int(blocks[p // self.block])
+            other = cells.setdefault(b, row)
+            assert other == row, f"rows {other} and {row} write block {b}"
+            for r2 in live:
+                if r2 != row:
+                    used = self.table[r2, : int(self.position[r2]) // self.block + 1]
+                    assert b not in used, f"row {row} writes block {b}, which row {r2} reads"
+            self._write(b, p % self.block, t, p, mix(h, t), next_state(state, t))
+        out = np.zeros(n, np.int64) if step.device_sampling else np.full((n, ref.VOCAB), -30, np.float32)
+        for row in live:
+            p = int(self.position[row])
+            out[row] = self._answer(
+                self.table[row], p, self.params[row] if step.device_sampling else None, self.seed[row]
+            )
+            if step.device_sampling:
+                self.token_in[row] = out[row]
+            self.position[row] = p + 1
+        self.checked["decode_rows"] += len(live)
+        self.resident = n if step.device_sampling else None
+        self._report()
+        return out, self._occupy(self.step_s)
+
+    def read_start(self, handle):
+        import ttnn
+
+        out, ready = handle
+        return handle, [ready] if getattr(ttnn, "IS_FAKE", False) else []
+
+    def read_finish(self, handle):
+        out, ready = handle
+        ready.wait()
+        return out
+
+    def _report(self, force=False):
+        now = time.monotonic()
+        if force or now - self._said > 10:
+            self._said = now
+            logger.info("STANDIN checks passed: {}", self.checked)
+
+    def close(self):
+        self._report(force=True)

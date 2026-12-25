@@ -288,7 +288,10 @@ class MuseGlimmerForCausalLM:
             self.positions[:] = -1
             self.positions[:batch] = pos
             inputs = (np.asarray(tokens).reshape(-1).astype(np.int32), pos.astype(np.int32))
-        dirty = self._table_changes(np.asarray(page_table), batch) if reload_inputs or reload_page_table else []
+        # A row entering a new block is compared whatever the plugin's flag says: that table entry must be right.
+        entering = self.positions[self.positions >= 0] % self.block == 0
+        changed = reload_inputs or reload_page_table or entering.any()
+        dirty = self._table_changes(np.asarray(page_table), batch) if changed else []
         sampling = None
         if on_device and (reload_sampling_params or reset_sampling_state):
             sampling = SamplingRows(
