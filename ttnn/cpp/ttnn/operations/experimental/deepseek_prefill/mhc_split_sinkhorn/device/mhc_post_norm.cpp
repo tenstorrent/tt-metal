@@ -24,7 +24,7 @@ struct MhcPostNormInputs {
     const Tensor& streams;
     const Tensor& h;
     const Tensor& post;
-    const Tensor& comb;
+    const std::optional<Tensor>& comb;
     const Tensor& next_pre;
     const Tensor& fn_t;
     const Tensor& norm_weight;
@@ -81,9 +81,11 @@ struct MhcPostNormDeviceOperation {
             x.dtype() == DataType::FLOAT32 || x.dtype() == DataType::BFLOAT16,
             "mhc_post_norm expects FP32 or BF16 streams");
         check(x, "streams", rows, 4 * width, x.dtype());
-        check(in.h, "h", rows, width, DataType::BFLOAT16);
+        check(in.h, "h", rows, in.comb ? width : 5 * width, DataType::BFLOAT16);
         check(in.post, "post", rows, 4);
-        check(in.comb, "comb", rows, 16);
+        if (in.comb) {
+            check(*in.comb, "comb", rows, 16);
+        }
         check(in.next_pre, "next_pre", rows, 4);
         check(in.fn_t, "fn_t", 4 * width, 24);
         check(
@@ -129,6 +131,7 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     const auto grid = device->compute_with_storage_grid_size();
     const uint32_t rows = in.h.logical_shape()[2] / 32;
     const uint32_t cols = in.streams.logical_shape()[3] / (n * 32);
+    const bool engram = !in.comb;
     const uint32_t blocks = (cols + block_width - 1) / block_width;
     TT_FATAL(rows * blocks <= grid.x * grid.y, "mhc_post_norm needs one worker per 32 x 256 block");
     // For Flash, each width block owns one vertical segment. The five
@@ -167,8 +170,8 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
     const auto stream_format = bf16_streams ? tt::DataFormat::Float16_b : tt::DataFormat::Float32;
     cb(streams, n * block_width, stream_format);
     cb(sublayer, block_width, tt::DataFormat::Float16_b);
-    cb(raw, 3);
-    cb(coefficients, 2 * cf);
+    cb(raw, engram ? 2 : 3);
+    cb(coefficients, engram ? 1 : 2 * cf);
     cb(pre, 1);
     cb(weight, n * block_width);
     cb(gamma_raw, 1);
@@ -195,7 +198,7 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
         kd->compile_time_args = {cols, blocks};
     }
     reader.named_compile_time_args =
-        compute.named_compile_time_args = {{"bf16_streams", bf16_streams}};
+        compute.named_compile_time_args = {{"engram", engram}, {"bf16_streams", bf16_streams}};
     reader.named_compile_time_args.emplace_back("weight_rows", share ? rows : 1);
     if (share) {
         desc.semaphores.push_back(SemaphoreDescriptor{
@@ -242,7 +245,9 @@ ProgramDescriptor MhcPostNormFactory::create_descriptor(
             inputs.push_back(row);
             inputs.push_back(b);
             inputs.push_back(count);
-            inputs.push_back(in.comb.mesh_tensor());
+            if (in.comb) {
+                inputs.push_back(in.comb->mesh_tensor());
+            }
             if (share) {
                 const auto first = device->worker_core_from_logical_core(column_core(0, b));
                 inputs.push_back((first.x << 16) | first.y);
@@ -277,7 +282,7 @@ std::array<Tensor, 3> mhc_post_norm(
     const Tensor& streams,
     const Tensor& h,
     const Tensor& post,
-    const Tensor& comb,
+    const std::optional<Tensor>& comb,
     const Tensor& next_pre,
     const Tensor& fn_t,
     const Tensor& norm_weight,

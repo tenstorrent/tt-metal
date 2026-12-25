@@ -57,7 +57,7 @@ class FlashResidual:
             keys = [prefix + "engram." + name for name in ("wkv.weight", "q_weight", "k_weight")]
             w = checkpoint.load(*keys)
             self.engram = TtEngram(
-                mesh, wkv=w[keys[0]], q_weight=w[keys[1]], k_weight=w[keys[2]], norm_eps=cfg.norm_eps
+                mesh, wkv=w[keys[0]], q_weight=w[keys[1]], k_weight=w[keys[2]], norm_eps=cfg.norm_eps, packed=True
             )
 
     def __call__(self, streams, pre, *, rows, attention, ffn, prepared, following):
@@ -71,10 +71,11 @@ class FlashResidual:
                 raise ValueError("Engram must update the streams before preparing attention")
             if tuple(rows.shape) != (1, 1, 160, 6144) or rows.dtype != ttnn.bfloat8_b:
                 raise ValueError("Expected 160 local tokens with 24 block-float embedding rows each")
-            local = ttnn.reshape(ttnn.typecast(rows, ttnn.bfloat16), (160, 6144))
-            # The unfused Engram module accepts and returns FP32 streams.
-            streams, pre = self.engram(local, ttnn.typecast(streams, ttnn.float32), pre)
-            streams = ttnn.typecast(streams, ttnn.bfloat16)
+            local = ttnn.reshape(rows, (160, 6144))
+            projected, gates = self.engram.project_and_gate(local, streams)
+            streams, x, mixes = self.attention.engram_norm(streams, projected, gates, pre, self.attn_norm.weight)
+            del projected, gates
+            prepared = x, mixes
 
         if prepared is None:
             collapsed = mhc_collapse(streams, pre, self.attention.n)

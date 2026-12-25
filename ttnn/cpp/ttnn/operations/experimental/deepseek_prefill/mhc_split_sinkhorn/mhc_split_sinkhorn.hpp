@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 
 #include "ttnn/tensor/tensor.hpp"
 
@@ -35,7 +36,7 @@ std::array<Tensor, 3> mhc_post_norm(
     const Tensor& streams,
     const Tensor& h,
     const Tensor& post,
-    const Tensor& comb,
+    const std::optional<Tensor>& comb,
     const Tensor& next_pre,
     const Tensor& fn_t,
     const Tensor& norm_weight,
