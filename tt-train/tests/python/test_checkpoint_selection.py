@@ -7,21 +7,61 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
 
-from ttml.jobs.checkpoint import validated_save
+import ttml.distributed_checkpointing as dcp
+from ttml.jobs.checkpoint import STATE_DIR, TRAINER_STATE, Checkpoints, CheckpointSettings, validated_save
+from ttml.jobs.config import RunSettings
 from ttml.jobs.strategies.sft import CheckpointFormat
 from ttml.trainers import DcpCheckpointing
 from ttml.trainers.dcp_checkpointing import (
+    _validate_header,
     measured_at,
     recorded_metrics,
     select_checkpoints,
     unrecorded_metric,
 )
+
+
+def _write_dcp_dir(parent: Path, name: str, user_header: dict | None = None, *, raw_header: str | None = None) -> Path:
+    from ttml.distributed_checkpointing import _index
+
+    p = parent / name
+    p.mkdir(parents=True, exist_ok=True)
+    _index.write_index(
+        str(p),
+        dcp.Index(checkpoint_id=name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
+    )
+    if raw_header is not None:
+        (p / "header.json").write_text(raw_header, encoding="utf-8")
+    elif user_header is not None:
+        _index.write_header(
+            str(p),
+            {
+                "format": _index.FORMAT,
+                "version": _index.VERSION,
+                "checkpoint_id": name,
+                "user": user_header,
+                "train_state": {},
+            },
+        )
+    return p
+
+
+def _write_job_ckpt(parent: Path, name: str, state_text: str, *, with_state: bool = True) -> Path:
+    p = parent / name
+    p.mkdir(parents=True, exist_ok=True)
+    (p / TRAINER_STATE).write_text(state_text, encoding="utf-8")
+    if with_state:
+        _write_dcp_dir(p, STATE_DIR, {"step": int(name.split("-")[-1])})
+    return p
 
 
 def test_without_a_policy_every_checkpoint_stays():
@@ -33,50 +73,89 @@ def test_keep_last_keeps_the_newest():
     assert select_checkpoints([(4, None), (1, None), (3, None), (2, None)], 2, None) == {3, 4}
 
 
-def test_keep_best_keeps_the_best_and_the_newest():
+def test_keep_best_keeps_the_best_and_the_newest_and_breaks_ties():
     entries = [(1, 3.0), (2, 1.0), (3, 2.0), (4, 5.0)]
     assert select_checkpoints(entries, None, 1) == {2, 4}, "the newest stays for a resume"
     assert select_checkpoints(entries, None, 2) == {2, 3, 4}
     assert select_checkpoints(entries, None, 1, mode="max") == {4}
     assert select_checkpoints(entries, 1, 1, mode="max") == {4}
     assert select_checkpoints(entries, 2, 1) == {2, 3, 4}
+    # Stable sort breaks ties in favor of the earlier step for both min and max.
+    tied = [(1, 2.0), (2, 1.0), (3, 1.0), (4, 3.0)]
+    assert select_checkpoints(tied, None, 1, mode="min") == {2, 4}
+    assert select_checkpoints([(1, 1.0), (2, 5.0), (3, 5.0), (4, 0.0)], None, 1, mode="max") == {2, 4}
 
 
-def test_only_finite_measured_values_rank():
-    entries = [(1, math.nan), (2, None), (3, 7.0), (4, math.inf), (5, None)]
-    assert select_checkpoints(entries, None, 1) == {3, 5}
-    assert select_checkpoints(entries, None, 1, mode="max") == {3, 5}
+def test_only_finite_numeric_measured_values_rank():
+    entries = [(1, math.nan), (2, None), (3, 7.0), (4, math.inf), (5, -math.inf), (6, None)]
+    assert select_checkpoints(entries, None, 1, mode="min") == {3, 6}
+    assert select_checkpoints(entries, None, 1, mode="max") == {3, 6}
     assert select_checkpoints([(1, None), (2, math.nan)], None, 1) == {2}
+    # Booleans and non-numeric values never rank or crash select_checkpoints.
+    mixed = [(1, True), (2, 0.5), (3, "bad"), (4, 0.2)]
+    assert select_checkpoints(mixed, None, 1, mode="max") == {2, 4}  # type: ignore[arg-type]
+    assert select_checkpoints(mixed, None, 1, mode="min") == {4}  # type: ignore[arg-type]
 
 
-def test_a_validation_loss_counts_only_at_the_step_it_was_measured_at():
+def test_measured_at_enforces_step_stamps_types_and_finiteness():
     metrics = {"train_loss": 2.5, "val_loss": 1.25, "val_step": 10, "score": 3}
     assert measured_at(metrics, 10, "val_loss") == 1.25
     assert measured_at(metrics, 11, "val_loss") is None, "a checkpoint between validations"
     assert measured_at(metrics, 11, "train_loss") == 2.5
     assert measured_at(metrics, 11, "score") == 3.0
+    assert measured_at({"val_loss": 1.25}, 10, "val_loss") is None, "missing val_step"
 
+    # Custom callback metric paired with <name>_step counts only at its measured step.
+    assert measured_at({"acc": 0.9, "acc_step": 2}, 2, "acc") == pytest.approx(0.9)
+    assert measured_at({"acc": 0.9, "acc_step": 2}, 3, "acc") is None
 
-def test_a_metric_without_a_number_is_not_measured():
-    metrics = {"val_loss": None, "val_step": 4, "name": "best", "flag": True}
+    # Boolean step stamps (True == 1, False == 0), non-finite floats, huge ints, and non-mappings return None.
+    assert measured_at({"val_loss": 0.5, "val_step": True}, 1, "val_loss") is None
+    assert measured_at({"val_loss": 0.5, "val_step": False}, 0, "val_loss") is None
+    assert measured_at({"acc": 0.9, "acc_step": True}, 1, "acc") is None
+    assert measured_at({"train_loss": float("nan")}, 1, "train_loss") is None
+    assert measured_at({"train_loss": float("inf")}, 1, "train_loss") is None
+    assert measured_at({"train_loss": float("-inf")}, 1, "train_loss") is None
+    assert measured_at({"huge": 10**400}, 1, "huge") is None
+    assert measured_at(None, 2, "val_loss") is None  # type: ignore[arg-type]
+
+    non_numeric = {"val_loss": None, "val_step": 4, "name": "best", "flag": True}
     for name in ("val_loss", "name", "flag", "missing"):
-        assert measured_at(metrics, 4, name) is None, name
+        assert measured_at(non_numeric, 4, name) is None, name
 
 
-def test_recorded_metrics_are_plain_json():
+def test_recorded_metrics_recursively_sanitize_for_strict_json():
     class Trainer:
-        metrics = {"train_loss": np.float32(0.5), "val_step": np.int64(3), "note": "x"}
+        metrics = {
+            "train_loss": np.float32(0.5),
+            "val_step": np.int64(3),
+            "nan_top": np.float32("nan"),
+            "inf_top": float("inf"),
+            "ninf_top": float("-inf"),
+            "nested": {"a": float("nan"), "b": [np.float32(1.5), float("-inf"), (np.int64(2),)]},
+            "note": "x",
+        }
 
     recorded = recorded_metrics(Trainer())
-    assert recorded == {"train_loss": 0.5, "val_step": 3, "note": "x"}
+    assert recorded == {
+        "train_loss": 0.5,
+        "val_step": 3,
+        "nan_top": None,
+        "inf_top": None,
+        "ninf_top": None,
+        "nested": {"a": None, "b": [1.5, None, [2]]},
+        "note": "x",
+    }
     assert type(recorded["train_loss"]) is float and type(recorded["val_step"]) is int
-    json.dumps(recorded)
+    json.dumps(recorded, allow_nan=False)
     assert recorded_metrics(object()) == {}, "a trainer without metrics records none"
 
 
-def test_the_policies_are_checked(expect_error):
+def test_the_policies_and_header_validation_are_checked(tmp_path, expect_error):
     with expect_error(ValueError, "keep_best must be positive"):
         DcpCheckpointing(keep_best=0)
+    with expect_error(ValueError, "best_metric"):
+        DcpCheckpointing(keep_best=1, best_metric="   ")
     with expect_error(ValueError, "best_mode must be 'min' or 'max'"):
         DcpCheckpointing(best_mode="median")
     with expect_error(ValidationError, "greater than 0"):
@@ -86,21 +165,47 @@ def test_the_policies_are_checked(expect_error):
     settings = CheckpointFormat(format="tt", keep_best=2, best_metric="score", best_mode="max")
     assert (settings.keep_best, settings.best_metric, settings.best_mode) == (2, "score", "max")
 
+    with expect_error(ValueError, "mode must be"):
+        select_checkpoints([(1, 1.0)], keep_last=1, keep_best=None, mode="MAX")  # type: ignore[arg-type]
+    with expect_error(ValueError, "keep_last must be positive"):
+        select_checkpoints([(1, 1.0)], keep_last=0, keep_best=1)
+    with expect_error(TypeError, "keep_last must be int"):
+        select_checkpoints([(1, 1.0)], keep_last=True, keep_best=None)  # type: ignore[arg-type]
+    with expect_error(TypeError, "keep_best must be int"):
+        select_checkpoints([(1, 1.0)], keep_last=None, keep_best=True)  # type: ignore[arg-type]
+
+    fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
+    with expect_error(ValueError, "keep_best must be positive"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_best=0), {}, fake_provider)
+    with expect_error(ValueError, "best_mode must be"):
+        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", best_mode="median"), {}, fake_provider)
+
+    # _validate_header skips managed "metrics" alongside "step" and "tt_metal_version".
+    _validate_header(
+        {"tag": "a", "metrics": {"old": 1}}, {"step": 2, "tag": "a", "metrics": {"train_loss": 0.5}}, str(tmp_path)
+    )
+    assert dcp.parse_dir_name("step_٢") is None
+    assert dcp.parse_dir_name("step_0000001\n") is None
+
 
 @pytest.mark.parametrize(
-    "eval_every, eval_on_end, save_every, save_last, steps, validated",
+    "eval_every, eval_on_end, save_every, save_last, steps, start_step, validated",
     [
-        (10, False, 5, False, 30, True),  # steps 10, 20 and 30 are both
-        (3, False, 5, False, 10, False),  # validated at 3, 6, 9; saved at 5, 10
-        (3, True, 5, False, 10, True),  # the last step: validated at the end, saved on its interval
-        (3, False, 5, True, 10, False),  # the last step is saved, but not validated
-        (4, False, None, True, 12, True),  # the last step: on the validation interval, saved at the end
-        (0, True, 5, True, 7, True),  # only the last step, validated and saved at the end
-        (0, False, 5, True, 30, False),  # never validated
+        (10, False, 5, False, 30, 1, True),  # steps 10, 20 and 30 are both
+        (3, False, 5, False, 10, 1, False),  # validated at 3, 6, 9; saved at 5, 10
+        (3, True, 5, False, 10, 1, True),  # the last step: validated at the end, saved on its interval
+        (3, False, 5, True, 10, 1, False),  # the last step is saved, but not validated
+        (4, False, None, True, 12, 1, True),  # the last step: on the validation interval, saved at the end
+        (0, True, 5, True, 7, 1, True),  # only the last step, validated and saved at the end
+        (0, False, 5, True, 30, 1, False),  # never validated
+        (5, True, None, False, 10, 1, False),  # never saved
+        (5, False, 5, False, 0, 1, False),  # 0-step run saves nothing
+        (10, False, 5, False, 15, 11, False),  # resumed past step 10; only remaining save (15) is not validated
+        (10, False, 5, False, 20, 11, True),  # resumed past step 10; step 20 is both validated and saved
     ],
 )
-def test_a_saved_step_is_validated(eval_every, eval_on_end, save_every, save_last, steps, validated):
-    assert validated_save(eval_every, eval_on_end, save_every, save_last, steps) is validated
+def test_a_saved_step_is_validated(eval_every, eval_on_end, save_every, save_last, steps, start_step, validated):
+    assert validated_save(eval_every, eval_on_end, save_every, save_last, steps, start_step=start_step) is validated
 
 
 def test_a_metric_the_trainer_does_not_record_is_named():
@@ -113,49 +218,153 @@ def test_a_metric_the_trainer_does_not_record_is_named():
     assert "best_metric 'val_los' is not a metric the trainer records (score, train_loss, val_loss so far)" in problem
 
 
-def test_metrics_sanitization_header_validation_and_rotate_guards(tmp_path, monkeypatch, expect_error):
-    from types import SimpleNamespace
-
-    import numpy as np
-    import ttml.distributed_checkpointing as dcp
-    from ttml.jobs.checkpoint import Checkpoints, CheckpointSettings
-    from ttml.trainers.dcp_checkpointing import _validate_header, measured_at, recorded_metrics, select_checkpoints
-
-    # Non-finite floats & numpy scalars are sanitized to None for strict JSON headers.
-    rec = recorded_metrics(
-        SimpleNamespace(metrics={"train_loss": np.float32("nan"), "inf": float("inf"), "ok": np.float32(1.5)})
-    )
-    assert rec == {"train_loss": None, "inf": None, "ok": pytest.approx(1.5)}
-
-    # Custom callback metric paired with <name>_step counts only at its measured step.
-    assert measured_at({"acc": 0.9, "acc_step": 2}, 2, "acc") == pytest.approx(0.9)
-    assert measured_at({"acc": 0.9, "acc_step": 2}, 3, "acc") is None
-    assert measured_at(None, 2, "val_loss") is None  # type: ignore[arg-type]
-
-    # _validate_header skips managed "metrics" key alongside "step" and "tt_metal_version".
-    _validate_header(
-        {"tag": "a", "metrics": {"old": 1}}, {"step": 2, "tag": "a", "metrics": {"train_loss": 0.5}}, str(tmp_path)
-    )
-
-    # Validation guards on select_checkpoints, DcpCheckpointing, Checkpoints, and ASCII-only parse_dir_name.
-    with expect_error(ValueError, "mode must be"):
-        select_checkpoints([(1, 1.0)], keep_last=1, keep_best=None, mode="MAX")  # type: ignore[arg-type]
-    with expect_error(ValueError, "keep_last must be positive"):
-        select_checkpoints([(1, 1.0)], keep_last=0, keep_best=1)
-    with expect_error(ValueError, "best_metric"):
-        DcpCheckpointing(keep_best=1, best_metric="   ")
-    fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
-    with expect_error(ValueError, "keep_best must be positive"):
-        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_best=0), {}, fake_provider)
-    with expect_error(ValueError, "best_mode must be"):
-        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", best_mode="median"), {}, fake_provider)
-    assert dcp.parse_dir_name("step_٢") is None
-
-    # _rotate handles prefix=None and missing/corrupt header.json without crashing.
+def test_dcp_checkpointing_rotate_skips_headers_when_keep_best_none_and_tolerates_corrupt_headers(
+    tmp_path, monkeypatch
+):
+    # When keep_best is None, _rotate must not call dcp.read_header at all.
+    keep_last_dir = tmp_path / "keep_last_only"
+    keep_last_dir.mkdir()
     for step in (1, 2, 3):
-        p = tmp_path / dcp.step_dir_name(step)
-        p.mkdir()
-        (p / "index.json").write_text("{}", encoding="utf-8")
-    io = DcpCheckpointing(keep_last=1, keep_best=1)
-    io._rotate(str(tmp_path), None)
-    assert sorted(p.name for p in tmp_path.iterdir()) == [dcp.step_dir_name(3)]
+        _write_dcp_dir(keep_last_dir, dcp.step_dir_name(step))
+    with monkeypatch.context() as mp:
+        mp.setattr(dcp, "read_header", lambda _p: (_ for _ in ()).throw(AssertionError("read_header must not run")))
+        DcpCheckpointing(keep_last=1)._rotate(str(keep_last_dir), None)
+    assert sorted(p.name for p in keep_last_dir.iterdir()) == [dcp.step_dir_name(3)]
+
+    # With keep_best=1, valid best (step 1) and newest (step 4) survive alongside corrupt and missing headers.
+    best_dir = tmp_path / "keep_best"
+    best_dir.mkdir()
+    _write_dcp_dir(best_dir, dcp.step_dir_name(1), {"step": 1, "metrics": {"val_loss": 0.2, "val_step": 1}})
+    _write_dcp_dir(best_dir, dcp.step_dir_name(2), raw_header="{corrupt json")
+    _write_dcp_dir(best_dir, dcp.step_dir_name(3))  # missing header.json
+    _write_dcp_dir(best_dir, dcp.step_dir_name(4), {"step": 4, "metrics": {"val_loss": 0.9, "val_step": 4}})
+    DcpCheckpointing(keep_last=1, keep_best=1)._rotate(str(best_dir), None)
+    assert sorted(p.name for p in best_dir.iterdir()) == [dcp.step_dir_name(1), dcp.step_dir_name(4)]
+
+
+def test_dcp_checkpointing_saver_warns_once_when_val_loss_cannot_rank(tmp_path, monkeypatch, caplog):
+    io = DcpCheckpointing(keep_best=1, best_metric="val_loss")
+    monkeypatch.setattr(io, "_save_impl", lambda _t, _d: str(tmp_path / dcp.step_dir_name(1)))
+    monkeypatch.setattr(io, "_rotate", lambda *_a, **_kw: None)
+
+    trainer_no_eval = SimpleNamespace(
+        eval_dataloader=None,
+        metrics={"train_loss": 1.0},
+        config=SimpleNamespace(
+            checkpoint_dir=str(tmp_path),
+            checkpoint_prefix="",
+            eval_interval=2,
+            eval_on_end=False,
+            save_interval=1,
+            save_on_end=True,
+            max_steps=4,
+        ),
+    )
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        io.saver(trainer_no_eval)
+        io.saver(trainer_no_eval)
+    msgs = [r.getMessage() for r in caplog.records if "no eval_dataloader" in r.getMessage()]
+    assert len(msgs) == 1, msgs
+
+    io_misaligned = DcpCheckpointing(keep_best=1, best_metric="val_loss")
+    monkeypatch.setattr(io_misaligned, "_save_impl", lambda _t, _d: str(tmp_path / dcp.step_dir_name(5)))
+    monkeypatch.setattr(io_misaligned, "_rotate", lambda *_a, **_kw: None)
+    trainer_misaligned = SimpleNamespace(
+        eval_dataloader=object(),
+        metrics={"train_loss": 1.0},
+        config=SimpleNamespace(
+            checkpoint_dir=str(tmp_path),
+            checkpoint_prefix="",
+            eval_interval=3,
+            eval_on_end=False,
+            save_interval=5,
+            save_on_end=False,
+            max_steps=10,
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="ttml.trainers.dcp_checkpointing"):
+        io_misaligned.saver(trainer_misaligned)
+    assert any("never overlaps a validated step" in r.getMessage() for r in caplog.records)
+
+
+def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_validation(
+    tmp_path, monkeypatch, expect_error
+):
+    fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
+
+    # 1. keep_best=1 by default val_loss/min keeps best (step 1) + newest (step 5), tolerating corrupt & non-object
+    # JSON (list, null, int) without AttributeError, and deduplicating ckpt-step-02 / ckpt-step-2.
+    rot_dir = tmp_path / "rot"
+    _write_job_ckpt(rot_dir, "ckpt-step-1", json.dumps({"metrics": {"val_loss": 0.25, "val_step": 1}}))
+    _write_job_ckpt(rot_dir, "ckpt-step-02", "[]")
+    _write_job_ckpt(rot_dir, "ckpt-step-2", "null")
+    _write_job_ckpt(rot_dir, "ckpt-step-3", "{bad json")
+    _write_job_ckpt(rot_dir, "ckpt-step-4", "123")
+    _write_job_ckpt(rot_dir, "ckpt-step-5", json.dumps({"metrics": {"val_loss": 0.80, "val_step": 5}}))
+    ckpts = Checkpoints(
+        CheckpointSettings(output_dir=str(rot_dir), format="tt", keep_last=1, keep_best=1), {}, fake_provider
+    )
+    ckpts._rotate()
+    assert sorted(p.name for p in rot_dir.iterdir()) == ["ckpt-step-1", "ckpt-step-5"]
+
+    # 2. keep_last=2 deduplicates duplicate step dirs (ckpt-step-02 and ckpt-step-2 count as one step) and does not
+    # read trainer_state.json when keep_best is None.
+    dedup_dir = tmp_path / "dedup"
+    _write_job_ckpt(dedup_dir, "ckpt-step-1", "[]")
+    _write_job_ckpt(dedup_dir, "ckpt-step-02", "[]")
+    _write_job_ckpt(dedup_dir, "ckpt-step-2", "[]")
+    ckpts_last = Checkpoints(CheckpointSettings(output_dir=str(dedup_dir), format="tt", keep_last=2), {}, fake_provider)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "ttml.jobs.checkpoint._read_state_metrics",
+            lambda _p: (_ for _ in ()).throw(AssertionError("_read_state_metrics must not run when keep_best is None")),
+        )
+        ckpts_last._rotate()
+    assert sorted(p.name for p in dedup_dir.iterdir()) == ["ckpt-step-02", "ckpt-step-1", "ckpt-step-2"]
+
+    # 3. Non-JSON-encodable trainer.metrics fails before unlinking an existing trainer_state.json.
+    save_dir = tmp_path / "pre_unlink"
+    prior_ckpt = _write_job_ckpt(save_dir, "ckpt-step-2", json.dumps({"step": 2, "metrics": {}}))
+    prior_state = prior_ckpt / TRAINER_STATE
+    ckpts_save = Checkpoints(CheckpointSettings(output_dir=str(save_dir), format="tt"), {}, fake_provider)
+    bad_trainer = SimpleNamespace(step=2, epoch=0, metrics={"bad": {0: object()}})
+    with expect_error(ValueError, "trainer.metrics is not valid JSON"):
+        ckpts_save.save(bad_trainer)
+    assert prior_state.is_file(), "prior commit marker must stay intact when metric validation fails"
+
+    # 4. check_ranking allows non-val_loss best_metric even without validation, and accounts for resume_path step.
+    def _run_settings(*, max_steps: int, eval_interval: int) -> RunSettings:
+        return RunSettings(
+            max_steps=max_steps,
+            num_epochs=None,
+            gradient_accumulation_steps=1,
+            max_grad_norm=0.0,
+            seed=0,
+            eval_interval=eval_interval,
+            eval_on_start=False,
+            eval_on_end=False,
+            scheduler_type="identity",
+            warmup_steps=0,
+            warmup_ratio=0.0,
+            min_lr_ratio=0.0,
+            lr_schedule_steps=0,
+        )
+
+    Checkpoints(
+        CheckpointSettings(output_dir=str(tmp_path / "custom_m"), format="tt", keep_best=1, best_metric="train_loss"),
+        {},
+        fake_provider,
+    ).check_ranking(_run_settings(max_steps=10, eval_interval=0), validates=False, total_steps=10)
+
+    resume_dir = tmp_path / "resume_rank"
+    resume_ckpt = _write_job_ckpt(resume_dir, "ckpt-step-10", json.dumps({"step": 10, "metrics": {"train_loss": 1.0}}))
+    ckpts_resume = Checkpoints(
+        CheckpointSettings(output_dir=str(resume_dir), format="tt", every=5, save_last=False, keep_best=1),
+        {},
+        fake_provider,
+    )
+    with expect_error(ValueError, "no checkpoint this run saves is validated"):
+        ckpts_resume.check_ranking(
+            _run_settings(max_steps=15, eval_interval=10), validates=True, total_steps=15, resume_path=str(resume_ckpt)
+        )

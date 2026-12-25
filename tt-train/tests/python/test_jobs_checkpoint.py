@@ -260,7 +260,7 @@ def test_trainer_metrics_freshness_nan_sanitization_and_umask_permissions(tmp_pa
     state4 = json.loads(marker4.read_text())
     assert state4["train_loss"] == 0.5 and state4["val_loss"] == 1.25 and state4["metrics"]["val_loss"] == 1.25
 
-    # Stale val_step and non-finite losses serialize as null.
+    # Stale val_step and non-finite losses serialize as null (both top-level and inside metrics).
     ckpts.save(SimpleNamespace(step=5, epoch=1, metrics={"train_loss": 0.4, "val_loss": 1.25, "val_step": 4}))
     state5 = json.loads((tmp_path / "ckpt-step-5" / "trainer_state.json").read_text())
     assert state5["train_loss"] == 0.4 and state5["val_loss"] is None and state5["metrics"]["val_loss"] == 1.25
@@ -268,7 +268,8 @@ def test_trainer_metrics_freshness_nan_sanitization_and_umask_permissions(tmp_pa
         SimpleNamespace(step=6, epoch=1, metrics={"train_loss": float("nan"), "val_loss": float("inf"), "val_step": 6})
     )
     state6 = json.loads((tmp_path / "ckpt-step-6" / "trainer_state.json").read_text())
-    assert state6["train_loss"] is None and state6["val_loss"] is None
+    assert state6["train_loss"] is None and state6["metrics"]["train_loss"] is None
+    assert state6["val_loss"] is None and state6["metrics"]["val_loss"] is None
     for bad_step in (-1, True, 1.5):
         with expect_error(ValueError, "trainer.step"):
             ckpts.save(SimpleNamespace(step=bad_step, epoch=0))
