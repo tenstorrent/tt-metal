@@ -115,6 +115,7 @@ TTSIM_SKIP_REASON = (
 
 
 def _reserved_tiles(num_bytes, tile_dimensions):
+    """Tiles of _RESERVATION_FORMAT that hold num_bytes of packed data, at least one."""
     tile_size = calculate_tile_size_bytes(
         _RESERVATION_FORMAT, tile_dimensions, format_tile_sizes
     )
