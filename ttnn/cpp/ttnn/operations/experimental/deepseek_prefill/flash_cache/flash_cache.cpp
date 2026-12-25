@@ -246,6 +246,40 @@ Tensor update_flash_window(
         {record, values, ring, indices.value_or(record)});
 }
 
+Tensor plan_flash_window(const Tensor& record, const Tensor& ids, const Tensor& slot) {
+    check(ids, u32, {1, 1, 1, 736});
+    check(slot, u32, {1, 1, 1, 1});
+    return run({"plan_window.cpp", {}, 3072, 1, true}, record, {record, ids, slot});
+}
+
+Tensor stage_flash_window(const Tensor& record, const Tensor& values, const Tensor& shard) {
+    const uint32_t slots = shard.logical_shape()[0];
+    check(values, bf16, {1, 1, 160, 512});
+    check(shard, bf16, {slots, 1, 480, 512});
+    return run({"stage_window.cpp", {slots}, 1152, 2, false, true}, record, {record, values, shard});
+}
+
+Tensor land_flash_window(
+    const Tensor& record,
+    const Tensor& compact,
+    const Tensor& offsets,
+    const Tensor& shard,
+    const Tensor& ring,
+    std::optional<Tensor> indices) {
+    const uint32_t slots = shard.logical_shape()[0];
+    check(shard, bf16, {slots, 1, 480, 512});
+    check(compact, bf16, {1, 1, rows(compact), 512});
+    check(offsets, u32, {1, 1, 1, 736});
+    check(ring, bf16, {1, 1, slots * depth, 512});
+    if (indices) {
+        check(*indices, u32, {1, 1, 160, 128});
+    }
+    return run(
+        {"land_window.cpp", {slots, indices.has_value()}, 4096, 4},
+        record,
+        {record, compact, offsets, shard, ring, indices.value_or(record)});
+}
+
 Tensor stage_flash_history(
     const Tensor& record,
     const Tensor& values,

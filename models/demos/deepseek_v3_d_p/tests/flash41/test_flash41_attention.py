@@ -96,6 +96,16 @@ def test_query_head_order_and_rotation(device):
     assert torch.equal(ttnn.to_torch(weights), -scores.T.reshape(1, 1, 64, 32) / 64)
 
 
+def seed_window(shard, positions, values):
+    """Seed the retained slot-zero rows by their absolute ring position."""
+    slots, _, stride, width = shard.shape
+    host = torch.zeros(32, slots, 1, stride, width, dtype=torch.bfloat16)
+    ring = positions % DEPTH
+    host[ring // 160 % 32, 0, 0, ring // 5120 * 160 + ring % 160] = values.reshape(-1, width).bfloat16()
+    image = ttnn.from_torch(host.flatten(0, 1), mesh_mapper=ttnn.ShardTensorToMesh(shard.device(), dim=0))
+    ttnn.copy_host_to_device_tensor(image, shard)
+
+
 @pytest.mark.parametrize("groups, k, n", [(1, 1280, 32768), (8, 4096, 1024), (1, 6144, 25600)])
 def test_banked_projection(device, groups, k, n, expect_error):
     """Read every output column and every K tile through the actual bank and group layout."""
@@ -189,13 +199,8 @@ def test_layer_zero_attention(mesh_device):
     for w in (op.query.wq_b, op.output.wo_a):
         assert w.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     start = 51200
-    cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
     with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:
-        previous = f.get_tensor("window_kv_cache_layer_0").reshape(128, 512)
-        cache[0, 0, torch.arange(start - 128, start) % DEPTH] = previous.bfloat16()
-    ttnn.copy_host_to_device_tensor(
-        ttnn.from_torch(cache, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), op.window.cache
-    )
+        seed_window(op.window.shard, torch.arange(start - 128, start), f.get_tensor("window_kv_cache_layer_0"))
 
     def request(slot, lo, hi):
         return build_payload(mesh, PrefillChunk(slot, lo, hi), 0, prompt=tokens, capacity=len(tokens))[:2]
@@ -276,13 +281,6 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
 
-    def seed(destination, indices, prefix):
-        host = torch.zeros(tuple(destination.shape), dtype=torch.bfloat16)
-        host[0, 0, indices] = prefix.bfloat16()
-        ttnn.copy_host_to_device_tensor(
-            ttnn.from_torch(host, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), destination
-        )
-
     cache = d.parent / "kv_cache"
 
     def seed_history(destination, prefix):
@@ -315,8 +313,8 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
     for layer in (2, 3):
         op = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=layer == 2)
         with safe_open(cache / f"layer_{layer}_at_51200.safetensors", framework="pt") as f:
-            seed(
-                op.window.cache,
+            seed_window(
+                op.window.shard,
                 torch.arange(start - 128, start) % DEPTH,
                 f.get_tensor(f"window_kv_cache_layer_{layer}"),
             )

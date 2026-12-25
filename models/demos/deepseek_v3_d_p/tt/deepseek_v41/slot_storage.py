@@ -11,7 +11,7 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, KV_HEAD, PAIR_LAYERS
 
-from .window_transfer import WindowTransfer
+from .window_transfer import WindowDispatch, WindowTransfer
 
 DEPTH = CHUNK + 128
 KV_ROW_BYTES = 320
@@ -73,6 +73,10 @@ class SlotStorage:
     @cached_property
     def committed(self):
         return uint32_buffer(self.mesh, self.slots, 16)
+
+    @cached_property
+    def window_dispatch(self):
+        return WindowDispatch(self)
 
     def ring(self, layer):
         if not 0 <= layer < KV_HEAD:

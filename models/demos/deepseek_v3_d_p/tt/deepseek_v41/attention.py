@@ -8,6 +8,7 @@ import ttnn
 from .output import TtV41Output
 from .projection import projection_compute_config
 from .query import TtV41Query
+from .slot_storage import history_shard
 
 
 class Window:
@@ -45,6 +46,28 @@ class Window:
         return self.cache, self.indices
 
 
+class DispatchedWindow:
+    def __init__(self, storage, layer):
+        self.transfer = storage.window_dispatch
+        self.cache = self.transfer.ring
+        self.shard = history_shard(storage.mesh, storage.slots, self.transfer.LOCAL_ROWS, 512, ttnn.bfloat16)
+        self.indices = None
+        if layer < 2:
+            self.indices = ttnn.empty(
+                (1, 1, 160, 128),
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=storage.mesh,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+
+    def __call__(self, kv, metadata, plan=None):
+        if plan is None:
+            plan = self.transfer.plan(metadata)
+        self.transfer.land(kv, metadata, self.shard, self.indices, plan)
+        return self.cache, self.indices
+
+
 class FlashAttention:
     """Flash sliding and compressed attention. All 64 heads run on each chip."""
 
@@ -66,7 +89,7 @@ class FlashAttention:
         self.output = TtV41Output(mesh, wo_a=wo_a, wo_b=wo_b, o_groups=8, local_rows=160)
         self.sdpa_compute = projection_compute_config(ttnn.MathFidelity.HiFi2)
         self.grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(10, 9))})
-        self.window = Window(storage, layer)
+        self.window = DispatchedWindow(storage, layer)
         self.sink = ttnn.from_torch(
             sink.float().reshape(1, 1, 1, -1),
             dtype=ttnn.bfloat16,
@@ -74,9 +97,9 @@ class FlashAttention:
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    def __call__(self, norm, rope, metadata, *, angles=None, positions=None):
+    def __call__(self, norm, rope, metadata, *, angles=None, positions=None, window_plan=None):
         latent, q, kv = self.query(norm, rope, row_major_output=True)
-        table, indices = self.window(kv, metadata)
+        table, indices = self.window(kv, metadata, window_plan)
         if self.owner:
             self.pairs.update(norm, latent, rope, metadata, angles, positions)
         options = dict(

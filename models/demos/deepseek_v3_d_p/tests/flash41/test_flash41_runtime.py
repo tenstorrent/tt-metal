@@ -116,6 +116,7 @@ def test_stage_order(monkeypatch):
             return x + 1, pre + 1, None if i in (0, 13, 19) else i + 1
 
         def attention(x, rope, meta, **kwargs):
+            assert kwargs["window_plan"] is plan
             assert rope == (i >= 2)
             events.append(("attention", i))
             return x
@@ -128,6 +129,7 @@ def test_stage_order(monkeypatch):
         attention.window = SimpleNamespace(cache=i)
         return residual, attention, experts
 
+    plan = object()
     stage.blocks = [block(i) for i in range(20)]
     stage.head = lambda x, pre, angles, pos: (x, pre)
 
@@ -137,7 +139,11 @@ def test_stage_order(monkeypatch):
         assert keys == (20, 160, 128)
         events.append(("history", layer))
 
-    stage.served = SimpleNamespace(window=lambda i, meta, ring: events.append(("snapshot", ring)), history=history)
+    stage.served = SimpleNamespace(
+        storage=SimpleNamespace(window_dispatch=SimpleNamespace(plan=lambda meta: plan)),
+        window=lambda i, meta, ring: events.append(("snapshot", ring)),
+        history=history,
+    )
     monkeypatch.setattr(S, "gather_projection", lambda x, rows, width: (x, rows, width))
     stage(None, None, on_ready=lambda *ids: events.append(("ack", *ids)))
     assert events == [(op, i) for i in range(20) for op in ("attention", "experts", "snapshot", "ack")] + [
@@ -569,8 +575,7 @@ def test_flash_rotary_table(monkeypatch, factor):
 def test_private_slot_storage(monkeypatch, expect_error):
     from unittest.mock import Mock
 
-    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import window_transfer
-    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import Window
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DispatchedWindow
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 
@@ -583,15 +588,12 @@ def test_private_slot_storage(monkeypatch, expect_error):
 
     for op in ("allocate_tensor_on_device", "from_torch", "zeros", "empty"):
         monkeypatch.setattr(R.ttnn, op, allocate)
-    ccl = Mock()
-    ccl.get_mla_high_bw_gather_semaphores.return_value = (Mock(), Mock())
-    monkeypatch.setattr(window_transfer, "get_tt_ccl", lambda mesh: ccl)
     mesh = SimpleNamespace(shape=(8, 4))
     cache = S.ServedCache(mesh, 2, 10240)
     exports = list(cache.buffers)
     storage = cache.bind(mesh)
     front = FlashInput(storage)
-    windows = [Window(storage, layer) for layer in range(20)]
+    windows = [DispatchedWindow(storage, layer) for layer in range(20)]
     workspace = HistoryScratch(storage)
     histories = {layer: History(storage, layer, workspace) for layer in (2, 8, 14)}
     with expect_error(ValueError, "pair history owner"):
@@ -603,13 +605,13 @@ def test_private_slot_storage(monkeypatch, expect_error):
     assert front.history is storage.tokens and front.committed is storage.committed
     private = {front.history, front.committed}
     scratch = {front.tokens, front.positions, front.preceding, front.compute_record, front.expert_span}
-    scratch.add(storage.window_transfer.staging)
-    assert storage.window_transfer.staging.shape == (1, 1, 5120, 512)
-    ccl.get_mla_high_bw_gather_semaphores.assert_called_once()
+    transfer = storage.window_dispatch
+    scratch.update((transfer.ring, transfer.ids, transfer.slot))
+    assert transfer.ring.shape == (1, 1, 2 * 5248, 512)
     for layer, window in enumerate(windows):
-        assert window.transfer is storage.window_transfer
-        assert window.cache is storage.ring(layer)
-        private.add(window.cache)
+        assert window.transfer is transfer and window.cache is transfer.ring
+        assert window.shard.shape == (2, 1, 480, 512)
+        private.add(window.shard)
         if layer < 2:
             scratch.add(window.indices)
         else:
@@ -636,8 +638,8 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert [p.dim for p in topology.placements()] == [2, 2]
         assert [tuple(c) for c in topology.mesh_coords()] == [(r, c) for r in range(8) for c in range(4)]
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 13
-    assert len(allocations) == len(set(exports) | private | scratch) == 46
+    assert len(private) == 28 and len(scratch) == 15
+    assert len(allocations) == len(set(exports) | private | scratch) == 48
     assert workspace.block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
     assert HistoryScratch(large).block_max is not None

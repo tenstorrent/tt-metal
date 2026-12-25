@@ -43,3 +43,48 @@ class WindowTransfer:
     def land(self, kv, metadata, ring, indices):
         kv.update_tensor_topology(self.topology)
         ttnn.experimental.gather_flash_window(kv, metadata, ring, indices, self.ready, self.valid)
+
+
+class WindowDispatch:
+    """One stage-local route plan per chunk, shared by its twenty serial window writers."""
+
+    STRIPE = 160
+    LOCAL_ROWS = 3 * STRIPE
+    REQUESTS = 736
+
+    def __init__(self, storage):
+        from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPlanner
+
+        from .slot_storage import DEPTH, uint32_buffer
+
+        mesh = storage.mesh
+        self.planner = SparseKvDispatchPlanner(mesh, 2)
+        self.ids = uint32_buffer(mesh, 1, 1, 1, self.REQUESTS)
+        self.slot = uint32_buffer(mesh, 1, 1, 1, 1)
+        self.ring = ttnn.zeros(
+            (1, 1, storage.slots * DEPTH, 512), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh
+        )
+
+    def plan(self, metadata):
+        ttnn.experimental.deepseek_prefill.plan_flash_window(metadata, self.ids, self.slot)
+        self.planner.invalidate()
+        return self.planner.plan(self.ids, stripe_chunk=self.STRIPE, max_rows=32 * self.LOCAL_ROWS)
+
+    def land(self, kv, metadata, shard, indices, plan):
+        op = ttnn.experimental.deepseek_prefill
+        op.stage_flash_window(metadata, kv, shard)
+        compact = self.planner.compact_buffer(
+            0, shard, distinct_rows=self.REQUESTS, max_rows=32 * self.LOCAL_ROWS, stripe_chunk=self.STRIPE
+        )
+        self.planner.dispatch(
+            shard,
+            compact,
+            plan,
+            ttnn.experimental.SparseKvDispatchPart.ALL,
+            query_rows=160,
+            sp_axis=0,
+            batch_index_tensor=self.slot,
+            batch_slot_num_layers=1,
+            batch_slot_layer_idx=0,
+        )
+        op.land_flash_window(metadata, compact, plan.compact_indices, shard, self.ring, indices)

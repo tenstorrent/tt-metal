@@ -70,13 +70,16 @@ class FlashStage:
         expert_input = self.front.input.expert_span
         sliding = self.sliding(positions)
         compressed = self.compressed(positions)
+        window_plan = self.served.storage.window_dispatch.plan(metadata)
         prepared = None
         for layer, (residual, attention, experts) in enumerate(self.blocks):
             following = self.blocks[layer + 1][0] if layer + 1 < len(self.blocks) else None
             rope = sliding if layer < 2 else compressed
 
             def attend(x):
-                return attention(x, rope, metadata, angles=self.compressed, positions=positions)
+                return attention(
+                    x, rope, metadata, angles=self.compressed, positions=positions, window_plan=window_plan
+                )
 
             streams, pre, prepared = residual(
                 streams,

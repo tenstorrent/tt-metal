@@ -40,6 +40,30 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("values").noconvert(),
         nb::arg("ring").noconvert(),
         nb::arg("indices").noconvert() = nb::none());
+    ttnn::bind_function<"plan_flash_window", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Build per-chip requests for window attention, publication, and slot retention.",
+        &plan_flash_window,
+        nb::arg("record").noconvert(),
+        nb::arg("ids").noconvert(),
+        nb::arg("slot").noconvert());
+    ttnn::bind_function<"stage_flash_window", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Stage the current local rotary projection into the active slot.",
+        &stage_flash_window,
+        nb::arg("record").noconvert(),
+        nb::arg("values").noconvert(),
+        nb::arg("shard").noconvert());
+    ttnn::bind_function<"land_flash_window", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Land selected rows for local attention and snapshot publication, and commit owned rows.",
+        &land_flash_window,
+        nb::arg("record").noconvert(),
+        nb::arg("compact").noconvert(),
+        nb::arg("offsets").noconvert(),
+        nb::arg("shard").noconvert(),
+        nb::arg("ring").noconvert(),
+        nb::arg("indices").noconvert() = nb::none());
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Commit 2560 BF16 index or KV rows, or 320-byte packed KV rows, by stripe and stage the slot prefix. "
