@@ -149,6 +149,9 @@ def test_weekly_steps_and_fallbacks():
         if s.check == "nd_report" and s.runner == "pytest" and s.key not in NOC_INTEGRITY_KEYS:
             assert ("galaxy" in s.ids[0] or "-all]" in s.ids[0]) and not s.pin_id and not s.chip_id
             assert [(f.name, f.kind) for f in s.fallbacks] == [("throttle", "env"), ("vf_sweep", "vf_sweep")]
+    ff1 = c.steps[1]
+    assert ff1.env == {"DIDT_ND_QUEUE": "100"}
+    assert "--didt-workload-iterations=50000" in ff1.opts and "--determinism-check-interval=1" in ff1.opts
     throttle, sweep = c.steps[0].fallbacks
     assert throttle.env == {"TT_MM_THROTTLE_PERF": "5"} and throttle.on == ("HANG",)
     assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None

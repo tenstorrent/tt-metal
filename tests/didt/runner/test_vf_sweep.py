@@ -313,26 +313,26 @@ def test_nd_after_a_hang_is_swept_under_the_throttle_env(tmp_path):
 
 
 def test_a_chip_is_swept_once_per_run(tmp_path):
-    out = {"nd/minimal": "fail", "nd/ff1": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
-    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:ff1"], outcomes=out)
-    skipped = steps["nd:ff1"]["fallbacks"]
+    out = {"nd/minimal": "fail", "nd/lm-head": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:lm-head"], outcomes=out)
+    skipped = steps["nd:lm-head"]["fallbacks"]
     assert [(f["status"], f["target"]["dev"], f["swept_in"]) for f in skipped] == [
         ("SKIP", 19, "nd:minimal"),
         ("SKIP", 26, "nd:minimal"),
     ]
     assert skipped[0]["reason"] == f"{_name(19)} already swept in nd:minimal"
-    assert not shell.workload_calls("nd/ff1_vf_sweep/sweep")
+    assert not shell.workload_calls("nd/lm-head_vf_sweep/sweep")
 
 
 def test_no_sweep_starts_once_the_budget_is_spent(tmp_path, monkeypatch):
-    ff1_nd = (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1)  # ND on device 5 only
-    out = {"nd/minimal": "fail", "nd/ff1": ff1_nd, "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    lm_head_nd = (mesh_sweep_log([800], (0,), [5], {(5, 800, 0): 1}), 1)  # ND on device 5 only
+    out = {"nd/minimal": "fail", "nd/lm-head": lm_head_nd, "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
     monkeypatch.setattr(steps_mod, "MIN_SWEEP_PASS_S", 0)  # the sweep pass starts, then the budget is spent
-    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:ff1"], cfg=_cfg(budget_s=1e-9), outcomes=out)
+    _, steps, shell = _run(tmp_path, ["nd:minimal", "nd:lm-head"], cfg=_cfg(budget_s=1e-9), outcomes=out)
     assert [f["status"] for f in steps["nd:minimal"]["fallbacks"]] != ["SKIP", "SKIP"]
-    (skip,) = steps["nd:ff1"]["fallbacks"]
+    (skip,) = steps["nd:lm-head"]["fallbacks"]
     assert skip["status"] == "SKIP" and skip["budget"] and skip["reason"].startswith("sweep budget spent:")
-    assert not shell.workload_calls("nd/ff1_vf_sweep/sweep")
+    assert not shell.workload_calls("nd/lm-head_vf_sweep/sweep")
     # the budget is spent by the sweep pass: no margin pass starts, the chip has no margin verdict
     sw19 = steps["nd:minimal"]["fallbacks"][0]
     assert sw19["margin_skipped"] == "sweep budget spent (1e-09 s)" and sw19["verdict"] == "INCOMPLETE"

@@ -94,18 +94,20 @@
         "tests/didt/test_ff1_matmul.py::test_ff1_matmul[blackhole-galaxy-without_gelu]"
       ],
       "opts": [
-        "--didt-workload-iterations=1000",
-        "--determinism-check-interval=50",
+        "--didt-workload-iterations=50000",
+        "--determinism-check-interval=1",
         "--timeout=0"
       ],
-      "env": {},
+      "env": {
+        "DIDT_ND_QUEUE": "100"
+      },
       "timeout": null,
       "check": "nd_report",
       "fallbacks": [
         "throttle",
         "vf_sweep"
       ],
-      "note": "FF1 matmul without gelu; settings of the gwdt matmul:ff1 step"
+      "note": "FF1 matmul without gelu, every output checked by tile hash. 50000 matmuls, in each sweep point too: enough to see a chip that fails 1 in thousands, few enough for the sweep's budget_s"
     },
     {
       "key": "nd:lm-head",
