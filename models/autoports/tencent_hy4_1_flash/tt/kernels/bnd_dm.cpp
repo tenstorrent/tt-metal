@@ -1,4 +1,4 @@
-// boundary, data movement of an owner (ROOT 0) or the root (ROOT 1); NoC 1
+// boundary, data movement of an owner (ROOT 0) or the root (ROOT 1), NoC 1. Timestamps are of the last iteration
 #include "api/dataflow/dataflow_api.h"
 #include "bnd.hpp"
 using namespace bnd;
@@ -7,18 +7,19 @@ inline void wait_eq(uint32_t a, uint32_t v) {
     do { invalidate_l1_cache(); } while (*L(a) < v);
 }
 void kernel_main() {
-    const uint32_t B = get_common_arg_val<uint32_t>(0), rx = get_common_arg_val<uint32_t>(1), ry = get_common_arg_val<uint32_t>(2), gen = get_common_arg_val<uint32_t>(3);
+    const uint32_t B = get_common_arg_val<uint32_t>(0), rx = get_common_arg_val<uint32_t>(1), ry = get_common_arg_val<uint32_t>(2), gen0 = get_common_arg_val<uint32_t>(3),
+                   iters = get_common_arg_val<uint32_t>(4), chip = get_common_arg_val<uint32_t>(5);
     volatile tt_l1_ptr uint32_t* res = L(B + RES);
-    res[0] = get_timestamp_32b();
 #if ROOT
     const uint32_t x0 = get_arg_val<uint32_t>(0), y0 = get_arg_val<uint32_t>(1), x1 = get_arg_val<uint32_t>(2), y1 = get_arg_val<uint32_t>(3), nd = get_arg_val<uint32_t>(4);
-    auto bcast = [&](uint32_t off, uint32_t len, uint32_t sem) {
+    auto bcast = [&](uint32_t off, uint32_t len, uint32_t sem, uint32_t gen) {
         const uint64_t box = get_noc_multicast_addr(x1, y1, x0, y0, 0);  // NoC 1: from the far corner
         *L(B + sem) = gen;
         noc_async_write_multicast_loopback_src(B + off, box | (B + off), len, nd, true);
         noc_async_write_multicast_loopback_src(B + sem, box | (B + sem), 4, nd, false);
         noc_async_writes_flushed();
     };
+    for (uint32_t gen = gen0; gen < gen0 + iters; ++gen) {
     wait_eq(B + SEM_G, gen * OWNERS);
     res[1] = get_timestamp_32b();
     cb_reserve_back(H_P, 1);
@@ -57,14 +58,30 @@ void kernel_main() {
             k[320 + 16 * i + c] = q;
         }
     }
-    bcast(K, 1536, SEM_K);
+    bcast(K, 1536, SEM_K, gen);
     res[4] = get_timestamp_32b();
     wait_eq(B + SEM_XG, gen * OWNERS);
     res[5] = get_timestamp_32b();
-    bcast(XALL, 6144, SEM_X);
+    bcast(XALL, 6144, SEM_X, gen);
+    }
 #else
-    const uint32_t me = get_arg_val<uint32_t>(0);
-    cb_reserve_back(H_P, 1);  // stand-in: the chips' parts are already here
+    const uint32_t me = get_arg_val<uint32_t>(0), lx = get_arg_val<uint32_t>(1), ly = get_arg_val<uint32_t>(2);
+    const uint64_t lane = get_noc_addr(lx, ly, B);
+    for (uint32_t gen = gen0; gen < gen0 + iters; ++gen) {
+    wait_eq(B + SEM_IN, gen * SENDERS);
+    res[0] = get_timestamp_32b();
+    cb_reserve_back(H_P, 1);
+    cb_push_back(H_P, 1);
+    cb_wait_front(H_STATS, 1);
+    cb_pop_front(H_STATS, 1);
+    noc_async_write(B + PO, lane + LS + ((gen & 1) * 4 + chip) * PKT + me % (OWNERS / LANES) * PART, PART);
+    noc_semaphore_inc(lane + SEM_O, 1);
+    res[4] = get_timestamp_32b();
+    invalidate_l1_cache();
+    for (uint32_t i = 0; i < PART / 4; ++i) L(B + P + (gen & 1) * 512 + chip * PART)[i] = L(B + PO)[i];
+    wait_eq(B + SEM_P, gen * 3);
+    res[5] = get_timestamp_32b();
+    cb_reserve_back(H_P, 1);
     cb_push_back(H_P, 1);
     cb_wait_front(H_STATS, 1);
     cb_pop_front(H_STATS, 1);
@@ -90,8 +107,9 @@ void kernel_main() {
     }
     noc_semaphore_inc(r + SEM_XG, 1);
     res[3] = get_timestamp_32b();
+    }
 #endif
-    wait_eq(B + SEM_X, gen);
+    wait_eq(B + SEM_X, gen0 + iters - 1);
     res[6] = get_timestamp_32b();
     noc_async_full_barrier();
 }

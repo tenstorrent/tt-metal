@@ -1,18 +1,37 @@
 #include "bnd_compute.hpp"
 void kernel_main() {
     using namespace bnd;
-    const uint32_t B = get_common_arg_val<uint32_t>(0);
+    const uint32_t B = get_common_arg_val<uint32_t>(0), gen0 = get_common_arg_val<uint32_t>(3), iters = get_common_arg_val<uint32_t>(4);
     compute_kernel_hw_startup(C_DST, C_O32);
+    for (uint32_t gen = gen0; gen < gen0 + iters; ++gen) {
     cb_wait_front(H_P, 1);
     cb_pop_front(H_P, 1);
     begin_sfpu();
+    tile_regs_acquire();
+    load(B + IN, 0);
+    load(B + IN + T32, 1);
+    BSFPU(owner_sum);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format<true>(C_P);
+    wr_at(C_P, B + PO);
+    pack_tile<true>(2, C_P, 0);
+    tile_regs_release();
+    cb_reserve_back(H_STATS, 1);
+    cb_push_back(H_STATS, 1);
+
+    cb_wait_front(H_P, 1);
+    cb_pop_front(H_P, 1);
     pack_reconfig_data_format<true>(C_O32);
     for (uint32_t j = 0; j < 2; ++j) {
         tile_regs_acquire();
+        begin_sfpu(C_P);
+        rd_at(C_P, B + P + (gen & 1) * 512);
+        copy_tile(C_P, 0, 1);
+        begin_sfpu();
         load(B + V + j * T32, 0);
-        load(B + P + j * T32, 1);
         load(B + N + j * T32, 2);
-        BSFPU(owner_a);
+        if (j) BSFPU(owner_a<1>) else BSFPU(owner_a<0>)
         tile_regs_commit();
         tile_regs_wait();
         wr_at(C_O32, B + V + j * T32);
@@ -67,5 +86,6 @@ void kernel_main() {
         wr_at(C_O32, B + V + j * T32);
         pack_tile<true>(0, C_O32, 0);
         tile_regs_release();
+    }
     }
 }

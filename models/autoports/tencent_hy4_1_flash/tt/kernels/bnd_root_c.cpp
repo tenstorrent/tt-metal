@@ -11,6 +11,7 @@ void kernel_main() {
         pack_tile<true>(t, C_O32, 0);
         tile_regs_release();
     };
+    for (uint32_t it = 0, n = get_common_arg_val<uint32_t>(4); it < n; ++it) {
     cb_wait_front(H_P, 1);
     cb_pop_front(H_P, 1);
     tile_regs_acquire();
@@ -40,4 +41,5 @@ void kernel_main() {
     out(3, B + O);
     cb_reserve_back(H_STATS, 1);
     cb_push_back(H_STATS, 1);
+    }
 }

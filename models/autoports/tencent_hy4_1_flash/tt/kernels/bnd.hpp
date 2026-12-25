@@ -7,15 +7,19 @@
 #pragma once
 #include <cstdint>
 namespace bnd {
-constexpr uint32_t OWNERS = 48, T32 = 4096;
+constexpr uint32_t OWNERS = 48, SENDERS = 32, LANES = 2, T32 = 4096, PART = 128, PKT = OWNERS / LANES * PART;
 // all cores
-constexpr uint32_t SEM_K = 0, SEM_X = 16, SEM_G = 32, SEM_XG = 48, RES = 256, K = 0xC000, XALL = 0x14000, SIZE = 0x16000;
-// owner; VR (V rounded, the matmul operand) takes the place of P once P is used
-constexpr uint32_t P = 0x1000, VR = P, V = 0x3000, N = 0x5000, F = 0x7000, G = 0xA000, FO = 0xA800, X = 0xB000;
+constexpr uint32_t SEM_K = 0, SEM_X = 16, SEM_G = 32, SEM_XG = 48, SEM_IN = 64, SEM_P = 80, SEM_O = 96, SEM_FAB = 128, RES = 256, K = 0xC000,
+                   XALL = 0x14000, SIZE = 0x19000;
+// W core: its partial sums of the block output, 3072 fp32. Owner: IN = 32 senders x 64 fp32; PO = their sum, bf16;
+// P = the four chips' sums (bf16, 64 values each), two generations; VR = V rounded, the matmul operand
+constexpr uint32_t OUT = 0x16000, IN = 0x16000, PO = 0x9800, P = 0x9000, VR = 0x1000, V = 0x3000, N = 0x5000, F = 0x7000, G = 0xA000, FO = 0xA800, X = 0xB000;
+// lane: packets [generation & 1][chip], filled by the owners (own chip) and by the fabric
+constexpr uint32_t LS = 0x1000;
 // root
 constexpr uint32_t GI = 0x1000, FI = 0x4000, O = 0xB000, GS = 0xD000, FS = 0xE000, T = 0x10000;
-// CBs 0-5 carry a format and tile shape only, their addresses are set by hand; 8-11 are handshakes
-constexpr uint32_t C_DST = 0, C_32 = 1, C_16 = 2, C_O16 = 3, C_O32 = 4, C_OX = 5, H_STATS = 8, H_K = 9, H_P = 10, H_X = 11;
+// CBs 0-6 carry a format and tile shape only, their addresses are set by hand; 8-11 are handshakes
+constexpr uint32_t C_DST = 0, C_32 = 1, C_16 = 2, C_O16 = 3, C_O32 = 4, C_OX = 5, C_P = 6, H_STATS = 8, H_K = 9, H_P = 10, H_X = 11;
 // root: scalars in the plane layout (lane = user)
 constexpr uint32_t PL_SA = 16, PL_AA = 20, PL_OO = 21, PL_TMP = 22, PL_M = 32, PL_FD = 64, PL_POST = 96, PL_BASE = 100, PL_SCALE = 108, PL_U = 112,
                    PL_K = 116, PL_POST2 = 120;
@@ -67,10 +71,34 @@ sfpi_inline void round_planes(std::integer_sequence<int, p...>) {
     (round_plane<8 + p, 40 + p>(), ...);      // rows 0-11, columns 16-31
 }
 
-// owner, step 1. tile 0 = V, 1 = P (rows 0-3: the chips' parts), 2 = N (rows 0-3 w, rows 4-7 the next input norm's weight)
-template <int f>
+// planes odd + 2g for g over all 16 groups of tile t (groups are 16 columns wide, 4 rows)
+template <int out, int... p>
+sfpi_inline void sum_into(std::integer_sequence<int, p...>) {
+    vFloat s = dst_reg[out];
+    ((s = s + dst_reg[p]), ...);
+    dst_reg[out] = s;
+}
+template <int out, int t, int odd, int... g>
+sfpi_inline void sum_g_tile(std::integer_sequence<int, g...>) { sum_into<out + odd>(std::integer_sequence<int, (t * 32 + odd + 2 * g)...>{}); }
+
+// owner, step 0. tiles 0-1 = IN, one 4 x 16 group per sender -> the first group of tile 2
+inline void owner_sum() {
+    dst_reg[64] = 0.0f;
+    dst_reg[65] = 0.0f;
+    using S = std::make_integer_sequence<int, 16>;
+    sum_g_tile<64, 0, 0>(S{}); sum_g_tile<64, 1, 0>(S{});
+    sum_g_tile<64, 0, 1>(S{}); sum_g_tile<64, 1, 1>(S{});
+}
+
+// owner, step 1. tile 0 = V, 1 = P (one 4 x 16 group per chip: hidden value 16 row + column), 2 = N (rows 0-3 w, rows 4-7 the next input norm's weight)
+template <int f, int row>
 sfpi_inline void owner_a_face() {
-    vFloat a = dst_reg[32 + f], e = dst_reg[33 + f];
+    vFloat a = dst_reg[32], e = dst_reg[33];
+    a = a + dst_reg[34]; e = e + dst_reg[35];
+    a = a + dst_reg[36]; e = e + dst_reg[37];
+    a = a + dst_reg[38]; e = e + dst_reg[39];
+    v_if((vConstTileId >> 4) != row) { a = 0.0f; e = 0.0f; }
+    v_endif;
     rowsum2(a, e);
     dst_reg[f + 4] = a;
     dst_reg[f + 5] = e;
@@ -78,7 +106,8 @@ sfpi_inline void owner_a_face() {
     dst_reg[f + 3] = e * dst_reg[65 + f];
 }
 // afterwards tile 1 = V rounded for the matmuls (rows 0-11)
-inline void owner_a() { owner_a_face<0>(); owner_a_face<8>(); round_planes(std::make_integer_sequence<int, 6>{}); }
+template <int half>
+inline void owner_a() { owner_a_face<0, 2 * half>(); owner_a_face<8, 2 * half + 1>(); round_planes(std::make_integer_sequence<int, 6>{}); }
 
 // owner, products V.F^T in tile 1: rows 0-3 s_i.F_c, rows 4-7 a.F_c, column c = 4k + i.
 // -> row 0: s_i.F_(4k+i) at column 4k + i (each stream only against its own part), rows 1-3: a.F_c
@@ -116,21 +145,12 @@ sfpi_inline void owner_b_face() {
 inline void owner_b() { owner_b_face<0>(); owner_b_face<8>(); }
 
 // root: sums over the owners' 4-row groups; tile 3 holds the result (and the running sum)
-template <int out, int... p>
-sfpi_inline void sum_into(std::integer_sequence<int, p...>) {
-    vFloat s = dst_reg[out];
-    ((s = s + dst_reg[p]), ...);
-    dst_reg[out] = s;
-}
-// planes odd + 2g for g over all 16 groups of tile t (groups are 16 columns wide)
-template <int t, int odd, int... g>
-sfpi_inline void sum_g_tile(std::integer_sequence<int, g...>) { sum_into<96 + odd>(std::integer_sequence<int, (t * 32 + odd + 2 * g)...>{}); }
 inline void root_sum_g() {
     dst_reg[96] = 0.0f;
     dst_reg[97] = 0.0f;
     using S = std::make_integer_sequence<int, 16>;
-    sum_g_tile<0, 0>(S{}); sum_g_tile<1, 0>(S{}); sum_g_tile<2, 0>(S{});
-    sum_g_tile<0, 1>(S{}); sum_g_tile<1, 1>(S{}); sum_g_tile<2, 1>(S{});
+    sum_g_tile<96, 0, 0>(S{}); sum_g_tile<96, 1, 0>(S{}); sum_g_tile<96, 2, 0>(S{});
+    sum_g_tile<96, 0, 1>(S{}); sum_g_tile<96, 1, 1>(S{}); sum_g_tile<96, 2, 1>(S{});
 }
 // groups 32 columns wide: 4 in faces 0-1, 4 in faces 2-3; column part q = face % 2 * 8 + odd
 template <int t, int q, int... g>
