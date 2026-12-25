@@ -82,6 +82,17 @@ WEIGHT_ASSIGNMENTS = {
     "tile_matched": _assign_tile_matched,
 }
 
+# (ct_dim, kt_dim, M) on top of the shapes of the tile test. The face kernel takes tiles in groups of
+# 8, and the tiles left over at the end go through a path of their own with one branch per count.
+# The shapes of the tile test leave 0, 1 or 7 tiles and the DeepSeek shapes 0 or 4, so these leave
+# 2, 3, 5 and 6: two of them have no full group in front of the tail, two have one.
+TAIL_SHAPES = [
+    (2, 1, 1),  #  2 tiles
+    (11, 1, 2),  # 8 + 3
+    (5, 1, 4),  #  5
+    (7, 2, 8),  # 8 + 6
+]
+
 # The DEEPSEEK_T420 weight mix of the Blackhole test_matmul_face_compressed_deepseek at the same three
 # densities of format changes inside a tile (1.0 is none: every face has the format of its tile), each
 # BFP format mapped to the MX format of the same width.
@@ -97,7 +108,7 @@ _BFP_CODE_TO_MX = {
 @pytest.mark.quasar
 @parametrize(
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
-    ct_kt_rows=runtime(CT_KT_ROWS),
+    ct_kt_rows=runtime(CT_KT_ROWS + TAIL_SHAPES),
 )
 def test_face_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
