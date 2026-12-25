@@ -44,13 +44,13 @@ from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import BankA, Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache, striped_cache_to_host
@@ -354,10 +354,24 @@ class _Stage:
         return sets
 
     def pass2_forward(
-        self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False, shared_set=False
+        self,
+        layer,
+        slot,
+        start,
+        end,
+        sets,
+        hidden=None,
+        metadata=None,
+        *,
+        consecutive=False,
+        shared_set=False,
+        targets=None,
     ):
         mla = self.pass2[layer]
         index_set = 0 if shared_set else pass1_index_set(self.config, layer)
+        next_step = PresendStep(layer_offset=1) if shared_set and layer == LOOP_LAYERS[0] else None
+        if targets is not None:
+            next_step = targets.get(layer + 1)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
@@ -366,12 +380,13 @@ class _Stage:
             cache_user_id=slot or 0,
             actual_start=None if metadata is not None else start,
             actual_end=None if metadata is not None else end,
-            indexer_indices=sets[index_set],
+            indexer_indices=sets[index_set] if targets is None else targets[layer].plan.compact_indices,
             metadata=metadata,
-            next_step=PresendStep(layer_offset=1) if shared_set and layer == LOOP_LAYERS[0] else None,
+            next_step=next_step,
             attention=Pass2Attention(
                 mla,
                 index_set=index_set,
+                bank_a=targets[layer] if targets is not None else None,
                 window_prepared=consecutive and layer == LOOP_LAYERS[1],
                 prepare_next=consecutive and layer == LOOP_LAYERS[0],
             ),
@@ -579,13 +594,45 @@ def test_two_bank_traced(mesh_device, window_format):
     def inputs(slot, start, end):
         return [stage.to_device(_chunk_rows(slot, layer, 2, start, end), start) for layer in layers]
 
-    # Exercise pre-send in both formats. _check_last_chunk_determinism traces
-    # the complementary schedule where the second layer changes top-k sets.
-    def forward(sets, hidden, metadata):
-        return [
-            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=True, shared_set=True)
+    # Record both groups as pass 1 would, then reuse the first after the indexer cache
+    # has been invalidated and the second recorded. Eager uses the original joint plan
+    # with the same SDPA grids (its speculative prefix is discarded on the set change).
+    def forward(sets, hidden, metadata, *, split=False):
+        targets = None
+        if split:
+            targets = {}
+            for i, layer in enumerate(layers):
+                mla = stage.pass2[layer]
+                mla._dispatch.invalidate()
+                plan = mla._sparse_dispatch_plan(sets[i], 0, metadata)
+                storage = stage.cache.storage
+                mla._kv_send(
+                    storage,
+                    mla._pass2_buffer(0),
+                    plan,
+                    SparseKvDispatchPart.PREFIX,
+                    mla._sparse_dispatch_slot_kwargs(storage, i, metadata),
+                )
+                targets[layer] = BankA(plan, i, 0 if i == 0 else None)
+        outputs = [
+            stage.pass2_forward(
+                layer,
+                None,
+                None,
+                None,
+                sets,
+                x,
+                metadata,
+                consecutive=True,
+                targets=targets,
+                shared_set=not split and layer == layers[0],
+            )
             for layer, x in zip(layers, hidden, strict=True)
         ]
+
+        if split:
+            assert not targets[layers[0]].sent and targets[layers[1]].sent
+        return outputs
 
     def attach(controller):
         for mla in stage.pass2.values():
@@ -607,7 +654,7 @@ def test_two_bank_traced(mesh_device, window_format):
     p_hidden = inputs(slot0, start0, end0)
     p_sets = [ttnn.clone(s) for s in stage.pass1_chunk(slot0, start0, end0)]
     with TracedStep(
-        mesh_device, lambda: forward(p_sets, p_hidden, p_meta), attach=attach, detach=lambda: attach(None)
+        mesh_device, lambda: forward(p_sets, p_hidden, p_meta, split=True), attach=attach, detach=lambda: attach(None)
     ) as trace:
         with patch.object(stage.window, "write", wraps=stage.window.write) as write:
             trace.capture()

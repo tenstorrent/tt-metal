@@ -314,21 +314,24 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     assert acks == [106]
 
 
-def test_sliding_window_cache_transfer_and_prefix_presend_boundaries(monkeypatch):
+def test_sliding_window_and_bank_a_presend_boundaries(monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 
     model = TtGlm54Transformer.__new__(TtGlm54Transformer)
     model._model_config = glm_5_4_hf_config()
     model.steps, _ = _stage(monkeypatch, 26, 28, (2,))
     transfers = {k for k in range(len(model.steps)) if model._consecutive_pass2(k)}
-    sends = {k for k in range(len(model.steps)) if model._pass2_presends_next(k)}
     assert transfers == set(range(27))
-    assert transfers - sends == {3, 7, 11, 15, 19, 23}
-    assert len(sends) == 21
+    model.first_layer_idx = 26
+    plans = {group: object() for group in range(7)}
+    for i in range(28):
+        target = model._bank_a(26 + i, plans)
+        assert target.cache_layer_idx == i
+        assert target.plan is plans[i // 4]
+        assert target.parity == (0 if i % 2 == 0 else None)
     for successor in (LoopStep("gate", 2), LoopStep("layer", 1, 27), LoopStep("layer", 2, 28)):
         model.steps = [LoopStep("layer", 2, 26), successor]
         assert not model._consecutive_pass2(0)
-        assert not model._pass2_presends_next(0)
 
 
 def test_transformer_handoff_roles():
