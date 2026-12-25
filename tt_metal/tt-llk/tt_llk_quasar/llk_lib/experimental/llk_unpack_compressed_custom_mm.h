@@ -235,6 +235,10 @@ inline void _llk_unpack_compressed_custom_mm_(
             unpack_tile(entries[j]);
         }
     }
+    // The tiles that do not fill a group, fewer than COMPRESSED_MM_GROUP per call, take one word at a time. Loading
+    // each word one tile ahead of its use was measured and did not make the call faster: it gains a little when
+    // ct_dim > 1 and loses a little when ct_dim == 1, where the Input0 unpack already sits between the load of a word
+    // and its use.
     for (; i < num_tiles; i++)
     {
         unpack_tile(meta[i]);
