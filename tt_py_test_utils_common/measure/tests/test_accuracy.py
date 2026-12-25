@@ -10,13 +10,13 @@ import sys
 import pytest
 import torch
 
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import (
+from tt_py_test_utils_common.measure.accuracy import (
     Accuracy,
     assert_accurate,
     assert_equal,
     measure_accuracy,
     nrmse,
+    nrmse_floor,
     pcc,
 )
 
@@ -38,7 +38,7 @@ ASSERTIONS = [_ungated_accurate, _equal, _bitwise_equal]
 
 def test_module_needs_no_ttnn() -> None:
     code = (
-        "import sys; import models.demos.deepseek_v3_d_p.tests.measure.accuracy; "
+        "import sys; import tt_py_test_utils_common.measure.accuracy; "
         "assert 'ttnn' not in sys.modules, 'ttnn was imported'"
     )
     subprocess.run([sys.executable, "-c", code], check=True)

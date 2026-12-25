@@ -34,7 +34,7 @@ from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
     unpack_summary,
 )
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
 
 pytestmark = [

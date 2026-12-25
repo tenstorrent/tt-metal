@@ -27,7 +27,7 @@ Metric tiers (``score_run``; a whole-run metric whose name a window also uses ca
   ``missed_key_max_median`` / ``_max`` (per-head outlier weight of one missed key), ``miss_top_half_fraction`` and the
   caches' errors (``kv_latent_*``, ``kv_rope_*``, ``index_key_*``); over the run: ``attn_gain`` (least-squares gain of
   the device output on the reference), ``run_scored_rows``, ``recompute_nrmse`` and ``nrmse_floor`` (the per-row
-  NRMSE floor, ``windowed_errors.nrmse_floor`` of the reference row norms).
+  NRMSE floor, ``measure.accuracy.nrmse_floor`` of the reference row norms).
 
 Per chunk (``score_chunk``): the output is finite and no row selects a key after itself (causality); no measurement
 (the bars are per window).
@@ -51,11 +51,11 @@ from models.demos.common.prefill.long_context_accuracy.windowed_errors import (
     errors,
     gain,
     nrmse,
-    nrmse_floor,
     quantile,
     row_nrmse,
     row_sums,
 )
+from tt_py_test_utils_common.measure.accuracy import nrmse_floor
 
 WINDOW = 16384  # rows per scoring window, aligned to row 0 (m06n.3 resolved the early-context rise at 16K)
 ROWS_PER_WINDOW = 256  # scored rows per full window ("a few hundred per window": every-row-scoring note)

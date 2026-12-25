@@ -18,14 +18,14 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payl
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import replicated_uint32_scalar
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import synthetic_topk, two_bank_mesh_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.gate import gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
-from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS, WARM_CACHE_TOKENS
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.timing import free
+from tt_py_test_utils_common.measure.trace import measure_host
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
 PERF_TARGETS_MS: dict = {}

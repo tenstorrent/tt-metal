@@ -31,7 +31,6 @@ from models.demos.deepseek_v3_d_p.reference.dflash_prefill.mla_latent import (
     synthetic_prefill_state_dict,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.dflash_prefill.dflash_drafter_config import (
     DFlashDrafterConfig,
     kimi_k3_1_dflash2_mla_config,
@@ -47,6 +46,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     allocate_dflash_mla_sliding_window_kv_cache,
 )
 from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_metrics
+from tt_py_test_utils_common.measure.trace import TracedStep
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 PCC_THRESHOLD = 0.999

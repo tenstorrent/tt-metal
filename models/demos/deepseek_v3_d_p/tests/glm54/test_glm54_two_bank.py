@@ -41,8 +41,6 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
     window_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
@@ -54,6 +52,8 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache, striped_cache_to_host
+from tt_py_test_utils_common.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.determinism import check_determinism
 
 LOOP_LAYERS = (1, 2)
 NUM_SLOTS = 2

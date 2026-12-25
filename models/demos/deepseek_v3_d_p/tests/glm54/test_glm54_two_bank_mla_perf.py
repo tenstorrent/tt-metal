@@ -34,7 +34,6 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
@@ -46,6 +45,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     real_data_for,
 )
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.timing import free
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 

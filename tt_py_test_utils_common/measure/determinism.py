@@ -9,8 +9,8 @@ is what exposes a race. ttnn.ne compares values: a NaN fails, -0 equals +0."""
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
-from models.demos.deepseek_v3_d_p.tests.measure.trace import drain
+from tt_py_test_utils_common.measure.timing import free
+from tt_py_test_utils_common.measure.trace import drain
 
 RUNS = 10
 

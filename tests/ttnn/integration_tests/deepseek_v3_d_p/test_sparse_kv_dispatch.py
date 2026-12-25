@@ -24,8 +24,8 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import 
 )
 from models.common.ci_failure import assert_perf_gate
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from tt_py_test_utils_common.measure.determinism import check_determinism
+from tt_py_test_utils_common.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import dispatch_grids
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config

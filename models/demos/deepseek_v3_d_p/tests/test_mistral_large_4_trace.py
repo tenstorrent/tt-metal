@@ -55,7 +55,6 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal, measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.ml4_cases import MESH_SHAPE, ML4_STAGE_4X4
 from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
     ADAPTER,
@@ -79,6 +78,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     interleave_pe,
     unrotate_cache_layer,
 )
+from tt_py_test_utils_common.measure.accuracy import assert_equal, measure_accuracy
 
 
 def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:

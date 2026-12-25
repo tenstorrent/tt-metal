@@ -22,11 +22,11 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
     window_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import two_bank_mesh_params
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache, SlidingWindowLayout
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import TT_CCL, get_tt_ccl
+from tt_py_test_utils_common.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 
 def test_sliding_window_cache_layout(expect_error):

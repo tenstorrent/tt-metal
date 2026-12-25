@@ -18,7 +18,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import (
     qkv_device_inputs,
     qkv_reference,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [
     run_for_blackhole(),

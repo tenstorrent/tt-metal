@@ -28,8 +28,8 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reference_case,
     to_sp_input,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 

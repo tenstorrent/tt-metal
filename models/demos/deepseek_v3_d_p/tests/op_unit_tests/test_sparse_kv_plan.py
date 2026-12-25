@@ -11,13 +11,13 @@ import torch
 
 import ttnn
 from models.common.utility_functions import run_for_blackhole
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import glm_1m_topk
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
+from tt_py_test_utils_common.measure.determinism import (
     device_mismatch_marker,
     device_mismatch_marker_is_set,
     merge_device_mismatch_markers,
 )
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import glm_1m_topk
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 
 SENTINEL = 0xFFFFFFFF
 # plan_table (sparse_kv_plan_constants.hpp)
