@@ -152,14 +152,18 @@ inline void _llk_unpack_compressed_custom_mm_(
     volatile std::uint32_t* const arg_fifo_push =
         reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
 
-    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
-    // so the index is scaled as in _llk_unpack_matmul_.
-    TT_SET_SRC_TILE_FACE_ROW_IDX(
-        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
     // Weight tiles always unpack to Dst tile 0, from the address the ARG FIFO gives. The unpacker still adds its face
     // and row counters on both sides, so every counter of UNPACR0 is cleared and none is left to the op before.
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    // The same for UNPACR1: the Input0 replay only sets its Dst tile counter, and the unpacker adds its face and row
+    // counters as well.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
+    // so the index is scaled as in _llk_unpack_matmul_.
+    TT_SET_SRC_TILE_FACE_ROW_IDX(
+        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
 
     const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
     {

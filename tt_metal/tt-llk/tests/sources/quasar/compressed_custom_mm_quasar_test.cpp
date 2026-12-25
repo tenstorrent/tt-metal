@@ -54,12 +54,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // start at tile 0 of its buffer descriptor.
     const std::uint32_t start_l1_tile_idx_0 = params.TILE_CNT - params.KT_DIM;
 
-    // Leave every counter of UNPACR0 at a value another op could have left there: the op must not depend on them.
+    // Leave every counter of both unpackers at a value another op could have left there: the op must not depend on
+    // them.
     constexpr std::uint32_t STALE_COUNTER_VALUE = 3;
-    for (const std::uint32_t counter : {ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_set_inc_sel::FACE_SEL, ckernel::p_set_inc_sel::ROW_SEL})
+    for (const std::uint32_t unpacker : {ckernel::p_unpacr::UNP_A, ckernel::p_unpacr::UNP_B})
     {
-        TT_SET_SRC_TILE_FACE_ROW_IDX(counter, ckernel::p_unpacr::UNP_A, STALE_COUNTER_VALUE);
-        TT_SET_DST_TILE_FACE_ROW_IDX(counter, ckernel::p_unpacr::UNP_A, STALE_COUNTER_VALUE);
+        for (const std::uint32_t counter : {ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_set_inc_sel::FACE_SEL, ckernel::p_set_inc_sel::ROW_SEL})
+        {
+            TT_SET_SRC_TILE_FACE_ROW_IDX(counter, unpacker, STALE_COUNTER_VALUE);
+            TT_SET_DST_TILE_FACE_ROW_IDX(counter, unpacker, STALE_COUNTER_VALUE);
+        }
     }
 
     _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
