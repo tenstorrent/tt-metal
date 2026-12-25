@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "moe_head_device_operation.hpp"
+#include "head_model.hpp"
 #include <tracy/Tracy.hpp>
 
 #include <unordered_map>
@@ -90,7 +91,6 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
                 row_blocks);
             return static_cast<uint32_t>(pages / row_blocks / num_banks * buffer->aligned_page_size());
         };
-        out.merged = true;
         out.x_stride = stride(args.x, "x");
         out.y_stride = stride(args.y, "y");
         const auto specs = head_words(*attrs.model);
@@ -116,6 +116,8 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         config.layout.row_tiles_per_core,
         config.layout.row_chunks,
         config.layout.k_step_tiles,
+        config.layout.segment_steps,
+        config.layout.gate_up_accumulation_tiles,
         config.layout.engine_columns,
         config.layout.compact_reduce_scatter_zones,
         config.layout.router_iterations,
@@ -144,6 +146,10 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& args) {
     TT_FATAL(attrs.model != nullptr, "moe_head: the host model is missing");
     const auto shapes = head_tensor_shapes(*attrs.model);
+    const auto& model = *attrs.model;
+    TT_FATAL(
+        args.w.tensor_spec() == model.weight_spec(),
+        "moe_head: shared weights do not match the planned DRAM layout. Reprepare the head weights.");
     check_dram(args.x, "x");
     const auto& x_shape = args.x.logical_shape();
     const uint32_t row_blocks = attrs.config.shape.row_blocks;  // (the blocks the call runs: x and y hold them all)

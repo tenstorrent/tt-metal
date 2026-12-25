@@ -10,6 +10,12 @@
 #include "api/compile_time_args.h"
 #include "api/tensor/tensor_accessor.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
+
+namespace routing_exchange {
+// All ports synchronize on each row block. Only the final block exchanges routing data.
+inline bool barrier_only() { return !row_block::is_last(); }
+}  // namespace routing_exchange
 
 // The routing kernels' DRAM tensors' accessor args, after the kernel's own positional compile-time args, from the named
 // arg routing_accessors_compile_time_args_offset on (head_chip_program.hpp: ChipProgram::routing_accessors), in this

@@ -35,7 +35,6 @@ ProgramDescriptor ChipProgram::build(HeadAddressArgs* address_args) {
     for (auto* role_cbs : {&gather_cbs, &router_cbs, &engine_cbs}) {
         program_descriptor.cbs.insert(program_descriptor.cbs.end(), role_cbs->begin(), role_cbs->end());
     }
-    // (the engine BRISC's kernel_lib mcast families attach after the args go to DRAM: attach_engine_mcasts)
     for (auto [role_kernels, role_patches] :
          {std::pair{&gather_kernels, &gather_patches},
           std::pair{&router_kernels, &router_patches},
