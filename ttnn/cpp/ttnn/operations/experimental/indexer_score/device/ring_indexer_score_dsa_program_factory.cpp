@@ -229,7 +229,17 @@ ProgramDescriptor build_ring_program_descriptor(
     };
     const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
     make_indexer_cbs(
-        make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, /*apply_relu=*/true, /*block_tiles=*/0u, args.key_compression_ratio});
+        make_cb,
+        {Hi,
+         QC,
+         KC,
+         Dt,
+         q_fmt,
+         k_fmt,
+         /*apply_relu=*/true,
+         /*block_tiles=*/0u,
+         args.key_compression_ratio,
+         fp32_dest_acc_en});
 
     // The reader publishes one copy of the derived geometry to each single-consumer mailbox. Allocate these
     // after the shared CB slots so the classic factory's indices remain unchanged.
@@ -446,6 +456,10 @@ ProgramDescriptor build_ring_program_descriptor(
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode};
 
+    if (fp32_dest_acc_en) {
+        reader_kernel.defines.emplace_back("TRANSPOSED_FP32_SCORE", "1");
+        compute_kernel.defines.emplace_back("TRANSPOSED_FP32_SCORE", "1");
+    }
     reader_kernel.named_compile_time_args = named_args;
     writer_kernel.named_compile_time_args = named_args;
     compute_kernel.named_compile_time_args = named_args;
@@ -705,7 +719,10 @@ operation_attributes_t resolve_full_mesh_route(const operation_attributes_t& arg
         route->plan.mesh_cols,
         fused.mesh_rows,
         fused.mesh_cols);
-    fused.topology = route->topology;
+    // Every consecutive neighbor was proved above. An explicitly open route skips only its closing edge.
+    if (fused.topology != ttnn::ccl::Topology::Linear) {
+        fused.topology = route->topology;
+    }
     fused.snake_orientation = route->plan.orientation;
     fused.route_plan_hash = route->plan.route_plan_hash;
     return resolved;

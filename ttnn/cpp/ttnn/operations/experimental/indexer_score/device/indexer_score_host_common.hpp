@@ -69,6 +69,7 @@ struct IndexerCbShape {
     bool apply_relu;
     uint32_t block_tiles;  // block-max-pool width in tiles; 0 = no pooling
     uint32_t key_compression_ratio;
+    bool transposed_fp32 = false;
 };
 
 // Allocate the CbArg circular buffers in slot order through make_cb(slot, tiles, format, tile_bytes). All heads
@@ -84,7 +85,11 @@ void make_indexer_cbs(MakeCb&& make_cb, const IndexerCbShape& s) {
     make_cb(cb_mask_arg, s.key_compression_ratio + 1, bf16, bf16_tile);
     if (s.apply_relu) {
         // The positive-w-row and negative-w-row sums of one q row.
-        make_cb(cb_qk_arg, 2 * s.KC, bf16, bf16_tile);
+        if (s.transposed_fp32) {
+            make_cb(cb_qk_arg, s.Hi, tt::DataFormat::Float32, tt::tile_size(tt::DataFormat::Float32));
+        } else {
+            make_cb(cb_qk_arg, 2 * s.KC, bf16, bf16_tile);
+        }
     }
     // cb_out_strip holds the pooled/untilized output: double-buffered rows, or with pooling a whole unit's
     // blocks so the pool and writer decouple.
@@ -98,7 +103,12 @@ void make_indexer_cbs(MakeCb&& make_cb, const IndexerCbShape& s) {
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
     make_cb(cb_acc_strip_arg, std::max(2u * s.KC, s.QC * s.KC), bf16, bf16_tile);
-    make_cb(cb_q_gated_arg, s.Hi * s.QC * s.Dt, bf16, bf16_tile);
+    if (s.transposed_fp32) {
+        // The FP32 path gates after QK. It uses this slot for one [keys, queries] score tile.
+        make_cb(cb_q_gated_arg, 1, tt::DataFormat::Float32, tt::tile_size(tt::DataFormat::Float32));
+    } else {
+        make_cb(cb_q_gated_arg, s.Hi * s.QC * s.Dt, bf16, bf16_tile);
+    }
 }
 
 // Compile-time args every kernel starts with: the dims, then the CB indices in CbArg order.
