@@ -219,7 +219,6 @@ class TtPrefillTransformer(LightweightModule):
         lm_head_is_column_parallel: bool = True,
         mtp_predictor=None,
         forward_chunks: int = 1,
-        kv_cache_seq_len: Optional[int] = None,
     ):
         super().__init__()
         self.mesh_device = mesh_device
@@ -289,9 +288,7 @@ class TtPrefillTransformer(LightweightModule):
         )
 
         self.num_kvpe_cache_layers = num_layers + num_mtp_levels
-        # KVPE positions per cache slot as the blocks address it: max_seq_len, unless a model variant's slots hold
-        # more (GLM-5.4's loop pass-2 stages keep a window ring past the pass-1 positions).
-        self.kv_cache_seq_len = max_seq_len if kv_cache_seq_len is None else kv_cache_seq_len
+        self.kv_cache_seq_len = max_seq_len
 
         # --- Transformer layers ---
         # layer_idx is the GLOBAL index (drives weight cache keys + dense/MoE selection);

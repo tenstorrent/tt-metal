@@ -27,7 +27,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     stage_indexer_types,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import pass1_index_set
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 G0, G1, G2, G3 = (0, 26), (26, 28), (54, 28), (82, 24)
@@ -314,6 +314,23 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     assert acks == [106]
 
 
+def test_sliding_window_cache_transfer_and_prefix_presend_boundaries(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    model._model_config = glm_5_4_hf_config()
+    model.steps, _ = _stage(monkeypatch, 26, 28, (2,))
+    transfers = {k for k in range(len(model.steps)) if model._consecutive_pass2(k)}
+    sends = {k for k in range(len(model.steps)) if model._pass2_presends_next(k)}
+    assert transfers == set(range(27))
+    assert transfers - sends == {3, 7, 11, 15, 19, 23}
+    assert len(sends) == 21
+    for successor in (LoopStep("gate", 2), LoopStep("layer", 1, 27), LoopStep("layer", 2, 28)):
+        model.steps = [LoopStep("layer", 2, 26), successor]
+        assert not model._consecutive_pass2(0)
+        assert not model._pass2_presends_next(0)
+
+
 def test_transformer_handoff_roles():
     import models.demos.deepseek_v3_d_p.tt.glm54.transformer as tpt
 
@@ -329,14 +346,12 @@ def test_transformer_handoff_roles():
 
 
 @pytest.mark.parametrize(
-    "stage, loop_passes, ring",
+    "stage, loop_passes, pass2",
     [(G0, (), False), (G1, (1,), False), (G2, (2,), True), (G3, (), False), ((0, 106), (1, 2), True)],
     ids=["G0", "G1", "G2", "G3", "whole_trunk"],
 )
-def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
-    """The KVPE slot the adapter allocates per stage (kv_cache_slot_rows, which derives it from the model's
-    stage_kv_cache_seq_len): max_seq_len, bank-aligned for migration, except on a stage that runs loop pass 2 (G2,
-    the whole trunk), whose slots also hold pass 2's 4-chunk window ring and are never migrated."""
+def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, pass2):
+    """Every stage uses max_seq_len. Pass-2 stages check alignment separately at export."""
     from types import SimpleNamespace
 
     max_seq, chunk = 1064960, 5120
@@ -349,18 +364,20 @@ def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
         max_seq_len=max_seq,
         chunk_size=chunk,
     )
-    expected = (max_seq + 4 * chunk, False) if ring else (max_seq, True)
+    expected = (max_seq, not pass2)
     assert GLM54Adapter().kv_cache_slot_rows(glm_5_4_hf_config(), params) == expected
 
 
 def test_glm53_stage_slot_length_is_max_seq_len():
-    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
-    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
+    from types import SimpleNamespace
 
-    config = glm_5_3_hf_config()
-    assert [stage_kv_cache_seq_len(config, first, n, None, 1064960, 5120) for first, n in [(0, 78), (54, 24)]] == [
-        1064960
-    ] * 2
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+
+    for first, n in [(0, 78), (54, 24)]:
+        params = SimpleNamespace(
+            first_layer_idx=first, num_layers=n, loop_passes=None, max_seq_len=1064960, chunk_size=5120
+        )
+        assert GLM54Adapter().kv_cache_slot_rows(glm_5_3_hf_config(), params) == (1064960, True)
 
 
 def test_stage_loop_predicates():

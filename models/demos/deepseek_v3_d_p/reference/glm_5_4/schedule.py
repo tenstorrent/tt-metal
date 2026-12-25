@@ -52,9 +52,7 @@ def pass_schedule(config):
 
 
 def runs_later_loop_pass(loop_passes) -> bool:
-    """A stage running some loop pass >= 2 (the whole loop on one stage, or GLM-5.4 G2): it holds pass-2 state, a
-    window ring past each cache slot's pass-1 positions (tt.mla.two_bank). ``loop_passes`` is the stage's loop passes
-    (``PassSchedule.rank_slice``); None means every pass. The model and the cache allocator both decide by this."""
+    """A stage running a later loop pass uses the shared workspace. None selects every pass."""
     return loop_passes is None or any(p >= 2 for p in loop_passes)
 
 

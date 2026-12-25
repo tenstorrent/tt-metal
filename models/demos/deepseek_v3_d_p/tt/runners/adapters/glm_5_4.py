@@ -9,8 +9,7 @@
   split is G0 = L1-26, G1 = L27-54 pass 1 + gate 1, G2 = L27-54 pass 2 + gate 2 (its own copy of the loop weights,
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
-* Caches: a stage running loop pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's pass-1
-  positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
+* Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -173,20 +172,11 @@ class GLM54Adapter(GLM53Adapter):
         )
 
     def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
-        """The stage's slot length as its blocks address it (``stage_kv_cache_seq_len``, the model's own function): a
-        stage that runs a loop layer in pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's
-        pass-1 positions (tt.mla.two_bank). Such a cache is never migrated (prefill_runner builds no chunk table for a
-        looped model), so its slots need no bank alignment; any other stage's are GLM-5.3's."""
-        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
+        """SC1 shares one Bank A across both passes. Check its alignment at export.
+        A pass-2-only stage never publishes its local Bank A copy.
+        """
+        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_pass2_layers
 
-        rows = stage_kv_cache_seq_len(
-            hf_config,
-            params.first_layer_idx,
-            params.num_layers,
-            params.loop_passes,
-            params.max_seq_len,
-            params.chunk_size,
-        )
-        if rows == params.max_seq_len:
+        if not stage_pass2_layers(hf_config, params.first_layer_idx, params.num_layers, params.loop_passes):
             return super().kv_cache_slot_rows(hf_config, params)
-        return rows, False
+        return params.max_seq_len, False

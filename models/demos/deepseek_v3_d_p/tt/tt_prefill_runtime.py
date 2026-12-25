@@ -478,10 +478,6 @@ class TtPrefillRuntime:
         """Construct ``MODEL_CLS`` from the shared build's arguments; a model variant adds its own."""
         return self.MODEL_CLS(**kwargs)
 
-    def _kv_cache_seq_len(self) -> int:
-        """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
-        return self.config.max_seq_len
-
     def _mtp_config_and_cache(self, k: int):
         """Resolve this model's MTP geometry and mesh-specific tensorbin directory."""
         path = os.environ.get("GLM53_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
@@ -577,7 +573,7 @@ class TtPrefillRuntime:
             first_layer_idx=self.config.first_layer_idx,
             is_chunked=True,
             # The stage's KVPE slot length, as the trunk blocks address it.
-            max_seq_len=self._kv_cache_seq_len(),
+            max_seq_len=self.config.max_seq_len,
             # The trunk's slots: a traced packed forward also runs the MTP layer of an empty chunk position, in the
             # scratch slot.
             slot_num=self.config.cache_num_users,
