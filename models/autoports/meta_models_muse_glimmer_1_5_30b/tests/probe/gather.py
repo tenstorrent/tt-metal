@@ -39,6 +39,6 @@ try:
         for mode in (2, 3, 4):
             for grp in (1, 2, 7, 26): 
                 if grp * ln <= 16384 or grp in (7, 26): run(mode, 1, ln, grp)
-    run(2, 1, 8192, 2, ((5, 5), (6, 5)), "collector (5,5)"); run(3, 1, 8192, 2, ((3, 9), (10, 9)), "coll. (3,9)(10,9)"); run(4, 1, 8192, 2, ((10, 9), (6, 0)), "collector (10,9)")
+    run(2, 1, 8192, 2, ((5, 5), (6, 5)), "collector (5,5)"); run(3, 1, 8192, 2, ((3, 9), (10, 9)), "coll. (3,9)(10,9)")
 finally:
     ttnn.close_device(m)

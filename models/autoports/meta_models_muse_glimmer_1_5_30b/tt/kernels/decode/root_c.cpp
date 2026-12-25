@@ -13,6 +13,7 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/sum_rows.hpp"
 void kernel_main() {
     const uint32_t n = get_arg_val<uint32_t>(0), k0 = get_arg_val<uint32_t>(1);
     compute_kernel_hw_startup(d::SUM, d::SUM, d::INV_OUT);
@@ -21,9 +22,7 @@ void kernel_main() {
         cb_wait_front(d::T_SUM, 1);
         tile_regs_acquire();
         copy_tile(d::SUM, (k0 + it) & 1, 0);
-        sfpu_row_sum_init();
-        sfpu_row_sum_band_pair<0, 1>(0);
-        sfpu_row_sum_band_pair<2, 3>(0);
+        sum_rows(0);
         binop_with_scalar_tile_init();
         mul_unary_tile(0, 0x391D89D9);  // 1 / 6656
         add_unary_tile(0, it & 1 ? 0x322BCC77 : 0x3727C5AC);

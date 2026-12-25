@@ -17,6 +17,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/sum_rows.hpp"
 
 namespace {
 uint32_t me, sync, n_ar;
@@ -79,9 +80,7 @@ FORCE_INLINE void finish_sum() {
     cb_pop_front(d::ACC, 1);
     add_binary_tile_init();
     add_binary_tile(4, 5, 4, TOP);
-    sfpu_row_sum_init();
-    sfpu_row_sum_band_pair<0, 1>(4);
-    sfpu_row_sum_band_pair<2, 3>(4);
+    sum_rows(4);
 }
 FORCE_INLINE void pack_sum(bool last) {
     const uint32_t cb = last ? d::S : d::ACC;

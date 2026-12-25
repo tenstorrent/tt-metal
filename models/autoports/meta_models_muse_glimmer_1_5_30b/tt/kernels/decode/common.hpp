@@ -25,9 +25,11 @@ constexpr uint32_t T_H = 11, T_F = 12, T_PART = 13, T_LAND = 14;  // tokens
 constexpr uint32_t SUM = 15;                                      // root: 2 x fp32 tile, one column per stream
 constexpr uint32_t T_SUM = 16, INV_OUT = 17;                      // root
 constexpr uint32_t RING = 18, WA = 19, WM = 20;
+constexpr uint32_t COL = 21;  // hubs: the collector's copy of the slices, 208 x bf16
 // sync words (16 B each) in a persistent L1 tensor at the same address on every core; all counters only grow
-constexpr uint32_t F_ACT = 0;     // + stream: activation multicasts of that stream
+constexpr uint32_t F_ACT = 0;     // + stream: slices handed to the collector
 constexpr uint32_t F_INV = 26;    // 1 / rms multicasts
+constexpr uint32_t F_COL = 27;    // slices the collector has multicast
 constexpr uint32_t F_LAND = 28;   // + chip: partials landed from that chip
 constexpr uint32_t F_READY = 32;  // hubs: launches the peers have started
 constexpr uint32_t F_PROD = 33;   // + producer: partials handed to the hub

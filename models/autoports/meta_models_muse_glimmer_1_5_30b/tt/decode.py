@@ -97,7 +97,7 @@ class Decode:
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
         return [act(0, 64, self.cores), f32(1, 2, self.cores),  # the same address on every core
-                act(4, 2 * 13 * 8, HUBS), act(2, 208, self.strip_cores), act(3, 156, self.strip_cores),
+                act(4, 208, HUBS), act(21, 208, HUBS), act(2, 208, self.strip_cores), act(3, 156, self.strip_cores),
                 x, f32(6, 8, st), f32(7, 12, st), f32(8, 8, st), f32(9, 2, st), f32(10, 1, st),
                 *[tok(i, st) for i in (11, 12, 13, 14)], s, tok(16, h0), f32(17, 1, h0),
                 ttnn.CBDescriptor(total_size=self.ring, core_ranges=crs(st), format_descriptors=[
@@ -113,12 +113,12 @@ class Decode:
         for (x0, y0), (x1, y1) in self.strips:  # NoC1 runs up and left: the far corner first
             a, b = v((x1, y1)), v((x0, y0))
             rect += [a.x, a.y, b.x, b.y]
-        root = v(HUBS[0])
+        root, col = v(HUBS[0]), v(HUBS[1])
         defs = [("ROWS", str(self.rows)), ("NV", str(self.valid)), ("LAYERS", str(self.layers)), ("CHIP", str(chip)),
-                ("UM", str(24 * tb // 64))]  # fmt: skip
+                ("UM", str(24 * tb // 64)), ("GRP", str(2 if self.rows > 4 else 13))]  # fmt: skip
         if self.dump is not None:
             defs.append(("DUMP", "1"))
-        rb, rn, rc, hb, hn, hc = (ttnn.RuntimeArgs() for _ in range(6))
+        rb, rn, rc, hb, hn, hc, cn = (ttnn.RuntimeArgs() for _ in range(7))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]
             _, row = L.place(lens, s, torch.tensor([0]))
@@ -127,8 +127,8 @@ class Decode:
                 ent += [w["M"].buffer_address() + int(row[0]) * tb, lens[s] // 24, 24 * tb]
             rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + [len(ent) // 3] + ent
             h = v(HUBS[s // 13])
-            rn[c[0]][c[1]] = [sync, s, int(c[0] >= self.strips[1][0][0])] + rect + [
-                h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(), self.w.buffer_address()]  # fmt: skip
+            rn[c[0]][c[1]] = [
+                sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(), self.w.buffer_address()]  # fmt: skip
             if self.dump is not None:
                 rn[c[0]][c[1]].append(self.dump.buffer_address())
             rc[c[0]][c[1]] = [sync, s, self.launches * self.layers & 1]
@@ -139,6 +139,7 @@ class Decode:
         c = HUBS[0]
         hn[c[0]][c[1]] = [sync, 2 * self.layers, self.sums.buffer_address()] + rect
         hc[c[0]][c[1]] = [2 * self.layers, 0]
+        cn[HUBS[1][0]][HUBS[1][1]] = [sync] + rect
         dm = lambda n: ttnn.DataMovementConfigDescriptor(  # noqa: E731
             processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[n],
             noc=(ttnn.NOC.RISCV_0_default, ttnn.NOC.RISCV_1_default)[n])  # fmt: skip
@@ -155,7 +156,7 @@ class Decode:
             compile_time_args=[], runtime_args=rt, config=cfg, defines=defs)  # fmt: skip
         ks = [kern("hub_b.cpp", HUBS, hb, dm(0)), kern("stream_b.cpp", st, rb, dm(0)), kern("stream_n.cpp", st, rn, dm(1)),
               kern("stream_c.cpp", st, rc, comp()), kern("root_n.cpp", [HUBS[0]], hn, dm(1)),
-              kern("root_c.cpp", [HUBS[0]], hc, comp())]  # fmt: skip
+              kern("root_c.cpp", [HUBS[0]], hc, comp()), kern("collector_n.cpp", [HUBS[1]], cn, dm(1))]  # fmt: skip
         prog = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         node = lambda i: mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))  # noqa: E731
         for h, c in enumerate(HUBS):

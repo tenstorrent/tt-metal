@@ -1,37 +1,31 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Stream core NCRISC (NoC1): moves activations. Slices are multicast from where the compute kernel packed them to the same
-// address on both strips, then the sender's counter the same way (same VC and route: it lands after the data).
+// Stream core NCRISC (NoC1): moves activations. A slice goes from where the compute kernel packed it to the collector (hub
+// 1), then the sender's counter the same way (same VC and route: it lands after the data).
 #include "api/dataflow/dataflow_api.h"
 #include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
 
 namespace {
-uint32_t sync, me, strip, hub_noc_x, hub_noc_y, hub_slot, root_x, root_y, sum_addr, w_addr;
+uint32_t sync, me, col_x, col_y, hub_noc_x, hub_noc_y, hub_slot, root_x, root_y, sum_addr, w_addr;
 uint32_t n_act, n_inv, n_ar, n_sum;
-uint64_t rect[2];  // multicast rectangles, address 0
-
-void mcast(uint32_t addr, uint32_t bytes) {
-    for (uint32_t r = 0; r < 2; ++r) {
-        noc_async_write_multicast(addr, rect[r] | addr, bytes, r == strip ? 29 : 30);
-    }
-}
-// my tiles [me * c, (me + 1) * c) of cb, announced by token t; then every stream's, in order, to the compute kernel
+// my tiles [me * c, (me + 1) * c) of cb, announced by token t, to the collector
 void exchange(uint32_t cb, uint32_t t, uint32_t c, uint32_t mark) {
     cb_wait_front(t, 1);
     cb_pop_front(t, 1);
     d::mark(sync, mark);
     const uint32_t base = get_write_ptr(cb);  // the CB holds exactly one set of tiles: always its base
-    mcast(base + me * c * d::TB16, c * d::TB16);
+    // the collector's buffer starts where ACT_F starts here (allocation order, tt/decode.py)
+    noc_async_write(base + me * c * d::TB16, get_noc_addr(col_x, col_y, get_write_ptr(d::ACT_F) + me * c * d::TB16),
+                    c * d::TB16);
     ++n_act;
     *d::word(sync, d::F_ACT + me) = n_act;
     const uint32_t f = sync + 16 * (d::F_ACT + me);
-    for (uint32_t r = 0; r < 2; ++r) {
-        noc_semaphore_set_multicast(f, rect[r] | f, r == strip ? 29 : 30);
-    }
+    noc_async_write(f, get_noc_addr(col_x, col_y, f), 4);
 }
+// every stream's slice, in order, to the compute kernel
 void collect(uint32_t cb, uint32_t c, uint32_t mark) {
     for (uint32_t s = 0; s < d::STREAMS; ++s) {
-        d::wait_ge(d::word(sync, d::F_ACT + s), n_act);
+        d::wait_ge(d::word(sync, d::F_COL), (n_act - 1) * d::STREAMS + s + 1);
         cb_reserve_back(cb, c);
         cb_push_back(cb, c);
     }
@@ -101,12 +95,8 @@ void kernel_main() {
     uint32_t a = 0;
     sync = get_arg_val<uint32_t>(a++);
     me = get_arg_val<uint32_t>(a++);
-    strip = get_arg_val<uint32_t>(a++);
-    for (auto& r : rect) {  // corners in NoC1 order (from the host)
-        const uint32_t x0 = get_arg_val<uint32_t>(a++), y0 = get_arg_val<uint32_t>(a++);
-        const uint32_t x1 = get_arg_val<uint32_t>(a++), y1 = get_arg_val<uint32_t>(a++);
-        r = get_noc_multicast_addr(x0, y0, x1, y1, 0);
-    }
+    col_x = get_arg_val<uint32_t>(a++);
+    col_y = get_arg_val<uint32_t>(a++);
     hub_noc_x = get_arg_val<uint32_t>(a++);
     hub_noc_y = get_arg_val<uint32_t>(a++);
     hub_slot = get_arg_val<uint32_t>(a++);

@@ -25,19 +25,20 @@ def check(name, got, want, base=None):
 
 
 if __name__ == "__main__":
-    layers = [int(a) for a in sys.argv[1:]] or [0, 3]
+    rows = int(sys.argv[1]) if len(sys.argv) > 1 else 16
+    layers = [int(a) for a in sys.argv[2:]] or [0, 3]
     ck = L.Checkpoint(); mesh = open_mesh(); ok = True
     try:
         for l in layers:
             m = L.upload(mesh, lambda: L.layer_tensors(ck, l)["M"], "bfp8", f"{ROOT}tt_cache/l{l:02d}.M")
-            dec = Decode(mesh, [{"M": m}], ck.layer(l, "post_feedforward_layernorm")[None])
+            dec = Decode(mesh, [{"M": m}], ck.layer(l, "post_feedforward_layernorm")[None], rows=rows, valid=rows)
             x, y = golden(l, "resid_mid", "output")
-            pos = torch.linspace(0, len(x) - 1, 16).long()
+            pos = torch.linspace(0, len(x) - 1, 16).long()[-rows:]
             for rep in range(2):
                 dec.set_x(x[pos]); dec.run(); ttnn.synchronize_device(mesh)
                 g = dec.get_x()
                 same = all(torch.equal(g[0], g[c]) for c in range(1, 4))
-                ok &= check(f"layer {l} run {rep} replicas equal {same}", g[0], y[pos], x[pos]) < 0.02 and same
+                ok &= check(f"rows {rows} layer {l} run {rep} replicas equal {same}", g[0], y[pos], x[pos]) < 0.02 and same
             k = dec.marks()[0].double() / 1350; t0 = k[:, 0, 0].min()
             for r, nm in enumerate(("brisc", "ncrisc", "trisc")):
                 n = (2, 11, 7)[r]
