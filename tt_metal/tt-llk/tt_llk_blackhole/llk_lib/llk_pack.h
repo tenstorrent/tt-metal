@@ -54,9 +54,12 @@ inline void _llk_pack_configure_addrmod_()
         constexpr hal_lib::addr_mod::Pack rewind_rows {.y_src = {.clr = 1}};
         // Increment faces by 2 (jump 2 dest address 32)
         constexpr hal_lib::addr_mod::Pack next_face_pair {.y_src = {.clr = 1}, .z_src = {.incr = 1}};
+        // Rewind Y and Z on the final PACR of the tile so _llk_pack_ does not need a trailing SETADCZW.
+        constexpr hal_lib::addr_mod::Pack rewind_tile {.y_src = {.clr = 1}, .z_src = {.clr = 1}};
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_4_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, rewind_rows>();
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_face_pair>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, rewind_tile>();
     }
     else
     {
@@ -145,9 +148,9 @@ inline void _llk_pack_mop_config_(
             // (replay_buf_len = face_r_dim - 1 = 0 is an invalid replay length, and num_instrs_per_face
             // underflows).
             LLK_ASSERT(num_faces == 2, "Tilize with face_r_dim == 1 supports num_faces == 2 only");
-            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_2, close the tile.
+            // Interfaces 0 and 1 read DEST rows 0 and 1 (face 0 and face 1); ADDR_MOD_3 rewinds Y/Z and closes the tile.
             constexpr std::uint32_t both_faces = packer.transfer(hal::pack::Transfer {
-                .address_modifier = hal::AddressModifier::AddrMod2,
+                .address_modifier = hal::AddressModifier::AddrMod3,
                 .interfaces       = hal::pack::ReadInterfaces::Row0To1,
                 .datum_override   = ZERO_OUTPUT_FLAG,
                 .boundary         = hal::pack::TileBoundary::Last,
@@ -215,9 +218,10 @@ inline void _llk_pack_mop_config_(
             .datum_override   = ZERO_OUTPUT_FLAG,
         };
         const std::uint32_t half_tile_end = packer.transfer(face1_last_row);
-        // ... close the tile only when it is actually done.
-        face1_last_row.boundary        = hal::pack::TileBoundary::Last;
-        const std::uint32_t tile_close = packer.transfer(face1_last_row);
+        // ... close the tile only when it is actually done, rewinding Y and Z via ADDR_MOD_3.
+        face1_last_row.address_modifier = hal::AddressModifier::AddrMod3;
+        face1_last_row.boundary         = hal::pack::TileBoundary::Last;
+        const std::uint32_t tile_close  = packer.transfer(face1_last_row);
 
         hal::mop::program(
             hal::mop::loop(
