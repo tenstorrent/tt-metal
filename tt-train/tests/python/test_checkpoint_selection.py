@@ -293,12 +293,13 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
 ):
     fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
 
-    # 1. keep_best=1 by default val_loss/min keeps best (step 1) + newest (step 5), tolerating corrupt & non-object
-    # JSON (list, null, int) without AttributeError, and deduplicating ckpt-step-02 / ckpt-step-2.
+    # 1. keep_best=1 by default val_loss/min keeps best (step 2) + newest (step 5), tolerating corrupt & non-object
+    # JSON (list, null, int) without AttributeError, and ensuring a corrupt duplicate (ckpt-step-02) never masks a
+    # valid best metric in ckpt-step-2.
     rot_dir = tmp_path / "rot"
     _write_job_ckpt(rot_dir, "ckpt-step-1", json.dumps({"metrics": {"val_loss": 0.25, "val_step": 1}}))
     _write_job_ckpt(rot_dir, "ckpt-step-02", "[]")
-    _write_job_ckpt(rot_dir, "ckpt-step-2", "null")
+    _write_job_ckpt(rot_dir, "ckpt-step-2", json.dumps({"metrics": {"val_loss": 0.10, "val_step": 2}}))
     _write_job_ckpt(rot_dir, "ckpt-step-3", "{bad json")
     _write_job_ckpt(rot_dir, "ckpt-step-4", "123")
     _write_job_ckpt(rot_dir, "ckpt-step-5", json.dumps({"metrics": {"val_loss": 0.80, "val_step": 5}}))
@@ -306,7 +307,7 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
         CheckpointSettings(output_dir=str(rot_dir), format="tt", keep_last=1, keep_best=1), {}, fake_provider
     )
     ckpts._rotate()
-    assert sorted(p.name for p in rot_dir.iterdir()) == ["ckpt-step-1", "ckpt-step-5"]
+    assert sorted(p.name for p in rot_dir.iterdir()) == ["ckpt-step-02", "ckpt-step-2", "ckpt-step-5"]
 
     # 2. keep_last=2 deduplicates duplicate step dirs (ckpt-step-02 and ckpt-step-2 count as one step) and does not
     # read trainer_state.json when keep_best is None.
