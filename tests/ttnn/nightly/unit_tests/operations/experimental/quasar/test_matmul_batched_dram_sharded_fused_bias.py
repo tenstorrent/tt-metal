@@ -325,13 +325,9 @@ def run_dram_sharded_matmul(
     ids=["relu", "silu"],
 )
 @pytest.mark.parametrize("bias", [False, True], ids=["no_bias", "bias"])
-def test_quasar_dram_sharded_matmul_activation(device, expect_error, bias, activation, torch_activation):
-    """RELU runs in the packer on every arch; SFPU activations run on WH/BH, and Quasar rejects them."""
+def test_quasar_dram_sharded_matmul_activation(device, bias, activation, torch_activation):
+    """RELU runs in the packer; SFPU activations run on Dest before the pack (on Quasar, on the SFPU thread)."""
     fused_activation = ttnn.UnaryWithParam(activation)
-    if activation != ttnn.UnaryOpType.RELU and device.arch() == ttnn.device.Arch.QUASAR:
-        with expect_error(RuntimeError, "only supports RELU"):
-            run_dram_sharded_matmul(device, bias=bias, fused_activation=fused_activation)
-        return
     out, golden = run_dram_sharded_matmul(device, bias=bias, fused_activation=fused_activation)
     assert_with_pcc(torch_activation(golden), out, 0.999)
 
