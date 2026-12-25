@@ -19,12 +19,12 @@ from helpers.compressed_mx_utils import (
     assign_random,
     assign_uniform,
     assign_with_zero_rows,
-    expand_tiles_to_faces,
     pack_face_compressed_in1,
 )
 from helpers.compressed_utils import (
     DEEPSEEK_T420,
     FMT_CODE,
+    expand_tiles_to_faces,
     generate_refined_face_assignment,
 )
 from helpers.format_config import DataFormat
@@ -64,7 +64,10 @@ def _face_grid(kt_dim, ct_dim):
 def _assign_tile_matched(kt_dim, ct_dim):
     """The zero_rows mix of the tile test, every face in the format of its tile."""
     tiles = assign_with_zero_rows(kt_dim, ct_dim)
-    return expand_tiles_to_faces(tiles, kt_dim, ct_dim)
+    # expand_tiles_to_faces is the helper of the Blackhole face test and works on integer codes, so
+    # it expands the index of every tile here, and the entries are looked up by that index.
+    tile_of_face = expand_tiles_to_faces(range(kt_dim * ct_dim), kt_dim, ct_dim)
+    return [tiles[tile] for tile in tile_of_face]
 
 
 # How the weight faces get their formats: one format for all of them, a random mix with zero faces,
