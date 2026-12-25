@@ -13,6 +13,18 @@
 namespace ttnn::operations::experimental::high_bw_all_gather::detail {
 
 void bind_experimental_high_bw_all_gather_operation(nb::module_& mod) {
+    ttnn::bind_function<"gather_flash_window", "ttnn.experimental.">(
+        mod,
+        "Gather 32 BF16 row shards into a replicated Flash window slot selected by device metadata. Every chip must "
+        "receive the same slot, "
+        "start, and end in replicated metadata.",
+        &gather_flash_window,
+        nb::arg("local"),
+        nb::arg("metadata"),
+        nb::arg("ring"),
+        nb::arg("indices"),
+        nb::arg("ready_semaphore"),
+        nb::arg("data_valid_semaphore"));
     ttnn::bind_function<"high_bw_all_gather", "ttnn.experimental.">(
         mod,
         R"doc(

@@ -1131,6 +1131,9 @@ def test_rotary_embedding_indexed_grouped_rows(device, expect_error):
     for _ in range(2):
         x = torch.randn(1, 4, 64, 512)
         expected = rotate(upload(x))
+        window_rows = rotate(upload(x), row_major_output=True)
+        assert window_rows.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert torch.equal(ttnn.to_torch(window_rows), ttnn.to_torch(expected))
         packed = upload(x.transpose(1, 2).reshape(1, 1, 64, -1))
         q = rotate(packed, input_heads_per_group=4, row_major_output=True)
         assert q.layout == ttnn.ROW_MAJOR_LAYOUT

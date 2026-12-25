@@ -38,7 +38,7 @@ class TtV41Query(LightweightModule):
         )
         # Keep full norm precision until each consumer's rounding boundary.
         latent = self.norm(fused[..., : self.rank], dtype=ttnn.bfloat16 if self.index_owner else ttnn.bfloat8_b)
-        kv = rope.forward(self.kv_norm(fused[..., self.rank :]))
+        kv = rope.forward(self.kv_norm(fused[..., self.rank :]), row_major_output=row_major_output)
         index_latent = None
         if self.index_owner:
             index_latent = ttnn.typecast(latent, ttnn.bfloat8_b)
