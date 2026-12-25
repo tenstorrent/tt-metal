@@ -422,7 +422,7 @@ def test_step_env_and_command(tmp_path, monkeypatch):
     shell = FakeShell()
     _run(tmp_path, shell, only={"glm-5.3-l6:smoke"})
     (call,) = [c for c in shell.calls if c["cmd"].startswith("pytest '")]
-    assert call["cmd"] == "pytest 'tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[glm-5.3-l6]'"
+    assert call["cmd"] == "pytest 'tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6]'"
     env = call["env"]
     assert "TT_VISIBLE_DEVICES" not in env and env["TT_METAL_OPERATION_TIMEOUT_SECONDS"] == "300"
     assert "tt-triage.py" in env["TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE"]

@@ -4,7 +4,7 @@ rootdir: /repo
 configfile: pytest.ini
 collected 1 item
 
-tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1] 2026-12-24 13:58:02.114 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:setup - mesh 8x4 sp_axis 0
+tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l1] 2026-12-24 13:58:02.114 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:setup - mesh 8x4 sp_axis 0
 2026-12-24 13:59:40.007 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:warmup - warm-up done, trace captured
 FDC iteration n=0 elapsed_s=0.0
 FDC iteration n=1 elapsed_s=75.9

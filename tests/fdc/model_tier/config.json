@@ -14,21 +14,21 @@
   "kv_cache_rows": 532480,
   "tests": {
     "glm-5.3-l6": {
-      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[glm-5.3-l6]",
+      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6]",
       "indexer": "crafted",
       "prefix_tokens": 527360
     },
     "glm-5.3-l7": {
-      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[glm-5.3-l7]",
+      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l7]",
       "indexer": "injected",
       "prefix_tokens": 527360
     },
     "kimi-k3.1-l1": {
-      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1]",
+      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l1]",
       "indexer": "none"
     },
     "kimi-k3.1-l3": {
-      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l3]",
+      "id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l3]",
       "indexer": "crafted",
       "prefix_tokens": 527360
     }

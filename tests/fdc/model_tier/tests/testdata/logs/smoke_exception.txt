@@ -4,13 +4,13 @@ rootdir: /repo
 configfile: pytest.ini
 collected 1 item
 
-tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1] 2026-12-24 13:58:02.114 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:setup - mesh 8x4 sp_axis 0
+tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l1] 2026-12-24 13:58:02.114 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:setup - mesh 8x4 sp_axis 0
 2026-12-24 13:59:40.007 | INFO     | tests.fdc.model_tier.test_fdc_model_layers:warmup - warm-up done, trace captured
 FDC iteration n=0 elapsed_s=0.0
 FAILED
 
 =========================== short test summary info ============================
-FAILED tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[kimi-k3.1-l1] - RuntimeError: TT_THROW @ /repo/tt_metal/impl/allocator/bank_manager.cpp:141: tt::exception
+FAILED tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l1] - RuntimeError: TT_THROW @ /repo/tt_metal/impl/allocator/bank_manager.cpp:141: tt::exception
 info:
 Out of Memory: Not enough space to allocate 1073741824 B DRAM buffer across 8 banks
 ======================== 1 failed in 95.20s (0:01:35) =========================

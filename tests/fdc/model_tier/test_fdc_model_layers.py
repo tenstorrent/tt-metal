@@ -1,0 +1,524 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""FDC model tier: one model layer on random weights, replayed from a trace for a set time under a set MoE load.
+
+fdc_model_runner.py runs one case per step with FDC_* env (PLAN.md section 6) and judges what this test prints and
+writes (verdict.py). The test measures; it applies no threshold. The stage comes from FDC_STAGE at collection, so a
+case's node id is the same on every stage.
+
+Iteration 0 is the first replay of the trace, after one eager warm-up. Every later iteration runs `replays` replays
+back to back and compares the last one's output with iteration 0's, bit for bit, on every chip: the read-back is kept
+under a tenth of an iteration so the chips stay busy.
+"""
+
+import json
+import math
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
+from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_norm_weight, glm_random_moe_weights
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params, moe_block_fabric_payload_size
+from tests.fdc.model_tier.load_plan import MODELS, STAGES, TESTS, bias_vector, chip_experts, plan
+
+STAGE = STAGES[os.environ.get("FDC_STAGE", "8x4")]
+TRACE_REGION_SIZE = 256 << 20
+PCC_SAMPLE_ROWS = 64
+READBACK_SHARE = 0.1
+MAX_ITERATION_S = 30.0
+TRAY_OF_BUS_HIGH = {0x0: 1, 0x4: 2, 0xC: 3, 0x8: 4}
+CASES = {  # test key -> (model family, layer index)
+    "glm-5.3-l6": ("glm", 6),
+    "glm-5.3-l7": ("glm", 7),
+    "kimi-k3.1-l1": ("kimi", 1),
+    "kimi-k3.1-l3": ("kimi", 3),
+}
+
+
+def _glm_device_params() -> dict:
+    return torus_xy_device_params(
+        fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
+        worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
+        l1_small_size=GLM53Config.L1_SMALL_SIZE,
+        trace_region_size=TRACE_REGION_SIZE,
+    )
+
+
+def _kimi_device_params() -> dict:
+    # K3.1's own 8x4 stage is unwrapped Fabric2D; the sub-torus carve is a ring on both axes.
+    maker = fabric2d_device_params if STAGE.name == "8x4" else torus_xy_device_params
+    params = maker(
+        fabric_payload_size=KimiK31Config.FABRIC_PAYLOAD_SIZE,
+        l1_small_size=KimiK31Config.L1_SMALL_SIZE,
+        trace_region_size=TRACE_REGION_SIZE,
+    )
+    return moe_block_device_params(KimiK31Config, params)
+
+
+def _cases() -> list:
+    shape = (STAGE.rows, STAGE.cols)
+    makers = {"glm": _glm_device_params, "kimi": _kimi_device_params}
+    return [pytest.param(key, shape, makers[family](), id=key) for key, (family, _) in CASES.items()]
+
+
+@dataclass(frozen=True)
+class FdcEnv:
+    """The step's FDC_* env; defaults let the case run by hand."""
+
+    mode: str
+    duration_s: float
+    out: Path
+    determinism_reps: int
+    progress_s: float | None
+    pattern: str
+    hot_bias: float
+    seed: int
+    hot_chip: tuple | None
+    hot_ubb: int | None
+    hot_asic: tuple | None
+    hot_tray: int | None
+    indexer: str
+    prefix_tokens: int | None
+    kv_cache_rows: int | None
+
+    @classmethod
+    def read(cls, key: str) -> "FdcEnv":
+        e = os.environ
+
+        def pair(name):
+            v = e.get(name)
+            return tuple(int(x) for x in v.split(",")) if v else None
+
+        def num(name, kind=int):
+            v = e.get(name)
+            return kind(v) if v else None
+
+        out = Path(e.get("FDC_OUT") or Path("generated/fdc_model/manual") / key)
+        return cls(
+            mode=e.get("FDC_MODE", "smoke"),
+            duration_s=float(e.get("FDC_DURATION_S", "60")),
+            out=out,
+            determinism_reps=int(e.get("FDC_DETERMINISM_REPS", "3")),
+            progress_s=num("FDC_PROGRESS_S", float),
+            pattern=e.get("FDC_LOAD", "average"),
+            hot_bias=float(e.get("FDC_HOT_BIAS", "2.0")),
+            seed=int(e.get("FDC_SEED", "1234")),
+            hot_chip=pair("FDC_HOT_CHIP"),
+            hot_ubb=num("FDC_HOT_UBB"),
+            hot_asic=pair("FDC_HOT_ASIC"),
+            hot_tray=num("FDC_HOT_TRAY"),
+            indexer=e.get("FDC_INDEXER", "none"),
+            prefix_tokens=num("FDC_PREFIX_TOKENS"),
+            kv_cache_rows=num("FDC_KV_CACHE_ROWS"),
+        )
+
+
+def fdc(kind: str, **fields) -> None:
+    """One contract line for verdict.py, on stdout."""
+    print(" ".join([f"FDC {kind}"] + [f"{k}={v}" for k, v in fields.items()]), flush=True)
+
+
+def write_json(path: Path, doc) -> None:
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(doc, indent=1))
+    os.replace(tmp, path)
+
+
+def chip_map(mesh_device) -> list[dict]:
+    """Mesh coord -> host identity, as this process opened the mesh. Device ids are row-major over the mesh."""
+    rows, cols = tuple(mesh_device.shape)
+    ids = list(mesh_device.get_device_ids())
+    out = [{"mesh": [i // cols, i % cols], "device_id": d} for i, d in enumerate(ids)]
+    try:
+        import tt_umd
+
+        path = ttnn.cluster.serialize_cluster_descriptor()
+        cd = tt_umd.ClusterDescriptor.create_from_yaml_content(open(path).read())
+        bdfs = cd.get_chip_pci_bdfs()
+        for e in out:
+            bus = cd.get_bus_id(e["device_id"])
+            e.update(bdf=bdfs.get(e["device_id"]), tray=TRAY_OF_BUS_HIGH.get(bus >> 4), asic=bus & 0xF)
+    except Exception as err:  # the map keeps mesh coords; the runner then omits host identity
+        logger.warning(f"chip map without host identity: {err!r}")
+    return out
+
+
+def shard_bits(tensor) -> list[torch.Tensor]:
+    """Every chip's shard as raw bits: a float compare would take -0 for +0 and fail an unchanged NaN."""
+    out = []
+    for d in ttnn.get_device_tensors(tensor):
+        h = ttnn.to_torch(d)
+        out.append(h.view(torch.int16) if h.element_size() == 2 else h.view(torch.int32))
+    return out
+
+
+def gather_rows(tensor, mesh_shape, sp_axis: int, hidden: int) -> torch.Tensor:
+    """[rows, hidden] fp32 from a tokens-over-SP activation, hidden either TP-sharded or replicated over TP."""
+    shards = [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(tensor)]
+    cols = mesh_shape[1]
+    sp, tp = mesh_shape[sp_axis], mesh_shape[1 - sp_axis]
+    blocks = []
+    for s in range(sp):
+        parts = []
+        for t in range(tp):
+            r, c = (s, t) if sp_axis == 0 else (t, s)
+            sh = shards[r * cols + c]
+            parts.append(sh.reshape(-1, sh.shape[-1]))
+        blocks.append(torch.cat(parts, -1) if parts[0].shape[-1] * tp == hidden else parts[0])
+    return torch.cat(blocks, 0)
+
+
+def moe_rows(ffn: TtMoEBlockFfn, chunk: int) -> list[list[int]]:
+    """[[r, c, n]]: (row, expert) picks the MoE block planned for each chip's own experts in its last call."""
+    mesh = ffn.mesh
+    chips = mesh.get_num_devices()
+    cols = tuple(mesh.shape)[1]
+    epc = ffn.dims.num_experts // chips
+    order = to_mesh_order(list(range(chips)), mesh.shape, ffn.options.sp_axis)
+    block = ffn._block(chunk)
+    out = []
+    for i, d in enumerate(ttnn.get_device_tensors(block.last_head.counts)):
+        counts = ttnn.to_torch(d).reshape(-1)[order[i] * epc : (order[i] + 1) * epc]
+        out.append([i // cols, i % cols, int(counts.to(torch.int64).sum())])
+    return out
+
+
+def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
+    return float(torch.corrcoef(torch.stack([a.flatten().double(), b.flatten().double()]))[0, 1])
+
+
+def hot_bias_vector(key: str, requested: dict, hot_bias: float) -> torch.Tensor:
+    model = MODELS[TESTS[key]]
+    hot = [e for m in requested.get("hot_mesh", []) for e in chip_experts(tuple(m), model, STAGE)]
+    return torch.tensor(bias_vector(model.experts, hot, hot_bias), dtype=torch.float32)
+
+
+class GlmLayer:
+    """One GLM-5.3 decoder block (DSA attention + the MoE block), random weights, as test_glm_prefill_block builds
+    it."""
+
+    def __init__(self, mesh_device, device_params, layer_idx: int, bias: torch.Tensor, seed: int):
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
+        from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
+        from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+        from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
+            MlaKvCacheFormat,
+            init_kvpe_cache,
+            init_mla_kv_cache,
+        )
+
+        if layer_idx == 7:
+            pytest.fail("glm-5.3-l7: a shared-indexer layer needs injected picks (inject.py), not in the test yet")
+        chunk, sp_axis = STAGE.chunk, STAGE.sp_axis
+        tp_axis = 1 - sp_axis
+        shape = list(mesh_device.shape)
+        config = glm_5_3_hf_config(chunk)
+        hidden = config.hidden_size
+        gate, routed, shared = glm_random_moe_weights(
+            hidden, GLM53Config.MOE_INTERMEDIATE_SIZE, GLM53Config.NUM_ROUTED_EXPERTS, seed=seed + 3
+        )
+        gate["e_score_correction_bias"] = gate["e_score_correction_bias"] + bias
+        state_dict = {
+            "attn_norm_weight": glm_norm_weight(hidden, seed + 1),
+            "ffn_norm_weight": glm_norm_weight(hidden, seed + 2),
+            "mla_weights": random_mla_weights(config, seed=seed),
+            "gate_weights": gate,
+            "routed_expert_weights": routed,
+            "shared_expert_weights": shared,
+        }
+        self.block = TtPrefillBlock(
+            mesh_device=mesh_device,
+            config=config,
+            model_cfg=GLM53Config,
+            state_dict=state_dict,
+            layer_idx=layer_idx,
+            seq_len=chunk,
+            num_links=2,
+            topology=per_axis_topology(device_params["fabric_config"]),
+            sp_axis=sp_axis,
+            tp_axis=tp_axis,
+            gate_fallback_mode=GateComputeMode.DEVICE_FP32,
+            weight_cache_path=None,
+            layer_num=1,
+        )
+        assert self.block.moe_block, f"GLM-5.3 layer {layer_idx} did not build the MoE block"
+        self.kvpe = init_mla_kv_cache(
+            cache_format=MlaKvCacheFormat.BF16_RM,
+            hf_config=config,
+            mesh_device=mesh_device,
+            seq_len=chunk,
+            mesh_shape=shape,
+            sp_axis=sp_axis,
+            num_kvpe_cache_layers=1,
+            tp_axis=tp_axis,
+        )
+        self.rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+            cache_seq_len_global=chunk, chunk_size_global=chunk
+        )
+        self.index = init_kvpe_cache(
+            kvpe_cache_head_dim=config.index_head_dim,
+            mesh_device=mesh_device,
+            seq_len=chunk,
+            mesh_shape=shape,
+            sp_axis=sp_axis,
+            num_kvpe_cache_layers=num_full_indexer_layers(config) or 1,
+            num_users=1,
+            dtype=ttnn.bfloat8_b,
+            tp_axis=tp_axis,
+        )
+        x = torch.randn(1, chunk, hidden, generator=torch.Generator().manual_seed(seed + 7)).to(torch.bfloat16)
+        dims = [None, None]
+        dims[tp_axis], dims[sp_axis] = -1, -2
+        self.x = ttnn.from_torch(
+            x.unsqueeze(0),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(shape), dims=dims),
+        )
+        self.ffn = self.block.ffn
+        self.moe_state = state_dict
+
+    def forward(self):
+        out = self.block.forward(
+            self.x, rope_tensors=self.rope, kvpe_cache=self.kvpe, actual_isl=STAGE.chunk, index_kv_cache=self.index
+        )
+        return out[0] if isinstance(out, tuple) else out
+
+    def close(self):
+        pass
+
+
+class KimiLayer:
+    """One Kimi-K3.1 layer with the model's LatentMoE on random weights: a first and last rank of one layer, built
+    as synthetic.build_stack builds one, with KimiK31Config in place of the dense-FFN stand-in."""
+
+    def __init__(self, mesh_device, layer_idx: int, bias: torch.Tensor, seed: int):
+        from models.demos.common.prefill.adapter import get_adapter
+        from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
+            CACHE_LEN,
+            hf_config,
+            run_params,
+            stage_layout,
+            synthetic_state_dict,
+            token_ids,
+            upload_tokens,
+            use_synthetic_moe,
+        )
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
+        from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
+
+        layout = stage_layout(mesh_device)
+        assert layout.sp_axis == STAGE.sp_axis and layout.chunk == STAGE.chunk, (layout, STAGE)
+        config = hf_config()
+        adapter = get_adapter("kimi_k3_1")
+        state_dict = synthetic_state_dict(layer_idx, 1, moe_chips=mesh_device.get_num_devices())
+        layer_state = state_dict["layers"][0]
+        gate = layer_state["gate_weights"]
+        gate["e_score_correction_bias"] = gate["e_score_correction_bias"].float() + bias
+        params = run_params(mesh_device, layer_idx, 1)
+        self.model = TtKimiK3Transformer(
+            mesh_device,
+            config,
+            KimiK31Config,
+            state_dict,
+            num_layers=1,
+            seq_len=layout.chunk,
+            first_layer_idx=layer_idx,
+            is_first_rank=True,
+            is_last_rank=True,
+            kv_only_last_layer=False,
+            sp_axis=layout.sp_axis,
+            tp_axis=layout.tp_axis,
+            max_seq_len=CACHE_LEN,
+            is_chunked=True,
+            slot_num=1,
+            sparse_kv_cache_format=adapter.resolve_sparse_kv_cache_format(params.sparse_kv_cache_format),
+            tp_shard_kv=True,
+            forward_chunks=1,
+        )
+        # A first rank past layer 0 gets a one-tile stand-in embedding; this rank embeds real token ids.
+        ttnn.deallocate(self.model.embed.weight)
+        self.model.embed = TtParallelEmbedding(
+            mesh_device=mesh_device,
+            vocab_size=config.vocab_size,
+            emb_dim=config.hidden_size,
+            torch_weight=state_dict["embed_weight"],
+            sp_axis=layout.sp_axis,
+            tp_axis=layout.tp_axis,
+        )
+        use_synthetic_moe(self.model, state_dict["layers"])
+        self.caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=config, params=params)
+        self.model.kda_states = self.caches.kda_states
+        self.tokens = upload_tokens(mesh_device, token_ids(layout.chunk, seed=seed))
+        self.ffn = self.model.layers[0].ffn
+        assert isinstance(self.ffn, TtMoEBlockFfn), f"Kimi-K3.1 layer {layer_idx} did not build the MoE block"
+        self.moe_state = layer_state
+
+    def forward(self):
+        return self.model.forward(
+            self.tokens,
+            kvpe_cache=self.caches.kvpe,
+            index_kv_cache=self.caches.index,
+            actual_start=0,
+            actual_end=STAGE.chunk,
+        )
+
+    def close(self):
+        from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import release
+
+        release(self.model, self.caches)
+
+
+class MoeTap:
+    """The MoE block's input and output of the next eager call, read to the host (never during a capture)."""
+
+    def __init__(self, monkeypatch, hidden: int):
+        self.armed, self.x, self.y = False, None, None
+        call = TtMoEBlockFfn.__call__
+        tap = self
+
+        def tapped(ffn, x, *args, **kwargs):
+            y = call(ffn, x, *args, **kwargs)
+            if tap.armed:
+                tap.armed = False
+                shape = tuple(ffn.mesh.shape)
+                out = y[0] if isinstance(y, tuple) else y
+                tap.x = gather_rows(x, shape, ffn.options.sp_axis, hidden)
+                tap.y = gather_rows(out, shape, ffn.options.sp_axis, hidden)
+            return y
+
+        monkeypatch.setattr(TtMoEBlockFfn, "__call__", tapped)
+
+
+def kimi_moe_pcc(tap: MoeTap, moe_state: dict) -> float:
+    """The MoE block on the warm-up's input vs the host reference with the same (biased) router, on strided rows."""
+    from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _k3_reference
+
+    rows = torch.linspace(0, tap.x.shape[0] - 1, PCC_SAMPLE_ROWS).long()
+    want = _k3_reference(tap.x[rows].to(torch.bfloat16), moe_state)
+    return pcc(want, tap.y[rows])
+
+
+def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path) -> None:
+    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    out = layer.forward()
+    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    try:
+        start = time.time()
+        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+        replay_s = time.time() - start
+        t = time.time()
+        ref = shard_bits(out)
+        read_s = time.time() - t
+        rows0 = moe_rows(layer.ffn, STAGE.chunk)
+        load_doc["achieved"] = [{"iteration": 0, "moe_rows": rows0}]
+        write_json(load_path, load_doc)
+        warm = load_doc.get("warmup", {}).get("moe_rows")
+        fdc("counts", warmup_vs_replay="match" if warm == rows0 else "differ")
+        fdc("iteration", n=0, elapsed_s=f"{time.time() - start:.3f}")
+        # Enough replays per iteration that the read-back is at most READBACK_SHARE of it, and smoke still reaches
+        # its determinism checks inside duration_s.
+        cap_s = min(MAX_ITERATION_S, env.duration_s / (env.determinism_reps + 1))
+        replays = max(1, math.ceil(read_s * (1 - READBACK_SHARE) / READBACK_SHARE / max(replay_s, 1e-6)))
+        replays = max(1, min(replays, int(cap_s / max(replay_s, 1e-6))))
+        fdc("replays", per_iteration=replays, replay_s=f"{replay_s:.4f}", readback_s=f"{read_s:.3f}")
+        n, next_progress = 1, env.progress_s
+        while time.time() - start < env.duration_s:
+            for _ in range(replays - 1):
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
+            bits = shard_bits(out)
+            cols = mesh_device.shape[1]
+            differ = [i for i, (a, b) in enumerate(zip(ref, bits)) if not torch.equal(a, b)]
+            if differ:
+                fdc("determinism", n=n, result="differ", mesh=";".join(f"{i // cols},{i % cols}" for i in differ))
+            else:
+                fdc("determinism", n=n, result="match")
+            elapsed = time.time() - start
+            fdc("iteration", n=n, elapsed_s=f"{elapsed:.3f}")
+            if next_progress is not None and elapsed >= next_progress:
+                fdc("progress", n=n, elapsed_s=f"{elapsed:.3f}")
+                next_progress += env.progress_s
+            n += 1
+        last = n - 1
+        if env.mode == "soak" and last > 0:
+            load_doc["achieved"].append({"iteration": last, "moe_rows": moe_rows(layer.ffn, STAGE.chunk)})
+            write_json(load_path, load_doc)
+        fdc("done", iterations=n, duration_s=f"{time.time() - start:.3f}")
+    finally:
+        ttnn.release_trace(mesh_device, tid)
+
+
+@pytest.mark.parametrize("key, mesh_device, device_params", _cases(), indirect=["mesh_device", "device_params"])
+@pytest.mark.timeout(0)
+def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
+    family, layer_idx = CASES[key]
+    env = FdcEnv.read(key)
+    env.out.mkdir(parents=True, exist_ok=True)
+    logger.info(f"{key}: stage {STAGE.name} sp_axis {STAGE.sp_axis} chunk {STAGE.chunk}, {env}")
+    cmap = chip_map(mesh_device)
+    write_json(env.out / "chip_map.json", cmap)
+    requested = plan(
+        key,
+        STAGE.name,
+        env.pattern,
+        env.hot_bias,
+        hot_chip=env.hot_chip,
+        hot_ubb=env.hot_ubb,
+        hot_asic=env.hot_asic,
+        hot_tray=env.hot_tray,
+        chip_map=cmap,
+        steered_indexer=env.indexer != "none",
+    )
+    load_doc = {"requested": requested}
+    load_path = env.out / "load.json"
+    write_json(load_path, load_doc)
+    if env.prefix_tokens:
+        fdc("note", prefix_tokens=env.prefix_tokens, used="no")
+    if env.indexer != "none":
+        fdc("note", indexer=env.indexer, steered="no")
+    bias = hot_bias_vector(key, requested, env.hot_bias)
+    mesh_device.enable_program_cache()
+
+    want_pcc = key == "kimi-k3.1-l1"
+    tap = MoeTap(monkeypatch, KimiK31Config.EMB_SIZE) if want_pcc else None
+    if family == "glm":
+        layer = GlmLayer(mesh_device, device_params, layer_idx, bias, env.seed)
+    else:
+        layer = KimiLayer(mesh_device, layer_idx, bias, env.seed)
+    try:
+        if tap is not None:
+            tap.armed = True
+        t = time.time()
+        warm = layer.forward()
+        ttnn.synchronize_device(mesh_device)
+        logger.info(f"{key}: eager warm-up {time.time() - t:.2f} s")
+        splits = layer.ffn._block(STAGE.chunk).splits
+        if splits != 1:
+            fdc("note", moe_splits=splits, counts="last split only")
+        load_doc["warmup"] = {"moe_rows": moe_rows(layer.ffn, STAGE.chunk)}
+        write_json(load_path, load_doc)
+        ttnn.deallocate(warm)
+        if tap is not None:
+            fdc("pcc", value=f"{kimi_moe_pcc(tap, layer.moe_state):.6f}")
+        replay_loop(mesh_device, layer, env, load_doc, load_path)
+    finally:
+        layer.close()

@@ -343,9 +343,9 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
 
 | Output | Form |
 |---|---|
-| `FDC iteration n=<i> elapsed_s=<s>` | after each iteration; elapsed from the start of iteration 0 |
-| `FDC pcc value=<pcc>` | `kimi-k3.1-l1` only (no prefix), iteration 0 vs the CPU reference |
-| `FDC determinism n=<i> result=match` / `result=differ mesh=<r>,<c>;...` | every iteration after 0, vs iteration 0 |
+| `FDC iteration n=<i> elapsed_s=<s>` | after each iteration; elapsed from the start of iteration 0. Iteration 0 = the first replay; every later iteration = `replays` replays back to back, `replays` set so the read-back is at most 10% of an iteration (`FDC replays per_iteration=` line) |
+| `FDC pcc value=<pcc>` | `kimi-k3.1-l1` only (no prefix): the MoE block's output in the eager warm-up vs the host MoE reference (`tests/moe_block/block_cases.py` `_k3_reference`, same biased router) on 64 strided rows. That reference's own floor is 0.965 (`MODELS["kimi_k3_1"]`) |
+| `FDC determinism n=<i> result=match` / `result=differ mesh=<r>,<c>;...` | every iteration after 0: its last replay's output vs iteration 0's, raw bits per chip |
 | `FDC done iterations=<n> duration_s=<s>` | last line of a run that reached `duration_s` |
 | `FDC progress n=<i> elapsed_s=<s>` | soak, every `progress_s`; info |
 | `FDC_OUT/load.json` | `{"requested": load_plan.plan(), "achieved": [{"iteration", "moe_rows": [[r,c,n]], "idx_picks": [[r,c,n]]}]}`: iteration 0, plus the last in soak |
@@ -375,10 +375,10 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
   "thresholds": {"pcc_min": 0.99, "hot_share_min": 0.99, "avg_max_over_mean": 1.5},
   "kv_cache_rows": 532480,
   "tests": {
-    "glm-5.3-l6":   {"id": "<node id, TBD>", "indexer": "crafted",  "prefix_tokens": 527360},
-    "glm-5.3-l7":   {"id": "<node id, TBD>", "indexer": "injected", "prefix_tokens": 527360},
-    "kimi-k3.1-l1": {"id": "<node id, TBD>", "indexer": "none"},
-    "kimi-k3.1-l3": {"id": "<node id, TBD>", "indexer": "crafted",  "prefix_tokens": 527360}
+    "glm-5.3-l6":   {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6]", "indexer": "crafted",  "prefix_tokens": 527360},
+    "glm-5.3-l7":   {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l7]", "indexer": "injected", "prefix_tokens": 527360},
+    "kimi-k3.1-l1": {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l1]", "indexer": "none"},
+    "kimi-k3.1-l3": {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-kimi-k3.1-l3]", "indexer": "crafted",  "prefix_tokens": 527360}
   }
 }
 ```
@@ -461,7 +461,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 3. **[done] Runner skeleton.** CLI, `--list`, `--only`/`--skip`, run dir, chip snapshot (exit 2 on failure), forked status.py,
    verdicts. Done: unit tests from saved log fixtures for every verdict row in section 5, including the timeout and
    empty-triage FAIL cases.
-4. **Pytest file, collect.** 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
+4. **Pytest file, collect.** Ids carry the root conftest's arch param (`blackhole-`, from `ttnn.get_arch_name()`; `NOTSET-` on a host without chips). The stage is read from `FDC_STAGE` at collection, so one id per test serves every stage. 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
    snapshot taken, no device opened; `collect_gate.log` and `<test>_collect/load_plan.json` written.
 5. **Smoke, hot-chip (0,0), traced, 8x4, one galaxy** (deck "Next"). Order: Kimi-K3.1-L1 (no indexer), GLM-5.3-L6,
    Kimi-K3.1-L3, GLM-5.3-L7 (no prefix yet: milestone 7). Done: per-chip counts put >= 0.99 of rows on mesh (0,0); counts
