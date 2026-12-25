@@ -428,19 +428,16 @@ public:
     uint32_t get_write_ptr() const { return get_write_ptr_impl() + L1_UNCACHED_OFFSET; }
     uint32_t get_read_ptr() const { return get_read_ptr_impl() + L1_UNCACHED_OFFSET; }
 
-#if defined(COMPILE_FOR_TRISC) && defined(ARCH_QUASAR) && (defined(UCK_CHLKC_UNPACK) || defined(UCK_CHLKC_PACK))
-    // Quasar operand at this hart's current cursor (read cursor on unpack, write cursor on pack), in tile units.
-    // The cursor counts DFB entries; an entry may hold several tiles (e.g. one tilize block), so scale by tiles per
-    // entry.
+#if defined(ARCH_QUASAR) && DFB_TRISC_HAS_INTERFACE
+    // Quasar operand at one of this hart's current cursors (write cursor for back, read cursor for front), in tile
+    // units. The cursor counts DFB entries; an entry may hold several tiles (e.g. one tilize block), so scale by tiles
+    // per entry.
     template <typename Operand>
-    [[nodiscard]] Operand operand_at_cursor() const {
+    [[nodiscard]] Operand operand_at_cursor(const bool write) const {
         static_assert(Operand::tile_words != 0, "DataflowBuffer operand: this format has no L1 tile size");
         const auto& dfb = local_dfb_interface_;
-#ifdef UCK_CHLKC_UNPACK
-        std::uint32_t tile_idx = dfb.tc_slots[dfb.tc_idx].rd_entry_idx;
-#else
-        std::uint32_t tile_idx = dfb.tc_slots[dfb.tc_idx].wr_entry_idx;
-#endif
+        const auto& slot = dfb.tc_slots[dfb.tc_idx];
+        std::uint32_t tile_idx = write ? slot.wr_entry_idx : slot.rd_entry_idx;
         const std::uint32_t tiles_per_entry = dfb.entry_size / Operand::tile_words;
         ASSERT(tiles_per_entry != 0 && tiles_per_entry * Operand::tile_words == dfb.entry_size);
         // A stride of several multi-tile entries is not one tile step: only contiguous rings may hold more.
@@ -462,11 +459,11 @@ public:
     template <typename Operand>
     [[nodiscard]] Operand front() const {
 #ifdef ARCH_QUASAR
-#ifdef UCK_CHLKC_UNPACK
-        return operand_at_cursor<Operand>();
+#if DFB_TRISC_CAN_CONSUME
+        return operand_at_cursor<Operand>(false /*write*/);
 #else
-        // The 2.0 ops read the front on the unpack TRISC only. The SFPU thread can also own a DFB end; its case gets
-        // added with the first SFPU-thread 2.0 op.
+        // The 2.0 ops read the front on the thread that consumes the DFB: unpack, or the SFPU thread of a kernel
+        // whose host handed DFB ends to the SFPU pipeline.
         return Operand{0};
 #endif
 #elif DFB_IS_COMPUTE_MATH
@@ -486,11 +483,11 @@ public:
     template <typename Operand>
     [[nodiscard]] Operand back() const {
 #ifdef ARCH_QUASAR
-#ifdef UCK_CHLKC_PACK
-        return operand_at_cursor<Operand>();
+#if DFB_TRISC_CAN_PRODUCE
+        return operand_at_cursor<Operand>(true /*write*/);
 #else
-        // The 2.0 ops write the back on the pack TRISC only. The SFPU thread can also own a DFB end; its case gets
-        // added with the first SFPU-thread 2.0 op.
+        // The 2.0 ops write the back on the thread that produces the DFB: pack, or the SFPU thread of a kernel whose
+        // host handed DFB ends to the SFPU pipeline.
         return Operand{0};
 #endif
 #elif DFB_IS_COMPUTE_MATH

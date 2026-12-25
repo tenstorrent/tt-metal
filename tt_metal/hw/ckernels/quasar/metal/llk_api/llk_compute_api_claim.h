@@ -13,9 +13,10 @@
 // already, so a thread that uses both fails to build whichever API comes first. Only functions the kernel actually
 // uses emit the claim (unused inline/template code emits nothing), and the claim itself emits no instructions or
 // data. With -flto the check runs when the kernel is linked.
-//   2.0:    the 2.0 unpack / pack hw_configure and every 2.0 unpack / pack op (experimental/2_0/llk_hw_configure.h).
+//   2.0:    the 2.0 unpack / pack hw_configure and every 2.0 unpack / pack op (experimental/2_0/llk_hw_configure.h);
+//           on the SFPU thread, every 2.0 SFPU init (experimental/2_0/llk_sfpu.h).
 //   legacy: the legacy unpack / pack hw_configure and reconfig_data_format, and the buffer-descriptor programming of
-//           every unpack / pack init.
+//           every unpack / pack init; on the SFPU thread, every SfpuOp init (api/compute/experimental/sfpu.h).
 // The check is per thread: each thread is built as its own ELF, and .ifdef only sees symbols of the same assembler
 // run. That holds because jit_build/build.cpp links with -flto-partition=one; with more partitions a mix could go
 // unnoticed.

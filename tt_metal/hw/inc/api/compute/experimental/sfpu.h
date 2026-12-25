@@ -18,6 +18,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_ops.h"
+#include "llk_compute_api_claim.h"
 #include "sfpi.h"  // sfpi::DataLayout in Dest<> is named on every thread
 #include "sfpu_reg.h"
 
@@ -267,6 +268,7 @@ inline char sfpu_op_assert_key = 0;  // one address per op type
 
 template <typename OP_TYPE>
 ALWI void sfpu_op_note_init() {
+    LLK_COMPUTE_API_CLAIM(legacy, 2_0);  // every SfpuOp init on the SFPU thread passes here; emits no code
     LLK_ASSERT_BLOCK(sfpu_op_assert_last_init = &sfpu_op_assert_key<OP_TYPE>);
 }
 template <typename OP_TYPE>
