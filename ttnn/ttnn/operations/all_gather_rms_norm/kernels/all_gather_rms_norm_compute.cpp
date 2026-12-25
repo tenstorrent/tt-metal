@@ -44,9 +44,13 @@ void kernel_main() {
     constexpr uint32_t has_gamma = get_compile_time_arg_val(12);
     constexpr uint32_t compute_block = get_compile_time_arg_val(13);
     constexpr uint32_t inv_w_bits = get_compile_time_arg_val(14);  // bits of 1.0f / W (true W, not padded)
+    constexpr uint32_t partial_w = get_compile_time_arg_val(15);   // valid columns of the slice's last tile (0 = all)
+    constexpr uint32_t scaler_tiles = partial_w > 0 ? 2 : 1;       // full (+ partial) scaler
 
     const uint32_t nrows = get_arg_val<uint32_t>(0);
     const uint32_t ncols = get_arg_val<uint32_t>(1);
+    // this worker's columns end with the slice's partial last tile: scale it with the partial scaler
+    const bool has_partial = partial_w > 0 && get_arg_val<uint32_t>(2) != 0;
 
     compute_kernel_hw_startup(cb_x_tiles, cb_scaler, cb_x_squared);
 
@@ -54,7 +58,7 @@ void kernel_main() {
         partial(cb_partial), stats(cb_stats), mean_sq(cb_mean_sq), rinv(cb_rinv), rinv_b(cb_rinv_bcast),
         normed(cb_normed), out(cb_out_tiles);
 
-    scaler.wait_front(1);
+    scaler.wait_front(scaler_tiles);
     eps.wait_front(1);
 
     // ---- pass 1: per-row partial sum of squares of this worker's columns ----
@@ -72,7 +76,14 @@ void kernel_main() {
             ckl::Square<ckl::Dst::D0>{},
             ckl::PackTile<ckl::output(cb_x_squared, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>{xsq});
         ckl::reduce<ckernel::PoolType::SUM, ckernel::ReduceDim::REDUCE_ROW, cb_x_squared, cb_scaler, cb_partial>(
-            xsq, scaler, partial, ckl::ReduceInputBlockShape::row(ncols));
+            xsq,
+            scaler,
+            partial,
+            ckl::ReduceInputBlockShape::row(ncols),
+            ckl::ReduceInputMemoryLayout::contiguous(),
+            ckl::NoAccumulation{},
+            ckl::NoOp{},
+            has_partial);
     }
 
     // ---- pass 2: combine the row's partials from every chip, normalize the own columns ----
@@ -167,6 +178,6 @@ void kernel_main() {
     if constexpr (has_gamma) {
         gamma.pop_front(ncols);
     }
-    scaler.pop_front(1);
+    scaler.pop_front(scaler_tiles);
     eps.pop_front(1);
 }

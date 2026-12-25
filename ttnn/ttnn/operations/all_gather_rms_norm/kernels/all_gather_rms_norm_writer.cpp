@@ -24,7 +24,14 @@ void kernel_main() {
     constexpr uint32_t compute_block = get_compile_time_arg_val(4);
     constexpr uint32_t sem_local_stats = get_compile_time_arg_val(5);
     constexpr uint32_t sem_done = get_compile_time_arg_val(6);
-    constexpr auto out_args = TensorAccessorArgs<7>();
+    constexpr uint32_t retile = get_compile_time_arg_val(7);  // W_local % 32 != 0: gathered tile-aligned, re-tile
+    constexpr uint32_t elem_bytes = get_compile_time_arg_val(8);
+    constexpr uint32_t slice_w = get_compile_time_arg_val(9);  // W_local (logical)
+    constexpr uint32_t Wt_out = get_compile_time_arg_val(10);  // tile-cols of the dense output row
+    constexpr uint32_t sem_gather_ready = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_retile = get_compile_time_arg_val(12);  // 2 scratch tiles: source, output
+    constexpr auto out_args = TensorAccessorArgs<13>();  // where the own slice goes (output, or the staging buffer)
+    constexpr auto final_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
 
     size_t a = 0;
     const uint32_t out_addr = get_arg_val<uint32_t>(a++);
@@ -39,6 +46,9 @@ void kernel_main() {
     const uint32_t scratch = get_arg_val<uint32_t>(a++);
     const uint32_t hub_x = get_arg_val<uint32_t>(a++);
     const uint32_t hub_y = get_arg_val<uint32_t>(a++);
+    const uint32_t final_addr = get_arg_val<uint32_t>(a++);  // dense output (retile only)
+    const uint32_t rt_start = get_arg_val<uint32_t>(a++);    // my output tiles (linear over rows x Wt_out)
+    const uint32_t rt_count = get_arg_val<uint32_t>(a++);
 
     // ---- partials -> hub ----
     {
@@ -81,5 +91,66 @@ void kernel_main() {
         }
         noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_done)), 1);
         noc_async_atomic_barrier();
+    }
+
+    // ---- W_local % 32 != 0: every slice is in the staging buffer, tile-aligned per slice; build the dense output ----
+    // Output tile (r, j) holds columns [32j, 32j + 32) of the dense row: column gc comes from slice gc / W_local,
+    // local column gc % W_local (staging page r*G*Wt + slice*Wt + lc / 32, element column lc % 32). Columns are
+    // copied in runs that stay inside one source tile, row by row (both tiles in the 4-face layout).
+    if constexpr (retile) {
+        {
+            MaybeDeviceZoneScope("AGR-WR-GATHER-WAIT");
+            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_gather_ready)), 1);
+        }
+        MaybeDeviceZoneScope("AGR-WR-RETILE");
+        const uint32_t tile_bytes = get_tile_size(cb_out_tiles);
+        const auto staging = TensorAccessor(out_args, out_addr, tile_bytes);
+        const auto dense = TensorAccessor(final_args, final_addr, tile_bytes);
+        constexpr uint32_t W = G * slice_w;
+        constexpr uint32_t GWt = G * Wt;
+        const uint32_t src_buf = get_write_ptr(cb_retile);
+        const uint32_t dst_buf = src_buf + tile_bytes;
+        auto pos = [](uint32_t r, uint32_t c) {
+            return (((r >> 4) << 1) + (c >> 4)) * 256 + ((r & 15) << 4) + (c & 15);
+        };
+        for (uint32_t i = 0; i < rt_count; ++i) {
+            const uint32_t t = rt_start + i;
+            const uint32_t r = t / Wt_out, j = t % Wt_out;
+            uint32_t loaded = 0xFFFFFFFF;
+            const uint32_t gc_end = (32 * j + 32) < W ? (32 * j + 32) : W;
+            for (uint32_t gc = 32 * j; gc < gc_end;) {
+                const uint32_t q = gc / slice_w, lc = gc % slice_w;
+                const uint32_t tc = lc >> 5, e = lc & 31;
+                uint32_t n = 32 - e;
+                if (slice_w - lc < n) {
+                    n = slice_w - lc;
+                }
+                if (gc_end - gc < n) {
+                    n = gc_end - gc;
+                }
+                const uint32_t page = r * GWt + q * Wt + tc;
+                if (page != loaded) {
+                    noc_async_read_tile(page, staging, src_buf);
+                    noc_async_read_barrier();
+                    invalidate_l1_cache();
+                    loaded = page;
+                }
+                const uint32_t oc = gc - 32 * j;
+                for (uint32_t row = 0; row < 32; ++row) {
+                    for (uint32_t k = 0; k < n; ++k) {
+                        if constexpr (elem_bytes == 4) {
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_buf)[pos(row, oc + k)] =
+                                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src_buf)[pos(row, e + k)];
+                        } else {
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst_buf)[pos(row, oc + k)] =
+                                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src_buf)[pos(row, e + k)];
+                        }
+                    }
+                }
+                gc += n;
+            }
+            noc_async_write_tile(t, dense, dst_buf);
+            noc_async_write_barrier();
+        }
     }
 }

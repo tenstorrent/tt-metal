@@ -52,7 +52,9 @@ void kernel_main() {
     constexpr uint32_t payload = get_compile_time_arg_val(8);      // fabric max payload
     constexpr uint32_t sem_own_stats = get_compile_time_arg_val(9);
     constexpr uint32_t sem_remote_stats = get_compile_time_arg_val(10);  // on the hub
-    constexpr auto out_args = TensorAccessorArgs<11>();
+    constexpr uint32_t sem_gathered = get_compile_time_arg_val(11);      // on the hub (re-tile pass only)
+    constexpr uint32_t has_retile = get_compile_time_arg_val(12);
+    constexpr auto out_args = TensorAccessorArgs<13>();
     constexpr uint32_t chunk_bytes = run_pages * page_bytes;
     constexpr uint32_t num_headers = group;
 
@@ -231,6 +233,9 @@ void kernel_main() {
             volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_addr);
             noc_semaphore_wait_min(arrived, expect_in);
             noc_semaphore_inc(get_noc_addr(arrival_addr), 0u - expect_in);
+        }
+        if constexpr (has_retile) {
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_gathered)), 1);  // my arrivals landed
         }
         noc_async_atomic_barrier();
     }

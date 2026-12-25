@@ -52,7 +52,7 @@ SUPPORTED = {
     "dtype": [ttnn.float32, ttnn.bfloat16],
     "fp32_dest_acc_en": [True],
     "layout": [ttnn.TILE_LAYOUT],
-    "alignment": ["tile_aligned"],
+    "alignment": ["tile_aligned", "w_non_aligned", "h_non_aligned"],
     "rank": [2, 3, 4],
     "gamma_mode": ["gamma", "no_gamma"],
     "gamma_dtype": [ttnn.float32, ttnn.bfloat16, "none"],
@@ -255,6 +255,17 @@ def all_gather_rms_norm(
     _, NG, _ = plan_workers(Mt, Wt, G, len(pl["workers"]))
     scratch = _stats_scratch(mesh_device, G * Mt * NG * STATS_SLOT_BYTES)
     sems = _global_semaphores(mesh_device)
+    staging = None
+    if shape[-1] % 32 != 0:
+        # W_local not tile-aligned: the slices are gathered tile-aligned per slice into this staging buffer and
+        # re-tiled into the dense output by every chip (op_design.md, regime R5).
+        staging = ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, Mt * 32, G * Wt * 32]),
+            input_tensor.dtype,
+            ttnn.TILE_LAYOUT,
+            mesh_device,
+            ttnn.DRAM_MEMORY_CONFIG,
+        )
     sem_addrs = tuple(int(ttnn.get_global_semaphore_address(s)) for s in sems)
 
     desc = create_mesh_program_descriptor(
@@ -262,11 +273,13 @@ def all_gather_rms_norm(
         input_tensor,
         gamma,
         output,
+        staging,
         int(scratch.buffer_address()),
         sem_addrs,
         pl,
         epsilon=epsilon,
         compute_kernel_config=cfg,
     )
-    io = [input_tensor] + ([gamma] if gamma is not None else []) + [scratch, output]
+    io = [input_tensor] + ([gamma] if gamma is not None else []) + ([staging] if staging is not None else [])
+    io += [scratch, output]
     return ttnn.generic_op(io, desc)

@@ -20,6 +20,8 @@ void kernel_main() {
     constexpr uint32_t sem_stats_ready = get_compile_time_arg_val(3);
     constexpr uint32_t sem_own_stats = get_compile_time_arg_val(4);
     constexpr uint32_t sem_own_ready = get_compile_time_arg_val(5);
+    constexpr uint32_t sem_gathered = get_compile_time_arg_val(6);      // ports whose arrivals have all landed
+    constexpr uint32_t sem_gather_ready = get_compile_time_arg_val(7);  // every core: re-tile may start
 
     size_t a = 0;
     const uint32_t n_workers = get_arg_val<uint32_t>(a++);
@@ -37,6 +39,7 @@ void kernel_main() {
     const uint32_t n_send_ports = get_arg_val<uint32_t>(a++);
     const uint32_t send_ports_idx = a;
     a += n_send_ports;
+    const uint32_t n_gather_ports = get_arg_val<uint32_t>(a++);  // 0 = no re-tile pass (tile-aligned W_local)
 
     auto sem = [](uint32_t id) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id)); };
 
@@ -73,5 +76,15 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
+    }
+    if (n_gather_ports > 0) {
+        // W_local % 32 != 0: once every port has drained its arrivals, the staging buffer holds every slice; release
+        // the workers' re-tile pass (multicast set, like stats-ready).
+        MaybeDeviceZoneScope("AGR-HUB-GATHER");
+        noc_semaphore_wait_min(sem(sem_gathered), n_gather_ports);
+        *sem(sem_gather_ready) = 1;
+        const uint64_t mc = get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(sem_gather_ready));
+        noc_semaphore_set_multicast_loopback_src(get_semaphore(sem_gather_ready), mc, mc_cores);
+        noc_async_write_barrier();
     }
 }

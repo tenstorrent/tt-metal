@@ -46,7 +46,11 @@ void kernel_main() {
     constexpr uint32_t eps_bits = get_compile_time_arg_val(10);
     constexpr uint32_t read_block = get_compile_time_arg_val(11);
     constexpr uint32_t sem_stats_ready = get_compile_time_arg_val(12);
-    constexpr auto x_args = TensorAccessorArgs<13>();
+    constexpr uint32_t partial_w = get_compile_time_arg_val(13);    // valid columns of the slice's last tile (0 = all)
+    constexpr uint32_t slice_w = get_compile_time_arg_val(14);      // W_local (logical)
+    constexpr uint32_t gamma_pages = get_compile_time_arg_val(15);  // pages of the gamma tensor
+    constexpr uint32_t cb_gamma_stage = get_compile_time_arg_val(16);
+    constexpr auto x_args = TensorAccessorArgs<17>();
     constexpr auto gamma_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
 
     size_t a = 0;
@@ -67,11 +71,21 @@ void kernel_main() {
 
     {
         MaybeDeviceZoneScope("AGR-RD-CONST");
-        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-            cb_scaler,
-            ckernel::PoolType::SUM,
-            ckernel::ReduceDim::REDUCE_ROW,
-            dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_scaler);
+        if constexpr (partial_w > 0) {
+            // full scaler, then the partial one (padding columns of the slice's last tile zeroed)
+            dataflow_kernel_lib::prepare_reduce_auxiliary_tiles<
+                cb_scaler,
+                compute_kernel_lib::ReduceAlgorithm::Native,
+                ckernel::PoolType::SUM,
+                ckernel::ReduceDim::REDUCE_ROW,
+                partial_w>(dfb_scaler, 1.0f);
+        } else {
+            dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
+                cb_scaler,
+                ckernel::PoolType::SUM,
+                ckernel::ReduceDim::REDUCE_ROW,
+                dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>(dfb_scaler);
+        }
         generate_bcast_col_scalar(dfb_eps, eps_bits);
     }
 
@@ -103,7 +117,39 @@ void kernel_main() {
         const uint32_t gcol0 = p * Wt + col0;
         cb_reserve_back(cb_gamma, ncols);
         const uint32_t base = get_write_ptr(cb_gamma);
-        if constexpr (gamma_is_rm) {
+        if constexpr (slice_w % 32 != 0) {
+            // The slice starts mid-tile of the full-W gamma: tile c of this slice needs gamma[p*W_local + 32c, +32),
+            // a window across two gamma pages. Stage both pages, then build row 0 of the tile (the only row the row
+            // broadcast reads) element by element.
+            const uint32_t stage = get_write_ptr(cb_gamma_stage);
+            constexpr uint32_t page_bytes = gamma_is_rm ? 32 * gamma_elem_bytes : 1024 * gamma_elem_bytes;
+            const auto g_acc = TensorAccessor(gamma_args, gamma_addr, page_bytes);
+            const uint32_t start0 = p * slice_w + col0 * 32;
+            for (uint32_t i = 0; i < ncols; ++i) {
+                const uint32_t s0 = start0 + 32 * i;
+                const uint32_t k0 = s0 / 32, off = s0 % 32;
+                const uint32_t k1 = (k0 + 1 < gamma_pages) ? k0 + 1 : k0;
+                noc_async_read(g_acc.get_noc_addr(k0), stage, page_bytes);
+                noc_async_read(g_acc.get_noc_addr(k1), stage + g_tile_bytes, page_bytes);
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                const uint32_t dst = base + i * g_tile_bytes;
+                for (uint32_t e = 0; e < 32; ++e) {
+                    const uint32_t se = off + e;
+                    const uint32_t pg = se >> 5, idx = se & 31;
+                    const uint32_t sidx = gamma_is_rm ? idx : (idx < 16 ? idx : 256 + idx - 16);
+                    const uint32_t didx = e < 16 ? e : 256 + e - 16;
+                    const uint32_t src = stage + pg * g_tile_bytes;
+                    if constexpr (gamma_elem_bytes == 4) {
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst)[didx] =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src)[sidx];
+                    } else {
+                        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst)[didx] =
+                            reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src)[sidx];
+                    }
+                }
+            }
+        } else if constexpr (gamma_is_rm) {
             // Page k = elements [32k, 32k + 32). Row-broadcast reads row 0 of faces 0 and 1: elements 0-15 go to
             // face 0 row 0 (offset 0), 16-31 to face 1 row 0 (offset 256 elements). Read the whole stick to offset 0,
             // then move its second half.

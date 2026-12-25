@@ -45,6 +45,8 @@ CB_RINV = 8
 CB_RINV_BCAST = 9
 CB_NORMED = 10
 CB_OUT_TILES = 11
+CB_GAMMA_STAGE = 12  # W_local % 32 != 0: two gamma pages a slice tile's gamma window straddles
+CB_RETILE = 13  # W_local % 32 != 0: writer scratch (one staging tile, one dense output tile)
 # ---- port CB ----
 CB_CHUNKS = 0
 
@@ -55,7 +57,9 @@ SEM_DONE = 2  # hub: workers that wrote their normalized tiles
 SEM_STATS_READY = 3  # every core: the hub multicast the full stats scratch
 SEM_OWN_STATS = 4  # ports: S[p] complete on the hub
 SEM_OWN_READY = 5  # ports: own slice written to the output
-NUM_SEMS = 6
+SEM_GATHERED = 6  # hub: ports whose arrivals have all landed (re-tile pass)
+SEM_GATHER_READY = 7  # every core: the re-tile pass may start
+NUM_SEMS = 8
 
 # ---- knobs (single source of truth) ----
 COMPUTE_BLOCK = 4  # tiles per compute block: the fp32-DEST half-sync limit
@@ -399,6 +403,7 @@ def create_mesh_program_descriptor(
     input_tensor,
     gamma,
     output_tensor,
+    staging_tensor,
     scratch_addr,
     sem_addrs,
     pl,
@@ -412,7 +417,12 @@ def create_mesh_program_descriptor(
     Wt = shape[-1] // 32
     Mt = math.prod(shape[:-2]) * shape[-2] // 32
     GWt = G * Wt
-    W = G * int(input_tensor.shape[-1])
+    W_local = int(input_tensor.shape[-1])
+    W = G * W_local
+    partial_w = W_local % 32
+    retile = partial_w != 0  # slices land mid-tile of the dense output: gather tile-aligned, then re-tile
+    Wt_out = -(-W // 32)
+    own = staging_tensor if retile else output_tensor  # where the slices are gathered (tile-aligned per slice)
 
     blocks, NG, rows_per = plan_workers(Mt, Wt, G, len(pl["workers"]))
     used_workers = pl["workers"][: len(blocks)]
@@ -452,14 +462,16 @@ def create_mesh_program_descriptor(
     group = max(1, min(8, PORT_CB_BYTES // (2 * chunk_bytes)))
 
     in_ct = list(ttnn.TensorAccessorArgs(input_tensor).get_compile_time_args())
-    out_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
+    out_ct = list(ttnn.TensorAccessorArgs(own).get_compile_time_args())
+    final_ct = list(ttnn.TensorAccessorArgs(output_tensor).get_compile_time_args())
     g_ct = list(
         ttnn.TensorAccessorArgs(gamma).get_compile_time_args()
         if has_gamma
         else ttnn.TensorAccessorArgs().get_compile_time_args()
     )
     x_addr = int(input_tensor.buffer_address())
-    out_addr = int(output_tensor.buffer_address())
+    out_addr = int(own.buffer_address())
+    final_addr = int(output_tensor.buffer_address())
     g_addr = int(gamma.buffer_address()) if has_gamma else 0
 
     virt = lambda c: mesh_device.worker_core_from_logical_core(ttnn.CoreCoord(*c))
@@ -493,7 +505,7 @@ def create_mesh_program_descriptor(
 
     worker_cbs = [
         cb(CB_X_TILES, input_tensor.dtype, x_tile, rows_per * max_cols, worker_set),
-        cb(CB_SCALER, ttnn.bfloat16, bf16_tile, 1, worker_set),
+        cb(CB_SCALER, ttnn.bfloat16, bf16_tile, 2 if partial_w else 1, worker_set),
         cb(CB_EPS, ttnn.bfloat16, bf16_tile, 1, worker_set),
         cb(CB_X_SQUARED, ttnn.float32, f32_tile, max_cols, worker_set),
         cb(CB_PARTIAL, ttnn.float32, f32_tile, 2, worker_set),
@@ -508,6 +520,15 @@ def create_mesh_program_descriptor(
             cb(CB_GAMMA, gamma_dtype, g_tile, max_cols, worker_set),
             cb(CB_NORMED, ttnn.float32, f32_tile, 2 * COMPUTE_BLOCK, worker_set),
         ]
+        if retile:
+            worker_cbs.append(cb(CB_GAMMA_STAGE, gamma_dtype, g_tile, 2, worker_set))
+    if retile:
+        worker_cbs.append(cb(CB_RETILE, out_dtype, out_page, 2, worker_set))
+    if has_gamma:
+        gp = list(gamma.padded_shape)
+        gamma_pages = gp[-2] if gamma_is_rm else gp[-1] // 32
+    else:
+        gamma_pages = 1
 
     reader_ct = (
         [
@@ -524,6 +545,10 @@ def create_mesh_program_descriptor(
             _f32_bits(epsilon),
             READ_BLOCK,
             SEM_STATS_READY,
+            partial_w,
+            W_local,
+            gamma_pages,
+            CB_GAMMA_STAGE,
         ]
         + in_ct
         + g_ct
@@ -544,8 +569,31 @@ def create_mesh_program_descriptor(
         int(has_gamma),
         COMPUTE_BLOCK,
         _f32_bits(1.0 / W),
+        partial_w,
     ]
-    writer_ct = [CB_PARTIAL, CB_OUT_TILES, G, Wt, COMPUTE_BLOCK, SEM_LOCAL_STATS, SEM_DONE] + out_ct
+    elem_bytes = 4 if out_dtype == ttnn.float32 else 2
+    writer_ct = (
+        [
+            CB_PARTIAL,
+            CB_OUT_TILES,
+            G,
+            Wt,
+            COMPUTE_BLOCK,
+            SEM_LOCAL_STATS,
+            SEM_DONE,
+            int(retile),
+            elem_bytes,
+            W_local,
+            Wt_out,
+            SEM_GATHER_READY,
+            CB_RETILE,
+        ]
+        + out_ct
+        + final_ct
+    )
+    # re-tile pass: the dense output's tiles, split evenly over the workers
+    n_out_tiles = Mt * Wt_out if retile else 0
+    rt_base, rt_extra = divmod(n_out_tiles, len(blocks))
     port_reader_ct = [CB_CHUNKS, out_page, run_pages, num_banks, group, INC_EVERY, SEM_OWN_READY] + out_ct
     sems = [
         ttnn.SemaphoreDescriptor(id=i, core_type=ttnn.CoreType.WORKER, core_ranges=grid_set, initial_value=0)
@@ -567,9 +615,11 @@ def create_mesh_program_descriptor(
         program.cbs = worker_cbs + [cb(CB_CHUNKS, out_dtype, out_page, 2 * group * run_pages, port_set)]
 
         reader_rt, compute_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
-        for (x, y), b in zip(used_workers, blocks):
+        rt_next = 0
+        for wi, ((x, y), b) in enumerate(zip(used_workers, blocks)):
+            rt_n = rt_base + (1 if wi < rt_extra else 0)
             reader_rt[x][y] = [x_addr, g_addr, b["row0"], b["nrows"], b["col0"], b["ncols"], p, Mt, NG, scratch_addr]
-            compute_rt[x][y] = [b["nrows"], b["ncols"]]
+            compute_rt[x][y] = [b["nrows"], b["ncols"], int(b["col0"] + b["ncols"] == Wt)]
             writer_rt[x][y] = [
                 out_addr,
                 b["row0"],
@@ -583,7 +633,11 @@ def create_mesh_program_descriptor(
                 scratch_addr,
                 hv.x,
                 hv.y,
+                final_addr,
+                rt_next,
+                rt_n,
             ]
+            rt_next += rt_n
 
         # ---- ports ----
         port_reader_rt, sender_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -649,6 +703,7 @@ def create_mesh_program_descriptor(
             + stats_ports
             + [len(send_ports)]
             + send_ports
+            + [len(ch["ports"]) if retile else 0]
         )
 
         # The program cache does not key on each core's runtime-arg count, and a cached program refuses a different
@@ -693,6 +748,8 @@ def create_mesh_program_descriptor(
                     SEM_STATS_READY,
                     SEM_OWN_STATS,
                     SEM_OWN_READY,
+                    SEM_GATHERED,
+                    SEM_GATHER_READY,
                 ],
                 runtime_args=hub_rt,
                 defines=zone_defs,
@@ -731,6 +788,8 @@ def create_mesh_program_descriptor(
                         payload,
                         SEM_OWN_STATS,
                         SEM_REMOTE_STATS,
+                        SEM_GATHERED,
+                        int(retile),
                     ]
                     + out_ct,
                     runtime_args=rt_l,
