@@ -49,6 +49,8 @@ constexpr std::uint32_t COMPRESSED_FACE_MM_ENTRIES_PER_TILE = ckernel::trisc::NU
 
 // Tiles per metadata load: a register holds the entries of one tile, and one load fills at most eight registers.
 constexpr std::uint32_t COMPRESSED_FACE_MM_GROUP = 8;
+// Not a number to tune: the execute loop is written out for the eight registers of one whole-register load.
+static_assert(COMPRESSED_FACE_MM_GROUP == 8, "the face compressed_custom_mm execute loop is written out for groups of eight tiles");
 
 // The size the execute loop needs a vector register to be: the four entries of one tile, 16 B (VLEN = 128). A group
 // load fills whole registers and tile t of a group is taken from register t. With wider registers the load would read
