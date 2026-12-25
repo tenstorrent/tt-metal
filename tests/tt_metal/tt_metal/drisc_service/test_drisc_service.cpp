@@ -2254,26 +2254,28 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     ASSERT_TRUE(done(posted, long_list_timeout)) << seat.describe_state();
     EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
 
-    // Stopped and restarted until it ends, a list copies every entry once.
+    // Stopped and restarted until it ends, a list copies every entry once. A pass the host stops too late runs again.
     ASSERT_TRUE(stop()) << seat.describe_state();
     std::vector<uint32_t> resumed_words(resumed_total / sizeof(uint32_t));
     fill_pattern(resumed_words.data(), resumed_total, nonce, bank, resumed_src);
     device().write_dram(bank, resumed_src, resumed_words.data(), resumed_total);
     const std::vector<DeviceCommand> resumed_list = list(resumed_src, resumed_entries, resumed_bytes, resumed_bytes);
     device().write_dram(bank, resumed_list_addr, resumed_list.data(), resumed_entries * sizeof(DeviceCommand));
-    clear_tensix(dst_addr, resumed_total);
-    const uint32_t landed_at_list = landed();
-    post(bank_list_command(slot, bank_base + resumed_list_addr, resumed_entries));
-    uint32_t partial_stops = 0;
     ASSERT_TRUE(wait_until(reply_timeout, [&] {
-        start();
-        const bool stopped = stop();
-        const uint32_t copied = landed() - landed_at_list;
-        partial_stops += copied != 0 && copied != resumed_total;
-        return stopped && page(device_page_done_word) == posted;
+        clear_tensix(dst_addr, resumed_total);
+        const uint32_t landed_at_list = landed();
+        post(bank_list_command(slot, bank_base + resumed_list_addr, resumed_entries));
+        uint32_t partial_stops = 0;
+        bool stopped = true;
+        while (stopped && page(device_page_done_word) != posted) {
+            start();
+            stopped = stop();
+            const uint32_t copied = landed() - landed_at_list;
+            partial_stops += copied != 0 && copied != resumed_total;
+        }
+        EXPECT_EQ(landed() - landed_at_list, resumed_total);
+        return partial_stops > 1;
     })) << seat.describe_state();
-    EXPECT_GT(partial_stops, 1u) << "the list was never resumed twice";
-    EXPECT_EQ(landed() - landed_at_list, resumed_total);
     read_tensix(resumed_words.data(), dst_addr, resumed_total);
     EXPECT_EQ(pattern_mismatch(resumed_words.data(), resumed_total, nonce, bank, resumed_src), "");
 
@@ -2420,6 +2422,23 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     const uint64_t last_list_addr = slot.bank_size - abi::NOC_ALIGNMENT;
     EXPECT_NO_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand)));
     EXPECT_ANY_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand) + 1));
+
+    // Detached while its list runs, the client writes nothing more to its destination or page.
+    const uint32_t landed_before_detach = landed();
+    post(run_long);
+    start();
+    ASSERT_TRUE(wait_until(reply_timeout, [&] { return landed() != landed_before_detach; })) << seat.describe_state();
+    ASSERT_TRUE(seat.detach());
+    EXPECT_EQ(page(device_page_done_word), posted - 1) << "the list ended before the detach";
+    clear_tensix(page_addr + noc * device_page_bytes, device_page_bytes);
+    clear_tensix(dst_addr, long_bytes);
+    std::this_thread::sleep_for(scan_wait);
+    std::vector<uint32_t> detached_words(long_bytes / sizeof(uint32_t));
+    read_tensix(detached_words.data(), dst_addr, long_bytes);
+    EXPECT_TRUE(std::ranges::all_of(detached_words, [](uint32_t w) { return w == 0; })) << "copied after the detach";
+    for (uint32_t word = 0; word < device_page_bytes / sizeof(uint32_t); word++) {
+        EXPECT_EQ(page(word), 0u) << "wrote word " << word << " of the page after the detach";
+    }
 }
 
 // A data movement kernel drives a paced slot of each seat, with the chip open as a metal device beside the service.
