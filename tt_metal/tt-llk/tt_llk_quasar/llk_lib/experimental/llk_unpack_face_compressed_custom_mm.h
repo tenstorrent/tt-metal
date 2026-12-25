@@ -59,9 +59,6 @@ constexpr std::uint32_t COMPRESSED_FACE_MM_VECTOR_REGISTER_BYTES = COMPRESSED_FA
 // Number of the vlenb CSR, which holds the size of a vector register in bytes.
 constexpr std::uint16_t COMPRESSED_FACE_MM_VLENB_CSR = 0xC22;
 
-// A 16 B store to the start of the ARG mailbox pushes four entries.
-std::uint32_t* const unpack0_arg_fifo_push_four = reinterpret_cast<std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0);
-
 /**
  * @brief Initializes the unpacker for the face version of compressed matrix multiply: Input0 -> SrcB, Input1
  *        compressed per face -> SrcA.
@@ -137,7 +134,9 @@ TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tile_(std::
     // The four UNPACR0_TILEs go first and wait in the unpacker for their entries.
     TTI_REPLAY(
         COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, COMPRESSED_FACE_MM_ENTRIES_PER_TILE, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
-    vector_store<V>(unpack0_arg_fifo_push_four);
+    // A 16 B store to the start of the ARG mailbox pushes four entries.
+    std::uint32_t* const arg_fifo_push_four = reinterpret_cast<std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0);
+    vector_store<V>(arg_fifo_push_four);
     return tiles_left_in_row - 1;
 }
 
