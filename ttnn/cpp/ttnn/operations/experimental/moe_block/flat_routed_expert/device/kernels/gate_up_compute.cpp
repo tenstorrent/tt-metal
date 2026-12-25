@@ -47,6 +47,7 @@
 #endif
 
 namespace {
+constexpr bool weights_nk = get_named_compile_time_arg_val("weights_nk") != 0;
 
 constexpr expert_activation::Kind activation =
     static_cast<expert_activation::Kind>(get_named_compile_time_arg_val("expert_activation"));
@@ -98,14 +99,14 @@ uint32_t x_blocks_freed = 0;       // x blocks popped (column-pass ring wrap tra
 
 FORCE_INLINE void matmul_rows_init(uint32_t rows) {
     if (rows != matmul_rows) {
-        matmul_block_init(x_cb, weight_cb, false, row_width, rows, x_block_k_tiles);
+        matmul_block_init(x_cb, weight_cb, weights_nk, row_width, rows, x_block_k_tiles);
         matmul_rows = rows;
     }
 }
 
 FORCE_INLINE void matmul_col_pass_init(uint32_t width) {
     if (width != col_pass_width) {
-        matmul_block_init(x_cb, weight_cb, false, width, 1, x_block_k_tiles);
+        matmul_block_init(x_cb, weight_cb, weights_nk, width, 1, x_block_k_tiles);
         col_pass_width = width;
     }
 }
@@ -143,14 +144,24 @@ FORCE_INLINE void free_weight_block() {
 // common path's code small for the TRISCs' instruction fetch.
 __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     matmul_block_k(
-        x_cb, weight_cb, x_index, w_index, 0, false, row_width, rows, x_block_k_tiles, x_block_k_tiles, row_width);
+        x_cb, weight_cb, x_index, w_index, 0, weights_nk, row_width, rows, x_block_k_tiles, x_block_k_tiles, row_width);
 }
 
 template <uint32_t FULL>
 FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     if (rows == FULL) [[likely]] {
         matmul_block_k(
-            x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
+            x_cb,
+            weight_cb,
+            x_index,
+            w_index,
+            0,
+            weights_nk,
+            row_width,
+            FULL,
+            x_block_k_tiles,
+            x_block_k_tiles,
+            row_width);
     } else {
         matmul_x_block_short(x_index, w_index, rows);
     }
@@ -245,7 +256,17 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
             const uint32_t slot = first_slot + block;
             const uint32_t w_index = weight_block(first_block + block, stream_ring ? slot % ring_blocks : slot) + u0;
             matmul_block_k(
-                x_cb, weight_cb, x_index, w_index, 0, false, width, 1, x_block_k_tiles, x_block_k_tiles, row_width);
+                x_cb,
+                weight_cb,
+                x_index,
+                w_index,
+                0,
+                weights_nk,
+                width,
+                1,
+                x_block_k_tiles,
+                x_block_k_tiles,
+                row_width);
             if (last) {
                 cb_pop_front(x_cb, x_block_k_tiles);
                 ++x_blocks_freed;
@@ -348,7 +369,7 @@ void kernel_main() {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
-    matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    matmul_block_init(x_cb, weight_cb, weights_nk, row_width, row_tiles, x_block_k_tiles);
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {

@@ -35,13 +35,16 @@ def _device_params(mesh_shape, payload):
     }
 
 
-def _resources(mesh_device, width, chunk):
+def _resources(mesh_device, width, chunk, *, dispatch_bf16=False):
     R, C = tuple(mesh_device.shape)
     # (only the experts a chip matters to the dispatch)
     dims = moe_block_utils.MoEModelDims(
         num_experts=8 * R * C, top_k=TOP_K, emb_dim=width, routed_expert_hidden_dim=2048
     )
-    return moe_block_utils.MoEBlockResources(mesh_device, dims, moe_block_utils.MoEBlockConfig(chunk_tokens=chunk))
+    config = moe_block_utils.MoEBlockConfig(chunk_tokens=chunk)
+    if dispatch_bf16:
+        config.dispatch_bf16 = True
+    return moe_block_utils.MoEBlockResources(mesh_device, dims, config)
 
 
 def _inputs(mesh_device, resources, width, seed, *, single_link=False):
@@ -76,12 +79,12 @@ def _to_mesh(stacked, mesh_device, dtype):
     return ttnn.reshape(t, list(t.shape)[1:])
 
 
-def _from_mesh(tensor, mesh_shape):
+def _from_mesh(tensor, mesh_shape, *, word_dtype=torch.int32):
     """Read the mesh once and view the packed word shards without copying."""
     R, C = mesh_shape
     buf = ttnn.from_device(tensor).host_buffer()
     return [
-        torch.from_dlpack(buf.get_shard(ttnn.MeshCoordinate(r, c))).view(torch.int32).reshape(tuple(tensor.shape))
+        torch.from_dlpack(buf.get_shard(ttnn.MeshCoordinate(r, c))).view(word_dtype).reshape(tuple(tensor.shape))
         for r in range(R)
         for c in range(C)
     ]
@@ -146,3 +149,58 @@ def _check_case(mesh_device, width, chunk):
     assert mesh_device.num_program_cache_entries() == entries, "the second call missed the program cache"
     del first_buffers
     resources.release()
+
+
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="BF16 dispatch requires Blackhole")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [pytest.param(_MESH, dict(_device_params(_MESH, 6208), trace_region_size=2 << 20), id="bf16-split")],
+    indirect=True,
+)
+def test_bf16_dispatch_replay(mesh_device):
+    width = 5120
+    chips = _MESH[0] * _MESH[1]
+    resources = _resources(mesh_device, width, 32 * chips, dispatch_bf16=True)
+    trace = None
+    try:
+        arena = _arena(mesh_device, 640)
+        rows, first, words = _inputs(mesh_device, resources, width, seed=7423)
+        second = -first
+        for x in (first, second):
+            # Two 5120-byte data pieces. Make the last four 16-byte streams of
+            # each piece entirely 0x80, including every old sentinel word.
+            x.view(torch.int16).reshape(-1, 2, width // 2)[:, :, -32:] = -32640  # BF16 bits 0x8080
+        route = _to_mesh(words, mesh_device, ttnn.uint32)
+        before, after = (_to_mesh(x, mesh_device, ttnn.bfloat16) for x in (first, second))
+
+        def dispatch(x):
+            return ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, resources, arena=arena).storage
+
+        def check(storage, expected):
+            assert storage.dtype == ttnn.bfloat16
+            expected = expected.view(torch.int16).reshape(chips * rows, width)
+            masks = words.reshape(chips * rows, -1)[:, 0]
+            for chip, shard in enumerate(_from_mesh(storage, _MESH, word_dtype=torch.int16)):
+                actual = shard.reshape(chips * rows, width)
+                own = slice(chip * rows, (chip + 1) * rows)
+                assert torch.equal(actual[own], expected[own]), f"owner {chip}"
+                remote = ((masks >> chip) & 1).bool()
+                remote[own] = False
+                assert remote.any() and torch.equal(actual[remote], expected[remote]), f"destination {chip}"
+
+        initial = dispatch(before)
+        check(initial, first)
+        trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        captured = dispatch(after)
+        ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
+        assert captured.buffer_address() == initial.buffer_address()
+        # Overwrite the same persistent destination before every replay, so
+        # a skipped remote write cannot pass by retaining the capture result.
+        for _ in range(2):
+            check(dispatch(before), first)
+            ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)
+            check(captured, second)
+    finally:
+        if trace is not None:
+            ttnn.release_trace(mesh_device, trace)
+        resources.release()

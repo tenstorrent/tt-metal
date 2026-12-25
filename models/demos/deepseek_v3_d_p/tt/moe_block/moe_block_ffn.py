@@ -102,6 +102,7 @@ class MoEBlockFfnOptions:
     combine_snap: Optional[float] = None
     combine_landing: Optional[str] = None
     sp_axis: int = 0
+    frozen_flash: bool = False
 
 
 @dataclass
@@ -270,6 +271,13 @@ class TtMoEBlockFfn:
             # (the model's slab, the one its mesh opened L1_SMALL for: moe_impl.moe_block_words_slab)
             cfg.words_slab_bytes = self.words_slab
             dtypes = moe_block_utils.MoEDtypes()
+            layout = moe_block_utils.FlatLayoutOptions()
+            if opts.frozen_flash:
+                cfg.dispatch_bf16 = True
+                dtypes.shared_fidelity = ttnn.MathFidelity.LoFi
+                layout = moe_block_utils.FlatLayoutOptions(
+                    weights_nk=True, down_banks_nearest=False, x_min_piece_bytes=8192
+                )
             t0 = time.time()
             res = moe_block_utils.MoEBlockResources(self.mesh, self.dims, cfg, dtypes)
             block = MoEBlock(
@@ -279,7 +287,7 @@ class TtMoEBlockFfn:
                 max_tokens_per_expert=max(chunk, 256),
                 # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
                 # fitted into the combine's arena)
-                layout=moe_block_utils.FlatLayoutOptions(),
+                layout=layout,
                 combine=_combine_config(opts),
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")
