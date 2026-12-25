@@ -222,17 +222,15 @@ inline void _llk_unpack_compressed_custom_mm_(
     //
     // Nothing here waits for space in the ARG FIFO: the hardware holds a store into a full FIFO until the unpacker
     // has taken an entry.
-    constexpr std::uint32_t GROUP = COMPRESSED_MM_GROUP;
-
     std::uint32_t i = 0;
-    for (; i + GROUP <= num_tiles; i += GROUP)
+    for (; i + COMPRESSED_MM_GROUP <= num_tiles; i += COMPRESSED_MM_GROUP)
     {
-        std::uint32_t entries[GROUP];
-        for (std::uint32_t j = 0; j < GROUP; j++)
+        std::uint32_t entries[COMPRESSED_MM_GROUP];
+        for (std::uint32_t j = 0; j < COMPRESSED_MM_GROUP; j++)
         {
             entries[j] = meta[i + j];
         }
-        for (std::uint32_t j = 0; j < GROUP; j++)
+        for (std::uint32_t j = 0; j < COMPRESSED_MM_GROUP; j++)
         {
             unpack_tile(entries[j]);
         }
