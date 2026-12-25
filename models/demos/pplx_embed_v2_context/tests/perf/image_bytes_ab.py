@@ -46,7 +46,7 @@ def main():
                         for x in mods:
                             if hasattr(x, attr):
                                 setattr(x, attr, type(old)(int(v)))
-                        if attr not in ("PAIRED_READS", "SERIAL_ROWS"):  # a host-only switch keeps the trace
+                        if attr != "PAIRED_READS":  # a host-only switch keeps the trace
                             m.model.release_traces()
                         out = [m.run_features(f, "image") for f in fs]
                         first = first or out

@@ -669,7 +669,7 @@ class PplxContextualModelTT(LightweightModule):
                 if cq:  # the last call may still be reading its pixels
                     ttnn.wait_for_event(cq, ttnn.record_event(self.device, 0))
                 for k, p in enumerate(passes):
-                    for i, t in enumerate(host.pieces(px, v.segments, p, as_bytes, serial=k > 0)):
+                    for i, t in enumerate(host.pieces(px, v.segments, p, as_bytes)):
                         ttnn.copy_host_to_device_tensor(t, v.pixels[v.pieces[k][0] + i], cq_id=cq)
                         if k == i == 0:
                             ttnn.execute_trace(self.device, tr.trace_ids[0], cq_id=0, blocking=False)

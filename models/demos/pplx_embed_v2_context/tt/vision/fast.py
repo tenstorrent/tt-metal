@@ -23,7 +23,6 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-import numpy as np
 import torch
 
 import ttnn
@@ -59,10 +58,7 @@ MERGER_ROWS = 16384  # packed rows whose joined patches fit in L1
 BYTE_PIXELS = os.environ.get("PPLX_IMAGE_BYTES", "1") == "1"  # 8-bit pixels are uploaded as uint8
 PAIRED_READS = os.environ.get("PPLX_IMAGE_PAIRED", "1") == "1"  # see HostPixels._convert
 MIN_PIECE_ROWS = 256
-CHECK_ROWS = 64
-# Conversions that overlap the device run in blocks of this many rows (30720 values), which torch does not split over its
-# threads: on a busy host every parallel region can wait for a thread that is not scheduled, a single thread cannot.
-SERIAL_ROWS = int(os.environ.get("PPLX_IMAGE_SERIAL_ROWS", "40"))
+CHECK_ROWS = 1024
 MERGE_L1_ROWS = 9216  # token + image rows up to which the merge works in L1
 
 _FID = {
@@ -188,6 +184,7 @@ class HostPixels:
         self.views: dict = {}  # as_bytes -> (rows, torch buffer of one piece, the ttnn view of it)
         self.scratch = None  # fp32, one piece
         self.offset = torch.tensor(128.0)
+        self.half = torch.tensor(127.5)
         self.work = None  # see check
 
     def frames(self, pixel_values, segments, p: Pass):
@@ -198,25 +195,26 @@ class HostPixels:
 
     def check(self, pixel_values, segments, p: Pass) -> bool:
         """Raises if the two frames of an image differ. -> whether every pixel is a normalized 8-bit value (to 1e-3 of a
-        step, below the resolution of bf16). One pass over the pixels in small blocks with numpy, which uses no threads:
-        it runs beside the device, and on a busy host a thread team can wait long for one of its threads."""
-        x = self.frames(pixel_values, segments, p).numpy()
+        step, below the resolution of bf16). One pass over the pixels in blocks that stay in the CPU caches and are
+        large enough for torch to share among its threads: in small blocks on one thread a slower server CPU needs
+        longer for this than the device for the image."""
+        x = self.frames(pixel_values, segments, p)
         shape = (CHECK_ROWS, x.shape[1], x.shape[3])
         if self.work is None or self.work[0].shape != shape:
-            self.work = np.empty(shape, np.float32), np.empty(shape, np.float32), np.empty(shape, bool)
+            self.work = torch.empty(shape), torch.empty(shape)
         as_bytes = True
-        for i in range(0, x.shape[0], CHECK_ROWS):
-            a, b = x[i : i + CHECK_ROWS, :, 0], x[i : i + CHECK_ROWS, :, 1]
-            u, q, ne = (w[: a.shape[0]] for w in self.work)
-            if np.not_equal(a, b, out=ne).any():
+        for f in x.split(CHECK_ROWS):
+            a, b = f[:, :, 0], f[:, :, 1]
+            if not torch.equal(a, b):
                 raise ValueError("the temporal frames of a still image must be equal")
             if as_bytes:
-                np.multiply(a, np.float32(127.5), out=u)
-                np.add(u, np.float32(127.5), out=u)
-                np.rint(u, out=q)
-                as_bytes = bool(q.min() >= 0 and q.max() <= 255)
-                np.subtract(u, q, out=u)
-                as_bytes = as_bytes and bool(u.max() <= 1e-3 and u.min() >= -1e-3)
+                u, q = (w[: a.shape[0]] for w in self.work)
+                torch.add(self.half, a, alpha=127.5, out=u)
+                torch.round(u, out=q)
+                lo, hi = torch.aminmax(q)
+                as_bytes = bool(lo >= 0 and hi <= 255)
+                lo, hi = torch.aminmax(torch.sub(u, q, out=u))
+                as_bytes = as_bytes and bool(lo >= -1e-3 and hi <= 1e-3)
         return as_bytes
 
     def piece_rows(self, rows: int) -> int:
@@ -241,12 +239,11 @@ class HostPixels:
         else:
             dst.copy_(src)
 
-    def pieces(self, pixel_values, segments, p: Pass, as_bytes: bool, serial: bool = False):
+    def pieces(self, pixel_values, segments, p: Pass, as_bytes: bool):
         """Yields the host tensors [1, 1, R, C * P * P] of a pass one after the other, each converted when it is
         asked for, so the upload of one piece overlaps the conversion of the next. All are the same small buffer,
         which stays in the CPU caches: hand a tensor to `copy_host_to_device_tensor` / `to_device` (both have copied
-        it into the command queue when they return) before asking for the next. serial: convert without torch's
-        threads, for passes that have time (see SERIAL_ROWS)."""
+        it into the command queue when they return) before asking for the next."""
         cfg, segs = self.cfg, segments[p.first : p.first + p.count]
         rows = sum(s.s_pad for s in segs)
         r = self.piece_rows(rows)
@@ -271,9 +268,7 @@ class HostPixels:
             for s in segs:
                 lo, hi = max(a, dst), min(b, dst + s.n)
                 if lo < hi:
-                    step = SERIAL_ROWS if serial else hi - lo
-                    for c in range(lo, hi, step):
-                        self._convert(buf[c - a : min(c + step, hi) - a], pixel_values, first + src + c - dst)
+                    self._convert(buf[lo - a : hi - a], pixel_values, first + src + lo - dst)
                 lo, hi = max(a, dst + s.n), min(b, dst + s.s_pad)
                 if lo < hi:  # padding rows: masked as keys and never read as image tokens
                     buf[lo - a : hi - a] = blank
