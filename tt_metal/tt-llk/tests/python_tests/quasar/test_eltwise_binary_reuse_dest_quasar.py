@@ -16,8 +16,10 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    Op,
+    Dest,
+    EltwiseBinaryReuseDestSpec,
     Reg,
+    ReuseDestLayout,
     Step,
     get_golden,
 )
@@ -162,7 +164,7 @@ def valid_output_dimensions(formats, dest_sync, tile_dimensions) -> list:
     )
 
 
-def _dest_to_srca_unnarrowed(cfg, source=Reg.DEST, into=Reg.SRC_A, src_format=None):
+def _dest_to_srca_unnarrowed(cfg, source=Dest(), into=Reg.SRC_A, src_format=None):
     """A golden Dest-to-SrcA step that keeps every Dest bit, where the move keeps what a source register holds."""
 
     def run(regs):
@@ -289,7 +291,7 @@ def test_eltwise_binary_reuse_dest_quasar(
         skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
-            Op.EltwiseBinaryReuseDest, QUASAR, mathop, math_fidelity, reuse_dest_type
+            EltwiseBinaryReuseDestSpec(mathop, math_fidelity, reuse_dest_type), QUASAR
         )
         # Packed once and shared, as the eltwise and matmul tests do. The
         # golden reads these images and the StimuliConfig writes the same bytes
@@ -314,8 +316,9 @@ def test_eltwise_binary_reuse_dest_quasar(
                 )
             ),
             dest_acc=dest_acc,
-            inner_dim=inner_dim,
-            output_tiles_in_block=output_tiles_in_block,
+            layout=ReuseDestLayout(
+                inner_dim=inner_dim, output_tiles_in_block=output_tiles_in_block
+            ),
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )

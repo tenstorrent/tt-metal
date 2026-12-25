@@ -54,21 +54,6 @@ class Geometry:
         """Return a copy with `changes` applied, for a method that overrides a field."""
         return replace(self, **changes)
 
-    def pack_kwargs(self) -> dict:
-        """What :func:`.l1_codec.pack_to_l1` takes. It has no tile stride."""
-        return {
-            "num_faces": self.num_faces,
-            "face_r_dim": self.face_r_dim,
-            "tile_count": self.tile_count,
-            "use_srcs": self.use_srcs,
-            "dest_acc": self.dest_acc,
-            "twos_complement": self.twos_complement,
-        }
-
-    def unpack_kwargs(self) -> dict:
-        """What :func:`.l1_codec.unpack_from_l1` takes."""
-        return {**self.pack_kwargs(), "tile_stride_bytes": self.tile_stride_bytes}
-
 
 @dataclass(frozen=True)
 class L1Support:
@@ -141,7 +126,16 @@ class L1Support:
     ) -> bytearray:
         """Lay `tensor` out in L1 as `l1_format`. This is where precision is lost."""
         self.check(l1_format)
-        return pack_to_l1(tensor, l1_format, **geometry.pack_kwargs())
+        return pack_to_l1(
+            tensor,
+            l1_format,
+            tile_count=geometry.tile_count,
+            num_faces=geometry.num_faces,
+            face_r_dim=geometry.face_r_dim,
+            use_srcs=geometry.use_srcs,
+            dest_acc=geometry.dest_acc,
+            twos_complement=geometry.twos_complement,
+        )
 
     def read(
         self, l1_bytes: "L1Buffer", l1_format: DataFormat, geometry: Geometry
@@ -153,7 +147,17 @@ class L1Support:
                 "L1 holds bytes, not a tensor. Build a buffer with "
                 f"pack_to_l1(tensor, {l1_format}) and pass that instead."
             )
-        return unpack_from_l1(l1_bytes, l1_format, **geometry.unpack_kwargs())
+        return unpack_from_l1(
+            l1_bytes,
+            l1_format,
+            tile_count=geometry.tile_count,
+            tile_stride_bytes=geometry.tile_stride_bytes,
+            num_faces=geometry.num_faces,
+            face_r_dim=geometry.face_r_dim,
+            use_srcs=geometry.use_srcs,
+            dest_acc=geometry.dest_acc,
+            twos_complement=geometry.twos_complement,
+        )
 
 
 L1Buffer = Union[Sequence[int], bytes]
