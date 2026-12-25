@@ -267,15 +267,10 @@ static_assert(offsetof(ServiceHeader, mpfe_ports) == 39);
 static_assert(offsetof(ServiceHeader, mpfe_status) == 44);
 static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 
-// How Tensix cores pace the slot they drive. It takes copies and lists, and refuses a CMD_STREAM.
-//
-// The slot's commands run while `run` is positive. One issuer may write run as an absolute 1 or 0; issuers on several
-// cores add 1 to start and -1 to stop with NoC atomics, so a stop that overtakes its start still balances.
-// To stop: lower run, then raise holds, in that order. The kernel starts no more of the slot's reads or writes, lets
-// those in flight finish, and publishes holds as ControlPage::holds_acked. From then until the next start it sends
-// nothing for this client but control pages; other clients of the seat keep copying.
-// Start again only once holds_acked has reached holds: a start before that puts the ack off to the next stop.
-// To drop commands before a start: write discard, and raise run once it has landed. The start copies none of them.
+// How Tensix cores pace the slot they drive; DeviceSeat in client.hpp gives the order an issuer writes these in. The
+// slot takes copies and lists, and refuses a CMD_STREAM. The kernel acks holds in ControlPage::holds_acked once run is
+// not positive and none of the slot's reads or writes is in flight; until the next start it then sends nothing for
+// this client but control pages.
 struct DevicePacing {
     uint32_t enabled;               // host: nonzero for a device-paced slot
     int32_t run;                    // device: copies while positive

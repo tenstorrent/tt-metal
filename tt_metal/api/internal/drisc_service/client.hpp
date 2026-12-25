@@ -152,7 +152,7 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // On a paced slot, commands run while the run word is positive. One issuer may write it as 1 or 0; several add 1 to
 // start and -1 to stop with NoC atomics. To stop, lower run and then raise holds, in that order: once holds_acked
 // reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
-// again. Other clients of the seat keep copying.
+// again: a start before it puts the ack off to the next stop. Other clients of the seat keep copying.
 //
 // To drop commands before a start, write discard and raise run only once it has landed: after a barrier, or on the same
 // NoC and static VC.
