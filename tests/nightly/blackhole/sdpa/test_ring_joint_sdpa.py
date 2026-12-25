@@ -9194,10 +9194,9 @@ if MESH_CONFIG.is_galaxy:
     RING_MLA_CHUNKED_PERF_CHECK_CONFIGS = [
         # (model_name, q_chunk_size, k_chunk_size, ring_size, expected_util, margin)
         # 8-device ring (Galaxy, sp=8 tp=4)
-        # Three-run medians: 5.576 / 8.489 ms. kimi50k runs ~1.6% hotter on the CI host
-        # (71.77% vs a 70.49-70.85% local span), so center it on the span and widen to +/-1.5%.
-        ("kimi50k", 32, 640, 8, 71.2, 0.015),
-        ("kimi_k3", 32, 640, 8, 69.59, DEFAULT_PERF_MARGIN),
+        # Mean Galaxy utilization from Blaze prefill runs 51514352559 and 51728941387.
+        ("kimi50k", 32, 640, 8, 72.52, 0.015),
+        ("kimi_k3", 32, 640, 8, 70.65, DEFAULT_PERF_MARGIN),
     ]
 else:
     RING_MLA_CHUNKED_PERF_CHECK_CONFIGS = [

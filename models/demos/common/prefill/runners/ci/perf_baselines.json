@@ -111,7 +111,7 @@
             "chunk_time_ms": 192
           },
           "@50k": {
-            "throughput_tok_s": 79070,
+            "throughput_tok_s": 84087,
             "ttft_s": 0.79,
             "chunk_time_ms": 225
           },
@@ -341,7 +341,7 @@
         },
         "8kw": {
           "throughput_tok_s": 38973,
-          "ttft_s": 23.14
+          "ttft_s": 22.21
         }
       },
       "sc1": {
@@ -1007,7 +1007,7 @@
         "8kw": {
           "@2k": {
             "throughput_tok_s": 37400,
-            "chunk_time_ms": 466
+            "chunk_time_ms": 438
           },
           "@50k": {
             "throughput_tok_s": 36965,
@@ -1022,7 +1022,7 @@
           "@252k": {
             "throughput_tok_s": 34365,
             "ttft_s": 7.59,
-            "chunk_time_ms": 546
+            "chunk_time_ms": 517
           },
           "@512k": {
             "throughput_tok_s": 32118,
@@ -1075,28 +1075,28 @@
           },
           "@50k": {
             "throughput_tok_s": 36315,
-            "ttft_s": 1.83,
-            "chunk_time_ms": 507
+            "ttft_s": 1.72,
+            "chunk_time_ms": 477
           },
           "@100k": {
             "throughput_tok_s": 35817,
-            "ttft_s": 3.26,
-            "chunk_time_ms": 515
+            "ttft_s": 3.08,
+            "chunk_time_ms": 487
           },
           "@252k": {
-            "throughput_tok_s": 33415,
+            "throughput_tok_s": 35691,
             "ttft_s": 7.78,
             "chunk_time_ms": 527
           },
           "@512k": {
             "throughput_tok_s": 31343,
-            "ttft_s": 16.25,
-            "chunk_time_ms": 575
+            "ttft_s": 15.28,
+            "chunk_time_ms": 543
           },
           "@1M": {
             "throughput_tok_s": 28437,
             "ttft_s": 33.73,
-            "chunk_time_ms": 660
+            "chunk_time_ms": 627
           }
         }
       },
@@ -1158,7 +1158,7 @@
             "chunk_time_ms": 474
           },
           "@1M": {
-            "throughput_tok_s": 33539,
+            "throughput_tok_s": 35475,
             "ttft_s": 28.45,
             "chunk_time_ms": 561
           }
