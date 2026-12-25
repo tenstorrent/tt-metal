@@ -1,0 +1,289 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Prefill of Muse-Glimmer-1.5-30B: one program per chip runs all layers over a chunk of 4 R tile rows (PREFILL.md)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+import torch
+
+import ttnn
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
+
+KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels", "prefill")
+CC = ttnn.CoreCoord
+T16, T32 = 2048, 4096
+KV_BYTES = 34816
+NOC1 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_1_default)
+NOC0 = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_0_default)
+
+# ---- cores (logical): 4 teams of 26 (stream s of team t), chains of 4 for a weight stream, 6 helpers
+PAIR = [0, 2, 7, 9]  # first column of team t's column pair
+# groups 0..9: columns 0, 2, 7, 9 of row g; 10..19: columns 8, 10, 1, 3 of row g - 10; 20..25: columns 4..6, rows p, p+2, ..
+FABRIC = [(4, 8), (5, 8), (6, 8), (4, 9)]  # (link 0, +), (link 0, -), (link 1, +), (link 1, -)
+KVCAST = (5, 9)
+ALL = [(x, y) for x in range(11) for y in range(10)]
+# streams by DRAM bank: 0-3 sit left (NoC column 0), 4-7 right; the reader is the first core of the chain
+LEFT = [1, 9, 17, 3, 11, 19, 24, 2, 10, 0]  # rows 0..9 at column 0 (bank 1 enters at row 0, 3 at 3, 2 at 7, 0 at 9)
+RIGHT = [12, 5, 13, 21, 7, 15, 6, 14, 22, 4]  # rows 0..9 at column 8 (bank 5 at row 1, 7 at 4, 6 at 6, 4 at 9)
+MID = [18, 8, 16, 20, 23, 25]
+
+
+def chain(g: int) -> list:
+    """the 4 cores of weight group g, reader first"""
+    if g < 10:
+        return [(x, g) for x in (0, 2, 7, 9)]
+    if g < 20:
+        return [(x, g - 10) for x in (8, 10, 1, 3)]
+    x, p = 4 + (g - 20) % 3, (g - 20) // 3
+    return [(x, p + 2 * i) for i in range(4)]
+
+
+STREAM_OF_GROUP = LEFT + RIGHT + MID
+GROUP_OF_STREAM = {s: g for g, s in enumerate(STREAM_OF_GROUP)}
+
+
+def team_of(c) -> int:
+    x, y = c
+    return y // 2 if 4 <= x <= 6 else {0: 0, 1: 0, 2: 1, 3: 1, 7: 2, 8: 2, 9: 3, 10: 3}[x]
+
+
+def core(s: int, t: int) -> tuple:
+    return next(c for c in chain(GROUP_OF_STREAM[s]) if team_of(c) == t)
+
+
+CORES = {(s, t): core(s, t) for s in range(26) for t in range(4)}
+assert len(set(CORES.values())) == 104 and not set(CORES.values()) & set(FABRIC + [KVCAST])
+
+
+def crs(cores):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(CC(*c), CC(*c)) for c in cores])
+
+
+# ---- L1 plan of a bucket
+@dataclass
+class Plan:
+    R: int  # tile rows per core; the chunk is 128 R tokens
+    w_slots: int = 0
+    in_slots: int = 3
+    kv_half: int = 2
+    limit: int = 1_300_000
+    regions: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        R = self.R
+        sizes = [("X", 8 * R * T32), ("P", 12 * R * T32), ("ARO", 8 * R * T16), ("AGR", 8 * R * T16), ("RSI", 8 * R * T16),
+                 ("XN", 8 * R * T16), ("CST", 12 * T16), ("NW", 8 * T32), ("SQ", R * T32), ("BC", R * T32), ("CS", 4 * R * T16),
+                 ("U", T32), ("WT", T32), ("RED", max(26, 5 * R) * T32), ("CTRL", self.ctrl_bytes)]  # fmt: skip
+        o, off = 0, {}
+        for n, b in sizes:
+            off[n] = o
+            o += -(-b // T32) * T32
+        off |= {"Q": off["ARO"], "G": off["AGR"], "MRG": off["P"], "NUM": off["RED"], "Q2": off["XN"],
+                "P4": off["XN"] + 4 * R * T16}  # fmt: skip
+        self.regions, self.arena = off, o
+        fixed = o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096
+        if not self.w_slots:
+            self.w_slots = min(40, (self.limit - fixed) // (24 * 1088))
+        assert self.w_slots >= 4, (R, fixed)
+
+    @property
+    def ctrl_bytes(self):
+        return (512 + 128 * self.R) * 4
+
+
+CB = {n: i for i, n in enumerate(["W", "IN", "KV", "TD", "TC", "TP", "A32", "D32", "A16", "KO"])}
+SEM = {n: i for i, n in enumerate(["WARR", "WCRD", "IACK", "IFLAG0", "IFLAG1", "IFLAG2", "PULL", "WORD", "RED", "NF", "Q", "MRDY",
+                                   "MRG", "KVN"])}  # fmt: skip
+SEM |= {"KACK0": 0, "KACK1": 1, "KVW": 2}  # on the broadcaster core only
+N_SEM = 14
+
+
+class Prefill:
+    """Weights and KV are DESIGN.md's tensors; this class owns the small ones (constants, norm weights, rope, embedding)."""
+
+    def __init__(self, mesh, ck: L.Checkpoint, weights, kv, *, layers=None, dtypes=None, embed=None, max_pos=8192, fid=None):
+        """weights[l] = {"A": tensor, "M": tensor}; kv[l] = tensor"""
+        self.mesh, self.ck, self.weights, self.kv = mesh, ck, weights, kv
+        self.layers = sorted(weights) if layers is None else layers
+        self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
+        self.fid = {"QKVG": "HIFI2", "O": "HIFI2", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI2", "EXP": "false"} | (fid or {})
+        rep = ttnn.ReplicateTensorToMesh(mesh)
+        self.rep = rep
+        ones = torch.ones(32, 32)
+        cst = [torch.zeros(32, 32).index_fill(0, torch.tensor([i]), 1.0) for i in range(8)]
+        cst += [ones, ones.tril(), ones.triu(1), torch.zeros(32, 32)]
+        self.cst = ttnn.from_torch(torch.stack(cst)[:, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                   memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)  # fmt: skip
+        nw = torch.ones(L.LAYERS, 2, L.H)
+        for l in weights:
+            nw[l, 0] += ck.layer(l, "post_attention_layernorm")
+            nw[l, 1] += ck.layer(l, "post_feedforward_layernorm")
+        self.nw = self.rm(nw.reshape(1, 1, -1, 256), ttnn.float32)
+        pos = torch.arange(max_pos).float()[:, None] / (500000.0 ** (torch.arange(0, 128, 2).float() / 128))[None]
+        self.rope = ttnn.from_torch(torch.cat([pos.cos(), pos.sin()], -1)[None, None], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                    device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=rep)  # fmt: skip
+        self.embed = embed
+        spec = ttnn.ShardSpec(crs(ALL), [1, 512], ttnn.ShardOrientation.ROW_MAJOR)
+        self.sync = ttnn.from_torch(torch.zeros(1, 1, 110, 512, dtype=torch.int32), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT,
+                                    device=mesh, mesh_mapper=rep,
+                                    memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec))  # fmt: skip
+        self.xy = {c: self._v(c) for c in ALL}
+        self.progs = {}
+
+    def rm(self, x, dt):
+        return ttnn.from_torch(x, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                               mesh_mapper=self.rep)  # fmt: skip
+
+    def _v(self, c):
+        v = self.mesh.worker_core_from_logical_core(CC(*c))
+        return v.x | v.y << 8
+
+    # ---- control words (compute.cpp, dm.cpp, kv_read.cpp)
+    def control(self, plan: Plan, rows):
+        """rows: [(tokens of [start, end), start, page_table_row)], start a multiple of 128 -> (control page, block list)"""
+        ctrl = torch.zeros(plan.ctrl_bytes // 4, dtype=torch.int64)
+        blk = ctrl[64:128].reshape(16, 4)
+        blk[:, 1:3] = 0xFFFFFFFF
+        b, old, new, last = 0, ([], []), [], []
+        for g, (toks, start, table) in enumerate(rows):
+            assert start % 128 == 0 and g < 8
+            p0, n = start // 128, -(-len(toks) // 128)
+            for i in range(n):
+                blk[b + i] = torch.tensor([p0 + i, int(table[p0 + i]), g, 0])
+            ctrl[512 + b * 128 : 512 + b * 128 + len(toks)] = torch.as_tensor(toks)
+            ctrl[16 + 4 * g], ctrl[17 + 4 * g] = p0, p0 + n
+            old[0].extend(int(x) for x in table[max(0, p0 - 16) : p0])
+            old[1].extend(int(x) for x in table[:p0])
+            new.extend(int(x) for x in table[p0 : p0 + n])
+            last.append(b * 128 + len(toks) - 1)
+            b += n
+        assert b <= plan.R, "rows do not fit the bucket"
+        ctrl[0], ctrl[2], ctrl[3] = len(rows), len(old[0]) + len(new), len(old[1]) + len(new)
+        lst = [0, 0, len(old[0]) + len(new), len(old[1]) + len(new), len(new), 0, len(old[0]) + len(new)] + [0] * 9
+        lst += old[0] + new + old[1] + new
+        out = torch.zeros(self.list_words, dtype=torch.int64)
+        out[: len(lst)] = torch.tensor(lst)
+        to32 = lambda x: torch.where(x >= 2**31, x - 2**32, x).to(torch.int32)[None, None, None]  # noqa: E731
+        return to32(ctrl), to32(out), last
+
+    list_words = 16 * 1200
+
+    # ---- the program
+    def build(self, plan: Plan, *, x_in=None, x_out=None, prof=False):
+        R, mesh = plan.R, self.mesh
+        nl, l0 = len(self.layers), self.layers[0]
+        assert self.layers == list(range(l0, l0 + nl))
+        ctrl = self.rm(torch.zeros(1, 1, 1, plan.ctrl_bytes // 4, dtype=torch.int32), ttnn.uint32)
+        lst = self.rm(torch.zeros(1, 1, 1, self.list_words, dtype=torch.int32), ttnn.uint32)
+        d = {"R": R, "NL": nl, "L0": l0, "W_SLOTS": plan.w_slots, "IN_SLOTS": plan.in_slots, "KV_HALF": plan.kv_half,
+             "KV_SLOTS": 2 * plan.kv_half, "CTRL_BYTES": plan.ctrl_bytes, "LIST_BYTES": self.list_words * 4, "PROF": int(prof),
+             "AR_PKTS": -(-2 * R * T16 // 8192), "IN_TENSOR": int(x_in is not None), "OUT_TENSOR": int(x_out is not None)}  # fmt: skip
+        d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
+        d |= {f"O_{k}": v for k, v in plan.regions.items()}
+        d |= {"EXP_APPROX": self.fid["EXP"]} | {f"{k}_FID": v for k, v in self.fid.items() if k != "EXP"}
+        defs = [(k, str(v)) for k, v in d.items()]
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
+        fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731
+        cbs = [ttnn.CBDescriptor(plan.arena, grid, [fmt("A32", ttnn.float32, T32), fmt("D32", ttnn.float32, T32), fmt("A16", ttnn.bfloat16, T16)]),
+               ttnn.CBDescriptor(plan.in_slots * 8 * R * T16, grid, [fmt("IN", ttnn.bfloat16, T16)]),
+               ttnn.CBDescriptor(2 * plan.kv_half * KV_BYTES, grid, [fmt("KV", ttnn.bfloat8_b, 1088)]),
+               ttnn.CBDescriptor(4 * R * 1088, grid, [fmt("KO", ttnn.bfloat8_b, 1088)]),
+               *[ttnn.CBDescriptor(16 * 64, grid, [fmt(n, ttnn.uint32, 64)]) for n in ("TD", "TC", "TP")],
+               ttnn.CBDescriptor(plan.w_slots * 24 * 1088, grid, [fmt("W", ttnn.bfloat8_b, 1088)])]  # fmt: skip
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=grid, initial_value=0) for i in range(N_SEM)]
+        cores = list(CORES.values())
+        cc = ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False,
+                                          bfp8_pack_precise=True)  # fmt: skip
+        modes = [ttnn.UnpackToDestMode.Default] * 64
+        modes[CB["D32"]] = ttnn.UnpackToDestMode.UnpackToDestFp32
+        cc.unpack_to_dest_mode = ttnn._ttnn.program_descriptor.VectorUnpackToDestMode(modes)
+        rects = self.rects()
+        kvb = [self.kv[l].buffer_address() for l in self.layers]
+        tb = [L.TILE_BYTES[self.dtypes[l][t]] for l in self.layers for t in "AM"]
+        wb = [self.weights[l][t].buffer_address() for l in self.layers for t in "AM"]
+        dm_common = kvb + [self.nw.buffer_address(), ctrl.buffer_address(), self.cst.buffer_address(), self.rope.buffer_address(),
+                           (x_in if x_in is not None else self.embed).buffer_address(), x_out.buffer_address() if x_out is not None else 0]  # fmt: skip
+        mpd = ttnn.MeshProgramDescriptor()
+        for chip in range(4):
+            rw, rd, rc, rf, rk, rs = (ttnn.RuntimeArgs() for _ in range(6))
+            for (s, t), c in CORES.items():
+                ch = chain(GROUP_OF_STREAM[s])
+                i = ch.index(c)
+                rw[c[0]][c[1]] = [s, int(i == 0), int(i < 3), self.xy[ch[i - 1]] if i else 0, self.xy[ch[i + 1]] if i < 3 else 0]
+                h = (t * 26 + s) % 2
+                r = [w for q in rects[t] for w in (*q[0], q[1] | (0x100 if c in q[2] else 0))]
+                rd[c[0]][c[1]] = [s, t, self.sync.buffer_address(), self.xy[FABRIC[2 * h]], self.xy[FABRIC[2 * h + 1]], self.xy[KVCAST], *r,
+                                  *[self.xy[CORES[q, t]] for q in range(26)]]  # fmt: skip
+                rc[c[0]][c[1]] = [s, t, chip]
+            for f, c in enumerate(FABRIC):
+                h, dr = divmod(f, 2)
+                clients = [self.xy[CORES[i % 26, i // 26]] for i in range(104) if i % 2 == h]
+                rf[c[0]][c[1]] = [self.sync.buffer_address(), chip, dr, self.xy[FABRIC[f ^ 1]], *clients]
+            rk[KVCAST[0]][KVCAST[1]] = []
+            a, b = self.xy[(0, 0)], self.xy[(10, 9)]
+            rs[KVCAST[0]][KVCAST[1]] = [a & 0xFF, a >> 8, b & 0xFF, b >> 8]
+            mk = lambda f, cs, rt, cfg, common=(): ttnn.KernelDescriptor(  # noqa: E731
+                kernel_source=self.source(f), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs(cs),
+                compile_time_args=[], defines=defs, runtime_args=rt, common_runtime_args=list(common), config=cfg)  # fmt: skip
+            prog = ttnn.ProgramDescriptor(kernels=[
+                mk("fabric.cpp", FABRIC, rf, NOC1), mk("weights.cpp", cores, rw, NOC0, wb + tb), mk("dm.cpp", cores, rd, NOC1, dm_common),
+                mk("compute.cpp", cores, rc, cc), mk("kv_read.cpp", [KVCAST], rk, NOC0, kvb + [lst.buffer_address()]),
+                mk("kv_send.cpp", [KVCAST], rs, NOC1, [lst.buffer_address()])], semaphores=sems, cbs=cbs)  # fmt: skip
+            node = lambda i: mesh.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))  # noqa: E731
+            for f, c in enumerate(FABRIC):
+                h, dr = divmod(f, 2)
+                prog.kernels[0].runtime_args[c[0]][c[1]].extend(
+                    ttnn.setup_fabric_connection(mesh, node(chip), node(chip + (1 if dr == 0 else 3)), h, prog, CC(*c)))  # fmt: skip
+            m = ttnn.MeshCoordinate(0, chip)
+            mpd[ttnn.MeshCoordinateRange(m, m)] = prog
+        io = [t for l in self.layers for t in (self.weights[l]["A"], self.weights[l]["M"], self.kv[l])]
+        io += [self.sync, self.nw, self.cst, self.rope, ctrl, lst] + [t for t in (self.embed, x_in) if t is not None]
+        io.append(x_out if x_out is not None else self.sync)
+        return {"mpd": mpd, "io": io, "ctrl": ctrl, "lst": lst, "plan": plan}
+
+    def rects(self):
+        """per team: two multicast rectangles ((x1, y1, x0, y0) in NoC1 order, cores, the logical cores)"""
+        out = []
+        for t in range(4):
+            r = []
+            for x0, x1, y0, y1 in ((PAIR[t], PAIR[t] + 1, 0, 9), (4, 6, 2 * t, 2 * t + 1)):
+                a, b = self.xy[(x0, y0)], self.xy[(x1, y1)]
+                cs = {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)}
+                r.append(((b & 0xFF, b >> 8, a & 0xFF, a >> 8), len(cs), cs))
+            out.append(r)
+        return out
+
+    @staticmethod
+    def source(name):
+        rd = lambda n: open(os.path.join(KDIR, n)).read()  # noqa: E731
+        return rd(name).replace('#include "dm.hpp"', rd("dm.hpp").replace("#pragma once", ""))
+
+    def write(self, prog, rows):
+        ctrl, lst, last = self.control(prog["plan"], rows)
+        for x, t in ((ctrl, prog["ctrl"]), (lst, prog["lst"])):
+            h = ttnn.from_torch(x, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=self.rep)
+            ttnn.copy_host_to_device_tensor(h, t)
+        return last
+
+    def run(self, prog, rows):
+        last = self.write(prog, rows)
+        ttnn.generic_op(prog["io"], prog["mpd"])
+        return last
+
+
+def print_profile(pf, chips=(0,)):
+    """stage boundaries stamped by dm.cpp (PROF): us from the program's first stamp, median and latest over the 104 cores"""
+    for chip in chips:
+        d = ttnn.to_torch(ttnn.get_device_tensors(pf.sync)[chip]).to(torch.int64).reshape(110, 512) & 0xFFFFFFFF
+        d = d[[ALL.index(c) for c in CORES.values()]]
+        n = int(d[0, 64])
+        t = d[:, 256 : 256 + 2 * n].reshape(104, n, 2)
+        t0 = t[:, 0, 1].min()
+        prev = 0.0
+        for i in range(n):
+            u = (t[:, i, 1] - t0).float() / 1350
+            print(f"  ts {int(t[0, i, 0]):2d}: median {u.median():8.2f} max {u.max():8.2f}  step {u.median() - prev:7.2f}")
+            prev = u.median()
