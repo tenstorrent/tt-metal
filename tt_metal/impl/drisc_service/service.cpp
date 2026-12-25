@@ -674,6 +674,7 @@ std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const Copy> copies
         seat_.chip,
         seat_.translated.str(),
         slot_);
+    check_attached();
     TT_FATAL(
         !copies.empty() && copies.size() <= abi::BATCH_MAX_COMMANDS,
         "drisc_service: a batch carries 1 to {} copies, got {}",

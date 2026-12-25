@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// DRISC service kernel: copies data between NOC endpoints and within its GDDR bank on host request.
+// DRISC service kernel: copies data between NOC endpoints and within its GDDR bank, for clients on the host or the
+// device.
 
 #include <cstddef>
 #include <cstdint>

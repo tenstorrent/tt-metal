@@ -4,8 +4,9 @@
 
 // Client side of the DRISC data mover service: a client-counted kernel on each of a bank's two DRISC seats, shared by
 // up to max_clients_per_seat clients from any processes. The first client launches it, later ones join, and it stops
-// when the last one leaves or dies. Needs no metal device: a bare UMD cluster is enough. Needs an IOMMU: without one
-// the KMD pins only physically contiguous memory, and each seat pins a 12 KB host buffer that is not.
+// when the last one leaves or dies. Needs no metal device: a bare UMD cluster is enough. A seat the host drives needs
+// an IOMMU: without one the KMD pins only physically contiguous memory, and the seat pins a 12 KB host buffer that is
+// not.
 
 #pragma once
 
@@ -150,8 +151,10 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // core that stops the slot for all of them raises holds and waits until holds_acked reaches the value it raised it to.
 //
 // Command i goes to command_queue_addr + (i % queue_capacity) * sizeof(DeviceCommand), and doorbell counts the commands
-// posted. A NoC write into L1 needs its source at the same offset within 16 B as its destination, and commands are 24 B
-// apart, so an issuer in L1 must keep a command for an odd entry 8 B past a 16 B boundary. The kernel checks nothing.
+// posted: raise it only once the command has landed, and at most queue_capacity past the page's done word, or the
+// kernel runs an old command or loses one. A NoC write into L1 needs its source at the same offset within 16 B as its
+// destination, and commands are 24 B apart, so an issuer in L1 must keep a command for an odd entry 8 B past a 16 B
+// boundary. The kernel checks nothing.
 struct DeviceSeat {
     uint32_t drisc_x = 0, drisc_y = 0;
     uint32_t noc = 0;
