@@ -345,9 +345,11 @@ const DFBSpecName DFB_UP_LEFT{"up_left_wrap_inc_cb"};
 const DFBSpecName DFB_INTRA_RIGHT{"intra_kernel_right_inc_cb"};
 const DFBSpecName DFB_INTRA_DOWN_LEFT{"intra_kernel_down_left_wrap_inc_cb"};
 const DFBSpecName DFB_COMPUTE_TMP_IDX{"compute_tmp_idx_cb"};
-const DFBSpecName DFB_PRE_TILIZE{"pre_tilize_cb"};
-const DFBSpecName DFB_FAST_TILIZE{"fast_tilize_cb"};
 const DFBSpecName DFB_OUT{"out_cb"};
+// compute_pool_2d.cpp, TILE output: the untilize target the kernel tilizes into the output shard. A scratchpad, not a
+// self-loop DFB: the kernel orders its PACK and UNPACK threads with the compute semaphore SEM_PACKED.
+const ScratchpadSpecName SCRATCH_PRE_TILIZE{"pre_tilize"};
+const SemaphoreSpecName SEM_PACKED{"packed"};
 const DFBSpecName DFB_OUT_IDX{"out_idx_cb"};
 const DFBSpecName DFB_CONFIG{"config_cb"};
 // [DEBUG] Scratch pack-untilize target, read out (DPRINT'd) from the DM reader — only DM-core
@@ -782,8 +784,7 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
     // mandatory: in_scalar_0, clear_value, in_shard, reader_indices, in_0, out
     constexpr uint32_t num_mandatory_dfbs = 6;
     dfbs.reserve(
-        num_mandatory_dfbs + (return_indices ? 9 : 0) + (cb_sizes.has_pre_tilize ? 2 : 0) +
-        (cb_sizes.has_out_idx ? 1 : 0) + (one_scalar_per_core ? 0 : 1));
+        num_mandatory_dfbs + (return_indices ? 9 : 0) + (cb_sizes.has_out_idx ? 1 : 0) + (one_scalar_per_core ? 0 : 1));
 
     dfbs.push_back(local_dfb(
         DFB_IN_SCALAR_0, cb_sizes.scalar_cb_pagesize, cb_sizes.scalar_cb_npages, params.data_format, scalar_tile));
@@ -846,31 +847,25 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         dfbs.push_back(local_dfb(DFB_INTRA_DOWN_LEFT, idx_pagesize, 1, params.index_format));
     }
 
-    // pre_tilize / fast_tilize: two aliased DFBs over one L1 region (TILED output).
-    if (cb_sizes.has_pre_tilize) {
-        const uint32_t pre_tilize_total = cb_sizes.pre_tilize_cb_pagesize * cb_sizes.pre_tilize_cb_npages;
-        const uint32_t fast_tilize_page_size = tt::tile_size(params.data_format);
-        TT_FATAL(
-            pre_tilize_total % fast_tilize_page_size == 0,
-            "pre_tilize_cb total {} must be a multiple of fast_tilize tile {}",
-            pre_tilize_total,
-            fast_tilize_page_size);
-        DataflowBufferSpec pre = local_dfb(
-            DFB_PRE_TILIZE,
-            cb_sizes.pre_tilize_cb_pagesize,
-            cb_sizes.pre_tilize_cb_npages,
-            params.data_format,
-            tt::tt_metal::Tile());  // full 32x32 pack_untilize target (see the pre_tilize sizing above)
-        pre.advanced_options.alias_with = {DFB_FAST_TILIZE};
-        DataflowBufferSpec fast = local_dfb(
-            DFB_FAST_TILIZE, fast_tilize_page_size, pre_tilize_total / fast_tilize_page_size, params.data_format);
-        fast.advanced_options.alias_with = {DFB_PRE_TILIZE};
-        dfbs.push_back(std::move(pre));
-        dfbs.push_back(std::move(fast));
+    // TILED output of compute_pool_2d.cpp: the output shard is a LocalTensorAccessor and the untilize target a
+    // scratchpad, both touched by the compute kernel only (see SCRATCH_PRE_TILIZE).
+    const bool compute_only_tiled_out = is_output_tiled && !return_indices;
+    if (compute_only_tiled_out) {
+        spec.scratchpads.push_back(ScratchpadSpec{
+            .unique_id = SCRATCH_PRE_TILIZE,
+            .size_per_node = cb_sizes.pre_tilize_cb_pagesize * cb_sizes.pre_tilize_cb_npages,
+            .data_format_metadata = params.data_format,
+            .tile_format_metadata = tt::tt_metal::Tile(),  // full 32x32 pack_untilize target
+        });
+        SemaphoreSpec packed{.unique_id = SEM_PACKED, .target_nodes = all_cores};
+        packed.advanced_options.max_value = 1;  // one tile row in flight between the PACK and UNPACK threads
+        spec.semaphores.push_back(std::move(packed));
     }
 
     // output CB (borrowed output) + optional output index CB (borrowed output_idx)
-    if (is_output_tiled || return_indices) {
+    if (compute_only_tiled_out) {
+        // No out DFB: compute packs the tiles through tensor::output.
+    } else if (return_indices) {
         // Compute packs into out_cb (tiles, or the mpwi row-major faces): keep the real page geometry.
         dfbs.push_back(borrowed_dfb(
             DFB_OUT,
@@ -1262,22 +1257,20 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
                 .accessor_name = "census_config",
                 .endpoint_type = DFBEndpointType::CONSUMER});
         }
-        // pool2d: compute produces output directly into the borrowed output DFB.  The
-        // result stays resident (the DFB is borrowed from OUTPUT_TENSOR and sized to the
-        // full output shard, so the producer never wraps), so there is no real consumer.
-        // Self-loop the compute as producer+consumer to satisfy the SPSC completeness
-        // check. The compute kernel pops
-        // each block after pushing it so the DFB is left balanced (the data stays resident).
-        compute_bindings.push_back(DFBBinding{
-            .dfb_spec_name = DFB_OUT,
-            .accessor_name = "out_cb",
-            .endpoint_type = DFBEndpointType::PRODUCER,
-            .access_pattern = DFBAccessPattern::STRIDED});
-        compute_bindings.push_back(DFBBinding{
-            .dfb_spec_name = DFB_OUT,
-            .accessor_name = "out_cb",
-            .endpoint_type = DFBEndpointType::CONSUMER,
-            .access_pattern = DFBAccessPattern::STRIDED});
+        if (!is_output_tiled) {
+            // Row-major output: out_cb is census-only (see its spec); the self-loop satisfies the SPSC
+            // completeness check. TILE output has no out DFB (tensor::output).
+            compute_bindings.push_back(DFBBinding{
+                .dfb_spec_name = DFB_OUT,
+                .accessor_name = "out_cb",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+                .access_pattern = DFBAccessPattern::STRIDED});
+            compute_bindings.push_back(DFBBinding{
+                .dfb_spec_name = DFB_OUT,
+                .accessor_name = "out_cb",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+                .access_pattern = DFBAccessPattern::STRIDED});
+        }
         // [DEBUG scratch->DM] compute is PRODUCER of the per-reader scratch CB(s); the matching DM reader
         // is the CONSUMER (see make_reader_bindings), so it can wait_front + DPRINT the packed L1.
         compute_bindings.push_back(DFBBinding{
@@ -1285,28 +1278,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
             .accessor_name = "scratch_cb_0",
             .endpoint_type = DFBEndpointType::PRODUCER,
             .access_pattern = DFBAccessPattern::STRIDED});
-        if (cb_sizes.has_pre_tilize) {
-            compute_bindings.push_back(DFBBinding{
-                .dfb_spec_name = DFB_PRE_TILIZE,
-                .accessor_name = "pre_tilize_cb",
-                .endpoint_type = DFBEndpointType::PRODUCER,
-                .access_pattern = DFBAccessPattern::STRIDED});
-            compute_bindings.push_back(DFBBinding{
-                .dfb_spec_name = DFB_PRE_TILIZE,
-                .accessor_name = "pre_tilize_cb",
-                .endpoint_type = DFBEndpointType::CONSUMER,
-                .access_pattern = DFBAccessPattern::STRIDED});
-            compute_bindings.push_back(DFBBinding{
-                .dfb_spec_name = DFB_FAST_TILIZE,
-                .accessor_name = "fast_tilize_cb",
-                .endpoint_type = DFBEndpointType::PRODUCER,
-                .access_pattern = DFBAccessPattern::STRIDED});
-            compute_bindings.push_back(DFBBinding{
-                .dfb_spec_name = DFB_FAST_TILIZE,
-                .accessor_name = "fast_tilize_cb",
-                .endpoint_type = DFBEndpointType::CONSUMER,
-                .access_pattern = DFBAccessPattern::STRIDED});
-        }
     } else {
         // mpwi: compute consumes index/inc CBs (reader-produced), produces pack tmps + self-loops scratch idx.
         compute_bindings.push_back(DFBBinding{
@@ -1421,6 +1392,12 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         .hw_config = compute_hw,
     };
     compute.compiler_options.defines = std::move(compute_defines);
+    if (compute_only_tiled_out) {
+        compute.semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = SEM_PACKED, .accessor_name = "packed"}};
+        compute.scratchpad_bindings = {
+            ScratchpadBinding{.scratchpad_spec_name = SCRATCH_PRE_TILIZE, .accessor_name = "pre_tilize"}};
+        compute.tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}};
+    }
 
     spec.kernels = {reader0};
     if (reader1.has_value()) {
