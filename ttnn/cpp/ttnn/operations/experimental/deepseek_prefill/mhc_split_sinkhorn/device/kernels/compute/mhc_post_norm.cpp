@@ -32,8 +32,9 @@ template <int C>
 ALWI void norm_apply_col() {
     STATS_SFPU(stats_sfpu::norm_apply<C>);
 }
-constexpr uint32_t raw_tiles = 3;
-constexpr uint32_t coef_tiles = 2 * cf;
+constexpr bool engram = get_named_compile_time_arg_val("engram");
+constexpr uint32_t raw_tiles = engram ? 2 : 3;
+constexpr uint32_t coef_tiles = engram ? 1 : 2 * cf;
 
 ALWI void build_coefficient_tiles() {
     cb_wait_front(raw, raw_tiles);
@@ -42,13 +43,18 @@ ALWI void build_coefficient_tiles() {
     reconfig_data_format_srca(raw);
     copy_init(raw);
     copy_tile(raw, 0, 0);
-    copy_tile(raw, 1, 1);
-    STATS_SFPU(stats_sfpu::build_cf);
+    if constexpr (engram) {
+        // Gates have the same four columns as pre, so reuse its row broadcast.
+        STATS_SFPU(stats_sfpu::build_pb);
+    } else {
+        copy_tile(raw, 1, 1);
+        STATS_SFPU(stats_sfpu::build_cf);
+    }
     tile_regs_commit();
     tile_regs_wait();
     pack_reconfig_data_format(coefficients);
     for (uint32_t j = 0; j < coef_tiles; ++j) {
-        pack_tile(2 + j, coefficients);
+        pack_tile((engram ? 1 : 2) + j, coefficients);
     }
     tile_regs_release();
     cb_push_back(coefficients, coef_tiles);
@@ -75,7 +81,7 @@ void mix_and_collapse(uint32_t count) {
         tile_regs_acquire();
         reconfig_data_format_srca(coefficients);
         copy_init(coefficients);
-        for (uint32_t t = 0; t < cf; ++t) {
+        for (uint32_t t = 0; t < (engram ? 1 : cf); ++t) {
             copy_tile(coefficients, t, t);
         }
         reconfig_data_format_srca(coefficients, sublayer);
@@ -86,13 +92,17 @@ void mix_and_collapse(uint32_t count) {
         for (uint32_t t = 1; t <= n; ++t) {
             copy_tile(streams, n * c + t - 1, cf + t);
         }
-        STATS_SFPU(stats_sfpu::mix_half<0>);
-        reconfig_data_format_srca(coefficients);
-        copy_init(coefficients);
-        for (uint32_t t = 0; t < cf; ++t) {
-            copy_tile(coefficients, cf + t, t);
+        if constexpr (engram) {
+            STATS_SFPU(stats_sfpu::gated_update);
+        } else {
+            STATS_SFPU(stats_sfpu::mix_half<0>);
+            reconfig_data_format_srca(coefficients);
+            copy_init(coefficients);
+            for (uint32_t t = 0; t < cf; ++t) {
+                copy_tile(coefficients, cf + t, t);
+            }
+            STATS_SFPU(stats_sfpu::mix_half<1>);
         }
-        STATS_SFPU(stats_sfpu::mix_half<1>);
         if constexpr (get_named_compile_time_arg_val("bf16_streams")) {
             reconfig_data_format_srca(pre);
         }
