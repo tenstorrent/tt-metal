@@ -66,3 +66,19 @@ Per layer, on the stream cores:
   (exp sums and exp-weighted V) are reduced in a fixed order of j.
 - All-reduce: partials in bf16, added in chip order 0, 1, 2, 3 in fp32 on every chip: replicas stay bitwise identical.
 Estimate per layer (16 rows, HiFi2): matmul 83 µs, glue 30-40 µs, against 253 µs of DRAM time at bfp8, 134 at bfp4.
+
+Activation all-gather (tests/probe/gather.py), 26 slices to both strips on NoC1, µs at 8 KB / 512 B per slice: every core
+multicasts at once 77 / 73, one after the other 53 / 46, one collector that multicasts groups of 2 slices 18 / 12, of 26
+slices 14 / 1.9. A multicast costs ~0.5 µs of path set-up whatever its size. -> hub 1's NCRISC collects.
+
+### Attention half
+Cores: streams 26, hubs 2, prep 16 (one per user, columns 3-4, rows 0-7), SDPA 64 (KV block j on core j % 64).
+1. Streams: h @ QKVG, 3 columns each; the row of user u goes to prep core u (fp32).
+2. Prep: q heads (rows 0-7) and k (row 8) of one 16-row tile row: RMS norm (eps scaled by the pre-norm's mean square), RoPE
+   on sliding layers (cos / sin of the step's position made once per step from two 1024-entry tables), q * 3.87 / sqrt(128).
+   v * inv, sigmoid(g * inv). Q (bf16) and the new K, V rows (bfp8) are multicast to the SDPA cores.
+3. SDPA: the owner of the tail block inserts the new row in L1 and writes the touched tiles back to DRAM. e = exp(Q @ K^T),
+   masked in the first and last block only; e @ V and the row sums of the same e. KV blocks are read ahead across layers.
+4. Reduce in two fixed levels (8 x 8 by core index): leader u % 8 of each group, then prep core u: divide, gate, and the
+   32 K-tiles of row u go through the collector to the strips.
+5. Streams: O matmul, all-reduce, post norm, residual.
