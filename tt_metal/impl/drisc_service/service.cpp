@@ -821,6 +821,12 @@ DeviceCommand bank_copy_command(
     const abi::KernelCommand command = abi::make_single_command(
         abi::NocEndpoint{src_addr, seat.bank_noc_xy_addr}, abi::NocEndpoint{dst_addr, abi::noc_xy(dst_x, dst_y)}, size);
     validate_command(command);
+    TT_FATAL(
+        size % abi::NOC_ALIGNMENT == 0,
+        "drisc_service: copy size {} must be a multiple of {} B",
+        size,
+        abi::NOC_ALIGNMENT);
+    TT_FATAL((dst_x | dst_y) >> noc_coord_bits == 0, "drisc_service: ({}, {}) is not a NoC coordinate", dst_x, dst_y);
     check_in_bank(seat, src_addr, size);
     return std::bit_cast<DeviceCommand>(command);
 }
