@@ -18,6 +18,7 @@ from tests.didt.runner.checks import (
     gddr_result,
     loop_seconds,
     missing_node_ids,
+    nd_before_hang,
     read_tail,
     sweep_skipped_windows,
     umd_metal_ids,
@@ -166,6 +167,21 @@ def test_gddr_result_warns_on_corrected_and_fails_on_uncorrected():
     assert gddr_result(Result(Status.PASS), [corr, uncorr], {}).status == Status.FAIL
     assert gddr_result(Result(Status.HANG, "triage x"), [corr], {}).status == Status.HANG
     assert gddr_result(Result(Status.PASS, "ok"), [], {}) == Result(Status.PASS, "ok")
+
+
+def test_nd_before_hang():
+    def line(msg, level="WARNING "):
+        return LOGURU.format(level, "tt_py_test_utils_common.op_test_base:_log_nd_tiles:749", msg)
+
+    tiles = "Device {} tile hashes differ at iteration {}: 90 tiles; tiles per core: {}"
+    log = line(tiles.format(24, 0, "(0,2)x90")) + line(tiles.format(24, 1, "(0,2)x47"))
+    assert nd_before_hang(log) == "ND before the hang: device 24, core (0,2)"
+    log += line(tiles.format(5, 7, "(11,3)x1 (11,9)x2 at 1350 MHz")) + line("Device 6 PCC: 0.98")
+    assert nd_before_hang(log) == "ND before the hang: device 5, cores (11,3) (11,9); device 6; device 24, core (0,2)"
+    many = " ".join(f"({x},0)x1" for x in range(5))
+    assert nd_before_hang(line(tiles.format(3, 0, many))) == "ND before the hang: device 3, 5 cores"
+    assert nd_before_hang(line(tiles.format(3, 0, "no core mapping"))) == "ND before the hang: device 3"
+    assert nd_before_hang(line("Device 24 PCC: 1.0", "DEBUG   ")) == ""
 
 
 def test_loop_seconds_real_log():
