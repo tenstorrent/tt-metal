@@ -23,7 +23,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::mhc_split_sinkhorn {
 std::array<ttnn::Tensor, 3> mhc_split_sinkhorn(
     const ttnn::Tensor& mixes, const ttnn::Tensor& consts, uint32_t n, uint32_t sinkhorn_iters, float eps);
 
-// Four-stream Blackhole prefill, interleaved FP32 TILE. A sublayer separates the
+// Four-stream Blackhole prefill, BF16 or FP32 TILE streams with FP32 coefficients. A sublayer separates the
 // incoming pre collapse from the update using the current Sinkhorn outputs.
 ttnn::Tensor mhc_pre_mix(const ttnn::Tensor& streams, const ttnn::Tensor& pre);
 ttnn::Tensor mhc_post_mix(

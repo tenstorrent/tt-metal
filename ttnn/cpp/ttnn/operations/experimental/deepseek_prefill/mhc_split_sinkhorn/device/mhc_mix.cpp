@@ -57,13 +57,16 @@ struct MhcMixDeviceOperation {
         const auto& x = in.streams;
         const auto rows = x.logical_shape()[-2];
         const auto width = x.logical_shape()[-1];
-        auto check = [&](const Tensor& t, uint32_t cols) {
+        auto check = [&](const Tensor& t, uint32_t cols, DataType dtype) {
             TT_FATAL(
                 t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.device() == x.device(),
                 "mHC inputs must be allocated on the same device");
             TT_FATAL(
-                t.dtype() == DataType::FLOAT32 && t.layout() == Layout::TILE && t.tensor_spec().tile() == Tile{},
-                "mHC needs FP32 32x32 tiles");
+                t.dtype() == dtype && t.layout() == Layout::TILE && t.tensor_spec().tile() == Tile{} &&
+                    !t.tensor_spec().tile().get_transpose_within_face() &&
+                    !t.tensor_spec().tile().get_transpose_of_faces(),
+                "mHC needs {} 32x32 tiles",
+                dtype == DataType::FLOAT32 ? "FP32" : "BF16");
             TT_FATAL(t.memory_config() == ttnn::DRAM_MEMORY_CONFIG, "mHC requires interleaved DRAM");
             TT_FATAL(
                 t.logical_shape() == Shape({1, 1, rows, cols}) &&
@@ -73,12 +76,13 @@ struct MhcMixDeviceOperation {
                 cols,
                 t.logical_shape());
         };
-        check(x, width);
+        TT_FATAL(x.dtype() == DataType::FLOAT32 || x.dtype() == DataType::BFLOAT16, "mHC needs BF16 or FP32 streams");
+        check(x, width, x.dtype());
         TT_FATAL(x.device()->arch() == tt::ARCH::BLACKHOLE, "mHC FP32 mixing requires Blackhole");
-        check(in.coefficients, 4);
+        check(in.coefficients, 4, DataType::FLOAT32);
         if (!params.pre) {
-            check(*in.sublayer, width / 4);
-            check(*in.comb, 16);
+            check(*in.sublayer, width / 4, x.dtype());
+            check(*in.comb, 16, DataType::FLOAT32);
         }
     }
 
@@ -87,7 +91,7 @@ struct MhcMixDeviceOperation {
         const auto& s = in.streams.logical_shape();
         return TensorSpec(
             Shape({1, 1, s[-2], params.pre ? s[-1] / 4 : s[-1]}),
-            TensorLayout(DataType::FLOAT32, PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+            TensorLayout(in.streams.dtype(), PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     }
 
     static Tensor create_output_tensors(const MhcMixParams& params, const MhcMixInputs& in) {
@@ -106,8 +110,9 @@ ProgramDescriptor MhcMixProgramFactory::create_descriptor(
     auto [count, cores, first, second, n_first, n_second] = split_work_to_cores(grid, positions);
     ProgramDescriptor desc;
     constexpr uint32_t streams = 0, sublayer = 1, raw = 2, expanded = 3, result = 16;
-    auto cb = [&](uint8_t index, uint32_t tiles) {
-        constexpr auto format = tt::DataFormat::Float32;
+    const bool bf16 = x.dtype() == DataType::BFLOAT16;
+    const auto storage = bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Float32;
+    auto cb = [&](uint8_t index, uint32_t tiles, tt::DataFormat format) {
         const auto page = tt::tile_size(format);
         desc.cbs.push_back(CBDescriptor{
             .total_size = tiles * page,
@@ -115,14 +120,14 @@ ProgramDescriptor MhcMixProgramFactory::create_descriptor(
             .format_descriptors = {
                 {CBFormatDescriptor{.buffer_index = index, .data_format = format, .page_size = page}}}});
     };
-    cb(streams, 2 * n);
+    cb(streams, 2 * n, storage);
     if (!pre) {
-        cb(sublayer, 2);
+        cb(sublayer, 2, storage);
     }
     // Coefficients live for a full token-tile row. One set per core.
-    cb(raw, pre ? 1 : 2);
-    cb(expanded, pre ? 1 : n + 1);
-    cb(result, pre ? 2 : 2 * n);
+    cb(raw, pre ? 1 : 2, tt::DataFormat::Float32);
+    cb(expanded, pre ? 1 : n + 1, tt::DataFormat::Float32);
+    cb(result, pre ? 2 : 2 * n, storage);
 
     const std::string dir = "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/mhc_split_sinkhorn/device/kernels/";
     KernelDescriptor reader, writer, compute;
@@ -134,12 +139,13 @@ ProgramDescriptor MhcMixProgramFactory::create_descriptor(
     reader.config = ReaderConfigDescriptor{};
     reader.compile_time_args = {streams, sublayer, raw, n, cols, pre};
     TensorAccessorArgs(x.mesh_tensor()).append_to(reader.compile_time_args);
+    TensorAccessorArgs(in.coefficients.mesh_tensor()).append_to(reader.compile_time_args);
     writer.kernel_source = dir + "dataflow/writer_mhc_mix.cpp";
     writer.config = WriterConfigDescriptor{};
     writer.compile_time_args = {result, n, cols, pre};
     TensorAccessorArgs(output.mesh_tensor()).append_to(writer.compile_time_args);
     compute.kernel_source = dir + "compute/mhc_mix.cpp";
-    compute.compile_time_args = {streams, sublayer, raw, expanded, result, n, cols, pre};
+    compute.compile_time_args = {streams, sublayer, raw, expanded, result, n, cols, pre, static_cast<uint32_t>(bf16)};
     std::vector<UnpackToDestMode> modes(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     for (auto index : {streams, sublayer, raw, expanded}) {
         modes[index] = UnpackToDestMode::UnpackToDestFp32;

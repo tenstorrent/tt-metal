@@ -406,7 +406,7 @@
       # Synthetic native mHC checks have no model-checkpoint dependency.
       gated timeout -k 30s 5m env OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
         python3 -m pytest -vvv --tb=short "$T/pcc/test_mhc_mix.py" "$T/pcc/test_mhc.py::test_v41_trace_handoff"
-      grep -qE "(^|[^0-9])37 passed" /tmp/k3_moe_perf.out || { echo "::error::native_mhc: expected 37 passes"; exit 1; }
+      grep -qE "(^|[^0-9])38 passed" /tmp/k3_moe_perf.out || { echo "::error::native_mhc: expected 38 passes"; exit 1; }
       # DeepSeek V4.1 Flash mHC shares this allocation. All five checks must run, including the real checkpoint.
       gated timeout -k 30s 5m env DSV41_GATE_MHC=1 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_OFFLINE=1 \
         DSV41_HF="${DSV41_HF:-/mnt/weka/model-weights/llm/deepseek-ai/DeepSeek-V4.1-Flash-1017-1bae0e10}" \
