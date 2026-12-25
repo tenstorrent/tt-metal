@@ -17,6 +17,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "../multicast.h"
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -167,14 +168,8 @@ void kernel_main() {
                 }
                 if constexpr (num_cores > 1) {
                     noc_semaphore_wait_min(sem(s), (num_cores - 1) * round);
-                    if constexpr (!(DBG & 32)) {
-                        noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), slot_bytes,
-                                                  num_cores - 1);
-                    }
-                    *sem(S + s) = round;
-                    noc_semaphore_set_multicast(get_semaphore(S + s),
-                                                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(S + s)),
-                                                num_cores - 1);
+                    multicast_block(wp, (DBG & 32) ? 0 : slot_bytes, get_semaphore(S + s), round, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0),
+                                    num_cores - 1);
                 }
                 if (P + S < NP) {
                     cb_w.reserve_back((S + 1) * PT);
@@ -183,9 +178,6 @@ void kernel_main() {
                     } else {
                         load(P + S, slot_addr(P + S));
                     }
-                }
-                if constexpr (num_cores > 1) {
-                    noc_async_writes_flushed();
                 }
             }
             if (P < n_panels) {
@@ -236,14 +228,7 @@ void kernel_main() {
                 if constexpr (num_cores > 1) {
                     noc_semaphore_wait(ready, num_cores - 1);
                     noc_semaphore_set(ready, 0);
-                    if constexpr (!(DBG & 32)) {
-                        noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb,
-                                                  num_cores - 1);
-                    }
-                    *valid = 1;
-                    noc_semaphore_set_multicast(valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr),
-                                                num_cores - 1);
-                    noc_async_writes_flushed();
+                    multicast_block(wp, (DBG & 32) ? 0 : PT * wb, valid_addr, 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0), num_cores - 1);
                 }
             }
             if (!is_o) {

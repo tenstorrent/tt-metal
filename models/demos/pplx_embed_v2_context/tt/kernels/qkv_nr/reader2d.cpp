@@ -23,6 +23,7 @@
 #include "api/tensor/noc_traits.h"
 
 #include "q2_prof.hpp"
+#include "../multicast.h"
 
 void kernel_main() {
     Q2INIT();
@@ -143,11 +144,7 @@ void kernel_main() {
         if constexpr (NWR > 0) {
             noc_semaphore_wait(wready, NWR);
             noc_semaphore_set(wready, 0);
-            noc_async_write_multicast(wp, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, wp), WT * wb, NWR);
-            *wvalid = 1;
-            noc_semaphore_set_multicast(
-                wvalid_addr, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, wvalid_addr), NWR);
-            noc_async_writes_flushed();
+            multicast_block(wp, WT * wb, wvalid_addr, 1, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, 0), NWR);
         }
     } else {
         noc_semaphore_set(wvalid, 0);
@@ -199,11 +196,7 @@ void kernel_main() {
                 noc_async_read_barrier();
                 noc_semaphore_wait(xready, NXR);
                 noc_semaphore_set(xready, 0);
-                noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp), Kt * xb, NXR);
-                *xvalid = 1;
-                noc_semaphore_set_multicast(
-                    xvalid_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xvalid_addr), NXR);
-                noc_async_writes_flushed();
+                multicast_block(xp, Kt * xb, xvalid_addr, 1, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0), NXR);
             } else {
                 noc_semaphore_set(xvalid, 0);
                 noc_semaphore_inc(xs_ready, 1);
@@ -214,10 +207,10 @@ void kernel_main() {
                 noc_async_read_barrier();
                 noc_semaphore_wait(cready, NXR);
                 noc_semaphore_set(cready, 0);
-                noc_async_write_multicast_loopback_src(
-                    cp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, cp), Dt * cbytes, NH);
-                noc_async_write_multicast_loopback_src(
-                    sp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, sp), Dt * cbytes, NH);
+                multicast_start();
+                noc_async_write_multicast_loopback_src(cp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, cp), Dt * cbytes, NH, true);
+                noc_async_write_multicast_loopback_src(sp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, sp), Dt * cbytes, NH, true);
+                noc_async_writes_flushed();
                 *cvalid = 1;
                 noc_semaphore_set_multicast_loopback_src(
                     cvalid_addr, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, cvalid_addr), NH);
@@ -308,13 +301,12 @@ void kernel_main() {
                 const uint32_t xp = xbase + (r % XD) * Kt * xb;
                 const uint32_t cp = cbase + (r % XD) * Dt * cbytes;
                 const uint32_t sp = sbase + (r % XD) * Dt * cbytes;
-                noc_async_write_multicast(xp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, xp), Kt * xb, NXR);
-                noc_async_write_multicast(cp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, cp), Dt * cbytes, NXR);
-                noc_async_write_multicast(sp, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, sp), Dt * cbytes, NXR);
-                *cnt = idx;
-                noc_semaphore_set_multicast(cnt_addr, get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, cnt_addr),
-                                            NXR);
-                noc_async_writes_flushed();  // data + count left before the slot / count word can change
+                const uint64_t rect = get_noc_multicast_addr(rmc_x0, rmc_y0, rmc_x1, rmc_y1, 0);
+                multicast_start();
+                multicast_linked(xp, Kt * xb, rect, NXR);
+                multicast_linked(cp, Dt * cbytes, rect, NXR);
+                multicast_linked(sp, Dt * cbytes, rect, NXR);
+                multicast_flag(cnt_addr, idx, rect, NXR);
             } else {
                 while (true) {
                     invalidate_l1_cache();
@@ -361,15 +353,12 @@ void kernel_main() {
                 if constexpr (NXR > 0) {
                     noc_semaphore_wait(xready, NXR);
                     noc_semaphore_set(xready, 0);
-                    noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp), Kt * xb, NXR);
-                    noc_async_write_multicast(
-                        cp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, cp), Dt * cbytes, NXR);
-                    noc_async_write_multicast(
-                        sp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, sp), Dt * cbytes, NXR);
-                    *xvalid = 1;
-                    noc_semaphore_set_multicast(
-                        xvalid_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xvalid_addr), NXR);
-                    noc_async_writes_flushed();
+                    const uint64_t rect = get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0);
+                    multicast_start();
+                    multicast_linked(xp, Kt * xb, rect, NXR);
+                    multicast_linked(cp, Dt * cbytes, rect, NXR);
+                    multicast_linked(sp, Dt * cbytes, rect, NXR);
+                    multicast_flag(xvalid_addr, 1, rect, NXR);
                 }
                 cb_x.push_back(Kt);
                 cb_cos.push_back(Dt);
@@ -417,15 +406,12 @@ void kernel_main() {
                 if constexpr (NXR > 0) {
                     noc_semaphore_wait(xready, NXR);
                     noc_semaphore_set(xready, 0);
-                    noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp), Kt * xb, NXR);
-                    noc_async_write_multicast(
-                        cp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, cp), Dt * cbytes, NXR);
-                    noc_async_write_multicast(
-                        sp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, sp), Dt * cbytes, NXR);
-                    *xvalid = 1;
-                    noc_semaphore_set_multicast(
-                        xvalid_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xvalid_addr), NXR);
-                    noc_async_writes_flushed();
+                    const uint64_t rect = get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0);
+                    multicast_start();
+                    multicast_linked(xp, Kt * xb, rect, NXR);
+                    multicast_linked(cp, Dt * cbytes, rect, NXR);
+                    multicast_linked(sp, Dt * cbytes, rect, NXR);
+                    multicast_flag(xvalid_addr, 1, rect, NXR);
                 }
                 cb_x.push_back(Kt);
                 cb_cos.push_back(Dt);
@@ -465,13 +451,12 @@ void kernel_main() {
                 Q2A(2, q2_y);
                 Q2S(q2_m);
                 noc_semaphore_set(xready, 0);
-                noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp), Kt * xb, NXR);
-                noc_async_write_multicast(cp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, cp), Dt * cbytes, NXR);
-                noc_async_write_multicast(sp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, sp), Dt * cbytes, NXR);
-                *xvalid = 1;
-                noc_semaphore_set_multicast(
-                    xvalid_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xvalid_addr), NXR);
-                noc_async_writes_flushed();  // the slot has left before the compute may pop it
+                const uint64_t rect = get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0);
+                multicast_start();
+                multicast_linked(xp, Kt * xb, rect, NXR);
+                multicast_linked(cp, Dt * cbytes, rect, NXR);
+                multicast_linked(sp, Dt * cbytes, rect, NXR);
+                multicast_flag(xvalid_addr, 1, rect, NXR);
                 Q2A(3, q2_m);
             }
         } else {

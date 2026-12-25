@@ -22,6 +22,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "../multicast.h"
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -142,15 +143,8 @@ void kernel_main() {
                     }
                     const uint32_t a = xbase + r * Kt * xb;
                     const uint32_t cnt_addr = get_semaphore(3 + o);
-                    if constexpr (!(DBG & 8)) {
-                        noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a),
-                                                  Kt * xb, nrowc - 1, true);
-                    }
-                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cnt_addr) = idx;
-                    noc_semaphore_set_multicast(cnt_addr,
-                                                get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, cnt_addr),
-                                                nrowc - 1);
-                    noc_async_writes_flushed();
+                    multicast_block(a, (DBG & 8) ? 0 : Kt * xb, cnt_addr, idx,
+                                    get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0), nrowc - 1);
                 } else {
                     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3 + o)), idx);
                 }
@@ -167,15 +161,8 @@ void kernel_main() {
                         issue_row(r + 1);  // overlaps the multicast of row r
                     }
                     const uint32_t a = xbase + r * Kt * xb;
-                    if constexpr (!(DBG & 8)) {
-                        noc_async_write_multicast(a, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, a),
-                                                  Kt * xb, nrowc - 1);
-                    }
-                    noc_async_writes_flushed();  // the count word below is re-written per row
-                    *xcount = rb + r + 1;
-                    noc_semaphore_set_multicast(xcount_addr,
-                                                get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xcount_addr),
-                                                nrowc - 1);
+                    multicast_block(a, (DBG & 8) ? 0 : Kt * xb, xcount_addr, rb + r + 1,
+                                    get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0), nrowc - 1);
                     cb_x.push_back(Kt);
                 }
             } else {
@@ -238,15 +225,7 @@ void kernel_main() {
                 if constexpr (ncol > 1) {
                     noc_semaphore_wait(ready, ncol - 1);
                     noc_semaphore_set(ready, 0);
-                    if constexpr (!(DBG & 2)) {
-                        noc_async_write_multicast(wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb,
-                                                  ncol - 1);
-                    }
-                    *valid = 1;
-                    noc_semaphore_set_multicast(valid_addr,
-                                                get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr),
-                                                ncol - 1);
-                    noc_async_writes_flushed();
+                    multicast_block(wp, (DBG & 2) ? 0 : PT * wb, valid_addr, 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0), ncol - 1);
                 }
             }
             cb_w.push_back(PT);

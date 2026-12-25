@@ -18,6 +18,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "../multicast.h"
 
 #ifndef HEADS
 #define HEADS 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
@@ -159,18 +160,11 @@ void kernel_main() {
             if constexpr (num_cores > 1) {
                 noc_semaphore_wait(ready, num_cores - 1);
                 noc_semaphore_set(ready, 0);
-                noc_async_write_multicast(
-                    wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
-                *valid = 1;
-                noc_semaphore_set_multicast(
-                    valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr), num_cores - 1);
+                multicast_block(wp, PT * wb, valid_addr, 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0), num_cores - 1);
             }
             if (p + 1 < n_panels) {
                 cb_w.reserve_back(2 * PT);  // both slots free: the compute here has consumed panel p - 1
                 read_panel(p + 1, wp == slot0 ? slot0 + PT * wb : slot0);
-            }
-            if constexpr (num_cores > 1) {
-                noc_async_writes_flushed();  // panel p's multicast has left this slot before the compute may pop it
             }
         } else if (WREAD && is_sender) {
             const uint32_t q = p + 1 < n_panels ? 2 : 1;
@@ -179,22 +173,12 @@ void kernel_main() {
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(3)), p + 1);
             if constexpr (QC && num_cores > 1) {
                 noc_semaphore_wait_min(qc_cred(p), (num_cores - 1) * (p / 2 + 1));
-                noc_async_write_multicast(
-                    wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
-                *qc_got = p + 1;
-                noc_semaphore_set_multicast(get_semaphore(5),
-                                            get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, get_semaphore(5)),
-                                            num_cores - 1);
-                noc_async_writes_flushed();
+                multicast_block(wp, PT * wb, get_semaphore(5), p + 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0),
+                                num_cores - 1);
             } else if constexpr (num_cores > 1) {
                 noc_semaphore_wait(ready, num_cores - 1);
                 noc_semaphore_set(ready, 0);
-                noc_async_write_multicast(
-                    wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
-                *valid = 1;
-                noc_semaphore_set_multicast(
-                    valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr), num_cores - 1);
-                noc_async_writes_flushed();
+                multicast_block(wp, PT * wb, valid_addr, 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0), num_cores - 1);
             }
         } else if (is_sender) {
             for (uint32_t k = 0; k < Kt; ++k) {
@@ -206,12 +190,7 @@ void kernel_main() {
             if constexpr (num_cores > 1) {
                 noc_semaphore_wait(ready, num_cores - 1);
                 noc_semaphore_set(ready, 0);
-                noc_async_write_multicast(
-                    wp, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, wp), PT * wb, num_cores - 1);
-                *valid = 1;
-                noc_semaphore_set_multicast(
-                    valid_addr, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr), num_cores - 1);
-                noc_async_writes_flushed();
+                multicast_block(wp, PT * wb, valid_addr, 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0), num_cores - 1);
             }
         } else if constexpr (QC) {
             if (p + 1 < n_panels) {

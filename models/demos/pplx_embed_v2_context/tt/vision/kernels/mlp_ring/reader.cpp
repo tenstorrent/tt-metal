@@ -19,6 +19,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "../ln_split/residual.hpp"
 #include "../ln_split/units.hpp"
+#include "../../../kernels/multicast.h"
 
 void kernel_main() {
     uint32_t a = 0;
@@ -109,10 +110,12 @@ void kernel_main() {
             noc_async_read_barrier();
             noc_semaphore_wait(ready, G - 1);
             noc_semaphore_set(ready, 0);
+            multicast_start();
             noc_async_write_multicast_loopback_src(
-                x_addr, get_noc_multicast_addr(x0, y, x1, y, base + (u % NX) * UNIT * xb), ((nr - 2 * u) < 2 ? 1 : 2) * Kt1 * xb, G);
+                x_addr, get_noc_multicast_addr(x0, y, x1, y, base + (u % NX) * UNIT * xb), ((nr - 2 * u) < 2 ? 1 : 2) * Kt1 * xb, G, true);
+            noc_async_writes_flushed();
             *valid = 1;
-            noc_semaphore_set_multicast(valid_addr, get_noc_multicast_addr(x0, y, x1, y, valid_addr), G - 1);
+            noc_semaphore_set_multicast_loopback_src(valid_addr, get_noc_multicast_addr(x0, y, x1, y, valid_addr), G);
             noc_async_write_barrier();  // the own copy
         } else {
             noc_semaphore_set(valid, 0);
@@ -152,10 +155,7 @@ void kernel_main() {
             noc_async_read_barrier();
             noc_semaphore_wait(ready, G - 1);
             noc_semaphore_set(ready, 0);
-            noc_async_write_multicast(p, get_noc_multicast_addr(x0, y, x1, y, p), h * Kt1 * xb, G - 1);
-            *valid = 1;
-            noc_semaphore_set_multicast(valid_addr, get_noc_multicast_addr(x0, y, x1, y, valid_addr), G - 1);
-            noc_async_writes_flushed();
+            multicast_block(p, h * Kt1 * xb, valid_addr, 1, get_noc_multicast_addr(x0, y, x1, y, 0), G - 1);
             mine += TURNS ? G : 1;
             issued = false;
         } else {

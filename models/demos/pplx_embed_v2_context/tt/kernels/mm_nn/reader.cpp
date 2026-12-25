@@ -23,6 +23,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "../multicast.h"
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -70,8 +71,6 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* xfree = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xfree_addr);
     const uint32_t wcnt_addr = get_semaphore(2 + (wme < SW ? wme : 0));
     const uint32_t xcnt_addr = get_semaphore(2 + SW + (xme < S ? xme : 0));
-    volatile tt_l1_ptr uint32_t* wcnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wcnt_addr);
-    volatile tt_l1_ptr uint32_t* xcnt = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(xcnt_addr);
     const uint32_t WB = kb * nc;  // tiles per weight block
     const uint32_t wbase = cb_w.get_write_ptr();  // resident: block j at wbase + j * WB * wb
     const uint32_t total = nr * nk;
@@ -142,12 +141,8 @@ void kernel_main() {
                             noc_semaphore_wait(wready, ncol - 1);
                         }
                         const uint32_t src = wbase + j * WB * wb;
-                        noc_async_write_multicast(src, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, src),
-                                                  WB * wb, ncol - 1, true);
-                        *wcnt = j / SW + 1;
-                        noc_semaphore_set_multicast(
-                            wcnt_addr, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, wcnt_addr), ncol - 1);
-                        noc_async_writes_flushed();
+                        multicast_block(src, WB * wb, wcnt_addr, j / SW + 1, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, 0),
+                                        ncol - 1);
                     }
                 } else {
                     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2 + ow)),
@@ -173,14 +168,8 @@ void kernel_main() {
                 }
                 if constexpr (nrowc > 1) {
                     noc_semaphore_wait_min(xfree, (nrowc - 1) * (k + 1));
-                    if constexpr (!(DBG & 2)) {
-                        noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp),
-                                                  kb * xb, nrowc - 1, true);
-                    }
-                    *xcnt = k + 1;
-                    noc_semaphore_set_multicast(
-                        xcnt_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xcnt_addr), nrowc - 1);
-                    noc_async_writes_flushed();
+                    multicast_block(xp, (DBG & 2) ? 0 : kb * xb, xcnt_addr, k + 1,
+                                    get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0), nrowc - 1);
                 }
             } else {
                 cb_x.reserve_back(kb);

@@ -12,14 +12,14 @@
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
+#include "../../../kernels/multicast.h"
 
 inline void send_slice(uint32_t p, uint32_t bytes, uint32_t sem, uint32_t x, uint32_t yfirst, uint32_t ylast, uint32_t others) {
-    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
     if (others) {
         const uint32_t from = noc_index ? ylast : yfirst, to = noc_index ? yfirst : ylast;  // NOC 1 goes up
-        noc_async_write_multicast(p, get_noc_multicast_addr(x, from, x, to, p), bytes, others);
-        noc_semaphore_set_multicast(sem, get_noc_multicast_addr(x, from, x, to, sem), others);
-        noc_async_writes_flushed();
+        multicast_block(p, bytes, sem, 1, get_noc_multicast_addr(x, from, x, to, 0), others);
+    } else {
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem) = 1;
     }
 }
 

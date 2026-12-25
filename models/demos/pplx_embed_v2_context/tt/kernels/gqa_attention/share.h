@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "../multicast.h"
+
 struct Share {
     uint32_t ready_addr, valid_addr, cores;
     uint64_t sender_ready;
@@ -31,10 +33,7 @@ struct Share {
         auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready_addr);
         noc_semaphore_wait(ready, cores - 1);
         noc_semaphore_set(ready, 0);
-        noc_async_write_multicast(addr, get_noc_multicast_addr(x0, y0, x1, y1, addr), bytes, cores - 1);
-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr) = 1;
-        noc_semaphore_set_multicast(valid_addr, get_noc_multicast_addr(x0, y0, x1, y1, valid_addr), cores - 1);
-        noc_async_writes_flushed();
+        multicast_block(addr, bytes, valid_addr, 1, get_noc_multicast_addr(x0, y0, x1, y1, 0), cores - 1);
     }
     void receive() const {
         auto* valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr);

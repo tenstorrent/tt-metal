@@ -16,6 +16,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "window.h"
+#include "../multicast.h"
 
 void kernel_main() {
     uint32_t a = 0;
@@ -128,12 +129,7 @@ void kernel_main() {
                 ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + next_w % S)) {
                 const uint32_t src = wbase + (next_w % S) * PT * wb, va = get_semaphore(1 + wme);
                 LOG_ADD(4, -);
-                if constexpr (!(DBG & 64)) {
-                    noc_async_write_multicast(src, get_noc_multicast_addr(rx0, ry, rx1, ry, src), PT * wb, GX - 1);
-                }
-                *sem(1 + wme) = ++waits;
-                noc_semaphore_set_multicast(va, get_noc_multicast_addr(rx0, ry, rx1, ry, va), GX - 1);
-                noc_async_writes_flushed();
+                multicast_block(src, (DBG & 64) ? 0 : PT * wb, va, ++waits, get_noc_multicast_addr(rx0, ry, rx1, ry, 0), GX - 1);
                 LOG_ADD(4, +);
                 next_w += Q;
             }
@@ -156,13 +152,8 @@ void kernel_main() {
                     }
                     LOG_ADD(4, -);
                     const uint32_t src = wbase + (next_w % S) * PT * wb;
-                    if constexpr (!(DBG & 64)) {
-                        noc_async_write_multicast(src, get_noc_multicast_addr(rx0, ry, rx1, ry, src), PT * wb, GX - 1);
-                    }
-                    *sem(1 + wme) = waits;
-                    const uint32_t va = get_semaphore(1 + wme);
-                    noc_semaphore_set_multicast(va, get_noc_multicast_addr(rx0, ry, rx1, ry, va), GX - 1);
-                    noc_async_writes_flushed();
+                    multicast_block(src, (DBG & 64) ? 0 : PT * wb, get_semaphore(1 + wme), waits, get_noc_multicast_addr(rx0, ry, rx1, ry, 0),
+                                    GX - 1);
                     LOG_ADD(4, +);
                     next_w += Q;
                     w_read = false;

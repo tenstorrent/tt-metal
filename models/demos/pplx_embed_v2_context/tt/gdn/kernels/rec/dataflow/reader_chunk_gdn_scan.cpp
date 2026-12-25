@@ -339,6 +339,8 @@ void kernel_main() {
         ready.wait(num_dests);
         ready.set(0);
 
+        noc.async_write_barrier();  // the previous chunk's multicasts are acknowledged: only one may be under way
+
         // Data mcasts, linked so they chain with the flag mcast on one static VC (data-before-
         // flag ordering). num_dests excludes the sender — no local copy is performed.
         // Each group goes from its staged slot, at the CB's write pointer, to the same slot on the

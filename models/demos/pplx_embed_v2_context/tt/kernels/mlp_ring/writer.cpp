@@ -16,6 +16,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "window.h"
+#include "../multicast.h"
 
 void kernel_main() {
     uint32_t a = 0;
@@ -80,12 +81,7 @@ void kernel_main() {
         for (uint32_t r = xme; r < nr; r += XS) {
             noc_async_read_barrier();
             const uint32_t src = xbase + r * Kt * xb;
-            if constexpr (!(DBG & 128)) {
-                noc_async_write_multicast(src, get_noc_multicast_addr(cx, cy1, cx, cy0, src), Kt * xb, GY - 1);
-            }
-            *sem(5 + xme) = r / XS + 1;
-            noc_semaphore_set_multicast(ca, get_noc_multicast_addr(cx, cy1, cx, cy0, ca), GY - 1);
-            noc_async_writes_flushed();
+            multicast_block(src, (DBG & 128) ? 0 : Kt * xb, ca, r / XS + 1, get_noc_multicast_addr(cx, cy1, cx, cy0, 0), GY - 1);
             if (r + XS < nr) {
                 read_x(r + XS);
             }
@@ -110,13 +106,9 @@ void kernel_main() {
             noc_async_read_barrier();
         }
         LOG(0);
-        if constexpr (!(DBG & 256)) {  // a rectangle on NOC 1 is named from its far corner
-            noc_async_write_multicast(src, get_noc_multicast_addr(rx1, ry, rx0, ry, src), (k1 - k0) * N2 * wb, GX - 1);
-        }
-        const uint32_t va = get_semaphore(9 + share);
-        *sem(9 + share) = 1;
-        noc_semaphore_set_multicast(va, get_noc_multicast_addr(rx1, ry, rx0, ry, va), GX - 1);
-        noc_async_writes_flushed();
+        // a rectangle on NOC 1 is named from its far corner
+        multicast_block(src, (DBG & 256) ? 0 : (k1 - k0) * N2 * wb, get_semaphore(9 + share), 1, get_noc_multicast_addr(rx1, ry, rx0, ry, 0),
+                        GX - 1);
     }
     for (uint32_t i = 0; i < S2; ++i) {
         noc_semaphore_wait_min(sem(9 + i), 1);

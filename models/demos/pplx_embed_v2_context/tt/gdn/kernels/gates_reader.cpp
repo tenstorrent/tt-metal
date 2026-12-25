@@ -11,6 +11,7 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "../../kernels/multicast.h"
 #endif
 
 void kernel_main() {
@@ -68,7 +69,6 @@ void kernel_main() {
             noc.async_read_barrier();
             const uint32_t base = CircularBuffer(cb_wb).get_write_ptr();
             const uint32_t nrect = get_arg_val<uint32_t>(MC + 1);
-            MulticastEndpoint mdst;
             for (uint32_t r = 0; r < nrect; r++) {
                 const uint32_t a = MC + 2 + 5 * r;
                 uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
@@ -77,26 +77,7 @@ void kernel_main() {
                     uint32_t t = x0; x0 = x1; x1 = t;
                     t = y0; y0 = y1; y1 = t;
                 }
-                noc.async_write_multicast(
-                    CoreLocalMem<uint32_t>(base),
-                    mdst,
-                    Kt * wbb,
-                    get_arg_val<uint32_t>(a + 4),
-                    {},
-                    {.noc_x_start = x0, .noc_y_start = y0, .noc_x_end = x1, .noc_y_end = y1, .addr = base},
-                    /*linked=*/false);
-            }
-            noc.async_write_barrier();  // the weights have landed (acked) before any flag is raised
-            wsem.set(1);
-            for (uint32_t r = 0; r < nrect; r++) {
-                const uint32_t a = MC + 2 + 5 * r;
-                uint32_t x0 = get_arg_val<uint32_t>(a), y0 = get_arg_val<uint32_t>(a + 1);
-                uint32_t x1 = get_arg_val<uint32_t>(a + 2), y1 = get_arg_val<uint32_t>(a + 3);
-                if constexpr (NOC_INDEX == 1) {
-                    uint32_t t = x0; x0 = x1; x1 = t;
-                    t = y0; y0 = y1; y1 = t;
-                }
-                wsem.set_multicast(noc, x0, y0, x1, y1, get_arg_val<uint32_t>(a + 4));
+                multicast_block(base, Kt * wbb, get_semaphore(0), 1, get_noc_multicast_addr(x0, y0, x1, y1, 0), get_arg_val<uint32_t>(a + 4));
             }
             noc.async_write_barrier();
         } else {

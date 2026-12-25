@@ -24,6 +24,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "../multicast.h"
 
 void kernel_main() {
     const uint32_t x_addr = get_arg_val<uint32_t>(0);
@@ -244,18 +245,11 @@ void kernel_main() {
             const uint32_t src = slot(p) + k0 * pw * wb;
             noc_semaphore_wait(ready, num_cores - 1);
             noc_semaphore_set(ready, 0);
-            noc_async_write_multicast(src, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, src), KS * pw * wb,
-                                      num_cores - 1);
-            volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr[me]);
-            *v = 1;
-            noc_semaphore_set_multicast(valid_addr[me],
-                                        get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr[me]),
-                                        num_cores - 1);
+            multicast_block(src, KS * pw * wb, valid_addr[me], 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0), num_cores - 1);
             if (p + 1 < n_panels) {
                 cb_w.reserve_back(2 * PT);  // slot p (not pushed yet) + slot p + 1
                 issue(p + 1);
             }
-            noc_async_writes_flushed();
             for (uint32_t s = 0; s < S; ++s) {
                 if (s != me) {
                     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr[s]), 1);
@@ -301,16 +295,8 @@ void kernel_main() {
                 const uint32_t src = wp + k0 * pw * wb;
                 noc_semaphore_wait(ready, num_cores - 1);
                 noc_semaphore_set(ready, 0);
-                if constexpr (!(DBG & 4)) {
-                    noc_async_write_multicast(src, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, src),
-                                              KS * pw * wb, num_cores - 1);
-                }
-                volatile tt_l1_ptr uint32_t* v = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(valid_addr[me]);
-                *v = 1;
-                noc_semaphore_set_multicast(valid_addr[me],
-                                            get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, valid_addr[me]),
-                                            num_cores - 1);
-                noc_async_writes_flushed();
+                multicast_block(src, (DBG & 4) ? 0 : KS * pw * wb, valid_addr[me], 1, get_noc_multicast_addr(mc_x0, mc_y0, mc_x1, mc_y1, 0),
+                                num_cores - 1);
             }
         }
         for (uint32_t s = 0; s < S; ++s) {

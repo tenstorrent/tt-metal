@@ -18,6 +18,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "../multicast.h"
 
 void kernel_main() {
     uint32_t a = 0;
@@ -107,11 +108,7 @@ void kernel_main() {
             if constexpr (NXR > 0) {
                 noc_semaphore_wait(xready, NXR);
                 noc_semaphore_set(xready, 0);
-                noc_async_write_multicast(xp, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xp), Kt * xb, NXR);
-                *xvalid = 1;
-                noc_semaphore_set_multicast(
-                    xvalid_addr, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, xvalid_addr), NXR);
-                noc_async_writes_flushed();
+                multicast_block(xp, Kt * xb, xvalid_addr, 1, get_noc_multicast_addr(xmc_x0, xmc_y0, xmc_x1, xmc_y1, 0), NXR);
             }
         } else {
             noc_semaphore_set(xvalid, 0);
@@ -204,11 +201,8 @@ void kernel_main() {
             const uint32_t k0 = ch * G2D_WCHUNK;
             const uint32_t k1 = k0 + G2D_WCHUNK < Kt ? k0 + G2D_WCHUNK : Kt;
             const uint32_t src = wp + k0 * St * wb;
-            noc_async_write_multicast(src, wmc | src, (k1 - k0) * St * wb, NWR);
+            multicast_block(src, (k1 - k0) * St * wb, wvalid_addr, ch + 1 == nch, wmc, NWR);  // the last chunk raises the flag
         }
-        *wvalid = 1;
-        noc_semaphore_set_multicast(wvalid_addr, wmc | wvalid_addr, NWR);
-        noc_async_writes_flushed();
         noc_async_read_set_trid(0);
 #else
         for (uint32_t k = 0; k < Kt; ++k) {
@@ -222,13 +216,12 @@ void kernel_main() {
         if constexpr (NWR > 0) {
             noc_semaphore_wait(wready, NWR);
             noc_semaphore_set(wready, 0);
-#ifndef G2D_DBG_NOW
-            noc_async_write_multicast(wp, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, wp), WT * wb, NWR);
+#ifdef G2D_DBG_NOW
+            const uint32_t bytes = 0;
+#else
+            const uint32_t bytes = WT * wb;
 #endif
-            *wvalid = 1;
-            noc_semaphore_set_multicast(
-                wvalid_addr, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, wvalid_addr), NWR);
-            noc_async_writes_flushed();
+            multicast_block(wp, bytes, wvalid_addr, 1, get_noc_multicast_addr(wmc_x0, wmc_y0, wmc_x1, wmc_y1, 0), NWR);
         }
 #endif
     } else {
