@@ -56,10 +56,12 @@ DRAFT_TOKENS = COT_CAP + 1
 # Euler steps of the flow; the checkpoint's config runs 10. Halving them halves the flow's device time and keeps the
 # trajectories within the accuracy the model is held to.
 FLOW_STEPS = 5
-# Frame store slots: every capture of the six cameras over their longest frame offset, 2 s at 10 Hz with the newest.
-# Past its first tick a stream encodes one frame per camera a tick, and the store gives a new frame the slot written
-# longest ago, so it holds each camera's newest frames of the last 21 ticks, which span the 2 s.
-FRAME_STORE_SLOTS = 6 * 21
+# Frame store slots: the six cameras' newest frames of the last 24 ticks. A stream asks again for frames up to its
+# longest offset, 2 s or 20 ticks, back, and the store gives a new frame the slot written longest ago among the frames
+# the prompt does not list. Slots for 21 ticks hold the 2 s only while every tick writes six frames: the first ticks
+# write more, the front cameras' 2 s frames age out, and each tick re-encoding them writes eight, which ages out the
+# next ones, so a stream at exact offsets stays at eight frames a tick. Three ticks of slack let it settle at six.
+FRAME_STORE_SLOTS = 6 * 24
 
 
 @dataclass
