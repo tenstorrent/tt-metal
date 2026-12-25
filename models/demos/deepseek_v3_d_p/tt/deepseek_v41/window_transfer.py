@@ -67,8 +67,11 @@ class WindowDispatch:
 
     def plan(self, metadata):
         ttnn.experimental.deepseek_prefill.plan_flash_window(metadata, self.ids, self.slot)
+        # The stage holds this chunk's plan through its last layer. Release the
+        # planner's cached reference so a later capture cannot retain its tables.
+        plan = self.planner.plan(self.ids, stripe_chunk=self.STRIPE, max_rows=32 * self.LOCAL_ROWS)
         self.planner.invalidate()
-        return self.planner.plan(self.ids, stripe_chunk=self.STRIPE, max_rows=32 * self.LOCAL_ROWS)
+        return plan
 
     def land(self, kv, metadata, shard, indices, plan):
         op = ttnn.experimental.deepseek_prefill
