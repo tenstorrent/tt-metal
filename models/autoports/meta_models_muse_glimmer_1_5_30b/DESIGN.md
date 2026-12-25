@@ -29,8 +29,13 @@ LM head: chip c holds vocab ids [51200 c, 51200 (c + 1)): streams 0..23 64 tile 
 
 ## KV cache — shared
 A block = 128 tokens. Per layer one DRAM tensor over the 8 banks; physical block p: bank p % 8, row p // 8, 32 bfp8 tiles
-(34816 B) = K [4 token tiles × 4 dim tiles] then V [4 × 4]; tile rows are tokens. K is stored after RMS norm (and RoPE on
+(34816 B): tiles 0..15 = K in DIM-major order, tile d * 4 + j = dims [32 d, 32 d + 32) of tokens [32 j, 32 j + 32);
+tiles 16..31 = V in token-major order, tile 16 + j * 4 + d. In every tile rows are tokens, columns dims (K is transposed
+by the unpacker, so q @ K^T and e @ V both run as 4-column matmuls over contiguous tiles). K is stored after RMS norm (and RoPE on
 the sliding layers), unscaled; Q carries the 3.87. Scores are bounded: |q·k|/sqrt(128) ≤ 3.87·sqrt(128) = 43.8, so
 exp() fits fp32 without a max subtraction, and exp-sums and exp-weighted sums from any split of the tokens just add.
 A token's row in a bfp8 tile is self-contained (one exponent byte + 16 mantissa bytes per face row): appending a token
 copies bytes.
+
+Determinism: a request's numbers may not depend on its slot, its physical blocks or the rest of the batch. Which core
+handles a KV block, and the order partial sums are added in, depend only on the block's logical index.
