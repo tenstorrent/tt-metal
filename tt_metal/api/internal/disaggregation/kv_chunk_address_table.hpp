@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -268,6 +269,16 @@ public:
     std::vector<uint8_t> read_device_chunk(
         uint32_t layer, uint32_t position, uint32_t slot, const std::string& config) const;
 
+    // A prefill-only destination for a contiguous range of KV layers. Its
+    // single-config table numbers those layers from zero on the replica host.
+    struct RestoreReplica {
+        uint32_t config_id;
+        uint32_t first_layer;
+        std::shared_ptr<const KvChunkAddressTable> locations;
+    };
+    void add_restore_replica(uint32_t config_id, uint32_t first_layer, KvChunkAddressTable locations);
+    const std::vector<RestoreReplica>& restore_replicas() const { return restore_replicas_; }
+
     // --- Config introspection ---
 
     // Number of configs ("groups") held by this table.
@@ -295,6 +306,7 @@ private:
     uint32_t to_chunk_index(uint32_t config_id, uint32_t position) const;
     void validate_args(uint32_t config_id, uint32_t layer, uint32_t position, uint32_t slot) const;
 
+    std::vector<RestoreReplica> restore_replicas_;
     std::vector<KvChunkAddressTableConfig> configs_;
     std::vector<std::string> config_names_;                        // config_id -> name
     std::unordered_map<std::string, uint32_t> name_to_config_id_;  // name -> config_id

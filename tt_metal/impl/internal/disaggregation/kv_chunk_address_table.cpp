@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 
 #include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
@@ -19,6 +20,22 @@
 #include "tt_metal/impl/internal/disaggregation/noc_addr.hpp"
 
 namespace tt::tt_metal::internal::disaggregation {
+
+void KvChunkAddressTable::add_restore_replica(uint32_t config_id, uint32_t first_layer, KvChunkAddressTable locations) {
+    const auto& primary = config(config_id);
+    if (locations.num_configs() != 1 || !locations.restore_replicas().empty()) {
+        throw std::invalid_argument("Expected one non-nested restore config");
+    }
+    const auto& replica = locations.config();
+    if (primary.tensor_type != KvChunkTensorType::Kv || replica.tensor_type != KvChunkTensorType::Kv ||
+        replica.num_layers == 0 || first_layer >= primary.num_layers ||
+        replica.num_layers > primary.num_layers - first_layer || replica.num_slots != primary.num_slots ||
+        replica.chunk_n_tokens != primary.chunk_n_tokens || replica.chunk_size_bytes != primary.chunk_size_bytes ||
+        replica.max_sequence_length != primary.max_sequence_length) {
+        throw std::invalid_argument("Incompatible restore replica geometry");
+    }
+    restore_replicas_.push_back({config_id, first_layer, std::make_shared<KvChunkAddressTable>(std::move(locations))});
+}
 
 namespace {
 
