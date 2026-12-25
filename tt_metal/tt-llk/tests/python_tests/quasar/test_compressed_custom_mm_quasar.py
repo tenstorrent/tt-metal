@@ -110,7 +110,7 @@ _RESERVATION_FORMAT = DataFormat.Float16_b
 # ttsim issue asks for that yet, so the reason carries the ttsim message and no issue number.
 TTSIM_SKIP_REASON = (
     "Quasar ttsim does not implement the unpacker ARG FIFO "
-    "(UnimplementedFunctionality: tensix_cfg_wr32: THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO)."
+    "(UnsupportedFunctionality: tensix_cfg_wr32: THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO)."
 )
 
 
