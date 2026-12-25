@@ -47,8 +47,13 @@ Determinism: a request's numbers may not depend on its slot, its physical blocks
 handles a KV block, and the order partial sums are added in, depend only on the block's logical index.
 
 ## Decode program (tt/decode.py, one persistent program per chip, all 52 layers)
-Tiles are 16 rows high (rows = users; 8 rows as a build option). Stream cores (26) hold 8 hidden columns each; two 2 × 7
-rectangles beside the DRAM columns, the spare core of each is a fabric hub. The other cores do attention.
+Tiles are 16 rows high (rows = users; 8 rows as a build option). Stream cores (26) hold 8 hidden columns each. Each bank's
+three streams sit in the row where the bank's NoC0 traffic enters, columns 0-2 / 7-9 (tt/placement.py); activations are
+multicast over these two strips. 2 of the other cores are fabric hubs, the rest do attention.
+Measured, 52 layers of bfp8 weights (tests/probe/stream*.py; 253.3 µs per layer at 512 GB/s):
+  placement in bank rows 253.8 µs per layer (510 GB/s, all streams finish together); compact 2 × 7 rectangles 277
+  (streams share column links and finish between 8.8 and 14.4 ms). Matmuls beside the stream cost it nothing, up to HiFi4
+  with bfp8. Products against fp32, real weights: bfp8 LoFi 2.2e-2, HiFi2 8.2e-3, HiFi4 7.2e-3; bfp4 1.2e-1 at any fidelity.
 Per layer, on the stream cores:
   h (bf16) multicast to all 26 -> QKVG matmul (24 cores) -> rows to one prep core per user
   -> attention output multicast -> O matmul -> all-reduce over 4 chips -> post norm + residual (fp32)

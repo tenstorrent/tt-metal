@@ -2,7 +2,7 @@
 other placements and VCs. Reader only (the compute kernel frees the ring), 2 cached bfp8 layers cycled."""
 import sys, torch, ttnn
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
-from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.placement import place, banks_of, side
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.placement import place, banks_of
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.probe.stream import KD, CACHE, crs
 
