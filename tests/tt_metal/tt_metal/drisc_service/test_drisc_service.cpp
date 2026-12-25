@@ -2105,8 +2105,15 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     constexpr uint32_t long_bytes = 20 * abi::CHUNK_SIZE;
     constexpr uint64_t long_total = uint64_t{long_entries} * long_bytes;
     constexpr uint64_t long_src = dram_test_offset + short_total;
-    constexpr uint64_t short_list_addr = long_src + long_bytes;
-    constexpr uint64_t long_list_addr = short_list_addr + short_entries * sizeof(DeviceCommand);
+    // Entries of two packets, each with its own source and destination.
+    constexpr uint32_t resumed_entries = 40;
+    constexpr uint32_t resumed_bytes = NOC_MAX_BURST_SIZE + 1024;
+    constexpr uint32_t resumed_total = resumed_entries * resumed_bytes;
+    static_assert(dst_addr + resumed_total <= MEM_L1_SIZE);
+    constexpr uint64_t resumed_src = long_src + long_bytes;
+    constexpr uint64_t short_list_addr = resumed_src + resumed_total;
+    constexpr uint64_t resumed_list_addr = short_list_addr + short_entries * sizeof(DeviceCommand);
+    constexpr uint64_t long_list_addr = resumed_list_addr + resumed_entries * sizeof(DeviceCommand);
     constexpr std::chrono::milliseconds quiet{20};
     constexpr std::chrono::milliseconds long_list_timeout = 10 * reply_timeout;
 
@@ -2247,6 +2254,29 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     ASSERT_TRUE(done(posted, long_list_timeout)) << seat.describe_state();
     EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
 
+    // Stopped and restarted until it ends, a list copies every entry once.
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    std::vector<uint32_t> resumed_words(resumed_total / sizeof(uint32_t));
+    fill_pattern(resumed_words.data(), resumed_total, nonce, bank, resumed_src);
+    device().write_dram(bank, resumed_src, resumed_words.data(), resumed_total);
+    const std::vector<DeviceCommand> resumed_list = list(resumed_src, resumed_entries, resumed_bytes, resumed_bytes);
+    device().write_dram(bank, resumed_list_addr, resumed_list.data(), resumed_entries * sizeof(DeviceCommand));
+    clear_tensix(dst_addr, resumed_total);
+    const uint32_t landed_at_list = landed();
+    post(bank_list_command(slot, bank_base + resumed_list_addr, resumed_entries));
+    uint32_t partial_stops = 0;
+    ASSERT_TRUE(wait_until(reply_timeout, [&] {
+        start();
+        const bool stopped = stop();
+        const uint32_t copied = landed() - landed_at_list;
+        partial_stops += copied != 0 && copied != resumed_total;
+        return stopped && page(device_page_done_word) == posted;
+    })) << seat.describe_state();
+    EXPECT_GT(partial_stops, 1u) << "the list was never resumed twice";
+    EXPECT_EQ(landed() - landed_at_list, resumed_total);
+    read_tensix(resumed_words.data(), dst_addr, resumed_total);
+    EXPECT_EQ(pattern_mismatch(resumed_words.data(), resumed_total, nonce, bank, resumed_src), "");
+
     // A discard right before a start, while a list runs, and ahead of the doorbell drops only what it covers.
     ASSERT_TRUE(stop()) << seat.describe_state();
     clear_tensix(dst_addr, short_total);
@@ -2322,7 +2352,8 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     // A second paced client's starts and stops are its own.
     {
         constexpr uint64_t peer_page_addr = dst_addr + short_total;
-        clear_tensix(peer_page_addr, num_nocs * device_page_bytes);
+        const std::vector<uint32_t> old_counts(num_nocs * device_page_bytes / sizeof(uint32_t), ~0u);
+        device().umd.write_to_device(old_counts.data(), num_nocs * device_page_bytes, chip_id, tensix, peer_page_addr);
         Client peer(device().umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t seat_noc) {
             return DeviceControlPage{
                 .local_addr = peer_page_addr + seat_noc * device_page_bytes,
@@ -2335,6 +2366,9 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
             read_tensix(&value, peer_page_addr + noc * device_page_bytes + word * sizeof(uint32_t), sizeof(value));
             return value;
         };
+        for (const uint32_t word : {device_page_done_word, device_page_holds_acked_word, device_page_retired_word}) {
+            EXPECT_EQ(peer_page(word), 0u) << "word " << word << " outlived the page's earlier client";
+        }
         core.write_l1(peer_slot.command_queue_addr, run_short.data(), sizeof(run_short));
         core.write_l1_u32(peer_slot.doorbell_addr, 1);
         core.write_l1_u32(slot.discard_addr, posted);
