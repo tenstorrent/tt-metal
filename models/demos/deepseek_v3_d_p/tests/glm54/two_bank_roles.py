@@ -9,12 +9,21 @@ from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 
 
-def measure_roles(case, roles, *, transformer_block=False):
+def measure_roles(case, roles, *, transformer_block=False, batches=1):
     """Prepare each role immediately before timing it. The roles share the same two bank A buffers."""
     measured = {}
     for role in roles:
         prepare, step = case.role_steps(role, transformer_block=transformer_block)
-        measured[role] = measure_host(case.mesh, step, prepare=prepare, attach=case.attach, detach=case.detach)
+        runs = [
+            measure_host(case.mesh, step, prepare=prepare, attach=case.attach, detach=case.detach)
+            for _ in range(batches)
+        ]
+        # The gate takes the minimum within each batch. Keep the middle batch per mode,
+        # including its raw samples, and the worst per-device PCC across all batches.
+        eager, traced, pcc = zip(*runs)
+        if batches > 1:
+            print(f"{role} batch minima (ms), untraced {list(map(min, eager))}, traced {list(map(min, traced))}")
+        measured[role] = sorted(eager, key=min)[batches // 2], sorted(traced, key=min)[batches // 2], min(pcc)
     return measured
 
 
@@ -34,7 +43,7 @@ def report_roles(measured, *, names, box, scenario, targets, margins, metadata, 
                 **metadata,
                 "role": role,
                 "weights": weights[role],
-                "distinct_historical_rows_chip0": distinct_rows[role],
+                **distinct_rows[role],
                 "trace_pcc": pcc,
             },
         )

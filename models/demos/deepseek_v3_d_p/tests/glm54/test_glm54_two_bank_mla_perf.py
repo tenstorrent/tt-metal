@@ -54,7 +54,7 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in ROLES}
 # Local medians of three timing batches on a 14 kW Blackhole Galaxy (8x4).
 # Each row lists (untraced, traced) in ms at 64k and 512k. For boundary, the label names the receiving group.
-# L58 shared_presend at 512k uses the midpoint for untraced timing (6.7% spread).
+# L58 shared_presend untraced at 512k uses five batches including one slow batch at 1.867 ms.
 # Synthetic rows use warm and long instead.
 _TARGETS_MS = {
     "Galaxy": {
@@ -68,7 +68,7 @@ _TARGETS_MS = {
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
     CASE["first_full"]: {"L58-median": (1.711, 1.170, 1.918, 1.343), "L42-max": (1.813, 1.228, 2.532, 1.990)},
-    CASE["shared_presend"]: {"L58-median": (1.545, 1.071, 1.809, 1.262), "L42-max": (1.651, 1.162, 2.374, 1.901)},
+    CASE["shared_presend"]: {"L58-median": (1.545, 1.071, 1.757, 1.262), "L42-max": (1.651, 1.162, 2.374, 1.901)},
     CASE["shared_last"]: {"L58-median": (1.412, 1.022, 1.438, 1.061), "L42-max": (1.410, 1.028, None, 1.139)},
     CASE["boundary"]: {"L58-median": (1.574, 1.097, 1.790, 1.310), "L42-max": (1.704, 1.188, 2.317, 1.817)},
     CASE["full"]: {"L58-median": (1.577, 1.104, 1.776, 1.275), "L42-max": (1.700, 1.181, 2.419, 1.926)},
