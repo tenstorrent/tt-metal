@@ -74,14 +74,15 @@ CASES = [
     *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms per MoE layer on a 14 kW Galaxy (fastest untraced, one traced replay).
-# Kimi 4x4 host targets use Blaze run 51728941387 adjusted by the measured head savings.
+# Kimi 4x4 host targets from Blaze run 51779685758. For 10k, center between the
+# 14 kW CI and local measurements because routed experts vary across hosts.
 # Cases without targets only report measurements.
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (1.92, 1.86),
-    "kimi_k3_1-xy4-2560": (2.93, 2.82),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.35, 3.25),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (4.63, 4.32),
-    "glm53-8x4-5120": (1.11, 1.02),
+    "kimi_k3_1-xy4-2560": (2.89, 2.85),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.32, 3.21),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (4.75, 4.51),
+    "glm53-8x4-5120": (1.02, 0.95),
     "glm53-xy4-2560": (1.25, 1.20),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.57, 1.50),
     "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.35, 2.28),
