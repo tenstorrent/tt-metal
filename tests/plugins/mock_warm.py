@@ -9,7 +9,7 @@ On a MOCK cluster it turns the run into a cache warm:
   sessionstart     ttnn._ttnn.device.BeginDryRun(): programs queue their kernel builds instead of building
                    (tt-metalium/experimental/dry_run.hpp), and ttnn.from_torch onto the mock skips converting the
                    data (ttnn/core/tensor/py_to_tt_tensor.cpp); torch's random data functions return zeros
-                   (_zero_random_inputs)
+                   (_zero_random_inputs) and its heavy math is not computed (_skip_torch_math)
   pyfunc_call      the test function runs inside try/except: KeyboardInterrupt, SystemExit and pytest.exit are raised
                    again; any other exception
                    (failed check, error, skip, xfail) is counted by kind, its frames are cleared
@@ -34,6 +34,7 @@ import os
 import signal
 import time
 import traceback
+import warnings
 from pathlib import Path
 
 import pytest
@@ -113,12 +114,41 @@ def _apply_zeros():
         setattr(torch, name, function)
 
 
+# With allclose, the torch ops the nightly and sanity op tests spend most time in. torch.matmul, einsum and the conv
+# functions end in one of these. More ops would save little: the rest is cheap ops called often.
+_TORCH_MATH = ("bmm", "convolution", "mm", "_safe_softmax", "_scaled_dot_product_flash_attention_for_cpu")
+
+
+def _skip_torch_math():
+    """Torch's heavy math returns zeros of the right shape and dtype, and allclose returns True: a mock runs no op, so
+    there is nothing to compare. This replaces their CPU kernels in this process only. Each shape comes from the op
+    itself on the meta device, so wrong arguments still raise."""
+    global _torch_math
+    import torch
+    from torch.utils._pytree import tree_map_only
+
+    def shape_only(op):
+        def run(*args, **kwargs):
+            args, kwargs = tree_map_only(torch.Tensor, lambda t: t.to("meta"), (args, kwargs))
+            return tree_map_only(torch.Tensor, lambda t: torch.zeros(t.shape, dtype=t.dtype), op(*args, **kwargs))
+
+        return run
+
+    _torch_math = torch.library.Library("aten", "IMPL")  # the replacements last as long as this object
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # torch warns that a kernel is replaced
+        _torch_math.impl("allclose", lambda *args, **kwargs: True, "CPU")
+        for name in _TORCH_MATH:
+            _torch_math.impl(name, shape_only(getattr(torch.ops.aten, name).default), "CPU")
+
+
 def pytest_sessionstart(session):
     if not MOCK:
         return
     import ttnn
 
     _zero_random_inputs()
+    _skip_torch_math()
     ttnn._ttnn.device.BeginDryRun()
     _say(f"on (mock {os.environ['TT_METAL_MOCK_CLUSTER_DESC_PATH']}): BeginDryRun; failures are caught, not reported")
 
