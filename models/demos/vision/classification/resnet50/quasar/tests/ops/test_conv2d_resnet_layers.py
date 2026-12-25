@@ -53,9 +53,8 @@ def _enable_split_program(monkeypatch):
     # Scoped split-path routing: the model runs every layer conv through the two-program split
     # (Program A tilize + Program B matmul::linear), which is the path proven green on BOTH WH and
     # Quasar. Set it here so the file is self-contained (no need for TT_METAL_QSR_CONV_SPLIT_PROGRAM=1
-    # on the command line) and so the HEIGHT_SHARDED 3x3 conv2 cases take the split instead of the
-    # fused conv_bmm_tilize (which deadlocks in the WH fast_tilize pack-flush). Harmless for the 1x1
-    # (mm_conv) cases, which don't consult it.
+    # on the command line) and so the HEIGHT_SHARDED 3x3 conv2 cases take the split, like the model.
+    # Harmless for the 1x1 (mm_conv) cases, which don't consult it.
     monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")
 
 
@@ -92,11 +91,6 @@ def _run_conv2d_l1(
     k_tiles = math.ceil(in_channels * kh * kw / 32)  # per-core resident weight height (HS: N not split)
     n_tiles = math.ceil(out_channels / 32)
     is_1x1 = tuple(kernel_size) == (1, 1)
-    if is_1x1 and shard_layout == HS and stride[0] == 2:
-        pytest.xfail(
-            "1x1 stride-2 HEIGHT_SHARDED downsample drops the channel expansion (emits Cin, not Cout) -- "
-            "known quasar conv2d device bug; downsamples are host-fallbacked in the model."
-        )
     if is_1x1 and shard_layout == BS:
         pytest.xfail(
             "BLOCK_SHARDED 1x1 with non-tile-aligned NHW: this test pre-shards row-major at exact NHW "

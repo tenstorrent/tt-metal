@@ -5,10 +5,10 @@ Provide a code review for the pull request named in the user prompt.
 You do not post anything. The run ends with the findings as structured output
 (step 7), and a later fixed workflow step posts them on the pull request.
 
-The workflow places authoritative LLK review knowledge in this directory,
-relative to the repository root:
+The authoritative LLK review knowledge is in this directory, relative to the
+repository root:
 
-`.llk-review-knowledge-src/dashboard/pr_review/knowledge`
+`tt_metal/tt-llk/.claude/review-knowledge`
 
 In the steps below, `K` denotes that directory. Expand `K` to the literal path
 above in every Task prompt so each subagent receives an exact readable path.

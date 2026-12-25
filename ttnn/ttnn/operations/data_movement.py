@@ -149,10 +149,10 @@ ttnn.attach_golden_function(
 )
 
 
-def _golden_function(input, dim, index, *, sparse_grad=False, out=None, **_):
+def _golden_function(input, dim, index, *, out=None, **_):
     import torch
 
-    return torch.gather(input, dim, index.to(torch.int64), sparse_grad=sparse_grad, out=out)
+    return torch.gather(input, dim, index.to(torch.int64), out=out)
 
 
 ttnn.attach_golden_function(ttnn.gather, golden_function=_golden_function)
@@ -335,6 +335,8 @@ def _golden_function(batch_id, input_tensor_a, input_tensor_b, *args, dim=0, **k
 
     output_tensor = input_tensor_a.clone()
     for source_index, target_index in enumerate(batch_id.flatten().tolist()):
+        if not 0 <= target_index < input_tensor_a.shape[dim]:
+            continue
         output_tensor.index_copy_(
             dim, torch.tensor([int(target_index)]), input_tensor_b.index_select(dim, torch.tensor([source_index]))
         )

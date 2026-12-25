@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The router cores' compute kernel: the logits' TP partials summed, the scores (sigmoid, or sqrt(softplus)) + bias, the
-// top-K on the SFPU, then the routing rows (router_common.hpp routing_rows; also the dispatch prep's route words,
-// router_common.hpp route_words).
+// The router cores' compute kernel: the logits' TP partials summed, the scores (sigmoid, sqrt(softplus), or the
+// softmax's exp) + bias, the top-K on the SFPU, then the routing rows (router_common.hpp routing_rows; also the
+// dispatch prep's route words, router_common.hpp route_words).
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/router_common.hpp"
 
@@ -20,10 +20,14 @@
 #include "api/compute/copy_dest_values.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-// (ROUTER_SQRTSOFTPLUS stays a define: it selects the SFPU headers included, and goes with the LLK's INP_FLOAT32)
+// (ROUTER_SQRTSOFTPLUS and ROUTER_SOFTMAX stay defines: they select the SFPU headers included; the first goes with
+// the LLK's INP_FLOAT32)
 #ifdef ROUTER_SQRTSOFTPLUS
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/eltwise_unary/sqrt.h"
+#endif
+#ifdef ROUTER_SOFTMAX
+#include "api/compute/eltwise_unary/exp.h"
 #endif
 #include "api/debug/kernel_profiler.hpp"
 
@@ -169,7 +173,7 @@ void process_row_block(const RouterComputeArgs& args) {
         // every thread the same; an all-padding tile: every CB and word as ever, no sums, scores, top-K, rows or route
         // words - its route words are zero)
         const bool live = !padded_chunk || ((read_tile_value(cb_ready, 0, 0) >> iteration) & 1);
-        if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+        if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
             cb_pop_front(cb_ready, 1);
         }
         PACK(({
@@ -258,13 +262,19 @@ void process_row_block(const RouterComputeArgs& args) {
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 0);
                 }
-                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus)), biased = scores + bias
-                   // (bias^T: per row)
+                {  // the owner: scores = sigmoid(logits) (ROUTER_SQRTSOFTPLUS: sqrt(softplus); ROUTER_SOFTMAX: exp),
+                   // biased = scores + bias (bias^T: per row)
 #ifdef ROUTER_SQRTSOFTPLUS
                     softplus_tile_init();  // (INP_FLOAT32: the fp32 polynomial, as stock ttnn.softplus on fp32)
                     softplus_tile(0, kSoftplusBetaBits, kSoftplusBetaReciprocalBits, kSoftplusThresholdBits);
                     sqrt_tile_init();
                     sqrt_tile(0);
+#elif defined(ROUTER_SOFTMAX)
+                   // (the softmax's numerator: the rows' weights, score / the picks' sum, are the softmax
+                    // renormalized over the picks, and the top-K the logits'. The fp32-accurate exp of an fp32 DEST,
+                    // unshifted: its range is RouterScoreFunc::Softmax's, moe_block_config.hpp)
+                    exp_tile_init();
+                    exp_tile(0);
 #else
                     sigmoid_tile_init();
                     sigmoid_tile(0);
@@ -349,7 +359,7 @@ void process_row_block(const RouterComputeArgs& args) {
                 }
                 tile_regs_commit();
             }  // (live)
-            if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+            if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
                 cb_pop_front(
                     cb_scores, expert_tiles);  // (copied into DEST: the next iteration's scores reuse the pages)
             }
@@ -394,7 +404,7 @@ void process_row_block(const RouterComputeArgs& args) {
                     volatile uint32_t* pack_done = reinterpret_cast<volatile uint32_t*>(args.math_sync_address);
                     while (*pack_done == 0) {
                     }
-                    if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+                    if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
                         *pack_done = 0;  // (re-arm: PACK sets it again only after the next iteration's top-K)
                     }
                     if (live) {
@@ -435,7 +445,7 @@ void process_row_block(const RouterComputeArgs& args) {
             }));
         }
         // (the cb_best page read by every share of the rows: the next iteration packs it again)
-        if constexpr (router_iterations > 1 || row_block::BLOCKS > 1) {
+        if constexpr (router_iterations > 1 || row_block::TOTAL_BLOCKS > 1) {
             cb_wait_front(cb_best, 1);
             cb_pop_front(cb_best, 1);
         }
@@ -449,7 +459,7 @@ void kernel_main() {
     // (once, bf16 sources as the logits matmul had: every reconfiguration after this is an explicit *_init /
     // reconfig_data_format call)
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_pack_to_unpack, cb_pack_to_unpack, cb_logits);
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args);
         row_block::end(block);

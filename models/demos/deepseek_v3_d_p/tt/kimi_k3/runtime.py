@@ -17,16 +17,38 @@ from __future__ import annotations
 
 import inspect
 
+from loguru import logger
+
 import ttnn
-from models.demos.common.prefill.prefill_chunk import validate_chunks
+from models.demos.common.prefill.media.fetch import fetch_media, media_rows, report_failed
+from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.prefill_chunk import (
+    MediaRef,
+    PrefillChunk,
+    partial_chunk_counts,
+    validate_chunks,
+    validate_media_refs,
+)
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 
 class TtKimiK3Runtime(TtPrefillRuntime):
     MODEL_CLS = TtKimiK3Transformer
+
+    def __init__(self, mesh_device, hf_config, state_dict, config, media_embedding_reader=None):
+        """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images. The
+        model's splice reads it, and release_trace closes it."""
+        super().__init__(mesh_device, hf_config, state_dict, config)
+        self.media_embedding_reader = media_embedding_reader
+        if media_embedding_reader is not None:
+            self.model.media_embedding_reader = media_embedding_reader
+
+    def _new_model(self, **kwargs):
+        return super()._new_model(partial_counts=partial_chunk_counts(self.config), **kwargs)
 
     def _build_model(self, state_dict: dict) -> None:
         # The shared build starts GLM-5.3's MTP predictor before MODEL_CLS runs, so reject here.
@@ -45,26 +67,15 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         """
         return 1 + self.config.first_layer_idx // KimiK3Config.ATTN_RES_BLOCK_SIZE
 
-    def _pack_activation(self, hidden, partial):
-        """The drafter partial rides the handoff as one more plane after the AttnRes ones: the payload is
-        already [1, planes, rows, H], and widening it to 2H would double every sealed plane too."""
-        packed = ttnn.concat([hidden, partial], dim=1)
-        ttnn.deallocate(hidden)
-        ttnn.deallocate(partial)
-        return packed
-
-    def _unpack_activation(self, packed):
-        """Inverse of `_pack_activation`: every plane but the last is the AttnRes payload, the last is the partial."""
-        hidden_planes = packed.shape[1] - 1
-        hidden = ttnn.slice(packed, [0, 0, 0, 0], [1, hidden_planes, packed.shape[2], packed.shape[3]])
-        partial = ttnn.slice(packed, [0, hidden_planes, 0, 0], list(packed.shape))
-        return hidden, partial
+    @property
+    def dflash_partial_separate_segment(self) -> bool:
+        """Send the drafter partial as its own D2D segment instead of concatenating onto the AttnRes planes,
+        eliminating the per-hop concat/slice/copy of up to 8 hidden planes."""
+        return self.config.dflash_enabled
 
     def make_placeholder_activation(self, dflash_packed=True):
-        """Under DSpark the packed form is built the way it is sent: the AttnRes planes plus the partial's."""
-        if not (self.config.dflash_enabled and dflash_packed):
-            return super().make_placeholder_activation(dflash_packed)
-        return self._pack_activation(super().make_placeholder_activation(False), self._make_partial_placeholder())
+        """Hidden AttnRes planes only; under DFlash the partial travels in its own D2D segment."""
+        return super().make_placeholder_activation(dflash_packed=False)
 
     def _make_partial_placeholder(self):
         """One plane at the hidden's width: the partial alone, without the AttnRes planes beside it."""
@@ -73,8 +84,19 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         ttnn.deallocate(hidden)
         return partial
 
+    def _dflash_owned_targets(self, dcfg):
+        # Both verifiers have 93 layers of width 7168. Only K3.1 has a DSA indexer.
+        if dcfg.base_model:
+            parent = dcfg.base_model.rstrip("/").split("/")[-1].lower()
+            expected = "kimi-k3.1" if self._has_index_cache else "kimi-k3"
+            if parent != expected and not parent.startswith(expected + "-"):
+                raise ValueError(f"DFlash base_model {dcfg.base_model!r} does not match verifier {expected}")
+        return super()._dflash_owned_targets(dcfg)
+
     def _dflash_tap_layer(self, target_layer_idx: int) -> int:
-        """DSpark taps target t at layer t+1's attention input, so tap 23 belongs to the rank starting at 24."""
+        """DSpark and DFlash2 (MLA, K3.1 taps 7/23/51/67/83/91) tap target t at layer t+1's attention input
+        (``aggregate_stream``, verified against blaze ``generate_k31_mla_trace.py`` and SGLang's K3 attn_res
+        read before attn_norm)."""
         return target_layer_idx + 1
 
     @property
@@ -120,13 +142,93 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         if slabs is not None:
             self._check_kda_slabs(slabs, self.model.schedule.rank_kda_layer_ids())
         self.model.kda_states = slabs
+        self._enable_traced_media()
         super().compile(kv_caches)
+        self._warm_media()
+
+    def _traces_media(self) -> bool:
+        """Whether this rank splices media under trace: a traced forward on the first rank with a reader."""
+        if getattr(self, "media_embedding_reader", None) is None:
+            return False
+        cfg = self.config
+        return bool(cfg.use_trace and cfg.is_first_rank)
+
+    def _enable_traced_media(self) -> None:
+        """Allocate the traced splice's buffers before the shared compile() warms and prepares the capture, which
+        then records the splice in every traced forward, packed or one chunk per forward."""
+        if not self._traces_media():
+            return
+        cfg = self.config
+        self.model.media_embedding_reader = self.media_embedding_reader
+        self.model.enable_traced_media(cfg.forward_chunks * cfg.chunk_size)
+        logger.info("Kimi media splice traced: one fixed table per chip, staged in place before each replay")
+
+    def _arm_media(self, media_refs) -> bool:
+        """Publish this forward's refs on the model for its one embed. Empty refs publish nothing: returns False."""
+        if not media_refs:
+            return False
+        if not self.config.is_first_rank:
+            raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
+        if self.media_embedding_reader is None:
+            raise ValueError("media refs need a media_embedding_reader")
+        if self.config.use_trace:
+            raise ValueError(
+                "traced media refs need the traced splice's buffers (TtKimiK3Runtime.compile); "
+                "this traced runtime has none"
+            )
+        self.model.media_refs_hook = tuple(media_refs)
+        return True
+
+    def set_layer_completion_sink(self, sink) -> None:
+        super().set_layer_completion_sink(sink)
+        self.model.chunk_failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Register where chunk_failed goes when layer acks travel as D2H records rather than through a sink."""
+        self.model.chunk_failure_sink = sink
+
+    def _warm_media(self) -> None:
+        """Compile the eager splice once, at the largest load, as MiniMax-M3's runtime does: one image per chunk over
+        the first SP rank's positions of that chunk, so that rank's table holds every position it has. The rows are
+        zeros, so the store need not be reachable at compile time. The splice's buffers stay allocated for serving. A
+        traced runtime has one fixed table, which compile()'s warm passes already ran."""
+        cfg = self.config
+        if self.media_embedding_reader is None or not cfg.is_first_rank:
+            return
+        if cfg.use_trace:
+            return
+        n = cfg.chunk_size // cfg.sp_factor
+        refs = [MediaRef(k, 0, n, stub_media_key(n, k)) for k in range(cfg.forward_chunks)]
+        self.model.warm_media(refs, cfg.chunk_size, cfg.forward_chunks)
+        logger.info(
+            f"Kimi media splice warmed at the largest load: {cfg.forward_chunks} x {n} image rows on one SP rank"
+        )
+
+    def release_trace(self) -> None:
+        """The runner's pre-close hook: the shared release, then close the media embedding reader. Idempotent.
+        A failed close is logged, not raised, so it cannot abort device teardown."""
+        try:
+            super().release_trace()
+        finally:
+            model = getattr(self, "model", None)
+            traced = getattr(model, "traced_media", None)
+            try:
+                if traced is not None:
+                    model.traced_media = None
+                    traced.release()
+            finally:
+                reader, self.media_embedding_reader = self.media_embedding_reader, None
+                if reader is not None:
+                    try:
+                        reader.close()
+                    except Exception:
+                        logger.exception("[kimi_k3] closing the media embedding reader")
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
         """One stage per table config, always, in config order: kvpe, the DSA index cache when the model has
-        an indexer (Kimi-K3.1), KDA recurrent, KDA convolution. Under DSpark the drafter's K and V follow, as
-        in the shared runtime. The index cache shares the kvpe cache's slabs, so its stage is numbered the
-        same way.
+        an indexer (Kimi-K3.1), KDA recurrent, KDA convolution. Under DFlash the drafter's stages follow, as
+        in the shared runtime: K and V for DSpark (GQA), one latent stage for DFlash2 (MLA). The index cache
+        shares the kvpe cache's slabs, so its stage is numbered the same way.
 
         Kimi-K3 writes a KV slab on 24 of its 93 layers, so a 12-layer rank owns 3. The shared
         implementation reports the rank's LAYER span, which disagrees with the cache it describes
@@ -201,8 +303,8 @@ class TtKimiK3Runtime(TtPrefillRuntime):
             raise RuntimeError(f"KDA slabs hold {slabs.num_slots} slots but the runtime serves {self.config.num_users}")
 
     def _dflash_stages(self, end_layer: int):
-        """The drafter's K and V after the model's stages. Their rows continue the model's layer axis (93..97 on
-        the tail), where the drafter's layer completions are numbered too."""
+        """The drafter's stages after the model's stages (K and V, or the MLA latent). Their rows continue the
+        model's layer axis (93..97 on the tail), where the drafter's layer completions are numbered too."""
         return self._dflash_migration_stages(end_layer) if self.config.dflash_enabled else []
 
     def kv_table_layer_rows(self, stage_layouts):
@@ -326,17 +428,40 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         )
 
     def prefill_chunk(self, *args, **kwargs):
-        """Validate the KDA bounds, then defer to the shared runtime."""
+        """Validate the KDA bounds, then defer to the shared runtime.
+
+        ``media_refs`` is popped before bind_partial: the shared signature does not name it, and the
+        runner passes it whenever the forward has media. Eager forwards take it from a one-shot
+        hook; traced forwards stage the rows before replay and use the host slot to report fetch failures.
+        """
+        media_refs = kwargs.pop("media_refs", ())
         # Bound from the real signature rather than by counting positions: `actual_start` is the
         # fourth positional parameter, and the third is `slot_id`.
         bound = inspect.signature(TtPrefillRuntime.prefill_chunk).bind_partial(self, *args, **kwargs)
         # Validate before replaying a trace. Device-only metadata must satisfy the same
         # aligned-start, nonempty-interval contract.
-        validate_kda_bounds(bound.arguments.get("actual_start"), bound.arguments.get("actual_end"))
-        return super().prefill_chunk(*args, **kwargs)
+        start, end = bound.arguments.get("actual_start"), bound.arguments.get("actual_end")
+        validate_kda_bounds(start, end)
+        if self._traces_media() and self.model.traced_media is not None:
+            chunks = None
+            if media_refs:
+                slot_id = bound.arguments.get("slot_id")
+                if slot_id is None or start is None or end is None:
+                    raise ValueError(
+                        "traced media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)"
+                    )
+                chunks = [PrefillChunk(slot_id, start, end)]
+            self._stage_traced_media(chunks, media_refs)
+            return super().prefill_chunk(*args, **kwargs)
+        armed = self._arm_media(media_refs)
+        try:
+            return super().prefill_chunk(*args, **kwargs)
+        finally:
+            if armed:  # the forward takes the hook; this covers a failure before it does
+                self.model.media_refs_hook = None
 
     def prefill_forward(self, input_tensor, kv_caches, chunks, *args, **kwargs):
-        """Validate the chunks, then run the shared packed forward.
+        """Validate the chunks, pop ``media_refs`` (the shared signature does not take them), then run it.
 
         The chunks are checked against the shared chunk rules (validate_chunks) and each non-empty chunk against the
         KDA bounds contract (32-aligned start, end past it), all before any device work. A chunk at
@@ -354,4 +479,47 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         for c in chunks:
             if not c.is_empty:
                 validate_kda_bounds(c.actual_start, c.actual_end)
-        return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        media_refs = kwargs.pop("media_refs", ())
+        if cfg.use_trace and self.model.traced_media is not None:
+            self._check_traced_media_metadata(kwargs.get("metadata_msg"))
+            self._stage_traced_media(chunks, media_refs)
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        armed = self._arm_media(media_refs)
+        try:
+            return super().prefill_forward(input_tensor, kv_caches, chunks, *args, **kwargs)
+        finally:
+            if armed:  # the forward takes the hook; this covers a failure before it does
+                self.model.media_refs_hook = None
+
+    def _stage_traced_media(self, chunks, media_refs) -> None:
+        """Write one traced forward's media rows into the splice's persistent buffers before its replay. Every
+        forward, refs or not: a refless one clears what the previous forward staged. After the chunk and ref checks,
+        so a refused forward leaves the buffers as the last replay read them."""
+        traced_media = self.model.traced_media
+        rows_of, failed = None, {}
+        sink, failures = self.model.chunk_failure_sink, self.model.media_failures
+        if media_refs:
+            validate_media_refs(media_refs, chunks)
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                media_refs,
+                media_rows(media_format, traced_media.hidden),
+                sink,
+                failures,
+            )
+        traced_media.stage(chunks, media_refs, rows_of)
+        report_failed(chunks, failed, sink, failures)
+
+    def _check_traced_media_metadata(self, metadata_msg) -> None:
+        """A traced packed forward copies metadata_msg into the fixed-size record its D2D send forwards. The first
+        rank's received H2D metadata also carries the media refs and is longer; the runner passes the forward's chunk
+        metadata alone, in its pre-allocated record (prefill_runner._ack_metadata). Refuse a longer record here, on
+        host, rather than let the copy fail on device."""
+        record = getattr(self, "trace_metadata_msg", None)
+        if metadata_msg is None or record is None or metadata_msg is record:
+            return
+        if tuple(metadata_msg.shape) != tuple(record.shape):
+            raise ValueError(
+                f"traced media: the forward's metadata {tuple(metadata_msg.shape)} is not the chunk record "
+                f"{tuple(record.shape)}; the runner passes a traced first rank's chunk metadata without the refs"
+            )

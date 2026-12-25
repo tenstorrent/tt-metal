@@ -4,12 +4,17 @@
 
 #pragma once
 
+#include <optional>
 #include <tuple>
 #include <variant>
 #include <vector>
 
 #include "ttnn/device_operation.hpp"
+#include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
+
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 // topk_route_finish: PRIVATE finish op for ttnn.topk's large-k Blackhole routing
 // composite (topk.cpp: run_topk_large_indices_route). Fuses the route's whole tail —
@@ -48,26 +53,18 @@ using spec_return_value_t = std::tuple<tt::tt_metal::TensorSpec, tt::tt_metal::T
 
 namespace program {
 
-struct TopkRouteFinishSharedVariables {
-    tt::tt_metal::KernelHandle reader_kernel_id{};
-    tt::tt_metal::KernelHandle writer_kernel_id{};
-    std::vector<CoreCoord> cores;
-};
-
 struct TopkRouteFinishProgramFactory {
-    using shared_variables_t = TopkRouteFinishSharedVariables;
-    using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
-
-    static cached_program_t create(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
         tensor_return_value_t& tensor_return_value);
 
-    static void override_runtime_arguments(
-        cached_program_t& cached_program,
+    // Re-applies every runtime arg on a cache hit: logical R is hash-free (see compute_program_hash).
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const operation_attributes_t& operation_attributes,
         const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+        tensor_return_value_t& tensor_return_value,
+        const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate = std::nullopt);
 };
 
 }  // namespace program

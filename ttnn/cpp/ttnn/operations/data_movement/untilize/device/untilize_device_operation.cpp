@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "untilize_device_operation.hpp"
+
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include "ttnn/device_operation.hpp"
 
 #include "ttnn/operation.hpp"
@@ -69,8 +71,8 @@ uint32_t get_pf_type(bool output_is_sharded, const Tensor& tensor) {
     // If the input is interleaved and an entire row of tiles can't fit in a CB at once
     if (!tensor.is_sharded() && num_tiles_per_row > max_tiles_per_cb) {
         // If the output is also interleaved and the tensor is only a single tile high, we can
-        // parallelize the work column wise. Otherwise we have to resort to the single core implementation,
-        // as the current default multi core implementation processes an entire row of tiles at once.
+        // parallelize the work column wise. Otherwise the default multi core implementation can't be used,
+        // as it processes an entire row of tiles at once.
         if (!output_is_sharded && num_tiles_per_col == 1) {
             return 0;
         }
@@ -87,6 +89,9 @@ void UntilizeDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     using namespace tt::constants;
     const auto& input_tensor_a = tensor_args.input;
+    TT_FATAL(
+        !operation_attributes.sub_core_grids.has_value() || operation_attributes.sub_core_grids->num_cores() > 0,
+        "sub_core_grids must contain at least one core");
 
     uint32_t tensor_width = input_tensor_a.padded_shape()[-1];
     // tensor_width is 0 for a zero-width input; the height is 0 there in any case.
@@ -305,8 +310,15 @@ void UntilizeDeviceOperation::validate_on_program_cache_hit(
 ttsl::hash::hash_t UntilizeDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     if (!row_free_configuration(operation_attributes, tensor_args)) {
+        // The block factory's split depends on the L1 free at dispatch, so key on it: a hit must not
+        // replay a plan sized for other L1.
+        std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
+        if (std::holds_alternative<UntilizeMultiCoreBlockProgramFactory>(
+                select_program_factory(operation_attributes, tensor_args))) {
+            block_fit = UntilizeMultiCoreBlockProgramFactory::block_l1_fit(tensor_args);
+        }
         return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<UntilizeDeviceOperation>, operation_attributes, tensor_args);
+            ttsl::hash::type_hash<UntilizeDeviceOperation>, operation_attributes, tensor_args, block_fit);
     }
     return tt::tt_metal::operation::hash_operation<UntilizeDeviceOperation>(
         operation_attributes, ttnn::operations::common::hash_spec_without_rows(tensor_args.input));
@@ -318,14 +330,26 @@ UntilizeDeviceOperation::spec_return_value_t UntilizeDeviceOperation::compute_ou
     const auto& input_tensor = tensor_args.input;
     DataType output_dtype = ttnn::operations::data_movement::untilize_output_dtype(input_tensor.dtype());
 
-    return {tt::tt_metal::TensorSpec(
-        input_tensor.logical_shape(),
-        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
+    const auto& logical_shape = input_tensor.logical_shape();
+    const auto layout_padded_as = [&](const Shape& padded_shape) {
+        return tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             output_dtype,
             PageConfig(Layout::ROW_MAJOR),
             operation_attributes.output_mem_config,
-            input_tensor.logical_shape(),
-            input_tensor.padded_shape()))};
+            logical_shape,
+            padded_shape);
+    };
+    const auto output_layout = layout_padded_as(input_tensor.padded_shape());
+    // The output keeps the input's tile padding, so a 2D shard spec sized for the logical shape doesn't fit it
+    // (#68197). The layout check doesn't know the padding came from untilize, so say so here.
+    TT_FATAL(
+        tt::tt_metal::can_shape_fits_shard_grid(output_layout, logical_shape) ||
+            !tt::tt_metal::can_shape_fits_shard_grid(layout_padded_as(logical_shape), logical_shape),
+        "untilize keeps the input's tile padding, so the output's shards must cover its padded shape {} rather than "
+        "its logical shape {}; use untilize_with_unpadding for an output without the padding",
+        input_tensor.padded_shape(),
+        logical_shape);
+    return {tt::tt_metal::TensorSpec(logical_shape, output_layout)};
 }
 
 UntilizeDeviceOperation::tensor_return_value_t UntilizeDeviceOperation::create_output_tensors(
@@ -417,6 +441,15 @@ UntilizeDeviceOperation::program_factory_t UntilizeDeviceOperation::select_progr
         return UntilizeMultiCoreParallelizeColumnProgramFactory{};
     }
     if (pf_option == 1) {
+        // get_pf_type only returns 1 for interleaved input, so the block factory (interleaved only) applies
+        // unless the output is sharded, or no block split fits in L1 (very tall tensors on a small grid).
+        // Those two cases still run on a single core.
+        if (!output_is_sharded) {
+            const auto fit = UntilizeMultiCoreBlockProgramFactory::block_l1_fit(tensor_args);
+            if (!fit.limited || fit.sizes.has_value()) {
+                return UntilizeMultiCoreBlockProgramFactory{};
+            }
+        }
         return UntilizeSingleCoreProgramFactory{};
     }
 

@@ -35,11 +35,11 @@ inline void calculate_div_int32(const uint dst_index_in0, const uint dst_index_i
             //   in1 == 0: recip is +/-inf and (a - inf*0) would produce a NaN, corrupting the
             //             intended inf/-inf/NaN result of division by zero.
             v_if(in1 != 0) { result = result + (float_in0 - result * float_in1) * recip_in1; }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<sfpi::DataLayout::F32>() = result;
         sfpi::dst_reg++;
     }
 }

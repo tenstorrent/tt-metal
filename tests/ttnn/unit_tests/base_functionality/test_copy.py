@@ -11,7 +11,7 @@ import torch
 import ttnn
 import math
 
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar
 from tests.ttnn.utils_for_testing import (
     assert_equal,
     assert_allclose,
@@ -19,9 +19,10 @@ from tests.ttnn.utils_for_testing import (
     make_full_dram_core_range_set,
     resolve_dram_grid,
 )
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_blackhole_dtype_layout_params,
+    docstring_chip_dtype_layout_params,
     docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -2714,6 +2715,55 @@ def test_assign_docstring_blackhole_inputs(dtype, layout, input_buffer_type, out
     assert_exact(expected, read(input_b))
 
 
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.assign))
+@pytest.mark.parametrize("dtype, layout", docstring_chip_dtype_layout_params(ttnn.assign, "Quasar"))
+def test_assign_docstring_quasar_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs the MX dtypes the ttnn.assign docstring lists for Quasar, for the input and the output in every
+    interleaved buffer type: into a new tensor, into ``output_tensor``, and into ``input_b`` through the second
+    overload. A copy moves whole MX tiles, so the values must come back exactly."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    if not is_quasar():
+        pytest.skip("the docstring lists these dtypes for Quasar")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    memory_config = interleaved_memory_config(output_buffer_type)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype),
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=interleaved_memory_config(input_buffer_type),
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    output = ttnn.assign(input_tensor, memory_config=memory_config)
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == memory_config
+    assert_exact(expected, ttnn.to_torch(output))
+
+    def destination():
+        tensor = ttnn.from_torch(
+            full_range_input(shape, dtype, seed=1),
+            dtype=dtype,
+            layout=layout,
+            device=device,
+            memory_config=memory_config,
+        )
+        assert not torch.equal(expected, ttnn.to_torch(tensor)), "the destination must start with other values"
+        return tensor
+
+    output_tensor = destination()
+    output = ttnn.assign(input_tensor, memory_config=memory_config, output_tensor=output_tensor)
+    assert output.buffer_address() == output_tensor.buffer_address()
+    assert_exact(expected, ttnn.to_torch(output_tensor))
+
+    input_b = destination()
+    output = ttnn.assign(input_tensor, input_b)
+    assert output.buffer_address() == input_b.buffer_address()
+    assert_exact(expected, ttnn.to_torch(input_b))
+
+
 # ---------------------------------------------------------------------------
 # Program cache callback (override_runtime_arguments) tests
 # ---------------------------------------------------------------------------
@@ -2888,6 +2938,136 @@ def test_copy_docstring_blackhole_inputs(dtype, layout, input_buffer_type, outpu
     assert output.layout == layout
     assert output.memory_config() == interleaved_memory_config(output_buffer_type)
     assert_exact(expected, read(input_b))
+
+
+@pytest.mark.parametrize("output_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("input_buffer_type", docstring_interleaved_buffer_type_params(ttnn.copy))
+@pytest.mark.parametrize("dtype, layout", docstring_chip_dtype_layout_params(ttnn.copy, "Quasar"))
+def test_copy_docstring_quasar_inputs(dtype, layout, input_buffer_type, output_buffer_type, device):
+    """Runs the MX dtypes the ttnn.copy docstring lists for Quasar, for ``input_a`` and ``input_b`` in every
+    interleaved buffer type. A copy moves whole MX tiles, so the values must come back exactly."""
+    check_readable(dtype, layout, input_buffer_type, output_buffer_type)
+    if not is_quasar():
+        pytest.skip("the docstring lists these dtypes for Quasar")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+
+    def device_tensor(values, buffer_type):
+        return ttnn.from_torch(
+            values, dtype=dtype, layout=layout, device=device, memory_config=interleaved_memory_config(buffer_type)
+        )
+
+    input_a = device_tensor(full_range_input(shape, dtype), input_buffer_type)
+    expected = ttnn.to_torch(input_a)
+    input_b = device_tensor(full_range_input(shape, dtype, seed=1), output_buffer_type)
+    assert not torch.equal(expected, ttnn.to_torch(input_b)), "input_b must start with other values"
+    output = ttnn.copy(input_a, input_b)
+
+    assert output.buffer_address() == input_b.buffer_address()
+    assert output.dtype == dtype
+    assert output.layout == layout
+    assert output.memory_config() == interleaved_memory_config(output_buffer_type)
+    assert_exact(expected, ttnn.to_torch(input_b))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    [(ttnn.mxfp8_e5m2, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxfp8_e5m2), (ttnn.mxfp8_e5m2, ttnn.mxfp8_e4m3)],
+)
+def test_assign_mx_dtype_change_refused(input_dtype, output_dtype, device, expect_error):
+    """A copy that changes the dtype to or from MX would need the compute kernel, which has no MX support, so
+    ttnn.assign refuses it."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    input_tensor = ttnn.from_torch(torch.randn(32, 32), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "cannot change the dtype to or from an MX dtype"):
+        ttnn.assign(input_tensor, memory_config=ttnn.L1_MEMORY_CONFIG, dtype=output_dtype)
+
+
+@pytest.mark.parametrize("dtype", ttnn.MX_DTYPES, ids=lambda d: d.name)
+@pytest.mark.parametrize(
+    "source, destination",
+    [(ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG), (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)],
+    ids=["DRAM-to-L1", "L1-to-DRAM"],
+)
+def test_to_memory_config_mx_interleaved(dtype, source, destination, device):
+    """Moves an MX tensor between interleaved DRAM and L1 with ttnn.to_memory_config, which runs ttnn.copy, and back
+    again. Values come back exactly."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    shape = (2, 3, 50, 70)  # neither of the last two dims is a multiple of 32
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=source
+    )
+    expected = ttnn.to_torch(input_tensor)
+
+    moved = ttnn.to_memory_config(input_tensor, destination)
+    assert moved.dtype == dtype
+    assert moved.memory_config() == destination
+    assert_exact(expected, ttnn.to_torch(moved))
+
+    back = ttnn.to_memory_config(moved, source)
+    assert back.memory_config() == source
+    assert_exact(expected, ttnn.to_torch(back))
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", [(ttnn.mxfp8_e5m2, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxfp8_e5m2)]
+)
+def test_to_memory_config_mx_dtype_change_refused(input_dtype, output_dtype, device, expect_error):
+    """ttnn.to_memory_config refuses a dtype change to or from MX through ttnn.copy and points at ttnn.typecast."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    input_tensor = ttnn.from_torch(torch.randn(32, 32), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "cannot change the dtype to or from an MX dtype .* Use ttnn.typecast"):
+        ttnn.to_memory_config(input_tensor, ttnn.L1_MEMORY_CONFIG, dtype=output_dtype)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxfp8_e5m2, ttnn.mxint4])
+@pytest.mark.parametrize(
+    "strategy", [ttnn.ShardStrategy.HEIGHT, ttnn.ShardStrategy.WIDTH, ttnn.ShardStrategy.BLOCK], ids=lambda s: s.name
+)
+def test_copy_mx_sharded(dtype, strategy, device):
+    """Moves an MX tensor through the sharded memory configurations the copy docstring lists: from interleaved DRAM
+    into L1 shards, into another tensor with the same shards, into ND shards in L1 and then in DRAM, and back to
+    interleaved DRAM. Each step copies between different memory configurations but the second, and values come back
+    exactly."""
+    if not is_quasar():
+        pytest.skip("MX dtypes are Quasar only")
+    shape = (1, 1, 128, 128)
+    input_tensor = ttnn.from_torch(full_range_input(shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    expected = ttnn.to_torch(input_tensor)
+
+    sharded = ttnn.create_sharded_memory_config(shape, core_grid=ttnn.CoreGrid(y=2, x=2), strategy=strategy)
+    shards = ttnn.assign(input_tensor, memory_config=sharded)
+    assert shards.memory_config() == sharded
+    assert_exact(expected, ttnn.to_torch(shards))
+
+    other_shards = ttnn.from_torch(
+        full_range_input(shape, dtype, seed=1),
+        dtype=dtype,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=sharded,
+    )
+    ttnn.copy(shards, other_shards)
+    assert_exact(expected, ttnn.to_torch(other_shards))
+
+    l1_grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))])
+    nd_l1 = ttnn.MemoryConfig(ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape([1, 1, 64, 64]), l1_grid))
+    nd_l1_shards = ttnn.assign(other_shards, memory_config=nd_l1)
+    assert nd_l1_shards.memory_config() == nd_l1
+    assert_exact(expected, ttnn.to_torch(nd_l1_shards))
+
+    nd_dram = ttnn.MemoryConfig(
+        ttnn.BufferType.DRAM, ttnn.NdShardSpec(ttnn.Shape([1, 1, 64, 64]), make_full_dram_core_range_set(device))
+    )
+    nd_dram_shards = ttnn.assign(nd_l1_shards, memory_config=nd_dram)
+    assert nd_dram_shards.memory_config() == nd_dram
+    assert_exact(expected, ttnn.to_torch(nd_dram_shards))
+
+    output = ttnn.assign(nd_dram_shards, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert output.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+    assert_exact(expected, ttnn.to_torch(output))
 
 
 @pytest.mark.parametrize(

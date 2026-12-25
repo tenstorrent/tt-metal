@@ -55,6 +55,7 @@ constexpr uint32_t router_w_cb = get_named_compile_time_arg_val(names::kRouterWC
 constexpr uint32_t router_out_cb = get_named_compile_time_arg_val(names::kRouterOutCb);
 constexpr uint32_t x_acknowledge_flag_id = get_named_compile_time_arg_val(names::kXAcknowledgeFlagId);
 constexpr uint32_t w_acknowledge_flag_id = get_named_compile_time_arg_val(names::kWAcknowledgeFlagId);
+constexpr uint32_t x_loaded_flag_id = get_named_compile_time_arg_val(names::kXLoadedFlagId);
 constexpr uint32_t router_x_ready_flag_id = get_named_compile_time_arg_val(names::kRouterXReadyFlagId);
 constexpr uint32_t router_w_ready_flag_id = get_named_compile_time_arg_val(names::kRouterWReadyFlagId);
 // 1: the router's buffers overlay the arrival zones: this core's "router done" count goes to the ports
@@ -149,11 +150,9 @@ struct ColumnDataflowArgs {
     uint32_t steps_per_shard;      // K steps a shard, the shards, the shard order (own, then arrival) [shards]
     uint32_t shards;
     ArgTable shard_order_table;
-    // then the gather's ports: their count, (their "x loaded" word: not read here), (NoC x, y) a port, my x-loaded
-    // semaphore id, the "router done" word
+    // The gather ports: count, X-loaded counter (unused here), (NoC x, y) per port, then the router-done word.
     uint32_t ports;
     ArgTable port_table;
-    uint32_t x_loaded_semaphore_id;
     uint32_t router_done_word;  // (router_done_credit only)
     // the reduce-scatter's arrivals per direction in zone-slot order (a slot's word: its counter threshold | its zone
     // pages << 16), then the final sub-block to y: its tiles, its first y tile (chunk 0's), its y row stride, its
@@ -253,11 +252,10 @@ ColumnDataflowArgs read_column_dataflow_args() {
     const uint32_t ports_at = row_noc_y_at + engine_rows + 2 + args.shards;  // (past the shard order: the tail)
     args.ports = moe_block_args::arg(ports_at);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
-    args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     if constexpr (router_done_credit) {
-        args.router_done_word = moe_block_args::arg(ports_at + 3 + 2 * args.ports);
+        args.router_done_word = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     }
-    const uint32_t forward_arrivals_at = ports_at + 4 + 2 * args.ports;  // (past the tail)
+    const uint32_t forward_arrivals_at = ports_at + 3 + 2 * args.ports;  // (past the tail)
     args.forward_arrival_slots = moe_block_args::arg(forward_arrivals_at);
     args.forward_arrival_table = moe_block_args::arg_pointer(forward_arrivals_at + 1);
     const uint32_t backward_arrivals_at = forward_arrivals_at + 1 + args.forward_arrival_slots;
@@ -481,7 +479,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                 cb_push_back(router_w_cb, router_expert_tiles_per_column * router_k_chunk_tiles);
             }
             if (iteration + 1 == router_iterations) {
-                noc_async_writes_flushed();  // (my sets' source words read: re-arm them)
+                noc_async_writes_flushed();                    // (my sets' source words read: re-arm them)
                 *args.phase_word(router_x_ready_flag_id) = 0;  // (re-armed: no more sets come this call - the x lead
                                                                // sets from its own word, router_x_sent_flag_id)
                 *args.phase_word(router_w_ready_flag_id) = 0;
@@ -525,9 +523,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         finish_router_phase();
     }
     {  // (after my core's x load: the DRAM serves the x first - the gather is waiting on it)
-        while (*semaphore_word(args.x_loaded_semaphore_id) == 0) {
+        auto* x_loaded = args.phase_word(x_loaded_flag_id);
+        while (*x_loaded == 0) {
             invalidate_l1_cache();
         }
+        // BRISC sets this once per block and cannot start the next block until our barrier.
+        *x_loaded = 0;  // Also re-arm the last block for the next launch.
     }
     uint32_t live_chunks = row_chunks;
     if constexpr (skip_padding_chunks) {
@@ -646,6 +647,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         TensorAccessor(dispatch_buffer_args, args.dispatch_buffer_address, dispatch_prep_row_bytes);
     // (the last prep unit: the fence's source / rows - mine: nothing else writes them)
     uint32_t fence_source = 0, fence_row = 0, fence_column_offset = 0;
+    // (y's fence: each bank's last y tile - its NoC address, and its first word in the words region past the W-valid
+    // words, 16 B a bank - rewritten non-posted at the end, on the posted writes' VC: its ack means the bank's posted y
+    // writes all landed)
+    uint64_t y_fence_address[NUM_DRAM_BANKS] = {};
+    static_assert(64 + NUM_DRAM_BANKS * 16 <= 256, "y's fence words: the words region (head_sizing.cpp)");
+    const uint32_t y_fence_words = args.w_valid_words + 64;
     uint32_t prep_units_written = 0;
     while (router_out_pending || send_round < w_rounds || pushed_rounds < w_rounds || credited_rounds < w_rounds ||
            forward_slots_done < live_chunks * forward_arrival_slots ||
@@ -715,7 +722,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         cb_push_back(reduce_scatter_arrival_forward_cb, zone_pages);
                     }
                     ++forward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == forward_arrival_slots &&
+                    if ((row_chunks > 1 || row_block::TOTAL_BLOCKS > 1) && slot + 1 == forward_arrival_slots &&
                         reduce_scatter_zone_tiles_forward > forward_zone_pages) {  // (the chunk padded to the whole
                         // zone: the compute pops it all, the next chunk's slots from the zone's start again)
                         cb_reserve_back(
@@ -752,7 +759,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         cb_push_back(reduce_scatter_arrival_backward_cb, zone_pages);
                     }
                     ++backward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == backward_arrival_slots &&
+                    if ((row_chunks > 1 || row_block::TOTAL_BLOCKS > 1) && slot + 1 == backward_arrival_slots &&
                         reduce_scatter_zone_tiles_backward > backward_zone_pages) {
                         cb_reserve_back(
                             reduce_scatter_arrival_backward_cb,
@@ -795,13 +802,20 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                          final_tile % final_width;
             }
             cb_wait_front(reduce_scatter_output_forward_cb, 1);
-            noc_async_write(
-                get_read_ptr(reduce_scatter_output_forward_cb),
-                y_accessor.get_noc_addr(y_tile),
-                moe_block_tiles::kBf16TileBytes);
-            noc_async_writes_flushed();  // (the page read out: free for the next final tiles - its ack is the kernel
-                                         // end's barrier; a barrier a tile serialized ~35 DRAM round trips behind the
-                                         // last final tile)
+            // (posted, as the dispatch prep's: non-posted DRAM writes on NOC1 - their acks - while the column's W
+            // multicasts go down NOC1 wedge the chip's NOC1; landed by y's fence at the end. The bank's last y tile:
+            // its address and first word, for the fence)
+            const uint32_t y_source = get_read_ptr(reduce_scatter_output_forward_cb);
+            const uint64_t y_noc_address = y_accessor.get_noc_addr(y_tile);
+            noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                y_source, y_noc_address, moe_block_tiles::kBf16TileBytes);
+            const uint32_t y_bank = y_tile % NUM_DRAM_BANKS;
+            invalidate_l1_cache();
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_fence_words + y_bank * 16) =
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_source);
+            y_fence_address[y_bank] = y_noc_address;
+            noc_async_posted_writes_flushed();  // (the page read out: free for the next final tiles - a barrier a
+                                                // tile serialized ~35 DRAM round trips behind the last final tile)
             cb_pop_front(reduce_scatter_output_forward_cb, 1);
             ++final_tiles_written;
         }
@@ -892,7 +906,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             ++credited_rounds;
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::TOTAL_BLOCKS > 1) {
         for (; latent_chunks_ready < live_chunks;
              ++latent_chunks_ready) {  // (row blocks: a page a chunk in every block - the compute pops live_chunks -
                                        // fillers past mine)
@@ -901,6 +915,11 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         }
     }
     w_rounds_before_block += w_rounds;
+    for (uint32_t bank = 0; bank < NUM_DRAM_BANKS; ++bank) {  // (y's fence: the barrier below waits for its acks)
+        if (y_fence_address[bank]) {
+            noc_async_write(y_fence_words + bank * 16, y_fence_address[bank], 4);
+        }
+    }
     if (prep_units_written) {  // (the prep's fence: a non-posted rewrite of 4 B in every DRAM bank - the last unit's
                                // rows, one a bank - after the posted writes on the same VC: its ack means they all
                                // landed)
@@ -941,7 +960,7 @@ void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const ColumnDataflowArgs args = read_column_dataflow_args();
     uint32_t w_rounds_before_block = 0;  // (a launch starts the count)
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args, block, w_rounds_before_block);
         row_block::end(block);

@@ -5,26 +5,20 @@ import os
 import shlex
 import subprocess
 import sys
-import tempfile
 from collections import namedtuple
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-import pytest
 import torch
-from filelock import FileLock
 
-from .chip_architecture import ChipArchitecture, get_chip_architecture
 from .format_config import DataFormat, FormatConfig
-from .llk_params import ReduceDimension, format_dict
+from .llk_params import format_dict
 from .logger import logger
-from .target_config import TestTargetConfig
 from .tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
-    MAX_FACE_R_DIM,
 )
 from .tile_shape import construct_tile_shape
 from .ulp import (
@@ -39,8 +33,6 @@ from .ulp import (
     ulp_stats,
     ulp_verdict_message,
 )
-
-TEMP_DIR = Path(tempfile.gettempdir())
 
 torch.set_printoptions(linewidth=500, sci_mode=False, precision=2, threshold=10000)
 
@@ -343,33 +335,24 @@ def calculate_pcc(golden, input):
     golden = mask_invalid(golden)
     input = mask_invalid(input)
 
-    # Convert bfloat16 to float32 for correlation calculation
-    if golden.dtype == torch.bfloat16:
-        golden = golden.type(torch.float32)
-        input = input.type(torch.float32)
-
     # A constant tensor has zero standard deviation, so the correlation is undefined:
-    # corrcoef divides by zero and its NaN comes back as a masked constant. When only
-    # one side is constant it cannot follow the other side's variation at all, so
-    # there is no correlation. When both are constant there is no variation to
-    # disagree about; how far apart the two values are is the tolerance check's job.
+    # corrcoef would divide by zero. When only one side is constant it cannot follow
+    # the other side's variation at all, so there is no correlation. When both are
+    # constant there is no variation to disagree about; how far apart the two values
+    # are is the tolerance check's job.
     if golden_constant != input_constant:
         return 0.0
     if golden_constant:
         return 1.0
 
-    # Calculate correlation
-    pcc_result = np.min(
-        np.ma.corrcoef(
-            np.ma.masked_invalid(torch.squeeze(golden).detach().numpy()).flatten(),
-            np.ma.masked_invalid(torch.squeeze(input).detach().numpy()).flatten(),
-        )
-    )
-
-    if isinstance(pcc_result, np.ma.core.MaskedConstant):
+    # NaN/Inf lanes are zeroed above; float64 keeps the sums accurate.
+    stacked = torch.stack([golden.flatten(), input.flatten()]).to(torch.float64)
+    corr = torch.corrcoef(stacked)
+    # NaN only if a side's float64 variance is 0 (int64 lanes past 2**53 lose it) or
+    # overflows (|x| past ~1e154). Fails open to 1.0, like the both-constant case.
+    if torch.isnan(corr).any():
         return 1.0
-
-    return pcc_result
+    return corr[0, 1].item()
 
 
 def _bfp_block_aware_compare(
@@ -675,13 +658,13 @@ def _record_ulp_measurement(
         dropped(f"cannot write {_ULP_MEASURE_PATH}: {exc}")
 
 
-# Per-format params for _mxfp_block_aware_compare:
+# Per-format params for mxfp_block_aware_compare:
 # (mantissa_bits, max_steps, max_normal, min_subnormal).
 #   mantissa_bits of the SxEyMz element -> local step = 2^(floor(log2|v|) - mantissa_bits).
 #   max_steps = accepted adjacent-representable steps (same role as MxInt's
 #     max_ulp_steps). max_normal and min_subnormal define the element lattice
 #     used with each block's inferred E8M0 scale.
-_MXFP_COMPARE_PARAMS = {
+MXFP_COMPARE_PARAMS = {
     DataFormat.MxFp4: (1, 2, 6.0, 2.0**-1),  # E2M1
     DataFormat.MxFp8R: (2, 2, 57344.0, 2.0**-16),  # E5M2
     DataFormat.MxFp8P: (3, 2, 448.0, 2.0**-9),  # E4M3
@@ -754,7 +737,7 @@ def mxfp_local_step(
     return torch.where(safe, torch.maximum(local_ulp, block_min_ulp), local_ulp)
 
 
-def _mxfp_block_aware_compare(
+def mxfp_block_aware_compare(
     golden: torch.Tensor,
     result: torch.Tensor,
     mantissa_bits: int,
@@ -817,6 +800,32 @@ def result_tensor(res_from_L1, output_format: DataFormat, golden=None) -> torch.
             golden
         ), f"result has {len(res_from_L1)} datums, golden has {len(golden)}"
     return torch.tensor(res_from_L1, dtype=format_dict[output_format])
+
+
+#: The PCC gate for an output format with no block-float special case.
+DEFAULT_PCC_THRESHOLD = 0.99
+
+
+def pcc_threshold(
+    output_data_format: DataFormat, L1_to_L1_iterations: int = 1
+) -> float:
+    """The PCC gate :func:`passed_test` applies to this output format.
+
+    A function, not a constant, because three formats do not take the default
+    and those are the ones a debugging aid gets asked about. The mismatch
+    report calls this so it can only quote the gate that ran.
+
+    Each L1-to-L1 iteration feeds its result to the next, accumulating loss.
+    With no accuracy model for that, the heuristic is to compound the gate.
+    """
+    if output_data_format == DataFormat.Bfp8_b:
+        return pow(DEFAULT_PCC_THRESHOLD, L1_to_L1_iterations)
+    if output_data_format == DataFormat.Bfp4_b:
+        return 0.97
+    if output_data_format == DataFormat.Bfp2_b:
+        # Bfp2_b has only 1 mantissa bit, so precision is severely limited.
+        return 0.90
+    return DEFAULT_PCC_THRESHOLD
 
 
 def passed_test(
@@ -1021,14 +1030,14 @@ def passed_test(
         # Non-uniform float lattice (E2M1 / E5M2 / E4M3): per-element adjacency
         # check instead of a fixed ULP. Replaces the loose torch.isclose +
         # count fallback; per-format lattice parameters live in
-        # _MXFP_COMPARE_PARAMS.
+        # MXFP_COMPARE_PARAMS.
         (
             element_bits,
             max_steps,
             element_max_normal,
             element_min_subnormal,
-        ) = _MXFP_COMPARE_PARAMS[output_data_format]
-        is_valid = _mxfp_block_aware_compare(
+        ) = MXFP_COMPARE_PARAMS[output_data_format]
+        is_valid = mxfp_block_aware_compare(
             golden_tensor,
             res_tensor,
             mantissa_bits=element_bits,
@@ -1242,19 +1251,7 @@ def passed_test(
     else:
         logger.debug("PCC: {:.6f} | format={}", pcc, output_data_format.name)
 
-    target_pcc = 0.99
-    # Once we iterate L1-L1 more than once the loss in precision is accumulated because the result from the first run is transferred as input to the next run
-    # We don't have a robust accuracy model to determine exact precision loss from each run and accumulate as such per test, so we use a heuristic
-    #   - This reduction in precision occurs primarily when copying results from the first L1-to-L1 stage, and is further compounded when truncating
-    #     values with less precision (Bfp8_b) and drops below 99% in that case
-    if output_data_format == DataFormat.Bfp8_b:
-        target_pcc = pow(0.99, L1_to_L1_iterations)
-    elif output_data_format == DataFormat.Bfp4_b:
-        target_pcc = 0.97
-    elif output_data_format == DataFormat.Bfp2_b:
-        target_pcc = (
-            0.90  # Bfp2_b has only 1 mantissa bit; precision is severely limited
-        )
+    target_pcc = pcc_threshold(output_data_format, L1_to_L1_iterations)
 
     if custom_pcc_threshold is not None:
         logger.info(
@@ -1308,33 +1305,6 @@ def int32_to_smag32(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def create_directories(dirs: list[Path]):
-    """Create directories with file lock to handle race conditions in parallel execution."""
-
-    # If all directories exist, skip locking entirely
-    if all(dir.exists() for dir in dirs):
-        return
-
-    # Acquire lock and create using os.makedirs (more robust than pathlib.mkdir)
-    lock = FileLock(TEMP_DIR / "tt-llk-build.lock")
-    with lock:
-        for dir in dirs:
-            os.makedirs(dir, exist_ok=True)
-
-
-_TTSIM_PACR_ZERO_WRITE_REASON = (
-    "ttsim does not implement PACR ZeroWrite (UnimplementedFunctionality: tensix_pacr: "
-    "zero_write=1), which WH uses to zero face 1 of partial-face BFP Row/Scalar reduce "
-    "packs. Runs on silicon."
-)
-
-
-def skip_ttsim_partial_face_bfp_zero_write(tile_shape, output_format, reduce_dim):
-    if (
-        TestTargetConfig().run_simulator
-        and get_chip_architecture() == ChipArchitecture.WORMHOLE
-        and tile_shape.face_r_dim < MAX_FACE_R_DIM
-        and output_format
-        in {DataFormat.Bfp8, DataFormat.Bfp8_b, DataFormat.Bfp4_b, DataFormat.Bfp2_b}
-        and reduce_dim in {ReduceDimension.Row, ReduceDimension.Scalar}
-    ):
-        pytest.skip(_TTSIM_PACR_ZERO_WRITE_REASON)
+    """Create directories; ``exist_ok`` makes concurrent creation from parallel workers safe without a lock."""
+    for dir in dirs:
+        os.makedirs(dir, exist_ok=True)

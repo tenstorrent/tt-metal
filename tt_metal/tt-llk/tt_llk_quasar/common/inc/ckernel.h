@@ -52,7 +52,7 @@ volatile std::uint32_t *const replay_mmap = reinterpret_cast<std::uint32_t volat
 
 inline void mmio_register_write(register_space_e space, std::uint32_t addr, std::uint32_t data)
 {
-    const std::uint32_t regaddr = (space << 6) | (addr & 0x3F);
+    const std::uint32_t regaddr = (to_underlying(space) << 6) | (addr & 0x3F);
     // FWLOG2("Regaddr: 0x%x, data: 0x%x", regaddr, data);
     reg_base[regaddr] = data;
 }
@@ -265,23 +265,14 @@ inline void cfg_rmw(std::uint32_t cfg_addr32, std::uint32_t cfg_shamt, std::uint
 // to guarantee correct ordering. This should eliminate most cases where
 // we used to need a tensix_sync() or a sync_regfile_write().
 //
-// The EN_SUBDIVIDED_CFG_FOR_UNPACR is more subtle. If it is turned off,
-// then the global CFG registers are treated as one big entity, and ANY
-// access from Tensix instructions will be synchronized with ANY access
-// from this TRISC. If it is on, then we distinguish between accesses
-// target CFG regs for unpacker 0, CFG regs for unpacker 1, and all the
-// others (meaning that no synchronization will happen between, for
-// example, a TRISC access to an unpacker 1 register and an UNPACR
-// instruction that targets unpacker 0).
-//
-constexpr std::uint32_t TRACK_GLOBAL_CFG             = 1 << 0;
-constexpr std::uint32_t EN_SUBDIVIDED_CFG_FOR_UNPACR = 1 << 1;
-constexpr std::uint32_t TRACK_GPR                    = 1 << 2;
-constexpr std::uint32_t TRACK_TDMA                   = 1 << 3;
-constexpr std::uint32_t TRACK_TENSIX_INSTRUCTIONS    = 1 << 4;
-constexpr std::uint32_t TRACK_ALL                    = 0x1F;
+// TENSIX_TRISC_SYNC uses only these three bits; TRACK_GLOBAL_CFG also covers the THCON registers.
+constexpr std::uint32_t TRACK_GLOBAL_CFG          = 1 << 0;
+constexpr std::uint32_t TRACK_GPR                 = 1 << 2;
+constexpr std::uint32_t TRACK_TENSIX_INSTRUCTIONS = 1 << 4;
+constexpr std::uint32_t TRACK_ALL                 = 0x1F;
 
-// HACK: I inverted this signal in RTL, should probably clean this up at some point
+// TENSIX_TRISC_SYNC fields are DisableTrack* (reset 0 = tracking on), so the enable mask is written inverted.
+// Tracking is on at reset; firmware re-enables TRACK_ALL before every kernel.
 template <std::uint32_t bitmask>
 inline void set_ttsync_enables(std::uint32_t thread_id = 0xdeadface)
 {
@@ -376,7 +367,11 @@ __attribute__((always_inline)) inline void load_replay_buf(
     // Send in the user's desired instructions
     fn();
 
+    // AIHWE-8776: the TRISC instruction cache can give Tensix a stale instruction, so it stays off unless the build
+    // asks for it.
+#ifdef ENABLE_GATHERING
     enable_gathering();
+#endif
 }
 
 enum class CSR : std::uint16_t
@@ -470,29 +465,29 @@ namespace ckernel
 // COMPILE_FOR_TRISC is the cluster-global processor id (NEO_n_COMPUTE_m = n*4 + m, see
 // QuasarComputeProcessor), while mailbox slots are indexed by NEO-cluster-local role (0..3), so the
 // self-check compares against the local id, COMPILE_FOR_TRISC % 4.
-inline void mailbox_write(const std::uint8_t thread, const std::uint32_t data)
+inline void mailbox_write(const ThreadId thread, const std::uint32_t data)
 {
 #ifdef COMPILE_FOR_TRISC
-    LLK_ASSERT(thread != COMPILE_FOR_TRISC % 4, "mailbox_write: self-loopback not valid for inter-thread sync");
+    LLK_ASSERT(to_underlying(thread) != COMPILE_FOR_TRISC % 4, "mailbox_write: self-loopback not valid for inter-thread sync");
 #endif
-    mailbox_base[thread][0] = data;
+    mailbox_base[to_underlying(thread)][0] = data;
 }
 
 // Blocking read
-inline std::uint32_t mailbox_read(const std::uint8_t thread)
+inline std::uint32_t mailbox_read(const ThreadId thread)
 {
 #ifdef COMPILE_FOR_TRISC
-    LLK_ASSERT(thread != COMPILE_FOR_TRISC % 4, "mailbox_read: self-loopback not valid for inter-thread sync");
+    LLK_ASSERT(to_underlying(thread) != COMPILE_FOR_TRISC % 4, "mailbox_read: self-loopback not valid for inter-thread sync");
 #endif
-    return mailbox_base[thread][0];
+    return mailbox_base[to_underlying(thread)][0];
 }
 
-inline bool mailbox_not_empty(const std::uint8_t thread)
+inline bool mailbox_not_empty(const ThreadId thread)
 {
 #ifdef COMPILE_FOR_TRISC
-    LLK_ASSERT(thread != COMPILE_FOR_TRISC % 4, "mailbox_not_empty: self-loopback not valid for inter-thread sync");
+    LLK_ASSERT(to_underlying(thread) != COMPILE_FOR_TRISC % 4, "mailbox_not_empty: self-loopback not valid for inter-thread sync");
 #endif
-    return mailbox_base[thread][1] > 0;
+    return mailbox_base[to_underlying(thread)][1] > 0;
 }
 
 union qstatus_u

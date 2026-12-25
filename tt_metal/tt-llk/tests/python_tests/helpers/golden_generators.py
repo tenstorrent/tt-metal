@@ -35,9 +35,11 @@ from helpers.pack import (
     pack_mxint8,
 )
 from helpers.sfpu_dispatch_constants import (
+    ADD_RSQRT_INPUT_SCALE,
     CLAMP_MAX,
     CLAMP_MIN,
     CLAMPED_SILU_GLU_LIMIT,
+    CSA_INDEX_REMAP_ROW_OFFSET,
     DROPOUT_PROBABILITY_MAX,
     DROPOUT_SCALE,
     EMA_ALPHA,
@@ -66,7 +68,7 @@ from helpers.sfpu_dispatch_constants import (
     UNARY_MAX_MIN_VALUE,
 )
 from helpers.sfpu_domains import dest_truncation_mask, nan_survives_to_l1
-from helpers.tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
+from helpers.tile_constants import FACE_C_DIM, MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.unpack import (
     unpack_mxfp4,
@@ -90,7 +92,14 @@ FACES_PER_TILE = 4
 ELEMENTS_PER_TILE = 1024  # 4 faces × 256 elements
 TILE_SIZE = 32
 TILE_DIM = 32
+
+# Fixed row ranges [begin, end) of the fuser's fill_rows / fill_rows_ct ops.
+# Keep in sync with FILL_ROWS_FUSER_* / FILL_ROWS_CT_FUSER_* in sfpu_operations_quasar.h.
+FILL_ROWS_FUSER_RANGE = (3, 21)
+FILL_ROWS_CT_FUSER_RANGE = (9, 31)
 TILE_DIMENSIONS = (32, 32)  # Tile dimensions as tuple
+# Columns the Quasar SFPU reduce folds at once: REDUCE_SFPU_COLUMNS in ckernel_sfpu_reduce.h.
+QUASAR_REDUCE_SFPU_COLUMNS = 8
 
 # Destination register capacity (in tiles)
 MAX_TILES_16_BIT_DEST = 8
@@ -528,6 +537,12 @@ def _dummy_zeros(*operands, **kwargs):
 
 class DummyGoldenGenerator:
     def __call__(self, *args, **kwargs):
+        return _dummy_zeros(*args, **kwargs)
+
+    def transpose_faces(self, *args, **kwargs):
+        return _dummy_zeros(*args, **kwargs)
+
+    def transpose_within_faces(self, *args, **kwargs):
         return _dummy_zeros(*args, **kwargs)
 
     def transpose_faces_multi_tile(self, *args, **kwargs):
@@ -1053,7 +1068,16 @@ class FidelityMasking:
         operand_a: torch.Tensor,
         operand_b: torch.Tensor,
         fidelity_iteration: int,
+        data_format_b: DataFormat | None = None,
     ):
+        """Mask each operand's source-register mantissa down to one fidelity phase's bits.
+
+        *data_format* is SrcA's format and *data_format_b* SrcB's (default: the same). Each
+        operand is converted and rebuilt in its own format, so a Float32 SrcB next to a
+        Float16_b SrcA keeps its (truncated) TF32 bits instead of being rounded to bf16.
+        """
+        if data_format_b is None:
+            data_format_b = data_format
         if (fidelity_iteration < 0) or (fidelity_iteration > 3):
             raise ValueError(f"Invalid fidelity iteration: {fidelity_iteration}")
 
@@ -1073,7 +1097,7 @@ class FidelityMasking:
             ]
 
         sign_a, exp_a, mant_a = SrcFormatModel.to_src_format(data_format, operand_a)
-        sign_b, exp_b, mant_b = SrcFormatModel.to_src_format(data_format, operand_b)
+        sign_b, exp_b, mant_b = SrcFormatModel.to_src_format(data_format_b, operand_b)
 
         fidelity_mask_a, fidelity_mask_b = FP_FIDELITY_ITER_MASK[fidelity_iteration]
 
@@ -1081,7 +1105,9 @@ class FidelityMasking:
         mant_b = mant_b & fidelity_mask_b
 
         repack_a = SrcFormatModel.from_src_format(data_format, (sign_a, exp_a, mant_a))
-        repack_b = SrcFormatModel.from_src_format(data_format, (sign_b, exp_b, mant_b))
+        repack_b = SrcFormatModel.from_src_format(
+            data_format_b, (sign_b, exp_b, mant_b)
+        )
 
         return repack_a, repack_b
 
@@ -1461,6 +1487,8 @@ class MatmulGolden(FidelityMasking):
             tilize,
             input_A_format,
             input_B_format,
+            math_format,
+            dest_acc,
         )
 
     # Integer matmul is LoFi-only on Quasar.
@@ -1506,8 +1534,12 @@ class MatmulGolden(FidelityMasking):
         tilize: bool,
         input_A_format: DataFormat,
         input_B_format: DataFormat,
+        math_format: Optional[DataFormat],
+        dest_acc: Optional[DestAccumulation],
     ):
         torch_format = format_dict[data_format]
+        math_format = math_format or data_format
+        math_torch_format = format_dict[math_format]
 
         operand1, operand2 = self._convert_block_float_inputs(
             operand1,
@@ -1534,11 +1566,31 @@ class MatmulGolden(FidelityMasking):
                 operand1, operand2, data_format, fidelity_iter
             )
             t1, t2 = t1.view(M, K1), t2.view(K2, N)
-            partial = (
-                torch.matmul(t1, t2)
-                .view(output_dimensions[0] * output_dimensions[1])
-                .to(torch_format)
-            )
+            if dest_acc == DestAccumulation.No and math_format in (
+                DataFormat.Float16,
+                DataFormat.Float16_b,
+            ):
+                # Quasar stores the accumulator at Dest width between K tiles.
+                # Model that boundary explicitly; one fp32 torch.matmul over a
+                # deep K otherwise hides the rounding exercised by the kernel.
+                # The product and the add stay wide and round once, as the
+                # heavyweight Dest model does.
+                partial = torch.zeros((M, N), dtype=math_torch_format)
+                for k0 in range(0, K1, TILE_DIM):
+                    product = torch.matmul(
+                        t1[:, k0 : k0 + TILE_DIM].to(torch.float64),
+                        t2[k0 : k0 + TILE_DIM, :].to(torch.float64),
+                    )
+                    partial = (partial.to(torch.float64) + product).to(
+                        math_torch_format
+                    )
+                partial = partial.flatten().to(torch_format)
+            else:
+                partial = (
+                    torch.matmul(t1, t2)
+                    .view(output_dimensions[0] * output_dimensions[1])
+                    .to(torch_format)
+                )
             if res is None:
                 res = partial
             else:
@@ -1845,9 +1897,8 @@ class TypecastGolden:
     block-float (Bfp8_b / Bfp4_b) source/destination dtypes:
       * block-float input round-trips through ``quantize_input_to_unpack_format``, matching
         what the SFPU sees;
-      * float/int -> integer: truncate toward zero for int32/uint32, round-to-nearest for
-        uint16/uint8 (whole-number stimuli make both exact); UInt8 keeps the low byte, others
-        clamp to the dest range;
+      * float/int -> integer: truncate toward zero for every integer destination; UInt8 keeps
+        the low byte, others clamp to the dest range;
       * -> plain float: value-preserving cast;
       * -> block-float: tilized into 16-element BFP blocks, through the packer's
         shared-exponent quantization, untilized back to row-major (as DataCopyGolden).
@@ -1876,8 +1927,7 @@ class TypecastGolden:
             if input_format.is_integer():
                 values = operand.to(torch.int64)
             else:
-                # int32/uint32 truncate; uint16/uint8 round. Whole-number
-                # stimuli make trunc == round, so trunc models both exactly.
+                # Every integer destination truncates toward zero.
                 values = torch.trunc(operand.float()).to(torch.int64)
             result = self._to_integer(values, output_format)
         elif output_format in self._BLOCK_FLOAT_FORMATS:
@@ -2351,6 +2401,10 @@ class UnarySFPUGolden:
             MathOperation.Reciprocal: self._reciprocal,
             MathOperation.Relu: self._relu,
             MathOperation.Rsqrt: self._rsqrt,
+            MathOperation.AddRsqrt: self._add_rsqrt,
+            MathOperation.AddRsqrtScaled: self._add_rsqrt_scaled,
+            MathOperation.CsaIndexRemap: self._csa_index_remap,
+            MathOperation.CsaIndexRemapOffset: self._csa_index_remap_offset,
             MathOperation.Sin: self._sin,
             MathOperation.Signbit: self._signbit,
             MathOperation.Sqrt: self._sqrt,
@@ -2444,7 +2498,10 @@ class UnarySFPUGolden:
             MathOperation.ReduceColumn: self._reduce_columns,
             MathOperation.ReduceRow: self._reduce_rows,
             MathOperation.Cumsum: self._cumsum,
+            MathOperation.Cumprod: self._cumprod,
             MathOperation.Ema: self._ema,
+            MathOperation.FillRows: self._fill_rows,
+            MathOperation.FillRowsCt: self._fill_rows_ct,
             MathOperation.Dropout: self._dropout,
             MathOperation.Typecast: self._typecast,
             # Integer unary ops (routed through the integer path in __call__).
@@ -2502,6 +2559,8 @@ class UnarySFPUGolden:
             # signbit on Int32 runs calculate_signbit_int32, which writes bit 31 as the integer
             # 0 or 1 rather than the float 0.0 or 1.0. See _signbit.
             MathOperation.Signbit,
+            MathOperation.CsaIndexRemap,
+            MathOperation.CsaIndexRemapOffset,
         }
         # Fixed dispatch constants shared with sfpu_operations.h: unary shift by 3
         # bits, integer unary max/min against the scalar 1000.
@@ -2731,11 +2790,17 @@ class UnarySFPUGolden:
 
         result = tensor.clone().flatten()
 
-        # Cumsum and EMA accumulate down each tile's columns, so they cannot go through the
-        # per-element map below and are evaluated here on the untilized (row-major) view.
-        # The tilize that follows puts them in the layout the element-wise path produces, so
-        # every later stage (dest rounding, untilize, output conversion) stays shared.
-        if operation not in (MathOperation.Cumsum, MathOperation.Ema):
+        # Cumsum, cumprod and EMA accumulate down each tile's columns, and fill_rows writes
+        # whole tile rows, so they cannot go through the per-element map below and are
+        # evaluated here on the untilized (row-major) view. The tilize that follows puts them
+        # in the layout the element-wise path produces, so every later stage (dest rounding,
+        # untilize, output conversion) stays shared.
+        def whole_tensor_op(row_major):
+            if operation in self._FILL_ROWS_OPS:
+                return self.ops[operation](row_major, dimensions, fill_const_value)
+            return self.ops[operation](row_major, dimensions)
+
+        if operation not in self._WHOLE_TENSOR_OPS:
             whole_tensor_res = None
         elif skip_tilize:
             # The fuser passes Dest already tilized; permute in Float32 so neither direction rounds.
@@ -2743,13 +2808,13 @@ class UnarySFPUGolden:
                 result.to(torch.float32), DataFormat.Float32, dimensions
             ).flatten()
             whole_tensor_res = tilize_block(
-                self.ops[operation](row_major, dimensions),
+                whole_tensor_op(row_major),
                 dimensions,
                 DataFormat.Float32,
                 tile_dimensions=tile_dimensions,
             ).flatten()
         else:
-            whole_tensor_res = self.ops[operation](result, dimensions)
+            whole_tensor_res = whole_tensor_op(result)
 
         if not skip_tilize:
             # Permute in Float32 so only the output cast rounds.
@@ -2808,7 +2873,7 @@ class UnarySFPUGolden:
             op_res = [
                 (
                     self.ops[operation](x, fill_const_value)
-                    if operation == MathOperation.Fill
+                    if operation in (MathOperation.Fill, *self._ADD_RSQRT_OPS)
                     else self.ops[operation](x)
                 )
                 for x in result.tolist()[window]
@@ -3115,6 +3180,53 @@ class UnarySFPUGolden:
 
     def _rsqrt(self, x):
         return self._torch_unary(x, torch.rsqrt)
+
+    # add_rsqrt takes its addend from the fuser's fill_const_value.
+    _ADD_RSQRT_OPS = (MathOperation.AddRsqrt, MathOperation.AddRsqrtScaled)
+
+    def _add_rsqrt_with_scale(self, x, addend, scale):
+        # calculate_add_rsqrt forms x * scale + addend in fp32 (one SFPMAD, so one rounding; one SFPADD
+        # when the scale is 1.0) and takes rsqrt of that: 0 gives +inf, a negative NaN. The fp64
+        # product of two fp32 values is exact, so rounding the fp64 sum to fp32 is the kernel's one
+        # rounding (up to a double-rounding tie).
+        # struct.pack raises where the value rounds past the fp32 range; the kernel gets inf there.
+        def to_fp32(value):
+            try:
+                return struct.unpack("<f", struct.pack("<f", value))[0]
+            except OverflowError:
+                return math.copysign(math.inf, value)
+
+        argument = to_fp32(float(x) * to_fp32(scale) + to_fp32(addend))
+        return self._torch_unary(argument, torch.rsqrt)
+
+    def _add_rsqrt(self, x, addend):
+        return self._add_rsqrt_with_scale(x, addend, 1.0)
+
+    def _add_rsqrt_scaled(self, x, addend):
+        return self._add_rsqrt_with_scale(x, addend, ADD_RSQRT_INPUT_SCALE)
+
+    @staticmethod
+    def _csa_index_remap_with_offset(x, row_offset):
+        # Blackhole test_csa_index_remap.py's arithmetic golden, independent of the kernel's masks: the
+        # input packs [device:3 | bank:3 | bank-local row:14]; the 256-row chunks are interleaved
+        # device-major into a global position, offset, then re-encoded as bank << 14 | row-in-bank.
+        # Exact for inputs below 2**20 (stimuli stay there).
+        packed = int(x)
+        device, bank, local_row = (
+            (packed >> 17) & 7,
+            (packed >> 14) & 7,
+            packed & 0x3FFF,
+        )
+        chunk, within_chunk = divmod(local_row, 32)
+        position = ((chunk * 8 + device) * 8 + bank) * 32 + within_chunk + row_offset
+        output_row, output_bank = divmod(position, 8)
+        return output_bank * 16384 | output_row
+
+    def _csa_index_remap(self, x):
+        return self._csa_index_remap_with_offset(x, 0)
+
+    def _csa_index_remap_offset(self, x):
+        return self._csa_index_remap_with_offset(x, CSA_INDEX_REMAP_ROW_OFFSET)
 
     def _sqrt(self, x):
         return self._torch_unary(x, torch.sqrt)
@@ -3849,6 +3961,43 @@ class UnarySFPUGolden:
         # Golden is the exact sigmoid; the kernel is a LUT approximation of it.
         return self._torch_unary(x, torch.sigmoid)
 
+    _FILL_ROWS_OPS = (MathOperation.FillRows, MathOperation.FillRowsCt)
+    _WHOLE_TENSOR_OPS = (
+        MathOperation.Cumsum,
+        MathOperation.Cumprod,
+        MathOperation.Ema,
+        *_FILL_ROWS_OPS,
+    )
+
+    def _cumprod(self, x, dimensions: tuple[int, int]):
+        """Column-wise (top-to-bottom) cumulative product inside each 32x32 tile.
+
+        Same contract as :meth:`_cumsum`: tiles are independent (carry seeded 1.0 per tile),
+        the product is accumulated in float32 and the caller applies the Dest-format rounding.
+        """
+        rows, cols = dimensions[0], dimensions[1]
+        tiles = x.reshape(rows // TILE_DIM, TILE_DIM, cols // TILE_DIM, TILE_DIM)
+        return torch.cumprod(tiles.to(torch.float32), dim=1).flatten()
+
+    @staticmethod
+    def _fill_tile_rows(x, dimensions, value, row_range):
+        """Rows [begin, end) of every 32x32 tile <- value, every other datum unchanged."""
+        begin, end = row_range
+        rows, cols = dimensions[0], dimensions[1]
+        tiles = (
+            x.to(torch.float32)
+            .reshape(rows // TILE_DIM, TILE_DIM, cols // TILE_DIM, TILE_DIM)
+            .clone()
+        )
+        tiles[:, begin:end, :, :] = float(value)
+        return tiles.flatten()
+
+    def _fill_rows(self, x, dimensions: tuple[int, int], value):
+        return self._fill_tile_rows(x, dimensions, value, FILL_ROWS_FUSER_RANGE)
+
+    def _fill_rows_ct(self, x, dimensions: tuple[int, int], value):
+        return self._fill_tile_rows(x, dimensions, value, FILL_ROWS_CT_FUSER_RANGE)
+
     def _cumsum(self, x, dimensions: tuple[int, int]):
         """Column-wise (top-to-bottom) cumulative sum inside each 32x32 tile.
 
@@ -3886,6 +4035,13 @@ class UnarySFPUGolden:
         the cast, then substitute a signed infinity wherever the packer cannot write a NaN
         through this pipeline. Only the float axis is modelled; integer reduce operands never
         reach here.
+
+        The Quasar packer has no NaN-to-infinity substitution, so the last step is
+        Wormhole/Blackhole only. That was measured on the Quasar simulator for the Float16_b and
+        Float32 same-format reduce specials only: there a NaN reaches L1 as a quiet NaN of its
+        sign. Other formats are assumed to behave the same until measured, and the element-wise
+        and binary pack models in this file still apply the Wormhole/Blackhole substitution on
+        Quasar. Silicon confirmation is pending (#69552).
         """
         if input_format.is_integer() or output_format.is_integer():
             return reduced
@@ -3905,7 +4061,10 @@ class UnarySFPUGolden:
         result = cast_to_dest_dtype(
             reduced.to(torch.float32), format_dict[dst_format]
         ).float()
-        if not nan_survives_to_l1(input_format, output_format, dest_acc):
+        if (
+            get_chip_architecture() != ChipArchitecture.QUASAR
+            and not nan_survives_to_l1(input_format, output_format, dest_acc)
+        ):
             result = convert_nan_to_inf(result)
         return result.reshape(reduced.shape)
 
@@ -3918,6 +4077,8 @@ class UnarySFPUGolden:
         max/min would propagate the NaN instead. A fold rather than one vectorised compare,
         since that order is not expressible as torch.max. Integer formats keep torch: they
         arrive with an integer dtype, and there is no NaN on that axis.
+
+        Quasar's compare is not that order; see _quasar_reduce_extremum.
         """
         if not torch.is_floating_point(x):
             return (
@@ -3925,6 +4086,9 @@ class UnarySFPUGolden:
                 if want_max
                 else torch.min(x, dim=dim).values
             )
+
+        if get_chip_architecture() == ChipArchitecture.QUASAR:
+            return UnarySFPUGolden._quasar_reduce_extremum(x, dim, want_max)
 
         moved = x.movedim(dim, 0)
         result = moved[0]
@@ -3935,6 +4099,82 @@ class UnarySFPUGolden:
                 else sfpu_min_elementwise(result, moved[i])
             )
         return result
+
+    @staticmethod
+    def _quasar_reduce_extremum(x, dim: int, want_max: bool):
+        """The Quasar MAX/MIN reduce, folded in calculate_reduce's own order.
+
+        Quasar's fp32 SFPSWAP compare never swaps when either operand is NaN, and treats
+        -0 == +0 (ckernel_sfpu_topk.h), so every reduce_combine keeps its DST operand on a NaN or
+        a tie: a NaN already in DST sticks, and a NaN arriving as SRC is dropped. Whether a NaN
+        reaches the output therefore depends on where it sits in the fold, so the fold is
+        modelled step for step. Taken from the Quasar simulator and that topk comment; silicon
+        confirmation is pending (#69552). `a . b` below keeps a unless b is ordered and wins.
+
+        Column (reduce_col_tile, one 32-row tile): row 4 * k + q of a half tile is row group k,
+        LREG row q. Each half folds g0 . (g1 . (g2 . g3)), the top half then takes the bottom one,
+        and after SFPTRANSP the four quarters fold Q0 . (Q1 . (Q2 . Q3)). Row 0 is the only
+        position a NaN survives from.
+
+        Row (reduce_row_block): per tile, lane j folds (c[2j] . c[2j+1]) . (c[16+2j] . c[17+2j]);
+        the tiles fold left to right into an accumulator seeded from the first; then the 8 lanes
+        (QUASAR_REDUCE_SFPU_COLUMNS) fold with rotated copies at distances 4, 2 and 1 (column X
+        feeds X+1), and column 0 is lane 0. Column 0 is the only position a NaN survives from.
+
+        A reduced axis shorter than a tile -- the sub-tile column sweep hands over only its real
+        rows -- is padded with the infinity that never wins, standing in for the stimulus pad.
+        """
+
+        def fold(dst, src):
+            wins = (dst < src) if want_max else (src < dst)
+            return torch.where(wins, src, dst)
+
+        def chain(a, b, c, d):
+            return fold(a, fold(b, fold(c, d)))
+
+        moved = x.movedim(dim, 0)
+        short = -moved.shape[0] % TILE_DIM
+        if short:
+            pad = torch.full(
+                (short, *moved.shape[1:]),
+                -math.inf if want_max else math.inf,
+                dtype=moved.dtype,
+            )
+            moved = torch.cat([moved, pad])
+
+        if dim == 0:
+            if moved.shape[0] != TILE_DIM:
+                raise ValueError(
+                    f"a Quasar column reduce folds one 32-row tile, got {moved.shape[0]} rows"
+                )
+            half = TILE_DIM // 2
+            quarters = [
+                fold(
+                    chain(*(moved[4 * k + q] for k in range(4))),
+                    chain(*(moved[half + 4 * k + q] for k in range(4))),
+                )
+                for q in range(4)
+            ]
+            return chain(*quarters)
+
+        acc = None
+        for start in range(0, moved.shape[0], TILE_DIM):
+            c = moved[start : start + TILE_DIM]
+            lanes = torch.stack(
+                [
+                    fold(
+                        fold(c[2 * j], c[2 * j + 1]),
+                        fold(c[FACE_C_DIM + 2 * j], c[FACE_C_DIM + 2 * j + 1]),
+                    )
+                    for j in range(QUASAR_REDUCE_SFPU_COLUMNS)
+                ]
+            )
+            acc = lanes if acc is None else fold(acc, lanes)
+        distance = QUASAR_REDUCE_SFPU_COLUMNS // 2
+        while distance:
+            acc = fold(acc, torch.roll(acc, shifts=distance, dims=0))
+            distance //= 2
+        return acc[0]
 
     def _reduce_columns(self, x, reduce_pool: ReducePool):
         """Reduce columns across tiles, computing sum, average, or max."""
@@ -4007,16 +4247,18 @@ class EltwiseBinaryGolden(FidelityMasking):
         op,
         t1,
         t2,
-        math_format_for_fidelity,
+        src_formats,
         math_fidelity,
         keep_float32=False,
         exponent_bias=127,
     ):
         """Compute a single eltwise operation with fidelity masking.
 
-        When ``keep_float32`` is True, the result stays in float32 (used by
+        *src_formats* is the (SrcA, SrcB) source-register format pair the fidelity
+        phases mask. When ``keep_float32`` is True, the result stays in float32 (used by
         accumulation paths that need extra precision before the final cast).
         """
+        src_a_format, src_b_format = src_formats
         MATH_FIDELITY_TO_ITER_COUNT = {
             MathFidelity.LoFi: 0,
             MathFidelity.HiFi2: 1,
@@ -4037,8 +4279,13 @@ class EltwiseBinaryGolden(FidelityMasking):
                 # already-masked operands zeroes every phase past the first and makes
                 # HiFi2/3/4 silently degrade to LoFi.
                 masked_1, masked_2 = self._apply_fidelity_masking(
-                    math_format_for_fidelity, t1, t2, fidelity_iter
+                    src_a_format, t1, t2, fidelity_iter, data_format_b=src_b_format
                 )
+                if src_a_format != src_b_format:
+                    # A partial product of the two masked mantissas is exact in fp32;
+                    # _mul would otherwise round it to SrcA's (narrower) dtype.
+                    masked_1 = masked_1.to(torch.float32)
+                    masked_2 = masked_2.to(torch.float32)
                 phase_result = self.ops[op](masked_1, masked_2)
                 if fidelity_iter == 0:
                     result = phase_result
@@ -4158,9 +4405,11 @@ class EltwiseBinaryGolden(FidelityMasking):
         operand2 = self._quantize_input(operand2, input_format_B, data_format)
 
         # Fidelity masking models the source register decomposition, so it uses the input
-        # format rather than the output format. Both operands are considered: if either is
-        # BFP/MX then both unpack to Float16_b in the source registers, so the math operates on
-        # Float16_b regardless of the other operand's format.
+        # formats rather than the output format. BFP/MX operands unpack to Float16_b. Each
+        # source register keeps its own format: a Float32 SrcB next to a Float16_b SrcA
+        # holds TF32 (truncated), and the multiplier's fidelity phases read those TF32
+        # mantissa bits. An operand passed already quantized (None) takes the
+        # other operand's format.
         def _src_reg_format(fmt):
             if fmt is None:
                 return None
@@ -4173,10 +4422,8 @@ class EltwiseBinaryGolden(FidelityMasking):
 
         src_a_fmt = _src_reg_format(input_format)
         src_b_fmt = _src_reg_format(input_format_B)
-        if src_a_fmt == DataFormat.Float16_b or src_b_fmt == DataFormat.Float16_b:
-            math_format_for_fidelity = DataFormat.Float16_b
-        else:
-            math_format_for_fidelity = src_a_fmt or src_b_fmt or data_format
+        fallback_fmt = src_a_fmt or src_b_fmt or data_format
+        src_formats = (src_a_fmt or fallback_fmt, src_b_fmt or fallback_fmt)
 
         t1, t2 = operand1, operand2
 
@@ -4197,7 +4444,7 @@ class EltwiseBinaryGolden(FidelityMasking):
                 op,
                 t1_tiles[:used_tiles],
                 t2_tiles[:used_tiles],
-                math_format_for_fidelity,
+                src_formats,
                 math_fidelity,
                 keep_float32=True,
                 exponent_bias=15 if hw_dest_dtype is torch.float16 else 127,
@@ -4213,8 +4460,11 @@ class EltwiseBinaryGolden(FidelityMasking):
                 op,
                 t1,
                 t2,
-                math_format_for_fidelity,
+                src_formats,
                 math_fidelity,
+                # A Float32 output from 16-bit operands keeps the fp32 Dest result; rounding it
+                # to the operand dtype first would check the packed value against a BF16 golden.
+                keep_float32=data_format == DataFormat.Float32,
                 exponent_bias=15 if hw_dest_dtype is torch.float16 else 127,
             )
 
@@ -4272,7 +4522,17 @@ class EltwiseBinaryGolden(FidelityMasking):
         # Compute in float32 to match the SFPU divide path, with the final cast modelling the
         # rounding on store to Dest. IEEE 754 division already produces the special-case
         # results the SFPU helper branches on (0/0 -> NaN, x/0 -> +/-inf, x/x -> 1.0).
-        return (t1.to(torch.float32) / t2.to(torch.float32)).to(t1.dtype)
+        # The SFPU divides through a multiply that reads a subnormal as zero, so flush
+        # subnormal operands to a signed zero: a subnormal over a zero divisor gives NaN.
+        tiny = torch.finfo(torch.float32).tiny
+
+        def flush(t):
+            f = t.to(torch.float32)
+            return torch.where(
+                f.abs() < tiny, torch.copysign(torch.zeros_like(f), f), f
+            )
+
+        return (flush(t1) / flush(t2)).to(t1.dtype)
 
     def _gt_int(self, t1, t2):
         return (t1 > t2).to(torch.int32)
@@ -4287,11 +4547,101 @@ class EltwiseBinaryGolden(FidelityMasking):
         return (t1 >= t2).to(torch.int32)
 
 
+# Fixed (in_band, out_band) of the fuser's SfpuCopyDestRows and the (from_row, to_row) pairs,
+# applied in order, of its SfpuCopyDestRow.
+# Keep in sync with COPY_DEST_ROWS_FUSER_* / COPY_DEST_ROW_FUSER_* in sfpu_operations_quasar.h.
+COPY_DEST_ROWS_FUSER_BANDS = (1, 6)
+# Every from_row % 4 and to_row % 4 arm of copy_dest_row's SFPTRANSP path, and its same-lane-group path for
+# each of the four groups; no pair overwrites a later pair's source.
+COPY_DEST_ROW_FUSER_ROWS = (
+    (5, 18),
+    (9, 1),
+    (0, 15),
+    (3, 20),
+    (14, 29),
+    (28, 6),
+    (4, 24),
+    (10, 30),
+    (7, 27),
+)
+
 # Keep in sync with RESHUFFLE_ROWS_FUSER_MASK in sfpu_operations_quasar.h.
 RESHUFFLE_ROWS_FUSER_MASK = [
     *(31, 30, 16, 15, 255, 32, 0, 0, 0, 47, 5, 5, 48, 254, 17, 3),
     *(1, 2, 31, 31, 100, 8, 9, 15, 16, 255, 20, 21, 22, 64, 7, 0),
 ]
+
+
+def _multigammaln_p4(x):
+    # torch.mvlgamma(x, p=4) spelled out: it raises for x <= (p - 1) / 2, so the stimuli stay above 1.5.
+    terms = sum(torch.special.gammaln(x - i / 2) for i in range(4))
+    return terms + 3.0 * math.log(math.pi)
+
+
+# The fused BF16 backward kernels (<op>_bw_tile) at the parameters TT-NN fits them to: the
+# golden is grad * f'(x), by torch autograd in float64.
+_BW_FUNCTIONS = {
+    MathOperation.SfpuAbsBw: torch.abs,
+    MathOperation.SfpuAcosBw: torch.acos,
+    MathOperation.SfpuAsinBw: torch.asin,
+    MathOperation.SfpuAsinhBw: torch.asinh,
+    MathOperation.SfpuAtanhBw: torch.atanh,
+    MathOperation.SfpuCoshBw: torch.cosh,
+    MathOperation.SfpuEluBw: lambda x: torch.nn.functional.elu(x, alpha=1.0),
+    MathOperation.SfpuErfBw: torch.erf,
+    MathOperation.SfpuErfinvBw: torch.erfinv,
+    MathOperation.SfpuExp2Bw: torch.exp2,
+    MathOperation.SfpuExpm1Bw: torch.expm1,
+    MathOperation.SfpuHardshrinkBw: lambda x: torch.nn.functional.hardshrink(x, 0.5),
+    MathOperation.SfpuHardsigmoidBw: torch.nn.functional.hardsigmoid,
+    MathOperation.SfpuHardswishBw: torch.nn.functional.hardswish,
+    MathOperation.SfpuHardtanhBw: lambda x: torch.nn.functional.hardtanh(x, -1.0, 1.0),
+    MathOperation.SfpuLeakyReluBw: lambda x: torch.nn.functional.leaky_relu(x, 0.01),
+    MathOperation.SfpuLogBw: torch.log,
+    MathOperation.SfpuLog10Bw: torch.log10,
+    MathOperation.SfpuLog1pBw: torch.log1p,
+    MathOperation.SfpuLog2Bw: torch.log2,
+    MathOperation.SfpuLogSigmoidBw: torch.nn.functional.logsigmoid,
+    MathOperation.SfpuLogitBw: torch.logit,
+    MathOperation.SfpuMultigammalnBw: _multigammaln_p4,
+    MathOperation.SfpuReciprocalBw: torch.reciprocal,
+    MathOperation.SfpuReluBw: torch.relu,
+    MathOperation.SfpuRelu6Bw: torch.nn.functional.relu6,
+    MathOperation.SfpuRsqrtBw: torch.rsqrt,
+    MathOperation.SfpuSeluBw: torch.nn.functional.selu,
+    MathOperation.SfpuSigmoidBw: torch.sigmoid,
+    MathOperation.SfpuSiluBw: torch.nn.functional.silu,
+    MathOperation.SfpuSinhBw: torch.sinh,
+    MathOperation.SfpuSoftplusBw: lambda x: torch.nn.functional.softplus(
+        x, beta=1.0, threshold=20.0
+    ),
+    MathOperation.SfpuSoftshrinkBw: lambda x: torch.nn.functional.softshrink(x, 0.5),
+    MathOperation.SfpuSqrtBw: torch.sqrt,
+    MathOperation.SfpuSquareBw: torch.square,
+    MathOperation.SfpuTanhBw: torch.tanh,
+}
+
+
+def _bw_golden(function):
+    """grad * f'(x) for x = t1 and grad = t2, by autograd in float64.
+
+    The kernels round the fp32 product to bf16 once and flush a result below the smallest
+    normal to zero; returning fp32 leaves the caller's bf16 cast as that rounding.
+    """
+
+    def golden(t1, t2):
+        x = t1.to(torch.float64).detach().requires_grad_()
+        with torch.enable_grad():
+            function(x).backward(t2.to(torch.float64))
+        result = x.grad
+        result = torch.where(
+            result.abs() < torch.finfo(torch.float32).tiny,
+            torch.zeros_like(result),
+            result,
+        )
+        return result.to(torch.float32)
+
+    return golden
 
 
 @register_golden
@@ -4317,6 +4667,8 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
             MathOperation.SfpuLeInt,
             MathOperation.SfpuGeInt,
             MathOperation.SfpuXlogy,
+            MathOperation.SfpuNextafter,
+            MathOperation.SfpuNextafterBf16,
             MathOperation.SfpuElwrsub,
             MathOperation.SfpuBinaryMax,
             MathOperation.SfpuBinaryMin,
@@ -4336,10 +4688,14 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
             MathOperation.SfpuMaxUint32,
             MathOperation.SfpuMinUint32,
         }
+        | _BW_FUNCTIONS.keys()
     )
 
     def __init__(self):
         super().__init__()
+        self.ops.update(
+            {op: _bw_golden(function) for op, function in _BW_FUNCTIONS.items()}
+        )
         self.ops.update(
             {
                 MathOperation.SfpuElwadd: self._add,
@@ -4352,6 +4708,8 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
                 MathOperation.SfpuLeInt: self._le_int,
                 MathOperation.SfpuGeInt: self._ge_int,
                 MathOperation.SfpuXlogy: self._xlogy,
+                MathOperation.SfpuNextafter: self._nextafter,
+                MathOperation.SfpuNextafterBf16: self._nextafter_bf16,
                 MathOperation.SfpuLogaddexp: self._logaddexp,
                 MathOperation.SfpuLogaddexp2: self._logaddexp2,
                 MathOperation.SfpuElwrsub: self._rsub,
@@ -4361,6 +4719,9 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
                 MathOperation.SfpuElwLogicalRightShift: self._logical_right_shift,
                 MathOperation.SfpuAddTopRow: self._add_top_row,
                 MathOperation.SfpuReshuffleRows: self._reshuffle_rows,
+                # Dispatched with their fixed pairs ahead of the element-wise path in __call__.
+                MathOperation.SfpuCopyDestRows: self._copy_dest_rows,
+                MathOperation.SfpuCopyDestRow: self._copy_dest_rows,
                 MathOperation.SfpuElwLt: self._lt,
                 MathOperation.SfpuElwGt: self._gt,
                 MathOperation.SfpuElwLe: self._le,
@@ -4400,6 +4761,7 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
                 MathOperation.SfpuLgammaStirlingFp32: self._lgamma_stirling_fp32,
                 MathOperation.SfpuFmodInt32: self._fmod_int,
                 MathOperation.SfpuGegluTanh: self._geglu_tanh,
+                MathOperation.SfpuMoeGateSqrtSoftplusAddBias: self._moe_gate_sqrt_softplus_add_bias,
                 MathOperation.SfpuIntSumAdd: self._int_sum_add,
                 MathOperation.SfpuClampedSiluGlu: self._clamped_silu_glu,
                 MathOperation.SfpuSiluGlu: self._silu_glu,
@@ -4487,6 +4849,22 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
                 dst_idx,
                 data_format,
             )
+
+        if operation in (
+            MathOperation.SfpuCopyDestRows,
+            MathOperation.SfpuCopyDestRow,
+        ):
+            if not skip_tilize or tile_dimensions != TILE_DIMENSIONS:
+                raise ValueError(
+                    f"{operation} works on a tilized Dest image of 32x32 tiles "
+                    "(skip_tilize=True)"
+                )
+            if operation == MathOperation.SfpuCopyDestRows:
+                in_band, out_band = COPY_DEST_ROWS_FUSER_BANDS
+                pairs = [(4 * in_band + j, 4 * out_band + j) for j in range(4)]
+            else:
+                pairs = COPY_DEST_ROW_FUSER_ROWS
+            return self._copy_dest_rows(tensor.flatten(), src1_idx, dst_idx, pairs)
 
         if operation == MathOperation.SfpuReshuffleRows:
             if not skip_tilize or tile_dimensions != TILE_DIMENSIONS:
@@ -4755,6 +5133,24 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         res = xf * torch.log(yf)
         return res.to(x.dtype) if isinstance(x, torch.Tensor) else res.item()
 
+    @staticmethod
+    def _flush_subnormal(t):
+        # The SFPU flushes a subnormal result to zero (keeping its sign), so nextafter(0, x)
+        # returns a zero rather than the smallest denormal.
+        tiny = torch.finfo(t.dtype).tiny
+        return torch.where(t.abs() < tiny, t * 0.0, t)
+
+    def _nextafter(self, t1, t2):
+        # One fp32 step of t1 toward t2 (t2 itself when the two are equal).
+        res = torch.nextafter(t1.to(torch.float32), t2.to(torch.float32))
+        return self._flush_subnormal(res).to(t1.dtype)
+
+    def _nextafter_bf16(self, t1, t2):
+        # One bfloat16 step of t1 toward t2, whatever the Dest width: the operands are bfloat16
+        # values and the kernel steps their fp32 pattern by 0x10000.
+        res = torch.nextafter(t1.to(torch.bfloat16), t2.to(torch.bfloat16))
+        return self._flush_subnormal(res).to(t1.dtype)
+
     def _logaddexp(self, t1, t2):
         # logaddexp(a, b) = log(exp(a) + exp(b)), finite for any finite pair. Computed
         # in fp32 to mirror the SFPU kernel's fused max(a,b) + log1p(exp(-|a-b|)) form,
@@ -4831,6 +5227,13 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
             )
             * (b)
         )
+
+    def _moe_gate_sqrt_softplus_add_bias(self, t1, t2):
+        # calculate_moe_gate_sqrt_softplus_add_bias: sqrt(softplus(x)) + bias with x = t1 and
+        # bias = t2, softplus as torch's (beta = 1, threshold = 20), exact in float64.
+        x, bias = float(t1), float(t2)
+        softplus = x if x > 20.0 else math.log1p(math.exp(x))
+        return math.sqrt(softplus) + bias
 
     def _gt(self, t1, t2):
         return (t1 > t2).to(torch.float32)
@@ -5037,6 +5440,24 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         # so it is matched under the PCC tolerance. Evaluated in fp32.
         return torch.nn.functional.logsigmoid(t1.to(torch.float32))
 
+    @staticmethod
+    def _tilized_tile_row(tile, row):
+        """Indices of the 32 datums of tile row *row* in a tilized Dest image (left face, then right)."""
+        face = (row // FACE_DIM) * 2
+        base = tile * ELEMENTS_PER_TILE + face * FACE_DIM * FACE_DIM
+        start = base + (row % FACE_DIM) * FACE_DIM
+        left = torch.arange(start, start + FACE_DIM)
+        return torch.cat([left, left + FACE_DIM * FACE_DIM])
+
+    def _copy_dest_rows(self, tensor, src_idx, dst_idx, row_pairs):
+        """copy_dest_rows / copy_dest_row on a tilized Dest image: raw row copies, bit-exact, in order."""
+        result = tensor.clone()
+        for from_row, to_row in row_pairs:
+            src = self._tilized_tile_row(src_idx, from_row)
+            dst = self._tilized_tile_row(dst_idx, to_row)
+            result[dst] = result[src].clone()
+        return result
+
     def _reshuffle_rows(self, tensor, src_idx, dst_idx, data_format):
         """reshuffle_rows on a tilized Dest image; every row's SFPSTORE truncates to the Dest width."""
         result = tensor.clone()
@@ -5148,6 +5569,8 @@ class ReduceGolden:
             return _bfp8b_to_float16b(operand)
         if fmt.is_mx_format():
             return quantize_mx_tensor_chunked(operand, fmt)
+        if fmt == DataFormat.Float32:
+            return truncate_to_tf32(to_tensor(operand, data_format))
         return to_tensor(operand, data_format)
 
     def __call__(
@@ -5160,7 +5583,10 @@ class ReduceGolden:
         reduce_to_one=False,
         tile_shape=None,
         input_format=None,
+        accumulate_fp32=False,
     ):
+        """``accumulate_fp32`` pools the quantized input in float32, as a 32-bit Dest does;
+        otherwise a Float16_b input is summed in bfloat16."""
         if tile_shape is None:
             tile_shape = construct_tile_shape()
 
@@ -5171,6 +5597,8 @@ class ReduceGolden:
         # else output format (callers that omit input_format typically use matching I/O).
         fmt_for_plain = input_format if input_format is not None else data_format
         operand = self._quantize_reduce_input(operand, input_format, fmt_for_plain)
+        if accumulate_fp32 and operand.is_floating_point():
+            operand = operand.to(torch.float32)
 
         if reduce_to_one:
             # Accumulate all tiles into a single result
@@ -5915,8 +6343,15 @@ class SdpaSfpuGolden:
 
         if op == SdpaOp.RecipIter:
             transformed = torch.reciprocal(x)
-        elif op in (SdpaOp.ExpAccurate, SdpaOp.ExpPoly):
-            # Both fold the scale, so the reference is exp(scale * x).
+        elif op in (
+            SdpaOp.ExpAccurate,
+            SdpaOp.ExpPoly,
+            SdpaOp.ExpPolyDeg1,
+            SdpaOp.ExpPolyDeg2,
+            SdpaOp.ExpPolyDeg3,
+            SdpaOp.ExpPolyDeg4,
+        ):
+            # All fold the scale, so the reference is exp(scale * x).
             transformed = torch.exp(exp_scale * x)
         elif op == SdpaOp.Softplus:
             transformed = torch.nn.functional.softplus(
@@ -6260,6 +6695,15 @@ class ScalarBinopGolden:
         return result
 
 
+def truncate_to_tf32(values: torch.Tensor) -> torch.Tensor:
+    """The Float32 -> Tf32 unpack into a source register drops the 13 low mantissa bits."""
+    return (
+        (values.to(torch.float32).contiguous().view(torch.int32) & ~0x1FFF)
+        .view(torch.float32)
+        .clone()
+    )
+
+
 def truncate_to_bfloat16(values: torch.Tensor) -> torch.Tensor:
     """SFPSTORE into a 16-bit Dest truncates rather than rounds.
 
@@ -6284,39 +6728,26 @@ def round_to_dest_width(
 
 @register_golden
 class SoftmaxKGolden:
-    """Golden for the softmax_k SFPU entry (experimental/ckernel_sfpu_softmax_k.h).
+    """Golden for the softmax_k SFPU entry (experimental/llk_sfpu/ckernel_sfpu_softmax_k.h).
 
-    Per-row softmax over the 16 columns of face 0's first row band, with the row
-    maximum supplied by the caller instead of being reduced on the fly:
+    Per-row softmax over the first ``k`` columns (``1 <= k <= 16``) of ``rows``
+    (``1, 2, 4, or 8``) independent rows in face 0:
 
-        out[r][c] = exp(x[r][c] - m[r]) / sum_{c' < k} exp(x[r][c'] - m[r])   c < k
-        out[r][c] = 0                                                        c >= k
+        out[r][c] = exp(x[r][c] - max_{c' < k} x[r][c']) / sum_{c' < k} exp(x[r][c'] - max)   c < k
+        out[r][c] = 0                                                                          c >= k
 
-    Columns >= k have to be exactly 0.0 in the input: the kernel takes a condition
-    code from |even-column value| before subtracting the max and only re-enables all
-    lanes after the exponential, so those lanes stay 0 and are then multiplied by the
-    reciprocal. Rows outside the processed band come back untouched.
-
-    The kernel round-trips through Dest three times -- x - max, exp(), and the
-    normalized result -- so the golden quantizes at each of those stores to the width
-    dest_acc selects. Plain SFPSTORE truncates; only the exp kernels round, via the
-    SFP_STOCH_RND(RND_EVEN, FP32_TO_FP16B) they do before their own store.
+    All intermediate reductions (max, exp, sum, reciprocal) stay in FP32 inside SFPU LRegs;
+    only the final store rounds to the DEST width (BF16 nearest when ``dest_acc == No``,
+    FP32 when ``dest_acc == Yes``). Dirty tail columns ``[k, face_dim)`` are masked before
+    max and zeroed on output. Rows outside the processed SFPU band and face 1 remain untouched.
     """
 
     def __call__(self, input_tile, logits, k, dest_acc, rows=4, face_dim=16):
         golden = input_tile.to(torch.float32).clone()
-
-        def stored(values):
-            """A plain SFPSTORE: truncating on a 16-bit Dest, exact on a 32-bit one."""
-            if dest_acc == DestAccumulation.Yes:
-                return values.to(torch.float32)
-            return truncate_to_bfloat16(values)
-
-        for row in range(rows):
-            shifted = stored(logits[row] - logits[row].max())
-            exponentials = round_to_dest_width(torch.exp(shifted), dest_acc)
-            golden[row, :k] = stored(exponentials / exponentials.sum())
-            golden[row, k:face_dim] = 0.0
+        probs = torch.softmax(logits.to(torch.float32), dim=-1)
+        probs = round_to_dest_width(probs, dest_acc)
+        golden[:rows, :k] = probs
+        golden[:rows, k:face_dim] = 0.0
         return golden
 
 
@@ -6557,3 +6988,59 @@ class RopeGolden:
                     sin * x_even + cos * x_odd
                 )
         return golden
+
+
+@register_golden
+class SfpuBcastColGolden:
+    """Golden for the Quasar SFPU column-broadcast and fused-normalisation kernels of
+    ``ckernel_sfpu_binary_bcast.h``, in row-major tile space.
+
+    *dest* is the four 32x32 tiles staged into Dest 0..3, in the slot order
+    ``sources/quasar/sfpu_binary_bcast_quasar_test.cpp`` lists for *kernel*; the return value
+    is those four tiles after the kernel runs, so the caller can check the one it packed and
+    confirm the rest are untouched. Only column 0 of a column-vector tile is read (element
+    [0, 0] for ``normalize_scalar``), and the broadcast masks the other columns bitwise, so a
+    nonfinite value outside the read column cannot reach the result.
+
+    Every kernel keeps its intermediates in FP32 LREGs and rounds only on the store, so this
+    reference computes in fp32 and casts once.
+    """
+
+    _BINOPS: ClassVar[dict] = {"add": torch.add, "sub": torch.sub, "mul": torch.mul}
+
+    def __call__(
+        self,
+        kernel: str,
+        dest,
+        data_format: DataFormat,
+        *,
+        binop: Optional[str] = None,
+        data_band: int = 0,
+        bcast_band: int = 0,
+    ):
+        tiles = [tile.to(torch.float32).reshape(32, 32) for tile in dest]
+        out = [tile.clone() for tile in tiles]
+
+        if kernel in ("col_full", "col_rows_0_15", "col_band"):
+            op = self._BINOPS[binop]
+            if kernel == "col_band":
+                data_rows = slice(4 * data_band, 4 * data_band + 4)
+                bcast_rows = slice(4 * bcast_band, 4 * bcast_band + 4)
+            else:
+                rows = 16 if kernel == "col_rows_0_15" else 32
+                data_rows = bcast_rows = slice(0, rows)
+            out[0][data_rows] = op(tiles[0][data_rows], tiles[1][bcast_rows, 0:1])
+        elif kernel == "normalize_col":
+            out[0] = (tiles[0] - tiles[1][:, 0:1]) * tiles[2][:, 0:1]
+        elif kernel == "normalize_col_two_tiles":
+            mean, inv_std = tiles[2][:, 0:1], tiles[3][:, 0:1]
+            out[0] = (tiles[0] - mean) * inv_std
+            out[1] = (tiles[1] - mean) * inv_std
+        elif kernel == "residual_normalize_col":
+            out[0] = (tiles[0] + tiles[1] - tiles[2][:, 0:1]) * tiles[3][:, 0:1]
+        elif kernel == "normalize_scalar":
+            out[0] = (tiles[0] - tiles[1][0, 0]) * tiles[2][0, 0]
+        else:
+            raise ValueError(f"Unsupported SFPU bcast kernel: {kernel}")
+
+        return [tile.to(format_dict[data_format]) for tile in out]

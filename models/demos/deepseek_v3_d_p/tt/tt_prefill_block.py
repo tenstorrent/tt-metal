@@ -5,7 +5,7 @@
 import os
 import time
 from pathlib import Path
-from typing import Callable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 from loguru import logger
 from transformers.configuration_utils import PretrainedConfig
@@ -15,24 +15,27 @@ from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_pad_and_ack
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_push import SAME_CHUNK_NEXT_LAYER, PushStep, packed_push_targets
-from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
-    compute_constants,
-    extract_mesh_config,
-    moe_transport_arg,
-    routed_expert_combine_overlap_arg,
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
+    SAME_CHUNK_NEXT_LAYER,
+    PresendStep,
+    packed_presend_targets,
 )
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import compute_constants, extract_mesh_config
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe import TtMoe
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, PackedPadding, gate_bias_centered
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, gate_bias_centered
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import (
     DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
     ROUTED_EXPERT_ACTIVATION_BY_NAME,
+    TtRoutedExpert,
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import ACTIVATION_SILU
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_ffn import TtFfn
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache, MlaKvCacheFormat
+
+if TYPE_CHECKING:
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
 
 # Optional per-layer MLA-vs-FFN host timing (rough ratio only). Gated by TT_PREFILL_BLOCK_TIMING=1.
 # Host wall-clock with a device sync bracketing each region, so the syncs serialize the pipeline and
@@ -90,6 +93,7 @@ class TtPrefillBlock(LightweightModule):
         model_cfg: type | None = None,
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         kv_only: bool = False,
+        hf_config=None,
     ) -> bool:
         """Check if block cache is complete (norms + MLA + FFN/MoE; attn_norm + MLA KV branch when ``kv_only``).
 
@@ -101,19 +105,58 @@ class TtPrefillBlock(LightweightModule):
         as_tensor stamps it into the tensorbin filename, so the completeness check must pin the
         same value it will later request -- otherwise a stale cache at another dtype reports
         complete and the empty placeholder is loaded as the weights.
+
+        ``hf_config`` (the runtime passes it) is the source of every MLA fact, derived as the converter derives
+        them: output gate, direct Q, ssmax, kv_a_proj's dtype, no KV branch for a layer that attends to
+        another layer's KV (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer whose indexer queries come
+        from the hidden state (``TtIndexer.queries_from_hidden``) and that owns an indexer (``full``, not a ``shared``
+        layer that reuses another's top-k). Without it only the output gate comes from ``model_cfg``: the q_lora
+        layout with a KV branch and no SSMax is assumed, and neither KV ownership nor the indexer is checked, as before. (The indexer check is limited to direct-Q
+        indexers: the q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove
+        a stricter check on.)
+
+        A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
+        the block reads the router and the shared expert from the checkpoint.
         """
         prefix = f"layer_{layer_idx}"
+        if hf_config is not None:
+            from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
+                TtIndexer,
+                indexer_layer_is_reused,
+                resolve_has_indexer,
+            )
+            from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax
+
+            has_output_gate = bool(getattr(hf_config, "mla_use_output_gate", False))
+            direct_q = hf_config.q_lora_rank is None
+            ssmax = has_ssmax(hf_config)
+            owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
+            kv_a_proj_dtype = ttMLA.kv_a_proj_dtype(hf_config)
+            has_indexer = (
+                TtIndexer.queries_from_hidden(hf_config)
+                and resolve_has_indexer(hf_config)
+                and not indexer_layer_is_reused(hf_config, layer_idx)
+            )
+        else:
+            # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then loaded a
+            # `torch.empty` placeholder as the weights. Only Kimi-K3 sets USE_OUTPUT_GATE.
+            has_output_gate = bool(getattr(model_cfg, "USE_OUTPUT_GATE", False))
+            # Without the config, the q_lora layout with a KV branch and no SSMax (the runtime passes it; GLM-5.3's MTP
+            # check does not, and is that layout).
+            direct_q, ssmax, owns_kv, has_indexer, kv_a_proj_dtype = False, False, True, False, ttnn.bfloat8_b
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
         if not ttMLA.check_cache_complete(
             cache_path,
             f"{prefix}.mla",
-            # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then
-            # loaded a `torch.empty` placeholder as the weights. Reading the flag off `model_cfg` keeps
-            # every non-gated model's existing cache valid, since only Kimi-K3 sets USE_OUTPUT_GATE.
-            has_output_gate=bool(getattr(model_cfg, "USE_OUTPUT_GATE", False)),
+            has_output_gate=has_output_gate,
             kv_only=kv_only,
+            direct_q=direct_q,
+            ssmax=ssmax,
+            owns_kv=owns_kv,
+            kv_a_proj_dtype=kv_a_proj_dtype,
+            has_indexer=has_indexer and not kv_only,
         ):
             return False
         if kv_only:  # a kv_only block loads no FFN norm and no FFN/MoE
@@ -123,6 +166,11 @@ class TtPrefillBlock(LightweightModule):
 
         if is_dense:
             if not TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn"):
+                return False
+        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False):
+            if not TtRoutedExpert.check_cache_complete(
+                cache_path, f"{prefix}.routed_expert", experts_per_chip, routed_expert_weights_dtype
+            ):
                 return False
         else:
             if not TtMoe.check_cache_complete(
@@ -159,7 +207,6 @@ class TtPrefillBlock(LightweightModule):
         shared_expert_activations_dtype=ttnn.bfloat16,
         shared_expert_weights_dtype=ttnn.bfloat8_b,
         kv_only: bool = False,
-        use_fused_rmsnorm: Optional[bool] = None,
     ):
         """
         Build TTNN cache for this block (norms + MLA + FFN/MoE) without device copy.
@@ -170,7 +217,7 @@ class TtPrefillBlock(LightweightModule):
             cache_path: Cache directory
             mesh_device: Mesh device reference
             config: Model config
-            model_cfg: Variant static-constants class (DeepSeekV3Config | KimiK27Config)
+            model_cfg: Variant static-constants class
             ... other args for sub-components
         """
         is_moe = layer_idx >= model_cfg.NUM_DENSE_LAYERS
@@ -189,12 +236,6 @@ class TtPrefillBlock(LightweightModule):
         )
 
         # Build MLA cache
-        if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = (
-                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                and is_blackhole()
-                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-            )
         ttMLA.build_ttnn_cache(
             state_dict=state_dict.get("mla_weights", {}),
             cache_path=cache_path,
@@ -205,7 +246,6 @@ class TtPrefillBlock(LightweightModule):
             sp_axis=sp_axis,
             tp_axis=tp_axis,
             kv_only=kv_only,
-            use_fused_rmsnorm=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -238,10 +278,13 @@ class TtPrefillBlock(LightweightModule):
                 dispatch_buffer_capacity_factor,
             )
 
+            # The MoE block takes its router and shared expert from the checkpoint. Keep the
+            # full cache for models that also support TtMoe, even when they default to the block.
+            block_only = getattr(model_cfg, "MOE_BLOCK_ONLY", False)
             TtMoe.build_ttnn_cache(
-                gate_weights=state_dict.get("gate_weights"),
+                gate_weights=None if block_only else state_dict.get("gate_weights"),
                 routed_expert_weights=state_dict.get("routed_expert_weights"),
-                shared_expert_weights=state_dict.get("shared_expert_weights"),
+                shared_expert_weights=None if block_only else state_dict.get("shared_expert_weights"),
                 experts_per_chip=experts_per_chip,
                 emb_dim=emb_dim,
                 hidden_dim=model_cfg.MOE_INTERMEDIATE_SIZE,
@@ -254,7 +297,7 @@ class TtPrefillBlock(LightweightModule):
                 # intermediate, which regenerates as a plausible-but-wrong cache rather than an error.
                 shared_hidden_dim=getattr(model_cfg, "SHARED_EXPERT_INTERMEDIATE_SIZE", None),
                 routed_emb_dim=getattr(model_cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None),
-                latent_weights=state_dict.get("latent_weights"),
+                latent_weights=None if block_only else state_dict.get("latent_weights"),
                 latent_use_norm=getattr(model_cfg, "LATENT_MOE_USE_NORM", True),
                 gate_bias_centered=gate_bias_centered(model_cfg),
                 sp_axis=sp_axis,
@@ -303,15 +346,14 @@ class TtPrefillBlock(LightweightModule):
         sparse_kv_cache_format: MlaKvCacheFormat = MlaKvCacheFormat.BF16_RM,
         overlap_shared_expert_with_dispatch: bool = True,
         first_layer_idx: Optional[int] = None,
-        llama4_scale_cache: Optional[dict] = None,
-        use_fused_rmsnorm: Optional[bool] = None,
+        ssmax_terms_cache: Optional[dict] = None,
         forward_chunks: int = 1,
         moe_impl: Optional[str] = None,
+        mla_cls: Optional[type] = None,
     ):
         super().__init__()
         # Packed forward (forward_packed): `forward_chunks` chunks of `seq_len` tokens back to back. The
-        # attention half runs per chunk and keeps the per-chunk sizing; the FFN half (ffn_norm, MoE / dense
-        # FFN) runs once over all forward_chunks * seq_len tokens and is sized for them.
+        # attention half runs per chunk. The FFN runs once, with capacity reserved for the whole pack.
         assert forward_chunks >= 1, f"forward_chunks must be positive, got {forward_chunks}"
         self.forward_chunks = forward_chunks
         self.routing_use_l1_small_for_semaphores = routing_use_l1_small_for_semaphores
@@ -348,25 +390,7 @@ class TtPrefillBlock(LightweightModule):
             f"({'MoE' if self.is_moe else 'dense'}, kv_only={kv_only})"
         )
 
-        # A caller can enable fusion for any model or override its default.
-        # Eager execution and trace capture use the same operator; the op validates shapes.
-        if use_fused_rmsnorm is None:
-            use_fused_rmsnorm = (
-                getattr(model_cfg, "USE_FUSED_PREFILL_RMSNORM", False)
-                and is_blackhole()
-                and is_chunked
-                and os.environ.get("PREFILL_FUSED_RMSNORM", "1") != "0"
-            )
-
         # --- Attention norm ---
-        # Mistral-Small-4 at 640 rows/device: the 2D post-all-gather split (one tile row per core) runs
-        # the normalize on 80 cores instead of 20, 17.9 us vs 33.9 per norm. Bit-identical to the 1D path.
-        use_mistral4_2d_post_norm = (
-            is_blackhole()
-            and seq_len // mesh_device.shape[sp_axis] == 640
-            and config.num_attention_heads == 32
-            and config.q_lora_rank == 1024
-        )
         use_glm53_l1_attn_norm = (
             is_blackhole()
             and is_chunked
@@ -385,16 +409,18 @@ class TtPrefillBlock(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
-            use_fused=use_fused_rmsnorm,
+            use_fused=True,
             output_memcfg=ttnn.L1_MEMORY_CONFIG if use_glm53_l1_attn_norm else None,
-            post_use_2d_core_grid=use_mistral4_2d_post_norm,
         )
 
         # --- MLA ---
         # In chunked prefill the MLA's seq_len sizes the gathered-KV ring buffer (= full per-user
         # cache length), while the block's seq_len is the per-chunk size used by the MoE/FFN dispatch
         # buffers. They are equal in the single-shot path (max_seq_len is None).
-        self.mla = ttMLA(
+        # mla_cls: ttMLA or a model variant's subclass of it that adds a mode of the same layer (GLM-5.4's loop
+        # layers, TtGlm54LoopMLA); None means ttMLA, looked up here at call time rather than bound as the
+        # default at import, so a caller (or test) that replaces this module's ttMLA reaches it.
+        self.mla = (mla_cls or ttMLA)(
             config,
             state_dict.get("mla_weights", {}),  # Empty dict if cache exists
             mesh_device,
@@ -416,9 +442,8 @@ class TtPrefillBlock(LightweightModule):
             indexer_key_only=indexer_key_only,
             sparse_kv_cache_format=sparse_kv_cache_format,
             first_layer_idx=first_layer_idx,
-            llama4_scale_cache=llama4_scale_cache,
+            ssmax_terms_cache=ssmax_terms_cache,
             tp_shard_kv=tp_shard_kv,
-            use_fused_rmsnorm=use_fused_rmsnorm,
         )
 
         if kv_only:
@@ -436,9 +461,8 @@ class TtPrefillBlock(LightweightModule):
             topology=tp_topology,
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
-            use_fused=use_fused_rmsnorm,
+            use_fused=True,
             # The 2D split is tuned for 640 rows per device; a packed forward's FFN half has more.
-            post_use_2d_core_grid=use_mistral4_2d_post_norm and forward_chunks == 1,
         )
 
         # --- FFN (MoE or dense) ---
@@ -508,7 +532,7 @@ class TtPrefillBlock(LightweightModule):
                 **_dense_ffn_kwargs,
             )
             if self.ffn.fuses_tp_collectives:
-                # Over all forward_chunks chunks' rows at once.
+                # Prepare the largest gather here. Eager warmup prepares each shorter height before capture.
                 self.ffn.prepare_fused(seq_len * forward_chunks // mesh_device.shape[sp_axis])
 
     @staticmethod
@@ -567,22 +591,12 @@ class TtPrefillBlock(LightweightModule):
             hidden_dim=model_cfg.MOE_INTERMEDIATE_SIZE,
             # getattr because every other model config lacks these; None makes TtMoe fall back.
             routed_emb_dim=getattr(model_cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None),
-            # Absent on the models whose routed-expert shape never favours the composite, so
-            # they keep the single-op path rather than paying a second dispatch for nothing.
-            routed_expert_hybrid_token_threshold=getattr(model_cfg, "ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD", None),
             shared_hidden_dim=getattr(model_cfg, "SHARED_EXPERT_INTERMEDIATE_SIZE", None),
             latent_weights=state_dict.get("latent_weights"),  # None if cache exists
             latent_use_norm=getattr(model_cfg, "LATENT_MOE_USE_NORM", True),
             # Same source as the block's attn_norm and ffn_norm, so the three cannot disagree.
             rms_norm_eps=config.rms_norm_eps,
             max_gate_seq_len_per_chip=getattr(model_cfg, "MAX_GATE_SEQ_LEN_PER_CHIP", None),
-            # Only configs that opt in (Kimi K2.7, GLM 5.3, Mistral Small 4) overlap the routed expert with
-            # combine_fabric2d.
-            overlap_routed_expert_with_combine=routed_expert_combine_overlap_arg(model_cfg),
-            # Likewise only configs that opt in (Kimi K2.7, GLM 5.3) run dispatch_fabric2d / combine_fabric2d.
-            moe_transport=moe_transport_arg(model_cfg),
-            dispatch_fwd_vc_pages=model_cfg.MOE_FWD_VC_PAGES,
-            combine_fwd_vc_pages=model_cfg.MOE_FWD_VC_PAGES,
             num_links=num_links,
             topology=topology,
             routed_expert_weights=state_dict.get("routed_expert_weights"),  # None if cache exists
@@ -670,6 +684,9 @@ class TtPrefillBlock(LightweightModule):
         ack_layer_idx: Optional[int] = None,
         ack_alias_layer_ids: tuple = (),
         force_kv_only: bool = False,
+        next_step=SAME_CHUNK_NEXT_LAYER,
+        attention: Optional[Callable] = None,
+        kv_record: Optional[ttnn.Tensor] = None,
     ):
         """
         Args:
@@ -712,8 +729,13 @@ class TtPrefillBlock(LightweightModule):
                 sees the ROTATED block-cyclic layout, so the per-chip real-token split depends on
                 BOTH values (see MoeGate.build_padding_config).
             padding_side: "right" or "left"; threaded to the MoE FFN for padding-aware routing.
+            next_step: the sparse-KV dispatch's pre-send target (ttMLA.forward).
+            attention: an attention core run instead of MLA's own (ttMLA.forward), for a model variant's mode of
+                this layer (GLM-5.4's loop pass 2).
             force_kv_only: run this one call KV-only on top of the construction-time flag -- MLA
                 fills the cache and returns, no FFN/MoE, no block output. For MTP's last level.
+            kv_record: the chunk's KV record of the layer this one attends to (ttMLA.forward), exactly when
+                this layer owns no KV. A KV source leaves its own in self.mla (ttMLA.take_kv_record).
 
         Returns:
             (output_tensor, kv_cache) where kv_cache is a host tensor or None, or
@@ -747,6 +769,9 @@ class TtPrefillBlock(LightweightModule):
             ack_layer_idx=ack_layer_idx,
             ack_alias_layer_ids=ack_alias_layer_ids,
             kv_only=kv_only,
+            next_step=next_step,
+            attention=attention,
+            kv_record=kv_record,
         )
 
         if kv_only:
@@ -815,20 +840,22 @@ class TtPrefillBlock(LightweightModule):
         return_indexer_indices: bool = False,
         index_kv_cache: Optional[ttnn.Tensor] = None,
         metadata: Optional[list] = None,
-        padding_config: Optional[PackedPadding] = None,
+        padding_config: Optional["MoEBlockPacking"] = None,
         zero_pad: bool = False,
         ack_layer_idx: Optional[int] = None,
         ack_alias_layer_ids: tuple = (),
         force_kv_only: bool = False,
         active_chunks: Optional[int] = None,
+        d2h_service=None,
+        ack_records: Optional[list] = None,
+        residual_chunks: Optional[int] = None,
     ):
-        """One packed forward: ``chunks`` (PrefillChunk) back to back, ``x.shape[2] // len(chunks)`` rows each.
+        """One packed forward. The residual may omit trailing empty chunks while metadata retains every slot.
 
         The attention half (attn_norm, MLA, KV write, residual) runs once per non-empty chunk on that chunk's
-        rows, against its slot_id and actual_start; an empty chunk's rows pass through untouched. The FFN half
-        (ffn_norm, MoE or dense FFN, residual) then runs ONCE over all rows, with the MoE skipping each chunk's
-        pad rows. Eager by default; ``metadata`` selects the traced form. D2H acks go out after the forward, from
-        TtPrefillRuntime.prefill_forward.
+        rows, against its slot_id and actual_start. The FFN norm, dense layers and residual use the same
+        height as the input. Only the MoE plan requires restoring the original capacity. Eager by default,
+        with ``metadata`` selecting the traced form.
 
         on_layer_complete: host completion callback, fired as (global layer index, chunk) once per non-empty
             chunk after that chunk's KV is written, so a consumer can retire each chunk separately.
@@ -836,16 +863,18 @@ class TtPrefillBlock(LightweightModule):
             layer; None when this layer computes its own.
         metadata: the traced form. One ChunkMetadata per chunk position, read on device; ``chunks`` is then
             unused (None). Positions below ``active_chunks`` run their attention half; the caller points any
-            empty one among them at a scratch slot. Requires ``padding_config``, the persistent MoE padding
-            config, and no ack.
-        padding_config: the MoE padding (PackedPadding) for the whole forward, built once by the caller for every
-            layer (TtPrefillTransformer.forward_packed, packed_padding); None when every row is real.
-        zero_pad: zero each chunk's KV pad window without acking, for a caller sending D2H acks afterwards.
+            empty one among them at a scratch slot. Requires no host ack.
+        padding_config: the shared MoEBlockPacking for all MoE layers, or None for dense stages.
+        zero_pad: zero each chunk's KV pad window, acking only through d2h_service.
+        d2h_service / ack_records: chunk position k, if it runs its attention half, sends its persistent 12 B
+            record ``ack_records[k]`` after its KV write and pad-zero.
         ack_layer_idx / ack_alias_layer_ids / force_kv_only: as in forward(), for the MTP block TtMTPPredictor
             replays once per level.
+        residual_chunks: the number of chunks retained across layers. Defaults to the full pack.
         active_chunks: traced form only. The forward's first ``active_chunks`` positions hold its real chunks and
             the rest are empty (validate_chunks puts empties at the tail): the empty positions' rows pass through
-            without the attention half, as in the eager form. None: every position runs its attention half.
+            without attention. The same bound limits the packed MoE on chunk-aligned plans. Without a bound
+            the trace must support every position. Eager calls infer the prefix from the host chunks.
 
         Returns:
             (x, kv_cache=None) or, with return_indexer_indices, (x, None, per-chunk indices list). x is None
@@ -856,10 +885,14 @@ class TtPrefillBlock(LightweightModule):
         assert n == self.forward_chunks, f"{n} chunks for a block built for {self.forward_chunks}"
         assert active_chunks is None or (traced and 1 <= active_chunks <= n), f"active_chunks={active_chunks}"
         active = n if active_chunks is None else active_chunks
-        assert not traced or (padding_config is not None and on_layer_complete is None)
+        assert not traced or on_layer_complete is None
+        assert d2h_service is None or (ack_records is not None and len(ack_records) == n)
+        assert d2h_service is None or on_layer_complete is None, "d2h_service and on_layer_complete are exclusive"
         assert indexer_indices is None or len(indexer_indices) == n
-        rows = x.shape[2] // n
-        assert rows * n == x.shape[2], f"{x.shape[2]} rows do not split into {n} chunks"
+        count = n if residual_chunks is None else residual_chunks
+        assert 1 <= count <= n
+        rows = x.shape[2] // count
+        assert rows * count == x.shape[2], f"{x.shape[2]} rows do not split into {count} chunks"
         kv_only = self.kv_only or force_kv_only
         # Same TT_PREFILL_BLOCK_TIMING split as forward(): "mla" covers every chunk's attention half, "ffn"
         # the one FFN half over all rows.
@@ -868,26 +901,27 @@ class TtPrefillBlock(LightweightModule):
             ttnn.synchronize_device(self.mesh_device)
             _t_start = time.perf_counter()
 
-        # The sparse-KV push (shared layers) fills each attention step's buffer beside the step before it.
+        # The sparse KV dispatch (shared layers) fills each attention step's buffer beside the step before it.
         runs = [k < active for k in range(n)] if traced else [not c.is_empty for c in chunks]
-        push_targets = packed_push_targets(runs)
-        first_step = min(push_targets, default=None)
+        assert not any(runs[count:]), "the residual must include every running attention step"
+        presend_targets = packed_presend_targets(runs)
+        first_step = min(presend_targets, default=None)
         outs, chunk_indices = [], []
-        for k in range(n):
+        for k in range(count):
             chunk = None if traced else chunks[k]
             if traced and k >= active:
                 # The empty tail passes through as one slice: no attention, no KV write.
                 if k == active and not kv_only:
-                    outs.append(ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, n * rows, x.shape[-1])))
+                    outs.append(ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, count * rows, x.shape[-1])))
                 chunk_indices.append(None)
                 continue
-            x_k = ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, x.shape[-1]))
+            x_k = x if count == 1 else ttnn.slice(x, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, x.shape[-1]))
             if not traced and chunk.is_empty:
                 outs.append(x_k)
                 chunk_indices.append(None)
                 continue
             next_step = self._packed_next_step(
-                push_targets[k],
+                presend_targets[k],
                 chunks=chunks,
                 metadata=metadata,
                 indexer_indices=indexer_indices,
@@ -910,14 +944,17 @@ class TtPrefillBlock(LightweightModule):
                 index_kv_cache=index_kv_cache,
                 metadata=metadata[k] if traced else None,
                 kv_only=kv_only,
-                zero_pad_only=zero_pad,
+                d2h_service=d2h_service,
+                metadata_msg=None if d2h_service is None else ack_records[k],
+                zero_pad_only=zero_pad and d2h_service is None,
                 next_step=next_step,
-                # Injected indices are new to the push planner once per forward, at its first step.
-                push_new_indices=k == first_step,
+                # Injected indices are new to the dispatch planner once per forward, at its first step.
+                new_indices=k == first_step,
                 ack_layer_idx=ack_layer_idx,
                 ack_alias_layer_ids=ack_alias_layer_ids,
             )
-            ttnn.deallocate(x_k)
+            if count > 1:
+                ttnn.deallocate(x_k)
             outs.append(out_k)
             if (
                 idx_k is not None
@@ -929,6 +966,8 @@ class TtPrefillBlock(LightweightModule):
                 # all-gather buffer that the next chunk's gather overwrites; keep this chunk's copy.
                 idx_k = ttnn.clone(idx_k)
             chunk_indices.append(idx_k)
+        if count < n:
+            chunk_indices.extend([None] * (n - count))
 
         if kv_only:
             return (None, None, chunk_indices) if return_indexer_indices else (None, None)
@@ -945,6 +984,8 @@ class TtPrefillBlock(LightweightModule):
             return_intermediates=return_intermediates,
             packed=True,
             packed_padding_config=padding_config,
+            active_chunks=count if count < n else active_chunks,
+            residual_chunks=count,
         )
         if _timing:
             ttnn.synchronize_device(self.mesh_device)
@@ -957,7 +998,7 @@ class TtPrefillBlock(LightweightModule):
 
     @staticmethod
     def _packed_next_step(target, *, chunks, metadata, indexer_indices, own, chunk_indices):
-        """The PushStep for packed_push_targets' `target` (layer offset, chunk position) of the step at position
+        """The PresendStep for packed_presend_targets' `target` (layer offset, chunk position) of the step at position
         `own`, or None when that step computes its own top-k (the next chunk of a full layer), so has nothing to
         pre-send. The next layer's first step reuses this layer's indices for its chunk: injected ones in a shared
         layer, else this full layer's, which chunk_indices holds for every earlier position (`own`: not yet)."""
@@ -969,8 +1010,8 @@ class TtPrefillBlock(LightweightModule):
         else:
             indices = None if j == own else chunk_indices[j]
         if metadata is not None:
-            return PushStep(layer_offset=offset, indices=indices, metadata=metadata[j])
-        return PushStep(
+            return PresendStep(layer_offset=offset, indices=indices, metadata=metadata[j])
+        return PresendStep(
             layer_offset=offset,
             indices=indices,
             cache_user_id=chunks[j].slot_id,
@@ -1000,11 +1041,14 @@ class TtPrefillBlock(LightweightModule):
         ack_alias_layer_ids: tuple = (),
         zero_pad_only: bool = False,
         next_step=SAME_CHUNK_NEXT_LAYER,
-        push_new_indices: Optional[bool] = None,
+        new_indices: Optional[bool] = None,
+        attention: Optional[Callable] = None,
+        kv_record: Optional[ttnn.Tensor] = None,
     ):
-        """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / push_new_indices: the sparse-KV
-        push's pre-send target and plan freshness (ttMLA.forward). Returns (x + mla_out, this layer's
-        top-k indices or None, kv_intermediates or None); x is None for a kv_only block."""
+        """attn_norm -> MLA (KV write) -> pad-zero / ack -> residual. next_step / new_indices / attention: the
+        sparse-KV dispatch's pre-send target and plan freshness, and the attention core override (ttMLA.forward).
+        Returns (x + mla_out, this layer's top-k indices or None, kv_intermediates or None); x is None for a kv_only
+        block."""
         attn_norm_out = self.attn_norm(x)
         seq_len_local = attn_norm_out.shape[2]
         mla_out = self.mla.forward(
@@ -1022,7 +1066,9 @@ class TtPrefillBlock(LightweightModule):
             metadata=metadata,
             force_kv_only=kv_only,
             next_step=next_step,
-            push_new_indices=push_new_indices,
+            new_indices=new_indices,
+            attention=attention,
+            kv_record=kv_record,
         )
         kv_intermediates = None
         mla_indices = None  # GLM-5.3 reuse: this layer's top-k indices (full layer) for downstream shared layers
@@ -1081,7 +1127,9 @@ class TtPrefillBlock(LightweightModule):
         metadata: Optional[ttnn.Tensor] = None,
         cache_user_id: int = 0,
         packed: bool = False,
-        packed_padding_config: Optional[PackedPadding] = None,
+        packed_padding_config: Optional["MoEBlockPacking"] = None,
+        active_chunks: Optional[int] = None,
+        residual_chunks: Optional[int] = None,
     ) -> ttnn.Tensor:
         """ffn_norm -> MoE | dense FFN -> residual."""
         ffn_norm_out = self.ffn_norm(x)
@@ -1102,10 +1150,12 @@ class TtPrefillBlock(LightweightModule):
                 cache_user_id=cache_user_id,
                 packed=packed,
                 packed_padding_config=packed_padding_config,
+                active_chunks=active_chunks,
+                residual_chunks=residual_chunks,
                 residual=x if fold_residual else None,
             )
         else:
-            ffn_out = self._dense_ffn_path(ffn_norm_out)
+            ffn_out = self._dense_ffn_path(ffn_norm_out, packed=packed)
 
         ttnn.deallocate(ffn_norm_out)
         if fold_residual:
@@ -1126,18 +1176,25 @@ class TtPrefillBlock(LightweightModule):
         metadata: Optional[ttnn.Tensor] = None,
         cache_user_id: int = 0,
         packed: bool = False,
-        packed_padding_config: Optional[PackedPadding] = None,
+        packed_padding_config: Optional["MoEBlockPacking"] = None,
+        active_chunks: Optional[int] = None,
+        residual_chunks: Optional[int] = None,
         residual: Optional[ttnn.Tensor] = None,
     ) -> ttnn.Tensor:
         """MoE FFN path: 4D TILE → 3D TILE → MoE → 3D TILE → 4D TILE.
 
-        `metadata` is forwarded so the traced path can build the padding config on-device (see
-        TtMoe.forward); it is unused on the eager/scalar path."""
+        Packed and device-metadata forwards require the MoE block."""
         if self.moe_block and packed:  # (a packed forward: the forward's chunks or metadata words, MoEBlockPacking)
             assert packed_padding_config is not None and hasattr(
                 packed_padding_config, "ffn_kwargs"
             ), f"MoE block: a packed forward takes its MoEBlockPacking, got {type(packed_padding_config).__name__}"
-            return self.ffn(ffn_norm_out, forward_chunks=self.forward_chunks, **packed_padding_config.ffn_kwargs())
+            return self.ffn(
+                ffn_norm_out,
+                forward_chunks=self.forward_chunks,
+                active_chunks=active_chunks,
+                residual_chunks=residual_chunks,
+                **packed_padding_config.ffn_kwargs(),
+            )
         if self.moe_block:  # ([1, 1, S/SP, H/TP] in and out; padding tokens skipped as TtMoe's)
             return self.ffn(
                 ffn_norm_out,
@@ -1146,6 +1203,8 @@ class TtPrefillBlock(LightweightModule):
                 actual_start=actual_start,
                 metadata=metadata,
             )
+        if packed or metadata is not None:
+            raise ValueError("Packed or device-metadata MoE forwards require the MoE block")
         moe_input = ttnn.squeeze(ffn_norm_out, dim=0)
 
         moe_out, _ = self.ffn(
@@ -1154,18 +1213,15 @@ class TtPrefillBlock(LightweightModule):
             actual_isl=actual_isl,
             padding_side=padding_side,
             actual_start=actual_start,
-            metadata=metadata,
             # Only consumed by the env-gated routing dump, which names its files by KV slot.
             cache_user_id=cache_user_id,
-            packed=packed,
-            packed_padding_config=packed_padding_config,
             residual=None if residual is None else ttnn.squeeze(residual, dim=0),
         )
 
         moe_out = ttnn.unsqueeze(moe_out, dim=0)
         return moe_out
 
-    def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor) -> ttnn.Tensor:
+    def _dense_ffn_path(self, ffn_norm_out: ttnn.Tensor, *, packed: bool) -> ttnn.Tensor:
         """Dense FFN path: all_gather to get full emb_dim → TtFfn (does reduce_scatter internally). With
         fuse_tp_collectives TtFfn takes the TP-sharded input and runs both collectives inside its matmuls."""
         if self.mesh_device.shape[self.tp_axis] > 1 and not self.ffn.fuses_tp_collectives:
@@ -1179,5 +1235,5 @@ class TtPrefillBlock(LightweightModule):
             ffn_out = self.ffn(gathered)
             ttnn.deallocate(gathered)
         else:
-            ffn_out = self.ffn(ffn_norm_out)
+            ffn_out = self.ffn(ffn_norm_out, packed=packed)
         return ffn_out

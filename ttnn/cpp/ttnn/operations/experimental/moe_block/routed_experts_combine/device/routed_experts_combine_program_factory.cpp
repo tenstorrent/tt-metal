@@ -18,7 +18,9 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/optional_reference.hpp>
 
 namespace ttnn::operations::experimental::moe_block::routed_experts_combine {
 
@@ -194,8 +196,7 @@ ProgramAddresses program_addresses(
     const ChipBuild& build,
     size_t chip,
     const RoutedExpertsCombineParams& p,
-    const tt::tt_metal::ProgramDescriptor& desc,
-    const tt::tt_metal::Buffer* arena) {
+    std::vector<ProgramAddresses::ArenaCb> arena_cbs) {
     ProgramAddresses out{
         .tables = converted.table.tables,
         .table_kernels = table_kernels(
@@ -205,7 +206,7 @@ ProgramAddresses program_addresses(
             kFlatSources + static_cast<uint32_t>(CombineBuf::Arena),
             args_offset(p.plan->arena_bytes)),
         .args = {},
-        .arena_cbs = arena_backed_cbs(desc, arena)};
+        .arena_cbs = std::move(arena_cbs)};
     for (const auto& pa : build.flat.patches) {
         out.args.push_back(ProgramAddresses::AddressArg{
             .kernel = pa.kernel,
@@ -254,7 +255,9 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
                 mesh_device,
                 p.flat_config,
                 *flat_routed_expert::flat_routed_expert_plan(mesh_device, p.flat_config),
-                t.flat);
+                t.flat,
+                p.flat_config.y_l1 ? ttsl::optional_reference<const tt::tt_metal::MeshTensor>(t.table.mesh_tensor())
+                                   : std::nullopt);
             TT_FATAL(
                 build.flat.y_writers.size() == p.flat.writers.size(),
                 "routed_experts_combine: {} y writers in the program, {} planned",
@@ -413,9 +416,11 @@ RoutedExpertsCombineFactory::cached_mesh_workload_t RoutedExpertsCombineFactory:
     for (size_t i = 0; i < one.workload.programs.size(); ++i) {
         const auto& [r, desc] = one.workload.programs[i];
         // (the descriptor holds every address whole: the flat expert's were added before the args moved)
+        tt::tt_metal::Program program(mesh_device, desc);
         shared_variables_t sv{
-            .addresses = program_addresses(converted, builds[i], i, p, desc, bufs[CombineBuf::Arena])};
-        add_chip_program(workload, one, i, tt::tt_metal::Program(desc));
+            .addresses = program_addresses(
+                converted, builds[i], i, p, arena_backed_cbs(program, desc, bufs[CombineBuf::Arena]))};
+        add_chip_program(workload, one, i, std::move(program));
         shared.emplace(r, std::move(sv));
     }
     return cached_mesh_workload_t{std::move(workload), std::move(shared)};

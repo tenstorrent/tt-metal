@@ -12,6 +12,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -27,10 +28,10 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     CoreRange core = sub_core_grids.has_value() ? corerange_to_cores(sub_core_grids.value()).at(0) : default_core;
     CoreRangeSet core_ranges{core};
 
-    tt::DataFormat input_dfb_data_format = datatype_to_dataformat_converter(a.dtype());
+    tt::DataFormat input_dfb_data_format = detail::get_dfb_data_format(a.dtype(), a.device()->arch());
     uint32_t input_single_tile_size = tt::tile_size(input_dfb_data_format);
 
-    tt::DataFormat output_dfb_data_format = datatype_to_dataformat_converter(output.dtype());
+    tt::DataFormat output_dfb_data_format = detail::get_dfb_data_format(output.dtype(), a.device()->arch());
     uint32_t output_single_tile_size = tt::tile_size(output_dfb_data_format);
 
     bool fp32_llk_acc = a.dtype() == DataType::FLOAT32 || a.dtype() == DataType::FP8_E4M3 ||
@@ -97,7 +98,7 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
     TT_FATAL(output.is_allocated(), "Output buffer should be allocated on device!");
 
     const uint32_t num_input_tiles = num_tiles_per_block;
-    assert(num_input_tiles > 0);
+    TT_FATAL(num_input_tiles > 0, "tilize_with_val_padding: a row must contain at least one tile");
     const uint32_t num_output_tiles = num_tiles_per_block;
 
     // ---------------------------------------------------------------------
@@ -217,9 +218,11 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingSingleCoreFactory::
         ComputeHardwareConfig compute_gen2;
         compute_gen2.enable_32_bit_dest = compute_gen1.enable_32_bit_dest;
         compute_gen2.unpack_modes = compute_gen1.unpack_modes;  // TODO(#52269): copied from WH/BH
+        if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+            compute_gen2.enable_32_bit_dest = true;
+        }
         // Quasar unpacks Int32 only into DEST.
         if (a.dtype() == DataType::INT32) {
-            compute_gen2.enable_32_bit_dest = true;
             compute_gen2.unpack_modes.insert({IN, UnpackMode::UnpackToDest});
         }
         compute_hw = compute_gen2;

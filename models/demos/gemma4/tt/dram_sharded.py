@@ -795,7 +795,7 @@ class DramShardedLinear:
             # the K block of the config this call takes below (one config for the whole call: M within one slab or
             # a slab multiple), so the planned config is bitwise it; the chunked remainder path keeps its configs
             fixed_kb = self._prefill_pc(min(M, slab), fp32_acc=fp32).in0_block_w if (M <= slab or M % slab == 0) else 0
-        if self._grid is not None and fixed_kb != 0 and prefill_mm_plan_enabled(self.k, self.n):
+        if self._grid is not None and fixed_kb != 0 and prefill_mm_plan_enabled():
             # GEMMA4_PREFILL_MM_PLAN: the planned slab / grid (/ K block) (tt/prefill_matmul.py); None = no plan fits
             out = planned_linear(
                 x_work,

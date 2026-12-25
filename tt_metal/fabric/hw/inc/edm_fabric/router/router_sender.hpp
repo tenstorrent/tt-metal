@@ -22,6 +22,7 @@
 // state lives: SenderChannelStates.
 
 #include <algorithm>
+#include <type_traits>
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_interface.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_erisc_datamover_channels.hpp"
@@ -30,10 +31,21 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
 
 #include "router_common.hpp"
+#include "router_progress_log.hpp"
+#include "router_inter_domain_peer.hpp"
 #include "router_round.hpp"
 #include "router_telemetry.hpp"
 
+namespace fabric_router::relay {
+struct Target;  // router_inter_domain_relay.hpp
+}  // namespace fabric_router::relay
+
 namespace fabric_router::sender {
+
+// A splitting router's relay connection (is_inter_domain_split), set at init.
+inline relay::Target* split_target = nullptr;
+// Packets split off so far (a round that splits is not idle: total_sent).
+inline uint32_t split_count = 0;
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Channels and their features
@@ -59,12 +71,11 @@ struct SenderChannel {
     static constexpr bool first_level_ack = is_vc_first_level_ack_enabled[vc];
     // Bubble flow control: on a deadlock-avoiding ring or torus an injection channel (the worker channel; on a torus a
     // channel fed from the other axis, a turn) sends only with the host's count of free remote slots, at least two
-    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS); any other channel with one. (The untrimmed array:
-    // GCC rejects the trimmed one's operator[] in this constant expression.)
+    // (BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc]); any other channel with one.
     static constexpr bool bubble_flow_control_injection =
-        enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel_all_[CH];
+        enable_deadlock_avoidance && sender_channel_is_traffic_injection_channel[CH];
     static constexpr uint32_t remote_free_slots_to_send =
-        bubble_flow_control_injection ? BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS : 1;
+        bubble_flow_control_injection ? BUBBLE_FLOW_CONTROL_INJECTION_SENDER_CHANNEL_MIN_FREE_SLOTS[vc] : 1;
     // The NoC of its producer's credits and connection handshake (the library's, from SENDER_CH_<i>_ACK_NOC_ID).
     static constexpr uint8_t producer_noc = tt::tt_fabric::worker_handshake_noc;
 
@@ -199,6 +210,9 @@ public:
 
     FORCE_INLINE bool operator!=(const RemoteReceiverChannelProgress& other) const { return word != other.word; }
 
+    // The word itself.
+    FORCE_INLINE uint32_t raw_word() const { return word; }
+
 private:
     // The word: the free-slot count in the low FREE_SLOTS_BITS, the next slot's address in 16 B units above it.
     static constexpr uint32_t FREE_SLOTS_BITS = 16;
@@ -227,13 +241,31 @@ private:
     uint32_t word;
 };
 
+// The remote receiver progress VC's channels send against: on an inter-domain router every VC sends into the peer's one
+// VC2 receiver channel, so every VC takes VC0's.
+template <size_t VC>
+constexpr size_t remote_progress_vc = is_inter_domain_router ? 0 : VC;
+template <size_t VC>
+using RemoteProgress = std::conditional_t<
+    is_inter_domain_router,
+    PeerReceiverChannelProgress,
+    RemoteReceiverChannelProgress<remote_progress_vc<VC>>>;
+
 // A sender channel's progress through its slots: its per-packet state.
 struct SenderChannelProgress {
     uint32_t next_slot_addr;     // the next slot to send from
     uint32_t sent;               // packets sent
     uint32_t completed;          // completions taken
     uint32_t first_level_acked;  // first-level acks taken (first-level-ack VCs only)
+    // the peer's completions taken, by the piece (an inter-domain router's: router_inter_domain_split.hpp)
+    [[no_unique_address]] Present<is_inter_domain_router, uint32_t, 0> pieces_completed{};
 };
+
+}  // namespace fabric_router::sender
+
+#include "router_inter_domain_split.hpp"
+
+namespace fabric_router::sender {
 
 // A sender channel's state: its progress, and its producer's link: a worker channel's connection state (the value its
 // connection semaphore holds while nothing changes), a forwarding channel's upstream router's free-slots register
@@ -244,13 +276,45 @@ struct SenderChannelState {
     [[no_unique_address]] Present<SenderChannel<CH>::worker, uint32_t, 0> connection_state =
         present<SenderChannel<CH>::worker, 0>(tt::tt_fabric::connection_interface::unused_connection_value);
     [[no_unique_address]] Present<!SenderChannel<CH>::worker, uint64_t, 1> upstream_free_slots_addr{};
+    // packets split off to the aux router (is_inter_domain_split): credited once no older packet is in flight over the
+    // link (split_of), apart from completions
+    [[no_unique_address]] Present<is_inter_domain_split, uint32_t, 3> split{};
 };
+
+// A splitting router's worker channel CH: for each packet over the link, the channel's `split` as it left (the split
+// packets older than it), at its link-sent count & (size - 1). Noted as the packet takes the link (split_packet), read
+// while it is the oldest in flight (split_of); the channel has at most its slot count in flight.
+template <size_t CH>
+constexpr uint32_t splits_before_slots = [] {
+    uint32_t n = 1;
+    while (n < SenderChannel<CH>::num_slots) {
+        n <<= 1;
+    }
+    return n;
+}();
+template <size_t CH>
+inline uint32_t splits_before[splits_before_slots<CH>] = {};
+
+// Slots credited for split packets so far: those older than the channel's oldest packet in flight over the link, which
+// keeps its slot until the peer completes it (0 where nothing splits). With the completions, so a worker's credit count
+// covers only its ring's oldest slots; an inter-domain router has no first-level acks.
+template <size_t CH>
+FORCE_INLINE uint32_t split_of(const SenderChannelState<CH>& state) {
+    if constexpr (is_inter_domain_split) {
+        const SenderChannelProgress& progress = state.progress;
+        return progress.sent == progress.completed
+                   ? static_cast<uint32_t>(state.split)
+                   : splits_before<CH>[progress.completed & (splits_before_slots<CH> - 1)];
+    } else {
+        return 0;
+    }
+}
 
 // VC's send state: its remote receiver channel's progress, and its worker channel's state where the VC has a serviced
 // worker channel. (Its forwarding channels' states are SenderChannelStates::forwarding.)
 template <size_t VC>
 struct SenderVcState {
-    RemoteReceiverChannelProgress<VC> remote = RemoteReceiverChannelProgress<VC>::start();
+    RemoteProgress<VC> remote = RemoteProgress<VC>::start();
     [[no_unique_address]] Present<SenderVc<VC>::has_worker_channel, SenderChannelState<SenderVc<VC>::worker_channel>, 2>
         worker{};
 };
@@ -279,13 +343,13 @@ struct SenderChannelInterfaces {
     // connection info and semaphore, its starting credits (0 for a worker channel, whose credits are counts; the slot
     // count for a forwarding channel) and a worker channel's credit source word (its read counter).
     __attribute__((noinline)) static void start(
-        const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
+        const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
         new (storage) All{};
         for_each_index<NUM_SENDER_CHANNELS>([&](auto i) { start_one<decltype(i)::value>(connection_semaphores); });
     }
 
     template <size_t CH>
-    static FORCE_INLINE void start_one(const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
+    static FORCE_INLINE void start_one(const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
         constexpr bool worker = is_sender_channel_worker[CH];  // the host's role, serviced or not
         auto* info =
             reinterpret_cast<volatile tt::tt_fabric::EDMChannelWorkerLocationInfo*>(sender_connection_info_addrs[CH]);
@@ -364,7 +428,8 @@ struct WorkerChannel {
     static FORCE_INLINE bool check_connection(SenderChannelState<CH>& state, uint32_t semaphore) {
         if (semaphore != state.connection_state) {
             const uint32_t returned =
-                SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed;
+                (SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed) +
+                split_of(state);
             state.connection_state = connection_event(semaphore, state.connection_state, returned);
             return true;
         }
@@ -525,13 +590,15 @@ FORCE_INLINE uint32_t channels_with_packets(uint32_t* connection_semaphores = nu
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Sends channel CH's next packet. Precondition: it has a packet and the remote receiver channel has room. Returns false
-// when the TX queue was busy (nothing sent). After a send, `completions` holds the completions since `completed` and,
-// on first-level-ack VCs, `acks` the ack count, read in the send's second read group so the visit does not wait on
-// them. Inlined per channel with its slot bounds, counters and id as immediates: a shared copy is slower on forwards.
+// when the TX queue was busy, or the peer had too few slots for a split packet's pieces (nothing sent). After a send,
+// `completions` holds the completions since `completed` (not on an inter-domain router, whose visits take them by the
+// piece) and, on first-level-ack VCs, `acks` the ack count, read in the send's second read group so the visit does not
+// wait on them. Inlined per channel with its slot bounds, counters and id as immediates: a shared copy is slower on
+// forwards.
 template <size_t CH>
 FORCE_INLINE bool send(
     uint32_t& next_slot_addr,
-    RemoteReceiverChannelProgress<SenderChannel<CH>::vc>& remote,
+    RemoteProgress<SenderChannel<CH>::vc>& remote,
     uint32_t& sent,
     uint32_t completed,
     uint32_t& completions,
@@ -563,8 +630,27 @@ FORCE_INLINE bool send(
         channel_trimming_usage_recorder.update_sender_channel_packet_size(CH, static_cast<uint16_t>(size));
     }
 
-    internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
-    remote.take_slot();
+    // an inter-domain router's packet too large for a peer slot goes as pieces, one packets-received update for all
+    bool split = false;
+    if constexpr (is_inter_domain_router) {
+        if (payload_size > split_send::peer_payload) {
+            if (!split_send::send(
+                    slot_addr,
+                    payload_size,
+                    SenderChannel<CH>::remote_free_slots_to_send,
+                    remote,
+                    split_send::ledger_of<CH>(),
+                    sent,
+                    completed)) {
+                return false;
+            }
+            split = true;
+        }
+    }
+    if (!split) {
+        internal_::eth_send_packet_bytes_unsafe(sender_txq_id, slot_addr, remote.next_slot_addr(), size);
+        remote.take_slot();
+    }
     next_slot_addr = slot_addr == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr
                                                                     : slot_addr + channel_buffer_size;
 
@@ -582,12 +668,18 @@ FORCE_INLINE bool send(
     end_read_group();
 
     increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+    // Logged before the TX queue wait below, so a router stuck there shows this packet as sent: its slot already left
+    // the channel's free-slots count above.
+    progress_log::log_sent<CH>(next_slot_addr, sent + 1);
+    progress_log::log_remote_receiver<remote_progress_vc<VC>>(remote.raw_word());
     if (txq_busy(status_after)) {
         while (internal_::eth_txq_is_busy(sender_txq_id)) {
         }
     }
     // The remote router's packets-received register +1: after the data, on the same TX queue.
-    remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
+    if (!split) {
+        remote_update_ptr_val<RemoteReceiverChannel<VC>::packets_received_stream, sender_txq_id>(1);
+    }
     sent++;
     if constexpr (telemetry::counts_sent) {
         telemetry::note_sent(size);
@@ -608,9 +700,66 @@ FORCE_INLINE bool send(
 template <size_t CH>
 FORCE_INLINE void credit_slots(const SenderChannelState<CH>& state, uint32_t n, uint32_t returned) {
     if constexpr (SenderChannel<CH>::worker) {
-        WorkerChannel<CH>::credit(returned, WorkerChannel<CH>::connected(state));
+        WorkerChannel<CH>::credit(returned + split_of(state), WorkerChannel<CH>::connected(state));
     } else {
         ForwardingChannel<CH>::credit(state.upstream_free_slots_addr, n);
+    }
+}
+
+// A splitting router (scenario 3): channel CH's next packet goes to the aux router instead of over the link when its
+// destination chip's low bit is set (the design's dest_device & 0x1; one path per destination keeps its order). Returns
+// whether the packet is the aux router's: then it was relayed, or it waits for room there (never the link). Out of
+// line; a template on the relay's type, which is complete only where the sender loop is instantiated.
+enum class Split : uint32_t { NO, RELAYED, WAITS };
+
+// The packet in `slot`, for the aux router when its destination chip's low bit is set: relayed if the aux router has
+// room, else it waits (never the link). One copy for every channel; a template on the relay's type, which is complete
+// only where the sender loop is instantiated, and on the packet header's type, so only a splitting router (a 2D
+// fabric's header, which names the destination chip) builds it.
+template <typename Target = relay::Target, typename Header = PACKET_HEADER_TYPE>
+__attribute__((noinline)) Split split_relay(uint32_t slot) {
+    auto* header = reinterpret_cast<volatile tt_l1_ptr Header*>(slot);
+    // off until the host enables it: the aux router is connected and its peer's end forwards (owns a plane)
+    if ((header->dst_start_chip_id & 1u) == 0 || inter_domain_control()->split_enabled == 0) {
+        return Split::NO;
+    }
+    Target& target = *reinterpret_cast<Target*>(split_target);
+    if (!target.admit()) {
+        return Split::WAITS;
+    }
+    const uint32_t size = header->get_payload_size_excluding_header() + sizeof(PACKET_HEADER_TYPE);
+    target.relay(slot, size);
+    split_count++;
+    return Split::RELAYED;
+}
+
+// A splitting router (scenario 3): channel CH's next packet goes to the aux router instead of over the link when its
+// destination chip's low bit is set (the design's dest_device & 0x1; one path per destination keeps its order). Returns
+// whether the packet is the aux router's (relayed, or waiting for room there). Only worker channels split (VC0's, and
+// VC1's with VC1): forwarded traffic always takes the router's own link (splitting it is deferred), whichever visit
+// path its VC takes.
+template <size_t CH>
+FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
+    if constexpr (((SenderChannels::worker_channels >> CH) & 1u) == 0 || vc_of_sender_channel(CH) == 2) {
+        return false;
+    } else {
+        const uint32_t slot = state.progress.next_slot_addr;
+        const Split split = split_relay(slot);
+        if (split == Split::NO) {
+            // for the link: its note, at its link-sent count, rewritten each visit until it is sent
+            splits_before<CH>[state.progress.sent & (splits_before_slots<CH> - 1)] = state.split;
+        } else if (split == Split::RELAYED) {
+            state.progress.next_slot_addr = slot == SenderChannel<CH>::last_slot_addr
+                                                ? SenderChannel<CH>::first_slot_addr
+                                                : slot + channel_buffer_size;
+            increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+            state.split = state.split + 1;
+            credit_slots<CH>(
+                state,
+                1,
+                SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
+        }
+        return split != Split::NO;
     }
 }
 
@@ -619,22 +768,25 @@ FORCE_INLINE void credit_slots(const SenderChannelState<CH>& state, uint32_t n, 
 // checked at the top of the pass: check_worker_connection.)
 template <size_t CH>
 FORCE_INLINE void visit_worker(
-    SenderChannelState<CH>& state,
-    bool has_packet,
-    RemoteReceiverChannelProgress<SenderChannel<CH>::vc>& remote,
-    bool& send_yielded) {
+    SenderChannelState<CH>& state, bool has_packet, RemoteProgress<SenderChannel<CH>::vc>& remote, bool& send_yielded) {
     SenderChannelProgress& progress = state.progress;
     uint32_t completions = 0;
     uint32_t sent_acks = 0;  // the ack count the send read (first-level-ack VCs)
     bool sent = false;
+    if constexpr (is_inter_domain_split) {
+        if (has_packet && split_packet<CH>(state)) {
+            has_packet = false;
+        }
+    }
     if (has_packet && remote.has_room(SenderChannel<CH>::remote_free_slots_to_send)) {
         sent = send<CH>(
             progress.next_slot_addr, remote, progress.sent, progress.completed, completions, sent_acks, send_yielded);
     }
     // The visit's counters, unless the send read them, as one read group: completions, then acks (first-level-ack VCs),
     // so the acks seen are never fewer than the completions seen. (Measured without the group: some rows up to 3 cycles
-    // per packet faster, a VC1 router's 2-hop row 2 slower; it stays.)
-    const bool read_completions = !sent && progress.sent != progress.completed;
+    // per packet faster, a VC1 router's 2-hop row 2 slower; it stays.) An inter-domain router reads them after a send
+    // too: it takes them by the piece.
+    const bool read_completions = (!sent || is_inter_domain_router) && progress.sent != progress.completed;
     const bool read_acks = SenderChannel<CH>::first_level_ack && !sent && progress.sent != progress.first_level_acked;
     uint32_t reported_completions = 0;
     uint32_t reported_acks = sent_acks;
@@ -649,11 +801,25 @@ FORCE_INLINE void visit_worker(
     }
     end_read_group();
     if (read_completions) {
-        completions = reported_completions - progress.completed;
+        if constexpr (is_inter_domain_router) {
+            completions = split_send::take_completions(
+                reported_completions,
+                progress.pieces_completed,
+                progress.sent,
+                progress.completed,
+                split_send::ledger_of<CH>(),
+                remote);
+        } else {
+            completions = reported_completions - progress.completed;
+        }
     }
     if (completions != 0) {
-        remote.add_free_slots(completions);
+        if constexpr (!is_inter_domain_router) {
+            remote.add_free_slots(completions);
+        }
         progress.completed += completions;
+        progress_log::log_completed<CH>(progress.completed);
+        progress_log::log_remote_receiver<remote_progress_vc<SenderChannel<CH>::vc>>(remote.raw_word());
         if constexpr (!SenderChannel<CH>::first_level_ack) {
             credit_slots<CH>(state, completions, progress.completed);
         }
@@ -662,6 +828,7 @@ FORCE_INLINE void visit_worker(
         if ((sent || read_acks) && reported_acks != progress.first_level_acked) {
             const uint32_t acks = reported_acks - progress.first_level_acked;
             progress.first_level_acked = reported_acks;
+            progress_log::log_first_level_acked<CH>(progress.first_level_acked);
             credit_slots<CH>(state, acks, progress.first_level_acked);
         }
     }
@@ -677,8 +844,13 @@ FORCE_INLINE void visit_channel_with_work(
     SenderChannelState<CH>& state,
     uint32_t& channels_in_flight,
     bool has_packet,
-    RemoteReceiverChannelProgress<SenderChannel<CH>::vc>& remote,
+    RemoteProgress<SenderChannel<CH>::vc>& remote,
     bool& send_yielded) {
+    if constexpr (is_inter_domain_split) {
+        if (has_packet && split_packet<CH>(state)) {
+            has_packet = false;
+        }
+    }
     uint32_t sent = state.progress.sent;
     uint32_t completed = state.progress.completed;
     uint32_t completions = 0;
@@ -692,14 +864,25 @@ FORCE_INLINE void visit_channel_with_work(
             state.progress.sent = sent;
         }
     }
-    if (!did_send && sent != completed) {
-        completions =
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr) - completed;
+    // an inter-domain router takes its completions by the piece, after a send too
+    if ((!did_send || is_inter_domain_router) && sent != completed) {
+        const uint32_t reported =
+            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SenderChannel<CH>::completion_counter_addr);
+        if constexpr (is_inter_domain_router) {
+            completions = split_send::take_completions(
+                reported, state.progress.pieces_completed, sent, completed, split_send::ledger_of<CH>(), remote);
+        } else {
+            completions = reported - completed;
+        }
     }
     if (completions != 0) {
-        remote.add_free_slots(completions);
+        if constexpr (!is_inter_domain_router) {
+            remote.add_free_slots(completions);
+        }
         completed += completions;
         state.progress.completed = completed;
+        progress_log::log_completed<CH>(completed);
+        progress_log::log_remote_receiver<remote_progress_vc<SenderChannel<CH>::vc>>(remote.raw_word());
         if constexpr (!SenderChannel<CH>::first_level_ack) {
             credit_slots<CH>(state, completions, completed);
         }
@@ -714,6 +897,7 @@ FORCE_INLINE void visit_channel_with_work(
             const uint32_t acks = reported_acks - state.progress.first_level_acked;
             if (acks != 0) {
                 state.progress.first_level_acked += acks;
+                progress_log::log_first_level_acked<CH>(state.progress.first_level_acked);
                 credit_slots<CH>(state, acks, state.progress.first_level_acked);
             }
         }
@@ -735,9 +919,23 @@ FORCE_INLINE void visit_channel_with_work(
 // does not take the loop-local VC's registers (measured without that: forwarding rows 6 to 9 cycles per packet slower,
 // single-ERISC rows about 8). A one-ERISC router keeps every state in memory. The accessors are templates on VC so an
 // absent VC's state is named only in template-dependent code.
+using ForwardingChannelStates = Each<SenderChannels::forwarding_channels, SenderChannelState>;
+
+// An inter-domain router's forwarding channels' states, carried across its sessions in place: SenderChannelStates
+// names them through CarriedForwarding (a copy in and out was a memcpy). Constant-initialized: a kernel runs no
+// constructors.
+ForwardingChannelStates carried_forwarding;
+struct CarriedForwarding {
+    template <size_t CH>
+    FORCE_INLINE auto& get() {
+        return carried_forwarding.template get<CH>();
+    }
+};
+
 struct SenderChannelStates {
     Each<SenderChannels::serviced_vcs, SenderVcState> vcs;
-    Each<SenderChannels::forwarding_channels, SenderChannelState> forwarding;
+    [[no_unique_address]] std::conditional_t<is_inter_domain_router, CarriedForwarding, ForwardingChannelStates>
+        forwarding;
     [[no_unique_address]] Each<SenderChannels::other_worker_channels, SenderChannelState> other_workers;
 
     // The VC whose send state run() carries as a loop local: the lowest VC this router sends on (channel trimming can
@@ -773,9 +971,7 @@ struct SenderChannelStates {
     // the visit's start). (The loop-local VC is visited on its state in place.)
     template <size_t VC>
     FORCE_INLINE void after_visit(
-        SenderVcState<VC>& send_state,
-        const RemoteReceiverChannelProgress<VC>& taken,
-        const RemoteReceiverChannelProgress<VC>& remote) {
+        SenderVcState<VC>& send_state, const RemoteProgress<VC>& taken, const RemoteProgress<VC>& remote) {
         static_assert(VC != loop_local_vc);
         if (remote != taken) {
             send_state.remote = remote;
@@ -798,6 +994,12 @@ FORCE_INLINE void visit_forwarding_channels(
         visit_forwarding_channels<without_lowest_bit(MASK)>(states, holding, channels_in_flight, remote, send_yielded);
     }
 }
+
+}  // namespace fabric_router::sender
+
+#include "router_inter_domain_sender.hpp"
+
+namespace fabric_router::sender {
 
 template <uint32_t MASK, typename Remote>
 FORCE_INLINE void visit_other_worker_channels(
@@ -842,8 +1044,13 @@ FORCE_INLINE void visit_channels(
     }
     if constexpr (SenderVc<VC>::forwarding_channels != 0) {
         if (((holding | channels_in_flight) & SenderVc<VC>::forwarding_channels) != 0) {
-            visit_forwarding_channels<SenderVc<VC>::forwarding_channels>(
-                states, holding, channels_in_flight, remote, send_yielded);
+            if constexpr (forwards_out_of_line<SenderVc<VC>::forwarding_channels, VC>) {
+                visit_forwarding_channels_out_of_line<SenderVc<VC>::forwarding_channels>(
+                    states, holding, channels_in_flight, remote, send_yielded);
+            } else {
+                visit_forwarding_channels<SenderVc<VC>::forwarding_channels>(
+                    states, holding, channels_in_flight, remote, send_yielded);
+            }
         }
     }
 }
@@ -866,12 +1073,25 @@ FORCE_INLINE void visit_vc(
         SenderVcState<VC>& send_state = states.template progress_for<VC>(loop_copy);
         if constexpr (SenderChannelStates::visited_every_pass<VC>) {
             visit_channels<VC>(states, send_state, send_state.remote, holding, channels_in_flight, send_yielded);
+        } else if constexpr (remote_progress_vc<VC> != VC) {
+            // forwarding channels only, out of line, on another VC's progress in place
+            static_assert(SenderChannelStates::visited_every_pass<remote_progress_vc<VC>>);
+            static_assert(SenderVc<VC>::worker_channels == 0);
+            if (((holding | channels_in_flight) & SenderVc<VC>::sender_channels) == 0) {
+                return;
+            }
+            visit_forwarding_channels_out_of_line<SenderVc<VC>::forwarding_channels>(
+                states,
+                holding,
+                channels_in_flight,
+                states.template progress_for<remote_progress_vc<VC>>(loop_copy).remote,
+                send_yielded);
         } else {
             if (((holding | channels_in_flight) & SenderVc<VC>::sender_channels) == 0) {
                 return;
             }
-            const RemoteReceiverChannelProgress<VC> taken = send_state.remote;
-            RemoteReceiverChannelProgress<VC> remote = taken;
+            const RemoteProgress<VC> taken = send_state.remote;
+            RemoteProgress<VC> remote = taken;
             visit_channels<VC>(states, send_state, remote, holding, channels_in_flight, send_yielded);
             states.template after_visit<VC>(send_state, taken, remote);
         }
@@ -914,14 +1134,30 @@ FORCE_INLINE uint32_t sent_by_worker(LoopCopy& loop_copy, SenderChannelStates& s
 template <typename LoopCopy>
 FORCE_INLINE uint32_t total_sent(LoopCopy& loop_copy, SenderChannelStates& states) {
     return forwarded<SenderChannels::forwarding_channels>(states) +
-           sent_by_other_workers<SenderChannels::other_worker_channels>(states) + sent_by_worker<0>(loop_copy, states) +
-           sent_by_worker<1>(loop_copy, states) + sent_by_worker<2>(loop_copy, states);
+           sent_by_other_workers<SenderChannels::other_worker_channels>(states) + split_count +
+           sent_by_worker<0>(loop_copy, states) + sent_by_worker<1>(loop_copy, states) +
+           sent_by_worker<2>(loop_copy, states);
 }
 
-// Whether a sender channel holds a packet (telemetry, once per round; the pass's register groups).
+// Nonzero exactly when a channel in MASK holds a packet (holds_packet: its free-slots register, in registers[CH],
+// doesn't read num_slots).
+template <uint32_t MASK>
+FORCE_INLINE uint32_t holding_bits(const uint32_t* registers) {
+    if constexpr (MASK != 0) {
+        constexpr size_t CH = lowest_bit(MASK);
+        return ((registers[CH] & stream_count_mask) ^ SenderChannel<CH>::num_slots) |
+               holding_bits<without_lowest_bit(MASK)>(registers);
+    } else {
+        return 0;
+    }
+}
+
+// Whether a sender channel holds a packet (telemetry, once per round).
 FORCE_INLINE bool any_channel_holds_packet() {
-    return (channels_with_packets<SenderChannels::read_at_pass_start>() |
-            channels_with_packets<SenderChannels::serviced & ~SenderChannels::read_at_pass_start>()) != 0;
+    constexpr uint32_t mask = SenderChannels::serviced;
+    uint32_t registers[mask == 0 ? 1 : mask_width(mask)];
+    read_free_slots_registers<mask>(registers);
+    return holding_bits<mask>(registers) != 0;
 }
 
 // The base firmware may have used the command buffers (router commands, the context switch): program each connected
@@ -1000,6 +1236,7 @@ struct SenderRound {
     RoundCounters counters;
     bool send_yielded = false;
     uint32_t sent_at_round_start = 0;
+    uint32_t split_at_round_start = 0;  // split_count then: split packets left over the NoC, not this router's link
 };
 
 // The sender's work before a round's passes: nothing yielded yet, the packets sent so far (for the idle context switch
@@ -1008,6 +1245,7 @@ template <typename LoopCopy>
 FORCE_INLINE void before_round(SenderRound& round, LoopCopy& loop_copy, SenderChannelStates& states) {
     round.send_yielded = false;
     round.sent_at_round_start = total_sent(loop_copy, states);
+    round.split_at_round_start = split_count;
     if constexpr (telemetry::any_option) {
         telemetry::round_start</*SENDER=*/true>();
     }
@@ -1019,14 +1257,14 @@ FORCE_INLINE void before_round(SenderRound& round, LoopCopy& loop_copy, SenderCh
 template <bool RECEIVER, typename LoopCopy, typename RxRegisterEmpty>
 FORCE_INLINE void after_round(
     SenderRound& round, LoopCopy& loop_copy, SenderChannelStates& states, RxRegisterEmpty rx_register_empty) {
-    const bool firmware_ran = end_round(
-        round.counters,
-        !IDLE_CONTEXT_SWITCHING || round.send_yielded || total_sent(loop_copy, states) != round.sent_at_round_start);
+    const uint32_t sent = total_sent(loop_copy, states) - round.sent_at_round_start;
+    const bool firmware_ran = end_round(round.counters, !IDLE_CONTEXT_SWITCHING || round.send_yielded || sent != 0);
     if constexpr (telemetry::any_option) {
+        // telemetry counts what crossed this router's link: not split packets (the aux router counts them as it sends)
         telemetry::round_end</*SENDER=*/true, RECEIVER>(
             [] { return any_channel_holds_packet(); },
             rx_register_empty,
-            total_sent(loop_copy, states) - round.sent_at_round_start);
+            sent - (split_count - round.split_at_round_start));
     }
     if (firmware_ran) {
         restore_worker_credit_presets(loop_copy, states);
@@ -1045,17 +1283,21 @@ FORCE_INLINE void start_forwarding_channels(SenderChannelStates& states) {
     }
 }
 
-decltype(SenderChannelStates::forwarding) carried_forwarding;
-
 // The sender loop: rounds of passes over the sender channels, with router commands between runs of rounds. A function
 // of its own: its code depends only on this body, and once-per-round work is out of line (router_round.hpp).
 __attribute__((noinline)) void run() {
     SenderChannelStates states;
-    if constexpr (is_inter_domain_router) {
-        states.forwarding = carried_forwarding;
-    }
     start_forwarding_channels(states);
-    auto loop_copy = states.loop_local_progress();  // carried through the loop (SenderChannelStates)
+    // carried through the loop (SenderChannelStates). An inter-domain router builds it as states built theirs (copying
+    // that, with its peer progress set at connect, called memcpy); states' own is never read
+    auto loop_copy = [&] {
+        constexpr size_t VC = SenderChannelStates::loop_local_vc;
+        if constexpr (is_inter_domain_router && ((SenderChannels::serviced_vcs >> VC) & 1u) != 0) {
+            return SenderVcState<VC>{};
+        } else {
+            return states.loop_local_progress();
+        }
+    }();
     uint32_t channels_in_flight = 0;  // the channels kept in memory with packets not yet completed (or acked)
 
     SenderRound round;
@@ -1072,9 +1314,6 @@ __attribute__((noinline)) void run() {
             after_round<false>(round, loop_copy, states, [] { return false; });
         }
     }
-    if constexpr (is_inter_domain_router) {
-        carried_forwarding = states.forwarding;
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1083,23 +1322,33 @@ __attribute__((noinline)) void run() {
 
 // Before the Ethernet handshake and any producer connects (both ERISCs, before their first sync), every sender channel,
 // serviced or not: its free-slots register at its slot count, its first-level-ack and completion registers at 0 where
-// its VC takes stream credits. Positions past the router's own channels (arrays sized for the widest router) have none.
+// its VC takes stream credits. With the channel progress log on, each channel this ERISC services also logs its
+// starting progress, and its VC's starting view of the remote receiver channel: the values its state starts from. An
+// inter-domain router learns its peer's receiver channel only when the peer connects, so its view is logged from its
+// first send.
 __attribute__((noinline)) void init_channel_streams() {
-    constexpr size_t own_channels =
-        ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
-    for_each_index<own_channels>([](auto ch) {
+    for_each_index<OWN_SENDER_CHANNELS>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
         constexpr size_t position = fabric_position_for_compact_sender(CH);
         init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
         init_stream_if_used<to_sender_packets_acked_streams[position]>(0);
         init_stream_if_used<to_sender_packets_completed_streams[position]>(0);
+        if constexpr (ENABLE_CHANNEL_PROGRESS_LOG && is_sender_channel_serviced[CH]) {
+            const SenderChannelProgress start = SenderChannelState<CH>{}.progress;
+            progress_log::log_sender_record<CH>(
+                start.next_slot_addr, start.sent, start.completed, start.first_level_acked);
+            if constexpr (!is_inter_domain_router) {
+                constexpr size_t VC = SenderChannel<CH>::vc;
+                progress_log::log_remote_receiver<VC>(RemoteReceiverChannelProgress<VC>::start().raw_word());
+            }
+        }
     });
 }
 
 template <size_t CH>
 FORCE_INLINE void reset_connection(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     *reinterpret_cast<volatile uint32_t*>(connection_semaphores[CH]) = 0;
     auto* cursor = reinterpret_cast<volatile uint32_t*>(producer_cursors[CH]);
     for (size_t w = 0; w < sizeof(tt::tt_fabric::SenderChannelProducerCursor) / sizeof(uint32_t); ++w) {
@@ -1110,8 +1359,8 @@ FORCE_INLINE void reset_connection(
 // At init, first: each serviced channel's connection semaphore (its runtime arg's address) at 0, and its
 // producer-cursor block zeroed (the producer reads the whole block when it connects).
 FORCE_INLINE void reset_connections(
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
-    const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores,
+    const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& producer_cursors) {
     for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (is_sender_channel_serviced[CH]) {
@@ -1121,7 +1370,7 @@ FORCE_INLINE void reset_connections(
 }
 
 // At init, before the Ethernet handshake: the channels' slot buffers, then their interfaces.
-FORCE_INLINE void set_up_channels(const std::array<size_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
+FORCE_INLINE void set_up_channels(const std::array<uint32_t, MAX_NUM_SENDER_CHANNELS>& connection_semaphores) {
     auto sender_channels =
         SenderChannelBuffersFromAllocs<PACKET_HEADER_TYPE, channel_allocs, SENDER_TO_ENTRY_IDX>::make();
     sender_channels.init<channel_allocs>(channel_buffer_size, sizeof(PACKET_HEADER_TYPE));
@@ -1147,7 +1396,7 @@ __attribute__((noinline, cold)) void wait_for_connect_request(volatile tt_l1_ptr
         if constexpr (connect_wait_runs_routing) {
             if (polls++ == POLLS_PER_ROUTING_RUN) {
                 polls = 0;
-                run_routing();
+                fabric_run_routing();
             }
         }
     }

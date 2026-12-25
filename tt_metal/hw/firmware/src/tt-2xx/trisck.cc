@@ -17,6 +17,7 @@
 #include "chlkc_list.h"
 
 #include "api/debug/kernel_profiler.hpp"
+#include "internal/profiler/riscv_pmc.hpp"
 
 #if defined ALIGN_LOCAL_CBS_TO_REMOTE_CBS
 #include "api/remote_circular_buffer_api.h"
@@ -115,16 +116,16 @@ uint32_t _start() {
 
     EARLY_RETURN_FOR_DEBUG
 
+    disable_trisc_instrn_cache();
 #ifdef ARCH_QUASAR
-    // Raise the Memory Access Hang timeout so that it does not falsely trip a 0x19/0x119 hw trap.
-#ifndef CSR_TIMEOUT_COUNT
-#define CSR_TIMEOUT_COUNT 0xBD0
-#endif
-    asm volatile("csrw %0, %1" : : "i"(CSR_TIMEOUT_COUNT), "r"(0x100000));
+    // A previous kernel may have turned TTSync off: re-enable it before this kernel's first MMIO write.
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(ckernel::TRISC_ID);
 #endif
 
     WAYPOINT("K");
+    RiscvPmcBegin();
     run_kernel();
+    RiscvPmcEnd();
     WAYPOINT("KD");
 #if DFB_TRISC_HAS_INTERFACE
     // Drain every DFB this TRISC produces or consumes (dataflow_buffer_finish.h). It runs here, linked

@@ -54,7 +54,7 @@ int main()
     // Counters on only (empty otherwise, counters.h): set up the counter banks before the TRISCs start.
     llk_perf::configure_from_brisc();
 
-#if defined(ARCH_WORMHOLE) && !defined(TT_METAL_TTSIM)
+#if defined(ARCH_WORMHOLE)
     // The L1 port both TRISC1 and TRISC2 fetch through keeps its last grantee until chip reset, and their first fetches
     // race on it: release TRISC1 first so it takes the port alone, whatever ran on this core before.
     const std::uint32_t trisc1_released = ckernel::reg_read(RISCV_DEBUG_REG_SOFT_RESET_0) & ~TRISC1_SOFT_RESET_MASK;
@@ -78,6 +78,7 @@ int main()
     {
         (void)ckernel::load_blocking(pc_buf);
     }
+    llk_perf::finish_from_brisc();
     for (std::uint32_t i = 0; i < GPR_DUMP_WORDS; i++)
     {
         ckernel::store_blocking(gpr_dump + i, ckernel::regfile[i]);

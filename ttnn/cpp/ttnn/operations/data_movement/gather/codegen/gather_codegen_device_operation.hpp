@@ -9,7 +9,6 @@
 #include <optional>
 #include <variant>
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -18,7 +17,6 @@ namespace ttnn::prim {
 
 struct GatherCodegenParams {
     const int8_t dim;
-    const bool sparse_grad;
     const tt::tt_metal::MemoryConfig output_mem_config;
     const std::optional<CoreRangeSet> sub_core_grids;
     // Pure functions of the input/index tensor shapes (compute_gather_geometry), hoisted here so
@@ -64,7 +62,6 @@ Tensor gather_codegen(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    bool sparse_grad,
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids);

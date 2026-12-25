@@ -30,19 +30,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--metrics-dir", required=True, help="dir of *.json metrics sidecars (searched recursively)")
     ap.add_argument("--model", required=True)
+    ap.add_argument("--ref", default=_REF, help=f"the config to plot (default {_REF})")
     ap.add_argument("--title", default=None)
     ap.add_argument("-o", "--output", required=True)
     args = ap.parse_args()
 
-    rec = _load(args.metrics_dir).get(args.model, {}).get(_REF, {})
+    rec = _load(args.metrics_dir).get(args.model, {}).get(args.ref, {})
     curve = rec.get("chunk_time_curve_ms")
     if not curve:
-        print(f"no per-chunk {_REF} chunk_time for {args.model}; plot skipped")
+        print(f"no per-chunk {args.ref} chunk_time for {args.model}; plot skipped")
         return 0
     # The curve holds the summary's windowed values, null where n/a.
     points = [((d + 1) * rec["chunk_size"], curve[d]) for d in _probes(len(curve)) if curve[d] is not None]
     if not points:
-        print(f"no measured {_REF} chunk_time for {args.model}; plot skipped")
+        print(f"no measured {args.ref} chunk_time for {args.model}; plot skipped")
         return 0
 
     fig, ax = plt.subplots(figsize=(13, 6.5))
@@ -64,7 +65,7 @@ def main():
     ax.set_ylim(0, max(ys) * 1.18)
     ax.set_xlabel("Input sequence length (tokens, log₂ scale)", color=_MUTED, fontsize=12)
     ax.set_ylabel("chunk_time (ms), lower is better", color=_MUTED, fontsize=12)
-    ax.set_title(args.title or f"{args.model} {_REF} chunk_time@ISL", color=_INK, fontsize=13, loc="left")
+    ax.set_title(args.title or f"{args.model} {args.ref} chunk_time@ISL", color=_INK, fontsize=13, loc="left")
     fig.text(
         0.01,
         0.01,

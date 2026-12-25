@@ -212,14 +212,16 @@ std::array<uint32_t, 9> source_addresses(const std::array<Buffer*, 9>& sources) 
 }
 
 // The cached workload of the one program, with what a cache hit writes into it.
-TailEngineFactory::cached_mesh_workload_t to_cached(const ChipWorkload& descriptors, ProgramAddresses addresses) {
+TailEngineFactory::cached_mesh_workload_t to_cached(
+    tt::tt_metal::distributed::MeshDevice& mesh_device, const ChipWorkload& descriptors, ProgramAddresses addresses) {
     tt::tt_metal::distributed::MeshWorkload workload;
     std::unordered_map<ttnn::MeshCoordinateRange, TailEngineFactory::shared_variables_t> shared;
     for (size_t i = 0; i < descriptors.workload.programs.size(); ++i) {
         const auto& [range, program_descriptor] = descriptors.workload.programs[i];
         // (no arena: every CB is the program's own)
-        addresses.arena_cbs = arena_backed_cbs(program_descriptor, nullptr);
-        add_chip_program(workload, descriptors, i, tt::tt_metal::Program(program_descriptor));
+        tt::tt_metal::Program program(mesh_device, program_descriptor);
+        addresses.arena_cbs = arena_backed_cbs(program, program_descriptor, nullptr);
+        add_chip_program(workload, descriptors, i, std::move(program));
         shared.emplace(range, TailEngineFactory::shared_variables_t{.addresses = addresses});
     }
     return {std::move(workload), std::move(shared)};
@@ -376,7 +378,7 @@ TailEngineFactory::cached_mesh_workload_t TailEngineFactory::create_mesh_workloa
         {{0, 1, plan.engine_cores}, {3, 4, plan.port_cores}},
         sources_of(tensor_args, output),
         "engine");
-    return to_cached(workload, std::move(addresses));
+    return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
 }
 
 void TailEngineFactory::override_runtime_arguments(
@@ -403,7 +405,7 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
         {{0, 2, core_ranges_of(plan.workers)}, {3, 4, plan.port_union}},
         sources_of(tensor_args, output),
         "all-to-all");
-    return to_cached(workload, std::move(addresses));
+    return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
 }
 
 void TailAllToAllFactory::override_runtime_arguments(
@@ -574,7 +576,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         {names::kExchangeTiles, kExchangeTiles},
         {names::kNumPairs, num_pairs},
         {names::kMaxSteps, geometry.max_steps},
-        {names::kRowBlocks, row_blocks}};
+        {names::kRowBlocks, attributes.active_blocks}};
     std::vector<uint32_t> w_k_bounds;
     w_k_bounds.reserve(geometry.w_k_ranges.size());
     for (const auto& [k_first, k_end] : geometry.w_k_ranges) {
@@ -640,7 +642,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_1));
         append_accessor(writer, output_buffer);
         set_named_args(writer, engine_named_args);
-        set_named_args(writer, {{names::kOutputBlockStrideBytes, output_block_stride_bytes}});
+        set_named_args(
+            writer, {{names::kOutputBlockStrideBytes, output_block_stride_bytes}, {names::kBlockCapacity, row_blocks}});
         ComputeConfigDescriptor compute_config{
             .math_fidelity = attributes.math_fidelity,
             .fp32_dest_acc_en = true,
@@ -660,7 +663,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
              {names::kInverseLatentDimBits, std::bit_cast<uint32_t>(static_cast<float>(1.0 / geometry.latent_dim))},
              {names::kNormEpsBits, std::bit_cast<uint32_t>(plan.norm_eps)},
              {names::kExchangeTiles, kExchangeTiles},
-             {names::kRowBlocks, row_blocks},
+             {names::kRowBlocks, attributes.active_blocks},
              {names::kMaxSteps, geometry.max_steps}});
 
         for (uint32_t column = 0; column < engine_columns; ++column) {
@@ -781,7 +784,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             {names::kPacketCountCb, CB_PORT_PACKET_COUNTS},
             {names::kPollCb, CB_PORT_POLL},
             {names::kLandingCb, CB_LANDING},
-            {names::kRowBlocks, row_blocks}};
+            {names::kRowBlocks, attributes.active_blocks}};
         auto port_reader = kernel(
             "latent_engine/gather_port_staging_reader.cpp",
             ports,
@@ -1041,7 +1044,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             worker_reader,
             {{names::kWorkerColumns, worker_columns},
              {names::kHasSharedExpert, has_shared_expert},
-             {names::kRowBlocks, row_blocks},
+             {names::kRowBlocks, attributes.active_blocks},
              {names::kRowsBlockStrideBytes, rows_block_stride_bytes},
              {names::kSharedExpertBlockStrideBytes, shared_expert_block_stride_bytes}});
         auto worker_compute = kernel(
@@ -1055,7 +1058,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             worker_compute,
             {{names::kWorkerColumns, worker_columns},
              {names::kHasSharedExpert, has_shared_expert},
-             {names::kRowBlocks, row_blocks}});
+             {names::kRowBlocks, attributes.active_blocks}});
         // (NOC0: the staging buffer lands in DRAM through the NOC0 endpoint the port reader reads it through - a read
         // through the other NoC endpoint can return a page's previous contents after the write's ack, the BH DRAM
         // cross-port stale read; the worker reader, NOC1, reads only an earlier program's y and shared expert)
@@ -1066,7 +1069,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         set_named_args(
             worker_writer,
             {{names::kWorkerColumns, worker_columns},
-             {names::kRowBlocks, row_blocks},
+             {names::kRowBlocks, attributes.active_blocks},
+             {names::kBlockCapacity, row_blocks},
              {names::kOutputBlockStrideBytes, output_block_stride_bytes}});
         // (the port kernels' named compile-time args: port_common.hpp)
         const NamedArgs port_named_args = {
@@ -1076,7 +1080,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             {names::kNumDramBanks, geometry.num_dram_banks},
             {names::kRunsPerGroup, geometry.runs_per_group},
             {names::kArrivalIncrementEvery, kArrivalIncrementEvery},
-            {names::kRowBlocks, row_blocks}};
+            {names::kRowBlocks, attributes.active_blocks}};
         auto port_reader = kernel(
             "all_to_all/port_staging_reader.cpp",
             port_cores,

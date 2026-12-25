@@ -201,20 +201,6 @@ def test_unary_goldens_cover_unsigned_chain_integer_hardswish_and_gelu_policy():
     assert gelu_output._ttnn_comparison_config.ulp_threshold == 10
 
 
-def test_moreh_dot_golden_uses_degenerate_allclose_policy():
-    golden_function = ttnn.get_golden_function(ttnn.moreh_dot)
-    golden = golden_function(torch.tensor([1.0]), torch.tensor([1.0]))
-    comparison_config = golden._ttnn_comparison_config
-
-    comparison_records = _compare_torch_tensors(golden, golden + 0.05)
-
-    assert comparison_config.method == "allclose"
-    assert comparison_config.scope == "degenerate"
-    assert comparison_config.rtol == 0.1
-    assert comparison_config.atol == 0.1
-    assert comparison_records[0]["matches"]
-
-
 def test_moreh_clip_grad_norm_golden_masks_matching_nonfinite_values():
     golden_function = ttnn.get_golden_function(ttnn.moreh_clip_grad_norm)
     golden = golden_function([torch.tensor([float("inf")])], max_norm=1.0)
@@ -513,19 +499,21 @@ def test_typecast_golden_prefers_explicit_bfloat16_metadata():
 
     input_tensor = torch.tensor([1.7], dtype=torch.bfloat16)
 
+    # On Wormhole and Blackhole both source dtypes now truncate (1.7 -> 1), so use Quasar,
+    # where bfloat16 rounds and bfloat8_b truncates: its golden still shows which input dtype was used.
     captured_dtype_result = _typecast_golden_function(
         input_tensor,
         output_dtype=ttnn.uint16,
         input_dtype=ttnn.bfloat8_b,
         _ttnn_input_dtype=ttnn.bfloat16,
-        _ttnn_arch_name="wormhole_b0",
+        _ttnn_arch_name="quasar",
     )
     explicit_dtype_result = _typecast_golden_function(
         input_tensor,
         ttnn.bfloat8_b,
         ttnn.uint16,
         input_dtype=ttnn.bfloat16,
-        _ttnn_arch_name="wormhole_b0",
+        _ttnn_arch_name="quasar",
     )
 
     assert captured_dtype_result.item() == 2
@@ -994,13 +982,9 @@ def test_custom_output_tensor_kwargs_preserve_golden_output_order(monkeypatch):
         ("adam", "moreh_adam"),
         ("adamw", "moreh_adamw"),
         ("arange", "moreh_arange"),
-        ("bmm", "moreh_bmm"),
         ("bmm_backward", "moreh_bmm_backward"),
         ("clip_grad_norm", "moreh_clip_grad_norm"),
-        ("cumsum", "moreh_cumsum"),
         ("cumsum_backward", "moreh_cumsum_backward"),
-        ("dot", "moreh_dot"),
-        ("dot_backward", "moreh_dot_backward"),
         ("fold", "moreh_fold"),
         ("getitem", "moreh_getitem"),
         ("group_norm", "moreh_group_norm"),

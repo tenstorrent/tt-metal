@@ -40,7 +40,7 @@
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <internal/service/service_core_manager.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -52,7 +52,7 @@
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <internal/mesh_device.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd-workload/device_numbering.hpp>
 
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/tensor/d2d_pipeline_descriptor.hpp"
@@ -200,7 +200,7 @@ uint32_t hash_shard_shape(const tt::tt_metal::TensorSpec& spec) {
 // Looks up `core` on `mesh`. Fails if the chip has no PCIe device of its own.
 PCIeCoreLocation resolve_pcie_core(distributed::MeshDevice& mesh, const distributed::MeshCoreCoord& core) {
     const auto logical_device_id = tt::tt_metal::internal::get_device(mesh, core.device_coord)->id();
-    const auto pcie_device_id = tt::umd::PCIDevice::get_pci_device_id(static_cast<int>(logical_device_id));
+    const auto pcie_device_id = tt::umd::logical_to_device_number(static_cast<int>(logical_device_id));
     TT_FATAL(
         pcie_device_id.has_value(),
         "Failed to resolve physical PCIe device for logical chip id {} (mesh coord {}).",
@@ -294,10 +294,10 @@ std::vector<uint32_t> swap_words(
 // identical SocketConnection list and the sender can target the receiver's DRAM
 // tensors directly. The segment count goes first, alone, because it sizes the main
 // payload: [socket_page_size, num_socket_pages, metadata_size_bytes,
-// share_fabric_links, relay, (page_size, num_pages, payload_size, dtype, layout, shape_hash) per segment,
-// then per coord in `coords` order x, y, addr per segment]. The fingerprint fields catch a
-// peer whose socket config, relay mode or per-segment page geometry / dtype / layout / shape differs before
-// the fabric hangs or the data is silently reinterpreted.
+// share_fabric_links, relay_and_packing, (page_size, num_pages, payload_size, dtype, layout, shape_hash) per
+// segment, then per coord in `coords` order x, y, addr per segment]. The fingerprint fields catch a peer whose socket
+// config, relay mode or per-segment page geometry / dtype / layout / shape differs before the fabric hangs or the data
+// is silently reinterpreted.
 ExchangedEndpoint exchange_service_cores(
     const std::shared_ptr<distributed::multihost::DistributedContext>& ctx,
     bool is_sender,
@@ -310,7 +310,8 @@ ExchangedEndpoint exchange_service_cores(
     uint32_t num_socket_pages,
     uint32_t metadata_size_bytes,
     bool share_fabric_links,
-    bool relay) {
+    bool relay,
+    uint32_t packed_chunks) {
     const auto num_segments = static_cast<uint32_t>(segments.size());
     const uint32_t peer_num_segments = swap_words(ctx, is_sender, peer_rank, {num_segments}).at(0);
     TT_FATAL(
@@ -330,7 +331,9 @@ ExchangedEndpoint exchange_service_cores(
     out.push_back(num_socket_pages);
     out.push_back(metadata_size_bytes);
     out.push_back(share_fabric_links ? 1u : 0u);
-    out.push_back(relay ? 1u : 0u);
+    // Preserve the original message size and relay word for unpacked peers.
+    // A packed peer differs in the fingerprint, so both sides can reject it after the exchange.
+    out.push_back(((packed_chunks - 1u) << 1) | static_cast<uint32_t>(relay));
     for (const auto& seg : segments) {
         out.push_back(seg.page_size);
         out.push_back(seg.num_pages);
@@ -355,10 +358,10 @@ ExchangedEndpoint exchange_service_cores(
     TT_FATAL(
         fingerprint(in) == fingerprint(out),
         "D2DStreamService: peer chunk-plan mismatch — local [socket_page_size, num_socket_pages, "
-        "metadata_size_bytes, share_fabric_links, relay, "
+        "metadata_size_bytes, share_fabric_links, relay_and_packing, "
         "(page_size, num_pages, payload_size, dtype, layout, shape_hash) per tensor] = {} vs peer {}; "
         "sender and receiver must use the same global_spec, mapper, extra_tensors, fifo_size, metadata_size_bytes, "
-        "share_fabric_links, and relay (TT_METAL_FABRIC_DISABLE_INTERMESH_VC)",
+        "share_fabric_links, packed_chunks, and relay (TT_METAL_FABRIC_DISABLE_INTERMESH_VC)",
         fingerprint(out),
         fingerprint(in));
 
@@ -457,6 +460,10 @@ void validate_stage_gate(const D2DStreamConfig& cfg) {
     TT_FATAL(cfg.metadata_size_bytes > 0, "D2DStreamService: stage_gate requires metadata_size_bytes > 0");
     for (const uint32_t offset : {gate->slot_id_offset_bytes, gate->gate_mode_offset_bytes}) {
         TT_FATAL(
+            cfg.packed_chunks == 1 || offset != 0,
+            "D2DStreamService: packed transfers reserve metadata word 0 for the live chunk count, "
+            "both stage-gate offsets must be nonzero");
+        TT_FATAL(
             offset % sizeof(uint32_t) == 0 && offset + sizeof(uint32_t) <= cfg.metadata_size_bytes,
             "D2DStreamService: stage-gate metadata offset {} must be 4-byte aligned and within "
             "metadata_size_bytes ({})",
@@ -472,6 +479,8 @@ void validate_stage_gate(const D2DStreamConfig& cfg) {
 // Chunk plan + sizing shared by both sides, derived from an allocated backing
 // tensor (identical on both sides under the symmetric-mapping invariant).
 struct CommonPlan {
+    uint32_t packed_chunks;
+    uint32_t pages_per_plane;
     ChunkPlan plan;
     // Segment 0's aligned page size (= segments[0].page_size).
     uint32_t tensor_page_size;
@@ -486,14 +495,16 @@ struct CommonPlan {
     uint32_t l1_alignment;
 };
 
-CommonPlan derive_common_plan(const D2DStreamConfig& cfg, const std::vector<Tensor>& backings) {
+CommonPlan derive_common_plan(
+    const D2DStreamConfig& cfg, const std::vector<Tensor>& backings, const distributed::MeshDevice& mesh_device) {
     // V0 supports L1 socket storage only — the sender's fabric write targets the
     // receiver service core's L1 bank.
     TT_FATAL(
         cfg.socket_mem_config.socket_storage_type == BufferType::L1,
         "D2DStreamService: V0 supports socket_storage_type == L1 only");
 
-    const uint32_t l1_alignment = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(mesh_device).node_local_mem_alignment();
     std::vector<SegmentPlan> segments;
     segments.reserve(backings.size());
     for (size_t i = 0; i < backings.size(); ++i) {
@@ -555,7 +566,28 @@ CommonPlan derive_common_plan(const D2DStreamConfig& cfg, const std::vector<Tens
         metadata_span_bytes,
         metadata_size_bytes);
 
+    TT_FATAL(cfg.packed_chunks > 0, "D2DStreamService requires a positive packed_chunks");
+    uint32_t pages_per_plane = tensor_num_pages;
+    if (cfg.packed_chunks > 1) {
+        const auto& primary = backings.front();
+        const auto& shape = primary.logical_shape();
+        TT_FATAL(
+            metadata_size_bytes >= sizeof(uint32_t) && metadata_size_bytes % sizeof(uint32_t) == 0,
+            "Packed D2D requires whole metadata words starting with the live chunk count");
+        TT_FATAL(
+            primary.layout() == tt::tt_metal::Layout::TILE &&
+                primary.buffer()->buffer_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+                shape.rank() == 4 && shape[0] == 1 && shape[1] > 0 && shape[2] > 0 &&
+                primary.padded_shape()[2] == shape[2] && shape[2] % cfg.packed_chunks == 0 &&
+                (shape[2] / cfg.packed_chunks) % primary.tensor_spec().tile().get_height() == 0 &&
+                tensor_num_pages % shape[1] == 0,
+            "Packed D2D requires interleaved [1, planes, rows, width] with whole tile rows per chunk on each chip");
+        pages_per_plane = tensor_num_pages / shape[1];
+        TT_FATAL(pages_per_plane % cfg.packed_chunks == 0, "Packed D2D requires whole pages per chunk");
+    }
     return CommonPlan{
+        .packed_chunks = cfg.packed_chunks,
+        .pages_per_plane = pages_per_plane,
         .plan = plan,
         .tensor_page_size = tensor_page_size,
         .segments = std::move(segments),
@@ -1118,6 +1150,7 @@ struct D2DStreamServiceSender::Impl {
     // (allocated via ServiceCoreManager, AFTER the socket reservation); the
     // designated worker writes the blob here before acking. Empty when disabled.
     uint32_t metadata_size_bytes = 0;
+    uint32_t packed_chunks = 1;
     std::map<tt::tt_metal::distributed::MeshCoordinate, DeviceAddr> metadata_addrs;
 
     // Persistent sender workload, launched once at create_pair.
@@ -1196,7 +1229,8 @@ struct D2DStreamServiceReceiver::Impl {
             stage_gate->num_gates);
         auto it = stage_gate_addrs.find(coord);
         TT_FATAL(it != stage_gate_addrs.end(), "D2DStreamServiceReceiver::{}: no stage gate at coord {}", fn, coord);
-        return it->second + (gate * tt::tt_metal::hal::get_l1_alignment());
+        return it->second +
+               (gate * tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment());
     }
 
     // Persistent receiver workload, launched once at create_pair.
@@ -1390,8 +1424,8 @@ tt::tt_metal::StreamOutputCounters D2DStreamServiceSender::get_output_counters(
     const CoreCoord core = get_service_core(coord);
     // The config address build_sender_side hands the kernels.
     const DeviceAddr config_addr = impl_->socket->get_config_buffer()->address();
-    const uint32_t bytes_acked_offset =
-        tt::tt_metal::distributed::MeshSocket::sender_bytes_acked_offset(tt::tt_metal::hal::get_l1_alignment());
+    const uint32_t bytes_acked_offset = tt::tt_metal::distributed::MeshSocket::sender_bytes_acked_offset(
+        tt::tt_metal::experimental::get_device_properties(*impl_->mesh_device).node_local_mem_alignment());
     DeviceAddr forwarded_addr = config_addr + bytes_acked_offset;
     if (impl_->relay) {
         // An exit chip runs the exit relay, which the entry relay credits in cable_acked[slot].
@@ -1409,6 +1443,8 @@ tt::tt_metal::StreamOutputCounters D2DStreamServiceSender::get_output_counters(
 }
 
 uint32_t D2DStreamServiceSender::get_metadata_size_bytes() const { return impl_->metadata_size_bytes; }
+
+uint32_t D2DStreamServiceSender::get_packed_chunks() const { return impl_->packed_chunks; }
 
 void D2DStreamServiceSender::wait_for_fabric_links() {
     TT_FATAL(
@@ -1624,7 +1660,7 @@ void D2DStreamServiceReceiver::release_fabric_links() {
 
 // Gates are spaced by the L1 alignment so any NoC write can open one.
 DeviceAddr D2DStageGateDescriptor::gate_addr(uint32_t gate) const {
-    return gate_base_addr + (gate * tt::tt_metal::hal::get_l1_alignment());
+    return gate_base_addr + (gate * gate_stride_bytes);
 }
 
 uint32_t D2DStreamServiceReceiver::get_num_stage_gates() const {
@@ -1640,6 +1676,7 @@ D2DStageGateDescriptor D2DStreamServiceReceiver::get_stage_gate_descriptor(
         .service_core_noc = tt::tt_metal::internal::get_device(*mesh, coord)
                                 ->worker_core_from_logical_core(impl_->service_cores.at(coord)),
         .gate_base_addr = base,
+        .gate_stride_bytes = tt::tt_metal::experimental::get_device_properties(*mesh).node_local_mem_alignment(),
     };
 }
 
@@ -1676,7 +1713,10 @@ D2DReceiverDescriptor D2DStreamServiceReceiver::describe() const {
         .metadata_size_bytes = impl_->metadata_size_bytes,
         .metadata_addr = has_metadata ? impl_->metadata_l1_addr : 0,
         .stage_gate = impl_->stage_gate.value_or(D2DStageGateConfig{}),
-        .stage_gate_stride_bytes = impl_->stage_gate ? tt::tt_metal::hal::get_l1_alignment() : 0,
+        .stage_gate_stride_bytes =
+            impl_->stage_gate
+                ? tt::tt_metal::experimental::get_device_properties(*impl_->mesh_device).node_local_mem_alignment()
+                : 0,
         .coords = CMAKE_UNIQUE_NAMESPACE::describe_receiver_coords(
             *impl_->mesh_device,
             *impl_->socket,
@@ -1799,7 +1839,8 @@ Program build_receiver_program(
                     {"terminate_value", kTerminateValue},
                     {"num_stage_gates", stage_gate ? stage_gate->num_gates : 0},
                     {"stage_gate_addr", stage_gate_addr},
-                    {"stage_gate_stride", tt::tt_metal::hal::get_l1_alignment()},
+                    {"stage_gate_stride",
+                     tt::tt_metal::experimental::get_device_properties(mesh_device).node_local_mem_alignment()},
                     {"stage_gate_slot_offset", stage_gate ? stage_gate->slot_id_offset_bytes : 0},
                     {"stage_gate_mode_offset", stage_gate ? stage_gate->gate_mode_offset_bytes : 0},
                     {"gate_open_value", static_cast<uint32_t>(d2d_stream::GateState::Open)},
@@ -1851,6 +1892,8 @@ Program build_sender_program(
     bool metadata_enabled,
     uint32_t metadata_span_bytes,
     uint32_t sender_metadata_l1_addr,
+    uint32_t packed_chunks,
+    uint32_t pages_per_plane,
     bool share_fabric_links,
     uint32_t link_grant_addr,
     uint32_t receiver_tensor_addr,
@@ -1956,7 +1999,9 @@ Program build_sender_program(
                 .named_compile_args =
                     {{"terminate_value", kTerminateValue},
                      {"num_extra_segments", static_cast<uint32_t>(extra_segments.size())},
-                     {"slot_bytes", slot_bytes}},
+                     {"slot_bytes", slot_bytes},
+                     {"packed_chunks", packed_chunks},
+                     {"pages_per_plane", pages_per_plane}},
             });
 
         // The sender writes bulk data downstream, so its fabric connection runs
@@ -1992,7 +2037,7 @@ std::unique_ptr<distributed::MeshWorkload> build_lease_workload(
     const CoreCoord lease_core = worker_cores.start_coord;
     const CoreRange lease_core_range{lease_core, lease_core};
     constexpr tt::CBIndex kLeaseScratchCb = tt::CBIndex::c_0;
-    const uint32_t scratch_bytes = tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t scratch_bytes = tt::tt_metal::experimental::get_device_properties(*mesh).node_local_mem_alignment();
 
     auto workload = std::make_unique<distributed::MeshWorkload>();
     for (const auto& [coord, svc_core] : service_cores) {
@@ -2269,6 +2314,8 @@ SenderSideResources build_sender_side(
                 common.metadata_enabled,
                 common.metadata_span_bytes,
                 common.metadata_enabled ? static_cast<uint32_t>(metadata_addrs.at(coord)) : 0u,
+                common.packed_chunks,
+                common.pages_per_plane,
                 cfg.share_fabric_links,
                 cfg.share_fabric_links ? static_cast<uint32_t>(link_grant_addrs.at(coord)) : 0u,
                 static_cast<uint32_t>(seg_receiver_addrs.at(0)),
@@ -2375,8 +2422,11 @@ ReceiverSideResources build_receiver_side(
     const auto gate = enabled_stage_gate(cfg);
     std::map<distributed::MeshCoordinate, DeviceAddr> stage_gate_addrs;
     if (gate) {
-        stage_gate_addrs =
-            allocate_service_core_words(mesh, service_cores, gate->num_gates, tt::tt_metal::hal::get_l1_alignment());
+        stage_gate_addrs = allocate_service_core_words(
+            mesh,
+            service_cores,
+            gate->num_gates,
+            tt::tt_metal::experimental::get_device_properties(*mesh).node_local_mem_alignment());
     }
 
     auto data_ready_sem = ttnn::global_semaphore::create_global_semaphore(
@@ -2405,7 +2455,7 @@ ReceiverSideResources build_receiver_side(
             .bottom_up = std::nullopt,
             .sub_device_id = std::nullopt,
         };
-        distributed::MeshBufferConfig mesh_config = distributed::ReplicatedBufferConfig{
+        distributed::ReplicatedBufferConfig mesh_config{
             .size = aligned_shard_size * static_cast<DeviceAddr>(num_workers),
         };
         metadata_buffer = distributed::MeshBuffer::create(mesh_config, device_local, mesh.get());
@@ -3095,6 +3145,8 @@ Program build_exit_relay_program(
             {"header_cb", static_cast<uint32_t>(kPacketHeaderCbIndex)},
             {"metadata_enabled", common.metadata_enabled ? 1u : 0u},
             {"metadata_span", common.metadata_span_bytes},
+            {"packed_chunks", common.packed_chunks},
+            {"pages_per_plane", common.pages_per_plane},
             {"own_md_addr", own.metadata_addr},
             {"arrived_base", static_cast<uint32_t>(words.arrived_base)},
             {"md_base", static_cast<uint32_t>(words.md_base)},
@@ -3267,6 +3319,8 @@ Program build_entry_relay_program(
             {"header_cb", static_cast<uint32_t>(kPacketHeaderCbIndex)},
             {"metadata_enabled", common.metadata_enabled ? 1u : 0u},
             {"metadata_span", common.metadata_span_bytes},
+            {"packed_chunks", common.packed_chunks},
+            {"pages_per_plane", common.pages_per_plane},
             {"metadata_size", common.metadata_size_bytes},
             {"worker_md_addr", own.metadata_addr},
             {"arrived_base", static_cast<uint32_t>(words.arrived_base)},
@@ -3363,7 +3417,7 @@ std::unique_ptr<D2DStreamServiceSender> D2DStreamService::finalize_sender(
     bool ok = false;
     CMAKE_UNIQUE_NAMESPACE::ServiceCoreReleaseGuard guard{mesh, service_cores, ok};
 
-    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, backings);
+    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, backings, *mesh);
     const auto& coords = backings.front().tensor_topology().mesh_coords();
     CMAKE_UNIQUE_NAMESPACE::FabricLinkClaims link_claims;
     auto res = CMAKE_UNIQUE_NAMESPACE::build_sender_side(
@@ -3388,6 +3442,7 @@ std::unique_ptr<D2DStreamServiceSender> D2DStreamService::finalize_sender(
         .done_count_addrs = std::move(res.done_count_addrs),
         .consumed_sem = std::move(res.consumed_sem),
         .metadata_size_bytes = common.metadata_size_bytes,
+        .packed_chunks = common.packed_chunks,
         .metadata_addrs = std::move(res.metadata_addrs),
         .workload = std::move(res.workload),
         .launched = false,
@@ -3415,7 +3470,7 @@ std::unique_ptr<D2DStreamServiceReceiver> D2DStreamService::finalize_receiver(
     // The receiver kernel never touches tensor data (the sender fabric-writes every
     // segment straight into these backings), so it is built from segment 0 alone. Relay
     // mode stages every segment, so the relay state takes them all.
-    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, backings);
+    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, backings, *mesh);
     const auto& coords = backings.front().tensor_topology().mesh_coords();
     CMAKE_UNIQUE_NAMESPACE::FabricLinkClaims link_claims;
     auto res = CMAKE_UNIQUE_NAMESPACE::build_receiver_side(
@@ -3539,6 +3594,8 @@ void D2DStreamService::build_relay_sender(D2DStreamServiceSender& sender, const 
                 common.metadata_enabled,
                 common.metadata_span_bytes,
                 common.metadata_enabled ? static_cast<uint32_t>(impl.metadata_addrs.at(c)) : 0u,
+                common.packed_chunks,
+                common.pages_per_plane,
                 /*share_fabric_links=*/true,
                 static_cast<uint32_t>(impl.link_grant_addrs.at(c)),
                 static_cast<uint32_t>(relay.staging[k][0].mesh_buffer().address()),
@@ -3795,7 +3852,7 @@ std::unique_ptr<D2DStreamServiceSender> D2DStreamService::create_sender(
     bool committed = false;
     CMAKE_UNIQUE_NAMESPACE::ServiceCoreReleaseGuard sender_guard{sender_mesh, sender_service_cores, committed};
 
-    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, sender_backings);
+    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, sender_backings, *sender_mesh);
 
     // Trade claimed service cores AND backing tensor addresses with the receiver
     // process so both sides build the identical SocketConnection list (the MeshSocket
@@ -3814,7 +3871,8 @@ std::unique_ptr<D2DStreamServiceSender> D2DStreamService::create_sender(
         common.plan.num_socket_pages,
         common.metadata_size_bytes,
         cfg.share_fabric_links,
-        cfg.relay);
+        cfg.relay,
+        cfg.packed_chunks);
     auto receiver_service_cores = std::move(peer.service_cores);
     auto receiver_tensor_addrs = std::move(peer.backing_addrs);
 
@@ -3902,7 +3960,7 @@ std::unique_ptr<D2DStreamServiceReceiver> D2DStreamService::create_receiver(
     bool committed = false;
     CMAKE_UNIQUE_NAMESPACE::ServiceCoreReleaseGuard receiver_guard{receiver_mesh, receiver_service_cores, committed};
 
-    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, receiver_backings);
+    const auto common = CMAKE_UNIQUE_NAMESPACE::derive_common_plan(cfg, receiver_backings, *receiver_mesh);
 
     // Trade service cores + backing addresses. The receiver sends its own backing
     // addresses (the sender needs them as fabric-write destinations) and ignores the
@@ -3920,7 +3978,8 @@ std::unique_ptr<D2DStreamServiceReceiver> D2DStreamService::create_receiver(
         common.plan.num_socket_pages,
         common.metadata_size_bytes,
         cfg.share_fabric_links,
-        cfg.relay);
+        cfg.relay,
+        cfg.packed_chunks);
     auto sender_service_cores = std::move(peer.service_cores);
 
     auto connections =

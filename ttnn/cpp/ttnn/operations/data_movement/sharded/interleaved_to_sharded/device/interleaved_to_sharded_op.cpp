@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "interleaved_to_sharded_op.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/device_operation.hpp"
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <ttnn/operation.hpp>
 #include "ttnn/tensor/tensor_ops.hpp"
 
@@ -24,6 +25,15 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
     }
     if (input_tensor.padded_shape()[-1] == 0) {
         return {false, fmt::format("Input tensor width must be greater than 0, got shape {}", input_tensor.padded_shape())};
+    }
+    if (operations::data_movement::has_non_default_tile_padding(input_tensor)) {
+        return {
+            false,
+            fmt::format(
+                "Input tiles are sharded in order on the default tile grid, so the input's padded shape {} must be the "
+                "default one for its logical shape {}; ttnn.interleaved_to_sharded and ttnn.to_memory_config rebuild it",
+                input_tensor.padded_shape(),
+                input_tensor.logical_shape())};
     }
 
     // Reject dtype/layout combinations that would hard-fail during tt::tt_metal::TensorSpec construction in compute_output_specs().
@@ -87,14 +97,25 @@ std::pair<bool, std::string> InterleavedToShardedDeviceOperation::validate_input
         }
     }
     if (input_tensor.layout() == Layout::ROW_MAJOR) {
-        if ((*resolved_output_mem_config.shard_spec()).shape[1] * input_tensor.element_size() %
-                tt::tt_metal::hal::get_l1_alignment() != 0) {
+        const uint32_t l1_alignment =
+            tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment();
+        if ((*resolved_output_mem_config.shard_spec()).shape[1] * input_tensor.element_size() % l1_alignment != 0) {
             return {false, "Shard page size must currently have L1 aligned page size"};
         }
     }
     if (input_tensor.dtype() != output_dtype) {
         if (input_tensor.layout() != Layout::TILE) {
             return {false, "Input tensor layout must be TILE when dtype conversion is needed"};
+        }
+        if (!ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+                input_tensor.dtype(), output_dtype)) {
+            return {
+                false,
+                fmt::format(
+                    "interleaved_to_sharded: datacopy cannot convert {} -> {} (reinterprets bits); use "
+                    "ttnn.typecast.",
+                    input_tensor.dtype(),
+                    output_dtype)};
         }
     }
     if (input_tensor.layout() == Layout::TILE) {

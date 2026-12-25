@@ -48,7 +48,7 @@ top_level_instance { graph { graph_descriptor: "G0" graph_id: 0 } }
 
 # --- Pinnings ---------------------------------------------------------------
 # Per-board-revision corner pinnings: each 4x4 corner is locked to one Galaxy tray, which fixes the torus
-# orientation (no rotation, folding or reflection) so SP is mesh axis 1 and TP axis 0 on every stage. Even
+# orientation (no rotation, folding or reflection) so the mesh axes match on every stage. Even
 # meshes take the asic-3 column; odd meshes the asic-2 column, whose rows 0-1 and 2-3 sit on the two hosts.
 # Rev A/B and Rev C swap trays 2/3, so each corner pin names its revision.
 # Middle column (even meshes, asic 3)

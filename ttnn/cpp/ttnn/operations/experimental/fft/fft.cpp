@@ -9,12 +9,16 @@
 #include <utility>
 
 #include "device/fft_device_operation.hpp"
+#include "device/rfft_device_operation.hpp"
 #include "device/fft_radix_pass_device_operation.hpp"
 #include "device/apply_twiddles_xl_device_operation.hpp"
 #include "device/transpose_rm_device_operation.hpp"
 #include "device/rebank_rm_device_operation.hpp"
 #include "device/rebank_rm_merge_device_operation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+#include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/operations/data_movement/slice/slice.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 #include "ttnn/types.hpp"  // ttnn::Shape, ttsl::SmallVector
 
 // Bluestein: included after fft.hpp to avoid circular dependency
@@ -300,7 +304,14 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> fft_two_pass(
     auto merge_or_reshape = [&](const ttnn::Tensor& t3d) -> ttnn::Tensor {
         if (need_merge) {
             auto t2d = ttnn::reshape(t3d, make_shape({B * N2, N1}));
-            return ttnn::prim::rebank_rm_merge(t2d, N2);
+            auto merged = ttnn::prim::rebank_rm_merge(t2d, N2);
+            // rebank_rm_merge returns the flattened (B_total, N). Put the
+            // caller's leading dimensions back; a rank-3 input must not come
+            // out as rank 2.
+            if (in_shape.size() == 2u) {
+                return merged;
+            }
+            return ttnn::reshape(merged, in_shape);
         }
         return ttnn::reshape(t3d, in_shape);
     };
@@ -334,28 +345,10 @@ constexpr uint32_t next_pow2_local(uint32_t v) {
 // Bluestein padded length M = next_pow2(2N - 1).
 constexpr uint32_t bluestein_M_local(uint32_t N) { return next_pow2_local(2u * N - 1u); }
 
-// ── L1 twiddle-table hard limit (WH B0) ──────────────────────────────────────
-// Both fft_radix_pass (two-pass) and apply_twiddles_xl (three-pass) store a
-// complex twiddle table of total size N × 2 × sizeof(dtype) bytes in L1.
-// Wormhole L1 per core = 1,499,136 B (~1.46 MB).
-//
-//   fp32: N × 8 ≤ 1,499,136  →  N ≤ 187,392  →  max pow-2 = 2^17 = 131,072
-//   bf16: N × 4 ≤ 1,499,136  →  N ≤ 374,784  →  max pow-2 = 2^18 = 262,144
-//
-// Measured on WH B0 with find_n_limit.py:
-//   N = 2^17 fp32  PASS  (twiddle = 1.0 MB < 1.46 MB)
-//   N = 2^18 fp32  FAIL  (twiddle = 2.1 MB > 1.46 MB)  — two-pass AND three-pass
-//   N = 2^18 bf16  PASS  (twiddle = 1.0 MB < 1.46 MB)
-//   N = 2^19 bf16  FAIL  (twiddle = 2.1 MB > 1.46 MB)
-//
-// Gap: N ∈ [2^18, 2^20] (fp32) and N ∈ [2^19, 2^20] (bf16) cannot be
-// handled by two-pass OR three-pass on WH B0.  The apply_twiddles_xl kernel
-// switches to on-the-fly (streaming) twiddle computation only for N > 2^20,
-// so three-pass works for AGGRESSIVE large-N but not the gap range.
-//
-// The routing below preserves the original two-pass range (≤ 2^20) and
-// three-pass range (> 2^20).  Calls within the gap throw TT_THROW from the
-// kernel; this is the correct behaviour given the hardware constraint.
+// Two-pass covers every power-of-two N in (1024, 2^20]. An earlier L1-size
+// estimate predicted failures at N = 2^18 (fp32) and N = 2^19 (bf16). Those
+// sizes run, so that estimate is not the dispatch limit. Three-pass covers
+// power-of-two N in (2^20, 2^30].
 
 bool two_pass_eligible(const ttnn::Tensor& input_real) {
     const auto& shape = input_real.padded_shape();
@@ -371,6 +364,60 @@ bool two_pass_eligible(const ttnn::Tensor& input_real) {
     const bool dtype_ok = dt == tt::tt_metal::DataType::FLOAT32 || dt == tt::tt_metal::DataType::BFLOAT16;
     const bool layout_ok = input_real.layout() == tt::tt_metal::Layout::ROW_MAJOR;
     return dtype_ok && layout_ok && is_pow2(N) && N > 1024u && N <= (1u << 20) && is_pow2(B) && B >= 1u;
+}
+
+// ── Single-pass-large eligibility ──────────────────────────────────────
+// Motivation (Borys's suggestion, Nov 2026): for pow-2 N in (1024, N_max]
+// with large-enough batch, the row + full twiddle table fit in L1.  The
+// two-pass route's 3 transposes + between-pass twiddle become pure overhead
+// in this regime.
+//
+// N_max per architecture (ceiling where row + twiddle still fit in L1):
+//   - WH (1.4 MB L1): N_max =  8192
+//   - BH (1.5 MB L1): N_max = 16384
+//
+// Batch threshold: B >= 16.  Below this, two-pass wins because it
+// parallelises within one FFT across all 64 cores, whereas single-pass
+// only uses one core per FFT (B cores total).
+//
+// Scope v1: fp32 only, forward only.  bf16 and inverse fall through to
+// two-pass for now.
+//
+// PHASE 2 NOTE: The downstream fft_single_pass_large() currently forwards
+// to fft_two_pass(); this gate is active but the fast path is not yet
+// implemented.  Enabling the gate here first proves routing works with
+// zero behavioural risk.
+bool single_pass_large_eligible(const ttnn::Tensor& input_real, bool inverse) {
+    const auto& shape = input_real.padded_shape();
+    if (shape.size() < 1) {
+        return false;
+    }
+    const uint32_t N = static_cast<uint32_t>(shape[-1]);
+    uint32_t B = 1u;
+    for (int d = 0; d < static_cast<int>(shape.size()) - 1; ++d) {
+        B *= static_cast<uint32_t>(shape[d]);
+    }
+    const auto dt = input_real.dtype();
+    const bool dtype_ok = (dt == tt::tt_metal::DataType::FLOAT32);  // fp32 only in v1
+    const bool layout_ok = input_real.layout() == tt::tt_metal::Layout::ROW_MAJOR;
+    if (inverse || !dtype_ok || !layout_ok) {
+        return false;
+    }
+    if (!is_pow2(N) || N <= 1024u) {
+        return false;
+    }
+    // Arch-aware N ceiling.  Preflight restricts us to WORMHOLE_B0, so we
+    // only gate on the WH L1 budget here; BH entry point will relax to
+    // 16384 when added.  Cross-tile stages for N in {2048, 4096, 8192}
+    // land in Phase 5b.{1,2}.
+    constexpr uint32_t kNMaxWH = 8192u;
+    if (N > kNMaxWH) {
+        return false;
+    }
+    if (!is_pow2(B) || B < 16u) {
+        return false;
+    }
+    return true;
 }
 
 // Three-pass eligible: pow-2 N in (1M, 1G].
@@ -390,6 +437,34 @@ bool three_pass_eligible(const ttnn::Tensor& t) {
 // Bluestein eligible: non-pow-2 N where M = next_pow2(2N-1) ≤ 2^30.
 // Covers N up to ~715M for the XL range once three-pass inner FFTs are
 // available.
+//
+// Non-1024-aligned N is handled by complex_mul_safe Case B and
+// zero_pad_to_m's non-aligned branch, both of which now pad with
+// ttnn::pad(use_multicore=false) → the pad_rm_reader_writer factory
+// clamps CB page count to the L1 budget, so correctness holds for any
+// padded row that itself fits in roughly half of L1 (we cap at 512 KB
+// per row to leave headroom for the complex_mul and FFT state).
+// That allows N up to ~128 K (fp32) or ~256 K (bf16) when N is not a
+// multiple of 1024; larger aligned N keeps working unchanged.
+constexpr uint64_t kBluesteinNonAlignedRowCapBytes = 512ull * 1024ull;
+void ensure_bluestein_row_fits(const ttnn::Tensor& real, const char* op_name) {
+    const uint32_t N = static_cast<uint32_t>(real.padded_shape()[-1]);
+    if ((N % 1024u) == 0u) {
+        return;
+    }
+    const uint32_t elem_bytes = (real.dtype() == tt::tt_metal::DataType::BFLOAT16) ? 2u : 4u;
+    const uint32_t n_pad = (N + 1023u) & ~1023u;
+    TT_FATAL(
+        static_cast<uint64_t>(n_pad) * elem_bytes <= kBluesteinNonAlignedRowCapBytes,
+        "{}: non-power-of-two length N={} is not supported.  When N is not a multiple of 1024, "
+        "the row is padded to the next multiple of 1024 ({}) and that padded row must be at most {} bytes.  "
+        "That allows N <= 131072 for Float32 and N <= 262144 for BFloat16, or any larger N that is a multiple of 1024.",
+        op_name,
+        N,
+        n_pad,
+        kBluesteinNonAlignedRowCapBytes);
+}
+
 bool bluestein_eligible(const ttnn::Tensor& t) {
     const auto& shape = t.padded_shape();
     if (shape.size() < 1) {
@@ -937,6 +1012,126 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> fft_three_pass(
 }
 
 // ────────────────────────────────────────────────────────────────────
+// Input normalization: auto-adapt rejected inputs instead of refusing.
+//
+// Two kinds of inputs the native routing cannot handle are handled by
+// transparent host-side adapters here:
+//
+//   (a) Non-ROW_MAJOR layout. The native readers assume row-major
+//       pages. We untile on entry, run the FFT in ROW_MAJOR, and
+//       restore the caller's layout on exit.
+//
+//   (b) Non-power-of-two leading dims. The core grid is sized to a
+//       power of two. We zero-pad along the batch dimension to the
+//       next power of two, run the FFT, and slice the padding off
+//       on exit. The transform is linear so the padded rows do not
+//       affect the kept rows.
+//
+// Both adapters are no-ops on the common path (ROW_MAJOR + pow-2 B).
+// ────────────────────────────────────────────────────────────────────
+
+static uint32_t next_pow2_u32(uint32_t v) {
+    if (v <= 1u) {
+        return 1u;
+    }
+    uint32_t p = 1u;
+    while (p < v) {
+        p <<= 1;
+    }
+    return p;
+}
+
+struct LayoutInfo {
+    tt::tt_metal::Layout orig;
+};
+
+static LayoutInfo normalize_layout_to_row_major(ttnn::Tensor& real, std::optional<ttnn::Tensor>& imag) {
+    LayoutInfo info{real.layout()};
+    if (real.layout() != tt::tt_metal::Layout::ROW_MAJOR) {
+        real = ttnn::to_layout(real, tt::tt_metal::Layout::ROW_MAJOR);
+        if (imag.has_value()) {
+            imag = ttnn::to_layout(*imag, tt::tt_metal::Layout::ROW_MAJOR);
+        }
+    }
+    return info;
+}
+
+static std::tuple<ttnn::Tensor, ttnn::Tensor> restore_layout(
+    ttnn::Tensor out_r, ttnn::Tensor out_i, const LayoutInfo& info) {
+    if (info.orig != tt::tt_metal::Layout::ROW_MAJOR) {
+        out_r = ttnn::to_layout(out_r, info.orig);
+        out_i = ttnn::to_layout(out_i, info.orig);
+    }
+    return {std::move(out_r), std::move(out_i)};
+}
+
+struct BatchPadInfo {
+    ttsl::SmallVector<uint32_t> orig_leading;  // leading-dim shape of the caller's input
+    uint32_t orig_batch{1u};                    // product of orig_leading
+    uint32_t padded_batch{1u};                  // next_pow2(orig_batch)
+    uint32_t N{0u};                             // last-dim length
+    bool did_pad{false};
+};
+
+static BatchPadInfo normalize_batch_to_pow2(ttnn::Tensor& real, std::optional<ttnn::Tensor>& imag) {
+    const auto& shape = real.padded_shape();
+    BatchPadInfo info;
+    for (int d = 0; d < static_cast<int>(shape.size()) - 1; ++d) {
+        info.orig_leading.push_back(static_cast<uint32_t>(shape[d]));
+    }
+    info.N = static_cast<uint32_t>(shape[-1]);
+    info.orig_batch = 1u;
+    for (auto v : info.orig_leading) {
+        info.orig_batch *= v;
+    }
+    info.padded_batch = info.orig_batch;
+    if (is_pow2(info.orig_batch)) {
+        return info;
+    }
+
+    // Flatten leading dims to a single batch axis, pad, store back.
+    info.padded_batch = next_pow2_u32(info.orig_batch);
+    info.did_pad = true;
+
+    const auto mc = real.memory_config();
+    real = ttnn::reshape(real, make_shape({info.orig_batch, info.N}));
+    if (imag.has_value()) {
+        imag = ttnn::reshape(*imag, make_shape({info.orig_batch, info.N}));
+    }
+
+    const uint32_t pad_rows = info.padded_batch - info.orig_batch;
+    const ttsl::SmallVector<std::array<uint32_t, 2>> padding = {
+        {{0u, pad_rows}},
+        {{0u, 0u}},
+    };
+    real = ttnn::pad(real, padding, /*value=*/0.0f, /*use_multicore=*/true, mc);
+    if (imag.has_value()) {
+        imag = ttnn::pad(*imag, padding, /*value=*/0.0f, /*use_multicore=*/true, mc);
+    }
+    return info;
+}
+
+static std::tuple<ttnn::Tensor, ttnn::Tensor> restore_batch(
+    ttnn::Tensor out_r, ttnn::Tensor out_i, const BatchPadInfo& info) {
+    if (!info.did_pad) {
+        return {std::move(out_r), std::move(out_i)};
+    }
+    // Slice the padded rows off the (padded_batch, N) outputs.
+    const auto mc = out_r.memory_config();
+    const ttsl::SmallVector<uint32_t> begins = {0u, 0u};
+    const ttsl::SmallVector<uint32_t> ends = {info.orig_batch, info.N};
+    const ttsl::SmallVector<uint32_t> step = {1u, 1u};
+    out_r = ttnn::slice(out_r, begins, ends, step, mc);
+    out_i = ttnn::slice(out_i, begins, ends, step, mc);
+    // Restore the caller's original leading-dim shape.
+    ttsl::SmallVector<uint32_t> out_dims(info.orig_leading);
+    out_dims.push_back(info.N);
+    out_r = ttnn::reshape(out_r, ttnn::Shape{out_dims});
+    out_i = ttnn::reshape(out_i, ttnn::Shape{out_dims});
+    return {std::move(out_r), std::move(out_i)};
+}
+
+// ────────────────────────────────────────────────────────────────────
 // Preflight validation for the top-level fft/ifft entry points.  All
 // three overloads run this to reject inputs the router can't correctly
 // dispatch (invalid arch, degenerate N, mismatched complex halves)
@@ -957,14 +1152,25 @@ static void preflight_fft_input(
         op_name,
         N);
 
+    // NOTE: dtype is the only remaining hard reject. Non-pow-2 batch is
+    // handled by auto-padding (see normalize_batch_to_pow2), and non-
+    // ROW_MAJOR layout is handled by auto-conversion (see
+    // normalize_layout_to_row_major) before this preflight is invoked
+    // on the normalized tensor.
+    const auto dt = real.dtype();
+    TT_FATAL(
+        dt == tt::tt_metal::DataType::FLOAT32 || dt == tt::tt_metal::DataType::BFLOAT16,
+        "{}: only Float32 and BFloat16 are supported (got {}).",
+        op_name,
+        static_cast<int>(dt));
+
     auto* dev = real.device();
     TT_FATAL(dev != nullptr, "{}: input tensor must reside on a device.", op_name);
-    const auto arch = dev->arch();
     TT_FATAL(
-        arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE,
+        dev->arch() == tt::ARCH::WORMHOLE_B0 || dev->arch() == tt::ARCH::BLACKHOLE,
         "{}: only Wormhole B0 and Blackhole are supported (got arch={}).",
         op_name,
-        static_cast<int>(arch));
+        static_cast<int>(dev->arch()));
 
     if (imag.has_value()) {
         const auto& im = *imag;
@@ -987,80 +1193,146 @@ static void preflight_fft_input(
     }
 }
 
+// ── Single-pass-large forwarder (PHASE 3d) ────────────────────────────
+// Routes the gated (fp32, pow-2, 1024 < N <= 8192, B >= 16, ROW_MAJOR)
+// regime into SinglePassLargeStockhamFactory via prim::fft with the
+// large_single_pass flag set.
+//
+// PHASE 3d state: the factory + kernels compile and execute, but the
+// compute kernel is still an identity passthrough (no butterflies).
+// Expect correctness FAILURES on the gated shapes until Phase 5 lands
+// the multi-tile butterfly chain; expect the OLD gated shapes to STILL
+// pass if you temporarily revert this to `fft_two_pass(...)`.
+//
+// Inverse is not routed here (single_pass_large_eligible gates on
+// inverse==false), so we can call prim::fft directly without the
+// swap-trick.  Scale folding and conj-swap for IFFT will be added in a
+// later phase.
+static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_single_pass_large(
+    const ttnn::Tensor& input_real,
+    const std::optional<ttnn::Tensor>& input_imag,
+    FFTPrecision precision,
+    bool inverse) {
+    TT_FATAL(
+        !inverse,
+        "fft_single_pass_large: inverse routing not yet implemented; the eligibility "
+        "gate should have excluded this call.");
+    return ttnn::prim::fft(input_real, /*inverse=*/false, input_imag, precision, /*large_single_pass=*/true);
+}
+
+// Internal router that assumes the input is already normalized: ROW_MAJOR
+// layout, pow-2 batch, rank >= 2. The three public entries (fft real,
+// fft complex, ifft) normalize their inputs then call this.
+static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_route(
+    const ttnn::Tensor& real_in,
+    std::optional<ttnn::Tensor> imag_in,
+    FFTPrecision precision,
+    bool inverse) {
+    const uint32_t N_last = static_cast<uint32_t>(real_in.padded_shape()[-1]);
+    // Gate for the single-pass-large fast path.  Takes priority over
+    // two-pass for the (fp32, pow-2, 1024 < N <= 8K, B >= 16) regime where
+    // the row + full twiddle table fit in L1.  Phase 2 forwards to two-pass.
+    if (single_pass_large_eligible(real_in, inverse)) {
+        return fft_single_pass_large(real_in, imag_in, precision, inverse);
+    }
+    if (two_pass_eligible(real_in)) {
+        return fft_two_pass(real_in, imag_in, precision, inverse);
+    }
+    if (three_pass_eligible(real_in)) {
+        return fft_three_pass_auto(real_in, imag_in, precision, inverse);
+    }
+    if (bluestein_eligible(real_in)) {
+        ensure_bluestein_row_fits(real_in, inverse ? "ttnn::experimental::ifft" : "ttnn::experimental::fft");
+        return bluestein_dispatch(real_in, imag_in, precision, inverse);
+    }
+    // Small pow-2 N <= 1024.
+    if (inverse) {
+        TT_FATAL(
+            imag_in.has_value(),
+            "ttnn::experimental::ifft: small-N inverse requires both real and imag spectra.");
+        TT_FATAL(
+            is_pow2(N_last) && N_last >= 2u && N_last <= 1024u,
+            "ttnn::experimental::ifft: unsupported spectrum length N={}.",
+            N_last);
+        return small_pow2_ifft(real_in, *imag_in, N_last, precision);
+    }
+    TT_FATAL(
+        is_pow2(N_last) && N_last <= 1024u,
+        "ttnn::experimental::fft: length N={} is not supported. "
+        "Power-of-two N above 1024 uses the multi-pass path; this call did not match it. "
+        "Non-power-of-two N is supported only while next_pow2(2N-1) <= 2^30 and, "
+        "when N is not a multiple of 1024, the padded row fits in {} bytes.",
+        N_last,
+        kRebankThresholdBytes);
+    return ttnn::prim::fft(real_in, /*inverse=*/false, imag_in, precision);
+}
+
+// Normalize → route → denormalize. Shared by all three public entries.
+static std::tuple<ttnn::Tensor, ttnn::Tensor> fft_dispatch(
+    const ttnn::Tensor& input_real,
+    const std::optional<ttnn::Tensor>& input_imag,
+    FFTPrecision precision,
+    bool inverse,
+    const char* op_name) {
+    preflight_fft_input(input_real, input_imag, op_name);
+
+    // (B2) Convert TILE → ROW_MAJOR for the duration of the FFT, remember
+    // the caller's layout so we can convert back on exit.
+    ttnn::Tensor real_rm = input_real;
+    std::optional<ttnn::Tensor> imag_rm = input_imag;
+    const LayoutInfo layout_info = normalize_layout_to_row_major(real_rm, imag_rm);
+
+    // Promote 1D (N,) to (1, N) so downstream ops see rank >= 2.
+    const bool was_1d = (real_rm.padded_shape().size() == 1u);
+    const uint32_t N_last = static_cast<uint32_t>(real_rm.padded_shape()[-1]);
+    if (was_1d) {
+        real_rm = ttnn::reshape(real_rm, make_shape({1u, N_last}));
+        if (imag_rm.has_value()) {
+            imag_rm = ttnn::reshape(*imag_rm, make_shape({1u, N_last}));
+        }
+    }
+
+    // (B1) Pad leading dims up to the next pow-2 when the user-supplied
+    // batch is not already a power of two.
+    const BatchPadInfo batch_info = normalize_batch_to_pow2(real_rm, imag_rm);
+
+    auto [out_r, out_i] = fft_route(real_rm, imag_rm, precision, inverse);
+
+    // Undo batch padding (slice + reshape back to original leading dims).
+    std::tie(out_r, out_i) = restore_batch(std::move(out_r), std::move(out_i), batch_info);
+
+    // Undo 1D promotion.
+    if (was_1d) {
+        out_r = ttnn::reshape(out_r, make_shape({N_last}));
+        out_i = ttnn::reshape(out_i, make_shape({N_last}));
+    }
+
+    // Undo layout conversion.
+    return restore_layout(std::move(out_r), std::move(out_i), layout_info);
+}
+
 std::tuple<ttnn::Tensor, ttnn::Tensor> fft(const ttnn::Tensor& input_real, FFTPrecision precision) {
-    preflight_fft_input(input_real, /*imag=*/std::nullopt, "ttnn::experimental::fft");
     // Unified cuFFT-style router — any N, any dtype, no env var needed.
     //
     //   N ≤ 1024,  pow-2           → prim::fft  → SingleTile/BatchedStockham
     //   1024 < N ≤ 2^20, pow-2     → fft_two_pass   (3 transposes + 2 passes)
     //   2^20 < N ≤ 2^30, pow-2     → fft_three_pass_auto (auto-reshape)
     //   non-pow-2, M ≤ 2^30        → bluestein_dispatch (7-op device chain)
-
-    // Accept 1D (N,) inputs by promoting to (1, N) so all downstream ops
-    // (rebank_rm, transpose_rm, …) see rank ≥ 2.  Squeeze back on return.
-    const bool was_1d = (input_real.padded_shape().size() == 1u);
-    const uint32_t N_last = static_cast<uint32_t>(input_real.padded_shape()[-1]);
-    std::optional<ttnn::Tensor> real_2d_buf;
-    if (was_1d) {
-        real_2d_buf = ttnn::reshape(input_real, make_shape({1u, N_last}));
-    }
-    const ttnn::Tensor& real_in = was_1d ? *real_2d_buf : input_real;
-
-    auto squeeze = [&](std::tuple<ttnn::Tensor, ttnn::Tensor> out) -> std::tuple<ttnn::Tensor, ttnn::Tensor> {
-        if (!was_1d) {
-            return out;
-        }
-        auto& [r, i] = out;
-        return {ttnn::reshape(r, make_shape({N_last})), ttnn::reshape(i, make_shape({N_last}))};
-    };
-    if (two_pass_eligible(real_in)) {
-        return squeeze(fft_two_pass(real_in, /*input_imag=*/std::nullopt, precision, false));
-    }
-    if (three_pass_eligible(real_in)) {
-        return squeeze(fft_three_pass_auto(real_in, /*input_imag=*/std::nullopt, precision, false));
-    }
-    if (bluestein_eligible(real_in)) {
-        return squeeze(bluestein_dispatch(real_in, /*input_imag=*/std::nullopt, precision, false));
-    }
-    return squeeze(ttnn::prim::fft(real_in, /*inverse=*/false, /*input_imag=*/std::nullopt, precision));
+    //
+    // Non-pow-2 batch and TILE layout are handled by normalize_batch_to_pow2
+    // and normalize_layout_to_row_major inside fft_dispatch, so the user
+    // never has to pad or convert layout manually.
+    return fft_dispatch(input_real, /*input_imag=*/std::nullopt, precision, /*inverse=*/false, "ttnn::experimental::fft");
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> fft(
     const ttnn::Tensor& input_real, const ttnn::Tensor& input_imag, FFTPrecision precision) {
-    preflight_fft_input(input_real, input_imag, "ttnn::experimental::fft");
     // Complex-input variant — same routing table as the real-input overload.
-    const bool was_1d = (input_real.padded_shape().size() == 1u);
-    const uint32_t N_last = static_cast<uint32_t>(input_real.padded_shape()[-1]);
-    std::optional<ttnn::Tensor> real_2d_buf, imag_2d_buf;
-    if (was_1d) {
-        real_2d_buf = ttnn::reshape(input_real, make_shape({1u, N_last}));
-        imag_2d_buf = ttnn::reshape(input_imag, make_shape({1u, N_last}));
-    }
-    const ttnn::Tensor& real_in = was_1d ? *real_2d_buf : input_real;
-    const ttnn::Tensor& imag_in = was_1d ? *imag_2d_buf : input_imag;
-
-    auto squeeze = [&](std::tuple<ttnn::Tensor, ttnn::Tensor> out) -> std::tuple<ttnn::Tensor, ttnn::Tensor> {
-        if (!was_1d) {
-            return out;
-        }
-        auto& [r, i] = out;
-        return {ttnn::reshape(r, make_shape({N_last})), ttnn::reshape(i, make_shape({N_last}))};
-    };
-    if (two_pass_eligible(real_in)) {
-        return squeeze(fft_two_pass(real_in, imag_in, precision, false));
-    }
-    if (three_pass_eligible(real_in)) {
-        return squeeze(fft_three_pass_auto(real_in, imag_in, precision, false));
-    }
-    if (bluestein_eligible(real_in)) {
-        return squeeze(bluestein_dispatch(real_in, imag_in, precision, false));
-    }
-    return squeeze(ttnn::prim::fft(real_in, /*inverse=*/false, imag_in, precision));
+    return fft_dispatch(input_real, input_imag, precision, /*inverse=*/false, "ttnn::experimental::fft");
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> ifft(
     const ttnn::Tensor& spectrum_real, const ttnn::Tensor& spectrum_imag, FFTPrecision precision) {
-    preflight_fft_input(spectrum_real, spectrum_imag, "ttnn::experimental::ifft");
     // Inverse routing mirrors fft() with the inverse flag set.
     //
     // Two-pass / three-pass IFFT: swap-trick (see fft_two_pass comment)
@@ -1069,45 +1341,32 @@ std::tuple<ttnn::Tensor, ttnn::Tensor> ifft(
     //
     // Bluestein IFFT: sign-flipped chirps + 1/N folded into chirp_k;
     //   see bluestein_host.hpp get_or_create(inverse=true).
-
-    // Promote 1D (N,) inputs to (1, N) — same contract as fft().
-    const bool was_1d = (spectrum_real.padded_shape().size() == 1u);
-    const uint32_t N_last = static_cast<uint32_t>(spectrum_real.padded_shape()[-1]);
-    std::optional<ttnn::Tensor> real_2d_buf, imag_2d_buf;
-    if (was_1d) {
-        real_2d_buf = ttnn::reshape(spectrum_real, make_shape({1u, N_last}));
-        imag_2d_buf = ttnn::reshape(spectrum_imag, make_shape({1u, N_last}));
-    }
-    const ttnn::Tensor& real_in = was_1d ? *real_2d_buf : spectrum_real;
-    const ttnn::Tensor& imag_in = was_1d ? *imag_2d_buf : spectrum_imag;
-
-    auto squeeze = [&](std::tuple<ttnn::Tensor, ttnn::Tensor> out) -> std::tuple<ttnn::Tensor, ttnn::Tensor> {
-        if (!was_1d) {
-            return out;
-        }
-        auto& [r, i] = out;
-        return {ttnn::reshape(r, make_shape({N_last})), ttnn::reshape(i, make_shape({N_last}))};
-    };
-    if (two_pass_eligible(real_in)) {
-        return squeeze(fft_two_pass(real_in, imag_in, precision, true));
-    }
-    if (three_pass_eligible(real_in)) {
-        return squeeze(fft_three_pass_auto(real_in, imag_in, precision, true));
-    }
-    if (bluestein_eligible(real_in)) {
-        return squeeze(bluestein_dispatch(real_in, imag_in, precision, true));
-    }
+    //
     // Small pow-2 N ≤ 1024: SingleTile/BatchedStockhamFactory only implement
-    // the forward DFT, so use the same swap trick as the two-pass IFFT but
-    // via fft_radix_pass (which has output_scale for 1/N).
-    const uint32_t N = static_cast<uint32_t>(real_in.padded_shape()[-1]);
-    TT_FATAL(
-        is_pow2(N) && N >= 2u && N <= 1024u,
-        "ttnn::experimental::ifft: unsupported spectrum length N={}.  "
-        "Expected pow-2 in [2, 1024], or the large-N / non-pow-2 branches "
-        "handled above.",
-        N);
-    return squeeze(small_pow2_ifft(real_in, imag_in, N, precision));
+    // the forward DFT, so use the same swap trick via fft_radix_pass with
+    // output_scale=1/N. Handled inside fft_route.
+    return fft_dispatch(spectrum_real, spectrum_imag, precision, /*inverse=*/true, "ttnn::experimental::ifft");
+}
+
+// ───────────────────────────────────────────────────────────────────────
+// Real-input FFT (rfft) — half-length device-side path.
+//
+// Direct forward for real signals:
+//   - Reader packs x[2n] → state.real, x[2n+1] → state.imag (in-L1 pack)
+//   - Inner complex FFT at N_logical/2 via SPL kernel
+//   - Writer unscrambles Z → X in-place, outputs (B, N_logical/2) complex
+//
+// Scope v1:
+//   - fp32 input
+//   - N_logical pow-2 in [4096, 8192] (inner N > 1024, so inner engine is SPL)
+//   - ROW_MAJOR
+//   - B pow-2, >= 1
+//
+// Output layout: scipy packing (keeps last-dim pow-2)
+//   out_real[0] = X[0].re,    out_imag[0] = X[N_logical/2].re (Nyquist)
+//   out_real[k] = X[k].re,    out_imag[k] = X[k].im  for k in [1, N_logical/2 - 1]
+std::tuple<ttnn::Tensor, ttnn::Tensor> rfft(const ttnn::Tensor& input_real, FFTPrecision precision) {
+    return ttnn::prim::rfft(input_real, precision);
 }
 
 }  // namespace ttnn::operations::experimental

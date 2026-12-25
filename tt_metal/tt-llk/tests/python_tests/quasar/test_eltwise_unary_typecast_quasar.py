@@ -8,6 +8,7 @@ from helpers.llk_params import (
     ApproximationMode,
     DataCopyType,
     DestAccumulation,
+    DestSync,
     MathOperation,
     PerfRunType,
     UnpackerEngine,
@@ -37,6 +38,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     TENSOR_DIMS,
     _dest_acc_for_typecast_formats,
     _prepare_typecast_input,
+    _skip_ttsim_int32_to_int8,
     run_eltwise_unary_sfpu_quasar,
     typecast_formats,
 )
@@ -94,7 +96,16 @@ _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.UInt16, DataFormat.Int32),
     InputOutputFormat(DataFormat.Int32, DataFormat.Int16),
     InputOutputFormat(DataFormat.Int16, DataFormat.Int32),
+    # An 8-bit result is stored as a whole word in the 32-bit Dest and narrowed by the packer.
+    InputOutputFormat(DataFormat.Int32, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int32, DataFormat.UInt8),
 ]
+
+# The 8-bit outputs saturate: Int8 is sign-magnitude, so [-127, 127], and UInt8 clamps negatives to 0.
+_EIGHT_BIT_OUTPUT_RANGE = {
+    DataFormat.Int8: (-127, 127),
+    DataFormat.UInt8: (0, 255),
+}
 
 # Planted last, after the shared helper's leading Float16_b RNE ties: -1 is 0xFFFFFFFF in two's complement
 # and -(2**31 - 1) read as sign-magnitude. An Int32 source also gets INT32_MIN, which sign-magnitude cannot hold.
@@ -122,6 +133,59 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
     return flat.reshape(values.shape)
 
 
+def _run_typecast_tiles(
+    variant, dest_sync, src_A, src_B, tile_cnt, *, twos_complement
+) -> list:
+    """Typecast `tile_cnt` tiles of `src_A` on the resolved Quasar route and return the result."""
+    formats = variant.formats
+    num_faces = MAX_NUM_FACES
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=(PerfRunType.L1_TO_L1,),
+        test_config_kwargs={
+            "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
+            "formats": formats,
+            "templates": [
+                LOOP_FACTOR(1),
+                MATH_OP(mathop=MathOperation.Typecast),
+                APPROX_MODE(ApproximationMode.No),
+                DATA_COPY_TYPE(DataCopyType.A2D),
+                UNPACKER_ENGINE_SEL(
+                    UnpackerEngine.UnpDest
+                    if variant.unpack_to_dest
+                    else UnpackerEngine.UnpA
+                ),
+                DEST_SYNC(dest_sync),
+                TYPECAST_FORMATS(
+                    input_format=variant.sfpu_src, output_format=variant.sfpu_dst
+                ),
+            ],
+            "runtimes": [
+                TILE_COUNT(tile_cnt),
+                NUM_FACES(num_faces),
+                TEST_FACE_DIMS(),
+                DEST_INDEX(0),
+            ],
+            "variant_stimuli": StimuliConfig(
+                src_A,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=tile_cnt,
+                tile_count_B=tile_cnt,
+                tile_count_res=tile_cnt,
+                num_faces=num_faces,
+                twos_complement=twos_complement,
+            ),
+            "unpack_to_dest": variant.unpack_to_dest,
+            "dest_acc": variant.dest_acc,
+        },
+    )
+    variant.apply_formats(configuration.formats_config)
+    return configuration.run().result
+
+
 @pytest.mark.quasar
 @parametrize(
     formats=_INT32_TYPECAST_PAIRS,
@@ -130,6 +194,7 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
 )
 def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimensions):
     """Int32 typecast pairs with two's-complement Int32 staging and negative values."""
+    _skip_ttsim_int32_to_int8(MathOperation.Typecast, formats)
     dest_acc = DestAccumulation.Yes  # a 32-bit endpoint needs a 32-bit Dest
     variant = resolve_quasar_sfpu_variant(MathOperation.Typecast, formats, dest_acc)
     assert variant is not None, f"no Quasar SFPU variant for Typecast {formats}"
@@ -144,58 +209,81 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
     src_A = _prepare_int32_typecast_input(src_A, src_B, formats)
     # Integer-valued stimuli apart from the -0.3 seed, which truncation and RNE both take to 0, so the
     # torch cast is the exact conversion (RNE narrows to bf16).
-    golden_tensor = src_A.to(torch.float32).to(format_dict[formats.output_format])
+    golden_values = src_A.to(torch.float32)
+    if formats.output_format in _EIGHT_BIT_OUTPUT_RANGE:
+        # The planted seeds include negatives and INT32_MIN, which the 8-bit outputs saturate.
+        golden_values = golden_values.clamp(
+            *_EIGHT_BIT_OUTPUT_RANGE[formats.output_format]
+        )
+    golden_tensor = golden_values.to(format_dict[formats.output_format])
 
-    num_faces = MAX_NUM_FACES
-    test_config_kwargs = {
-        "test_name": "sources/quasar/eltwise_unary_sfpu_quasar_test.cpp",
-        "formats": formats,
-        "templates": [
-            MATH_OP(mathop=MathOperation.Typecast),
-            APPROX_MODE(ApproximationMode.No),
-            DATA_COPY_TYPE(DataCopyType.A2D),
-            UNPACKER_ENGINE_SEL(
-                UnpackerEngine.UnpDest
-                if variant.unpack_to_dest
-                else UnpackerEngine.UnpA
-            ),
-            DEST_SYNC(dest_sync),
-            TYPECAST_FORMATS(
-                input_format=variant.sfpu_src, output_format=variant.sfpu_dst
-            ),
-        ],
-        "runtimes": [
-            TILE_COUNT(tile_cnt_A),
-            NUM_FACES(num_faces),
-            TEST_FACE_DIMS(),
-            DEST_INDEX(0),
-            LOOP_FACTOR(1),
-        ],
-        "variant_stimuli": StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_A,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-            twos_complement=True,
-        ),
-        "unpack_to_dest": variant.unpack_to_dest,
-        "dest_acc": dest_acc,
-    }
-
-    configuration = create_test_or_perf_config(
-        is_perf=False,
-        run_types=(PerfRunType.L1_TO_L1,),
-        test_config_kwargs=test_config_kwargs,
+    res_from_L1 = _run_typecast_tiles(
+        variant, dest_sync, src_A, src_B, tile_cnt_A, twos_complement=True
     )
-    variant.apply_formats(configuration.formats_config)
-
-    res_from_L1 = configuration.run().result
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# UInt16 -> UInt8 saturates at 255 on Quasar (int32_to_uint8 rounds and narrows), like the other 8-bit
+# outputs here. Blackhole keeps the low byte instead. The sweep stays in 0..255, so it never sees an input
+# with a bit above bit 7. Every high byte with a spread of low bytes reaches all of those bits and both
+# saturation edges; it includes Blackhole's int_edges UInt16 values (128, 256, 257, 32767, 32768, 65534, ...).
+_UINT16_TO_UINT8_LOW_BYTES = (
+    0,
+    1,
+    2,
+    0x0F,
+    0x10,
+    0x3F,
+    0x40,
+    0x7E,
+    0x7F,
+    0x80,
+    0x81,
+    0xBF,
+    0xC0,
+    0xF0,
+    0xFE,
+    0xFF,
+)
+_UINT16_TO_UINT8_VALUES = [
+    (high << 8) | low for high in range(256) for low in _UINT16_TO_UINT8_LOW_BYTES
+]
+
+
+@pytest.mark.quasar
+@parametrize(dest_acc=[DestAccumulation.No, DestAccumulation.Yes])
+def test_eltwise_unary_typecast_uint16_to_uint8_wide_range_quasar(dest_acc):
+    """UInt16 -> UInt8 over the whole UInt16 range, in a 16-bit and a 32-bit Dest."""
+    formats = InputOutputFormat(DataFormat.UInt16, DataFormat.UInt8)
+    variant = resolve_quasar_sfpu_variant(MathOperation.Typecast, formats, dest_acc[0])
+    assert variant is not None, f"no Quasar SFPU variant for Typecast {formats}"
+
+    input_dimensions = [64, 64]
+    src_A, tile_cnt_A, src_B, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+    )
+    values = _UINT16_TO_UINT8_VALUES
+    assert len(values) == src_A.numel()
+    src_A = torch.tensor(values, dtype=src_A.dtype)
+    golden = [min(v, 255) for v in values]
+
+    result = [
+        int(v)
+        for v in _run_typecast_tiles(
+            variant, DestSync.Half, src_A, src_B, tile_cnt_A, twos_complement=False
+        )
+    ]
+    assert len(result) == len(
+        golden
+    ), f"expected {len(golden)} result elements, got {len(result)}"
+    mismatches = [(v, g, r) for v, g, r in zip(values, golden, result) if g != r]
+    assert not mismatches, (
+        f"{len(mismatches)} UInt16->UInt8 mismatches; first (input, expected, got): "
+        f"{[(hex(v), g, r) for v, g, r in mismatches[:16]]}"
+    )

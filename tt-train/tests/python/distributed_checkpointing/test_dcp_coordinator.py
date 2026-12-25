@@ -13,15 +13,30 @@ import json
 import os
 import re
 import threading
+import warnings
+import zlib
 from types import SimpleNamespace
 
+import ml_dtypes
+import numpy as np
 import pytest
 import ttnn
-from dcp_oracle import FakeCheckpoint, Loader, arange, assert_shards_equal, expected_shards, info, tp_split_of, world
+from dcp_oracle import (
+    FakeCheckpoint,
+    Loader,
+    arange,
+    assert_shards_equal,
+    expected_shards,
+    fake_context,
+    info,
+    tp_split_of,
+    world,
+)
+from thread_ranks import FakeTransport as _Fake, run_ranks as _run_ranks
 
 import ttml.distributed_checkpointing as dcp
 from ttml.distributed_checkpointing._boxes import Box
-from ttml.distributed_checkpointing import _coordinator, _load, _save, _state_dict
+from ttml.distributed_checkpointing import _canonical, _coordinator, _load, _save, _state_dict
 from ttml.distributed_checkpointing._coordinator import (
     Election,
     Group,
@@ -32,15 +47,27 @@ from ttml.distributed_checkpointing._coordinator import (
     checked_payload,
     merge_plan_parts,
     merge_results,
+    partial_meshes,
 )
 from ttml.distributed_checkpointing._errors import (
     CheckpointError,
     CheckpointFatalError,
+    DtypeMismatchError,
     IncompleteCheckpointError,
     MissingKeyError,
+    UnexpectedKeyError,
 )
-from ttml.distributed_checkpointing._index import ChunkRecord, Entry, FileRecord, data_file_name
-from ttml.distributed_checkpointing._layouts import Identity, Pad
+from ttml.distributed_checkpointing._index import (
+    ChunkRecord,
+    Entry,
+    FileRecord,
+    data_file_name,
+    read_header_json,
+    read_index,
+    write_header,
+    write_index,
+)
+from ttml.distributed_checkpointing._layouts import FusedSegments, Identity, Pad
 from ttml.distributed_checkpointing._planner import TensorInfo, create_save_plan
 from ttml.distributed_checkpointing._state_dict import (
     LiveTensor,
@@ -49,7 +76,7 @@ from ttml.distributed_checkpointing._state_dict import (
     restore_scalars,
 )
 from ttml.distributed_checkpointing._topology import Label, Placement, dist_coords
-from ttml.distributed_checkpointing._train_state import this_world_rank
+from ttml.distributed_checkpointing._ranks import this_world_rank
 
 
 def _label(placements, shape):
@@ -65,6 +92,10 @@ def _info(key, placements, mesh_shape, local_shape, role="param"):
 
 def _record(rank, local_coords, mesh_id=0, shape=(1, 4)):
     return RankRecord(rank, rank, mesh_id, list(shape), ["dp", "tp"], [tuple(c) for c in local_coords])
+
+
+def _own_mesh_record(rank, world_rank):
+    return RankRecord(rank, world_rank, rank, [1, 1], ["r", "c"], [(0, 0)]).to_json()
 
 
 R, S = Placement.replicate(), Placement.shard
@@ -200,6 +231,7 @@ DESCRIPTION_CHANGES = {
     "param_ref": {"param_ref": "model/v"},
     "state_path": {"state_path": ("exp_avg",)},
     "tp_split": {"tp_split": (1, 1, 1, 1)},
+    "fused": {"fused": FusedSegments(3, ("k", "v"), (32, 32))},
 }
 
 
@@ -239,12 +271,14 @@ def test_many_replicated_keys_spread_over_every_device_and_are_written_where_ele
 def test_a_plan_part_stores_each_label_once():
     """Keys of one layout share a label: a plan part stores each label once, in a table its tensors point into, and
     decodes back to the part it was made of: its rank record (the coordinates the rank holds among them), its
-    hashes and every field of its tensors as sent (a TP split, which the index records and load compares, among
-    them), with the cyclic garbage collector back on afterwards."""
+    hashes and every field of its tensors as sent (a TP split and fused segments, which the index records and load
+    compares, among them), with the cyclic garbage collector back on afterwards."""
     infos = [_info(f"model/w{i}", [R, S(3)], (1, 4), (1, 1, 32, 16)) for i in range(50)]
     infos.append(_info("model/b", [R, R], (1, 4), (1, 1, 1, 64)))
     split = _info("model/qkv_linear/w", [R, S(2)], (1, 4), (1, 1, 32, 64))
-    infos.append(dataclasses.replace(split, tp_split=(1, 1, 4, 1)))
+    infos.append(
+        dataclasses.replace(split, tp_split=(1, 1, 4, 1), fused=FusedSegments(2, ("q", "k", "v"), (64, 32, 32)))
+    )
     part = PlanPart(_record(0, [(0, 0), (0, 1)]), infos, scheduler_hash=11, dataloader_hash=13)
     data = part.to_bytes()
     assert len(json.loads(data)["labels"]) == 3
@@ -429,6 +463,7 @@ MERGE_REFUSALS = {
             ("global_shape", {"global_shape": (1, 1, 32, 128)}),
             ("label", {"label": _label([R, S(2)], (1, 4))}),
             ("tp_split", {"tp_split": (1, 1, 1, 1)}),
+            ("fused", {"fused": FusedSegments(3, ("k", "v"), (64, 64))}),
         )
     },
 }
@@ -442,73 +477,6 @@ def test_merge_results_refuses_parts_that_do_not_match_the_election(case, expect
     election, r0, r1 = _big_mesh_save()
     with expect_error(CheckpointError, f"^{message}$"):
         merge_results([r0, dataclasses.replace(r1, entries=entries_of(r1))], election, "x")
-
-
-class _Fake:
-    """An in-process transport: ``size`` threads share a barrier for allgathers and queues for point-to-point."""
-
-    def __init__(self, size):
-        self.size = size
-        self.values = [None] * size
-        self.barrier = threading.Barrier(size)
-        self.boxes = {(s, d): [] for s in range(size) for d in range(size)}
-        self.cv = threading.Condition()
-        self.die = set()
-
-    def transport(self, rank):
-        fake = self
-
-        class T:
-            def __init__(self):
-                self.broken = None
-                self.rank = rank
-                self.size = fake.size
-                self.world_rank = rank
-
-            def allgather_int(self, value):
-                if rank in fake.die:
-                    raise RuntimeError("MPI_ERR_PROC_FAILED")
-                fake.values[rank] = int(value)
-                fake.barrier.wait()
-                out = list(fake.values)
-                fake.barrier.wait()
-                return out
-
-            def send_bytes(self, data, dest):
-                with fake.cv:
-                    fake.boxes[(rank, dest)].append(bytes(data))
-                    fake.cv.notify_all()
-
-            def recv_bytes(self, size, source):
-                with fake.cv:
-                    fake.cv.wait_for(lambda: fake.boxes[(source, rank)] or source in fake.die)
-                    if not fake.boxes[(source, rank)]:  # the sender died: what ULFM reports to the receiver
-                        raise RuntimeError("MPI_ERR_PROC_FAILED")
-                    data = fake.boxes[(source, rank)].pop(0)
-                assert len(data) == size
-                return data
-
-        return T()
-
-
-def _run_ranks(size, body):
-    fake = _Fake(size)
-    results, errors = {}, {}
-
-    def run(rank):
-        try:
-            results[rank] = body(Group(fake.transport(rank)), fake)
-        except BaseException as err:  # noqa: BLE001
-            errors[rank] = err
-
-    # Daemon threads: a rank that hangs fails its test without keeping the process from exiting.
-    threads = [threading.Thread(target=run, args=(r,), daemon=True) for r in range(size)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=30)
-    assert not any(t.is_alive() for t in threads), "a rank hung"
-    return results, errors
 
 
 def test_phases_gather_and_broadcast_over_three_ranks():
@@ -630,7 +598,7 @@ def _dies_sending(group, fake):
     group.transport.send_bytes = broken
 
 
-def test_a_failing_point_to_point_transfer_is_fatal_on_both_ends():
+def test_a_failing_point_to_point_transfer_is_fatal_on_both_ends(monkeypatch):
     def gather_body(group, fake):
         if group.rank == 1:
             _dies_sending(group, fake)
@@ -642,25 +610,20 @@ def test_a_failing_point_to_point_transfer_is_fatal_on_both_ends():
         group.broadcast(b"the election" if group.is_coordinator else None)
 
     for body in (gather_body, broadcast_body):
-        transports = {}
-
-        def recording(group, fake, body=body):
-            transports[group.rank] = group.transport
-            body(group, fake)
-
-        _, errors = _run_ranks(2, recording)
+        monkeypatch.setattr(_coordinator, "_FATAL", None)  # the threads share one process's record
+        _, errors = _run_ranks(2, body)
         assert set(errors) == {0, 1}, body.__name__
         assert all(type(e) is CheckpointFatalError for e in errors.values()), (body.__name__, errors)
         assert all("point-to-point transfer failed" in str(e) for e in errors.values()), (body.__name__, errors)
-        # Both ends record the failure, so no later save or load in either process attempts an exchange.
-        assert all("point-to-point transfer failed" in (t.broken or "") for t in transports.values()), body.__name__
+        # The failure is recorded, so no later save or load of the process attempts an exchange.
+        assert "point-to-point transfer failed" in _coordinator._FATAL, body.__name__
 
 
 def test_no_exchange_after_a_fatal_failure(expect_error):
     """A rank whose collective fails (a peer died, under ULFM) raises CheckpointFatalError, and a retry must not reach
     the other ranks: MPI pairs collectives by order, so an exchange on a communicator that failed could hang, or be
-    paired with an unrelated one on a rank that moved on. The transport outlives the group of one save or load and
-    records the failure, so a group built later on it raises before exchanging anything."""
+    paired with an unrelated one on a rank that moved on. The process records the failure, so a group built later
+    raises before exchanging anything."""
     fake = _Fake(2)
     fake.die.add(1)
     transport = fake.transport(1)
@@ -675,19 +638,232 @@ def test_no_exchange_after_a_fatal_failure(expect_error):
     assert calls == [], "the retry reached the transport"
 
 
-def test_the_mpi_transport_is_one_per_process(monkeypatch):
+class _FakeContext:
+    """A group's communicator as the coordinator sees it before any exchange: this rank's position and the size."""
+
+    def __init__(self, members, rank):
+        self.members, self.position = list(members), list(members).index(rank)
+
+    def rank(self):
+        return self.position
+
+    def size(self):
+        return len(self.members)
+
+
+def _current_context(monkeypatch, rank, size, world_rank=None, tagged=True):
+    """Make this process rank ``rank`` of a current context of ``size`` ranks, whose launch supports tagged
+    sub-contexts when ``tagged``; returns what the communicators were made from: "duplicate", or a sub-context's
+    ``(ranks, tag)``."""
     monkeypatch.setattr(_coordinator, "_TRANSPORTS", {})
-    for name, value in (
-        ("distributed_context_is_initialized", True),
-        ("distributed_context_get_size", 2),
-        ("distributed_context_get_rank", 1),
-        ("distributed_context_world_rank", 1),
+    fake_context(monkeypatch, rank, size, world_rank)
+    made = []
+
+    class World:
+        def create_sub_context(self, members, tag=None):
+            made.append((list(members), tag))
+            return _FakeContext(members, rank)
+
+        def duplicate(self):
+            made.append("duplicate")
+            return _FakeContext(range(size), rank)
+
+        def supports_tagged_sub_context(self):
+            return tagged
+
+    monkeypatch.setattr(_coordinator, "current_world", World)
+    return made
+
+
+def test_a_group_makes_its_own_communicator_once(monkeypatch):
+    """Each group of this process makes a communicator of its own from the current context on its first save or load
+    and keeps it: a duplicate of the context for every rank of it (ranks=None or the full list), a sub-context of the
+    listed ranks, made under DCP's tag, otherwise. A rank's position in its group is its rank there; its world rank is
+    kept for its file names. A group of some ranks of the context is a subset, which ranks=None and the full list are
+    not, alike on every member."""
+    made = _current_context(monkeypatch, rank=1, size=3, world_rank=5)
+    whole = _coordinator.current_group().transport
+    assert whole is _coordinator.current_group().transport is _coordinator.current_group([0, 1, 2]).transport
+    assert (whole.rank, whole.size, whole.world_rank) == (1, 3, 5)
+    pair = _coordinator.current_group([1, 2]).transport
+    assert (pair.rank, pair.size, pair.world_rank) == (0, 2, 5)
+    pair_made = ([1, 2], "ttml.dcp")
+    assert made == ["duplicate", pair_made], "one communicator per group, made once"
+    group = _coordinator.current_group([1])
+    assert isinstance(group.transport, LoopbackTransport) and (group.rank, group.size, group.world_rank) == (0, 1, 5)
+    assert made == ["duplicate", pair_made], "a group of one needs none"
+    assert group.subset and _coordinator.current_group([1, 2]).subset
+    assert not _coordinator.current_group().subset and not _coordinator.current_group([0, 1, 2]).subset
+    # Another group of two has a communicator of its own, and neither is made again.
+    other = _coordinator.current_group([0, 1]).transport
+    assert other is not pair and (other.rank, other.size) == (1, 2)
+    assert (
+        _coordinator.current_group([0, 1]).transport is other and _coordinator.current_group([1, 2]).transport is pair
+    )
+    assert made == ["duplicate", pair_made, ([0, 1], "ttml.dcp")], "each group's communicator made once"
+
+
+def test_a_failed_exchange_stops_every_later_save_and_load_of_the_process(monkeypatch, expect_error):
+    """A collective that fails is fatal for the process, not just for its group: a later save or load of any rank
+    list raises at once, without making a communicator or reaching the transport, since a peer may still wait in
+    the collective this rank left."""
+    made = _current_context(monkeypatch, rank=1, size=3)
+    group = _coordinator.current_group([1, 2])
+
+    def failing(value):
+        raise RuntimeError("MPI_ERR_PROC_FAILED")
+
+    group.transport.allgather_int = failing
+    with expect_error(CheckpointFatalError, r"^rank 0 \(ranks numbered by position in ranks=\[1, 2\]\): collective"):
+        group.allgather(1)
+    for ranks in (None, [1, 2], [1]):
+        with expect_error(
+            CheckpointFatalError, r"^an exchange between the ranks already failed in this process \(rank 0 \(ranks"
+        ):
+            _coordinator.current_group(ranks)
+    assert made == [([1, 2], "ttml.dcp")], "no communicator was made after the failure"
+
+
+def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
+    _current_context(monkeypatch, rank=0, size=2)
+
+    calls = []
+
+    class World:
+        def duplicate(self):
+            calls.append("duplicate")
+            raise RuntimeError("MPI_ERR_PROC_FAILED")
+
+    monkeypatch.setattr(_coordinator, "current_world", World)
+    failure = r"rank 0 of the context: making the communicator of ranks \[0, 1\] failed \(MPI_ERR_PROC_FAILED\)"
+    with expect_error(CheckpointFatalError, rf"^{failure}; a peer may have died$"):
+        _coordinator.current_group()
+    # A member whose creation succeeded went on to the new communicator's first collective: trying again would hang.
+    with expect_error(
+        CheckpointFatalError, rf"^an exchange between the ranks already failed in this process \({failure}"
     ):
-        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
-    first = _coordinator.current_transport()
-    assert first is _coordinator.current_transport(), "every save and load sees the same transport"
-    first.broken = "rank 1: collective failed"
-    assert _coordinator.current_transport().broken == "rank 1: collective failed"
+        _coordinator.current_group()
+    assert _coordinator._TRANSPORTS == {} and calls == ["duplicate"], "the communicator was tried once, not again"
+
+
+@pytest.mark.parametrize(
+    "ranks, cause, message",
+    [
+        ([], ValueError, r"ranks is empty; it lists the ranks that take part, this one among them"),
+        ([1, 0], ValueError, r"ranks must be sorted and without duplicates, got \[1, 0\]"),
+        ([0, 1, 1], ValueError, r"ranks must be sorted and without duplicates, got \[0, 1, 1\]"),
+        ([1, 3], ValueError, r"ranks \[1, 3\] are not all ranks of the current context, 0 to 2"),
+        ([-1, 1], ValueError, r"ranks \[-1, 1\] are not all ranks of the current context, 0 to 2"),
+        ([0, 2], ValueError, r"rank 1 is not in ranks \[0, 2\]: only the listed ranks call it"),
+        ("12", TypeError, r"ranks must be a list of ranks, not str"),
+        (bytearray(b"\x01"), TypeError, r"ranks must be a list of ranks, not bytearray"),
+        (memoryview(b"\x01"), TypeError, r"ranks must be a list of ranks, not memoryview"),
+        ({1: "a"}, TypeError, r"ranks must be a list of ranks, not dict"),
+        ({1}, TypeError, r"ranks must be a list of ranks, not set"),
+        ([True], TypeError, r"ranks must be a list of int ranks, got \[True\]"),
+        ([np.bool_(True)], TypeError, r"ranks must be a list of int ranks, got .*"),
+        ([0, 1.0], TypeError, r"ranks must be a list of int ranks, got \[0, 1.0\]"),
+        (["1"], TypeError, r"ranks must be a list of int ranks, got \['1'\]"),
+        (1, TypeError, r"ranks must be a list of int ranks, got 1"),
+        (np.array([1]), TypeError, r"ranks must be a list of int ranks, got .*"),
+        ((r for r in [1]), TypeError, r"ranks must be a list of int ranks, got .*"),
+    ],
+    ids=[
+        "empty",
+        "unsorted",
+        "duplicate",
+        "past_the_end",
+        "negative",
+        "not_listed",
+        "str",
+        "bytearray",
+        "memoryview",
+        "dict",
+        "set",
+        "bool",
+        "np_bool",
+        "float",
+        "str_element",
+        "int",
+        "ndarray",
+        "generator",
+    ],
+)
+def test_ranks_are_checked_before_any_message(monkeypatch, expect_error, ranks, cause, message):
+    """A ranks list that is not valid is refused before any communicator is made or any message sent, as a
+    CheckpointError naming the check, with the TypeError or ValueError as its cause."""
+    made = _current_context(monkeypatch, rank=1, size=3)
+    with expect_error(CheckpointError, rf"^checking the arguments failed: {cause.__name__}: {message}$") as raised:
+        _coordinator.current_group(ranks)
+    assert type(raised.value) is CheckpointError and type(raised.value.__cause__) is cause and made == []
+
+
+def test_a_group_of_some_ranks_needs_tagged_sub_contexts(monkeypatch, expect_error):
+    """Where the launch cannot make tagged sub-contexts (srun --mpi=pmix), a group of some ranks is refused before any
+    communicator is made, alike on every member, since the launch is the same for all; a single rank and every rank
+    still form their groups."""
+    made = _current_context(monkeypatch, rank=1, size=3, tagged=False)
+    with expect_error(
+        CheckpointError,
+        r"^checking the arguments failed: ValueError: ranks \[1, 2\] lists 2 of the 3 ranks of the current context, a "
+        r"group whose communicator needs tagged sub-contexts, which this launch or MPI does not support",
+    ) as raised:
+        _coordinator.current_group([1, 2])
+    assert type(raised.value.__cause__) is ValueError and made == []
+    assert isinstance(_coordinator.current_group([1]).transport, LoopbackTransport)
+    assert _coordinator.current_group().size == 3 and made == ["duplicate"]
+
+
+def test_ranks_on_a_single_process(monkeypatch, expect_error):
+    """Without a distributed context the process is rank 0 of a context of one: ranks=[0] is the group of one."""
+    monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False, raising=False)
+    assert isinstance(_coordinator.current_group([0]).transport, LoopbackTransport)
+    with expect_error(CheckpointError, r"ValueError: ranks \[1\] are not all ranks of the current context, 0 to 0$"):
+        _coordinator.current_group([1])
+
+
+def test_a_subset_names_its_numbering_in_its_errors():
+    """In a group of some ranks of the context, the ranks a failure names are positions in ranks=, as the message says;
+    a group of every rank says nothing more."""
+
+    def fail_on_1(group, fake):
+        def step():
+            if group.rank == 1:
+                raise ValueError("no")
+
+        group.phase("a step", step)
+
+    _, errors = _run_ranks(2, lambda group, fake: fail_on_1(Group(group.transport, (1, 3), 4), fake))
+    assert set(errors) == {0, 1}
+    for err in errors.values():
+        assert str(err).startswith("a step failed on rank(s) [1] of 2 (ranks numbered by position in ranks=[1, 3]):")
+    _, errors = _run_ranks(2, fail_on_1)
+    assert all(str(err).startswith("a step failed on rank(s) [1] of 2: rank 1:") for err in errors.values())
+
+
+def test_partial_meshes():
+    """(mesh id, its devices, devices one rank holds) per rank: the meshes the ranks do not hold whole."""
+    assert partial_meshes([(0, 4, 2), (0, 4, 2), (1, 8, 8)]) == {}
+    assert partial_meshes([(0, 4, 2), (1, 8, 8)]) == {0: (2, 4)}
+    assert partial_meshes([(0, 4, 1), (1, 8, 4), (0, 4, 2)]) == {0: (3, 4), 1: (4, 8)}
+
+
+def test_a_group_holding_part_of_a_mesh_is_refused_on_every_rank():
+    """Ranks 0 and 1 hold three of mesh 0's four devices (the fourth is an unlisted rank's), rank 2 holds mesh 1 whole:
+    every rank refuses alike. Ranks that hold their meshes whole pass."""
+    holdings = {0: (0, 4, 1), 1: (0, 4, 2), 2: (1, 2, 2)}
+    subset = lambda group: Group(group.transport, (0, 1, 2), 4)  # three ranks of a context of four
+    _, errors = _run_ranks(3, lambda group, fake: subset(group).require_whole_meshes(holdings[group.rank]))
+    assert sorted(errors) == [0, 1, 2]
+    for err in errors.values():
+        assert type(err) is CheckpointError
+        assert re.search(
+            r"^the listed ranks hold only part of their meshes \(mesh 0: 3 of its 4 devices\): every rank that shares "
+            r"a mesh with a listed rank must be listed too",
+            str(err),
+        ), str(err)
+    results, errors = _run_ranks(2, lambda group, fake: subset(group).require_whole_meshes((group.rank, 2, 2)))
+    assert errors == {} and results == {0: None, 1: None}
 
 
 def test_scalar_restore_keeps_own_group_members():
@@ -786,9 +962,9 @@ def test_ranks_must_agree_on_the_scheduler_and_differing_loaders_are_stored_per_
     assert (back.scheduler_hash, back.dataloader_hash) == (11, 13)
 
 
-def test_differing_dataloader_states_are_stored_per_world_rank():
-    """With per-rank dataloader states, every rank's result part carries its own, keyed by its world rank, and the
-    header stores them all beside rank 0's one copy of the scheduler state."""
+def test_differing_dataloader_states_are_stored_per_rank():
+    """With per-rank dataloader states, every rank's result part carries its own, keyed by its position in the group,
+    and the header stores them all beside rank 0's one copy of the scheduler state."""
     election, r0, r1 = _big_mesh_save()
     election.dataloader_per_rank = True
     r0.dataloader, r1.dataloader = {"0": {"position": 4}}, {"1": {"position": 5}}
@@ -821,20 +997,72 @@ def test_param_group_members_merge_across_ranks(expect_error):
 
 
 def test_one_rank_sub_context_keeps_its_world_rank(monkeypatch):
-    """A split launch can leave a process alone in its sub context: still the group of one, but under its MPI world
-    rank, as capture_rng and restore_rng key its generators."""
-    for name, value in (
-        ("distributed_context_is_initialized", True),
-        ("distributed_context_get_size", 1),
-        ("distributed_context_get_rank", 0),
-        ("distributed_context_world_rank", 3),
-    ):
-        monkeypatch.setattr(ttnn, name, lambda value=value: value, raising=False)
+    """A split launch can leave a process alone in its sub context: still the group of one, at position 0, which keys
+    its state, but under its MPI world rank, which names its data files."""
+    fake_context(monkeypatch, 0, 1, world_rank=3)
     group = _coordinator.current_group()
     assert isinstance(group.transport, LoopbackTransport)
     assert (group.rank, group.size, group.world_rank) == (0, 1, 3) and this_world_rank() == 3
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False, raising=False)
     assert _coordinator.current_group().world_rank == 0 == this_world_rank()
+
+
+def test_per_rank_state_goes_by_position_whatever_the_world_ranks(tmp_path, monkeypatch):
+    """Per-rank state is keyed by position in the group, not by world rank: two ranks at world ranks 3 and 4, as in a
+    split launch, save their own dataloader states and generators under positions 0 and 1, and two ranks at world
+    ranks 6 and 7 load them back, each the state of its position. In the other multi-rank tests every rank's world
+    rank is its position, where state keyed by world rank would pass too."""
+    this = threading.local()
+    for module in (_save, _load):
+        monkeypatch.setattr(module, "current_group", lambda ranks=None: this.group)
+        monkeypatch.setattr(module, "reshard_fsdp_modules", lambda model: [])
+        monkeypatch.setattr(module, "collect_model", lambda model: [])
+    monkeypatch.setattr(
+        _save,
+        "rank_record",
+        lambda rank, world_rank: {
+            "rank": rank,
+            "world_rank": world_rank,
+            "mesh_id": rank,
+            "shape": [1, 1],
+            "axis_names": ["_0", "_1"],
+            "local_coords": [[0, 0]],
+        },
+    )
+    monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_load, "local_coords", lambda: [(0, 0)])
+    path = str(tmp_path / "step_0000001")
+
+    def at_world_ranks(first, run):
+        def body(group, fake):
+            group.transport.world_rank = first + group.rank
+            this.group = Group(group.transport)
+            return run(this.group)
+
+        return body
+
+    def save(group):
+        loader = Loader()
+        loader.position = 10 + group.rank
+        return _save.save(path, model=object(), dataloader=loader, header={"step": 1})
+
+    _, errors = _run_ranks(2, at_world_ranks(3, save))
+    assert errors == {}, errors
+    index, state = dcp.read_index(path), dcp.read_train_state(path)
+    assert [r["world_rank"] for r in index.world["ranks"]] == [3, 4]
+    assert sorted(state["rng"]["ranks"]) == ["0", "1"], "the generators are keyed by position"
+    assert state["dataloader_ranks"] == {"0": {"position": 10}, "1": {"position": 11}}
+
+    def load(group):
+        loader = Loader()
+        result = _load.load(path, model=object(), dataloader=loader)
+        return loader.position, result.restored
+
+    results, errors = _run_ranks(2, at_world_ranks(6, load))
+    assert errors == {}, errors
+    for rank, (position, restored) in results.items():
+        assert position == 10 + rank, (rank, position)
+        assert "rng.ttml" in restored, (rank, restored)  # a lookup by world rank finds no entry and restores none
 
 
 def test_group_of_one_runs_phases_directly(expect_error):
@@ -872,7 +1100,7 @@ def _four_rank_load(tmp_path, monkeypatch):
 
     this = threading.local()
     shards = {}
-    monkeypatch.setattr(_load, "current_group", lambda: this.group)
+    monkeypatch.setattr(_load, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_load, "local_coords", lambda: [(this.group.rank, 0)])
     monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(4, 1)))
     monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: [])
@@ -921,6 +1149,52 @@ def test_a_load_over_four_ranks_has_one_reader_check_each_chunk_they_all_read_in
         ), (rank, str(err))
 
 
+def test_rank_0_alone_warns_of_another_group_size(tmp_path, monkeypatch):
+    """Four ranks load a checkpoint one rank saved, rank 2 alone passing a dataloader: the warning that the group sizes
+    differ is given once, by rank 0, not by every rank, and covers the generators and the per-rank dataloader state
+    because some rank passes a dataloader, though rank 0 does not."""
+    body = _four_rank_load(tmp_path, monkeypatch)[-1]
+    calls = []
+    monkeypatch.setattr(
+        _load, "warn_other_group_size", lambda state, saved, size, **kw: calls.append((saved, size, kw))
+    )
+    _, errors = _run_ranks(
+        4, lambda group, fake: body(group, fake, dataloader=Loader() if group.rank == 2 else None, strict=False)
+    )
+    assert errors == {} and calls == [(1, 4, {"rng": True, "dataloader": True})], (errors, calls)
+
+
+def test_a_group_of_the_saving_size_skips_the_size_check_and_its_exchange(tmp_path, monkeypatch):
+    """Four ranks load a checkpoint four ranks saved: with nothing to warn of, no rank runs the size check, so the load
+    makes no exchange for it."""
+    ckpt, path, _, _, _, body = _four_rank_load(tmp_path, monkeypatch)
+    write_index(path, dataclasses.replace(ckpt.index, world={"group_size": 4}))
+    phases = []
+    phase = Group.phase
+    monkeypatch.setattr(
+        Group, "phase", lambda self, name, *args, **kw: phases.append(name) or phase(self, name, *args, **kw)
+    )
+    _, errors = _run_ranks(4, body)
+    assert errors == {} and "reading the index and the train state" in phases, (errors, phases)
+    assert "checking the size of the saving group" not in phases
+
+
+def test_the_group_size_warning_raised_as_an_error_stops_every_rank(tmp_path, monkeypatch):
+    """Under a filter that raises the warning that the group sizes differ (python -W error, say), rank 0's warning
+    stops every rank, as any failure of one rank does, instead of leaving the others waiting for rank 0."""
+    _, path, _, _, _, body = _four_rank_load(tmp_path, monkeypatch)
+    header = read_header_json(path)
+    header["train_state"] = {"dataloader_ranks": {"0": {"position": 7}}}
+    write_header(path, header)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="the checkpoint was saved by 1 rank", category=UserWarning)
+        _, errors = _run_ranks(4, lambda group, fake: body(group, fake, dataloader=Loader(), strict=False, rng=False))
+    assert sorted(errors) == [0, 1, 2, 3], errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, repr(err))
+        assert str(err).startswith("checking the size of the saving group failed on rank(s) [0] of 4"), (rank, str(err))
+
+
 def test_a_failure_while_placing_the_first_tensor_on_a_shared_mesh_says_to_restart(tmp_path, monkeypatch):
     """Ranks sharing a mesh that each fail while placing their first tensor have placed nothing, but a rank cannot see
     where the others stopped, and one that failed after its device allocated part of the tensor may hold buffers the
@@ -940,13 +1214,20 @@ def test_a_failure_while_placing_the_first_tensor_on_a_shared_mesh_says_to_resta
 
 def test_a_strict_load_refuses_ranks_that_disagree_on_passing_a_scheduler(tmp_path, monkeypatch):
     """Rank 0 alone passing a scheduler stops every rank before anything is read: the checkpoint's one scheduler state
-    is every rank's to restore."""
+    is every rank's to restore. A group of some ranks says the ranks named are its positions."""
     _, _, _, _, shards, body = _four_rank_load(tmp_path, monkeypatch)
-    _, errors = _run_ranks(4, lambda group, fake: body(group, fake, scheduler=object() if group.rank == 0 else None))
-    assert set(errors) == {0, 1, 2, 3}, errors
-    refused = "rank(s) [1, 2, 3] of 4 pass no scheduler while rank(s) [0] pass one"
-    for rank, err in errors.items():
-        assert type(err) is CheckpointError and refused in str(err), (rank, str(err))
+    monkeypatch.setattr(_load, "mesh_holding", lambda: (0, 4, 1))  # the listed ranks hold their mesh whole
+    for members, numbering in ((None, ""), ((1, 2, 3, 4), " (ranks numbered by position in ranks=[1, 2, 3, 4])")):
+
+        def run(group, fake):
+            group = Group(group.transport, members, 5 if members else 4)
+            return body(group, fake, scheduler=object() if group.rank == 0 else None)
+
+        _, errors = _run_ranks(4, run)
+        assert set(errors) == {0, 1, 2, 3}, errors
+        refused = f"rank(s) [1, 2, 3] of 4{numbering} pass no scheduler while rank(s) [0] pass one"
+        for rank, err in errors.items():
+            assert type(err) is CheckpointError and refused in str(err), (rank, str(err))
     assert shards == {}, "no rank read or placed anything"
 
 
@@ -983,7 +1264,7 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
     assert resharded == [], "a rank resharded its FSDP modules in a load although another rank's check had failed"
 
     this = threading.local()
-    monkeypatch.setattr(_save, "current_group", lambda: this.group)
+    monkeypatch.setattr(_save, "current_group", lambda ranks=None: this.group)
     monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: resharded.append("save") or [])
     monkeypatch.setattr(_save, "collect_model", lambda model: [])
     target = str(tmp_path / "step_0000002")
@@ -998,3 +1279,530 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
         assert re.search(r"failed on rank\(s\) \[1\] of 4: rank 1: .*header at /step", str(err)), (rank, err)
     assert resharded == [], "a rank resharded its FSDP modules in a save although another rank's check had failed"
     assert not os.path.exists(target)
+
+
+def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):
+    """With ranks=, save, load, assign_canonical, and assign_canonical_stream check that the listed ranks hold their
+    meshes whole before any device work: four listed ranks of a context of five, each holding one device of an
+    eight-device mesh, are refused on every rank by all four, before any rank reshards its FSDP modules or writes
+    anything. All four make their group from the ranks= passed."""
+    this = threading.local()
+    resharded, asked = [], []
+    for module in (_save, _load, _canonical):
+        monkeypatch.setattr(module, "current_group", lambda ranks=None: asked.append(ranks) or this.group)
+        monkeypatch.setattr(module, "reshard_fsdp_modules", lambda model, m=module: resharded.append(m.__name__) or [])
+        monkeypatch.setattr(module, "mesh_holding", lambda: (0, 8, 1))
+    target = str(tmp_path / "step_0000001")
+    arr = np.zeros((1, 1, 4, 2), dtype=np.float32)
+    prepare_called = []
+
+    def body(group, fake):
+        this.group = Group(group.transport, (1, 2, 3, 4), 5)
+        refused = []
+        calls = (
+            lambda: _save.save(target, model=object(), ranks=[1, 2, 3, 4]),
+            lambda: _load.load(target, model=object(), ranks=[1, 2, 3, 4]),
+            lambda: _canonical.assign_canonical(object(), {"w": arr}, ranks=[1, 2, 3, 4]),
+            lambda: _canonical.assign_canonical_stream(
+                object(),
+                lambda _s: (
+                    prepare_called.append(group.rank),
+                    dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: [("w", arr)]),
+                )[1],
+                ranks=[1, 2, 3, 4],
+            ),
+        )
+        for call in calls:
+            try:
+                call()
+            except CheckpointError as err:
+                refused.append(str(err))
+        return refused
+
+    results, errors = _run_ranks(4, body)
+    assert errors == {} and prepare_called == []
+    for rank, refused in results.items():
+        assert len(refused) == 4, (rank, refused)
+        for message in refused:
+            assert message.startswith("the listed ranks hold only part of their meshes (mesh 0: 4 of its 8 devices)")
+    assert resharded == [] and not os.path.exists(target)
+    assert asked == [[1, 2, 3, 4]] * 16, "all four entry points pass ranks= on to current_group, on every rank"
+
+
+def test_save_and_load_refuse_ranks_that_disagree_on_trainable_only(tmp_path, monkeypatch):
+    """Ranks that disagree on ``trainable_only`` fail together on both ``save`` and ``load`` before any work."""
+    _, _, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
+    resharded: list[int] = []
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: (resharded.append(1), [])[1])
+    _, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, trainable_only=group.rank == 0))
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "disagree on trainable_only" in str(err), (rank, str(err))
+    assert shards == {}, "no rank read or placed anything"
+    assert resharded == [], "no rank resharded FSDP modules on load"
+
+    this = threading.local()
+    monkeypatch.setattr(_save, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
+    monkeypatch.setattr(_save, "collect_model", lambda model: [])
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+    target = str(tmp_path / "step_0000003")
+
+    def save_body(group, fake):
+        this.group = group
+        return _save.save(target, model=object(), trainable_only=group.rank == 0, rng=False)
+
+    _, errors = _run_ranks(4, save_body)
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "disagree on trainable_only" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded FSDP modules on save"
+    assert not os.path.exists(target)
+
+
+def test_trainable_only_succeeds_when_one_rank_has_only_frozen_params(tmp_path, monkeypatch):
+    """When one rank holds only frozen parameters (e.g. a frozen pipeline stage) and another rank trains, the
+    merged-plan check passes on both ``save`` and ``load``."""
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    src = arange(shape)
+
+    this = threading.local()
+    monkeypatch.setattr(_save, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+
+    def _live_for_rank(rank: int):
+        if rank == 0:
+            return [
+                LiveTensor(
+                    "w_train",
+                    SimpleNamespace(get_requires_grad=lambda: True),
+                    info("w_train", single, shape, Identity()),
+                )
+            ]
+        return [
+            LiveTensor(
+                "w_frozen",
+                SimpleNamespace(get_requires_grad=lambda: False),
+                info("w_frozen", single, shape, Identity()),
+            )
+        ]
+
+    monkeypatch.setattr(_save, "collect_model", lambda model: _live_for_rank(this.group.rank))
+
+    def fake_write_plan(staging, plan, by_key, threads, max_inflight, stats):
+        if plan.files:
+            assert [(i.key, i.data_offset, i.nbytes) for f in plan.files for i in f.items] == [
+                ("w_train", 0, src.nbytes)
+            ]
+        crcs = {}
+        for f in plan.files:
+            full = os.path.join(staging, f.path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            raw = src.tobytes()
+            with open(full, "wb") as out:
+                out.write(f.header)
+                out.write(raw)
+            for item in f.items:
+                crcs[(item.key, f.index)] = zlib.crc32(raw)
+        return crcs
+
+    monkeypatch.setattr(_save, "_write_plan", fake_write_plan)
+    ckpt = str(tmp_path / "step_0000004")
+
+    def save_body(group, fake):
+        this.group = group
+        return _save.save(ckpt, model=object(), trainable_only=True, rng=False)
+
+    _, errors = _run_ranks(2, save_body)
+    assert errors == {}, errors
+    assert read_index(ckpt).trainable_only is True
+    assert set(read_index(ckpt).entries) == {"w_train"}
+
+    shards = {}
+    monkeypatch.setattr(_load, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_load, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_load, "collect_model", lambda model: _live_for_rank(this.group.rank))
+    monkeypatch.setattr(
+        _load, "_place", lambda live, arrays, device, local: shards.__setitem__(this.group.rank, arrays)
+    )
+    monkeypatch.setattr(_load, "check_label_unchanged", lambda live, when: None)
+
+    def load_body(group, fake):
+        this.group = group
+        return _load.load(ckpt, model=object(), trainable_only=True, rng=False)
+
+    _, errors = _run_ranks(2, load_body)
+    assert errors == {}, errors
+    assert 0 in shards and 1 not in shards
+    assert_shards_equal(shards[0], expected_shards(src, single))
+
+
+def test_assign_canonical_refuses_ranks_that_disagree_on_arrays(monkeypatch):
+    """Ranks passing different (name, shape, dtype, value) arrays to ``assign_canonical`` fail together before any
+    write."""
+    this = threading.local()
+    resharded = []
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: (resharded.append(this.group.rank), [])[1])
+
+    def shape_mismatch(group, fake):
+        this.group = group
+        arr = (
+            np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.zeros((1, 1, 8, 32), dtype=np.float32)
+        )
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, shape_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def value_mismatch(group, fake):
+        this.group = group
+        arr = np.zeros((1, 1, 8, 16), dtype=np.float32) if group.rank == 0 else np.ones((1, 1, 8, 16), dtype=np.float32)
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, value_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def dtype_mismatch(group, fake):
+        this.group = group
+        arr = (
+            np.zeros((1, 1, 8, 16), dtype=np.float32)
+            if group.rank == 0
+            else np.zeros((1, 1, 8, 16), dtype=ml_dtypes.bfloat16)
+        )
+        _canonical.assign_canonical(object(), {"w": arr})
+
+    _, errors = _run_ranks(2, dtype_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    def order_mismatch(group, fake):
+        this.group = group
+        a = np.zeros((1, 1, 8, 16), dtype=np.float32)
+        b = np.ones((1, 1, 8, 16), dtype=np.float32)
+        _canonical.assign_canonical(object(), {"a": a, "b": b} if group.rank == 0 else {"b": b, "a": a})
+
+    _, errors = _run_ranks(2, order_mismatch)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError and "the arrays to assign" in str(err), (rank, str(err))
+    assert resharded == [], "no rank resharded or placed anything"
+
+    # Non-contiguous bfloat16 arrays go through the multi-rank CRC32 path cleanly, and object / structured-object
+    # arrays skip .view(np.uint8) and fail cleanly with DtypeMismatchError rather than crashing in check_arrays.
+    single = world([R, R], (1, 1))
+    shape = (1, 1, 8, 16)
+    bf16_placed: dict[int, np.ndarray] = {}
+    monkeypatch.setattr(
+        _canonical,
+        "collect_model",
+        lambda model: [
+            LiveTensor("model/w", SimpleNamespace(), info("model/w", single, shape, Identity(), dtype="BF16"))
+        ],
+    )
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical, "_place", lambda lt, shards, device, local: bf16_placed.__setitem__(this.group.rank, shards[()])
+    )
+    bf16_non_contig = np.arange(8 * 16, dtype=np.float32).astype(ml_dtypes.bfloat16).reshape(1, 1, 16, 8).swapaxes(2, 3)
+    assert not bf16_non_contig.flags.c_contiguous
+
+    def bf16_ok(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"w": bf16_non_contig})
+
+    _, errors = _run_ranks(2, bf16_ok)
+    assert errors == {}, errors
+    for r in (0, 1):
+        np.testing.assert_array_equal(bf16_placed[r].view(ml_dtypes.bfloat16), bf16_non_contig)
+
+    for bad_arr in (
+        np.empty(shape, dtype=object),
+        np.empty(shape, dtype=np.dtype([("x", object)])),
+    ):
+
+        def obj_body(group, fake, bad=bad_arr):
+            this.group = group
+            _canonical.assign_canonical(object(), {"w": bad})
+
+        _, errors = _run_ranks(2, obj_body)
+        assert set(errors) == {0, 1}, errors
+        for rank, err in errors.items():
+            assert type(err) is DtypeMismatchError and "cannot convert" in str(err), (rank, str(err))
+
+
+def test_assign_canonical_judges_unknown_names_over_union_of_ranks(monkeypatch):
+    """On a multi-mesh or pipeline world where ranks hold different parameters, ``assign_canonical`` judges unknown
+    names over the union of ranks and each rank places only the parameters it holds."""
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    a0 = arange(shape)
+    a1 = arange(shape) + 1
+    this = threading.local()
+    placed: dict[int, dict[str, dict]] = {0: {}, 1: {}}
+
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical,
+        "_place",
+        lambda lt, shards, device, local: placed[this.group.rank].__setitem__(lt.key, dict(shards)),
+    )
+
+    def _live_for_rank(rank: int):
+        key = f"model/stage{rank}/w"
+        return [LiveTensor(key, SimpleNamespace(), info(key, single, shape, Identity()))]
+
+    monkeypatch.setattr(_canonical, "collect_model", lambda model: _live_for_rank(this.group.rank))
+
+    def ok_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0, "stage1/w": a1})
+
+    _, errors = _run_ranks(2, ok_body)
+    assert errors == {}, errors
+    assert {r: list(v) for r, v in placed.items()} == {0: ["model/stage0/w"], 1: ["model/stage1/w"]}
+    assert_shards_equal(placed[0]["model/stage0/w"], expected_shards(a0, single))
+    assert_shards_equal(placed[1]["model/stage1/w"], expected_shards(a1, single))
+
+    placed[0].clear()
+    placed[1].clear()
+
+    def bad_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0, "stage1/w": a1, "nope": a0})
+
+    _, errors = _run_ranks(2, bad_body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        assert type(err) is UnexpectedKeyError and "nope" in str(err), (rank, str(err))
+    assert placed == {0: {}, 1: {}}, "no rank placed anything when an unknown name was present"
+
+    # Batched assign where one rank holds none of the batch's parameters still enters the placing collective.
+    placed[0].clear()
+    placed[1].clear()
+
+    def one_sided_batch_body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"stage0/w": a0})
+
+    _, errors = _run_ranks(2, one_sided_batch_body)
+    assert errors == {}, errors
+    assert {r: list(v) for r, v in placed.items()} == {0: ["model/stage0/w"], 1: []}
+    assert_shards_equal(placed[0]["model/stage0/w"], expected_shards(a0, single))
+
+
+def test_assign_canonical_multi_rank_partial_update_reports_shared_mesh_restart(monkeypatch):
+    """When one rank of a shared mesh fails mid-placement in ``assign_canonical``, every rank's error reports the
+    partial update and advises restarting the job, including notes from ranks that already updated parameters."""
+    shape = (1, 1, 8, 16)
+    shared = world([R, S(2)], (1, 2))
+    a0 = arange(shape)
+    a1 = arange(shape) + 1
+    this = threading.local()
+    placed_shards: dict[int, dict[str, dict]] = {0: {}, 1: {}}
+
+    monkeypatch.setattr(_canonical, "current_group", lambda ranks=None: this.group)
+    monkeypatch.setattr(_canonical, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_canonical, "local_coords", lambda: [(0, this.group.rank)])
+    monkeypatch.setattr(_canonical, "mesh_device", lambda: SimpleNamespace(shape=(1, 2)))
+    monkeypatch.setattr(_canonical, "check_label_unchanged", lambda lt, when: None)
+    monkeypatch.setattr(
+        _canonical,
+        "collect_model",
+        lambda model: [
+            LiveTensor("model/w0", SimpleNamespace(), info("model/w0", shared, shape, Identity())),
+            LiveTensor("model/w1", SimpleNamespace(), info("model/w1", shared, shape, Identity())),
+        ],
+    )
+
+    def fail_rank1_on_w1(lt, shards, device, local):
+        if this.group.rank == 1 and lt.key == "model/w1":
+            raise RuntimeError("simulated device fault")
+        placed_shards[this.group.rank][lt.key] = dict(shards)
+
+    monkeypatch.setattr(_canonical, "_place", fail_rank1_on_w1)
+
+    def body(group, fake):
+        this.group = group
+        _canonical.assign_canonical(object(), {"w0": a0, "w1": a1})
+
+    _, errors = _run_ranks(2, body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        msg = str(err)
+        assert type(err) is CheckpointError, (rank, msg)
+        assert "the model is partly updated" in msg, (rank, msg)
+        assert "end the job and restart it" in msg, (rank, msg)
+        assert "rank 0 had updated 2 of 2 parameters" in msg, (rank, msg)
+    # Each rank placed only the shard belonging to its own mesh coordinate.
+    all_w0 = expected_shards(a0, shared)
+    all_w1 = expected_shards(a1, shared)
+    assert_shards_equal(placed_shards[0]["model/w0"], {(0,): all_w0[(0,)]})
+    assert_shards_equal(placed_shards[0]["model/w1"], {(0,): all_w1[(0,)]})
+    assert_shards_equal(placed_shards[1]["model/w0"], {(1,): all_w0[(1,)]})
+    assert "model/w1" not in placed_shards[1]
+
+    # Failing during placement of the first parameter on a shared mesh advises restarting without claiming a partial
+    # update when no rank completed a placement.
+    def fail_on_first(lt, shards, device, local):
+        if lt.key == "model/w0":
+            raise RuntimeError("first-tensor device fault")
+
+    monkeypatch.setattr(_canonical, "_place", fail_on_first)
+    _, errors = _run_ranks(2, body)
+    assert set(errors) == {0, 1}, errors
+    for rank, err in errors.items():
+        msg = str(err)
+        assert "after 0 of 2 parameters were updated" in msg, (rank, msg)
+        assert "end the job and restart it instead of assigning again" in msg, (rank, msg)
+        assert "the model is partly updated" not in msg, (rank, msg)
+
+
+def test_trainable_only_optimizer_param_groups_save_and_load_across_optimizer_setups(
+    tmp_path, monkeypatch, expect_error
+):
+    """``save(..., trainable_only=True)`` strips frozen params from ``optimizer/param_groups.<g>.params``, so
+    resuming with a trainable-only optimizer or a built-before-freezing optimizer both work, and loading a full
+    checkpoint with ``trainable_only=True, strict=True`` still surfaces ``UnexpectedKeyError``."""
+    shape = (1, 1, 8, 16)
+    single = world([R, R], (1, 1))
+    w_train = arange(shape)
+    w_frozen = arange(shape) + 1
+    opt_train = arange(shape) + 2
+    opt_frozen = arange(shape) + 3
+
+    def _make_model_live():
+        return [
+            LiveTensor(
+                "model/train_w",
+                SimpleNamespace(get_requires_grad=lambda: True),
+                info("model/train_w", single, shape, Identity()),
+            ),
+            LiveTensor(
+                "model/frozen_w",
+                SimpleNamespace(get_requires_grad=lambda: False),
+                info("model/frozen_w", single, shape, Identity()),
+            ),
+        ]
+
+    def _make_opt_live(include_frozen: bool):
+        items = [
+            LiveTensor(
+                "optimizer/exp_avg/train_w",
+                SimpleNamespace(),
+                dataclasses.replace(
+                    info("optimizer/exp_avg/train_w", single, shape, Identity(), role="optimizer_state"),
+                    param_ref="model/train_w",
+                ),
+            )
+        ]
+        members = "train_w\nfrozen_w" if include_frozen else "train_w"
+        if include_frozen:
+            items.append(
+                LiveTensor(
+                    "optimizer/exp_avg/frozen_w",
+                    SimpleNamespace(),
+                    dataclasses.replace(
+                        info("optimizer/exp_avg/frozen_w", single, shape, Identity(), role="optimizer_state"),
+                        param_ref="model/frozen_w",
+                    ),
+                )
+            )
+        scalars = {
+            "optimizer/num_param_groups": 1,
+            "optimizer/param_groups.0.params": members,
+            "optimizer/steps": 3,
+        }
+        return items, scalars
+
+    class _FakeOpt:
+        def __init__(self, include_frozen: bool):
+            self.include_frozen = include_frozen
+            self.state = {
+                "num_param_groups": 1,
+                "param_groups.0.params": "train_w\nfrozen_w" if include_frozen else "train_w",
+                "steps": 0,
+            }
+
+        def get_state_dict(self):
+            return dict(self.state)
+
+        def set_state_dict(self, state):
+            self.state = dict(state)
+
+    data_by_key = {
+        "model/train_w": w_train,
+        "model/frozen_w": w_frozen,
+        "optimizer/exp_avg/train_w": opt_train,
+        "optimizer/exp_avg/frozen_w": opt_frozen,
+    }
+
+    def fake_write_plan(staging, plan, by_key, threads, max_inflight, stats):
+        crcs = {}
+        for f in plan.files:
+            path = os.path.join(staging, f.path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fp:
+                fp.write(f.header)
+                for it in f.items:
+                    raw = data_by_key[it.key].tobytes()
+                    fp.write(raw)
+                    crcs[(it.key, f.index)] = zlib.crc32(raw)
+        return crcs
+
+    monkeypatch.setattr(_save, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_save, "collect_model", lambda model: _make_model_live())
+    monkeypatch.setattr(_save, "collect_optimizer", lambda opt, live_model: _make_opt_live(opt.include_frozen))
+    monkeypatch.setattr(_save, "rank_record", _own_mesh_record)
+    monkeypatch.setattr(_save, "_write_plan", fake_write_plan)
+
+    monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: [])
+    monkeypatch.setattr(_load, "collect_model", lambda model: _make_model_live())
+    monkeypatch.setattr(_load, "collect_optimizer", lambda opt, live_model: _make_opt_live(opt.include_frozen))
+    monkeypatch.setattr(_load, "local_coords", lambda: [(0, 0)])
+    monkeypatch.setattr(_load, "mesh_device", lambda: SimpleNamespace(shape=(1, 1)))
+    monkeypatch.setattr(_load, "_place", lambda live, arrays, device, local: None)
+    monkeypatch.setattr(_load, "check_label_unchanged", lambda live, when: None)
+
+    # Save with built-before-freezing optimizer (trainable_only=True); index strips frozen_w from param_groups.
+    ckpt_a = str(tmp_path / "ckpt_a")
+    _save.save(ckpt_a, model=object(), optimizer=_FakeOpt(include_frozen=True), trainable_only=True, rng=False)
+    assert read_index(ckpt_a).scalars["optimizer/param_groups.0.params"] == "train_w"
+
+    # Scenario A: resume into a trainable-only optimizer (strict=True).
+    opt_trainable = _FakeOpt(include_frozen=False)
+    _load.load(ckpt_a, model=object(), optimizer=opt_trainable, trainable_only=True, rng=False)
+    assert opt_trainable.state["steps"] == 3
+
+    # Scenario B: save with trainable-only optimizer, load into a built-before-freezing optimizer (strict & non-strict).
+    ckpt_b = str(tmp_path / "ckpt_b")
+    _save.save(ckpt_b, model=object(), optimizer=_FakeOpt(include_frozen=False), trainable_only=True, rng=False)
+    for strict in (True, False):
+        opt_full = _FakeOpt(include_frozen=True)
+        _load.load(ckpt_b, model=object(), optimizer=opt_full, trainable_only=True, strict=strict, rng=False)
+        assert opt_full.state["steps"] == 3
+
+    # Full checkpoint loaded with trainable_only=True, strict=True and a trainable-only optimizer raises
+    # UnexpectedKeyError with the trainable_only hint (not shadowed by check_member_union).
+    full_ckpt = str(tmp_path / "full_ckpt")
+    _save.save(full_ckpt, model=object(), optimizer=_FakeOpt(include_frozen=True), trainable_only=False, rng=False)
+    with expect_error(UnexpectedKeyError, "full checkpoint saved with trainable_only=False"):
+        _load.load(full_ckpt, model=object(), optimizer=_FakeOpt(include_frozen=False), trainable_only=True, rng=False)

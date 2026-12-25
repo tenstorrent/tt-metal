@@ -33,6 +33,7 @@ enum class PoolType : std::uint8_t
     AVG,
     MAX,
     MIN,
+    PROD, // SFPU reduce only (REDUCE_SCALAR); the FPU reduce rejects it
 };
 
 enum class GatherCompressModeSelect : std::uint8_t
@@ -265,6 +266,19 @@ enum class SfpuType : std::uint32_t
     quant_int32,
     requant_int32,
     dequant_int32,
+    log1p,
+    quick_gelu,
+    gelu_tanh,
+    gelu_derivative,
+    fill_rows,
+    fill_rows_ct,
+    // add_rsqrt_tile's kernel; the Compute API inits it as rsqrt. add_rsqrt_scaled is the same kernel with
+    // the non-default template knobs, for the test harness.
+    add_rsqrt,
+    add_rsqrt_scaled,
+    // csa_index_remap's kernel at a ROW_OFFSET of 0 and at a non-zero one; the Compute API inits it as unused.
+    csa_index_remap,
+    csa_index_remap_offset,
 };
 
 // Load/store layout selectors shared with the WH/BH SFPI kernels: calculate_logical_not picks its

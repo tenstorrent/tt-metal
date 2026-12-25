@@ -86,11 +86,12 @@ from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TI
 from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm_mode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
+from ...models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
-from ...parallel.manager import CCLManager
+from ...parallel.manager import CCLManager, CCLOp
 from ...utils import dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
@@ -135,6 +136,7 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    MINIMAX_H3_DEFAULT_ASPECT_RATIO,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
@@ -149,9 +151,15 @@ from .policy import (
     served_reference_image_sizes,
     validate_request,
 )
-from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
+from .references import (
+    MINIMAX_H3_AUDIO_HOP,
+    encode_references,
+    prepare_references,
+    reference_condition_shapes,
+    reference_condition_spec,
+)
 from .scheduler import MiniMaxH3Scheduler
-from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
+from .vsa_geometry import MiniMaxH3VSAGeometry, Segment, build_vsa_geometry, segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
 
 # ImageNet statistics; the video VAE emits normalized RGB and the pipeline reverts it. Imported from
@@ -376,6 +384,15 @@ def select_bucket(seq_len: int, ladder: tuple[int, ...]) -> int:
         f"packed sequence length {seq_len} exceeds the top bucket {ladder[-1]} "
         f"(ladder {ladder}); shorten the request or deploy with a taller ladder"
     )
+
+
+def _row_runs(rows: torch.Tensor) -> tuple[tuple[int, int], ...]:
+    """Half-open `(start, stop)` runs of consecutive row indices."""
+    rows = torch.unique(rows)
+    breaks = torch.nonzero(rows[1:] != rows[:-1] + 1).flatten() + 1
+    starts = torch.cat([rows[:1], rows[breaks]])
+    stops = torch.cat([rows[breaks - 1], rows[-1:]]) + 1
+    return tuple(zip(starts.tolist(), stops.tolist()))
 
 
 class SeqLen(NamedTuple):
@@ -663,6 +680,193 @@ def _tqdm_spacer() -> None:
     sys.stderr.flush()
 
 
+def build_ref2va_presentation_inputs(tokenizer, image_processor, video_processor, prompt: str, references: Sequence):
+    """H3's token presentation of a `ref2va` request, and the vision patches behind it.
+
+    Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
+    with the vision inputs concatenated in **presentation order** -- which is the whole reason this
+    is not two separate tower calls. `merge_vision` consumes the tower's merged rows *in run
+    order*, so image and video patches batched separately (images first, then videos) would land in
+    the wrong rows for any request whose video reference precedes an image. Concatenating both here,
+    in reference order, makes the tower's output already correct and removes the reordering step
+    that could disagree with the layout.
+
+    Two taggings come out of this and conflating them is silent:
+
+    - `token_tags` is **H3's** per-row modality for the DiT's AdaLN, and the *whole vision block*
+      including its `<|vision_start|>` / `<|vision_end|>` sentinels is video-tagged.
+    - `mm_token_type_ids` is **Qwen3-VL's**, feeding its own 3-D rotary grid, and marks only the pad
+      runs -- `1` for `<|image_pad|>` and `2` for `<|video_pad|>`, with the sentinels counting as
+      text.
+
+    A video reference's `block_timestamps` are filled in here, because they come from the same 2 fps
+    sampling that produces the frames the processor sees.
+    """
+    import numpy as _np
+
+    image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+    video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+
+    def split(patches, grids):
+        """Per-grid-entry patch rows, in the order the processor produced them."""
+        counts = [int(grid.prod()) for grid in grids]
+        assert sum(counts) == patches.shape[0], f"{sum(counts)} patches expected, processor gave {patches.shape[0]}"
+        out, cursor = [], 0
+        for count in counts:
+            out.append(patches[cursor : cursor + count])
+            cursor += count
+        return out
+
+    merge = image_processor.merge_size**2
+
+    images = [reference.image for reference in references if reference.kind == "image"]
+    image_patches, image_grids, image_token_counts = [], [], []
+    if images:
+        vision = image_processor(images=images, return_tensors="pt")
+        image_grids = list(vision["image_grid_thw"])
+        image_patches = split(vision["pixel_values"], image_grids)
+        image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
+
+    videos = [reference for reference in references if reference.kind == "video"]
+    video_patches, video_grids, video_block_token_counts = [], [], []
+    if videos:
+        sampled = [sample_reference_video_frames(reference.frames) for reference in videos]
+        for reference, (_, block_timestamps) in zip(videos, sampled):
+            reference.block_timestamps = block_timestamps
+        vision = video_processor(
+            videos=[_np.stack(frames) for frames, _ in sampled], do_sample_frames=False, return_tensors="pt"
+        )
+        video_grids = list(vision["video_grid_thw"])
+        video_patches = split(vision["pixel_values_videos"], video_grids)
+        # One vision block per merged frame pair, each labelled with a timestamp. A
+        # processor that merged differently than the sampling predicted leaves the labels
+        # and the blocks off by one.
+        for reference, grid in zip(videos, video_grids):
+            if int(grid[0]) != len(reference.block_timestamps):
+                raise ValueError(
+                    f"the processor merged a reference video into {int(grid[0])} vision blocks but H3 "
+                    f"labels {len(reference.block_timestamps)} of them"
+                )
+        video_block_token_counts = [int(grid[1]) * int(grid[2]) // merge for grid in video_grids]
+
+    prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+    if not prompt_ids:
+        raise ValueError("prompt tokenized to zero tokens")
+    if len(prompt_ids) > MINIMAX_H3_MAX_TEXT_TOKENS:
+        raise ValueError(f"prompt is {len(prompt_ids)} tokens, over the {MINIMAX_H3_MAX_TEXT_TOKENS}-token budget")
+
+    token_ids, token_tags = build_ref2va_presentation(
+        tokenizer, prompt, references, image_token_counts, video_block_token_counts
+    )
+    if not token_ids:
+        raise ValueError("the ref2va presentation tokenized to zero tokens")
+
+    # Vision inputs in presentation order: the same walk the presentation used. `kinds`
+    # comes along because a grid entry cannot say which modality it is -- a one-block video
+    # has `t == 1` like an image -- and the rotary grid needs them separated by modality.
+    ordered_patches, ordered_grids, kinds = [], [], []
+    image_index = video_index = 0
+    for reference in references:
+        if reference.kind == "image":
+            ordered_patches.append(image_patches[image_index])
+            ordered_grids.append(image_grids[image_index])
+            kinds.append("image")
+            image_index += 1
+        elif reference.kind == "video":
+            ordered_patches.append(video_patches[video_index])
+            ordered_grids.append(video_grids[video_index])
+            kinds.append("video")
+            video_index += 1
+
+    input_ids = torch.tensor([token_ids], dtype=torch.long)
+    type_ids = torch.zeros_like(input_ids)
+    type_ids[input_ids == image_pad] = 1
+    type_ids[input_ids == video_pad] = 2
+    return (
+        input_ids,
+        torch.tensor(token_tags, dtype=torch.long),
+        type_ids,
+        torch.cat(ordered_patches) if ordered_patches else None,
+        torch.stack(ordered_grids) if ordered_grids else None,
+        kinds,
+    )
+
+
+def ref2va_layout_from_inputs(
+    prompt: str,
+    references: Sequence,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    tokenizer,
+    image_processor,
+    video_processor,
+    spatial_compression_ratio: int,
+    latent_channels: int,
+    audio_sampling_rate: int,
+    audio_latent_channels: int,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+) -> tuple[MiniMaxH3PackedSequence, tuple[int, int, int], tuple[Segment, ...]]:
+    """The packed layout a ``ref2va`` request gets, computed on the host from its inputs alone.
+
+    Same steps and order as ``MiniMaxH3Pipeline.__call__`` for ref2va -- ``prepare_references``, the token presentation,
+    ``encode_references``, ``build_ref2va_packed_sequence`` -- except that the three encoders are shape-only stand-ins:
+    a reference's latent geometry is a function of its pixel and sample counts (``encode_references`` reads it off the
+    encoder outputs' shapes), and the layout depends on nothing else. No device, no VAE weights; the tokenizer and the
+    Qwen3-VL image / video processors decide the conditioner rows exactly as in the pipeline.
+
+    Returns ``(layout, video_grid, segments)``: the packed sequence, the target video's ``(t, h, w)`` token grid, and
+    the segments VSA lays out (``segments_from_layout``), each reference video a region.
+    """
+    height, width = resolve_canvas_size(width, height)
+    prepared, num_frames = prepare_references(
+        references,
+        num_frames,
+        audio_sampling_rate,
+        reference_resize_mode=MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+        target_height=height,
+        target_width=width,
+    )
+    latent_height, latent_width = height // spatial_compression_ratio, width // spatial_compression_ratio
+    num_latent_frames = video_latent_num_frames(num_frames)
+    num_audio_latents = audio_latent_num_frames(num_frames)
+    _, text_token_tags, *_ = build_ref2va_presentation_inputs(
+        tokenizer, image_processor, video_processor, prompt, prepared
+    )
+
+    def video_moments(pixels: torch.Tensor) -> torch.Tensor:
+        # 17n + 5 frames encode to 5n + 2 latent frames; a single frame (the image path) to one.
+        frames = pixels.shape[2]
+        latent_frames = 1 if frames == 1 else 5 * ((frames - 5) // 17) + 2
+        h, w = pixels.shape[3] // spatial_compression_ratio, pixels.shape[4] // spatial_compression_ratio
+        return torch.zeros(1, 2 * latent_channels, latent_frames, h, w)
+
+    def audio_mean(waveform: torch.Tensor) -> torch.Tensor:
+        # The padded encode length; encode_references trims to ceil(samples / hop) itself.
+        return torch.zeros(waveform.shape[0], audio_latent_channels, waveform.shape[-1] // MINIMAX_H3_AUDIO_HOP)
+
+    encode_references(
+        prepared,
+        encode_clip=video_moments,
+        encode_video=video_moments,
+        encode_audio=audio_mean,
+        latents_mean=[0.0] * latent_channels,
+        latents_std=[1.0] * latent_channels,
+        audio_latents_mean=[0.0] * audio_latent_channels,
+        audio_latents_std=[1.0] * audio_latent_channels,
+        patch_size=patch_size,
+        audio_latent_channels=audio_latent_channels,
+        raw_pixels=True,
+    )
+    layout = build_ref2va_packed_sequence(
+        text_token_tags, prepared, num_latent_frames, latent_height, latent_width, num_audio_latents, patch_size
+    )
+    p_t, p_h, p_w = patch_size
+    video_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
+    return layout, video_grid, segments_from_layout(layout, reference_condition_spec(prepared), video_grid)
+
+
 class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
 
@@ -699,6 +903,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
+        sol_config: MiniMaxH3SolConfig | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -716,8 +921,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         evicts the video VAE."""
         self.mesh_device = mesh_device
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
-        # whole packed sequence in VSA tile order. t2va / fl2va layouts only.
+        # whole packed sequence in VSA tile order, each ref2va reference video a region of its own.
         self.vsa_config = vsa_config
+        # Sol-Attn: every DiT attention runs block-sparse; eager bucketed denoise path only.
+        self.sol_config = sol_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -752,6 +959,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError(
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
+            )
+        if sol_config is not None and (self.dynamic_length or self.trace_denoise):
+            raise ValueError(
+                f"Sol-Attn needs the eager bucketed denoise path, got {path.name}: its routing pre-pass uploads the "
+                f"request's length as host constants. Set {_DYNAMIC_LENGTH_ENV}=0 and trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
@@ -938,12 +1150,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         self._host_log("building the Qwen3-VL text encoder")
         # The `dynamic_length` encoder needs the line reduce-scatter (`Qwen3VlContext`): this manager serves it alone.
-        self.encoder_ccl_manager = CCLManager(
-            mesh_device=mesh_device,
-            num_links=num_links,
-            topology=topology,
-            reduce_scatter_topology=ttnn.Topology.Linear if self.encoder_dynamic_length else None,
-        )
+        self.encoder_ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+        if self.encoder_dynamic_length:
+            self.encoder_ccl_manager.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)
         self._text_encoder, self._text_config = build_minimax_h3_text_encoder(
             self.weights_dir / "text_encoder",
             mesh_device=self.mesh_device,
@@ -1226,115 +1435,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return self._video_processor
 
     def _build_ref2va_presentation(self, prompt: str, references: Sequence):
-        """H3's token presentation of a `ref2va` request, and the vision patches behind it.
-
-        Returns `(input_ids [1, L], token_tags [L], mm_token_type_ids [1, L], pixel_values, grid_thw)`,
-        with the vision inputs concatenated in **presentation order** -- which is the whole reason this
-        is not two separate tower calls. `merge_vision` consumes the tower's merged rows *in run
-        order*, so image and video patches batched separately (images first, then videos) would land in
-        the wrong rows for any request whose video reference precedes an image. Concatenating both here,
-        in reference order, makes the tower's output already correct and removes the reordering step
-        that could disagree with the layout.
-
-        Two taggings come out of this and conflating them is silent:
-
-        - `token_tags` is **H3's** per-row modality for the DiT's AdaLN, and the *whole vision block*
-          including its `<|vision_start|>` / `<|vision_end|>` sentinels is video-tagged.
-        - `mm_token_type_ids` is **Qwen3-VL's**, feeding its own 3-D rotary grid, and marks only the pad
-          runs -- `1` for `<|image_pad|>` and `2` for `<|video_pad|>`, with the sentinels counting as
-          text.
-
-        A video reference's `block_timestamps` are filled in here, because they come from the same 2 fps
-        sampling that produces the frames the processor sees.
-        """
-        import numpy as _np
-
-        tokenizer = self.tokenizer
-        image_pad = tokenizer.convert_tokens_to_ids("<|image_pad|>")
-        video_pad = tokenizer.convert_tokens_to_ids("<|video_pad|>")
-
-        def split(patches, grids):
-            """Per-grid-entry patch rows, in the order the processor produced them."""
-            counts = [int(grid.prod()) for grid in grids]
-            assert sum(counts) == patches.shape[0], f"{sum(counts)} patches expected, processor gave {patches.shape[0]}"
-            out, cursor = [], 0
-            for count in counts:
-                out.append(patches[cursor : cursor + count])
-                cursor += count
-            return out
-
-        merge = self.image_processor.merge_size**2
-
-        images = [reference.image for reference in references if reference.kind == "image"]
-        image_patches, image_grids, image_token_counts = [], [], []
-        if images:
-            vision = self.image_processor(images=images, return_tensors="pt")
-            image_grids = list(vision["image_grid_thw"])
-            image_patches = split(vision["pixel_values"], image_grids)
-            image_token_counts = [int(grid.prod()) // merge for grid in image_grids]
-
-        videos = [reference for reference in references if reference.kind == "video"]
-        video_patches, video_grids, video_block_token_counts = [], [], []
-        if videos:
-            sampled = [sample_reference_video_frames(reference.frames) for reference in videos]
-            for reference, (_, block_timestamps) in zip(videos, sampled):
-                reference.block_timestamps = block_timestamps
-            vision = self.video_processor(
-                videos=[_np.stack(frames) for frames, _ in sampled], do_sample_frames=False, return_tensors="pt"
-            )
-            video_grids = list(vision["video_grid_thw"])
-            video_patches = split(vision["pixel_values_videos"], video_grids)
-            # One vision block per merged frame pair, each labelled with a timestamp. A
-            # processor that merged differently than the sampling predicted leaves the labels
-            # and the blocks off by one.
-            for reference, grid in zip(videos, video_grids):
-                if int(grid[0]) != len(reference.block_timestamps):
-                    raise ValueError(
-                        f"the processor merged a reference video into {int(grid[0])} vision blocks but H3 "
-                        f"labels {len(reference.block_timestamps)} of them"
-                    )
-            video_block_token_counts = [int(grid[1]) * int(grid[2]) // merge for grid in video_grids]
-
-        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-        if not prompt_ids:
-            raise ValueError("prompt tokenized to zero tokens")
-        if len(prompt_ids) > MINIMAX_H3_MAX_TEXT_TOKENS:
-            raise ValueError(f"prompt is {len(prompt_ids)} tokens, over the {MINIMAX_H3_MAX_TEXT_TOKENS}-token budget")
-
-        token_ids, token_tags = build_ref2va_presentation(
-            tokenizer, prompt, references, image_token_counts, video_block_token_counts
-        )
-        if not token_ids:
-            raise ValueError("the ref2va presentation tokenized to zero tokens")
-
-        # Vision inputs in presentation order: the same walk the presentation used. `kinds`
-        # comes along because a grid entry cannot say which modality it is -- a one-block video
-        # has `t == 1` like an image -- and the rotary grid needs them separated by modality.
-        ordered_patches, ordered_grids, kinds = [], [], []
-        image_index = video_index = 0
-        for reference in references:
-            if reference.kind == "image":
-                ordered_patches.append(image_patches[image_index])
-                ordered_grids.append(image_grids[image_index])
-                kinds.append("image")
-                image_index += 1
-            elif reference.kind == "video":
-                ordered_patches.append(video_patches[video_index])
-                ordered_grids.append(video_grids[video_index])
-                kinds.append("video")
-                video_index += 1
-
-        input_ids = torch.tensor([token_ids], dtype=torch.long)
-        type_ids = torch.zeros_like(input_ids)
-        type_ids[input_ids == image_pad] = 1
-        type_ids[input_ids == video_pad] = 2
-        return (
-            input_ids,
-            torch.tensor(token_tags, dtype=torch.long),
-            type_ids,
-            torch.cat(ordered_patches) if ordered_patches else None,
-            torch.stack(ordered_grids) if ordered_grids else None,
-            kinds,
+        """H3's token presentation of a `ref2va` request; see `build_ref2va_presentation_inputs`."""
+        return build_ref2va_presentation_inputs(
+            self.tokenizer, self.image_processor, self.video_processor, prompt, references
         )
 
     def _prepare_text_encoder(self):
@@ -1664,6 +1767,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=self.agmm_mode,
             ff1_output_dtype=self.ff1_output_dtype,
             vsa_config=self.vsa_config,
+            sol_config=self.sol_config,
         )
 
     @property
@@ -1805,7 +1909,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     def _assembly_indices(
         self,
-        condition_spec: Sequence[tuple[str, int]],
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]],
         caps: MiniMaxH3ArenaCaps,
         l_len: int,
         a_len: int,
@@ -1822,7 +1926,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         indices[:l_len] = torch.arange(l_len)
         pos = l_len
         cursors = {"video": 0, "audio": 0}
-        for modality, rows in condition_spec:
+        for modality, rows, _ in condition_spec:
             base = src[f"condition_{modality}"] + cursors[modality]
             cursors[modality] += rows
             indices[pos : pos + rows] = torch.arange(base, base + rows)
@@ -1846,19 +1950,33 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             indices = vsa_geometry.untile_index[indices.long()].to(torch.int32)
         return self._replicated_indices(indices)
 
-    def _vsa_geometry(self, layout: MiniMaxH3PackedSequence, grid: tuple[int, int, int]) -> MiniMaxH3VSAGeometry:
-        """Select the request's rung and lay its VSA tiles out in it. Host only.
+    def _vsa_geometry(
+        self,
+        layout: MiniMaxH3PackedSequence,
+        target_grid: tuple[int, int, int],
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]],
+    ) -> MiniMaxH3VSAGeometry:
+        """Select the request's rung (on the dynamic-length path its own padded length) and lay its VSA tiles out in
+        it. Host only.
 
-        Everything before the generated video is dense prefix: `[text | condition keyframes | audio]` for t2va /
-        fl2va, `[text | reference blocks | target audio]` for ref2va. Each run of one modality is its own 1D segment,
-        so a chunk never mixes a reference's audio with its frames. The rung is the smallest that holds the tiles in
-        whole 64-row blocks.
+        Everything before the generated video is dense prefix -- `[text | condition keyframes | audio]` for t2va /
+        fl2va, `[text | reference blocks | target audio]` for ref2va -- except each reference video, which is a
+        region with its own top-k unless `ref_keep_rate` is None. Each dense run of one modality is its own 1D
+        segment, so a chunk never mixes a reference's audio with its frames. The rung is the smallest that holds the
+        tiles in whole tile slots.
         """
-        segments = prefix_segments_from_layout(layout, grid)
-        min_len = vsa_min_padded_len(segments, grid, self.sp_factor)
+        if self.vsa_config.ref_keep_rate is None:
+            condition_spec = ()
+        segments = segments_from_layout(layout, condition_spec, target_grid)
+        tile_size = self.vsa_config.tile_size
+        min_len = vsa_min_padded_len(segments, self.sp_factor, tile_size)
         rung = self._select_bucket(min_len) if self.bucket_denoise else self._padded_length(min_len)
-        geometry = build_vsa_geometry(segments, grid, sp_factor=self.sp_factor, padded_len=rung)
-        self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
+        geometry = build_vsa_geometry(segments, sp_factor=self.sp_factor, padded_len=rung, tile_size=tile_size)
+        regions = [span for span in segments if isinstance(span, tuple)]
+        self._log(
+            f"VSA geometry: {geometry.n_regions} regions {regions} {geometry.n_real_tiles} tiles ({tile_size}-token) "
+            f"in {geometry.n_blocks} blocks at rung {rung}"
+        )
         return geometry
 
     # ------------------------------------------------------------------ decode
@@ -1902,6 +2020,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "mesh_shape": tuple(self.mesh_device.shape),
                 "mesh_device": self.mesh_device,
                 "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(self.weights_dir / "text_encoder"),
+                "create_cache": False,
             },
         )
         if self._audio_encoder is not None:
@@ -2180,7 +2299,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         last_image: Image.Image | None = None,
         references: Sequence[MiniMaxH3Reference] | None = None,
         num_frames: int | None = 124,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         height: int | None = None,
         width: int | None = None,
         reference_resize_mode: str = "match",
@@ -2238,7 +2357,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             height, width = self._resolve_explicit_canvas(height, width)
         else:
             # A keyframe's own dimensions decide the canvas; `aspect_ratio` only applies to t2va.
-            height, width = resolve_canvas_size(*(sources[0].size if sources else aspect_ratio))
+            height, width = resolve_canvas_size(
+                *(sources[0].size if sources else aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO)
+            )
         ratio = self.vae_config.spatial_compression_ratio
         num_frames = align_num_frames(num_frames)
         latent_height, latent_width = height // ratio, width // ratio
@@ -2338,7 +2459,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         *,
         references: Sequence[MiniMaxH3Reference],
         num_frames: int | None,
-        aspect_ratio: tuple[int, int],
+        aspect_ratio: tuple[int, int] | None,
         height: int | None,
         width: int | None,
         reference_resize_mode: str,
@@ -2366,7 +2487,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if height is not None:
             height, width = self._resolve_explicit_canvas(height, width)
         else:
-            height, width = resolve_canvas_size(*aspect_ratio)
+            height, width = resolve_canvas_size(*(aspect_ratio or MINIMAX_H3_DEFAULT_ASPECT_RATIO))
         ratio = self.vae_config.spatial_compression_ratio
 
         prepared, num_frames = prepare_references(
@@ -2466,10 +2587,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # The typed conditioning region, in packed order. Derived from the same reference walk as the
         # layout, so the two cannot disagree about where a block starts.
-        condition_spec = [
-            (modality, block.shape[0])
-            for block, modality in split_condition_blocks(prepared, condition_rows, audio_condition_rows)
-        ]
+        condition_spec = reference_condition_spec(prepared)
 
         return self._denoise_and_decode(
             layout=layout,
@@ -2501,6 +2619,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         """Each step's video and audio endpoint `r` for two-time conditioning; None for single-time."""
         return None
 
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Per-step `[slots, width]` rows for `timestep` and `endpoint`; a None endpoint means the subclass folded it in."""
+        return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
+
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
         """Per-step model state a subclass swaps in ahead of forward `step`; nothing by default."""
 
@@ -2519,7 +2643,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent_width: int,
         num_audio_latents: int,
         on_event: PipelineEventCallback,
-        condition_spec: Sequence[tuple[str, int]] | None = None,
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]] | None = None,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
@@ -2655,7 +2779,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_frames: int | None = 124,
         height: int | None = None,
         width: int | None = None,
-        aspect_ratio: tuple[int, int] = (16, 9),
+        aspect_ratio: tuple[int, int] | None = None,
         rung_requests: Mapping[int, dict] | None = None,
     ) -> None:
         """
@@ -3166,7 +3290,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         audio_rows: torch.Tensor,
         scheduler: MiniMaxH3Scheduler,
         audio_scheduler: MiniMaxH3Scheduler,
-        condition_spec: Sequence[tuple[str, int]] | None = None,
+        condition_spec: Sequence[tuple[str, int, tuple[int, int, int] | None]] | None = None,
         on_event: PipelineEventCallback = null_callback,
         vsa_grid: tuple[int, int, int] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -3174,17 +3298,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
         shape for `ref2va`, whose reference soundtracks contribute audio condition rows.
 
-        `condition_spec` is the conditioning region as `[(modality, rows), ...]` in **packed order**,
+        `condition_spec` is the conditioning region as `[(modality, rows, grid), ...]` in **packed order**,
         which is how the model wants it: `ref2va` interleaves the two modalities there, so the row
-        counts alone cannot say where each block starts. Left out, it is derived as one `"video"` block
-        covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
+        counts alone cannot say where each block starts. `grid` is a reference video's token grid (a VSA
+        region), None otherwise. Left out, it is derived as one `"video"` block covering the layout's video
+        condition rows -- exactly `t2va` and `fl2va`.
         """
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if condition_spec is None:
-            condition_spec = [("video", num_cond)] if num_cond else []
-        spec_video = sum(rows for modality, rows in condition_spec if modality == "video")
-        spec_audio = sum(rows for modality, rows in condition_spec if modality == "audio")
+            condition_spec = [("video", num_cond, None)] if num_cond else []
+        spec_video = sum(rows for modality, rows, _ in condition_spec if modality == "video")
+        spec_audio = sum(rows for modality, rows, _ in condition_spec if modality == "audio")
         if (spec_video, spec_audio) != (num_cond, num_cond_audio):
             raise ValueError(
                 f"condition_spec covers {spec_video} video / {spec_audio} audio rows but the layout has "
@@ -3216,7 +3341,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if over:
             raise ValueError(f"request exceeds the arena caps: {', '.join(over)} (see MiniMaxH3ArenaCaps)")
 
-        vsa_geometry = self._vsa_geometry(layout, vsa_grid) if vsa_grid is not None else None
+        vsa_geometry = self._vsa_geometry(layout, vsa_grid, condition_spec) if vsa_grid is not None else None
         if vsa_geometry is not None:
             rung = vsa_geometry.padded_len
         elif self.bucket_denoise:
@@ -3240,16 +3365,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             row_adaln = vsa_geometry.permute_metadata(row_adaln)
 
         state = self._buckets.setdefault(rung, _BucketState()) if self.bucket_denoise else self._request_state
+        if vsa_geometry is not None and state.vsa_prepass is not None:
+            # The routing runs one pass per region, so a trace holds that many passes: re-capture on a change.
+            state.warm = state.warm and state.vsa_prepass.n_regions == vsa_geometry.n_regions
         traced = self.trace_denoise and state.warm
         if self.trace_denoise and not state.warm:
             self.release_traces()
 
         if vsa_geometry is not None:
-            if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
+            # The dynamic-length path keeps one pre-pass, built at the longest served length; a request's rows are
+            # taken at run time.
+            prepass_rung = self.max_sequence_length if self.dynamic_length else rung
+            if state.vsa_prepass is None or state.vsa_prepass.rung != prepass_rung:
                 state.vsa_prepass = VSAPrepass(
-                    rung=rung,
+                    rung=prepass_rung,
                     sp_factor=self.sp_factor,
-                    sparsity=self.vsa_config.sparsity,
+                    config=self.vsa_config,
                     num_heads=self.transformer_config["num_attention_heads"] // self.tp_factor,
                     head_dim=self.transformer_config["attention_head_dim"],
                     mesh_device=self.mesh_device,
@@ -3344,6 +3475,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
         audio_start = l_len + num_cond + num_cond_audio
         video_start = audio_start + a_target
+        if self.sol_config is not None:
+            # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is no prefix.
+            sink_ranges = (
+                _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
+            )
+            transformer.set_sol_request(
+                padded_length=rung,
+                logical_n=layout.sequence_length,
+                sink_tokens=video_start,
+                sink_ranges=sink_ranges,
+            )
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )
@@ -3384,17 +3526,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             }
             return slot_levels(slot_roles, **level_kwargs), slot_levels(slot_roles, **endpoint_kwargs)
 
-        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> None:
-            timestep, endpoint = levels
+        def upload_levels(levels: tuple[torch.Tensor, torch.Tensor | None]) -> bool:
+            timestep, endpoint = self._timestep_rows(*levels)
             self._tt_timestep.update(
-                timestep.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                timestep.reshape(1, 1, *timestep.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
             )
             if endpoint is not None:
                 self._tt_endpoint_timestep.update(
-                    endpoint.reshape(1, 1, -1, 1), traced=traced, dtype=ttnn.float32, device=self.mesh_device
+                    endpoint.reshape(1, 1, *endpoint.shape), traced=traced, dtype=ttnn.float32, device=self.mesh_device
                 )
+            return endpoint is not None
 
-        upload_levels(step_levels(0))
+        has_endpoint = upload_levels(step_levels(0))
         # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
         # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
         # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
@@ -3411,10 +3554,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
+            step_rows = [self._timestep_rows(*lv) for lv in levels]
+
             def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                rows = torch.cat([sr[k] for sr in step_rows])
+                rows = torch.nn.functional.pad(rows, (0, 0, 0, ADALN_PREPARED_ROWS - rows.shape[0]))
+                return from_torch(rows.reshape(1, 1, *rows.shape), device=self.mesh_device, dtype=ttnn.float32)
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -3436,7 +3581,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
                     stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ep = stacked(1) if has_endpoint else None
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
@@ -3468,7 +3613,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                             pad_to=rung,
                             traced=traced,
                             **tilerow_kwargs,
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
                             **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
                         )
                     except RuntimeError as err:

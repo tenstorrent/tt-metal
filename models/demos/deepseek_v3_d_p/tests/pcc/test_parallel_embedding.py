@@ -18,7 +18,6 @@ from tracy import signpost
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     torus_x_device_params,
@@ -34,10 +33,9 @@ from tt_py_test_utils_common.utils_for_testing import comp_pcc
     "isl_per_chip, vocab_size, emb_dim",
     [
         (PREFILL_CHUNK_TOKENS_PER_CHIP, DeepSeekV3Config.VOCAB_SIZE, DeepSeekV3Config.EMB_SIZE),
-        (PREFILL_CHUNK_TOKENS_PER_CHIP, MistralSmall4Config.VOCAB_SIZE, MistralSmall4Config.EMB_SIZE),
         (PREFILL_CHUNK_TOKENS_PER_CHIP, KimiK3Config.VOCAB_SIZE, KimiK3Config.EMB_SIZE),
     ],
-    ids=["isl_5k", "mistral4", "kimi_k3"],
+    ids=["isl_5k", "kimi_k3"],
 )
 @pytest.mark.parametrize(
     "mesh_device, device_params, sp_axis",
@@ -65,20 +63,20 @@ from tt_py_test_utils_common.utils_for_testing import comp_pcc
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): tokens over the axis-1 ring, the table over axis 0.
+        # One 4x4 prefill stage (a Galaxy tray half): tokens over the axis-0 line, the table over the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],

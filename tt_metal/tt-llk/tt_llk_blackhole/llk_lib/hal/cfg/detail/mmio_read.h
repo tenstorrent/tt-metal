@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include "../../utils/helpers.h"
 #include "../access_types.h"
 #include "register_layout.h"
 #include "state_bank.h"
@@ -76,7 +77,7 @@ inline constexpr std::uint32_t compute_thread_index()
     }
     else
     {
-        return static_cast<std::uint32_t>(Target) - static_cast<std::uint32_t>(ThreadTarget::T0);
+        return hal::to_underlying(Target) - hal::to_underlying(ThreadTarget::T0);
     }
 }
 

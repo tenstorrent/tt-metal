@@ -28,7 +28,7 @@ sfpi_inline sfpi::vFloat unsigned_remainder_recip_scheduled(const sfpi::vMag& b,
     // Convert to float; handle 2^31 edge case where sign-magnitude conversion yields negative
     sfpi::vFloat b_f = sfpi::convert<sfpi::vFloat>(b, sfpi::RoundMode::Nearest);
     v_if(b_f < 0.0f) { b_f = TWO_POW_31; }
-    v_endif;
+    v_endif
 
     sfpi::vFloat inv_b_f = sfpi::approx_recip(b_f);
     // One NR step: inv_b = inv_b * (2 - b * inv_b)
@@ -76,7 +76,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(
     // -2140947629 % -1 then returns -1 instead of 0 on Blackhole.
     sfpi::vFloat r_f = sfpi::convert<sfpi::vFloat>(sfpi::abs(r), sfpi::RoundMode::Nearest);
     v_if(r_f < 0.0f) { r_f = TWO_POW_31; }
-    v_endif;
+    v_endif
     sfpi::vFloat correction_f = r_f * inv_b_f;
     // Fill the multiply's dependency slot with the independent divisor split.
     sfpi::vMag b_high = b >> 23;
@@ -93,11 +93,11 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(
     // 2**31. A negative residual with nonzero q instead needs a negative correction.
     if constexpr (numerator_can_be_int_min) {
         v_if(r < 0 && q != 0) { tmp = -tmp; }
-        v_endif;
+        v_endif
     } else {
         // A range-reduced unsigned numerator cannot produce the positive 2**31 residue.
         v_if(r < 0) { tmp = -tmp; }
-        v_endif;
+        v_endif
     }
     r -= tmp;
 
@@ -107,7 +107,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(
     sfpi::vInt r_minus_b = r - b;
     v_if(r < 0) { r += b; }
     v_elseif(r_minus_b >= 0) { r = r_minus_b; }
-    v_endif;
+    v_endif
 
     return r;
 }
@@ -120,7 +120,7 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(
     sfpi::vFloat a_f = sfpi::convert<sfpi::vFloat>(a, sfpi::RoundMode::Nearest);
     if constexpr (numerator_can_be_int_min) {
         v_if(a_f < 0.0f) { a_f = TWO_POW_31; }
-        v_endif;
+        v_endif
     }
     return compute_unsigned_remainder_int32<numerator_can_be_int_min>(a, a_f, b, inv_b_f);
 }
@@ -133,12 +133,13 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
     sfpi::vMag a;
     // always_inline: at -O2 (the metal JIT's level) GCC keeps the lambda call, which sends the
     // captured vMag through memory ("cannot read SFPU object from memory"); -O3 inlines it anyway.
-    sfpi::vFloat inv_b_f = unsigned_remainder_recip_scheduled(
-        b, [&]() __attribute__((always_inline)) { a = sfpi::abs(a_signed); });
+    // See tenstorrent/tt-metal#67148.
+    sfpi::vFloat inv_b_f =
+        unsigned_remainder_recip_scheduled(b, [&]() __attribute__((always_inline)) { a = sfpi::abs(a_signed); });
     sfpi::vFloat a_f = sfpi::convert<sfpi::vFloat>(a, sfpi::RoundMode::Nearest);
     if constexpr (numerator_can_be_int_min) {
         v_if(a_f < 0.0f) { a_f = TWO_POW_31; }
-        v_endif;
+        v_endif
     }
     return compute_unsigned_remainder_int32<numerator_can_be_int_min>(a, a_f, b, inv_b_f);
 }
@@ -159,9 +160,9 @@ sfpi_inline void calculate_remainder_int32_body(
     // First form the truncating remainder, then adjust to the divisor's sign.
     sfpi::vInt sign = a_signed ^ b_signed;
     v_if(a_signed < 0) { r = -r; }
-    v_endif;
+    v_endif
     v_if(r != 0 && sign < 0) { r += b_signed; }
-    v_endif;
+    v_endif
 
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
 }
@@ -196,16 +197,16 @@ sfpi_inline void calculate_remainder_uint32_body(
 
     // b < 2^31 uses x = 2*rt + (a & 1); b >= 2^31 keeps x = a
     v_if(b >= 0) { a = rt + rt + (a & 1); }
-    v_endif;
+    v_endif
 
     // x % b = (x >=u b) ? x - b : x, valid for both regimes since x in [0, 2b)
     sfpi::vInt r = a;
     v_if(sfpi::vUInt(a) >= sfpi::vUInt(b)) { r = a - b; }
-    v_endif;
+    v_endif
     // The above compare only tests sign(x - b), matching x >=u b except when b >= 2^31 and x < 2^31
     // Then x < b, remainder = x
     v_if(b < 0 && a >= 0) { r = a; }
-    v_endif;
+    v_endif
 
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
 }
@@ -234,7 +235,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
         v_and(signs < 0);
         result += b;
     }
-    v_endif;
+    v_endif
 
     // Magnitude correction: reciprocal imprecision can push floor() one step past the true
     // floor, leaving |result| == |b| (an exact multiple lands on result = b instead of 0).
@@ -244,11 +245,11 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
     // the sign correction above, result carries b's sign or is 0, so |result| >= |b| means floor
     // was off by exactly one and one subtraction of b restores result to [0, |b|) * sign(b).
     v_if(sfpi::abs(result) >= sfpi::abs(b)) { result -= b; }
-    v_endif;
+    v_endif
 
     // Handle division by zero - return NaN
     v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

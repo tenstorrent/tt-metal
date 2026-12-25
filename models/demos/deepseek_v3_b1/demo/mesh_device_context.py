@@ -18,7 +18,6 @@ from models.demos.deepseek_v3_b1.demo.stage_family import (
     stage_family_from_shape,
 )
 
-TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS_DEFAULT = "30000"
 FABRIC_PACKET_SIZE_BYTES = 15232
 
 # TODO: Store these values inside the stages and fetch based on pipeline config
@@ -88,9 +87,6 @@ def _worker_l1_size_for_rank(num_procs: int, num_mtp_levels: int) -> int:
 @contextlib.contextmanager
 def open_mesh_device(*, num_mtp_levels: int = 1):
     """Open mesh device for pod demos with shared fabric and worker L1 settings."""
-    if not os.environ.get("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS"):
-        os.environ["TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS"] = TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS_DEFAULT
-
     num_procs = int(ttnn.distributed_context_get_size())
     mesh_shape = query_global_stage_mesh_shape()
     fabric_config = _fabric_config_for_topology(mesh_shape, num_procs)

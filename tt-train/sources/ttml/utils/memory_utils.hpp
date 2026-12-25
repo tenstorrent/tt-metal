@@ -21,7 +21,9 @@ inline constexpr const char* kDefaultTraceName = "END_TRACE";
 
 /**
  * @brief Begin capturing memory usage
- * @return A scope guard that will end the capture when it goes out of scope.
+ * @return A scope guard that ends the capture and clears all stored traces when it goes out of scope.
+ * @note Call end_capture() explicitly to read traces before the guard goes out of scope.
+ * To keep them afterward, call release() on the guard after end_capture().
  * @warning Make sure to not ignore the return value of this function, otherwise trace will be empty!
  * @note This functions throws an exception if capture is already active.
  * @note Not thread safe.

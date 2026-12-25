@@ -50,6 +50,9 @@ _VAL_PADDING_CASES = [
     # block count chosen high + non-round to make a compute cliff likely (grid-dependent)
     pytest.param(True, (1, 1, 4130, 62), (1, 1, 4160, 64), id="mc_default-cliff_likely"),
     pytest.param(True, (1, 1, 100, 30), (1, 1, 128, 32), id="mc_default-small_pad"),
+    # odd bf16 widths: each row's pad columns start 2 bytes past a word boundary (#70124)
+    pytest.param(True, (1, 1, 400, 33), (1, 1, 416, 64), id="mc_default-odd_width_unaligned_tail"),
+    pytest.param(True, (1, 1, 64, 63), (1, 1, 64, 64), id="mc_default-odd_width_one_pad_elem"),
 ]
 
 

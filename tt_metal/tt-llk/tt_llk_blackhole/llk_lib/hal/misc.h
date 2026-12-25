@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "utils/helpers.h"
 #include "utils/operation.h"
 #include "utils/validate.h"
 
@@ -86,8 +87,8 @@ struct FlushTdma
 template <FlushScope Scope = FlushScope::All>
 constexpr hal::Operation flush_tdma_operation()
 {
-    static_assert(static_cast<std::uint32_t>(Scope) < 16u, "TDMA flush selection is 4 bits");
-    return hal::detail::make_operation(TT_OP_FLUSHDMA(static_cast<std::uint32_t>(Scope)));
+    static_assert(hal::to_underlying(Scope) < 16u, "TDMA flush selection is 4 bits");
+    return hal::detail::make_operation(TT_OP_FLUSHDMA(hal::to_underlying(Scope)));
 }
 
 /** @brief Drain the TDMA engine or a subset of it, blocking until idle (FLUSHDMA). */
@@ -161,7 +162,7 @@ constexpr bool is_valid(const ResourceDeclaration declaration)
 
 constexpr bool is_valid(const FlushTdma flush)
 {
-    return static_cast<std::uint8_t>(flush.scope) < 16u;
+    return hal::to_underlying(flush.scope) < 16u;
 }
 
 constexpr bool is_valid(const ResetTdma)
@@ -179,7 +180,7 @@ constexpr bool is_valid(const TbufCommand)
 constexpr FlushScope operator|(const FlushScope lhs, const FlushScope rhs)
 {
     hal::detail::require(lhs != FlushScope::All && rhs != FlushScope::All, "FlushScope::All must be used on its own");
-    return static_cast<FlushScope>(static_cast<std::uint8_t>(lhs) | static_cast<std::uint8_t>(rhs));
+    return static_cast<FlushScope>(hal::to_underlying(lhs) | hal::to_underlying(rhs));
 }
 
 /** @brief Return whether a resource declaration is encodable. */
@@ -199,7 +200,7 @@ inline constexpr __attribute__((always_inline)) hal::Operation ResourceDeclarati
 inline constexpr __attribute__((always_inline)) hal::Operation FlushTdma::operation() const
 {
     hal::detail::require(detail::is_valid(*this), "TDMA flush selection is 4 bits");
-    return hal::detail::make_operation(TT_OP_FLUSHDMA(static_cast<std::uint8_t>(scope)));
+    return hal::detail::make_operation(TT_OP_FLUSHDMA(hal::to_underlying(scope)));
 }
 
 /** @brief Issue a compile-time descriptor as one immediate instruction. */

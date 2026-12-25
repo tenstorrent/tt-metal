@@ -30,6 +30,8 @@ struct Port {
     uint32_t plane = 0;
     FabricNodeId peer{MeshId{0}, 0};
     EdgeCapability capability = EdgeCapability::INTRAMESH_CARDINAL;
+    // perimeter port whose link is down: its router relays all it sends to this side's router on relay_plane
+    std::optional<uint32_t> relay_plane;
 };
 
 struct Vc {
@@ -65,6 +67,7 @@ struct LogicalChannel {
     uint32_t vc = 0;
     ChannelKind kind = ChannelKind::Sender;
     bool injection = false;
+    bool host_rdma = false;             // injection sender fed by the host_rdma service, VC0's last sender
     std::optional<PortDirection> from;  // forwarding sender: where its traffic came in
 };
 
@@ -78,6 +81,8 @@ struct LogicalEdge {
     ChannelIndex from = 0;
     ChannelIndex to = 0;
     Transport transport = Transport::Eth;
+    // eth edges: the far receiver also acks each packet's arrival upstream, on top of the completion ack
+    bool first_level_ack = false;
 };
 
 struct Ring {
@@ -102,7 +107,16 @@ struct LogicalGraph {
 // "m<mesh>.c<chip>.<direction>.p<plane>"
 std::string router_id(const FabricNodeId& node, PortDirection direction, uint32_t plane);
 
-// "rx", "worker", or the direction its traffic came in on
+// "rx", "worker", "host_rdma", or the direction its traffic came in on (a relay sender: its own)
 std::string channel_name(const LogicalChannel& channel);
+
+// A perimeter router's relay sender: it takes what a same-side router on another plane relays, so its traffic comes
+// in from the router's own side.
+bool is_relay_sender(const LogicalGraph& graph, const LogicalChannel& channel);
+
+// A plane-owning perimeter router's receive relay (scenario 4): its VC0 receiver, otherwise idle on a perimeter router
+// (its peer sends only into VC2), taking what a same-side aux router receives. Its packets are VC2 arrivals: it lands
+// and forwards them like the router's VC2 receiver.
+bool is_receive_relay(const LogicalGraph& graph, const LogicalChannel& channel);
 
 }  // namespace tt::tt_fabric::graph

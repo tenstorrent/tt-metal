@@ -115,9 +115,7 @@ def test_fused_matches_chain_t_sharded(mesh_device, channels, pack, rows):
     mesh_rows, mesh_cols = tuple(mesh_device.shape)
     pc = ParallelFactor(factor=mesh_cols, mesh_axis=1)
     preset = resolve_mesh_preset((mesh_rows, mesh_cols), required=False)
-    ccl = CCLManager(
-        mesh_device, num_links=preset.get("num_links", 1), topology=preset.get("topology", ttnn.Topology.Linear)
-    )
+    ccl = CCLManager(mesh_device, num_links=preset.get("num_links", 1))
     batch = 2
     total = rows * mesh_cols
     x = torch.randn(batch, total * pack, channels) * 0.5

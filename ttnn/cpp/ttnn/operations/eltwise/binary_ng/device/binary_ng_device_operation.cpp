@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_ng_device_operation.hpp"
+#include <bit>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "ttnn/device_operation.hpp"
@@ -13,6 +14,7 @@
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/eltwise/unary/device/unary_device_operation.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include <cmath>
 #include <cstdint>
@@ -47,19 +49,25 @@ void validate_fast_and_approximate_mode(
 bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
     using enum BinaryOpType;
     using enum DataType;
+    // The FPU reads a float32 operand through a source register with 10 mantissa bits. When the other operand is a
+    // narrower float, the SFPU keeps the float32 operand exact.
+    const bool mixed_fp32 = binary::dtype_policy::is_mixed_float_pair(a, b) && (a == FLOAT32 || b == FLOAT32);
     switch (val) {
-        case ADD:
         case RSUB:
-            return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+            return !fast_and_approximate_mode || mixed_fp32 ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+        case ADD:
         case SUB:
-            return !fast_and_approximate_mode ||
+            return !fast_and_approximate_mode || mixed_fp32 ||
                    (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case LOGICAL_AND:
         case LOGICAL_OR:
-        case LOGICAL_XOR:
-        case SQUARED_DIFFERENCE: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
+        case LOGICAL_XOR: return a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16);
+        case SQUARED_DIFFERENCE:
+            return mixed_fp32 || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
         case MUL:
-            return !fast_and_approximate_mode || (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16));
+            return !fast_and_approximate_mode ||
+                   (a == b && (a == FLOAT32 || a == INT32 || a == UINT32 || a == UINT16 || a == UINT8 || a == INT8));
         case DIV: return !fast_and_approximate_mode || (a == FLOAT32 && b == FLOAT32) || (a == INT32 && b == INT32);
         // logaddexp and logaddexp2 are fused SFPU kernels templated on the destination
         // precision, so the 16-bit formats route to them as well as float32. Which body they
@@ -68,16 +76,21 @@ bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_a
         // output take the fp32 body rather than the narrow one. Left on the composed
         // EXP/ADD/LOG route, all of them overflow exactly where the fused kernels do not.
         case LOGADDEXP:
-        case LOGADDEXP2: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
-        case LDEXP:
-        case BIAS_GELU:
-        case HYPOT: return (a == FLOAT32 && b == FLOAT32);
+        case LOGADDEXP2:
+        // hypot is a fused SFPU kernel that scales both operands before squaring them, in fp32 whatever the
+        // destination; the FPU route's squares flush below 2^-63 and overflow from 2^64.
+        case HYPOT:
+        // ldexp is a fused SFPU kernel templated on the destination precision too. On the FPU route EXP2 forms 2**b
+        // on its own, which is 0 below b = -126 and saturated from 128 even where a * 2**b is a normal value.
+        case LDEXP: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == BFLOAT8_B || a == BFLOAT4_B);
+        case BIAS_GELU: return (a == FLOAT32 && b == FLOAT32);
         case EQ:
         case NE:
         case GT:
         case LT:
         case GE:
-        case LE: return a == b && (a == FLOAT32 || a == BFLOAT16 || a == INT32 || a == UINT16 || a == UINT32);
+        case LE:
+            return mixed_fp32 || (a == b && (a == FLOAT32 || a == BFLOAT16 || a == INT32 || a == UINT16 || a == UINT32));
         case LCM:
         case GCD: return (a == INT32 && b == INT32);
         case LEFT_SHIFT:
@@ -187,17 +200,6 @@ CoreRangeSet get_worker_grid(
         return device->worker_cores(HalProgrammableCoreType::TENSIX, device->get_sub_device_ids().front());
     }
 
-    // An output config inferred from ND-sharded inputs has no 2D shard spec, so the native path below declines it.
-    if (memory_config_actual.is_sharded() && !memory_config_actual.shard_spec().has_value()) {
-        if (auto workers = get_sub_device_workers(memory_config_actual)) {
-            log_debug(
-                tt::LogOp,
-                "Using ND shard grid of the output memory config for worker grid {}",  // codespell:ignore nd
-                workers->str());
-            return *workers;
-        }
-    }
-
     if (is_native_L1_sharding(
             input_tensor_a.tensor_spec(),
             input_tensor_b ? &input_tensor_b->tensor_spec() : nullptr,
@@ -210,6 +212,16 @@ CoreRangeSet get_worker_grid(
                     return *workers;
                 }
             }
+        }
+    }
+
+    // An output config inferred from a sharded input (ND, or 2D with inputs the native path declines) is written
+    // through the TensorAccessor path, so it runs on the sub-device holding the output shards, as an explicit
+    // sharded memory_config does.
+    if (memory_config_actual.is_sharded()) {
+        if (auto workers = get_sub_device_workers(memory_config_actual)) {
+            log_debug(tt::LogOp, "Using shard grid of the output memory config for worker grid {}", workers->str());
+            return *workers;
         }
     }
     // use all worker cores of the device
@@ -300,6 +312,19 @@ std::optional<tt::tt_metal::Shape> sharded_tensor_shape_in_pages(const Tensor& t
     }
     return sharded_tensor_shape_in_pages(tensor.tensor_spec());
 }
+// A preallocated output's alignment, when it is not the default for the output's dtype, page config and memory
+// config. Such an output (e.g. one tilize_with_val_padding padded past its tile) pads its shape differently from an
+// output the op allocates, which compute_output_specs always gives the default alignment, so it needs its own
+// program. A default alignment keys nothing, so in-place and out-of-place calls still share one.
+std::optional<tt::tt_metal::Alignment> nondefault_output_alignment(const std::optional<Tensor>& output) {
+    if (!output.has_value()) {
+        return std::nullopt;
+    }
+    const auto& layout = output->tensor_spec().tensor_layout();
+    const auto default_alignment =
+        TensorLayout(layout.get_data_type(), layout.get_page_config(), layout.get_memory_config()).get_alignment();
+    return layout.get_alignment() == default_alignment ? std::nullopt : std::optional{layout.get_alignment()};
+}
 }  // namespace
 
 ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
@@ -316,7 +341,8 @@ ttsl::hash::hash_t BinaryNgDeviceOperation::tensor_args_t::to_hash() const {
         sharded_tensor_shape_in_pages(input_tensor_a),
         input_tensor_b.has_value() ? sharded_tensor_shape_in_pages(*input_tensor_b) : std::nullopt,
         // Output dtype can change the program (fp32 DEST). Falls back to a's dtype so in-place calls still share.
-        output_tensor.has_value() ? output_tensor->dtype() : input_tensor_a.dtype());
+        output_tensor.has_value() ? output_tensor->dtype() : input_tensor_a.dtype(),
+        nondefault_output_alignment(output_tensor));
 }
 
 void BinaryNgDeviceOperation::validate_on_program_cache_miss(
@@ -390,20 +416,67 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
             dtype_b);
     }
 
-    const bool is_8bit_sub = attributes.binary_op_type == BinaryOpType::SUB &&
-                             (input_tensor_a.dtype() == DataType::UINT8 || input_tensor_a.dtype() == DataType::INT8);
-    if (is_8bit_sub) {
-        TT_FATAL(input_tensor_a.device()->arch() != tt::ARCH::QUASAR, "8-bit subtract is not supported on Quasar");
+    const bool is_8bit_wrapping_op =
+        ttnn::operations::binary::utils::is_8bit_wrapping_op(attributes.binary_op_type, input_tensor_a.dtype());
+    if (is_8bit_wrapping_op) {
+        TT_FATAL(
+            input_tensor_a.device()->arch() != tt::ARCH::QUASAR,
+            "8-bit add, subtract and multiply are not supported on Quasar");
         const auto output_dtype =
             output_tensor.has_value() ? output_tensor->dtype() : attributes.dtype.value_or(input_tensor_a.dtype());
         TT_FATAL(
             output_dtype == input_tensor_a.dtype(),
-            "Output dtype {} must match the input dtype {} for 8-bit subtract",
+            "Output dtype {} must match the input dtype {} for 8-bit add, subtract and multiply",
             output_dtype,
             input_tensor_a.dtype());
         TT_FATAL(
             attributes.lhs_activations.empty() && attributes.rhs_activations.empty(),
-            "Input activations are not supported for 8-bit subtract (including subalpha)");
+            "Input activations are not supported for 8-bit add, subtract and multiply (including addalpha and "
+            "subalpha)");
+
+        std::optional<DataType> lane_dtype;
+        for (const auto& activation : attributes.post_activations) {
+            if (activation.type() == unary::UnaryOpType::TYPECAST) {
+                const auto target_dtype = unary::utils::typecast_target_dtype(activation);
+                const bool lane_is_float = lane_dtype.has_value() && tt::tt_metal::is_floating_point(*lane_dtype);
+                const bool to_float = target_dtype == DataType::FLOAT32 || target_dtype == DataType::BFLOAT16;
+                TT_FATAL(
+                    to_float || target_dtype == (lane_is_float ? DataType::INT32 : input_tensor_a.dtype()),
+                    "Post activation cast to {} is not supported for 8-bit add, subtract and multiply. A cast is "
+                    "accepted only to the input dtype {}, or through FLOAT32 or BFLOAT16 and back to INT32.",
+                    target_dtype.value_or(DataType::INVALID),
+                    input_tensor_a.dtype());
+                if (target_dtype != input_tensor_a.dtype()) {
+                    const auto source_dtype = unary::utils::typecast_source_dtype(activation);
+                    TT_FATAL(
+                        source_dtype.has_value() &&
+                            (lane_is_float
+                                 ? (*source_dtype == DataType::FLOAT32 || *source_dtype == DataType::BFLOAT16)
+                                 : (*source_dtype == DataType::INT32 || *source_dtype == input_tensor_a.dtype())),
+                        "Post activation cast from {} is not valid here for 8-bit add, subtract and multiply. The "
+                        "value is {} at this point. A cast must read {}.",
+                        source_dtype.value_or(DataType::INVALID),
+                        lane_is_float ? "floating-point" : "an integer",
+                        lane_is_float ? std::string{"FLOAT32 or BFLOAT16"}
+                                      : fmt::format("INT32 or the input dtype {}", input_tensor_a.dtype()));
+                }
+                lane_dtype = target_dtype;
+            } else {
+                TT_FATAL(
+                    !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+                    "Post activation {} cannot run on a {} value of 8-bit add, subtract and multiply. Only casts are "
+                    "accepted between a cast to a floating-point dtype and the cast back to an integer dtype.",
+                    activation.type(),
+                    lane_dtype.value_or(DataType::INT32));
+                unary::validate_integer_input_dtype({activation}, DataType::INT32);
+            }
+        }
+        TT_FATAL(
+            !lane_dtype.has_value() || !tt::tt_metal::is_floating_point(*lane_dtype),
+            "Post activations of 8-bit add, subtract and multiply must end in an integer dtype, but they end in {}. "
+            "A cast to a floating-point dtype is accepted only when a later cast brings the value back to an integer "
+            "dtype.",
+            lane_dtype.value_or(DataType::INT32));
     }
 
     // These pairs have no conversion into a UINT8 output yet, so the packer would write DEST's raw bits.
@@ -430,7 +503,8 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
         validate_activations(attributes.rhs_activations, input_tensor_b->dtype());
     }
     validate_activations(
-        attributes.post_activations, is_8bit_sub ? DataType::INT32 : attributes.dtype.value_or(input_tensor_a.dtype()));
+        attributes.post_activations,
+        is_8bit_wrapping_op ? DataType::INT32 : attributes.dtype.value_or(input_tensor_a.dtype()));
 
     if (attributes.dtype.has_value() && output_tensor.has_value()) {
         TT_FATAL(
@@ -690,6 +764,57 @@ Tensor unshard_incompatible_l1_input(const Tensor& input, const MemoryConfig& ou
     return ttnn::to_memory_config(input, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM});
 }
 
+bool needs_rm_interleaved_detour(
+    const Tensor& a,
+    const Tensor* b,
+    const MemoryConfig& mem_config,
+    const ttnn::Shape& output_shape,
+    DataType output_dtype,
+    const std::optional<Tensor>& output_tensor) {
+    if (a.layout() != Layout::ROW_MAJOR || (b != nullptr && b->layout() != Layout::ROW_MAJOR) ||
+        !operations::binary_ng::any_memory_config_sharded(
+            {&a.memory_config(), b != nullptr ? &b->memory_config() : nullptr, &mem_config})) {
+        return false;
+    }
+    const auto b_spec = b != nullptr ? std::optional<TensorSpec>(b->tensor_spec()) : std::nullopt;
+    if (operations::binary_ng::is_native_L1_sharding(a.tensor_spec(), b_spec, mem_config)) {
+        return false;
+    }
+    // Detour only helps when a sharded operand or a sub-row-paged output can be moved; an unaligned
+    // full-row case with interleaved operands would re-enter here, so leave it to the direct path.
+    const bool output_pages_by_row =
+        !mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+    const bool any_operand_sharded =
+        a.memory_config().is_sharded() || (b != nullptr && b->memory_config().is_sharded());
+    if (output_pages_by_row && !any_operand_sharded) {
+        return false;
+    }
+    const auto c_spec =
+        output_tensor.has_value()
+            ? output_tensor->tensor_spec()
+            : TensorSpec(output_shape, TensorLayout(output_dtype, PageConfig(Layout::ROW_MAJOR), mem_config));
+    const auto split =
+        operations::binary_ng::get_rm_row_split(a.tensor_spec(), b_spec.has_value() ? &*b_spec : nullptr, c_spec);
+    return split.units_per_row > 1 && !split.supported;
+}
+
+Tensor to_interleaved(const Tensor& t) {
+    return t.is_sharded() ? ttnn::to_memory_config(
+                                t, MemoryConfig(TensorMemoryLayout::INTERLEAVED, t.memory_config().buffer_type()))
+                          : t;
+}
+
+bool pages_by_row(const MemoryConfig& mem_config) {
+    return !mem_config.is_sharded() || mem_config.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED;
+}
+
+Tensor reshard_into(
+    const Tensor& interleaved, const MemoryConfig& mem_config, const std::optional<Tensor>& output_tensor) {
+    if (output_tensor.has_value()) {
+        return ttnn::interleaved_to_sharded(interleaved, mem_config, std::nullopt, std::nullopt, output_tensor);
+    }
+    return ttnn::to_memory_config(interleaved, mem_config);
+}
 }  // namespace
 
 ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t binary_ng(
@@ -733,6 +858,35 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
         auto* device = input_tensor_a.device();
         resolved_sub_core_grids =
             device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sub_device_id.value());
+    }
+
+    // A ROW_MAJOR/TILE pair takes the tile path, whose readers treat the row-major buffer as tiles.
+    // Tile both, as ttnn::detail::invoke_binary_ng_impl does for the public ops.
+    if (input_tensor_a.layout() != input_tensor_b.layout()) {
+        const auto tiled = [&](const Tensor& t) {
+            if (t.layout() == Layout::TILE) {
+                return t;
+            }
+            return ttnn::to_layout(
+                t, Layout::TILE, std::nullopt, std::nullopt, t.is_sharded() ? std::nullopt : resolved_sub_core_grids);
+        };
+        return binary_ng(
+            tiled(input_tensor_a),
+            tiled(input_tensor_b),
+            binary_op_type,
+            output_dtype,
+            memory_config,
+            output_tensor,
+            fast_and_approximate_mode,
+            lhs_activations,
+            rhs_activations,
+            post_activations,
+            scalar_value,
+            sub_core_grids,
+            sub_device_id,
+            rtol,
+            atol,
+            equal_nan);
     }
 
     auto subtile_broadcast_type = ttnn::operations::binary_ng::get_subtile_broadcast_type(
@@ -821,6 +975,35 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
         } else {
             log_debug(tt::LogOp, "BinaryNgDeviceOperation: Using provided memory config from function argument");
         }
+    }
+
+    if (needs_rm_interleaved_detour(
+            input_tensor_a,
+            &input_tensor_b,
+            mem_config_actual,
+            operations::binary_ng::compute_broadcasted_output(
+                input_tensor_a.logical_shape(), input_tensor_b.logical_shape()),
+            output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(input_tensor_a.dtype()),
+            output_tensor)) {
+        const bool direct = pages_by_row(mem_config_actual);
+        auto interleaved = binary_ng(
+            to_interleaved(input_tensor_a),
+            to_interleaved(input_tensor_b),
+            binary_op_type,
+            output_dtype,
+            direct ? mem_config_actual : MemoryConfig(TensorMemoryLayout::INTERLEAVED, mem_config_actual.buffer_type()),
+            direct ? output_tensor : std::nullopt,
+            fast_and_approximate_mode,
+            lhs_activations,
+            rhs_activations,
+            post_activations,
+            scalar_value,
+            sub_core_grids,
+            sub_device_id,
+            rtol,
+            atol,
+            equal_nan);
+        return direct ? interleaved : reshard_into(interleaved, mem_config_actual, output_tensor);
     }
 
     const bool native_l1_sharding = ttnn::operations::binary_ng::is_native_L1_sharding(
@@ -943,6 +1126,44 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
         output_layout = Layout::ROW_MAJOR;
     }
 
+    if (input_tensor_a.layout() == Layout::ROW_MAJOR) {
+        auto sharded_mem_config = mem_config_actual;
+        if (mem_config_actual.is_sharded() && !mem_config_actual.shard_spec().has_value() &&
+            !mem_config_actual.nd_shard_spec().has_value()) {
+            sharded_mem_config = MemoryConfig(
+                mem_config_actual.memory_layout(),
+                mem_config_actual.buffer_type(),
+                operations::binary_ng::utils::generate_shard_spec_specless(
+                    input_tensor_a, input_tensor_a.padded_shape(), mem_config_actual.memory_layout(), output_layout));
+        }
+        if (needs_rm_interleaved_detour(
+                input_tensor_a,
+                nullptr,
+                sharded_mem_config,
+                input_tensor_a.logical_shape(),
+                output_tensor.has_value() ? output_tensor->dtype() : output_dtype.value_or(dtype_a),
+                output_tensor)) {
+            const bool direct = pages_by_row(sharded_mem_config);
+            auto interleaved = binary_ng(
+                to_interleaved(input_tensor_a),
+                scalar,
+                binary_op_type,
+                output_dtype,
+                direct ? mem_config_actual
+                       : MemoryConfig(TensorMemoryLayout::INTERLEAVED, mem_config_actual.buffer_type()),
+                direct ? output_tensor : std::nullopt,
+                fast_and_approximate_mode,
+                lhs_activations,
+                rhs_activations,
+                post_activations,
+                std::nullopt,
+                sub_core_grids,
+                sub_device_id,
+                scalar_is_lhs);
+            return direct ? interleaved : reshard_into(interleaved, sharded_mem_config, output_tensor);
+        }
+    }
+
     auto operation_attributes = OperationType::operation_attributes_t{
         binary_op_type,
         {lhs_activations.begin(), lhs_activations.end()},
@@ -975,6 +1196,14 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::BIAS_GELU) {
         operation_attributes.op_params =
             ttnn::operations::binary::BiasGeluParams{.fast_and_approximate = fast_and_approximate_mode.value_or(false)};
+    }
+    if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::LDEXP) {
+        const float value = std::visit([](auto v) { return static_cast<float>(v); }, scalar);
+        // A FLOAT32 input takes a FLOAT32 exponent tile either way, so only other inputs depend on the flag. The flag
+        // puts a bfloat16 a in a 32-bit DST, whose copy changes values below about 2^-115 until #69727 (#68872): with
+        // such an exponent, ldexp of a bfloat16 that small is off by up to 50%.
+        operation_attributes.ldexp_fp32_exponent =
+            dtype_a != DataType::FLOAT32 && (!std::isfinite(value) || (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0);
     }
 
     auto tensor_args = OperationType::tensor_args_t{tensor_a, std::nullopt, output_tensor};

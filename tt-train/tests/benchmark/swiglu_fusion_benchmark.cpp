@@ -17,8 +17,13 @@
 #include "autograd/tensor.hpp"
 #include "benchmark_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
-#include "models/llama.hpp"
+#include "modules/embedding_module.hpp"
+#include "modules/linear_module.hpp"
+#include "modules/module_base.hpp"
+#include "modules/rms_norm_module.hpp"
+#include "ops/binary_ops.hpp"
 #include "ops/losses.hpp"
+#include "ops/swiglu_op.hpp"
 #include "optimizers/adamw.hpp"
 #include "test_utils/random_data.hpp"
 #include "utils/memory_utils.hpp"
@@ -39,9 +44,60 @@ struct ModelShape {
     uint32_t num_blocks;
     uint32_t embedding_dim;
     uint32_t hidden_dim;
-    uint32_t num_heads;
-    uint32_t num_groups;
-    ttml::models::llama::WeightTyingType weight_tying;
+};
+
+// The MLP half of a Llama model: the token embedding, num_blocks blocks of RMSNorm, SwiGLU and a residual add, the
+// final RMSNorm and the output layer. It has no attention, so a step times little besides the SwiGLU blocks.
+class SwiGLUStack : public ttml::modules::ModuleBase {
+public:
+    SwiGLUStack(const ModelShape& shape, uint32_t num_blocks, uint32_t vocab_size) {
+        create_name("swiglu_stack");
+        m_tok_emb = std::make_shared<ttml::modules::Embedding>(vocab_size, shape.embedding_dim);
+        register_module(m_tok_emb, "tok_emb");
+        m_blocks.reserve(num_blocks);
+        for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
+            const auto& block = m_blocks.emplace_back(Block{
+                .norm = std::make_shared<ttml::modules::RMSNormLayer>(shape.embedding_dim),
+                .w1 = std::make_shared<ttml::modules::LinearLayer>(
+                    shape.embedding_dim, shape.hidden_dim, /*has_bias=*/false),
+                .w2 = std::make_shared<ttml::modules::LinearLayer>(
+                    shape.hidden_dim, shape.embedding_dim, /*has_bias=*/false),
+                .w3 = std::make_shared<ttml::modules::LinearLayer>(
+                    shape.embedding_dim, shape.hidden_dim, /*has_bias=*/false),
+            });
+            register_module(block.norm, fmt::format("block_{}_norm", block_idx));
+            register_module(block.w1, fmt::format("block_{}_w1", block_idx));
+            register_module(block.w2, fmt::format("block_{}_w2", block_idx));
+            register_module(block.w3, fmt::format("block_{}_w3", block_idx));
+        }
+        m_ln_fc = std::make_shared<ttml::modules::RMSNormLayer>(shape.embedding_dim);
+        m_fc = std::make_shared<ttml::modules::LinearLayer>(shape.embedding_dim, vocab_size, /*has_bias=*/false);
+        register_module(m_ln_fc, "ln_fc");
+        register_module(m_fc, "fc");
+    }
+
+    [[nodiscard]] ttml::autograd::TensorPtr operator()(const ttml::autograd::TensorPtr& tokens) override {
+        auto out = (*m_tok_emb)(tokens);
+        for (const auto& block : m_blocks) {
+            const auto mlp_out = ttml::ops::swiglu(
+                (*block.norm)(out), block.w1->get_weight(), block.w2->get_weight(), block.w3->get_weight());
+            out = ttml::ops::add(mlp_out, out);
+        }
+        return (*m_fc)((*m_ln_fc)(out));
+    }
+
+private:
+    struct Block {
+        std::shared_ptr<ttml::modules::RMSNormLayer> norm;
+        std::shared_ptr<ttml::modules::LinearLayer> w1;
+        std::shared_ptr<ttml::modules::LinearLayer> w2;
+        std::shared_ptr<ttml::modules::LinearLayer> w3;
+    };
+
+    std::shared_ptr<ttml::modules::Embedding> m_tok_emb;
+    std::vector<Block> m_blocks;
+    std::shared_ptr<ttml::modules::RMSNormLayer> m_ln_fc;
+    std::shared_ptr<ttml::modules::LinearLayer> m_fc;
 };
 
 struct RunResult {
@@ -52,9 +108,9 @@ struct RunResult {
 const std::vector<ModelShape>& all_models() {
     static const std::vector<ModelShape> models = {
         // Reduced block counts as used in N300 comparisons.
-        {"nanollama3", 6, 384, 1024, 6, 3, ttml::models::llama::WeightTyingType::Enabled},
-        {"tinyllama", 4, 2048, 5632, 32, 4, ttml::models::llama::WeightTyingType::Disabled},
-        {"llama1b", 4, 2048, 8192, 32, 8, ttml::models::llama::WeightTyingType::Enabled},
+        {"nanollama3", 6, 384, 1024},
+        {"tinyllama", 4, 2048, 5632},
+        {"llama1b", 4, 2048, 8192},
     };
     return models;
 }
@@ -84,19 +140,6 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
 
     const uint32_t num_blocks = (cfg.stacked_blocks == 0U) ? shape.num_blocks : cfg.stacked_blocks;
     constexpr uint32_t kSyntheticVocabSize = 96U;
-    ttml::models::llama::LlamaConfig model_cfg{
-        .num_heads = shape.num_heads,
-        .num_groups = shape.num_groups,
-        .embedding_dim = shape.embedding_dim,
-        .intermediate_dim = shape.hidden_dim,
-        .dropout_prob = 0.0F,
-        .theta = 10000.0F,
-        .num_blocks = num_blocks,
-        .vocab_size = kSyntheticVocabSize,
-        .max_sequence_length = cfg.sequence_length,
-        .runner_type = ttml::models::llama::RunnerType::Default,
-        .weight_tying = shape.weight_tying,
-    };
 
     auto optimizer_cfg = ttml::optimizers::AdamWConfig{};
     optimizer_cfg.lr = 3e-4F;
@@ -106,9 +149,9 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
     constexpr uint32_t kTargetsSeedBase = 3039U;
     const size_t token_count = static_cast<size_t>(batch_size) * cfg.sequence_length;
     const auto features_host = ttml::test_utils::make_uniform_vector<uint32_t>(
-        token_count, 0U, model_cfg.vocab_size - 1U, kFeaturesSeedBase + batch_size + num_blocks);
+        token_count, 0U, kSyntheticVocabSize - 1U, kFeaturesSeedBase + batch_size + num_blocks);
     const auto targets_host = ttml::test_utils::make_uniform_vector<uint32_t>(
-        token_count, 0U, model_cfg.vocab_size - 1U, kTargetsSeedBase + batch_size + num_blocks);
+        token_count, 0U, kSyntheticVocabSize - 1U, kTargetsSeedBase + batch_size + num_blocks);
     const ttnn::Shape features_shape({batch_size, 1, 1, cfg.sequence_length});
     const ttnn::Shape targets_shape({batch_size, cfg.sequence_length});
 
@@ -123,13 +166,13 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
 
     RunResult result;
 
-    // Memory pass: mirror nano_gpt first-iteration summary semantics.
+    // Memory pass: mirror train.py's first-iteration memory summary semantics.
     ttml::utils::MemoryUsageTracker::clear();
     {
         const auto guard = ttml::utils::MemoryUsageTracker::begin_capture();
         (void)guard;
 
-        auto model_mem = ttml::models::llama::create(model_cfg);
+        auto model_mem = std::make_shared<SwiGLUStack>(shape, num_blocks, kSyntheticVocabSize);
         ttml::utils::MemoryUsageTracker::snapshot("MODEL_CREATION");
 
         auto optimizer_mem = std::make_shared<ttml::optimizers::AdamW>(model_mem->parameters(), optimizer_cfg);
@@ -140,7 +183,7 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
             auto* const dev = &ttml::autograd::ctx().get_device();
             const auto t0 = std::chrono::high_resolution_clock::now();
             optimizer_mem->zero_grad();
-            auto logits = (*model_mem)(features, std::nullopt);
+            auto logits = (*model_mem)(features);
             ttml::utils::MemoryUsageTracker::snapshot("FORWARD_PASS");
             auto loss = ttml::ops::cross_entropy_loss(logits, targets);
             loss->backward();
@@ -164,7 +207,7 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
 
     // Timing pass: use a fresh model, but reuse compiled programs from memory pass.
     {
-        auto model_timed = ttml::models::llama::create(model_cfg);
+        auto model_timed = std::make_shared<SwiGLUStack>(shape, num_blocks, kSyntheticVocabSize);
         auto optimizer_timed = std::make_shared<ttml::optimizers::AdamW>(model_timed->parameters(), optimizer_cfg);
 
         const auto run_step_timed = [&]() -> double {
@@ -172,7 +215,7 @@ RunResult run_single(const ModelShape& shape, const SweepConfig& cfg, const uint
             auto* const dev = &ttml::autograd::ctx().get_device();
             const auto t0 = std::chrono::high_resolution_clock::now();
             optimizer_timed->zero_grad();
-            auto logits = (*model_timed)(features, std::nullopt);
+            auto logits = (*model_timed)(features);
             auto loss = ttml::ops::cross_entropy_loss(logits, targets);
             loss->backward();
             optimizer_timed->step();
@@ -256,7 +299,9 @@ int main() {
             sweep_cfg.sequence_length,
             (sweep_cfg.stacked_blocks == 0U) ? std::string("model.num_blocks")
                                              : std::to_string(sweep_cfg.stacked_blocks));
-        fmt::print("Runs full training-like step: model forward + CE loss + backward + AdamW step.\n");
+        fmt::print(
+            "Runs a training-like step of each preset's MLP blocks, without attention: forward + CE loss + backward + "
+            "AdamW step.\n");
 
         for (const auto& model : models) {
             std::vector<RowSummary> rows;

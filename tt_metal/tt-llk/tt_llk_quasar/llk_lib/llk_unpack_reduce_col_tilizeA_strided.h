@@ -128,6 +128,10 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
         "The FPU reduce has no MIN: the unpacker's partial-face fill clears SrcA to zero for every "
         "pool but MAX, which a min reduce would lose to. Use the SFPU reduce instead "
         "(ckernel_sfpu_reduce.h::calculate_reduce).");
+    static_assert(
+        POOL_TYPE != PoolType::PROD,
+        "The FPU reduce has no PROD: GAPOOL/GMPOOL have no product variant. "
+        "Use the SFPU reduce instead (ckernel_sfpu_reduce.h::calculate_reduce with REDUCE_SCALAR).");
 
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
 
@@ -144,6 +148,7 @@ inline void _llk_unpack_reduce_col_tilizeA_strided_init_(
     if (tensor_shape.face_r_dim == FACE_R_DIM || tensor_shape.total_num_faces() == NUM_FACES)
     {
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
         _llk_unpack_reduce_col_tilizeA_strided_mop_config_(buf_desc_id_0, buf_desc_id_1, full_ct_dim, tensor_shape);
     }
     else

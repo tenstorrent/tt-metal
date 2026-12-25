@@ -7,47 +7,37 @@ chunked perf gate. ``run_mla_inference`` is the shared single-shot forward helpe
 tests/test_kv_cache_table.py and tests/sparse_mla/test_sparse_mla.py.
 """
 
-import math
 import os
-from pathlib import Path
+import sys
 
 import pytest
 import torch
 from loguru import logger
-from transformers.cache_utils import DynamicCache
 from ttnn.device import is_blackhole
 
 import ttnn
-from models.common.utility_functions import hf_cache_layer_kv
-from models.demos.deepseek_v3_d_p.reference.mla_reference import create_mla_reference
+from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
     torus_x_device_params,
     torus_xy_device_params,
-    torus_y_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import RUNS, check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep, measure_host
-from models.demos.deepseek_v3_d_p.tests.reference_runners import run_reference_mla
+from models.demos.deepseek_v3_d_p.tests.ml4_cases import DIRECT_Q_CASES, ML4_FABRIC_PAYLOAD, ssmax_lerope_config_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers, resolve_has_indexer
-from models.demos.deepseek_v3_d_p.tt.mla.rope import (
-    ChunkMetadata,
-    RotarySetup,
-    refresh_llama4_scale,
-    write_chunk_metadata,
-)
+from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata, RotarySetup, write_chunk_metadata
 from models.demos.deepseek_v3_d_p.tt.mla.utils import (
     blockcyclic_cache_host,
     blockcyclic_positions,
     create_balanced_chunk_order,
     reorder_tensor_chunks,
-    reverse_reorder_tensor_chunks,
     rotated_chip_positions,
 )
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.chunked_prefill_utils import (
     cpu_mla_reference,
     load_trace,
@@ -209,297 +199,6 @@ def run_mla_inference(
     return tt_output, hidden_states, chunk_order, shard_dims
 
 
-def run_model(
-    variant,
-    use_pretrained,
-    request,
-    mesh_device,
-    seq_len,
-    skip_host_comparison,
-    scale_down_sl,
-    is_balanced,
-    is_ci_env,
-    is_ci_v2_env,
-    device_params,
-):
-    if use_pretrained and not variant.supports_pretrained:
-        pytest.skip(f"{variant.name!r}: pretrained weights not available")
-
-    weight_type = "Pretrained" if use_pretrained else "Random"
-    logger.info("=" * 80)
-    logger.info(f"Test: Reference vs TT Comparison ({weight_type} Weights, variant={variant.name})")
-    logger.info("=" * 80)
-
-    # Conditionally load fixtures - only load what we need!
-    if use_pretrained:
-        config, weights = request.getfixturevalue("pretrained_mla_layer_weights")
-    else:
-        config, weights = request.getfixturevalue("random_weights")
-
-    topology = per_axis_topology(device_params["fabric_config"])
-
-    sp_axis = 0
-    tp_axis = 1
-
-    mesh_shape = list(mesh_device.shape)
-
-    # 640 tokens on every chip; the global length follows the mesh. max_sl keeps the literal seq_len.
-    if scale_down_sl:
-        seq_len = PREFILL_CHUNK_TOKENS_PER_CHIP * mesh_shape[sp_axis]
-
-    # temp hack
-    config.max_seq_len = seq_len
-
-    # Create reference MLA
-    if use_pretrained:
-        logger.info("Creating reference MLA with pretrained weights...")
-        mla_ref = create_mla_reference(
-            config=config,
-            state_dict={"model.layers.0.self_attn." + k: v for k, v in weights.items()},
-            layer_idx=0,
-            module_path="model.layers.0.self_attn",
-        )
-    else:
-        logger.info("Creating reference MLA with random weights...")
-        mla_ref = create_mla_reference(
-            config=config,
-            state_dict={"model.layers.0.self_attn." + k: v for k, v in weights.items()},
-            layer_idx=0,
-            module_path="model.layers.0.self_attn",
-        )
-
-    # Verify reference MLA exists
-    assert mla_ref is not None, "Reference MLA should exist"
-
-    # Test forward pass comparison
-    logger.info("=" * 80)
-    logger.info(f"Testing forward pass comparison (seq_len={seq_len})")
-    logger.info("=" * 80)
-
-    # Initialize KVPE cache
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BFP8_TILE,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=1,
-    )
-
-    # Run MLA inference using utility function
-    tt_output, hidden_states, chunk_order, shard_dims = run_mla_inference(
-        config=config,
-        weights=weights,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=is_balanced,
-        topology=topology,
-        tt_kvpe_cache=tt_kvpe_cache,
-    )
-
-    batch_size = 1
-
-    # Host comparison: Run reference forward pass if needed
-    if skip_host_comparison == False:
-        # Check for cached reference results to avoid expensive host attention computation
-        env = variant.mla_ref_cache_env or "DEEPSEEK_V3_MLA_REF_CACHE"
-        cache_dir = Path(os.environ.get(env, f"/tmp/{variant.name}_mla_ref_cache"))
-        cache_path = cache_dir / f"{weight_type.lower()}_seq{seq_len}.pt"
-
-        if cache_path.exists():
-            logger.info(f"Loading cached reference results from {cache_path}")
-            cached = torch.load(cache_path, weights_only=True)
-            ref_output = cached["ref_output"]
-            ref_kvpe = cached["ref_kvpe"]
-            logger.info(f"✓ Loaded cached reference results")
-            logger.info(f"  Output shape: {ref_output.shape}")
-        else:
-            assert not (
-                (is_ci_env or is_ci_v2_env) and not scale_down_sl
-            ), "We should not execute CPU computation in the CI for max sl, output cache is missing"
-
-            # Create position IDs
-            position_ids = torch.arange(seq_len, dtype=torch.long).unsqueeze(0).expand(batch_size, seq_len)
-
-            # Run reference forward pass with cache to capture KVPE
-            # Uses F.scaled_dot_product_attention with is_causal=True (no explicit mask needed)
-            logger.info("Running reference CPU forward pass...")
-            mla_ref = mla_ref.eval().to(torch.bfloat16)
-            ref_cache = DynamicCache()
-            with torch.no_grad():
-                ref_output, _, ref_cache = mla_ref(
-                    hidden_states=hidden_states,
-                    position_ids=position_ids,
-                    past_key_value=ref_cache,
-                    use_cache=True,
-                )
-
-            ref_kvpe = hf_cache_layer_kv(ref_cache, 0)[0]  # layer 0
-
-            if not (is_ci_env or is_ci_v2_env):
-                # Save to cache for future runs
-                cache_dir.mkdir(parents=True, exist_ok=True)
-                torch.save({"ref_output": ref_output, "ref_kvpe": ref_kvpe}, cache_path)
-                logger.info(f"✓ Saved reference results to {cache_path}")
-
-            logger.info(f"✓ Reference forward pass complete")
-            logger.info(f"  Input shape:  {hidden_states.shape}")
-            logger.info(f"  Output shape: {ref_output.shape}")
-            logger.info(f"  Output dtype: {ref_output.dtype}")
-            logger.info(f"  Output mean:  {ref_output.mean().item():.4f}")
-            logger.info(f"  Output std:   {ref_output.std().item():.4f}")
-
-        # Compare TT output with reference output
-        tt_output_cpu = ttnn.to_torch(
-            tt_output,
-            mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape),
-        ).to(torch.bfloat16)
-
-        if is_balanced:
-            tt_output_cpu = reverse_reorder_tensor_chunks(tt_output_cpu, chunk_order, seq_dim=2)
-
-        _, pcc_message = assert_with_pcc(ref_output.unsqueeze(0), tt_output_cpu, 0.98)
-        logger.info(f"Output PCC is {pcc_message}")
-
-        # Validate KVPE cache contents
-        # Reference KVPE: [batch, 1, seq_len, kv_lora_rank + qk_rope_head_dim]
-        # ref_kvpe is already available (loaded from cache or computed above)
-
-        # Read back KVPE cache from device
-        # Cache is replicated across TP, so concat TP replicas on dim 1 (unused) and discard extras
-        tt_kvpe_cache_torch = ttnn.to_torch(
-            tt_kvpe_cache.storage,
-            mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 1), mesh_shape=mesh_device.shape),
-        ).to(torch.bfloat16)
-        tt_kvpe_cache_torch = tt_kvpe_cache_torch[:1, :1, :, :]
-
-        logger.info("Starting synchronize call")
-        ttnn.synchronize_device(mesh_device)
-        logger.info("Synchronize call ended")
-
-        logger.debug("  Distributed synchronization started")
-        ttnn.distributed_context_barrier()
-        logger.debug("✓ Distributed synchronization completed")
-
-        if is_balanced:
-            tt_kvpe_cache_torch = reverse_reorder_tensor_chunks(tt_kvpe_cache_torch, chunk_order, seq_dim=2)
-
-        # Check PCC separately for KV (latent) and PE (rope) parts
-        kv_lora_rank = config.kv_lora_rank
-        _, kv_pcc_message = assert_with_pcc(
-            ref_kvpe[:, :, :, :kv_lora_rank], tt_kvpe_cache_torch[:, :, :, :kv_lora_rank], 0.99
-        )
-        logger.info(f"KVPE cache KV part PCC is {kv_pcc_message}")
-        _, pe_pcc_message = assert_with_pcc(
-            ref_kvpe[:, :, :, kv_lora_rank:], tt_kvpe_cache_torch[:, :, :, kv_lora_rank:], 0.99
-        )
-        logger.info(f"KVPE cache PE part PCC is {pe_pcc_message}")
-
-        # MLA reference check. Returns None when the variant has no reference.
-        # Only run reference for shorter sequence lengths so we don't go OOM on host.
-        if seq_len <= 5 * 1024:
-            position_ids_ref = torch.arange(seq_len, dtype=torch.long).unsqueeze(0)
-            logger.info(f"Running MLA reference (model={variant.name})")
-            ref_out = run_reference_mla(
-                variant,
-                config=config,
-                weights=weights,
-                hidden_states=hidden_states,
-                position_ids=position_ids_ref,
-            )
-            if ref_out is not None:
-                _, ref_pcc_message = assert_with_pcc(ref_out.unsqueeze(0), tt_output_cpu, variant.mla_pcc_threshold)
-                logger.info(f"[reference_output] PCC: {ref_pcc_message}")
-                del ref_out
-        else:
-            logger.info(f"Skipping MLA reference comparison for seq_len={seq_len}")
-    else:
-        logger.info("Starting synchronize call")
-        ttnn.synchronize_device(mesh_device)
-        logger.info("Synchronize call ended")
-
-        logger.debug("  Distributed synchronization started")
-        ttnn.distributed_context_barrier()
-        logger.debug("✓ Distributed synchronization completed")
-
-    logger.success(f"✓ Reference and TT comparison with {weight_type} weights successful")
-
-
-# sp x tp -- Mistral Small 4 bringup. Modelled on the DeepSeek single-shot MLA test (removed upstream in #55619) and deliberately narrowed;
-# every axis that test sweeps is pinned here to ONE value unless it changes the number being measured.
-#   mesh_device        (8, 4) only. Production SP-axis shape for this box; a (2, 4) PCC is not a
-#                      production-shape result, and the TTNN weight cache is keyed on device count.
-#   device_params      fabric2d only. FABRIC_1D is not in CI_ALLOWED_FABRICS for BH galaxy (8,4), so
-#                      pinning it skips the row; TorusXY needs a certified cabling descriptor.
-#   use_pretrained     random only. This row measures the MLA math, which the random-weight path
-#                      exercises identically; the pretrained checkpoint is covered by the chunked
-#                      rows below and by the transformer row.
-#   seq_len            5k and 25k, as Kimi. 25k is the row that crosses position 8192, where the
-#                      llama4 query temperature starts to apply (scale 1.139 at 25600, exactly 1.0
-#                      at 5120), so it is the only case here that exercises it.
-#   skip_host_comparison  check_pcc only. skip_check does the device work and computes NO PCC; the
-#                      gate for this step IS the PCC, so that case would be a silent zero-signal run.
-#   is_balanced        sequential only.
-# scale_down_sl stays swept (2 cases per seq_len): it is the one axis that changes the seq_len
-# actually run (max_sl 5120/25600 vs scaled_sl (sl//32)*8 = 1280/6400), which exercises different
-# padding/rotation paths. Only the max_sl references are staged; the scaled ones recompute.
-#
-# NOT WIRED ON PURPOSE: reference_attention_cls. run_reference_mla returns None for a variant with
-# no reference (reference_runners.py:63), so the [reference_output] PCC is skipped and the three
-# gate PCCs below still come from create_mla_reference -- the vendored DeepSeek MLA, which is
-# variant-independent. Whether that vendored reference is the right truth for Mistral is a separate
-# question and is deliberately NOT settled by this test.
-@pytest.mark.parametrize("mesh_device", [(8, 4)], ids=["8x4"], indirect=True)
-@pytest.mark.parametrize(
-    "device_params",
-    [
-        {
-            "fabric_config": ttnn.FabricConfig.FABRIC_2D,
-        },
-    ],
-    ids=["fabric2d"],
-    indirect=True,
-)
-@pytest.mark.parametrize("use_pretrained", [False], ids=["random"])
-@pytest.mark.parametrize("scale_down_sl", [False, True], ids=["max_sl", "scaled_sl"])
-@pytest.mark.parametrize("seq_len", [PREFILL_CHUNK_TOKENS, 25 * 1024], ids=["seq5k", "seq25k"])
-@pytest.mark.parametrize("skip_host_comparison", [False], ids=["check_pcc"])
-@pytest.mark.parametrize("is_balanced", [False], ids=["sequential"])
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 bringup targets the Blackhole galaxy")
-@pytest.mark.timeout(0)
-def test_mistral_small4_mla(
-    use_pretrained,
-    request,
-    mesh_device,
-    seq_len,
-    skip_host_comparison,
-    scale_down_sl,
-    is_balanced,
-    is_ci_env,
-    is_ci_v2_env,
-    device_params,
-    variant,
-):
-    run_model(
-        variant,
-        use_pretrained,
-        request,
-        mesh_device,
-        seq_len,
-        skip_host_comparison,
-        scale_down_sl,
-        is_balanced,
-        is_ci_env,
-        is_ci_v2_env,
-        device_params,
-    )
-
-
 # ---------------------------------------------------------------------------------------------------
 # Unified chunked-prefill driver. One loop (preload -> N iters of write+rope+ring_mla -> compare)
 # parametrized by where the prefix/reference come from. See test_mla_chunked_prefill below.
@@ -530,6 +229,22 @@ K3_CHUNKED_HOST_TARGETS_MS = {"untraced": 11.649, "traced": 10.006}
 _CHUNKED_DEVICE_PARAMS = {"l1_small_size": 1152, "trace_region_size": 16 * 1024 * 1024}
 
 
+def _gate_accuracy(pairs: dict, bars: dict) -> None:
+    """Gate each (reference, device) pair of ``pairs`` on its bar in ``bars`` (name -> measure_accuracy's PCC and NRMSE
+    thresholds) after logging every metric; a bar without a measurement or a measurement without a
+    bar fails."""
+    failures = [f"{name}: no measurement" for name in bars.keys() - pairs.keys()]
+    failures += [f"{name}: no bar" for name in pairs.keys() - bars.keys()]
+    report = []
+    for name, (expected, actual) in pairs.items():
+        if name in bars:
+            result = measure_accuracy(expected.float(), actual.float(), name=name, **bars[name])
+            report.append(f"{name}: PCC {result.pcc:.6f}, NRMSE {result.nrmse:.5f}")
+            logger.info(f"  {report[-1]}")
+            failures += result.failures
+    assert not failures, "\n".join(failures) + "\nmeasured: " + "; ".join(report)
+
+
 def _run_chunked_prefill(
     request,
     mesh_device,
@@ -547,11 +262,23 @@ def _run_chunked_prefill(
     tight_cache=False,
     tp_shard_kv=False,
     sp_axis=0,
+    config_weights=None,
+    has_indexer=None,
+    check_chunk=None,
+    layer_idx=0,
+    accuracy_bars=None,
 ):
     """Unified chunked-prefill scenario, decoupled from the reference.
 
-    `sp_axis` is the mesh axis the sequence is split over; TP takes the other one. 1 is the
-    4x4-stage layout, where SP's ring is mesh axis 1.
+    `config_weights` is a (config, weights) pair that replaces the variant fixtures', for a model with no
+    registered variant weights; `has_indexer` is ttMLA's (None resolves it from the config); `check_chunk`
+    is called as check_chunk(mla_tt, tt_h, chunk_in) before each forward, for a check on one step of it.
+    `layer_idx` is the layer the device and the CPU reference build, for a config with per-layer schedules.
+    `accuracy_bars` gates the full measured output (``output``) and the KV cache's halves (``k_nope``, ``k_pe``)
+    against the reference: name -> measure_accuracy's thresholds (``pcc_threshold``, ``nrmse_threshold``),
+    for one user. None leaves them to the 0.98 PCC gates.
+
+    `sp_axis` is the mesh axis the sequence is split over; TP takes the other one.
 
     `reference` selects how inputs + ground truth are produced -- independent of prefill_len / env:
       * "cpu"   -> synthetic inputs + torch MLA reference (k_pe in Meta basis). Partial-chunk iters
@@ -571,6 +298,8 @@ def _run_chunked_prefill(
     # Same exclusion, same reason: a reference run pays a CPU torch pass this measurement does not want.
     if host_times is not None and reference is not None:
         pytest.skip("host_times needs reference=None (func) -- accuracy is the cpu/trace path's job")
+    det_runs = request.config.getoption("--mla-determinism-reps")
+    det_runs = RUNS if det_runs is None else det_runs
     tp_axis = 1 - sp_axis
     if topology is None:
         topology = per_axis_topology(mesh_device=mesh_device)
@@ -637,7 +366,9 @@ def _run_chunked_prefill(
             f"{len(overruns)} iteration(s) pad past it, worst {max(overruns) + chunk_size_global}"
         )
 
-    if use_pretrained:
+    if config_weights is not None:
+        config, weights = config_weights
+    elif use_pretrained:
         # MLA-only fixture: this driver uses nothing but the attention weights, and the full-layer one
         # cannot load Kimi-K3's MXFP4 MoE side.
         config, weights = request.getfixturevalue("pretrained_mla_layer_weights")
@@ -669,7 +400,7 @@ def _run_chunked_prefill(
         elif reference == "cpu":
             torch.manual_seed(42 + u)
             hidden = torch.randn(total_len, hidden_size, dtype=torch.bfloat16)
-            ref_out, ref_kvpe = cpu_mla_reference(config, weights, hidden)
+            ref_out, ref_kvpe = cpu_mla_reference(config, weights, hidden, layer_idx)
         else:  # None -> functional / perf, no reference
             torch.manual_seed(100 + u)
             hidden = torch.randn(total_len, hidden_size, dtype=torch.bfloat16)
@@ -690,7 +421,7 @@ def _run_chunked_prefill(
         config,
         weights,
         mesh_device,
-        layer_idx=0,
+        layer_idx=layer_idx,
         seq_len=seq_len_cache,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
@@ -700,8 +431,10 @@ def _run_chunked_prefill(
         active_seq_len=chunk_size_global,
         slot_num=num_users,
         layer_num=1,
+        first_layer_idx=layer_idx,
         # None, not False: False would turn off a sparse variant's dedup.
         tp_shard_kv=True if tp_shard_kv else None,
+        has_indexer=has_indexer,
     )
     rope_setup = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
     indexed_rope = rope_setup.get_rope_tensors_indexed(
@@ -712,7 +445,7 @@ def _run_chunked_prefill(
         tail_slack=tight_cache,
     )
     # Persistent, refreshed per chunk; None for every variant without a query temperature.
-    llama4_scale_buf = rope_setup.make_llama4_scale_buffer(chunk_size_global)
+    ssmax_terms_buf = rope_setup.make_ssmax_terms_buffer(chunk_size_global)
     tt_kvpe_cache = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.BFP8_TILE,
         hf_config=config,
@@ -822,13 +555,10 @@ def _run_chunked_prefill(
                     )
                     for val in (u, kv_actual, valid_end)
                 )
-                # 4th field is Mistral's query-scale buffer (None elsewhere), refreshed here by
-                # write_chunk_metadata so the scalars and the scale advance together.
-                kv_pad_metadata = ChunkMetadata(*scalars, llama4_scale_buf)
+                kv_pad_metadata = ChunkMetadata(*scalars, ssmax_terms_buf)
                 write_chunk_metadata(
                     kv_pad_metadata,
                     (u, kv_actual, valid_end),
-                    hf_config=config,
                     mesh_device=mesh_device,
                     chunk_size_global=chunk_size_global,
                     sp_axis=sp_axis,
@@ -854,8 +584,10 @@ def _run_chunked_prefill(
                     metadata=kv_pad_metadata,
                 )
 
+            if check_chunk is not None:
+                check_chunk(mla_tt, tt_h, chunk_in)
             if determinism_check:
-                # On device (tests/measure/determinism.py): RUNS eager forwards and RUNS replays of a captured one,
+                # On device (tests/measure/determinism.py): det_runs eager forwards and RUNS replays of a captured one,
                 # each against the first, and the first replay against the first eager run. Collect rather than
                 # assert: one report listing every non-deterministic (user, iter).
                 failure = check_determinism(
@@ -867,6 +599,7 @@ def _run_chunked_prefill(
                         attach=mla_tt.set_trace_controller,
                         detach=lambda: mla_tt.set_trace_controller(None),
                     ),
+                    runs=det_runs,
                 )
                 logger.info(f"  user {u} iter {i}: determinism {'FAIL' if failure else 'PASS'}")
                 if failure:
@@ -916,7 +649,7 @@ def _run_chunked_prefill(
             msg = "\n".join(f"user {u} iter {i}: {failure}" for u, i, failure in det_failures)
             pytest.fail(f"Chunked prefill is not deterministic:\n{msg}")
         logger.success(
-            f"✓ Chunked prefill determinism: {RUNS} eager runs, {RUNS} replays and traced vs eager identical "
+            f"✓ Chunked prefill determinism: {det_runs} eager runs, {RUNS} replays and traced vs eager identical "
             f"for every forward ({n_iters} iter(s) x {num_users} user(s))"
         )
         return
@@ -926,6 +659,8 @@ def _run_chunked_prefill(
         return
 
     # ---- per-user full-measured-region output PCC ----
+    assert accuracy_bars is None or num_users == 1, "accuracy_bars gate one user"
+    accuracy_pairs = {}
     for u in range(num_users):
         if users[u]["ref_out"] is None:
             continue
@@ -933,6 +668,8 @@ def _run_chunked_prefill(
         ref_meas = users[u]["ref_out"][prefill_len:].reshape(1, 1, -1, hidden_size)
         _, msg = assert_with_pcc(ref_meas, meas, 0.98)
         logger.info(f"  user {u} full measured output PCC: {msg}")
+        if accuracy_bars is not None:
+            accuracy_pairs["output"] = (ref_meas, meas)
 
     # ---- check the measured KV cache vs the reference. The rotation accumulates into the canonical
     #      block-cyclic layout, so blockcyclic_positions un-rotates the final cache (incl. partial
@@ -956,343 +693,24 @@ def _run_chunked_prefill(
             if trace_pe_interleave:  # HF half-split -> device Meta basis
                 ref_pe = torch.stack([ref_pe[:, : d // 2], ref_pe[:, d // 2 :]], dim=-1).reshape(-1, d)
             _, nope_msg = assert_with_pcc(ref[:, :kv_lora], dev[:, :kv_lora], 0.98)
-            _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
+            if ref_pe.shape[-1] == 0:
+                # A per-layer NoPE layer: the reference latent has no rope part, and the device's record keeps
+                # the rope columns as zeros.
+                nonzero = int(dev[:, kv_lora:].count_nonzero())
+                assert nonzero == 0, f"user {u}: {nonzero} nonzero rope-column values in a NoPE layer's KV cache"
+                pe_msg = "no rope part, device columns all zero"
+            else:
+                _, pe_msg = assert_with_pcc(ref_pe, dev[:, kv_lora:], 0.98)
             basis = "Meta-aligned" if trace_pe_interleave else "direct"
             logger.info(f"  user {u} KV cache PCC -- k_nope: {nope_msg}  k_pe[{basis}]: {pe_msg}")
+            if accuracy_bars is not None:
+                accuracy_pairs["k_nope"] = (ref[:, :kv_lora], dev[:, :kv_lora])
+                if ref_pe.shape[-1]:
+                    accuracy_pairs["k_pe"] = (ref_pe, dev[:, kv_lora:])
 
+    if accuracy_bars is not None:
+        _gate_accuracy(accuracy_pairs, accuracy_bars)
     logger.success(f"✓ Chunked prefill passed ({'trace' if use_trace else 'cpu'} ref, {num_users} user(s))")
-
-
-# ---------------------------------------------------------------------------------------------------
-# Direct checks on the llama4 query-scale tensor. These read the tensor back off-device and compare it
-# to rotated_chip_positions ground truth, INSTEAD of inferring correctness from an output PCC.
-#
-# Why not an output-PCC test: the query temperature moves full-output PCC by ~0.002 against this file's
-# 0.98 gate (measured by disabling the device side: rot-allfull 0.9918 -> 0.9910, deep-50k+5k
-# 0.9994 -> 0.9972). So every chunked scenario passes with the term absent, AND passes with it applied
-# to the WRONG ROWS -- which is the bug this was written after finding. The first implementation used
-# arange(start, start + chunk), correct only when `start` is slab-aligned; both scenarios used to
-# "confirm" it happened to be slab-aligned, so neither could see it.
-#
-# Offsets cover aligned (0, 5120, 51200) and rotated (640 chip-aligned, 672 mid-chip straddle, 4480
-# last chip, 6400 multi-slab) starts, each either crossing 8192 or sitting past it, so the scale
-# actually varies across chips rather than being uniform.
-@pytest.mark.parametrize("mesh_device", [(8, 4)], ids=["8x4"], indirect=True)
-@pytest.mark.parametrize(
-    "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
-    ids=["line"],
-    indirect=True,
-)
-@pytest.mark.parametrize("kv_actual", [0, 640, 672, 4480, 5120, 6400, 7680, 8192, 51200])
-@pytest.mark.parametrize("route", ["host", "buffer", "runtime"])
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 is validated on Blackhole only")
-@pytest.mark.timeout(0)
-def test_llama4_query_scale_matches_rotated_positions(request, mesh_device, kv_actual, route, variant, device_params):
-    """The per-chip scale values must match the positions those chips actually carry.
-
-    All three delivery routes, because nothing else covers them:
-      * "host"    -> ttMLA builds the tensor from a host actual_start (single-shot / scalar path).
-      * "buffer"  -> refresh_llama4_scale writes the persistent buffer the traced path reads.
-      * "runtime" -> TtPrefillRuntime's own writer, so the arguments it passes are covered too.
-
-    The chunked scenarios cannot check any of this: an unrefreshed buffer holds ones, which is just
-    "no scale", and that is inside the PCC gate's noise.
-    """
-    chunk_size_global = 5120
-    sp_axis, tp_axis = 0, 1
-    sp = mesh_device.shape[sp_axis]
-    chunk_local = chunk_size_global // sp
-    seq_len_cache = ((kv_actual + 2 * chunk_size_global) // chunk_size_global) * chunk_size_global
-
-    config, weights = request.getfixturevalue("random_weights")
-    config.max_seq_len = seq_len_cache
-
-    mla_tt = ttMLA(
-        config,
-        weights,
-        mesh_device,
-        layer_idx=0,
-        seq_len=seq_len_cache,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        topology=ttnn.Topology.Linear,
-        is_chunked=True,
-        active_seq_len=chunk_size_global,
-        slot_num=1,
-        layer_num=1,
-    )
-    assert mla_tt._llama4_beta is not None, "llama_4_scaling_beta is not reaching ttMLA"
-
-    if route == "host":
-        tt_scale = mla_tt._llama4_scale(kv_actual, chunk_local, None)
-    else:
-        setup = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
-        buf = setup.make_llama4_scale_buffer(chunk_size_global)
-        assert buf is not None, "RotarySetup did not allocate the persistent buffer"
-        if route == "buffer":
-            refresh_llama4_scale(buf, config, mesh_device, kv_actual, chunk_size_global, sp_axis=sp_axis)
-        else:
-            # Nothing in-tree constructs a TtPrefillRuntime (it needs the full model and a trace
-            # region), so a stub carrying the four attributes the method touches stands in for one.
-            meta = tuple(
-                ttnn.from_torch(
-                    torch.tensor([0], dtype=torch.int64).reshape(1, 1, 1, 1),
-                    device=mesh_device,
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-                )
-                for _ in range(3)
-            )
-            write_chunk_metadata(
-                ChunkMetadata(*meta, buf),
-                (0, kv_actual, kv_actual + chunk_size_global),
-                hf_config=config,
-                mesh_device=mesh_device,
-                chunk_size_global=chunk_size_global,
-                sp_axis=sp_axis,
-            )
-            start_back = ttnn.to_torch(meta[1], mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-            assert int(start_back.flatten()[0]) == kv_actual, "metadata[1] was not written"
-        tt_scale = buf
-
-    shard_dims = [None, None]
-    shard_dims[sp_axis] = 2
-    shard_dims[tp_axis] = 1  # head dim is replicated; concat and read one slice
-    got = ttnn.to_torch(
-        tt_scale, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape)
-    )
-
-    beta = mla_tt._llama4_beta
-    orig_max = mla_tt._llama4_orig_max
-    positions = rotated_chip_positions(kv_actual, sp, chunk_local)
-    flat = torch.tensor([positions[c][r] for c in range(sp) for r in range(chunk_local)], dtype=torch.float32)
-    want = 1.0 + beta * torch.log(1.0 + torch.floor(flat / orig_max))
-
-    actual = got[0, 0, :, 0].float()
-    n_distinct = int(want.unique().numel())
-    logger.info(
-        f"kv_actual={kv_actual} route={route}: {n_distinct} distinct scale value(s), "
-        f"range [{want.min():.6f}, {want.max():.6f}]"
-    )
-    torch.testing.assert_close(actual, want.to(actual.dtype), rtol=0, atol=4e-3)
-
-    # A uniform chunk cannot distinguish a correct row map from a permuted one, so pin which cases are
-    # supposed to vary. A chunk varies iff it straddles a multiple of orig_max; sitting entirely inside
-    # one window (kv_actual=8192 -> positions 8192..13311) is uniform and correct.
-    straddles = (kv_actual // orig_max) != ((kv_actual + chunk_size_global - 1) // orig_max)
-    assert (n_distinct > 1) == straddles, (
-        f"kv_actual={kv_actual}: expected {'varying' if straddles else 'uniform'} scale, "
-        f"got {n_distinct} distinct value(s)"
-    )
-
-
-# The rows above check the scale tensor's VALUES. None of them checks that it reaches tt_q: the 27
-# direct rows call _llama4_scale itself, and the trace-replay row multiplies a synthetic q of its own.
-# Deleting the multiply in _q_stem leaves every one of them green. This row closes that gap by running
-# _q_stem twice, scale active and scale suppressed, and asserting the ratio between the two outputs is
-# the scale itself -- so the wiring is covered rather than inferred. Output PCC cannot do this job, for
-# the same reason given above: the temperature moves full-output PCC by ~0.002 against a 0.98 gate.
-@pytest.mark.parametrize("mesh_device", [(8, 4)], ids=["8x4"], indirect=True)
-@pytest.mark.parametrize(
-    "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D}],
-    ids=["line"],
-    indirect=True,
-)
-# Past 8192, so the scale is not 1.0 and the assertion can actually fail. At 5120 the scale is exactly
-# 1.0 and this test would pass with the multiply deleted.
-@pytest.mark.parametrize("kv_actual", [25600], ids=["past_8192"])
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 is validated on Blackhole only")
-@pytest.mark.timeout(0)
-def test_llama4_query_scale_is_applied_in_q_stem(request, mesh_device, kv_actual, variant, device_params):
-    """The query temperature must be applied to tt_q, not merely computed correctly."""
-    chunk_size_global = 5120
-    sp_axis, tp_axis = 0, 1
-    sp = mesh_device.shape[sp_axis]
-    chunk_local = chunk_size_global // sp
-    seq_len_cache = ((kv_actual + 2 * chunk_size_global) // chunk_size_global) * chunk_size_global
-
-    config, weights = request.getfixturevalue("random_weights")
-    config.max_seq_len = seq_len_cache
-
-    mla_tt = ttMLA(
-        config,
-        weights,
-        mesh_device,
-        layer_idx=0,
-        seq_len=seq_len_cache,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        topology=ttnn.Topology.Linear,
-        is_chunked=True,
-        active_seq_len=chunk_size_global,
-        slot_num=1,
-        layer_num=1,
-    )
-    assert mla_tt._llama4_beta is not None, "llama_4_scaling_beta is not reaching ttMLA"
-
-    rope_setup = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
-    rope_tensors = rope_setup.get_rope_tensors_indexed(
-        cache_seq_len_global=seq_len_cache, chunk_size_global=chunk_size_global
-    )
-
-    # _q_stem deallocates qr, so build one input per call from the same host tensor.
-    torch.manual_seed(0)
-    qr_host = torch.randn(1, 1, chunk_local, config.q_lora_rank, dtype=torch.float32)
-
-    def _q_stem_output(apply_scale: bool):
-        qr = ttnn.from_torch(
-            qr_host,
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-        )
-        saved = mla_tt._llama4_beta
-        if not apply_scale:
-            mla_tt._llama4_beta = None  # skips the multiply in _q_stem
-        try:
-            out = mla_tt._q_stem(qr, rope_tensors, kv_actual, chunk_local, metadata=None)
-        finally:
-            mla_tt._llama4_beta = saved
-        shard_dims = [None, None]
-        shard_dims[sp_axis] = 2
-        shard_dims[tp_axis] = 1
-        return ttnn.to_torch(
-            out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape)
-        ).float()
-
-    scaled = _q_stem_output(apply_scale=True)
-    plain = _q_stem_output(apply_scale=False)
-
-    beta, orig_max = mla_tt._llama4_beta, mla_tt._llama4_orig_max
-    positions = rotated_chip_positions(kv_actual, sp, chunk_local)
-    flat = torch.tensor([positions[c][r] for c in range(sp) for r in range(chunk_local)], dtype=torch.float32)
-    want = 1.0 + beta * torch.log(1.0 + torch.floor(flat / orig_max))
-    assert want.min() > 1.0, f"kv_actual={kv_actual} produced scale 1.0; the test cannot fail as written"
-
-    # ttMLA applies the scale to the q_a latent, upstream of q_b_proj, wkv_b1 and RoPE, so each output
-    # element is a long dot product of rounded scaled inputs. An element-wise scaled/plain ratio is
-    # then noisy wherever that dot product nearly cancels. Compare per row (= per position, where the
-    # scale is constant) with the least-squares ratio <scaled, plain> / <plain, plain> instead: it is
-    # the scale when the multiply is wired, and 1.0 when it is not.
-    ref = plain[0, :, :, :].permute(1, 0, 2).reshape(plain.shape[2], -1)  # [rows, heads * width]
-    got = scaled[0, :, :, :].permute(1, 0, 2).reshape(scaled.shape[2], -1)
-    ratio = (got * ref).sum(-1) / (ref * ref).sum(-1)
-    logger.info(
-        f"kv_actual={kv_actual}: expected scale range [{want.min():.6f}, {want.max():.6f}], "
-        f"observed per-row ratio range [{ratio.min():.6f}, {ratio.max():.6f}]"
-    )
-    torch.testing.assert_close(ratio, want.to(ratio.dtype), rtol=1e-2, atol=0)
-
-
-# ---------------------------------------------------------------------------------------------------
-# Does a CAPTURED trace read the scale buffer's live contents, or a capture-time snapshot?
-#
-# That one ttnn semantic is why the traced path uses a persistent buffer refreshed per chunk instead of
-# a host-built tensor. If a replay saw a snapshot, every chunk after the captured one would silently
-# carry the captured chunk's temperature, and the chunked PCC gate could not see it.
-#
-# Deliberately a two-op trace, not a full MLA forward: attention at a 51200-token offset reads 51200
-# tokens of prior KV, so a replay-vs-eager comparison there has to preload the cache identically before
-# each measured run -- which tests cache bookkeeping on top of the thing actually in question.
-#
-# Offsets 0 (scale 1.0) and 51200 (1.194591) are 19% apart and each uniform across the chunk, so a
-# snapshot and a live read are unmistakable and no rotation reasoning is needed to read the result.
-@pytest.mark.parametrize("mesh_device", [(8, 4)], ids=["8x4"], indirect=True)
-@pytest.mark.parametrize(
-    "device_params",
-    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 16 * 1024 * 1024}],
-    ids=["line"],
-    indirect=True,
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 is validated on Blackhole only")
-@pytest.mark.timeout(0)
-def test_llama4_scale_buffer_is_live_under_trace_replay(request, mesh_device, variant, device_params):
-    """A replay must pick up a refreshed scale buffer, and must not change without one."""
-    chunk_size_global = 5120
-    sp_axis, tp_axis = 0, 1
-    off_a, off_b = 0, 51200
-    seq_len_cache = ((off_b + 2 * chunk_size_global) // chunk_size_global) * chunk_size_global
-
-    config, _ = request.getfixturevalue("random_weights")
-    config.max_seq_len = seq_len_cache
-    scale_buf = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).make_llama4_scale_buffer(
-        chunk_size_global
-    )
-    assert scale_buf is not None, "RotarySetup did not allocate the persistent buffer"
-
-    rope_scaling = config.rope_scaling
-    beta, orig_max = rope_scaling["llama_4_scaling_beta"], rope_scaling["original_max_position_embeddings"]
-    expect = {off: 1.0 + beta * math.log(1.0 + off // orig_max) for off in (off_a, off_b)}
-    assert expect[off_a] != expect[off_b], "offsets must differ in scale or this test proves nothing"
-
-    # The operand stands in for what ttMLA scales: the normed q_a latent, [1, 1, S, q_lora_rank],
-    # SP-sharded on the sequence and replicated across TP (see rope._llama4_scale_geometry). The read
-    # back concatenates the replicated TP copies on dim 1 and keeps one.
-    in_dims = [None, None]
-    in_dims[sp_axis] = 2
-    shard_dims = [None, None]
-    shard_dims[sp_axis] = 2
-    shard_dims[tp_axis] = 1
-    q = ttnn.from_torch(
-        torch.ones(1, 1, chunk_size_global, config.q_lora_rank, dtype=torch.bfloat16),
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=in_dims),
-    )
-
-    refresh_llama4_scale(scale_buf, config, mesh_device, off_a, chunk_size_global, sp_axis=sp_axis)
-    out = ttnn.multiply(q, scale_buf)  # warm/compile before recording
-    ttnn.synchronize_device(mesh_device)
-    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    out = ttnn.multiply(q, scale_buf)
-    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-    ttnn.synchronize_device(mesh_device)
-
-    def replayed():
-        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-        got = ttnn.to_torch(
-            out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape)
-        )
-        return got[0, 0, :, 0].float()
-
-    try:
-        at_a = replayed()
-        torch.testing.assert_close(
-            at_a, torch.full_like(at_a, expect[off_a]), rtol=0, atol=4e-3, msg="replay at the captured offset is wrong"
-        )
-
-        refresh_llama4_scale(scale_buf, config, mesh_device, off_b, chunk_size_global, sp_axis=sp_axis)
-        at_b = replayed()
-        logger.info(f"trace replay: offset {off_a} -> {at_a[0]:.6f}, offset {off_b} -> {at_b[0]:.6f}")
-        torch.testing.assert_close(
-            at_b,
-            torch.full_like(at_b, expect[off_b]),
-            rtol=0,
-            atol=4e-3,
-            msg=(
-                f"after refreshing to offset {off_b} a replay still produced {at_b[0]:.6f} (expected "
-                f"{expect[off_b]:.6f}); the captured graph reads a capture-time SNAPSHOT, so the "
-                "persistent-buffer design does not hold and the traced path needs the position math "
-                "evaluated on-device instead"
-            ),
-        )
-
-        torch.testing.assert_close(replayed(), at_b, rtol=0, atol=0, msg="replay is not deterministic")
-    finally:
-        ttnn.release_trace(mesh_device, tid)
 
 
 # Functionality scenarios (id, kwargs) -- PURE FUNCTIONALITY: no mesh, no reference. Mesh and
@@ -1320,6 +738,8 @@ _CHUNKED_SCENARIOS = (
         # a drifted start can overrun. See tight_cache in the driver.
         ("padoverflow-1u", dict(iters_isl=[5120 - 32] * 2 + [32], tight_cache=True)),
         ("deep-50k+5k", dict(iters_isl=[5120], prefill_len=50 * 1024)),
+        # The DIDT weekly soak (tests/didt/runner_configs/weekly.json, mla-soak): a 200k prefix, k3 func only.
+        ("deep-200k+5k", dict(iters_isl=[5120], prefill_len=200 * 1024)),
         ("deep-2u", dict(iters_isl=[5120, 5120], prefill_len=50 * 1024, num_users=2)),
     ]
 )
@@ -1334,20 +754,20 @@ _CHUNKED_SCENARIOS = (
         # fallback fragments general L1 enough that a later op's static circular buffers collide.
         #
         pytest.param((8, 4), torus_xy_device_params(**_CHUNKED_DEVICE_PARAMS), 0, id="torus-xy-8x4"),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(**_CHUNKED_DEVICE_PARAMS),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(l1_small_size=1152),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -1356,18 +776,25 @@ _CHUNKED_SCENARIOS = (
 @pytest.mark.parametrize("kwargs", [kw for _, kw in _CHUNKED_SCENARIOS], ids=[sid for sid, _ in _CHUNKED_SCENARIOS])
 @pytest.mark.parametrize(
     "variant",
-    ["kimi_k2_7", "kimi_k3", "mistral_small_4"],
+    ["kimi_k3"],
     indirect=True,
-    # Name the Kimi generation explicitly. pytest -k is substring-based, so the ids must stay
-    # disjoint: "k2_7" and "k3" cannot cross-match, whereas a bare "kimi" id would match both
-    # generations and silently widen every `-k` selector (CI yaml, tests/perf/test_mla_perf.py).
-    # "mistral4" matches the transformer/block rows' id, so one `-k mistral4` selects this model
-    # across all three; `-k mistral` still finds it, and no other variant here shares the prefix.
-    ids=["k2_7", "k3", "mistral4"],
+    ids=["k3"],
 )
 @pytest.mark.parametrize("use_metadata_tensor", [False, True], ids=["scalar", "metadata"])
 @pytest.mark.parametrize("determinism_check", [False, True], ids=["no_determinism", "with_determinism"])
 @pytest.mark.parametrize("tp_shard_kv", [False, True], ids=["sp_only", "tp_sharded"])
+# deep-200k+5k is the DIDT soak's case alone: k3, func, with_determinism, the 8x4 galaxy. The variant-unqualified CI
+# selectors (k3) pin no scenario, a CPU reference over a 200k prefix is not worth its time, and a 4x4 stage
+# holds twice the per-chip KV.
+@pytest.mark.uncollect_if(
+    pred=lambda **p: p["kwargs"].get("prefill_len") == 200 * 1024
+    and not (
+        p["variant"] == "kimi_k3"
+        and p["reference"] is None
+        and p["determinism_check"]
+        and tuple(p["mesh_device"]) == (8, 4)
+    )
+)
 @pytest.mark.timeout(0)
 def test_mla_chunked_prefill(
     request,
@@ -1387,19 +814,8 @@ def test_mla_chunked_prefill(
     variant has no registered trace), or run with no reference ('func'). Select with e.g.
     -k 'maxedge-1u and trace and 8x4'. See _run_chunked_prefill.
 
-    Real weights on the CPU-reference path: point the variant's HF env var (KIMI_K2_7_HF_MODEL /
-    KIMI_K3_HF_MODEL) at a checkpoint to validate the chunked path against the CPU torch reference
-    with pretrained weights instead of random. create_mla_reference is config-driven and
-    architecture-agnostic (Kimi's YaRN/theta flow through, absorbed-MLA math matches the variant's own
-    reference), so this works for both variants. It complements the GPU-trace path, which only
-    replays full-chunk iters and so never exercises real weights across the rotation/partial-chunk edge
-    scenarios that the cpu path covers. Without the env var, fall back to random. kimi_k2_7 has no
-    registered golden MLA trace (https://github.com/tenstorrent/tt-metal/issues/54973), so selecting
-    'trace' for it fails rather than silently passing; it runs the cpu and func paths, otherwise the
-    same config-driven driver on any arch/mesh.
-
     kimi_k3 (NoPE + output gate, 96 heads) runs 'scalar' only -- 'metadata' is skipped explicitly
-    below. Unlike kimi_k2_7 it runs 'trace', taking real weights from layer 3 via
+    below. It runs 'trace', taking real weights from layer 3 via
     variant.pretrained_mla_layer. Its rotation scenarios still matter: rotation comes from the
     block-cyclic cache write and the causal offset, not from RoPE."""
     # Per-variant, not module-level: two CI selectors for this test are variant-unqualified, so
@@ -1412,15 +828,10 @@ def test_mla_chunked_prefill(
     # Incidental, not a K3 guarantee; re-enable when K3 has a runtime that actually feeds metadata.
     if variant.name == "kimi_k3" and use_metadata_tensor:
         pytest.skip("kimi_k3 has no runtime, so the metadata (device-scalar) path is unreachable for it")
-    # Same reason as K3's: the variant-unqualified CI selectors for this test would otherwise run
-    # Mistral on Wormhole T3K, where it has never been brought up.
-    if variant.name == "mistral_small_4" and not is_blackhole():
-        pytest.skip("mistral_small_4 is validated on Blackhole only")
     # Variant-agnostic, not a name check: mla_trace_defaults is the adapter's own declaration that
     # no golden was ever recorded ("Empty = ..." in adapter.py), which is exactly the condition the
     # assert in _run_chunked_prefill reports. Skipping up front reads as out of scope instead of as
     # a hard failure, and any future variant without a trace is covered without editing this file.
-    # Mistral is the case that needs it today; 'cpu' and 'func' cover all 13 scenarios between them.
     if reference == "trace" and not variant.mla_trace_defaults:
         pytest.skip(f"no golden MLA trace recorded for {variant.name}; use reference='cpu' or 'func'")
     # Opt into real weights on the cpu path when the variant's checkpoint env var is set. The "trace"
@@ -1442,28 +853,407 @@ def test_mla_chunked_prefill(
     )
 
 
-@pytest.mark.parametrize("mesh_device", [(8, 1)], ids=["8x1"], indirect=True)
-@pytest.mark.parametrize("device_params", [torus_y_device_params(l1_small_size=1152)], ids=["torus-y"], indirect=True)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], ids=["mistral4"], indirect=True)
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 LoudBox perf targets Blackhole")
-@pytest.mark.timeout(0)
-def test_mistral4_mla_chunked_prefill_loudbox(request, mesh_device, device_params, variant):
-    """One functional 50k-prefix + 5k-chunk MLA forward at the PP4 stage shape.
+# ---------------------------------------------------------------------------------------------------
+# Direct Q (config.q_lora_rank None, Mistral Large 4): q = q_proj(hidden), with no q latent.
+#
+# One 4x4 prefill stage (a Galaxy tray half) as Mistral Large 4 lays it out: SP=4 on the axis-0 line,
+# TP=4 on the axis-1 ring, the fabric opened at the model's packet size.
+_ML4_STAGE_4X4 = pytest.mark.parametrize(
+    "mesh_device,device_params",
+    [
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(fabric_payload_size=ML4_FABRIC_PAYLOAD, **_CHUNKED_DEVICE_PARAMS),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-x-4x4",
+        ),
+    ],
+    indirect=True,
+)
 
-    Prefix preparation is outside MLA_START/MLA_END. Scalar metadata and determinism checks are
-    pinned so the perf wrapper measures exactly one forward. Use an eight-device LoudBox or a
-    Galaxy column exposed with TT_VISIBLE_DEVICES; the fixture requires eight visible devices.
-    """
+
+# Per-layer NoPE (config.no_rope_layers, Mistral Large 4: every 4th layer): the model's layer 3. Built from the
+# model's config and the layer index alone: ttMLA and MLAReference each read the schedule. The reference builds HF's
+# NoPE layer (no rope columns anywhere, a 512-wide latent); the device keeps zero rope columns (ttMLA.layer_config),
+# so its cache record and query rows are as wide as a RoPE layer's.
+_NOPE_LAYER = 3
+
+
+# ---------------------------------------------------------------------------------------------------
+# SSMax query scaling and LeRoPE (Mistral Large 4). The CPU reference is MLAReference, checked against the HF
+# classes during bring-up (that check is not in the tree).
+#
+# The output PCC gate alone does not certify SSMax: measured on the CPU reference at the reduced case,
+# an SSMax factor built from chunk-local positions leaves the second chunk's output at PCC 0.9925
+# against the true one, above the 0.98 gate. So the assembled query itself is compared as values, the
+# device's (scaled, absorbed, rotated) rows against the same rows computed on the host from the chunk's
+# input and its global positions; the mutation tests below must fail that comparison.
+_SSMAX_LEROPE_Q_GATE = "SSMax/LeRoPE query"
+# Two clean 4x4 runs of the chunked cases at b17fed0a59a. Worst head relative error was 0.01372
+# for the absorbed query and 0.00964 for the rotated part.
+SSMAX_LEROPE_QUERY_MAX_REL_ERROR = 0.03
+# The existing gates are unchanged. Comments show the lowest PCC and highest NRMSE across both runs.
+# NoPE layers have no rotated key (k_pe).
+SSMAX_LEROPE_BARS = {
+    "reduced": {  # clean worst (rope, nope, metadata rows): PCC, NRMSE
+        "output": dict(pcc_threshold=0.99951, nrmse_threshold=0.032),  # 0.999515, 0.03193
+        "k_nope": dict(pcc_threshold=0.999938, nrmse_threshold=0.012),  # 0.999939, 0.01128
+        "k_pe": dict(pcc_threshold=0.999947, nrmse_threshold=0.011),  # 0.999948, 0.01082
+    },
+    "ml4": {
+        "output": dict(pcc_threshold=0.9986, nrmse_threshold=0.054),  # 0.998642, 0.05311
+        "k_nope": dict(pcc_threshold=0.999914, nrmse_threshold=0.014),  # 0.999915, 0.01364
+        "k_pe": dict(pcc_threshold=0.999919, nrmse_threshold=0.016),  # 0.999920, 0.01501
+    },
+}
+
+
+def _lerope_rotate(config, x, positions):
+    """x [rows, ..., rope] rotated as HF MistralLarge4TextRotaryEmbedding rotates it, in the device's interleaved
+    pair order: pair i = columns (2i, 2i + 1) by the float32 angle position * (yarn inv_freq_i * exp(alpha_i))."""
+    from models.demos.deepseek_v3.reference.modeling_deepseek import DeepseekV3YarnRotaryEmbedding
+
+    rope_scaling = config.rope_scaling
+    inv_freq = DeepseekV3YarnRotaryEmbedding(
+        dim=config.qk_rope_head_dim,
+        max_position_embeddings=1,
+        base=config.rope_theta * 1.0,
+        device="cpu",
+        scaling_factor=rope_scaling["factor"],
+        original_max_position_embeddings=rope_scaling["original_max_position_embeddings"],
+        beta_fast=rope_scaling["beta_fast"],
+        beta_slow=rope_scaling["beta_slow"],
+    ).inv_freq.float()
+    angle = positions.float()[:, None] * (inv_freq * config.lerope_alpha.float().exp())
+    shape = (-1,) + (1,) * (x.dim() - 2) + (angle.shape[-1],)
+    cos, sin = angle.cos().reshape(shape), angle.sin().reshape(shape)
+    even, odd = x[..., 0::2], x[..., 1::2]
+    return torch.stack((even * cos - odd * sin, odd * cos + even * sin), dim=-1).flatten(-2)
+
+
+def _expected_ssmax_lerope_query(config, weights, layer_idx, hidden, positions, ssmax=True):
+    """HF MistralLarge4TextAttention's query for `hidden` [rows, hidden_size] at `positions` [rows], in the form
+    ttMLA._q_heads returns it: [rows, heads, kv_lora_rank + qk_rope_head_dim] = each head's nope columns absorbed
+    through its kv_b_proj rows, then its rotated rope columns (zeros on a NoPE layer), all times the head's SSMax
+    factor scale_h * ln(pos + 1) + bias_h (`ssmax` False leaves the factor out). The factor's inputs are rounded
+    to bf16 as HF's are; the arithmetic is float32."""
+    heads = config.num_attention_heads
+    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+    rope_dim = config.qk_rope_head_dim if config.no_rope_layers[layer_idx] else 0
+    nope_dim = qk_head_dim - rope_dim
+    rows = hidden.shape[0]
+    q = (hidden.float() @ weights["q_proj.weight"].float().T).reshape(rows, heads, qk_head_dim)
+    if ssmax:
+        log_pos = (positions + 1).float().log().to(torch.bfloat16).float()
+        scale, bias = weights["softmax_scaling.scale"].float(), weights["softmax_scaling.bias"].float()
+        q = q * (scale[None, :] * log_pos[:, None] + bias[None, :])[..., None]
+    kv_b = weights["kv_b_proj.weight"].float().reshape(heads, nope_dim + config.v_head_dim, config.kv_lora_rank)
+    absorbed = torch.einsum("rhn,hnk->rhk", q[..., :nope_dim], kv_b[:, :nope_dim])
+    if rope_dim:
+        rotated = _lerope_rotate(config, q[..., nope_dim:], positions)
+    else:
+        rotated = torch.zeros(rows, heads, config.qk_rope_head_dim)
+    return torch.cat((absorbed, rotated), dim=-1)
+
+
+def _worst_head_rel_error(got, expected, unscaled):
+    """Largest per-head error norm of got [rows, heads, width] against expected, relative to the larger of the
+    head's norm in `expected` and in `unscaled`, the same query without the SSMax factor.
+
+    Not relative to `expected` alone: the factor of a head with a negative scale passes through zero at
+    ln(pos + 1) = bias / -scale, which the checkpoint's ranges put near position 1e6 (one head of
+    ssmax_lerope_config_weights' 64 has a factor of 0.005 there). The query of such a head is the rounding of a
+    cancelling sum, on which HF's own bf16 arithmetic differs from the exact sum of the same bf16 inputs by 61%
+    (13% in the last chunk), so its error is measured against the size of what cancels."""
+    error = (got - expected).norm(dim=(0, 2))
+    return (error / torch.maximum(expected.norm(dim=(0, 2)), unscaled.norm(dim=(0, 2)))).max().item()
+
+
+def _check_ssmax_lerope_query(mla_tt, tt_query, config, weights, hidden, positions, valid, label):
+    """The device's assembled query (ttMLA._q_heads' output, not consumed) against the host's for the rows `valid`.
+    Each part is bounded per head (_worst_head_rel_error): one head with a wrong factor moves the whole query's
+    error norm by an eighth of its own at 64 heads."""
+    mesh_device = mla_tt.mesh_device
+    concat_dims = [None, None]
+    concat_dims[mla_tt.tp_axis] = 1
+    concat_dims[mla_tt.sp_axis] = 2
+    query = ttnn.to_torch(
+        tt_query, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=concat_dims, mesh_shape=mesh_device.shape)
+    ).to(torch.float32)[0]
+    query = query.permute(1, 0, 2)[valid]  # [rows, heads, kv_lora_rank + rope]
+    host = (config, weights, mla_tt.layer_idx, hidden[valid], positions[valid])
+    expected = _expected_ssmax_lerope_query(*host)
+    unscaled = _expected_ssmax_lerope_query(*host, ssmax=False)
+    assert query.shape == expected.shape, f"query {tuple(query.shape)} vs host {tuple(expected.shape)}"
+    kv_lora = config.kv_lora_rank
+    absorbed = _worst_head_rel_error(query[..., :kv_lora], expected[..., :kv_lora], unscaled[..., :kv_lora])
+    if config.no_rope_layers[mla_tt.layer_idx]:
+        rotated = _worst_head_rel_error(query[..., kv_lora:], expected[..., kv_lora:], unscaled[..., kv_lora:])
+    else:
+        nonzero = int(query[..., kv_lora:].count_nonzero())
+        assert nonzero == 0, f"{nonzero} nonzero values in a NoPE layer's rope columns of the query"
+        rotated = 0.0
+    logger.info(
+        f"  {_SSMAX_LEROPE_Q_GATE} {label}: worst head relative error absorbed {absorbed:.5f}, rotated {rotated:.5f}"
+    )
+    for part, rel in (("absorbed", absorbed), ("rotated", rotated)):
+        assert (
+            rel < SSMAX_LEROPE_QUERY_MAX_REL_ERROR
+        ), f"{_SSMAX_LEROPE_Q_GATE} {label}: {part} part, worst head relative error {rel:.5f}"
+
+
+def _ssmax_lerope_bars(case, config, layer_idx):
+    """``case``'s bars for ``layer_idx``: a NoPE layer's cache has no rotated key to gate (its zeros are checked
+    exactly)."""
+    bars = dict(SSMAX_LEROPE_BARS[case])
+    if not config.no_rope_layers[layer_idx]:  # HF's flag: True where the layer rotates
+        del bars["k_pe"]
+    return bars
+
+
+def _run_ssmax_lerope_chunked_prefill(
+    request, mesh_device, device_params, monkeypatch, case, layer_idx, use_metadata_tensor=False
+):
+    """_run_chunked_prefill for an SSMax/LeRoPE layer against the CPU reference; every forward's assembled query is
+    also compared with the host's (_check_ssmax_lerope_query), read where the forward itself produces it."""
+    _, _, chunk, iters_isl = DIRECT_Q_CASES[case]
+    config, weights = ssmax_lerope_config_weights(case, layer_idx)
+    chunk_inputs = []
+    checked = []
+
+    qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+
+    def remember_chunk(mla_tt, tt_h, chunk_in):
+        assert mla_tt._ssmax and mla_tt.ssmax_weight is not None, "the layer was built without SSMax"
+        if not config.no_rope_layers[layer_idx]:
+            # What a NoPE layer is built as. PCC cannot see a wrong softmax scale, so the scale is checked as a
+            # value: the model's qk width, not the padded rows' (qk_head_dim + qk_rope_head_dim).
+            assert mla_tt.scale == qk_head_dim**-0.5, f"softmax scale {mla_tt.scale} != {qk_head_dim}**-0.5"
+            assert mla_tt._use_nope and mla_tt._apply_rope == mla_tt._apply_rope_none, "a NoPE layer has a rotation"
+            assert (mla_tt.qk_nope_head_dim, mla_tt.qk_rope_head_dim) == (qk_head_dim, config.qk_rope_head_dim)
+        chunk_inputs.append(chunk_in)
+
+    q_heads = ttMLA._q_heads
+
+    def q_heads_checked(self, *args, **kwargs):
+        tt_query = q_heads(self, *args, **kwargs)
+        index = len(checked)
+        # The chunks start at multiples of the chunk here, so each chip group holds its rows in position order.
+        start = sum(iters_isl[:index])
+        assert start % chunk == 0
+        positions = start + torch.arange(chunk)
+        _check_ssmax_lerope_query(
+            self,
+            tt_query,
+            config,
+            weights,
+            chunk_inputs[index],
+            positions,
+            positions < start + iters_isl[index],
+            f"chunk {index} (positions {start}..{start + iters_isl[index] - 1})",
+        )
+        checked.append(index)
+        return tt_query
+
+    monkeypatch.setattr(ttMLA, "_q_heads", q_heads_checked)
     _run_chunked_prefill(
         request,
         mesh_device,
-        reference=None,
+        iters_isl=iters_isl,
+        reference="cpu",
+        chunk_size_global=chunk,
         topology=per_axis_topology(device_params["fabric_config"]),
-        use_metadata_tensor=False,
-        determinism_check=False,
-        iters_isl=[5120],
-        prefill_len=50 * 1024,
+        use_metadata_tensor=use_metadata_tensor,
+        sp_axis=0,
+        config_weights=(config, weights),
+        has_indexer=False,
+        check_chunk=remember_chunk,
+        layer_idx=layer_idx,
+        accuracy_bars=_ssmax_lerope_bars(case, config, layer_idx),
     )
+    assert checked == list(range(len(iters_isl))), f"query checked for chunks {checked}"
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize(
+    "case,layer_idx,use_metadata_tensor",
+    [
+        ("reduced", 0, False),
+        ("reduced", _NOPE_LAYER, False),
+        ("reduced", 0, True),
+        ("ml4", 0, False),
+    ],
+    # (the ML4 MLA block's determinism: test_mistral_large_4_indexer's full -> shared window, which runs the indexer)
+    ids=["reduced-accuracy", "reduced-nope-accuracy", "reduced-metadata-accuracy", "ml4-accuracy"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_ssmax_lerope_chunked_prefill(
+    request, mesh_device, device_params, monkeypatch, case, layer_idx, use_metadata_tensor
+):
+    """An SSMax/LeRoPE layer on device against the CPU MLA reference over two chunks, the second at a position
+    offset: every chunk's assembled query as values, the attention output and the KV cache. `metadata` carries the chunk's SSMax position terms in
+    the trace path's ChunkMetadata buffer instead of a host-built tensor; the NoPE row is a layer with SSMax and
+    no rotation, built at the model's qk width (softmax scale, zero rope columns)."""
+    _run_ssmax_lerope_chunked_prefill(
+        request, mesh_device, device_params, monkeypatch, case, layer_idx, use_metadata_tensor
+    )
+
+
+def _ssmax_without_ln_term(monkeypatch):
+    # The attention's binding only: the indexer's SSMax weight comes from rope.ssmax_weight_host itself.
+    mla_module = sys.modules[ttMLA.__module__]
+    weight_host = mla_module.ssmax_weight_host
+    monkeypatch.setattr(
+        mla_module,
+        "ssmax_weight_host",
+        lambda scale, bias, head_dim: weight_host(torch.zeros_like(scale), bias, head_dim),
+    )
+
+
+def _ssmax_with_chunk_local_positions(monkeypatch):
+    mla_module = sys.modules[ttMLA.__module__]
+    terms_host = mla_module.ssmax_position_terms_host
+    monkeypatch.setattr(
+        mla_module, "ssmax_position_terms_host", lambda start, sp, chunk_local: terms_host(0, sp, chunk_local)
+    )
+
+
+def _lerope_alpha_ignored(monkeypatch):
+    monkeypatch.setattr(sys.modules[RotarySetup.__module__], "lerope_alpha", lambda hf_config: None)
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize(
+    "mutate,failing_chunk,failing_part",
+    [
+        (_ssmax_without_ln_term, 0, "absorbed"),
+        (_ssmax_with_chunk_local_positions, 1, "absorbed"),
+        (_lerope_alpha_ignored, 0, "rotated"),
+    ],
+    ids=["no-ln-term", "chunk-local-positions", "alpha-ignored"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_ssmax_lerope_fault_fails_the_query_gate(
+    request, mesh_device, device_params, monkeypatch, expect_error, mutate, failing_chunk, failing_part
+):
+    """Mutation controls for test_mla_ssmax_lerope_chunked_prefill's reduced row, each a fault in the device's own
+    build: the SSMax weight without its ln term (bias only), the position terms from chunk-local positions (right
+    in the first chunk, wrong from the second), and tables built without alpha. Each must fail the query
+    comparison, in the chunk and the part of the query the fault reaches first."""
+    mutate(monkeypatch)
+    with expect_error(
+        AssertionError, rf"^{_SSMAX_LEROPE_Q_GATE} chunk {failing_chunk} .*: {failing_part} part"
+    ) as failure:
+        _run_ssmax_lerope_chunked_prefill(request, mesh_device, device_params, monkeypatch, "reduced", 0)
+    logger.info(f"{request.node.callspec.id}: {failure.value}")
+
+
+_ML4_MAX_POSITIONS = MistralLarge4Config.MAX_POSITION_EMBEDDINGS  # 2**20
+
+
+@_ML4_STAGE_4X4
+@pytest.mark.parametrize("start", [401 * 2560, 409 * 2560], ids=["ln-step", "last-chunk"])
+@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
+@pytest.mark.timeout(0)
+def test_mla_ssmax_lerope_stems_near_one_million_positions(mesh_device, device_params, start):
+    """The Q stem (q_proj, SSMax, absorption, LeRoPE) and the KV stem's rotated k_pe at the model's width and
+    chunk, for a chunk near position 2**20, as values against the host. `ln-step` is the chunk in which the bf16
+    ln(pos + 1) of the SSMax terms steps from 13.8125 to 13.875; `last-chunk` ends at the model's last position,
+    1,048,575, where a float32 rotation angle is a multiple of 1/16 rad.
+
+    Stems only: a block at these positions needs a million-token KV prefix and a CPU reference of it. The layer
+    is built with a two-chunk KV cache; the rotation tables cover every position, as a full-length run's do."""
+    case = "ml4"
+    hidden_size, _, chunk, _ = DIRECT_Q_CASES[case]
+    config, weights = ssmax_lerope_config_weights(case)
+    sp_axis, tp_axis = 0, 1
+    sp = mesh_device.shape[sp_axis]
+    chunk_local = chunk // sp
+    table_positions = 410 * chunk  # the first whole number of chunks covering 2**20 positions
+    assert table_positions >= _ML4_MAX_POSITIONS > start
+    config.max_seq_len = table_positions
+
+    mla_tt = ttMLA(
+        config,
+        weights,
+        mesh_device,
+        layer_idx=0,
+        seq_len=2 * chunk,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        is_balanced=False,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        is_chunked=True,
+        active_seq_len=chunk,
+        slot_num=1,
+        layer_num=1,
+        first_layer_idx=0,
+        has_indexer=False,
+    )
+    rope_tensors = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
+        cache_seq_len_global=table_positions, chunk_size_global=chunk
+    )
+    kvpe_cache = init_mla_kv_cache(
+        cache_format=MlaKvCacheFormat.BFP8_TILE,
+        hf_config=config,
+        mesh_device=mesh_device,
+        seq_len=2 * chunk,
+        mesh_shape=list(mesh_device.shape),
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=1,
+        num_users=1,
+    )
+
+    chip_positions = rotated_chip_positions(start, sp, chunk_local)
+    positions = torch.tensor([chip_positions[c][r] for c in range(sp) for r in range(chunk_local)])
+    assert positions.tolist() == list(range(start, start + chunk)), "a chunk-aligned start holds its rows in order"
+    valid = positions < _ML4_MAX_POSITIONS
+    terms = (positions[valid] + 1).float().log().to(torch.bfloat16).float()
+    logger.info(
+        f"positions {start}..{int(positions[valid].max())} ({int(valid.sum())} rows): bf16 ln(pos + 1) takes "
+        f"{sorted(set(terms.tolist()))}"
+    )
+    if start == 401 * 2560:
+        assert sorted(set(terms.tolist())) == [13.8125, 13.875], "the chunk does not hold the ln step it is named for"
+    else:
+        assert int(positions[valid].max()) == _ML4_MAX_POSITIONS - 1
+
+    torch.manual_seed(42)
+    hidden = torch.randn(chunk, hidden_size, dtype=torch.bfloat16)
+    hidden[~valid] = 0.0
+    shard_dims = [None, None]
+    shard_dims[tp_axis] = -1
+    shard_dims[sp_axis] = -2
+    tt_h = ttnn.from_torch(
+        hidden.reshape(1, 1, chunk, hidden_size),
+        device=mesh_device,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        layout=ttnn.TILE_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
+    )
+
+    tt_q = mla_tt._ssmax_scale(mla_tt._q_direct(tt_h), start, chunk_local, None)
+    tt_query = mla_tt._q_heads(tt_q, rope_tensors, start, chunk_local, None)
+    _check_ssmax_lerope_query(mla_tt, tt_query, config, weights, hidden, positions, valid, f"start {start}")
+    ttnn.deallocate(tt_query)
+
+    _, _, intermediates = mla_tt._kv_stem(tt_h, rope_tensors, start, chunk_local, True, kvpe_cache)
+    concat_dims = [None, None]
+    concat_dims[tp_axis] = 1  # every TP rank holds the reduced rows
+    concat_dims[sp_axis] = 2
+    k_pe = ttnn.to_torch(
+        intermediates["tt_kv_rope"],
+        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=concat_dims, mesh_shape=mesh_device.shape),
+    ).to(torch.float32)[0]
+    assert all(torch.equal(k_pe[0], k_pe[rank]) for rank in range(1, k_pe.shape[0])), "TP ranks differ in k_pe"
+    kv_a = hidden.float() @ weights["kv_a_proj_with_mqa.weight"].float().T
+    expected = _lerope_rotate(config, kv_a[:, config.kv_lora_rank :], positions)
+    rel = ((k_pe[0][valid] - expected[valid]).norm() / expected[valid].norm()).item()
+    logger.info(f"  KV stem k_pe at start {start}: relative error {rel:.5f}")
+    assert rel < SSMAX_LEROPE_QUERY_MAX_REL_ERROR, f"KV stem k_pe at start {start}: relative error {rel:.5f}"
 
 
 @pytest.mark.parametrize(

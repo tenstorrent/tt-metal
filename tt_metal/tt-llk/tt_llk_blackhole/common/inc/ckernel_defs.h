@@ -42,27 +42,29 @@ inline bool requires_disabled_src_zero_flag(const std::uint32_t srca_dst_format,
     return (srca_dst_format == static_cast<std::uint32_t>(DataFormat::UInt16)) || (srcb_dst_format == static_cast<std::uint32_t>(DataFormat::UInt16));
 }
 
-enum Srcs
+// Source register selector, written into instruction fields (e.g. UNPACR Unpack_block_selection).
+// Plain integer constants rather than an enum class so they can be used directly as encoding values.
+struct p_srcs
 {
-    SrcA = 0,
-    SrcB = 1,
-    SrcC = 2
+    constexpr static std::uint32_t SrcA = 0;
+    constexpr static std::uint32_t SrcB = 1;
+    constexpr static std::uint32_t SrcC = 2;
 };
 
-enum Unpackers
+enum class Unpackers
 {
     Unp0   = 0,
     Unp1   = 1,
     UnpAll = 2
 };
 
-enum DstStart
+enum class DstStart
 {
     StartZero = 0,
     StartHalf = 1
 };
 
-enum DstClear
+enum class DstClear
 {
     ClearRow    = 0,
     Clear16Rows = 1,
@@ -70,7 +72,7 @@ enum DstClear
     ClearFull   = 3
 };
 
-enum ThreadId
+enum class ThreadId
 {
     BriscThreadId  = 0,
     UnpackThreadId = 1,
@@ -84,27 +86,27 @@ enum class DataLayout
     ROW_MAJOR = 1
 };
 
-enum DstTileShape
+enum class DstTileShape
 {
     Tile32x32 = 0,
     Tile32x16 = 1,
     Tile16x16 = 2
 };
 
-enum UnpackDestination
+enum class UnpackDestination
 {
     SrcRegs = 0,
     DestReg = 1
 };
 
-enum register_space_e
+enum class register_space_e
 {
     TDMA_REGS     = 0x0,
     LOCAL_REGS    = 0x1,
     ADDR_COUNTERS = 0x2
 };
 
-enum SortDir : bool
+enum class SortDir : bool
 {
     ArgMax = false,
     ArgMin = true,
@@ -154,7 +156,7 @@ constexpr auto to_underlying(T t) noexcept
 }
 
 template <ThreadId thread_id>
-constexpr bool IS_TRISC_THREAD = thread_id == MathThreadId || thread_id == PackThreadId || thread_id == UnpackThreadId;
+constexpr bool IS_TRISC_THREAD = thread_id == ThreadId::MathThreadId || thread_id == ThreadId::PackThreadId || thread_id == ThreadId::UnpackThreadId;
 
 inline constexpr std::uint32_t masked_data_format(std::uint32_t data_format)
 {
@@ -399,7 +401,59 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // Fused GLU / MoE-gate kernels with a Blackhole kernel only (clamped_silu_glu.h, situ_glu.h,
+    // moe_gate_sqrt_softplus.h): the harness dispatches them on Blackhole.
+    CLAMPED_SILU_GLU                = 65,
+    SITU_GLU                        = 66,
+    MOE_GATE_SQRT_SOFTPLUS_ADD_BIAS = 67,
+    // Fused BF16 backward kernels (<op>_bw_tile): x in Dest tile idst, grad in idst + 1, result in place.
+    // Numbered from 100, clear of the out-of-order SILU_GLU (64) and GEGLU_TANH (63) above: an aliased
+    // value would make the harness dispatch that op as a backward kernel.
+    ABS_BW          = 100,
+    ACOS_BW         = 101,
+    ASIN_BW         = 102,
+    ASINH_BW        = 103,
+    ATANH_BW        = 104,
+    COSH_BW         = 105,
+    ELU_BW          = 106,
+    ERF_BW          = 107,
+    ERFINV_BW       = 108,
+    EXP2_BW         = 109,
+    EXPM1_BW        = 110,
+    HARDSHRINK_BW   = 111,
+    HARDSIGMOID_BW  = 112,
+    HARDSWISH_BW    = 113,
+    HARDTANH_BW     = 114,
+    LEAKY_RELU_BW   = 115,
+    LOG_BW          = 116,
+    LOG10_BW        = 117,
+    LOG1P_BW        = 118,
+    LOG2_BW         = 119,
+    LOG_SIGMOID_BW  = 120,
+    LOGIT_BW        = 121,
+    MULTIGAMMALN_BW = 122,
+    RECIPROCAL_BW   = 123,
+    RELU_BW         = 124,
+    RELU6_BW        = 125,
+    RSQRT_BW        = 126,
+    SELU_BW         = 127,
+    SIGMOID_BW      = 128,
+    SILU_BW         = 129,
+    SINH_BW         = 130,
+    SOFTPLUS_BW     = 131,
+    SOFTSHRINK_BW   = 132,
+    SQRT_BW         = 133,
+    SQUARE_BW       = 134,
+    TANH_BW         = 135,
 };
+
+static_assert(
+    static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::SILU_GLU) &&
+        static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::GEGLU_TANH) &&
+        static_cast<std::uint8_t>(BinaryOp::ABS_BW) > static_cast<std::uint8_t>(BinaryOp::FLOAT_TO_INT32_POSITIVE),
+    "The <op>_bw BinaryOp block must not overlap the other explicitly numbered entries");
+static_assert(
+    static_cast<std::uint8_t>(BinaryOp::TANH_BW) - static_cast<std::uint8_t>(BinaryOp::ABS_BW) == 35, "The <op>_bw BinaryOp block is contiguous (36 entries)");
 
 enum class PackMode : std::uint8_t
 {

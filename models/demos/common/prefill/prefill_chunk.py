@@ -171,6 +171,9 @@ def decode_forward_metadata(words, forward_chunks: int) -> list:
     records = [
         words[HEADER_WORDS + CHUNK_WORDS * k : HEADER_WORDS + CHUNK_WORDS * (k + 1)] for k in range(forward_chunks)
     ]
+    for k in range(num_chunks):
+        if records[k][2] & 0xFFFFFFFF <= records[k][1] & 0xFFFFFFFF:  # positions are uint32 on the wire
+            raise ValueError(f"record {k} of num_chunks={num_chunks} is {records[k]}: a real chunk needs end > start")
     for k in range(num_chunks, forward_chunks):
         if records[k][0] & 0xFFFFFFFF != INVALID_SLOT or records[k][1:] != [0, 0]:
             raise ValueError(f"record {k} past num_chunks={num_chunks} is {records[k]}, not an unused record")
@@ -208,6 +211,42 @@ def validate_media_refs(refs, chunks) -> None:
         if prev is not None and prev.chunk_index == r.chunk_index and prev.end_pos > r.start_pos:
             raise ValueError(f"{r}: overlaps or precedes {prev}")
         prev = r
+
+
+def max_live_chunks(cfg) -> int:
+    """Each user can supply at most one contiguous run fitting in its KV slot."""
+    return min(cfg.forward_chunks, cfg.num_users * (cfg.max_seq_len // cfg.chunk_size))
+
+
+def partial_chunk_counts(cfg) -> range:
+    """Reachable occupancies needing a shape in addition to the full-capacity fallback."""
+    return range(1, min(cfg.forward_chunks, max_live_chunks(cfg) + 1))
+
+
+def packed_warmup_plan(cfg, *, specialize: bool) -> list:
+    """Warm initial fill, cache read, ragged end and each other reachable specialized height."""
+    chunk, capacity = cfg.chunk_size, cfg.forward_chunks
+    per_slot = cfg.max_seq_len // chunk
+    top = max_live_chunks(cfg)
+    if top < 1:
+        raise ValueError("Packed prefill requires space for at least one chunk")
+
+    def fill(count):
+        chunks = []
+        for k in range(count):
+            slot, offset = divmod(k, per_slot)
+            chunks.append(PrefillChunk(slot, offset * chunk, (offset + 1) * chunk))
+        return chunks + [EMPTY_CHUNK] * (capacity - count)
+
+    plan = [fill(top)]
+    start = chunk if per_slot >= 2 else 0
+    for length in (chunk, chunk // 2):
+        single = [PrefillChunk(0, start, start + length)] + [EMPTY_CHUNK] * (capacity - 1)
+        if single not in plan:
+            plan.append(single)
+    if specialize:
+        plan.extend(fill(count) for count in range(2, top))
+    return plan
 
 
 def validate_chunks(chunks, *, chunk_size: int, forward_chunks: int, num_users: int, max_seq_len: int) -> None:
@@ -271,7 +310,7 @@ def packed_forward_refusals(
     - ``traced_forward`` (supports_packed_forward_trace): its prefill_forward stages each chunk's inputs before a
       trace replay.
     - ``forward_d2h_acks`` (supports_packed_forward_d2h_acks): it sends one 12-byte D2H ack record per chunk per
-      KV-writing layer, chunk by chunk.
+      KV-writing layer.
     - ``forward_indexer_indices`` (supports_packed_forward_indexer_indices): it takes and leaves a pipeline
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
       indexer_indices_shape().

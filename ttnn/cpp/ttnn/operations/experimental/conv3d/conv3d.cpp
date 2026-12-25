@@ -7,10 +7,11 @@
 #include "ttnn/operations/experimental/conv3d/prepare_conv3d_weights.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include "ttnn/common/constants.hpp"
 #include <numeric>
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 
 using namespace tt::tt_metal;
 
@@ -66,8 +67,9 @@ ttnn::Tensor conv3d(
     // Shared with prepare_conv3d_weights so the prepared weight's K-row blocking always matches the
     // conv compute -- a mismatch is near-zero PCC (#47316) -- and the minimal block keeps large
     // kernels within L1 (#42146).
-    const uint32_t default_c_in_block =
-        ttnn::operations::experimental::conv3d::default_c_in_block(kernel_size_[0] * kernel_size_[1] * kernel_size_[2]);
+    const uint32_t default_c_in_block = ttnn::operations::experimental::conv3d::default_c_in_block(
+        kernel_size_[0] * kernel_size_[1] * kernel_size_[2],
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment());
 
     auto config = config_opt.value_or(ttnn::experimental::prim::Conv3dConfig(
         tt::tt_metal::DataType::BFLOAT16,                        // weights_dtype
@@ -93,7 +95,25 @@ ttnn::Tensor conv3d(
     if (weight_lo_tensor.has_value()) {
         prepared_weight_lo_tensor = prepare_and_check_weight_tensor(weight_lo_tensor.value(), groups_, config, device);
     }
-    return ttnn::prim::conv3d(
+
+    // Writer pages whole channel rows; a sharded output narrower than the channels pages by sub-row, so detour.
+    bool rm_sharded_detour = false;
+    if (memory_config.has_value() && memory_config->is_sharded()) {
+        uint32_t page_width = 0;
+        if (memory_config->shard_spec().has_value()) {
+            page_width = memory_config->shard_spec()->shape[1];
+        } else if (memory_config->nd_shard_spec().has_value()) {
+            const auto& shard_shape = memory_config->nd_shard_spec()->shard_shape;
+            page_width = shard_shape[shard_shape.rank() - 1];
+        }
+        rm_sharded_detour = page_width != 0 && page_width < output_channels_;
+    }
+    const std::optional<MemoryConfig> prim_memory_config =
+        rm_sharded_detour ? std::optional<MemoryConfig>(MemoryConfig(
+                                tt::tt_metal::TensorMemoryLayout::INTERLEAVED, memory_config->buffer_type()))
+                          : memory_config;
+
+    auto output = ttnn::prim::conv3d(
         input_tensor,
         prepared_weight_tensor,
         bias_tensor,
@@ -106,7 +126,7 @@ ttnn::Tensor conv3d(
         dilation_,
         padding_mode_,
         groups_,
-        memory_config,
+        prim_memory_config,
         compute_kernel_config,
         halo_buffer,
         logical_h_mask,
@@ -115,6 +135,10 @@ ttnn::Tensor conv3d(
         output_pad_h,
         output_pad_w,
         prepared_weight_lo_tensor);
+    if (rm_sharded_detour) {
+        output = ttnn::to_memory_config(output, *memory_config, std::nullopt);
+    }
+    return output;
 }
 
 }  // namespace ttnn::experimental

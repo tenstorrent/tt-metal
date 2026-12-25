@@ -23,7 +23,7 @@
     run_t3000_ttfabric_tests
   skus:
     wh_llmbox_civ2:
-      timeout: 30
+      timeout: 18
   team: scaleout
   budget_type: sanity
   owner_id: U06US5C7M7X # Sean Nijjar
@@ -39,12 +39,22 @@
     TT_METAL_DISABLE_MULTI_AERISC=1 ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric1D*Fixture.*"
   skus:
     bh_quietbox_2:
-      timeout: 15
+      timeout: 10
     # bh_p300:
     #   timeout: 15
   team: scaleout
   budget_type: sanity
   owner_id: U08UBDUKH6Z # Neel Nyamagoudar
+
+- name: BH ubench - Fabric BW && Latency
+  cmd: TT_METAL_CLEAR_L1=1 TT_METAL_DEVICE_PROFILER=0 ./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric --test_config ./tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_ubench_at_least_2x2_mesh.yaml
+  skus:
+    bh_quietbox_2:
+      timeout: 5
+  team: scaleout
+  budget_type: sanity
+  owner_id: U08FXFFH7L0 # Abhishek Agarwal
+  upload_benchmarks: true
 
 - name: DRAM ubench
   # run_moreh_microbenchmark.sh hard-exits unless TT_METAL_DEVICE_PROFILER=1

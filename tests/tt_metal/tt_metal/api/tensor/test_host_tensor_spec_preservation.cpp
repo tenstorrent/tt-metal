@@ -219,6 +219,18 @@ TEST(HostTensorSpecPreservation, PadUnpadResetsMemoryConfigToDefault) {
     }
 }
 
+// The bounds checks are TT_FATAL, so they also run in release builds.
+TEST(HostTensorSpecPreservation, UnpadOutOfRangeThrows) {
+    const Shape shape{4, 6};
+    auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());
+    auto spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    auto source = HostTensor::from_vector<float>(data, spec);
+
+    EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{0, 0}, Shape{4, 7}));
+    EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{5, 0}, Shape{4, 6}));
+    EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{3, 0}, Shape{2, 6}));
+}
+
 TEST(HostTensorSpecPreservation, PadShardedLegacyResetsToInterleaved) {
     const Shape shape{32, 32};
     auto data = CMAKE_UNIQUE_NAMESPACE::make_ramp<float>(shape.volume());

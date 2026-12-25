@@ -52,6 +52,8 @@ struct D2DStageGateDescriptor {
     tt::tt_fabric::FabricNodeId fabric_node_id{tt::tt_fabric::MeshId{0}, 0};
     tt::tt_metal::CoreCoord service_core_noc;  // virtual NoC coords
     tt::tt_metal::DeviceAddr gate_base_addr = 0;
+    // Spacing between gates: the device's L1 alignment, so any NoC write can open one.
+    uint32_t gate_stride_bytes = 0;
 
     // L1 address of gate i's uint32.
     tt::tt_metal::DeviceAddr gate_addr(uint32_t gate) const;
@@ -182,6 +184,13 @@ struct D2DStreamConfig {
     // service still finds a router (two services on one chip cannot share one). A terminal stage builds no
     // later service: it sets false, and its entry relays take every lane they can use.
     bool reserve_links_for_later_service = true;
+
+    // Optional fixed-width packing of [1, planes, rows, width] tiled activations.
+    // For N > 1 every send must supply the complete metadata record. Word 0
+    // is reserved for the live chunk count (1..N), including when using a stage gate.
+    // Only that prefix of each plane is transferred. The remaining rows are unspecified
+    // and the consumer must ignore them. Control messages outside 1..N use full size.
+    uint32_t packed_chunks = 1;
 };
 
 // Identifies the two endpoints of a MULTI-HOST D2D pair and the communicator the
@@ -273,6 +282,9 @@ public:
 
     // Echo of Config::metadata_size_bytes (0 = metadata disabled).
     uint32_t get_metadata_size_bytes() const;
+
+    // A packed sender reads the live chunk count from every transfer's metadata.
+    uint32_t get_packed_chunks() const;
 
     // Fabric-link lease (only meaningful when Config::share_fabric_links == true;
     // TT_FATALs otherwise). The two halves of a per-transfer handshake over fabric-

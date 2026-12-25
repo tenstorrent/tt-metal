@@ -12,6 +12,7 @@
 #include "ckernel.h"
 #include "ckernel_ops.h"
 #include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_load_macro.h"
 #include "ckernel_sfpu_srcs.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
@@ -171,7 +172,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -275,9 +276,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     v_if(e < 255) {
         y = sfpi::setexp(r, e);
         v_if(e < 1) { y = 0.0f; }  // underflow, incl. subnormals
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
     return y;
 }
 
@@ -314,12 +315,15 @@ struct ExpFp32Accurate {
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat x) { return _sfpu_exp_fp32_accurate_(x); }
 };
 
+// The fp32-accurate path runs only for a 32-bit result without APPROXIMATION_MODE; everything else is the LUT.
 template <bool APPROXIMATION_MODE, bool FP32_RESULT>
 using ExpAlgo = std::conditional_t<(!FP32_RESULT || APPROXIMATION_MODE), ExpHwLut, ExpFp32Accurate>;
 
-/** @brief Dest EXP op type; the fp32 accurate path runs only for a 32-bit Dest without APPROXIMATION_MODE. */
-template <bool APPROXIMATION_MODE, bool EN_32BIT_DEST, sfpi::DataLayout LAYOUT, int ITERATIONS = SFPU_ITERATIONS>
-using ExpDest = DestUnary<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, LAYOUT, ITERATIONS>;
+/** @brief Math of op::Exp on Dest and SrcS: a 32-bit result is an F32 layout. */
+template <bool APPROXIMATION_MODE, sfpi::DataLayout LAYOUT>
+struct math_for<op::Exp<APPROXIMATION_MODE>, LAYOUT> {
+    using type = ExpAlgo<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
+};
 
 /** @brief EXP over a Dest span; macro-path entry, HW-implied layout. */
 template <
@@ -327,14 +331,17 @@ template <
     bool EN_32BIT_DEST,
     [[maybe_unused]] bool SCALE_EN = false,
     int ITERATIONS = SFPU_ITERATIONS,
-    [[maybe_unused]] bool CLAMP_NEGATIVE = true>
-void calculate_exponential([[maybe_unused]] const std::uint32_t exp_base_scale_factor = p_sfpu::kCONST_1_FP16B) {
+    [[maybe_unused]] bool CLAMP_NEGATIVE = true,
+    bool SCALE_FP32 = false>
+void calculate_exponential(
+    [[maybe_unused]] const std::uint32_t exp_base_scale_factor = SCALE_FP32 ? p_sfpu::kCONST_1_FP32
+                                                                            : p_sfpu::kCONST_1_FP16B) {
     static_assert(SCALE_EN == false, "Non-default SCALE_EN not supported in Quasar exp");
     static_assert(CLAMP_NEGATIVE == true, "Non-default CLAMP_NEGATIVE not supported in Quasar exp");
     LLK_ASSERT(
-        exp_base_scale_factor == p_sfpu::kCONST_1_FP16B,
+        exp_base_scale_factor == (SCALE_FP32 ? p_sfpu::kCONST_1_FP32 : p_sfpu::kCONST_1_FP16B),
         "Scaling is not supported in the current version of exp on Quasar.");
-    ExpDest<APPROXIMATION_MODE, EN_32BIT_DEST, sfpi::DataLayout::Default, ITERATIONS>::calculate();
+    SfpuDestOp<ExpAlgo<APPROXIMATION_MODE, EN_32BIT_DEST>, sfpi::DataLayout::Default, ITERATIONS>::calculate();
 }
 
 template <
@@ -379,8 +386,12 @@ inline void _exp_init_loadmacro_(
     TT_SFPSTORE(p_sfpu::MACRO_CAPTURE_INSTR6, store_sfpmem, ADDR_MOD_0, 0b0, STORE_OFFSET);
 
     // Sequence 0: SIMPLE runs instr 4 into STG, STORE runs instr 6 from STG.
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0x0244);  // [MAD | SIMPLE]
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0xCE02);  // [STORE | ROUND]
+    constexpr std::uint32_t unused_slot = 0x02;
+    constexpr std::uint32_t simple_slot = loadmacro_slot(LOADMACRO_SLOT_STG, 0, 4);
+    constexpr std::uint32_t store_slot = loadmacro_slot(LOADMACRO_SLOT_VB_IS_VD | LOADMACRO_SLOT_STG, 1, 6);
+    static_assert(((unused_slot << 8) | simple_slot) == 0x0244 && ((store_slot << 8) | unused_slot) == 0xCE02);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, (unused_slot << 8) | simple_slot);  // [MAD | SIMPLE]
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, (store_slot << 8) | unused_slot);   // [STORE | ROUND]
     TTI_SFPCONFIG(0x0000, p_sfpconfig::MACRO_SEQ0, 0x0);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: no instr may issue the cycle after SFPCONFIG
 
@@ -405,8 +416,8 @@ inline void _exp_init_loadmacro_(
  * @note Owns EXP_LOADMACRO_REPLAY_SLOT and macro sequence 0.
  */
 template <sfpi::DataLayout LAYOUT>
-struct SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
-    : SfpuSrcsUnaryOp<SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>> {
+struct SfpuSrcsOp<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
+    : SfpuSrcsOpBase<SfpuSrcsOp<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>, 1 /*L1_INPUTS*/> {
     using Layout = SrcsLayout<LAYOUT>;
     static_assert(Layout::ops <= 4, "Replay cycles LREG0-3 (d & 3); >4 in-flight macros would reuse a live LREG");
 
@@ -414,11 +425,11 @@ struct SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
     static constexpr bool hw_clears_valids = true;
 
     static void init_op() {
-        // The folded store lands in the out slot: STORE_OFFSET is the in0 -> out distance in rows.
+        // The folded store lands in the out slot: STORE_OFFSET is the input -> out distance in rows.
         constexpr std::uint32_t store_offset =
-            static_cast<std::uint32_t>((Layout::out - Layout::in0) * ckernel::math::SFP_ROWS);
+            static_cast<std::uint32_t>((Layout::out - Layout::input(0)) * ckernel::math::SFP_ROWS);
         _exp_init_loadmacro_<store_offset>(
-            ckernel::math::SFPU_SRCS_BASE_ADDR + Layout::in0 * ckernel::math::SFP_ROWS,
+            ckernel::math::SFPU_SRCS_BASE_ADDR + Layout::input(0) * ckernel::math::SFP_ROWS,
             Layout::ops,
             Layout::sfpmem,
             Layout::sfpmem);
@@ -437,19 +448,10 @@ struct SrcsUnary<ExpHwLut, LAYOUT, SfpuImpl::LoadMacro>
 
 #endif
 
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE>
-using ExpSrcsAlgo = ExpAlgo<APPROXIMATION_MODE, LAYOUT == sfpi::DataLayout::F32>;
-
-/**
- * @brief SrcS EXP op type.
- *
- * @tparam IMPL: Sfpi or LoadMacro; LoadMacro needs the LUT path (APPROXIMATION_MODE or a 16-bit layout).
- */
-template <sfpi::DataLayout LAYOUT, bool APPROXIMATION_MODE, SfpuImpl IMPL = SfpuImpl::Sfpi>
-using ExpSrcs = SrcsUnary<
-    ExpSrcsAlgo<LAYOUT, APPROXIMATION_MODE>,
-    LAYOUT,
-    resolve_sfpu_impl<IMPL, std::is_same_v<ExpSrcsAlgo<LAYOUT, APPROXIMATION_MODE>, ExpHwLut>>()>;
+// The LUT is the only exp math with a LoadMacro version: requesting LoadMacro needs APPROXIMATION_MODE or a
+// 16-bit layout. Declared outside the guard so a request still compiles to Sfpi under DISABLE_SFPLOADMACRO.
+template <>
+inline constexpr bool srcs_has_loadmacro<ExpHwLut> = true;
 
 }  // namespace sfpu
 }  // namespace ckernel

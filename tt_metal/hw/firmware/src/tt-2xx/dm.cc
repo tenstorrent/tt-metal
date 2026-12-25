@@ -18,6 +18,8 @@
 #include "hostdev/dev_msgs.h"
 #include "api/debug/kernel_profiler.hpp"
 #include "internal/profiler/perf_counters.hpp"
+#include "internal/profiler/riscv_pmc.hpp"
+#include "internal/profiler/tile_counters.hpp"
 #include "api/kernel_thread_globals.h"
 #include "internal/tt-2xx/machine_external_interrupts.h"
 #include "internal/tt-2xx/worker_go_signalling.h"
@@ -62,6 +64,7 @@ uint32_t noc_nonposted_atomics_acked[NUM_NOCS] __attribute__((used));
 uint32_t noc_posted_writes_num_issued[NUM_NOCS] __attribute__((used));
 #if defined(NOC_API_V1)
 uint32_t noc_cmd_buf_lock[NOC_NUM_CMD_BUFS] __attribute__((used));
+thread_local uint32_t noc_cmd_buf_trid[NOC_NUM_CMD_BUFS] __attribute__((used));
 #endif
 
 // temporary for things to build
@@ -159,7 +162,8 @@ overlay::RemapperAPI g_remapper_configurator __attribute__((used));
 volatile TxnDFBDescriptor g_txn_dfb_descriptor[32] __attribute__((used));
 volatile KernelBarrier g_kernel_barrier[NUM_KERNEL_BARRIERS] __attribute__((used));
 thread_local DFBImplicitProgress g_dfb_progress[dfb::NUM_DFBS] __attribute__((used));
-uint32_t g_dfb_exit_record[dfb::NUM_KERNEL_DM_HARTS][NUM_DFB_POOL_TXN_IDS] __attribute__((used));
+// Accessed only through the uncached alias, so it must not share a 64B cache line with cached data.
+alignas(64) uint32_t g_dfb_exit_record[dfb::NUM_KERNEL_DM_HARTS][NUM_DFB_POOL_TXN_IDS] __attribute__((used));
 
 void device_setup() {
     // instn_buf
@@ -323,6 +327,21 @@ inline void signal_dispatch_core_done(volatile tt_l1_ptr go_msg_t* go_message, u
     }
 }
 
+#if defined(WATCHER_ENABLED)
+#define WATCHER_ONLY_NOINLINE __attribute__((noinline))
+#else
+#define WATCHER_ONLY_NOINLINE __attribute__((always_inline))
+#endif
+
+WATCHER_ONLY_NOINLINE inline uintptr_t tensix_firmware_config_init(uint32_t hartid) {
+    return firmware_config_init(mailboxes, ProgrammableCoreType::TENSIX, hartid);
+}
+
+WATCHER_ONLY_NOINLINE inline void subordinate_setup_local_dfb_interfaces(
+    uint32_t tt_l1_ptr* dfb_l1_base, uint32_t num_local_dfbs) {
+    setup_local_dfb_interfaces(dfb_l1_base, num_local_dfbs);
+}
+
 extern "C" uint32_t _start1() {
     configure_csr();
     // Raw read: hw_thread_idx has not been filled yet, and do_thread_crt1() below zeroes the .tbss
@@ -335,6 +354,9 @@ extern "C" uint32_t _start1() {
         } while (READ_REG(NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_TRISC_RESET_PC_OVERRIDE_REG_ADDR) != 0b1111);
         extern uint32_t __ldm_data_start[];
         do_crt1(__ldm_data_start);
+        // do_crt1 cleared the records through the cache. Flush those lines now, so a later eviction cannot
+        // write the zeros over the NONE values stored below.
+        flush_l2_cache_range(reinterpret_cast<uintptr_t>(&g_dfb_exit_record[0][0]), sizeof(g_dfb_exit_record));
         volatile uint32_t* const exit_records =
             dfb_l1_uncached_u32_ptr(reinterpret_cast<uintptr_t>(&g_dfb_exit_record[0][0]));
         for (uint32_t i = 0; i < dfb::NUM_KERNEL_DM_HARTS * NUM_DFB_POOL_TXN_IDS; i++) {
@@ -405,7 +427,7 @@ extern "C" uint32_t _start1() {
 #if WATCHER_ASSERT_ENABLED
         // Quasar-only: the droop detector wait-counter delay never works; register stays at 0.
         ASSERT(droop_ctrl_at_reset());
-        // Quasar-only: per-VC initiator throttler desynchronises the router state machine for that VC; stays at reset.
+        // AIHWE-6386: per-VC initiator throttler desynchronises the router state machine for that VC; stays at reset.
         ASSERT(noc_throttler_at_reset());
 #endif
 
@@ -479,15 +501,20 @@ extern "C" uint32_t _start1() {
                 //     { subordinate_sync.dm1 = RUN_SYNC_MSG_LOAD;
                 // }
                 // Copies from L1 to IRAM on chips where NCRISC has IRAM
-                uintptr_t kernel_config_base = firmware_config_init(mailboxes, ProgrammableCoreType::TENSIX, hartid);
+                uintptr_t kernel_config_base = tensix_firmware_config_init(hartid);
 
                 // Initialize wait for kernels
                 for (uint32_t i = 0; i < MaxNumKernels; i++) {
                     mailboxes->shared_globals_ready[i] = SHARED_GLOBALS_READY_WAIT;
                 }
 
+                // The NoC window opens first so its register reads fall in neither the Tensix counter window nor the
+                // RISC-V monitor window.
+                TileCountersBegin();
+                TileCountersReserve();
                 // The counter window runs from here to StopPerfCounters after wait_subordinates.
                 StartPerfCounters();
+                RiscvPmcBegin();
                 run_triscs(enables);
 
                 // noc_index = launch_msg_address->kernel_config.brisc_noc_id;
@@ -531,6 +558,8 @@ extern "C" uint32_t _start1() {
                         prepare_worker_completion_signal(mailboxes, launch_msg_address, /*wait_for_go=*/true);
                 }
                 wait_subordinates_and_finish_dfbs(implicit_sync_txn_ids);
+                RiscvPmcEnd();
+                TileCountersEnd();
 
                 // Every TRISC is done: the window spans the whole kernel and the TRISC profiler buffers are final.
                 StopPerfCounters();
@@ -541,8 +570,23 @@ extern "C" uint32_t _start1() {
                 // Need to ensure that Remapper state is cleared for next kernel launch
                 // Remapper initialization by DM1 tracks which pairs were configured. This will clear valid bits for all
                 // configured remappings.
-                g_remapper_configurator.clear_clientL_valid_up_to_high_watermark_hw();
+                // Once a pair is off, reset counters 0-15 of each of its ends so the DM and Neo copies agree again.
+                g_remapper_configurator.clear_clientL_valid_up_to_high_watermark_hw(
+                    [](uint32_t client_id, uint32_t counter) {
+                        if (counter < dfb::NUM_TENSIX_TILE_COUNTERS_FOR_DM) {
+                            overlay::fast_llk_intf_reset(client_id % overlay::NEO_0, counter);
+                        }
+                    });
+                // Land the resets before DONE is reported.
+                asm volatile("fence w, w" ::: "memory");
                 g_remapper_configurator.reset_pair_high_watermark();
+#if defined(NOC_API_V1)
+                // Plain reads/writes reuse whatever trid is left on the cmd buf. v1 has no per-launch cmd buf restore
+                // (overlay_cmd_buff_restore_launch_state is a stub), and its cmd bufs are shared by all DMs, so reset
+                // here once everyone is done. Doing it at one kernel's exit hangs the DMs still running.
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_RD_CMD_BUF, 0 /*trid*/);
+                ncrisc_noc_set_transaction_id(noc_index, OVERLAY_WR_CMD_BUF, 0 /*trid*/);
+#endif
             }
 
             // Signal host/dispatcher completion after the DM0-FW zone above has finalized, so DM0's markers
@@ -584,7 +628,7 @@ extern "C" uint32_t _start1() {
         uint32_t launch_msg_rd_ptr = mailboxes->launch_msg_rd_ptr;
         launch_msg_t* launch_msg = &(mailboxes->launch[launch_msg_rd_ptr]);
 
-        uintptr_t kernel_config_base = firmware_config_init(mailboxes, ProgrammableCoreType::TENSIX, hartid);
+        uintptr_t kernel_config_base = tensix_firmware_config_init(hartid);
         int index = hartid;
 
         uintptr_t kernel_lma =
@@ -600,7 +644,7 @@ extern "C" uint32_t _start1() {
             continue;
         }
 
-        setup_local_dfb_interfaces(dfb_l1_base, num_local_dfbs);
+        subordinate_setup_local_dfb_interfaces(dfb_l1_base, num_local_dfbs);
 
         my_relative_x_ = my_logical_x_ - launch_msg->kernel_config.sub_device_origin_x;
         my_relative_y_ = my_logical_y_ - launch_msg->kernel_config.sub_device_origin_y;

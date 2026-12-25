@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -21,9 +21,7 @@ uint32_t num_pages(const ttnn::Tensor& input_tensor) {
 }
 
 uint32_t page_size(const ttnn::Tensor& input_tensor) {
-    auto BUFFER_ALIGNMENT = input_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                ? tt::tt_metal::hal::get_dram_alignment()
-                                : tt::tt_metal::hal::get_l1_alignment();
+    auto BUFFER_ALIGNMENT = input_tensor.mesh_buffer().alignment();
     const auto& shape = input_tensor.logical_shape();  // in anticipation of RM padding
     return tt::round_up(shape[-1] * input_tensor.element_size(), BUFFER_ALIGNMENT);
 }
@@ -174,7 +172,9 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
     const auto& input_mesh_tensor = input_tensor.mesh_tensor();
     const auto& output_mesh_tensor = output_tensor.mesh_tensor();
 
-    tt::DataFormat cb_data_format = tt::tt_metal::cb_dataformat_for(input_tensor.dtype());
+    const tt::ARCH arch = input_tensor.device()->arch();
+    tt::DataFormat cb_data_format =
+        bit_exact_compute_format(tt::tt_metal::cb_dataformat_for(input_tensor.dtype()), arch);
     uint32_t w_block_size = constants::TILE_WIDTH;
     uint32_t input_cb_page_size = w_block_size * input_tensor.element_size();
 
@@ -191,9 +191,7 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreBlocke
     // cb_in packs input rows back to back, as tilize requires. When a row is not a multiple of the input's NoC read
     // alignment (e.g. 32 B UINT8 rows vs 64 B BH DRAM), a row's L1 slot can sit at a different offset within an
     // alignment block than its source, so the reader bounces such rows through aligned scratchpad slots.
-    const uint32_t read_alignment = input_tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM
-                                        ? tt::tt_metal::hal::get_dram_alignment()
-                                        : tt::tt_metal::hal::get_l1_alignment();
+    const uint32_t read_alignment = input_tensor.mesh_buffer().alignment();
     const bool bounce_misaligned_rows = !input_tensor.is_sharded() && (input_cb_page_size % read_alignment != 0);
     const ScratchpadSpecName BOUNCE_SP{"bounce"};
 

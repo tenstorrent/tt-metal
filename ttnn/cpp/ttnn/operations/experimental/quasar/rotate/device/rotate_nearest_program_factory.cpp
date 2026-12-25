@@ -155,18 +155,20 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::NearestProgramFa
     // ---- Resource names ----
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
-    const DFBSpecName FILL{"fill"};  // the fill stick copied in for out-of-range samples
+    // The fill stick copied in for out-of-range samples. A scratchpad, not a DFB: only the reader writes and
+    // reads it, and a data-movement kernel cannot bind a DFB both ways on Quasar.
+    const ScratchpadSpecName FILL{"fill"};
     const DFBSpecName OUT_DFB{"out"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
 
-    std::vector<DataflowBufferSpec> dfbs;
-    dfbs.push_back(DataflowBufferSpec{
+    std::vector<ScratchpadSpec> scratchpads;
+    scratchpads.push_back(ScratchpadSpec{
         .unique_id = FILL,
-        .entry_size = output_dfb_page_size,
-        .num_entries = 1,
-        .data_format_metadata = output_dfb_data_format,
+        .size_per_node = output_dfb_page_size,
     });
+
+    std::vector<DataflowBufferSpec> dfbs;
 
     // The legacy factory also allocated an input buffer backed by the input shard when sharded, but no
     // kernel ever referenced it (the reader reads the input through its tensor accessor), so it has no
@@ -181,8 +183,6 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::NearestProgramFa
         .data_format_metadata = output_dfb_data_format,
         .borrowed_from = any_sharded ? std::optional<TensorParamName>{OUTPUT} : std::nullopt,
     });
-
-    const bool fill_is_zero = (fill_value_bits == 0);
 
     const uint32_t effective_stick_nbytes = any_sharded ? effective_channels * element_size : input_stick_nbytes;
 
@@ -204,18 +204,8 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::NearestProgramFa
                     .accessor_name = "out",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
-                // The reader is the only kernel that uses the fill stick (no FIFO ops): it binds it both ways.
-                DFBBinding{
-                    .dfb_spec_name = FILL,
-                    .accessor_name = "fill",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = FILL,
-                    .accessor_name = "fill",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
             },
+        .scratchpad_bindings = {{.scratchpad_spec_name = FILL, .accessor_name = "fill"}},
         .tensor_bindings =
             {
                 TensorBinding{
@@ -232,7 +222,6 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::NearestProgramFa
                 {"input_channels", effective_channels},
                 {"num_dfb_pages", num_dfb_pages},
                 {"input_stick_nbytes_unaligned", effective_stick_nbytes},
-                {"fill_is_zero", static_cast<uint32_t>(fill_is_zero)},
                 {"burst_size", burst_size},
             },
         .runtime_arg_schema =
@@ -365,6 +354,7 @@ ttnn::device_operation::ProgramArtifacts RotateDeviceOperation::NearestProgramFa
         .name = "rotate_nearest",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dfbs),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},

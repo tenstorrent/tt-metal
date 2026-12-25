@@ -17,9 +17,12 @@
 // of an even ring) takes the units whose index (u / L) has the parity of this sender. Each target then gets one atomic
 // increment of this shard's arrival slot on its gate core, after the data on the same route.
 //
-// Compile-time args: 0 H, 1 RT, 2 NBPT, 3 NBGT, 4 DT, 5 NCORES (the pool cores), 6 L, then TensorAccessorArgs of kv_g.
+// Compile-time args: 0 H, 1 RT_ARG (the common arg holding RT, the call's tile rows), 2 NBPT, 3 NBGT, 4 DT,
+// 5 NCORES (the pool cores), 6 L, 7 PT (tiles per fabric packet: 4 at Blackhole's 8 KB router payload, 2 at Wormhole's
+// 4 KB; a unit goes out as ceil(DT / PT) packets on the same route), 8 BPT (64-row blocks per pooled tile), then
+// TensorAccessorArgs of kv_g.
 // Common runtime args: 0 kv_g address, 1 gate core noc x, 2 gate core noc y, then the pool cores as two rectangles,
-// each noc x0, y0, x1, y1 and its core count.
+// each noc x0, y0, x1, y1 and its core count, then RT and NG, the call's groups.
 // Runtime args: 0 ring index r, 1 arrival slot address, 2 link l, 3 parity, 4 number of targets, then (hops, half) per
 // target, then the fabric connection [has_fwd, args..., has_bwd, args...] with exactly one of the two set.
 
@@ -48,17 +51,22 @@ constexpr uint32_t TAKEN = 2;
 
 void kernel_main() {
     constexpr uint32_t H = get_compile_time_arg_val(0);
-    constexpr uint32_t RT = get_compile_time_arg_val(1);
+    // The call's tile rows and groups: the common args at this index and the next.
+    constexpr uint32_t RT_ARG = get_compile_time_arg_val(1);
     constexpr uint32_t NBPT = get_compile_time_arg_val(2);
     constexpr uint32_t NBGT = get_compile_time_arg_val(3);
     constexpr uint32_t DT = get_compile_time_arg_val(4);
     constexpr uint32_t NCORES = get_compile_time_arg_val(5);
     constexpr uint32_t L = get_compile_time_arg_val(6);
-    constexpr auto kv_args = TensorAccessorArgs<7>();
-    static_assert(DT >= 1 && DT <= NOC_SCATTER_WRITE_MAX_CHUNKS, "one packet holds a unit, at most 4 scattered tiles");
-    using Layout = block_pool::Layout<H, RT, NBPT>;
-    constexpr uint32_t KV_UNITS = Layout::KV_UNITS;
-    using Page = block_pool::SenderPage<KV_UNITS, NCORES>;
+    constexpr uint32_t PT = get_compile_time_arg_val(7);
+    constexpr uint32_t BPT = get_compile_time_arg_val(8);
+    constexpr auto kv_args = TensorAccessorArgs<9>();
+    static_assert(DT >= 1 && DT <= NOC_SCATTER_WRITE_MAX_CHUNKS, "a unit is at most 4 scattered tiles");
+    static_assert(PT >= 1 && PT <= NOC_SCATTER_WRITE_MAX_CHUNKS, "a packet holds 1 to 4 tiles");
+    using Layout = block_pool::Layout<H, NBPT>;
+    const Layout layout(get_common_arg_val<uint32_t>(RT_ARG), get_common_arg_val<uint32_t>(RT_ARG + 1), BPT);
+    const uint32_t KV_UNITS = layout.KV_UNITS;
+    using Page = block_pool::SenderPage<Layout::KV_UNITS_MAX, NCORES>;
 
     // Before the early return below: every pool writer waits for every sender's ready increment.
     Noc noc;
@@ -117,7 +125,7 @@ void kernel_main() {
     const uint64_t slot_noc_addr =
         safe_get_noc_addr(get_common_arg_val<uint32_t>(1), get_common_arg_val<uint32_t>(2), slot_addr, 0);
     auto first_page = [&](uint32_t u) {
-        const block_pool::Unit un = Layout::decode(u);
+        const block_pool::Unit un = layout.decode(u);
         const uint32_t head = un.t == 2 ? H + un.h : un.h;
         return (head * NBGT + r * NBPT + un.g) * DT;
     };
@@ -185,21 +193,29 @@ void kernel_main() {
             if (half[t] && (u / L) % 2 != parity) {
                 continue;
             }
-            if constexpr (DT == 1) {
-                fabric_unicast_noc_unicast_write(
-                    &link, hdr, src, TILE_BYTES, tt::tt_fabric::NocUnicastCommandHeader{addrs[0]}, hops[t]);
-            } else {
-                const uint16_t sizes[NOC_SCATTER_WRITE_MAX_CHUNKS - 1] = {TILE_BYTES, TILE_BYTES, TILE_BYTES};
-                fabric_unicast_noc_scatter_write(
-                    &link,
-                    hdr,
-                    src,
-                    DT * TILE_BYTES,
-                    tt::tt_fabric::NocUnicastScatterCommandHeader(addrs, sizes, static_cast<uint8_t>(DT)),
-                    hops[t]);
+            for (uint32_t c = 0; c < DT; c += PT) {
+                const uint32_t n = DT - c < PT ? DT - c : PT;
+                if (n == 1) {
+                    fabric_unicast_noc_unicast_write(
+                        &link,
+                        hdr,
+                        src + c * TILE_BYTES,
+                        TILE_BYTES,
+                        tt::tt_fabric::NocUnicastCommandHeader{addrs[c]},
+                        hops[t]);
+                } else {
+                    const uint16_t sizes[NOC_SCATTER_WRITE_MAX_CHUNKS - 1] = {TILE_BYTES, TILE_BYTES, TILE_BYTES};
+                    fabric_unicast_noc_scatter_write(
+                        &link,
+                        hdr,
+                        src + c * TILE_BYTES,
+                        n * TILE_BYTES,
+                        tt::tt_fabric::NocUnicastScatterCommandHeader(addrs + c, sizes, static_cast<uint8_t>(n)),
+                        hops[t]);
+                }
+                // The header and the source slot are reused: their L1 reads must have left before the next packet.
+                noc.async_writes_flushed();
             }
-            // The header and the source slot are reused: their L1 reads must have left before the next packet.
-            noc.async_writes_flushed();
         }
         if (remaining && next == KV_UNITS) {
             next = wait_ready();

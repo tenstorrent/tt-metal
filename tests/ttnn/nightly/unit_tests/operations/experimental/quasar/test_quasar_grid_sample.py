@@ -343,11 +343,6 @@ def test_grid_sample_wide_reduction(device, input_shape, grid_shape, align_corne
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
 def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, sharded_grid, align_corners, channels):
-    if channels == 384 and grid_kind == "precomputed" and not sharded_grid and input_dtype == torch.bfloat16:
-        # The last channel block is packed at full width and writes past the output buffer. Stop before
-        # anything is allocated: running it would let that write land on other L1 data on the shared
-        # module device and break later tests.
-        pytest.xfail("Writes past the output buffer: https://github.com/tenstorrent/tt-metal/issues/65096")
     torch.manual_seed(42)
     input_tensor = torch.randn(1, 8, 16, channels).to(input_dtype)
     # Dyadic coordinates keep weights exactly representable while covering image boundaries.
@@ -390,7 +385,7 @@ def test_grid_sample_bilinear_weight_format(device, input_dtype, grid_kind, shar
 
 # A float32 input under fp32_dest_acc_en=True is unpacked to Tf32 for the fused tilize+reduce, a
 # combination the other bilinear tests leave out (fp32 acc is swept with a bfloat16 input only; the
-# float32-input weight-format test runs with fp32 acc off).
+# float32-input weight-format test runs with the default config, which turns fp32 acc on only on Quasar).
 @pytest.mark.parametrize("grid_kind", ["float32", "bfloat16"])
 @pytest.mark.parametrize("align_corners", [False, True])
 @pytest.mark.parametrize("channels", [32, 384])
@@ -420,6 +415,21 @@ def test_grid_sample_float32_input_fp32_dest_acc(device, grid_kind, align_corner
     torch.testing.assert_close(ttnn.to_torch(output), expected, atol=0.02, rtol=0.02)
 
 
+def test_grid_sample_float32_input_without_fp32_dest_acc_rejected_on_quasar(device, expect_error):
+    if ttnn.get_arch_name() != "quasar":
+        pytest.skip("Only Quasar's packer cannot pack a 16-bit Dest into a Float32 output")
+    grid = torch.zeros(1, 2, 32, 2)
+    grid_device = ttnn.from_torch(grid, dtype=ttnn.bfloat16, device=device)
+    input_device = ttnn.from_torch(
+        torch.randn(1, 8, 16, 32, dtype=torch.float32), device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(device.arch(), fp32_dest_acc_en=False)
+    with expect_error(RuntimeError, "fp32_dest_acc_en=True"):
+        ttnn.experimental.quasar.grid_sample(
+            input_device, grid_device, mode="bilinear", compute_kernel_config=compute_kernel_config
+        )
+
+
 @pytest.mark.parametrize("input_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("batch_output_channels", [False, True])
 @pytest.mark.parametrize(
@@ -434,6 +444,9 @@ def test_grid_sample_nearest_batched_work_partition(
     k = grid_batching_factor
     if batch_output_channels and k == 1:
         pytest.skip("Channel batching requires K > 1")
+    grid = device.compute_with_storage_grid_size()
+    if placement == "custom_output" and grid.x < 3:
+        pytest.skip(f"custom_output shards over cores (1,0)-(2,0); device grid is {grid.x}x{grid.y}")
     input_tensor = torch.arange(batch_size * 128).reshape(batch_size, 8, 16, 1)
     input_tensor = input_tensor.expand(-1, -1, -1, 32).to(input_dtype).contiguous()
     indices = torch.arange(192) % 128

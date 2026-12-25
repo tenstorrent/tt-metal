@@ -9,7 +9,11 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+
+// The NoC-with-state includes hide get_arg from ADL on the args:: accessors.
+using experimental::get_arg;
 
 void kernel_main() {
     constexpr uint32_t num_hw_blocks_per_core = get_arg(args::num_hw_blocks_per_core);
@@ -23,10 +27,11 @@ void kernel_main() {
     const uint32_t stick_size_bytes = W_size_bytes;
 
     Noc noc;
-    DataflowBuffer dfb_src(dfb::in0);  // the resident input shard; read back through the NoC from its base pointer
-    DataflowBuffer dfb_dst(dfb::in);   // sticks handed to the compute kernel for tilizing
+    DataflowBuffer dfb_dst(dfb::in);  // sticks handed to the compute kernel for tilizing
 
-    uint32_t src_addr = dfb_src.get_read_ptr();
+    // The input shard is resident in this core's L1, at the same offset on every core.
+    const auto s = TensorAccessor(tensor::input);
+    uint32_t src_addr = noc_address_backend::extract_local_address(s.get_noc_addr(0));
 
     noc.set_async_read_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
         UnicastEndpoint{},

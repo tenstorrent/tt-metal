@@ -2,10 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import torch
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import (
     REUSE_DEST_MATH_OPS,
+    distinct_dest_accumulation_modes,
     get_valid_math_fidelities,
 )
+from helpers.data_format_inference import effective_dest_acc, infer_unpack_out
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
     EltwiseBinaryGolden,
@@ -63,10 +66,28 @@ DEST_REUSE_MATH_OPS = REUSE_DEST_MATH_OPS
 
 
 def get_dest_reuse_formats(mathop):
+    # The 16-bit formats run as a full cross product, so the expA/expB
+    # conversions through a reused Dest are covered; Float32 and Bfp8_b stay
+    # same-format.
     return input_output_formats(
-        [DataFormat.Float16_b, DataFormat.Float32]
+        [DataFormat.Float16_b, DataFormat.Float16], same=False
+    ) + input_output_formats(
+        [DataFormat.Float32]
         + ([] if mathop == MathOperation.Elwmul else [DataFormat.Bfp8_b]),
         same=True,
+    )
+
+
+def get_dest_reuse_dest_acc(formats):
+    # A Float16 input runs with a 16-bit Dest only: with a 32-bit Dest, the
+    # Dest-to-Src move into Float16 SrcA/SrcB corrupts the folded operand.
+    # Excluded until #70482.
+    if formats.input_format == DataFormat.Float16:
+        return [DestAccumulation.No]
+    # Float16_b -> Float16 is promoted to dest_acc=Yes, so No would rebuild
+    # the same kernel.
+    return distinct_dest_accumulation_modes(
+        formats, [DestAccumulation.No, DestAccumulation.Yes]
     )
 
 
@@ -150,11 +171,35 @@ def _prepare_dest_reuse_inputs(
     }
 
 
+def _dest_reuse_register_dtypes(formats, dest_acc):
+    """Torch dtypes of the source registers and of Dest for a reuse-dest kernel.
+
+    Returns (src_format, src_dtype, dest_dtype). The operands sit in the unpacker's
+    source format (BFP unpacks to Float16_b, Float32 to Tf32 or Float16_b), and Dest
+    is fp32 with a 32-bit Dest, else the 16-bit source format.
+    """
+    dest_acc = effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
+    src_format = infer_unpack_out(formats.input_format, formats.output_format, dest_acc)
+    if src_format in (DataFormat.Bfp8_b, DataFormat.Bfp4_b, DataFormat.Bfp2_b):
+        src_format = DataFormat.Float16_b
+    src_dtype = format_dict[src_format]
+    if dest_acc == DestAccumulation.Yes:
+        dest_dtype = torch.float32
+    elif src_format == DataFormat.Float16:
+        dest_dtype = torch.float16
+    else:
+        dest_dtype = torch.bfloat16
+    return src_format, src_dtype, dest_dtype
+
+
 def _apply_dest_reuse_op(
-    mathop, math_fidelity, formats, torch_format, binary_golden, srcA, srcB
+    mathop, math_fidelity, src_format, dest_dtype, binary_golden, srcA, srcB
 ):
+    """One fold: compute in fp32 and round the result to Dest."""
     if mathop != MathOperation.Elwmul:
-        return (srcA + srcB) if mathop == MathOperation.Elwadd else (srcA - srcB)
+        srcA, srcB = srcA.to(torch.float32), srcB.to(torch.float32)
+        result = (srcA + srcB) if mathop == MathOperation.Elwadd else (srcA - srcB)
+        return result.to(dest_dtype)
 
     # Mask from the original operands each fidelity phase. Do not use
     # _compute_eltwise: it mutates t1/t2 across iterations, so later phases
@@ -168,19 +213,24 @@ def _apply_dest_reuse_op(
     result = None
     for fidelity_iter in range(fidelity_iters):
         a_m, b_m = binary_golden._apply_fidelity_masking(
-            formats.output_format, srcA, srcB, fidelity_iter
+            src_format, srcA, srcB, fidelity_iter
         )
         phase = a_m.to(torch.float32) * b_m.to(torch.float32)
         result = phase if result is None else result + phase
-    return result.to(torch_format)
+    return result.to(dest_dtype)
 
 
 def _compute_dest_reuse_golden(
-    mathop, reuse_dest_type, math_fidelity, formats, prepared
+    mathop, reuse_dest_type, math_fidelity, formats, dest_acc, prepared
 ):
-    """Simulate seeded dest reuse (seed first tile, then fold via DEST_TO_SRCA/B)."""
+    """Simulate seeded dest reuse (seed first tile, then fold via DEST_TO_SRCA/B).
+
+    Operands and the value moved back from Dest take the source-register format,
+    each fold is rounded to Dest, and only the final Dest is packed to the output.
+    """
     tile_elements = prepared["tile_elements"]
     torch_format = prepared["torch_format"]
+    src_format, src_dtype, dest_dtype = _dest_reuse_register_dtypes(formats, dest_acc)
     src_A = prepared["src_A_tilized_flat"]
     src_B = prepared["src_B_tilized_flat"]
     golden_tensor = torch.zeros(
@@ -193,7 +243,7 @@ def _compute_dest_reuse_golden(
     for out_t in range(prepared["tile_cnt_output"]):
         block_idx = out_t // prepared["output_tiles_in_block"]
         tile_in_block = out_t % prepared["output_tiles_in_block"]
-        dest = torch.zeros(tile_elements, dtype=torch_format)
+        dest = torch.zeros(tile_elements, dtype=dest_dtype)
 
         for i in range(prepared["inner_dim"]):
             input_tile_idx = (
@@ -203,22 +253,22 @@ def _compute_dest_reuse_golden(
             )
             start = input_tile_idx * tile_elements
             end = start + tile_elements
-            a_tile = src_A[start:end].to(torch_format)
-            b_tile = src_B[start:end].to(torch_format)
+            a_tile = src_A[start:end].to(src_dtype)
+            b_tile = src_B[start:end].to(src_dtype)
 
             if i == 0:
                 srcA, srcB = a_tile, b_tile
             elif reuse_dest_type == EltwiseBinaryReuseDestType.DEST_TO_SRCA:
-                srcA, srcB = dest.clone(), b_tile
+                srcA, srcB = dest.to(src_dtype), b_tile
             else:
-                srcA, srcB = a_tile, dest.clone()
+                srcA, srcB = a_tile, dest.to(src_dtype)
 
             dest = _apply_dest_reuse_op(
-                mathop, math_fidelity, formats, torch_format, binary_golden, srcA, srcB
+                mathop, math_fidelity, src_format, dest_dtype, binary_golden, srcA, srcB
             )
 
         out_start = out_t * tile_elements
-        golden_tensor[out_start : out_start + tile_elements] = dest
+        golden_tensor[out_start : out_start + tile_elements] = dest.to(torch_format)
 
     return golden_tensor
 
@@ -322,6 +372,10 @@ def get_dest_reuse_output_dimensions(
     return _unique_dimensions(valid)
 
 
+# (input, output) dimensions of the Quasar reuse-dest perf sweep (32x32 tiles).
+QUASAR_REUSE_DEST_POINT = ([512, 32], [128, 32])
+
+
 def get_dest_reuse_perf_input_dimensions(dest_acc, dest_sync, formats, tile_dimensions):
     """Perf inputs at 2:1, plus one 4:1 tall point on 32x32."""
     perf_outputs = generate_perf_input_dimensions(
@@ -360,8 +414,18 @@ def get_dest_reuse_perf_output_dimensions(
     valid_outputs = [
         output for output in perf_outputs if tuple(output) in functional_outputs
     ]
+    # Quasar's only shape is 16 input tiles accumulated into 4 output tiles. Keep that 4:1
+    # point on 32x32 so the two architectures launch it.
+    quasar_point = list(QUASAR_REUSE_DEST_POINT[1])
+    shared_point = (
+        [quasar_point]
+        if list(tile_dimensions) == [32, 32]
+        and list(input_dimensions) == list(QUASAR_REUSE_DEST_POINT[0])
+        and tuple(quasar_point) in functional_outputs
+        else []
+    )
     if len(valid_outputs) <= 1:
-        return valid_outputs
+        return _unique_dimensions(valid_outputs + shared_point)
 
     tile_rows, tile_cols = tile_dimensions
     input_rt = input_dimensions[0] // tile_rows
@@ -372,7 +436,8 @@ def get_dest_reuse_perf_output_dimensions(
         for output in valid_outputs
         if ((output[0] // tile_rows) >= (output[1] // tile_cols)) == prefer_tall
     ]
-    return preferred[:1] if preferred else valid_outputs[:1]
+    chosen = preferred[:1] if preferred else valid_outputs[:1]
+    return _unique_dimensions(chosen + shared_point)
 
 
 def _run_eltwise_binary_dest_reuse_test(
@@ -401,7 +466,7 @@ def _run_eltwise_binary_dest_reuse_test(
         dest_acc=dest_acc,
     )
     golden_tensor = _compute_dest_reuse_golden(
-        mathop, reuse_dest_type, math_fidelity, formats, prepared
+        mathop, reuse_dest_type, math_fidelity, formats, dest_acc, prepared
     )
 
     if is_perf and perf_report is None:
@@ -413,6 +478,7 @@ def _run_eltwise_binary_dest_reuse_test(
         "test_name": "sources/eltwise_binary_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(math_fidelity),
             BROADCAST_TYPE(BroadcastType.None_),
             MATH_OP(mathop=mathop),
@@ -450,7 +516,6 @@ def _run_eltwise_binary_dest_reuse_test(
             NUM_FACES_C_DIM(prepared["num_faces_c_dim"], prepared["num_faces_c_dim"]),
             TEST_FACE_DIMS(face_r_dim=prepared["face_r_dim"]),
             TILE_COUNT(prepared["tile_cnt_input"]),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             prepared["src_A_tilized_flat"],
@@ -490,6 +555,22 @@ def _run_eltwise_binary_dest_reuse_test(
     ), "Assert against golden failed"
 
 
+def get_dest_reuse_math_fidelities(formats, mathop):
+    """Float32 multiply stays at HiFi3/HiFi4 on Wormhole/Blackhole.
+
+    This runner checks at the default Float32 tolerance, which a wrong-fidelity product can pass,
+    and its golden misses a Float32 DEST_TO_SRCA multiply at LoFi even at that tolerance. Lift
+    the cap once the golden and a fidelity-exact budget hold for repeated folds.
+    """
+    if (
+        mathop == MathOperation.Elwmul
+        and formats.input_format == DataFormat.Float32
+        and get_chip_architecture() != ChipArchitecture.QUASAR
+    ):
+        return [MathFidelity.HiFi3, MathFidelity.HiFi4]
+    return get_valid_math_fidelities(formats, mathop)
+
+
 @parametrize(
     reuse_dest_type=[
         EltwiseBinaryReuseDestType.DEST_TO_SRCA,
@@ -497,10 +578,10 @@ def _run_eltwise_binary_dest_reuse_test(
     ],
     mathop=DEST_REUSE_MATH_OPS,
     formats=get_dest_reuse_formats,
-    dest_acc=[DestAccumulation.No],
+    dest_acc=get_dest_reuse_dest_acc,
     dest_sync=[DestSync.Half],
     unpack_to_dest=[False],
-    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    math_fidelity=get_dest_reuse_math_fidelities,
     tile_dimensions=DEST_REUSE_TILE_DIMENSIONS,
     input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_dest_reuse_input_dimensions(
         dest_acc, dest_sync, formats, tile_dimensions

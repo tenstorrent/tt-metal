@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <variant>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 
 using namespace tt::tt_metal;
 
@@ -57,6 +58,7 @@ bool unary_op_supports_integer_dtype(UnaryOpType op_type, DataType dtype) {
         case UnaryOpType::LTZ:
         case UnaryOpType::MAXIMUM:
         case UnaryOpType::MINIMUM:
+        case UnaryOpType::MUL_UNARY_SFPU:
         case UnaryOpType::RSUB:
         case UnaryOpType::SUB_UNARY_SFPU:
         case UnaryOpType::UNARY_EQ:
@@ -269,8 +271,8 @@ void UnaryDeviceOperation::validate_on_program_cache_miss(
                 input_tensor.dtype());
             // beta reaches the kernel as (beta, 1/beta), so zero would hand the SFPU inf and
             // return something that is not beta * tanh(x / beta).
-            const auto beta = op.get_param_if<float>(0);
-            TT_FATAL(beta.has_value(), "Unary: SOFTCAP requires a float beta parameter");
+            const auto beta = op.get_param_as<float>(0);
+            TT_FATAL(beta.has_value(), "Unary: SOFTCAP requires a beta parameter");
             TT_FATAL(*beta != 0.0f, "Unary: SOFTCAP requires a non-zero beta");
         }
     }
@@ -396,7 +398,10 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
     TT_FATAL(ttnn::is_device_tensor(input_tensor), "Unary: Unexpected tensor type {}", input_tensor.storage_type());
 
     const auto output_spec = compute_output_specs(attributes, tensor_args);
-    const auto shard_specs = get_shard_specs(input_tensor.tensor_spec(), output_spec);
+    const auto shard_specs = get_shard_specs(
+        input_tensor.tensor_spec(),
+        output_spec,
+        tt::tt_metal::experimental::get_device_properties(*input_tensor.device()).node_local_mem_alignment());
     std::optional<uint32_t> src_shard_vol = std::nullopt;
     std::optional<uint32_t> dst_shard_vol = std::nullopt;
     if (shard_specs.has_value()) {

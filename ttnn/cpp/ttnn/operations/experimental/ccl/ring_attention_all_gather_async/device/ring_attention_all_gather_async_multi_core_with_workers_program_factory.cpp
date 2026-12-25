@@ -415,13 +415,13 @@ void ring_attention_neighbor_halo_exchange_helper(
         reader_kernel.compile_time_args.push_back(page_size);
     }
     for (const auto& input : input_tensors) {
-        tt::tt_metal::TensorAccessorArgs(input.buffer()).append_to(reader_kernel.compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(input.mesh_tensor()).append_to(reader_kernel.compile_time_args);
     }
     // Metadata accessors follow the input accessors.
     reader_kernel.compile_time_args.push_back(halo.derives_start_on_device() ? 1u : 0u);
     if (halo.derives_start_on_device()) {
-        tt::tt_metal::TensorAccessorArgs(halo.slot_id->buffer()).append_to(reader_kernel.compile_time_args);
-        tt::tt_metal::TensorAccessorArgs(halo.kv_actual_isl->buffer()).append_to(reader_kernel.compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(halo.slot_id->mesh_tensor()).append_to(reader_kernel.compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(halo.kv_actual_isl->mesh_tensor()).append_to(reader_kernel.compile_time_args);
     }
 
     KernelDescriptor writer_kernel{};
@@ -447,11 +447,11 @@ void ring_attention_neighbor_halo_exchange_helper(
         writer_kernel.compile_time_args.push_back(page_size);
     }
     for (const auto& output : output_tensors) {
-        tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_kernel.compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_kernel.compile_time_args);
     }
     writer_kernel.compile_time_args.push_back(halo.derives_start_on_device() ? 1u : 0u);
     if (halo.derives_start_on_device()) {
-        tt::tt_metal::TensorAccessorArgs(halo.kv_actual_isl->buffer()).append_to(writer_kernel.compile_time_args);
+        tt::tt_metal::TensorAccessorArgs(halo.kv_actual_isl->mesh_tensor()).append_to(writer_kernel.compile_time_args);
     }
 
     auto halo_signaler = fused_op_signaler;
@@ -617,11 +617,11 @@ void ring_attention_neighbor_halo_exchange_helper(
             const auto append_halo_meta =
                 [&](KernelDescriptor::RTArgList& args, bool with_cache_batch, bool with_ring_size) {
                     if (with_cache_batch) {
-                        args.push_back(halo.slot_id->buffer());
+                        args.push_back(halo.slot_id->mesh_tensor());
                         args.push_back(halo.kv_cache_num_layers);
                         args.push_back(halo.kv_cache_layer_idx);
                     }
-                    args.push_back(halo.kv_actual_isl->buffer());
+                    args.push_back(halo.kv_actual_isl->mesh_tensor());
                     args.push_back(halo.q_local_tile_rows);
                     args.push_back(halo.halo_tile_rows);
                     args.push_back(cache_local_tile_rows);
@@ -641,7 +641,7 @@ void ring_attention_neighbor_halo_exchange_helper(
             append_halo_meta(writer_args, /*with_cache_batch=*/false, /*with_ring_size=*/true);
         }
         for (const auto& input : input_tensors) {
-            reader_args.push_back(input.buffer());
+            reader_args.push_back(input.mesh_tensor());
         }
         std::vector<uint32_t> signaler_args;
         halo_signaler.push_all_gather_fused_op_rt_args(signaler_args, num_links, link, 0);
@@ -649,7 +649,7 @@ void ring_attention_neighbor_halo_exchange_helper(
         reader_kernel.emplace_runtime_args(worker_cores[link], reader_args);
 
         for (const auto& output : output_tensors) {
-            writer_args.push_back(output.buffer());
+            writer_args.push_back(output.mesh_tensor());
         }
         std::vector<uint32_t> fabric_args;
         // FabricConnectionManager consumes flags in forward-then-backward order. The linear
@@ -1002,8 +1002,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     TT_FATAL(!has_slot_metadata || has_metadata, "slot metadata requires KV-extent metadata");
     const bool has_balance = balance != nullptr;
     TT_FATAL(
-        !has_balance || (fuse_op && !rank_mapping.full_mesh),
-        "Ring attention load balancing needs a fused consumer and an axis ring");
+        !has_balance || (fuse_op && !rank_mapping.full_mesh && !has_metadata),
+        "Ring attention load balancing needs a fused consumer, an axis ring and no KV-extent metadata");
     // Balance scratch: one head's Q or output pages of a row block, or a payload; then the partner page.
     const uint32_t balance_cb_index = tt::CB::c_in4;
     uint32_t balance_list_offset = 0;
@@ -1016,7 +1016,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
                  max_payload_size_bytes}),
             64u);
         balance_list_offset = data_bytes;
-        const uint32_t list_bytes = tt::round_up(config.q_blocks, 16u) * sizeof(uint32_t);
+        const uint32_t list_bytes =
+            tt::round_up(std::max(config.q_blocks, config.max_q_blocks), 16u) * sizeof(uint32_t);
         const CoreRangeSet writers = sender_forward_core_ranges.merge(sender_backward_core_ranges);
         desc.cbs.push_back(CBDescriptor{
             .total_size = data_bytes + list_bytes,
@@ -1112,19 +1113,19 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         // TensorAccessorArgs tuples expect one page-size entry per tensor before the accessor blocks.
         args.insert(args.end(), num_inputs, op_config.get_page_size());
         for (const auto& tensor : input_tensor) {
-            tt::tt_metal::TensorAccessorArgs(tensor.buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(args);
         }
         for (const auto& tensor : output_tensor) {
-            tt::tt_metal::TensorAccessorArgs(tensor.buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(args);
         }
         if (has_metadata) {
             // The slot accessor block must exist whenever the metadata block does -- one reader binary
             // serves both -- but the slot itself is optional (kv_deduped gathers a BATCH-1 slab). Fall
             // back to an input buffer's accessor so the compile-time layout is fixed; the reader only
             // consults it under has_slot_metadata.
-            tt::tt_metal::TensorAccessorArgs(has_slot_metadata ? slot_id->buffer() : input_tensor[0].buffer())
+            tt::tt_metal::TensorAccessorArgs(has_slot_metadata ? slot_id->mesh_tensor() : input_tensor[0].mesh_tensor())
                 .append_to(args);
-            tt::tt_metal::TensorAccessorArgs(kv_actual_isl->buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(kv_actual_isl->mesh_tensor()).append_to(args);
         }
         return args;
     };
@@ -1165,10 +1166,10 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         // TensorAccessorArgs tuples expect one page-size entry per tensor before the accessor blocks.
         args.insert(args.end(), num_inputs, op_config.get_page_size());
         for (const auto& tensor : output_tensor) {
-            tt::tt_metal::TensorAccessorArgs(tensor.buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(tensor.mesh_tensor()).append_to(args);
         }
         if (has_metadata) {
-            tt::tt_metal::TensorAccessorArgs(kv_actual_isl->buffer()).append_to(args);
+            tt::tt_metal::TensorAccessorArgs(kv_actual_isl->mesh_tensor()).append_to(args);
         }
         if (has_balance) {
             for (tt::tt_metal::Buffer* const buf :
@@ -1350,21 +1351,21 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             semaphore.at(sem_index).address()));  // smuggled-rta-ok: re-applied via override_runtime_arguments()
         reader_args.append(tensor_descriptor_args);
         for (uint32_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
-            reader_args.push_back(input_tensor[input_idx].buffer());
+            reader_args.push_back(input_tensor[input_idx].mesh_tensor());
         }
         for (uint32_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
-            reader_args.push_back(output_tensor[input_idx].buffer());
+            reader_args.push_back(output_tensor[input_idx].mesh_tensor());
         }
         if (has_metadata) {
             // Slot is optional even when the extent is present (kv_deduped gathers a BATCH-1 slab), so
             // push a placeholder rather than dereferencing an empty optional. The layout stays 5 words
             // wide either way; the reader ignores word 0 unless has_slot_metadata.
             if (has_slot_metadata) {
-                reader_args.push_back(slot_id->buffer());
+                reader_args.push_back(slot_id->mesh_tensor());
             } else {
                 reader_args.push_back(0u);
             }
-            reader_args.push_back(kv_actual_isl->buffer());
+            reader_args.push_back(kv_actual_isl->mesh_tensor());
             reader_args.push_back(chunk_local_tiles);
             reader_args.push_back(kv_cache_num_layers);
             reader_args.push_back(kv_cache_layer_idx);
@@ -1392,10 +1393,10 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             semaphore.at(sem_index).address()));  // smuggled-rta-ok: re-applied via override_runtime_arguments()
         writer_args.append(tensor_descriptor_args);
         for (uint32_t input_idx = 0; input_idx < num_inputs; ++input_idx) {
-            writer_args.push_back(output_tensor[input_idx].buffer());
+            writer_args.push_back(output_tensor[input_idx].mesh_tensor());
         }
         if (has_metadata) {
-            writer_args.push_back(kv_actual_isl->buffer());
+            writer_args.push_back(kv_actual_isl->mesh_tensor());
             writer_args.push_back(chunk_local_tiles);
         }
         if (has_balance) {
@@ -1440,6 +1441,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             put(config.block_tiles);
             put(config.mask_rows);
             put(config.mask_row_bytes);
+            put(config.mask_block_factor);
             put(config.table_page_bytes);
             put(config.q_page_bytes);
             put(config.out_page_bytes);

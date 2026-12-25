@@ -53,7 +53,7 @@ Design notes:
 
 `moe_head(..., actual_start=s, actual_end=e)`: main's chunked-prefill metadata scalars as they are (one-element uint32
 DRAM tensors, replicated: the chunk's first real token's absolute position, one past its last). The chunk is in main's
-KV-pad-aware rotated layout over the SP rows (`deepseek_prefill/moe_padding_config`): an SP row's real rows are a
+KV-pad-aware rotated layout over the SP rows: an SP row's real rows are a
 prefix of its rows, their count main's closed form (boundary slab / row / offset, two runs on the boundary row); TP chip
 `p` owns the row's tokens `p S ..`, so its real tokens are that count less `p S`, clamped to `[0, S]`. With `s` chunk
 aligned it is the natural order: the first `e - s` tokens real. The router kernels read both on device every call
@@ -74,6 +74,18 @@ count, within 1.3x of its predicted time). The counts give every block whole til
 bank of x and the shared expert's output (the kernels step a block's stride a bank). Tests can force it
 (`MoEBlockConfig.force_head_row_blocks`, test only).
 
+For packed forwards, `MoEBlockConfig.chunk_aligned` requests whole chunks per split and one or more
+equal row blocks per chunk. The head first tries one block per chunk. When that does not fit, it tries
+equal subdivisions before falling back to the ordinary masked schedule. `live_chunks` selects a prefix
+within a split. Omitting the count and passing the full count select the same program.
+
+The automatic schedule may group whole chunks when the prefix ends on a group boundary and both schedules
+can share the weights, router and planner cores, and persistent buffers. The planner can increase the router
+iteration count to retain the same cores. Both schedules use one arena sized to the larger requirement.
+Use `allow_grouping=False` to run the ungrouped reference. Pass both `MoEHeadOutputs.row_blocks` (layout
+capacity) and `active_blocks` (executed prefix) to the tail. The final active block clears unused routes
+before dispatch so a shorter replay can safely reuse the buffers.
+
 The dispatch, the routed experts and the combine run once on the call's rows whatever k is, so every expert's weights
 are read once. The owner-order outputs are in the block layout: block b's owned tokens after block b - 1's (a chip owns
 `S` tokens a block - `p S ..` of the block's `S C` rows of its SP row), in the routing rows, route words, dispatch rows
@@ -84,7 +96,7 @@ What moves from one block to the next - x / y (`row_block_x_stride_bytes` / `row
 bank), the dispatch rows (`row_block_dispatch_row_stride`), the padded span's first row (`row_block_padded_row_stride`,
 block b's first SP row = b S C), the router's owner page and route words (`row_block_router_page_stride` /
 `row_block_route_words_stride`) - each kernel adds `block x delta` itself. An earlier block's routing planner plans no
-token (`routing_planner_idle`: the exchange still runs empty); the last block's plans every block's tokens and overlays
+token (`routing_planner_idle`: the exchange still runs empty); the last active block plans every active block's tokens and overlays
 the router's dead buffers up to the bias (`router_layout(arr_first)`); the planner picks the earlier blocks' layout or
 the last's (`routing_planner_per_block`). A padded chunk's planner counts every block's real tokens
 (`padded_real_owned`: a prefix of the owned order `b S + t`). Heads with blocks also take planner-only cores
@@ -174,8 +186,8 @@ Every compile-time value is a named compile-time arg (`kernels/head_named_args.h
 which the program hash includes. A feature that is off still has its names (0, or 1 chunk, 1 iteration), so the
 `if constexpr` branch not taken compiles. What stays positional: the `TensorAccessorArgs` chains (the offsets they start
 at are named args) and the kernel_lib multicast families' args. What stays a define: the list defines
-(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` (they select the SFPU headers
-included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
+(`ROUTE_WORDS_*_INIT`, comma-separated), `ROUTER_SQRTSOFTPLUS` with the LLK's `INP_FLOAT32` and `ROUTER_SOFTMAX` (they
+select the SFPU headers included), and the per-chip values below. Every compile-time value is structural (no buffer address), so the program
 hash may include them: addresses are common runtime args, read into the kernels' args structs. A
 value that differs by chip (`ROUTING_EXCHANGE_MY_CHIP`, `ROUTING_PLANNER_MY_CHIP`, `ROUTING_PLANNER_PORTS`,
 `ROUTING_PLANNER_NUM_PORTS`, `ROUTER_MY_CHIP`, `ROUTER_TP_POSITION`, `WATCHER_ROUTING_ARGS_OFFSET`) becomes a common

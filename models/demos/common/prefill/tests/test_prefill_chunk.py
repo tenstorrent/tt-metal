@@ -25,7 +25,9 @@ from models.demos.common.prefill.prefill_chunk import (
     pack_forward_metadata,
     packed_forward_capabilities,
     packed_forward_refusals,
+    packed_warmup_plan,
     pad_chunks,
+    partial_chunk_counts,
     sentinel_metadata,
     validate_chunks,
     validate_media_refs,
@@ -71,6 +73,11 @@ def test_batched_decode_rejects_a_single_chunk_record(expect_error):
         decode_forward_metadata(words[:1] + [5] + words[2:], 2)
     with expect_error(ValueError, "record 1 past num_chunks=1"):
         decode_forward_metadata(words[:5] + [2, 0, 0], 2)
+    # A record the header declares real must name a non-empty range; it is never read as an empty position.
+    two = as_int32_words(pack_forward_metadata([PrefillChunk(0, 0, C), PrefillChunk(1, 0, C)], 2))
+    for start, end in ((64, 64), (C, 0)):
+        with expect_error(ValueError, "record 1 of num_chunks=2 .* a real chunk needs end > start"):
+            decode_forward_metadata(two[:6] + [start, end], 2)
     # The 12 B record of a producer still at one chunk per forward, read by a runner at four.
     one_chunk = as_int32_words(pack_forward_metadata([PrefillChunk(3, C, 2 * C)], 1))
     with expect_error(ValueError, "outside|reserved|past num_chunks"):
@@ -396,3 +403,36 @@ def test_glm_adapter_packs_on_a_pipeline():
     assert GLM53Adapter.passes_indexer_indices
     caps = packed_forward_capabilities(GLM53Adapter)
     assert packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps) == []
+
+
+@pytest.mark.parametrize(
+    "capacity, users, per_slot, top", [(1, 1, 1, 1), (8, 1, 1, 1), (8, 2, 2, 4), (3, 2, 2, 3), (4, 1, 8, 4)]
+)
+def test_reachable_warmup_counts(capacity, users, per_slot, top):
+    cfg = SimpleNamespace(forward_chunks=capacity, num_users=users, chunk_size=C, max_seq_len=per_slot * C)
+    assert list(partial_chunk_counts(cfg)) == list(range(1, min(top + 1, capacity)))
+    for specialize in (True, False):
+        plan = packed_warmup_plan(cfg, specialize=specialize)
+        assert len(plan) == len(set(map(tuple, plan)))
+        for chunks in plan:
+            validate_chunks(chunks, **vars(cfg))
+        counts = {sum(not c.is_empty for c in chunks) for chunks in plan}
+        assert counts == (set(range(1, top + 1)) if specialize else {1, top})
+        assert any(chunks[0].actual_end - chunks[0].actual_start == C // 2 for chunks in plan)
+        if per_slot >= 2:
+            assert any(chunks[0].actual_start == C for chunks in plan)
+
+
+def test_packed_residual_can_keep_more_rows_than_the_live_prefix(expect_error):
+    from models.demos.common.prefill.packed_activations import PackedLayout
+
+    chunks = [PrefillChunk(0, 0, C), PrefillChunk(1, 0, 1), EMPTY_CHUNK]
+    eager = PackedLayout.for_forward(3, chunks=chunks)
+    assert eager == PackedLayout.for_forward(3, chunks=None, active_chunks=2)
+    assert eager.compact and eager.retained == 2
+    assert PackedLayout.for_forward(3, chunks=chunks, compact=False) == PackedLayout(3, 2, 3)
+    assert PackedLayout.for_forward(3, chunks=None) == PackedLayout(3, 3, 3)
+    with expect_error(ValueError, "live prefix"):
+        PackedLayout.for_forward(3, chunks=[chunks[0], EMPTY_CHUNK, chunks[1]])
+    with expect_error(ValueError, "active_chunks=4 outside"):
+        PackedLayout.for_forward(3, chunks=None, active_chunks=4)

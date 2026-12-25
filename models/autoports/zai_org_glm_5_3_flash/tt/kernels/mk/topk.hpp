@@ -12,6 +12,11 @@
 // (valid columns per phase), vocab id of phase 0 column 0, select core NoC x, y, the landing tensor's address (one
 // MK_TOPK_PAGE-byte page per reader), this reader's page. Defines: MK_TOPK_K, MK_TOPK_SEM, MK_TOPK_CB (32 * K * 8 + 128
 // bytes), MK_TOPK_PAGE (>= 32 * K * 8).
+// MK_TOPK_MASK (GLM53_DEVICE_GRAMMAR, tt/mk_head.py): a per-row vocab mask, vLLM's packed grammar bitmask cut to this
+// chip's columns. Runtime args MK_TOPK_RT + 7: the flags page (32 words, row r constrained if nonzero; every reader
+// reads it once per launch), + 8: the mask pages (page i = this chip's tile i: one word per row, bit c allows column
+// c). A constrained row skips a tile row whose word is 0, takes only allowed columns and has no prepass floor; the
+// other rows scan as before. The scratch then also holds the flags (32 words) and one phase's mask pages (NR x 32).
 #pragma once
 
 #include <cstdint>
@@ -28,6 +33,12 @@ FORCE_INLINE volatile tt_l1_ptr uint32_t* base() {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(MK_TOPK_CB));
 }
 FORCE_INLINE volatile tt_l1_ptr uint32_t* counts() { return base() + ROWS * K * 2; }
+#if defined(MK_TOPK_MASK)
+constexpr uint32_t MASK_PAGE = ROWS * 4;  // one 128-B page: a word per row
+FORCE_INLINE volatile tt_l1_ptr uint32_t* mflags() { return counts() + ROWS; }
+FORCE_INLINE volatile tt_l1_ptr uint32_t* mwords() { return counts() + 2 * ROWS; }
+uint32_t cmask;  // bit r: row r is constrained this launch
+#endif
 
 // While scanning, a row's kept candidates are a binary min-HEAP of 32-bit composites (key << 16) | (0xffff - local),
 // local = (phase slot << 12) | column within this reader's tiles of the phase: one unsigned compare orders "larger key,
@@ -48,6 +59,12 @@ FORCE_INLINE void init() {
         row_floor[r] = 0;
     }
     nph = 0;
+#if defined(MK_TOPK_MASK)
+    const auto fp = TensorAccessor(
+        tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(), get_arg_val<uint32_t>(MK_TOPK_RT + 7), MASK_PAGE);
+    noc_async_read(fp.get_noc_addr(0), reinterpret_cast<uint32_t>(mflags()), MASK_PAGE);  // awaited at the 1st scan
+    cmask = 0;
+#endif
 }
 
 FORCE_INLINE void sift_down(volatile tt_l1_ptr uint32_t* h, uint32_t m, uint32_t i, uint32_t x) {
@@ -146,6 +163,11 @@ FORCE_INLINE uint32_t kth_largest(uint32_t* a, int32_t n, int32_t k) {
 FORCE_INLINE void prepass(uint32_t l1, uint32_t NR, uint32_t n0, uint32_t cw, uint32_t tile_bytes, uint32_t T) {
     uint32_t g[64];
     for (uint32_t r = 0; r < T; ++r) {
+#if defined(MK_TOPK_MASK)
+        if ((cmask >> r) & 1u) {
+            continue;  // the bound is over unmasked values: a constrained row keeps no floor
+        }
+#endif
         const uint32_t rbase = ((r >> 4) << 1) * 256u + (r & 15u) * 16u;
         int32_t ng = 0;
         for (uint32_t j = 0; j < NR && ng + 2 <= 64; ++j) {
@@ -182,8 +204,30 @@ FORCE_INLINE void scan(uint32_t P, uint32_t l1, uint32_t NR, uint32_t n0, uint32
     const uint32_t lbase = 0xffffu - (nph << 12);  // 0xffff - local of this phase's column 0
     asm volatile("" ::: "memory");                 // the tiles' plain loads below stay after the CB wait
     if (nph == 0) {
+#if defined(MK_TOPK_MASK)
+        noc_async_read_barrier();  // the flags page read in init()
+        for (uint32_t r = 0; r < ROWS; ++r) {
+            cmask |= (mflags()[r] != 0 ? 1u : 0u) << r;
+        }
+#endif
         prepass(l1, NR, n0, cw, tile_bytes, T);
     }
+#if defined(MK_TOPK_MASK)
+    if (cmask) {  // this phase's mask pages: chip-local tiles P * cw / 32 + n0 .. (vocab columns only)
+        const auto mp = TensorAccessor(
+            tensor_accessor::make_interleaved_dspec</*is_dram=*/true>(),
+            get_arg_val<uint32_t>(MK_TOPK_RT + 8),
+            MASK_PAGE);
+        const uint32_t tiles = cw >> 5;
+        const uint32_t nv = n0 >= tiles ? 0u : (tiles - n0 < NR ? tiles - n0 : NR);
+        const uint32_t pg0 = P * tiles + n0;
+        const uint32_t dst = reinterpret_cast<uint32_t>(mwords());
+        for (uint32_t j = 0; j < nv; ++j) {
+            noc_async_read(mp.get_noc_addr(pg0 + j), dst + j * MASK_PAGE, MASK_PAGE);
+        }
+        noc_async_read_barrier();
+    }
+#endif
     ++nph;
     volatile tt_l1_ptr uint32_t* b = base();
     for (uint32_t j = 0; j < NR; ++j) {
@@ -195,6 +239,15 @@ FORCE_INLINE void scan(uint32_t P, uint32_t l1, uint32_t NR, uint32_t n0, uint32
         const uint32_t lb = lbase - j * 32;  // 0xffff - local of the tile's column 0
         volatile tt_l1_ptr uint16_t* t = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1 + j * tile_bytes);
         for (uint32_t r = 0; r < T; ++r) {
+#if defined(MK_TOPK_MASK)
+            const uint32_t mw = ((cmask >> r) & 1u) ? mwords()[j * ROWS + r] : 0xffffffffu;
+            if (mw == 0) {
+                continue;  // no allowed column in this tile for the row
+            }
+#define MK_ALLOWED(c) ((mw >> (c)) & 1u)
+#else
+#define MK_ALLOWED(c) 1u
+#endif
             volatile tt_l1_ptr uint32_t* h = b + r * K * 2;
             volatile tt_l1_ptr uint32_t* cnt = counts() + r;
             const uint32_t fl = row_floor[r];
@@ -231,13 +284,13 @@ FORCE_INLINE void scan(uint32_t P, uint32_t l1, uint32_t NR, uint32_t n0, uint32
                         }
                         const uint32_t c = f * 16u + 2u * q;
                         uint32_t x = (bf16_key(word & 0xffffu) << 16) | (lb - c);
-                        if (x > root) {
+                        if (x > root && MK_ALLOWED(c)) {
                             root = take(h, cnt, x);
                             root = root < fl ? fl : root;
                             bnd = bound(root);
                         }
                         x = (bf16_key(word >> 16) << 16) | (lb - c - 1u);
-                        if (x > root) {
+                        if (x > root && MK_ALLOWED(c + 1u)) {
                             root = take(h, cnt, x);
                             root = root < fl ? fl : root;
                             bnd = bound(root);
@@ -247,12 +300,13 @@ FORCE_INLINE void scan(uint32_t P, uint32_t l1, uint32_t NR, uint32_t n0, uint32
             } else {
                 for (uint32_t c = 0; c < ncol; ++c) {
                     const uint32_t x = (bf16_key(t[rbase + (c >> 4) * 256u + (c & 15u)]) << 16) | (lb - c);
-                    if (x > root) {
+                    if (x > root && MK_ALLOWED(c)) {
                         root = take(h, cnt, x);
                         root = root < fl ? fl : root;
                     }
                 }
             }
+#undef MK_ALLOWED
         }
     }
 }

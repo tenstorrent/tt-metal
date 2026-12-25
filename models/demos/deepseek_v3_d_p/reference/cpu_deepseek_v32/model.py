@@ -23,6 +23,7 @@ in ``utils.py``; weight init + pretrained HF loading live in ``weights.py``.
 
 import math
 from dataclasses import dataclass
+from enum import Enum
 from typing import Optional
 
 import torch
@@ -163,6 +164,48 @@ class RMSNorm(nn.Module):
 # ===== Indexer =====
 
 
+class IndexerCacheDtype(Enum):
+    BF16 = "bf16"
+    BFP8 = "bfp8"
+    BFP4 = "bfp4"
+
+
+@dataclass(frozen=True)
+class IndexerPrecision:
+    """Projection precision and simulated key storage of the CPU indexer."""
+
+    compute_dtype: torch.dtype = torch.bfloat16
+    cache_dtype: IndexerCacheDtype = IndexerCacheDtype.BF16
+
+    def __post_init__(self) -> None:
+        if (self.compute_dtype, self.cache_dtype) not in (
+            (torch.bfloat16, IndexerCacheDtype.BF16),
+            (torch.float32, IndexerCacheDtype.BF16),
+            (torch.float32, IndexerCacheDtype.BFP8),
+            (torch.float32, IndexerCacheDtype.BFP4),
+        ):
+            raise ValueError(f"Unsupported indexer precision: {self.compute_dtype}, {self.cache_dtype}")
+
+
+def _bfp_index_keys(keys: torch.Tensor, cache_dtype: IndexerCacheDtype) -> torch.Tensor:
+    """Return natural-basis keys after native BFP storage in the Hadamard basis.
+
+    A row of each 16-column face shares an exponent. Native packing drops the low BF16
+    fraction bit, aligns magnitudes to the block exponent with half-up rounding, then
+    discards four more magnitude bits for BFP4. Quantizing in the natural basis instead
+    would group different values. H is its own inverse, so queries can stay unrotated.
+    """
+    groups = rotate_activation_cpu(keys).bfloat16().float().unflatten(-1, (-1, 16))
+    fraction, exponent = torch.frexp(groups.abs())
+    # torch.frexp(0) returns exponent 0, which must not dominate a sub-unit block.
+    shared = exponent.masked_fill(groups == 0, -126).amax(dim=-1, keepdim=True)
+    magnitude = torch.floor(torch.ldexp((fraction * 128).floor(), exponent - shared) + 0.5)
+    if cache_dtype is IndexerCacheDtype.BFP4:
+        magnitude = (magnitude / 16).floor() * 16
+    restored = torch.ldexp(magnitude * groups.sign(), shared - 7)
+    return rotate_activation_cpu(restored.flatten(-2))
+
+
 class IndexerCPU(nn.Module):
     """
     CPU-compatible version of the Indexer layer (the "lightning indexer").
@@ -172,7 +215,7 @@ class IndexerCPU(nn.Module):
     attend to.
     """
 
-    def __init__(self, args: ModelArgs, use_fp8_path: bool = True):
+    def __init__(self, args: ModelArgs, use_fp8_path: bool = True, *, precision: IndexerPrecision = IndexerPrecision()):
         super().__init__()
         self.dim = args.dim
         self.n_heads = args.index_n_heads
@@ -186,19 +229,23 @@ class IndexerCPU(nn.Module):
         # quant/dequant and score directly in bf16/fp32:
         # both are precision-only (Hadamard is orthogonal, so it does not change
         # q·k), so this is the functional path the ttnn port matches.
+        if use_fp8_path and precision.cache_dtype is not IndexerCacheDtype.BF16:
+            raise ValueError("BFP keys require simulate_fp8 disabled")
         self.use_fp8_path = use_fp8_path
+        self.precision = precision
 
         # Projections (bias-free, matching the reference indexer)
-        self.wq_b = Linear(self.q_lora_rank, self.n_heads * self.head_dim)
-        self.wk = Linear(self.dim, self.head_dim)
+        self.wq_b = Linear(self.q_lora_rank, self.n_heads * self.head_dim, dtype=precision.compute_dtype)
+        self.wk = Linear(self.dim, self.head_dim, dtype=precision.compute_dtype)
         self.k_norm = LayerNorm(self.head_dim, args.index_k_norm_eps)
         self.weights_proj = Linear(self.dim, self.n_heads, dtype=torch.float32)
         self.softmax_scale = self.head_dim**-0.5
 
-        # Buffers (using bfloat16 instead of FP8 for CPU compatibility)
+        # BF16 writes round even FP32 projections. Simulated BFP keys are already dequantized.
+        key_dtype = torch.bfloat16 if precision.cache_dtype is IndexerCacheDtype.BF16 else torch.float32
         self.register_buffer(
             "k_cache",
-            torch.zeros(args.max_batch_size, args.max_seq_len, self.head_dim, dtype=torch.bfloat16),
+            torch.zeros(args.max_batch_size, args.max_seq_len, self.head_dim, dtype=key_dtype),
             persistent=False,
         )
         self.register_buffer(
@@ -234,6 +281,8 @@ class IndexerCPU(nn.Module):
         end_pos = start_pos + seqlen
 
         logger.info(f"Indexer forward: bsz={bsz}, seqlen={seqlen}, start_pos={start_pos}")
+
+        x, qr = x.to(self.wk.weight.dtype), qr.to(self.wq_b.weight.dtype)
 
         # Query projection
         q = self.wq_b(qr)  # [B, L, n_heads * head_dim]
@@ -283,7 +332,9 @@ class IndexerCPU(nn.Module):
                 self.k_scale_cache[:bsz, :end_pos].squeeze(-1),  # [B, C]
             )
         else:
-            # Clean functional path (no Hadamard, no fp8): the dequant scales are
+            if self.precision.cache_dtype is not IndexerCacheDtype.BF16:
+                k = _bfp_index_keys(k, self.precision.cache_dtype)
+            # In the natural basis the dequant scales are
             # identity, so fold only weights_proj * Hi**-0.5 * softmax_scale into
             # the per-head weights and pass unit key scales.
             self.k_cache[:bsz, start_pos:end_pos] = k
@@ -332,7 +383,9 @@ class MLACPU(nn.Module):
     precision *simulation* applied identically on every write path.
     """
 
-    def __init__(self, args: ModelArgs, simulate_fp8: bool = True):
+    def __init__(
+        self, args: ModelArgs, simulate_fp8: bool = True, *, indexer_precision: IndexerPrecision = IndexerPrecision()
+    ):
         super().__init__()
         self.dim = args.dim
         self.n_heads = args.n_heads
@@ -369,7 +422,7 @@ class MLACPU(nn.Module):
             self.softmax_scale = self.softmax_scale * mscale * mscale
 
         # Nested sparse-attention selector (shares the same args instance).
-        self.indexer = IndexerCPU(args)
+        self.indexer = IndexerCPU(args, use_fp8_path=simulate_fp8, precision=indexer_precision)
 
         # Latent KV cache (the MLA memory win): stores latent kv (512) + k_pe (64).
         self.register_buffer(
@@ -396,6 +449,55 @@ class MLACPU(nn.Module):
         kv_deq = (kv_fp8.view(-1, BLOCK_SIZE).float() * kv_scale.view(-1, 1)).to(kv.dtype).view_as(kv)
         return kv_deq
 
+    def latent_projections(self, x: torch.Tensor, freqs_cis: torch.Tensor):
+        """Shared MLA front-end; writes no cache.
+
+        Args:
+            x: input features [B, S, dim]
+            freqs_cis: rotary frequencies for the rows' absolute positions [S, rope/2]
+
+        Returns:
+            qr [B, S, q_lora_rank], q_nope [B, S, H, nope], q_pe [B, S, H, rope] (rotated),
+            kv [B, S, kv_lora_rank] (normed latent, fp8-simulated when enabled), k_pe [B, S, 1, rope] (rotated).
+        """
+        bsz, seqlen, _ = x.size()
+        qr = self.q_norm(self.wq_a(x))  # [B, S, q_lora_rank]
+        q = self.wq_b(qr)  # [B, S, H * qk_head_dim]
+        q = q.view(bsz, seqlen, self.n_heads, self.qk_head_dim)
+        q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
+        kv = self.wkv_a(x)  # [B, S, kv_lora_rank + rope]
+        kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        kv = self.kv_norm(kv)  # latent kv [B, S, 512]
+        k_pe = k_pe.unsqueeze(2)  # [B, S, 1, 64]
+        if not self.use_nope:
+            # MLA RoPE is interleaved (the indexer's is not). NoPE leaves q_pe / k_pe unrotated.
+            q_pe = apply_rotary_emb(q_pe, freqs_cis, interleaved=True)
+            k_pe = apply_rotary_emb(k_pe, freqs_cis, interleaved=True)
+
+        # fp8 KV-cache precision simulation (consistent on every write path).
+        if self.simulate_fp8:
+            kv = self._simulate_fp8_kv(kv)
+        return qr, q_nope, q_pe, kv, k_pe
+
+    def absorb_query(self, q_nope: torch.Tensor) -> torch.Tensor:
+        """Absorb the nope half of wkv_b into the query: [B, S, H, nope] -> [B, S, H, kv_lora_rank]."""
+        wkv_b = self.wkv_b.weight.view(self.n_heads, -1, self.kv_lora_rank)  # [H, nope + v, c]
+        return torch.einsum("bshd,hdc->bshc", q_nope, wkv_b[:, : self.qk_nope_head_dim])
+
+    def absorb_value(self, x_latent: torch.Tensor) -> torch.Tensor:
+        """Absorb the value half of wkv_b: [B, S, H, kv_lora_rank] -> [B, S, H, v_head_dim]."""
+        wkv_b = self.wkv_b.weight.view(self.n_heads, -1, self.kv_lora_rank)
+        return torch.einsum("bshc,hdc->bshd", x_latent, wkv_b[:, -self.v_head_dim :])
+
+    def output_projection(self, x_attn: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """Per-head attention output [B, S, H, v] -> [B, S, dim]; ``x`` is the attention input (output gate)."""
+        x_attn = x_attn.flatten(2)  # [B, S, H * v], head-major
+        if self.use_output_gate:
+            # Kimi-K3 output gate, per head before wo. Cannot move before the wkv_b value absorb:
+            # g * (attn @ W_b2) != (g * attn) @ W_b2.
+            x_attn = x_attn * self.g_proj(x).sigmoid()
+        return self.wo(x_attn)  # [B, S, dim]
+
     def forward(
         self,
         x: torch.Tensor,
@@ -419,23 +521,7 @@ class MLACPU(nn.Module):
             f"MLA forward: bsz={bsz}, seqlen={seqlen}, start_pos={start_pos}, mask={'set' if mask is not None else 'None'}"
         )
 
-        # ----- Shared front-end -----
-        qr = self.q_norm(self.wq_a(x))  # [B, S, q_lora_rank]
-        q = self.wq_b(qr)  # [B, S, H * qk_head_dim]
-        q = q.view(bsz, seqlen, self.n_heads, self.qk_head_dim)
-        q_nope, q_pe = torch.split(q, [self.qk_nope_head_dim, self.qk_rope_head_dim], dim=-1)
-        kv = self.wkv_a(x)  # [B, S, kv_lora_rank + rope]
-        kv, k_pe = torch.split(kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        kv = self.kv_norm(kv)  # latent kv [B, S, 512]
-        k_pe = k_pe.unsqueeze(2)  # [B, S, 1, 64]
-        if not self.use_nope:
-            # MLA RoPE is interleaved (the indexer's is not). NoPE leaves q_pe / k_pe unrotated.
-            q_pe = apply_rotary_emb(q_pe, freqs_cis, interleaved=True)
-            k_pe = apply_rotary_emb(k_pe, freqs_cis, interleaved=True)
-
-        # fp8 KV-cache precision simulation (consistent on every write path).
-        if self.simulate_fp8:
-            kv = self._simulate_fp8_kv(kv)
+        qr, q_nope, q_pe, kv, k_pe = self.latent_projections(x, freqs_cis)
 
         # Write current chunk into the latent caches.
         self.kv_cache[:bsz, start_pos:end_pos] = kv
@@ -462,9 +548,8 @@ class MLACPU(nn.Module):
             x_attn = torch.einsum("bsht,bthd->bshd", scores, v)  # [B, S, H, v]
         else:
             # ----- Decode / MQA: absorb wkv_b into Q and output -----
-            wkv_b = self.wkv_b.weight.view(self.n_heads, -1, self.kv_lora_rank)  # [H, 256, c]
             # Absorb the nope half of wkv_b into the query (-> width c).
-            q_nope_abs = torch.einsum("bshd,hdc->bshc", q_nope, wkv_b[:, : self.qk_nope_head_dim])  # [B, S, H, c]
+            q_nope_abs = self.absorb_query(q_nope)  # [B, S, H, c]
             scores = (
                 torch.einsum("bshc,btc->bsht", q_nope_abs, self.kv_cache[:bsz, :end_pos])
                 + torch.einsum("bshr,btr->bsht", q_pe, self.pe_cache[:bsz, :end_pos])
@@ -484,13 +569,8 @@ class MLACPU(nn.Module):
             scores = scores.softmax(dim=-1, dtype=torch.float32).type_as(x)
             x_attn = torch.einsum("bsht,btc->bshc", scores, self.kv_cache[:bsz, :end_pos])  # [B, S, H, c]
             # Absorb the value half of wkv_b at the very end (-> width v).
-            x_attn = torch.einsum("bshc,hdc->bshd", x_attn, wkv_b[:, -self.v_head_dim :])  # [B, S, H, v]
+            x_attn = self.absorb_value(x_attn)  # [B, S, H, v]
 
-        x_attn = x_attn.flatten(2)  # [B, S, H * v], head-major
-        if self.use_output_gate:
-            # Kimi-K3 output gate, per head before wo. Cannot move before the wkv_b value absorb:
-            # g * (attn @ W_b2) != (g * attn) @ W_b2.
-            x_attn = x_attn * self.g_proj(x).sigmoid()
-        out = self.wo(x_attn)  # [B, S, dim]
+        out = self.output_projection(x_attn, x)  # [B, S, dim]
         logger.info(f"MLA output shape: {tuple(out.shape)}")
         return out

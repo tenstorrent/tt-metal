@@ -48,10 +48,13 @@ class OwnerBlockMap:
         self.phys: Dict[int, int] = {}  # logical block -> physical global block (persistent while cached)
         self.refs: Dict[int, int] = {}  # logical block -> live row occurrences
         self.idle: List["OrderedDict[int, None]"] = [OrderedDict() for _ in range(self.C)]  # unreferenced, LRU first
+        # idle block -> its release stamp (a counter): each idle list is in stamp order, so a rollback puts a block it
+        # re-files back at its exact LRU place
+        self._stamp: Dict[int, int] = {}
+        self._tick = 0
         self.rows: Dict[int, List[int]] = {}  # slot -> the logical blocks its live (covered) columns list
         self.evictions = 0
         self._undo: Optional[list] = None
-        self._snapped: set = set()  # chips whose idle list this open call already copied for its rollback
 
     @staticmethod
     def local_blocks_for(C: int, nb_global: int, max_batch: int, bpu: int = 2) -> int:
@@ -106,26 +109,27 @@ class OwnerBlockMap:
         self.free[g % self.C].append(g // self.C)
         self._log("push", g % self.C)
 
-    def _idle_snap(self, r: int) -> None:
-        """the rollback of chip r's idle (LRU) list: one copy per open call, taken before the call's first change to it.
-        (It logged each dropped block's index instead, which copied the whole list per drop: a 1M prefix attach drops
-        ~16K cached blocks, so the attach cost grew with the cached blocks of every other request -- 0.17 s per warm
-        turn with 1 cached 1M request, 2.2 s with 8; warm_fix 2026-11-14.)"""
-        if self._undo is not None and r not in self._snapped:
-            self._snapped.add(r)
-            self._undo.append(("idle_snap", r, OrderedDict(self.idle[r])))
-
     def _idle_add(self, b: int) -> None:
         r = self.phys[b] % self.C
-        self._idle_snap(r)
-        self.idle[r][b] = None
+        od = self.idle[r]
+        if b in od:  # (already cached: it keeps its LRU place, as an OrderedDict assignment does)
+            return
+        self._tick += 1
+        od[b] = None
+        self._stamp[b] = self._tick
+        self._log("iadd", r, b)
 
     def _idle_drop(self, b: int) -> None:
-        for r, od in enumerate(self.idle):
-            if b in od:
-                self._idle_snap(r)
-                del od[b]
-                return
+        # an idle block is filed under its physical chip (_idle_add: phys[b] % C) and its phys never changes while it is
+        # idle (every move drops it first; a rollback restores both), so an unmapped block is not idle. Logged with its
+        # stamp: a rollback re-files it at its LRU place
+        g = self.phys.get(b)
+        if g is None:
+            return
+        od = self.idle[g % self.C]
+        if b in od:
+            del od[b]
+            self._log("idel", g % self.C, b, self._stamp.pop(b))
 
     def _set_refs(self, b: int, n: int) -> None:
         self._log("refs", b, self.refs.get(b))
@@ -135,6 +139,7 @@ class OwnerBlockMap:
             self.refs.pop(b, None)
 
     def _rollback(self, log: list) -> None:
+        resort = set()
         for op in reversed(log):
             kind = op[0]
             if kind == "phys":
@@ -147,8 +152,14 @@ class OwnerBlockMap:
                 self.free[op[1]].append(op[2])
             elif kind == "push":
                 self.free[op[1]].pop()
-            elif kind == "idle_snap":  # chip r's idle list as the call found it (_idle_snap)
-                self.idle[op[1]] = op[2]
+            elif kind == "iadd":  # a block the call cached: not cached
+                self.idle[op[1]].pop(op[2], None)
+                self._stamp.pop(op[2], None)
+            elif kind == "idel":  # a block the call dropped from chip r's list: back, at its stamp's place (below)
+                _, r, b, st = op
+                self.idle[r][b] = None
+                self._stamp[b] = st
+                resort.add(r)
             elif kind == "refs":
                 _, b, old = op
                 if old is None:
@@ -157,6 +168,8 @@ class OwnerBlockMap:
                     self.refs[b] = old
             elif kind == "evict":
                 self.evictions -= 1
+        for r in resort:  # (rollback only: the re-filed blocks back in LRU = stamp order)
+            self.idle[r] = OrderedDict(sorted(self.idle[r].items(), key=lambda kv: self._stamp[kv[0]]))
 
     # ---- the row API
     def set_row(
@@ -168,14 +181,14 @@ class OwnerBlockMap:
         the other rows of one page-table write, mapped after it). Releases the blocks the slot's previous row listed
         that this row no longer lists (they stay mapped, evictable). Atomic: raises with the map unchanged."""
         assert self._undo is None, "set_row is not reentrant"
-        self._undo, self._snapped = [], set()
+        self._undo = []
         try:
             return self._set_row(slot, row, covered, keep, pinned)
         except (RuntimeError, ValueError):
             self._rollback(self._undo)
             raise
         finally:
-            self._undo, self._snapped = None, set()
+            self._undo = None
 
     def _set_row(self, slot: int, row: Sequence[int], covered: int, keep: int, pinned: AbstractSet[int]) -> List[int]:
         old = self.rows.get(slot, [])
@@ -293,14 +306,14 @@ class OwnerBlockMap:
         reused (the load overwrites its content); one cached on another owner moves; one live on another owner raises.
         Blocks of this call are never this call's eviction victims. Atomic. Returns the physical blocks."""
         assert self._undo is None, "admit is not reentrant"
-        self._undo, self._snapped = [], set()
+        self._undo = []
         try:
             return self._admit(pairs)
         except (RuntimeError, ValueError):
             self._rollback(self._undo)
             raise
         finally:
-            self._undo, self._snapped = None, set()
+            self._undo = None
 
     def _admit(self, pairs: Sequence) -> List[int]:
         listed = {int(b) for b, _j in pairs}

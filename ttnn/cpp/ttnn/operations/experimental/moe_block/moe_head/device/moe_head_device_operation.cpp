@@ -70,6 +70,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     }
     const uint32_t row_blocks = attrs.config.shape.row_blocks;
     out.row_blocks = row_blocks;
+    out.active_blocks = attrs.active_blocks;
     out.block = 0;
     out.split = attrs.split;
     if (row_blocks > 1) {
@@ -130,7 +131,8 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.actual_start.has_value(),
         args.metadata.has_value(),
         attrs.config.shape.row_blocks,
-        attrs.split);
+        attrs.split,
+        attrs.active_blocks);
 }
 
 MoEHeadDeviceOperation::program_factory_t MoEHeadDeviceOperation::select_program_factory(
@@ -233,7 +235,8 @@ MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(
     const MoEHeadInputs& args,
     Tensor& /*output*/) {
     ZoneScopedN("moe_head: create (miss)");
-    auto built = build_head_workload(*attrs.model, head_buffers(attrs, args), coords_of(tensor_coords));
+    const auto buffers = head_buffers(attrs, args);
+    auto built = build_head_workload(*attrs.model, buffers, coords_of(tensor_coords));
     TT_FATAL(
         built.addresses.size() == built.workload.programs.size(),
         "moe_head: {} programs, {} address lists",
@@ -243,7 +246,9 @@ MoEHeadFactory::cached_mesh_workload_t MoEHeadFactory::create_mesh_workload(
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared;
     for (size_t i = 0; i < built.workload.programs.size(); ++i) {
         auto& [range, descriptor] = built.workload.programs[i];
-        workload.add_program(range, tt::tt_metal::Program(descriptor));
+        tt::tt_metal::Program program(*args.y.device(), descriptor);
+        built.addresses[i].arena_cbs = arena_backed_cbs(program, descriptor, buffers[SOURCE_ARENA]);
+        workload.add_program(range, std::move(program));
         if (!built.per_device_runtime_args.at(i).empty()) {
             ttnn::apply_per_device_runtime_args(workload, range, built.per_device_runtime_args[i]);
         }

@@ -37,24 +37,21 @@ static constexpr std::uint32_t EMA_OUTPUT_DST_INDEX = 1;
 #include "llk_unpack_A.h"
 #include "llk_unpack_common.h"
 
-template <typename Params>
-std::uint32_t unpack_input_address(const Params& params, std::uint32_t tile)
-{
-#ifdef LLK_PROFILER
-    (void)params;
-    return PERF_ADDRESS(PERF_INPUT_A, tile);
-#else
-    return L1_ADDRESS(params.buffer_A[tile]);
-#endif
-}
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+#ifndef SPEED_OF_LIGHT
+    const Operand& buffer_A = params.buffer_A;
+#endif
     {
         START_PERF_MEASURE("INIT")
 
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             UNPACK_TRANSPOSE_FACES,
             UNPACK_TRANSPOSE_WITHIN_FACE,
@@ -83,7 +80,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
                     _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
-                        unpack_input_address(params, tile), formats.unpack_A_src, formats.unpack_A_dst);
+                        L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
                 }
             }
         }
@@ -133,10 +130,17 @@ void run_kernel(RUNTIME_PARAMETERS)
         {
             return;
         }
-        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>() && !unpack_to_dest) // Wormhole: one MOP stream
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && perf_mock_mop<PERF_RUN_TYPE>()) // Wormhole: one MOP stream
         {
-            // unpack_A publishes a SrcB valid with every SrcA valid, so both are retired here.
-            _perf_math_stream_clear_valid</* clear A */ true, /* clear B */ true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            if (unpack_to_dest && is_32bit_input(formats.math, formats.math))
+            {
+                _perf_math_unpack_to_dest_handshakes(LOOP_FACTOR /*loops*/, TILE_CNT /*tiles*/, 1 /*dst_count*/, EMA_INPUT_DST_INDEX /*dst_first*/);
+            }
+            else
+            {
+                // unpack_A publishes a SrcB valid with every SrcA valid, so both are retired here.
+                _perf_math_stream_clear_valid</* clear A */ true, /* clear B */ true, PERF_RUN_TYPE>(num_faces * TILE_CNT * LOOP_FACTOR);
+            }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
@@ -218,19 +222,11 @@ void run_kernel(RUNTIME_PARAMETERS)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 
-template <typename Params>
-std::uint32_t pack_output_address(const Params& params, std::uint32_t tile)
-{
-#ifdef LLK_PROFILER
-    (void)params;
-    return PERF_ADDRESS(PERF_OUTPUT, tile);
-#else
-    return L1_ADDRESS(params.buffer_Res[tile]);
-#endif
-}
-
 void run_kernel(RUNTIME_PARAMETERS params)
 {
+#ifndef SPEED_OF_LIGHT
+    const Operand& buffer_Res = params.buffer_Res;
+#endif
     {
         START_PERF_MEASURE("INIT")
 
@@ -249,7 +245,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
-                    _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(EMA_OUTPUT_DST_INDEX, pack_output_address(params, tile));
+                    _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(EMA_OUTPUT_DST_INDEX, L1_ADDRESS(buffer_Res[tile]));
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
                     if constexpr (PERF_PACK_SECTION_RELEASE)
                     {
@@ -265,7 +261,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
                     _llk_packer_wait_for_math_done_();
-                    _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(EMA_OUTPUT_DST_INDEX, pack_output_address(params, tile));
+                    _llk_pack_<DST_SYNC, is_fp32_dest_acc_en, ckernel::PackMode::Default>(EMA_OUTPUT_DST_INDEX, L1_ADDRESS(buffer_Res[tile]));
                     _llk_pack_dest_section_done_<DST_SYNC, is_fp32_dest_acc_en>();
                 }
             }

@@ -6,7 +6,7 @@
 
 #include <enchantum/enchantum.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 
 #include "tt_metal/fabric/axis_route_topology.hpp"
 
@@ -19,7 +19,7 @@ ZPortRole z_port_role(const ControlPlane& control_plane, FabricNodeId node) {
         if (chips.empty()) {
             continue;
         }
-        return neighbor_mesh != node.mesh_id ? ZPortRole::INTERMESH_BOUNDARY : ZPortRole::EXPRESS_CHORD;
+        return neighbor_mesh != node.mesh_id ? ZPortRole::BOUNDARY : ZPortRole::EXPRESS_CHORD;
     }
     return ZPortRole::NONE;
 }
@@ -49,7 +49,7 @@ ZPortRole z_role_of(const PerDirectionCapabilities& caps) {
     if (!z.has_value()) {
         return ZPortRole::NONE;
     }
-    return *z == EdgeCapability::INTERMESH || *z == EdgeCapability::INTERDOMAIN ? ZPortRole::INTERMESH_BOUNDARY
+    return *z == EdgeCapability::INTERMESH || *z == EdgeCapability::INTERDOMAIN ? ZPortRole::BOUNDARY
                                                                                 : ZPortRole::EXPRESS_CHORD;
 }
 
@@ -66,10 +66,11 @@ void validate_facing_role_consistency(RoutingDirection facing, EdgeCapability ed
     switch (edge_capability) {
         case EdgeCapability::INTERMESH:
         case EdgeCapability::INTERDOMAIN:
+        case EdgeCapability::INTRADOMAIN:
             TT_FATAL(
-                chip_z_role == ZPortRole::INTERMESH_BOUNDARY,
-                "A Z-facing intermesh edge means the chip's Z port is the boundary: role must be "
-                "INTERMESH_BOUNDARY, got {}",
+                chip_z_role == ZPortRole::BOUNDARY,
+                "A Z-facing inter-mesh or inter-domain edge means the chip's Z port is the boundary: role must be "
+                "BOUNDARY, got {}",
                 enchantum::to_string(chip_z_role));
             break;
         case EdgeCapability::INTRAMESH_EXPRESS:

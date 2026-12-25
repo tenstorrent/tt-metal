@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 
 #include "untilize_with_unpadding.hpp"
 #include "ttnn/operation.hpp"
@@ -79,12 +81,39 @@ Tensor untilize_with_unpadding(
     const std::optional<MemoryConfig>& memory_config,
     bool use_multicore,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    operations::data_movement::validate_sub_core_grids_not_empty(sub_core_grids);
     // UInt8 needs 32-bit Dest on WH/BH.
     bool fp32_dest_acc_en = operations::data_movement::requires_32bit_dest(input_tensor.dtype());
 
     ttsl::SmallVector<uint32_t> output_end_vector;
     ttnn::Shape output_end;
     const auto& input_shape = input_tensor.logical_shape();
+
+    // output_tensor_end holds inclusive end indices: dimension i of the output has output_tensor_end[i] + 1 entries,
+    // and 2**32 - 1 asks for none. The output is sized from the ends alone, so on a non-empty input an end at or past
+    // the input's padded extent would read beyond the input and return a larger tensor. Checked here, on the caller's
+    // ends and shape, before ranks above 4 are folded into 4D; an empty input's ends are checked on the empty path
+    // below. A rank-1 input's padded shape has one more dimension, so the input's dimensions line up with the last
+    // ones of its padded shape.
+    constexpr uint32_t empty_end = std::numeric_limits<uint32_t>::max();
+    const bool input_is_empty = input_tensor.logical_volume() == 0;
+    const auto& input_padded_shape = input_tensor.padded_shape();
+    const size_t padded_rank_offset = input_padded_shape.rank() - input_shape.rank();
+    bool output_is_empty = false;
+    for (size_t index = 0; index < input_shape.rank(); ++index) {
+        const uint32_t end = output_tensor_end[index];
+        const uint32_t padded_extent = input_padded_shape[index + padded_rank_offset];
+        TT_FATAL(
+            input_is_empty || end == empty_end || end < padded_extent,
+            "untilize_with_unpadding: output_tensor_end[{}] = {} is past the input, whose padded extent in that "
+            "dimension is {} (input shape {}); each end is the inclusive last index to keep",
+            index,
+            end,
+            padded_extent,
+            input_shape);
+        output_is_empty = output_is_empty || end == empty_end;
+    }
+
     for (auto index = 0; index < input_shape.rank(); ++index) {
         output_end_vector.push_back(output_tensor_end[index]);
     }
@@ -94,9 +123,9 @@ Tensor untilize_with_unpadding(
         // prefix of the collapsed dim only if every collapsed dim outside the innermost cropped one ends
         // at 0; anything else would silently select the wrong slabs. An empty input or output selects no
         // slabs at all and goes through the empty path below, so it is not checked here.
-        // The check assumes every end is within the input: a dim whose end + 1 exceeds the input extent is not seen
-        // as cropped here, and squeeze_vector_shape then folds it into a larger prefix. Checking the ends against
-        // the input is separate work (#64045).
+        // The check assumes every end is within the input, which the bound above guarantees: a dim whose end + 1
+        // exceeded the input extent would not be seen as cropped here, and squeeze_vector_shape would then fold it
+        // into a larger prefix.
         const bool empty =
             input_tensor.logical_volume() == 0 ||
             std::any_of(output_end_vector.begin(), output_end_vector.end(), [](uint32_t end) { return end + 1 == 0; });
@@ -136,8 +165,10 @@ Tensor untilize_with_unpadding(
     // so no WorkUnitSpec is emitted while the dataflow buffers are already declared, and
     // CollectSpecData rejects the spec ("DFB has no producer"). The device operation's validation
     // and output spec are both fine on an empty input, so run them and allocate the result - the
-    // only thing skipped is the program, which cannot be built with no work to do.
-    if (input_tensor.logical_volume() == 0) {
+    // only thing skipped is the program, which cannot be built with no work to do. A non-empty input
+    // with a 2**32 - 1 end has nothing to write either, and its kernels never finish, so it takes this
+    // path too.
+    if (input_is_empty || output_is_empty) {
         // create_device_tensor dereferences the device, which is null for a host tensor.
         TT_FATAL(
             input_tensor.device() != nullptr, "untilize_with_unpadding: input tensor must be allocated on a device");

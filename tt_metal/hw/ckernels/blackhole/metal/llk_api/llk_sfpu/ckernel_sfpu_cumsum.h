@@ -130,10 +130,14 @@ inline void compensated_scan_pass() {
         if constexpr (!is_fp32_dest_acc_en) {
             // SFPSTORE truncates into a 16-bit Dest, so round the outputs to nearest first. The sum
             // carried in LREG7 stays fp32.
-            TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_NEAREST, 0, 0, 0, 0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-            TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_NEAREST, 0, 0, 1, 1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-            TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_NEAREST, 0, 0, 2, 2, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-            TTI_SFP_STOCH_RND(sfpi::SFPSTOCHRND_RND_NEAREST, 0, 0, 3, 3, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, p_sfpu::LCONST_0, 0, 0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, p_sfpu::LCONST_0, 1, 1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, p_sfpu::LCONST_0, 2, 2, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+            TTI_SFP_STOCH_RND(
+                sfpi::SFPSTOCHRND_RND_NEAREST, 0, p_sfpu::LCONST_0, 3, 3, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
         }
     });
 }

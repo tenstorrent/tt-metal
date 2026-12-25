@@ -154,15 +154,18 @@ inline std::uint32_t _llk_unpack_dest_bank_tile_offset_()
  * @tparam EN_32BIT_DEST: FP32 dest accumulation (validated with unpack_src_format / unpack_dst_format).
  * @param unpack_src_format: BD/L1 input DataFormat (used only for the conversion check).
  * @param unpack_dst_format: OUT_DATA_FORMAT register value to program (unpacker gasket output).
+ * @param unpack_to_dest: The operand is routed through UNP_DEST, which shares Unp0 and its output format with UNP_A;
+ *        admits the Dest-only conversions (Float32 to Float32, Int32 to Int32) in the check.
  */
 template <std::uint32_t UNP_SEL, bool EN_32BIT_DEST>
-inline void _llk_unpack_reconfig_data_format_src_(const std::uint32_t unpack_src_format, const std::uint32_t unpack_dst_format)
+inline void _llk_unpack_reconfig_data_format_src_(
+    const std::uint32_t unpack_src_format, const std::uint32_t unpack_dst_format, const bool unpack_to_dest = false)
 {
     static_assert(
         (UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B) || (UNP_SEL == p_unpacr::UNP_S), "UNP_SEL must be p_unpacr::UNP_A, UNP_B, or UNP_S");
 
     LLK_ASSERT(
-        ckernel::unpack::is_quasar_unpack_reconfig_pair_supported<EN_32BIT_DEST>(unpack_src_format, unpack_dst_format, false /* unpack_to_dest */),
+        ckernel::unpack::is_quasar_unpack_reconfig_pair_supported<EN_32BIT_DEST>(unpack_src_format, unpack_dst_format, unpack_to_dest),
         "Unsupported Quasar unpacker OUT_DATA_FORMAT for this L1 format and unpack path.");
 
     const auto out_fmt = static_cast<std::uint8_t>(unpack_dst_format);
@@ -203,4 +206,36 @@ constexpr std::uint32_t nop_insn_for_unused_unpacker_engine()
     static_assert((UNP_SEL == p_unpacr::UNP_A) || (UNP_SEL == p_unpacr::UNP_B), "UNP_SEL must be UNP_A or UNP_B");
     constexpr auto unpacr_engine = UNP_SEL == p_unpacr::UNP_A ? p_unpacr::UNP_B : p_unpacr::UNP_A;
     return TT_OP_UNPACR_NOP(unpacr_engine, 1 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_CLRSRC);
+}
+
+/**
+ * @brief Returns an instruction that retags SrcB before a 32-bit Dest copy clears it.
+ *
+ * Src banks keep the format of their last write, and CLRSRC/ZEROSRC only zero the data. If SrcB was last written
+ * packed (e.g. MxFp4_2x_B from a 2x matmul), non-matmul ops like ELWADD decode the cleared bank as packed and read
+ * non-zero values. The implied format from the clear, the ALU formats and a separate CLEARDVALID don't help (TEN-4935).
+ * A one-row unpack (no dvalid, no index bump) resets the tag to unpacker 1's output format, then the clear zeroes the
+ * row. SrcA is fine without this, only matmul uses its packed path. Cost: one extra row unpack per tile on the idle
+ * unpacker 1, 32-bit Dest only.
+ *
+ * Also points unpacker 1's tile counters at tile 0 of buf_desc_id. Unary and tilize unpacks only set UNP_SEL's
+ * counters and the retag never bumps them, so the read stays inside this op's buffer.
+ *
+ * @param buf_desc_id: buffer descriptor the op unpacks from
+ * @note SrcA unpacks only (UNP_SEL == p_unpacr::UNP_A). Issue right before the SrcB clear
+ * (@ref nop_insn_for_unused_unpacker_engine), once per tile.
+ */
+inline std::uint32_t retag_insn_for_cleared_srcb(const std::uint32_t buf_desc_id)
+{
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0 /*Value*/);
+    return TT_OP_UNPACR1_ROW(
+        0 /*Dst_Row_Idx*/,
+        0 /*Src_Row_Idx*/,
+        0 /*Dst_Face_Idx*/,
+        0 /*Src_Face_Idx*/,
+        0 /*Dst_Tile_Offset_Idx_Inc*/,
+        0 /*Src_Tile_Offset_Idx_Inc*/,
+        buf_desc_id,
+        0 /*SetDatValid*/);
 }

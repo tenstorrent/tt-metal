@@ -12,10 +12,12 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.moe_block.test_moe_block_smoke import CHUNK, C, R, _glm53
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -29,8 +31,10 @@ MOCK = "blackhole_galaxy" in os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH", "
             (R, C),
             {
                 "fabric_config": ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
-                # (the combine's L1 hand-off: a GLM row (2 x 6144 B) and its trailer in one packet)
-                "fabric_router_config": create_fabric_router_config(12352),
+                # (GLM-5.3's payload as the model opens it: half a row and the trailer, 6208 B)
+                "fabric_router_config": create_fabric_router_config(
+                    moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE, "block")
+                ),
                 "l1_small_size": 5888,  # (the block's persistent words and semaphores)
             },
         )

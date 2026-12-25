@@ -18,13 +18,14 @@
 //     table (head_program.cpp chip_values), so that the mesh runs one program - a compile-time value would give every
 //     chip its own;
 //   * the list-valued ROUTE_WORDS_*_INIT defines (router_common.hpp); ROUTER_SQRTSOFTPLUS (it selects the SFPU headers
-//     router_compute includes) with the LLK's INP_FLOAT32; the tt-metal build macros.
+//     router_compute includes) with the LLK's INP_FLOAT32, and ROUTER_SOFTMAX (the same); the tt-metal build macros.
 #pragma once
 
 namespace moe_head_named_args {
 
 // ---- row blocks (row_block.hpp; every kernel) ----
-inline constexpr const char* kRowBlocks = "row_blocks";  // the call's row blocks, a kernel_main loop's count
+inline constexpr const char* kRowBlocks = "row_blocks";                        // physical capacity
+inline constexpr const char* kActiveBlocks = "active_blocks";                  // kernel loop bound
 inline constexpr const char* kRowBlockBarrierArg = "row_block_barrier_arg";    // the barrier table's first common arg
 inline constexpr const char* kRowBlockBarrierLead = "row_block_barrier_lead";  // 1: this kernel leads its cores
 inline constexpr const char* kRowBlockBarrierCoordinator = "row_block_barrier_coordinator";  // 1: the coordinator
@@ -139,6 +140,8 @@ inline constexpr const char* kKShards = "k_shards";
 inline constexpr const char* kSharedExpertHSlots = "shared_expert_h_slots";
 inline constexpr const char* kSharedExpertAccumulatorPages = "shared_expert_accumulator_pages";
 inline constexpr const char* kSharedExpertDestTiles = "shared_expert_dest_tiles";
+// gate / up holds a DEST window over a shard's K (else wide passes)
+inline constexpr const char* kGateUpHoldsDest = "gate_up_holds_dest";
 // (0: chunk-major)
 inline constexpr const char* kSharedExpertOwnerChunkRowTiles = "shared_expert_owner_chunk_row_tiles";
 inline constexpr const char* kSharedExpertOwnerRowTiles = "shared_expert_owner_row_tiles";
@@ -182,6 +185,7 @@ inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";
 inline constexpr const char* kRouterXReadyFlagId = "router_x_ready_flag_id";
 inline constexpr const char* kRouterWReadyFlagId = "router_w_ready_flag_id";
 inline constexpr const char* kRouterXSentFlagId = "router_x_sent_flag_id";
+inline constexpr const char* kXLoadedFlagId = "x_loaded_flag_id";
 inline constexpr const char* kXReadLocalFlagId = "x_read_local_flag_id";
 inline constexpr const char* kDispatchPrepUnitCb = "dispatch_prep_unit_cb";
 inline constexpr const char* kDispatchPrepOutCb = "dispatch_prep_out_cb";

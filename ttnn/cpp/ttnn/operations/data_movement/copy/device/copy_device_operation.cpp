@@ -79,28 +79,45 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
     using namespace tt::constants;
 
     const Tensor& input_tensor_a = tensor_args.input;
+    const auto is_supported_dtype = [](DataType dtype) {
+        return dtype == DataType::BFLOAT16 or dtype == DataType::BFLOAT8_B or dtype == DataType::FLOAT32 or
+               dtype == DataType::BFLOAT4_B or dtype == DataType::UINT32 or dtype == DataType::INT32 or
+               dtype == DataType::UINT16 or dtype == DataType::UINT8 or dtype == DataType::FP8_E4M3 or
+               tt::tt_metal::is_mx(dtype);
+    };
     TT_FATAL(
-        input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::BFLOAT8_B or
-            input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::BFLOAT4_B or
-            input_tensor_a.dtype() == DataType::UINT32 or input_tensor_a.dtype() == DataType::INT32 or
-            input_tensor_a.dtype() == DataType::UINT16 or input_tensor_a.dtype() == DataType::UINT8 or
-            input_tensor_a.dtype() == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 inputs but got {}",
+        is_supported_dtype(input_tensor_a.dtype()),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 inputs but got {}",
         input_tensor_a.dtype());
     TT_FATAL(
-        operation_attributes.output_dtype == DataType::BFLOAT16 or
-            operation_attributes.output_dtype == DataType::BFLOAT8_B or
-            operation_attributes.output_dtype == DataType::FLOAT32 or
-            operation_attributes.output_dtype == DataType::BFLOAT4_B or
-            operation_attributes.output_dtype == DataType::UINT32 or
-            operation_attributes.output_dtype == DataType::INT32 or
-            operation_attributes.output_dtype == DataType::UINT16 or
-            operation_attributes.output_dtype == DataType::UINT8 or
-            operation_attributes.output_dtype == DataType::FP8_E4M3,
-        "ttnn.copy only supports float, bfloat, fp8_e4m3, int32, uint32, uint16 and uint8 output tensors but got {}",
+        is_supported_dtype(operation_attributes.output_dtype),
+        "ttnn.copy only supports float, bfloat, fp8_e4m3, MX, int32, uint32, uint16 and uint8 outputs but got {}",
+        operation_attributes.output_dtype);
+    // An MX copy of the same dtype moves whole tiles from reader to writer. A change to or from MX would go through
+    // the compute kernel, which has no MX support here.
+    TT_FATAL(
+        input_tensor_a.dtype() == operation_attributes.output_dtype or
+            (not tt::tt_metal::is_mx(input_tensor_a.dtype()) and
+             not tt::tt_metal::is_mx(operation_attributes.output_dtype)),
+        "ttnn.copy cannot change the dtype to or from an MX dtype ({} -> {}); an MX tensor can only be copied into one "
+        "of the same dtype. Use ttnn.typecast to convert it.",
+        input_tensor_a.dtype(),
+        operation_attributes.output_dtype);
+    TT_FATAL(
+        ttnn::operations::data_movement::is_datacopy_safe_dtype_conversion(
+            input_tensor_a.dtype(), operation_attributes.output_dtype),
+        "ttnn.copy: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+        input_tensor_a.dtype(),
         operation_attributes.output_dtype);
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to copy need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to copy need to be allocated in buffers on device!");
+    TT_FATAL(
+        !operation_attributes.output_mem_config.is_sharded() ||
+            !operations::data_movement::has_non_default_tile_padding(input_tensor_a),
+        "Tiles are copied in order onto the sharded output's default tile grid, so the input's padded shape {} must be "
+        "the default one for its logical shape {}; ttnn.copy and ttnn.to_memory_config rebuild it",
+        input_tensor_a.padded_shape(),
+        input_tensor_a.logical_shape());
 
     // Determine the actual output dtype based on preallocated output if present
     DataType output_dtype = operation_attributes.output_dtype;
@@ -121,6 +138,15 @@ void CopyDeviceOperation::validate_on_program_cache_miss(
             out_tensor.memory_config() == operation_attributes.output_mem_config,
             "Mismatched output memory config. Check to see if the preallocated output tensor has a different shard "
             "spec than the one specified in the passed-in memory config.");
+        TT_FATAL(
+            input_tensor_a.layout() != Layout::TILE || input_tensor_a.is_sharded() || out_tensor.is_sharded() ||
+                out_tensor.padded_shape() == input_tensor_a.padded_shape() ||
+                (!operations::data_movement::padding_tiles_precede_data(input_tensor_a) &&
+                 !operations::data_movement::has_non_default_tile_padding(out_tensor)),
+            "Interleaved tiles are copied in order, so the output tensor's padded shape {} must equal the input "
+            "tensor's padded shape {}",
+            out_tensor.padded_shape(),
+            input_tensor_a.padded_shape());
         TT_FATAL(out_tensor.dtype() == operation_attributes.output_dtype, "Mismatched output dtype");
         TT_FATAL(out_tensor.storage_type() == StorageType::DEVICE, "Output tensor needs to be on device!");
         TT_FATAL(out_tensor.is_allocated(), "Output tensor needs to be allocated in buffers on device!");
@@ -163,9 +189,15 @@ CopyDeviceOperation::spec_return_value_t CopyDeviceOperation::compute_output_spe
         operation_attributes.output_dtype,
         tt::tt_metal::PageConfig(input_tensor.layout()),
         operation_attributes.output_mem_config);
-    auto output_padded_shape = output_layout.compute_padded_shape(
-        input_tensor.logical_shape());  // We need to account for the fact that the output tensor may have a different
-                                        // padded_shape due to having a different shard_spec.
+    // We need to account for the fact that the output tensor may have a different padded_shape due to having a
+    // different shard_spec. Interleaved tiles are copied in order, though, so between interleaved tensors the output
+    // keeps the input's padded shape when a whole padding tile comes before a data tile: those would otherwise shift
+    // every later tile row. When they all come last, the default padded shape's pages are already a prefix.
+    const bool interleaved_tile_copy = input_tensor.layout() == Layout::TILE && !input_tensor.is_sharded() &&
+                                       !operation_attributes.output_mem_config.is_sharded() &&
+                                       operations::data_movement::padding_tiles_precede_data(input_tensor);
+    auto output_padded_shape = interleaved_tile_copy ? input_tensor.padded_shape()
+                                                     : output_layout.compute_padded_shape(input_tensor.logical_shape());
     return {tt::tt_metal::TensorSpec(
         input_tensor.logical_shape(),
         tt::tt_metal::experimental::tensor_layout_from_padded_shape(

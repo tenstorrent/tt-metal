@@ -109,11 +109,11 @@ def resolve_agmm_mode(mode: AgmmMode | str | None = None) -> AgmmMode:
 
 class AgmmLayerPin(NamedTuple):
     """One layer's pinned program: the (M, K, N) blocking per length class, the worker-grid orientation, the
-    subblock and whether Dst accumulates in fp32."""
+    subblock (one for every class, or per class) and whether Dst accumulates in fp32."""
 
     blockings: dict[str, tuple[int, int, int]]
     transpose_core_grid: bool
-    subblock: tuple[int, int] = (2, 2)
+    subblock: tuple[int, int] | dict[str, tuple[int, int]] = (2, 2)
     fp32_dest_acc_en: bool = True
 
 
@@ -123,8 +123,19 @@ AGMM_PINS: dict[tuple[int, int], dict[AgmmMode, dict[tuple[int, int], AgmmLayerP
     BLACKHOLE_COMPUTE_GRID: {
         AgmmMode.ACCURATE: {
             (5376, 5376): AgmmLayerPin({"short": (4, 6, 16), "long": (4, 6, 16)}, transpose_core_grid=False),
-            (5376, 7168): AgmmLayerPin({"short": (6, 3, 16), "long": (4, 3, 16)}, transpose_core_grid=False),
+            (5376, 7168): AgmmLayerPin(
+                {"short": (3, 7, 14), "long": (4, 3, 16)},
+                transpose_core_grid=False,
+                subblock={"short": (3, 1), "long": (2, 2)},
+            ),
             (7168, 1344): AgmmLayerPin({"short": (6, 8, 6), "long": (6, 8, 6)}, transpose_core_grid=True),
+            # VSA's to_gate_compress, not swept: the ladder's v3 rule config (utils/agmm_rules.py) across the long
+            # class, on one subblock. The short class's M block is 6, not the rule's 8: at 8 the 12 M workers hold a
+            # single M block up to 3072 rows, a separate program, so the shortest request (2368 rows) would not warm
+            # the class's longer requests.
+            (5376, 1792): AgmmLayerPin(
+                {"short": (6, 7, 7), "long": (10, 7, 7)}, transpose_core_grid=True, subblock=(2, 1)
+            ),
         },
     },
     WORMHOLE_COMPUTE_GRID: {
@@ -162,7 +173,7 @@ class AgmmPin(NamedTuple):
 
 def _pin_override(k: int, n: int, pin: AgmmLayerPin) -> AgmmLayerPin:
     """For sweeping: `MINIMAX_H3_AGMM_PIN_<K>_<N>="M,K,N"` replaces the layer's blocking at every length class and
-    keeps its subblock and Dst accumulation; `"M,K,N,subblock_h,subblock_w"` also sets the subblock, with fp32 dest
+    keeps its subblock (2x2 if it has one per class) and Dst accumulation; `"M,K,N,subblock_h,subblock_w"` also sets the subblock, with fp32 dest
     accumulation off above 4 tiles."""
     name = f"MINIMAX_H3_AGMM_PIN_{k}_{n}"
     value = os.environ.get(name)
@@ -173,7 +184,8 @@ def _pin_override(k: int, n: int, pin: AgmmLayerPin) -> AgmmLayerPin:
         raise ValueError(f"{name}={value!r}: expected M,K,N or M,K,N,subblock_h,subblock_w")
     blockings = {cls.name: fields[:3] for cls in LENGTH_CLASSES}
     if len(fields) == 3:
-        return pin._replace(blockings=blockings)
+        subblock = (2, 2) if isinstance(pin.subblock, dict) else pin.subblock
+        return pin._replace(blockings=blockings, subblock=subblock)
     subblock_h, subblock_w = fields[3:]
     return pin._replace(
         blockings=blockings, subblock=(subblock_h, subblock_w), fp32_dest_acc_en=subblock_h * subblock_w <= 4
@@ -204,16 +216,20 @@ def agmm_pins(
     num_links: int,
     compute_kernel_config: ttnn.WormholeComputeKernelConfig,
     mode: AgmmMode | str | None = None,
-) -> dict[str, AgmmPin]:
+    required: bool = True,
+) -> dict[str, AgmmPin] | None:
     """The AGMM program of a `(K, N)` layer per length class in `mode` (`resolve_agmm_mode`): the mode's pin for
     the layer, else its ACCURATE pin. `compute_kernel_config` is the caller's, with the pin's Dst accumulation.
-    Classes with the same blocking share one pin."""
+    Classes with the same blocking share one pin. A layer the grid's table does not pin raises, or returns None
+    when not `required`."""
     device_grid = compute_grid_key(full_grid)
     if device_grid not in AGMM_PINS:
         raise ValueError(f"dynamic_length has no pinned AGMM blockings for the {device_grid} compute grid")
     pins_by_mode = AGMM_PINS[device_grid]
     layer = pins_by_mode.get(resolve_agmm_mode(mode), {}).get((k, n)) or pins_by_mode[AgmmMode.ACCURATE].get((k, n))
     if layer is None:
+        if not required:
+            return None
         raise ValueError(f"dynamic_length has no pinned AGMM blocking for (K, N)={(k, n)}; TP=4 layouts only")
     layer = _pin_override(k, n, layer)
     grid = agmm_worker_grid(full_grid, layer.transpose_core_grid, num_links)
@@ -221,11 +237,14 @@ def agmm_pins(
     in0_axis = grid.x if layer.transpose_core_grid else grid.y
     workers = math.ceil(in0_axis / num_links)
     compute_kernel_config = _with_fp32_dest_acc(compute_kernel_config, layer.fp32_dest_acc_en)
-    subblock_h, subblock_w = layer.subblock
-    pins: dict[tuple[int, int, int], AgmmPin] = {}
-    for blocking in layer.blockings.values():
-        if blocking not in pins:
+    pins: dict[tuple, AgmmPin] = {}
+    keys: dict[str, tuple] = {}
+    for name, blocking in layer.blockings.items():
+        subblock = layer.subblock[name] if isinstance(layer.subblock, dict) else layer.subblock
+        key = keys[name] = (blocking, subblock)
+        if key not in pins:
             m_block, k_block, n_block = blocking
+            subblock_h, subblock_w = subblock
             if m_block % subblock_h or n_block % subblock_w:
                 raise ValueError(
                     f"AGMM blocking {blocking} of (K, N)={(k, n)} does not tile by {subblock_h}x{subblock_w}"
@@ -238,8 +257,8 @@ def agmm_pins(
                 subblock_w=subblock_w,
                 compute_with_storage_grid_size=grid,
             )
-            pins[blocking] = AgmmPin(config, workers, layer.transpose_core_grid, compute_kernel_config)
-    return {name: pins[blocking] for name, blocking in layer.blockings.items()}
+            pins[key] = AgmmPin(config, workers, layer.transpose_core_grid, compute_kernel_config)
+    return {name: pins[key] for name, key in keys.items()}
 
 
 def agmm_kwargs(

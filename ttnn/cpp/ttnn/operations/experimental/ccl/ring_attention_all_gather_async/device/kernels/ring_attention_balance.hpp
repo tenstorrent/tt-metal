@@ -56,6 +56,7 @@ enum Arg : uint32_t {
     kBlockTiles,
     kMaskRows,  // mask rows per head (nqb_pad)
     kMaskRowBytes,
+    kMaskBlockFactor,  // Q blocks per mask row; the import mask has a row per Q block
     kTablePageBytes,
     kQPageBytes,
     kOutPageBytes,
@@ -64,6 +65,8 @@ enum Arg : uint32_t {
     kNumArgs,
 };
 static_assert(kNumArgs == ttnn::ring_attention_all_gather::kBalanceWriterArgCount);
+static_assert(kQBlocks == ttnn::ring_attention_all_gather::kBalanceWriterQBlocksArg);
+static_assert(kQRowTiles == ttnn::ring_attention_all_gather::kBalanceWriterQRowTilesArg);
 
 template <uint32_t kOffset>
 struct Accessors {
@@ -176,6 +179,10 @@ private:
     template <typename Fn>
     void for_each_block(Fn fn) {
         const uint32_t q_blocks = arg(kQBlocks);
+        // A call without balancing (sparse_ring_sdpa dynamic_local_n) has no entries; a zero-byte read would hang.
+        if (q_blocks == 0) {
+            return;
+        }
         const uint32_t ring_size = arg(kRingSize);
         const uint32_t me = arg(kRank);
         const uint32_t list = scratch_ + arg(kListOffset);
@@ -244,8 +251,8 @@ private:
         const uint32_t bytes = arg(kMaskRowBytes);
         const uint32_t piece = arg(kMaxPayload);
         for (uint32_t h = 0; h < arg(kHeads); ++h) {
-            const uint32_t src_row = h * arg(kMaskRows) + b;
-            const uint32_t dst_row = h * arg(kMaskRows) + pb;
+            const uint32_t src_row = h * arg(kMaskRows) + b / arg(kMaskBlockFactor);
+            const uint32_t dst_row = h * arg(kMaskRows) * arg(kMaskBlockFactor) + pb;
             for (uint32_t off = 0; off < bytes; off += piece) {
                 const uint32_t n = bytes - off < piece ? bytes - off : piece;
                 noc_async_read(src.get_noc_addr(src_row, off), scratch_, n);

@@ -11,6 +11,7 @@
 #include "ckernel_defs.h"
 #include "ckernel_globals.h"
 #include "llk_assert.h"
+#include "tensor_shape.h"
 
 namespace ckernel::unpacker
 {
@@ -759,12 +760,16 @@ inline void configure_unpack_AB(
     const std::uint32_t unpB_src_format,
     const std::uint32_t unpA_dst_format,
     const std::uint32_t unpB_dst_format,
-    const std::uint32_t unpA_face_r_dim = FACE_R_DIM,
-    const std::uint32_t unpB_face_r_dim = FACE_R_DIM,
-    const bool transpose_xy_srca_en     = false,
-    const std::uint32_t unpA_num_faces  = 4,
-    const std::uint32_t unpB_num_faces  = 4)
+    const TensorShape unpA_tensor_shape = DEFAULT_TENSOR_SHAPE,
+    const TensorShape unpB_tensor_shape = DEFAULT_TENSOR_SHAPE,
+    const bool transpose_xy_srca_en     = false)
 {
+    // Only the face height and the total face count are programmed (x_dim and z_dim); the face grid is not.
+    const std::uint32_t unpA_face_r_dim = unpA_tensor_shape.face_r_dim;
+    const std::uint32_t unpB_face_r_dim = unpB_tensor_shape.face_r_dim;
+    const std::uint32_t unpA_num_faces  = unpA_tensor_shape.total_num_faces();
+    const std::uint32_t unpB_num_faces  = unpB_tensor_shape.total_num_faces();
+
     LLK_ASSERT(unpA_num_faces == 1 || unpA_num_faces == 2 || unpA_num_faces == 4, "unpA_num_faces must be 1, 2, or 4");
     LLK_ASSERT(unpB_num_faces == 1 || unpB_num_faces == 2 || unpB_num_faces == 4, "unpB_num_faces must be 1, 2, or 4");
 
@@ -969,8 +974,8 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     // after an unpack to dest that stays false until the next unpack to SrcA, across kernels too. A done with
     // no datum write behind it (UNPACR_NOP set-dvalid, SETDVALID) then advances only one copy, and from then
     // on each tile lands in one bank while its dvalid is set on the other, so math reads the bank the tile
-    // didn't go into. One unpack to SrcA after the last unpack to dest puts it back. It writes one row of the
-    // unpacker's own SrcA bank, without dvalid, which no math op reads: an unpack to SrcA overwrites it, and
+    // didn't go into. One unpack to SrcA after the last unpack to dest puts it back. It writes up to face_r_dim rows of
+    // the unpacker's own SrcA bank, without dvalid, which no math op reads: an unpack to SrcA overwrites it, and
     // the paths that set SrcA's dvalid without unpacking either zero it first or don't read SrcA.
 
     // SrcA cannot take FP32 or INT32 from the unpacker: save the two format words, then unpack Float16_b in and out
@@ -978,12 +983,14 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     TTI_RDCFG(p_gpr_unpack::TMP1, THCON_SEC0_REG2_Out_data_format_ADDR32);
     cfg_reg_rmw_tensix<THCON_SEC0_REG0_TileDescriptor_ADDR32, 0 /*Shamt*/, DATA_FORMAT_CONFIG_MASK>(to_underlying(DataFormat::Float16_b));
     cfg_reg_rmw_tensix<THCON_SEC0_REG2_Out_data_format_RMW>(to_underlying(DataFormat::Float16_b));
-    // Z/W counters zeroed and one row of X: read 16 datums at the current base address into SrcA row 0
+    // Z/W counters zeroed: read the first face_r_dim rows at the current base address into SrcA. The X range is left
+    // as the op configured it (face_r_dim rows, one row for ROW/SCALAR broadcast): it is a counter that can't be read
+    // back, so a SETADCXX here would need the caller to restore the right value, and a fixed 16-row restore made
+    // every later tile of a tiny face unpack 16 rows (tt-metal#69564)
     TTI_SETADCZW(p_setadc::UNP_A, 0 /*Ch1_W*/, 0 /*Ch1_Z*/, 0 /*Ch0_W*/, 0 /*Ch0_Z*/, SETADC_CH01(p_setadc::ZW));
-    TTI_SETADCXX(p_setadc::UNP_A, FACE_C_DIM - 1, 0x0);
     // Context number 0, so the current context is used (CfgContextOffset already selects it)
     TTI_UNPACR(
-        SrcA,
+        p_srcs::SrcA,
         0 /*AddrMode*/,
         0 /*CfgContextCntInc*/,
         0 /*CfgContextId*/,
@@ -999,11 +1006,11 @@ inline void unpack_to_dest_tile_done(std::uint32_t &context_id, const std::uint3
     // Only the restore waits for the dummy unpack; the format writes above are already behind the
     // UNPACK_TO_DEST post at the top, which waits for the last unpack to dest
     TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_TDMA, p_stall::UNPACK0);
-    // Restore the two format words and the face-sized X range. On WH an unpacker instruction needs at least two
-    // instructions between it and a WRCFG to a THCON_ field it reads, so the SETADCXX and NOP come after the WRCFGs
+    // Restore the two format words. On WH an unpacker instruction needs at least two instructions between it and a
+    // WRCFG to a THCON_ field it reads, so the NOPs keep the next unpacker instruction away from the WRCFGs
     TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_32b, THCON_SEC0_REG0_TileDescriptor_ADDR32);
     TTI_WRCFG(p_gpr_unpack::TMP1, p_cfg::WRCFG_32b, THCON_SEC0_REG2_Out_data_format_ADDR32);
-    TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+    TTI_NOP;
     TTI_NOP;
 }
 
@@ -1217,10 +1224,8 @@ __attribute__((noinline)) void is_unpacker_A_configured_correctly(
  * @param unpA_dst_format   Expected output data format for unpacker A (context 0)
  * @param unpB_src_format   Expected input data format for unpacker B (context 1)
  * @param unpB_dst_format   Expected output data format for unpacker B (context 1)
- * @param unpA_face_r_dim   Expected face row dimension for unpacker A (default FACE_R_DIM)
- * @param unpB_face_r_dim   Expected face row dimension for unpacker B (default FACE_R_DIM)
- * @param unpA_num_faces    Expected number of faces for unpacker A (default TILE_NUM_FACES)
- * @param unpB_num_faces    Expected number of faces for unpacker B (default TILE_NUM_FACES)
+ * @param unpA_tensor_shape Expected tile shape for unpacker A; checks face_r_dim (ProgramByTile) or total_num_faces() (ProgramByFace) (default 32x32)
+ * @param unpB_tensor_shape Expected tile shape for unpacker B; checks face_r_dim (ProgramByTile) or total_num_faces() (ProgramByFace) (default 32x32)
  * @param nop_count         Number of nop operations to ensure configuration writes complete (default 80)
  */
 template <UnpackerProgramType program_type = UnpackerProgramType::ProgramByTile>
@@ -1229,12 +1234,16 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
     const std::uint32_t unpA_dst_format,
     const std::uint32_t unpB_src_format,
     const std::uint32_t unpB_dst_format,
-    const std::uint32_t unpA_face_r_dim = FACE_R_DIM,
-    const std::uint32_t unpB_face_r_dim = FACE_R_DIM,
-    const std::uint32_t unpA_num_faces  = TILE_NUM_FACES,
-    const std::uint32_t unpB_num_faces  = TILE_NUM_FACES,
+    const TensorShape unpA_tensor_shape = DEFAULT_TENSOR_SHAPE,
+    const TensorShape unpB_tensor_shape = DEFAULT_TENSOR_SHAPE,
     const std::uint32_t nop_count       = 10)
 {
+    // ProgramByTile checks only the face heights, ProgramByFace only the face counts.
+    [[maybe_unused]] const std::uint32_t unpA_face_r_dim = unpA_tensor_shape.face_r_dim;
+    [[maybe_unused]] const std::uint32_t unpB_face_r_dim = unpB_tensor_shape.face_r_dim;
+    [[maybe_unused]] const std::uint32_t unpA_num_faces  = unpA_tensor_shape.total_num_faces();
+    [[maybe_unused]] const std::uint32_t unpB_num_faces  = unpB_tensor_shape.total_num_faces();
+
     // Ensure configuration writes complete before subsequent operations
     tensix_sync();
     for (std::uint32_t i = 0; i < nop_count; i++)
@@ -1317,6 +1326,32 @@ __attribute__((noinline)) void are_unpackers_AB_configured_correctly(
             LLK_ASSERT((td1_word1 >> 16) == unpB_num_faces, "unp_B_num_faces mismatch. Uncomment DEVICE_PRINT #2012 to inspect expected/actual.");
         }
     }
+}
+
+/**
+ * @brief Legacy face_r_dim/num_faces overload of @ref are_unpackers_AB_configured_correctly, kept for the experimental/2_0 callers.
+ * @note Maps the arguments with @ref ckernel::tensor_shape_from_num_faces: num_faces=2 becomes 16x32, never 32x16.
+ */
+template <UnpackerProgramType program_type = UnpackerProgramType::ProgramByTile>
+inline void are_unpackers_AB_configured_correctly(
+    const std::uint32_t unpA_src_format,
+    const std::uint32_t unpA_dst_format,
+    const std::uint32_t unpB_src_format,
+    const std::uint32_t unpB_dst_format,
+    const std::uint32_t unpA_face_r_dim,
+    const std::uint32_t unpB_face_r_dim,
+    const std::uint32_t unpA_num_faces,
+    const std::uint32_t unpB_num_faces,
+    const std::uint32_t nop_count = 10)
+{
+    are_unpackers_AB_configured_correctly<program_type>(
+        unpA_src_format,
+        unpA_dst_format,
+        unpB_src_format,
+        unpB_dst_format,
+        tensor_shape_from_num_faces(unpA_face_r_dim, unpA_num_faces),
+        tensor_shape_from_num_faces(unpB_face_r_dim, unpB_num_faces),
+        nop_count);
 }
 
 } // namespace ckernel::unpacker

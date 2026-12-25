@@ -78,7 +78,8 @@ def test_quasar_schema_is_not_wh_bh_schema():
     # WH/BH-only columns must not land in the Quasar published table.
     wh_only = {c.name for c in WH_BH_SCHEMA} - {c.name for c in QSR_SCHEMA}
     assert "clamp_negative" in wh_only
-    assert "ternary_scalar_bits" in wh_only
+    # ternary_scalar_bits is emitted by both architectures (addcmul/addcdiv scalar), so it is shared.
+    assert "ternary_scalar_bits" not in wh_only
 
 
 def test_arrow_schema_matches_quasar_db_schema():
@@ -193,7 +194,7 @@ def test_convert_keeps_quasar_sfpu_where_vector_mode(tmp_path):
             "tile_cnt": [3],
         }
     )
-    p = _write_csv(tmp_path, "perf_sfpu_where_quasar.csv", df)
+    p = _write_csv(tmp_path, "perf_sfpu_ternary_quasar.csv", df)
 
     diag = convert_csvs_to_parquet([p], tmp_path / "out.parquet", **_QSR_PROV)
 

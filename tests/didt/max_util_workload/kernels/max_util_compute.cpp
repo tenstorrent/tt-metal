@@ -42,10 +42,8 @@ ALWI void max_util_unpack(
         (uint32_t)DataFormat::Float16_b,
         (uint32_t)DataFormat::Float16_b,
         (uint32_t)DataFormat::Float16_b,
-        face_r_dim,
-        face_r_dim,
-        num_faces_A,
-        num_faces_B,
+        ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces_A),
+        ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces_B),
         128 /* tile size for float16_b >> 4 */,
         128 /* tile size for float16_b >> 4 */);
 
@@ -59,7 +57,7 @@ ALWI void max_util_unpack(
         // Lambda function to set up replay buffer
         [] {
             TTI_UNPACR(
-                SrcA,
+                p_srcs::SrcA,
                 0,
                 0,
                 0,
@@ -79,7 +77,7 @@ ALWI void max_util_unpack(
             // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
             TTI_NOP;
             TTI_UNPACR(
-                SrcA,
+                p_srcs::SrcA,
                 0,
                 0,
                 0,
@@ -144,7 +142,7 @@ ALWI void max_util_unpack(
             TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
 
             TTI_UNPACR(
-                SrcB,
+                p_srcs::SrcB,
                 0,
                 0,
                 0,

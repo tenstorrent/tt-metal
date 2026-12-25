@@ -7,23 +7,9 @@
 #include "api/compute/tilize.h"
 #include "api/compute/reduce.h"
 #include "api/compute/pack_untilize.h"
-#include "internal/circular_buffer_interface.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
-
-// Push 1 stick or partial stick to a cb (a (partial) stick consists of num_pages pages, in our case, size of a page is
-// the width of a tile (setup in program factory))
-inline void llk_push_pages_bilinear(const std::int32_t operand, const std::int32_t num_pages) {
-    std::uint32_t output = operand;
-    std::uint32_t num_words = num_pages * get_local_cb_interface(operand).fifo_page_size;
-
-    get_local_cb_interface(output).fifo_wr_ptr += num_words;
-    get_local_cb_interface(output).fifo_wr_tile_ptr = 0;
-
-    if (get_local_cb_interface(output).fifo_wr_ptr >= get_local_cb_interface(output).fifo_limit) {
-        get_local_cb_interface(output).fifo_wr_ptr -= get_local_cb_interface(output).fifo_size;
-    }
-}
+#include "experimental/kernel_args.h"
 
 template <uint32_t tiles_per_reduction, typename InDFB, typename ScalarDFB, typename OutDFB>
 inline void reduce_h_fused(InDFB in_dfb, ScalarDFB scalar_dfb, OutDFB out_dfb) {
@@ -56,25 +42,25 @@ inline void reduce_h_fused(InDFB in_dfb, ScalarDFB scalar_dfb, OutDFB out_dfb) {
     pack_untilize_dest<tiles_per_reduction>(out_cb_id); /* face geometry comes from out_cb metadata */
     tile_regs_release();
 
-    PACK(llk_push_pages_bilinear(out_cb_id, tiles_per_reduction));
+    out_dfb.push_back(tiles_per_reduction);
 }
 
 void kernel_main() {
     // Runtime argument - work count for this core
-    uint32_t nsticks_per_core_by_nblocks = get_arg_val<uint32_t>(0);
+    uint32_t nsticks_per_core_by_nblocks = get_arg(args::nsticks_per_core_by_nblocks);
 
-    constexpr uint32_t tilize_reduce_cb_0 = get_compile_time_arg_val(0);
-    constexpr uint32_t tilize_reduce_cb_1 = get_compile_time_arg_val(1);
-    constexpr uint32_t in_scalar_cb_id1 = get_compile_time_arg_val(2);
-    constexpr uint32_t in_scalar_cb_id2 = get_compile_time_arg_val(3);
-    constexpr uint32_t out_cb_id = get_compile_time_arg_val(4);
+    constexpr auto tilize_reduce_cb_0 = dfb::tilize_reduce_0;
+    constexpr auto tilize_reduce_cb_1 = dfb::tilize_reduce_1;
+    constexpr auto in_scalar_cb_id1 = dfb::scalar_1;
+    constexpr auto in_scalar_cb_id2 = dfb::scalar_2;
+    constexpr auto out_cb_id = dfb::out;
 
-    constexpr uint32_t in_ntiles_c = get_compile_time_arg_val(5);
-    constexpr uint32_t in_ntiles_hwc = get_compile_time_arg_val(6);
-    constexpr uint32_t window_size_hw = get_compile_time_arg_val(7);
-    constexpr uint32_t out_ntiles_c = get_compile_time_arg_val(8);
-    constexpr uint32_t blocks = get_compile_time_arg_val(9);
-    constexpr uint32_t input_block_size_bytes = get_compile_time_arg_val(10);
+    constexpr uint32_t in_ntiles_c = get_arg(args::in_ntiles_c);
+    constexpr uint32_t in_ntiles_hwc = get_arg(args::in_ntiles_hwc);
+    constexpr uint32_t window_size_hw = get_arg(args::window_size_hw);
+    constexpr uint32_t out_ntiles_c = get_arg(args::out_ntiles_c);
+    constexpr uint32_t blocks = get_arg(args::blocks);
+    constexpr uint32_t input_block_size_bytes = get_arg(args::input_block_size_bytes);
 
     constexpr uint32_t MAX_TILES_PER_REDUCTION = 8;
 
@@ -108,4 +94,14 @@ void kernel_main() {
         reduce_h_fused<partial_iter_output_tiles>(cur_in_dfb, cur_scalar_dfb, out_dfb);
         cur_scalar_dfb.pop_front(1);
     }
+
+#ifdef ARCH_QUASAR
+    // Nothing reads the output DFB (it is the borrowed output shard). On Quasar its posted tile counts must drain
+    // before the kernel can exit, so release the entries here; WH/BH have no such wait and skip the cost.
+    constexpr uint32_t out_tiles_per_stick = max_tiles_per_iter * (blocks - 1) + partial_iter_output_tiles;
+    for (uint32_t i = 0; i < nsticks_per_core_by_nblocks; i++) {
+        out_dfb.wait_front(out_tiles_per_stick);
+        out_dfb.pop_front(out_tiles_per_stick);
+    }
+#endif
 }  // void kernel_main()

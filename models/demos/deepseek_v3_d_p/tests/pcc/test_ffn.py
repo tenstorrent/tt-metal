@@ -20,7 +20,6 @@ from tracy import signpost
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
@@ -29,18 +28,42 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
     ACTIVATION_SITU,
 )
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn
+from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn, tile_pair_interleave
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.tt_transformers.tt.ccl import get_num_links
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat16, ttnn.float32], ids=["bf8", "bf16", "fp32"])
+@pytest.mark.parametrize("lead", [(), (2,)], ids=["2d", "lead2"])
+def test_tile_pair_interleave(mesh_device, dtype, lead):
+    """The fused GLU's gate|up weight, interleaved on device, equals the host interleave of the same device weights bit
+    for bit: whole tiles only change places, so a block-float weight is not requantized differently and an fp32 one is
+    not rounded. Leading dims are kept."""
+    torch.manual_seed(0)
+    k, h = 256, 384
+    rows = k * (lead[0] if lead else 1)
+    device_weight = lambda w: ttnn.from_torch(w, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device)
+    host = lambda t: ttnn.to_torch(ttnn.get_device_tensors(t)[0]).reshape(rows, -1)
+    gate, up = device_weight(torch.randn(*lead, k, h)), device_weight(torch.randn(*lead, k, h))
+    interleaved = tile_pair_interleave(gate, up)
+    assert list(interleaved.shape) == [*lead, k, 2 * h]
+    got = host(interleaved)
+    tiles = h // ttnn.TILE_SIZE
+    want = torch.stack([host(gate).reshape(rows, tiles, 32), host(up).reshape(rows, tiles, 32)], dim=2).reshape(
+        rows, 2 * h
+    )
+    assert torch.equal(got, want)
 
 
 @pytest.mark.parametrize(
@@ -89,15 +112,6 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-mesh-2x4",
         ),
-        # The same LoudBox, transposed: TP=4 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (4, 2),
-            fabric2d_device_params(),
-            2,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 2), topology="mesh-4x2"),
-            id="fabric2d-mesh-4x2-tp0",
-        ),
         # BH Galaxy, the production shape.
         pytest.param(
             (8, 4),
@@ -107,31 +121,22 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # The same Galaxy with TP=8 on mesh axis 0, as when SP moves to axis 1.
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
-            2,
-            0,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4-tp0",
-        ),
-        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-0 line, SP's ring on axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): TP=4 on the axis-1 ring, SP on the axis-0 line.
         pytest.param(
             (4, 4),
             torus_x_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-tp0",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE),
             2,
-            0,
+            1,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-tp0",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -177,7 +182,7 @@ def test_ffn_pcc(
     # Only read on the clamped path. The reference's default weight init leaves the projections
     # far short of the clamp, so the gate and up weights are scaled up to reach it.
     is_clamped = activation == ACTIVATION_CLAMPED_SILU_GLU
-    clamp_limit = DeepSeekV4ProConfig.SWIGLU_LIMIT
+    clamp_limit = ProShape.SWIGLU_LIMIT
     gate_up_scale = 4.5 if is_clamped else 1.0
 
     topology = per_axis_topology(device_params["fabric_config"])[tp_axis]
@@ -386,32 +391,8 @@ def test_ffn_fused_rows_position_invariant(mesh_device, device_params, num_links
             )
 
 
-# GLM-5.3's dense layers on the [RING, RING] 4x4 stage, one 2,560-token chunk (640 rows a SP chip), the fused TP collectives
-# (all_gather_minimal_matmul_async for gate/up, matmul_reduce_scatter_prefill for down): the forward's device time, each
-# program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
-# Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
-FFN_PERF_SAMPLES = 7
-FFN_RING_RING_4X4_CEILING_US = 485
-
-
-@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
-@pytest.mark.timeout(900)
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [
-        pytest.param(
-            (4, 4),
-            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-tp0",
-        )
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
-    require_high_power("[RING, RING] 4x4 dense FFN perf")
-    require_realtime_profiler("dense FFN perf")
-    tp_axis, rows = 0, PREFILL_CHUNK_TOKENS_PER_CHIP
+def _glm_fused_ffn(mesh_device, device_params, rows):
+    tp_axis = 1
     emb_dim, hidden_dim = GLM53Config.EMB_SIZE, GLM53Config.INTERMEDIATE_SIZE
     torch.manual_seed(0)
     tt_model = TtFfn(
@@ -434,11 +415,70 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     assert tt_model.fuses_tp_collectives, "the fused path was not taken on this mesh"
     tt_input = ttnn.from_torch(
         torch.randn(rows, emb_dim),
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(-1, None)),
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(None, -1)),
         layout=ttnn.TILE_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
+    return tt_model, tt_input
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (8, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
+            id="torus-xy-8x4",
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_ffn_packed_prefix_matches_full(mesh_device, device_params):
+    """A change of pack height must not perturb the inputs to the next MoE router."""
+    chunk = PREFILL_CHUNK_TOKENS_PER_CHIP
+    model, x = _glm_fused_ffn(mesh_device, device_params, 4 * chunk)
+    model.prepare_fused(4 * chunk)
+    full = model(x, packed=True)
+    for count in (1, 2, 3):
+        rows = count * chunk
+        prefix = ttnn.slice(x, (0, 0), (rows, x.shape[-1]))
+        y = model(prefix, packed=True)
+        for ref, got in zip(ttnn.get_device_tensors(full), ttnn.get_device_tensors(y)):
+            assert torch.equal(ttnn.to_torch(ref)[:rows], ttnn.to_torch(got)), f"{count} live chunks"
+        ttnn.deallocate(y)
+        ttnn.deallocate(prefix)
+
+
+# GLM-5.3's dense layers on the [RING, RING] 4x4 stage, one 2,560-token chunk (640 rows a SP chip), the fused TP collectives
+# (all_gather_minimal_matmul_async for gate/up, matmul_reduce_scatter_prefill for down): the forward's device time, each
+# program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
+# Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
+FFN_PERF_SAMPLES = 7
+FFN_RING_RING_4X4_CEILING_US = 485
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (4, 4),
+            torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="torus-xy-4x4",
+        )
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
+    require_high_power("[RING, RING] 4x4 dense FFN perf")
+    require_realtime_profiler("dense FFN perf")
+    rows = PREFILL_CHUNK_TOKENS_PER_CHIP
+    tt_model, tt_input = _glm_fused_ffn(mesh_device, device_params, rows)
 
     def run():
         ttnn.deallocate(tt_model(tt_input))

@@ -13,30 +13,25 @@
 
 // === L1 layout for perf tests ===
 //
-// Stimuli generator buffers and the perf-counter region are kept in this header
-// so that the disjoint ranges are visible side-by-side and any future allocation
-// has to be reconciled against both. The perf-counter macros are only defined when perf
-// counters are compiled (the counter machinery in counters.h is gated by the same flag).
-
-// FIXME: this shouldn't be statically allocated
-constexpr std::uint32_t PERF_RING_TILES = 16; // Keep in sync with helpers/matmul_sweep.py
-constexpr std::uint32_t PERF_INPUT_A    = 0x21000;
-constexpr std::uint32_t PERF_INPUT_B    = PERF_INPUT_A + PERF_RING_TILES * 4096;
-constexpr std::uint32_t PERF_INPUT_C    = PERF_INPUT_B + PERF_RING_TILES * 4096;
-constexpr std::uint32_t PERF_OUTPUT     = PERF_INPUT_C + PERF_RING_TILES * 4096;
+// Stimuli buffers are addressed through the generated buffer_A/B/Res operands (StimuliConfig.STIMULI_L1_ADDRESS_PERF
+// is the first one), the same way as in the functional tests. The perf-counter region below must stay disjoint
+// from them. Only the matmul sweeps check that (matmul_fits_l1); the other sweeps are small enough that their
+// largest result buffer ends below it, so a wider sweep needs its own check. The perf-counter macros are only
+// defined when perf counters are compiled (the counter machinery in counters.h is gated by the same flag).
 
 // Perf-counter shared config + per-zone data. Must stay below the profiler boundary at
-// 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers above; both builds use it.
-#define PERF_COUNTERS_BASE_ADDR         0x169000
-#define PERF_COUNTERS_CONFIG_WORDS      200
-#define PERF_COUNTERS_DATA_WORDS        200
-#define PERF_COUNTERS_BANK_CYCLES_WORDS 5
-
-constexpr std::uint32_t PERF_ADDRESS(std::uint32_t buffer, std::uint32_t tile)
-{
-    std::uint32_t address = buffer + (tile % PERF_RING_TILES) * 4096; // Loop every 16 tiles, to prevent escaping memory
-    return address / 16 - 1;                                          // Correct the L1 Address for Tensix
-}
+// 0x16AFF0 (asserted in counters.h) and must not overlap the stimuli buffers; both builds use it.
+// The Tensix inventory must fit the config and data words (counters.h asserts it). The RISC-V monitor keeps one block per
+// thread in each zone, four threads for Quasar's four TRISCs (three on the others) of eight words (seven used, one spare);
+// the tile counters keep one block per launch (counters.h lays them out).
+#define PERF_COUNTERS_BASE_ADDR          0x169000
+#define PERF_COUNTERS_CONFIG_WORDS       128
+#define PERF_COUNTERS_DATA_WORDS         128
+#define PERF_COUNTERS_BANK_CYCLES_WORDS  5
+#define PERF_COUNTERS_RISCV_THREADS      4
+#define PERF_COUNTERS_RISCV_THREAD_WORDS 8
+#define PERF_COUNTERS_TILE_VALUE_WORDS   32
+#define PERF_COUNTERS_LAUNCH_BLOCK_WORDS (4 + 2 * PERF_COUNTERS_TILE_VALUE_WORDS)
 
 enum class PerfRunType
 {
@@ -246,6 +241,21 @@ inline void stream(const std::uint32_t kind0, const std::uint32_t kind1, const s
     }
 }
 
+// periods x (paired handshakes of both sources, then b_only SrcB ones), the same order on both sides
+template <bool PRODUCE>
+inline void ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
+{
+    const std::uint32_t period = paired + b_only;
+    LLK_ASSERT(period <= ZMASK_BITS, "a period fits the zmask");
+    if (period == 0 || period > ZMASK_BITS)
+    {
+        return; // also without LLK_ASSERT: a period over the zmask would make stream() loop forever
+    }
+    // SrcB where bit j is set; no shifts by 32 for an all-paired or an all-B period
+    const std::uint32_t pattern = b_only == 0 ? 0u : (b_only == ZMASK_BITS ? ~0u : ((1u << b_only) - 1) << paired);
+    stream<PRODUCE>(SRC_AB, SRC_B, pattern, period, periods);
+}
+
 // The matmul mocks' Wormhole scheme (see _perf_unpack_matmul_mock): per kt step, the reused tiles two at a time, each
 // burst followed (unpack) or preceded (math) by the reloaded tiles. kind0 = reload, kind1 = reuse.
 template <bool PRODUCE>
@@ -374,10 +384,47 @@ inline void _perf_mock_srcb_reuse_(const std::uint32_t a_count, const std::uint3
 #endif
 }
 
+#if defined(ARCH_BLACKHOLE)
+// Blackhole gives a source with UNPACR_NOP, which waits like an UNPACR for the bank the unpacker writes next, zeroes it
+// and sets it valid, as the rest of the Blackhole LLK does. SETDVALID after an unpack to Dest moves the SrcA bank math
+// reads without moving the one unpacks write, and gives the bank the format of the last UNPACR rather than
+// the unpacker's configured one.
+inline void _perf_unpack_zero_set_valid_(const bool set_a, const bool set_b)
+{
+    using nop = ckernel::p_unpacr_nop;
+    if (set_a)
+    {
+        TTI_UNPACR_NOP(
+            ckernel::p_srcs::SrcA,
+            0 /*Stream_Id*/,
+            0 /*Msg_Clr_Cnt*/,
+            nop::SET_DVALID,
+            0 /*Clr_to1_fmt_Ctrl*/,
+            nop::WAIT_LIKE_UNPACR,
+            0 /*Bank_Clr_Ctrl*/,
+            0 /*Src_ClrVal_Ctrl*/,
+            nop::UNP_ZEROSRC);
+    }
+    if (set_b)
+    {
+        TTI_UNPACR_NOP(
+            ckernel::p_srcs::SrcB,
+            0 /*Stream_Id*/,
+            0 /*Msg_Clr_Cnt*/,
+            nop::SET_DVALID,
+            0 /*Clr_to1_fmt_Ctrl*/,
+            nop::WAIT_LIKE_UNPACR,
+            0 /*Bank_Clr_Ctrl*/,
+            0 /*Src_ClrVal_Ctrl*/,
+            nop::UNP_ZEROSRC);
+    }
+}
+#endif
+
 inline void _perf_unpack_set_valid(std::uint32_t source)
 {
-    std::uint32_t set_a = source == ckernel::SrcA ? 1 : 0;
-    std::uint32_t set_b = source == ckernel::SrcB ? 1 : 0;
+    std::uint32_t set_a = source == ckernel::p_srcs::SrcA ? 1 : 0;
+    std::uint32_t set_b = source == ckernel::p_srcs::SrcB ? 1 : 0;
 
     std::uint32_t wait_clear_a = set_a ? ckernel::p_stall::SRCA_CLR : 0;
     std::uint32_t wait_clear_b = set_b ? ckernel::p_stall::SRCB_CLR : 0;
@@ -397,6 +444,11 @@ inline void _perf_unpack_set_valid(std::uint32_t source)
         TT_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 1 /*Set_Dvalid*/, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0, 0, ckernel::p_unpacr::UNP_SET_DVALID);
     }
 
+#elif defined(ARCH_BLACKHOLE)
+    (void)wait_clear_a;
+    (void)wait_clear_b;
+    _perf_unpack_zero_set_valid_(set_a, set_b);
+
 #else
     TT_STALLWAIT(ckernel::p_stall::STALL_TDMA, wait_clear_a | wait_clear_b);
     TT_SETDVALID((set_b << 1) | set_a);
@@ -406,8 +458,8 @@ inline void _perf_unpack_set_valid(std::uint32_t source)
 
 inline void _perf_math_clear_valid(std::uint32_t source)
 {
-    std::uint32_t clear_a = source == ckernel::SrcA ? 1 : 0;
-    std::uint32_t clear_b = source == ckernel::SrcB ? 1 : 0;
+    std::uint32_t clear_a = source == ckernel::p_srcs::SrcA ? 1 : 0;
+    std::uint32_t clear_b = source == ckernel::p_srcs::SrcB ? 1 : 0;
 
     std::uint32_t wait_valid_a = clear_a ? ckernel::p_stall::SRCA_VLD : 0;
     std::uint32_t wait_valid_b = clear_b ? ckernel::p_stall::SRCB_VLD : 0;
@@ -445,6 +497,10 @@ inline void _perf_unpack_loop_set_valid(std::uint32_t iterations)
         {
             TTI_UNPACR_NOP(ckernel::p_unpacr::UNP_B, 1 /*Set_Dvalid*/, ckernel::p_unpacr::UNP_STALL_UNP_WR, 0, 0, ckernel::p_unpacr::UNP_SET_DVALID);
         }
+#elif defined(ARCH_BLACKHOLE)
+        (void)cond_clear_a;
+        (void)cond_clear_b;
+        _perf_unpack_zero_set_valid_(set_a, set_b);
 #else
         TTI_STALLWAIT(ckernel::p_stall::STALL_TDMA, cond_clear_a | cond_clear_b);
         TTI_SETDVALID((set_b << 1) | set_a);
@@ -494,6 +550,77 @@ inline void _perf_math_stream_clear_valid(std::uint32_t iterations)
     _perf_math_loop_clear_valid<clear_a, clear_b>(iterations);
 }
 
+// periods x (paired handshakes of both sources, then b_only SrcB ones): one MOP stream on Wormhole isolate runs, else the RISC-V loop
+template <PerfRunType RUN_TYPE>
+inline void _perf_unpack_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
+{
+#if defined(ARCH_WORMHOLE)
+    if constexpr (perf_mock_mop<RUN_TYPE>())
+    {
+        return llk_perf_mock::ab_then_b<true>(paired, b_only, periods);
+    }
+#endif
+    for (std::uint32_t period = 0; period < periods; ++period)
+    {
+        _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(paired);
+        _perf_unpack_loop_set_valid<false /*set_a*/, true /*set_b*/>(b_only);
+    }
+}
+
+template <PerfRunType RUN_TYPE>
+inline void _perf_math_stream_ab_then_b(const std::uint32_t paired, const std::uint32_t b_only, const std::uint32_t periods)
+{
+#if defined(ARCH_WORMHOLE)
+    if constexpr (perf_mock_mop<RUN_TYPE>())
+    {
+        return llk_perf_mock::ab_then_b<false>(paired, b_only, periods);
+    }
+#endif
+    for (std::uint32_t period = 0; period < periods; ++period)
+    {
+        _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(paired);
+        _perf_math_loop_clear_valid<false /*clear_a*/, true /*clear_b*/>(b_only);
+    }
+}
+
+#if defined(LLK_TRISC_MATH) && !defined(ARCH_QUASAR)
+#include "cmath_common.h"
+
+// UNPACK_ISOLATE math stand-in for unpack to dest with 32-bit input: only the Dest handshake the datacopy does per tile, at
+// dst_first + tile % dst_count in each loop. Only called where perf_mock_mop holds (Wormhole): Blackhole's datacopy also zeroes
+// Dest per face, so its stand-in keeps it.
+inline void _perf_math_unpack_to_dest_handshakes(
+    const std::uint32_t loops, const std::uint32_t tiles, const std::uint32_t dst_count, const std::uint32_t dst_first = 0)
+{
+    for (std::uint32_t loop = 0; loop < loops; ++loop)
+    {
+        for (std::uint32_t tile = 0; tile < tiles; ++tile)
+        {
+            ckernel::math::math_unpack_to_dest_math_ready();
+            ckernel::math::set_dst_write_addr<ckernel::DstTileShape::Tile32x32, ckernel::UnpackDestination::DestReg>(dst_first + tile % dst_count);
+            ckernel::math::math_unpack_to_dest_tile_ready();
+        }
+    }
+}
+#endif
+
+#if defined(LLK_TRISC_UNPACK) && !defined(ARCH_QUASAR)
+#include "cunpack_common.h"
+
+// MATH_ISOLATE unpack stand-in for unpack to dest with 32-bit input: the unpack thread's half of the per-tile handshake, without
+// reading L1 or touching the unpacker config. Takes math's Dest index from the mailbox, waits for the Dest slot, then posts
+// UNPACK_TO_DEST to release the tile; the datacopy's math_unpack_to_dest_math_ready / math_unpack_to_dest_tile_ready pair blocks on it.
+inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
+{
+    for (std::uint32_t tile = 0; tile < tiles; ++tile)
+    {
+        (void)ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+        ckernel::unpacker::wait_for_dest_available();
+        ckernel::t6_semaphore_post<ckernel::p_stall::UNPACK0>(ckernel::semaphore::UNPACK_TO_DEST);
+    }
+}
+#endif
+
 template <PerfRunType RUN_TYPE>
 inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
 {
@@ -509,10 +636,10 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
         {
             for (std::uint32_t j = 0; j < kt_dim; j++)
             {
-                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::SrcB : ckernel::SrcA;
+                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
                 const std::uint32_t reuse_loop = std::min(ct_dim, rt_dim);
 
-                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::SrcA : ckernel::SrcB;
+                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
                 const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
 
 #ifdef ARCH_WORMHOLE
@@ -586,10 +713,10 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
         {
             for (std::uint32_t j = 0; j < kt_dim; j++)
             {
-                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::SrcB : ckernel::SrcA;
+                const std::uint32_t reuse_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcB : ckernel::p_srcs::SrcA;
                 const std::uint32_t reuse_loop = std::min(ct_dim, rt_dim);
 
-                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::SrcA : ckernel::SrcB;
+                const std::uint32_t reload_reg  = ct_dim >= rt_dim ? ckernel::p_srcs::SrcA : ckernel::p_srcs::SrcB;
                 const std::uint32_t reload_loop = std::max(ct_dim, rt_dim);
 
 #ifdef ARCH_WORMHOLE

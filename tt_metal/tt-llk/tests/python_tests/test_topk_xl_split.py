@@ -91,16 +91,35 @@ ASCENDING_CASES = [
     (2048, 5, 2048, 2, "positive", False, 0),
     (2048, 24, 1500, 1, "planted:2048", False, 0),
 ]
-CASES = [(*c, False) for c in DESCENDING_CASES] + [(*c, True) for c in ASCENDING_CASES]
+# (case, ascending, first_chunk): rows that start mid-block, as the later half of a split row. Their stamps, tie order
+# and decoded indices continue the longer row's; some end at the last stamp (first_chunk + num_chunks == 32).
+FIRST_CHUNK_CASES = [
+    ((512, 4, 300, 1, "positive", False, 0), False, 28),
+    ((512, 3, 512, 1, "positive", False, 32 * 512), False, 5),
+    ((1024, 5, 700, 2, "signed", False, 0), False, 7),
+    ((1024, 2, 1024, 1, "zeros_win", False, 0), False, 30),
+    ((1024, 3, 1024, 1, "positive", False, 0), True, 29),
+    ((2048, 4, 1500, 1, "positive", False, 0), False, 28),
+    ((2048, 2, 2048, 1, "zeros_win", False, 0), False, 30),
+    ((2048, 6, 1000, 2, "random", True, 0), False, 11),
+    ((2048, 2, 2048, 1, "positive", False, 0), True, 30),
+]
+CASES = (
+    [(*c, False, 0) for c in DESCENDING_CASES]
+    + [(*c, True, 0) for c in ASCENDING_CASES]
+    + [(*c, a, first) for c, a, first in FIRST_CHUNK_CASES]
+)
 CASE_IDS = [
     f"k{k}-chunks{c}-tail{t}-rows{r}-{m.replace(':', '')}-{'fp32' if f else 'bf16'}-seg{s}"
-    f"{'-asc' if a else ''}"
-    for k, c, t, r, m, f, s, a in CASES
+    f"{'-asc' if a else ''}{f'-first{first}' if first else ''}"
+    for k, c, t, r, m, f, s, a, first in CASES
 ]
 
 
 def _config(test_name, case, ascending=None, loop_factor=1):
-    K, num_chunks, tail, num_rows, mode, fp32, seg_base, case_ascending = case
+    K, num_chunks, tail, num_rows, mode, fp32, seg_base, case_ascending, first_chunk = (
+        case
+    )
     ascending = case_ascending if ascending is None else ascending
     formats = FP32_FORMATS if fp32 else FORMATS
     tiles_per_seq = (K + ELEMENTS_PER_TILE - 1) // ELEMENTS_PER_TILE
@@ -110,6 +129,7 @@ def _config(test_name, case, ascending=None, loop_factor=1):
         test_name=test_name,
         formats=formats,
         templates=[
+            LOOP_FACTOR(loop_factor),
             DEST_SYNC(DestSync.Full),
             TOPK_XL(
                 k=K,
@@ -118,6 +138,7 @@ def _config(test_name, case, ascending=None, loop_factor=1):
                 num_rows=num_rows,
                 fused_e2e=True,
                 seg_base=seg_base,
+                first_chunk=first_chunk,
                 sort_direction=(
                     TopKSortDirection.Ascending
                     if ascending
@@ -126,7 +147,6 @@ def _config(test_name, case, ascending=None, loop_factor=1):
             ),
         ],
         runtimes=[
-            LOOP_FACTOR(loop_factor),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(
@@ -154,7 +174,7 @@ def test_topk_xl_split(
     run_types=None,
     loop_factor=1,
 ):
-    K, _, _, _, mode, _, seg_base, ascending = case
+    K, _, _, num_rows, mode, _, seg_base, ascending, first_chunk = case
     split_kwargs, rows, formats = _config(
         "sources/topk_xl_split_test.cpp", case, loop_factor=loop_factor
     )
@@ -195,10 +215,27 @@ def test_topk_xl_split(
     out_format = format_dict[formats.output_format]
     split_words = torch.tensor(split_result, dtype=out_format)
     single_words = torch.tensor(single_result, dtype=out_format)
-    differ = (split_words != single_words).nonzero().flatten()
-    assert differ.numel() == 0, (
-        f"split result differs from the single-thread kernel in {differ.numel()} words, "
-        f"first at {differ[:8].tolist()}"
+    tiles_per_seq = (K + ELEMENTS_PER_TILE - 1) // ELEMENTS_PER_TILE
+    region_words = tiles_per_seq * ELEMENTS_PER_TILE
+    split_rows = split_words.view(num_rows, 2 * region_words)
+    single_rows = single_words.view(num_rows, 2 * region_words)
+    # Compare the full value region (including -inf padding for K = 512) and the active K index words:
+    # for K = 512, num_chunks = 2, split alternates tile 4 -> tile 0 and never copies into tile 1, so the
+    # untouched bottom half of the index tile stays zero rather than holding the single-thread copy's -inf.
+    val_differ = (
+        split_rows[:, :region_words] != single_rows[:, :region_words]
+    ).nonzero()
+    assert val_differ.numel() == 0, (
+        f"split values differ from the single-thread kernel in {val_differ.shape[0]} words, "
+        f"first at {val_differ[:8].tolist()}"
+    )
+    idx_differ = (
+        split_rows[:, region_words : region_words + K]
+        != single_rows[:, region_words : region_words + K]
+    ).nonzero()
+    assert idx_differ.numel() == 0, (
+        f"split indices differ from the single-thread kernel in {idx_differ.shape[0]} words, "
+        f"first at {idx_differ[:8].tolist()}"
     )
 
     _check(
@@ -206,7 +243,7 @@ def test_topk_xl_split(
         K,
         rows,
         compare_index_set=not mode.startswith("random"),
-        index_offset=seg_base,
+        index_offset=seg_base + first_chunk * K,
         value_format=formats.input_format,
     )
 
@@ -233,6 +270,12 @@ def test_topk_xl_split(
 
 def test_topk_xl_split_pack_state_repeats():
     test_topk_xl_split(
-        (512, 2, 512, 1, "positive", False, 0, False),
+        (512, 2, 512, 1, "positive", False, 0, False, 0),
         loop_factor=2,
+    )
+
+
+def test_topk_xl_split_k512_two_chunks_prefetch():
+    test_topk_xl_split(
+        (512, 2, 512, 3, "positive", False, 0, False, 0),
     )

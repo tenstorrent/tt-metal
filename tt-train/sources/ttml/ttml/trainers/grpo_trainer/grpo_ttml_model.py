@@ -52,6 +52,7 @@ from ttml.models import RunnerType, WeightTyingType
 from ttml.models.llama import Llama, LlamaConfig, compute_swiglu_intermediate_size, load_from_safetensors
 from ttml.models.qwen3 import Qwen3, create_qwen3_config_from_hf
 from ttml.models.qwen3.weights import load_weights_from_hf
+from ttml.modules.linear import row_segments
 
 from .distributed import resolve_batch_layout
 
@@ -60,14 +61,27 @@ _SUPPORTED_KINDS = ("llama", "qwen3")
 CHECKPOINT_FILE = "checkpoint.pkl"
 
 
+# HF repos not published by the model's author, pinned to a commit: their tokenizers load with trust_remote_code=True,
+# so an unpinned repo would run whatever code is pushed to it.
+PINNED_REVISIONS = {
+    "unsloth/Llama-3.2-1B-Instruct": "5a8abab4a5d6f164389b1079fb721cfab8d7126c",
+}
+
+
 def _download_hf_repo(model_source: str) -> str:
     """Download the safetensors / config / tokenizer files of HF repo ``model_source``; return the local path."""
     from huggingface_hub import snapshot_download
 
     return snapshot_download(
         repo_id=model_source,
+        revision=PINNED_REVISIONS.get(model_source),
         allow_patterns=["*.safetensors", "*.json", "*.model", "*.txt"],
     )
+
+
+def resolve_model_source(model_source: str) -> str:
+    """Return ``model_source`` if it is a local directory, else download the HF repo (at its pin, if any)."""
+    return model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
 
 
 def _reject_old_checkpoint_format(model_source: str) -> None:
@@ -90,7 +104,7 @@ def load_hf_state_dict(model_source: str) -> dict:
     """Return a HuggingFace float state-dict for ``model_source``."""
     from transformers import AutoModelForCausalLM
 
-    path = model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
+    path = resolve_model_source(model_source)
     hf_model, loading_info = AutoModelForCausalLM.from_pretrained(
         path, torch_dtype=torch.float32, trust_remote_code=True, output_loading_info=True
     )
@@ -152,6 +166,8 @@ def open_device(model_kind: str, device_config: DeviceConfig, num_command_queues
     Llama leaves an already-set fabric config alone: in a 2-rank job both ranks
     pin it before opening devices, and setting it again on one rank deadlocks.
     """
+    if device_config.enable_cp:
+        raise NotImplementedError("Context parallelism is supported by examples/train/train.py only")
     if model_kind == "llama":
         if device_config.total_devices() > 1 and ttnn.get_fabric_config() == ttnn.FabricConfig.DISABLED:
             ttml.core.distributed.enable_fabric(device_config.total_devices())
@@ -173,7 +189,7 @@ def _build_llama(
     autograd_ctx = ttml.autograd.AutoContext.get_instance()
 
     tokenizer = AutoTokenizer.from_pretrained(model_source)
-    hf_path = model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
+    hf_path = resolve_model_source(model_source)
     llama_cfg = LlamaConfig.from_hf(
         hf_path,
         max_position_embeddings=tf_config.max_sequence_length,
@@ -196,8 +212,10 @@ def _build_llama(
         logging.info("Loading ttml checkpoint: %s", checkpoint_path)
         load_checkpoint(checkpoint_path, model_params=tt_model.parameters())
     else:
+        from .remote_rollout.weight_bridge import TTML_RANK
+
         logging.info("Loading HuggingFace weights from: %s", hf_path)
-        logging.info("%s", load_from_safetensors(tt_model, hf_path))
+        logging.info("%s", load_from_safetensors(tt_model, hf_path, ranks=[TTML_RANK]))
 
     return tt_model, tokenizer
 
@@ -304,8 +322,9 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
     Norms, o_proj and down_proj are live handles into ttml's parameter
     store; do not mutate ttml's parameters between this call and
     ``update_weights``. The fused projections are the exception: ttml
-    stores Q, K and V as one ``qkv_linear/weight`` (rows Q, then K, then V)
-    and gate/up as one ``w_gate_up/weight`` (rows gate, then up), so
+    stores Q, K and V as one ``qkv_linear/weight`` and gate/up as one
+    ``w_gate_up/weight``, in the row order each layer declares
+    (``fused_segments``, whose names are the HF projections' prefixes), so
     q/k/v_proj and gate/up_proj are ``ttnn.slice`` copies (newly allocated,
     ~1.2 GB in total for Llama-3.2-1B-Instruct; freed with the dict).
 
@@ -351,6 +370,20 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
 
     out: dict[str, ttnn.Tensor] = {}
 
+    def split_fused(weight: ttnn.Tensor, layer, hf_prefix: str) -> None:
+        """Slice a fused weight into the projections its layer declares, in the declared row order: segment ``q``
+        becomes ``<hf_prefix>.q_proj.weight``."""
+        segments = row_segments(layer.weight)
+        rows_total = int(weight.shape[2])
+        if segments is None or sum(size for _, size in segments) != rows_total:
+            raise RuntimeError(
+                f"{hf_prefix}: the fused row segments {segments} do not cut the weight's {rows_total} rows"
+            )
+        start = 0
+        for name, size in segments:
+            out[f"{hf_prefix}.{name}_proj.weight"] = rows(weight, start, start + size)
+            start += size
+
     # Tied: same handle exposed under both HF keys.
     fc = get("Llama/fc/weight")
     out["model.embed_tokens.weight"] = fc
@@ -368,9 +401,7 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         assert qkv_shape == (1, 1, H + 2 * kv_dim, H), (
             f"qkv_linear shape mismatch at layer {i}: got {qkv_shape}, " f"expected (1, 1, {H + 2 * kv_dim}, {H})"
         )
-        out[f"model.layers.{i}.self_attn.q_proj.weight"] = rows(qkv, 0, H)
-        out[f"model.layers.{i}.self_attn.k_proj.weight"] = rows(qkv, H, H + kv_dim)
-        out[f"model.layers.{i}.self_attn.v_proj.weight"] = rows(qkv, H + kv_dim, H + 2 * kv_dim)
+        split_fused(qkv, model.blocks[i].attention.qkv_linear, f"model.layers.{i}.self_attn")
         out[f"model.layers.{i}.self_attn.o_proj.weight"] = get(f"{p}/attention/out_linear/weight")
 
         gate_up = get(f"{p}/mlp/w_gate_up/weight")
@@ -378,8 +409,7 @@ def _llama_weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
         assert gate_up_shape == (1, 1, 2 * intermediate, H), (
             f"w_gate_up shape mismatch at layer {i}: got {gate_up_shape}, " f"expected (1, 1, {2 * intermediate}, {H})"
         )
-        out[f"model.layers.{i}.mlp.gate_proj.weight"] = rows(gate_up, 0, intermediate)
-        out[f"model.layers.{i}.mlp.up_proj.weight"] = rows(gate_up, intermediate, 2 * intermediate)
+        split_fused(gate_up, model.blocks[i].mlp.w_gate_up, f"model.layers.{i}.mlp")
         out[f"model.layers.{i}.mlp.down_proj.weight"] = get(f"{p}/mlp/w2/weight")
 
     return out

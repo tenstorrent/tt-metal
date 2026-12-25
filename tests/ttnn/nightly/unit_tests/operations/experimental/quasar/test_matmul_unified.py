@@ -39,6 +39,8 @@ Run on the Quasar simulator (one config per process; a sim-side hang ignores pyt
     timing on Quasar.
 """
 
+import math
+
 import pytest
 import torch
 
@@ -77,14 +79,40 @@ def _shard(grid, shape, orientation=ttnn.ShardOrientation.ROW_MAJOR):
     return ttnn.ShardSpec(grid, shape, orientation)
 
 
-def _hifi4(device, fp32_dest_acc_en=False, packer_l1_acc=False):
+def _block_sharded_out_mem(device, a_shape, b_shape, shard_shape):
+    """L1 BLOCK_SHARDED output memory config, with a shard grid that holds the matmul's output, for a test that gives
+    the output a shard spec and runs the matmul without a program config.
+
+    Quasar's unified matmul keeps a shard spec given in the memory config as is, and the TensorSpec refuses a grid
+    with fewer cores than output shards (shards along the height cannot exceed the grid's rows). The grid gets one
+    core per output shard, counted on the tile-padded output: each batch's M is padded to a tile before the batches
+    are stacked.
+
+    On Wormhole / Blackhole the legacy config computes the output grid from its block counts and ignores the given
+    one, so the single-core grid stays: a one-row or one-column grid of several cores would be taken as 1D and give a
+    HEIGHT_SHARDED / WIDTH_SHARDED output instead of BLOCK_SHARDED.
+    """
+    shard_rows = shard_cols = 1
+    if _on_quasar(device):
+        padded_M = math.prod(a_shape[:-2]) * (-(-a_shape[-2] // TILE) * TILE)
+        padded_N = -(-b_shape[-1] // TILE) * TILE
+        shard_rows = -(-padded_M // shard_shape[0])
+        shard_cols = -(-padded_N // shard_shape[1])
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        _shard(_rect(0, 0, shard_cols - 1, shard_rows - 1), shard_shape),
+    )
+
+
+def _hifi4(device, fp32_dest_acc_en=False, packer_l1_acc=False, dst_full_sync_en=False):
     return ttnn.init_device_compute_kernel_config(
         device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
         fp32_dest_acc_en=fp32_dest_acc_en,
         packer_l1_acc=packer_l1_acc,
-        dst_full_sync_en=False,
+        dst_full_sync_en=dst_full_sync_en,
     )
 
 
@@ -851,7 +879,18 @@ def test_accumulate_in_C_slice_then_another_op(device, K_tiles, C_slices_per_cor
 # ----------------------------------------------------------------------------------------------------
 
 
-def _run_linear(device, a, b, bias, config, *, packer_l1_acc=False, fp32_dest_acc_en=False, bias_dtype=ttnn.bfloat16):
+def _run_linear(
+    device,
+    a,
+    b,
+    bias,
+    config,
+    *,
+    packer_l1_acc=False,
+    fp32_dest_acc_en=False,
+    dst_full_sync_en=False,
+    bias_dtype=ttnn.bfloat16,
+):
     a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     bias_t = None
@@ -862,7 +901,7 @@ def _run_linear(device, a, b, bias, config, *, packer_l1_acc=False, fp32_dest_ac
         b_t,
         bias=bias_t,
         program_config=config,
-        compute_kernel_config=_hifi4(device, fp32_dest_acc_en, packer_l1_acc),
+        compute_kernel_config=_hifi4(device, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en),
     )
     return ttnn.to_torch(out)
 
@@ -988,6 +1027,35 @@ def test_fused_activation(device, name, op, torch_op, rtol, K_chunk_tiles, with_
     out = _run_linear(device, a, b, bias, config)
     golden = _golden(a, b) + (bias.to(torch.float32) if with_bias else 0)
     _check(out, torch_op(golden), rtol=rtol, pcc=0.999)
+
+
+@pytest.mark.parametrize("dst_full_sync_en", [False, True], ids=["half_sync", "full_sync"])
+@pytest.mark.parametrize("packer_l1_acc", [False, True], ids=["reload_every_K_chunk", "packer_l1_acc"])
+def test_fp32_dest_acc_activation_over_K_chunks(device, packer_l1_acc, dst_full_sync_en):
+    """fp32 partials over 3 K chunks, with the activation on the reloaded sum; with packer_l1_acc only the last K
+    chunk reloads them. Two C slices on one core: the second one's first K chunk must start from a zeroed DST, not the
+    first one's sums (one DST bank with full sync, two with half)."""
+    M, K, N = 2 * TILE, 6 * TILE, 4 * TILE
+    torch.manual_seed(15)
+    a, b = _randn(1, 1, M, K), _randn(1, 1, K, N)
+    config = qsr.MatmulUnifiedProgramConfig(
+        cores=_rect(0, 0, 0, 0),
+        C_slice_M_tiles=2,
+        C_slice_N_tiles=2,
+        K_chunk_tiles=2,
+        fused_activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
+    )
+    out = _run_linear(
+        device,
+        a,
+        b,
+        None,
+        config,
+        packer_l1_acc=packer_l1_acc,
+        fp32_dest_acc_en=True,
+        dst_full_sync_en=dst_full_sync_en,
+    )
+    _check(out, torch.relu(_golden(a, b)), pcc=0.999)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -1625,8 +1693,14 @@ def test_auto_config_batched_a_unbatched_b(device, sharded_out):
         ((1, 400, 32), (1, 32, 400), (416, 416), False),
         ((1, 400, 32), (1, 32, 128), (416, 128), False),
         ((1, 512, 32), (1, 32, 512), (512, 512), False),
-        # Fused M = 4 * 13 = 52 tiles keeps the per-batch cap (4 block rows) and fits every Quasar grid (<= 4 rows).
-        ((4, 400, 32), (32, 400), (416, 416), False),
+        # Fused M = 4 * 13 = 52 tiles keeps the per-batch cap (4 block rows); on Quasar the output grid is 4 rows.
+        pytest.param(
+            (4, 400, 32),
+            (32, 400),
+            (416, 416),
+            False,
+            marks=pytest.mark.requires_grid_size((1, 4)),
+        ),
         # Fused M = 5 * 13 = 65 tiles needs five block rows to get the 416-row shard (skipped on 4-row grids).
         pytest.param(
             (5, 400, 32),
@@ -1665,15 +1739,7 @@ def test_auto_config_block_sharded_caps_per_core_to_output(
     a, b = _randn(*a_shape), _randn(*b_shape)
     a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
-    out_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-            expected_shard_shape,
-            ttnn.ShardOrientation.ROW_MAJOR,
-        ),
-    )
+    out_mem = _block_sharded_out_mem(device, a_shape, b_shape, expected_shard_shape)
     out = ttnn.experimental.quasar.matmul(
         a_t, b_t, memory_config=out_mem, compute_kernel_config=_hifi4(device, fp32_dest_acc_en=fp32_dest_acc_en)
     )
@@ -1700,15 +1766,7 @@ def test_auto_config_block_sharded_keeps_l1_sharded_b_width(device):
         ),
     )
     b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device, memory_config=b_mem)
-    out_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-            (512, 512),
-            ttnn.ShardOrientation.ROW_MAJOR,
-        ),
-    )
+    out_mem = _block_sharded_out_mem(device, a.shape, b.shape, (512, 512))
     out = ttnn.experimental.quasar.matmul(a_t, b_t, memory_config=out_mem, compute_kernel_config=_hifi4(device))
     assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED
     # per_core_N stays at B's 16-tile shard width (not capped to Nt = 13).
@@ -1723,15 +1781,7 @@ def test_auto_config_block_sharded_n_cap_keeps_output_tile_alignment(device):
     a, b = _randn(1, 128, 32), _randn(1, 32, 208)
     a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device, tile=ttnn.Tile((16, 32)))
     b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device, tile=ttnn.Tile((32, 16)))
-    out_mem = ttnn.MemoryConfig(
-        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
-        ttnn.BufferType.L1,
-        ttnn.ShardSpec(
-            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))}),
-            (128, 224),
-            ttnn.ShardOrientation.ROW_MAJOR,
-        ),
-    )
+    out_mem = _block_sharded_out_mem(device, a.shape, b.shape, (128, 224))
     out = ttnn.experimental.quasar.matmul(
         a_t, b_t, memory_config=out_mem, output_tile=ttnn.Tile((16, 32)), compute_kernel_config=_hifi4(device)
     )
@@ -1739,3 +1789,54 @@ def test_auto_config_block_sharded_n_cap_keeps_output_tile_alignment(device):
     # per_core_N is rounded up to 14 (7 wide tiles * 2), not capped to the odd Nt = 13.
     assert tuple(out.memory_config().shard_spec.shape) == (128, 224)
     _check(ttnn.to_torch(out), _golden(a, b), rtol=0.05, pcc=0.999)
+
+
+@pytest.mark.parametrize("with_bias", [False, True], ids=["matmul", "linear_bias"])
+@pytest.mark.parametrize("transposed", ["a", "b"])
+def test_fp32_transposed_on_a_ragged_in1_mcast_grid(device, transposed, with_bias):
+    # A transposed float32 matmul with M = 288 runs the 1D in1-multicast factory on a ragged grid. Its padding cores
+    # run a noop compute that consumes in1 (and the bias), which with a 32-bit Dest needs an unpack mode.
+    torch.manual_seed(0)
+    M, K, N = 288, 64, 32
+    a, b, bias = torch.randn(M, K), torch.randn(K, N), torch.randn(1, N)
+    a_t = ttnn.from_torch(
+        a.t().contiguous() if transposed == "a" else a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    b_t = ttnn.from_torch(
+        b.t().contiguous() if transposed == "b" else b, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    flags = dict(transpose_a=transposed == "a", transpose_b=transposed == "b")
+    if with_bias:
+        bias_t = ttnn.from_torch(bias, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        out = ttnn.experimental.quasar.linear(a_t, b_t, bias=bias_t, **flags)
+        golden = _golden(a, b) + bias
+    else:
+        out = ttnn.experimental.quasar.matmul(a_t, b_t, **flags)
+        golden = _golden(a, b)
+    _check(ttnn.to_torch(out), golden)
+
+
+def test_fp32_fused_bias_on_a_ragged_in1_mcast_grid(device):
+    # An explicit 1D in1-multicast config fuses the bias, so the noop compute on the ragged grid's padding cores
+    # also consumes the float32 bias. Nine one-tile blocks of M never fill whole rows of cores.
+    torch.manual_seed(0)
+    M, K, N = 288, 64, 32
+    a, b, bias = torch.randn(M, K), torch.randn(K, N), torch.randn(1, N)
+    a_t, b_t, bias_t = (
+        ttnn.from_torch(t, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device) for t in (a, b, bias)
+    )
+    config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        in0_block_w=K // TILE,
+        out_subblock_h=1,
+        out_subblock_w=1,
+        out_block_h=1,
+        out_block_w=1,
+        per_core_M=1,
+        per_core_N=1,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=False,
+    )
+    out = ttnn.experimental.quasar.linear(a_t, b_t, bias=bias_t, program_config=config)
+    _check(ttnn.to_torch(out), _golden(a, b) + bias)

@@ -13,6 +13,8 @@ import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc
 from ttnn.operations.pool import golden_grid_sample
 
+pytestmark = pytest.mark.use_module_device
+
 try:
     from tracy import signpost
 
@@ -333,7 +335,8 @@ def prepare_sharded_ttnn_grid(
         ((1, 256, 24, 80), (1, 7, 25281, 2)),
         ((1, 256, 48, 160), (1, 7, 25281, 2)),
         ((16, 32, 100, 100), (16, 10000, 4, 2)),
-        ((48, 32, 12, 20), (48, 3567, 8, 2)),
+        # About 900 s per case on the simulator.
+        pytest.param((48, 32, 12, 20), (48, 3567, 8, 2), marks=pytest.mark.timeout(1800)),
         ((8, 32, 100, 100), (8, 300, 4, 2)),
         ((8, 32, 100, 100), (8, 2000, 4, 2)),
         ((16, 32, 50, 50), (16, 10000, 1, 2)),

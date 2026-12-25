@@ -5,7 +5,11 @@
 """Host-only gate for the MiniMax-H3 serving policy: the served envelope must resolve to geometry
 the pipeline can pack, and the text budget must sit exactly inside the prompt arena cap."""
 
+import re
+
+import numpy as np
 import pytest
+import torch
 from PIL import Image
 
 from ....encoders.qwen3vl.model_qwen3vl import dynamic_length_warm_rows, prompt_warm_walk
@@ -13,6 +17,7 @@ from ....models.vae.minimax_h3.vae_minimax_h3 import DEFAULT_TILE_OVERLAP, DEFAU
 from ....pipelines.minimax_h3 import packing as p
 from ....pipelines.minimax_h3 import packing_ref2va as rp
 from ....pipelines.minimax_h3 import policy
+from ....pipelines.minimax_h3 import references as R
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER,
     MINIMAX_H3_REF2VA_BUCKET_LADDER,
@@ -344,7 +349,7 @@ def _request(**overrides):
         {},
         {"num_frames": 96},
         {"num_frames": 362},
-        {"image": _KEYFRAME},
+        {"image": _KEYFRAME, "aspect_ratio": None},
         {"references": _REFERENCES},
         {"references": _REFERENCES, "num_frames": None},
     ],
@@ -360,7 +365,7 @@ def test_validate_request_accepts_served_requests(overrides):
         ({"references": _REFERENCES, "num_frames": 363}, "served lengths are"),
         ({"references": _REFERENCES, "aspect_ratio": (2, 1)}, "is not served for Ref2VA"),
         ({"references": _REFERENCES, "height": 770, "width": 1344}, "multiple of 32"),
-        ({"references": _REFERENCES, "image": _KEYFRAME}, "different tasks"),
+        ({"references": _REFERENCES, "image": _KEYFRAME, "aspect_ratio": None}, "different tasks"),
     ],
 )
 def test_validate_request_rejects_unserved_requests(overrides, match, expect_error):
@@ -407,14 +412,24 @@ def test_validate_ref2va_rejects_bad_explicit_canvas(height, width, match, expec
         policy.validate_ref2va(aspect_ratio=(16, 9), height=height, width=width)
 
 
+_KEYFRAME_ASPECT_RATIO_ERROR = "aspect_ratio must not be set with a keyframe; the output follows the keyframe's shape"
+
+
 @pytest.mark.parametrize("task", ["fl2va", "fl2va_last_frame"])
-def test_validate_fl2va_ignores_aspect_ratio(task):
-    policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=(3, 2), height=None, width=None)
+def test_validate_fl2va_rejects_aspect_ratio(task, expect_error):
+    with expect_error(ValueError, re.escape(_KEYFRAME_ASPECT_RATIO_ERROR)):
+        policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=(16, 9), height=None, width=None)
+
+
+@pytest.mark.parametrize("task", list(_TASK_INPUTS))
+def test_validate_accepts_no_aspect_ratio(task):
+    policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=None, height=None, width=None)
 
 
 @pytest.mark.parametrize("task", list(_TASK_INPUTS))
 def test_validate_accepts_explicit_canvas(task):
-    policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=(3, 2), height=768, width=1344)
+    aspect = (3, 2) if task == "t2va" else None
+    policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=aspect, height=768, width=1344)
 
 
 @pytest.mark.parametrize("task", list(_TASK_INPUTS))
@@ -430,14 +445,14 @@ def test_validate_accepts_explicit_canvas(task):
 )
 def test_validate_rejects_bad_explicit_canvas(task, height, width, match, expect_error):
     with expect_error(ValueError, match):
-        policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=(16, 9), height=height, width=width)
+        policy.validate_input(**_TASK_INPUTS[task], aspect_ratio=None, height=height, width=width)
 
 
 @pytest.mark.parametrize("slot", ["image", "last_image"])
-@pytest.mark.parametrize("size", [(64, 64), (8000, 3000), (1024, 256), (256, 1024)])
+@pytest.mark.parametrize("size", [(1024, 256), (256, 1024), (5760, 1440)])
 def test_validate_fl2va_accepts_keyframe_in_ratio_range(slot, size):
     inputs = {"image": _KEYFRAME, "last_image": None, slot: Image.new("L", size)}
-    policy.validate_input(**inputs, aspect_ratio=(16, 9), height=None, width=None)
+    policy.validate_input(**inputs, aspect_ratio=None, height=None, width=None)
 
 
 @pytest.mark.parametrize("slot", ["image", "last_image"])
@@ -445,7 +460,15 @@ def test_validate_fl2va_accepts_keyframe_in_ratio_range(slot, size):
 def test_validate_fl2va_rejects_keyframe_outside_ratio_range(slot, size, expect_error):
     inputs = {"image": _KEYFRAME, "last_image": None, slot: Image.new("L", size)}
     with expect_error(ValueError, f"{slot} is .*aspect ratio must be"):
-        policy.validate_input(**inputs, aspect_ratio=(16, 9), height=None, width=None)
+        policy.validate_input(**inputs, aspect_ratio=None, height=None, width=None)
+
+
+@pytest.mark.parametrize("slot", ["image", "last_image"])
+@pytest.mark.parametrize("size", [(200, 200), (6000, 1500)])
+def test_validate_fl2va_rejects_keyframe_outside_side_limits(slot, size, expect_error):
+    inputs = {"image": _KEYFRAME, "last_image": None, slot: Image.new("L", size)}
+    with expect_error(ValueError, f"{slot} is {size[0]}×{size[1]}; each side must be from 256 to 5760 px"):
+        policy.validate_input(**inputs, aspect_ratio=None, height=None, width=None)
 
 
 def _admission(**overrides):
@@ -462,14 +485,17 @@ def _ref(kind, name="references[0]", **fields):
     "overrides",
     [
         {},
+        {"aspect_ratio": "16:9"},
         {"aspect_ratio": "9:16", "duration_s": 15},
         {"duration_s": 4.0},
         {"height": 768, "width": 1344, "aspect_ratio": "16:9"},
         {"height": 384, "width": 1536},
+        {"keyframe_sizes": {"image": (1024, 768)}},
         {"keyframe_sizes": {"image_prompts[0]": (1024, 256)}},
+        {"keyframe_sizes": {"image": (256, 1024), "last_image": (5760, 1440)}},
         {"references": [_ref("image", size=(4000, 1000))]},
         {"references": [_ref("video", size=(1280, 720), fps=30.0, audio_channels=2), _ref("audio", audio_channels=1)]},
-        {"references": [_ref("image")] * 9 + [_ref("video", fps=24.0)] * 3},
+        {"references": [_ref("image")] * 9 + [_ref("video", size=(1280, 720), fps=24.0)] * 3},
     ],
 )
 def test_admit_request_accepts_served_requests(overrides):
@@ -491,6 +517,8 @@ def test_admit_request_accepts_served_requests(overrides):
         ({"height": 2048, "width": 2048}, "area cap"),
         ({"height": 384, "width": 1600}, "1:4 to 4:1"),
         ({"keyframe_sizes": {"image_prompts[1]": (1025, 256)}}, r"image_prompts\[1\] is .*aspect ratio"),
+        ({"keyframe_sizes": {"image": (200, 200)}}, "image is 200×200; each side must be from 256 to 5760 px"),
+        ({"keyframe_sizes": {"image": (6000, 1500)}}, "image is 6000×1500; each side must be from 256 to 5760 px"),
         ({"references": [_ref("image", "references.images[2]", size=(4001, 1000))]}, r"references.images\[2\] must be"),
         ({"references": [_ref("video", size=(100, 401), fps=24.0)]}, "within 1:4 and 4:1"),
         ({"references": [_ref("video")]}, "reports no frame rate"),
@@ -517,13 +545,109 @@ def test_admit_request_rejects_unserved_requests(overrides, match, expect_error)
         policy.admit_request(**_admission(**overrides))
 
 
+@pytest.mark.parametrize(
+    "aspect_ratio, message",
+    [("16:9", _KEYFRAME_ASPECT_RATIO_ERROR), ("wide", "aspect_ratio must look like 'W:H'")],
+)
+def test_admit_request_rejects_aspect_ratio_with_keyframe(aspect_ratio, message, expect_error):
+    with expect_error(policy.MiniMaxH3AdmissionError, re.escape(message)) as info:
+        policy.admit_request(**_admission(aspect_ratio=aspect_ratio, keyframe_sizes={"image": (1024, 768)}))
+    assert len(info.value.errors) == 1
+
+
 def test_admit_request_collects_every_error(expect_error):
     bad = (5000, 1000)
     references = [_ref("image", f"images[{i}]", size=bad if i in (1, 3) else (1024, 1024)) for i in range(10)]
+    references.append(_ref("video", "videos[0]", size=(1280, 720), fps=24.0, duration_s=1.0))
     with expect_error(policy.MiniMaxH3AdmissionError, "at most 9 image references") as info:
         policy.admit_request(**_admission(references=references))
     errors = info.value.errors
-    assert [name for name, _ in errors] == [None, "images[1]", "images[3]"]
+    assert [name for name, _ in errors] == [None, "images[1]", "images[3]", "videos[0]"]
     assert "at most 9 image references" in errors[0][1]
-    assert all("within 1:4 and 4:1" in message for _, message in errors[1:])
+    assert all("within 1:4 and 4:1" in message for _, message in errors[1:3])
+    assert errors[3][1] == "videos[0] is 1 s; each clip must be 2 to 15 s"
     assert str(info.value) == "; ".join(message for _, message in errors)
+
+
+def _video(name="videos[0]", duration_s=5.0, size=(1280, 720), audio_channels=2):
+    return _ref("video", name, size=size, fps=24.0, audio_channels=audio_channels, duration_s=duration_s)
+
+
+def _audio(name="audios[0]", duration_s=5.0, audio_channels=2):
+    return _ref("audio", name, audio_channels=audio_channels, duration_s=duration_s)
+
+
+@pytest.mark.parametrize(
+    "clips, errors",
+    [
+        ([_video(), _video("videos[1]", 10.0, audio_channels=None), _audio(duration_s=10.0, audio_channels=1)], []),
+        ([_video(duration_s=1.5)], [("videos[0]", "videos[0] is 1.5 s; each clip must be 2 to 15 s")]),
+        (
+            [_audio(duration_s=16.0)],
+            [
+                (None, "with the videos' soundtracks, 16 s of audio together; at most 15 s"),
+                ("audios[0]", "audios[0] is 16 s; each clip must be 2 to 15 s"),
+            ],
+        ),
+        (
+            [_video(), _audio(duration_s=11.0)],
+            [(None, "with the videos' soundtracks, 16 s of audio together; at most 15 s")],
+        ),
+        (
+            [_video(f"videos[{i}]", 3.0) for i in range(3)] + [_audio(duration_s=3.0)],
+            [(None, "with the videos' soundtracks, 4 audio references; at most 3")],
+        ),
+        ([_video(duration_s=8.0), _video("videos[1]", 8.0)], [(None, "the clips are 16 s together; at most 15 s")]),
+        ([_video(duration_s=362 / 24)], []),
+        ([_video(duration_s=7.5), _video("videos[1]", 7.5)], []),
+        (
+            [_video(duration_s=15.2)],
+            [
+                (None, "the clips are 15.2 s together; at most 15 s"),
+                ("videos[0]", "videos[0] is 15.2 s; each clip must be 2 to 15 s"),
+            ],
+        ),
+        ([_video(size=None)], [("videos[0]", "videos[0] has no video stream")]),
+    ],
+)
+def test_admit_request_reference_clip_limits(clips, errors, expect_error):
+    references = [_ref("image", "images[0]", size=(1024, 1024)), *clips]
+    if not errors:
+        policy.admit_request(**_admission(references=references))
+        return
+    with expect_error(policy.MiniMaxH3AdmissionError, re.escape(errors[0][1])) as info:
+        policy.admit_request(**_admission(references=references))
+    assert info.value.errors == errors
+
+
+_AUDIO_RATE = 32000
+
+
+def _video_reference(seconds: float, with_audio: bool) -> rp.MiniMaxH3Reference:
+    frames = np.zeros((round(seconds * p.MINIMAX_H3_FPS), 8, 8, 3), np.uint8)
+    audio = torch.zeros(2, round(seconds * _AUDIO_RATE)) if with_audio else None
+    return rp.MiniMaxH3Reference(video=frames, audio=audio, sample_rate=_AUDIO_RATE if with_audio else None)
+
+
+def _audio_reference(seconds: float) -> rp.MiniMaxH3Reference:
+    return rp.MiniMaxH3Reference(audio=torch.zeros(2, round(seconds * _AUDIO_RATE)), sample_rate=_AUDIO_RATE)
+
+
+def test_check_references_rejects_a_short_video(expect_error):
+    with expect_error(ValueError, r"references\[0\] is 1 s; each clip must be 2 to 15 s"):
+        R.check_references([_video_reference(1.0, with_audio=False)])
+
+
+def test_check_references_accepts_a_generated_15_s_video():
+    assert R.check_references([_video_reference(362 / 24, with_audio=True)]) == ["video"]
+
+
+def test_check_references_counts_soundtracks_as_audio(expect_error):
+    references = [_video_reference(3.0, with_audio=True)] * 2 + [_audio_reference(3.0)] * 2
+    with expect_error(ValueError, "with the videos' soundtracks, 4 audio references; at most 3"):
+        R.check_references(references)
+
+
+def test_check_references_accepts_silent_videos_with_three_audios():
+    references = [_video_reference(5.0, with_audio=False)] * 3 + [_audio_reference(5.0)] * 3
+    assert R.check_references(references) == ["video"] * 3 + ["audio"] * 3

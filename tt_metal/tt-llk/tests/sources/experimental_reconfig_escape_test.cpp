@@ -109,7 +109,8 @@ static inline void unpack_experimental_(RUNTIME_PARAMETERS params, [[maybe_unuse
         // sdpa_sub_bcast_col: RMW Haloize_mode=0 (transpose within face) + set both unpacker x_end.
         // Loads srcB once + ct_dim srcA tiles, paired with the MATH bcast-col reuse scaffold.
         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
-        _llk_unpack_AB_sub_bcast_col_custom_(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 1 /* ct_dim */);
+        // One SrcA tile: no step to the next tile, so the format does not matter.
+        _llk_unpack_AB_sub_bcast_col_custom_<false /* is_block_float_a */>(L1_ADDRESS(params.buffer_A[0]), L1_ADDRESS(params.buffer_B[0]), 1 /* ct_dim */);
         _llk_unpack_AB_sub_bcast_col_uninit_custom_();
     }
 }
@@ -142,10 +143,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats.unpack_B_src,
         formats.unpack_A_dst,
         formats.unpack_B_dst,
-        FACE_R_DIM /* unpA_face_r_dim */,
-        FACE_R_DIM /* unpB_face_r_dim */,
-        NUM_FACES /* unpA_num_faces */,
-        NUM_FACES /* unpB_num_faces */);
+        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, NUM_FACES),
+        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, NUM_FACES));
 
     // ---- Run 0 (discarded) ----
     if constexpr (SEQUENCE == SEQ_REVERSE)

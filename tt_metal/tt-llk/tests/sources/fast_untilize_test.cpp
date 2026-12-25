@@ -47,14 +47,18 @@ static_assert(FULL_CT_DIM >= 2, "fast_untilize_test supports ct>=2; ct=1 uses th
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
 
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, 4, 4);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
         ckernel::_llk_unpack_fast_untilize_init_<DST_ACCUM_MODE>(
             formats.unpack_A_src, formats.unpack_A_dst, FAST_UNTILIZE_BFP_B_INPUT ? 1 : FAST_UNTILIZE_FIRST_UNIT_DIM);
         PROFILER_SYNC();
@@ -127,6 +131,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("UNINIT")
         ckernel::_llk_unpack_fast_untilize_uninit_();
+        PROFILER_SYNC();
     }
 }
 
@@ -140,14 +145,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
+
+    if constexpr (!CONFIGURE_REMAP)
+    {
+        // Skip-remap callers (conv3d) rely on an earlier op having enabled the
+        // Dest remap. Stand in for that op here, outside the zones, so INIT
+        // measures only the skip-remap init.
+        _llk_math_reconfig_remap_(true /* remap_enable */);
+    }
 
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<FAST_UNTILIZE_INTERNAL_DEST_SYNC, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
-        llk_math_fast_untilize_init();
+        if constexpr (CONFIGURE_REMAP)
+        {
+            llk_math_fast_untilize_init();
+        }
+        else
+        {
+            llk_math_fast_untilize_init_skip_remap();
+        }
         PROFILER_SYNC();
     }
     {
@@ -211,6 +230,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Keep this zone on a distinct line to avoid 16-bit profiler hash collisions.
         ZONE_SCOPED("UNINIT")
         llk_math_fast_untilize_uninit();
+        PROFILER_SYNC();
     }
 }
 
@@ -224,7 +244,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
 
@@ -326,6 +345,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         ZONE_SCOPED("UNINIT")
         ckernel::_llk_pack_fast_untilize_uninit_(formats.pack_src);
+        PROFILER_SYNC();
     }
 
     if (NUM_GUARD > 1)
