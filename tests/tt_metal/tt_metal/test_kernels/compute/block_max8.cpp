@@ -38,16 +38,12 @@ void kernel_main() {
         for (uint32_t slot = 0; slot < slots; ++slot) {
             copy_tile(input, slot, slot);
         }
-        // The FPU variant is Blackhole only.
-#ifdef ARCH_BLACKHOLE
         if constexpr (out_of_place) {
             block_max8_fpu_out_of_place(dst);
         } else if constexpr (variant == 1) {
             block_max8_fpu_init();
             block_max8_fpu(dst, valid_scores);
-        } else
-#endif
-        {
+        } else {
             block_max8_init();
             block_max8(dst, valid_scores);
         }

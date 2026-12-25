@@ -190,11 +190,17 @@ TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8CompactRowsAndNeighborPreservati
     run_block_max8(*devices_.at(0), BlockMax8Variant::Sfpu);
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuCompactRowsAndNeighborPreservation) {
+TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8FpuCompactRowsAndNeighborPreservation) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "block_max8 is not available on Quasar";
+    }
     run_block_max8(*devices_.at(0), BlockMax8Variant::Fpu);
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuOutOfPlaceKeepsSource) {
+TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8FpuOutOfPlaceKeepsSource) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "block_max8 is not available on Quasar";
+    }
     run_block_max8(*devices_.at(0), BlockMax8Variant::FpuOutOfPlace);
 }
 
@@ -205,11 +211,17 @@ TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8FullSync) {
     run_block_max8(*devices_.at(0), BlockMax8Variant::Sfpu, true /*full_sync*/);
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuFullSync) {
+TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8FpuFullSync) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "block_max8 is not available on Quasar";
+    }
     run_block_max8(*devices_.at(0), BlockMax8Variant::Fpu, true /*full_sync*/);
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, BlockMax8FpuOutOfPlaceFullSync) {
+TEST_F(LLKMeshDeviceSingleCardFixture, BlockMax8FpuOutOfPlaceFullSync) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "block_max8 is not available on Quasar";
+    }
     run_block_max8(*devices_.at(0), BlockMax8Variant::FpuOutOfPlace, true /*full_sync*/);
 }
 

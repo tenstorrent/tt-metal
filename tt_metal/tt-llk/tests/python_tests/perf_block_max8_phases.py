@@ -10,16 +10,16 @@ from tt_llk_harness import (
     ELEMENTS_PER_TILE,
     DataFormat,
     StimuliConfig,
-    blackhole_only,
     input_output_formats,
     params,
+    skip_for_quasar,
 )
 
 LOOP_FACTOR = 64
 
 
 @pytest.mark.perf
-@blackhole_only
+@skip_for_quasar
 def test_perf_block_max8_phases(perf_report):
     """Report each custom phase in cycles per call after dividing by LOOP_FACTOR."""
     formats = input_output_formats([DataFormat.Float16_b])[0]

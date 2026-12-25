@@ -9,11 +9,9 @@
 #include "api/compute/common.h"
 #ifdef TRISC_MATH
 #include "experimental/llk_sfpu/llk_math_block_max8.h"
-#ifdef ARCH_BLACKHOLE
 #include "experimental/llk_math_block_max8_fpu_api.h"
 #endif
-#endif
-#if defined(TRISC_UNPACK) && defined(ARCH_BLACKHOLE)
+#ifdef TRISC_UNPACK
 #include "experimental/llk_unpack_block_max8_fpu_api.h"
 #endif
 
@@ -45,8 +43,6 @@ ALWI void block_max8(uint32_t dst_index, uint32_t valid_scores = TILE_R_DIM * TI
     MATH((llk_math_block_max8<DST_ACCUM_MODE>(dst_index, valid_scores)));
 }
 
-// The FPU (GMPOOL) variant is Blackhole only.
-#ifdef ARCH_BLACKHOLE
 /**
  * @brief Initialize the FPU (GMPOOL) variant of block_max8 on the math thread.
  *
@@ -58,8 +54,9 @@ ALWI void block_max8_fpu_init() { MATH((llk_math_block_max8_fpu_init<DST_ACCUM_M
  * @brief FPU (GMPOOL) variant of block_max8, with the same arguments and result layout.
  *
  * Unlike block_max8, this also runs on the unpack thread: it queues SrcA cleared to
- * negative infinity and SrcB cleared to 1.0, which this call consumes on the math
- * thread. The math thread must consume any earlier unpacked operand first, as
+ * negative infinity and SrcB with 1.0 in row 0 (cleared to 1.0 on Blackhole; written
+ * by the math thread on Wormhole), which this call consumes on the math thread.
+ * The math thread must consume any earlier unpacked operand first, as
  * copy_tile does. A block whose maximum is -0.0 or a denormal returns +0.0, because
  * GMPOOL flushes inputs with a zero exponent.
  * Use BF16 DST with SyncHalf or SyncFull throughout the call; runtime FP32
@@ -94,7 +91,6 @@ ALWI void block_max8_fpu_out_of_place(uint32_t dst_index) {
     UNPACK((llk_unpack_block_max8_fpu()));
     MATH((llk_math_block_max8_fpu_out_of_place<DST_ACCUM_MODE>(dst_index)));
 }
-#endif  // ARCH_BLACKHOLE
 
 }  // namespace ckernel
 
