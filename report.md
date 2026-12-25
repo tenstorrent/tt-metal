@@ -1,87 +1,91 @@
-# Blackhole LLK Optimization Report — `eltwise_binary` (Perf Mock Infra + Pipelined Full-Tile Unpack/Math)
+# Blackhole LLK Optimization Report — `eltwise_binary` (MOP Isolate Mocks + Pipelined Full-Tile Unpack/Math + SFPLOADMACRO Binary SFPU)
 
 - **Branch:** `ndivnic/llk-bh-eltwise-binary-opts`
 - **Base commit:** `dd0e70fd1b22` (`Upstream test images: set mode 777 when files are written, not in a separate layer (#70197)`)
 - **Architecture / Silicon:** Blackhole (`p150b`, `/dev/tenstorrent/1`)
-- **Measurement methodology:** 3×3 interleaved A/B repeats across 5 code-alignment positions (`+0`, `+4`, `+20`, `+36`, `+52` bytes), paired hardware performance counters (`--dump-perf-counters`), ELF `PT_LOAD` scope checks (`ELFSCOPE`), broadcast bystander A/B, and silicon golden functional tests with asserts enabled.
+- **Measurement methodology:** Paired Blackhole silicon A/B across 5 code-alignment positions (`+0`, `+4`, `+20`, `+36`, `+52` bytes; `llk-perf-gate` Stage 2 bar: `max(base spread, 1.0%)` and `> 0.1 cy/tile`, requiring agreement at every position) on `perf_eltwise_binary` and `perf_eltwise_binary_sfpu` (`L1_TO_L1 TILE_LOOP`, `L1_TO_L1 KERNEL`, `L1_TO_L1 INIT`, and `MATH_ISOLATE TILE_LOOP`), plus full asserts-ON silicon golden functional sweeps across all 5 `eltwise_binary` / `eltwise_binary_sfpu` test files (**29,587 passed, 0 failed**).
 - **Agreed hardware floor:** `16.0 cy/tile` strict SPEC floor for 16-bit `dest_acc=No` (empirical Blackhole pack ceiling `~25.0 cy/tile`); `32.0 cy/tile` for `Float32`.
-- **Stacking note:** Both commits were independently validated on Blackhole silicon against base `dd0e70fd1b22` and cherry-picked cleanly (zero conflicts) onto this branch. Combined stacked-head silicon measurements have not yet been re-run on the final tip (note Commit 1 is a perf-test-only mock fix with `0.00%` effect on `L1_TO_L1` production kernels).
 
 ---
 
 ## Commit Summary
 
-| # | Commit | Optimization | Target | Headline Verified Result (`L1_TO_L1 TILE_LOOP`) |
+| # | Commit | Optimization | Target | Headline Verified Result (`L1_TO_L1 TILE_LOOP`, 5-Pos Stacked Tip) |
 |---|---|---|---|---|
-| 1 | `6b552d16f99a` | `[LLK][Perf Infra][BH] Enable MOP-based isolate mocks in perf.h on Blackhole` (`INF01`) | Perf harness `MATH_ISOLATE` on Blackhole | `0.00%` `L1_TO_L1` delta (perf infra fix); removes scalar mock bottleneck (`MATH_ISOLATE` LoFi `28.5 → 16.3 cy/tile`) |
-| 2 | `596868de8611` | `[LLK][BH][ELTBIN] Pipelined full-tile unpack and math scoped to dest_acc:No on Blackhole eltwise_binary` (`H03`) | `eltwise_binary` (`dest_acc=No`) | **18.79% – 20.22% fewer cycles** on 7/8 targets (`37.05 → 29.56 cy/tile`, geomean **17.82% fewer**, `~84.6%` of `25 cy` empirical ceiling); 4/4 `dest_acc=Yes` ELF-identical |
+| 1 | `6b552d16f99a` | `[LLK][Perf Infra][BH] Enable MOP-based isolate mocks in perf.h on Blackhole` (`INF01`) | Perf harness `MATH_ISOLATE` on Blackhole | `0.00%` `L1_TO_L1` delta (perf infra fix); removes scalar mock bottleneck (`MATH_ISOLATE` LoFi `30.10 → 16.65 cy/tile`) |
+| 2 | `596868de8611` | `[LLK][BH][ELTBIN] Pipelined full-tile unpack and math scoped to dest_acc:No on Blackhole eltwise_binary` (`H03`) | `eltwise_binary` (`dest_acc=No`) | **+19.47% – +19.57% fewer cycles** on `Float16_b` `dest_acc:No` (`37.05 → 29.84`, `37.12 → 29.86 cy/tile`); `dest_acc:Yes` ELF-identical (`+0.00%`) |
+| 3 | `295afd5f37be` | `[LLK][BH][eltwise_binary] Add optimization report.md` | Initial report commit (fast-forward ancestor) | Updated on tip with full stacked validation |
+| 4 | `3db9b6ab4d8` | `[LLK][BH][ELTBIN] Fix partial-face (face_r_dim < 16) handoff in dest_acc:No eltwise_binary` | Tiny tiles (`[1,32]`, `[2,32]`, `[4,32]`, `[8,32]`, `[8,16]`) | Uses per-face handoff `REPLAY` MOP for `face_r_dim < 16` matching `detail::program_eltwise_binary_mop`, fixing all tiny-tile tests (`test_eltwise_binary.py` `8,180 / 8,180 PASSED`) |
+| 5 | `8a54ee52481a` | `[LLK][BH][ELTBIN] Self-contained SFPLOADMACRO fastpath for SFPU binary ADD/SUB/MUL/RSUB` (`H04`) | `ckernel_sfpu_binary.h` (`Float32` / `BF16 Default` SFPU binary) | **+13.82% fewer cycles** (`210.70 → 181.58 cy/tile` `L1_TO_L1 TILE_LOOP`, **+13.74%** `KERNEL`, **+23.90%** `MATH_ISOLATE`) across `SfpuElwadd`/`SfpuElwmul`/`SfpuElwsub` |
+| 6 | `9a5126ec254` | `[LLK][BH][ELTBIN] Drain partial-face REPLAY and sync context for reuse_dest` | `llk_unpack_AB.h` partial-face `reuse_dest` handoff | Appends `STALLWAIT(STALL_CFG \| STALL_TDMA \| STALL_SYNC, UNPACK)` to partial-face `REPLAY` and gates `wait_for_next_context(2)` on a per-init flag; fixes all 38 partial-face `Elwmul` `reuse_dest` tests (`4,384 / 4,384 PASSED`) while keeping `+19.47%..+19.57%` on `32×32` |
+
+### Stacked Headline Summary (Tip vs `dd0e70fd1b22`, 5 Code Positions: `+0 +4 +20 +36 +52`)
+- **`L1_TO_L1 TILE_LOOP`:** **7/9 FASTER (`+13.82%` to `+19.57%`), 2/9 WITHIN (`+0.00%`, ELF-identical `dest_acc:Yes`), 0 SLOWER**
+- **`L1_TO_L1 KERNEL`:** **7/9 FASTER (`+13.74%` to `+17.85%`), 2/9 WITHIN (`+0.00%`), 0 SLOWER**
+- **`L1_TO_L1 INIT`:** **3/9 FASTER (`+2.44%`), 1 PLACEMENT (`+2.11%`), 5 WITHIN (`+0.00%`), 0 SLOWER**
+- **`MATH_ISOLATE TILE_LOOP`:** **8/9 FASTER (`+23.90%` to `+56.85%`), 1 WITHIN (`+0.00%`), 0 SLOWER**
+- **Silicon Golden (Asserts ON, 5 test files / 10 suites):** **29,587 PASSED, 1,294 SKIPPED, 0 FAILED**
 
 ---
 
-## Commit 1 — `6b552d16f99a`: Enable MOP-based `MATH_ISOLATE` unpack mocks in `perf.h` on Blackhole (`INF01`)
+## Stacked Blackhole Silicon A/B Results (Tip `9a5126ec254` vs Base `dd0e70fd1b22`, 5 Code Positions)
 
-### Proposed PR Title
-`[LLK][Perf Infra][BH] Enable MOP-based MATH_ISOLATE unpack mocks in perf.h on Blackhole`
+### 1. `L1_TO_L1 TILE_LOOP` (cy/tile) and `L1_TO_L1 KERNEL` (cy)
 
-### Mechanism
-Previously on Blackhole, `perf_mock_mop()` was disabled, forcing `MATH_ISOLATE` benchmarks to use a scalar RISC-V unpack mock that bottlenecked LoFi `MATH_ISOLATE` at `~28.5–30.1 cy/tile` instead of reflecting true math throughput (`~16.3 cy/tile`). This commit:
-1. Enables `perf_mock_mop()` on `ARCH_BLACKHOLE` strictly for `RUN_TYPE == PerfRunType::MATH_ISOLATE`.
-2. Emits `TT_OP_UNPACR_NOP` producer handshakes (`SET_DVALID`, `WAIT_LIKE_UNPACR`, `UNP_ZEROSRC`) in `llk_perf_mock::wait_op<true>` / `flip_op<true>` on Blackhole (matching PR #70310 semantics).
-3. Guards Wormhole-only `_perf_math_unpack_to_dest_handshakes` with `#if defined(ARCH_WORMHOLE)` (preserving PR #64853 behavior).
+| Suite | Config (`formats`, `op`, `fidelity`, `dest_acc`, `grid`) | `TILE_LOOP` Base → Head | `TILE_LOOP` Δ | `KERNEL` Base → Head | `KERNEL` Δ | Per-Position `TILE_LOOP` (`+0/+4/+20/+36/+52`) | Outcome |
+|---|---|---:|---:|---:|---:|---|---|
+| `perf_eltwise_binary` | `Float16_b→Float16_b Elwmul HiFi2` (`No`, `8×1`) | `37.12 → 29.86` | **+19.57%** | `10282 → 8447` | **+17.85%** | `+19.58 / +19.57 / +19.57 / +19.57 / +19.57` | **FASTER (5/5)** |
+| `perf_eltwise_binary` | `Float16_b→Float16_b Elwadd LoFi` (`No`, `1×8`) | `37.05 → 29.84` | **+19.47%** | `10272 → 8441` | **+17.83%** | `+19.48 / +19.47 / +19.47 / +19.47 / +19.47` | **FASTER (5/5)** |
+| `perf_eltwise_binary` | `Float16_b→Float16_b Elwadd LoFi` (`No`, `8×1`) | `37.05 → 29.84` | **+19.47%** | `10272 → 8441` | **+17.83%** | `+19.48 / +19.47 / +19.47 / +19.47 / +19.47` | **FASTER (5/5)** |
+| `perf_eltwise_binary` | `Float16_b→Float16_b Elwmul LoFi` (`No`, `8×1`) | `37.05 → 29.84` | **+19.47%** | `10272 → 8441` | **+17.83%** | `+19.48 / +19.47 / +19.47 / +19.47 / +19.47` | **FASTER (5/5)** |
+| `perf_eltwise_binary` | `Float32→Float32 Elwmul HiFi2` (`Yes`, `4×1`) | `49.18 → 49.18` | `+0.00%` | `7072 → 7072` | `+0.00%` | `+0.00 / +0.00 / +0.00 / +0.00 / +0.00` | WITHIN (ELF-identical) |
+| `perf_eltwise_binary` | `Float32→Float32 Elwadd LoFi` (`Yes`, `4×1`) | `48.46 → 48.46` | `+0.00%` | `6991 → 6991` | `+0.00%` | `+0.00 / +0.00 / +0.00 / +0.00 / +0.00` | WITHIN (ELF-identical) |
+| `perf_eltwise_binary_sfpu` | `Float32→Float32 SfpuElwadd` (`Yes`, `4×4`) | `210.70 → 181.58` | **+13.82%** | `108494 → 93588` | **+13.74%** | `+13.82 / +13.82 / +13.81 / +13.82 / +13.82` | **FASTER (5/5)** |
+| `perf_eltwise_binary_sfpu` | `Float32→Float32 SfpuElwmul` (`Yes`, `4×4`) | `210.70 → 181.58` | **+13.82%** | `108494 → 93588` | **+13.74%** | `+13.82 / +13.82 / +13.81 / +13.82 / +13.82` | **FASTER (5/5)** |
+| `perf_eltwise_binary_sfpu` | `Float32→Float32 SfpuElwsub` (`Yes`, `4×4`) | `210.70 → 181.58` | **+13.82%** | `108494 → 93588` | **+13.74%** | `+13.82 / +13.82 / +13.81 / +13.82 / +13.82` | **FASTER (5/5)** |
 
-### File Modified (`1 file, +67 / -17`)
-- `tt_metal/tt-llk/tests/helpers/include/perf.h`
+### 2. `MATH_ISOLATE TILE_LOOP` (cy/tile) and `L1_TO_L1 INIT` (cy)
 
-### Verified Silicon Results & Gates
-- **Zero production kernel impact:** `L1_TO_L1` `TILE_LOOP` and `KERNEL`, `UNPACK_ISOLATE`, and `PACK_ISOLATE` are `0.00%` change across all 12 configs at all 5 code positions.
-- **Unblocked `MATH_ISOLATE` measurement accuracy:** LoFi `MATH_ISOLATE` drops from `28.52 → 16.32 cy/tile` (`dest_acc=No`, `42.75% – 42.81%` lower mock overhead) and `30.08 → 16.65 cy/tile` (`dest_acc=Yes`, `44.61% – 44.70%` lower); HiFi2 `MATH_ISOLATE` unchanged (`0.00% – 0.01%`).
-- **Silicon functional & caller verification:** `test_eltwise_unary_datacopy_after_math_isolate_mock` PASSED, `perf_eltwise_unary_sfpu` (`Float32`) PASSED, `perf_unpack_transpose` (16 `Float32` configs) PASSED, `perf_eltwise_binary_broadcast.py` (1169+ configs) PASSED, golden `test_eltwise_binary.py` (1164 configs) PASSED; `hwfree` & `precommit` PASS.
+| Suite | Config | `MATH_ISOLATE` Base → Head | `MATH_ISOLATE` Δ | `L1_TO_L1 INIT` Base → Head | `INIT` Δ |
+|---|---|---:|---:|---:|---:|
+| `perf_eltwise_binary` | `Float16_b Elwmul HiFi2` (`No`) | `34.26 → 19.32` | **+43.60%** | `284 → 278` | `+2.11%` (PLACEMENT) |
+| `perf_eltwise_binary` | `Float16_b Elwadd/Elwmul LoFi` (`No`, ×3) | `28.52 → 12.30` | **+56.85%** | `287 → 280` | **+2.44%** (FASTER) |
+| `perf_eltwise_binary` | `Float32 Elwmul HiFi2` (`Yes`) | `35.33 → 35.33` | `+0.00%` | `275 → 275` | `+0.00%` |
+| `perf_eltwise_binary` | `Float32 Elwadd LoFi` (`Yes`) | `30.10 → 16.65` | **+44.69%** | `275 → 275` | `+0.00%` |
+| `perf_eltwise_binary_sfpu` | `Float32 SfpuElwadd/Mul/Sub` (`Yes`, ×3) | `89.11 → 67.82` | **+23.90%** | `137 → 137` | `+0.00%` |
 
 ---
 
-## Commit 2 — `596868de8611`: Pipelined full-tile unpack and phase-major math scoped to `dest_acc:No` (`H03`)
+## Optimization Details
 
-### Proposed PR Title
-`[LLK][BH][ELTWISE_BINARY][PERF] pipeline full-tile unpack and phase-major math on dest_acc:No (17.8 % faster, 42 -> 52 % of floor)`
+### 1. `INF01` (`6b552d16f99a`) — MOP-based `MATH_ISOLATE` unpack mocks in `perf.h`
+Enables `perf_mock_mop()` on `ARCH_BLACKHOLE` strictly for `RUN_TYPE == PerfRunType::MATH_ISOLATE`, emitting `TT_OP_UNPACR_NOP` producer handshakes (`SET_DVALID`, `WAIT_LIKE_UNPACR`, `UNP_ZEROSRC`) so `MATH_ISOLATE` measures true FPU/SFPU throughput rather than scalar RISC-V mock overhead. `0.00%` effect on `L1_TO_L1`.
 
-### Mechanism
-Scoped strictly to `dest_acc:No` (and `BroadcastType == NONE`) in Blackhole `eltwise_binary`:
-1. **Pipelined full-tile unpack (`llk_unpack_AB.h`):** Replaces the 2-context per-tile unpack loop with a 1-context `SETDMAREG` + `WRCFG` full-tile unpack pipeline with `HI_16` fast-path skip (selected as the clear winner after 3-variant shift-0 screening: `PIPE=1` `-8.81%`, `PIPE=2` `-18.21%`, `PIPE=3` `-20.22%`).
-2. **Phase-major math (`llk_math_eltwise_binary.h`):** Aligns FPU face/tile execution with the full-tile unpack cadence, completely eliminating the `48.1%` math scoreboard stall on `HiFi2 Elwmul`.
-3. **Strict scoping:** All `dest_acc:Yes` and broadcast (`BroadcastType != NONE`) paths compile the unchanged code path and remain `PT_LOAD`-identical.
+### 2. `H03` (`596868de8611`) + Partial-Face & `reuse_dest` Fixes (`3db9b6ab4d8`, `9a5126ec254`)
+Scoped strictly to `BroadcastType::NONE && !is_fp32_dest_acc_en` (`dest_acc:No`):
+- **Full-tile unpack (`llk_unpack_AB.h`):** Replaces the 2-context per-tile unpack loop with a 1-context `SETDMAREG` + `WRCFG` full-tile unpack pipeline with `HI_16` fast-path skip for `face_r_dim == 16`.
+- **Phase-major math (`llk_math_eltwise_binary.h`):** Aligns FPU face/tile execution with the full-tile unpack cadence, eliminating the `48.11%` math scoreboard stall on `HiFi2 Elwmul`.
+- **Partial-face correctness (`face_r_dim < 16`):**
+  - `3db9b6ab4d8`: Uses per-face handoff `REPLAY` MOP for `face_r_dim < 16` (with `UNPACR_NOP CLR_SRC` when `face_r_dim < MAX_FPU_ROWS`), matching `detail::program_eltwise_binary_mop`.
+  - `9a5126ec254`: In `test_eltwise_binary_reuse_dest`, `_llk_unpack_A_init_` runs immediately after `_llk_unpack_AB_` and can overwrite `X_END` / `Haloize_mode` / `MOP` while the final partial-face `UNPACR` is still draining under `HiFi2/3/4 Elwmul` backpressure. Appending `TTI_STALLWAIT(STALL_CFG | STALL_TDMA | STALL_SYNC, UNPACK)` to the partial-face `REPLAY` buffer and gating `hal_lib::wait_for_next_context(2)` on a per-init flag (`sync_partial_face_replay`, false for `32×32`) fixes all 38 partial-face `reuse_dest` failures (`4,384 / 4,384 PASSED`) while keeping full-face `32×32` free of `PC_BUF` MMIO semaphore stalls (`+19.47%..+19.57%` `L1_TO_L1 TILE_LOOP`).
+- **Strict scoping:** All `dest_acc:Yes` and broadcast (`BroadcastType != NONE`) paths remain `PT_LOAD`-identical (`+0.00%`).
 
-### Files Modified (`11 files, +514 / -107`)
-- `tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_unpack_AB.h`
-- `tt_metal/tt-llk/tt_llk_blackhole/llk_lib/llk_math_eltwise_binary.h`
-- `tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_unpack_AB_api.h`
-- `tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_math_binary_api.h`
-- `tt_metal/hw/ckernels/blackhole/metal/llk_api/experimental/llk_math_mul_reduce_scalar_api.h`
-- `tt_metal/hw/inc/api/compute/eltwise_binary.h`
-- `tt_metal/tt-llk/tests/sources/eltwise_binary_test.cpp` *(test callsite propagation)*
-- `tt_metal/tt-llk/tests/sources/mul_reduce_scalar_chunked_test.cpp` *(test callsite propagation)*
-- `tt_metal/tt-llk/tests/sources/multiple_tiles_eltwise_test.cpp` *(test callsite propagation)*
-- `tt_metal/tt-llk/tests/python_tests/fuser/blackhole/fpu/eltwise.py` *(fuser propagation)*
-- `tt_metal/tt-llk/tests/python_tests/fuser/blackhole/unpacker/unpack_ab.py` *(fuser propagation)*
+### 3. `H04` (`8a54ee52481a`) — Self-contained `SFPLOADMACRO` Fastpath for SFPU Binary `ADD`/`SUB`/`MUL`/`RSUB`
+Replaces the `sfpi::dst_reg++` loop in `tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_binary.h` with a self-contained 5-instruction single-macro `SFPLOADMACRO` fastpath (`2 cy/row` in-place, `3 cy/row` out-of-place; `ADDR_MOD_6/7` fallback for `ITERATIONS < 4` or `DISABLE_SFPLOADMACRO`) for `Float32` `ADD`/`SUB`/`MUL`/`RSUB` and `BF16 Default` `ADD`/`SUB`/`RSUB`. Programming `InstructionTemplate[0]` + Macro `0/1` inline avoids any `sfpu_binary_init()` ordering hazard when kernels switch SFPU ops without re-calling `add/sub/mul/rsub_binary_tile_init()`. Delivers **`+13.82%` `L1_TO_L1 TILE_LOOP`** (`210.70 → 181.58 cy/tile`), **`+13.74%` `KERNEL`** (`108494 → 93588 cy`), and **`+23.90%` `MATH_ISOLATE`** (`89.11 → 67.82 cy/tile`) across all 5 code positions.
 
-### Verified Blackhole Silicon A/B Results (`perf_eltwise_binary`, 3×3 Interleaved × 5 Code Positions)
+---
 
-| Config (`dest_acc`) | `L1_TO_L1 TILE_LOOP` Base → Head (cy/tile) | `TILE_LOOP` Reduction | `L1_TO_L1 KERNEL` Base → Head (cy) | `KERNEL` Reduction | 5-Pos Outcome |
-|---|---:|---:|---:|---:|---|
-| `Float16_b→Float16_b Elwadd LoFi [256, 32]` (`No`) | `37.05 → 29.56` | **20.22% fewer cycles** | `10272 → 8368` | **18.54% fewer** | FASTER (5/5) |
-| `Float16_b→Float16_b Elwadd LoFi [32, 256]` (`No`) | `37.05 → 29.56` | **20.22% fewer cycles** | `10272 → 8368` | **18.54% fewer** | FASTER (5/5) |
-| `Float16_b→Float16_b Elwmul LoFi [256, 32]` (`No`) | `37.05 → 29.56` | **20.21% fewer cycles** | `10272 → 8369` | **18.53% fewer** | FASTER (5/5) |
-| `Float16_b→Float16_b Elwmul HiFi2 [256, 32]` (`No`) | `37.12 → 29.66` | **20.11% fewer cycles** | `10282 → 8399` | **18.31% fewer** | FASTER (5/5) |
-| `Float16_b→Bfp8_b Elwmul HiFi2 [256, 32]` (`No`) | `37.14 → 30.11` | **18.94% fewer cycles** | `10286 → 8513` | **17.24% fewer** | FASTER (5/5) |
-| `Bfp8_b→Bfp8_b Elwadd LoFi [256, 32]` (`No`) | `37.07 → 30.08` | **18.84% fewer cycles** | `10250 → 8477` | **17.30% fewer** | FASTER (5/5) |
-| `Float16_b→Bfp8_b Elwadd LoFi [256, 32]` (`No`) | `37.07 → 30.11` | **18.79% fewer cycles** | `10276 → 8507` | **17.20% fewer** | FASTER (5/5) |
-| `Bfp8_b→Float16_b Elwmul LoFi [256, 32]` (`No`) | `42.62 → 40.88` | **4.10% fewer cycles** | `11676 → 11241` | **3.69% fewer** | FASTER (5/5) |
-| `Float16_b→Float32 Elwadd LoFi [128, 32]` (`Yes`) | `48.28 → 48.28` | 0.00% (ELF-identical) | `6969 → 6969` | 0.00% | WITHIN (5/5) |
-| `Float32→Float16_b Elwadd LoFi [128, 32]` (`Yes`) | `38.95 → 38.95` | 0.00% (ELF-identical) | `5773 → 5773` | 0.00% | WITHIN (5/5) |
-| `Float32→Float32 Elwmul HiFi2 [128, 32]` (`Yes`) | `49.18 → 49.18` | 0.00% (ELF-identical) | `7072 → 7072` | 0.00% | WITHIN (5/5) |
-| `Float32→Float32 Elwadd LoFi [128, 32]` (`Yes`) | `48.46 → 48.46` | 0.00% (ELF-identical) | `6991 → 6991` | 0.00% | WITHIN (5/5) |
+## Functional Validation (Blackhole Silicon, Asserts ON)
 
-- **Geomean across all 8 `dest_acc=No` targets:** **17.82% fewer cycles** (`37.73 → 31.01 cy/tile`, `42.4% → 51.6%` of strict `16.0 cy` SPEC floor; top configs at `29.56 cy/tile` = **`~84.6%`** of `25.0 cy` empirical Blackhole pack ceiling), `L1_TO_L1 KERNEL` geomean **16.30% fewer cycles**, `L1_TO_L1 INIT` **1.77% – 3.07% fewer cycles**.
-- **Isolates & trade disclosure:** `UNPACK_ISOLATE TILE_LOOP` **22.85% – 22.86% fewer cycles**; `MATH_ISOLATE TILE_LOOP` **43.75% – 56.94% fewer cycles**; `PACK_ISOLATE TILE_LOOP` within `0.05%`. Isolate mock setup (`MATH_ISOLATE INIT` `+4.28%..+16.95%`, `PACK_ISOLATE KERNEL` `+0.16%..+0.44%`) trades for whole-kernel `L1_TO_L1 KERNEL` `3.69% – 18.54% fewer cycles` and `L1_TO_L1 INIT` `1.77% – 3.07% fewer cycles` (PASS under F-SETUP-NET item 10).
-- **Paired counters (`dest_acc=No`):** `math_scoreboard_stall_pct` dropped **`48.11% → 0.00%`** (`HiFi2 Elwmul`); `fpu_utilization_pct` rose `21.3% → 26.6%` (`LoFi`) and `42.5% → 53.1%` (`HiFi2`); `pack_utilization_pct` rose `68.8% → 87.2%`; `unpack0_busy` dropped `33.55 → 27.22 cy/tile`.
-- **Scope & bystanders:** `ELFSCOPE OK targets=8 changed_targets=8 bystanders=4`; `perf_eltwise_binary_broadcast` has `0` `PT_LOAD` diffs and bit-identical timing (`37.06640625 vs 37.06640625`).
-- **Functional & gates:** Silicon golden tests **19/19 passed** (`test_eltwise_binary.py`, `test_eltwise_binary_broadcast.py`, `test_mul_reduce_scalar_chunked.py`, `test_eltwise_binary_reuse_dest.py`) + **1/1 passed** (`per_tile_reconfig=True`); `hwfree` (BH+WH) & `precommit` PASS.
+Executed across all 5 `eltwise_binary` and `eltwise_binary_sfpu` test files on Blackhole silicon:
+
+| Test File | Passed | Skipped | Failed |
+|---|---:|---:|---:|
+| `test_eltwise_binary.py` | `8,180` | `0` | `0` |
+| `test_eltwise_binary_broadcast.py` | `16,386` | `420` | `0` |
+| `test_eltwise_binary_reuse_dest.py` *(re-run in full on final tip `9a5126ec254`)* | `4,384` | `0` | `0` |
+| `test_eltwise_binary_sfpu.py` *(6 suites: float, mixed, bf16_rne, mul_prod, edges, shallow)* | `601` | `874` | `0` |
+| `test_mul_reduce_scalar_chunked.py` | `36` | `0` | `0` |
+| **Total** | **`29,587`** | **`1,294`** | **`0`** |
+
+- Formatting verified clean (`clang-format --dry-run --Werror`) against `tt_metal/tt-llk/.clang-format` and repo `.clang-format`.
