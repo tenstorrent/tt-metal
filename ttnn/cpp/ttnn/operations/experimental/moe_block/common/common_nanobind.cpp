@@ -127,6 +127,8 @@ void bind_config(nb::module_& mod) {
         .def_rw("force_head_row_blocks", &MoEBlockConfig::force_head_row_blocks)
         .def_rw("pad_tokens", &MoEBlockConfig::pad_tokens)
         .def_rw("forward_chunks", &MoEBlockConfig::forward_chunks)
+        .def_rw("chunk_aligned", &MoEBlockConfig::chunk_aligned)
+        .def_prop_ro("chunks_per_split", &MoEBlockConfig::chunks_per_split)
         .def_prop_ro("plan_tokens", &MoEBlockConfig::plan_tokens)
         .def_prop_ro("split_tokens", &MoEBlockConfig::split_tokens)
         .def_rw("persist_l1_small", &MoEBlockConfig::persist_l1_small)

@@ -284,7 +284,7 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn misc ops group"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers tests/ttnn/unit_tests/operations/experimental/test_isin.py tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers tests/ttnn/unit_tests/operations/experimental/test_isin.py tests/ttnn/unit_tests/operations/experimental/test_tile_hash.py tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py -xv -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40

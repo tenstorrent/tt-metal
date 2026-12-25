@@ -35,7 +35,9 @@ STAGES = [G0, G1, G2, G3]
 
 
 @pytest.fixture
-def schedule() -> PassSchedule:
+def schedule(monkeypatch) -> PassSchedule:
+    # Stage placement tests run on hosts without the release mounted.
+    monkeypatch.setattr(GLM54Adapter, "config_builder", staticmethod(glm_5_4_hf_config))
     return pass_schedule(glm_5_4_hf_config())
 
 
@@ -84,11 +86,23 @@ def test_g2_runs_no_indexer_and_injects_layer_ls_own_set():
     assert [pass1_index_set(config, layer) for layer in range(26, 54)] == [g for g in range(7) for _ in range(4)]
 
 
+def test_adapter_defaults_to_bf16_and_shared_cache(monkeypatch):
+    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL", "TT_GLM54_PREFILL_TTNN_CACHE"):
+        monkeypatch.delenv(key, raising=False)
+    adapter = GLM54Adapter()
+    assert adapter.hf_model_path == "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16"
+    assert (
+        adapter.ttnn_cache_default
+        == "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/GLM-5.4-BF16-Cache-prefill"
+    )
+
+
 def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     import models.demos.deepseek_v3_d_p.tt.runners.adapters.mla as mla_adapter
 
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
     monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
     glm53_dir = tmp_path / "glm_5_3_bh_32dev" / "8x4"
     glm53_dir.mkdir(parents=True)
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
@@ -102,8 +116,8 @@ def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     assert adapter.ttnn_cache_default.startswith("/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache")
 
 
-@pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL"])
-def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, expect_error, env):
+@pytest.mark.parametrize("env,model", [("GLM54_HF_MODEL", "GLM-5.4"), ("PREFILL_HF_MODEL", "GLM-5.4-BF16")])
+def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, expect_error, env, model):
     import json
     from types import SimpleNamespace
 
@@ -117,22 +131,24 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
 
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
     monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.delenv("TT_GLM54_PREFILL_TTNN_CACHE", raising=False)
     monkeypatch.setenv(env, str(tmp_path))
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
     monkeypatch.setattr(mla_adapter.ttnn, "get_num_devices", lambda: 32)
-    quant = {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]}
     text = {
         "model_type": "glm_loop_text",
+        "dtype": "bfloat16",
         "indexer_types": glm_5_4_hf_config().indexer_types,
         "loop_prelude_layers": 26,
         "loop_layers": 28,
         "loop_cycles": 2,
         "loop_swa_window": 128,
     }
-    (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "glm_loop", "text_config": text, "quantization_config": quant})
-    )
+    release = {"model_type": "glm_loop", "text_config": text}
+    if model == "GLM-5.4":
+        release["quantization_config"] = {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]}
+    (tmp_path / "config.json").write_text(json.dumps(release))
     tensors = {}
     for i in range(2):
         tensors[f"loop_region_gate_1_{i}.weight"] = torch.full((1, 6144), i + 1, dtype=torch.bfloat16)
@@ -145,7 +161,9 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     adapter = GLM54Adapter()
     config = adapter.load_hf_config()
     assert adapter.hf_model_path == str(tmp_path)
-    assert config.quantization_config == quant
+    assert adapter.hf_repo_id == f"zai-org/{model}"
+    assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
+    assert config.quantization_config == release.get("quantization_config")
     assert config.loop_gate_eps == torch.finfo(torch.float32).eps
     gates = adapter.loop_gate_weights(config)
     assert len(gates) == 2
@@ -205,12 +223,13 @@ def test_glm54_reduced_config_runs_the_production_moe(monkeypatch):
     assert model_fabric_payload("glm_5_4") == runner == reduced == 6208
 
 
-def test_adapter_gates_are_the_synthetic_seed_gates(monkeypatch):
+def test_explicit_glm53_checkpoint_uses_synthetic_seed_gates(monkeypatch, tmp_path):
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 
     config = glm_5_4_hf_config()
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
-    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    (tmp_path / "config.json").write_text('{"model_type": "glm_moe_dsa"}')
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
     gates = GLM54Adapter().loop_gate_weights(config)
     expected = synthetic_gates(config.hidden_size, 2, seed=GLM54_SYNTHETIC_SEED)
     assert len(gates) == 2
