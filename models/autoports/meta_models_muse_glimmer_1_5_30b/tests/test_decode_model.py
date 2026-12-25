@@ -48,6 +48,10 @@ def accuracy(mesh, m, steps, blocks):
         if i == 0:
             print("bad addresses", dec.words()[:, :, 46].unique().tolist(), flush=True)
     print(f"steps {steps} in {time.time() - t0:.0f} s", flush=True)
+    for n, (p, x) in got.items():
+        bad = [q for q, y in zip(p, x) if not y.isfinite().all()]
+        if bad:
+            print(f"NOT FINITE {n}: {len(bad)} of {len(p)} positions, first {bad[:8]}", flush=True)
     res = {n: C.compare_text(ref, n, torch.stack(x).float(), torch.tensor(p)) for n, (p, x) in got.items() if p}
     C.report(res)
 
