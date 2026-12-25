@@ -42,7 +42,7 @@ inline void by_position(IDs ids, IDs scratch, IDs bins, uint32_t size) {
     }
 }
 
-template <uint32_t stride = 0, typename IDs, typename ReadScore>
+template <uint32_t stride = 0, uint32_t ranks = candidates, bool native_ties = false, typename IDs, typename ReadScore>
 inline void compose_pairs(
     IDs ranked, IDs output, IDs scratch, IDs bins, uint32_t visible, uint32_t base, ReadScore score) {
     // Only translate the final winners. Ranking and tie resolution always use absolute pair positions.
@@ -53,11 +53,38 @@ inline void compose_pairs(
         }
         return;
     }
+    if constexpr (native_ties) {
+        // Keep the native top-k set on cutoff ties. Masked rows have already returned above.
+        uint32_t count = 0;
+        for (uint32_t i = 0; i < limit; ++i) {
+            if (ranked[i] < visible) {
+                ranked[count++] = ranked[i];
+            }
+        }
+        by_position(ranked, scratch, bins, count);
+        for (uint32_t i = 0; i < limit; ++i) {
+            output[i] = i < count ? address(scratch[i]) : invalid;
+        }
+        return;
+    }
+    // The ranker emits invalid for -infinity. Keep its mask even when slot or stripe
+    // translation would wrap UINT_MAX. All finite winners precede the sentinels.
+    if (ranked[limit - 1] >= visible) {
+        uint32_t count = 0;
+        while (count < limit && ranked[count] < visible) {
+            ++count;
+        }
+        by_position(ranked, scratch, bins, count);
+        for (uint32_t i = 0; i < limit; ++i) {
+            output[i] = i < count ? address(scratch[i]) : invalid;
+        }
+        return;
+    }
     // Shared top-k returns descending scores, with no tie-order guarantee.
     // Only a tie that straddles rank 512 can change the selected set.
-    const uint32_t n = visible < candidates ? visible : candidates;
+    const uint32_t n = visible < ranks ? visible : ranks;
     const auto cutoff = score(ranked[limit - 1]);
-    if (score(ranked[limit]) == cutoff) {
+    if (ranks == limit || score(ranked[limit]) == cutoff) {
         uint32_t first = 0, last = limit - 1;
         while (first < last) {
             const uint32_t mid = (first + last) / 2;
@@ -67,7 +94,7 @@ inline void compose_pairs(
                 first = mid + 1;
             }
         }
-        if (visible > candidates && score(ranked[n - 1]) == cutoff) {
+        if (ranks == limit || (visible > ranks && score(ranked[n - 1]) == cutoff)) {
             // The tie fills the overfetch. Recover only its earliest members,
             // stopping once the last required tie has been found.
             for (uint32_t i = 0; i < visible && first < limit; ++i) {
@@ -110,7 +137,7 @@ inline uint32_t window_prefix(IDs ids, uint32_t slot, uint32_t start, uint32_t p
     return count;
 }
 
-template <uint32_t stride = 0, typename IDs, typename ReadScore>
+template <uint32_t stride = 0, uint32_t ranks = candidates, bool native_ties = false, typename IDs, typename ReadScore>
 inline void attention_indices(
     IDs ranked,
     IDs ids,
@@ -124,7 +151,7 @@ inline void attention_indices(
     uint32_t pos,
     uint32_t end) {
     const uint32_t count = window_prefix(ids, slot, start, pos, end);
-    compose_pairs<stride>(ranked, ids + count, scratch, bins, visible, offset, score);
+    compose_pairs<stride, ranks, native_ties>(ranked, ids + count, scratch, bins, visible, offset, score);
     for (uint32_t i = count + limit; i < 640; ++i) {
         ids[i] = invalid;
     }

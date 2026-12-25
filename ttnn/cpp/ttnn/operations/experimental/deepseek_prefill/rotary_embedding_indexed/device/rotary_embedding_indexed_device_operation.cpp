@@ -335,6 +335,17 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
             "rotary_dim must match logical cos and sin head dims");
     }
 
+    if (args.round_bfp4) {
+        TT_FATAL(
+            input.device()->arch() == tt::ARCH::BLACKHOLE && input.dtype() == DataType::BFLOAT16 &&
+                cos.dtype() == input.dtype() && sin.dtype() == input.dtype() && trans_mat.dtype() == input.dtype() &&
+                !rm_input && !args.row_major_output && !args.pack_bfp8 && !tensor_args.concat_prefix &&
+                input_width == 128 && args.rotary_offset == 64 && args.rotary_dim == 64 &&
+                args.output_heads_per_group == 1 &&
+                input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                args.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "round_bfp4 requires tiled interleaved Blackhole BF16 index heads with a 64-channel rotary tail");
+    }
     if (tail_to_rows) {
         TT_FATAL(input.logical_shape() == input_shape, "tail-to-row output requires unpadded input");
     }
@@ -419,7 +430,7 @@ RotaryEmbeddingIndexedDeviceOperation::spec_return_value_t RotaryEmbeddingIndexe
     return tt::tt_metal::TensorSpec(
         output_shape,
         tt::tt_metal::TensorLayout(
-            args.pack_bfp8 ? DataType::BFLOAT8_B : input.dtype(),
+            args.round_bfp4 ? DataType::BFLOAT4_B : (args.pack_bfp8 ? DataType::BFLOAT8_B : input.dtype()),
             tt::tt_metal::PageConfig(args.row_major_output ? Layout::ROW_MAJOR : Layout::TILE),
             args.output_mem_config));
 }
@@ -457,6 +468,7 @@ ttsl::hash::hash_t RotaryEmbeddingIndexedDeviceOperation::compute_program_hash(
         args.input_heads_per_group,
         args.output_heads_per_group,
         args.pack_bfp8,
+        args.round_bfp4,
         args.compute_kernel_config,
         args.output_mem_config,
         args.row_major_output,
@@ -510,7 +522,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
         has_concat_prefix ? tensor_args.concat_prefix->mesh_tensor().padded_shape()[3] / TILE_WIDTH : 0;
     const uint32_t output_head_dim_t = input_head_dim_t + prefix_head_dim_t;
     const bool rm_input = tensor_args.input.layout() == Layout::ROW_MAJOR;
-    const bool assemble = args.row_major_output || args.pack_bfp8 || rm_input;
+    const bool assemble = args.row_major_output || args.pack_bfp8 || args.round_bfp4 || rm_input;
     const uint32_t copy_width = assemble && !has_concat_prefix ? args.rotary_offset / TILE_WIDTH : prefix_head_dim_t;
     const uint32_t head_dim_t = args.rotary_dim / TILE_WIDTH;
     const uint32_t rotary_offset_t = args.rotary_offset / TILE_WIDTH;
@@ -683,7 +695,10 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     if (rm_input) {
         kernel_defines.emplace("INDEXED_RM_INPUT", "1");
     }
-    if (rm_input || args.pack_bfp8) {
+    if (args.round_bfp4) {
+        kernel_defines.emplace("INDEXED_ROUND_BFP4", "1");
+    }
+    if (rm_input || args.pack_bfp8 || args.round_bfp4) {
         kernel_defines.emplace("INDEXED_PACK_HEADS", "1");
     }
     KernelSpec::CompilerOptions::Defines reader_defines = kernel_defines;
@@ -1056,7 +1071,8 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t input_heads_per_group,
     uint32_t output_heads_per_group,
-    bool pack_bfp8) {
+    bool pack_bfp8,
+    bool round_bfp4) {
     using OperationType = ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed::
         RotaryEmbeddingIndexedDeviceOperation;
 
@@ -1083,6 +1099,7 @@ ttnn::Tensor rotary_embedding_indexed(
         .input_heads_per_group = input_heads_per_group,
         .output_heads_per_group = output_heads_per_group,
         .pack_bfp8 = pack_bfp8,
+        .round_bfp4 = round_bfp4,
         .output_mem_config = out_mem_config,
         .compute_kernel_config = kernel_config_val,
         .row_major_output = row_major_output,

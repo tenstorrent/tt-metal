@@ -180,11 +180,12 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
     } else {
         TT_FATAL(
             program::two_level_supported(attrs.k, n),
-            "topk_large_indices two-level selection (block_max_tensor) needs k in (1024, {}] and a last dimension in "
+            "topk_large_indices two-level selection (block_max_tensor) needs k = 512 or 1024 < k <= {} and a last "
+            "dimension in "
             "[{}, {}] that is a multiple of {} (got k = {}, last dimension {})",
             max_supported_k,
-            program::two_level_min_width,
-            program::two_level_max_width,
+            topk_two_level::min_width_for(program::selection_k(attrs.k, true)),
+            topk_two_level::max_width_for(program::selection_k(attrs.k, true)),
             program::two_level_block_keys,
             attrs.k,
             n);
@@ -227,6 +228,7 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
     const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
     const uint32_t input_last_dim = input.logical_shape()[-1];
     const uint32_t num_cores = attrs.resolved_worker_core_grid.num_cores();
+    const uint32_t sel_k = program::selection_k(attrs.k, tensor_args.block_max_tensor.has_value());  // bring-up fork
     const auto base = tt::tt_metal::operation::hash_operation<TopkLargeIndicesDeviceOperation>(
         // Metadata presence changes the reader/compute binaries (extra CBs + accessor args + the on-device
         // derivation) and the offset is baked in as a compile arg, so both must be hashed. The per-chunk
@@ -246,12 +248,14 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         input.layout(),
         input.memory_config().memory_layout(),
         input.memory_config().buffer_type(),
-        static_cast<uint32_t>(program::compute_body_mode(attrs.k, input_last_dim)),
+        static_cast<uint32_t>(program::compute_body_mode(sel_k, input_last_dim)),
         // The row count and width enter the key only through these classes of program.
-        program::multi_chunk_rows(attrs.k, input_last_dim),
-        program::split_whole_rows(attrs.k, num_rows, input_last_dim, num_cores),
-        program::row_split_enabled(attrs.k, num_rows, input_last_dim, num_cores),
-        program::long_rows(attrs.k, input_last_dim));
+        program::multi_chunk_rows(sel_k, input_last_dim),
+        program::split_whole_rows(sel_k, num_rows, input_last_dim, num_cores),
+        tensor_args.block_max_tensor.has_value()
+            ? program::row_split_possible(num_rows, num_cores)
+            : program::row_split_enabled(sel_k, num_rows, input_last_dim, num_cores),
+        program::long_rows(sel_k, input_last_dim));
     if (!tensor_args.block_max_tensor.has_value()) {
         return base;
     }

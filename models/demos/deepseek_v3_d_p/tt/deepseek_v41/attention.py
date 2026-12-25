@@ -90,7 +90,7 @@ class FlashAttention:
                 self.pairs.history.active_kv,
                 self.pairs.selected,
                 512,
-                stage_history=self.pairs.history.scratch.dispatching,
+                stage_history=True,
                 **options,
             )
         return self.output(result, rope)

@@ -116,3 +116,4 @@ class ServedCache(KvCaches):
             gathered_keys, memory_config=ttnn.DRAM_MEMORY_CONFIG, round_scale_to_power_of_two=False
         )
         self._write(cid + 1, layer, metadata, e4m3, scale)
+        return e4m3, scale

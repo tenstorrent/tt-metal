@@ -8,7 +8,9 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.bfp4 import rounded_index_rows
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles, TtV41RoPE
+from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
 
 
 def assert_packed_equal(output, reference):
@@ -62,6 +64,35 @@ def test_flash_rms_output(device, width, rows, target):
         inputs,
         lambda x: ttnn.typecast(rms(ttnn.typecast(x, ttnn.float32)), dtype),
         lambda x: rms(x, dtype=dtype),
+    )
+
+
+@pytest.mark.parametrize("device_params", [dict(trace_region_size=8 << 20)], indirect=True)
+def test_flash_rotary_round_bfp4(device):
+    if device.arch() != ttnn.Arch.BLACKHOLE:
+        pytest.skip("Flash production uses Blackhole")
+    rng = torch.Generator().manual_seed(81)
+    rows = 160
+
+    def upload(x):
+        return ttnn.from_torch(x, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+
+    # Alternating identity / quarter rotation. A fixed group peak and half-step
+    # lanes exercise nearest-even in both the prefix and the rotary tail.
+    sin = (torch.arange(rows) % 2).reshape(1, 1, rows, 1).expand(1, 1, rows, 64)
+    rope = TtV41RoPE(upload(torch.cat([1 - sin, sin], dim=-1)), upload(get_rot_transformation_mat()))
+    inputs = []
+    for _ in range(2):
+        data = torch.randint(-31, 32, (1, 1, rows, 4096), generator=rng).bfloat16()
+        data[..., ::16] = 31
+        inputs.append(ttnn.from_torch(data, layout=ttnn.TILE_LAYOUT))
+
+    def reference(q):
+        split, _, _ = ttnn.experimental.nlp_create_qkv_heads(q, num_heads=32, num_kv_heads=0, transpose_k_heads=False)
+        return ttnn.typecast(rounded_index_rows(rope.forward(split), magnitude_bits=3), ttnn.bfloat4_b)
+
+    check_rebind_and_replay(
+        device, inputs, reference, lambda q: rope.forward(q, input_heads_per_group=32, round_bfp4=True)
     )
 
 
