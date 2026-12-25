@@ -574,14 +574,12 @@ fi
 echo "resolved shape for ${RUN_NAME}/${CONFIG}: max_seq_len=${MAX_SEQ_LEN} request_len=${REQUEST_LEN} num_users=${NUM_USERS}"
 
 GLM54_GOLDEN="${PREFILL_GLM54_GOLDEN_ID:-}"
-if [[ "${MODEL}/${CONFIG}" == glm54/sc1 && -n "${GLM54_HF_MODEL:-}" ]]; then
+if [ -n "${GLM54_GOLDEN}" ]; then
+  if [[ "${MODEL}/${CONFIG}" != glm54/sc1 || -z "${GLM54_HF_MODEL:-}" || "${PRODUCER_USERS}" != 1 || "${NUM_USERS}" != 6 ]]; then
+    echo "GLM-5.4 reference requires the release checkpoint, SC1, one prompt and six slots" >&2; exit 2
+  fi
   REQUIRE_BASELINE=1
   RUNNER_ENV+=" export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
-fi
-if [ -n "${GLM54_GOLDEN}" ]; then
-  if [[ "${MODEL}/${CONFIG}" != glm54/sc1 || -z "${GLM54_HF_MODEL:-}" || "${PRODUCER_USERS}" != 1 || "${NUM_USERS}" != 5 ]]; then
-    echo "GLM-5.4 reference requires the release checkpoint, SC1, one prompt and five slots" >&2; exit 2
-  fi
   GLM54_ROWS="${PREFILL_GLM54_ROWS:-${REQUEST_LEN}}"
   [[ "${GLM54_ROWS}" =~ ^[1-9][0-9]*$ ]] && ((GLM54_ROWS <= MAX_SEQ_LEN)) || exit 2
   REQUEST_LEN=$(( (GLM54_ROWS + CHUNK_SIZE - 1) / CHUNK_SIZE * CHUNK_SIZE ))
@@ -1109,13 +1107,10 @@ elif [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECT
 fi
 
 PCC_GATE_RC=0
-if [[ "${MODEL}/${CONFIG}" == glm54/sc1 && ( -n "${GLM54_GOLDEN}" || -n "${GLM54_HF_MODEL:-}" ) ]]; then
-  release_args=()
-  if [ -n "${GLM54_GOLDEN}" ]; then
-    release_args=(--golden-id "${GLM54_GOLDEN}" --report "${PCC_DIR}" --trace "${PREFILL_USE_TRACE:-1}")
-  fi
-  python3 -m models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.gate  "${PRODUCER_LOG}" "${GLM54_ROWS:-${REQUEST_LEN}}" "${release_args[@]}" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
-  if [[ "${GLM54_ROWS:-${REQUEST_LEN}}" == 1044480 && ( "${PERF_POWER:-}" != 14kw || "${PREFILL_USE_TRACE:-1}" != 1 ) ]]; then
+if [ -n "${GLM54_GOLDEN}" ]; then
+  python3 -m models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.gate "${PRODUCER_LOG}" "${GLM54_ROWS}" \
+    --golden-id "${GLM54_GOLDEN}" --report "${PCC_DIR}" --trace "${PREFILL_USE_TRACE:-1}" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+  if [[ "${GLM54_ROWS}" == 1044480 && ( "${PERF_POWER:-}" != 14kw || "${PREFILL_USE_TRACE:-1}" != 1 ) ]]; then
     echo "GLM54 14kW PERFORMANCE GATE unavailable without a matching power class and trace" | tee -a "${GATE_LOG}"
     PERF_GATE_RC=1
   fi

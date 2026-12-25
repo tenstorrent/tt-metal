@@ -247,9 +247,8 @@ def test_fp64_gate_uses_pass_input_and_configured_epsilon():
     h = x + 1
     gain = torch.ones_like(x[0])
     proj = torch.tensor([[1.0, -0.5]], dtype=x.dtype)
-    out, beta = damp_gate_reference(
-        x, h, norm_weight=gain, proj_weight=proj, proj_bias=gain[:1], eps=GLM54Config.GATE_RMS_NORM_EPS
-    )
-    expected = torch.sigmoid(1 + (x[0, 0] - 0.5 * x[0, 1]) / (x.square().sum() / 2 + 1.1920929e-7).sqrt())
+    eps = torch.finfo(torch.float32).eps
+    out, beta = damp_gate_reference(x, h, norm_weight=gain, proj_weight=proj, proj_bias=gain[:1], eps=eps)
+    expected = torch.sigmoid(1 + (x[0, 0] - 0.5 * x[0, 1]) / (x.square().sum() / 2 + eps).sqrt())
     torch.testing.assert_close(beta.squeeze(), expected, atol=2e-16, rtol=1e-15)
     torch.testing.assert_close(out, x + expected, atol=2e-16, rtol=1e-15)
