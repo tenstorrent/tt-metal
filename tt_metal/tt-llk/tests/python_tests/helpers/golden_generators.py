@@ -6846,9 +6846,10 @@ class SdpaExpUnclampedGolden:
     bit pattern, which is what sfpi::sFloat16b() consumes, not an fp32 one.
 
     The kernel static_asserts !is_fp32_dest_acc_en and then does
-    `convert<vFloat16b>(y, NearestEven)` unconditionally before the store, so the value
+    `convert<vFloat16b>(y, NearestAway)` unconditionally before the store, so the value
     that reaches Dest is always bf16 regardless of the pack format -- hence the
-    round_to_dest_width(DestAccumulation.No) below. The pack format only decides
+    round_to_dest_width(DestAccumulation.No) below, which rounds ties to even and so
+    is 1 bf16 ULP off on exact ties only. The pack format only decides
     whether that value is converted a second time (a no-op) on the way to L1.
     """
 

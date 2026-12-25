@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Driver for the upper-unclamped exp SFPU entry
-// (tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_sdpa_exp_unclamped.h).
+// (common/inc/sfpu/experimental/ckernel_sfpu_sdpa_exp_unclamped.h in tt_llk_blackhole and tt_llk_wormhole_b0).
 //
 // That header only exposes leaf helpers that map a vFloat to a vFloat; there is
 // no dst_reg loop and no _init_ entry. The loop lives in the metal llk_api tree
 // (`ckernel::sfpu::calculate_sdpa_exp_unclamped`, one SFPU slot per iteration,
 // 8 iterations per face, in
-// hw/ckernels/blackhole/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_sdpa_exp_unclamped.h),
+// hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_sdpa_exp_unclamped.h),
 // alongside the other SDPA SFPU wrappers, and this test drives it through the
 // standard VectorMode::RC dispatch.
 //
@@ -35,7 +35,7 @@
 // NOTE: the LLK header has an inverted dependency -- it does `#include
 // "ckernel_sfpu_exp.h"`, and there is no such file in tt-llk: the exp kernels
 // live one layer up, in the metal llk_api tree
-// (hw/ckernels/blackhole/metal/llk_api/llk_sfpu/). That unqualified spelling only
+// (hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/llk_sfpu/). That unqualified spelling only
 // resolves because the tt-llk test build now also puts llk_api/llk_sfpu on the
 // include path (see setup_compilation_options in helpers/test_config.py).
 

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Driver for the add_rsqrt SFPU functor
-// (hw/ckernels/blackhole/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_add_rsqrt.h),
+// (hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_add_rsqrt.h),
 // promoted out of the deepseek_v3_b1 demo tree by tt-metal #52709.
 //
 // Computes, per DEST element:  result = rsqrt(x * input_scale + addend)

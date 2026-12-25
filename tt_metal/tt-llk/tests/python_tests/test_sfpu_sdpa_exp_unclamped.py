@@ -3,7 +3,8 @@
 """
 Upper-unclamped exp SFPU test.
 
-Covers tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_sdpa_exp_unclamped.h
+Covers common/inc/sfpu/experimental/ckernel_sfpu_sdpa_exp_unclamped.h in
+tt_llk_blackhole and tt_llk_wormhole_b0
 (`_sfpu_exp_21f_bf16_lower_clamp_only_` / `_ckernel_sfpu_exp_accurate_upper_unclamped_`).
 
 The kernel is the accurate 21f exp with the *upper* input clamp removed. The
@@ -38,9 +39,10 @@ against, and the header explicitly scopes itself to val <= 0.
 always 16-bit: dest_acc=Yes does not compile, and a Float32 input has nowhere to go
 because it would need the 32-bit DEST that assert forbids. Only the output side is
 free, and neither arm is the tighter one: the kernel does
-`convert<vFloat16b>(y, NearestEven)` before the store unconditionally, so the device
-value is already bf16-exact and the golden models that. The Float32 output arm only
-skips a second, no-op conversion in the packer.
+`convert<vFloat16b>(y, NearestAway)` before the store unconditionally, so the device
+value is already bf16-exact and the golden models that (it rounds ties to even, so
+it is 1 bf16 ULP off on exact ties only). The Float32 output arm only skips a
+second, no-op conversion in the packer.
 """
 
 import torch

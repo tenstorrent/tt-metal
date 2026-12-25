@@ -4,8 +4,8 @@
 """
 add_rsqrt SFPU functor test.
 
-Covers the single entry point of
-hw/ckernels/blackhole/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_add_rsqrt.h,
+Covers the single entry point of ckernel_sfpu_add_rsqrt.h in
+hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/experimental/llk_sfpu/,
 promoted out of the deepseek_v3_b1 demo tree by tt-metal #52709:
 
     calculate_add_rsqrt<APPROX, ITERATIONS, fp32_dest_acc_en, FAST_APPROX, typed_bf16_store,
