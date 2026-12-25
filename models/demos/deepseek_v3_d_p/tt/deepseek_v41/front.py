@@ -54,5 +54,5 @@ class FlashFront:
         rows = self.lookup()
         safe = ttnn.minimum(local, self.vocab - 1)
         embedded = ttnn.embedding(safe, self.weight, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        streams = mhc_expand(ttnn.typecast(ttnn.unsqueeze_to_4D(embedded), ttnn.float32), 4)
+        streams = mhc_expand(ttnn.unsqueeze_to_4D(embedded), 4)
         return streams, self.pre, positions, rows

@@ -74,6 +74,23 @@ def test_mhc_split_sinkhorn(device, scale_val):
     _check("comb", r_comb.reshape(T, cfg.n, cfg.n), d_comb)
 
 
+def test_sinkhorn_normalization_order(device):
+    """The register loop must reproduce the original sequence of tile operations."""
+    tokens = 160
+    mem = ttnn.create_sharded_memory_config(
+        [tokens, 32], ttnn.CoreGrid(y=1, x=5), ttnn.ShardStrategy.HEIGHT, ttnn.ShardOrientation.ROW_MAJOR
+    )
+    for iterations in (1, 20):
+        cfg = MHCConfig(dim=64, n=4, sinkhorn_iters=iterations, eps=1e-4)
+        mixes, scale, base = _params(cfg, 1.0, tokens)
+        padded = torch.nn.functional.pad(mixes, (0, 32 - cfg.mix_hc))
+        sharded = ttnn.from_torch(padded, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem)
+        consts = ttnn.from_torch(build_consts(cfg, scale, base), layout=ttnn.TILE_LAYOUT, device=device)
+        _, _, ref = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(sharded, consts, cfg.n, iterations, cfg.eps)
+        _, _, actual = _run(device, mixes, scale, base, cfg)
+        assert torch.equal(actual.flatten(1), ttnn.to_torch(ref)[:, : cfg.n**2])
+
+
 # Sharded input (#40720): mixes L1 height-sharded across cores; the op aliases input/output
 # CBs to the shards (zero-copy, no DRAM round-trip). Outputs come back sharded on the same grid.
 # TOKENS is 20 tiles, so the grid has to divide 20 to keep every shard tile-aligned: 20 cores

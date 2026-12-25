@@ -5,6 +5,7 @@ set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_PREFILL_MHC_SPLIT_SINKHORN_API_HEADERS mhc_spl
 
 set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_PREFILL_MHC_SPLIT_SINKHORN_SRCS
     device/mhc_mix.cpp
+    device/mhc_post_norm.cpp
     device/mhc_split_sinkhorn_device_operation.cpp
     device/mhc_split_sinkhorn_program_factory.cpp
     mhc_split_sinkhorn.cpp

@@ -120,9 +120,9 @@ def test_history_projection(mesh_device):
     [dict(trace_region_size=128 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-@pytest.mark.parametrize("layers", [(1, 2), (14,)], ids=["first-and-next", "second"])
+@pytest.mark.parametrize("layers", [(0, 1, 2), (14,)], ids=["first-and-next", "second"])
 def test_engram_residual(mesh_device, layers):
-    """Exercise both Engram blocks and carry the first result through the following block."""
+    """Exercise both Engram barriers and the fused path into ordinary attention."""
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and native last chunk")
     weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
@@ -149,27 +149,35 @@ def test_engram_residual(mesh_device, layers):
             if not inputs:
                 initial = [put(t) for t in f.get_tensor("in").split([20480, 4], dim=-1)]
             rows = put(f.get_tensor("engram_rows"), ttnn.bfloat8_b) if roles[layer].engram else None
-            inputs.append((op, rows, put(f.get_tensor("attn_out")), put(f.get_tensor("mlp_out"))))
-            expected.extend(f.get_tensor(name) for name in ("attn_in", "ffn_in"))
+            inputs.append(
+                (op, rows, put(f.get_tensor("attn_out"), ttnn.bfloat16), put(f.get_tensor("mlp_out"), ttnn.bfloat16))
+            )
+            expected.extend(f.get_tensor(name) for name in ("attn_norm", "ffn_norm"))
             expected.extend(f.get_tensor("out").split([20480, 4], dim=-1))
 
     def forward():
         observed = []
 
         def substitute(x, output):
+            assert x.dtype == ttnn.bfloat16
             observed.append(x)
             return output
 
         streams, pre = initial
-        for op, rows, attn, mlp in inputs:
-            # Use the preceding device outputs for both the streams and delayed coefficients.
-            streams, pre = op(
+        prepared = None
+        for i, (op, rows, attn, mlp) in enumerate(inputs):
+            following = inputs[i + 1][0] if i + 1 < len(inputs) else None
+            streams, pre, prepared = op(
                 streams,
                 pre,
                 rows=rows,
                 attention=lambda x, a=attn: substitute(x, a),
                 ffn=lambda x, m=mlp: substitute(x, m),
+                prepared=prepared,
+                following=following,
             )
+            assert (prepared is not None) == (layers[i] == 1)
+            assert streams.dtype == ttnn.bfloat16 and pre.dtype == ttnn.float32
             observed.extend((streams, pre))
         return observed
 

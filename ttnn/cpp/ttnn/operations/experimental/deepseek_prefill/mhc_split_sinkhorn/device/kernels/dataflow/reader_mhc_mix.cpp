@@ -9,7 +9,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
 
-// Every input is interleaved DRAM with FP32 tiles. Reuse its address mapping.
+// Streams and sublayer share their storage format. The coefficients always use FP32 pages.
 void kernel_main() {
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_y = get_compile_time_arg_val(1);
@@ -18,11 +18,13 @@ void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(4);
     constexpr bool pre = get_compile_time_arg_val(5);
     constexpr auto args = TensorAccessorArgs<6>();
+    constexpr auto coeff_args = TensorAccessorArgs<args.next_compile_time_args_offset()>();
     const auto x = TensorAccessor(args, get_arg_val<uint32_t>(0));
-    const auto coeff = TensorAccessor(args, get_arg_val<uint32_t>(1));
+    const auto coeff = TensorAccessor(coeff_args, get_arg_val<uint32_t>(1));
     const uint32_t start = get_arg_val<uint32_t>(2);
     const uint32_t count = get_arg_val<uint32_t>(3);
     const uint32_t page = get_local_cb_interface(cb_x).fifo_page_size;
+    const uint32_t coeff_page = get_local_cb_interface(cb_raw).fifo_page_size;
     Noc noc;
     CircularBuffer cbx(cb_x), cby(cb_y), raw(cb_raw);
     for (uint32_t p = start; p < start + count; ++p) {
@@ -32,10 +34,10 @@ void kernel_main() {
             constexpr uint32_t tiles = pre ? 1 : 2;
             raw.reserve_back(tiles);
             if constexpr (!pre) {
-                const auto comb = TensorAccessor(args, get_arg_val<uint32_t>(5));
-                noc.async_read(comb, raw, page, {.page_id = r}, {.offset_bytes = 0});
+                const auto comb = TensorAccessor(coeff_args, get_arg_val<uint32_t>(5));
+                noc.async_read(comb, raw, coeff_page, {.page_id = r}, {.offset_bytes = 0});
             }
-            noc.async_read(coeff, raw, page, {.page_id = r}, {.offset_bytes = (tiles - 1) * page});
+            noc.async_read(coeff, raw, coeff_page, {.page_id = r}, {.offset_bytes = (tiles - 1) * coeff_page});
             noc.async_read_barrier();
             raw.push_back(tiles);
         }

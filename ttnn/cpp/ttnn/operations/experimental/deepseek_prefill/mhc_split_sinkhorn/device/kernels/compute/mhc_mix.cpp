@@ -8,6 +8,8 @@
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/tile_move_copy.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/eltwise_unary/typecast.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -24,6 +26,9 @@ constexpr uint32_t CB_OUT = get_compile_time_arg_val(4);
 constexpr uint32_t N = get_compile_time_arg_val(5);
 constexpr uint32_t CT = get_compile_time_arg_val(6);
 constexpr bool Pre = get_compile_time_arg_val(7);
+constexpr bool Bf16 = get_compile_time_arg_val(8);
+constexpr uint32_t FP32 = static_cast<uint32_t>(DataFormat::Float32);
+constexpr uint32_t BF16 = static_cast<uint32_t>(DataFormat::Float16_b);
 constexpr uint32_t D_Y = N, D_COMB = N + 1, D_POST = N + 2, D_OUT = N + 3;
 constexpr uint32_t COEF_TILES = Pre ? 1 : N + 1;
 static_assert(N == 4);
@@ -37,6 +42,10 @@ FORCE_INLINE void expand_coefficients() {
     constexpr uint32_t raw_tiles = Pre ? 1 : 2;
     cbraw.wait_front(raw_tiles);
     tile_regs_acquire();
+    if constexpr (Bf16) {
+        reconfig_data_format_srca(CB_RAW);
+        pack_reconfig_data_format(CB_COEF);
+    }
     copy_init(CB_RAW);
     copy_tile(CB_RAW, 0, 0);  // comb (or pre)
     if constexpr (!Pre) {
@@ -70,6 +79,9 @@ FORCE_INLINE void mix_position() {
         cby.wait_front(1);
     }
     tile_regs_acquire();
+    if constexpr (Bf16) {
+        reconfig_data_format_srca(CB_X);
+    }
     copy_init(CB_X);
     for (uint32_t i = 0; i < N; ++i) {
         copy_tile(CB_X, i, i);
@@ -77,6 +89,10 @@ FORCE_INLINE void mix_position() {
     if constexpr (!Pre) {
         copy_init(CB_Y);
         copy_tile(CB_Y, 0, D_Y);
+    }
+    if constexpr (Bf16) {
+        reconfig_data_format_srca(CB_COEF);
+        pack_reconfig_data_format(CB_OUT);
     }
     copy_init(CB_COEF);
     if constexpr (!Pre) {
@@ -91,6 +107,11 @@ FORCE_INLINE void mix_position() {
         copy_tile(CB_COEF, j, D_COMB);
         MATH((_llk_math_eltwise_binary_sfpu_params_(
             mhc_sfpu::stream_mix<Pre>, D_OUT, D_COMB, D_OUT, VectorMode::None, D_POST, D_Y, j)));
+        if constexpr (Bf16) {
+            // Use the same round-to-nearest-even operation as the standalone FP32 to BF16 cast.
+            typecast_tile_init<FP32, BF16>();
+            typecast_tile<FP32, BF16>(D_OUT);
+        }
         tile_regs_commit();
         tile_regs_wait();
         cbo.reserve_back(1);
