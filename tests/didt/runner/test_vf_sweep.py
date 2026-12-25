@@ -18,7 +18,7 @@ from tests.didt.runner.test_steps import CHIPS, TESTDATA, FakeShell
 WEEKLY = load(Path(__file__).parents[1] / "runner_configs" / "weekly.json")
 REAL = (TESTDATA / "vf_sweep_c10u08.txt").read_text()
 LOG_LINE = "2026-11-29 03:03:02.048 | INFO     | tt_py_test_utils_common.op_test_base:{} - {}"
-GALAXY_MINIMAL = WEEKLY.steps[0].ids[0]
+GALAXY_MINIMAL = next(s for s in WEEKLY.steps if s.key == "nd:minimal").ids[0]
 
 
 def _where(dev: int) -> str:
