@@ -740,6 +740,22 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table):
     assert table.num_position_chunks(2) == 128
     assert len(layers.index) == 21
     slots = table.config(0).num_slots
+    assert table.num_configs() == 3
+    replicas = table.restore_replicas()
+    if slots == 6:
+        assert not replicas
+    else:
+        [(cfg, start, private)] = replicas
+        assert (cfg, start, private.num_configs(), private.config().num_layers) == (0, 26, 1, 28)
+        for slot in (0, 35):
+            for layer in range(28):
+                for pos, bank in ((0, 0), (32, 1), (4096, 4)):
+                    loc = private.lookup(layer, pos, slot, 0)
+                    device = private.get_device_group(loc.device_group_index).fabric_node_ids[0]
+                    assert int(device.mesh_id) == 2
+                    assert private.get_host(device) == "host-0abc0002"
+                    assert loc.noc_addr == (bank << 32) | (0x1200_0000 + (slot * 28 + layer) * 22528)
+                    assert loc.noc_addr != table.lookup(start + layer, pos, slot, cfg).noc_addr
     # One stripe in bank 0 per ordinary cache row. Coda offsets restart at zero on G3.
     for cfg, ids, base in [(0, layers.mla, 0x1000_0000), (1, layers.index, 0x2000_0000)]:
         for rank, start, stop in [(0, 0, 106)] if slots == 6 else [(0, 0, 26), (1, 26, 54), (3, 82, 106)]:

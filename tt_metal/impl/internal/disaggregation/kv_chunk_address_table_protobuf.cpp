@@ -432,6 +432,12 @@ void emit_config_payload(
         }
     }
 
+    for (const auto& replica : table.restore_replicas()) {
+        auto* entry = pb.add_restore_replicas();
+        entry->set_config_name(table.config_name(replica.config_id));
+        entry->set_first_layer(replica.first_layer);
+        *entry->mutable_locations() = to_proto_message(*replica.locations);
+    }
     return pb;
 }
 
@@ -493,6 +499,13 @@ KvChunkAddressTable from_proto_message(const ::tt::disaggregation::proto::KvChun
     // Strided configs start as empty StridedRowMaps (no unrolled grid is allocated — the
     // point of compression is that a runs-only import never pays the grid's memory).
     KvChunkAddressTable table(configs);
+    for (const auto& entry : pb.restore_replicas()) {
+        if (!entry.has_locations() || entry.locations().restore_replicas_size() != 0) {
+            throw std::runtime_error("Missing or nested restore replica locations");
+        }
+        table.add_restore_replica(
+            table.config_id_of(entry.config_name()), entry.first_layer(), from_proto_message(entry.locations()));
+    }
 
     for (const auto& pb_group : pb.device_groups()) {
         std::vector<tt::tt_fabric::FabricNodeId> fnids;
