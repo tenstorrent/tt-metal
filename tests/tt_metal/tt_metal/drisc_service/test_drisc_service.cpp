@@ -2319,8 +2319,67 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     }
     EXPECT_NE(landed(), landed_before) << "copied nothing while running";
 
-    // A size or a coordinate the kernel would take wrongly, then one byte range or list entry too many for the bank.
-    EXPECT_ANY_THROW((void)bank_copy_command(slot, bank_base, tensix.x, tensix.y, dst_addr, abi::NOC_ALIGNMENT + 16));
+    // A second paced client's starts and stops are its own.
+    {
+        constexpr uint64_t peer_page_addr = dst_addr + short_total;
+        clear_tensix(peer_page_addr, num_nocs * device_page_bytes);
+        Client peer(device().umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t seat_noc) {
+            return DeviceControlPage{
+                .local_addr = peer_page_addr + seat_noc * device_page_bytes,
+                .noc_xy_addr = pack_noc_xy(tensix.x, tensix.y),
+                .paced = true};
+        });
+        const DeviceSeat peer_slot = peer.seat(bank, noc).device_seat();
+        const auto peer_page = [&](uint32_t word) {
+            uint32_t value = 0;
+            read_tensix(&value, peer_page_addr + noc * device_page_bytes + word * sizeof(uint32_t), sizeof(value));
+            return value;
+        };
+        core.write_l1(peer_slot.command_queue_addr, run_short.data(), sizeof(run_short));
+        core.write_l1_u32(peer_slot.doorbell_addr, 1);
+        core.write_l1_u32(slot.discard_addr, posted);
+        post(run_short);
+        start();
+        ASSERT_TRUE(done(posted)) << seat.describe_state();
+        ASSERT_TRUE(stop()) << seat.describe_state();
+        EXPECT_EQ(peer_page(device_page_done_word), 0u) << "one client's start ran the other's list";
+
+        const uint32_t landed_alone = landed();
+        post(run_short);
+        core.write_l1_u32(peer_slot.run_addr, 1);
+        ASSERT_TRUE(wait_until(reply_timeout, [&] { return peer_page(device_page_done_word) == 1; }))
+            << peer.seat(bank, noc).describe_state();
+        core.write_l1_u32(peer_slot.run_addr, 0);
+        core.write_l1_u32(peer_slot.holds_addr, 1);
+        ASSERT_TRUE(wait_until(reply_timeout, [&] { return peer_page(device_page_holds_acked_word) == 1; }))
+            << peer.seat(bank, noc).describe_state();
+        EXPECT_EQ(peer_page(device_page_retired_word), short_total);
+        EXPECT_EQ(landed(), landed_alone) << "the other client's start ran a stopped slot";
+        EXPECT_EQ(page(device_page_done_word), posted - 1);
+    }
+
+    // Only addresses need alignment.
+    {
+        constexpr uint32_t odd_bytes = abi::NOC_ALIGNMENT + 16;
+        core.write_l1_u32(slot.discard_addr, posted);
+        ASSERT_TRUE(done(posted)) << seat.describe_state();
+        clear_tensix(dst_addr, short_total);
+        const uint32_t landed_even = landed();
+        post(bank_copy_command(slot, bank_base + dram_test_offset, tensix.x, tensix.y, dst_addr, odd_bytes));
+        start();
+        ASSERT_TRUE(done(posted)) << seat.describe_state();
+        ASSERT_TRUE(stop()) << seat.describe_state();
+        read_tensix(words.data(), dst_addr, 2 * odd_bytes);
+        EXPECT_EQ(pattern_mismatch(words.data(), odd_bytes, nonce, bank, dram_test_offset), "");
+        EXPECT_TRUE(std::all_of(
+            words.begin() + odd_bytes / sizeof(uint32_t),
+            words.begin() + 2 * odd_bytes / sizeof(uint32_t),
+            [](uint32_t w) { return w == 0; }))
+            << "wrote past the copy";
+        EXPECT_EQ(landed(), landed_even + odd_bytes);
+    }
+
+    // A coordinate the kernel would take wrongly, then one byte range or list entry too many for the bank.
     EXPECT_ANY_THROW((void)bank_copy_command(slot, bank_base, 1u << 6, tensix.y, dst_addr, abi::NOC_ALIGNMENT));
     EXPECT_ANY_THROW((void)bank_copy_command(
         slot, slot.bank_size - abi::NOC_ALIGNMENT, tensix.x, tensix.y, dst_addr, 2 * abi::NOC_ALIGNMENT));
@@ -2411,7 +2470,8 @@ TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
                     page_addr(noc) + device_page_done_word * static_cast<uint32_t>(sizeof(uint32_t)),
                     page_addr(noc) + device_page_holds_acked_word * static_cast<uint32_t>(sizeof(uint32_t)),
                     num_commands,
-                    queue_capacity}});
+                    queue_capacity,
+                    seat.discard_addr}});
         distributed::MeshWorkload workload;
         workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
         distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, /*blocking=*/true);
@@ -2425,7 +2485,7 @@ TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
             tensix_core,
             page_addr(noc) + device_page_retired_word * sizeof(uint32_t),
             sizeof(landed));
-        EXPECT_EQ(landed, bytes) << "NoC" << noc;
+        EXPECT_EQ(landed, bytes) << "copied the discarded command, NoC" << noc;
         EXPECT_EQ(client.seat(bank, noc).run_count(), 0) << "NoC" << noc;
     }
 }
