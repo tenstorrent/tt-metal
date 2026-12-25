@@ -88,6 +88,20 @@ inline void math_alu_formats(const DataFormat srca, const DataFormat srcb) {
 }
 #endif
 
+#ifdef TRISC_PACK
+/** @brief Pack0 edge-mask state, kept in pack-thread local memory: Default = pass-through, Reduce = reduce mask. */
+enum class PackerMode : std::uint8_t { Default, Reduce };
+inline thread_local PackerMode packer_mode = PackerMode::Default;
+
+/** @brief Restores the pass-through Pack0 edge mask if a reduce init programmed the reduce mask. */
+inline void pack_mode_reset() {
+    if (packer_mode == PackerMode::Reduce) {
+        _llk_pack_reduce_mask_clear_();
+        packer_mode = PackerMode::Default;
+    }
+}
+#endif
+
 }  // namespace llk_detail
 }  // namespace experimental
 }  // namespace ckernel
@@ -148,5 +162,6 @@ inline void llk_pack_hw_configure() {
         ckernel::experimental::llk_detail::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(),
         ckernel::ReluConfig::none());
     _llk_pack_dest_init_<p_pacr::PACK0, DST_SYNC_MODE>();
+    _llk_pack_reduce_mask_clear_();
 }
 #endif

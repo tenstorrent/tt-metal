@@ -9,17 +9,8 @@
 #include "api/compute/experimental/2_0/llk_operand.h"
 #include "sanitizer/api.h"
 
-#ifdef TRISC_MATH
-#include "llk_math_reduce_api.h"
-#endif
-
-#ifdef TRISC_UNPACK
-#include "llk_unpack_AB_reduce_api.h"
-#endif
-
-#ifdef TRISC_PACK
-#include "llk_pack_reduce_api.h"
-#endif
+#include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
+#include "experimental/2_0/llk_reduce.h"   // id-free reduce LLK (unpack / math / pack)
 
 namespace ckernel {
 namespace experimental {
@@ -29,6 +20,9 @@ namespace experimental {
 // consumes only geometry (data, scaler and output tile shapes) + the two runtime input addresses. Geometry
 // for MATH comes from the DATA operand; the unpack init also uses the SCALER's. Packing is separate
 // (experimental::pack_tile); the packer edge mask is programmed here by reduce_init.
+// Quasar: reduce_init programs the data (Unp0) / scaler (Unp1) / output (Pack0) buffer descriptors at the operands'
+// bases, their formats and MOPs, and the one-tile pack to out; call it before every reduce (re-init after any other
+// op). The next pack init clears the reduce edge mask. Float16_b data and scaler; output as pack_init. No MIN.
 
 // clang-format off
 /**
@@ -39,7 +33,6 @@ namespace experimental {
  *
  * | Template | reduce_type | SUM / AVG / MAX                                | PoolType  | | True |
  * | Template | reduce_dim  | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR       | ReduceDim | | True |
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode              | bool       | | False |
  * | Function | data        | Input operand A (reduced); drives geometry    | LLKOperand | | True |
  * | Function | scaler      | Scaler operand B                              | LLKOperand | | True |
  * | Function | out         | Output operand (drives the packer edge mask)  | LLKOperand | | True |
@@ -48,14 +41,13 @@ namespace experimental {
 template <
     PoolType reduce_type,
     ReduceDim reduce_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat DF,
     TensorShape DS,
     DataFormat SF,
     TensorShape SS,
     DataFormat OF,
     TensorShape OS>
-ALWI void reduce_init(LLKOperand<DF, DS> /*data*/, LLKOperand<SF, SS> /*scaler*/, LLKOperand<OF, OS> /*out*/) {
+ALWI void reduce_init(LLKOperand<DF, DS> data, LLKOperand<SF, SS> scaler, LLKOperand<OF, OS> out) {
     SAN_HOOK(unsupported());
     static_assert(is_legal_tile_shape(DS), "reduce_init: illegal data tile shape.");
     static_assert(is_legal_tile_shape(SS), "reduce_init: illegal scaler tile shape.");
@@ -64,32 +56,11 @@ ALWI void reduce_init(LLKOperand<DF, DS> /*data*/, LLKOperand<SF, SS> /*scaler*/
         !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || DS == SS,
         "reduce_init: REDUCE_ROW (non-MAX) unpacks the scaler with the data's face geometry, so they need the same "
         "tile shape.");
-    UNPACK((llk_unpack_AB_reduce_init_impl<reduce_type, reduce_dim>(DS, SS)));
-    MATH((llk_math_reduce_init_impl<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(DS)));
-    PACK((llk_pack_reduce_mask_config_impl<reduce_dim, PackMode::Default>(OS)));
-}
-
-// clang-format off
-/**
- * reduce_init(data, scaler, out) for a scaler shaped like the data.
- *
- * | Template | reduce_type | SUM / AVG / MAX                                | PoolType  | | True |
- * | Template | reduce_dim  | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR       | ReduceDim | | True |
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode              | bool       | | False |
- * | Function | data        | Input operand A (reduced); drives geometry    | LLKOperand | | True |
- * | Function | out         | Output operand (drives the packer edge mask)  | LLKOperand | | True |
- */
-// clang-format on
-template <
-    PoolType reduce_type,
-    ReduceDim reduce_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat DF,
-    TensorShape DS,
-    DataFormat OF,
-    TensorShape OS>
-ALWI void reduce_init(LLKOperand<DF, DS> data, LLKOperand<OF, OS> out) {
-    reduce_init<reduce_type, reduce_dim, is_fp32_dest_acc_en>(data, data, out);
+    constexpr LLKMemDescriptor D = LLKOperand<DF, DS>::descriptor;
+    constexpr LLKMemDescriptor S = LLKOperand<SF, SS>::descriptor;
+    UNPACK((llk_unpack_AB_reduce_init<D, S, reduce_type, reduce_dim>(data.l1_address, scaler.l1_address)));
+    MATH((llk_math_reduce_init<D, S, reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>()));
+    PACK((llk_pack_reduce_mask_config<LLKOperand<OF, OS>::descriptor, reduce_dim>(out.l1_address)));
 }
 
 // clang-format off
@@ -98,20 +69,12 @@ ALWI void reduce_init(LLKOperand<DF, DS> data, LLKOperand<OF, OS> out) {
  * itile / itile_scaler index within data / scaler. Per-tile input addresses are derived from each operand's
  * geometry via tile_stride_words (one-tile page; exp section included for block floats).
  *
- * | Template | is_fp32_dest_acc_en    | fp32 dest-accumulate mode          | bool       | | False |
  * | Function | data / scaler          | Input operands                    | LLKOperand | | True |
  * | Function | itile / itile_scaler   | Tile indices within data / scaler | uint32_t   | | True |
  * | Function | idst                   | DST register index for the result | uint32_t   | | True |
  */
 // clang-format on
-template <
-    PoolType reduce_type,
-    ReduceDim reduce_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat DF,
-    TensorShape DS,
-    DataFormat SF,
-    TensorShape SS>
+template <PoolType reduce_type, ReduceDim reduce_dim, DataFormat DF, TensorShape DS, DataFormat SF, TensorShape SS>
 ALWI void reduce_tile(
     LLKOperand<DF, DS> data,
     LLKOperand<SF, SS> scaler,
@@ -127,8 +90,9 @@ ALWI void reduce_tile(
     static_assert(
         !(reduce_dim == ReduceDim::REDUCE_ROW && reduce_type != PoolType::MAX) || DF == SF,
         "reduce_tile: REDUCE_ROW (non-MAX) swaps SrcA/SrcB, so data and scaler must have the same data format.");
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, DS)));
-    UNPACK((llk_unpack_AB_reduce_impl<reduce_type, reduce_dim>(
+    MATH((
+        llk_math_reduce<LLKOperand<DF, DS>::descriptor, reduce_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>(idst)));
+    UNPACK((llk_unpack_AB_reduce<LLKOperand<DF, DS>::descriptor, reduce_type, reduce_dim>(
         detail::tile_address(data, itile), detail::tile_address(scaler, itile_scaler))));
 }
 
@@ -145,14 +109,13 @@ ALWI void reduce_tile(
  * | Function | start_itile   | Index of the first data tile within `data`     | uint32_t   | | True |
  * | Function | itile_scaler  | Tile index within `scaler`                      | uint32_t   | | True |
  * | Function | start_idst    | DST register index for the first tile's result | uint32_t   | start_idst + ntiles <= DST size | True |
- * | Function | ntiles        | Number of consecutive data tiles to reduce     | uint32_t   | | True |
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode                 | bool       | | False |
+ * | Template | ntiles        | Number of consecutive data tiles to reduce     | uint32_t   | | True |
  */
 // clang-format on
 template <
     PoolType reduce_type,
     ReduceDim reduce_dim,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    std::uint32_t ntiles,
     DataFormat DF,
     TensorShape DS,
     DataFormat SF,
@@ -162,65 +125,28 @@ ALWI void reduce_block(
     LLKOperand<SF, SS> scaler,
     std::uint32_t start_itile,
     std::uint32_t itile_scaler,
-    std::uint32_t start_idst,
-    std::uint32_t ntiles) {
+    std::uint32_t start_idst) {
     SAN_HOOK(unsupported());
     static_assert(is_legal_tile_shape(DS), "reduce_block: illegal data tile shape.");
     static_assert(is_legal_tile_shape(SS), "reduce_block: illegal scaler tile shape.");
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ntiles>(), "reduce_block: block exceeds one Dest section");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
-        reduce_tile<reduce_type, reduce_dim, is_fp32_dest_acc_en>(
-            data, scaler, start_itile + i, itile_scaler, start_idst + i);
+        reduce_tile<reduce_type, reduce_dim>(data, scaler, start_itile + i, itile_scaler, start_idst + i);
     }
 }
 
 // clang-format off
 /**
- * Math-only reduction into DST[idst]: the MATH half of reduce_tile with no unpack/pack. Source tiles must
- * already be in the source registers (e.g. staged by a preceding fused op like tilize); takes no LLKOperand.
- * Geometry comes from num_faces (row-major face layout). Pair with reduce_init. DST must be acquired. For a
- * non-default face layout, use the TensorShape overload below.
- *
- * | Template | reduce_type         | SUM / AVG / MAX                          | PoolType  | | True |
- * | Template | reduce_dim          | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR | ReduceDim | | True |
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode                | bool      | | False |
- * | Function | idst                | DST register index for the result       | uint32_t  | | True |
- * | Function | num_faces           | Number of faces to reduce (default 4)   | uint32_t  | 1 / 2 / 4 | False |
- */
-// clang-format on
-template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void reduce_tile_math(std::uint32_t idst, std::uint32_t num_faces = MAX_NUM_FACES) {
-    SAN_HOOK(unsupported());
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(
-        idst, tensor_shape_from_num_faces(MAX_FACE_R_DIM, num_faces))));
-}
-
-// clang-format off
-/**
- * Math-only reduction into DST[idst] with an explicit tile geometry. As above, source tiles must already be
- * in the source registers; takes no LLKOperand. Pair with reduce_init. DST must be acquired.
- *
- * | Template | reduce_type         | SUM / AVG / MAX                          | PoolType             | | True |
- * | Template | reduce_dim          | REDUCE_ROW / REDUCE_COL / REDUCE_SCALAR | ReduceDim            | | True |
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode                | bool                 | | False |
- * | Function | idst                | DST register index for the result       | uint32_t             | | True |
- * | Function | tensor_shape        | Tile geometry to reduce                  | ckernel::TensorShape | | True |
- */
-// clang-format on
-template <PoolType reduce_type, ReduceDim reduce_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void reduce_tile_math(std::uint32_t idst, const ckernel::TensorShape& tensor_shape) {
-    SAN_HOOK(unsupported());
-    MATH((llk_math_reduce<reduce_type, reduce_dim, is_fp32_dest_acc_en, MATH_FIDELITY>(idst, tensor_shape)));
-}
-
-// clang-format off
-/**
  * Reduce uninit: reset the MATH reduce state and clear the packer edge mask back to default.
+ * Quasar: the math reset is a no-op (every Quasar init programs the state it uses); the edge mask is cleared and the
+ * pack thread's edge-mask state goes back to pass-through. Without this call the next pack / pack_untilize init clears
+ * the mask instead.
  */
 // clang-format on
 ALWI void reduce_uninit() {
     SAN_HOOK(unsupported());
     MATH((llk_math_reduce_uninit()));
-    PACK((llk_pack_reduce_mask_clear()));
+    PACK((llk_pack_reduce_uninit()));
 }
 
 }  // namespace experimental
