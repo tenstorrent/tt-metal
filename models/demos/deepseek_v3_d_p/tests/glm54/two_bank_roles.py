@@ -10,7 +10,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
 
 
 def measure_roles(case, roles, *, transformer_block=False):
-    """Prepare each role immediately before timing it, since preparation changes the incoming prefix."""
+    """Prepare each role immediately before timing it. The roles share the same two bank A buffers."""
     measured = {}
     for role in roles:
         prepare, step = case.role_steps(role, transformer_block=transformer_block)

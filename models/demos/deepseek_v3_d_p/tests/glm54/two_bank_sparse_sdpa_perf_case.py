@@ -40,8 +40,9 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     chunk_topk,
     fill_prefix,
     prefix_chunk_input,
+    real_data_for,
 )
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import BankA, Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -56,8 +57,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 SENTINEL = 0xFFFFFFFF
 LOOP_LAYERS = (1, 2)  # The dispatch comparison runs a single full/shared pair.
 FIRST_GROUP = (1, 2, 3)  # Full, shared sender, shared receiver.
-LOOP_GROUPS = ((26, 27, 28), (30, 31))  # The first two pass-1 top-k sets at 1M.
-CACHE_LAYERS = 5
+LOOP_GROUPS = ((26, 27, 28, 29), (30, 31))  # Adjacent pass-1 groups for synthetic and 1M cases.
 KV_FORMAT = "scaled_fp8"
 CAPTURE_MODEL = "glm_5_3"
 FILL_VARIANTS = 4  # Cycle through seeded chunks when filling bank A.
@@ -71,8 +71,10 @@ PRIOR_SCENARIO = dict(
     )
 )
 PRIOR_KV = list(PRIOR_SCENARIO)
-SHARED_ROLES = ("shared_presend", "boundary", "shared_last")
-ROLES = ("first_full", *SHARED_ROLES)
+SHARED_ROLES = ("shared_presend", "shared_last")
+FIRST_ROLES = ("first_full", *SHARED_ROLES)
+BOUNDARY_ROLES = ("boundary", "full")
+ROLES = (*FIRST_ROLES, *BOUNDARY_ROLES)
 
 
 # Calibrated on the last GLM-5.3 1M chunk (160 queries per chip, 2,048 entries each).
@@ -130,8 +132,17 @@ def _device_tensors(t: ttnn.Tensor) -> list[torch.Tensor]:
     return [ttnn.to_torch(x) for x in ttnn.get_device_tensors(ttnn.from_device(t))]
 
 
+def boundary_groups(target: RealData):
+    """Place the other capture immediately before the measured leader so the pre-send changes routes."""
+    previous = real_data_for(CAPTURE_MODEL, "L58-median" if target.layer == 42 else "L42-max")
+    if reason := previous.missing():
+        pytest.fail(reason) if CI_RUN else pytest.skip(reason)
+    layer = target.layer
+    return dict(real_data=previous, second_real_data=target, groups=((layer - 2, layer - 1), (layer, layer + 1)))
+
+
 def two_bank_config(capacity: int, groups):
-    """Keep production IDs at 1M. Give each borrowed group one pass-1 indexer."""
+    """Keep production IDs for synthetic and 1M cases. Give each borrowed group one pass-1 indexer."""
     if groups == (LOOP_LAYERS,):
         return glm54_reduced_config(capacity)
     config = glm_5_4_hf_config(capacity)
@@ -147,21 +158,6 @@ def two_bank_config(capacity: int, groups):
 def _flat_chip_order(sp: int, start: int) -> torch.Tensor:
     """Map chip-major rows to their original positions in the chunk."""
     return torch.tensor(rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp)).flatten() - start
-
-
-def natural_from_chips(per_chip: np.ndarray, start: int, sp: int) -> np.ndarray:
-    """Restore natural row order from rotated chip shards, preserving the index bits as int32."""
-    _, tp, rows, topk = per_chip.shape
-    positions = np.array(rotated_chunk_positions(start, sp, CHUNK_TOKENS // sp)) - start
-    natural = np.empty((CHUNK_TOKENS, topk), dtype=np.int32)
-    seen = np.zeros(CHUNK_TOKENS, dtype=bool)
-    for s in range(sp):
-        for t in range(tp):
-            idx = positions[s][t * rows : (t + 1) * rows]
-            natural[idx] = per_chip[s, t].view(np.int32)
-            seen[idx] = True
-    assert seen.all(), "the chips do not cover every row of the chunk"
-    return natural
 
 
 def chips_from_natural(natural: np.ndarray, start: int, sp: int, tp: int) -> np.ndarray:
@@ -187,19 +183,10 @@ def topk_to_device(mesh_device, natural: np.ndarray, start: int) -> ttnn.Tensor:
     )
 
 
-def topk_from_device(mesh_device, topk: ttnn.Tensor, start: int) -> np.ndarray:
-    """Read the per-chip top-k back as natural-order int32 indices."""
-    host = ttnn.to_torch(
-        topk, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=tuple(mesh_device.shape))
-    )
-    per_chip = host.to(torch.int64).numpy().astype(np.uint32).view(np.int32)
-    return natural_from_chips(per_chip, start, mesh_device.shape[SP_AXIS])
-
-
 class TwoBankSparseSdpaPerfCase:
     """Set up one or two top-k groups over a single user's KV cache.
 
-    Each group shares a pass-1 top-k set. Both 1M groups use the same top-k profile.
+    Each group shares a pass-1 top-k set. Boundaries switch to the next group's recorded routes.
     For GLM-5.3 captures, the full MLA Block uses pretrained weights. Its captured input
     stands in for the pass-2 inputs. Shared MLA Blocks use random weights.
 
@@ -223,13 +210,11 @@ class TwoBankSparseSdpaPerfCase:
         distinct_bank_a: bool = False,
     ):
         self.mesh, self.prior, self.profile = mesh_device, prior, topk_profile
-        self.real, self.second_real = real_data, second_real_data
         self.staged_layer = staged_topk_layer
         self.groups = groups
         self.ids = tuple(layer for group in groups for layer in group)
-        assert len(groups) in (1, 2) and len(self.ids) <= CACHE_LAYERS, groups
-        for group in groups:
-            assert len(group) >= 2 and group == tuple(range(group[0], group[0] + len(group))), group
+        assert len(groups) in (1, 2) and self.ids == tuple(range(self.ids[0], self.ids[-1] + 1)), groups
+        assert all(len(group) >= 2 for group in groups), groups
         self.group_of = {layer: g for g, group in enumerate(self.groups) for layer in group}
         self.timed_group = len(self.groups) - 1
         if staged_topk_layer is not None:
@@ -243,7 +228,7 @@ class TwoBankSparseSdpaPerfCase:
         self.config = two_bank_config(self.capacity, self.groups)
         self.kv_format = WINDOW_FORMATS[KV_FORMAT]
         self.config.loop_window_format = KV_FORMAT
-        self.cache_layers = CACHE_LAYERS
+        self.cache_layers = len(self.ids)
         topology = per_axis_topology(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
         self.window = None
         self.common = dict(
@@ -254,7 +239,7 @@ class TwoBankSparseSdpaPerfCase:
             is_chunked=True,
             active_seq_len=CHUNK_TOKENS,
             slot_num=1,
-            layer_num=CACHE_LAYERS,
+            layer_num=self.cache_layers,
             first_layer_idx=self.ids[0],
             sparse_kv_cache_format=self.kv_format,
         )
@@ -289,7 +274,7 @@ class TwoBankSparseSdpaPerfCase:
             seq_len=self.capacity,
             mesh_shape=list(mesh_device.shape),
             sp_axis=SP_AXIS,
-            num_kvpe_cache_layers=CACHE_LAYERS,
+            num_kvpe_cache_layers=self.cache_layers,
             num_users=1,
             tp_axis=TP_AXIS,
         )
@@ -299,12 +284,9 @@ class TwoBankSparseSdpaPerfCase:
         self.shard_dims = [None, None]
         self.shard_dims[TP_AXIS], self.shard_dims[SP_AXIS] = -1, -2
         self.metadata = [replicated_uint32_scalar(mesh_device, v) for v in (0, prior, prior + CHUNK_TOKENS)]
-        self.index_sets = {
-            g: g for g in range(len(self.groups))
-        }  # a group's top-k set number, its key in the held list
+        self.plans = {}
         self.topk_rows = tuple(self.mla_by_layer[self.ids[0]].indexer_indices_shape()[2:])
         self.topks = {g: self._make_topk(g) for g, data in enumerate(self.group_data) if data is None}
-        self.pass1_natural = {}  # Natural order, int32 [CHUNK_TOKENS, topk].
         self._pass1_weights = {group[0]: weights[group[0]] for group, data in zip(self.groups, self.group_data) if data}
         timed_data = self.group_data[self.timed_group]
         if timed_data is None:
@@ -347,15 +329,11 @@ class TwoBankSparseSdpaPerfCase:
         self._pass1_weights = None
         print(f"two-bank case bank A fill: {time.perf_counter() - t0:.1f} s ({self.profile})")
 
-    @property
-    def topk(self) -> ttnn.Tensor:
-        """The timed group's top-k set."""
-        return self.topks[self.timed_group]
-
     def _make_topk(self, group: int) -> ttnn.Tensor:
         """Use recorded 1M indices or generate a seeded top-k set."""
         rows, topk = self.topk_rows
         if self.staged_layer is not None:
+            # Keep the reported 1M profile fixed. Each group records a separate physical plan.
             indices = glm_1m_topk(self.staged_layer, required=CI_RUN)
             return topk_to_device(self.mesh, indices.reshape(CHUNK_TOKENS, topk).astype(np.int32), self.prior)
         host = synthetic_topk(self.prior, self.sp, self.tp, rows, topk, self.profile, seed=17 + 100 * group)
@@ -391,11 +369,13 @@ class TwoBankSparseSdpaPerfCase:
         h = read_sharded_rows(data.captured, data.captured.name, start, start + CHUNK_TOKENS)
         return self._to_device(h.reshape(1, 1, CHUNK_TOKENS, -1)[:, :, _flat_chip_order(self.sp, start)])
 
-    def distinct_rows_chip0(self, group: int | None = None) -> int:
-        """Count distinct historical bank-A rows requested by chip 0."""
-        topk = self.topks[self.timed_group if group is None else group]
-        host = ttnn.to_torch(ttnn.get_device_tensors(topk)[0]).to(torch.int64) & 0xFFFFFFFF
-        return int(host[(host < self.prior)].unique().numel())
+    def distinct_rows_chip0(self, roles) -> dict[str, int]:
+        """Count the historical rows each role consumes. A boundary sends the next group's rows."""
+        counts = {}
+        for group, topk in self.topks.items():
+            host = ttnn.to_torch(ttnn.get_device_tensors(topk)[0]).to(torch.int64) & 0xFFFFFFFF
+            counts[group] = int(host[host < self.prior].unique().numel())
+        return {role: counts[self.timed_group if role == "full" else 0] for role in roles}
 
     def _packed_rows(self, seed: int, *, shard=False) -> ttnn.Tensor:
         """Shard a full chunk for accuracy checks, or replicate a chip's rows for timing setup."""
@@ -447,11 +427,9 @@ class TwoBankSparseSdpaPerfCase:
             )
 
     def _fill_bank_a(self, distinct: bool) -> None:
-        """Fill bank A through the timed chunk. For captured groups, pass 1 fills the full MLA
-        Block's slot and the shared slots stay zero. Seed all other slots.
-        """
+        """Pass 1 writes captured leaders. Seed the remaining slots through the cache writer."""
         real_groups = [g for g in range(len(self.groups)) if self.group_data[g] is not None]
-        real_slots = {self.ids.index(layer) for g in real_groups for layer in self.groups[g]}
+        real_slots = {self.ids.index(self.groups[g][0]) for g in real_groups}
         synthetic = [slot for slot in range(self.cache_layers) if slot not in real_slots]
         if distinct:
             for slot in synthetic:
@@ -459,8 +437,7 @@ class TwoBankSparseSdpaPerfCase:
         else:
             self._fill_bank_a_synthetic(synthetic)
         for g in real_groups:
-            self.pass1_natural[g] = self._fill_bank_a_real(self.groups[g][0], self.group_data[g])
-            self.topks[g] = topk_to_device(self.mesh, self.pass1_natural[g], self.prior)
+            self._fill_bank_a_real(g)
 
     def _fill_bank_a_synthetic(self, slots, *, seed=1000, shard=False) -> None:
         """Fill the selected slots through the normal cache write path."""
@@ -471,21 +448,20 @@ class TwoBankSparseSdpaPerfCase:
             self._write_chunk(variants[c % FILL_VARIANTS], c * CHUNK_TOKENS, slots)
         free(variants)
 
-    def _fill_bank_a_real(self, layer: int, data: RealData) -> np.ndarray:
-        """Replay the captured prefix and timed chunk with the full MLA Block's pass-1 weights.
-
-        The final forward writes the current KV rows and returns the group's top-k
-        in natural row order as int32 [CHUNK_TOKENS, topk].
-        """
+    def _fill_bank_a_real(self, group: int) -> None:
+        """Keep the actual pass-1 route record. Copy raw indices only for the row-count report."""
+        layer = self.groups[group][0]
+        data = self.group_data[group]
         slot = self.ids.index(layer)
-        # Align the first layer index with the cache slot so the pre-send reads the shared MLA Block's slot.
         mla = ttMLA(
             self.config,
             self._pass1_weights[layer],
             self.mesh,
             layer_idx=layer,
-            **dict(self.common, first_layer_idx=layer - slot),
+            **self.common,
         )
+        # A later indexer invalidates the address cache. Its record must not overwrite this one.
+        mla._dispatch_plan_slot = self.mla_by_layer[layer]._dispatch_plan_slot
         index_cache = init_kvpe_cache(
             kvpe_cache_head_dim=self.config.index_head_dim,
             mesh_device=self.mesh,
@@ -512,46 +488,73 @@ class TwoBankSparseSdpaPerfCase:
         idx = chunk_topk(
             mla, x, self.rope, self.cache, start=self.prior, cache_layer_idx=slot, index_kv_cache=index_cache
         )
-        natural = topk_from_device(self.mesh, idx, self.prior)
+        self.plans[group] = mla._sparse_dispatch_plan(idx, self.prior, None)
+        assert self.plans[group].sp_axis is not None, "pass 1 must have recorded the KV routes"
+        self.topks[group] = ttnn.clone(idx)
         free([x, idx])
         ttnn.synchronize_device(self.mesh)
-        if mla._dispatch is not None:
-            mla._dispatch.invalidate()  # Keep pass-1 plans and pre-sends out of pass 2.
+        mla._dispatch.invalidate()
         free(index_cache)
         del mla
         gc.collect()
-        return natural
 
     def reset_saved_kv(self) -> None:
         """Rewind the synthetic per-layer rings without allocating while a trace is live."""
         if self.prefix is not None:
             reset_rows(self.window.saved_kv, self.prefix)
 
-    def _step_kwargs(self, layer: int, presend: bool, **window):
-        """Only pre-send to a consecutive layer reusing this pass-1 top-k set."""
+    def forward(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
+        """Standalone joint-plan reference used by the dispatch tests."""
+        mla = self.mla_by_layer[layer]
         group = self.group_of[layer]
-        presend = presend and self.group_of.get(layer + 1) == group
-        return dict(
+        return mla.forward(
+            self.hidden,
+            self.rope,
+            self.cache,
             cache_layer_idx=self.ids.index(layer),
             cache_user_id=0,
             indexer_indices=self.topks[group],
             metadata=self.metadata,
-            attention=Pass2Attention(self.mla_by_layer[layer], index_set=self.index_sets[group], **window),
-            next_step=PresendStep(layer_offset=1) if presend else None,
+            attention=Pass2Attention(mla, index_set=group),
+            next_step=PresendStep(layer_offset=1) if presend and self.group_of.get(layer + 1) == group else None,
         )
 
-    def forward(self, layer: int, *, presend: bool = True, **window) -> ttnn.Tensor:
-        """Run pass-2 attention with device metadata for trace replay."""
-        return self.mla_by_layer[layer].forward(
-            self.hidden, self.rope, self.cache, **self._step_kwargs(layer, presend, **window)
-        )
+    def _record_routes(self):
+        """Synthetic and staged top-k inputs skip pass 1. Record their routes once before timing."""
+        for group, layers in enumerate(self.groups):
+            if group in self.plans:
+                continue
+            mla = self.mla_by_layer[layers[0]]
+            mla._dispatch.invalidate()
+            plan = mla._sparse_dispatch_plan(self.topks[group], self.prior, self.metadata)
+            slot = mla._sparse_dispatch_slot_kwargs(self.cache.storage, self.ids.index(layers[0]), self.metadata)
+            mla._kv_send(self.cache.storage, mla._pass2_buffer(0), plan, SparseKvDispatchPart.PREFIX, slot)
+            self.plans[group] = plan
 
-    def forward_transformer_block(self, layer: int, *, presend: bool = True, **window) -> ttnn.Tensor:
-        """Run the pass-2 TransformerBlock on the raw captured input."""
-        out, _ = self.transformer_blocks[layer].forward(
-            self.hidden_raw, self.rope, self.cache, **self._step_kwargs(layer, presend, **window)
+    def _bank_a(self, layer):
+        slot = self.ids.index(layer)
+        return BankA(self.plans[self.group_of[layer]], slot, 0 if slot % 2 == 0 else None)
+
+    def _run_layer(self, layer, incoming, outgoing, *, transformer_block=False):
+        mla = self.mla_by_layer[layer]
+        kwargs = dict(
+            cache_layer_idx=incoming.cache_layer_idx,
+            cache_user_id=0,
+            indexer_indices=incoming.plan.compact_indices,
+            metadata=self.metadata,
+            attention=Pass2Attention(
+                mla,
+                index_set=incoming.plan.generation,
+                bank_a=incoming,
+                window_prepared=layer != self.ids[0],
+                prepare_next=outgoing is not None,
+            ),
+            next_step=outgoing,
         )
-        return out
+        if transformer_block:
+            out, _ = self.transformer_blocks[layer].forward(self.hidden_raw, self.rope, self.cache, **kwargs)
+            return out
+        return mla.forward(self.hidden, self.rope, self.cache, **kwargs)
 
     def timing_metadata(self, device_params):
         """Metrics shared by all MLA and TransformerBlock roles in this case."""
@@ -567,79 +570,65 @@ class TwoBankSparseSdpaPerfCase:
         }
 
     def role_steps(self, role: str, *, transformer_block: bool = False):
-        """Bind one schedule position. Only the first layer pays for the shared write extent and initial restore."""
-        run = self.forward_transformer_block if transformer_block else self.forward
-        first, shared = self.ids[:2]
-        layer = {"first_full": first, "full": self.groups[-1][0]}.get(role, shared)
-        mla = self.mla_by_layer[layer]
-        index = mla._two_bank
-        initial = role == "first_full"
+        """Run predecessors once. Only the window tail changes when repeating the same consumer."""
+        self._record_routes()
+        first = self.ids[0]
+        layer = {
+            "first_full": first,
+            "shared_presend": first + 1,
+            "shared_last": first + 1,
+            "boundary": self.groups[0][-1],
+            "full": self.groups[-1][0],
+        }[role]
         self.reset_saved_kv()
-        if not initial:
-            # The benchmark may omit layers between groups. Only a shared receiver
-            # inherits the first layer's prefix and prepared window directly.
-            free(self.forward(first, prepare_next=True))
-        entry = mla._dispatch.prefetched[shared] if role in SHARED_ROLES else None
+        incoming = self._bank_a(first)
+        # The last pass-1 layer seeds the first pass-2 bank A across the gate.
+        incoming.presend(self.mla_by_layer[first], self.cache, 0, self.metadata)()
+        for prev in range(first, layer):
+            target = self._bank_a(prev + 1)
+            free(self._run_layer(prev, incoming, target))
+            incoming = target
+        assert incoming.sent
+        outgoing = None if role == "shared_last" else self._bank_a(layer + 1)
+        if outgoing:
+            assert (outgoing.plan is not incoming.plan) == (role == "boundary")
+        mla = self.mla_by_layer[layer]
 
         def prepare():
             self.reset_saved_kv()
-            if not initial:
+            if layer != first:
                 self.window.restore(self.metadata, layer - self.config.loop_first_layer)
+            if role == "full":
+                # The previous group owns the joint buffer on entry to a new group.
+                mla._two_bank.drop_joint()
 
         def step():
-            if entry is not None:
-                mla._dispatch.prefetched[shared] = entry
-            elif not initial:
-                # A new group builds its own list even on a repeated sample.
-                index.drop_joint()
-                mla._dispatch.prefetched.pop(layer, None)
-            return run(
-                layer,
-                presend=role not in ("boundary", "shared_last"),
-                prepare_next=role != "shared_last",
-                window_prepared=not initial,
-            )
+            return self._run_layer(layer, incoming, outgoing, transformer_block=transformer_block)
 
-        if role == "full":
-            prepare()
-        # On a shared layer compare the sequentially prepared prefix to the
-        # independent sample setup used by eager timing and replay.
-        sequential = self._check_production_path(role, layer, step)
-        if role in SHARED_ROLES:
+        sequential = self._check_production_path(role, layer, step, outgoing)
+        if layer != first:
             prepare()
             fresh = step()
             for chip, (a, b) in enumerate(zip(_device_tensors(sequential), _device_tensors(fresh), strict=True)):
                 assert torch.equal(a, b), (role, chip, "rewound vs sequential")
             free(fresh)
         free(sequential)
-        if role == "shared_presend":
-            # Consume the pre-send in the terminal layer.
-            receiver = layer + 1
-            free(
-                self._check_production_path(
-                    "shared_last",
-                    receiver,
-                    lambda: self.forward(receiver, presend=False, window_prepared=True),
-                )
-            )
         return prepare, step
 
-    def _check_production_path(self, role: str, layer: int, step) -> ttnn.Tensor:
-        """Check every dispatch in order, including any overlapped prefix send."""
+    def _check_production_path(self, role: str, layer: int, step, outgoing) -> ttnn.Tensor:
+        """Check the window dispatch and the successor's exact physical plan before timing."""
         part = SparseKvDispatchPart
-        want = {
-            "first_full": ([part.ALL, part.PREFIX], [True]),
-            "shared_presend": ([part.REST, part.PREFIX], [False]),
-            "shared_last": ([part.REST], [False]),
-            "boundary": ([part.REST], [False]),
-            "full": ([part.ALL, part.PREFIX], [True]),
-        }[role]
         mla = self.mla_by_layer[layer]
         index = mla._two_bank
         send, joint_for = mla._kv_send, index.joint_for
         parts, built = [], []
 
         def recording_send(storage, output, plan, part, slot):
+            if part == SparseKvDispatchPart.ALL:
+                assert plan is outgoing.plan and plan.sp_axis is not None
+                assert slot["batch_slot_layer_idx"] == outgoing.cache_layer_idx
+            else:
+                assert plan is index._chunk.window_plan
             parts.append(part)
             return send(storage, output, plan, part, slot)
 
@@ -648,6 +637,7 @@ class TwoBankSparseSdpaPerfCase:
             built.append(was_built)
             return joint, was_built
 
+        builds = mla._dispatch.builds
         with (
             # Compile the trace-only grid placement during this existing untimed call.
             patch.object(mla, "_trace_controller", SubDeviceTraceController(self.mesh)),
@@ -664,7 +654,9 @@ class TwoBankSparseSdpaPerfCase:
             result = step()
         ttnn.synchronize_device(self.mesh)
         write.assert_called_once()
-        expected_cores = mla._dispatch_cores if part.PREFIX in want[0] else None
+        assert mla._dispatch.builds - builds == int(role == "first_full"), role
+        assert outgoing is None or outgoing.sent
+        expected_cores = mla._dispatch_cores if outgoing else None
         assert write.call_args.kwargs["sub_core_grids"] == expected_cores, role
         mode = ttnn.experimental.WindowTransfer
         local = layer - self.config.loop_first_layer
@@ -673,7 +665,8 @@ class TwoBankSparseSdpaPerfCase:
         assert [(call.kwargs["layer"], call.kwargs["mode"]) for call in transfer.call_args_list] == expected, role
         assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
         print(f"production path {role} (layer {layer}): sends {parts}, joint list built {built}")
-        assert (parts, built) == want, f"{role}: got {(parts, built)}, expected {want}"
+        assert parts == ([part.REST, part.ALL] if outgoing else [part.REST]), role
+        assert built == [role in ("first_full", "full")], role
 
         return result
 
@@ -692,6 +685,7 @@ class TwoBankSparseSdpaPerfCase:
 
     def free(self) -> None:
         free([self.prefix, *self.topks.values(), self.hidden, self.hidden_raw, *self.metadata, self.cache.storage])
+        self.plans.clear()
         self.mla_by_layer.clear()
         self.transformer_blocks.clear()
         gc.collect()
