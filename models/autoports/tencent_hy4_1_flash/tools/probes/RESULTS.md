@@ -1,7 +1,8 @@
 # Platform probes (QB2, 4 x p300c, mesh 1x4), 2026-12-25
 
-Checkout fed06402716 + the probes of this commit; firmware 19.8.1.0, KMD 2.10.0. AICLK 1350 MHz idle-open and under
-load (sysfs `tt_aiclk`, sampled every 5 ms during the runs; 800 when closed). Times are the chip's wall clock
+Checkout fed06402716 + the probes of this commit; firmware 19.8.1.0, KMD 2.10.0. AICLK 1350 MHz on chip 0 through
+the DRAM read runs (sysfs `tt_aiclk`, every 5 ms; 800 with the device closed); NOT measured under a compute (matmul) load.
+One open logged 1337 MHz. Times are the chip's wall clock
 (`get_timestamp()`) / 1.35 GHz; numbers are medians over rounds, and equal on the 4 chips unless a range is given.
 Run: `tools/djob.sh -- python tools/probes/<probe>.py`.
 
@@ -75,7 +76,8 @@ input ready on all chips to the output ready on all chips.
 
 - Of the 2.31 us: ~0.30 send, the 2-hop packet lands ~1.9 after the start, ~0.36 for the adds.
 - Values checked exactly (integer patterns, 0 wrong). Slots are added in chip order, so the replicas are bitwise equal.
-- One link, one hop, 112 KB streamed: 4 KB packets 26 GB/s, 8 KB 39 GB/s, 14 KB no better. A fused write + atomic with flush
+- Lanes were cores (5,0) and (6,0), with idle NoCs; no other placement was tried.
+- One link, one hop, 112 KB streamed (the 1.1 us hop latency subtracted): 4 KB packets 26 GB/s, 8 KB 39 GB/s, 14 KB no better. A fused write + atomic with flush
   on EVERY packet halves that (4 KB: 10 GB/s): bump the counter only on the last packet of a group.
 - 96 KB: 2-2.6 us are the adds of 24 tiles on each lane core; land the packets on more adding cores instead.
 - Pitfall: packets sent round the two ways have no order between them: one counter per way (the first version read
