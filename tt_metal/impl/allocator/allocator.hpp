@@ -129,6 +129,7 @@ public:
     void dump_memory_blocks(const BufferType& buffer_type, std::ostream& out) const;
 
     std::optional<DeviceAddr> get_lowest_occupied_l1_address(std::uint32_t bank_id) const;
+    std::optional<DeviceAddr> get_lowest_occupied_hybrid_l1_address(const CoreRangeSet& compute_cores) const;
 
     void shrink_allocator_size(const BufferType& buffer_type, DeviceAddr shrink_size, bool bottom_up = true);
     void reset_allocator_size(const BufferType& buffer_type);
@@ -209,6 +210,13 @@ private:
     // buffer type without a region, such as SYSTEM_MEMORY, has no manager.
     std::array<BankedRegion, enchantum::count<BufferType>> regions_;
     std::unordered_set<Buffer*> allocated_buffers_;
+
+    struct HybridL1Frontier {
+        CoreRangeSet cores;
+        std::uint32_t lowest_offset_bank;
+        std::optional<DeviceAddr> per_core_address;
+    };
+    mutable std::optional<HybridL1Frontier> hybrid_l1_frontier_;
 
     // HYBRID mode: device allocators to query per-bank ranges during lockstep allocation.
     std::vector<AllocatorImpl*> hybrid_device_allocators_;
