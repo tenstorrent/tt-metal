@@ -239,6 +239,35 @@ void ffn() {
     token(d::T_PART);
     mark(3);
 }
+// q, k, v, g of the unnormalised h (3 columns per core) for the prep cores, then o_proj of what comes back
+template <uint32_t WCB, uint32_t U>
+void attention() {
+    if (me < 24) {
+        matmul<WCB, U, d::HT, 3>(d::ACT_H);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(d::QKV);
+        cb_reserve_back(d::QKV, 3);
+        for (uint32_t i = 0; i < 3; ++i) {
+            pack_tile(i, d::QKV);
+        }
+        cb_push_back(d::QKV, 3);
+        tile_regs_release();
+    } else {
+        cb_wait_front(d::ACT_H, d::HT);
+    }
+    cb_pop_front(d::ACT_H, d::HT);
+    take(d::INV);  // the pre norm's 1 / rms is applied on the prep cores
+    mark(11);
+    matmul<WCB, U, 32, d::HC>(d::ACT_O);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_at(d::LAND, (n_ar & 1) * 32 + CHIP * 8, d::HC);
+    tile_regs_release();
+    cb_pop_front(d::ACT_O, 32);
+    token(d::T_PART);
+    mark(12);
+}
 }  // namespace
 
 void kernel_main() {
@@ -251,11 +280,20 @@ void kernel_main() {
     mark(0);
     emit_x();
     for (uint32_t l = 0; l < LAYERS; ++l) {
-        ffn<d::WM, UM>();
-        reduce_chips();
-        mark(4);
-        residual(l + 1 < LAYERS);
-        mark(5);
+        if constexpr (HALVES & 1) {
+            attention<d::WA, UA>();
+            reduce_chips();
+            mark(13);
+            residual(HALVES & 2 || l + 1 < LAYERS);
+            mark(14);
+        }
+        if constexpr (HALVES & 2) {
+            ffn<d::WM, UM>();
+            reduce_chips();
+            mark(4);
+            residual(l + 1 < LAYERS);
+            mark(5);
+        }
     }
     PACK((tensix_sync()));
     mark(6);

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Decode program: CB indices, sync words, small helpers (tt/decode.py builds the matching descriptors).
-// Defines from the host: ROWS (tile height), NV (valid rows), LAYERS, CHIP, and per kernel its own.
+// Defines from the host: ROWS (tile height = user rows), NV (users), LAYERS, CHIP, HALVES (1 attention, 2 FFN, 3 both),
+// GLOBAL_LO / HI (bit per layer: full attention), SYNC / POS (L1 tensors on every core), O_* (offsets of the buffers other
+// cores write to from CB LAND, the first CB of every core; the host derives them from the allocation order, check() compares).
 #pragma once
 #include <cstdint>
 
@@ -26,6 +28,42 @@ constexpr uint32_t SUM = 15;                                      // root: 2 x f
 constexpr uint32_t T_SUM = 16, INV_OUT = 17;                      // root
 constexpr uint32_t RING = 18, WA = 19, WM = 20;
 constexpr uint32_t COL = 21;  // hubs: the collector's copy of the slices, 208 x bf16
+constexpr uint32_t ACT_O = 22;  // 32 x bf16: gated attention output (this chip's 8 heads)
+constexpr uint32_t QKV = 23;    // streams 0-23: 3 x fp32, columns of q | g | k | v
+// every core: per user 5 x 16-row bf16 tiles: q heads (rows 0-7) x 4, then the new K, V row (16 exponents, 16 x 16 B)
+constexpr uint32_t Q = 24;
+// prep cores (one per user), 16-row tiles
+constexpr uint32_t P_IN = 30;    // 12 x fp32: q heads (rows 0-7) + k (row 8) x 4, g x 4, v (row 0) x 4
+constexpr uint32_t P_ROPE = 31;  // cos, cos, sin, sin of the user's position
+constexpr uint32_t P_TAB = 32;   // cos A x 2, sin A x 2, cos B x 2, sin B x 2 (position = 1024 A + B)
+constexpr uint32_t P_NRM = 33, P_SCALE = 34, P_Q = 35, P_KV = 36, P_G = 37, P_INVX = 38;
+constexpr uint32_t P_R2 = 39;    // [8 groups][5] x fp32
+constexpr uint32_t P_OUT = 40, T_PIN = 41, T_R2 = 42;
+// SDPA cores, 16-row tiles
+constexpr uint32_t KRING = 45, KV = 46;  // KV blocks: 64-B units / bfp8 tiles
+constexpr uint32_t E = 47;               // exp(scores), bf16
+constexpr uint32_t EACC = 48, R_OUT = 49, MASK = 50, T_Q = 51, T_R1 = 52, R1_OUT = 53;
+constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members][5] x fp32
+constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]
+constexpr uint32_t T16 = 1024, T32 = 2048;  // bytes of a 16-row tile
+constexpr uint32_t SDPA = 64, BLOCK = 128, WINDOW = 2048, KVB = 34816;  // SDPA cores, tokens and bytes of a KV block
+
+struct Range {  // KV blocks lo..hi that a token at pos attends to in this layer
+    uint32_t lo, hi;
+};
+inline Range range(uint32_t layer, uint32_t pos) {
+    const bool global = (layer < 32 ? GLOBAL_LO >> layer : GLOBAL_HI >> (layer - 32)) & 1;
+    return {global || pos < WINDOW ? 0 : (pos - WINDOW + 1) / BLOCK, pos / BLOCK};
+}
+// SDPA core c: its first block of the range and how many it has (every 64th)
+inline uint32_t first_block(Range r, uint32_t c) { return r.lo + ((c - r.lo) & (SDPA - 1)); }
+inline uint32_t n_blocks(Range r, uint32_t c) {
+    const uint32_t j = first_block(r, c);
+    return j > r.hi ? 0 : (r.hi - j) / SDPA + 1;
+}
+// the L1 data cache of the TRISCs outlives a launch: call before the first position()
+FORCE_INLINE void fresh() { asm volatile("fence"); }
+inline uint32_t position(uint32_t u) { return reinterpret_cast<volatile uint32_t*>(POS)[u]; }
 // sync words (16 B each) in a persistent L1 tensor at the same address on every core; all counters only grow
 constexpr uint32_t F_ACT = 0;     // + stream: slices handed to the collector
 constexpr uint32_t F_INV = 26;    // 1 / rms multicasts
@@ -33,8 +71,15 @@ constexpr uint32_t F_COL = 27;    // slices the collector has multicast
 constexpr uint32_t F_LAND = 28;   // + chip: partials landed from that chip
 constexpr uint32_t F_READY = 32;  // hubs: launches the peers have started
 constexpr uint32_t F_PROD = 33;   // + producer: partials handed to the hub
+constexpr uint32_t F_BAD = 46;    // an address of the host's differs from the CB's
+constexpr uint32_t F_QK = 64;     // prep: + stream: q, k, v, g columns delivered
+constexpr uint32_t F_Q = 96;      // + user: queries multicast
+constexpr uint32_t F_R1 = 112;    // reduce leaders: + 8 * (user / 8) + member
+constexpr uint32_t F_R2 = 128;    // prep: + group
+constexpr uint32_t F_OUT = 136;   // collector: + user: attention rows delivered
+constexpr uint32_t F_COLO = 152;  // attention rows multicast
 constexpr uint32_t P_STATE = 48;  // counters kept across launches, 8 words per RISC: BRISC 48.., NCRISC 56..
-constexpr uint32_t MARKS = 1024;  // byte offset of the timestamps: 3 RISC groups x 64 words
+constexpr uint32_t MARKS = 4096;  // byte offset of the timestamps: 3 RISC groups x 64 words
 constexpr uint32_t EMPTY = 0xFFFFFFFF;
 
 #if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
@@ -51,6 +96,22 @@ constexpr uint32_t MARK0 = 0, STATE = P_STATE;
 #else
 constexpr uint32_t MARK0 = 64, STATE = P_STATE + 8;
 #endif
+#define A_LAND get_write_ptr(d::LAND)
+#define A_INV (A_LAND + O_INV)
+#define A_Q (A_LAND + O_Q)
+#define A_ACT_H (A_LAND + O_ACT_H)
+#define A_ACT_F (A_LAND + O_ACT_F)
+#define A_ACT_O (A_LAND + O_ACT_O)
+#define A_HUBIN (A_LAND + O_HUBIN)
+#define A_COL (A_LAND + O_COL)
+#define A_P_IN (A_LAND + O_P_IN)
+#define A_P_R2 (A_LAND + O_P_R2)
+#define A_R1 (A_LAND + O_R1)
+FORCE_INLINE void check(uint32_t cb, uint32_t addr) {
+    if (get_write_ptr(cb) != addr) {
+        *word(SYNC, F_BAD) = 0x1000 + cb;
+    }
+}
 FORCE_INLINE void mark(uint32_t base, uint32_t i) {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + MARKS)[MARK0 + i] = static_cast<uint32_t>(get_timestamp());
 }

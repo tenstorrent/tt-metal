@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// SDPA core C compute. Per user: e = exp(Q @ K^T) (scores are bounded by 43.8, no max needed), e @ V and the row sums of the
+// same rounded e, over this core's KV blocks; then the sums of its group for the users it leads, members in order.
+#include <cstdint>
+
+#include "api/compute/common.h"
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/matmul.h"
+#include "api/compute/pack.h"
+#include "api/compute/reconfig_data_format.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/sfpu_row_sum.h"
+#include "api/compute/tile_move_copy.h"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+namespace {
+constexpr VectorMode TOP = VectorMode::R;
+constexpr uint32_t UNITS = d::KVB / 64, MAXB = 8;  // blocks per accumulation
+FORCE_INLINE void take(uint32_t t) {
+    cb_wait_front(t, 1);
+    cb_pop_front(t, 1);
+}
+// the tile CB over the ring points at the b-th waiting block
+FORCE_INLINE void point(uint32_t b) {
+    UNPACK(({
+        const LocalCBInterface& r = get_local_cb_interface(d::KRING);
+        uint32_t p = r.fifo_rd_ptr + b * (d::KVB / 16);
+        get_local_cb_interface(d::KV).fifo_rd_ptr = p >= r.fifo_limit ? p - r.fifo_size : p;
+    }));
+}
+FORCE_INLINE void copy_from(uint32_t cb) {
+    reconfig_full_operand_srca(cb);
+    copy_init(cb);
+}
+FORCE_INLINE void pack5(uint32_t cb) {
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb);
+    cb_reserve_back(cb, 5);
+    for (uint32_t i = 0; i < 5; ++i) {
+        pack_tile(i, cb);
+    }
+    cb_push_back(cb, 5);
+    tile_regs_release();
+}
+void attend(uint32_t u, uint32_t nb, bool mask_first, bool mask_last) {
+    for (uint32_t done = 0; done < nb;) {
+        const uint32_t m = nb - done < MAXB ? nb - done : MAXB;
+        cb_wait_front(d::KRING, m * UNITS);
+        cb_reserve_back(d::E, 4 * MAXB);
+        for (uint32_t b = 0; b < m; ++b) {
+            point(b);
+            reconfig_full_operand<SrcOrder::Reverse>(d::Q, d::KV);
+            matmul_block_init(d::Q, d::KV, 1, 4, 1, 4);
+            tile_regs_acquire();
+            for (uint32_t i = 0; i < 4; ++i) {
+                matmul_block(d::Q, d::KV, 5 * u + i, 4 * i, 0, 1, 4, 1, 4);
+            }
+            exp_tile_init<false>();
+            for (uint32_t i = 0; i < 4; ++i) {
+                exp_tile<false>(i, TOP);
+            }
+            if ((mask_first && done + b == 0) || (mask_last && done + b == nb - 1)) {
+                cb_wait_front(d::MASK, 4);
+                copy_from(d::MASK);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    copy_tile(d::MASK, i, 4);
+                    sfpu_mul_bcast_row_init();
+                    sfpu_mul_bcast_row(i, 4);
+                }
+                cb_pop_front(d::MASK, 4);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(d::E);
+            for (uint32_t i = 0; i < 4; ++i) {
+                pack_tile<true>(i, d::E, 4 * b + i);
+            }
+            tile_regs_release();
+        }
+        cb_push_back(d::E, 4 * MAXB);
+        cb_wait_front(d::E, 4 * MAXB);
+        tile_regs_acquire();
+        if (done) {
+            cb_wait_front(d::EACC, 5);
+            copy_from(d::EACC);
+            for (uint32_t i = 0; i < 5; ++i) {
+                copy_tile(d::EACC, i, i);
+            }
+            cb_pop_front(d::EACC, 5);
+        }
+        reconfig_full_operand<SrcOrder::Reverse>(d::E, d::KV);
+        matmul_block_init(d::E, d::KV, 0, 4, 1, 4);
+        for (uint32_t b = 0; b < m; ++b) {
+            point(b);
+            for (uint32_t i = 0; i < 4; ++i) {
+                matmul_block(d::E, d::KV, 4 * b + i, 16 + 4 * i, 0, 0, 4, 1, 4);
+            }
+        }
+        reconfig_full_operand(d::E, d::E);
+        add_init(d::E, d::E, true);
+        for (uint32_t i = 0; i < 2 * m; ++i) {
+            add_tiles(d::E, d::E, 2 * i, 2 * i + 1, 4);
+        }
+        done += m;
+        if (done == nb) {
+            sfpu_row_sum_init();
+            sfpu_row_sum_band_pair<0, 1>(4);
+            sfpu_row_sum_band_pair<2, 3>(4);
+        }
+        pack5(done == nb ? d::R_OUT : d::EACC);
+        cb_pop_front(d::E, 4 * MAXB);
+        cb_pop_front(d::KRING, m * UNITS);
+    }
+}
+}  // namespace
+void kernel_main() {
+    d::fresh();
+    const uint32_t C = get_arg_val<uint32_t>(0), me = C % 8, grp = C / 8;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
+    for (uint32_t l = 0; l < LAYERS; ++l) {
+        for (uint32_t u = 0; u < NV; ++u) {
+            const uint32_t pos = d::position(u);
+            const d::Range r = d::range(l, pos);
+            const uint32_t nb = d::n_blocks(r, C);
+            if (nb) {
+                take(d::T_Q);
+                attend(u, nb, r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK,
+                       r.hi % d::SDPA == C && pos % d::BLOCK != d::BLOCK - 1);
+            }
+        }
+        for (uint32_t u = me; u < NV; u += 8) {
+            const d::Range r = d::range(l, d::position(u));
+            bool any = false;
+            for (uint32_t m = 0; m < 8; ++m) {
+                any |= d::n_blocks(r, 8 * grp + m) > 0;
+            }
+            if (!any) {
+                continue;
+            }
+            take(d::T_R1);
+            tile_regs_acquire();
+            copy_from(d::R1);
+            bool first = true;
+            for (uint32_t m = 0; m < 8; ++m) {
+                if (!d::n_blocks(r, 8 * grp + m)) {
+                    continue;
+                }
+                for (uint32_t t = 0; t < 5; ++t) {
+                    copy_tile(d::R1, (u / 8 * 8 + m) * 5 + t, first ? t : 5);
+                    if (!first) {
+                        add_binary_tile_init();
+                        add_binary_tile(t, 5, t, TOP);
+                    }
+                }
+                first = false;
+            }
+            pack5(d::R1_OUT);
+        }
+    }
+}

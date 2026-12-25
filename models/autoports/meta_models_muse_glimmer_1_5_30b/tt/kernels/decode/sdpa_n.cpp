@@ -1,0 +1,151 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+// SDPA core C, NCRISC (NoC1): hands the queries over (the owner of the tail block first inserts the new K, V row, in L1 and
+// in DRAM), sends this core's partial sums to the user's leader in its group of 8, and, as leader, the group's sum to the
+// user's prep core. An event loop: nothing waits behind another user.
+#include "api/dataflow/dataflow_api.h"
+#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+namespace {
+FORCE_INLINE volatile tt_l1_ptr uint32_t* at(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
+FORCE_INLINE bool ready(uint32_t w, uint32_t n) { return static_cast<int32_t>(*d::word(SYNC, w) - n) >= 0; }
+FORCE_INLINE void token(uint32_t t) {
+    cb_reserve_back(t, 1);
+    cb_push_back(t, 1);
+}
+// 128 tokens' keep / drop as row 0 of four fp32 tiles
+void mask(uint32_t from, uint32_t to) {
+    cb_reserve_back(d::MASK, 4);
+    const uint32_t w = get_write_ptr(d::MASK);
+    for (uint32_t t = 0; t < d::BLOCK; ++t) {
+        at(w + t / 32 * d::T32 + (t % 32) / 16 * 1024)[t % 16] = t >= from && t < to ? 0x3F800000 : 0;
+    }
+    cb_push_back(d::MASK, 4);
+}
+}  // namespace
+void kernel_main() {
+    uint32_t a = 0;
+    const uint32_t C = get_arg_val<uint32_t>(a++);
+    const uint32_t kv = a;
+    a += LAYERS;
+    const uint32_t group = a;  // NoC (x, y) of the 8 cores of this group
+    a += 16;
+    const uint32_t prep = a;  // of the users' prep cores
+    const uint32_t me = C % 8, grp = C / 8;
+    d::check(d::Q, A_Q);
+    d::check(d::R1, A_R1);
+    volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
+    uint32_t n = st[0];
+    cb_wait_front(d::PT, 1);
+    invalidate_l1_cache();
+    const uint32_t pt = get_read_ptr(d::PT);
+    const LocalCBInterface& k = get_local_cb_interface(d::KRING);
+    const uint32_t ring = k.fifo_limit - k.fifo_size, slots = k.fifo_size / d::KVB;
+    uint32_t seq = 0;  // blocks of this core before the current user
+    for (uint32_t l = 0; l < LAYERS; ++l) {
+        ++n;
+        uint32_t q = 0, o = 0, li = me, lo = me;  // next user to: get its query, send its sum, reduce, send the reduction
+        auto mine = [&](uint32_t u) { return d::n_blocks(d::range(l, d::position(u)), C); };
+        auto any = [&](uint32_t u) {
+            const d::Range r = d::range(l, d::position(u));
+            bool x = false;
+            for (uint32_t m = 0; m < 8; ++m) {
+                x |= d::n_blocks(r, 8 * grp + m) > 0;
+            }
+            return x;
+        };
+        while (q < NV || o < NV || li < NV || lo < NV) {
+            invalidate_l1_cache();
+            if (q < NV) {
+                const uint32_t pos = d::position(q);
+                const d::Range r = d::range(l, pos);
+                const uint32_t nb = d::n_blocks(r, C);
+                if (!nb) {
+                    ++q;
+                } else if (ready(d::F_Q + q, n)) {
+                    const bool tail = r.hi % d::SDPA == C;
+                    const uint32_t end = (seq + nb) * (d::KVB / 64);
+                    // never block here: the compute kernel may itself wait for this loop to drain its output
+                    if (cb_pages_reservable_at_back(d::MASK, 8) && cb_pages_reservable_at_back(d::T_Q, 1) &&
+                        (!tail || static_cast<int16_t>(*get_cb_tiles_received_ptr(d::KRING) - end) >= 0)) {
+                        if (r.lo % d::SDPA == C && r.lo > 0 && (pos - d::WINDOW + 1) % d::BLOCK) {
+                            mask((pos - d::WINDOW + 1) % d::BLOCK, d::BLOCK);
+                        }
+                        if (tail) {
+                            const uint32_t blk = ring + (seq + nb - 1) % slots * d::KVB, t = pos % d::BLOCK, row = t % 32;
+                            const uint32_t rec = A_Q + q * 5 * d::T16 + 4 * d::T16, jt = t / 32;
+                            const uint32_t p = at(pt)[q * PT_W + r.hi / d::SDPA];
+                            const uint64_t dram =
+                                get_noc_addr_from_bank_id<true>(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB);
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                const uint32_t off = (i < 4 ? 4 * i + jt : 16 + 4 * jt + i - 4) * 1088;
+                                for (uint32_t f = 0; f < 2; ++f) {
+                                    const uint32_t face = row / 16 * 2 + f;
+                                    reinterpret_cast<volatile tt_l1_ptr uint8_t*>(blk + off)[face * 16 + row % 16] =
+                                        reinterpret_cast<volatile tt_l1_ptr uint8_t*>(rec)[2 * i + f];
+                                    for (uint32_t w = 0; w < 4; ++w) {
+                                        at(blk + off + 64 + face * 256 + row % 16 * 16)[w] = at(rec + 16 + 16 * (2 * i + f))[w];
+                                    }
+                                }
+                                noc_async_write(blk + off, dram + off, 1088);
+                            }
+                            noc_async_writes_flushed();  // the block's L1 is reused once the compute kernel frees it
+                            if (t != d::BLOCK - 1) {
+                                mask(0, t + 1);
+                            }
+                        }
+                        token(d::T_Q);
+                        seq += nb;
+                        ++q;
+                    }
+                }
+            }
+            if (o < NV) {
+                if (!mine(o)) {
+                    ++o;
+                } else if (cb_pages_available_at_front(d::R_OUT, 5)) {
+                    const uint32_t x = get_arg_val<uint32_t>(group + 2 * (o % 8)), y = get_arg_val<uint32_t>(group + 2 * (o % 8) + 1);
+                    const uint32_t slot = o / 8 * 8 + me;
+                    noc_async_write(get_read_ptr(d::R_OUT), get_noc_addr(x, y, A_R1 + slot * 5 * d::T32), 5 * d::T32);
+                    // a word of my own as the source: F_R1 + slot is another member's landing place on a leader
+                    volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 2);
+                    noc_async_writes_flushed();
+                    *f = n;
+                    noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R1 + slot)), 4);
+                    noc_async_writes_flushed();
+                    cb_pop_front(d::R_OUT, 5);
+                    ++o;
+                }
+            }
+            if (li < NV) {
+                bool all = true;
+                const d::Range r = d::range(l, d::position(li));
+                for (uint32_t m = 0; m < 8; ++m) {
+                    all &= d::n_blocks(r, 8 * grp + m) == 0 || ready(d::F_R1 + li / 8 * 8 + m, n);
+                }
+                if (all) {
+                    if (any(li)) {
+                        token(d::T_R1);
+                    }
+                    li += 8;
+                }
+            }
+            if (lo < NV) {
+                if (!any(lo)) {
+                    lo += 8;
+                } else if (cb_pages_available_at_front(d::R1_OUT, 5)) {
+                    const uint32_t x = get_arg_val<uint32_t>(prep + 2 * lo), y = get_arg_val<uint32_t>(prep + 2 * lo + 1);
+                    noc_async_write(get_read_ptr(d::R1_OUT), get_noc_addr(x, y, A_P_R2 + grp * 5 * d::T32), 5 * d::T32);
+                    volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::P_STATE + 3);
+                    noc_async_writes_flushed();
+                    *f = n;
+                    noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, SYNC + 16 * (d::F_R2 + grp)), 4);
+                    noc_async_writes_flushed();
+                    cb_pop_front(d::R1_OUT, 5);
+                    lo += 8;
+                }
+            }
+        }
+    }
+    noc_async_full_barrier();
+    st[0] = n;
+}

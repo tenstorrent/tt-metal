@@ -19,7 +19,7 @@ struct Stream {
     uint32_t n_issued = 0, n_done = 0;
     uint32_t units[16];  // per transaction id: units to push when it lands
     uint32_t pend_skip = 0;
-    uint64_t noc[4];  // DRAM endpoints (1, or the 4 banks of streams 24 / 25)
+    uint64_t noc[8];  // DRAM endpoints (1, the 4 banks of streams 24 / 25, or all 8 for KV blocks)
     uint32_t vc, cur_len = 0, cur_ep = 0xFF;
 
     void init(uint32_t cb_, uint32_t window_, uint32_t vc_) {
@@ -102,6 +102,16 @@ struct Stream {
                 a += len;
                 left -= len;
             }
+        }
+    }
+    // one KV block (the ring holds a whole number of them)
+    void block(uint32_t bank, uint32_t src, uint32_t bytes) {
+        contiguous(bytes);
+        for (uint32_t left = bytes; left;) {
+            const uint32_t len = left < BURST ? left : BURST;
+            chunk(bank, src, len);
+            src += len;
+            left -= len;
         }
     }
     void finish() {

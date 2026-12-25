@@ -7,15 +7,14 @@
 
 namespace {
 uint32_t sync, me, col_x, col_y, hub_noc_x, hub_noc_y, hub_slot, root_x, root_y, sum_addr, w_addr;
-uint32_t n_act, n_inv, n_ar, n_sum;
+uint32_t n_act, n_inv, n_ar, n_sum, n_att, prep_xy;
 // my tiles [me * c, (me + 1) * c) of cb, announced by token t, to the collector
 void exchange(uint32_t cb, uint32_t t, uint32_t c, uint32_t mark) {
     cb_wait_front(t, 1);
     cb_pop_front(t, 1);
     d::mark(sync, mark);
     const uint32_t base = get_write_ptr(cb);  // the CB holds exactly one set of tiles: always its base
-    // the collector's buffer starts where ACT_F starts here (allocation order, tt/decode.py)
-    noc_async_write(base + me * c * d::TB16, get_noc_addr(col_x, col_y, get_write_ptr(d::ACT_F) + me * c * d::TB16),
+    noc_async_write(base + me * c * d::TB16, get_noc_addr(col_x, col_y, A_COL + me * c * d::TB16),
                     c * d::TB16);
     ++n_act;
     *d::word(sync, d::F_ACT + me) = n_act;
@@ -63,8 +62,7 @@ void all_reduce(uint32_t mark) {
     const uint32_t gen = n_ar & 1;
     ++n_ar;
     const uint32_t own = get_write_ptr(d::LAND) + (gen * 32 + CHIP * 8) * d::TB16;
-    // HUBIN starts where ACT_H starts on this core (same allocation order, tt/decode.py)
-    const uint32_t dst = get_write_ptr(d::ACT_H) + (gen * 13 + hub_slot) * 8 * d::TB16;
+    const uint32_t dst = A_HUBIN + (gen * 13 + hub_slot) * 8 * d::TB16;
     noc_async_write(own, get_noc_addr(hub_noc_x, hub_noc_y, dst), 8 * d::TB16);
     volatile tt_l1_ptr uint32_t* f = d::word(sync, d::F_PROD + hub_slot);
     *f = n_ar;
@@ -79,15 +77,39 @@ void all_reduce(uint32_t mark) {
     cb_reserve_back(d::T_LAND, 1);
     cb_push_back(d::T_LAND, 1);
 }
-void read_w(uint32_t layer) {
+void read_w(uint32_t norm) {
     const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), w_addr, d::TB32);
     cb_reserve_back(d::W, d::HC);
     uint32_t p = get_write_ptr(d::W);
     for (uint32_t i = 0; i < d::HC; ++i, p += d::TB32) {
-        noc_async_read(t.get_noc_addr((layer * d::STREAMS + me) * d::HC + i), p, d::TB32);
+        noc_async_read(t.get_noc_addr((norm * d::STREAMS + me) * d::HC + i), p, d::TB32);
     }
     noc_async_read_barrier();
     cb_push_back(d::W, d::HC);
+}
+// row u of my three q | g | k | v columns to prep core u: 32 numbers = 2 faces x 64 B per column
+void send_qkvg() {
+    if (me < 24) {
+        cb_wait_front(d::QKV, 3);
+        const uint32_t src = get_read_ptr(d::QKV);
+        volatile tt_l1_ptr uint32_t* f = d::word(SYNC, d::F_QK + me);
+        *f = n_att;
+        for (uint32_t u = 0; u < NV; ++u) {
+            const uint32_t x = get_arg_val<uint32_t>(prep_xy + 2 * u), y = get_arg_val<uint32_t>(prep_xy + 2 * u + 1);
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t c = 3 * me + i;  // q 0-31, g 32-63: head c / 4 % 8, dims 32 (c % 4)..; k 64-67; v 68-71
+                const uint32_t tile = (c < 32 || (c >= 64 && c < 68) ? 0 : c < 64 ? 4 : 8) + c % 4;
+                const uint32_t row = c < 64 ? c / 4 % 8 : c < 68 ? 8 : 0;
+                for (uint32_t h = 0; h < 2; ++h) {
+                    noc_async_write(src + i * d::TB32 + h * ROWS * 64 + u * 64,
+                                    get_noc_addr(x, y, A_P_IN + tile * d::T32 + h * 1024 + row * 64), 64);
+                }
+            }
+            noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(x, y, reinterpret_cast<uint32_t>(f)), 4);
+        }
+        noc_async_writes_flushed();
+        cb_pop_front(d::QKV, 3);
+    }
 }
 }  // namespace
 
@@ -104,23 +126,51 @@ void kernel_main() {
     root_y = get_arg_val<uint32_t>(a++);
     sum_addr = get_arg_val<uint32_t>(a++);
     w_addr = get_arg_val<uint32_t>(a++);
+    prep_xy = a;
+    a += 2 * NV;
+    d::check(d::INV, A_INV);
+    d::check(d::ACT_H, A_ACT_H);
+    d::check(d::ACT_F, A_ACT_F);
+    d::check(d::ACT_O, A_ACT_O);
+    d::check(d::Q, A_Q);
     volatile tt_l1_ptr uint32_t* st = d::word(sync, d::STATE);
-    n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = st[12];
+    n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = st[12], n_att = st[16];
     d::mark(sync, 0);
+    uint32_t half = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {
-        exchange(d::ACT_H, d::T_H, d::HC, 1);
-        send_sums();
-        collect(d::ACT_H, d::HC, 2);
-        read_w(l);
-        recv_inv();
-        d::mark(sync, 3);
-        exchange(d::ACT_F, d::T_F, d::FC, 4);
-        collect(d::ACT_F, d::FC, 5);
-        all_reduce(6);
-        send_sums();
-        d::mark(sync, 8);
-        recv_inv();
-        d::mark(sync, 9);
+        if constexpr (HALVES & 1) {
+            exchange(d::ACT_H, d::T_H, d::HC, 11);
+            send_sums();
+            collect(d::ACT_H, d::HC, 12);
+            read_w(half++);
+            ++n_att;
+            send_qkvg();
+            d::mark(sync, 13);
+            recv_inv();
+            d::wait_ge(d::word(sync, d::F_COLO), n_att);
+            cb_reserve_back(d::ACT_O, 32);
+            cb_push_back(d::ACT_O, 32);
+            d::mark(sync, 14);
+            all_reduce(15);
+            send_sums();
+            recv_inv();
+            d::mark(sync, 17);
+        }
+        if constexpr (HALVES & 2) {
+            exchange(d::ACT_H, d::T_H, d::HC, 1);
+            send_sums();
+            collect(d::ACT_H, d::HC, 2);
+            read_w(half++);
+            recv_inv();
+            d::mark(sync, 3);
+            exchange(d::ACT_F, d::T_F, d::FC, 4);
+            collect(d::ACT_F, d::FC, 5);
+            all_reduce(6);
+            send_sums();
+            d::mark(sync, 8);
+            recv_inv();
+            d::mark(sync, 9);
+        }
     }
 #if defined(DUMP)  // tests: the last layer's buffers, still in place, copied to a tensor
     uint32_t to = get_arg_val<uint32_t>(a++);
@@ -134,6 +184,6 @@ void kernel_main() {
     }
 #endif
     noc_async_full_barrier();
-    st[0] = n_act, st[4] = n_inv, st[8] = n_ar, st[12] = n_sum;
+    st[0] = n_act, st[4] = n_inv, st[8] = n_ar, st[12] = n_sum, st[16] = n_att;
     d::mark(sync, 10);
 }
