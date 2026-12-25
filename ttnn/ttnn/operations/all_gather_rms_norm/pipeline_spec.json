@@ -1,0 +1,225 @@
+{
+ "spec": {
+  "name": "all_gather_rms_norm",
+  "hyperparams": {
+   "M": {
+    "value": 640,
+    "meaning": "rows per chip (batch * seq), Mistral-5-Flash prefill SP-8 chunk"
+   },
+   "W_local": {
+    "value": 1408,
+    "meaning": "hidden slice per chip (5632 / TP 4)"
+   },
+   "G": {
+    "value": 4,
+    "meaning": "chips in the group (cluster_axis 1 of the Galaxy, a line)"
+   },
+   "W": {
+    "value": 5632,
+    "meaning": "full hidden dim = G * W_local"
+   }
+  },
+  "math": "out[q][m, p*W_local + w] = x[p][m, w] * rsqrt(sum_{p', w'} x[p'][m, w']^2 / W + eps) * gamma[p*W_local + w], for every chip q of the group",
+  "tensors": {
+   "x": {
+    "dir": "in",
+    "axes": [
+     "m",
+     "w"
+    ],
+    "shape": [
+     640,
+     1408
+    ],
+    "dtype": "bf16",
+    "page": {
+     "bytes": 2048,
+     "is": "tile"
+    },
+    "where": "dram",
+    "banks": "interleaved",
+    "chips": {
+     "w": "mesh_x"
+    }
+   },
+   "gamma": {
+    "dir": "in",
+    "axes": [
+     "wg"
+    ],
+    "shape": [
+     5632
+    ],
+    "dtype": "bf16",
+    "page": {
+     "bytes": 2048,
+     "is": "tile"
+    },
+    "where": "dram",
+    "banks": "interleaved",
+    "chips": {
+     "wg": "replicated"
+    }
+   },
+   "out": {
+    "dir": "out",
+    "axes": [
+     "m",
+     "wg"
+    ],
+    "shape": [
+     640,
+     5632
+    ],
+    "dtype": "bf16",
+    "page": {
+     "bytes": 2048,
+     "is": "tile"
+    },
+    "where": "dram",
+    "banks": "interleaved",
+    "chips": {
+     "wg": "replicated"
+    }
+   }
+  },
+  "constraints": {
+   "fidelity": "HiFi4",
+   "fp32_dest_acc": true,
+   "approx": false
+  },
+  "hardware": {
+   "system": "bh_galaxy",
+   "mesh": [
+    1,
+    4
+   ],
+   "torus": "none",
+   "links": 2,
+   "line_rate_gbs": 24.0,
+   "max_payload": 14336
+  },
+  "reference": {
+   "sol_ns": 36045,
+   "measured_ns": 222400,
+   "source": "feature_spec perf-focus LOOSE_CASE: stock ttnn.all_gather + ttnn.rms_norm, slowest chip, bh-glx-120-a08u02 chips 0-3"
+  }
+ },
+ "pipeline": {
+  "axes": {
+   "m": 20,
+   "wg": 176
+  },
+  "unit": {
+   "m": 1,
+   "wg": 4
+  },
+  "order": [
+   "m",
+   "wg"
+  ],
+  "groups": {
+   "stats": {
+    "cores": "$stats_cores"
+   },
+   "workers": {
+    "cores": "$workers"
+   },
+   "ports": {
+    "cores": 4
+   }
+  },
+  "split": {
+   "m": {
+    "over": "stats"
+   }
+  },
+  "stages": [
+   {
+    "name": "send",
+    "op": "send",
+    "tensor": "x",
+    "to": "ports",
+    "on": "ports.eth"
+   },
+   {
+    "name": "read_row",
+    "op": "read",
+    "tensor": "out",
+    "on": "stats.reader",
+    "noc": 0,
+    "batch": 4,
+    "after": [
+     "send"
+    ]
+   },
+   {
+    "name": "square",
+    "op": "compute",
+    "fn": "square",
+    "on": "stats.math",
+    "after": [
+     "read_row"
+    ]
+   },
+   {
+    "name": "reduce",
+    "op": "compute",
+    "fn": "reduce_row",
+    "on": "stats.math",
+    "after": [
+     "square"
+    ]
+   },
+   {
+    "name": "norm_read",
+    "op": "read",
+    "tensor": "out",
+    "on": "workers.reader",
+    "noc": 0,
+    "batch": 4,
+    "after": [
+     "reduce"
+    ]
+   },
+   {
+    "name": "norm",
+    "op": "compute",
+    "fn": "mul",
+    "on": "workers.math",
+    "after": [
+     "norm_read"
+    ]
+   },
+   {
+    "name": "write",
+    "op": "write",
+    "tensor": "out",
+    "on": "workers.writer",
+    "noc": 1,
+    "after": [
+     "norm"
+    ]
+   }
+  ],
+  "programs": 1,
+  "fabric": {
+   "axis": 1,
+   "slices": "w",
+   "pattern": "relay",
+   "packet": "unicast",
+   "rounds": "concurrent",
+   "payload": 14336
+  }
+ },
+ "knobs": {
+  "stats_cores": [
+   20,
+   10
+  ],
+  "workers": [
+   60,
+   110
+  ]
+ }
+}

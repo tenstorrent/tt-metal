@@ -1,0 +1,17 @@
+{
+  "name": "all_gather_rms_norm",
+  "math": "out[q][m, p*W_local + w] = x_p[m,w] / sqrt(sum_{p',w'} x_p'[m,w']^2 / W + eps) * gamma[p*W_local + w], every chip q of the line",
+  "shape": {"x_per_chip": [640, 1408], "G": 4, "W": 5632},
+  "dtype": "bf16",
+  "placement": {
+    "x": "chip p of the 1x4 line holds x_p [640, 1408] bf16 TILE in DRAM",
+    "gamma": "every chip: the full (1,1,1,5632) bf16 TILE in DRAM",
+    "out": "every chip: the full normalized [640, 5632] bf16 TILE in DRAM"
+  },
+  "hardware": {"system": "bh_galaxy", "mesh": [1, 4], "torus": "none", "links": 2, "max_payload": 14336,
+               "line_rate_gbs": 24.0},
+  "constraints": {"fidelity": "HiFi4", "fp32_dest_acc": true},
+  "must": {"dram_read_tiles": 880, "dram_write_tiles": 3520, "link_bytes": 5406720},
+  "reference": {"measured_us": 120.2,
+                "source": "fabric_all_gather example (transport only, no norm), 1x4_line 2 links 640x1408 bf16, bh-glx-120-a08u02, slowest chip"}
+}
