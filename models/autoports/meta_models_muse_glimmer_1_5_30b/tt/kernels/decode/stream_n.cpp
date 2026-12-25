@@ -132,6 +132,17 @@ void kernel_main() {
         recv_inv();
         d::mark(sync, 9);
     }
+#if defined(DUMP)  // tests: the last layer's buffers, still in place, copied to a tensor
+    uint32_t to = get_arg_val<uint32_t>(a++);
+    const uint32_t src[] = {get_write_ptr(d::LAND) + ((n_ar - 1) & 1) * 32 * d::TB16, get_local_cb_interface(d::INV).fifo_limit - 2 * d::TB32,
+                            get_local_cb_interface(d::Y).fifo_limit - 8 * d::TB32, get_local_cb_interface(d::G).fifo_limit - 12 * d::TB32,
+                            get_local_cb_interface(d::W).fifo_limit - 8 * d::TB32};
+    const uint32_t len[] = {32 * d::TB16, 2 * d::TB32, 8 * d::TB32, 12 * d::TB32, 8 * d::TB32};
+    for (uint32_t i = 0; i < 5; ++i) {
+        noc_async_write(src[i], get_noc_addr(to), len[i]);
+        to += len[i];
+    }
+#endif
     noc_async_full_barrier();
     st[0] = n_act, st[4] = n_inv, st[8] = n_ar, st[12] = n_sum;
     d::mark(sync, 10);

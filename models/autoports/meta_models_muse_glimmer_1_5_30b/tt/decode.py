@@ -47,7 +47,7 @@ def read_sharded(t, cores):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, rows=16, valid=16, fidelity="HiFi4",
-                 dtypes=("bfp8", "bfp8"), ring_kb=760, window=4):  # fmt: skip
+                 dtypes=("bfp8", "bfp8"), ring_kb=760, window=4, dump=False):  # fmt: skip
         """weights: per layer {"M": tensor}; post_w [layers, 6656]: the post FFN norms' w"""
         self.mesh, self.weights, self.rows, self.valid = mesh, weights, rows, valid
         self.fidelity, self.dtypes, self.window = fidelity, dtypes, window
@@ -73,6 +73,9 @@ class Decode:
         self.w = ttnn.from_torch(w.reshape(1, 1, -1, 32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile,
                                  device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
                                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
+        self.dump = None
+        if dump:  # LAND (32 bf16 tiles), INV 2, Y 8, G 12, W 8 fp32 tiles per stream core
+            self.dump = l1_sharded(mesh, self.st, torch.zeros(1, 26, 1, (32 * rows * 64 + 30 * rows * 128) // 4, dtype=torch.int32), ttnn.uint32)
         self.launches = 0
 
     # ---------------------------------------------------------------- descriptors
@@ -108,6 +111,8 @@ class Decode:
         root = v(HUBS[0])
         defs = [("ROWS", str(self.rows)), ("NV", str(self.valid)), ("LAYERS", str(self.layers)), ("CHIP", str(chip)),
                 ("UM", str(24 * tb // 64))]  # fmt: skip
+        if self.dump is not None:
+            defs.append(("DUMP", "1"))
         rb, rn, rc, hb, hn, hc = (ttnn.RuntimeArgs() for _ in range(6))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]
@@ -119,6 +124,8 @@ class Decode:
             h = v(HUBS[s // 13])
             rn[c[0]][c[1]] = [sync, s, int(c[0] >= self.strips[1][0][0])] + rect + [
                 h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(), self.w.buffer_address()]  # fmt: skip
+            if self.dump is not None:
+                rn[c[0]][c[1]].append(self.dump.buffer_address())
             rc[c[0]][c[1]] = [sync, s, self.launches * self.layers & 1]
         for h, c in enumerate(HUBS):
             me = v(c)
@@ -157,7 +164,7 @@ class Decode:
         for chip in range(L.CHIPS):
             m = ttnn.MeshCoordinate(0, chip)
             mpd[ttnn.MeshCoordinateRange(m, m)] = self._program(chip)
-        ttnn.generic_op([self.x, self.w, self.sums, self.sync], mpd)
+        ttnn.generic_op([self.x, self.w, self.sums, *([self.dump] if self.dump is not None else []), self.sync], mpd)
         self.launches += 1
 
     # ---------------------------------------------------------------- test access
@@ -175,3 +182,20 @@ class Decode:
         """[4, 26, 3 RISCs, 64] raw cycle counts of the stream cores"""
         s = read_sharded(self.sync, self.cores).to(torch.int64) & 0xFFFFFFFF
         return s[:, [self.cores.index(c) for c in self.st], 0, 256 : 256 + 192].reshape(L.CHIPS, 26, 3, 64)
+
+    def dumped(self) -> dict:
+        """each stream core's buffers after a one-layer launch: {"land": [4, 26, 4 chips, rows, 256], "inv": [4, 26, 2, rows],
+        "y", "w": [4, 26, rows, 256], "gate", "up": [4, 26, rows, 192]}"""
+        R = self.rows
+        raw = read_sharded(self.dump, self.st).to(torch.int64).to(torch.int32).contiguous().reshape(L.CHIPS, 26, -1)
+        n16 = 32 * R * 16
+        untile = lambda t: t.reshape(*t.shape[:-3], 2, R, 16).transpose(-3, -2).reshape(*t.shape[:-3], R, 32)  # noqa: E731
+        land = raw[:, :, :n16].contiguous().view(torch.bfloat16).float().reshape(L.CHIPS, 26, 32, 2, R, 16)
+        f = raw[:, :, n16:].contiguous().view(torch.float32).reshape(L.CHIPS, 26, 30, 2, R, 16)
+        cat = lambda t: untile(t).transpose(-3, -2).reshape(*t.shape[:-4], R, -1)  # noqa: E731
+        return {"land": cat(land.reshape(L.CHIPS, 26, 4, 8, 2, R, 16)), "inv": untile(f[:, :, :2])[..., 0],
+                "y": cat(f[:, :, 2:10]), "gate": cat(f[:, :, 10:16]), "up": cat(f[:, :, 16:22]), "w": cat(f[:, :, 22:30])}
+
+    def words(self) -> torch.Tensor:
+        """[4, cores, 64] the sync words of every program core"""
+        return (read_sharded(self.sync, self.cores).to(torch.int64) & 0xFFFFFFFF)[:, :, 0, :256:4]
