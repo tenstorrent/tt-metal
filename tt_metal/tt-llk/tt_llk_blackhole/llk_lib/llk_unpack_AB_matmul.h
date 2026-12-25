@@ -185,32 +185,32 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
     const std::uint32_t kt_dim,
     const bool set_kt_dim,
     const bool unpA_partial_face,
-    const bool unpB_partial_face,
-    const bool format_cfgshiftmask)
+    const bool unpB_partial_face)
 {
     const bool reuse_a = ct_dim >= rt_dim;
-    std::uint32_t replay_buf_run_len;
-    std::uint32_t mop_run_len;
+    // Emit MOP programming inside each branch so replay_buf_run_len stays a compile-time constant when partial_face is
+    // constant, avoiding runtime TT_OP_REPLAY bit-packing in REINIT.
+    const auto program_mop = [](const std::uint32_t run_len) __attribute__((always_inline))
+    {
+        // Template 0, A0 only (no B, no A1-A3): the context-0 half of the replay buffer when the mask bit is clear, the
+        // context-1 half when it is set. Production also stores 0 into the unused B, A1-A3 and SkipB slots; the HAL
+        // stores only the slots the flags enable.
+        hal::mop::program(hal::mop::foreach_mask_bit(
+            hal::mop::if_clear(hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, run_len})),          // runs when context is 0
+            hal::mop::otherwise(hal::replay::get_operation(hal::replay::BufferRange {run_len /*start*/, run_len})))); // runs when context is 1
+    };
 
-    if (reuse_a)
+    if (__builtin_expect(reuse_a, 1))
     {
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
         // Stream in1 (SrcA): one step per configuration context, each advancing that context's base address.
-        bool ct_allows_cfgshiftmask;
-        if constexpr (Dst == DstSync::SyncFull)
-        {
-            ct_allows_cfgshiftmask = (ct_dim >= 2);
-        }
-        else
-        {
-            // On SyncHalf, skip ct_dim == 2 with k == 1 to avoid Float32 Packer Dest-bank contention.
-            ct_allows_cfgshiftmask = (ct_dim >= 3) || ((ct_dim == 2) && set_kt_dim && (kt_dim >= 2));
-        }
-        const bool use_cfgshiftmask = (kernel_broadcast_b != 1) && ct_allows_cfgshiftmask && format_cfgshiftmask;
+        constexpr std::uint32_t min_ct_cfgshiftmask = (Dst == DstSync::SyncFull) ? 2 : 3;
+        const bool use_cfgshiftmask =
+            (kernel_broadcast_b != 1) && (ct_dim >= min_ct_cfgshiftmask) && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face);
         if (!use_cfgshiftmask)
         {
             const std::uint32_t replay_buf_prog_len = (kernel_broadcast_b == 1) ? (unpA_partial_face ? 8 : 2) : (unpA_partial_face ? 18 : 12);
-            replay_buf_run_len                      = replay_buf_prog_len / 2;
+            const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
             hal::replay::record(
                 hal::replay::BufferRange {0 /*start*/, replay_buf_prog_len},
                 [unpA_partial_face]
@@ -232,16 +232,12 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
                         kernel_broadcast_b == 1,
                         false /*UseCfgShiftMask*/>(unpA_partial_face);
                 });
-            // For 1x1 (ct_dim == 1), the MOP runs once per context so the trailing base-address advance is dead work.
-            // Truncating the MOP replay length skips those 5 CFG ops without altering replay recording.
-            const bool truncate_1x1 = (ct_dim == 1) && ((Dst == DstSync::SyncFull) || (set_kt_dim && (kt_dim >= 2)));
-            mop_run_len             = truncate_1x1 ? (unpA_partial_face ? 4 : 1) : replay_buf_run_len;
+            program_mop(replay_buf_run_len);
         }
         else
         {
             const std::uint32_t replay_buf_prog_len = unpA_partial_face ? 12 : 6;
-            replay_buf_run_len                      = replay_buf_prog_len / 2;
-            mop_run_len                             = replay_buf_run_len;
+            const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
             hal::replay::record(
                 hal::replay::BufferRange {0 /*start*/, replay_buf_prog_len},
                 [unpA_partial_face]
@@ -270,6 +266,7 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
                 hal::cfg::Sec::S0,
                 hal::cfg::GprTransferSize::Bits32,
                 hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+            program_mop(replay_buf_run_len);
         }
     }
     else
@@ -283,14 +280,13 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         bool use_cfgshiftmask = false;
         if constexpr (Dst == DstSync::SyncFull)
         {
-            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && format_cfgshiftmask;
+            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, false>(unpB_partial_face);
         }
         if (!use_cfgshiftmask)
         {
             // Stream in0 (SrcB), stepping by the kt_dim-scaled tile size in TMP_LO.
             const std::uint32_t replay_buf_prog_len = (kernel_broadcast_a == 1) ? (unpB_partial_face ? 8 : 2) : (unpB_partial_face ? 18 : 12);
-            replay_buf_run_len                      = replay_buf_prog_len / 2;
-            mop_run_len                             = replay_buf_run_len;
+            const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
             hal::replay::record(
                 hal::replay::BufferRange {0 /*start*/, replay_buf_prog_len},
                 [unpB_partial_face]
@@ -312,14 +308,14 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
                         kernel_broadcast_a == 1,
                         false /*UseCfgShiftMask*/>(unpB_partial_face);
                 });
+            program_mop(replay_buf_run_len);
         }
         else
         {
             if constexpr (Dst == DstSync::SyncFull)
             {
                 const std::uint32_t replay_buf_prog_len = unpB_partial_face ? 12 : 6;
-                replay_buf_run_len                      = replay_buf_prog_len / 2;
-                mop_run_len                             = replay_buf_run_len;
+                const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
                 hal::replay::record(
                     hal::replay::BufferRange {0 /*start*/, replay_buf_prog_len},
                     [unpB_partial_face]
@@ -349,16 +345,10 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
                     hal::cfg::Sec::S0,
                     hal::cfg::GprTransferSize::Bits32,
                     hal::cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP_LO>());
+                program_mop(replay_buf_run_len);
             }
         }
     }
-
-    // Template 0, A0 only (no B, no A1-A3): the context-0 half of the replay buffer when the mask bit is clear, the
-    // context-1 half when it is set. Production also stores 0 into the unused B, A1-A3 and SkipB slots; the HAL stores
-    // only the slots the flags enable.
-    hal::mop::program(hal::mop::foreach_mask_bit(
-        hal::mop::if_clear(hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, mop_run_len})),                     // runs when context is 0
-        hal::mop::otherwise(hal::replay::get_operation(hal::replay::BufferRange {replay_buf_run_len /*start*/, mop_run_len})))); // runs when context is 1
 }
 
 template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
@@ -371,11 +361,8 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_mop_config_", in1_tensor_shape);
     const bool unpA_partial_face = ckernel::matmul_unpack_face_by_face(in1_tensor_shape);
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
-    const std::uint32_t min_ct   = (Dst == DstSync::SyncFull) ? 2 : 3;
-    const bool format_cfgshiftmask =
-        (ct_dim >= rt_dim && ct_dim >= min_ct && kernel_broadcast_b != 1) ? hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face) : false;
     _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim, rt_dim, 0 /*kt_dim*/, false /*set_kt_dim*/, unpA_partial_face, unpB_partial_face, format_cfgshiftmask);
+        ct_dim, rt_dim, 0 /*kt_dim*/, false /*set_kt_dim*/, unpA_partial_face, unpB_partial_face);
 }
 
 /**
@@ -421,19 +408,6 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     // 16x16 matmul not supported - no dedicated math path; falls to 32x32 default which is incorrect for < 4 faces
     LLK_ASSERT(!(unpA_num_faces == 1 && unpB_num_faces == 1), "16x16 by 16x16 matmul is not supported");
 
-    // Read streamed operand InDataFormat via MMIO before issuing Tensix CFG writes (Haloize_mode / SETADC) so the
-    // read does not stall draining the Tensix CFG pipeline.
-    bool format_cfgshiftmask;
-    if constexpr (Dst == DstSync::SyncFull)
-    {
-        format_cfgshiftmask = (ct_dim >= rt_dim) ? hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face)
-                                                 : hal_lib::matmul_stream_uses_cfgshiftmask<Dst, false>(unpB_partial_face);
-    }
-    else
-    {
-        format_cfgshiftmask = hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face);
-    }
-
     // also turn on within_face_16x16_transpose if it was turned off by datacopy at runtime
     // on WH, the unpacker performs both transpose of faces as well as transpose each face.
     // the former is configured in mop, the latter is configured in cfg register in hw_configure
@@ -473,7 +447,7 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     }
 
     _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face, format_cfgshiftmask);
+        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face);
 }
 
 /**
