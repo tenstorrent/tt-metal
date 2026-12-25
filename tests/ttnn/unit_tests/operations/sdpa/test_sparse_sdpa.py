@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""sparse_sdpa (sparse MLA prefill) — BASIC post-commit smoke (Blackhole only).
+"""sparse_sdpa (sparse MLA prefill) — BASIC post-commit smoke (fp8, attention sinks and perf: Blackhole only).
 
 This file is a fast subset: op-runs/shape, output-dtype (incl. fp8), and a minimal single- and multi-chunk
 PCC with all-valid + boundary masking. The full coverage (sweeps over shapes / heads / fp8 q+kv /
@@ -13,8 +13,9 @@ import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import run_for_blackhole, run_for_wormhole_b0_or_blackhole
 from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
+    skip_fp8_off_blackhole,
     ATTENTION_SINK_SHAPES,
     make_attention_sink_inputs,
     make_inputs,
@@ -129,7 +130,7 @@ def test_sparse_kv_format_api_is_explicit(expect_error):
 
 
 # ---- op runs, output shape/layout correct ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_runs(device):
     H, S, T, TOPK, kc = 32, 64, 256, 64, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
@@ -174,7 +175,7 @@ def test_sparse_sdpa_scaled_fp8_kv(device, S, T, TOPK, kc, all_valid):
     assert score >= 0.999, f"scaled FP8 sparse SDPA PCC {score:.5f}"
 
 
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_bf16_multi_query_tile(device):
     """Two query tiles must pack into distinct score rows when qsb is two."""
     H, S, T, TOPK, kc = 64, 64, 128, 64, 32
@@ -236,7 +237,7 @@ def test_sparse_sdpa_scaled_fp8_rejects_unaligned_rope_offset(device, expect_err
         )
 
 
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_rejects_v_dim_larger_than_k_dim(device, expect_error):
     H, S, T, TOPK = 32, 32, 128, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
@@ -250,7 +251,7 @@ def test_sparse_sdpa_rejects_v_dim_larger_than_k_dim(device, expect_error):
         )
 
 
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize(
     "kv_dtype,kv_format,message",
     [
@@ -259,6 +260,7 @@ def test_sparse_sdpa_rejects_v_dim_larger_than_k_dim(device, expect_error):
     ],
 )
 def test_sparse_sdpa_rejects_kv_format_storage_mismatch(device, expect_error, kv_dtype, kv_format, message):
+    skip_fp8_off_blackhole(kv_dtype)
     H, S, T, TOPK = 32, 32, 128, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
     kv_host = kv.to(torch.bfloat16) if kv_dtype == ttnn.bfloat16 else kv
@@ -274,9 +276,10 @@ def test_sparse_sdpa_rejects_kv_format_storage_mismatch(device, expect_error, kv
 
 
 # ---- v_dim whose tile count does not split into DEST-sized blocks (10 tiles: blocks of 5 / 2) ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.fp8_e4m3], ids=["bf16_dest16", "fp8_dest32"])
 def test_sparse_sdpa_v_dim_uneven_dest_blocks(device, kv_dtype):
+    skip_fp8_off_blackhole(kv_dtype)
     H, S, T, TOPK, kc, v_dim = 32, 64, 256, 64, 32, 320
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: 1 + (s * 3) % TOPK, seed=61)
     out, scale = run_op(q, kv, indices, device, kc, v_dim, kv_dtype=kv_dtype)
@@ -286,9 +289,10 @@ def test_sparse_sdpa_v_dim_uneven_dest_blocks(device, kv_dtype):
 
 
 # ---- the output is bf16 for bf16 and fp8 q ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("q_dtype", [ttnn.bfloat16, ttnn.fp8_e4m3], ids=["q_bf16", "q_fp8"])
 def test_sparse_sdpa_output_dtype(device, q_dtype):
+    skip_fp8_off_blackhole(q_dtype)
     H, S, T, TOPK, kc = 32, 64, 256, 64, 32
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
     q_host = q.to(torch.bfloat16) if q_dtype == ttnn.bfloat16 else q.to(torch.float32)
@@ -345,7 +349,7 @@ def test_sparse_sdpa_query_groups(device, kind):
 
 
 # ---- minimal PCC vs the sparse_mla golden: single chunk + multi chunk, all-valid + a boundary mask ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize(
     "nv_fn,nv_id",
     [(lambda s: 10**9, "all_valid"), (lambda s: 1 + (s * 3) % 20, "boundary")],
@@ -359,7 +363,7 @@ def test_sparse_sdpa_pcc_single_chunk(device, nv_fn, nv_id):
     assert p >= 0.99, f"PCC {p:.5f} ({nv_id})"
 
 
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize(
     "nv_fn,nv_id",
     [(lambda s: 10**9, "all_valid"), (lambda s: 1 + (s * 3) % 50, "mid_tile_boundary")],
@@ -374,7 +378,7 @@ def test_sparse_sdpa_pcc_multi_chunk(device, nv_fn, nv_id):
 
 
 # ---- q may sit in L1; DRAM and L1 q are distinct programs (different q accessor) ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_q_in_l1(device):
     H, S, T, TOPK, kc = 32, 64, 256, 64, 32
     device.clear_program_cache()
@@ -390,7 +394,7 @@ def test_sparse_sdpa_q_in_l1(device):
 
 
 # ---- the kv (K cache) length T rides on the accessor's runtime args, so changing T must NOT recompile ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_kv_len_no_recompile(device):
     H, S, TOPK, kc = 32, 64, 64, 32
     device.clear_program_cache()
@@ -406,7 +410,7 @@ def test_sparse_sdpa_kv_len_no_recompile(device):
 # ---- oversized persistent kv buffer (same idea as ring_mla's reuse_max): one max-size K cache, allocated
 # ---- once and reused across calls. The cache is far larger than the keys any query attends to (T >> TOPK)
 # ---- and reads are index-driven, so the unpopulated suffix is simply never addressed. ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_oversized_persistent_kv(device):
     H, S, T_MAX, TOPK, kc = 32, 64, 1024, 64, 32
     device.clear_program_cache()
@@ -438,7 +442,7 @@ def test_sparse_sdpa_oversized_persistent_kv(device):
 # ---- The sp>1 PERMUTATION arithmetic needs a real SP mesh; that multi-device coverage lives in
 # ---- tests/nightly/blackhole/sdpa/test_sparse_sdpa_multidevice.py (run on QuietBox-2 in BH post-commit — a
 # ---- mesh_device fixture can't share this single-device use_module_device file). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_block_cyclic_sp1_identity(device):
     """sp=1 (read from the 1x1 device-mesh): block-cyclic == natural, so the op must reproduce the natural golden
     while exercising the BC_ENABLE path, across cache sizes T. Since T is hashed for this path (BC_SHARD_STRIDE_GAP
@@ -466,7 +470,7 @@ def test_sparse_sdpa_block_cyclic_sp1_identity(device):
     assert n == len(Ts), f"block-cyclic should hash cache size T: got {n} program-cache entries (expected {len(Ts)})"
 
 
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_block_cyclic_chunk_local_rejected(device, expect_error):
     """The chunk_local cross-check rejects a value that is neither q_isl nor tp*q_isl — the footgun guard. On a
     single device sp=1/tp=1, so the only legal chunk_local is q_isl (= S); any other value must raise."""
@@ -499,7 +503,7 @@ def _indexed_inputs(H, S, T, TOPK, B, seed=0):
 # ---- indexed KV cache: kv is a shared [B,1,T,K_DIM] cache; cache_batch_idx selects the slot. Distinct
 # ---- random data per slot means a correct PCC for every slot proves the right slot is read, and a single
 # ---- program-cache entry across slots proves indexing is a runtime arg (no recompile). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_indexed_kv_cache(device):
     H, S, T, TOPK, kc, B = 32, 64, 256, 64, 32, 3
     device.clear_program_cache()
@@ -522,7 +526,7 @@ def test_sparse_sdpa_indexed_kv_cache(device):
 # ---- cache_batch_idx AND freshly allocates q/kv/indices (prior tensors kept alive so the new buffers get
 # ---- different addresses) — correct PCC for every step, on ONE cache entry, proves the hit path re-applies
 # ---- both (not stale baked values). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_indexed_addr_change_on_hit(device):
     H, S, T, TOPK, kc, B = 32, 64, 256, 64, 32, 3
     device.clear_program_cache()
@@ -543,7 +547,7 @@ def test_sparse_sdpa_indexed_addr_change_on_hit(device):
 
 
 # ---- indexed KV cache that is ND-sharded across DRAM banks (each batch slot is one shard). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_indexed_nd_sharded_kv(device):
     H, S, T, TOPK, kc, B = 32, 64, 256, 64, 32, 2
     device.clear_program_cache()
@@ -588,7 +592,7 @@ def test_sparse_sdpa_scaled_fp8_indexed_nd_sharded_kv(device):
 # ---- a sharded kv's T must recompile — else the 2nd call would reuse stale strides and read wrong banks. Here
 # ---- both T values share ONE shard spec (same memory_config), so the hash must distinguish them by shape;
 # ---- correct PCC for both proves it does. ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_nd_sharded_kv_len_change(device):
     H, S, TOPK, kc = 32, 64, 64, 32
     device.clear_program_cache()
@@ -613,7 +617,7 @@ def test_sparse_sdpa_nd_sharded_kv_len_change(device):
 # ---- cache_batch_idx is excluded from the program hash, so an out-of-range slot must be rejected even on a
 # ---- program-cache HIT (validate_on_program_cache_hit re-checks the bound; without it the gather would run
 # ---- out of bounds silently). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_indexed_oob_rejected_on_hit(device, expect_error):
     H, S, T, TOPK, kc, B = 32, 64, 256, 64, 32, 2
     device.clear_program_cache()
@@ -633,7 +637,7 @@ def test_sparse_sdpa_indexed_oob_rejected_on_hit(device, expect_error):
 # ---- q/indices layout/memory are NOT in the program hash, so an incompatible (e.g. TILE-layout) q with the
 # ---- same shape/dtype must be rejected on a program-cache HIT too (validate_on_program_cache_hit re-checks
 # ---- all non-hashed input invariants; without it the cached row-major program would run on a tiled tensor). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 def test_sparse_sdpa_bad_layout_rejected_on_hit(device, expect_error):
     H, S, T, TOPK, kc = 32, 64, 256, 64, 32
     device.clear_program_cache()
@@ -896,7 +900,7 @@ def test_sparse_sdpa_scaled_fp8_split_k_small_s(device, H, S, T, TOPK, kc, nv_id
 
 
 # ---- BF16 and plain FP8 KV: split-K only when every token gets two cores (2S <= cores), e.g. Qwen 3.8 QSA ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("kv_dtype", [ttnn.bfloat16, ttnn.fp8_e4m3], ids=["bf16", "fp8"])
 @pytest.mark.parametrize(
     "H,S,T,TOPK,k_dim,v_dim,kc,nv_id,split",
@@ -913,6 +917,7 @@ def test_sparse_sdpa_scaled_fp8_split_k_small_s(device, H, S, T, TOPK, kc, nv_id
 )
 def test_sparse_sdpa_split_k_kv_formats(device, kv_dtype, H, S, T, TOPK, k_dim, v_dim, kc, nv_id, split):
     """BF16 and plain FP8 KV must use split-K only when 2S <= cores and match the torch golden (PCC)."""
+    skip_fp8_off_blackhole(kv_dtype)
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
     if split != (2 * S <= cores):
@@ -1034,6 +1039,17 @@ def test_sparse_sdpa_production_pcc(device, H, nv_id, cols):
         )
     out = scaled_sdpa(tt_q, tt_packed, idx_dev(indices, device), kc, **kwargs)
     assert_pcc_per_token(ttnn.to_torch(out), golden(q, reconstructed, indices, SCALE, V_DIM), f"H={H} ")
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize("nv_id", ["all", "causal"])
+def test_sparse_sdpa_production_pcc_bf16(device, nv_id):
+    """The GLM-5.3 shape above with a bf16 cache, the format Wormhole uses."""
+    H, S, T, TOPK, kc = 64, 160, 8192, 2048, 128
+    nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
+    q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, nv_fn, seed=83)
+    out, scale = run_op(q, kv, indices, device, kc, V_DIM)
+    assert_pcc_per_token(out, golden(q, kv, indices, scale, V_DIM))
 
 
 @run_for_blackhole()

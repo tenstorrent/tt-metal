@@ -489,10 +489,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const auto& k_shape = k.logical_shape();
     const auto& w_shape = w.logical_shape();
 
-    // Blackhole-only: the compute kernel relies on BH fast-untilize + custom BH LLK paths. Enforce in C++
-    // so a Wormhole caller fails cleanly instead of hanging at launch.
+    // Blackhole and Wormhole only: the blocked gate multiply exists for Blackhole, and Wormhole takes the standard
+    // broadcast multiply instead (compute_indexer_score.cpp, mul_phase).
     const tt::ARCH arch = q.device()->arch();
-    TT_FATAL(arch == tt::ARCH::BLACKHOLE, "indexer_score is only supported on Blackhole, got {}", arch);
+    TT_FATAL(
+        arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0,
+        "indexer_score is only supported on Blackhole and Wormhole, got {}",
+        arch);
 
     // The custom blocked bcast-col LLK + half-sync 8-head subblock are validated only for bf16 DEST in
     // half-sync; reject the unvalidated knobs loudly (a silent path could drop the -inf mask).

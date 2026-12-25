@@ -161,7 +161,7 @@ inline void h_slot_send_posted_noc1(uint32_t slot, uint32_t l1, uint32_t size) {
             {.noc_x_start = rb.sx, .noc_y_start = rb.sy, .noc_x_end = rb.ex, .noc_y_end = rb.ey, .addr = l1},
             /*linked=*/true);
     }
-    hf.set(VALID);
+    moe_fused_swiglu::sem_set_before_multicast(hf, SEM_H_RDY_BASE + slot, VALID);
     hf.set_multicast(noc, rb.sx, rb.sy, rb.ex, rb.ey, ndest, /*linked=*/false);
     noc.async_writes_flushed();
     hf.set(INVALID);

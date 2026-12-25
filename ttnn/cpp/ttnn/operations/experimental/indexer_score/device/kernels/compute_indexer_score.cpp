@@ -178,8 +178,12 @@ void matmul_relu_pass_headmajor(
  *  ct_dim qk cols, MAC-reduced in dest). Same reconfig. */
 template <uint32_t qk_cb, uint32_t w_cb, uint32_t acc_cb>
 inline void set_mul_mode_custom() {
+#ifdef ARCH_BLACKHOLE
     set_mul_reconfig<qk_cb, w_cb, acc_cb>();
     mul_bcast_cols_init_short_custom(qk_cb, w_cb);
+#else
+    set_mul_mode<qk_cb, w_cb, acc_cb>();  // no blocked multiply: one unpack context per tile, same MAC in DEST
+#endif
 }
 
 /** Per-column (qk_col_batch==1) head reduction for tile (q_row, k_col): acc_cb[acc_slot] =
@@ -276,7 +280,13 @@ inline void mul_phase(uint32_t r, uint32_t slot_base, uint32_t col_base, uint32_
         const uint32_t n_cols = (sub_base + mul_ct_dim <= cols) ? mul_ct_dim : (cols - sub_base);
         tile_regs_acquire();
         for (uint32_t hl = 0; hl < reduce_heads; ++hl) {
+#ifdef ARCH_BLACKHOLE
             mul_tiles_bcast_cols_custom(cb_qk, cb_w, hl * cols + sub_base, w_base + hl, 0, n_cols);
+#else
+            for (uint32_t col = 0; col < n_cols; ++col) {
+                mul_tiles_bcast_cols(cb_qk, cb_w, hl * cols + sub_base + col, w_base + hl, col);
+            }
+#endif
         }
         tile_regs_commit();
         tile_regs_wait();

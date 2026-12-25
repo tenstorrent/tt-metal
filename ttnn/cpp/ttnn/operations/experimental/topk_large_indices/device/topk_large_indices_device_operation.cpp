@@ -28,7 +28,9 @@ void validate_static_args(const operation_attributes_t& attrs, const tensor_args
         attrs.k);
     const tt::ARCH arch = input.device()->arch();
     TT_FATAL(
-        arch == tt::ARCH::BLACKHOLE, "topk_large_indices is only supported on Blackhole architecture, got {}", arch);
+        arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0,
+        "topk_large_indices is only supported on Blackhole and Wormhole, got {}",
+        arch);
     TT_FATAL(input.layout() == Layout::ROW_MAJOR, "topk_large_indices input must be ROW_MAJOR");
     TT_FATAL(input.dtype() == DataType::BFLOAT16, "topk_large_indices input must be BFLOAT16");
     TT_FATAL(!input.is_sharded(), "topk_large_indices input must use interleaved memory");
@@ -157,6 +159,15 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
 }
 
 }  // namespace
+
+TopkLargeIndicesDeviceOperation::program_factory_t TopkLargeIndicesDeviceOperation::select_program_factory(
+    const operation_attributes_t& /*attrs*/, const tensor_args_t& tensor_args) {
+    // The topk_xl low-level kernels exist for Blackhole only.
+    if (tensor_args.input_tensor.device()->arch() == tt::ARCH::BLACKHOLE) {
+        return program::TopkLargeIndicesProgramFactory{};
+    }
+    return program::TopkScanSelectProgramFactory{};
+}
 
 void TopkLargeIndicesDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {

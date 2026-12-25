@@ -50,10 +50,6 @@ enum SparseCB : uint32_t {
     cb_recip_scratch,   // 1-tile reciprocal scratch for normalize_row_streaming
     cb_kreq,            // reader->writer K-gather handoff (dual-NoC split)
     cb_kack,            // writer->reader ack that its half of the chunk landed in cb_k_rm
-    cb_k_rope_rm,       // scaled FP8 only: format-only BF16 view of one packed row slab
-    cb_k_scale_bcast,   // scaled FP8 only: per-row broadcast scale tiles (FP32, or FP16 with fused dequant)
-    cb_k_latent_tile,   // scaled FP8 without fused dequant: one TILE_HEIGHT-row BFP8 latent slab
-    cb_k_rope_tile,     // scaled FP8 only: one K chunk's BF16 RoPE tiles
     cb_attention_sink,  // persistent first-column vector: one sink scalar per head
     cb_sink_scratch,    // writer scratch for gathering sink scalars
     // split-K (sparse_sdpa_common.hpp seg_kind): this core's HEAD flash state out, the neighbour's HEAD state in
@@ -64,8 +60,14 @@ enum SparseCB : uint32_t {
     cb_recv_sum,
     cb_merge_ctrl,  // writer -> compute: the neighbour's semaphore value (SPLIT_PARTIAL_*)
     cb_stage,       // this core's staged KV rows
+    // Scaled FP8 only, so last: Wormhole has 32 CBs and no FP8, and every id it can use stays below 32.
+    cb_k_rope_rm,      // scaled FP8 only: format-only BF16 view of one packed row slab
+    cb_k_scale_bcast,  // scaled FP8 only: per-row broadcast scale tiles (FP32, or FP16 with fused dequant)
+    cb_k_latent_tile,  // scaled FP8 without fused dequant: one TILE_HEIGHT-row BFP8 latent slab
+    cb_k_rope_tile,    // scaled FP8 only: one K chunk's BF16 RoPE tiles
     cb_count
 };
+static_assert(cb_k_rope_rm <= 32, "CBs used without scaled FP8 must fit Wormhole's 32");
 
 namespace {
 

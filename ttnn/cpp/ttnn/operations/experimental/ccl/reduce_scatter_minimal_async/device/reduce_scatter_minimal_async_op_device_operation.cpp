@@ -200,6 +200,16 @@ void ReduceScatterMinimalAsyncDeviceOperation::validate_on_program_cache_miss(
             }
             ttnn::experimental::ccl::validate_intermediate_tensor(
                 input_tensor, interm, operation_attributes.optional_intermediate_mem_config);
+            // The Linear path keeps a forward and a backward half, each the size of the input. A smaller buffer would
+            // be written past its end.
+            if (operation_attributes.topology == ttnn::ccl::Topology::Linear) {
+                TT_FATAL(
+                    interm.buffer()->num_pages() >= 2 * input_tensor.buffer()->num_pages(),
+                    "Persistent intermediate has {} pages, but a Linear reduce-scatter needs twice the input's {}. "
+                    "Ring falls back to Linear on a mesh axis that is not wired to wrap",
+                    interm.buffer()->num_pages(),
+                    input_tensor.buffer()->num_pages());
+            }
         }
     }
 

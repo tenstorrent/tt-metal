@@ -110,7 +110,17 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const auto& kv = t.kv;
     const auto& idx = t.indices;
 
-    TT_FATAL(q.device()->arch() == tt::ARCH::BLACKHOLE, "sparse_sdpa is Blackhole-only");
+    const tt::ARCH arch = q.device()->arch();
+    TT_FATAL(
+        arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0,
+        "sparse_sdpa supports Blackhole and Wormhole, got {}",
+        arch);
+    TT_FATAL(
+        arch == tt::ARCH::BLACKHOLE || (q.dtype() == DataType::BFLOAT16 && kv.dtype() == DataType::BFLOAT16),
+        "sparse_sdpa on Wormhole requires bf16 q and kv (fp8_e4m3 is a Blackhole format)");
+    TT_FATAL(
+        arch == tt::ARCH::BLACKHOLE || !t.attention_sink.has_value(),
+        "sparse_sdpa attention_sink is only supported on Blackhole");
 
     // dtypes. q and kv may each be bf16 or fp8_e4m3 — fp8 halves that input's K/Q-gather bytes; the reader
     // gathers it row-major and compute tilizes fp8 -> bfp8_b cb_*_in (near-lossless, also halves the L1).

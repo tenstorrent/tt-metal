@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""sparse_sdpa (sparse MLA prefill) — NIGHTLY full coverage (Blackhole only).
+"""sparse_sdpa (sparse MLA prefill) — NIGHTLY full coverage (fp8, attention sinks and perf: Blackhole only).
 
 Comprehensive sweeps over shapes, sparsity, head count, query sub-blocking, and fp8 q/kv, plus a perf-only
 case on the production shape. The fast post-commit smoke is in
@@ -15,10 +15,16 @@ import torch
 from loguru import logger
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
+from tt_py_test_utils_common.utility_functions import (
+    run_for_blackhole,
+    run_for_wormhole_b0_or_blackhole,
+    skip_with_llk_assert,
+    skip_with_watcher,
+)
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     ATTENTION_SINK_SHAPES,
+    skip_fp8_off_blackhole,
     make_attention_sink_inputs,
     make_inputs,
     golden,
@@ -41,7 +47,7 @@ pytestmark = pytest.mark.use_module_device
 
 
 # ---- SINGLE-CHUNK PCC (k_chunk == TOPK) vs sparse_mla golden, across shapes + sparsity ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("S,T,TOPK", [(64, 256, 32), (64, 512, 64), (32, 1024, 128)])
 @pytest.mark.parametrize(
     "nv_fn,nv_id",
@@ -57,7 +63,7 @@ def test_sparse_sdpa_pcc_single_chunk(device, S, T, TOPK, nv_fn, nv_id):
 
 
 # ---- multi-chunk PCC vs sparse_mla golden (needs flash accumulation), across shapes + sparsity ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("S,T,TOPK,kc", [(64, 256, 64, 32), (64, 512, 128, 64), (32, 1024, 256, 128)])
 @pytest.mark.parametrize(
     "nv_fn,nv_id",
@@ -78,7 +84,7 @@ def test_sparse_sdpa_pcc(device, S, T, TOPK, kc, nv_fn, nv_id):
 
 # ---- Multi-token-per-core: S (256) > num_cores (110) => each core processes 2-3 tokens.
 #      Guards the per-token CB lifecycle (Q_IN/max/sum/out must be clean between tokens). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("TOPK,kc", [(64, 64), (64, 32), (128, 32)], ids=["1chunk", "2chunk", "4chunk"])
 def test_sparse_sdpa_multitoken(device, TOPK, kc):
     H, S, T = 32, 256, 512
@@ -91,7 +97,7 @@ def test_sparse_sdpa_multitoken(device, TOPK, kc):
 # ---- Arbitrary head count: H = Sqt*32 query tile-rows processed in DST-sized groups. The upper bound is
 #      per-core L1 (flash state + Q scale with H), so it depends on k_chunk (see the aggressive-block test).
 #      Exercises all_valid + a mid-tile boundary mask, multi-token/core (S>cores guards the cb_q_in pop). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("H", [32, 64, 96, 128], ids=["h32", "h64", "h96", "h128"])
 @pytest.mark.parametrize(
     "nv_fn,nv_id",
@@ -108,7 +114,7 @@ def test_sparse_sdpa_heads(device, H, nv_fn, nv_id):
 
 # ---- Aggressive blocking: k_chunk=32 (smallest) minimizes the per-chunk K/score L1, freeing room for more
 #      query tile-rows. H=192 fits at k_chunk=32 but OOMs at k_chunk=256 (measured max H: 96@256, 192@32). ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize(
     "nv_fn,nv_id",
     [(lambda s: 10**9, "all_valid"), (lambda s: 1 + (s * 3) % 50, "mid_tile_boundary")],
@@ -159,7 +165,7 @@ def test_sparse_sdpa_fp8_q(device, S, T, TOPK, kc, kv_dtype, kv_id):
 #      tile-rows in DST-sized groups (qsb = largest divisor of Sqt <= dst_size). fp32_dest_acc_en halves
 #      dst_size (8 -> 4), forcing multi-group at modest H: H=192 (Sqt=6, qsb=3, 2 groups) and H=160
 #      (Sqt=5, qsb=1, 5 groups — the qsb=1 stress path). Without fp32-acc these would be one group. ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("H,groups", [(192, 2), (160, 5)], ids=["h192_2grp", "h160_5grp"])
 def test_sparse_sdpa_query_subblock(device, H, groups):
     S, T, TOPK, kc = 64, 512, 128, 32  # k_chunk=32 keeps per-chunk L1 small so the large H fits
@@ -177,13 +183,14 @@ def test_sparse_sdpa_query_subblock(device, H, groups):
 #      iteration's diff to a 1-element marker (accumulated with ttnn.maximum), so only that scalar is pulled to
 #      host, not the full output every iteration. Dense multi-chunk exercises the flash accumulation +
 #      reciprocal (softmax normalize) path, the determinism-sensitive part; bf16 + fp8. ----
-@run_for_blackhole()
+@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize(
     "q_dtype,kv_dtype",
     [(ttnn.bfloat16, ttnn.bfloat16), (ttnn.fp8_e4m3, ttnn.fp8_e4m3)],
     ids=["bf16", "fp8"],
 )
 def test_sparse_sdpa_determinism(device, q_dtype, kv_dtype):
+    skip_fp8_off_blackhole(q_dtype, kv_dtype)
     H, S, T, TOPK, kc, iters = 32, 128, 512, 256, 64, 10  # dense, 4 chunks/token; S>cores => some 2 tokens/core
     q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, lambda s: TOPK)
     q_host = q.to(torch.bfloat16) if q_dtype == ttnn.bfloat16 else q.to(torch.float32)

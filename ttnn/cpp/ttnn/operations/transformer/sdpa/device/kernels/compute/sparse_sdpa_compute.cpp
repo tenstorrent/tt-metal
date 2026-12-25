@@ -72,12 +72,22 @@ void sparse_salad_correct(uint32_t in, uint32_t sum, uint32_t corr, uint32_t out
     } else {
         CircularBuffer(in).wait_front(rows * cols);
         CircularBuffer(corr).wait_front(rows);
+#ifdef ARCH_BLACKHOLE
         mul_bcast_cols_init_short_custom(in, corr);
+#else
+        mul_bcast_cols_init(in, corr);
+#endif
         configure_row_pack_width(out, width);
         for (uint32_t row = 0; row < rows; ++row) {
             for (uint32_t col = 0; col < cols; col += width) {
                 tile_regs_acquire();
+#ifdef ARCH_BLACKHOLE
                 mul_tiles_bcast_cols_custom(in, corr, row * cols + col, row, 0, width);
+#else
+                for (uint32_t d = 0; d < width; ++d) {
+                    mul_tiles_bcast_cols(in, corr, row * cols + col + d, row, d);
+                }
+#endif
                 tile_regs_commit();
                 tile_regs_wait();
                 pack_contiguous_rows_nocfg(out, group * rows + row, 1, cols, col, width);
@@ -234,7 +244,15 @@ void qk_field(
 // out * bcast_cols(1/sum) in DEST batches of `batch` tiles, each pack-untilized into its columns of the row. Pops the
 // sum and output tiles and pushes one row-major tile row (head_dim_t pages) per tile row.
 // Once per token, so built for size (cold): the kernel config buffer holds every kernel's text.
-template <uint32_t head_dim_t, uint32_t dst_size, uint32_t col_identity_cb, uint32_t scratch_cb, uint32_t out_rm_cb>
+// sum_init_cb is either sum CB: the matmul init reads only its tile geometry and format, and Wormhole encodes a replay
+// length derived from them as an instruction immediate, so they must be known at compile time.
+template <
+    uint32_t head_dim_t,
+    uint32_t dst_size,
+    uint32_t col_identity_cb,
+    uint32_t scratch_cb,
+    uint32_t out_rm_cb,
+    uint32_t sum_init_cb>
 __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb, uint32_t cur_out_cb, uint32_t sbh) {
     // Pack untilize needs equal column blocks: the largest divisor of head_dim_t that DEST holds.
     constexpr uint32_t batch = column_batch_width(head_dim_t, dst_size);
@@ -243,7 +261,7 @@ __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb
     pack_reconfig_data_format(scratch_cb);
     for (uint32_t s = 0; s < sbh; s++) {
         // 1/sum (first column) -> scratch_cb.
-        matmul_block_init(cur_sum_cb, col_identity_cb, 0, 1, 1, 1);
+        matmul_block_init(sum_init_cb, col_identity_cb, 0, 1, 1, 1);
         if (s > 0) {
             reconfig_data_format(cur_out_cb, col_identity_cb, scratch_cb, cur_sum_cb);
             pack_reconfig_data_format(out_rm_cb, scratch_cb);
@@ -255,7 +273,11 @@ __attribute__((cold, noinline)) void normalize_rows_untilize(uint32_t cur_sum_cb
         tile_regs_acquire();
         matmul_block(cur_sum_cb, col_identity_cb, 0, 0, 0, 0, 1, 1, 1);
         recip_tile_init();
+#ifdef ARCH_BLACKHOLE
         MATH((recip_tile(0, VectorMode::C)));
+#else
+        MATH((recip_tile_first_column_wh_idst0_direct()));  // leaves the no-MOP matmul's replay slots alone
+#endif
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, scratch_cb);
@@ -875,7 +897,7 @@ void kernel_main() {
                         sink_per_row>(fin_sum, fin_out, Sqt, max_cur.get_cb_id());
                 } else {
                     // Normalized rows go straight from DEST to row-major cb_out_rm (no cb_out_im untilize pass).
-                    normalize_rows_untilize<vDHt, dst_size, cb_col_identity, cb_recip_scratch, cb_out_rm>(
+                    normalize_rows_untilize<vDHt, dst_size, cb_col_identity, cb_recip_scratch, cb_out_rm, cb_sum_a>(
                         fin_sum, fin_out, Sqt);
                 }
                 max_cur.pop_front(Sqt);  // running max no longer needed

@@ -4,6 +4,7 @@
 
 #include "topk_large_indices_program_factory.hpp"
 #include "kernels/topk_large_indices_runtime_args.hpp"
+#include "kernels/scan_select_common.hpp"
 
 #include <tt-metalium/workload/specification/compute_modes.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -13,6 +14,7 @@
 #include <tt-metalium/utils/math.hpp>
 
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -484,6 +486,121 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     set_runtime_args(program, shared, input, operation_attributes.valid_length);
 
     return cached_program_t{std::move(program), std::move(shared)};
+}
+
+namespace {
+
+// Sets every argument that may change under one cached program: addresses, lengths and the rows of each core.
+void set_scan_select_args(
+    tt::tt_metal::Program& program,
+    TopkScanSelectSharedVariables& shared,
+    const operation_attributes_t& attrs,
+    const tensor_args_t& tensor_args,
+    const Tensor& output) {
+    const auto& input = tensor_args.input_tensor;
+    const auto shape_args = get_runtime_shape_args(input, attrs.valid_length);
+    auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, shared.reader_kernel_id);
+    reader_args[0] = input.mesh_buffer().address();
+    reader_args[1] = shape_args.search_len;
+    reader_args[2] = shape_args.input_row_bytes;
+    reader_args[3] =
+        tensor_args.has_valid_length_metadata() ? tensor_args.valid_length_tensor->mesh_buffer().address() : 0u;
+    reader_args[4] = tensor_args.has_valid_end_metadata() ? tensor_args.valid_end_tensor->mesh_buffer().address() : 0u;
+    tt::tt_metal::GetCommonRuntimeArgs(program, shared.writer_kernel_id)[0] = output.mesh_buffer().address();
+
+    if (shared.num_rows == shape_args.num_rows) {
+        return;
+    }
+    const uint32_t num_cores = shared.cores.size();
+    const uint32_t base_rows = shape_args.num_rows / num_cores;
+    const uint32_t extra_rows = shape_args.num_rows % num_cores;
+    uint32_t start_row = 0;
+    for (uint32_t i = 0; i < num_cores; ++i) {
+        const uint32_t rows = base_rows + (i < extra_rows ? 1 : 0);
+        tt::tt_metal::SetRuntimeArgs(program, shared.reader_kernel_id, shared.cores[i], {start_row, rows});
+        tt::tt_metal::SetRuntimeArgs(program, shared.compute_kernel_id, shared.cores[i], {rows});
+        tt::tt_metal::SetRuntimeArgs(program, shared.writer_kernel_id, shared.cores[i], {start_row, rows});
+        start_row += rows;
+    }
+    shared.num_rows = shape_args.num_rows;
+}
+
+}  // namespace
+
+TopkScanSelectProgramFactory::cached_program_t TopkScanSelectProgramFactory::create(
+    const operation_attributes_t& operation_attributes,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value) {
+    const auto& input = tensor_args.input_tensor;
+    auto program = tt::tt_metal::CreateProgram(*input.device());
+    const auto& all_cores = operation_attributes.resolved_worker_core_grid;
+
+    constexpr uint32_t cb_block = tt::CBIndex::c_0;
+    constexpr uint32_t cb_writer_go = tt::CBIndex::c_1;
+    const auto create_cb = [&](uint32_t cb, uint32_t bytes) {
+        tt::tt_metal::CreateCircularBuffer(
+            program,
+            all_cores,
+            tt::tt_metal::CircularBufferConfig(bytes, {{cb, tt::DataFormat::UInt32}}).set_page_size(cb, bytes));
+    };
+    create_cb(cb_block, scan_select::block_bytes);
+    create_cb(cb_writer_go, 32);
+
+    const bool has_length = tensor_args.has_valid_length_metadata();
+    std::vector<uint32_t> reader_compile_args = {
+        cb_block, cb_writer_go, has_length ? 1u : 0u, has_length ? operation_attributes.valid_length_offset : 0u};
+    append_accessor_args(reader_compile_args, input);
+    // The input stands in for an absent tensor; the kernel then never uses that accessor.
+    append_accessor_args(reader_compile_args, has_length ? *tensor_args.valid_length_tensor : input);
+    append_accessor_args(
+        reader_compile_args, tensor_args.has_valid_end_metadata() ? *tensor_args.valid_end_tensor : input);
+    std::vector<uint32_t> writer_compile_args = {cb_block, cb_writer_go, operation_attributes.k};
+    append_accessor_args(writer_compile_args, tensor_return_value);
+
+    const auto reader_noc = operation_attributes.dram_read_noc;
+    const auto writer_noc =
+        reader_noc == tt::tt_metal::NOC::NOC_0 ? tt::tt_metal::NOC::NOC_1 : tt::tt_metal::NOC::NOC_0;
+    const std::string kernels = "ttnn/cpp/ttnn/operations/experimental/topk_large_indices/device/kernels/";
+    TopkScanSelectSharedVariables shared{
+        .reader_kernel_id = tt::tt_metal::CreateKernel(
+            program,
+            kernels + "scan_select_reader.cpp",
+            all_cores,
+            tt::tt_metal::DataMovementConfig{
+                .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
+                .noc = reader_noc,
+                .compile_args = reader_compile_args}),
+        .compute_kernel_id = tt::tt_metal::CreateKernel(
+            program,
+            kernels + "scan_select_compute.cpp",
+            all_cores,
+            tt::tt_metal::ComputeConfig{.compile_args = {cb_block, operation_attributes.k}}),
+        .writer_kernel_id = tt::tt_metal::CreateKernel(
+            program,
+            kernels + "scan_select_writer.cpp",
+            all_cores,
+            tt::tt_metal::DataMovementConfig{
+                .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
+                .noc = writer_noc,
+                .compile_args = writer_compile_args}),
+        .cores = corerange_to_cores(all_cores, std::nullopt, true)};
+    tt::tt_metal::SetCommonRuntimeArgs(program, shared.reader_kernel_id, {0, 0, 0, 0, 0});
+    tt::tt_metal::SetCommonRuntimeArgs(program, shared.writer_kernel_id, {0});
+    set_scan_select_args(program, shared, operation_attributes, tensor_args, tensor_return_value);
+    return cached_program_t{std::move(program), std::move(shared)};
+}
+
+void TopkScanSelectProgramFactory::override_runtime_arguments(
+    cached_program_t& cached_program,
+    const operation_attributes_t& operation_attributes,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value) {
+    set_scan_select_args(
+        cached_program.program,
+        cached_program.shared_variables,
+        operation_attributes,
+        tensor_args,
+        tensor_return_value);
 }
 
 void TopkLargeIndicesProgramFactory::override_runtime_arguments(

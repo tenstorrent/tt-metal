@@ -43,6 +43,9 @@
 #if defined(SWIGLU_OAI) || defined(SITU_GLU) || defined(SILU_GLU_FUSED)
 #define FUSED_BINARY_ACT 1
 #endif
+#if !defined(FUSED_BINARY_ACT) && !defined(ARCH_BLACKHOLE)
+#error "MOE_SILU_FUSED=0 needs SFPARECIP, which only Blackhole has"
+#endif
 #ifdef SWIGLU_OAI
 // swiglu_sfpu.h lives under the gpt-oss moe_gpt op; the repo-root-relative include resolves on the
 // kernel include path, the same convention unified_routed_expert_ffn's compute kernel uses for it.

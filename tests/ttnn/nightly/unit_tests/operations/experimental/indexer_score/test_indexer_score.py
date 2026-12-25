@@ -37,7 +37,10 @@ import ttnn
 from tt_py_test_utils_common.utility_functions import skip_with_llk_assert, skip_with_watcher
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
 
-pytestmark = pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_score is Blackhole-only")
+pytestmark = pytest.mark.skipif(
+    not (ttnn.device.is_blackhole() or ttnn.device.is_wormhole_b0()),
+    reason="indexer_score supports Blackhole and Wormhole",
+)
 
 GLX_DIM = 128  # indexer head dim
 GLX_SQ = 640  # queries per device (5120 chunk / SP=8)
@@ -1026,6 +1029,8 @@ def test_indexer_score_block_split_fill(device, heads, dim, sq, t, chunk_start, 
     cols_used = min(band_count, grid.x)
     num_blocks = max(1, min(grid.y // group_rows, band_count // cols_used))
     # Precondition: this is the target regime -- per-block k-mcast (>1 row/block) AND >1 band-row-block.
+    if num_blocks == 1 and grid.y < 10:
+        pytest.skip(f"needs two {group_rows}-row blocks; the grid has {grid.y} rows")
     assert group_rows > 1, f"need a multi-row block for k-mcast: group_rows={group_rows}"
     assert num_blocks > 1, f"need block replication: num_blocks={num_blocks}"
 
