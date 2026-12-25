@@ -1,0 +1,56 @@
+# fp32 CPU reference and goldens
+
+Code here, data in `/home/ttuser/bringup-hy41-opus56/work/goldens/<text>/` (`HY_GOLDENS` overrides). CPU only.
+
+| File | Use |
+|---|---|
+| `hy_ref.py` | layer-streamed fp32 forward, several sequences at once; `HyRef(tf=...)` transforms weights |
+| `check_hf.py` | proof against HF's classes (runs in `ref/venv` with the PR tree, see its docstring) |
+| `texts.py` | the fixed texts: tokens, roles, masks |
+| `make_goldens.py` | `short` (resid, stages, logits) and `long` (32768 + 384, resumable) |
+| `goldens.py` | loader: `Golden("reason").stage(1, "top_ids")` |
+| `metrics.py` | KL(ref \|\| test) mean/p95, top-1, per position bucket |
+| `quant_sim.py` | simulated bfp8/bfp4 weights, `--selftest` against tt_metal's packer rules |
+
+Texts: `reason` 2027, `code` 1899, `agentic` 1634, `mixed4k` 4096 (first 4096 tokens of `long32k`; the only short text in which
+the sparse attention drops groups, needs T > 2048), `long32k` 33152 tokens. Masks are over target tokens: logits row i
+predicts token i + 1. The texts are written by hand or are repo files; they are not samples of the model.
+
+## Files per text
+- `tokens.npy` int64 [T], `roles.npy` (0 template/system, 1 user, 2 assistant, 3 tool), `model_mask.npy`, `score_mask.npy`
+- `resid_LL.safetensors`: `resid` [T, 4, 3072] fp32, the input of layer LL before its engram addition; `resid_42` is the last
+  layer's output. The output of layer L is `resid_(L+1)`.
+- `final.safetensors`: `hidden` [T, 3072], the input of lm_head. `logits.npy`: fp32 [T, 120832].
+- `stage_LL.safetensors` for layers 0 (sparse attention, dense MLP), 1 (sparse, engram, MoE), 2 (sliding), 5 (sparse),
+  11 (sliding, engram)
+- `long32k`: `logits.npy` at `logit_positions.npy` (512 spread over 0..32511, then the last 640), `final` for all positions,
+  `resid_last640_LL`, `selected.safetensors` `layer_LL` [16, 511] prior groups of the last 16 positions (-1 = none).
+
+## Stage tensors (H = 32 heads in sparse layers, 64 in sliding ones; G = ceil(T / 4) groups)
+| Name | Shape | Value |
+|---|---|---|
+| `engram_row_ids` | [T, 16] | rows in the layer's flat table, head offsets included; heads 0-7 bigram, 8-15 trigram |
+| `engram_rows_raw`, `engram_rows` | [T, 16, 96] | stored rows; after the per-vector fp8 e4m3 round trip |
+| `engram_vec` | [T, 1536] | after the per-head RMS norms |
+| `engram_gates`, `engram_main`, `engram_add` | [T, 4], [T, 3072], [T, 4, 3072] | sigmoid gates; gamma * norm(value_proj); the residual added |
+| `attn_hc_pre_w`, `attn_hc_post_w`, `attn_hc_out` | [T, 4], [T, 4], [T, 3072] | hyper-connection weights and the collapsed stream |
+| `attn_in` | [T, 3072] | after input_layernorm |
+| `q_a`, `q_a_norm` | [T, 1024] | q_a_proj output, after its norm |
+| `latent` | [T, 512] | after kv_a_layernorm |
+| `k_rot_pre`, `k_rot` | [T, 64] | shared rotary key before / after rope |
+| `q` | [T, H, 256] | 192 plain + 64 rotated channels |
+| `index_q` | [T, 16, 128] | index queries, last 64 channels rotated |
+| `index_token_keys` | [T, 128] | after token_key_norm |
+| `index_group_keys` | [G, 128] | pooled, normed, last 64 channels rotated at position 4g |
+| `index_head_w` | [T, 16] | head weights, both 1/sqrt factors included |
+| `index_scores` | [T, G] | raw scores, without the causal mask |
+| `index_selected` | [T, 511] | prior groups by descending score, -1 = none; the own group is not listed |
+| `attn_heads`, `attn_gate` | [T, H, 256] | output per head before the gate; sigmoid(gate) |
+| `o_proj`, `attn_out` | [T, 3072] | o_proj output; after post_proj_norm |
+| `resid_mid` | [T, 4, 3072] | streams after attention |
+| `ffn_hc_pre_w`, `ffn_hc_post_w`, `ffn_hc_out`, `ffn_in` | as above | second hyper-connection, post_attention_layernorm |
+| `router_logits`, `top_ids`, `top_w` | [T, 512], [T, 16], [T, 16] | logits; experts by descending biased score; weights after normalisation * 3.998 |
+| `moe_in`, `moe_sum`, `moe_up` | [T, 1536], [T, 1536], [T, 3072] | pre_expert_proj output; weighted sum of experts; post_expert_proj output |
+| `shared_out` | [T, 3072] | shared expert |
+| `mlp_out` | [T, 3072] | layer 0's dense MLP before its norm |
+| `ffn_out` | [T, 3072] | after combine_output_norm (layer 0: post_fc2_norm) |
