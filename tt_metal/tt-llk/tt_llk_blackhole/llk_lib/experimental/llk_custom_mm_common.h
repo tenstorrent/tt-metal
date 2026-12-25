@@ -77,11 +77,7 @@ constexpr std::uint32_t CUSTOM_MM_HIFI2_NUM_MVMULS = 2 * CUSTOM_MM_MVMULS_PER_PH
 
 // Phase-1 DEST row offset for DefaultSplitAcc HiFi2: each 64-row tile has unused rows +32..+63. Kept for in0 faces
 // under 8 rows with ct_dim >= 2 (8-row in0 faces and ct_dim == 1 regress on the unpack/math handoff and keep shared
-// rows). Evaluated once per init or call, never per tile.
-// Contract: phase 1 then owns the whole 64-row slot of each output tile. Rows +32..+63 carry the phase-1 partials from
-// the first call of a chain to its finalize and are not cleared (before or after), so like the output rows they must
-// be zero at the start of the chain: no dead data in faces 2 and 3 of the slot either (e.g. a 4-face copy left
-// earlier in the acquire), as the finalize would fold it into the output.
+// rows). Evaluated once per init or call, never per tile; the DEST contract is in the @note of _llk_math_custom_mm_.
 constexpr std::uint32_t CUSTOM_MM_HIFI2_DEFAULT_PHASE1_OFFSET = 32;
 
 constexpr bool custom_mm_hifi2_phase1_rows(const CustomMmDestLayout layout, const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
