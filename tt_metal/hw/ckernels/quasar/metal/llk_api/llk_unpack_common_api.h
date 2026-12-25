@@ -13,6 +13,7 @@
 #include "api/debug/waypoint.h"
 #include "ckernel_buf_desc.h"
 #include "llk_defs.h"
+#include "llk_compute_api_claim.h"
 #include "llk_io.h"
 #include "llk_operands.h"
 #include "llk_sync.h"
@@ -37,6 +38,7 @@
  */
 template <std::uint8_t E, ckernel::trisc::L1AccessMode MODE = ckernel::trisc::L1AccessMode::Continuous>
 inline void llk_unpack_program_bfd(const std::uint32_t operand_id) {
+    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     LLK_REINIT_GUARD_NOTE_PROGRAMMED(E, operand_id);
     // TODO: multi-TC not handled — only tc_slots[0]'s L1 base is programmed. When a DFB is mapped
     // across multiple TCs this must program one descriptor per active tc_slot (same gap in
@@ -60,6 +62,7 @@ inline void llk_unpack_program_bfd(const std::uint32_t operand_id) {
  * @param operandB: The input1 operand circular buffer
  */
 inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std::uint32_t unpB_operand) {
+    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     const std::uint32_t unpA_operand_id = get_operand_id(unpA_operand);
     const std::uint32_t unpB_operand_id = get_operand_id(unpB_operand);
 
@@ -94,6 +97,7 @@ inline void llk_unpack_reconfig_data_format_srca(const std::uint32_t srca_new_op
     static_assert(
         dim_stride_target == p_dim_stride_target::IGNORE,
         "Quasar unpack reconfig does not support stride/tile-dimension changes");
+    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     const std::uint32_t srca_operand_id = get_operand_id(srca_new_operand);
     // UnpackToDestEn is kernel-wide. Only an operand unpacked to Dest has a Float32 gasket format (one read through
     // SrcA gets TF32 or narrower), so Float32 marks this operand as a to-Dest one. Int32 keeps an Int32 gasket format
@@ -109,6 +113,7 @@ inline void llk_unpack_reconfig_data_format_srcb(const std::uint32_t srcb_new_op
     static_assert(
         dim_stride_target == p_dim_stride_target::IGNORE,
         "Quasar unpack reconfig does not support stride/tile-dimension changes");
+    LLK_COMPUTE_API_CLAIM(legacy, 2_0);
     const std::uint32_t srcb_operand_id = get_operand_id(srcb_new_operand);
     _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, EN_32BIT_DEST>(
         unpack_src_format[srcb_operand_id], unpack_dst_format[srcb_operand_id]);
