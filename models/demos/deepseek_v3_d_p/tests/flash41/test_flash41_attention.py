@@ -249,7 +249,7 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import HistoryScratch, PairSource
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
     from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
-    from tt_py_test_utils_common.flash_bfp4_reference import decode_rows, encode_rows
+    from tt_py_test_utils_common.flash_bfp4_reference import encode_rows
 
     if not os.environ.get("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and final chunk at 51200")
@@ -262,7 +262,7 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
     roles = weights.roles
     assert roles[3].topk_source == 2
     mesh = mesh_device
-    served = ServedCache(mesh, 2, 27 * 5120)  # Enable two-level dispatch above 65536 pairs.
+    served = ServedCache(mesh, 2, 27 * 5120)
     storage = served.bind(mesh)
     scratch = HistoryScratch(storage, dispatch_from=start)
     source = PairSource(mesh, weights, roles[2], config, served, scratch)
@@ -292,14 +292,24 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
         stripes = prefix.reshape(-1, 32, 32, width).transpose(0, 1).reshape(32, -1, width)
         host[:, 0, 0, : stripes.shape[1]] = stripes
         mapper = ttnn.ShardTensorToMesh(mesh, dim=0)
-        ttnn.copy_host_to_device_tensor(ttnn.from_torch(host.flatten(0, 1), mesh_mapper=mapper), destination)
+        image = ttnn.from_torch(
+            host.flatten(0, 1), dtype=destination.dtype, layout=destination.layout, mesh_mapper=mapper
+        )
+        ttnn.copy_host_to_device_tensor(image, destination)
 
     prefix = slice(0, start // 2)
     with safe_open(cache / "layer_2.safetensors", framework="pt") as f:
         # The saved prefix precedes the model's BFP4 round trip.
         packed_prefix = encode_rows(f.get_slice("compress_kv_cache_layer_2")[prefix].bfloat16())
         seed_history(source.history.kv, packed_prefix)
-        seed_history(source.history.keys, f.get_slice("index_k_cache_layer_2")[prefix].bfloat16())
+        # Materialize served E4M3 times its per-row FP32 scale, then round each face row to BFP8.
+        keys = f.get_slice("index_k_cache_layer_2")[prefix].bfloat16().float()
+        scale = keys.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448
+        decoded = (keys / scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * scale
+        groups = decoded.unflatten(-1, (-1, 16))
+        step = torch.exp2((groups.abs().amax(-1, keepdim=True).frexp().exponent - 7).float())
+        rounded = ((groups / step).round().clamp(-127, 127) * step).flatten(-2)
+        seed_history(source.history.keys, rounded)
 
     calls = []
     for layer in (2, 3):
@@ -335,7 +345,7 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
 
     def addresses():
         return tuple(
-            t.buffer_address() for t in (source.selected, scratch.absolute, scratch.compact, scratch.dispatch_max)
+            t.buffer_address() for t in (source.selected, scratch.absolute, scratch.compact, scratch.rank_length)
         )
 
     persistent = addresses()
@@ -356,12 +366,12 @@ def test_sparse_owner_and_consumer(mesh_device, tmp_path):
         assert scratch.planner.dispatches["ALL"] == before[1] + 1
         gather.replay()
         # Undo chip-major stripes and compare the live chunk with the original
-        # rounded BF16 rows exported to the decoder, independently of SDPA.
+        # BF16 rows exported to the decoder after independent host BFP4 packing.
         gathered = ttnn.to_torch(ttnn.get_device_tensors(scratch.kv_gather)[0])
         natural = gathered.reshape(32, -1, 32, 320).transpose(0, 1).reshape(-1, 320)
         assert torch.equal(natural[prefix], packed_prefix)
         exported = b"".join(RecordReader(served, tmp_path).read(1, 2, 0, start, end))
-        assert torch.equal(decode_rows(natural[start // 2 : end // 2]), decode_record(exported, False).bfloat16())
+        assert torch.equal(natural[start // 2 : end // 2], encode_rows(decode_record(exported, False).bfloat16()))
         selected = read_shards(source.selected).reshape(5120, 640)
         assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
         ids = selected[:, 128:].contiguous() - 2 * DEPTH

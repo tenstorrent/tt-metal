@@ -26,7 +26,8 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t input_heads_per_group,
     uint32_t output_heads_per_group,
-    bool pack_bfp8) {
+    bool pack_bfp8,
+    bool round_bfp4) {
     return ttnn::prim::rotary_embedding_indexed(
         input,
         cos,
@@ -45,7 +46,8 @@ ttnn::Tensor rotary_embedding_indexed(
         sub_core_grids,
         input_heads_per_group,
         output_heads_per_group,
-        pack_bfp8);
+        pack_bfp8,
+        round_bfp4);
 }
 
 // Tensor form: kv_actual_global is a 1-element uint32 DRAM tensor read on-device (element [0]); the
@@ -67,7 +69,8 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     uint32_t input_heads_per_group,
     uint32_t output_heads_per_group,
-    bool pack_bfp8) {
+    bool pack_bfp8,
+    bool round_bfp4) {
     return ttnn::prim::rotary_embedding_indexed(
         input,
         cos,
@@ -86,7 +89,8 @@ ttnn::Tensor rotary_embedding_indexed(
         sub_core_grids,
         input_heads_per_group,
         output_heads_per_group,
-        pack_bfp8);
+        pack_bfp8,
+        round_bfp4);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed

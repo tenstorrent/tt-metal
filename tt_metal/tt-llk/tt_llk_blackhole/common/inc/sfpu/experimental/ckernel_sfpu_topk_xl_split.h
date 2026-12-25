@@ -231,7 +231,9 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
             // set right after posted++ below. slot_tile keeps consecutive steps in opposite 32-bit Dst halves,
             // preventing Blackhole SFPLOADMACRO scheduled-store collisions against same-half FPU/MOV writes.
             LLK_ASSERT(!prev_step_busy || dst_half_32b(tile) != prev_half, "consecutive MATH/PACK steps must target opposite 32-bit Dst halves");
-            const std::uint32_t need = ((paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
+            // Two K512 chunks share a DEST bank. The next copy must wait for PACK to finish reading it.
+            const bool same_bank     = K == 512 && num_chunks == 2;
+            const std::uint32_t need = (same_bank || (paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
             for (; taken < need; taken++)
             {
                 take_pack_token();

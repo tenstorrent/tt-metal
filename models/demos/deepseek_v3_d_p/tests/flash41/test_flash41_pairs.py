@@ -9,7 +9,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tests.measure.trace import recorded_call
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, rank_pairs
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, gather_projection, rank_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
@@ -115,12 +115,15 @@ def _check_pair_history(mesh, cache, dispatch):
         compact_ids = ttnn.empty_like(indices)
 
     def run():
-        cache.write(x, x[..., :128], meta)
+        keys, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+            gather_projection(x[..., :128], 80, 128), round_scale_to_power_of_two=False
+        )
+        cache.write(gather_projection(x, 80, 512), keys, scales, meta)
         assert declared_seq_shard_factor(cache.scratch.kv_shard) == 32
         assert declared_seq_shard_factor(cache.active_keys) == 32
         select_pairs(meta, scores, ends, positions, cache.scratch.rank_length, indices, 2)
         logits = score(q, cache.active_keys, weights, meta)
-        ranked = cache.scratch.rank_and_gather(logits)
+        ranked = cache.scratch.rank_history(logits, gather=True)
         ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, logits, ranked, selected, 2, striped=True)
         if dispatch:
             cache.scratch.dispatch(meta, logits, ranked, compact_ids, 2)
@@ -129,7 +132,7 @@ def _check_pair_history(mesh, cache, dispatch):
     def reference_scores(prefix):
         keys = torch.zeros((1, 1, score_width, 128), dtype=torch.bfloat16)
         keys[0, 0, : len(prefix)] = prefix
-        full = ttnn.to_layout(ttnn.from_torch(keys, device=mesh), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
+        full = ttnn.to_layout(ttnn.from_torch(keys, device=mesh), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
         return ttnn.experimental.indexer_score_dsa(q, full, weights, chunk_start_idx=cache.capacity)
 
     for _ in range(2):
@@ -167,7 +170,15 @@ def _check_pair_history(mesh, cache, dispatch):
             # Each chip's stride past the last requested slab must stay untouched.
             ttnn.copy_host_to_device_tensor(poison, cache.active_kv)
             trace.replay()
-            expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n, :128]
+            from models.demos.deepseek_v3_d_p.tt.deepseek_v41.bfp4 import rounded_index_rows
+
+            keys, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
+                ttnn.from_torch(values[..., :128].contiguous(), device=mesh), round_scale_to_power_of_two=False
+            )
+            decoded = ttnn.experimental.deepseek_prefill.per_token_cast_back(keys, scale, output_dtype=ttnn.float32)
+            rounded = rounded_index_rows(ttnn.to_layout(decoded, ttnn.TILE_LAYOUT), magnitude_bits=7)
+            rows = ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(rounded))[0])
+            expected[slot, start // 2 : start // 2 + n] = rows[0, 0, :n]
             packed[slot, start // 2 : start // 2 + n] = encode_rows(values[0, 0, :n])
             for dst, active, target in ((cache.kv, cache.active_kv, packed), (cache.keys, cache.active_keys, expected)):
                 w = target.shape[-1]
@@ -342,9 +353,9 @@ def test_two_level_pair_ids(mesh_device):
 def test_ring_two_level_pair_ids(mesh_device):
     """Compare all 512 absolute winners from real ring scores, including partial causal blocks."""
     mesh = mesh_device
-    width = 69632
+    width = 522240
     generator = torch.Generator().manual_seed(41)
-    cases = ((131136, 136256), (134144, 139167))
+    cases = ((517120, 522240), (522240, 527360), (1039360, 1044479))
     # On row 1 only the first key of the last 32-pair block is visible.
     # Make it win and put an even larger key immediately outside the mask.
     keys = torch.randn(width, 128, generator=generator).bfloat16()
@@ -355,7 +366,7 @@ def test_ring_two_level_pair_ids(mesh_device):
     local = ttnn.from_torch(stripes, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
     query = torch.randn(1, 32, 160, 128, generator=generator).bfloat16()
     query[:, :, 1].fill_(1)
-    q = ttnn.from_torch(query, layout=ttnn.TILE_LAYOUT, device=mesh)
+    q = ttnn.from_torch(query, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT, device=mesh)
     weights = ttnn.from_torch(torch.ones(1, 1, 160, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=mesh)
     score = RingScore(mesh)
     maxima = ttnn.zeros((1, 1, 160, width // 32), device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
@@ -387,3 +398,75 @@ def test_ring_two_level_pair_ids(mesh_device):
             live = got[: end // 64 * 64 - start]
             assert (live[:, 1:] > live[:, :-1]).all()
             assert (live[:, -1] < (torch.arange(len(live)) + start + 1) // 2).all()
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+def test_native_narrow_pair_winners(mesh_device):
+    _check_native_narrow_pair_winners(mesh_device)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [dict(fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)], indirect=True)
+def test_native_narrow_pair_winners_with_gather(mesh_device):
+    scratch = HistoryScratch(SlotStorage(mesh_device, 1, 1044480))
+    scratch.enable_overlap("auto")
+    try:
+        _check_native_narrow_pair_winners(mesh_device, scratch)
+    finally:
+        scratch.release_overlap()
+
+
+def _check_native_narrow_pair_winners(mesh, scratch=None):
+    """Exercise odd source chunk count, a cutoff plateau and sentinel output on the 1M gather route."""
+    width, live = 522240, 513 * 512
+    # Exactly one winner in each of 512 distinct blocks, including the final live key.
+    short = 66560
+    short_winners = torch.arange(short - 1024, short, 2)
+    winners = short + torch.arange(512) * 352 + 31
+    winners[-1] = live - 1
+    values = torch.full((1, 1, 160, width), -float("inf"), dtype=torch.bfloat16)
+    values[:, :, :, short_winners] = 1
+    values[:, :, :, winners] = 2
+    values[0, 0, 1, :live] = 1
+    values[0, 0, 2].fill_(-float("inf"))
+    values[0, 0, 2, [55, 901]] = 3
+    maxima = values.reshape(1, 1, 160, -1, 32).amax(-1)
+    scores, block_max = [ttnn.from_torch(x, device=mesh) for x in (values, maxima)]
+    bound = ttnn.to_device(_rank_length(mesh, 2 * short), mesh)
+
+    # This reuses one 522240-wide program across the metadata switch. 66560 keys
+    # leave two K512 chunks in the last segment of the pre-cutover schedule.
+    def rank(length):
+        if scratch is None:
+            return rank_pairs(scores, bound, block_max=block_max)
+        scratch.block_max, scratch.rank_length = block_max, bound
+        ttnn.copy_host_to_device_tensor(_rank_length(mesh, 2 * (length - 1024)), scratch.prefix)
+        return scratch.rank_history(scores, gather=True)
+
+    short_rank = rank(short)
+    host_rank = ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(short_rank))[0]).long().reshape(160, 512)
+    assert torch.equal(host_rank[0].sort().values, short_winners)
+    assert (host_rank[3:].sort(dim=-1).values == short_winners).all()
+    ttnn.copy_host_to_device_tensor(_rank_length(mesh, 2 * live), bound)
+    meta, _ = _pair_inputs(mesh, 2 * live, 2 * live + 5120)
+    ranked = rank(live)
+    out = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    ttnn.experimental.deepseek_prefill.compose_flash_indices(
+        ttnn.to_device(meta, mesh), scores, ranked, out, 2, striped=True, native_ties=True
+    )
+
+    def first_chip(x):
+        return ttnn.to_torch(ttnn.get_device_tensors(ttnn.from_device(x))[0]).long().reshape(160, -1)
+
+    picked, result = first_chip(ranked), first_chip(out)[:, 128:]
+
+    def address(ids):
+        return 2 * DEPTH + ids // 32 % 32 * (width // 32) + ids // 1024 * 32 + ids % 32
+
+    assert torch.equal(result[0], address(winners))
+    assert (result[3:] == address(winners)).all()
+    plateau = picked[1].sort().values
+    assert plateau.unique().numel() == 512 and plateau.min() >= 0 and plateau.max() < live
+    assert torch.equal(result[1], address(plateau))
+    assert torch.equal(result[2, :2], address(torch.tensor([55, 901])))
+    assert (result[2, 2:] == 2**32 - 1).all()
