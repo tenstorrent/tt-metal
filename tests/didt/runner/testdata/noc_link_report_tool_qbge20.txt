@@ -1,0 +1,67 @@
+2026-12-25 18:48:31.597 | error    |            Test | NOC FAILURE SUMMARY (pass 1):
+chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 0: 20 failing pair(s), 20 source(s), 1 destination(s)
+  Recurring destinations (many sources -> one destination: suspect the destination's path):
+    dst dram bank 3 <- 20 sources
+        src tensix [logical 0-0, virtual 1-2]
+        src tensix [logical 2-0, virtual 3-2]
+        src tensix [logical 1-1, virtual 2-3]
+        src tensix [logical 3-1, virtual 4-3]
+        src tensix [logical 2-2, virtual 3-4]
+        src tensix [logical 4-2, virtual 5-4]
+        src tensix [logical 3-3, virtual 4-5]
+        src tensix [logical 5-3, virtual 6-5]
+        src tensix [logical 4-4, virtual 5-6]
+        src tensix [logical 6-4, virtual 7-6]
+        src tensix [logical 5-5, virtual 6-7]
+        src tensix [logical 7-5, virtual 10-7]
+        src tensix [logical 6-6, virtual 7-8]
+        src tensix [logical 8-6, virtual 11-8]
+        src tensix [logical 7-7, virtual 10-9]
+        src tensix [logical 9-7, virtual 12-9]
+        ... and 4 more
+chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) noc 1: 20 failing pair(s), 20 source(s), 1 destination(s)
+  Recurring destinations (many sources -> one destination: suspect the destination's path):
+    dst dram bank 3 <- 20 sources
+        src tensix [logical 0-0, virtual 1-2]
+        src tensix [logical 2-0, virtual 3-2]
+        src tensix [logical 1-1, virtual 2-3]
+        src tensix [logical 3-1, virtual 4-3]
+        src tensix [logical 2-2, virtual 3-4]
+        src tensix [logical 4-2, virtual 5-4]
+        src tensix [logical 3-3, virtual 4-5]
+        src tensix [logical 5-3, virtual 6-5]
+        src tensix [logical 4-4, virtual 5-6]
+        src tensix [logical 6-4, virtual 7-6]
+        src tensix [logical 5-5, virtual 6-7]
+        src tensix [logical 7-5, virtual 10-7]
+        src tensix [logical 6-6, virtual 7-8]
+        src tensix [logical 8-6, virtual 11-8]
+        src tensix [logical 7-7, virtual 10-9]
+        src tensix [logical 9-7, virtual 12-9]
+        ... and 4 more
+2026-12-25 18:48:31.597 | info     |            Test | Reference output 0 taken from iteration 0
+2026-12-25 18:48:31.597 | warning  |            Test | Device 0 output failed its own check
+2026-12-25 18:48:31.597 | info     |            Test | Chip map device 0: non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d
+2026-12-25 18:48:31.597 | info     |            Test | ND report: 1 of 1 devices non-deterministic (1 checks)
+2026-12-25 18:48:31.597 | info     |            Test | ND summary device 0 [non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d]: 1/1 checks; pattern no core mapping for this test; failing checks per core:
+2026-12-25 18:48:31.597 | warning  |            Test | Number of non-deterministic outputs on device 0 is 1
+2026-12-25 18:48:31.599 | error    |            Test | NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 all: 20/4200 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst gddr-endpoint: 20/160 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 src tensix: 20/4200 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 endpoint dst dram bank 3: 20/20 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 all: 20/4200 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst gddr-endpoint: 20/160 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 src tensix: 20/4200 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 endpoint dst dram bank 3: 20/20 pairs fail; types 0x0040: vc 2, linked, 2048 B only (1 of 16 run)
+unknown file: Failure
+1 of 1 devices non-deterministic: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0)
+[  FAILED  ] NocIntegrity.FromTensixUnicast (6703 ms)
+[----------] 1 test from NocIntegrity (6703 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (6703 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] NocIntegrity.FromTensixUnicast
+
+ 1 FAILED TEST
