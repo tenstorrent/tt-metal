@@ -193,6 +193,7 @@ RUN for bin in \
         build/tools/scaleout/run_regen_descriptors \
         build/tools/scaleout/run_mpi_stress_test \
         build/tools/scaleout/kmd_triage \
+        build/tools/diagnostics/noc_integrity/noc_integrity \
         build/test/tt_metal/unit_tests_deployment \
         build/test/tt_metal/unit_tests_dispatch \
         build/test/tt_metal/tt_fabric/test_physical_discovery \
@@ -214,6 +215,7 @@ RUN for bin in \
     && test "$(stat -c %a /home/user/tt-metal)" = 777 \
     && tt-smi --version \
     && ./build/tools/scaleout/run_cluster_validation --help > /dev/null \
+    && ./build/tools/diagnostics/noc_integrity/noc_integrity --gtest_list_tests > /dev/null \
     && TT_METAL_LOGGER_LEVEL=Fatal ./build/test/tools/scaleout/test_descriptor_merger \
     && TT_METAL_LOGGER_LEVEL=Fatal ./build/test/tools/scaleout/test_instance_filter \
     && bash -n tools/scaleout/exabox/recover.sh \
