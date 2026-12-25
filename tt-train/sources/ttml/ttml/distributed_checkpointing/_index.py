@@ -549,7 +549,7 @@ def finalize_staging(staging: str, final_dir: str, overwrite: bool = False) -> N
     regular files, and non-empty non-checkpoint directories are refused. If the replaced directory cannot be deleted
     (busy files on NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error
     is raised, so a failed overwrite leaves the previous checkpoint where it was."""
-    final_dir = final_dir.rstrip("/")
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
     check_target_dir(final_dir, overwrite)
     _fsync_dir(staging)
     replaced = None
