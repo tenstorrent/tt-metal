@@ -150,12 +150,12 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // Where a device issuer reaches its slot. Addresses are in the L1 of DRISC (drisc_x, drisc_y).
 //
 // On a paced slot, commands run while the run word is positive. One issuer may write it as 1 or 0; several add 1 to
-// start and -1 to stop with NoC atomics. To stop, lower run and then raise holds, in that order: once holds_acked
-// reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
-// again: a start before it puts the ack off to the next stop. Other clients of the seat keep copying.
+// start and -1 to stop with NoC atomics. To stop, lower run and then raise holds: once holds_acked reaches holds, none
+// of this client's copies or list reads is in flight or starts. Wait for that ack before starting again: a start before
+// it puts the ack off to the next stop. Other clients of the seat keep copying.
 //
-// To drop commands before a start, write discard and raise run only once it has landed: after a barrier, or on the same
-// NoC and static VC.
+// To drop commands before a start, write discard and then raise run. Both orders must hold in the seat's L1: raise the
+// second word only once the first has landed, after a barrier, or issue both on the same NoC and static VC.
 //
 // With several issuers, the slot stops only once every start has its stop: an ack may wait for another core's stop. A
 // core that stops the slot for all of them raises holds and waits until holds_acked reaches the value it raised it to.
