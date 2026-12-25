@@ -9,7 +9,7 @@
 static void wait_and_clear(uint32_t address, uint32_t n) {
     auto* w = sampler::at(address);
     do {
-        const Cached cached;
+        invalidate_l1_cache();
     } while (*w != n);
     *w = 0;
 }
@@ -26,7 +26,7 @@ void kernel_main() {
     const auto src = [&](uint32_t s, uint32_t i) { return at(source)[4 * s + i]; };
     const uint32_t maxima = scratch + DATA, own = values + K * 128, lists = own + LIST;
 
-    invalidate_l1_cache();
+    const Cached cached;
     Params par;
     for (uint32_t i = 0; i < 8; i++) reinterpret_cast<uint32_t*>(&par)[i] = at(params)[i];
     const int32_t pos = *at<int32_t>(position);
