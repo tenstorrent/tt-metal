@@ -70,7 +70,7 @@ inline __attribute__((always_inline)) void fill_pad_dfb_with_zero(
 
 void kernel_main() {
     auto num_sticks_per_core = get_arg(args::num_sticks_per_core);
-    auto start_id = get_arg(args::start_id);
+    [[maybe_unused]] auto start_id = get_arg(args::start_id);
     auto front_pad_n = get_arg(args::front_pad_n);
     auto front_pad_c = get_arg(args::front_pad_c);
     auto front_pad_h = get_arg(args::front_pad_h);
@@ -110,7 +110,6 @@ void kernel_main() {
 
     uint32_t l1_write_addr = dfb_out0_exp.get_write_ptr();
 
-    uint32_t i_stick = start_id;
     uint32_t curr_c = get_arg(args::start_dim_offset_c), curr_h = get_arg(args::start_dim_offset_h),
              curr_n = get_arg(args::start_dim_offset_n);
     for (uint32_t iter = 0; iter < num_sticks_per_core; ++iter) {
@@ -119,7 +118,6 @@ void kernel_main() {
 
         if (read_stick) {
             l1_write_addr += stick_size_bytes;
-            i_stick++;
 
         } else {
             CoreLocalMem<uint32_t> dst(l1_write_addr);
