@@ -36,12 +36,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
 
     set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
+    // The unpacker takes the address of the weight stream in 16 B units. The metadata address is a byte address, not
+    // L1_ADDRESS(): the RISC-V reads it.
+    const std::uint32_t base_address_in1  = L1_ADDRESS(params.buffer_B[0]);
+    const std::uint32_t base_address_meta = params.buffer_C[0];
+
     // Same unpacker roles as matmul: in0 -> UNPACR1/SrcB, in1 -> UNPACR0/SrcA.
     // The in1 descriptor only gives the 32x32 tile shape, each tile's address and format come from the metadata.
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
     ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
-    ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, L1_ADDRESS(params.buffer_B[0]), formats.unpack_B_src);
+    ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, base_address_in1, formats.unpack_B_src);
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
     _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
@@ -58,8 +63,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
 
     _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
-    // The metadata address is a byte address, not L1_ADDRESS(): the RISC-V reads it.
-    _llk_unpack_compressed_custom_mm_(L1_ADDRESS(params.buffer_B[0]), params.buffer_C[0], params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
+    _llk_unpack_compressed_custom_mm_(base_address_in1, base_address_meta, params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
     _llk_unpack_compressed_custom_mm_uninit_();
 }
 

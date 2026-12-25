@@ -69,7 +69,7 @@ WEIGHT_ASSIGNMENTS = {
     "mxint2": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt2),
     "mixed": assign_random,
     "zero_rows": assign_with_zero_rows,
-    "all_zero": lambda kt, ct: [ZERO_TILE] * (kt * ct),
+    "all_zero": lambda kt, ct: assign_uniform(kt, ct, ZERO_TILE),
 }
 
 # (ct_dim, kt_dim, M): a single tile, the widest output that fits the Dest section with 8 and with 1
@@ -172,7 +172,8 @@ def run_compressed_custom_mm(
         input_B_dimensions=in1_dimensions,
         tilize=False,
         input_A_format=FORMATS.input_format,
-        input_B_format=DataFormat.Float16_b,
+        # in1_dequant holds what the MX tiles unpack to.
+        input_B_format=FORMATS.input_format,
     ).reshape(in0_rows, ct_dim * TILE_DIM)
 
     # An in0 tile in L1 is two M x 16 faces, the layout the Blackhole custom_mm tests use.

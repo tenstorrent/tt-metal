@@ -7,7 +7,6 @@
 #include <cstdint>
 
 #include "ckernel_template.h"
-#include "ckernel_trisc_common.h"
 #include "experimental/llk_compressed_custom_mm_common.h"
 #include "llk_sync.h"
 #include "llk_unpack_common.h"
