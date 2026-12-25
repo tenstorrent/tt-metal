@@ -51,7 +51,7 @@ inline void _llk_math_topk_xl_copy_init_(const DataFormat dst_format)
     }
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(dst_format, dst_format);
-    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, EN_32BIT_DEST>(4 * FACE_R_DIM /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+    _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, EN_32BIT_DEST>(DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
 }
 
 /**
