@@ -31,15 +31,17 @@
 // That RISC-V sets the pace of the op, and the execute loop is built around what its vector unit costs:
 //   - A load of eight registers from L1 takes less than two loads of one, so the metadata is loaded for
 //     COMPRESSED_FACE_MM_GROUP tiles at a time.
-//   - A vsetvli holds back everything behind it until the loads in flight are done. The whole call therefore runs
-//     in one vector mode, four 32-bit elements in one register, in which a register is the four entries of a tile.
+//   - A vsetvli holds back everything behind it until the loads in flight are done. The groups of a call therefore
+//     run in one vector mode, four 32-bit elements in one register, in which a register is the four entries of a
+//     tile. The entries are pushed with whole-register stores, which do not depend on the mode, so the tiles that do
+//     not fill a group take one mode switch, for their load, and none after it.
 //   - Nothing counts the free space of the ARG FIFO: a store into a full FIFO is held by the hardware until the
 //     unpacker has taken four entries.
 //
-// The entries of a group stay in v0 - v7 from the load to the stores that push them, and the vector mode stays set
-// for the whole call. The compiler knows about neither: the vector code is assembly, because RVV intrinsics have no
-// whole-register load. With them a group load needs LMUL 8 and the stores LMUL 1, the two mode switches per group
-// this loop is built to avoid. Two things keep the registers and the mode safe:
+// The entries of a group stay in v0 - v7 from the load to the stores that push them, and the vector mode stays as
+// the call set it. The compiler knows about neither: the vector code is assembly, because RVV intrinsics have no
+// whole-register load or store. With them a group load needs LMUL 8 and the stores LMUL 1, the two mode switches per
+// group this loop is built to avoid. Two things keep the registers and the mode safe:
 //   - The loads name v0 - v7 as clobbered, so the compiler keeps no values of its own in them across a load.
 //   - The execute call has nothing the compiler can turn into vector instructions behind the point where it sets the
 //     mode: only counters, branches and Tensix instructions. Keep it that way, no copies of structs or arrays there.
@@ -134,9 +136,10 @@ TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tile_(std::
     // The four UNPACR0_TILEs go first and wait in the unpacker for their entries.
     TTI_REPLAY(
         COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, COMPRESSED_FACE_MM_ENTRIES_PER_TILE, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
-    // A 16 B store to the start of the ARG mailbox pushes four entries.
+    // A 16 B store to the start of the ARG mailbox pushes four entries. The store writes the whole register, whatever
+    // vector mode is set.
     std::uint32_t* const arg_fifo_push_four = reinterpret_cast<std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0);
-    vector_store<V>(arg_fifo_push_four);
+    asm volatile("vs1r.v v%c[entries], (%[addr]) \n" : : [entries] "i"(static_cast<int>(V)), [addr] "r"(arg_fifo_push_four) : "memory");
     return tiles_left_in_row - 1;
 }
 
@@ -181,13 +184,15 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
 
-    // The vector mode of the call. It is set here and not in init: the compiler uses the vector unit for its own
+    // The vector mode of the groups. It is set here and not in init: the compiler uses the vector unit for its own
     // code, so the mode does not survive from one call to the next.
     (void)vsetvl<vdatasz::E32, vregmult::M1, COMPRESSED_FACE_MM_ENTRIES_PER_TILE>();
 
     // The stream address turns a metadata word into an ARG FIFO entry, so it is added to every register of a group
     // before the first one is stored. An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the
     // format field. A register is a template argument, so the eight tiles of a group are written out.
+    // One add over all eight registers (LMUL 8) would be fewer instructions, but it was measured slower than the
+    // eight adds: the first tile then waits for the add of the whole group.
     std::uint32_t tiles_left_in_row = 0;
     std::uint32_t i                 = 0;
     for (; i + COMPRESSED_FACE_MM_GROUP <= num_tiles; i += COMPRESSED_FACE_MM_GROUP)
@@ -213,13 +218,13 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     if (i < num_tiles)
     {
         // The tiles that do not fill a group. Their words are loaded with one load of exactly that many elements,
-        // so that nothing behind the metadata is read. It spans several registers, which takes the only two mode
-        // switches of the call.
+        // so that nothing behind the metadata is read. It spans several registers, which takes the one mode switch
+        // of the call. The add runs in that mode over all of them, and the stores push whole registers, so the mode
+        // is not switched back.
         const std::uint32_t tail = num_tiles - i;
         (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
         _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
         vector_add<vreg::V0, vreg::V0>(stream_address);
-        (void)vsetvl<vdatasz::E32, vregmult::M1, COMPRESSED_FACE_MM_ENTRIES_PER_TILE>();
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
         if (tail > 1)
         {
