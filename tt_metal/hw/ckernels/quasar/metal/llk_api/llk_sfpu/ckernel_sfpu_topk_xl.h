@@ -1973,7 +1973,7 @@ inline void merge_impl() {
         // Reprogram only SEQ3 for the 4th swap (templates 0-3 and SEQ0-2 are already programmed by _topk_xl_init_);
         // SWAP_INVERT puts max(far, near) into LREG4-7 (near) so only the winning half is stored.
         load_config32<p_sfpconfig::MACRO_SEQ3, (macro::MERGE_SEQ3_WORD >> 16), (macro::MERGE_SEQ3_WORD & 0xFFFF)>();
-        set_sfpu_ctrl<SFPU_CTRL_SWAP_INVERT>();
+        set_sfpu_ctrl<topk_xl::SFPU_CTRL_SWAP_INVERT>();
         TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
         TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
         for (std::uint32_t col = 0; col < 2; col++) {
@@ -2096,7 +2096,7 @@ inline void rebuild_impl(const bool ascending) {
         if constexpr (uses_unfused_step_group_macros<K>) {
             // Set SWAP_INVERT once for the whole unfused rebuild so all cascades and len16 passes share one body.
             if (ascending) {
-                set_sfpu_ctrl<SFPU_CTRL_INDEX_TRACKING | SFPU_CTRL_SWAP_INVERT>();
+                set_sfpu_ctrl<topk_xl::SFPU_CTRL_INDEX_TRACKING | topk_xl::SFPU_CTRL_SWAP_INVERT>();
             }
             transpose_faces<n_iters_column_pairs, Fused::No, idx>();
             unfused_len16_macro_rows_columns<idx, ReplayMode::RECORD>(n_iters_column_pairs);
