@@ -110,10 +110,11 @@ def build_model_provider(settings: ModelSettings, mesh: MeshPlan) -> ModelProvid
     return _MODEL_PROVIDERS.get(settings.provider)(settings, mesh)
 
 
-def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
+def resolve_hf_dir(name: str, revision: Optional[str] = None, *, include_weights: bool = True) -> str:
     """A local HuggingFace directory as is (expanding ``~``); a hub id (``org/name``) downloaded at *revision*
-    (weights, config and tokenizer files only). A name that is a path (or an existing local file) rather than a
-    directory is refused instead of looked up on the hub, and so is a revision of a local directory."""
+    (weights, config and tokenizer files when *include_weights* is ``True``, else config and tokenizer files only). A
+    name that is a path (or an existing local file) rather than a directory is refused instead of looked up on the hub,
+    and so is a revision of a local directory."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("training_config.model_source must be a non-empty directory path or hub id")
     stripped = name.strip()
@@ -135,10 +136,13 @@ def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
         raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
     from huggingface_hub import snapshot_download
 
+    patterns = ["*.json", "*.model", "*.txt", "*.jinja"]
+    if include_weights:
+        patterns.insert(1, "*.safetensors")
     return snapshot_download(
         repo_id=stripped,
         revision=revision,
-        allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.jinja"],
+        allow_patterns=patterns,
     )
 
 
@@ -225,6 +229,53 @@ class HfModelProvider:
         )
         self.tokenizer = _hf_tokenizer(self.directory)
         self.base_model = settings.name.strip()
+
+    @classmethod
+    def for_export(
+        cls,
+        settings: ModelSettings,
+        mesh: MeshPlan,
+        *,
+        hf_source_dir: Optional[str | Path] = None,
+    ) -> "HfModelProvider":
+        """Build a lightweight provider for offline checkpoint export: reads ``config.json`` only (never downloads or
+        validates base ``.safetensors`` weights and never loads ``AutoTokenizer``)."""
+        from ttml.models.builder import _resolve_spec
+
+        if settings.options:
+            raise ValueError(f"the hf model provider takes no model.options, got {sorted(settings.options)}")
+        if hf_source_dir is not None:
+            source = str(Path(hf_source_dir))
+            revision = None
+        else:
+            if not isinstance(settings.name, str) or not settings.name.strip():
+                raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
+            source = settings.name
+            revision = settings.revision
+        directory = resolve_hf_dir(source, revision, include_weights=False)
+        overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, directory)}
+        spec = _resolve_spec(
+            directory,
+            max_sequence_length=settings.max_sequence_length,
+            tp_strategy=mesh.tp_strategy,
+            tp_size=mesh.tp_size if mesh.tensor_parallel else None,
+            lora=None,
+            model_type=settings.model_type,
+            overrides=overrides,
+            require_tp_size=False,
+            check_checkpoint=False,
+        )
+        obj = cls.__new__(cls)
+        obj.settings, obj.mesh = settings, mesh
+        obj.directory = directory
+        obj.overrides = overrides
+        obj.lora = settings.lora
+        obj.spec = spec
+        obj.tokenizer = None
+        obj.base_model = (
+            settings.name.strip() if isinstance(settings.name, str) and settings.name.strip() else directory
+        )
+        return obj
 
     @property
     def hf_source_dir(self) -> str:

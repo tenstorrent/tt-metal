@@ -416,7 +416,10 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
         else:
             _whole(dc["moe_axis"], "device_config.moe_axis", -1)
 
-    device = DeviceConfig({"device_config": dc})
+    try:
+        device = DeviceConfig({"device_config": dc})
+    except TypeError as error:
+        raise ValueError(str(error)) from error
     refused = {
         "device_config.enable_ddp with enable_fsdp (HSDP)": device.enable_ddp and device.enable_fsdp,
         "device_config.enable_tp with enable_fsdp": device.enable_tp and device.enable_fsdp,

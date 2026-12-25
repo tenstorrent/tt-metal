@@ -190,16 +190,20 @@ def from_hf(
     weights frozen).
 
     *fsdp*, the patterns of parameters to keep replicated (``fully_shard``'s ``replicate``), shards the model over the
-    open mesh's ``"fsdp"`` axis: built lazily, each block and then the model ``fully_shard``ed, parameters allocated
-    already sharded, and weights streamed directly into their shards via ``ttml.formats.hf.load``. LoRA and tensor
-    parallel aren't supported with it yet.
+    open mesh's ``"fsdp"`` axis: built lazily when *fsdp_lazy_init* is ``True`` (the default) or eagerly when ``False``,
+    each block and then the model ``fully_shard``ed, parameters allocated already sharded, and weights streamed directly
+    into their shards via ``ttml.formats.hf.load``. LoRA and tensor parallel aren't supported with it yet.
 
     Pass either an :class:`HfModelSpec` returned by :func:`check_hf` (reusing its parsed config and LoRA setup with no
-    extra option kwargs other than *fsdp*) or a checkpoint directory with *max_sequence_length* and optional settings.
-    In multi-rank ``tt-run`` jobs, the checkpoint directory must be identically readable on every participating rank."""
+    extra option kwargs other than *fsdp* and *fsdp_lazy_init*) or a checkpoint directory with *max_sequence_length* and
+    optional settings. In multi-rank ``tt-run`` jobs, the checkpoint directory must be identically readable on every
+    participating rank."""
     from ttml.formats import hf as hf_format
-    from ttml.modules import LoraModel
+    from ttml.modules import LoraConfig, LoraModel
     from ttml.parallel import TPStrategy
+
+    if not isinstance(fsdp_lazy_init, bool):
+        raise TypeError(f"fsdp_lazy_init must be bool, got {type(fsdp_lazy_init).__name__}")
 
     replicate: list[str] | None = None
     if fsdp is not None:
@@ -207,8 +211,16 @@ def from_hf(
 
         _compile_replicate_patterns(fsdp, what="fsdp")
         replicate = list(fsdp)
-        if not isinstance(fsdp_lazy_init, bool):
-            raise TypeError(f"fsdp_lazy_init must be bool, got {type(fsdp_lazy_init).__name__}")
+
+    def _check_fsdp_compat(*, has_lora: bool, has_tp: bool) -> None:
+        if replicate is None:
+            return
+        if has_lora:
+            raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
+        if has_tp:
+            raise ValueError(
+                "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
+            )
 
     if isinstance(hf_dir_or_spec, HfModelSpec):
         if (
@@ -220,21 +232,23 @@ def from_hf(
         ):
             raise ValueError("pass either an HfModelSpec from check_hf or a directory with options, not both")
         spec = hf_dir_or_spec
-        if replicate is not None and (spec.lora is not None or spec.lora_config is not None):
-            raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
-        if replicate is not None and spec.tp_strategy is not None and spec.tp_strategy.tensor_parallel:
-            raise ValueError(
-                "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
-            )
+        cfg_tp = getattr(spec.config, "tp_strategy", None)
+        _check_fsdp_compat(
+            has_lora=spec.lora is not None or spec.lora_config is not None,
+            has_tp=bool(
+                (spec.tp_strategy is not None and spec.tp_strategy.tensor_parallel)
+                or (isinstance(cfg_tp, TPStrategy) and cfg_tp.tensor_parallel)
+            ),
+        )
     else:
         if tp_strategy is not None and not isinstance(tp_strategy, TPStrategy):
             raise TypeError(f"tp_strategy must be a TPStrategy or None, got {type(tp_strategy).__name__}")
-        if replicate is not None and lora is not None:
-            raise ValueError("LoRA under FSDP isn't supported yet: shard a full fine-tune, or train LoRA without fsdp")
-        if replicate is not None and tp_strategy is not None and tp_strategy.tensor_parallel:
-            raise ValueError(
-                "FSDP with tensor parallel isn't supported yet: shard over the fsdp axis alone, or use tp_strategy"
-            )
+        if lora is not None and not isinstance(lora, LoraConfig):
+            raise TypeError(f"lora must be a LoraConfig or None, got {type(lora).__name__}")
+        _check_fsdp_compat(
+            has_lora=lora is not None,
+            has_tp=bool(tp_strategy is not None and tp_strategy.tensor_parallel),
+        )
         if max_sequence_length is None:
             raise TypeError("from_hf requires max_sequence_length when passed a checkpoint directory")
         spec = _resolve_spec(
@@ -265,19 +279,23 @@ def _sharded(model_cls: type, config: Any, replicate: Sequence[str], *, lazy_ini
     block (``model.blocks``, when it has them) and then the model ``fully_shard``ed, then materialized."""
     import ttml
 
+    mesh = ttml.mesh()
+    if not mesh.has_axis("fsdp"):
+        raise ValueError("FSDP requires an open mesh with an 'fsdp' axis")
+
     if lazy_init:
         with ttml.lazy_init():
             model = model_cls(config)
     else:
         model = model_cls(config)
     patterns = list(replicate)
+    for block in getattr(model, "blocks", ()):
+        ttml.fsdp.fully_shard(block, replicate=patterns)
+    ttml.fsdp.fully_shard(model, replicate=patterns)
     if patterns:
         unmatched = ttml.fsdp.unmatched_replicate_patterns(model, patterns)
         if unmatched:
             logger.warning("fsdp replicate patterns matched no parameters: %s", unmatched)
-    for block in getattr(model, "blocks", ()):
-        ttml.fsdp.fully_shard(block, replicate=patterns)
-    ttml.fsdp.fully_shard(model, replicate=patterns)
     if lazy_init:
         ttml.materialize_module(model)
     return model

@@ -15,8 +15,9 @@
 
 A run's config is the YAML ``train.py`` and the GRPO examples read (``training_config``, ``device_config``,
 ``transformer_config``), with a registered strategy block in ``training_config`` (``sft_config`` is built in).
-``ttml.jobs.config`` describes it; ``read_config`` reads it into the run's settings with no device. Each component is a module of its own (``job``, ``callbacks``, ``config``, ``device``, ``checkpoint``, ``model``,
-``data``, ``plugins``, and ``strategies/``), and components a model bring-up or service adds are registered by name:
+``ttml.jobs.config`` describes it; ``read_config`` reads it into the run's settings with no device. Each component is a
+module of its own (``job``, ``callbacks``, ``config``, ``device``, ``checkpoint``, ``export``, ``model``, ``data``,
+``plugins``, and ``strategies/``), and components a model bring-up or service adds are registered by name:
 
 - a training strategy (e.g. GRPO, or a fused model+loss trainer): ``register_strategy``;
 - a model provider: ``register_model_provider``;
@@ -38,6 +39,7 @@ from .data import (
     register_dataset_provider,
 )
 from .device import MeshPlan
+from .export import export_training_checkpoint
 from .job import TrainingJob
 from .model import (
     BuiltModel,
@@ -68,6 +70,7 @@ __all__ = [
     "SFTSettings",
     "TrainingJob",
     "dataset_provider_names",
+    "export_training_checkpoint",
     "load_plugins",
     "read_config",
     "register_dataset_provider",
