@@ -38,6 +38,10 @@ CAPNP_TYPE_TO_PYTHON = {
 }
 
 
+# inspector_data.py puts the pages of getPrograms back together, so scripts don't see the fields for paging.
+PAGING_FIELDS = ("firstProgramId", "nextProgramId")
+
+
 def get_display_name(schema) -> str:
     return schema.node.displayName[schema.node.displayNamePrefixLength :]
 
@@ -87,6 +91,8 @@ def print_type(f, node_schema, type_ids: dict[int, str], indent: int = 0, name: 
 
         # Print fields
         for field, raw_field in zip(node_schema.node.struct.fields, node_schema.as_struct().fields_list):
+            if field.name in PAGING_FIELDS:
+                continue
             field_type = field.which()
             if field_type == "slot":
                 print_indented(f, indent, f"{field.name}: {get_type_hint(field.slot.type, type_ids)}")
@@ -121,12 +127,15 @@ def print_type(f, node_schema, type_ids: dict[int, str], indent: int = 0, name: 
             params = ["self"] + [
                 f"{param_name}: {get_type_hint(param.proto.slot.type, type_ids)}"
                 for param_name, param in param_fields.items()
+                if param_name not in PAGING_FIELDS
             ]
             print_indented(f, indent, f"def {method_name}({', '.join(params)}) -> {name}.{method_result}: ...")
         for method_name, method in node_schema.as_interface().methods.items():
             method_name_cap = method_name[0].upper() + method_name[1:]
             method_result = f"{method_name_cap}Results"
             print_type(f, method.result_type, type_ids, indent, method_result)
+    elif node_type == "const":
+        print_indented(f, indent, f"{name}: {get_type_hint(node_schema.node.const.type, type_ids)}")
     else:
         print(f" warning: {node_type} type is not supported in stub generation")
 

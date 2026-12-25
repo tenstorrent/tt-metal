@@ -251,6 +251,7 @@ void Inspector::program_kernel_compile_finished(
         if (device != nullptr) {
             processor_elf_paths = kernel->elf_paths_by_processor_index(*device, binary_root);
         }
+        data->write_kernel_args(*kernel, build_options.path);
         std::lock_guard<std::mutex> lock(data->programs_mutex);
         auto& program_data = data->programs_data[program->get_id()];
         auto& kernel_data = program_data.kernels[kernel->get_watcher_kernel_id()];

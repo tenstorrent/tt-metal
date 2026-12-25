@@ -5,9 +5,15 @@
 #include <tt_stl/reflection.hpp>
 #include "data.hpp"
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <stdexcept>
+#include <capnp/message.h>
+#include <capnp/orphan.h>
+#include <capnp/serialize.h>
+#include <kj/std/iostream.h>
 #include "rpc_server_controller.hpp"
 #include "logger.hpp"
 #include <tt-metalium/experimental/inspector_config.hpp>
@@ -17,6 +23,8 @@
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include "jit_build/build_env_manager.hpp"
+#include "jit_build/jit_build_cache.hpp"
+#include "jit_build/jit_build_utils.hpp"
 #include "device/device_manager.hpp"
 #include "impl/kernels/kernel.hpp"
 #include <llrt/tt_cluster.hpp>
@@ -25,6 +33,10 @@
 #include <fmt/format.h>
 
 namespace tt::tt_metal::inspector {
+
+// 8 MiB, far below the 64 MiB that Cap'n Proto allows in a message: a page can be over this size by its last program,
+// and a reader with the default limit counts data again each time it reads it.
+static constexpr uint64_t PROGRAMS_PAGE_WORDS = 8 * 1024 * 1024 / sizeof(::capnp::word);
 
 std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
     if (tensor_specs.empty()) {
@@ -64,7 +76,8 @@ Data::Data(MetalContext& context, std::optional<int> rank, uint64_t fw_hash) :
             rpc_server_controller.start(address);
 
             // Connect callbacks that we want to respond to
-            get_rpc_server().setGetProgramsCallback([this](auto result) { this->rpc_get_programs(result); });
+            get_rpc_server().setGetProgramsCallback(
+                [this](auto params, auto result) { this->rpc_get_programs(params, result); });
             get_rpc_server().setGetMeshDevicesCallback([this](auto result) { this->rpc_get_mesh_devices(result); });
             get_rpc_server().setGetSocketsCallback([this](auto result) { this->rpc_get_sockets(result); });
             get_rpc_server().setGetGlobalSemaphoresCallback(
@@ -107,50 +120,71 @@ void Data::serialize_rpc() {
     rpc_server_controller.get_rpc_server().serialize(logger.get_logging_path());
 }
 
-void Data::rpc_get_programs(rpc::Inspector::GetProgramsResults::Builder& results) {
+void Data::rpc_get_programs(
+    rpc::Inspector::GetProgramsParams::Reader params, rpc::Inspector::GetProgramsResults::Builder results) {
     std::lock_guard<std::mutex> lock(programs_mutex);
-    auto programs = results.initPrograms(programs_data.size());
+    populate_programs_page(results, programs_data, params.getFirstProgramId(), PROGRAMS_PAGE_WORDS);
+}
+
+void Data::populate_programs_page(
+    rpc::Inspector::GetProgramsResults::Builder results,
+    const std::map<uint64_t, ProgramData>& programs_data,
+    uint64_t first_program_id,
+    uint64_t page_words) {
+    // A list needs its length up front, and how many programs fit shows only as they are filled in.
+    const auto orphanage = ::capnp::Orphanage::getForMessageContaining(results);
+    std::vector<::capnp::Orphan<rpc::ProgramData>> page;
+    uint64_t words = 0;
+    auto it = programs_data.lower_bound(first_program_id);
+    for (; it != programs_data.end() && words < page_words; ++it) {
+        auto& program = page.emplace_back(orphanage.newOrphan<rpc::ProgramData>());
+        populate_program(program.get(), it->second, it->first);
+        words += program.getReader().totalSize().wordCount;
+    }
+
+    auto programs = results.initPrograms(page.size());
+    for (size_t i = 0; i < page.size(); ++i) {
+        programs.adoptWithCaveats(i, std::move(page[i]));
+    }
+    // Program ids start at 0, so 0 never comes after another one.
+    results.setNextProgramId(it == programs_data.end() ? 0 : it->first);
+}
+
+void Data::populate_program(rpc::ProgramData::Builder out, const ProgramData& program_data, uint64_t program_id) {
+    // Set basic program info
+    out.setProgramId(program_id);
+
+    // Check if program is compiled (has finished compilation)
+    bool compiled = program_data.compile_finished_timestamp != inspector::time_point{};
+    out.setCompiled(compiled);
+
+    // Set binary status per device
+    auto binary_status_list = out.initBinaryStatusPerDevice(program_data.binary_status_per_device.size());
     uint32_t i = 0;
+    for (const auto& [device_id, status] : program_data.binary_status_per_device) {
+        auto device_status = binary_status_list[i++];
+        device_status.setMetalDeviceId(static_cast<uint64_t>(device_id));
+        device_status.setStatus(convert_binary_status(status));
+    }
 
-    for (const auto& [program_id, program_data] : programs_data) {
-        auto program = programs[i++];
+    // Set kernels
+    auto kernels_list = out.initKernels(program_data.kernels.size());
+    i = 0;
+    for (const auto& [kernel_id, kernel_data] : program_data.kernels) {
+        populate_kernel(kernels_list[i++], kernel_data, program_id);
+    }
 
-        // Set basic program info
-        program.setProgramId(program_id);
-
-        // Check if program is compiled (has finished compilation)
-        bool compiled = program_data.compile_finished_timestamp != inspector::time_point{};
-        program.setCompiled(compiled);
-
-        // Set binary status per device
-        auto binary_status_list = program.initBinaryStatusPerDevice(program_data.binary_status_per_device.size());
-        uint32_t j = 0;
-        for (const auto& [device_id, status] : program_data.binary_status_per_device) {
-            auto device_status = binary_status_list[j++];
-            device_status.setMetalDeviceId(static_cast<uint64_t>(device_id));
-            device_status.setStatus(convert_binary_status(status));
-        }
-
-        // Set kernels
-        auto kernels_list = program.initKernels(program_data.kernels.size());
-        j = 0;
-        for (const auto& [kernel_id, kernel_data] : program_data.kernels) {
-            populate_kernel(kernels_list[j++], kernel_data, program_id);
-        }
-
-        auto semaphores_list = program.initSemaphores(program_data.semaphores.size());
-        j = 0;
-        for (const auto& semaphore_data : program_data.semaphores) {
-            auto semaphore = semaphores_list[j++];
-            semaphore.setId(semaphore_data.id());
-            semaphore.setCoreType(
-                semaphore_data.core_type() == CoreType::ETH ? rpc::SemaphoreCoreType::ETH
-                                                            : rpc::SemaphoreCoreType::TENSIX);
-            semaphore.setInitialValue(semaphore_data.initial_value());
-            semaphore.setOffset(semaphore_data.offset());
-            const auto core_ranges = semaphore_data.core_range_set();
-            populate_core_ranges(semaphore.initCoreRanges(core_ranges.ranges().size()), core_ranges);
-        }
+    auto semaphores_list = out.initSemaphores(program_data.semaphores.size());
+    i = 0;
+    for (const auto& semaphore_data : program_data.semaphores) {
+        auto semaphore = semaphores_list[i++];
+        semaphore.setId(semaphore_data.id());
+        semaphore.setCoreType(
+            semaphore_data.core_type() == CoreType::ETH ? rpc::SemaphoreCoreType::ETH : rpc::SemaphoreCoreType::TENSIX);
+        semaphore.setInitialValue(semaphore_data.initial_value());
+        semaphore.setOffset(semaphore_data.offset());
+        const auto core_ranges = semaphore_data.core_range_set();
+        populate_core_ranges(semaphore.initCoreRanges(core_ranges.ranges().size()), core_ranges);
     }
 }
 
@@ -467,35 +501,91 @@ rpc::BinaryStatus Data::convert_binary_status(ProgramBinaryStatus status) {
     }
 }
 
+// Copies strings to a list of the same length.
+static void fill_texts(::capnp::List<::capnp::Text>::Builder list, const std::vector<std::string>& values) {
+    for (size_t i = 0; i < values.size(); ++i) {
+        list.set(i, values[i]);
+    }
+}
+
 void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kernel_data, uint64_t program_id) {
-    auto fill = [](auto list, const auto& values) {
-        for (size_t i = 0; i < values.size(); ++i) {
-            list.set(i, values[i]);
-        }
-    };
     out.setWatcherKernelId(kernel_data.watcher_kernel_id);
     out.setName(kernel_data.name);
     out.setPath(kernel_data.path);
-    out.setSource(kernel_data.source);
     out.setProgramId(program_id);
-    fill(out.initProcessorElfPaths(kernel_data.processor_elf_paths.size()), kernel_data.processor_elf_paths);
+    fill_texts(out.initProcessorElfPaths(kernel_data.processor_elf_paths.size()), kernel_data.processor_elf_paths);
 
     // program_destroyed erases this entry before the program's kernels are destroyed.
     const auto kernel = kernel_data.kernel.lock();
-    std::vector<std::string> compile_time_arg_names(kernel->compile_time_args().size());
-    const auto named = kernel->named_compile_time_args();
+    // Most kernels have the same number of args on every core, so list the cores by count.
+    std::map<size_t, std::vector<CoreCoord>> cores_by_count;
+    for (const auto& core : kernel->cores_with_runtime_args()) {
+        cores_by_count[kernel->logical_runtime_arg_count(core)].push_back(core);
+    }
+    auto runtime_arg_counts = out.initRuntimeArgCounts(cores_by_count.size());
+    uint32_t i = 0;
+    for (const auto& [count, cores] : cores_by_count) {
+        auto runtime_arg_count = runtime_arg_counts[i++];
+        const CoreRangeSet core_ranges{ttsl::Span<const CoreCoord>(cores)};
+        populate_core_ranges(runtime_arg_count.initCoreRanges(core_ranges.ranges().size()), core_ranges);
+        runtime_arg_count.setCount(count);
+    }
+    out.setCommonRuntimeArgCount(kernel->logical_common_runtime_arg_count());
+}
+
+void Data::write_kernel_args(const Kernel& kernel, const std::string& kernel_dir) noexcept {
+    try {
+        const std::string path = std::filesystem::path(kernel_dir) / rpc::KERNEL_ARGS_FILE_NAME->cStr();
+        // Like the build of the kernel: once in a process, and again after ClearKernelCache().
+        JitBuildCache::inst().build_once(std::hash<std::string>{}(path), [&] {
+            // A crash of the host can leave an empty file.
+            if (std::error_code error; std::filesystem::file_size(path, error) > 0 && !error) {
+                return;
+            }
+
+            ::capnp::MallocMessageBuilder message;
+            populate_kernel_args(message.initRoot<rpc::KernelArgs>(), kernel);
+
+            // A precompiled kernel is not built here, so its directory may not exist.
+            std::filesystem::create_directories(kernel_dir);
+            // Other processes can share the cache, so the file has to be complete when it appears.
+            const std::string temp_path = jit_build::utils::FileRenamer::generate_temp_path(path);
+            try {
+                std::ofstream file(temp_path, std::ios::binary);
+                ::kj::std::StdOutputStream ostream(file);
+                ::capnp::writeMessage(ostream, message);
+                file.close();
+                if (!file) {
+                    throw std::runtime_error("cannot write " + temp_path);
+                }
+                std::filesystem::rename(temp_path, path);
+            } catch (...) {
+                std::error_code ignored;
+                std::filesystem::remove(temp_path, ignored);
+                throw;
+            }
+        });
+    } catch (const std::exception& e) {
+        TT_INSPECTOR_LOG(rtoptions(), "Failed to write the args of kernel {}: {}", kernel.name(), e.what());
+    }
+}
+
+// Change kernelArgsFileName in rpc.capnp whenever the output of this function changes.
+void Data::populate_kernel_args(rpc::KernelArgs::Builder out, const Kernel& kernel) {
+    std::vector<std::string> compile_time_arg_names(kernel.compile_time_args().size());
+    const auto named = kernel.named_compile_time_args();
     std::map<std::string, uint32_t> named_compile_time_args(named.begin(), named.end());
     // Metal 2.0 names words as the kernel does: by arg name, tensor::<accessor> or scratch::<accessor>.
     // Varargs have no name.
-    auto rta_names = kernel->get_runtime_arg_names();
-    rta_names.resize(kernel->get_rta_layout().vararg_section_offset);
-    auto crta_names = kernel->get_common_runtime_arg_names();
-    crta_names.resize(kernel->get_crta_layout().vararg_section_offset);
-    for (const auto& binding : kernel->tensor_binding_handles()) {
+    auto rta_names = kernel.get_runtime_arg_names();
+    rta_names.resize(kernel.get_rta_layout().vararg_section_offset);
+    auto crta_names = kernel.get_common_runtime_arg_names();
+    crta_names.resize(kernel.get_crta_layout().vararg_section_offset);
+    for (const auto& binding : kernel.tensor_binding_handles()) {
         const std::string name = "tensor::" + binding.accessor_name;
         // A tensor's CTA words run up to the next tensor's.
         auto cta_end = static_cast<uint32_t>(compile_time_arg_names.size());
-        for (const auto& other : kernel->tensor_binding_handles()) {
+        for (const auto& other : kernel.tensor_binding_handles()) {
             if (other.cta_offset > binding.cta_offset) {
                 cta_end = std::min(cta_end, other.cta_offset);
             }
@@ -514,17 +604,19 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
                 binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
         }
     }
-    for (const auto& scratchpad : kernel->scratchpad_binding_handles()) {
+    for (const auto& scratchpad : kernel.scratchpad_binding_handles()) {
+        // The kernels of a Metal 2.0 fabric mux have a scratchpad but no CRTA layout.
+        crta_names.resize(std::max<size_t>(crta_names.size(), scratchpad.addr_crta_word + 1));
         crta_names.at(scratchpad.addr_crta_word) = "scratch::" + scratchpad.accessor_name;
     }
 
     // Blaze-only experimental named args (removal tracked by issue #50953)
-    for (const auto& [ns, fields] : kernel->named_ct_arg_namespaces()) {
+    for (const auto& [ns, fields] : kernel.named_ct_arg_namespaces()) {
         for (const auto& [field, value] : fields) {
             named_compile_time_args[ns.empty() ? field : ns + "." + field] = value;
         }
     }
-    for (const auto& [ns, entries] : kernel->named_runtime_arg_namespaces()) {
+    for (const auto& [ns, entries] : kernel.named_runtime_arg_namespaces()) {
         for (const auto& entry : entries) {
             auto& names = entry.dispatch == RuntimeArgDispatch::COMMON ? crta_names : rta_names;
             const std::string name = ns.empty() ? entry.field : ns + "." + entry.field;
@@ -537,7 +629,7 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
 
     auto compile_time_args = out.initCompileTimeArgs(compile_time_arg_names.size() + named_compile_time_args.size());
     uint32_t i = 0;
-    for (const uint32_t value : kernel->compile_time_args()) {
+    for (const uint32_t value : kernel.compile_time_args()) {
         auto compile_time_arg = compile_time_args[i];
         compile_time_arg.setName(compile_time_arg_names[i]);
         compile_time_arg.setValue(value);
@@ -549,22 +641,8 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
         compile_time_arg.setValue(value);
     }
 
-    auto runtime_args = out.initRuntimeArgs();
-    fill(runtime_args.initNames(rta_names.size()), rta_names);
-    const auto& cores = kernel->cores_with_runtime_args();
-    auto counts = runtime_args.initCounts(cores.size());
-    i = 0;
-    for (const auto& core : cores) {
-        auto runtime_arg_count = counts[i++];
-        auto logical_core = runtime_arg_count.initCore();
-        logical_core.setX(core.x);
-        logical_core.setY(core.y);
-        runtime_arg_count.setCount(kernel->logical_runtime_arg_count(core));
-    }
-
-    auto common_runtime_args = out.initCommonRuntimeArgs();
-    fill(common_runtime_args.initNames(crta_names.size()), crta_names);
-    common_runtime_args.setCount(kernel->logical_common_runtime_arg_count());
+    fill_texts(out.initRuntimeArgNames(rta_names.size()), rta_names);
+    fill_texts(out.initCommonRuntimeArgNames(crta_names.size()), crta_names);
 }
 
 // Helper function to populate the core info

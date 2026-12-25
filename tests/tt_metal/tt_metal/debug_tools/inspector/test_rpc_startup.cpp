@@ -58,9 +58,8 @@ class InspectorFixture : public ::testing::Test {
     }
 
     void start(tt::tt_metal::inspector::RpcServerController& controller, const std::string& address) {
-        controller.get_rpc_server().setGetProgramsCallback([](auto result) {
-            result.initPrograms(0);
-        });
+        controller.get_rpc_server().setGetProgramsCallback(
+            [](auto /*params*/, auto result) { result.initPrograms(0); });
         controller.start(address);
     }
 };
