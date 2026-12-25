@@ -9,7 +9,9 @@ import pytest
 
 from tests.sweep_framework.sweep_utils.pool2d_common import run_max_pool2d_with_indices
 
-pytestmark = pytest.mark.use_module_device
+# In the mock cache warm, a test's time after its ops is validation loops on the mock's zeros: its kernels are all
+# queued within 5 s.
+pytestmark = [pytest.mark.use_module_device, pytest.mark.mock_warm(timeout=5)]
 
 
 @pytest.mark.parametrize("in_c", [1, 16, 24, 32, 40, 48, 56, 64])
