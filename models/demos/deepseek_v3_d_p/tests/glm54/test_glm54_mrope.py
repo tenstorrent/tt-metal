@@ -22,38 +22,46 @@ from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, get_cos_sin_matrix, rope_inv_freq
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
+SP = 8
+CHUNK = 5120
+TILE = ttnn.TILE_SIZE
+ROPE_DIM = 64
+LAST_1M_CHUNK = 204 * CHUNK  # start of the last chunk of a 1M-token request
 
-def _case(start, size, sp, images):
+
+def _case(start, images):
     # Derive expectations from the independent full-prompt CPU model before slicing.
     full = [Image(g.start, g.end, g.height, g.width) for g in images]
-    ids, _ = position_ids(max([start + size] + [g.end for g in full]), full)
-    rows = torch.tensor(rotated_chunk_positions(start, sp, size // sp)).flatten()
+    ids, _ = position_ids(max([start + CHUNK] + [g.end for g in full]), full)
+    rows = torch.tensor(rotated_chunk_positions(start, SP, CHUNK // SP)).flatten()
     expected = ids[:, rows]
     current = ImagePositions(
         sum(g.offset for g in images if g.end <= start),
-        tuple(g for g in images if g.start < start + size and g.end > start),
+        tuple(g for g in images if g.start < start + CHUNK and g.end > start),
     )
     assert torch.equal(current.coordinates(rows).T, expected)
     return current, frequencies(expected)
 
 
-@pytest.mark.parametrize("start", [0, 96, 5120, 5152, 10240, 1044480])
+@pytest.mark.parametrize("start", [0, 3 * TILE, CHUNK, CHUNK + TILE, 2 * CHUNK, LAST_1M_CHUNK])
 def test_host_rotated_tables(start):
-    images = [ImageGrid(95, 2, 6), ImageGrid(5119, 3, 4), ImageGrid(6250, 10, 9)]
-    current, phases = _case(start, 5120, 8, images)
+    # The first image crosses a tile boundary, the second a chunk boundary. The third lies inside one chunk.
+    images = [ImageGrid(3 * TILE - 1, 2, 6), ImageGrid(CHUNK - 1, 3, 4), ImageGrid(6250, 10, 9)]
+    current, phases = _case(start, images)
     for table, want in zip(
-        chunk_tables(start, 5120, 8, current, rope_inv_freq(glm_5_4_hf_config())), (phases.real, phases.imag)
+        chunk_tables(start, CHUNK, SP, current, rope_inv_freq(glm_5_4_hf_config())), (phases.real, phases.imag)
     ):
-        torch.testing.assert_close(table.view(5120, 64).float(), want.repeat_interleave(2, dim=1), rtol=0, atol=0.004)
+        torch.testing.assert_close(
+            table.view(CHUNK, ROPE_DIM).float(), want.repeat_interleave(2, dim=1), rtol=0, atol=0.004
+        )
 
 
-@pytest.mark.parametrize("start", [0, 5216, 1044480])
+@pytest.mark.parametrize("start", [0, CHUNK + 3 * TILE, LAST_1M_CHUNK])
 def test_fresh_text_matches_original_indexed_tables(start):
-    size, sp = 5120, 8
-    cfg = glm_5_4_hf_config(start + size)
-    physical = torch.tensor(rotated_chunk_positions(start, sp, size // sp)).flatten()
+    cfg = glm_5_4_hf_config(start + CHUNK)
+    physical = torch.tensor(rotated_chunk_positions(start, SP, CHUNK // SP)).flatten()
     for table, original in zip(
-        chunk_tables(start, size, sp, ImagePositions(), rope_inv_freq(cfg)), get_cos_sin_matrix(cfg)
+        chunk_tables(start, CHUNK, SP, ImagePositions(), rope_inv_freq(cfg)), get_cos_sin_matrix(cfg)
     ):
         assert torch.equal(table, original[:, :, physical].bfloat16())
 
@@ -139,20 +147,19 @@ def test_text_restores_only_the_modified_rows_it_can_read(monkeypatch, expect_er
     indirect=True,
 )
 def test_glm54_mrope_eager_and_trace(mesh_device):
-    sp, tp = mesh_device.shape
-    size = 5120
-    setup = RotarySetup(glm_5_4_hf_config(3 * size), mesh_device, sp_axis=0)
-    tables = ChunkRotaryTables(setup, size, setup.get_rope_tensors_indexed(3 * size, size, tail_slack=True))
+    tp = mesh_device.shape[1]
+    setup = RotarySetup(glm_5_4_hf_config(3 * CHUNK), mesh_device, sp_axis=0)
+    tables = ChunkRotaryTables(setup, CHUNK, setup.get_rope_tensors_indexed(3 * CHUNK, CHUNK, tail_slack=True))
     offset = replicated_uint32_scalar(mesh_device, 0)
     metadata = (None, offset, None)
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(2, None))
-    x = torch.randn(1, 2, size, 128, generator=torch.Generator().manual_seed(45)).bfloat16()
+    x = torch.randn(1, 2, CHUNK, 2 * ROPE_DIM, generator=torch.Generator().manual_seed(45)).bfloat16()
     t = ttnn.from_torch(x, device=mesh_device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper)
     local = ttnn.mesh_partition(t, dim=2, cluster_axis=1)
-    q = ttnn.slice(local, [0, 0, 0, 0], [1, 2, size // sp // tp, 64])
+    q = ttnn.slice(local, [0, 0, 0, 0], [1, 2, CHUNK // SP // tp, ROPE_DIM])
     mla = SimpleNamespace(sp_axis=0)
     idx = SimpleNamespace(
-        sp_axis=0, _index_rope_dim=64, _rope_perm=None, index_args=SimpleNamespace(index_head_dim=128)
+        sp_axis=0, _index_rope_dim=ROPE_DIM, _rope_perm=None, index_args=SimpleNamespace(index_head_dim=2 * ROPE_DIM)
     )
 
     def run():
@@ -165,30 +172,30 @@ def test_glm54_mrope_eager_and_trace(mesh_device):
 
     def read(tensor):
         rows = ttnn.to_torch(tensor, mesh_composer=composer)
-        return rows.transpose(0, 1).reshape(1, 2, size, -1)
+        return rows.transpose(0, 1).reshape(1, 2, CHUNK, -1)
 
     with TracedStep(mesh_device, run) as trace:
         trace.capture()
         entries = mesh_device.num_program_cache_entries()
         for start, images in [
-            (96, [ImageGrid(620, 24, 16)]),
+            (3 * TILE, [ImageGrid(620, 24, 16)]),
             (0, []),
-            (5120, []),
-            (5120, [ImageGrid(5119, 16, 24)]),
-            (10240, [ImageGrid(5119, 16, 24)]),
-            (15328, [ImageGrid(15329, 2, 4)]),
+            (CHUNK, []),
+            (CHUNK, [ImageGrid(CHUNK - 1, 16, 24)]),
+            (2 * CHUNK, [ImageGrid(CHUNK - 1, 16, 24)]),
+            (3 * CHUNK - TILE, [ImageGrid(3 * CHUNK - TILE + 1, 2, 4)]),
             (0, []),
         ]:
-            current, phases = _case(start, size, sp, images)
+            current, phases = _case(start, images)
             ttnn.copy_host_to_device_tensor(ttnn.from_torch(torch.tensor([[[[start]]]]), dtype=ttnn.uint32), offset)
             tables.stage(start, current)
             eager = [read(tensor) for tensor in run()]
             trace.replay()
-            expected = apply_rotary_emb(x[..., :64].transpose(1, 2), phases).transpose(1, 2)
+            expected = apply_rotary_emb(x[..., :ROPE_DIM].transpose(1, 2), phases).transpose(1, 2)
             for i, actual in enumerate(eager):
                 assert torch.equal(actual, read(trace.output[i]))
-                torch.testing.assert_close(actual[..., :64].float(), expected.float(), rtol=0.02, atol=0.025)
+                torch.testing.assert_close(actual[..., :ROPE_DIM].float(), expected.float(), rtol=0.02, atol=0.025)
                 if i:
-                    assert torch.equal(actual[..., 64:], x[..., 64:])
+                    assert torch.equal(actual[..., ROPE_DIM:], x[..., ROPE_DIM:])
             assert mesh_device.num_program_cache_entries() == entries
     ttnn.deallocate(offset)

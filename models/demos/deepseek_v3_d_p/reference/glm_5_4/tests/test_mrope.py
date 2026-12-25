@@ -120,21 +120,23 @@ def _pair_angles():
 
 @pytest.mark.parametrize("bad", [torch.empty(31, 32, dtype=torch.complex64), torch.empty(32, 32)])
 def test_invalid_frequencies(bad, expect_error):
-    cfg, layers, _, _ = tiny_stack_inputs(32, mrope=True)
+    seq_len = 32
+    cfg, layers, _, _ = tiny_stack_inputs(seq_len, mrope=True)
     with expect_error(ValueError, "rotary_freqs must be complex64 with shape"):
-        SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=32, rotary_freqs=bad)
+        SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=seq_len, rotary_freqs=bad)
 
 
 def test_sparse_loop_text_identity_and_image_positions():
-    args = tiny_stack_inputs(32, mrope=True)
-    original = glm54_stack_reference(*args, chunk_size=8)
-    text = glm54_stack_reference(*args, rotary_freqs=frequencies(position_ids(32, [])[0]), chunk_size=8)
+    seq_len, chunk_size = MULTI_IMAGE[0], 8
+    args = tiny_stack_inputs(seq_len, mrope=True)
+    original = glm54_stack_reference(*args, chunk_size=chunk_size)
+    text = glm54_stack_reference(*args, rotary_freqs=frequencies(position_ids(seq_len, [])[0]), chunk_size=chunk_size)
     assert torch.equal(original.output, text.output)
     for name, expected in original.checkpoints.items():
         assert torch.equal(expected, text.checkpoints[name]), name
 
     phases = frequencies(position_ids(*CASES["multi"])[0])
-    actual = glm54_stack_reference(*args, rotary_freqs=phases, chunk_size=8)
+    actual = glm54_stack_reference(*args, rotary_freqs=phases, chunk_size=chunk_size)
     a, b = actual.checkpoints, original.checkpoints
     assert torch.equal(a["L1.pass1.topk"], a["L2.pass1.topk"])
     assert not torch.equal(a["L1.pass1.topk"].sort(-1).values, b["L1.pass1.topk"].sort(-1).values)
@@ -146,41 +148,43 @@ def test_sparse_loop_text_identity_and_image_positions():
 
 @torch.no_grad()
 def test_projected_mla_and_sparse_indexer_against_pair_angles():
-    cfg, layers, _, x = tiny_stack_inputs(32, mrope=True)
+    cfg, layers, _, x = tiny_stack_inputs(MULTI_IMAGE[0], mrope=True)
+    seq_len, rope_dim, chunk_size = x.shape[1], cfg.qk_rope_head_dim, 8
+    num_rotary_pairs = rope_dim // 2
     phases = frequencies(position_ids(*CASES["multi"])[0])
-    ref = SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=32, rotary_freqs=phases)
+    ref = SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=seq_len, rotary_freqs=phases)
     mla, idx = ref._mla, ref._mla.indexer
 
     angles = _pair_angles()
 
     def rotate(a):
-        c = angles.cos().view(1, 32, 1, 32)
-        s = angles.sin().view(1, 32, 1, 32)
+        c = angles.cos().view(1, seq_len, 1, num_rotary_pairs)
+        s = angles.sin().view(1, seq_len, 1, num_rotary_pairs)
         u, v = a.float()[..., ::2], a.float()[..., 1::2]
         return torch.stack((u * c - v * s, u * s + v * c), dim=-1).flatten(-2)
 
     qr = mla.q_norm(mla.wq_a(x))
-    mq = mla.wq_b(qr).view(1, 32, mla.n_heads, -1)
+    mq = mla.wq_b(qr).view(1, seq_len, mla.n_heads, -1)
     mk = mla.wkv_a(x).unsqueeze(2)
-    mq, mk = rotate(mq[..., -64:]), rotate(mk[..., -64:])
-    iq = idx.wq_b(qr).view(1, 32, idx.n_heads, idx.head_dim)
+    mq, mk = rotate(mq[..., -rope_dim:]), rotate(mk[..., -rope_dim:])
+    iq = idx.wq_b(qr).view(1, seq_len, idx.n_heads, idx.head_dim)
     ik = idx.k_norm(idx.wk(x)).unsqueeze(2)
-    iq = torch.cat((rotate(iq[..., :64]).to(iq.dtype), iq[..., 64:]), dim=-1)
-    ik = torch.cat((rotate(ik[..., :64]).to(ik.dtype), ik[..., 64:]), dim=-1).squeeze(2)
+    iq = torch.cat((rotate(iq[..., :rope_dim]).to(iq.dtype), iq[..., rope_dim:]), dim=-1)
+    ik = torch.cat((rotate(ik[..., :rope_dim]).to(ik.dtype), ik[..., rope_dim:]), dim=-1).squeeze(2)
     scores = torch.einsum("bshd,btd->bsht", iq.float(), ik.float()).relu()
     scales = idx.weights_proj(x.float()) * idx.n_heads**-0.5 * idx.head_dim**-0.5
     scores = (scores * scales.unsqueeze(-1)).sum(dim=2)
-    scores.masked_fill_(torch.ones(32, 32, dtype=torch.bool).triu(1), -torch.inf)
-    for start in range(0, 32, 8):
-        end = start + 8
+    scores.masked_fill_(torch.ones(seq_len, seq_len, dtype=torch.bool).triu(1), -torch.inf)
+    for start in range(0, seq_len, chunk_size):
+        end = start + chunk_size
         chunk = x[:, start:end]
         ref.forward(chunk, actual_start=start)
         q, kv = ref.absorbed_query_and_kvpe(chunk, actual_start=start)
         # Compare to unrounded FP32. Adjacent BF16 results can straddle a
         # rounding midpoint between torch.polar and separate sin/cos evaluations.
         tol = dict(rtol=torch.finfo(torch.bfloat16).eps / 2, atol=1e-6)
-        torch.testing.assert_close(q.transpose(1, 2)[..., -64:].float(), mq[:, start:end], **tol)
-        torch.testing.assert_close(kv[:, -64:].float(), mk[0, start:end, 0], **tol)
+        torch.testing.assert_close(q.transpose(1, 2)[..., -rope_dim:].float(), mq[:, start:end], **tol)
+        torch.testing.assert_close(kv[:, -rope_dim:].float(), mk[0, start:end, 0], **tol)
         assert torch.equal(kv, ref.kvpe_cache[0, 0, start:end])
         assert torch.equal(ref.index_cache, ik[:, :end])
         expected = scores[:, start:end, :end]
