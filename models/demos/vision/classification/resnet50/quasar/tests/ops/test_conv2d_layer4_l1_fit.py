@@ -13,8 +13,7 @@ WHY LAYER 4 IS HARD (and how L1-fit is achieved):
   Layer4 convs cannot keep their FULL weight matrix ([full_K x full_N]) resident in L1 (layer4 conv2 is
   512->512 3x3 => full_K = 512*9/32 = 144 tiles, full_N = 16 tiles => ~4.6 MB > the L1 bank), and
   block-sharding them on 2 cores hits the fused conv_bmm_tilize_metal2 0x0119 hang. The L1-fit route is the
-  HEIGHT_SHARDED **K-spill** path (the Quasar conv default -- i.e. WITHOUT TT_METAL_QSR_CONV_SPLIT_PROGRAM,
-  which would force a single full-K block): the reduction dim K is sliced into blocks (act_block_w < full_K,
+  HEIGHT_SHARDED **K-spill** path (the Quasar conv default): the reduction dim K is sliced into blocks (act_block_w < full_K,
   num_blocks_act_w > 1) and the per-K-block partials are accumulated in DEST. Only ONE K-block of weights is
   L1-resident at a time, so the footprint is act_block_w*N instead of full_K*N -> it fits.
 

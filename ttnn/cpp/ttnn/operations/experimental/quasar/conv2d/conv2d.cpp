@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cstdlib>  // std::getenv (TT_METAL_QSR_CONV_SPLIT_PROGRAM Option-B two-program split)
+#include <cstdlib>  // std::getenv (TT_METAL_QSR_STEM_FORCE_NOSPILL)
 #include <optional>
 #include <string>
 #include <utility>
@@ -562,29 +562,6 @@ static Conv2dConfig determine_conv_config_for_auto_shard_qsr(
     return prefer_height ? height.conv_config : block.conv_config;
 }
 
-// Forward declaration: the Quasar split-program stem OOM guard in conv2d_L1 re-dispatches large
-// per-core-M convs through the DRAM height-slicing path (defined later in this translation unit).
-Result conv2d_DRAM(
-    const ttnn::Tensor& input_tensor,
-    const ttnn::Tensor& weight_tensor,
-    MeshDevice* device,
-    uint32_t in_channels,
-    uint32_t out_channels,
-    uint32_t batch_size,
-    uint32_t input_height,
-    uint32_t input_width,
-    std::array<uint32_t, 2> kernel_size,
-    std::array<uint32_t, 2> stride,
-    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>> padding,
-    std::array<uint32_t, 2> dilation,
-    uint32_t groups,
-    const std::optional<const DataType>& dtype,
-    const std::optional<const ttnn::Tensor>& bias_tensor,
-    const std::optional<const Conv2dConfig>& conv_config_,
-    const std::optional<const DeviceComputeKernelConfig>& compute_config_,
-    const std::optional<const MemoryConfig>& memory_config_,
-    const std::optional<const Conv2dSliceConfig>& dram_slice_config_);
-
 // [#48552] The quasar conv-as-matmul sets its output logical height to per_core_M * num_cores (the matmul's
 // padded M), which OVER-COUNTS when the true output NHW (batch*oh*ow) is not a multiple of num_cores*TILE_H:
 // e.g. a 28x28 output on 2 cores = 784 true rows, but per_core_M=13 tiles -> logical 2*13*32 = 832. The
@@ -827,8 +804,6 @@ Result conv2d_L1(
     // raise (not K-spill) suffices IF it fits. test_quasar_gap_deep_k_over_32 K144_layer4 pins this: PASS = done;
     // OOM = the biggest 3x3 needs K-spill / more L1. force_conv_no_spill still caps act_block_h for the DFB ring.
     const bool height_sharded_conv = parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED;
-    const bool block_sharded_conv =
-        parallel_config.shard_scheme == TensorMemoryLayout::BLOCK_SHARDED;  // [#48552 Stage2]
     const uint32_t full_inner_dim_k_ntiles =
         tt::round_up(in_channels_padded * kernel_size[0] * kernel_size[1], tt::constants::TILE_WIDTH) /
         tt::constants::TILE_HEIGHT;
@@ -836,24 +811,8 @@ Result conv2d_L1(
     // in-kernel tilize_block runs over the full-K width (e.g. stem in0_block_w=16 tiles). That long tilize
     // trips the Quasar per-tile datacopy<->pack DEST-reuse race -> ERROR_TRISC1 0x19. Historically DISABLED on
     // Quasar in favor of K-SPILL + out_subblock 1x1.
-    //
-    // UPDATE (2026-07-17, split path): the datacopy tilize's 0x19 is now FIXED (per-tile FPU dest-dvalid clear,
-    // tilize.h). In the SPLIT program (TT_METAL_QSR_CONV_SPLIT_PROGRAM) the tilize also runs in its OWN Metal
-    // program (no interleaved matmul), so the full-K datacopy tilize is safe. And the split path REQUIRES
-    // no-spill: with K-spill on Quasar, act_block_w stays a window-row but the reader gathers the full K per
-    // row -> it writes act_block_h*full_K tiles into an act CB sized act_block_h*act_block_w -> 4x ACT-CB
-    // OVERRUN (dprint_spe3: end-wptr=64 tiles vs nent=16) -> hang. So force no-spill on Quasar TOO when the
-    // split is requested, matching the WH/BH config (act_block_w == full_K, reader gather == CB size).
+    // On Quasar the conv takes the K-sliced fused path (act_block_w = one kernel row); no-spill is WH/BH only.
     const bool arch_is_quasar = device->arch() == tt::ARCH::QUASAR;
-    const bool split_env_requested = (std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") != nullptr);
-    // [#48552 Stage2] Block-sharded convs also take the split path. CORRECTION (iter1->iter2): block-sharding
-    // splits N (out_channels), NOT K -- the weights keep FULL K height (proven: Program B matmul demanded
-    // b_height=2304=full-K while Program A had tilized only Cin=256 because act_block_w was not rewritten). So
-    // block-sharded needs the SAME full-K activation as height-sharded; set act_block_w = full_K for BOTH. The
-    // N-split lives in Program B's 2D config (per_core_N = N/num_cores_c). full_inner_dim -> single K-block.
-    // [#48552 Stage2 REVERTED] Block-sharded convs split K across grid columns (in0_num_blocks_w>1) and reduce
-    // across them, so they can't use the single-K-block split; keep force_conv_no_spill height-sharded-only.
-    (void)block_sharded_conv;
     // [#48552] Wormhole fast-tilize width-8 bug: the WH fast-tilize corrupts ~1/8 of its tiled output
     // when the no-spill single-K-block tilize width == full_dim == 8 -- the folded 4x4 stem's case
     // (in0_block_w = full_K = 4*4*16ch/32 = 8). The unpacker leaves ~1/8 of the tiled faces unwritten;
@@ -873,8 +832,8 @@ Result conv2d_L1(
     constexpr uint32_t kWhFastTilizeBadWidthTiles = 8;
     const bool stem_nospill_optout = arch_is_wormhole && !force_stem_nospill && (kernel_size[0] == 4) &&
                                      (kernel_size[1] == 4) && (full_inner_dim_k_ntiles == kWhFastTilizeBadWidthTiles);
-    const bool force_conv_no_spill = (!arch_is_quasar || split_env_requested) && height_sharded_conv && !mm_conv &&
-                                     !conv_is_1d_depthwise && (kernel_size[0] > 1) && !stem_nospill_optout &&
+    const bool force_conv_no_spill = !arch_is_quasar && height_sharded_conv && !mm_conv && !conv_is_1d_depthwise &&
+                                     (kernel_size[0] > 1) && !stem_nospill_optout &&
                                      (full_inner_dim_k_ntiles <= kQuasarConvNoSpillMaxKTiles);
     // A height-sharded conv with full_inner_dim but a one-kernel-row act_block_w makes the factory gather the
     // whole window into an ACT block sized for one row (overrun, and the compute kernel waits for tiles the
@@ -888,7 +847,19 @@ Result conv2d_L1(
     if (force_conv_no_spill) {
         opt_conv_op_block_config.act_block_w_ntiles = full_inner_dim_k_ntiles;
         conv_config.full_inner_dim = true;
-
+    }
+    // Quasar: cap act_block_h for EVERY height-sharded conv, not only the no-spill path.
+    // - What overflows: one ACT_TILIZED block (act_block_h * act_block_w tiles) must fit the 16-bit DFB ring
+    //   extent, 65,536 units of 16 B (1 MB). The K-sliced fused path sizes ACT / ACT_TILIZED the same way as
+    //   no-spill, just with act_block_w = one kernel row.
+    // - Worked example, ResNet layer1 3x3 conv on the 1x3 grid: one core takes all 98 output tile rows, so
+    //   in0_block_num_tiles = 98 * 6 = 588; 588 * 2048 B = 1,204,224 B = 75,264 units > 65,536.
+    // - Symptom: the pack thread's reserve_back on act_tilized never succeeds, the math thread stalls behind
+    //   it and faults with MEM_READ_NO_RESPONSE (0x19). Only small grids such as 1x3 hit it; ttsim's larger
+    //   grid gives each core few enough rows to stay under the limit.
+    // - Why not gated on the split / no-spill path: that gate left the fused (default) conv uncapped, which is
+    //   the case that overflows.
+    if (force_conv_no_spill || (arch_is_quasar && height_sharded_conv && !mm_conv && !conv_is_1d_depthwise)) {
         // The no-spill path grows act_block_w from one filter row to the full K (filter_h*filter_w*Cin).
         // The ACT and ACT_TILIZED CBs are sized act_block_h * act_block_w tiles, so a large per-core output
         // height (act_block_h, e.g. the stem's 112 tiles) would push a CB's Quasar DFB TRISC ring extent
@@ -906,7 +877,7 @@ Result conv2d_L1(
         // ACT uses the input data format and may be double-buffered; ACT_TILIZED uses the output data format.
         const uint32_t act_db_units = act_db * act_in_units_per_tile;
         const uint32_t worst_units_per_h =
-            full_inner_dim_k_ntiles *
+            opt_conv_op_block_config.act_block_w_ntiles *
             (act_db_units > act_tilized_units_per_tile ? act_db_units : act_tilized_units_per_tile);
         constexpr uint32_t kDfbRingUnitCap = 65535u;  // strictly below the 65536 uint16_t DFB ring limit
         const uint32_t per_core_h_ntiles = opt_conv_op_parallel_config.per_core_out_matrix_height_ntile;
@@ -957,178 +928,6 @@ Result conv2d_L1(
             capped_act_block_h,
             per_core_h_ntiles,
             per_core_h_ntiles / capped_act_block_h);
-    }
-
-    // [#48552] Route the 1x1 conv that use_matmul_for_1x1_conv REJECTED (stride>1 => the layer4 downsample
-    // 1024->2048 s2) through the SPLIT path (Program A gather+tilize -> Program B plain K-spill matmul) -- the
-    // same proven path conv2 uses, and the same one the passing s1 1x1 convs effectively use. A 1x1 conv IS a
-    // plain matmul (im2col is trivial), so setting full_inner_dim engages the split; this dodges the fused
-    // conv's full-N HEIGHT_SHARDED weights overflow (the observed N-halving) AND the fused 0x19. 1x1 already
-    // has act_block_w == full_K (single K-block, num_blocks_act_w == 1), so no act_block_w override is needed.
-    // [#48552] Route the 1x1 conv that use_matmul_for_1x1_conv REJECTED (stride>1 => the layer4 downsample
-    // 1024->2048 s2) through the SPLIT path (Program A gather+tilize -> Program B plain K-spill matmul) -- the
-    // same proven path conv2 uses, and the same one the passing s1 1x1 convs effectively use. A 1x1 conv IS a
-    // plain matmul (im2col is trivial), so setting full_inner_dim engages the split; this dodges the fused
-    // conv's full-N HEIGHT_SHARDED weights overflow (the observed N-halving) AND the fused 0x19. 1x1 already
-    // has act_block_w == full_K (single K-block, num_blocks_act_w == 1), so no act_block_w override is needed.
-    // [#48552 Stage2 REVERTED-AGAIN] A block-sharded extension was tried (relax to block_sharded_conv + force
-    // act_block_w=full_K), but the DPRINT proved block-sharding splits K across the GRID columns (nbw2 on the
-    // 2-core grid) regardless of act_block_w -> the split never engages and act_block_w=full_K + nbw2 is an
-    // inconsistent K config. HEIGHT_SHARDED is the only single-K-block shape, so keep this HS-only.
-    // Applies on WH/BH as well as Quasar: under the split env the device op sizes the output as the tilized
-    // activation [M, K] and the factory runs Program A for every single-K-block height-sharded conv on any chip,
-    // so Program B must run too or the op returns the K-wide activation instead of the N-wide conv output.
-    const bool force_1x1_nonmm_split = split_env_requested && height_sharded_conv && !mm_conv &&
-                                       !conv_is_1d_depthwise && (kernel_size[0] == 1) && (kernel_size[1] == 1) &&
-                                       (full_inner_dim_k_ntiles <= kQuasarConvNoSpillMaxKTiles);
-    if (force_1x1_nonmm_split) {
-        conv_config.full_inner_dim = true;
-    }
-
-    // ---- Quasar SPLIT-PROGRAM stem OOM guard: DRAM height-slicing for large per-core M ----
-    // Program A of the split (TT_METAL_QSR_CONV_SPLIT_PROGRAM) gathers + tilizes and MATERIALIZES the
-    // whole per-core tilized activation [per_core_M, full_K] as a resident L1 output tensor (see
-    // conv2d_device_operation.cpp::compute_output_specs). For a large per-core M — the resnet stem
-    // sharded over only the 2-core emulator (full_K = 16 tiles -> ~3.67 MB/core) — that buffer plus
-    // the resident halo input overflows the L1 bank at create_output_tensors. On real 32+ core parts
-    // per_core_M is tiny and it fits; it is specifically the small-core emulator that makes M huge.
-    //
-    // When the full [per_core_M, full_K] tilized activation will NOT fit, re-dispatch this conv
-    // through the EXISTING DRAM output-height-slicing path (conv2d_DRAM -> op_slicing::run_sliced_op):
-    // each output-height slice is a small sub-conv whose [M_slice, full_K] tilized activation fits
-    // L1, quasar padded_slice extracts each input slice and quasar slice_write reassembles the [M, N]
-    // conv result in a DRAM-interleaved output; we then reshard back to the height-sharded L1 output
-    // the model (maxpool) expects. This PRESERVES the split's key property — a whole block is tilized
-    // in its own Program A before Program B's matmul consumes it (no per-tile fused interleave -> no
-    // 0x19) — while shrinking the peak tilized activation from per_core_M*full_K to
-    // (per_core_M/num_slices)*full_K. run_L1_op re-enters conv2d_L1 per slice with a SMALL
-    // input_height -> small per_core_M -> this guard is false -> the plain split runs (recursion
-    // terminates). Quasar + split-env + genuine (non-1x1, non-depthwise) height-sharded conv only;
-    // WH/BH and the fused path are untouched, and small-M shapes (all the gap tests) stay on the plain
-    // in-L1 split so their validated behavior is unchanged.
-    if (arch_is_quasar && split_env_requested && height_sharded_conv && !mm_conv && !conv_is_1d_depthwise &&
-        conv_config.full_inner_dim) {
-        const uint32_t per_core_m_ntiles = opt_conv_op_parallel_config.per_core_out_matrix_height_ntile;
-        const uint32_t out_tile_bytes = tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_dtype));
-        // Program A's resident output = per-core tilized activation [per_core_M, full_K] tiles.
-        const uint64_t tilized_act_bytes =
-            static_cast<uint64_t>(per_core_m_ntiles) * full_inner_dim_k_ntiles * out_tile_bytes;
-        const uint64_t l1_bank = device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1);
-        // Ceiling on the per-core tilized activation: L1 fit. The tilized-activation output alone crowds the
-        // bank, so reserve ~20 % for the resident halo input, weights, matmul CBs and allocator fragmentation.
-        // (A former uint16_t DFB ring-extent cap of ~1 MB -- Program A's borrowed DFB_OUT holds the WHOLE
-        // per-core tilized activation in one single-buffered ring -- used to be the stricter limit here and
-        // forced convs well under the bank onto the DRAM slice path. Main commit 6079b5f widened the DFB
-        // ring_size field to uint32_t, so the ring extent is no longer binding and only L1 fit matters. This
-        // also keeps such convs off the DRAM slice path, whose slice_write can't consume the per-core
-        // tile-padding a height-sharded conv output carries for non-tile-aligned per-core heights.)
-        // [#54488] Small banks have far less headroom for the tilized activation alongside the halo input,
-        // weights, matmul CBs and allocator fragmentation, so slice more aggressively (60%) there; full-size
-        // banks keep the validated ~80% ceiling. (60% of ~2.68 MB ~= 1.6 MB, below the ~1.7 MB layer1 conv2
-        // tilized activation, so it now DRAM-slices instead of OOMing 31 KB short.)
-        const bool small_bank = l1_bank < (3ull * 1024 * 1024);
-        const uint64_t fit_threshold = small_bank ? (l1_bank * 60) / 100 : (l1_bank * 80) / 100;
-        if (tilized_act_bytes > fit_threshold) {
-            // Number of output-height slices so each slice's tilized activation ((per_core_M/num_slices)*full_K)
-            // stays under half the bank, leaving ample room for the slice's halo input, weights and matmul CBs.
-            // num_slices >= 2 (a single slice does not fit or we would not be here). Clamp to the number of
-            // output image rows available to slice; run_sliced_op clamps further against its tile-row rounding.
-            // NOTE: slices that hit this path still produce a height-sharded output whose per-core tile-padding
-            // slice_write can't consume when per-core output height isn't tile-aligned (tracked separately);
-            // with the DFB ring cap gone, far fewer convs reach here on the 2-core emulator.
-            const uint64_t tilized_budget =
-                l1_bank / 2;  // half the bank per slice; DFB ring extent no longer caps it (6079b5f)
-            uint32_t num_slices =
-                static_cast<uint32_t>(tt::div_up(tilized_act_bytes, std::max<uint64_t>(tilized_budget, 1)));
-            num_slices = std::max<uint32_t>(num_slices, 2);
-            num_slices = std::min<uint32_t>(num_slices, std::max<uint32_t>(output_height, 1));
-
-            log_debug(
-                tt::LogOp,
-                "conv2d Quasar split: per-core tilized activation [{} x {}] tiles (~{} B) exceeds L1 fit threshold "
-                "{} B (bank {} B); routing through DRAM height-slicing with num_slices={} (peak per-slice tilized "
-                "~{} B).",
-                per_core_m_ntiles,
-                full_inner_dim_k_ntiles,
-                tilized_act_bytes,
-                fit_threshold,
-                l1_bank,
-                num_slices,
-                tilized_act_bytes / num_slices);
-
-            // conv2d_DRAM / run_sliced_op need a DRAM-interleaved source to padded_slice per slice.
-            // Move the (already-folded, pre-halo) activation to DRAM interleaved; quasar
-            // to_memory_config routes sharded L1 -> interleaved DRAM through the ported
-            // sharded_to_interleaved. Use input_tensor_post_tm (the conv's sharded input): the folded
-            // `input_tensor` may already have been deallocated by shard_or_reshard when
-            // deallocate_activation is set, whereas input_tensor_post_tm is guaranteed live here.
-            ttnn::Tensor dram_input = input_tensor_post_tm;
-            if (!dram_input.memory_config().is_dram() ||
-                dram_input.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED) {
-                dram_input = ttnn::operations::experimental::quasar::to_memory_config(
-                    dram_input,
-                    tt::tt_metal::MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::DRAM},
-                    std::nullopt);
-            }
-            // padded_slice (the per-slice input gather in run_sliced_op) picks its program factory by INPUT
-            // LAYOUT: ROW_MAJOR -> PaddedSliceRMProgramFactory (data-movement only, Quasar-safe); TILE ->
-            // PaddedSliceTileProgramFactory, whose untilize ComputeKernel is UNPORTED on Quasar and throws
-            // "ComputeKernel is not supported on Quasar. Use QuasarComputeKernel instead." The stem's input
-            // was ROW_MAJOR (fold output) so it took the RM path; the layer1-4 3x3 convs feed a TILE
-            // activation (prior conv/matmul output) and would hit the unported TILE factory. The conv im2col
-            // reader consumes RM sticks and tilizes internally (Program A), so untilizing here is correct and
-            // routes every sliced conv through the working RM padded_slice.
-            if (dram_input.layout() != Layout::ROW_MAJOR) {
-                dram_input = ttnn::operations::experimental::quasar::to_layout(dram_input, Layout::ROW_MAJOR);
-            }
-
-            const Conv2dSliceConfig height_slice_cfg{
-                .slice_type = Conv2dSliceConfig::SliceType::DRAM_HEIGHT, .num_slices = num_slices};
-
-            // conv2d_DRAM re-runs fold_input_tensor_if_required (a no-op for the stride-1 stem), slices
-            // along output height, runs the split per slice (the env var still selects it), and
-            // slice_writes the [M, N] result into a DRAM-interleaved output. Pass the ORIGINAL
-            // conv_config_ so each per-slice conv2d_L1 re-derives its own (small) sharding and
-            // re-enables the split via force_conv_no_spill; conv2d_DRAM always outputs DRAM interleaved
-            // (memory_config ignored there), so we pass nullopt and reshard below.
-            Result dram_result = conv2d_DRAM(
-                dram_input,
-                weight_tensor,
-                device,
-                in_channels,
-                out_channels,
-                batch_size,
-                input_height,
-                input_width,
-                kernel_size,
-                stride,
-                padding,
-                dilation,
-                groups,
-                dtype,
-                bias_tensor,
-                conv_config_,
-                compute_config_,
-                std::nullopt,
-                height_slice_cfg);
-
-            ttnn::Tensor sliced_output = std::get<0>(dram_result);
-            // Final reshard: the model consumes a height-sharded L1 activation (the maxpool input).
-            // Reshard the DRAM-interleaved [M, N] conv result to the height-sharded conv output config
-            // (or the caller's memory_config when supplied).
-            const tt::tt_metal::MemoryConfig target_mem_config =
-                memory_config.has_value() ? memory_config.value() : conv_out_memory_config;
-            if (sliced_output.memory_config() != target_mem_config) {
-                sliced_output = ttnn::operations::experimental::quasar::to_memory_config(
-                    sliced_output, target_mem_config, std::nullopt);
-            }
-            return {
-                sliced_output,
-                std::get<1>(dram_result),
-                std::get<2>(dram_result),
-                std::get<3>(dram_result),
-                std::get<4>(dram_result)};
-        }
     }
 
     ttnn::Tensor weight_tensor_on_device = weight_tensor;
@@ -1283,163 +1082,6 @@ Result conv2d_L1(
             conv_config.config_tensors_in_dram,
             conv_config.force_split_reader);
 
-        // OPTION B — PROGRAM B (two-program split). Under TT_METAL_QSR_CONV_SPLIT_PROGRAM the conv op above ran
-        // TILIZE-ONLY (Program A: reader gather + UnpackToDestEn tilize) and `conv_output` is the tilized
-        // activation [M, K] (K = in0_block_w). The tilize and matmul can't share one kernel on Quasar (the
-        // dvalid-synced tilize + semaphore-synced matmul re-fault the 0x19), so the matmul runs here as a
-        // SEPARATE op: conv_output @ weights -> conv result [M, N], reusing the same quasar matmul::linear the
-        // 1x1-conv path uses (bias + activation folded into the matmul program config). Gate must match the
-        // factory's split_program_tilize_only eligibility (height-sharded + full_inner_dim single-K-block; this
-        // is the !mm_conv, non-depthwise branch already).
-        // NOTE: the arch==QUASAR restriction was REMOVED so the split runs on WH/BH too (bring-up/validation with
-        // working LLK). It MUST match the sharded factory's split_program_tilize_only gate, which is env-only (no
-        // arch check). The env var is the explicit opt-in (only tests set it), so production convs on any arch
-        // are unaffected.
-        // [#48552 Stage2 REVERTED] block-sharded can't use the single-K-block split (in0_num_blocks_w>1 ->
-        // needs cross-column K-reduction the split path deliberately avoids); keep height-sharded-only.
-        const bool split_program_active = (std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") != nullptr) &&
-                                          parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED &&
-                                          conv_config.full_inner_dim;
-        if (split_program_active) {
-            std::optional<ttnn::operations::experimental::quasar::matmul::MatmulProgramConfig> program_config =
-                std::nullopt;
-            std::optional<MemoryConfig> mm_output_memory_config = std::nullopt;
-            if (conv_output.is_sharded()) {
-                uint32_t num_cores_c = get_num_cores_channels_from_parallel_config(parallel_config);
-                program_config = determine_matmul_op_config_from_conv_op_config_qsr(
-                    opt_conv_op_parallel_config,
-                    opt_conv_op_block_config,
-                    parallel_config.shard_scheme == TensorMemoryLayout::HEIGHT_SHARDED,
-                    conv_config.activation,
-                    parallel_config.shard_orientation == ShardOrientation::COL_MAJOR,
-                    num_cores_c);
-                // QUASAR: Program A tilized the FULL im2col K (act_block_w * filter_h) contiguously into
-                // conv_output. The linear MUST contract it in ONE K-block (in0_block_w == full_K -> num_blocks
-                // == 1) to avoid the Quasar matmul interm0/mm-partials K-SPILL ACCUMULATE, which faults (the
-                // same constraint that made test_linear pass with a single K-block). The shared helper sets
-                // in0_block_w = act_block_w_ntiles (== full_K only for 1x1, filter_h=1); here full_K =
-                // act_block_w * filter_h, so override. mcast_in0 is false on the 1D height-sharded path, so K is
-                // NOT width-sharded across the grid -> in0_block_w == full_K really does give num_blocks == 1.
-                // Program B contracts the FULL K in ONE block (num_blocks == 1) to dodge the Quasar matmul
-                // K-spill accumulate. in0_block_w MUST be the intrinsic full K (= in_ch_padded*kh*kw/32), NOT
-                // act_block_w * kernel_size[0]: on WH/BH act_block_w is ALREADY the full K, so multiplying by
-                // kernel_size[0] over-counted 4x and made Program B's K (64) disagree with the weights' K (16).
-                // full_inner_dim_k_ntiles is that intrinsic K on every arch.
-                // Program A tilized the FULL im2col K contiguously; Program B contracts it in ONE K-block
-                // (in0_block_w == full_K) to dodge the Quasar matmul K-spill accumulate. Program A's output is
-                // [M, K], so the helper's per_core_N is the tilized-activation WIDTH K, not the real N
-                // (out_channels) -> override the N dims below (else the output is K-wide and scrambled).
-                const uint32_t full_k_ntiles_mm = full_inner_dim_k_ntiles;
-                const uint32_t n_ntiles_mm =
-                    tt::round_up(out_channels, tt::constants::TILE_WIDTH) / tt::constants::TILE_WIDTH;
-                const auto& a_shard = conv_out_memory_config.shard_spec().value();
-                if (auto* mm1d_cfg = std::get_if<
-                        ttnn::operations::experimental::quasar::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig>(
-                        &program_config.value())) {
-                    // 1D (height-sharded): FULL N per core. out_block_w == per_core_N (matmul assert); out_subblock_w
-                    // = largest divisor of per_core_N <= 8 (DEST limit). KNOWN LIMITATION: wide-N (>=8 tiles) + FUSED
-                    // bias HANGS on Quasar (fused-bias wide-N epilogue); pure N>=8 and bias N<=4 pass.
-                    uint32_t osw_mm = n_ntiles_mm;
-                    while (osw_mm > 8 || (n_ntiles_mm % osw_mm) != 0) {
-                        osw_mm--;
-                    }
-                    // [#48552] K-SPILL the plain-matmul Program B when the full-K single block of weights would
-                    // not fit L1 (layer4 conv2 512->512 3x3: per_core_N*full_K = 16*144 = 2304 tiles ~= 4.6 MB).
-                    // Streaming weights from DRAM K-block-by-K-block (in0_block_w < full_K, num_blocks > 1) drops
-                    // the resident weights to in0_block_w*N (e.g. 8*16 = 128 tiles ~= 256 KB) and routes through the
-                    // plain matmul's DRAM-weights K-spill accumulate -- the capability validated by
-                    // test_matmul_dram_weights_kspill.py (Blocker A). This is what lets a "would-be block-sharded"
-                    // layer4 conv run HEIGHT_SHARDED through the plain matmul, dodging the fused conv_bmm 0x19
-                    // (Blocker B) entirely -- no cross-core K-reduction (all K stays on one core, just streamed).
-                    // Small-K convs (layers 1-3, weights well under L1) KEEP the full-K single block (no spill, no
-                    // dependence on the K-spill accumulate), so they are unaffected.
-                    // Boundary: a single-buffered weights block up to 512 tiles (1 MB / 65536 ring units) fits on
-                    // the emulator (the passing 1x1 1024->512 sits exactly there); above it, silent overflow. So
-                    // K-spill when full-K weights EXCEED 512 tiles, and when spilling keep the resident block well
-                    // under (<=256 tiles) by picking the largest divisor of full_K with in0_block_w*N <= 256.
-                    uint32_t in0_blk_w_mm = full_k_ntiles_mm;
-                    // If have less memory to use per L1 bank (e.g. ~2.68 MB) the matmul's
-                    // weights + activation CBs, sized by in0_block_w, alongside the resident tilized activation
-                    // overflow / clash with L1 (validate_dataflow_buffer_region: static DFBs overlap an L1
-                    // buffer). Spill harder there -- lower single-block ceiling AND smaller resident K-block --
-                    // to shrink the matmul CB footprint below the bank. NOTE: more K-blocks = more DRAM-weights
-                    // K-spill-accumulate steps (watch for the 0x10000 tile-counter HW race, though layer4
-                    // already K-spills fine). Full-size banks keep the validated 512/256 tuning.
-                    const bool small_bank_mm =
-                        device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) < (3ull * 1024 * 1024);
-                    const uint32_t kSingleBlockFitTiles = small_bank_mm ? 256u : 512u;
-                    const uint32_t kSpillTargetTiles = small_bank_mm ? 64u : 256u;
-                    if (n_ntiles_mm * full_k_ntiles_mm > kSingleBlockFitTiles) {
-                        uint32_t k_blk = full_k_ntiles_mm;
-                        while (k_blk > 1 &&
-                               ((full_k_ntiles_mm % k_blk) != 0 || k_blk * n_ntiles_mm > kSpillTargetTiles)) {
-                            k_blk--;
-                        }
-                        in0_blk_w_mm = k_blk;
-                    }
-                    mm1d_cfg->in0_block_w = in0_blk_w_mm;
-                    mm1d_cfg->per_core_N = n_ntiles_mm;
-                    mm1d_cfg->out_block_w = n_ntiles_mm;
-                    mm1d_cfg->out_subblock_w = osw_mm;
-                    mm1d_cfg->out_subblock_h = 1;
-                    const std::array<uint32_t, 2> mm_shard_shape = {
-                        a_shard.shape[0], n_ntiles_mm * tt::constants::TILE_WIDTH};
-                    mm_output_memory_config = tt::tt_metal::MemoryConfig(
-                        conv_out_memory_config.memory_layout(),
-                        conv_out_memory_config.buffer_type(),
-                        tt::tt_metal::ShardSpec{a_shard.grid, mm_shard_shape, a_shard.orientation});
-                } else if (
-                    auto* mm2d_cfg = std::get_if<
-                        ttnn::operations::experimental::quasar::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>(
-                        &program_config.value())) {
-                    // [#48552 Stage2 ITERATION 1] 2D (block-sharded): block-sharding splits N (out_channels)
-                    // across num_cores_c grid columns -> full K per core, per_core_N = ceil(N / num_cores_c). The
-                    // N-split keeps the per-core weights DFB under the uint16 ring (why layer3/4 block-shard).
-                    // per_core_M / out_block_h / transpose_mcast are trusted from the helper. Output is
-                    // block-sharded [M_row, N_col]. Geometry NOT yet emulator-validated -- refine from layer3/4.
-                    const uint32_t n_col_ntiles = tt::div_up(n_ntiles_mm, num_cores_c);
-                    uint32_t osw_mm = n_col_ntiles;
-                    while (osw_mm > 8 || (n_col_ntiles % osw_mm) != 0) {
-                        osw_mm--;
-                    }
-                    mm2d_cfg->in0_block_w = full_k_ntiles_mm;
-                    mm2d_cfg->per_core_N = n_col_ntiles;
-                    mm2d_cfg->out_block_w = n_col_ntiles;
-                    mm2d_cfg->out_subblock_w = osw_mm;
-                    mm2d_cfg->out_subblock_h = 1;
-                    const std::array<uint32_t, 2> mm_shard_shape = {
-                        a_shard.shape[0], n_col_ntiles * tt::constants::TILE_WIDTH};
-                    mm_output_memory_config = tt::tt_metal::MemoryConfig(
-                        conv_out_memory_config.memory_layout(),
-                        conv_out_memory_config.buffer_type(),
-                        tt::tt_metal::ShardSpec{a_shard.grid, mm_shard_shape, a_shard.orientation});
-                } else {
-                    TT_FATAL(false, "QUASAR split conv Program B: unexpected matmul program config variant");
-                }
-            }
-            ttnn::Tensor matmul_output = ttnn::operations::experimental::quasar::matmul::linear(
-                conv_output,  // Program A output = tilized activation [M, K]
-                weight_tensor_on_device,
-                bias_tensor_on_device,
-                false,
-                false,
-                mm_output_memory_config,
-                output_dtype,
-                program_config,
-                conv_output.is_sharded() ? std::nullopt : conv_config.activation,
-                compute_config);
-            if (memory_config.has_value() && memory_config.value() != matmul_output.memory_config()) {
-                matmul_output = ttnn::operations::experimental::quasar::to_memory_config(
-                    matmul_output, memory_config.value(), std::nullopt);
-            }
-            return {
-                fix_conv_output_logical_nhw(matmul_output, batch_size, output_height, output_width),
-                output_height,
-                output_width,
-                weight_tensor_on_device,
-                bias_tensor_on_device};
-        }
-
         if (memory_config.has_value() && memory_config.value() != conv_output.memory_config()) {
             conv_output = ttnn::operations::experimental::quasar::to_memory_config(
                 conv_output, memory_config.value(), std::nullopt);
@@ -1467,7 +1109,7 @@ Result conv2d_L1(
             parallel_config.shard_orientation == ShardOrientation::COL_MAJOR,
             num_cores_c);
         mm_output_memory_config = conv_out_memory_config;
-        // [#48552] K-spill this 1x1-conv matmul exactly like the split path's Program B: when the full-K single
+        // [#48552] K-spill this 1x1-conv matmul: when the full-K single
         // weights block exceeds 512 tiles (1 MB / 65536 ring units) it silently overflows the resident block on
         // the emulator (the observed ~0.35-PCC conv1 2048->512 K=64 and conv3 512->2048 N=64, both 1024 tiles).
         // Stream weights from DRAM per K-block (in0_block_w < full_K) so only in0_block_w*N tiles are resident.
@@ -1479,12 +1121,11 @@ Result conv2d_L1(
         // full_K / num_cores_c (< full_K). Forcing in0_block_w = full_K then exceeds the per-core K and trips
         // the matmul divisibility check ((shard_K_tiles) % in0_block_w == 0) — e.g. WH block-sharded layer3
         // 1x1 with shard_K=2 tiles vs in0_block_w=16. Block-sharded also keeps per-core K small, so no DRAM
-        // spill is needed there. This mirrors the split-path Program B K-spill above, which is likewise
-        // height-sharded-only. On block-sharded convs (WH/BH layer3/4) the matmul config from
+        // spill is needed there. On block-sharded convs (WH/BH layer3/4) the matmul config from
         // determine_matmul_op_config_from_conv_op_config_qsr is used unchanged.
         if (height_sharded_conv && kernel_size[0] == 1 && kernel_size[1] == 1) {
             const uint32_t full_k_mm = full_inner_dim_k_ntiles;  // 1x1: = in_ch_padded/32
-            // [#54488] Same small-bank spill as the split-path Program B above: on a ~2.68 MB Quasar bank the
+            // [#54488] Small-bank spill: on a ~2.68 MB Quasar bank the
             // wide 1x1 weights CB (conv3 256->1024 / 512->2048, downsample) clashes with L1, so spill harder.
             const bool small_bank_mm =
                 device->allocator()->get_bank_size(tt::tt_metal::BufferType::L1) < (3ull * 1024 * 1024);
@@ -2024,9 +1665,8 @@ Result conv2d_DRAM(
     // ROW_MAJOR -> PaddedSliceRMProgramFactory (data-movement only, Quasar-safe); TILE ->
     // PaddedSliceTileProgramFactory, whose untilize ComputeKernel is UNPORTED on Quasar and throws
     // "ComputeKernel is not supported on Quasar. Use QuasarComputeKernel instead." The conv im2col reader
-    // consumes ROW_MAJOR sticks and tilizes internally (Program A), so force the sliced source to ROW_MAJOR
-    // here. This is inside conv2d_DRAM so it covers BOTH callers -- the conv2d_L1 DFB-ring guard and the
-    // top-level determine_conv2d_execution_path DRAM route. No-op for the already-RM stem.
+    // consumes ROW_MAJOR sticks and tilizes internally, so force the sliced source to ROW_MAJOR
+    // here (the determine_conv2d_execution_path DRAM route). No-op for the already-RM stem.
     if (input_tensor_on_device.layout() != Layout::ROW_MAJOR) {
         input_tensor_on_device =
             ttnn::operations::experimental::quasar::to_layout(input_tensor_on_device, Layout::ROW_MAJOR);

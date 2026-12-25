@@ -28,8 +28,8 @@ resnet50_test_infra.setup_input:
 The golden is computed from the ACTUAL fold output (read back to torch) @ the folded weight + bias, RELU'd,
 so it does not depend on re-deriving fold numerics; it validates conv1 whenever the op actually completes.
 
-RUN (emulator, split-program stem path as the model uses, forced JIT):
-  TT_METAL_QSR_CONV_SPLIT_PROGRAM=1 TT_METAL_QSR_TC_ISOLATE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
+RUN (emulator, forced JIT):
+  TT_METAL_QSR_TC_ISOLATE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
     pytest -q models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_stem_model.py
 """
 
@@ -74,14 +74,7 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
         ),
     ],
 )
-# The model runs the stem with TT_METAL_QSR_CONV_SPLIT_PROGRAM set. On WH the 4x4 stem (full K = 8 tiles) keeps
-# the fused conv even then, so the split case checks that the op's output width follows the fused path.
-@pytest.mark.parametrize("split_program", [False, True], ids=["fused", "split_env"])
-def test_quasar_conv2d_stem_model(mesh_device, batch_size, split_program, monkeypatch):
-    if split_program:
-        monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")
-    else:
-        monkeypatch.delenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", raising=False)
+def test_quasar_conv2d_stem_model(mesh_device, batch_size):
     device = mesh_device
     torch.manual_seed(0)
 

@@ -153,10 +153,7 @@ def fit_width_sharded_cores(width_elems, desired_cores, device):
 # Only the bottleneck conv2 (3x3) slices/deadlocks; conv1/conv3/downsample are 1x1 (mm_conv) and run on
 # device. conv1 and conv2 are wired through _conv2d_or_host below (they share the 3-tuple return); to bypass
 # the 1x1s too, wrap their calls the same way (conv3 uses return_output_dim=False -> a 2-tuple return).
-# Full-model triage: host-bypass ONLY the SLICING convs — the stem (4x4) and bottleneck conv2 (3x3) are the
-# ones that route through the split-conv/DRAM-slicing path and hit the tile-counter reuse limitation (#48552).
-# All convs run ON DEVICE now that the split-conv path works end-to-end (the reshape_tiled stale-L2 fix
-# unblocked the DRAM-slicing 3x3s). Keeping every conv on device also keeps outputs height/block-sharded L1,
+# All convs run ON DEVICE (the reshape_tiled stale-L2 fix unblocked the DRAM-slicing 3x3s). Keeping every conv on device also keeps outputs height/block-sharded L1,
 # so the residual `add` stays on the ported Metal-V2 binary_ng factory (a host-bypassed conv uploads
 # INTERLEAVED DRAM -> the add/next-conv falls to the unported legacy ProgramFactory ->
 # "DataMovementKernel not supported on Quasar"). Flip any entry to host-bypass a single conv for debug.
@@ -439,12 +436,9 @@ class resnet50Bottleneck:
                     weights_dtype=self.model_config["WEIGHTS_DTYPE"],
                     shard_layout=(
                         ttnn.TensorMemoryLayout.HEIGHT_SHARDED
-                        # [#48552] Quasar: route the layer3_module1 downsample (512->1024 s2 @28x28) HEIGHT_SHARDED
-                        # so force_1x1_nonmm_split takes the SPLIT plain-matmul path (Program B does the full GEMM),
-                        # which does NOT N-halve the stride-2 1x1 channel expansion -- the reason @28 was forced
-                        # block-sharded. Validated by test_conv2d_layer3_downsample_split.py::..._hs_split. BLOCK is a
-                        # dead end on the 2-core grid (grid splits K -> nbw2 -> fused conv_bmm multi-K hang). WH/BH
-                        # keep @28 block-sharded (no force_1x1_nonmm_split there, so HS would N-halve).
+                        # [#48552] Quasar: route the layer3_module1 downsample (512->1024 s2 @28x28) HEIGHT_SHARDED.
+                        # BLOCK is a dead end on the 2-core grid (grid splits K -> nbw2 -> fused conv_bmm multi-K
+                        # hang). Validated by test_conv2d_layer3_downsample_split.py. WH/BH keep @28 block-sharded.
                         if height_sharding and (input_height != 28 or is_quasar())
                         else ttnn.TensorMemoryLayout.BLOCK_SHARDED
                     ),
@@ -1032,8 +1026,7 @@ class resnet50:
             "conv_config": self.conv1_config,
         }
 
-        # Toggle for the stem conv1. on_device=True runs it on the device (currently deadlocks on the Quasar
-        # emulator — sliced split-conv, LLK-team WIP, ~/conv_stem_sliced.md). on_device=False computes the
+        # Toggle for the stem conv1. on_device=True runs it on the device. on_device=False computes the
         # folded 4x4/s1/p0 conv on HOST from the REAL device input + weights so maxpool and all downstream
         # layers still run and stay numerically correct. Flip this bool to go back and forth. Restore to True
         # once the LLK MATH_PACK program-boundary fence lands.
@@ -1232,7 +1225,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded -> split path (not fused conv_bmm_tilize)
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer1_module2",
         )
 
@@ -1243,7 +1236,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded -> split path
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer1_module3",
         )
 
@@ -1269,7 +1262,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded -> split path
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer2_module2",
         )
 
@@ -1280,7 +1273,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded -> split path
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer2_module3",
         )
 
@@ -1291,12 +1284,12 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded -> split path
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer2_module4",
         )
 
-        # [#48552] Quasar: layer3 conv2 uses the HEIGHT-sharded split (Program A tilize + Program B matmul) --
-        # the same path layer1/2 pass on -- instead of the numerically-broken fused block conv. The old reason
+        # [#48552] Quasar: layer3 conv2 runs HEIGHT-sharded -- the same path layer1/2 pass on -- instead of the
+        # numerically-broken block-sharded conv. The old reason
         # to block-shard here was the ~512-tile uint16 DFB ring overflowing on the full per-core weights; the
         # 16-bit ring widen (f6b15a: compute-DFB ring_size -> uint32) removes that, so the full weights fit
         # resident. WH/BH keep their block-shard path; reshard reshards the input to the optimal height layout.
@@ -1326,7 +1319,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded split
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer3_module2",
         )
 
@@ -1337,7 +1330,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded split
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer3_module3",
         )
 
@@ -1348,7 +1341,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded split
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer3_module4",
         )
 
@@ -1359,7 +1352,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded split
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer3_module5",
         )
 
@@ -1370,7 +1363,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded split
+            height_sharding=height_shard,  # [#48552] match module1 -> height-sharded
             layer_module="layer3_module6",
         )
 
@@ -1378,18 +1371,14 @@ class resnet50:
         # [1,1,NHW,1024] and SKIP layer4/avgpool/fc. Layer4 conv2 + the layer3_module1 downsample have no working
         # 2-core path (fused conv_bmm bank-reuse 0x19 / DRAM-weight K-spill TILE_COUNTERS -- both deep LLK/sim
         # bugs), so this lets the e2e run end-to-end through the WORKING height-sharded layers 1-3 (stem host-fold
-        # + host maxpool + layers 1-3 on the split path) for validation on the 2-core emulator. Remove once layer4
+        # + host maxpool + layers 1-3, height-sharded) for validation on the 2-core emulator. Remove once layer4
         # has a working path (LLK fix or bigger grid num_cores_c>=4).
         if os.environ.get("TT_METAL_QSR_RESNET_STOP_AFTER_LAYER3") == "1":
             return x
 
-        # [#48552] Quasar: layer4 runs HEIGHT_SHARDED through the SPLIT path (Program A gather+tilize ->
-        # Program B plain K-spill matmul), NOT the fused conv_bmm. The old block-shard rationale (full per-core
-        # weights K=144 x N=16 = 2304 tiles ~= 4.7 MB exceed ~4 MB L1) is resolved by K-SPILLING the split-path
-        # matmul: weights stream from DRAM in K-blocks (in0_block_w << full_K) so only ~256 KB is resident.
-        # Every layer4 conv (conv1/conv2/conv3 + the s2 downsample via force_1x1_nonmm_split) then rides the
-        # plain matmul, dodging the fused block-sharded 0x19 AND the full-N HEIGHT_SHARDED weights overflow.
-        # Validated standalone by test_conv2d_layer4_l1_fit.py (all 6 convs pass). WH/BH keep their block path.
+        # [#48552] Quasar: layer4 runs HEIGHT_SHARDED (K-sliced fused conv; the weights stream in K-blocks, so the
+        # full K=144 x N=16 weights never sit in L1 at once), avoiding the block-sharded fused conv's 0x19.
+        # Validated standalone by test_conv2d_layer4_l1_fit.py. WH/BH keep their block path.
         reshard = is_blackhole() or is_quasar()
         height_shard = is_quasar()
 
@@ -1431,7 +1420,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] height-sharded split path (else defaults block-sharded -> fused 0x19)
+            height_sharding=height_shard,  # [#48552] height-sharded (else defaults block-sharded -> 0x19)
             layer_module="layer4_module2",
         )
 
@@ -1442,7 +1431,7 @@ class resnet50:
             self.batch_size,
             x_height,
             x_width,
-            height_sharding=height_shard,  # [#48552] height-sharded split path
+            height_sharding=height_shard,  # [#48552] height-sharded
             layer_module="layer4_module3",
         )
 

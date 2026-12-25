@@ -3,27 +3,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Validate the layer3_module1 1x1 stride-2 downsample on the Quasar HEIGHT_SHARDED SPLIT plain-matmul route.
+Validate the layer3_module1 1x1 stride-2 downsample HEIGHT_SHARDED on the Quasar fused conv.
 
-WHY THIS SHAPE / PIVOT FROM BLOCK
---------------------------------
-The resnet50 layer3_module1 downsample (in=512, out=1024, 1x1, stride 2, input 28x28) is the ONE downsample
-the model forces BLOCK_SHARDED, historically because the FUSED HEIGHT_SHARDED full-N path N-halves the
-stride-2 1x1 channel-expansion (device out = 512 not 1024). But on the FUSED path a block-sharded 1x1 splits
-K across the GRID columns (in0_num_blocks_w>1 -> nbw2 on the 2-core grid) and deadlocks in the multi-K-block
-accumulate (tt-metal #48679 / tt-llk #48504). A block-sharded SPLIT extension was tried and FAILED: the grid
-splits K regardless of act_block_w, so it can't be made single-K-block. HEIGHT_SHARDED is the only
-single-K-block shape.
+The resnet50 layer3_module1 downsample (in=512, out=1024, 1x1, stride 2, input 28x28) used to be forced
+BLOCK_SHARDED: a block-sharded 1x1 splits K across the grid columns (in0_num_blocks_w>1) and deadlocks in the
+multi-K-block accumulate on the 2-core grid (tt-metal #48679 / tt-llk #48504). This checks the HEIGHT_SHARDED
+route keeps all 1024 output channels (no N-halving) and matches a torch golden (PCC ~0.99).
 
-WHAT THIS VALIDATES
--------------------
-Routing this downsample HEIGHT_SHARDED so `force_1x1_nonmm_split` (conv2d.cpp) engages -> SPLIT path (Program A
-gather+tilize -> Program B quasar matmul::linear, single-K-block). That path EXPLICITLY dodges the fused-HS
-full-N N-halving (its own comment), exactly as it does for the layer2 @56 and layer4 @14 downsamples that
-already pass HS+split. If this passes (all 1024 out channels, PCC ~0.99), the model can route @28 HS too
-(drop the forced-BLOCK) and the last host bypass (_CONV_ON_DEVICE["downsample"]) can be removed.
+(The file name is historical: this case used to run on the removed two-program split.)
 
-RUN (emulator, forced JIT; SPLIT env set inside the test):
+RUN (emulator, forced JIT):
   TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
     pytest -q models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer3_downsample_split.py
 """
@@ -37,15 +26,11 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_quasar_layer3_module1_downsample_hs_split(mesh_device, monkeypatch):
-    """layer3_module1 downsample: 1x1, in=512, out=1024, stride 2, input 28x28, HEIGHT_SHARDED via the SPLIT
-    plain-matmul route (force_1x1_nonmm_split). Must keep all 1024 out channels (no N-halving) and match a
-    torch golden (PCC ~0.99). If this passes, the model can drop the forced-BLOCK for @28."""
+def test_quasar_layer3_module1_downsample_hs_split(mesh_device):
+    """layer3_module1 downsample: 1x1, in=512, out=1024, stride 2, input 28x28, HEIGHT_SHARDED. Must keep all
+    1024 out channels (no N-halving) and match a torch golden (PCC ~0.99)."""
     device = mesh_device
     torch.manual_seed(0)
-
-    # Required: force_1x1_nonmm_split only fires under the split env.
-    monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")  # monkeypatch auto-restores after the test
 
     batch = 1
     in_ch = 512
@@ -80,8 +65,8 @@ def test_quasar_layer3_module1_downsample_hs_split(mesh_device, monkeypatch):
     tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.bfloat16)
     tt_bias = ttnn.from_torch(torch_bias.reshape(1, 1, 1, out_ch), dtype=ttnn.bfloat16)
 
-    # PROPOSED model routing for @28: HEIGHT_SHARDED (like layer2 @56 / layer4 @14) so force_1x1_nonmm_split
-    # engages and the split's Program B does the full GEMM (no N-halving). The rest mirrors run_downsample_if_req.
+    # Model routing for @28: HEIGHT_SHARDED (like layer2 @56 / layer4 @14) on the fused conv path.
+    # The rest mirrors run_downsample_if_req.
     conv_config = ttnn.Conv2dConfig(
         weights_dtype=ttnn.bfloat16,
         shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,

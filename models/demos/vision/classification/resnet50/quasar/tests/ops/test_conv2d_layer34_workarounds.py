@@ -225,15 +225,14 @@ _LAYER3_HS_3X3 = [c for c in _LAYER3_HS if tuple(c[4]) == (3, 3)]
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("cfg", _LAYER3_HS_3X3, ids=[_id3(c) for c in _LAYER3_HS_3X3])
-def test_quasar_conv2d_layer3_hs_tiled_input(mesh_device, cfg, monkeypatch):
-    """Layer3 3x3 convs with a TILE_LAYOUT height-sharded input + the split path, as the e2e model runs them.
+def test_quasar_conv2d_layer3_hs_tiled_input(mesh_device, cfg):
+    """Layer3 3x3 convs with a TILE_LAYOUT height-sharded input, as the e2e model runs them.
 
     The ROW_MAJOR-input cases above take the halo's skip-untilize path. Here the halo untilizes, and on the 2-core
     emulator the last core's shard ends in a padding tile row the gather never references (14x14: 7 tile rows ->
     4 + 3). The halo reader used to push the whole shard to the compute's src DFB while the compute popped only
     the referenced blocks, so the ~DataflowBuffer() drains on that core hung (halo_gather / pack_untilize at AAW).
     """
-    monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")  # model's HS conv routing; auto-restored
     ic, oc, h, w, k, s, p = cfg
     _run_conv(
         mesh_device,
