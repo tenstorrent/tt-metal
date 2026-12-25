@@ -86,3 +86,37 @@ def test_without_a_mock_the_failing_test_still_fails(tmp_path, backend):
     assert result.returncode == 1, result.stdout[-3000:] + result.stderr[-3000:]
     assert "MOCK_WARM: inert" in result.stdout
     assert "1 failed" in result.stdout
+
+
+SKIPPED_MATH = """
+import torch
+from tests.plugins import mock_warm
+
+a, b = torch.ones(2, 8, 16, dtype=torch.bfloat16), torch.ones(2, 16, 4, dtype=torch.bfloat16)
+image = torch.ones(1, 3, 8, 8, requires_grad=True)
+assert (a @ b).count_nonzero() > 0
+mock_warm._skip_torch_math()
+conv = torch.nn.functional.conv2d(image, torch.ones(6, 3, 3, 3), stride=2, padding=1)
+query, mask = torch.ones(1, 2, 8, 16), torch.zeros(1, 1, 8, 8)
+attention = torch.nn.functional.scaled_dot_product_attention
+for out, shape, dtype in (
+    (a @ b, (2, 8, 4), torch.bfloat16),
+    (torch.nn.Linear(16, 5, bias=False)(torch.ones(8, 16)), (8, 5), torch.float32),
+    (conv, (1, 6, 4, 4), torch.float32),
+    (attention(query, query, query, attn_mask=mask), (1, 2, 8, 16), torch.float32),
+):
+    assert (tuple(out.shape), out.dtype, int(out.count_nonzero())) == (shape, dtype, 0)
+assert torch.allclose(torch.zeros(4), torch.ones(4))
+conv.sum().backward()
+assert image.grad.shape == image.shape
+try:
+    torch.ones(3, 4) @ torch.ones(5, 6)
+except RuntimeError:
+    print("wrong shapes still raise")
+"""
+
+
+def test_skipped_torch_math_keeps_shapes():
+    """In a process of its own: the replacement lasts for the whole process."""
+    result = subprocess.run([sys.executable, "-c", SKIPPED_MATH], cwd=REPO, capture_output=True, text=True, timeout=120)
+    assert "wrong shapes still raise" in result.stdout, result.stdout + result.stderr
