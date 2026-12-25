@@ -150,10 +150,13 @@ inline void _llk_unpack_compressed_custom_mm_(
     const std::uint32_t num_tiles = kt_dim * ct_dim;
 
     // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
-    // so the index is scaled as in _llk_unpack_matmul_. Weight tiles always unpack to Dst tile 0.
+    // so the index is scaled as in _llk_unpack_matmul_.
     TT_SET_SRC_TILE_FACE_ROW_IDX(
         ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape));
-    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    // Weight tiles always unpack to Dst tile 0, from the address the ARG FIFO gives. The unpacker still adds its face
+    // and row counters on both sides, so every counter of UNPACR0 is cleared and none is left to the op before.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
 
     const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
     {
