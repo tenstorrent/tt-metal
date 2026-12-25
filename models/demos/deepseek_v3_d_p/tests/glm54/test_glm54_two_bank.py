@@ -483,15 +483,21 @@ def test_two_bank_device(mesh_device, window_format, schedule):
     config = window_config(window_format)
     # Slot 0 uses identical synthetic hidden states for both schedules through the tested rows.
     index_keys = stage.cache_natural(stage.index_cache)[0] if window_format == "scaled_fp8" else None
+    image_freqs = None
+    if tables is not None:
+        full = Image(IMAGE.start, IMAGE.end, IMAGE.height, IMAGE.width)
+        image_freqs = frequencies(position_ids(MAX_POSITIONS, [full])[0])
     for c in cases:
-        rotary_freqs = None
-        if tables is not None and c["slot"] == 0:
-            full = Image(IMAGE.start, IMAGE.end, IMAGE.height, IMAGE.width)
-            rotary_freqs = frequencies(position_ids(MAX_POSITIONS, [full])[0])
         keys = None
         if index_keys is not None and c["slot"] == 0:
             keys = rotate_index_keys(config, index_keys[LOOP_LAYERS.index(c["layer"])].bfloat16())
-        _check_vs_single_shot(config, rotary_freqs=rotary_freqs, index_keys=keys, **c)
+        _check_vs_single_shot(
+            config,
+            stage.weights[c["layer"]],
+            rotary_freqs=image_freqs if c["slot"] == 0 else None,
+            index_keys=keys,
+            **c,
+        )
 
 
 def _check_last_chunk_determinism(stage, chunk, prefix):
@@ -593,7 +599,7 @@ def _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices):
 
 
 def _check_vs_single_shot(
-    config, case, layer, slot, chunks, *, out, window_kv, bank_a, indices, rotary_freqs=None, index_keys=None
+    config, weights, case, layer, slot, chunks, *, out, window_kv, bank_a, indices, rotary_freqs=None, index_keys=None
 ):
     """LoopPass2MLAReference single-shot over the slot's prompt (positions 0 .. end of its last chunk) on the device's
     bank A and top-k vs the chunked device output, per chunk (two_bank.output, which gates the fitted gain) and over the
@@ -601,12 +607,7 @@ def _check_vs_single_shot(
     rows of every position, each read right after its chunk. Control: the device output scaled by each of
     SCALE_FAULTS must fail the output bar."""
     window, total = config.loop_window_size, chunks[-1][1]
-    mla_ref = SparseMLAReference(
-        config,
-        glm_random_mla_weights(config, layer, GLM54_SYNTHETIC_SEED),
-        seq_len=MAX_POSITIONS,
-        rotary_freqs=rotary_freqs,
-    )
+    mla_ref = SparseMLAReference(config, weights, seq_len=MAX_POSITIONS, rotary_freqs=rotary_freqs)
     if index_keys is not None:
         _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices)
     ref = LoopPass2MLAReference(mla_ref, window=window, latent_dim=config.kv_lora_rank).forward(
