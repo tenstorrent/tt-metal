@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <vector>
 
@@ -59,6 +60,9 @@ void py_module(nb::module_& mod) {
                const std::optional<std::vector<uint32_t>>& noc0_write_vcs) {
                 if (noc0_write_vcs && noc0_write_vcs->size() != banks.size()) {
                     throw nb::value_error("noc0_write_vcs takes one VC per bank");
+                }
+                if (std::set<uint32_t>(banks.begin(), banks.end()).size() != banks.size()) {
+                    throw nb::value_error("banks repeats a bank");
                 }
                 const auto chips = mesh_device.get_device_ids();
                 if (std::ranges::find(chips, static_cast<tt::ChipId>(chip_id)) == chips.end()) {

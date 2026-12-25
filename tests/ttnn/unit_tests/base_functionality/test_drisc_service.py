@@ -71,6 +71,8 @@ def test_client_seats_and_commands(device, expect_error):
             lambda bank, noc: (pages, core.x, core.y),
             [0, FIRST_MULTICAST_VC],
         )
+    with expect_error(ValueError, "repeats a bank"):
+        ds.Client(device, device.get_device_ids()[0], [BANK, BANK], lambda bank, noc: (pages, core.x, core.y))
     other_chip = max(device.get_device_ids()) + 1
     with expect_error(ValueError, "not one of the mesh's chips"):
         ds.Client(device, other_chip, [BANK], lambda bank, noc: (pages, core.x, core.y))
