@@ -879,12 +879,12 @@ class PoneHook(AP.ApcPagedHook):
         super().__init__(apc.idx, apc._key_tokens)
         self.apc = apc
 
-    def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=()):
+    def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), pin=None):
         if not self.apc.resume_ok():
             self.apc.stats["hits_refused"] = self.apc.stats.get("hits_refused", 0) + 1
             return 0, -1
         out = super().plan_hit(
-            request_id, tokens, num_tokens, max_hit=max_hit, mm=mm, salt=salt, finished_ids=finished_ids
+            request_id, tokens, num_tokens, max_hit=max_hit, mm=mm, salt=salt, finished_ids=finished_ids, pin=pin
         )
         d = self.apc.idx.last_diag if self.apc.idx.diag else None
         if d is not None and d.get("req") == request_id:
@@ -1126,6 +1126,13 @@ class PoneApc(APM.PagedApc):
                 # a cross-row hit: the donor row's blocks are copied into this row's fresh pages / slots, then it is a local hit (None: the copy failed, released)
                 self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
                 plan = self.xrow_copy(b, rid, plan, total)
+            elif plan is not None and plan.tier and plan.hit_tokens == start:
+                # a tier hit (DSV41_TIER): the blocks past the device's part of the chain come from the host / SSD tier, then it is a local hit. Shorter than planned (a restore that stopped
+                # early): P starts at the effective hit (A-10 re-plans [h, start)); None: nothing usable, released, P computes from 0
+                self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
+                plan = self.tier_restore(b, rid, plan, total)
+                if plan is not None:
+                    start = int(plan.hit_tokens)
             elif plan is not None and (plan.xrow_src >= 0 or plan.hit_tokens != start):
                 self.idx.release(rid)
                 plan = None
@@ -1526,6 +1533,12 @@ class PoneApc(APM.PagedApc):
             "pone APC: rel7's prefill path called prepare_hits; under DSV41_PONE_APC=1 every prefill runs on P (ApcBackend)"
         )
 
+    def tier_fingerprint_parts(self, sig):
+        """a stored block's bytes depend on P's part layers and zone as well (the pone state a record holds)"""
+        d = super().tier_fingerprint_parts(sig)
+        d.update(parts={k: list(v) for k, v in self.parts.items()}, zone=self.zone, tail=tail_on())
+        return d
+
     def line(self):
         s = self.idx.stats()
         return (
@@ -1542,6 +1555,7 @@ class PoneApc(APM.PagedApc):
                 if self.idx.track_src
                 else ""
             )
+            + self.tier_line()
         )
 
 

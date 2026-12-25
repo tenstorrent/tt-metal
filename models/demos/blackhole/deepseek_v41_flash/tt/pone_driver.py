@@ -1704,6 +1704,13 @@ def _prefill_forward(
                 gen._mm_salt(mm, i),
                 request_ids[i] if request_ids is not None and i < len(request_ids) else None,
             )
+    if (
+        pa is not None and getattr(pa, "tier", None) is not None
+    ):  # DSV41_TIER=1: the request's pin hint (seconds, plugin ``mm_pin``) reaches the index before the bind
+        for i in range(N):
+            pin = gen._mm_pin(mm, i)
+            if pin and request_ids is not None and i < len(request_ids):
+                pa.set_pin(request_ids[i], pin)
     run = [it for i, it in enumerate(items) if i not in skipped and i not in restart]
     if os.environ.get("DSV41_PH_TL", "0") == "1":
         gen._ph_pieces = [(int(it.user), int(it.start), int(it.end), int(total_map[it.user])) for it in run]

@@ -112,6 +112,9 @@ class HitPlan:
     # page table holds this hit's [0, hit_tokens) pages (the request that committed the deepest block, every block above its own resume point
     # its own, and that request's binding still the latest of its id); None when not provable (cross-row copy, a dup block in between, a re-bound id)
     src_rid: object = None
+    # tiered cache (DSV41_TIER, default off): True on a plan whose blocks [device path .. hit) are NOT all on the device: the model restores them from the host / SSD tier (``PagedApc.tier_restore``,
+    # the cross-row copy with host bytes as the donor) and ``BlockIndex.tier_finish`` rewrites the plan into a normal local one. ``page_ids`` = the shared pages of the device path + fresh private pages
+    tier: bool = False
 
     @property
     def src_row(
@@ -155,6 +158,8 @@ class _Block:
         "infl",
         "tipb",
         "src",
+        "pin",
+        "tpin",
     )
 
     def __init__(self, bid, row, idx, key, parent, pages, key_slot):
@@ -168,6 +173,8 @@ class _Block:
         self.refs = self.children = self.halo_pins = 0
         self.tipb = False  # the last full block of a prompt (the boundary its next turn resumes at)
         self.infl = False  # created by a prompt whose prefill is still running (DSV41_PROTECT_PARTIAL): its halo records are the last to be evicted
+        self.pin = 0.0  # tier: pinned until this ``clock()`` time (inf = for good); a pinned block is never a victim of the block picker
+        self.tpin = 0  # tier: 1 = queued for the write-through read-back (evicted only when nothing else is left), 2 = being read (never evicted)
         self.state = "pending"  # pending -> live -> gone
 
 
@@ -183,6 +190,7 @@ class _Row:
         self.a_lru = OrderedDict()
         self.b_lru = OrderedDict()
         self.n_pages = pages
+        self.pins = set()  # tier: the blocks of this row that were pinned (pruned lazily)
 
 
 class _Req:
@@ -200,6 +208,64 @@ class _Req:
         # (track_src) gen: this binding's number (0 = untracked); cdep: its leading blocks whose index pages ARE its page table's; tip: the planned
         # hit's deepest block
         self.gen, self.cdep, self.tip = 0, 0, None
+        self.pin = None  # tier: (tokens, ttl_s) of the request's pin hint (blocks it commits / hits up to ``tokens`` are pinned)
+        self.tsrc = (
+            None  # tier hit: the TierSource (the plan's restore plan + the blocks to fetch) until ``tier_finish``
+        )
+        self.notier = False  # tier: its blocks are never written to the tier (image prompts)
+
+
+# ---- tiered cache (DSV41_TIER; tiercache/DESIGN.md, lane T5): what the index hands to the device side. Nothing below runs unless a TierStore is attached (``BlockIndex.attach_tier``) ----------------
+@dataclass
+class TierLoc:
+    """where one tier record lives on the device (a mesh row's slots): the 4 pool pages of a block (chain order), its key slot, its halo A / B slot (-1: none)"""
+
+    row: int
+    pages: tuple = ()
+    key_slot: int = -1
+    halo_a: int = -1
+    halo_b: int = -1
+
+
+@dataclass
+class TierDemand:
+    """one block of the write-through queue, taken by ``BlockIndex.tier_take``: what the device holds for ``digest`` and the tier may still lack"""
+
+    digest: str
+    parent: object
+    idx: int
+    tip: bool
+    b_zone: int
+    loc: TierLoc
+    pin_ttl: object = None  # seconds of pin left (None: not pinned; inf: for good)
+    blk: object = field(default=None, repr=False)
+
+
+@dataclass
+class TierSource:
+    """the tier part of a plan (``BlockIndex.tier_source``): the restore plan of the tier store, the chain, the blocks to create on the device and the tip's halo records to restore"""
+
+    plan: object  # tier_store.RestorePlan
+    digests: list  # chain digests of blocks 1..hit/chunk
+    s_b: int  # blocks 1..s_b are device resident (shared pages, held)
+    want_a: bool = False  # the tip's halo A / B come from the tier
+    want_b: bool = False
+    b_zone: int = 1 << 60
+    source: str = "host"  # 'ssd' when any fetched record is on SSD only
+
+
+class LocatedIO:
+    """Mixin of a ``tier_store.DeviceTierIO``: the model sets the device location of every digest it is about to read or write (``set_locs``) before it calls ``TierStore.demote_*`` / ``restore``; the
+    abstract methods then find the slots with ``loc(digest)``. The real implementation (T4) is a subclass, tests use a dict-backed fake.
+    """
+
+    locs = None
+
+    def set_locs(self, locs):
+        self.locs = dict(locs)
+
+    def loc(self, digest):
+        return self.locs[digest]
 
 
 def _locked(fn):
@@ -332,6 +398,9 @@ class BlockIndex:
             ev_block=0, ev_halo_a=0, ev_halo_b=0, out_of_pages=0, resets=0, expired=0, busy_loss=0, busy_loss_tokens=0, halo_loss=0, halo_loss_tokens=0,
             xrow_plans=0, xrow_tokens=0, xrow_done=0, xrow_failed=0, xrow_nopages=0, slot_cap=0, slot_cap_tokens=0,
         )  # fmt: skip
+        # tiered cache (``attach_tier``; None = off: every tier branch below is one ``is not None`` test and the index behaves as before)
+        self.tier = None
+        self.tier_io = None
 
     # ---- listeners ---------------------------------------------------------------------------------------------------------------------------------------
     def add_listener(self, fn):
@@ -348,8 +417,11 @@ class BlockIndex:
         with self._lock:
             if sig == self.signature:
                 return
+            first = (
+                not self.signature
+            )  # (the first signature is the boot: nothing to drop, and the tier's entries on SSD are of this boot's own signature)
             self.signature = sig
-        self.reset()
+        self.reset(tiers=not first)
 
     def _free_users(self, row, fin_users=()):
         """free users of ``row``. ``fin_users``: users whose request the scheduler already finished but the model has not released yet (the release rides on the next step's SchedulerOutput, which carries
@@ -411,6 +483,8 @@ class BlockIndex:
         self._emit("block", ri, [blk.id], why)
 
     def _evict_lru_block(self, ri):
+        if self.tier is not None and not self.tier.disabled:
+            return self._evict_tier_victim(ri)
         row = self._rows[ri]
         for blk in row.lru.values():  # oldest first: the first leaf nobody holds
             if blk.refs == 0 and blk.children == 0:
@@ -454,13 +528,22 @@ class BlockIndex:
     def _protect(self):
         return self.protect_fn is not None and bool(self.protect_fn())
 
-    def _halo_victim(self, lru):
+    def _halo_victim(self, lru, kind=None):
         """oldest block with a droppable halo record: not pinned by a pending hit; with the protection on, the records of prompts that are still prefilling (``protect_live``: of every
-        block a live binding references) are skipped unless nothing else is left"""
+        block a live binding references) are skipped unless nothing else is left. Tier on (``kind`` 'a' / 'b' names the list): the records of pinned blocks go last, and a record the tier
+        already holds (its eviction is a free demotion) is preferred over one it lacks (scan bounded by ``tier_sample``)
+        """
         first = second = None
         prot = self._protect()
+        tier = self.tier if (self.tier is not None and not self.tier.disabled) else None
+        if tier is not None:
+            now, third, plain, seen = self.clock(), None, None, 0
         for blk in lru.values():
             if blk.halo_pins == 0:
+                if tier is not None and blk.pin > now:
+                    if third is None:
+                        third = blk
+                    continue
                 if (prot and blk.infl) or (self.protect_live and blk.refs > 0):
                     if second is None:
                         second = blk
@@ -471,13 +554,26 @@ class BlockIndex:
                     ):  # (only tips left: the shallowest one is the cheapest to recompute)
                         first = blk
                     continue
+                if tier is not None:
+                    if kind is not None and tier.has(kind, blk.key):
+                        self.counters["tier_halo_free"] += 1
+                        return blk
+                    if plain is None:
+                        plain = blk
+                    seen += 1
+                    if seen >= self.tier_sample:
+                        break
+                    continue
                 return blk
-        return first if first is not None else second
+        if tier is not None and plain is not None:
+            return plain
+        out = first if first is not None else second
+        return out if out is not None or tier is None else third
 
     def _alloc_halo_a(self, ri):
         row = self._rows[ri]
         if not row.free_a:
-            blk = self._halo_victim(row.a_lru)
+            blk = self._halo_victim(row.a_lru, "a")
             if blk is not None:
                 self._drop_halo_a(ri, blk)
         return row.free_a.pop() if row.free_a else -1
@@ -485,7 +581,7 @@ class BlockIndex:
     def _alloc_halo_b(self, ri):
         row = self._rows[ri]
         if not row.free_b:
-            blk = self._halo_victim(row.b_lru)
+            blk = self._halo_victim(row.b_lru, "b")
             if blk is not None:
                 self._drop_halo_b(ri, blk)
         return row.free_b.pop() if row.free_b else -1
@@ -533,6 +629,551 @@ class BlockIndex:
     def _digests(self, key_tokens, top, salt, spans):
         t = _as_i64(key_tokens)
         return Chain(self.chunk, salt).extend(t, top).digests
+
+    # ---- tiered cache (DSV41_TIER; tiercache/DESIGN.md sections 2 and 4, lane T5). Every method below is reached only with a TierStore attached; with none the index is the 0.30.0 one -------------------
+    def attach_tier(
+        self, tier, io=None, min_gain=2048, pin_frac=0.02, pin_ttl_s=7200.0, sample=32, pin_max_tokens=65536
+    ):
+        """Attach a ``tier_store.TierStore`` (and the ``LocatedIO`` that moves bytes between it and the device). ``min_gain``: a tier hit must beat the best device hit by this many tokens;
+        ``pin_frac``: the most pages of a row that pins may hold (2 % = about 42K tokens a row at B=8); ``pin_ttl_s``: the pin of a request hint (``plan_hit(pin=)``) lasts this long from its last
+        use (<= 0: for good); ``sample``: how many victims the block picker offers the tier's policy; ``pin_max_tokens``: a pin hint (plugin contract: SECONDS, ``plan_hit(pin=)`` / worker
+        ``mm_pin``) pins the block-aligned prefix of the request up to this many tokens (and as far as the row's pin cap allows). None detaches (the index is then exactly the 0.30.0 one).
+        """
+        with self._lock:
+            if tier is None:
+                self.tier = self.tier_io = None
+                return
+            from models.demos.blackhole.deepseek_v41_flash.tt import tier_store as TS
+
+            self._ts = TS
+            self.tier, self.tier_io = tier, io
+            self.tier_min_gain = int(min_gain)
+            self.tier_sample = max(1, int(sample))
+            self.pin_cap_blocks = max(1, int(float(pin_frac) * self.caps["pages"] / self.ppc))
+            self.pin_ttl_s = float(pin_ttl_s) if float(pin_ttl_s) > 0 else float("inf")
+            self.pin_max_tokens = int(pin_max_tokens)
+            self._tne = (-1e18, False)  # (time, answer) of ``tier_nonempty``
+            self.tier_gen = 0  # bumped by every wipe: a read-back that started before it must not repopulate the tier
+            self._tier_q = OrderedDict()  # (row, digest) -> block: write-through queue (commit order, parents first)
+            self._pin_hint = OrderedDict()  # req id -> (tokens, ttl_s) of a ``plan_hit(pin=)``, taken at ``bind``
+            for k in (
+                "tier_plans", "tier_plan_tokens", "tier_nopages", "tier_done", "tier_failed", "tier_partial", "tier_halo_rescue", "tier_restored_tokens", "tier_forced", "tier_evict_unpersisted",
+                "tier_halo_free", "tier_queued", "tier_demoted", "tier_demote_halos", "tier_demote_fail", "tier_requeued", "tier_flush_wiped", "tier_wipes", "tier_plans_dropped", "tier_pins",
+                "tier_pin_refused", "tier_hits_host", "tier_hits_ssd", "tier_queue_overflow",
+            ):  # fmt: skip
+                self.counters.setdefault(k, 0)
+
+    def _tier_on_peek(self):
+        return self.tier_nonempty()
+
+    def _tier_on(self):
+        return self.tier is not None and not self.tier.disabled
+
+    # -- device victim: leaf first, pinned never, free demotion first
+    def _evict_tier_victim(self, ri):
+        """``_evict_lru_block`` with a tier: the candidates are the oldest unreferenced LEAVES (a block with a live descendant is never offered, so a chain is evicted deepest first), minus pinned
+        blocks and blocks whose read-back is running; the tier's device policy picks among ``tier_sample`` of them and prefers blocks it already holds (the eviction is then a free demotion). A block
+        still waiting in the write-through queue is taken only when nothing else is left (counted ``tier_forced``: that block is lost to the tier), never one that is being read.
+        """
+        row = self._rows[ri]
+        now = self.clock()
+        cands, waiting = [], None
+        for blk in row.lru.values():  # oldest first
+            if blk.refs or blk.children or blk.pin > now or blk.tpin == 2:
+                continue
+            if blk.tpin == 1:
+                if waiting is None:
+                    waiting = blk
+                continue
+            cands.append(blk)
+            if len(cands) >= self.tier_sample:
+                break
+        victim = None
+        if cands:
+            TS = self._ts
+            j = self.tier.pick_device_victim(
+                [
+                    TS.VictimInfo(key=b.key, tier="device", depth_tokens=b.idx * self.chunk, size=len(b.pages))
+                    for b in cands
+                ]
+            )
+            victim = cands[j if j >= 0 else 0]
+        elif waiting is not None:
+            victim = waiting
+            self._tier_q.pop((ri, victim.key), None)
+            victim.tpin = 0
+            self.counters["tier_forced"] += 1
+        if victim is None:
+            return False
+        if cands and not self.tier.persisted(victim.key):
+            self.counters["tier_evict_unpersisted"] += 1
+        self._evict_block(ri, victim)
+        return True
+
+    # -- pins
+    def _row_pins(self, ri, now):
+        row = self._rows[ri]
+        for b in [b for b in row.pins if b.pin <= now or b.state != "live"]:
+            row.pins.discard(b)
+        return len(row.pins)
+
+    def _pin_blocks(self, ri, blks, until, now, partial=False):
+        """lock held. Pin ``blks`` of row ``ri`` until ``until`` (``clock()`` time). All or nothing: when the NEW pins would pass the row's cap nothing is pinned (``tier_pin_refused``).
+        ``partial``: pin the leading blocks that fit under the cap (a hint on a long prompt pins its first part). -> blocks pinned (0: refused)
+        """
+        room = self.pin_cap_blocks - self._row_pins(ri, now)
+        new = [b for b in blks if b.pin <= now]
+        if len(new) > room:
+            if not partial:
+                self.counters["tier_pin_refused"] += 1
+                return 0
+            keep, k = [], 0
+            for b in blks:
+                if b.pin <= now:
+                    if k >= room:
+                        break
+                    k += 1
+                keep.append(b)
+            self.counters["tier_pin_refused"] += 1
+            blks, new = keep, [b for b in keep if b.pin <= now]
+            if not blks:
+                return 0
+        row = self._rows[ri]
+        for b in blks:
+            b.pin = max(b.pin if b.pin > now else 0.0, until)
+            row.pins.add(b)
+        self.counters["tier_pins"] += len(new)
+        return len(blks)
+
+    @_locked
+    def pin(self, digests, ttl_s=None, rows=None):
+        """Pin the prefix chain ``digests`` (root first): in every row (or ``rows``) where its blocks are resident, and in the tier (the deepest block the tier holds, with its ancestors; deeper blocks
+        are pinned when their write-through lands). A pinned block is never a victim of the block picker and its halo records are the last to go; ``ttl_s`` None = for good. The cap is per row (see
+        ``attach_tier``). -> dict(rows={row: blocks pinned}, refused=[rows], tier=blocks pinned in the tier)"""
+        out = dict(rows={}, refused=[], tier=0)
+        if self.tier is None:
+            return out
+        now = self.clock()
+        until = float("inf") if ttl_s is None else now + float(ttl_s)
+        for ri in range(self.rows) if rows is None else rows:
+            row = self._rows[ri]
+            blks = []
+            for d in digests:
+                b = row.blocks.get(d)
+                if b is None:
+                    break
+                blks.append(b)
+            if not blks:
+                continue
+            if self._pin_blocks(ri, blks, until, now):
+                out["rows"][ri] = len(blks)
+            else:
+                out["refused"].append(ri)
+        for d in reversed(list(digests)):
+            if self.tier.persisted(d):
+                out["tier"] = self.tier.pin(d, ttl_s=ttl_s)
+                break
+        return out
+
+    @_locked
+    def unpin(self, digests):
+        n = 0
+        for row in self._rows:
+            for d in digests:
+                b = row.blocks.get(d)
+                if b is not None and b.pin:
+                    b.pin = 0.0
+                    row.pins.discard(b)
+                    n += 1
+        if self.tier is not None:
+            self.tier.unpin(list(digests))
+        return n
+
+    @_locked
+    def pinned_blocks(self):
+        now = self.clock()
+        return [self._row_pins(ri, now) for ri in range(self.rows)]
+
+    def _hint_ttl(self, pin):
+        """(tokens, ttl_s) of a pin hint. Plugin contract: ``pin`` is a number of SECONDS (the request's ``tt_pin``, validated by the plugin); the prefix pinned is the block-aligned prompt up to
+        ``pin_max_tokens``. A pair (tokens, ttl_s) names both (tests / the boot config). None: not a pin"""
+        try:
+            if isinstance(pin, (tuple, list)):
+                tokens, ttl = int(pin[0]), float(pin[1])
+            else:
+                tokens, ttl = self.pin_max_tokens, float(pin)
+        except (TypeError, ValueError):
+            return None
+        return (tokens, ttl) if tokens > 0 and ttl > 0 else None
+
+    @_locked
+    def set_pin_hint(self, req_id, pin):
+        """the pin hint of a request that reaches the model through the worker (``mm_pin``) and not through ``plan_hit`` (the scheduler asks the model only when its tier is non-empty): taken at
+        ``bind``, or at once when the request is bound already"""
+        if self.tier is None or req_id is None:
+            return False
+        hint = self._hint_ttl(pin)
+        if hint is None:
+            return False
+        req = self._reqs.get(req_id)
+        if req is not None and req.state == "bound":
+            if req.pin is None:
+                req.pin = hint
+                self._pin_hit_path(req.row, [b for b in req.held if b.state == "live"], hint)
+            return True
+        self._pin_hint[req_id] = hint
+        while len(self._pin_hint) > 4096:
+            self._pin_hint.popitem(last=False)
+        return True
+
+    def _pin_hit_path(self, ri, path, hint):
+        """lock held: a hit with a pin hint pins (and refreshes) its path up to the hint's tokens (as far as the row's cap allows), in the device row and in the tier"""
+        tokens, ttl = hint
+        now = self.clock()
+        blks = sorted((b for b in path if b.idx * self.chunk <= tokens), key=lambda b: b.idx)
+        n = self._pin_blocks(ri, blks, now + ttl, now, partial=True) if blks else 0
+        if n and self.tier.persisted(blks[n - 1].key):
+            self.tier.pin(blks[n - 1].key, ttl_s=None if ttl == float("inf") else ttl)
+
+    # -- write-through queue (commit -> tier), drained by the MODEL thread between replays
+    def _tier_commit(self, ri, blk, req, cp):
+        """lock held: a block / halo record just published by ``finish_chunk``: pin it when its request carries a pin hint, queue its write-through"""
+        if req.pin is not None and blk.idx * self.chunk <= req.pin[0]:
+            now = self.clock()
+            if not self._pin_blocks(ri, [blk], now + req.pin[1], now):
+                req.pin = None  # (the row's cap: the deeper blocks of the prompt are not pinned either)
+        if req.notier or not self._tier_on():
+            return
+        key = (ri, blk.key)
+        if key in self._tier_q:
+            return
+        tier = self.tier
+        if (
+            tier.has("k", blk.key)
+            and (blk.halo_a < 0 or tier.has("a", blk.key))
+            and (blk.halo_b < 0 or tier.has("b", blk.key))
+        ):
+            return
+        if blk.tpin == 0:
+            blk.tpin = 1
+        self._tier_q[key] = blk
+        self.counters["tier_queued"] += 1
+        while (
+            len(self._tier_q) > 1 << 16
+        ):  # (a model thread that never flushes: the oldest give up their claim, they stay evictable)
+            _, old = self._tier_q.popitem(last=False)
+            if old.tpin == 1:
+                old.tpin = 0
+            self.counters["tier_queue_overflow"] += 1
+
+    def tier_nonempty(self, salt=None):
+        """cheap gate of the plugin (``prefix_hooks.model_tier_nonempty``): may the tier hold any entry? False without a tier, with a disabled one, or while it is empty. The answer is cached for 0.5 s (the
+        scheduler asks per waiting request per pass). ``salt``: a digest embeds it, a per-salt answer would need the keys; the whole tier answers
+        """
+        if self.tier is None or self.tier.disabled:
+            return False
+        now = time.monotonic()
+        t, v = self._tne
+        if now - t > 0.5:
+            v = self.tier.stats().get("entries", 0) > 0
+            self._tne = (now, v)
+        return v
+
+    @_locked
+    def tier_skip(self, req_id):
+        """the request's blocks are never written to the tier (image prompts: text only in v1)"""
+        req = self._reqs.get(req_id)
+        if req is not None:
+            req.notier = True
+
+    @_locked
+    def tier_pending(self):
+        return len(self._tier_q) if self.tier is not None else 0
+
+    @_locked
+    def tier_take(self, n=None):
+        """-> [TierDemand] (at most ``n``, queue order): the blocks the model thread reads back now. Taken blocks cannot be evicted and their halo slots are held until ``tier_done``."""
+        out = []
+        if self.tier is None:
+            return out
+        now = self.clock()
+        while self._tier_q and (n is None or len(out) < n):
+            (ri, d), blk = self._tier_q.popitem(last=False)
+            if blk.state != "live" or blk.tpin != 1:
+                if blk.tpin == 1:
+                    blk.tpin = 0
+                continue
+            blk.tpin = 2
+            blk.halo_pins += 1
+            ttl = None if blk.pin <= now else (blk.pin - now if blk.pin != float("inf") else float("inf"))
+            out.append(
+                TierDemand(
+                    d,
+                    blk.parent.key if blk.parent is not None else None,
+                    blk.idx - 1,  # (the tier counts blocks from 0, the index from 1)
+                    blk.tipb,
+                    blk.b_zone,
+                    TierLoc(ri, tuple(blk.pages), blk.key_slot, blk.halo_a, blk.halo_b),
+                    ttl,
+                    blk,
+                )
+            )
+        return out
+
+    @_locked
+    def tier_done(self, items):
+        for d in items:
+            blk = d.blk
+            if blk.tpin == 2:
+                blk.tpin = 0
+            if blk.halo_pins > 0:
+                blk.halo_pins -= 1
+
+    @_locked
+    def _tier_requeue(self, items):
+        for d in reversed(items):
+            blk = d.blk
+            if blk.tpin == 2:
+                blk.tpin = 1 if blk.state == "live" else 0
+            if blk.halo_pins > 0:
+                blk.halo_pins -= 1
+            if blk.state == "live":
+                self._tier_q[(d.loc.row, d.digest)] = blk
+                self._tier_q.move_to_end((d.loc.row, d.digest), last=False)
+                self.counters["tier_requeued"] += 1
+
+    def tier_flush(self, max_blocks=None, budget_s=None, io=None):
+        """MODEL THREAD, between replays: read the queued blocks (and the halo records they carry that the tier lacks) back from the device into the tier (``TierStore.demote_block`` /
+        ``demote_halo`` through ``io``). ``budget_s``: stop after that many seconds (the rest stays queued). A wipe (``reset_tiers`` / ``reset``) while the reads run wipes the tier again at the
+        end, so a block that was read before the reset is never published after it. -> blocks written"""
+        tier, io = self.tier, io or self.tier_io
+        if tier is None or io is None or tier.disabled:
+            return 0
+        items = self.tier_take(max_blocks)
+        if not items:
+            return 0
+        t0 = time.perf_counter()
+        gen, n, done = self.tier_gen, 0, []
+        try:
+            for d in items:
+                if budget_s is not None and done and time.perf_counter() - t0 > budget_s:
+                    break
+                try:
+                    io.set_locs({d.digest: d.loc})
+                    ok = tier.demote_block(io, d.digest, parent=d.parent, idx=d.idx, tip=d.tip, b_zone=d.b_zone)
+                    if not ok:
+                        self.counters["tier_demote_fail"] += 1
+                    else:
+                        n += 1
+                        for kind, slot in (("a", d.loc.halo_a), ("b", d.loc.halo_b)):
+                            if slot >= 0 and not tier.has(kind, d.digest):
+                                if tier.demote_halo(io, kind, d.digest, b_zone=d.b_zone):
+                                    self.counters["tier_demote_halos"] += 1
+                                else:
+                                    self.counters["tier_demote_fail"] += 1
+                        if d.pin_ttl is not None:
+                            tier.pin(d.digest, ttl_s=None if d.pin_ttl == float("inf") else d.pin_ttl)
+                except (
+                    Exception
+                ):  # noqa: BLE001 - a failed read-back is a block the tier lacks (a miss later), never an error here
+                    self.counters["tier_demote_fail"] += 1
+                done.append(d)
+        finally:
+            self.tier_done(done)
+            if len(done) < len(items):
+                self._tier_requeue(items[len(done) :])
+        self.counters["tier_demoted"] += n
+        if self.tier_gen != gen:
+            tier.wipe()
+            self.counters["tier_flush_wiped"] += 1
+        return n
+
+    # -- the tier walk of plan_hit
+    def _tier_candidate(self, digests, num_tokens, max_hit, rowd, hit, fits):
+        """pure lookup (no state change): the deepest tier hit that beats the device hit ``hit`` by ``tier_min_gain`` on a row with a free user. -> ((row, RestorePlan, device depth) or None, depth in
+        tokens of the deepest resident chain of the tier). The tier is asked once per candidate row with that row's device depth and halo records (partial restore: only the blocks beyond it are fetched)
+        """
+        tier, chunk = self.tier, self.chunk
+        tb = tier.lookup_chain(digests, 0).depth
+        best = None
+        for ri, (dep, rhit, nfree) in enumerate(rowd):
+            if not nfree or max(tb, dep) * chunk < hit + self.tier_min_gain:
+                continue
+            row = self._rows[ri]
+            dh = {}
+            for i in range(1, dep + 1):
+                b = row.blocks[digests[i - 1]]
+                dh[i] = (b.halo_a >= 0, b.halo_b >= 0, b.b_zone)
+            mh = max_hit
+            f = self.hit_fits if fits is None else fits
+            rp = None
+            for _ in range(4):  # (the deepest hit the resume rule of P accepts)
+                rp = tier.plan_restore(
+                    digests, num_tokens, max_hit=mh, device_depth=dep, device_hit_tokens=hit, device_halos=dh,
+                    margin=self.margin, zone=self.zone, chunk=chunk, strict_zone_equal=self.strict_zone_equal, min_gain=self.tier_min_gain,
+                )  # fmt: skip
+                if rp is None or f is None or f(rp.hit_tokens, int(num_tokens), False):
+                    break
+                mh = rp.hit_tokens - chunk
+                rp = None
+            if rp is not None and (best is None or (rp.hit_tokens, dep) > (best[1].hit_tokens, best[2])):
+                best = (ri, rp, dep)
+        return best, tb * chunk
+
+    def _tier_make(self, req_id, chain, num_tokens, cand, fin_users):
+        """lock held: reserve the plan of a tier hit on row ``cand[0]``: hold the device-resident part of the chain (shared pages), allocate fresh private pages for the rest and a user. The model
+        restores the rest (``PagedApc.tier_restore``) and ``tier_finish`` makes the plan a local one. -> HitPlan or None (no free user / no pages)
+        """
+        ri, rp, dep = cand
+        row = self._rows[ri]
+        free = self._free_users(ri, fin_users)
+        if not free:
+            return None
+        digests, chunk = chain.digests, self.chunk
+        hb = rp.hit_tokens // chunk
+        s_b = min(dep, hb)
+        path = [row.blocks[digests[i]] for i in range(s_b)]
+        for blk in path:
+            blk.refs += 1
+        try:
+            pages = self._alloc_pages(ri, (hb - s_b) * self.ppc)
+        except OutOfPages:
+            for blk in path:
+                blk.refs -= 1
+            self.counters["tier_nopages"] += 1
+            return None
+        user = min(free)
+        req = _Req(req_id, "planned", ri, user, self.clock() + self.ttl)
+        req.chain, req.prompt_len = chain, int(num_tokens)
+        req.priv.update(pages)
+        for blk in path:
+            req.held.append(blk)
+            self._touch(row, blk, halos=blk is path[-1])
+        tip_d = digests[hb - 1]
+        TS = self._ts
+        ts = TierSource(
+            rp, list(digests[:hb]), s_b,
+            want_a=(TS.KIND_HALO_A, tip_d) in rp.tiers, want_b=(TS.KIND_HALO_B, tip_d) in rp.tiers,
+            source="ssd" if rp.ssd_keys else "host",
+        )  # fmt: skip
+        if ts.want_b:
+            ts.b_zone = int(self.tier.halo_status(tip_d)["b_zone"])
+        req.tsrc = ts
+        if (
+            s_b == hb and path[-1].halo_a >= 0
+        ):  # (halo-only rescue of a resident tip: its present records stay until restored)
+            path[-1].halo_pins += 1
+            req.halo_pins.append(path[-1])
+        req.plan = HitPlan(
+            hit_tokens=rp.hit_tokens,
+            row=ri,
+            user=user,
+            block_ids=tuple(b.id for b in path),
+            page_ids=tuple(p for b in path for p in b.pages) + tuple(pages),
+            key_slots=tuple(b.key_slot for b in path),
+            tier=True,
+        )
+        self._reserved[user] = req_id
+        self._reqs[req_id] = req
+        self.counters["tier_plans"] += 1
+        self.counters["tier_plan_tokens"] += rp.hit_tokens - s_b * chunk
+        if s_b == hb:
+            self.counters["tier_halo_rescue"] += 1
+        if rp.ssd_keys:
+            self.tier.prefetch(rp.fetch, epoch=rp.epoch)
+        return req.plan
+
+    @_locked
+    def tier_source(self, req_id):
+        """the TierSource of a tier plan (None: not a tier plan)"""
+        req = self._reqs.get(req_id)
+        return None if req is None else req.tsrc
+
+    @_locked
+    def tier_finish(self, req_id, fits=None):
+        """After the model restored what it could (landed blocks published with ``finish_chunk``, the rest ``abort_chunk``ed): rewrite a tier plan into a normal LOCAL plan at the deepest block of
+        the chain that now has a valid halo (``_lookup_row``, so the halo rules are exactly the device's). It can be shorter than planned (a restore that stopped early, a record that did not land,
+        a wipe): the blocks past it are released and its page list is cut there (the request computes into fresh pages from the new hit on). -> the HitPlan, or None when nothing is left (the caller
+        releases the request: it computes from 0)."""
+        req = self._reqs.get(req_id)
+        if req is None or req.tsrc is None:
+            return None
+        old, ts = req.plan, req.tsrc
+        req.tsrc = None
+        for blk in req.halo_pins:
+            blk.halo_pins -= 1
+        req.halo_pins = []
+        row = self._rows[req.row]
+        hit, path = self._lookup_row(req.row, req.chain.digests, req.prompt_len, old.hit_tokens, None, fits)
+        if not hit:
+            self.counters["tier_failed"] += 1
+            return None
+        n = hit // self.chunk
+        keep = set(id(b) for b in path)
+        for blk in list(req.held):
+            if id(blk) not in keep:
+                blk.refs -= 1
+                req.held.remove(blk)
+                if blk.state == "dead" and blk.refs == 0:
+                    row.free_pages.extend(reversed(blk.pages))
+                    blk.state = "gone"
+        for blk in path:
+            if blk not in req.held:
+                blk.refs += 1
+                req.held.append(blk)
+        pages = list(old.page_ids)
+        if (
+            n < old.hit_tokens // self.chunk
+        ):  # shorter hit: the pages past it must be this request's own to compute into
+            cut = n * self.ppc
+            for p in pages[cut:]:
+                if p in req.priv:
+                    req.priv.discard(p)
+                    row.free_pages.append(p)
+            pages = pages[:cut]
+            req.pages = list(pages)
+            self.counters["tier_partial"] += 1
+        for blk in path:
+            self._touch(row, blk, halos=blk is path[-1])
+        tip = path[-1]
+        tip.halo_pins += 1
+        req.halo_pins.append(tip)
+        req.tip = tip
+        req.plan = HitPlan(
+            hit_tokens=hit,
+            row=req.row,
+            user=req.user,
+            block_ids=tuple(b.id for b in path),
+            page_ids=tuple(pages),
+            key_slots=tuple(b.key_slot for b in path),
+            halo_a=tip.halo_a,
+            halo_b=tip.halo_b if hit > zone_start(req.prompt_len, self.zone, self.chunk) else -1,
+        )
+        landed = max(0, hit - ts.s_b * self.chunk)
+        self.counters["tier_done"] += 1
+        self.counters["tier_restored_tokens"] += landed
+        self.counters["tier_hits_" + ts.source] += 1 if landed or ts.s_b * self.chunk == old.hit_tokens else 0
+        return req.plan
+
+    # -- reset
+    @_locked
+    def reset_tiers(self):
+        """``reset_prefix_cache`` on the SCHEDULER thread: wipe every tier NOW (``TierStore.wipe``: the index is empty and in-flight reads / writes are invalidated when this returns), forget the
+        write-through queue and drop the tier plans that are only reserved. The device index itself is reset later by the model thread (``reset``). -> tier entries dropped
+        """
+        if self.tier is None:
+            return 0
+        self.tier_gen += 1
+        for blk in self._tier_q.values():
+            if blk.tpin == 1:
+                blk.tpin = 0
+        self._tier_q.clear()
+        for rid in [r.id for r in self._reqs.values() if r.state == "planned" and r.tsrc is not None]:
+            self._drop(rid)
+            self._mark_lost(rid)
+            self.counters["tier_plans_dropped"] += 1
+        self.counters["tier_wipes"] += 1
+        return self.tier.wipe()
 
     # ---- reservation ----------------------------------------------------------------------------------------------------------------------------------
     def _drop(self, rid):
@@ -614,12 +1255,21 @@ class BlockIndex:
         else:
             digests = Chain(self.chunk, salt).extend(_as_i64(key_tokens), top).digests
         best, home, bpath = 0, -1, None
+        rowd = []
         for ri in range(self.rows):
             hit, path = self._lookup_row(ri, digests, num_tokens, max_hit)
+            if self.tier is not None:
+                rowd.append((self._depth, hit, free[ri]))
             if hit > best:
                 best, home, bpath = hit, ri, path
         if touch and best > 0:
             self._touch(self._rows[home], bpath[-1], halos=True)
+        if self.tier is not None and not self.tier.disabled and self._tier_on_peek():
+            tc, _ = self._tier_candidate(digests, num_tokens, max_hit, rowd, best, None)
+            if (
+                tc is not None
+            ):  # (the resident depth stays the DEVICE's: a tier hit has no home row, the caller must not hold for it; the 4th element is the tier's hit)
+                return best, home, free, int(tc[1].hit_tokens)
         return best, home, free
 
     def _log_loss(self, req_id, num_tokens, top, digests, hit, ri, any_hit, depth, home, row_info):
@@ -646,15 +1296,28 @@ class BlockIndex:
         )
 
     @_locked
-    def plan_hit(self, req_id, key_tokens, num_tokens, max_hit=None, salt=b"", spans=None, finished_ids=(), fits=None):
+    def plan_hit(
+        self, req_id, key_tokens, num_tokens, max_hit=None, salt=b"", spans=None, finished_ids=(), fits=None, pin=None
+    ):
         """``finished_ids``: request ids the scheduler finished since the model was last told (their users count as free, see ``_free_users``).
-        ``fits``: callable(hit, num_tokens, image) in place of ``hit_fits`` for this lookup"""
+        ``fits``: callable(hit, num_tokens, image) in place of ``hit_fits`` for this lookup. ``pin`` (tier only, ignored without one): the request's pin hint, SECONDS (plugin ``tt_pin``; or a pair (tokens, ttl_s)): at
+        ``bind`` the blocks of this prompt (hit path, then every block the request commits) are pinned for that long, up to ``pin_max_tokens`` and the row's pin cap. With a tier the lookup also asks it for a deeper hit than the
+        device holds (``tier_*``; the plan's ``tier`` flag): see ``tier_finish``"""
         self._expire()
         fin_users = {r.user for r in (self._reqs.get(i) for i in finished_ids) if r is not None and r.state == "bound"}
         self._drop(req_id)
         self._lost.pop(req_id, None)
         self.counters["lookups"] += 1
         self.last_diag = None
+        hint = None
+        if self.tier is not None:
+            hint = None if pin is None else self._hint_ttl(pin)
+            if hint is None:
+                self._pin_hint.pop(req_id, None)
+            else:
+                self._pin_hint[req_id] = hint
+                while len(self._pin_hint) > 4096:
+                    self._pin_hint.popitem(last=False)
         if self.loss_log is not None:
             self._planned[req_id] = self._planned.get(req_id, 0) + 1
             while len(self._planned) > 8192:
@@ -676,10 +1339,13 @@ class BlockIndex:
         ) = 0  # diagnostics: the deepest hit of any row (ignoring free users) and the deepest block chain (ignoring halos)
         row_info = []
         a_depth = cut = 0
+        rowd = []  # (tier on) per row: (resident depth in blocks, its hit, number of free users)
         for ri in range(self.rows):
             free = self._free_users(ri, fin_users)
             hit, path = self._lookup_row(ri, digests, num_tokens, max_hit, spans, fits)
             cut = max(cut, self._fit_cut)
+            if self.tier is not None:
+                rowd.append((self._depth, hit, len(free)))
             row_info.append((hit, len(free)))
             any_hit = max(any_hit, hit)
             if hit > deep[0]:
@@ -691,15 +1357,21 @@ class BlockIndex:
             if hit > best[0] or (hit == best[0] and hit > 0 and len(free) > len(best[3])):
                 best = (hit, ri, path, free)
         hit, ri, path, free = best
+        tc = None
+        thit = 0  # (tier on) the tier's hit, when it beats the device's; the halo-loss rule below then counts what neither could serve
+        if self.tier is not None and not self.tier.disabled and not spans:
+            tc, tdepth = self._tier_candidate(digests, num_tokens, max_hit, rowd, hit, fits)
+            depth = max(depth, tdepth)
+            thit = tc[1].hit_tokens if tc is not None else 0
         if any_hit > hit:
             self.counters["busy_loss"] += 1
             self.counters["busy_loss_tokens"] += any_hit - hit
         if cut > any_hit:
             self.counters["slot_cap"] += 1
             self.counters["slot_cap_tokens"] += cut - any_hit
-        if depth > max(any_hit, cut):
+        if depth > max(any_hit, cut, thit):
             self.counters["halo_loss"] += 1
-            self.counters["halo_loss_tokens"] += depth - max(any_hit, cut)
+            self.counters["halo_loss_tokens"] += depth - max(any_hit, cut, thit)
         if self.loss_log is not None:
             self._log_loss(req_id, num_tokens, top, digests, hit, ri, any_hit, depth, deep[1], row_info)
         if self.diag:
@@ -715,7 +1387,14 @@ class BlockIndex:
                 hit=hit, row=ri, home=deep[1], row_hits=[h for h, _ in row_info], free=[f for _, f in row_info], xrow=0,
                 p0=zone_start(num_tokens, self.zone, self.chunk), slot_cap=cut,
             )  # fmt: skip
-        if self._xrow_on() and deep[0] - hit >= self.xrow_min and deep[0] <= self.xrow_max:
+        xhit = deep[0] if (self._xrow_on() and deep[0] - hit >= self.xrow_min and deep[0] <= self.xrow_max) else 0
+        if tc is not None and thit >= xhit + (self.tier_min_gain if xhit else 0):
+            tp = self._tier_make(req_id, chain, num_tokens, tc, fin_users)
+            if tp is not None:
+                if self.diag and self.last_diag is not None:
+                    self.last_diag.update(tier=int(tp.hit_tokens), row=int(tp.row))
+                return tp
+        if xhit:
             xp = self._plan_xrow(req_id, chain, num_tokens, deep, ri, fin_users)
             if xp is not None:
                 if self.diag and self.last_diag is not None:
@@ -898,6 +1577,12 @@ class BlockIndex:
         if req is not None:  # planned
             plan = req.plan
             if start_pos == plan.hit_tokens and (user is None or int(user) == plan.user):
+                if self.tier is not None:
+                    req.pin = self._pin_hint.pop(req_id, None)
+                    if req.pin is not None and req.held:
+                        self._pin_hit_path(
+                            req.row, list(req.held), req.pin
+                        )  # (the hit path; the blocks it commits are pinned as they publish)
                 req.state = "bound"
                 self._reserved.pop(plan.user, None)
                 self._busy[plan.user] = req_id
@@ -907,7 +1592,7 @@ class BlockIndex:
                     req.prompt_len = int(prompt_len)
                 self.counters["binds"] += 1
                 if self.track_src:
-                    local = plan.xrow_src < 0
+                    local = plan.xrow_src < 0 and not plan.tier
                     plan.src_rid = (
                         self._src_of(req.tip) if local else None
                     )  # (before this binding's gen: a re-bind of the same id resumes from its previous binding's pages)
@@ -939,6 +1624,8 @@ class BlockIndex:
         req = _Req(req_id, "bound", self._row_of(user), user, float("inf"))
         req.plan = HitPlan(row=req.row, user=user)
         req.prompt_len = int(prompt_len or 0)
+        if self.tier is not None:
+            req.pin = self._pin_hint.pop(req_id, None)
         self._reqs[req_id] = req
         self._busy[user] = req_id
         self.counters["binds"] += 1
@@ -1215,6 +1902,8 @@ class BlockIndex:
             if cp.tip:
                 blk.tipb = True
             self.counters["upgrades"] += 1
+            if self.tier is not None:
+                self._tier_commit(ri, blk, req, cp)
             return True
         ok = (
             blk.state == "pending"
@@ -1254,6 +1943,8 @@ class BlockIndex:
         if cp.tip:  # the prompt's prefill is over: its records are not "in flight" any more
             for b_ in req.held:
                 b_.infl = False
+        if self.tier is not None:
+            self._tier_commit(ri, blk, req, cp)
         return True
 
     # ---- release / reset ------------------------------------------------------------------------------------------------------------------------------
@@ -1268,7 +1959,7 @@ class BlockIndex:
             self._drop(rid)
 
     @_locked
-    def reset(self):
+    def reset(self, tiers=True):
         self.counters["resets"] += 1
         for rid in [r.id for r in self._reqs.values() if r.state == "planned"]:
             self._drop(rid)
@@ -1295,8 +1986,15 @@ class BlockIndex:
             row.lru.clear()
             row.a_lru.clear()
             row.b_lru.clear()
+            row.pins.clear()
             if gone:
                 self._emit("block", ri, gone, "reset")
+        if self.tier is not None:
+            self.tier_gen += 1
+            self._tier_q.clear()
+            if tiers:
+                self.tier.wipe()
+                self.counters["tier_wipes"] += 1
 
     # ---- introspection --------------------------------------------------------------------------------------------------------------------------------
     @_locked
@@ -1355,6 +2053,8 @@ class BlockIndex:
             for r in self._rows
         ]  # fmt: skip
         out["requests"] = len(self._reqs)
+        if self.tier is not None:
+            out["tier_queue"] = len(self._tier_q)
         return out
 
     @_locked
@@ -1407,6 +2107,14 @@ class BlockIndex:
                 kids = sum(1 for x in row.lru.values() if x.parent is blk)
                 assert blk.children == kids, f"block {blk.id}: children {blk.children} vs {kids}"
             assert set(row.a_lru) <= seen_ids and set(row.b_lru) <= seen_ids
+        if self.tier is not None:
+            for (ri, d), blk in self._tier_q.items():
+                assert (
+                    blk.tpin == 1 and blk.state == "live" and blk.row == ri
+                ), f"queued block {blk.id}: tpin {blk.tpin} {blk.state}"
+            now = self.clock()
+            for ri in range(self.rows):
+                assert self._row_pins(ri, now) <= self.pin_cap_blocks, f"row {ri}: pins past the cap"
         return True
 
 
@@ -1426,8 +2134,9 @@ class ApcPagedHook:
     def __init__(self, index, key_tokens_fn=None):
         self.index, self.key_tokens_fn = index, key_tokens_fn
 
-    def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=()):
-        """-> (hit_tokens, row). ``tokens``: the prompt token ids; ``mm``: opaque multimodal info for ``key_tokens_fn`` (``[(offset, length, identifier)]`` of the request's images (DSV41_APC_IMG_KEYS) or None)."""
+    def plan_hit(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), pin=None):
+        """-> (hit_tokens, row). ``tokens``: the prompt token ids; ``mm``: opaque multimodal info for ``key_tokens_fn`` (``[(offset, length, identifier)]`` of the request's images (DSV41_APC_IMG_KEYS) or None).
+        ``pin`` (tier): the request's pin hint, forwarded only when given (an int of tokens or (tokens, ttl_s))."""
         if request_id is not None and (os.environ.get("DSV41_PFINT_PREHASH_DROP", "0") == "1" or SRV.prehash_on()):
             # (the plan is made now: its queued prehash would only run later for nothing, and every shadow pass walks the queue)
             from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
@@ -1445,8 +2154,17 @@ class ApcPagedHook:
             salt=_salt_of(salt),
             spans=_spans_of(mm),
             finished_ids=finished_ids,
+            **({} if pin is None else {"pin": pin}),
         )
         return plan.hit_tokens, plan.row
+
+    def reset_tiers(self):
+        """``reset_prefix_cache`` on the scheduler thread: wipe the tiers synchronously (see ``BlockIndex.reset_tiers``); 0 without a tier"""
+        return self.index.reset_tiers()
+
+    def tier_nonempty(self, salt=None):
+        """plugin gate: False without a tier / while it is empty (the scheduler then does not ask the model beyond vLLM's own hit)"""
+        return self.index.tier_nonempty(salt)
 
     def _key_tokens_cached(self, request_id, tokens, num_tokens, mm, salt):
         """key tokens of a request (``key_tokens_fn``), cached per (request id, length, images, salt). pfrate 11-30 (host gaps): the scheduler re-plans every waiting request on every
@@ -1500,7 +2218,9 @@ class ApcPagedHook:
         return queue.add(key, "prehash", work)
 
     def peek_home(self, request_id, tokens, num_tokens, max_hit=None, mm=None, salt=b"", finished_ids=(), touch=False):
-        """-> (resident hit tokens, home row, free users per row); read-only (the plugin's bounded home-row hold). Images never hold."""
+        """-> (resident hit tokens, home row, free users per row); read-only (the plugin's bounded home-row hold). Images never hold. The resident depth is the DEVICE's; with a tier that
+        would serve a deeper hit a 4th element carries that tier hit (tokens), the plugin then neither holds nor pre-binds the request for a home row.
+        """
         if os.environ.get("DSV41_ADMIT_PEEK_CACHE", "0") == "1" and request_id is not None:
             # (the key tokens and chain from the request's caches: the same values the uncached path below computes every call)
             kt = self._key_tokens_cached(request_id, tokens, num_tokens, mm, salt)

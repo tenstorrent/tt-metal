@@ -1220,6 +1220,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 "pixel_values",
                 "image_grid_thw",
                 "mm_cache_salt",
+                "mm_pin",
                 "mm_placeholder_offsets",
                 "mm_placeholder_lengths",
                 "mm_identifiers",
@@ -1540,6 +1541,14 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             return None
         return next((x for x in v[i] if x), None)
 
+    @staticmethod
+    def _mm_pin(mm, i):
+        """the request's pin hint of prefill row ``i`` in seconds (plugin kwarg ``mm_pin``, DSV41_TIER=1: one entry per item), or None."""
+        v = (mm or {}).get("mm_pin")
+        if not v or i >= len(v) or not v[i]:
+            return None
+        return next((x for x in v[i] if x), None)
+
     def _prefill_interleaved(
         self,
         tokens,
@@ -1769,6 +1778,13 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                         self._mm_salt(mm, i),
                         request_ids[i] if request_ids is not None and i < len(request_ids) else None,
                     )
+        if (
+            self.paged is not None and getattr(self.m.apc_paged, "tier", None) is not None
+        ):  # DSV41_TIER=1: the request's pin hint (seconds) reaches the model's index
+            for i in range(len(items)):
+                pin = self._mm_pin(mm, i)
+                if pin and request_ids is not None and i < len(request_ids):
+                    self.m.apc_paged.set_pin(request_ids[i], pin)
         if self.vbook is not None:
             for i, (p, t, st, e) in enumerate(items):
                 if i in skipped:

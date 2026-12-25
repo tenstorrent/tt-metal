@@ -15,6 +15,7 @@ Hit rules (index): grid 512, ``s <= e - 128``, halo A at s, halo B valid if ``s 
 host snapshot path and never commit blocks). Needs: the single chunk trace, chunk 512, ``Up == U`` (one prefill slot per user), see ``supported``.
 """
 
+import dataclasses
 import itertools
 import os
 import time
@@ -176,6 +177,11 @@ class IndexAllocator(PageAllocator):
 
 
 class PagedApc:
+    # tiered cache (DSV41_TIER=1, default off; tt/tier_store.py + BlockIndex.attach_tier): None = off, every tier method below is then a no-op
+    tier = None  # tier_store.TierStore
+    tier_io = None  # tier_store.DeviceTierIO + apc_paged.LocatedIO (the device side, lane T4)
+    tstats = None  # tier counters of the model side (restores, bytes, ms)
+
     def __init__(self, model, chunk=GRID, log=print):
         ok, why = supported(model, chunk)
         if not ok:
@@ -274,6 +280,7 @@ class PagedApc:
 
     def set_signature(self, sig):
         self.idx.set_signature(sig)
+        self._tier_init(sig)
 
     def install(self):
         """replace the allocators of the pool (the model is idle: every user gets its idle pages)"""
@@ -378,6 +385,10 @@ class PagedApc:
         ent = self.info.get(user)
         if ent is not None:
             ent[2] = False
+            if (
+                ent[0] and self.tier is not None
+            ):  # image prompts are text-only for the tier (v1): their blocks are never written to it
+                self.idx.tier_skip(self.rid.get(user))
 
     def img_keys(self, user):
         """can the request on ``user`` feed the cache although it has images (flag on, every image has an identifier)?"""
@@ -457,6 +468,14 @@ class PagedApc:
                         plan is not None and plan.xrow_src >= 0
                     ):  # cross-row hit: copy the donor row's blocks into this row first
                         plan = self.xrow_copy(b, rid, plan, t, e)
+                    elif (
+                        plan is not None and plan.tier
+                    ):  # tier hit: the blocks beyond the device's come from the host / SSD tier
+                        self.model.pool.allocs[b // self.model.U].adopt(b, plan.page_ids)
+                        plan = self.tier_restore(b, rid, plan, tot if tot is not None else e)
+                        if plan is not None and plan.hit_tokens != st:  # (a shorter hit: this path recomputes from 0)
+                            self.idx.release(rid)
+                            plan = None
                 if plan is not None and plan.hit_tokens == st:
                     self.rid[b], self.plen[b] = rid, int(tot if tot is not None else e)
                     self._consume_info(b)
@@ -983,6 +1002,276 @@ class PagedApc:
         self.stats["snapshots"] = self.stats.get("snapshots", 0) + 1
         return True
 
+    # ---- tiered cache (DSV41_TIER) -----------------------------------------------------------------------------------------------------
+    def tier_fingerprint_parts(self, sig):
+        """what changes the bytes of a stored block: a different value never restores (``tier_store.model_fingerprint``). ``DSV41_TIER_FINGERPRINT``: the release / checkpoint / build id the operator
+        pins (the catalog sets it: the code has no single constant for it)"""
+        return dict(
+            signature=repr(sig),
+            chunk=GRID,
+            page=128,
+            apc=type(self).__name__,
+            build=os.environ.get("DSV41_TIER_FINGERPRINT", ""),
+        )
+
+    def make_tier_io(self):
+        """the device side of the tier (a ``DeviceTierIO`` + ``LocatedIO``): lane T4 (raw gather / staging upload / raw page copy). None until it exists: the tier then stays off"""
+        return None
+
+    def _tier_init(self, sig):
+        """boot (after the signature): build the TierStore from the environment and attach it to the index. DSV41_TIER unset / 0: nothing happens, nothing is read again"""
+        if self.tier is not None or os.environ.get("DSV41_TIER", "0") != "1":
+            return
+        from models.demos.blackhole.deepseek_v41_flash.tt import tier_store as TS
+
+        cfg = TS.TierConfig.from_env(fingerprint=TS.model_fingerprint(**self.tier_fingerprint_parts(sig)))
+        tier = TS.make_tier(cfg)
+        if tier is None:
+            self.log("APC tier OFF: the tier store could not be built (see the tier warnings)")
+            return
+        io = self.make_tier_io()
+        if io is None:
+            self.log("APC tier OFF: no device IO (make_tier_io)")
+            tier.close()
+            return
+        self.attach_tier(tier, io)
+        tier.start()
+        self.log(f"APC tier ON: {tier.stats_line()}")
+
+    def attach_tier(self, tier, io=None):
+        """attach a TierStore (and the device IO) to this cache and its index; the knobs are read here once"""
+        g = os.environ.get
+        self.tier, self.tier_io = tier, io
+        self.tstats = dict(
+            hits=0,
+            tokens=0,
+            host=0,
+            ssd=0,
+            bytes=0,
+            restore_s=0.0,
+            failed=0,
+            partial=0,
+            prewarm_chains=0,
+            prewarm_blocks=0,
+            prewarm_s=0.0,
+        )
+        self.idx.attach_tier(
+            tier,
+            io,
+            min_gain=int(g("DSV41_TIER_MIN_GAIN", "2048")),
+            pin_frac=float(g("DSV41_TIER_DEV_PIN_FRAC", "0.02")),
+            pin_ttl_s=float(g("DSV41_TIER_PIN_TTL_S", "7200")),
+            sample=int(g("DSV41_TIER_VICTIM_SAMPLE", "32")),
+        )
+
+    def tier_flush(self, max_blocks=None, budget_s=None):
+        """model thread, between replays: write-through of the committed blocks (BlockIndex.tier_flush). DSV41_TIER_FLUSH_BLOCKS: the default batch"""
+        if self.tier is None:
+            return 0
+        if max_blocks is None:
+            max_blocks = int(os.environ.get("DSV41_TIER_FLUSH_BLOCKS", "16"))
+        return self.idx.tier_flush(max_blocks, budget_s)
+
+    def set_pin(self, req_id, pin):
+        """the request's pin hint in seconds (plugin ``mm_pin``, worker side; the scheduler's ``plan_hit(pin=)`` carries the same value when it asked the model): before the bind"""
+        return self.tier is not None and self.idx.set_pin_hint(req_id, pin)
+
+    def reset_tiers(self):
+        """scheduler thread (the plugin's ``reset_prefix_cache``): wipe the tiers synchronously, before the device index is reset by the next step"""
+        return self.idx.reset_tiers()
+
+    def pin_tokens(self, tokens, n_tokens=None, ttl_s=None, salt=b"", rows=None):
+        """pin the prefix of ``tokens`` (its blocks up to ``n_tokens``, a 512 multiple is used) in every row that holds it and in the tier: the pin path of a configured prefix (15K system prompt)
+        after one request computed it. -> BlockIndex.pin's dict (empty ``rows`` when the prefix is not resident)"""
+        kt = self._key_tokens(tokens, None)
+        if kt is None:
+            return dict(rows={}, refused=[], tier=0)
+        digests = AP.chain_digests(kt, top=n_tokens if n_tokens is not None else len(kt), salt=salt)
+        return self.idx.pin(digests, ttl_s=ttl_s, rows=rows)
+
+    def tier_restore(self, b, rid, plan, total):
+        """The tier hit of request ``rid`` bound on user ``b`` (``plan.tier``): blocks past the device-resident part of its chain come from the host / SSD tier, with host bytes as the donor of the
+        cross-row copy. Allocate the blocks (``begin_chunk(copy=...)``: pages = the plan's fresh pages, key slot, the tip's halo slots), let ``TierStore.restore`` write them through ``tier_io``
+        (it checks every lease before each device write and a wipe since the plan answers nothing), publish the blocks that landed (``finish_chunk``), abort the rest, drop the halo slots whose
+        record did not land, and rewrite the plan (``tier_finish``): the full hit, or a shorter one at the deepest block that has a valid halo. Eager device writes between replays, no CCL.
+        -> the now LOCAL HitPlan (its ``hit_tokens`` may be below the planned hit), or None (the request is released: it computes from 0)
+        """
+        t0 = time.perf_counter()
+        idx, tier, io = self.idx, self.tier, self.tier_io
+        C, ppc, row = GRID, self.idx.ppc, int(b) // int(self.model.U)
+        ts = self.tstats
+        try:
+            src = idx.tier_source(rid)
+            if src is None or tier is None or io is None:
+                raise RuntimeError("no tier source / no tier IO")
+            hb, s_b, rp = plan.hit_tokens // C, src.s_b, src.plan
+            pages = list(plan.page_ids)
+            tip_d = src.digests[hb - 1]
+            locs, new_cps = {}, []
+            for i in range(s_b + 1, hb + 1):  # the blocks to create, parent first
+                last = i == hb
+                cp = idx.begin_chunk(
+                    rid,
+                    (i - 1) * C,
+                    i * C,
+                    None,
+                    total,
+                    copy=(last and src.want_a, last and src.want_b, src.b_zone if last else 1 << 60),
+                )
+                if cp is None:
+                    break
+                new_cps.append(cp)
+                locs[src.digests[i - 1]] = AP.TierLoc(
+                    row, tuple(pages[(i - 1) * ppc : i * ppc]), cp.key_slot, cp.halo_a, cp.halo_b
+                )
+            n_new = len(new_cps)
+            hcp = None  # the chunk that carries the tip's halo slots: the tip block itself, or (resident tip that lost its record) a halo-only chunk
+            if s_b < hb:
+                hcp = new_cps[-1] if n_new == hb - s_b else None
+            elif src.want_a or src.want_b:
+                hcp = idx.begin_chunk(rid, (hb - 1) * C, hb * C, None, total, copy=(src.want_a, src.want_b, src.b_zone))
+                if hcp is not None:
+                    locs[tip_d] = AP.TierLoc(row, (), -1, hcp.halo_a, hcp.halo_b)
+            keep = [("k", src.digests[s_b + j]) for j in range(n_new)]
+            if hcp is not None:  # (the tip's records go behind its block, in the plan's order: A then B)
+                keep += [
+                    (k, tip_d)
+                    for k, want, slot in (("a", src.want_a, hcp.halo_a), ("b", src.want_b, hcp.halo_b))
+                    if want and slot >= 0
+                ]
+            use = dataclasses.replace(
+                rp, fetch=keep, tiers={k: rp.tiers[k] for k in keep}, ssd_keys=[k for k in rp.ssd_keys if k in keep]
+            )
+            io.set_locs(locs)
+            res = tier.restore(io, use, timeout=float(os.environ.get("DSV41_TIER_RESTORE_TIMEOUT_S", "30")))
+            for cp in new_cps[res.blocks :]:  # (blocks that did not land: their slots and pages go back)
+                idx.abort_chunk(cp)
+            if hcp is not None and (s_b == hb or res.blocks == n_new):
+                got = {k for k, _ in [x for x in keep if x[0] != "k"][: res.halos]}
+                idx.drop_halo(hcp, a=hcp.halo_a >= 0 and "a" not in got, b=hcp.halo_b >= 0 and "b" not in got)
+            for cp in new_cps[: res.blocks]:
+                idx.finish_chunk(cp)
+            if s_b == hb and hcp is not None:
+                idx.finish_chunk(hcp)
+            new = idx.tier_finish(rid)
+            if new is None:
+                raise RuntimeError("nothing of the tier hit is usable")
+        except Exception as ex:  # (the request computes from 0; the index forgets it)
+            ts["failed"] += 1
+            self.log(f"APC tier: restore of request {rid} ({plan.hit_tokens} tokens) failed: {ex!r}")
+            idx.release(rid)
+            return None
+        dt = time.perf_counter() - t0
+        nbytes = res.blocks * tier.cfg.block_payload_bytes + res.halos * tier.cfg.halo_payload_bytes
+        ts["hits"] += 1
+        ts["tokens"] += max(0, new.hit_tokens - s_b * C)
+        ts[src.source] += 1
+        ts["bytes"] += nbytes
+        ts["restore_s"] += dt
+        if new.hit_tokens < plan.hit_tokens:
+            ts["partial"] += 1
+        self.log(
+            f"APC tier: hit {new.hit_tokens} of {plan.hit_tokens} planned tokens ({src.source}, {res.blocks} blocks + {res.halos} halo records, {nbytes / 2**20:.1f} MiB) restored in {dt * 1e3:.1f} ms"
+        )
+        return new
+
+    def tier_prewarm(self, rows=None, max_bytes=None, ttl_s=None):
+        """BOOT, idle server: put the pinned chains of the tier (``iter_warm_chains('pinned')``, e.g. the pinned 15K prefix that survived on SSD) back on the device and pin them there
+        (``rows``: the mesh rows to fill, default all; each row's pin cap applies). A chain is restored like a request would (synthetic request on a free user of the row: blocks
+        ``begin_chunk(copy=...)``, bytes through ``tier_io``, ``finish_chunk``), its tip's halo records included. -> blocks restored over all rows
+        """
+        if self.tier is None or self.tier_io is None:
+            return 0
+        t0, n_blocks, idx, tier, io = time.perf_counter(), 0, self.idx, self.tier, self.tier_io
+        C, ppc = GRID, idx.ppc
+        rows = list(range(self.model.rows)) if rows is None else list(rows)
+        for wc in tier.iter_warm_chains("pinned", max_bytes=max_bytes):
+            n_chains = self.tstats["prewarm_chains"] + 1
+            digests = list(wc.digests)
+            for ri in rows:
+                free = idx.free_users(ri)
+                if not free:
+                    continue
+                n_blocks += self._prewarm_chain(ri, free[0], wc, digests, ppc, io, tier, n_chains)
+            self.tstats["prewarm_chains"] = n_chains
+            idx.pin(
+                digests,
+                ttl_s=ttl_s if ttl_s is not None else (None if idx.pin_ttl_s == float("inf") else idx.pin_ttl_s),
+            )
+        self.tstats["prewarm_blocks"] += n_blocks
+        self.tstats["prewarm_s"] += time.perf_counter() - t0
+        return n_blocks
+
+    def _prewarm_chain(self, ri, user, wc, digests, ppc, io, tier, k):
+        """the blocks digests[wc.skip:] of one warm chain into row ``ri`` (a synthetic request on ``user``); -> blocks published"""
+        idx, C = self.idx, GRID
+        rid = f"~tierwarm{k}.{ri}"
+        total = len(digests) * C
+        new = list(range(wc.skip, len(digests)))
+        try:
+            shim = AP.Chain(C)
+            shim.digests = list(digests)
+            idx.bind(rid, 0, user=user, prompt_len=total)
+            idx.tier_skip(rid)
+            idx._reqs[rid].chain = shim
+            pages = idx.page_table(rid, total)
+            blocks = {ls.key[1]: ls for ls in wc.leases if ls.key[0] == "k"}
+            halos = wc.halos.get(digests[-1], {})
+            cps, locs = [], {}
+            for i in new:
+                last = i == len(digests) - 1
+                bz = halos["b"].meta.b_zone if (last and "b" in halos) else 1 << 60
+                cp = idx.begin_chunk(
+                    rid, i * C, (i + 1) * C, None, total, copy=(last and "a" in halos, last and "b" in halos, bz)
+                )
+                if cp is None:
+                    continue  # (a block of the chain the row holds already)
+                cps.append((i, cp))
+                locs[digests[i]] = AP.TierLoc(
+                    ri, tuple(pages[i * ppc : (i + 1) * ppc]), cp.key_slot, cp.halo_a, cp.halo_b
+                )
+            io.set_locs(locs)
+            landed, ok_h = set(), set()
+            for i, cp in cps:
+                ls = blocks.get(digests[i])
+                if ls is None or not ls.valid or not io.write_block(digests[i], ls.view, ls.meta):
+                    break
+                landed.add(i)
+            if cps and cps[-1][0] == len(digests) - 1 and cps[-1][0] in landed:
+                tc = cps[-1][1]
+                for kind, slot in (("a", tc.halo_a), ("b", tc.halo_b)):
+                    ls = halos.get(kind)
+                    if slot >= 0 and ls is not None and ls.valid and io.write_halo(kind, digests[-1], ls.view, ls.meta):
+                        ok_h.add(kind)
+            n = 0
+            for i, cp in cps:
+                if i not in landed:
+                    idx.abort_chunk(cp)
+                    continue
+                if i == len(digests) - 1:
+                    idx.drop_halo(cp, a=cp.halo_a >= 0 and "a" not in ok_h, b=cp.halo_b >= 0 and "b" not in ok_h)
+                if idx.finish_chunk(cp):
+                    n += 1
+            return n
+        except Exception as ex:  # noqa: BLE001 - a failed prewarm is a cold start of that prefix
+            self.log(f"APC tier: prewarm of a pinned chain into row {ri} failed: {ex!r}")
+            return 0
+        finally:
+            idx.release(rid)
+
+    def tier_line(self):
+        """the stats-line part of the tier ('' when off, so the line of a run without it is unchanged)"""
+        if self.tier is None:
+            return ""
+        s, ts, c = self.tier.stats(), self.tstats, self.idx.counters
+        return (
+            f"; tier: hits {ts['hits']} ({ts['tokens']} tok; host {ts['host']} ssd {ts['ssd']}; plans {c['tier_plans']} dropped {c['tier_plans_dropped']}), restored {ts['bytes'] / 2**20:.1f} MiB in "
+            f"{1e3 * ts['restore_s']:.1f} ms, failed {ts['failed']} partial {ts['partial']}, halo rescue {c['tier_halo_rescue']}, demoted {c['tier_demoted']} blocks + {c['tier_demote_halos']} records "
+            f"(queued {c['tier_queued']}, forced evictions {c['tier_forced']}, unpersisted {c['tier_evict_unpersisted']}), pins {c['tier_pins']} refused {c['tier_pin_refused']}, "
+            f"retention_shortfall {s.get('retention_shortfall', 0)}, host {s.get('arena_bytes', 0) / 2**30:.2f}/{s.get('arena_capacity', 0) / 2**30:.2f} GiB, ssd {s.get('ssd_bytes', 0) / 2**30:.2f} GiB, "
+            f"hits host/ssd {s.get('hit_host', 0)}/{s.get('hit_ssd', 0)} miss {s.get('miss', 0)} prewarm {ts['prewarm_blocks']} blocks"
+        )
+
     # ---- lifecycle ---------------------------------------------------------------------------------------------------------------------
     def reset(self):
         self.idx.reset()
@@ -994,4 +1283,5 @@ class PagedApc:
             f"APC paged: lookups {s['lookups']} hits {s['hits']} ({s['hit_tokens']} tokens) lost {s['lost']} commits {s['commits']} dup {s['dup_commits']} evictions block/haloA/haloB "
             f"{s['ev_block']}/{s['ev_halo_a']}/{s['ev_halo_b']} out_of_pages {s['out_of_pages']}; busy-row loss {s['busy_loss']} ({s['busy_loss_tokens']} tok), halo loss {s['halo_loss']} ({s['halo_loss_tokens']} tok); row0 free pages {r0['pages_free']} keys {r0['key_free']} A {r0['halo_a_free']} B {r0['halo_b_free']} blocks {r0['blocks']}; "
             f"restores {self.stats['restores']} ({1e3 * self.stats['restore_s']:.1f} ms), commit {1e3 * self.stats['commit_s']:.1f} ms"
+            + self.tier_line()
         )
