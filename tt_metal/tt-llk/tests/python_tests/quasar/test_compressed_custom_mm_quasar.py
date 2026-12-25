@@ -67,7 +67,7 @@ WEIGHT_ASSIGNMENTS = {
     "mxint8": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt8),
     "mxint4": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt4),
     "mxint2": lambda kt, ct: assign_uniform(kt, ct, DataFormat.MxInt2),
-    "mixed": lambda kt, ct: assign_random(kt, ct, zero_fraction=0.25),
+    "mixed": assign_random,
     "zero_rows": assign_with_zero_rows,
     "all_zero": lambda kt, ct: [ZERO_TILE] * (kt * ct),
 }
