@@ -181,12 +181,13 @@ def rotate_checkpoints(
     for step, raw_path in step_paths:
         path = os.fspath(raw_path)
         paths.setdefault(step, []).append(path)
-        if step in metrics_by_step:
-            continue
         if keep_best is not None:
-            metrics_by_step[step] = measured_at(read_metrics(path), step, best_metric)
+            val = measured_at(read_metrics(path), step, best_metric)
+            prev = metrics_by_step.get(step)
+            if prev is None or (val is not None and ((val > prev) if best_mode == "max" else (val < prev))):
+                metrics_by_step[step] = val
         else:
-            metrics_by_step[step] = None
+            metrics_by_step.setdefault(step, None)
     selected = select_checkpoints(metrics_by_step.items(), keep_last, keep_best, best_mode)
     for step, candidates in paths.items():
         if step not in selected:
@@ -222,7 +223,7 @@ def _unvalidated_val_loss_warning(trainer: Any) -> Optional[str]:
     eval_interval = getattr(cfg, "eval_interval", 0) or 0
     eval_on_end = bool(getattr(cfg, "eval_on_end", False))
     save_interval = getattr(cfg, "save_interval", None)
-    save_on_end = bool(getattr(cfg, "save_on_end", True))
+    save_on_end = bool(getattr(cfg, "save_on_end", False))
     max_steps = getattr(cfg, "max_steps", None)
     if isinstance(max_steps, int) and not isinstance(max_steps, bool) and max_steps > 0:
         if not validated_save(eval_interval, eval_on_end, save_interval, save_on_end, max_steps):
