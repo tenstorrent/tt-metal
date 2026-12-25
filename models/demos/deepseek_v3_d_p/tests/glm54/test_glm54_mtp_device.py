@@ -19,10 +19,10 @@ from models.demos.common.prefill.runners.runner_utils import MTP_L1_SMALL_EXTRA_
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import loop_schedule
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import Bar, check
+from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import make_sliding_window_cache
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.golden import open_reference, products
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.glm_5_4.score import MTP, TRUNK
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import RING_PERIOD_CHUNKS, ring_rows
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_cache_host, rotated_chip_positions
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
@@ -80,8 +80,8 @@ def _planes(config):
     yield "mtp", True
 
 
-def _seed(ref, config, mesh, caches, prefix: int) -> None:
-    """Seed slot 0. The last W-1 pass-2 keys precede the new chunk in the canonical ring copy."""
+def _seed(ref, config, mesh, caches, window_cache, prefix: int) -> None:
+    """Seed slot 0, including the last W-1 pass-2 rows that each loop layer restores before the new chunk."""
     assert ref.identity["retain_prefix"]
     mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=MESH, dims=(2, 1))
     for kind, storage, width in (
@@ -96,11 +96,6 @@ def _seed(ref, config, mesh, caches, prefix: int) -> None:
             data = ref.field(f"{label}.{kind}", 0, prefix)
             natural = torch.zeros((seq, width), dtype=torch.bfloat16)
             natural[:prefix] = rotate_index_keys(config, data.float()) if kind == "index" else data
-            if kind == "kv" and f"{label}.window" in ref.manifest["products"]:
-                start = prefix - config.loop_window_size + 1
-                period = RING_PERIOD_CHUNKS * CHUNK
-                carry = ref.field(f"{label}.window", start, prefix).bfloat16()
-                natural[seq - ring_rows(CHUNK) + period + torch.arange(start, prefix) % period] = carry
             linear = blockcyclic_cache_host(natural, 32, CHUNK, seq, width)[0, 0]
             host[plane] = tp_stripe_major_cache(linear, 8, 4)
         if kind == "kv":
@@ -110,6 +105,16 @@ def _seed(ref, config, mesh, caches, prefix: int) -> None:
                 ttnn.from_torch(host, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), storage
             )
         del host
+
+    layout = window_cache.layout
+    host = torch.zeros(32, layout.saved_rows, config.kv_lora_rank + config.qk_rope_head_dim, dtype=torch.bfloat16)
+    start = prefix - config.loop_window_size + 1
+    for layer in range(config.loop_first_layer, config.loop_last_layer + 1):
+        owner, base = layout.entry(0, layer - config.loop_first_layer)
+        carry = ref.field(f"L{layer}.window", start, prefix).bfloat16()
+        host[owner, base + torch.arange(start, prefix) % layout.window] = carry
+    saved = replace(caches.kvpe, storage=window_cache.saved_kv)
+    write_scaled_fp8_cache_from_host(saved, tp_stripe_major_cache(host.flatten(0, 1), 8, 4)[None], mesh, mapper)
 
 
 class _Completions:
@@ -209,7 +214,7 @@ def _replay(rt, mesh, caches, sink, ids):
             assert torch.equal(replay[i], original[i])
 
 
-def _compare_chunk(ref, config, mesh, caches, start, end, mtp):
+def _compare_chunk(ref, config, mesh, caches, window_cache, start, end, mtp):
     failures = []
     for name, (_, width) in products(config, ref.rows).items():
         if not mtp and name.startswith("mtp."):
@@ -217,6 +222,7 @@ def _compare_chunk(ref, config, mesh, caches, start, end, mtp):
         lo = max(start, end - config.loop_window_size) if name.endswith("window") else start
         got = output_check.read_glm54_cache(
             caches,
+            window_cache,
             mesh,
             config,
             slot=0,
@@ -312,7 +318,7 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
             _replay(rt, mesh, caches, sink, ids)
             return
         if prefix:
-            _seed(ref, config, mesh, caches, prefix)
+            _seed(ref, config, mesh, caches, rt.model.sliding_window_cache, prefix)
         steps = [
             s
             for s in loop_schedule(
@@ -348,7 +354,7 @@ def test_glm54_mtp_chunks(mesh_device, device_params, case, traced, monkeypatch,
             if not traced and k:
                 assert len(seen) == 106
             if case != "heldout":
-                failures.extend(_compare_chunk(ref, config, mesh, caches, start, end, k))
+                failures.extend(_compare_chunk(ref, config, mesh, caches, rt.model.sliding_window_cache, start, end, k))
             start = end
         if failures:
             print(f"{len(failures)} intermediate checks failed", failures[:10])
@@ -419,7 +425,7 @@ def test_glm54_mtp_readback(mesh_device, device_params):
 
 
 def test_glm54_mtp_warm_seed(mesh_device, device_params):
-    """Read the physical warm prefix independently of the following forward, including the ring wrap."""
+    """Read the physical warm prefix independently of the following forward, including the window's wrap."""
     from types import SimpleNamespace
 
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
@@ -441,7 +447,7 @@ def test_glm54_mtp_warm_seed(mesh_device, device_params):
     prefix = 10 * CHUNK
     kwargs = dict(
         mesh_device=mesh_device,
-        seq_len=prefix + 2 * CHUNK + ring_rows(CHUNK),
+        seq_len=prefix + 2 * CHUNK,
         mesh_shape=list(MESH),
         sp_axis=0,
         tp_axis=1,
@@ -466,13 +472,24 @@ def test_glm54_mtp_warm_seed(mesh_device, device_params):
             return (((row * 17 + col + self.labels.index(label) * 7) % 31) - 15).double()
 
     ref = Seed()
-    _seed(ref, config, mesh_device, caches, prefix)
+    window_cache = make_sliding_window_cache(mesh_device, SLOTS)
+    _seed(ref, config, mesh_device, caches, window_cache, prefix)
     for storage in (caches.kvpe.storage, caches.index):
         assert declared_seq_shard_factor(storage) == MESH[0] * MESH[1]
     for name in ref.labels:
         start = prefix - (127 if name.endswith("window") else CHUNK + 1)
         actual = output_check.read_glm54_cache(
-            caches, mesh_device, config, slot=0, slots=SLOTS, chunk=CHUNK, sp_axis=0, name=name, start=start, end=prefix
+            caches,
+            window_cache,
+            mesh_device,
+            config,
+            slot=0,
+            slots=SLOTS,
+            chunk=CHUNK,
+            sp_axis=0,
+            name=name,
+            start=start,
+            end=prefix,
         )
         expected = ref.field(name, start, prefix)
         metrics, errors = check(name, expected, actual, Bar(pcc=0.999, nrmse=0.04, gain=0.02))

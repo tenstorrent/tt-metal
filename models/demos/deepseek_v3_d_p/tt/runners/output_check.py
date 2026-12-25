@@ -172,8 +172,22 @@ def _striped_interval(storage, mesh, plane: int, start: int, end: int, chunk: in
     return blocks[0] if len(blocks) == 1 else torch.cat(blocks)
 
 
+def _window_rows(cache, layer: int, slot: int, start: int, end: int) -> torch.Tensor:
+    """Stored pass-2 rows of positions [start, end), the last ones a loop layer keeps for the next chunk."""
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
+
+    layout = cache.layout
+    if not 0 <= start < end or end - start > layout.window:
+        raise ValueError(f"the window keeps {layout.window} positions, not [{start},{end})")
+    owner, base = layout.entry(slot, layer)
+    rows = striped_cache_to_host(cache.saved_kv, cache.saved_kv.device(), cache.sp_axis)
+    rows = rows.reshape(layout.chips, layout.saved_rows, -1)
+    return rows[owner, base + torch.arange(start, end) % layout.window]
+
+
 def read_glm54_cache(
     kv_caches,
+    window_cache,
     mesh,
     config,
     *,
@@ -186,9 +200,8 @@ def read_glm54_cache(
     end: int,
     mtp_levels: int = 1,
 ) -> torch.Tensor:
-    """Read the K=1 physical history. Ring rows are the canonical second copy."""
+    """Read the K=1 physical history. ``window_cache``: the transformer's pass-2 rows, kept outside ``kv_caches``."""
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
-    from models.demos.deepseek_v3_d_p.tt.mla.two_bank import RING_PERIOD_CHUNKS, ring_rows
 
     label, kind = name.split(".")
     trunk = config.num_hidden_layers
@@ -210,21 +223,12 @@ def read_glm54_cache(
         plane = slot * n_index + config.indexer_types[:layer].count("full")
         raw = _striped_interval(index, mesh, plane, start, end, chunk, sp_axis)
         return rotate_index_keys(config, raw.float()).double()
-    plane = slot * n_kv + layer
-
-    def rows(lo, hi):
-        raw = _striped_interval(kv.storage, mesh, plane, lo, hi, chunk, sp_axis)
-        return _decode(kv, raw).double()
-
     if kind == "kv":
-        return rows(start, end)
+        raw = _striped_interval(kv.storage, mesh, slot * n_kv + layer, start, end, chunk, sp_axis)
+        return _decode(kv, raw).double()
     if kind != "window" or not config.loop_first_layer <= layer <= config.loop_last_layer:
         raise ValueError(f"unexpected field {name}")
-    period = RING_PERIOD_CHUNKS * chunk
-    base = kv.storage.shape[2] * mesh.shape[0] * mesh.shape[1] - ring_rows(chunk) + period
-    count = min(end - start, period - start % period)
-    first = rows(base + start % period, base + start % period + count)
-    return first if start + count == end else torch.cat((first, rows(base, base + end - start - count)))
+    return _decode(kv, _window_rows(window_cache, layer - config.loop_first_layer, slot, start, end)).double()
 
 
 def check_glm54(rank, runtime, kv_caches, mesh, config, extents: dict, sp_axis: int) -> None:
@@ -271,6 +275,7 @@ def check_glm54(rank, runtime, kv_caches, mesh, config, extents: dict, sp_axis: 
     read = partial(
         read_glm54_cache,
         kv_caches,
+        model.sliding_window_cache,
         mesh,
         config,
         slot=0,
