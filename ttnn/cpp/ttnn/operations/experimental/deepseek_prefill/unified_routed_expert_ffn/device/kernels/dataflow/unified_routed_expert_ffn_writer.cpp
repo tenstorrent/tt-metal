@@ -128,9 +128,19 @@ void kernel_main() {
     // the reader used to do on NoC 0, overlapping the reader's next DRAM read.
     constexpr uint32_t cb_in1_gate = get_compile_time_arg_val(26);
     constexpr bool writer_mcasts_in1 = get_compile_time_arg_val(27) != 0;
-    // The multicast and its mcast_done signal live in the UP_SPLIT branch; without it the
-    // reader would wait for mcast_done forever.
-    static_assert(!writer_mcasts_in1 || writer_split_up != 0, "IN1_WRITER_MCAST requires UP_SPLIT (writer_split_up)");
+    // NON_GATED (ReluSquaredSoftcap): there is no up weight; the writer reads nothing and, with IN1_WRITER_MCAST,
+    // multicasts gate alone from its own loop below.
+#ifdef NON_GATED
+    constexpr bool non_gated = true;
+#else
+    constexpr bool non_gated = false;
+#endif
+    static_assert(!non_gated || writer_split_up == 0, "NON_GATED has no up weight for the writer to read");
+    // The multicast and its mcast_done signal live in the UP_SPLIT branch (or the NON_GATED gate-only loop); without
+    // one of them the reader would wait for mcast_done forever.
+    static_assert(
+        !writer_mcasts_in1 || writer_split_up != 0 || non_gated,
+        "IN1_WRITER_MCAST requires UP_SPLIT (writer_split_up) or NON_GATED");
     // Active-token band, appended after the DOWN_SPLIT block above rather than at 20/21:
     // those slots carry the down-weight args this branch added, so the band moved instead.
     constexpr uint32_t min_active_tokens = get_compile_time_arg_val(28);
@@ -282,7 +292,8 @@ void kernel_main() {
         // Runtime chunk layout from THIS expert's count — the same math the reader
         // and compute kernels run, so all three agree on the row mapping (a
         // mismatch would emit this expert's rows at the wrong token offsets).
-        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const uint32_t chunk_M_rt = adaptive_chunk::layout_chunk(count_tiles, chunk_M_max);
+        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_rt);
         const uint32_t row_offset_tiles = start_ptr[global_expert_id] / TILE_HEIGHT;
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
@@ -383,6 +394,47 @@ void kernel_main() {
                 }
             }
 
+            // ---- NON_GATED + IN1_WRITER_MCAST: multicast gate alone on NoC 1 ----
+            // The UP_SPLIT block above without its up read: per K-block wait for the reader's gate read
+            // (mcast_go), for the receivers' slots (in1_ready), multicast the gate slot and release the receivers
+            // (in1_valid), then mcast_done so the reader may reuse the slot. cb_in1_gate is double-buffered with one
+            // push per K-block and this RISC never pushes it, so the live slot is base + (mc_seq - 1) % 2 slots,
+            // exactly the gate offset the UP_SPLIT block computes from its (equal) up_seq.
+            if constexpr (non_gated && writer_mcasts_in1) {
+                if (is_up_sender) {
+                    constexpr uint32_t kGateNumSlots = 2;
+                    CircularBuffer cb_in1_gate_buf(cb_in1_gate);
+                    const uint32_t gate_tile_bytes = get_tile_size(cb_in1_gate);
+                    const uint32_t gate_slot_bytes = g_in1_block_num_tiles * gate_tile_bytes;
+                    for (uint32_t kb = 0; kb < num_blocks_gu; ++kb) {
+                        ++mc_seq;
+                        mcast_go_sem.wait_min(mc_seq);
+                        in1_ready_sem.wait(in1_num_receivers);
+                        in1_ready_sem.set(0);
+                        const uint32_t gate_slot_offset = ((mc_seq - 1) % kGateNumSlots) * gate_slot_bytes;
+                        // linked=true so the posted valid-sem multicast travels the same reserved path and lands
+                        // after the data (as in the UP_SPLIT block).
+                        noc_up.async_write_multicast(
+                            CoreLocalMem<uint32_t>(cb_in1_gate_buf.get_write_ptr() + gate_slot_offset),
+                            cb_in1_gate_buf,
+                            gate_slot_bytes,
+                            in1_num_receivers,
+                            {.offset_bytes = 0},
+                            {.noc_x_start = in1_mc_nx_start,
+                             .noc_y_start = in1_mc_ny_start,
+                             .noc_x_end = in1_mc_nx_end,
+                             .noc_y_end = in1_mc_ny_end,
+                             .offset_bytes = gate_slot_offset},
+                            /*linked=*/true);
+                        noc_up.async_writes_flushed();
+                        in1_valid_sem.set(1);
+                        in1_valid_sem.set_multicast<NocOptions::DEFAULT>(
+                            noc_up, in1_mc_nx_start, in1_mc_ny_start, in1_mc_nx_end, in1_mc_ny_end, in1_num_receivers);
+                        mcast_done_sem.set(mc_seq);
+                    }
+                }
+            }
+
             // ---- DOWN_SPLIT: read the UPPER K-rows of each down block on NoC 1 ----
             // Mirrors the UP_SPLIT block above. The reader owns cb_in1_down's reserve/push
             // and multicast and reads rows [0, down_split_k) on NoC 0; this RISC reads
@@ -440,8 +492,8 @@ void kernel_main() {
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller
             // divisor for the tail); chunk starts are uniform at chunk*chunk_M_max.
             // Contiguous row map: this core owns rows [row0, row0 + per_core_M).
-            const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
-            const uint32_t row0 = chunk * chunk_M_max + my_mt * per_core_M;
+            const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_rt);
+            const uint32_t row0 = chunk * chunk_M_rt + my_mt * per_core_M;
             const uint32_t col0 = my_nt_d * per_core_N_d;
             // The DOWN matmul packs and pushes the FULL compile-time-MAX ring (its
             // L1_ACC needs full-ring cycling), so DRAIN all d_in1_num_subblocks_M

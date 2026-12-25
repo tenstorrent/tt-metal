@@ -99,4 +99,33 @@ inline void situ_glu_init() {
     tanh_init</*APPROXIMATION_MODE=*/false, /*is_fp32_dest_acc_en=*/false>();
 }
 
+// Non-gated ReLU^2 with a tanh soft cap (Mistral 5 Flash Preview routed experts):
+//   result = relu(cap * tanh(gate / cap))^2,   cap = Config::cap
+// A binary (gate, up, out) op so it drops into the gated routed-expert pipeline: `up` is ignored.
+// Shares situ_glu's init (tanh constants).
+struct Relu2SoftcapConfigM5F {
+    static constexpr float cap = 16.0f;
+};
+
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8, class Config = Relu2SoftcapConfigM5F>
+inline void calculate_relu2_softcap(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
+    constexpr float cap = Config::cap;
+    constexpr float inv_cap = 1.0f / Config::cap;
+    constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    (void)up_tile_idx;
+
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
+        sfpi::vFloat capped = _sfpu_softcap_(gate, cap, inv_cap);
+        v_if(capped < 0.0f) { capped = 0.0f; }
+        v_endif;
+        sfpi::vFloat result = capped * capped;
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[out_tile_idx * dst_tile_size] = result;
+        sfpi::dst_reg++;
+    }
+}
+
 }  // namespace ckernel::sfpu

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -174,6 +175,13 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // built once against expert 0's weights; the kernels loop over experts and
     // vary only the per-expert base address.
     const uint32_t experts_per_chip = op.experts_per_chip;
+    // Non-gated FFN (ReluSquaredSoftcap): no up read / multicast / matmul and no up CBs; see the types header.
+    const bool non_gated = op.non_gated;
+    // Whether the L1 fitter may spend the freed up-CB L1 on a wider gate K-block. Off by default: in0_block_w_gu sets
+    // how many bf16 partial-sum roundings the PACKER_L1_ACC accumulation takes over K, so a non-gated program blocked
+    // like the gated one is BIT-IDENTICAL to it (gate passed as gate and up), and a wider one is not (it rounds less
+    // often). DS_NON_GATED_WIDE_K=1 opts in. NOTE: read at program build, not part of the program hash (experiment knob).
+    const bool fit_without_up = non_gated && std::getenv("DS_NON_GATED_WIDE_K") != nullptr;
     const auto& x_shape = t.x.padded_shape();
     const auto& gate_shape = t.gate_projs[0].padded_shape();
     const auto& down_shape = t.down_projs[0].padded_shape();
@@ -186,8 +194,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const uint32_t K_down_tiles = down_shape[-2] / TILE;       // = hidden / TILE
     const uint32_t N_down_tiles_full = down_shape[-1] / TILE;  // = emb / TILE
 
-    // Blackhole compute grid is 13x10 worker cores; we use the bottom-left
-    // 11x8 = 88 to leave headroom for dispatch and to give per_core_M /
+    // The Blackhole compute grid (compute_with_storage_grid_size) is 12x10 worker cores on the p150 boards this
+    // runs on (not 13x10: not all 130 Tensix are handed to ops); we use the bottom-left
+    // 11x8 = 88 (11x10 in non-gated mode, below) to leave headroom for dispatch and to give per_core_M /
     // per_core_N clean divisors of common chunk sizes (chunk_M_tiles values
     // {16, 24, ..., 64} all divide by GRID_Y=8). N-axis is rounded UP to a
     // multiple of GRID_X via ceil_div per_core_N. Phantom tiles past the
@@ -211,6 +220,17 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // simply uses fewer of the reserved tiles.
     uint32_t GRID_X = kCoreGridX;
     uint32_t GRID_Y = kCoreGridY;
+    const auto grid_size = t.x.device()->compute_with_storage_grid_size();
+    // Non-gated: spread the M (token) axis over kNonGatedGridY rows instead of 8 when the device has them. A hot
+    // expert's chunks are COMPUTE-bound (gate matmul, activation and down matmul run back to back on every core and
+    // fill the chunk; the weight re-reads hide under them), so more M-row cores is fewer chunks for the same work.
+    // GRID_X, hence per_core_N and every K-block width, is unchanged: the M split never enters an output tile's K
+    // accumulation, so the result is bit-identical to the 8-row program. The kernels learn the row count from the
+    // URE_GRID_Y define (adaptive_chunk.hpp). Gated programs keep the shared kCoreGridY.
+    constexpr uint32_t kNonGatedGridY = 10;
+    if (non_gated && grid_size.y >= kNonGatedGridY) {
+        GRID_Y = kNonGatedGridY;
+    }
     // chunk_M_tiles is the CB-sized MAXIMUM chunk (per_core_M_max = 4). The host
     // deliberately does NOT pick a chunk from M_tiles_full any more: all three
     // kernels derive the ACTUAL chunk_M_tiles / per_core_M / num_chunks at runtime
@@ -230,17 +250,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // shapes where the halved chunk count outweighs that, the L1 fit doubles this
     // back to 8 -- see kWidenMMinTilesPerBlock.
     //
-    // Keep this a POWER OF TWO * kCoreGridY: per_core_M_for_chunk() quantizes tail
-    // chunks to divisors of per_core_M_max.
-    constexpr uint32_t kMaxChunkMTiles = 4 * kCoreGridY;  // per_core_M <= 4 (see above)
+    // per_core_M_for_chunk() sizes a tail chunk to its rows (any per_core_M in [1, max]); non-gated programs widen
+    // the max further below, into the L1 the up / gate_intermed CBs leave free.
+    const uint32_t kMaxChunkMTiles = 4 * GRID_Y;  // per_core_M <= 4 (see above)
     uint32_t chunk_M_tiles = kMaxChunkMTiles;
     uint32_t in0_block_w_gu = 16;
-    const auto grid_size = t.x.device()->compute_with_storage_grid_size();
     TT_FATAL(
-        grid_size.x >= kCoreGridX && grid_size.y >= kCoreGridY,
+        grid_size.x >= GRID_X && grid_size.y >= GRID_Y,
         "unified_routed_expert_ffn: expected at least {}x{} compute grid, got {}x{}",
-        kCoreGridX,
-        kCoreGridY,
+        GRID_X,
+        GRID_Y,
         grid_size.x,
         grid_size.y);
     // per_core_M upper bound (the CB-sized max). The adaptive L1-budget guard
@@ -451,7 +470,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // The resulting per_core_M is the CB-sized MAX; the runtime picker never
     // exceeds it. This mirrors the CB allocations in the "circular buffers"
     // section below; keep the two in sync.
-    const auto cb_footprint_bytes = [&](uint32_t M, uint32_t w_gu) -> uint64_t {
+    // with_up / with_gate_int: whether cb_in1_up + cb_mm_partials_up and cb_gate_intermed are counted. The fitter
+    // below always counts gate_intermed and counts up unless fit_without_up, so the default non-gated blocking stays
+    // the gated one; the non-gated M widening further down counts exactly what a non-gated program allocates.
+    const auto cb_footprint_bytes_for = [&](uint32_t M, uint32_t w_gu, bool with_up, bool with_gate_int) -> uint64_t {
         uint64_t total = 0;
         total += static_cast<uint64_t>(M * w_gu * 2) * in0_x_tile_size;  // cb_in0_x
         if (op.x_is_row_major) {
@@ -459,12 +481,18 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             total += static_cast<uint64_t>(M * w_gu) * in0_x_tile_size;        // cb_x_tilized (bf8_b)
         }
         total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * gate_tile_size;          // cb_in1_gate
-        total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * up_tile_size;            // cb_in1_up
+        if (with_up) {
+            total += static_cast<uint64_t>(w_gu * per_core_N_gu * 2) * up_tile_size;  // cb_in1_up
+        }
         total += static_cast<uint64_t>(in0_block_w_d * per_core_N_d * 2) * down_tile_size;  // cb_in1_down
-        total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;             // cb_gate_intermed
+        if (with_gate_int) {
+            total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;  // cb_gate_intermed
+        }
         total += static_cast<uint64_t>(M * per_core_N_gu) * intermed_tile_size;             // cb_activated
         total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_gu
-        total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;          // cb_mm_partials_up
+        if (with_up) {
+            total += static_cast<uint64_t>(M * per_core_N_gu) * partials_gu_tile_size;  // cb_mm_partials_up
+        }
         total += static_cast<uint64_t>(M * per_core_N_d) * partials_d_tile_size;            // cb_mm_partials_d
         total += static_cast<uint64_t>(cb_out_tiles) * out_tile_size;                       // cb_out
         total += static_cast<uint64_t>(M * in0_block_w_d * 2) * intermed_tile_size;         // cb_in0_down_full
@@ -478,6 +506,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
             total += static_cast<uint64_t>(M) * TILE * sizeof(uint32_t);  // cb_x_row_idx
         }
         return total;
+    };
+    const auto cb_footprint_bytes = [&](uint32_t M, uint32_t w_gu) -> uint64_t {
+        return cb_footprint_bytes_for(M, w_gu, /*with_up=*/!fit_without_up, /*with_gate_int=*/true);
     };
 
     // Real per-core L1 available for CBs (total minus the firmware/kernel
@@ -557,7 +588,10 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const auto [wide_M, wide_w] = fit_config(per_core_M * 2);
     if (wide_M == per_core_M * 2 && wide_w < fit_w) {
         const uint32_t extra_blocks = K_gate_tiles / wide_w - K_gate_tiles / fit_w;
-        const uint32_t weight_tiles = 2 * K_gate_tiles * N_gate_tiles_full + K_down_tiles * N_down_tiles_full;
+        // Non-gated streams gate alone: one K x N weight instead of two (only when fitted on its own L1, so that the
+        // default non-gated blocking stays the gated one).
+        const uint32_t weight_tiles =
+            (fit_without_up ? 1u : 2u) * K_gate_tiles * N_gate_tiles_full + K_down_tiles * N_down_tiles_full;
         if (extra_blocks > 0 && weight_tiles / extra_blocks >= kWidenMMinTilesPerBlock) {
             fit_M = wide_M;
             fit_w = wide_w;
@@ -566,6 +600,22 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
 
     per_core_M = fit_M;
     in0_block_w_gu = fit_w;
+    // Non-gated: spend the L1 the program does not allocate (cb_in1_up, cb_mm_partials_up, cb_gate_intermed) on a
+    // LARGER M chunk at the SAME gate K-block width. in0_block_w_gu sets where the bf16 running sum rounds over K, so it
+    // stays the gated fit above (bit-identical to the gated program); per_core_M only splits the tokens, which no
+    // output tile's accumulation sees. A hot expert's chunk costs a fixed ~60 us (the gate/down weight pipeline filling
+    // and draining around the compute) plus ~36 us per tile-row a core owns, so fewer, taller chunks cut the fixed
+    // part: e.g. 4096 tokens on 10 rows go from 40+40+40+8 tile-rows (4 chunks) to 70+58 (2 chunks). The tail chunk
+    // still shrinks to its rows (adaptive_chunk::per_core_M_for_chunk accepts any per_core_M in [1, max]).
+    constexpr uint32_t kNonGatedMaxPerCoreM = 8;
+    if (non_gated && !fit_without_up) {
+        for (uint32_t M = kNonGatedMaxPerCoreM; M > per_core_M; --M) {
+            if (cb_footprint_bytes_for(M, in0_block_w_gu, /*with_up=*/false, /*with_gate_int=*/false) <= l1_budget) {
+                per_core_M = M;
+                break;
+            }
+        }
+    }
     chunk_M_tiles = per_core_M * GRID_Y;
 
     // in0_block_w_gu must divide K_gate_tiles (the gate/up K-loop bound); the
@@ -693,7 +743,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     // UP_WRITER_MCAST scheme (writer NoC-1-multicasts `up`) is no longer
     // selectable. kEnableSplitUp picks UP_SPLIT for all layouts.
     constexpr bool kEnableSplitUp = true;
-    uint32_t up_mode = kEnableSplitUp ? 2 : 0;
+    // Non-gated: up_mode 1 (the retired UP_WRITER_MCAST number) means "no up at all" here -- the reader neither
+    // reads nor multicasts up and the writer does not read it, so no up_go/up_done sems are allocated either.
+    uint32_t up_mode = non_gated ? 1 : (kEnableSplitUp ? 2 : 0);
     const bool reader_reads_up = (up_mode == 0);                   // reader issues up DRAM read
     const bool reader_mcasts_up = (up_mode == 0 || up_mode == 2);  // reader NoC-0 mcasts up
     // Local same-core handshake sems (UP_SPLIT only): up_go (reader -> writer:
@@ -780,10 +832,15 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         make_cb(CB_X_TILIZED, in0_x_df, /*tiles=*/gu_in0_block_num_tiles, in0_x_tile_size);
     }
     make_cb(CB_IN1_GATE, gate_df, /*tiles=*/gu_in1_block_num_tiles * 2, gate_tile_size);
-    make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size);
+    if (!non_gated) {
+        make_cb(CB_IN1_UP, up_df, /*tiles=*/gu_in1_block_num_tiles * 2, up_tile_size);
+    }
     make_cb(CB_IN1_DOWN, down_df, /*tiles=*/d_in1_block_num_tiles * 2, down_tile_size);
     // Intermediate L1 buffers hold one full per-core block each.
-    make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
+    // Non-gated: never used (the activation reads cb_mm_partials_gu and writes cb_activated), so not allocated.
+    if (!non_gated) {
+        make_cb(CB_GATE_INT, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
+    }
     // cb_up_intermed removed — multiply reads cb_partials_up directly.
     make_cb(CB_ACTIVATED, intermed_df, /*tiles=*/gu_out_block_num_tiles, intermed_tile_size);
     // Partials CBs: sized to the full per-core output block. Within ONE
@@ -798,7 +855,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         partials_gu_tile_size);
     // Second gate/up matmul accumulator (cb_partials_up), used by the fused
     // gate+up phase to share x reads across both matmuls.
-    make_cb(CB_PARTIALS_UP, partials_gu_df, /*tiles=*/gu_out_block_num_tiles, partials_gu_tile_size);
+    if (!non_gated) {
+        make_cb(CB_PARTIALS_UP, partials_gu_df, /*tiles=*/gu_out_block_num_tiles, partials_gu_tile_size);
+    }
     make_cb(
         CB_PARTIALS_D,
         partials_d_df,
@@ -843,9 +902,13 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         check_ring("cb_x_tilized", gu_in0_block_num_tiles, in0_block_w_gu);
     }
     // gate/up intermediates and their accumulators move one gate/up subblock at a time.
-    check_ring("cb_gate_intermed", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+    if (!non_gated) {
+        check_ring("cb_gate_intermed", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+    }
     check_ring("cb_partials_gu", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
-    check_ring("cb_partials_up", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+    if (!non_gated) {
+        check_ring("cb_partials_up", gu_out_block_num_tiles, gu_out_subblock_h * gu_out_subblock_w);
+    }
     // The reader drains cb_activated one down K-block at a time; in0_block_w_d ==
     // per_core_N_gu makes that granule the whole block, which this pins.
     check_ring("cb_activated", gu_out_block_num_tiles, per_core_M * in0_block_w_d);
@@ -856,7 +919,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     check_ring("cb_out", cb_out_tiles, d_row_granule);
     check_ring("cb_in0_down_full", d_in0_block_num_tiles * 2, d_in0_block_num_tiles);
     check_ring("cb_in1_gate", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
-    check_ring("cb_in1_up", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
+    if (!non_gated) {
+        check_ring("cb_in1_up", gu_in1_block_num_tiles * 2, gu_in1_block_num_tiles);
+    }
     check_ring("cb_in1_down", d_in1_block_num_tiles * 2, d_in1_block_num_tiles);
 
     // Scratch CBs for the device-side count lookup. The reader does a single
@@ -1025,6 +1090,19 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         tt::tt_metal::TensorAccessorArgs(t.down_biases[0].buffer()).append_to(reader_ct_args);
         reader_defines.emplace_back("FUSE_BIAS", "1");
     }
+    // Non-gated: spread a hot expert's rows evenly over its chunks (adaptive_chunk::layout_chunk).
+    const bool balanced_chunks = non_gated;
+    if (non_gated) {
+        reader_defines.emplace_back("NON_GATED", "1");
+    }
+    if (balanced_chunks) {
+        reader_defines.emplace_back("URE_BALANCED_CHUNKS", "1");
+    }
+    // The kernels' M-row count (adaptive_chunk::kGridY) when it is not the default 8.
+    const bool define_grid_y = GRID_Y != kCoreGridY;
+    if (define_grid_y) {
+        reader_defines.emplace_back("URE_GRID_Y", std::to_string(GRID_Y));
+    }
     // x_row_index accessor: last in the reader's accessor stream (after the optional bias block).
     if (op.x_indexed) {
         tt::tt_metal::TensorAccessorArgs(t.x_row_index->buffer()).append_to(reader_ct_args);
@@ -1115,6 +1193,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
+    if (non_gated) {
+        // The writer multicasts gate alone (no up read) when IN1_WRITER_MCAST is on.
+        writer_kernel_desc.defines.emplace_back("NON_GATED", "1");
+    }
+    if (define_grid_y) {
+        writer_kernel_desc.defines.emplace_back("URE_GRID_Y", std::to_string(GRID_Y));
+    }
+    if (balanced_chunks) {
+        writer_kernel_desc.defines.emplace_back("URE_BALANCED_CHUNKS", "1");
+    }
     writer_kernel_desc.config = tt::tt_metal::WriterConfigDescriptor{};
 
     // Compute kernel compile-time args: positional + named CB ids.
@@ -1220,6 +1308,9 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // Clamped SiLU-GLU (DeepSeek V4), with limit=10.0 (ClampedSiluGluConfigDsV4) baked
         // into the kernel.
         compute_defines.emplace_back("CLAMPED_SILU_GLU", "1");
+    } else if (op.activation == RoutedExpertActivation::ReluSquaredSoftcap) {
+        // Non-gated relu(16 tanh(gate/16))^2 (Mistral 5 Flash Preview); `up` is ignored.
+        compute_defines.emplace_back("RELU2_SOFTCAP", "1");
     }
     if (fuse_bias) {
         // FUSE_BIAS: add gate/up bias (broadcast across rows) before the fused binary
@@ -1234,6 +1325,16 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     if (op.weights_tile_transposed) {
         // Weight tiles stored transposed within themselves: every matmul transposes in1 as it unpacks it.
         compute_defines.emplace_back("WEIGHTS_TILE_TRANSPOSED", "1");
+    }
+    if (non_gated) {
+        // Gate matmul only, then the unary relu2-softcap on the gate accumulator.
+        compute_defines.emplace_back("NON_GATED", "1");
+    }
+    if (define_grid_y) {
+        compute_defines.emplace_back("URE_GRID_Y", std::to_string(GRID_Y));
+    }
+    if (balanced_chunks) {
+        compute_defines.emplace_back("URE_BALANCED_CHUNKS", "1");
     }
 
     tt::tt_metal::KernelDescriptor compute_kernel_desc;

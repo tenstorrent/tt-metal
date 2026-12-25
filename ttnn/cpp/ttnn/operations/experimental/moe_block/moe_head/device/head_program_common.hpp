@@ -78,12 +78,14 @@ constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFl
 // (router iterations: router core 0's go count; skip_padding_chunks: the BRISC's live row chunks - the named arg
 // live_chunks_flag_id)
 constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
+// (no shared expert, skip_padding_chunks: the NCRISC read the live row chunks - the BRISC re-arms both after it)
+constexpr uint32_t kLiveChunksReadFlag = 224;
 // (the "ewords" region's bytes: up to its last flag - 256, 64 words)
 constexpr uint32_t kEngineWordsBytes = kLiveChunksFlag + kFlagBytes;
 static_assert(
     kRouterXReadyFlag < kLiveChunksFlag && kRouterWReadyFlag < kLiveChunksFlag && kRouterXSentFlag < kLiveChunksFlag &&
         kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag && kWAckFlag < kLiveChunksFlag &&
-        kRouterGoFlag < kLiveChunksFlag,
+        kRouterGoFlag < kLiveChunksFlag && kLiveChunksReadFlag < kLiveChunksFlag,
     "the ewords region ends at its last flag, kLiveChunksFlag");
 static_assert(kEngineWordsBytes == 256, "the ewords region: 64 words");
 // (a port's mailbox, the "mbox" persistent words - bytes from its base: the reduce-scatter hand-off words

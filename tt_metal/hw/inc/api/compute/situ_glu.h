@@ -58,6 +58,41 @@ ALWI void situ_glu_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMod
 }
 
 /**
+ * Element-wise relu(cap * tanh(gate / cap))^2 over the tile at idst0 (gate), cap = 16 (Mistral 5 Flash Preview
+ * routed experts). idst1 (up) is ignored; the signature is the gated ops' so the routed-expert pipeline can call it.
+ * Initialise with situ_glu_tile_init() (same tanh constants).
+ */
+ALWI void relu2_softcap_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorMode vector_mode = VectorMode::RC) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_relu2_softcap,
+        (DST_ACCUM_MODE, 8 /* ITERATIONS */, sfpu::Relu2SoftcapConfigM5F),
+        idst0,
+        idst1,
+        odst,
+        vector_mode)));
+}
+
+/**
+ * Unary form of relu2_softcap_tile for a non-gated pipeline: relu(cap * tanh(x / cap))^2 over the tile at idst, in
+ * place. It runs the very same SFPU function as the binary form (calculate_relu2_softcap, which never reads its up
+ * operand) with idst as gate, up and output, so its results are bit-identical to relu2_softcap_tile(idst, any, idst).
+ * Initialise with situ_glu_tile_init().
+ */
+ALWI void relu2_softcap_unary_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+    MATH((SFPU_BINARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_relu2_softcap,
+        (DST_ACCUM_MODE, 8 /* ITERATIONS */, sfpu::Relu2SoftcapConfigM5F),
+        idst,
+        idst,
+        idst,
+        vector_mode)));
+}
+
+/**
  * Please refer to documentation for any_init.
  */
 ALWI void situ_glu_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init))); }

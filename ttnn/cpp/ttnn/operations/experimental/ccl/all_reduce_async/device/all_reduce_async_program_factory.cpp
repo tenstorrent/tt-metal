@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "all_reduce_async_program_factory.hpp"
+#include "ttnn/operations/nanbeige_opt_in.hpp"
 #include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 
 #include <algorithm>
@@ -341,7 +342,12 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
     const uint32_t reserved_packet_header_cb_index = tt::CBIndex::c_3;
     const uint32_t residual_cb_index = tt::CBIndex::c_4;
     const uint32_t ag_cb_index = tt::CBIndex::c_5;
-    const uint32_t rs_cb_pages = 2 * kOneShotRsBatchChunks * chunk_tiles;
+    // FP32 tiles double staging bytes. Two-chunk batches preserve the reader/
+    // writer protocol and leave L1 space for the persistent operands and output.
+    const uint32_t rs_batch_chunks =
+        mesh_device->arch() == tt::ARCH::BLACKHOLE && input_tensor.dtype() == DataType::FLOAT32 ? 2
+                                                                                                : kOneShotRsBatchChunks;
+    const uint32_t rs_cb_pages = 2 * rs_batch_chunks * chunk_tiles;
     desc.cbs.push_back(tt::tt_metal::CBDescriptor{
         .total_size = rs_cb_pages * in_page_size,
         .core_ranges = sender_worker_core_range,
@@ -467,6 +473,14 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         compute_config.fp32_dest_acc_en = true;
         compute_config.dst_full_sync_en = true;
     }
+    // Opt-in (TTNN_NANBEIGE_PRECISION): FP32 operands reach DEST unnarrowed and are summed on the SFPU.
+    if (ttnn::nanbeige::precision() && mesh_device->arch() == tt::ARCH::BLACKHOLE &&
+        input_tensor.dtype() == DataType::FLOAT32 && operation_attributes.fp32_dest_acc) {
+        compute_desc.defines.emplace_back("FP32_SFPU_REDUCTION", "1");
+        compute_config.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+        compute_config.unpack_to_dest_mode[reduction_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        compute_config.unpack_to_dest_mode[residual_cb_index] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    }
     compute_desc.config = compute_config;
     desc.kernels.push_back(std::move(compute_desc));
 
@@ -482,7 +496,7 @@ tt::tt_metal::ProgramDescriptor create_one_shot_descriptor(
         in_page_size,
         out_page_size,
         chunk_tiles,
-        kOneShotRsBatchChunks,
+        rs_batch_chunks,
         ag_ready_sem_id,
     };
     // The reader reads the input shards and the output shards. The accessor args follow in that order.
@@ -1004,6 +1018,17 @@ tt::tt_metal::ProgramDescriptor AllReduceAsyncMeshWorkloadFactory::create_descri
         // fp32 dest accumulation -> ring sum independent of ETH arrival order.
         reduction_compute_config.fp32_dest_acc_en = true;
         reduction_compute_config.dst_full_sync_en = true;
+    }
+    // Opt-in (TTNN_NANBEIGE_PRECISION), as in the one-shot factory above.
+    if (ttnn::nanbeige::precision() && input_tensor.device()->arch() == tt::ARCH::BLACKHOLE &&
+        input_tensor.dtype() == DataType::FLOAT32 && operation_attributes.fp32_dest_acc) {
+        reduction_compute_kernel_desc.defines.emplace_back("FP32_SFPU_REDUCTION", "1");
+        reduction_compute_config.unpack_to_dest_mode.assign(
+            NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
+        reduction_compute_config.unpack_to_dest_mode[reduction_cb_index] =
+            tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        reduction_compute_config.unpack_to_dest_mode[residual_cb_index] =
+            tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     }
     reduction_compute_kernel_desc.config = reduction_compute_config;
     desc.kernels.push_back(std::move(reduction_compute_kernel_desc));

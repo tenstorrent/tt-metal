@@ -10,7 +10,12 @@
 //    the shared expert's l x the block stride further)
 //  - pushes them to worker_tilize_add_compute (CB_ROWS, CB_SHARED_EXPERT); skip_padding: the block's live row-tile
 //    mask via CB_LIVE_ROW_TILES
-//  - no semaphores: synchronises only through the CBs
+//  - pace_row_tiles > 0 (no shared expert): reads a live row tile only once every carrying port has started the live
+//    row tile pace_row_tiles earlier (PACE_SEM: +1 from each carrying port a live row tile it starts,
+//    port_staging_reader; re-armed at the end). Unpaced, the workers' DRAM traffic (y_own's reads, the staging /
+//    output writes) bunches into the call's first third and the fabric-bound port phase comes out ~15% longer (pacing
+//    the ports instead does not help); with the shared expert the reader's own reads pace it
+//  - otherwise synchronises only through the CBs
 // Note: NoC 1 is safe for DRAM here: y_own and the shared expert were written by an earlier program, not by this one
 
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
@@ -20,8 +25,8 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
-// (moe_tail_program_factory's all_to_all_cb)
-constexpr uint32_t CB_ROWS = 0, CB_SHARED_EXPERT = 2;
+// (moe_tail_program_factory's all_to_all_cb; the pace semaphore's id, port_common.hpp's PACE_SEM)
+constexpr uint32_t CB_ROWS = 0, CB_SHARED_EXPERT = 2, PACE_SEM = 1;
 
 void kernel_main() {
     moe_block_args::load();  // (my args: this chip's block of the DRAM table, common/args_table.hpp)
@@ -36,6 +41,7 @@ void kernel_main() {
     constexpr uint32_t shared_expert_block_stride_bytes =
         get_named_compile_time_arg_val(moe_tail_named_args::kSharedExpertBlockStrideBytes);
     constexpr bool skip_padding = get_named_compile_time_arg_val(moe_tail_named_args::kSkipPadding) != 0;
+    constexpr uint32_t pace_row_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kPaceRowTiles);
     // (a row-major row of one tile column: TILE_WIDTH bfloat16 values)
     constexpr uint32_t tile_row_bytes = moe_block_tiles::kBf16TileBytes / tt::constants::TILE_HEIGHT;
 
@@ -43,6 +49,11 @@ void kernel_main() {
     const uint32_t first_column = moe_block_args::arg(2), owned_row_tiles = moe_block_args::arg(3);
     const uint32_t hidden_tiles = moe_block_args::arg(4);
     constexpr uint32_t padding_args = 5;
+    // (pace_row_tiles > 0: the carrying ports' count, after the padding args)
+    const uint32_t num_pacing_ports =
+        pace_row_tiles > 0 ? moe_block_args::arg(padding_args + (skip_padding ? 7 : 0)) : 0;
+    volatile tt_l1_ptr uint32_t* pace = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(PACE_SEM));
+    uint32_t live_row_tiles = 0;  // (this call's, every block's)
     for (uint32_t block = 0; block < row_blocks; ++block) {
         const auto rows =
             TensorAccessor(rows_args, rows_address + block * rows_block_stride_bytes, hidden_tiles * tile_row_bytes);
@@ -62,6 +73,12 @@ void kernel_main() {
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
             if (!row_tile_is_live<skip_padding>(live_mask, row_tile)) {
                 continue;
+            }
+            if constexpr (pace_row_tiles > 0) {  // (every carrying port has started live row tile - pace_row_tiles)
+                if (live_row_tiles >= pace_row_tiles) {
+                    noc_semaphore_wait_min(pace, num_pacing_ports * (live_row_tiles - pace_row_tiles + 1));
+                }
+                ++live_row_tiles;
             }
             cb_reserve_back(CB_ROWS, worker_columns);
             const uint32_t rows_l1 = get_write_ptr(CB_ROWS);
@@ -87,5 +104,10 @@ void kernel_main() {
                 cb_push_back(CB_SHARED_EXPERT, worker_columns);
             }
         }
+    }
+    if constexpr (pace_row_tiles > 0) {  // (every port's increments in, then re-armed)
+        noc_semaphore_wait_min(pace, num_pacing_ports * live_row_tiles);
+        noc_semaphore_inc(get_noc_addr(get_semaphore(PACE_SEM)), 0u - num_pacing_ports * live_row_tiles);
+        noc_async_atomic_barrier();
     }
 }

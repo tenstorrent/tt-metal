@@ -174,6 +174,15 @@ void kernel_main() {
     // array connection only forwards a single hop (deadlocks on e.g. the 4-device column of a 4x2
     // mesh). FABRIC_1D keeps the legacy array + per-target unicast handshake in the #else branch.
     static_assert(axis != ReplicateGroup::NONE, "FABRIC_2D combine requires a concrete cluster_axis");
+#ifdef SENDERS_PER_DIRECTION
+    // ONE connection (none at a line end): one routing plane, toward the peers on this sender's side of the
+    // line. The init / exit handshakes go on it to the mirror sender (same plane, other side) of each of those
+    // peers, which handshakes back on its own single connection to this core: this core sends and expects one
+    // handshake per peer on its side.
+    const uint32_t mirror_noc_x = get_arg_val<uint32_t>(rt_args_idx++);
+    const uint32_t mirror_noc_y = get_arg_val<uint32_t>(rt_args_idx++);
+    uint32_t handshakes_sent = 0;
+#endif
     uint32_t num_connections = get_arg_val<uint32_t>(rt_args_idx++);
     auto fabric_connections = tt::tt_fabric::RoutingPlaneConnectionManager::build_from_args<
         tt::tt_fabric::RoutingPlaneConnectionManager::BUILD_AND_OPEN_CONNECTION>(rt_args_idx, num_connections);
@@ -213,6 +222,12 @@ void kernel_main() {
                 return;
             }
             const uint8_t connection_slot = dir_to_slot[fabric_route];
+#ifdef SENDERS_PER_DIRECTION
+            if (connection_slot == DIR_TO_SLOT_EMPTY) {
+                continue;  // a peer on the other side: the other sender of this plane handshakes with it
+            }
+            handshakes_sent++;
+#endif
             ASSERT(connection_slot != DIR_TO_SLOT_EMPTY);
             if (connection_slot == DIR_TO_SLOT_EMPTY) {
                 return;
@@ -229,6 +244,9 @@ void kernel_main() {
         }
     };
 #else
+#ifdef SENDERS_PER_DIRECTION
+#error "SENDERS_PER_DIRECTION requires FABRIC_2D"
+#endif
     constexpr std::array<bool, 4> directions = DIRECTIONS;
     std::array<tt::tt_fabric::WorkerToFabricEdmSender, 4> fabric_connections;
     open_direction_connections_async(directions, fabric_connections, rt_args_idx);
@@ -238,7 +256,11 @@ void kernel_main() {
 #endif
 
     // Init semaphore exchange
+#ifdef SENDERS_PER_DIRECTION
+    const uint64_t init_noc_semaphore_addr = get_noc_addr(mirror_noc_x, mirror_noc_y, init_semaphore_address);
+#else
     const uint64_t init_noc_semaphore_addr = get_noc_addr(init_semaphore_address);
+#endif
 #ifdef FABRIC_2D
     combine_2d_unicast_handshake(init_noc_semaphore_addr, /*flush=*/false);
 #else
@@ -253,8 +275,13 @@ void kernel_main() {
         fabric_connections, sem_packet_header, dest_chip_ids, dest_mesh_ids, init_noc_semaphore_addr);
 #endif
 
+#ifdef SENDERS_PER_DIRECTION
+    const uint32_t handshake_count = handshakes_sent;  // == the peers on this side (the exit exchange repeats it)
+#else
+    constexpr uint32_t handshake_count = combine_devices - 1;
+#endif
     volatile tt_l1_ptr uint32_t* init_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(init_semaphore_address);
-    noc_semaphore_wait(init_sem_ptr, combine_devices - 1);
+    noc_semaphore_wait(init_sem_ptr, handshake_count);
     noc_semaphore_set(init_sem_ptr, 0);
 
     DPRINT_COMBINE("Fabric setup complete\n");
@@ -272,17 +299,59 @@ void kernel_main() {
 
     const auto output_addr_gen = TensorAccessor(output_args, output_addr);
 
+    // Pipelined row sends: a row (one c_3 page) is issued to the fabric without waiting for it to leave
+    // L1; its page is popped only at the next row's send, after a flush (the row drains from L1 while
+    // the next one is prepared), after a poll that finds no next row queued, or when the loop ends.
+    // At most one page is held: c_3 has 2 pages, so the reader can always fill the other one.
+    bool row_pending = false;
+    auto release_pending_row = [&]() {
+        if (row_pending) {
+#ifdef DEST_CHIP_ID
+            noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());  // payload + header left L1
+#endif
+            cb_pop_front(cb_route_info_id, 1);
+            row_pending = false;
+        }
+    };
+
+#ifdef DEST_CHIP_ID
+    // A row fits one fabric packet (always true for the 3 KB bf16 rows); larger rows keep the original
+    // split, flush-blocking send.
+    constexpr bool pipeline_rows = aligned_output_page_size <= fabric_max_packet_size;
+    // Both packet-header slots of cb_packet_header_id, alternated so the next row's header can be built
+    // while the previous row's header may still be in flight. Slot 1 is only used outside this loop
+    // otherwise (FABRIC_1D handshakes): flush its init-handshake use before reusing it here.
+    volatile PACKET_HEADER_TYPE* row_packet_headers[2] = {
+        unicast_packet_header,
+        reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_buffer_address + sizeof(PACKET_HEADER_TYPE))};
+    uint32_t row_header_idx = 0;
+    noc_async_writes_flushed(tt::tt_fabric::get_fabric_worker_noc());
+#endif
+
     {
         // DeviceZoneScopedN("combine-ethernet-flow");
         //  Sentinel-terminated fabric send loop
         while (true) {
-            cb_wait_front(cb_route_info_id, 1);
+            // With a row pending, the next row is the second page from the front of c_3. If the reader
+            // has not pushed it yet, release the pending row first rather than holding it while idle.
+            if (row_pending && !cb_pages_available_at_front(cb_route_info_id, 2)) {
+                release_pending_row();
+            }
+            cb_wait_front(cb_route_info_id, row_pending ? 2 : 1);  // cumulative: the held page + the next
             uint32_t cb_base = get_read_ptr(cb_route_info_id);
+            if (row_pending) {
+                const auto& cb_if = get_local_cb_interface(cb_route_info_id);
+                cb_base += cb_if.fifo_page_size;
+                if (cb_base >= cb_if.fifo_limit) {
+                    cb_base -= cb_if.fifo_size;
+                }
+            }
             volatile tt_l1_ptr uint32_t* route_info = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base);
             uint32_t route = route_info[0];
             {
                 // DeviceZoneScopedN("combine-waiting-for-route-info");
                 if (route == ROUTE_INFO_SENTINEL) {
+                    release_pending_row();  // FIFO order: the held row's page first, then the sentinel
                     cb_pop_front(cb_route_info_id, 1);
                     break;
                 }
@@ -322,24 +391,47 @@ void kernel_main() {
 #else
                 auto& payload_sender = fabric_connections[fabric_route];
 #endif
-                ccl_routing_utils::fabric_set_line_unicast_route(
-                    pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
-                fabric_send_noc_unicast<fabric_max_packet_size>(
-                    output_addr_gen,
-                    payload_sender,
-                    unicast_packet_header,
-                    output_data_addr,
-                    output_page_idx,
-                    (int)aligned_output_page_size,
-                    l1_alignment);
-                noc_async_writes_flushed();  // Ensure output data departed L1 before freeing CB slot
+                if constexpr (pipeline_rows) {
+                    // Same header fields and payload bytes as fabric_send_noc_unicast's single-packet case.
+                    volatile PACKET_HEADER_TYPE* row_header = row_packet_headers[row_header_idx];
+                    ccl_routing_utils::fabric_set_line_unicast_route(pkt_hdr_for_route_helper(row_header), pkt_route_info);
+                    tt::tt_fabric::linear::to_noc_unicast_write(
+                        align(aligned_output_page_size, l1_alignment), row_header, output_page_idx, output_addr_gen, 0);
+
+                    payload_sender.wait_for_empty_write_slot();
+                    release_pending_row();  // previous row drained while this one was prepared
+
+                    payload_sender.send_payload_without_header_non_blocking_from_address(
+                        output_data_addr, aligned_output_page_size);
+                    payload_sender.send_payload_non_blocking_from_address(
+                        reinterpret_cast<uint32_t>(row_header), sizeof(PACKET_HEADER_TYPE));
+                    row_header_idx ^= 1;
+                    row_pending = true;  // page popped at the next send / empty poll / loop end
+                } else {
+                    release_pending_row();  // never set on this path; keeps the page order trivially FIFO
+                    ccl_routing_utils::fabric_set_line_unicast_route(
+                        pkt_hdr_for_route_helper(unicast_packet_header), pkt_route_info);
+                    fabric_send_noc_unicast<fabric_max_packet_size>(
+                        output_addr_gen,
+                        payload_sender,
+                        unicast_packet_header,
+                        output_data_addr,
+                        output_page_idx,
+                        (int)aligned_output_page_size,
+                        l1_alignment);
+                    noc_async_writes_flushed();  // Ensure output data departed L1 before freeing CB slot
+                }
             }
 #endif
 
-            // Pop the route-info CB, which also carries the output payload (merged CB).
-            cb_pop_front(cb_route_info_id, 1);
+            // Pop the route-info CB, which also carries the output payload (merged CB), unless the row
+            // was issued pipelined (popped later by release_pending_row once it has left L1).
+            if (!row_pending) {
+                cb_pop_front(cb_route_info_id, 1);
+            }
         }
     }
+    release_pending_row();  // defensive: the sentinel path has already released (flushed + popped) it
 
 #ifdef DEST_CHIP_ID
     // Defensive: drain pending local NOC writes before fabric atomic-inc traffic,
@@ -356,7 +448,11 @@ void kernel_main() {
     //     the receiver EDM holds the atomic-inc until our prior writes commit (the init handshake uses
     //     the default flush=false since it has no prior writes to order against).
     {
+#ifdef SENDERS_PER_DIRECTION
+        const uint64_t exit_noc_semaphore_addr = get_noc_addr(mirror_noc_x, mirror_noc_y, exit_semaphore_address);
+#else
         const uint64_t exit_noc_semaphore_addr = get_noc_addr(exit_semaphore_address);
+#endif
 #ifdef FABRIC_2D
         combine_2d_unicast_handshake(exit_noc_semaphore_addr, /*flush=*/true);
 #else
@@ -378,7 +474,7 @@ void kernel_main() {
 
         volatile tt_l1_ptr uint32_t* exit_sem_ptr =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(exit_semaphore_address);
-        noc_semaphore_wait(exit_sem_ptr, combine_devices - 1);
+        noc_semaphore_wait(exit_sem_ptr, handshake_count);
         noc_semaphore_set(exit_sem_ptr, 0);
     }
 

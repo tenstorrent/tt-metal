@@ -10,6 +10,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/nanbeige_opt_in.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -72,6 +73,17 @@ ttnn::device_operation::ProgramArtifacts create_single_tile_decode_artifacts(
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
 
+    // Opt-in (TTNN_NANBEIGE_PRECISION=1): keep BF16 operands, but defer product rounding until the final sum
+    // (Float32 cos/sin products, added on the SFPU from DEST; the kernels take this path under HF_ROPE_FP32_PRODUCTS).
+    const bool fp32_rotary_products =
+        ttnn::nanbeige::precision() && device->arch() == tt::ARCH::BLACKHOLE && fp32_dest_acc_en &&
+        input_cb_data_format == tt::DataFormat::Float16_b && cos_cb_data_format == tt::DataFormat::Float16_b &&
+        sin_cb_data_format == tt::DataFormat::Float16_b && output_cb_data_format == tt::DataFormat::Float16_b;
+    KernelSpec::CompilerOptions compute_compiler_options{.opt_level = KernelBuildOptLevel::O3};
+    if (fp32_rotary_products) {
+        compute_compiler_options.defines.emplace("HF_ROPE_FP32_PRODUCTS", "1");
+    }
+
     CoreRange all_cores = shard_spec->grid.bounding_box();
     uint32_t num_cores_x = all_cores.grid_size().x;
     uint32_t num_cores_y = all_cores.grid_size().y;
@@ -123,18 +135,20 @@ ttnn::device_operation::ProgramArtifacts create_single_tile_decode_artifacts(
         .data_format_metadata = input_cb_data_format,
     };
 
+    const auto cos_product_format = fp32_rotary_products ? tt::DataFormat::Float32 : input_cb_data_format;
     DataflowBufferSpec cos_interm_dfb{
         .unique_id = COS_INTERM_DFB,
-        .entry_size = input_single_tile_size,
+        .entry_size = fp32_rotary_products ? tt::tile_size(cos_product_format) : input_single_tile_size,
         .num_entries = num_interm_tiles,
-        .data_format_metadata = input_cb_data_format,
+        .data_format_metadata = cos_product_format,
     };
 
+    const auto sin_product_format = fp32_rotary_products ? tt::DataFormat::Float32 : input_cb_data_format;
     DataflowBufferSpec sin_interm_dfb{
         .unique_id = SIN_INTERM_DFB,
-        .entry_size = input_single_tile_size,
+        .entry_size = fp32_rotary_products ? tt::tile_size(sin_product_format) : input_single_tile_size,
         .num_entries = num_interm_tiles,
-        .data_format_metadata = input_cb_data_format,
+        .data_format_metadata = sin_product_format,
     };
 
     DataflowBufferSpec output_dfb{
@@ -175,13 +189,18 @@ ttnn::device_operation::ProgramArtifacts create_single_tile_decode_artifacts(
           OUTPUT_DFB}) {
         compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
     }
+    if (fp32_rotary_products) {
+        // The Float32 products go to DEST as they are, not through the TF32 source registers.
+        compute_hw_config.unpack_modes[COS_INTERM_DFB] = UnpackMode::UnpackToDest;
+        compute_hw_config.unpack_modes[SIN_INTERM_DFB] = UnpackMode::UnpackToDest;
+    }
 
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/compute/"
             "rotary_embedding_hf_single_tile_sharded.cpp"),
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = compute_compiler_options,
         .dfb_bindings = std::move(compute_dfb_bindings),
         .compile_time_args =
             {
@@ -292,6 +311,17 @@ ttnn::device_operation::ProgramArtifacts create_multi_tile_decode_artifacts(
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(device->arch(), operation_attributes.compute_kernel_config);
 
+    // Opt-in (TTNN_NANBEIGE_PRECISION=1): keep BF16 operands, but defer product rounding until the final sum
+    // (Float32 cos/sin products, added on the SFPU from DEST; the kernels take this path under HF_ROPE_FP32_PRODUCTS).
+    const bool fp32_rotary_products =
+        ttnn::nanbeige::precision() && device->arch() == tt::ARCH::BLACKHOLE && fp32_dest_acc_en &&
+        input_cb_data_format == tt::DataFormat::Float16_b && cos_cb_data_format == tt::DataFormat::Float16_b &&
+        sin_cb_data_format == tt::DataFormat::Float16_b && output_cb_data_format == tt::DataFormat::Float16_b;
+    KernelSpec::CompilerOptions compute_compiler_options{.opt_level = KernelBuildOptLevel::O3};
+    if (fp32_rotary_products) {
+        compute_compiler_options.defines.emplace("HF_ROPE_FP32_PRODUCTS", "1");
+    }
+
     CoreRange all_cores = shard_spec->grid.bounding_box();
     uint32_t num_cores_x = all_cores.grid_size().x;
     uint32_t num_cores_y = all_cores.grid_size().y;
@@ -346,18 +376,20 @@ ttnn::device_operation::ProgramArtifacts create_multi_tile_decode_artifacts(
         .data_format_metadata = input_cb_data_format,
     };
 
+    const auto cos_product_format = fp32_rotary_products ? tt::DataFormat::Float32 : cos_cb_data_format;
     DataflowBufferSpec cos_interm_dfb{
         .unique_id = COS_INTERM_DFB,
-        .entry_size = cos_single_tile_size,
+        .entry_size = fp32_rotary_products ? tt::tile_size(cos_product_format) : cos_single_tile_size,
         .num_entries = num_interm_tiles,
-        .data_format_metadata = cos_cb_data_format,
+        .data_format_metadata = cos_product_format,
     };
 
+    const auto sin_product_format = fp32_rotary_products ? tt::DataFormat::Float32 : sin_cb_data_format;
     DataflowBufferSpec sin_interm_dfb{
         .unique_id = SIN_INTERM_DFB,
-        .entry_size = sin_single_tile_size,
+        .entry_size = fp32_rotary_products ? tt::tile_size(sin_product_format) : sin_single_tile_size,
         .num_entries = num_interm_tiles,
-        .data_format_metadata = sin_cb_data_format,
+        .data_format_metadata = sin_product_format,
     };
 
     DataflowBufferSpec output_dfb{
@@ -398,13 +430,18 @@ ttnn::device_operation::ProgramArtifacts create_multi_tile_decode_artifacts(
           OUTPUT_DFB}) {
         compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
     }
+    if (fp32_rotary_products) {
+        // The Float32 products go to DEST as they are, not through the TF32 source registers.
+        compute_hw_config.unpack_modes[COS_INTERM_DFB] = UnpackMode::UnpackToDest;
+        compute_hw_config.unpack_modes[SIN_INTERM_DFB] = UnpackMode::UnpackToDest;
+    }
 
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = std::filesystem::path(
             "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/compute/"
             "rotary_embedding_hf_sharded.cpp"),
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = compute_compiler_options,
         .dfb_bindings = std::move(compute_dfb_bindings),
         .compile_time_args =
             {

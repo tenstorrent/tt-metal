@@ -59,6 +59,12 @@ constexpr uint32_t latent_chunk_bytes = get_named_compile_time_arg_val(x_gather_
 constexpr uint32_t reduce_scatter_passes = get_named_compile_time_arg_val(x_gather_names::kReduceScatterPasses);
 // a padded forward (padded_rows.hpp): the row chunks up to the last with a real row only
 constexpr bool skip_padding_chunks = get_named_compile_time_arg_val(x_gather_names::kSkipPaddingChunks) != 0;
+// no shared expert: the x gather is an all-to-all - an entry's packets go only to the row tiles some chip downstream
+// owns (TP chip p owns chunk-local row tiles p x_gather_owner_row_tiles .. - a chunk is a block of every owner, or the
+// one chunk the owners' rows in order: global_row_tile); the entries carry the owner masks (x_gather_walk)
+constexpr bool x_gather_owner_filter = get_named_compile_time_arg_val(x_gather_names::kXGatherOwnerFilter) != 0;
+constexpr uint32_t x_gather_owner_row_tiles = chunk_row_tiles / tp_size;
+static_assert(!x_gather_owner_filter || chunk_row_tiles % tp_size == 0, "the owner filter: whole owner blocks a chunk");
 
 constexpr uint32_t packets_per_k_step = (k_step_tiles + tiles_per_packet - 1) / tiles_per_packet;
 constexpr uint32_t packets_per_row_tile = k_steps_per_shard * packets_per_k_step;
@@ -197,9 +203,53 @@ constexpr uint32_t x_gather_link_rows(uint32_t link) {
 // step (the shard's steps after the earlier shards'), the packet's first tile within the shard's K and within the step,
 // its tiles, and its index in the link's full (part 0) walk of the chunk's shard (increasing along any part's walk: a
 // relay waits on the upstream's arrivals by it); segment_done(segment) after each segment.
+// x_gather_owner_filter (no shared expert): the links split each row tile's packets instead (packet p of a row tile,
+// p = step x packets_per_k_step + packet, on link p % gather_links - an owner's few row tiles a chunk would sit on
+// one link); only the row tiles whose owner is in send_owners (a bit a TP position) are visited, and the index counts
+// only the row tiles whose owner is in index_owners (the upstream's send_owners of the entry, whose packets the index
+// counts; send_owners within it): row r of them, its packet p at r x x_gather_link_packets(link) + p / gather_links.
+// The shard is one segment there (HeadModel: no shared expert, x_segments_per_shard 1): segment_done(0) after it.
+FORCE_INLINE uint32_t x_gather_link_packets(uint32_t link) {
+    return packets_per_row_tile / gather_links + (link < packets_per_row_tile % gather_links ? 1 : 0);
+}
 template <typename Visit, typename SegmentDone>
 FORCE_INLINE void x_gather_walk(
-    uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit, SegmentDone&& segment_done) {
+    uint32_t chunk,
+    uint32_t shard,
+    uint32_t part,
+    uint32_t link,
+    Visit&& visit,
+    SegmentDone&& segment_done,
+    uint32_t index_owners = ~0u,
+    uint32_t send_owners = ~0u) {
+    if constexpr (x_gather_owner_filter) {
+        static_assert(x_segments_per_shard == 1, "the owner filter: one segment a shard");
+        const uint32_t link_packets = x_gather_link_packets(link);
+        uint32_t rows = 0;  // (the chunk's row tiles in index_owners before this one)
+        for (uint32_t row_tile = chunk * chunk_row_tiles; row_tile < (chunk + 1) * chunk_row_tiles; ++row_tile) {
+            const uint32_t chunk_row_tile = row_tile - chunk * chunk_row_tiles;
+            const uint32_t owner = chunk_row_tile / x_gather_owner_row_tiles;
+            if (!((index_owners >> owner) & 1)) {
+                continue;  // (not in the upstream's packets: not counted)
+            }
+            if (((send_owners >> owner) & 1) && (part == 0 || (chunk_row_tile & 1) == part - 1)) {
+                for (uint32_t row_packet = link; row_packet < packets_per_row_tile; row_packet += gather_links) {
+                    const uint32_t step = row_packet / packets_per_k_step,
+                                   step_tile = (row_packet % packets_per_k_step) * tiles_per_packet;
+                    visit(
+                        row_tile,
+                        shard * k_steps_per_shard + step,
+                        step * k_step_tiles + step_tile,
+                        step_tile,
+                        k_step_tiles - step_tile < tiles_per_packet ? k_step_tiles - step_tile : tiles_per_packet,
+                        rows * link_packets + row_packet / gather_links);
+                }
+            }
+            ++rows;
+        }
+        segment_done(0);
+        return;
+    }
     constexpr uint32_t packets_per_segment_row = x_segment_steps * packets_per_k_step;
     const uint32_t link_rows_total = x_gather_link_rows(link);
     for (uint32_t segment = 0; segment < x_segments_per_shard; ++segment) {
@@ -233,6 +283,18 @@ FORCE_INLINE void x_gather_walk(
 template <typename Visit>
 FORCE_INLINE void x_gather_walk(uint32_t chunk, uint32_t shard, uint32_t part, uint32_t link, Visit&& visit) {
     x_gather_walk(chunk, shard, part, link, visit, [](uint32_t) {});
+}
+// (x_gather_owner_filter: the walk of the given owners, no segment callback - the stager's)
+template <typename Visit>
+FORCE_INLINE void x_gather_walk_owners(
+    uint32_t chunk,
+    uint32_t shard,
+    uint32_t part,
+    uint32_t link,
+    Visit&& visit,
+    uint32_t index_owners,
+    uint32_t send_owners) {
+    x_gather_walk(chunk, shard, part, link, visit, [](uint32_t) {}, index_owners, send_owners);
 }
 
 // ---- where a packet lands ----

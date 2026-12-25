@@ -49,6 +49,32 @@ Design notes:
   e.g. FABRIC_2D 8x4 or a 4x4 tray half) every row says hello Y+ except the far end, so the near end gets none (a
   wait for one would hang there) and the row before the far end two. A ring or 2 rows: one each.
 
+## No shared expert
+
+A non-latent model without a shared expert (`MoEModelDims.shared_expert_hidden_dim` none; a latent model needs one -
+`model_checks` refuses it): the head keeps its matmul cores - the gathered x still lands in their x own (the dispatch
+prep needs the owned tokens' full rows), the router's logits still run on them - but runs no gate / up, down, W reads,
+h exchange or reduce-scatter, and writes no y (`MoEHeadOutputs.shared_expert_output` none; the tail adds nothing).
+The kernels' named arg `shared_expert_enabled` (1 with a shared expert: the code it gates compiles as before) selects
+it: the BRISC, past the router's x, pushes a page of CB 0 (`xrdy`) a row chunk once XREADY says every shard of the
+chunk landed, and the compute runs that chunk's dispatch prep after it (no `dispatch_prep_last`); the NCRISC's W
+stream, arrivals and final-block credits are empty; the ports get an empty reduce-scatter block. The planner
+(`engine_width`: every column left of the movers'; `head_cost_without_shared_expert`) and the sizing
+(`SharedExpertSizing::size_without_shared_expert`: x own, `xrdy`, the prep's pages, the router's buffers) size it
+on their own. `prepare_moe_head_weights` takes no gate / up / down (and makes no W).
+
+Nothing then needs every row's full H on every TP chip (the router's x is the chip's own shard, the prep reads the
+owned rows only), so the x gather is an all-to-all (the ports' named arg `x_gather_owner_filter`,
+`HeadModel::owner_filter`): a port's entry carries the TP positions its packets reach (`HeadModel::send_owners`: the
+neighbour and the chips its relays of the shard reach) and `x_gather_walk` visits only the row tiles those chips own
+(chip p owns chunk-local row tiles p (chunk row tiles / TP) ..); a relayed entry's packet index counts the upstream's
+owners (`index_owners`), whose packets its arrival counts count. A row tile's packets alternate over the links (p % links:
+an owner's few row tiles a chunk would sit on one link). The watcher, XREADY and the prep are unchanged: a shard has
+"landed" once the rows this chip owns or relays did. On a line of 4 the busiest link carries one shard instead of three
+(M3 2x4 5120: the head 497 -> ~220 us). The x own still holds every row's slots (the other shards' non-owned rows are
+never written). The router's logits go ahead of the x (`logits_first`: the router, top-K and the planner are the
+head's critical path with the x), and the router x's row multicast goes in pieces under the next piece's reads.
+
 ## Padded chunks
 
 `moe_head(..., actual_start=s, actual_end=e)`: main's chunked-prefill metadata scalars as they are (one-element uint32

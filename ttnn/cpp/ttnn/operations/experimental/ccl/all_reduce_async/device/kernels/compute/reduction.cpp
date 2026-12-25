@@ -4,6 +4,10 @@
 
 #include <cstdint>
 #include "api/compute/eltwise_binary.h"
+#ifdef FP32_SFPU_REDUCTION
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/tile_move_copy.h"
+#endif
 #include "api/dataflow/circular_buffer.h"
 
 void kernel_main() {
@@ -39,6 +43,33 @@ void kernel_main() {
     }
     cb_out.reserve_back(block_num_tiles);
 
+#ifdef FP32_SFPU_REDUCTION
+    // The FPU operand path narrows Float32 to TF32 even with FP32 DEST.
+    // Copy full operands directly to DEST and fold complete tiles with SFPU.
+    compute_kernel_hw_startup(cb_in0, cb_out0);
+    copy_init(cb_in0);
+    add_binary_tile_init();
+    for (uint32_t tile = 0; tile < block_num_tiles; ++tile) {
+        tile_regs_acquire();
+        copy_tile(cb_in0, tile, 0);
+        for (uint32_t rank = 1; rank < num_blocks; ++rank) {
+            copy_tile(cb_in0, rank * block_num_tiles + tile, 1);
+            add_binary_tile(0, 1, 0);
+        }
+        if constexpr (fuse_residual) {
+            reconfig_data_format_srca(cb_in0, cb_residual);
+            copy_init(cb_residual);
+            copy_tile(cb_residual, tile, 1);
+            add_binary_tile(1, 0, 0);
+            reconfig_data_format_srca(cb_residual, cb_in0);
+            copy_init(cb_in0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_out0);
+        tile_regs_release();
+    }
+#else
     compute_kernel_hw_startup(cb_in0, cb_in1, cb_out0);
     add_init(cb_in0, cb_in1, true);
 
@@ -87,5 +118,6 @@ void kernel_main() {
         block_num_tiles_cnt += num_tiles_to_pack;
     }
 
+#endif
     cb_out.push_back(block_num_tiles);
 }

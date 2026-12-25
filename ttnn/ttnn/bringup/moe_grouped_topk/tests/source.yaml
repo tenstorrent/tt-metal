@@ -1,0 +1,10 @@
+# The source op's own tests, run in place against this fork (python -m bringup_fw.testing.fork_source).
+# Best-effort selection: see FORK_OP.md (the bring-up method), "Carry the source op's tests".
+upstream_sha: b4ef7e1f7746a1c6c653ef02a26c06006bea7df8
+swap:
+  ttnn.experimental.deepseek_prefill.moe_grouped_topk: ttnn.bringup.moe_grouped_topk
+tests:
+  - path: tests/ttnn/nightly/unit_tests/operations/experimental/deepseek_prefill/test_moe_grouped_topk.py
+    k: "1g"
+    mesh: [1, 1]
+    why: "the source's single-group (n_groups 1) configs, the path the exp score func uses: Kimi 384, DeepSeek-V4 256 / 384 experts, sigmoid and sqrtsoftplus, 1 to 640 tokens, with and without padding"
