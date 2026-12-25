@@ -40,7 +40,11 @@ def test_client_seats_and_commands(device, expect_error):
     base = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1)
     pages = -(-base // ds.PAGE_BYTES) * ds.PAGE_BYTES
     client = ds.Client(
-        device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages + noc * ds.PAGE_BYTES, core.x, core.y)
+        device,
+        device.get_device_ids()[0],
+        [BANK],
+        lambda bank, noc: (pages + noc * ds.PAGE_BYTES, core.x, core.y),
+        [FIRST_MULTICAST_VC - 1],
     )
     seats = [client.seat(BANK, noc) for noc in NOCS]
     assert len({(seat.drisc_x, seat.drisc_y) for seat in seats}) == len(NOCS)

@@ -2247,6 +2247,31 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     ASSERT_TRUE(done(posted, long_list_timeout)) << seat.describe_state();
     EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
 
+    // A discard right before a start, while a list runs, and ahead of the doorbell drops only what it covers.
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    clear_tensix(dst_addr, short_total);
+    uint32_t landed_so_far = landed();
+    post(run_long);
+    post(run_short);
+    core.write_l1_u32(slot.discard_addr, posted - 1);
+    start();
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    EXPECT_EQ(landed(), landed_so_far + short_total) << "copied a list discarded before the start";
+
+    post(run_long);
+    ASSERT_TRUE(wait_until(reply_timeout, [&] { return landed() != landed_so_far + short_total; }))
+        << seat.describe_state();
+    core.write_l1_u32(slot.discard_addr, posted);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    landed_so_far = landed();
+    core.write_l1_u32(slot.discard_addr, posted + 1);
+    post(run_long);
+    start();
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    EXPECT_EQ(landed(), landed_so_far) << "copied a list discarded before it was posted";
+
     // Two starts and one stop leave the slot running, and a stop before its start leaves it stopped.
     const auto add_to_run = [&](int32_t steps) {
         core.write_l1_u32(slot.run_addr, static_cast<uint32_t>(seat.run_count() + steps));
@@ -2285,7 +2310,9 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
     }
     EXPECT_NE(landed(), landed_before) << "copied nothing while running";
 
-    // One byte range or list entry too many for the bank.
+    // A size or a coordinate the kernel would take wrongly, then one byte range or list entry too many for the bank.
+    EXPECT_ANY_THROW((void)bank_copy_command(slot, bank_base, tensix.x, tensix.y, dst_addr, abi::NOC_ALIGNMENT + 16));
+    EXPECT_ANY_THROW((void)bank_copy_command(slot, bank_base, 1u << 6, tensix.y, dst_addr, abi::NOC_ALIGNMENT));
     EXPECT_ANY_THROW((void)bank_copy_command(
         slot, slot.bank_size - abi::NOC_ALIGNMENT, tensix.x, tensix.y, dst_addr, 2 * abi::NOC_ALIGNMENT));
     const uint64_t last_list_addr = slot.bank_size - abi::NOC_ALIGNMENT;
