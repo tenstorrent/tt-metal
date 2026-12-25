@@ -4,9 +4,13 @@
 
 """ttnn.experimental.tile_hash: one 32-bit SFPU hash per 32x32 tile, over the tile's raw device bytes."""
 
+import os
+import time
+
 import numpy as np
 import pytest
 import torch
+from loguru import logger
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import is_ttsim, run_for_blackhole
@@ -214,11 +218,43 @@ def test_tile_hash_l1_output(device, shape):
 
 
 def test_tile_hash_is_deterministic(device):
-    """640x1792 has 20 tile rows, fewer than the cores. Each row is split, so several cores write one output row."""
-    t = to_device(make_input((640, 1792), ttnn.bfloat16), ttnn.bfloat16, device)
-    want = golden(t, ttnn.bfloat16, (640, 1792))
-    for _ in range(20):
-        assert torch.equal(hashes(ttnn.experimental.tile_hash(t)), want)
+    """640x1792 has 20 tile rows, fewer than the cores. Each row is split, so several cores write one output row.
+
+    Two inputs alternate and a batch is odd, so each output buffer last held the other input's hashes: a hash the op
+    failed to write is seen as well as a wrong one. TILE_HASH_SOAK_ITERATIONS sets the number of hashes."""
+    iterations, batch = int(os.environ.get("TILE_HASH_SOAK_ITERATIONS", 20)), 101
+    shape, dtype = (640, 1792), ttnn.bfloat16
+    inputs = [to_device(make_input(shape, dtype, seed), dtype, device) for seed in (0, 1)]
+    want = [torch.from_numpy(golden(t, dtype, shape).numpy().astype("<u4").view("<i4").copy()) for t in inputs]
+
+    def as_int32(host):
+        return torch.from_dlpack(host.host_buffer().get_shard(ttnn.MeshCoordinate(0, 0))).view(torch.int32)
+
+    want = [w.flatten() for w in want]
+    bad, start = 0, time.monotonic()
+    for first in range(0, iterations, batch):
+        ids = range(first, min(first + batch, iterations))
+        outs = [ttnn.experimental.tile_hash(inputs[i % 2]) for i in ids]
+        hosts = [out.cpu(blocking=False) for out in outs]
+        ttnn.synchronize_device(device)
+        for i, out, host in zip(ids, outs, hosts):
+            got = as_int32(host).flatten()
+            if torch.equal(got, want[i % 2]):
+                continue
+            bad += 1
+            if bad <= 20:
+                tiles = (got != want[i % 2]).nonzero().flatten().tolist()
+                stale = sum(int(got[t] == want[1 - i % 2][t]) for t in tiles)
+                same = torch.equal(as_int32(out.cpu()).flatten(), got)
+                logger.error(
+                    f"iteration {i}: {len(tiles)} tiles differ, first {tiles[:8]}; {stale} hold the other input's "
+                    f"hash; a second readback is {'the same' if same else 'different'}"
+                )
+        if first // batch % 5000 == 0 or ids[-1] == iterations - 1:
+            logger.info(f"{ids[-1] + 1}/{iterations} hashes, {bad} bad, {time.monotonic() - start:.1f} s")
+        # Freed before the next batch allocates, so it gets the same addresses.
+        del outs, hosts, out, host
+    assert bad == 0, f"{bad} of {iterations} hashes differ"
 
 
 def test_tile_hash_program_cache_hit_reads_the_new_tensor(device):
