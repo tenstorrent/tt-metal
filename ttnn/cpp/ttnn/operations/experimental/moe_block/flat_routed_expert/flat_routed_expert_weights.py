@@ -53,11 +53,11 @@ def _hg_units(Wg, Wu):
     return torch.cat([Wg.reshape(H, I // 16, 16), Wu.reshape(H, I // 16, 16)], dim=2).reshape(H, 2 * I)
 
 
-def flat_weight_regions(W_l, lay):
+def flat_weight_regions(W_l, lay, nk=False):
     """One device's weights in the plan's per-core bank regions. W_l: per local expert (Wg [H, I], Wu [H, I],
-    Wd [I, H]); lay: the plan's as_dict(). Returns (gate/up regions, one a weight slot; down regions, down_weight_
-    regions_per_bank x dram_banks of them, region i x dram_banks + b being bank b's i-th - a down core's or zero
-    padding), each a list of equal-size [tiles, 32, 32]:
+    Wd [I, H]); lay: the plan's as_dict(). nk (FlatLayoutOptions.weights_nk): W_l holds nn.Linear's [N, K]
+    matrices (W1 [I, H], W3 [I, H], W2 [H, I]). Each physical tile then has contiguous K values for block-float
+    encoding and the matmul transposes its weight operand. Returns two lists of equal-size [tiles, 32, 32] regions:
     * weight slot r (one a DRAM bank: bank_sharded puts it in bank r): per expert, per K-block of KBLK tiles, its
       column_groups_per_weight_slot column groups' blocks (group r * column_groups_per_weight_slot + group):
       [KBLK x (gate, up) x gate_up_pairs_per_core] tile pairs, or with 16-column units units_per_core unit tiles
@@ -69,7 +69,13 @@ def flat_weight_regions(W_l, lay):
       down_weight_region_tiles (the widest core's share of one bank), zero-padded. The layout follows the plan (the
       chip's DRAM endpoints and harvesting), so a cache of packed weights is keyed on these fields; flat_weight_shapes
       sizes the tensors by running this same packing on shape-only tensors."""
-    tiles = lambda w: w.view(w.shape[0] // 32, 32, w.shape[1] // 32, 32).permute(0, 2, 1, 3)  # noqa: E731
+    if nk:
+        W_l = [(a.T, b.T, c.T) for a, b, c in W_l]
+
+    def tiles(w):
+        blocks = w.reshape(w.shape[0] // 32, 32, w.shape[1] // 32, 32).permute(0, 2, 1, 3)
+        return blocks.transpose(-1, -2) if nk else blocks
+
     nu = lay.get("units_per_core") or 0
     if nu:  # 16-column units: unit u's tile = [gate | up] of columns 16 u..; a column group's NU units in order
         U_l = [tiles(_hg_units(a, b)) for a, b, _ in W_l]
@@ -181,7 +187,7 @@ class PackedFlatWeights(NamedTuple):
     w_d: ttnn.Tensor
 
 
-def pack_flat_weights(W_l, lay, dtype) -> PackedFlatWeights:
+def pack_flat_weights(W_l, lay, dtype, nk=False) -> PackedFlatWeights:
     """One device's experts (Wg [H, I], Wu [H, I], Wd [I, H] each) -> PackedFlatWeights on the host."""
     banks = lay["dram_banks"]
 
@@ -191,8 +197,8 @@ def pack_flat_weights(W_l, lay, dtype) -> PackedFlatWeights:
             h, dtype=dtype, layout=ttnn.TILE_LAYOUT, memory_config=_bank_memory_config(h.shape[0], banks)
         )
 
-    regions, dregs = flat_weight_regions(W_l, lay)
-    return PackedFlatWeights(lay, host(regions), host(dregs))
+    regions, dregs = flat_weight_regions(W_l, lay, nk=nk)
+    return PackedFlatWeights(dict(lay, weights_nk=nk), host(regions), host(dregs))
 
 
 def upload_flat_weights(packed: PackedFlatWeights, mesh_device):
@@ -217,7 +223,7 @@ def flat_weight_shapes(H, I, E, lay):
     return {"w_gu": (len(regions), regions[0].shape[0]), "w_d": (len(dregs), dregs[0].shape[0])}
 
 
-FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16")
+FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16", "weights_nk", "x_min_piece_bytes", "down_banks_nearest")
 
 # The plan's (as_dict) fields the weights' bank layout is made from (flat_weight_regions / flat_weight_shapes): the
 # gate/up weight slots and their column groups, the down cores' columns, DRAM bank patterns and region bases, the banks.
@@ -244,7 +250,9 @@ FLAT_PACKING_FIELDS = (
 
 def same_packing(lay_a, lay_b):
     """Whether weights packed for plan lay_a (as_dict) fit plan lay_b: their FLAT_PACKING_FIELDS agree."""
-    return all(lay_a.get(k) == lay_b.get(k) for k in FLAT_PACKING_FIELDS)
+    return lay_a.get("weights_nk", False) == lay_b.get("weights_nk", False) and all(
+        lay_a.get(k) == lay_b.get(k) for k in FLAT_PACKING_FIELDS
+    )
 
 
 def flat_layout(layout=None, **kw):
@@ -311,10 +319,13 @@ class FlatRoutedExpert:
             # every device the same experts (e.g. a test's one expert set everywhere): pack once, replicate
             same = n_dev > 1 and all(all(a is b for a, b in zip(w_, weights[0])) for w_ in weights[1:])
             if same and keep_packed:
-                self.packed = pack_flat_weights(weights[0], lay, dtype)
+                self.packed = pack_flat_weights(weights[0], lay, dtype, nk=self.layout.weights_nk)
                 self.w_gu, self.w_d = upload_flat_weights(self.packed, mesh_device)
             else:
-                packed = [flat_weight_regions(W_l, lay) for W_l in (weights[:1] if same else weights)]
+                packed = [
+                    flat_weight_regions(W_l, lay, nk=self.layout.weights_nk)
+                    for W_l in (weights[:1] if same else weights)
+                ]
                 self.w_gu = bank_sharded([p[0] for p in packed], banks, dtype, mesh_device, replicate=same)
                 self.w_d = bank_sharded([p[1] for p in packed], banks, dtype, mesh_device, replicate=same)
         gid_host = torch.tensor(gids, dtype=torch.int32).reshape(n_dev, 1, E)

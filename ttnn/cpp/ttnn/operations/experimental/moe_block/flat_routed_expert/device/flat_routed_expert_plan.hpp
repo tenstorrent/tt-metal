@@ -25,9 +25,9 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
-inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
-inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kKBlk = 8;               // K tiles per gate/up weight / x block
+inline constexpr uint32_t kRmChunks = 4;           // x relay: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;            // x relay: tilized super-blocks buffered
 inline constexpr uint32_t kRelayLandingSlots = 2;  // slots in each helper's ring on a primary relay
 // the tiles' bytes in the formats the op moves (x / h / weights / y)
 inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
@@ -52,6 +52,7 @@ inline constexpr uint32_t kDstFp32HalfSyncTiles = 4;
 // the same plan). One subgrid; the gate/up cores read their own weight blocks (each weight slot's cores from the
 // slot's bank); even gate/up and down splits; x read once by the helper relays and fed along unicast snakes.
 struct FlatRoutedExpertPlan {
+    bool weights_nk = false;
     using Core = tt::tt_metal::CoreCoord;
 
     // ---- shapes

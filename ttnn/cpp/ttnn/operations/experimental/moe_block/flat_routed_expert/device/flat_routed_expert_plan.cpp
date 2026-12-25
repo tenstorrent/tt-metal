@@ -127,7 +127,8 @@ uint32_t al(uint32_t b) { return (b + kArenaUnitBytes - 1) / kArenaUnitBytes * k
 
 // The chip the plan is read from: the mesh's first coordinate, on every rank. Its owner computes the answers and
 // exchanges them (reference_answers), so every rank builds the same plan whichever chips it owns.
-tt::tt_metal::distributed::MeshCoordinate flat_reference_coord(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+tt::tt_metal::distributed::MeshCoordinate flat_reference_coord(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device) {
     return tt::tt_metal::distributed::MeshCoordinate::zero_coordinate(mesh_device.shape().dims());
 }
 
@@ -353,6 +354,7 @@ FlatRoutedExpertPlan make_plan(
     uint32_t hbuf_max) {
     auto* device = &mesh_device;
     FlatRoutedExpertPlan p;
+    p.weights_nk = cfg.layout.weights_nk;
     p.hidden = cfg.hidden;
     p.intermediate = cfg.intermediate;
     p.experts_per_chip = cfg.experts_per_chip;
@@ -386,8 +388,8 @@ FlatRoutedExpertPlan make_plan(
         const uint32_t banks = p.dram_banks;
         const auto words = reference_answers(
             mesh_device, 2 * banks, [&mesh_device, banks](const tt::tt_metal::distributed::MeshCoordinate& coord) {
-                const auto by_bank = mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(
-                    tt::tt_metal::NOC::NOC_0, coord);
+                const auto by_bank =
+                    mesh_device.get_optimal_dram_bank_to_logical_worker_assignment(tt::tt_metal::NOC::NOC_0, coord);
                 ttnn::operations::ccl::common::RecordWriter writer(2 * banks);
                 // (in bank id order: an unordered map)
                 for (uint32_t b = 0; b < banks; ++b) {
@@ -964,46 +966,54 @@ FlatRoutedExpertPlan make_plan(
             banks,
             nbanks);
         std::vector<std::vector<uint32_t>> pat(ND, std::vector<uint32_t>(banks, 0));
-        uint32_t total = 0;
-        for (uint32_t d = 0; d < ND; ++d) {
-            total += p.down_columns_per_core[d] * banks;
-        }
-        const auto capb = even_caps(total);
-        const uint32_t whole = ND / banks;
-        std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
-        std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
-        for (uint32_t b = 0; b < banks; ++b) {
+        if (cfg.layout.down_banks_nearest) {
+            uint32_t total = 0;
             for (uint32_t d = 0; d < ND; ++d) {
-                pairs.emplace_back(bank_hops(b, p.down_cores[d]), b, d);
+                total += p.down_columns_per_core[d] * banks;
             }
-        }
-        std::sort(pairs.begin(), pairs.end());
-        for (const auto& [h, b, d] : pairs) {
-            const uint32_t w = p.down_columns_per_core[d] * banks;
-            if (next[d] == 0 && cores_in[b] < whole && load[b] + w <= capb[b]) {
-                std::fill(pat[d].begin(), pat[d].end(), b);
-                next[d] = banks;
-                load[b] += w;
-                ++cores_in[b];
-            }
-        }
-        for (const auto& [h, b, d] : pairs) {
-            const uint32_t w = p.down_columns_per_core[d];
-            while (next[d] < banks && load[b] + w <= capb[b]) {
-                pat[d][next[d]++] = b;
-                load[b] += w;
-            }
-        }
-        for (uint32_t d = 0; d < ND; ++d) {
-            while (next[d] < banks) {
-                uint32_t b = 0;  // (the bank furthest under its cap)
-                for (uint32_t bb = 1; bb < banks; ++bb) {
-                    if (int(capb[bb]) - int(load[bb]) > int(capb[b]) - int(load[b])) {
-                        b = bb;
-                    }
+            const auto capb = even_caps(total);
+            const uint32_t whole = ND / banks;
+            std::vector<uint32_t> load(banks, 0), next(ND, 0), cores_in(banks, 0);
+            std::vector<std::tuple<uint32_t, uint32_t, uint32_t>> pairs;
+            for (uint32_t b = 0; b < banks; ++b) {
+                for (uint32_t d = 0; d < ND; ++d) {
+                    pairs.emplace_back(bank_hops(b, p.down_cores[d]), b, d);
                 }
-                pat[d][next[d]++] = b;
-                load[b] += p.down_columns_per_core[d];
+            }
+            std::sort(pairs.begin(), pairs.end());
+            for (const auto& [h, b, d] : pairs) {
+                const uint32_t w = p.down_columns_per_core[d] * banks;
+                if (next[d] == 0 && cores_in[b] < whole && load[b] + w <= capb[b]) {
+                    std::fill(pat[d].begin(), pat[d].end(), b);
+                    next[d] = banks;
+                    load[b] += w;
+                    ++cores_in[b];
+                }
+            }
+            for (const auto& [h, b, d] : pairs) {
+                const uint32_t w = p.down_columns_per_core[d];
+                while (next[d] < banks && load[b] + w <= capb[b]) {
+                    pat[d][next[d]++] = b;
+                    load[b] += w;
+                }
+            }
+            for (uint32_t d = 0; d < ND; ++d) {
+                while (next[d] < banks) {
+                    uint32_t b = 0;  // (the bank furthest under its cap)
+                    for (uint32_t bb = 1; bb < banks; ++bb) {
+                        if (int(capb[bb]) - int(load[bb]) > int(capb[b]) - int(load[b])) {
+                            b = bb;
+                        }
+                    }
+                    pat[d][next[d]++] = b;
+                    load[b] += p.down_columns_per_core[d];
+                }
+            }
+        } else {
+            for (uint32_t d = 0; d < ND; ++d) {
+                for (uint32_t j = 0; j < banks; ++j) {
+                    pat[d][j] = (d + j) % banks;
+                }
             }
         }
         // Region bases: a core naming bank b in c entries takes c consecutive regions in b, from one base for all of

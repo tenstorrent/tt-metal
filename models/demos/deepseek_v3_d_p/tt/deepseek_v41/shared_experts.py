@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt whole Flash rows to the common MoE block's 8 x 4 boundary."""
 
+import torch
+
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import EXPERTS, HIDDEN, INNER
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import (
+    MoEBlockFfnOptions,
+    TtMoEBlockFfn,
+    flat_weights_module,
+)
 
-from .expert_cache import expert_cache
+from .expert_cache import LOCAL, check_expert_layout, expert_cache
 
 
 def _exchange(tensor, source, target):
@@ -20,6 +26,40 @@ def _exchange(tensor, source, target):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cluster_axis=1,
     )
+
+
+class _FlashFfn(TtMoEBlockFfn):
+    """Flash reads the published final bank layout, already in block expert order."""
+
+    def _routed(self, block, sources=None):
+        layout = self._routed_layout(block)
+        check_expert_layout(layout, block.dtypes.routed_weights)
+        paths = expert_cache(self.hf_config, self.cache, self.layer_idx)
+        ids = torch.arange(EXPERTS, dtype=torch.int32).reshape(32, 1, LOCAL)
+        gids = ttnn.from_torch(
+            ids,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            device=self.mesh,
+        )
+        banks = [ttnn.load_tensor(str(p), device=self.mesh) for p in paths]
+        shapes = flat_weights_module().flat_weight_shapes(HIDDEN, INNER, LOCAL, layout)
+        count = layout["dram_banks"]
+        for name, tensor in zip(("w_gu", "w_d"), banks):
+            regions, tiles = shapes[name]
+            rows = ((regions + count - 1) // count) * tiles * 32
+            mem = tensor.memory_config()
+            if (
+                tuple(tensor.shape) != (1, rows, count * 32)
+                or tensor.dtype != ttnn.bfloat4_b
+                or tensor.layout != ttnn.TILE_LAYOUT
+                or mem.memory_layout != ttnn.TensorMemoryLayout.WIDTH_SHARDED
+                or mem.buffer_type != ttnn.BufferType.DRAM
+                or tuple(mem.shard_spec.shape) != (rows, 32)
+            ):
+                raise ValueError(f"Frozen {name} differs from the native expert bank specification")
+        return gids, *banks
 
 
 class SharedFlashExperts:
@@ -47,13 +87,13 @@ class SharedFlashExperts:
             FlashConfig.ROUTE_SCALE,
         ):
             raise ValueError("Expected Flash 1017 expert dimensions on an 8 by 4 Galaxy")
-        self.ffn = TtMoEBlockFfn(
+        self.ffn = _FlashFfn(
             mesh,
             FlashConfig,
             layer,
             hf_config=weights,
-            cache_path=expert_cache(weights, cache, layer),
-            options=MoEBlockFfnOptions(combine_snap=2.0**-15),
+            cache_path=cache,
+            options=MoEBlockFfnOptions(combine_snap=2.0**-15, frozen_flash=True),
         )
 
     def __call__(self, norm, span):
