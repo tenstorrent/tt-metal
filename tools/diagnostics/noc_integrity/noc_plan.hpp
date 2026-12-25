@@ -64,7 +64,13 @@ inline constexpr uint32_t L1_ECC_HALT_UNEXPECTED = 0xECC00003;
 using Record = std::array<uint32_t, RECORD_WORDS>;
 
 // The five cases, named for who sends, unicast or multicast
-enum class Case { FROM_ETH_UNICAST, FROM_TENSIX_UNICAST, FROM_TENSIX_MULTICAST, FROM_ETH_MULTICAST, FROM_HOST_MULTICAST };
+enum class Case {
+    FROM_ETH_UNICAST,
+    FROM_TENSIX_UNICAST,
+    FROM_TENSIX_MULTICAST,
+    FROM_ETH_MULTICAST,
+    FROM_HOST_MULTICAST
+};
 std::string_view case_name(Case test_case);
 bool is_eth(Case test_case);
 
@@ -159,14 +165,14 @@ struct Target {
 struct Source {
     std::string kind = "eth";  // "eth", "tensix" or "pcie" (the host, through the chip's PCIe tile)
     CoreCoord logical;
-    CoreCoord virtual_core;    // pcie: the Tensix core its records would be read from on a dry run
-    bool active = false;       // Ethernet: an active (linked) core
-    int channel = -1;          // Ethernet channel
-    bool to_all = true;        // from_tensix_unicast: false for a source that writes only to the Ethernet cores and the
-                               // next core in its row
-    int64_t key = 0;           // how a launch window names it: its Ethernet channel, or y << 16 | x of a Tensix core
-    std::string name;          // as the log lines name it, e.g. "eth ch 4 [active, logical 0-4]"
-    uint32_t slot = 0;         // this source's slot in every destination, within its wave (multicast: its index)
+    CoreCoord virtual_core;  // pcie: the Tensix core its records would be read from on a dry run
+    bool active = false;     // Ethernet: an active (linked) core
+    int channel = -1;        // Ethernet channel
+    bool to_all = true;      // from_tensix_unicast: false for a source that writes only to the Ethernet cores and the
+                             // next core in its row
+    int64_t key = 0;         // how a launch window names it: its Ethernet channel, or y << 16 | x of a Tensix core
+    std::string name;        // as the log lines name it, e.g. "eth ch 4 [active, logical 0-4]"
+    uint32_t slot = 0;       // this source's slot in every destination, within its wave (multicast: its index)
     uint32_t wave = 0;
     std::array<std::vector<Target>, 2> targets;  // per NOC: the destinations, then the endpoints targeted on that NOC
 };

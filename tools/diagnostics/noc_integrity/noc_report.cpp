@@ -394,14 +394,13 @@ void Report::log_failure_summary(const Pairs& pairs, int64_t passes) const {
             by_src.add(s, d);
             by_dst.add(d, s);
         }
-        lines.push_back(
-            fmt::format(
-                "{} noc {}: {} failing pair(s), {} source(s), {} destination(s)",
-                didt::chip_name(device),
-                noc,
-                failing.size(),
-                by_src.items.size(),
-                by_dst.items.size()));
+        lines.push_back(fmt::format(
+            "{} noc {}: {} failing pair(s), {} source(s), {} destination(s)",
+            didt::chip_name(device),
+            noc,
+            failing.size(),
+            by_src.items.size(),
+            by_dst.items.size()));
         if (const auto sources = by_src.recurring(); !sources.empty()) {
             lines.emplace_back("  Recurring sources (one source -> many destinations: suspect the source's path):");
             for (const auto* item : sources) {
@@ -448,9 +447,9 @@ void Report::log_link_report() const {
         return;
     }
     struct Count {
-        uint32_t k = 0;      // failing pairs
-        uint32_t n = 0;      // pairs
-        uint32_t types = 0;  // OR of the failing records' transaction types
+        uint32_t k = 0;            // failing pairs
+        uint32_t n = 0;            // pairs
+        uint32_t types = 0;        // OR of the failing records' transaction types
         std::set<int64_t> rounds;  // the rounds its failing pairs failed in (cases that run more than one)
     };
     using Endpoint = std::pair<std::string, std::string>;  // ("dst" or "src", label)
@@ -556,12 +555,11 @@ void Report::log_link_report() const {
                     fmt::format("{} endpoint {} {}: {}", head, endpoint->first, endpoint->second, tail(*count)));
             }
             if (failing.size() > MAX_SUMMARY_ENTRIES) {
-                lines.push_back(
-                    fmt::format(
-                        "{} endpoints: {} fail on 2 or more pairs, the first {} listed",
-                        head,
-                        failing.size(),
-                        MAX_SUMMARY_ENTRIES));
+                lines.push_back(fmt::format(
+                    "{} endpoints: {} fail on 2 or more pairs, the first {} listed",
+                    head,
+                    failing.size(),
+                    MAX_SUMMARY_ENTRIES));
             }
         }
     }

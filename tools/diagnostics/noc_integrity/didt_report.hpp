@@ -42,11 +42,11 @@ bool is_check_pass(int64_t i, int64_t interval, int64_t loop_count, int64_t swee
 void log_nd_report(
     const std::vector<ChipId>& device_ids, int64_t num_checks, const std::map<ChipId, int64_t>& nd_checks);
 
-// OpTestBase._run_op_test's determinism checks, for a test that takes its references from the loop, with one activation,
-// and judges each output itself (output_failures), as the NOC screens do: a device's first check
-// is its reference, a reference that failed its own check is retaken from the device's next passing output, and a
-// check counts against a device whose output differs from its reference or failed its own check. Logs what OpTestBase
-// logs at each check.
+// OpTestBase._run_op_test's determinism checks, for a test that takes its references from the loop, with one
+// activation, and judges each output itself (output_failures), as the NOC screens do: a device's first check is its
+// reference, a reference that failed its own check is retaken from the device's next passing output, and a check counts
+// against a device whose output differs from its reference or failed its own check. Logs what OpTestBase logs at each
+// check.
 class DeterminismChecks {
 public:
     explicit DeterminismChecks(std::vector<ChipId> device_ids);

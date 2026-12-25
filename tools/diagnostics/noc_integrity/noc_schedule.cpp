@@ -274,7 +274,8 @@ std::vector<SweepLaunch> sweep_launches(int gx, int rows, int noc) {
 std::vector<McastWindow> mcast_windows(
     int gx, int rows, int noc, const std::map<Cell, uint32_t>& fanout_entries, uint32_t max_entries) {
     const auto hops = static_cast<uint32_t>(hop_targets(0, 0, gx, rows, noc).size());
-    const std::vector<std::vector<Cell>> launches = hops > 0 ? hop_launches(gx, rows, noc) : std::vector<std::vector<Cell>>{};
+    const std::vector<std::vector<Cell>> launches =
+        hops > 0 ? hop_launches(gx, rows, noc) : std::vector<std::vector<Cell>>{};
     std::vector<McastWindow> windows;
     for (size_t i = 0; i < launches.size(); i++) {
         windows.push_back(

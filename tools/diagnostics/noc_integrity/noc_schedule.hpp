@@ -18,8 +18,8 @@
 //
 // Blackhole hardware bug (tt-isa-documentation BlackholeA0/NoC/MemoryMap.md, NOC_CMD_PATH_RESERVE): a multicast with
 // path reservation, as the dataflow API and this tool send them, can lose a flit and hang the NOC when its reservation
-// is refused two or more hops past its sender's router, because another multicast holds the virtual channel there. So no
-// two multicasts of a launch pass through the same router of its NOC:
+// is refused two or more hops past its sender's router, because another multicast holds the virtual channel there. So
+// no two multicasts of a launch pass through the same router of its NOC:
 // - a source never has two in flight: the kernel waits for each multicast's acks before the next one;
 // - the hop chains run in launches whose senders' routers are disjoint (hop_routers: a sender's own and its next
 //   cores'). The routers a hop passes between them, such as a harvested column, Blackhole's DRAM and ARC columns 8-9,

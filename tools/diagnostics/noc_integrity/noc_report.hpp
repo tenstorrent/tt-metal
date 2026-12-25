@@ -96,7 +96,7 @@ private:
     void log_failure_summary(const Pairs& pairs, int64_t passes) const;
 
     const Plan& plan_;
-    std::map<PairKey, uint32_t> run_failures_;  // every pair that failed at a check -> OR of its failing types
+    std::map<PairKey, uint32_t> run_failures_;         // every pair that failed at a check -> OR of its failing types
     std::map<PairKey, std::set<int64_t>> run_rounds_;  // and the rounds it failed in (cases that run more than one)
 };
 
