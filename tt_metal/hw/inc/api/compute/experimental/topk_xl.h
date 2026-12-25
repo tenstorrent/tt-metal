@@ -208,10 +208,14 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
  * next topk_xl_local_sort or topk_xl_rebuild.
  *
- * On Quasar, from K = 1024, topk_xl_local_sort, the fused topk_xl_merge and
- * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
- * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
- * relies on its own SFPLOADMACRO setup must run its init again after them.
+ * On Quasar, when not built with -DDISABLE_SFPLOADMACRO, this init (and the
+ * matching topk_xl_reinit_* / topk_large_indices_reinit_fused_after_stamp
+ * entries) programs the SFPLOADMACRO templates, sequences, and control for the
+ * selected layout (fused for K >= 1024, unfused for all K) and clobbers LREG0.
+ * The sort, merge, and rebuild phases rely on that setup instead of
+ * reprogramming macros per call, so re-run the matching init or reinit after
+ * switching between fused and unfused phases or after any other SFPLOADMACRO
+ * user (and re-run that op's init after TopK XL).
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -436,11 +440,18 @@ ALWI void topk_xl_pack_supplied_indices(
  * them) and clobbers LREG0.
  *
  * On Quasar it reprograms the ALU format of the local sort and rebuild
- * transposes instead. Call it after topk_xl_copy_tile_init or any other FPU init.
+ * transposes and, when not built with -DDISABLE_SFPLOADMACRO, also reprograms
+ * the fused (for K >= 1024) or unfused SFPLOADMACRO templates, sequences, and
+ * control (clobbering LREG0). Call it after topk_xl_copy_tile_init, any other
+ * FPU init, or a fused/unfused mode switch.
  */
-template <bool fused = true>
+template <bool fused = true, std::uint32_t K = 1024>
 ALWI void topk_xl_reinit_mop_after_copy() {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused, K>()));
+#else
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused>()));
+#endif
 }
 
 /**
@@ -454,6 +465,10 @@ ALWI void topk_xl_reinit_mop_after_copy() {
  * ADDR_MODs and SFPU index-tracking state stay live across copy_tile_init.
  * Supplied-index packing init clears index tracking; after that call, use the full
  * topk_xl_init<K, false>() instead of this helper.
+ *
+ * On Quasar it restores the transpose ALU format and reprograms the unfused
+ * SFPLOADMACRO templates, sequences, and control (clobbering LREG0) when not
+ * built with -DDISABLE_SFPLOADMACRO.
  *
  * NOT restored: ADDR_MOD_4. copy init does not touch it, but
  * topk_xl_add_lsb_indices_init reprograms it to +16 while unfused rebuild
@@ -654,8 +669,15 @@ ALWI void topk_xl_separate_indices_row_major_advance_chunk_base() {
 
 // topk_large_indices survivor epilogue, dispatched to MATH, the conventional thread for SFPU work. A row split
 // across MATH and PACK runs the same routines on PACK instead, through the *_at_split entries below.
+// On Quasar, reinit_fused_after_stamp restores both the transpose ALU format and the fused SFPLOADMACRO setup
+// (clobbering LREG0) when not built with -DDISABLE_SFPLOADMACRO.
+template <std::uint32_t K = 1024>
 ALWI void topk_large_indices_reinit_fused_after_stamp() {
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp<K>()));
+#else
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
+#endif
 }
 
 ALWI void topk_large_indices_mark_neginf_indices_init() {

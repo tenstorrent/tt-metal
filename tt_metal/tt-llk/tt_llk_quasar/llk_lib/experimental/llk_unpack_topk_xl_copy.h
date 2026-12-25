@@ -90,16 +90,13 @@ inline void _llk_unpack_topk_xl_copy_to_dest_(const std::uint32_t buf_desc_id, c
     {
         // Zero-element tile: fill all 64 rows (4 faces x two 8-row stride groups) with -inf.
         // UNPACR_DEST_STRIDE addresses Dest via dst_y_cntr (ROW_SEL), not dst_tile_offset_idx.
+        // Init already set VAL_SOURCE = 0, OFFSET_0 = 1, NO_WRITE = 0, COL_MASK = 0.
         TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
         TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_A, 0);
 
         _llk_stall_cfg_on_<p_stall::UNPACK0>();
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_VAL_SOURCE_RMW, 0);
-        cfg_rmw(THCON_UNPACKER0_REG2_UNPACK_STRIDE_OFFSET_0_RMW, 1);
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, NEGINF_MASK_VAL);
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0xFFU);
-        cfg_rmw(THCON_UNPACKER0_REG0_UNPACK_STRIDE_COL_MASK_RMW, 0U);
 
         for (std::uint32_t row = 0; row < NUM_FACES * FACE_R_DIM; row += 8)
         {
@@ -116,16 +113,16 @@ inline void _llk_unpack_topk_xl_copy_to_dest_(const std::uint32_t buf_desc_id, c
 
         _llk_stall_cfg_on_<p_stall::UNPACK0>();
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0U);
-        cfg_rmw(THCON_UNPACKER0_REG0_UNPACK_STRIDE_COL_MASK_RMW, 0U);
         cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, 0U);
     }
     else
     {
         // Partial tile (1 .. 1023):
-        //  1) Unpack complete preceding faces via UNPACR_DEST_FACE (uses TILE_SEL = abs_dest_tile_idx).
-        //  2) Unpack active rows of `face` (including the partial row when rem_cols != 0) and fill all
-        //     trailing rows/faces with -inf via row-masked UNPACR_DEST_STRIDE (COL_MASK == 0, using
-        //     absolute Dest row index dest_tile_row_base + row via ROW_SEL).
+        //  1) Unpack complete active faces via UNPACR_DEST_FACE (uses TILE_SEL = abs_dest_tile_idx).
+        //  2) Unpack any partially active face and fill all trailing rows/faces with -inf via row-masked
+        //     UNPACR_DEST_STRIDE (COL_MASK == 0, using absolute Dest row index dest_tile_row_base + row).
+        //     Uses ROW_MASK0 for the partially-masked 8-row half and ROW_MASK1 = 0xFF for all full -inf
+        //     8-row halves so at most ONE _llk_stall_cfg_on_<UNPACK0>() is needed before the trailing fill.
         //  3) When rem_cols != 0, overwrite lanes [rem_cols .. 15] of the single partial row with -inf
         //     via RISC MMIO Dest access (UNPACR_DEST_STRIDE with COL_MASK != 0 corrupts all 16 lanes
         //     of the masked row on Quasar 32-bit Dest).
@@ -135,69 +132,68 @@ inline void _llk_unpack_topk_xl_copy_to_dest_(const std::uint32_t buf_desc_id, c
         const std::uint32_t row_in_face         = row_idx & 0xFU;                          // 0 .. 15
         const std::uint32_t face_start          = face << 4;                               // 0, 16, 32, 48
         const std::uint32_t active_rows_in_face = row_in_face + (rem_cols != 0 ? 1U : 0U); // 0 .. 16
+        const std::uint32_t full_faces          = face + (active_rows_in_face == FACE_R_DIM ? 1U : 0U);
 
         TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, l1_tile_idx);
         TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_A, 0);
         TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, abs_dest_tile_idx);
 
-        for (std::uint32_t f = 0; f < face; ++f)
+        for (std::uint32_t f = 0; f < full_faces; ++f)
         {
             TT_UNPACR_DEST_FACE(f, f, 0, 0, buf_desc_id, 0 /*SetDatValid*/);
         }
 
-        _llk_stall_cfg_on_<p_stall::UNPACK0>();
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_VAL_SOURCE_RMW, 0);
-        cfg_rmw(THCON_UNPACKER0_REG2_UNPACK_STRIDE_OFFSET_0_RMW, 1);
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, NEGINF_MASK_VAL);
-        cfg_rmw(THCON_UNPACKER0_REG0_UNPACK_STRIDE_COL_MASK_RMW, 0U);
+        const bool has_partial_face   = active_rows_in_face != 0 && active_rows_in_face < FACE_R_DIM;
+        const std::uint32_t fill_face = has_partial_face ? (face + 1) : full_faces;
+        const bool did_stride         = has_partial_face || fill_face < NUM_FACES;
 
-        std::uint32_t fill_start_face = face + 1;
-
-        if (active_rows_in_face == 0)
+        if (did_stride)
         {
-            // Active elements end exactly on a face boundary (e.g. K = 512 -> 2 full faces).
-            fill_start_face = face;
-        }
-        else
-        {
-            // Top 8-row half of `face`: unpack rows [0 .. min(active_rows_in_face, 8) - 1], mask rest to -inf.
-            const std::uint32_t top_mask = (active_rows_in_face < 8) ? ((0xFFU << active_rows_in_face) & 0xFFU) : 0U;
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, top_mask);
+            if (has_partial_face && active_rows_in_face > 8)
+            {
+                // Top 8 rows of `face` are all active; ROW_MASK0 is already 0, so unpack them before stalling cfg.
+                TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + face_start);
+                TT_UNPACR_DEST_STRIDE(0, 0, 0, 0 /*ROW_MASK0 = 0*/, face_start, buf_desc_id, 0);
+            }
 
-            TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + face_start);
-            TT_UNPACR_DEST_STRIDE(0, 0, 0, 0, face_start, buf_desc_id, 0);
-
-            // Bottom 8-row half of `face`: unpack rows [8 .. active_rows_in_face - 1], mask rest to -inf.
-            const std::uint32_t bot_mask =
-                (active_rows_in_face <= 8) ? 0xFFU : ((active_rows_in_face < 16) ? ((0xFFU << (active_rows_in_face - 8)) & 0xFFU) : 0U);
+            // Single cfg update for the entire partial + trailing -inf stride sequence:
+            // ROW_MASK0 holds the one partially-masked 8-row half (when any); ROW_MASK1 = 0xFF fills full -inf halves.
             _llk_stall_cfg_on_<p_stall::UNPACK0>();
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, bot_mask);
+            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, NEGINF_MASK_VAL);
+            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0xFFU);
 
-            TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + face_start + 8);
-            TT_UNPACR_DEST_STRIDE(0, 0, 0, 0, face_start + 8, buf_desc_id, 0);
-        }
+            if (has_partial_face)
+            {
+                if (active_rows_in_face <= 8)
+                {
+                    const std::uint32_t top_mask = (active_rows_in_face < 8) ? ((0xFFU << active_rows_in_face) & 0xFFU) : 0U;
+                    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, top_mask);
 
-        if (fill_start_face < NUM_FACES)
-        {
-            _llk_stall_cfg_on_<p_stall::UNPACK0>();
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0xFFU);
+                    TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + face_start);
+                    TT_UNPACR_DEST_STRIDE(0, 0, 0, 0 /*ROW_MASK0*/, face_start, buf_desc_id, 0);
 
-            for (std::uint32_t f = fill_start_face; f < NUM_FACES; ++f)
+                    TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + face_start + 8);
+                    TT_UNPACR_DEST_STRIDE(0, 0, 0, 1 /*ROW_MASK1 = 0xFF*/, 0, buf_desc_id, 0);
+                }
+                else
+                {
+                    const std::uint32_t bot_mask = (0xFFU << (active_rows_in_face - 8)) & 0xFFU;
+                    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, bot_mask);
+
+                    TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + face_start + 8);
+                    TT_UNPACR_DEST_STRIDE(0, 0, 0, 0 /*ROW_MASK0*/, face_start + 8, buf_desc_id, 0);
+                }
+            }
+
+            for (std::uint32_t f = fill_face; f < NUM_FACES; ++f)
             {
                 const std::uint32_t f_start = f << 4;
                 TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + f_start);
-                TT_UNPACR_DEST_STRIDE(0, 0, 0, 0, 0, buf_desc_id, 0);
+                TT_UNPACR_DEST_STRIDE(0, 0, 0, 1 /*ROW_MASK1 = 0xFF*/, 0, buf_desc_id, 0);
                 TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_unpacr::UNP_A, dest_tile_row_base + f_start + 8);
-                TT_UNPACR_DEST_STRIDE(0, 0, 0, 0, 0, buf_desc_id, 0);
+                TT_UNPACR_DEST_STRIDE(0, 0, 0, 1 /*ROW_MASK1 = 0xFF*/, 0, buf_desc_id, 0);
             }
         }
-
-        // Restore stride mask registers so subsequent ops see clean state.
-        _llk_stall_cfg_on_<p_stall::UNPACK0>();
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0U);
-        cfg_rmw(THCON_UNPACKER0_REG0_UNPACK_STRIDE_COL_MASK_RMW, 0U);
-        cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, 0U);
 
         if (rem_cols != 0)
         {
@@ -209,6 +205,14 @@ inline void _llk_unpack_topk_xl_copy_to_dest_(const std::uint32_t buf_desc_id, c
             busy.unpack = 1;
             wait_bstatus_low(busy.val);
 
+            // Unpacker 0 is now idle: restore stride mask registers without an extra _llk_stall_cfg_on_.
+            if (did_stride)
+            {
+                cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0U);
+                cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0U);
+                cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, 0U);
+            }
+
             volatile std::uint32_t* dest_row = reinterpret_cast<volatile std::uint32_t*>(RISCV_DEST_START_ADDR) + ((dest_tile_row_base + row_idx) << 4);
             for (std::uint32_t col = rem_cols; col < FACE_C_DIM; ++col)
             {
@@ -218,6 +222,17 @@ inline void _llk_unpack_topk_xl_copy_to_dest_(const std::uint32_t buf_desc_id, c
             // before SEMGET hands Dest back to Math.
             volatile std::uint32_t commit_barrier = dest_row[FACE_C_DIM - 1];
             (void)commit_barrier;
+            _llk_sync_get_(trisc::semaphore::MATH_UNPACK);
+            return;
+        }
+
+        if (did_stride)
+        {
+            // Restore stride mask registers so subsequent ops see clean state.
+            _llk_stall_cfg_on_<p_stall::UNPACK0>();
+            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0U);
+            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0U);
+            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, 0U);
         }
     }
 
@@ -368,9 +383,6 @@ inline void _llk_unpack_topk_xl_copy_(
             }
 
             _llk_stall_cfg_on_<p_stall::UNPACK0>();
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_VAL_SOURCE_RMW, 0);
-            cfg_rmw(THCON_UNPACKER0_REG2_UNPACK_STRIDE_OFFSET_0_RMW, 1);
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
             cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, neginf_mask_val);
             cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 0x80U);
             cfg_rmw(THCON_UNPACKER0_REG0_UNPACK_STRIDE_COL_MASK_RMW, col_mask);
@@ -392,9 +404,6 @@ inline void _llk_unpack_topk_xl_copy_(
             // second UNPACR0_STRIDE overwrites rows [row_in_face + 1 .. row_in_face + 8] of `face`
             // (max row 14 <= 15) with -inf (row_mask = 0xFF, col_mask = 0 -> all 16 cols masked).
             _llk_stall_cfg_on_<p_stall::UNPACK0>();
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_VAL_SOURCE_RMW, 0);
-            cfg_rmw(THCON_UNPACKER0_REG2_UNPACK_STRIDE_OFFSET_0_RMW, 1);
-            cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
             cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_MASK_VAL_RMW, neginf_mask_val);
             cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK0_RMW, 1U << row_in_face);
             cfg_rmw(THCON_UNPACKER0_REG0_UNPACK_STRIDE_COL_MASK_RMW, col_mask);

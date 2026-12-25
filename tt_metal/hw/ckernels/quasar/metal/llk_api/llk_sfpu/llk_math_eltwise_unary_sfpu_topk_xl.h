@@ -60,8 +60,9 @@ inline __attribute__((always_inline)) void topk_xl_run(
  * @note Programs @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes of the local sort and rebuild. Any
  *       FPU init (a datacopy's included) resets it: after one, call this or a reinit entry before the local sort or
  *       rebuild.
- * @note Each sort phase programs its own ADDR_MOD_6 and SFPU control register, so the layout of a later phase does
- *       not depend on which init ran last.
+ * @note When not built with -DDISABLE_SFPLOADMACRO, this also programs the SFPLOADMACRO templates, sequences, and
+ *       control for the selected layout (fused for K >= 1024, unfused for all K) and clobbers LREG0. Call this or the
+ *       matching reinit entry after switching between fused and unfused phases or after any other SFPLOADMACRO user.
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
@@ -78,10 +79,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
  * @param ascending: Direction of the final run
  * @param vector_mode: VectorMode::None; the kernel walks the whole sequence itself
  * @note The unpack thread posts one dummy SrcB valid per call, which this call consumes.
- * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT: call
- *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init or a reinit entry after the last FPU init before this.
- * @note For K >= 1024 this reprograms the SFPLOADMACRO templates, sequences and control: run the init of any op that
- *       relies on its own SFPLOADMACRO setup again after it.
+ * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, and for K >= 1024 it relies on the fused
+ *       SFPLOADMACRO setup (when not built with -DDISABLE_SFPLOADMACRO): call
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> or a fused reinit entry after the last FPU init,
+ *       unfused phase, or other SFPLOADMACRO user.
  */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
@@ -97,8 +98,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort(
  * @tparam early_exit_K64: Stop once each column is sorted
  * @note Only the full sort consumes a dummy SrcB valid, and only it transposes faces, so only it needs the ALU format
  *       note of @ref llk_math_eltwise_unary_sfpu_topk_xl_local_sort.
- * @note For K >= 1024 this reprograms the SFPLOADMACRO templates, sequences and control: run the init of any op that
- *       relies on its own SFPLOADMACRO setup again after it.
+ * @note For K >= 1024 this relies on the fused SFPLOADMACRO setup programmed by
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> or a fused reinit entry (when not built with
+ *       -DDISABLE_SFPLOADMACRO).
  */
 template <std::uint32_t K, bool early_exit_K64>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic(
@@ -113,8 +115,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_local_sort_generic(
  *
  * @note The incoming run starts tiles_per_sequence tiles further on (fused) or 2 * tiles_per_sequence (unfused). The
  *       merged top-K replaces the first run; the second run's slots are left dead.
- * @note Fused, for K >= 1024 this reprograms the SFPLOADMACRO templates, sequences and control: run the init of any
- *       op that relies on its own SFPLOADMACRO setup again after it.
+ * @note Relies on the matching fused (for K >= 1024) or unfused SFPLOADMACRO setup programmed by
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused> or the matching reinit entry (when not built with
+ *       -DDISABLE_SFPLOADMACRO).
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_merge(
@@ -127,10 +130,10 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_merge(
  * @brief Restore a sorted run in direction `ascending` after a merge.
  *
  * @note The unpack thread posts one dummy SrcB valid per call, which this call consumes.
- * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT: call
- *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init or a reinit entry after the last FPU init before this.
- * @note Fused, for K >= 1024 this reprograms the SFPLOADMACRO templates, sequences and control: run the init of any
- *       op that relies on its own SFPLOADMACRO setup again after it.
+ * @note Its face transposes need @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT, and it relies on the matching fused (for
+ *       K >= 1024) or unfused SFPLOADMACRO setup (when not built with -DDISABLE_SFPLOADMACRO): call
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, fused> or the matching reinit entry after the last FPU init,
+ *       layout switch, or other SFPLOADMACRO user.
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild(
@@ -143,8 +146,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild(
  * @brief Sort each 64-row column of a fused K = 1024 tile whose columns are already bitonic.
  *
  * @note Issues no face transpose and consumes no dummy SrcB valid.
- * @note For K >= 1024 this reprograms the SFPLOADMACRO templates, sequences and control: run the init of any op that
- *       relies on its own SFPLOADMACRO setup again after it.
+ * @note For K >= 1024 this relies on the fused SFPLOADMACRO setup programmed by
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_init<K, true> or a fused reinit entry (when not built with
+ *       -DDISABLE_SFPLOADMACRO).
  */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns(
@@ -175,16 +179,23 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t ds
 /**
  * @brief Reprogram the merge stages' state after a copy, instead of a full init.
  *
- * @note A copy reprograms only the ALU format the transposes depend on, no MOP or ADDR_MOD state of these phases;
- *       this programs it back. Any FPU init resets it, not only a copy.
+ * @tparam fused: Fused or unfused layout
+ * @tparam K: Elements per sequence (defaults to 1024; pass 512 to skip fused macro programming when unused)
+ * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT for the face transposes after any FPU init and reprograms
+ *       the fused/unfused SFPLOADMACRO templates, sequences, and control (clobbering LREG0) when not built with
+ *       -DDISABLE_SFPLOADMACRO.
  */
-template <bool fused>
+template <bool fused, std::uint32_t K = 1024>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy() {
     topk_xl_configure_alu_for_transposes();
-    sfpu::_topk_xl_reinit_macros_<fused>();
+    sfpu::_topk_xl_reinit_macros_<fused, K>();
 }
 
-/** @brief Unfused counterpart of @ref llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy. */
+/**
+ * @brief Unfused counterpart of @ref llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy.
+ *
+ * @note Restores the transpose ALU format and reprograms the unfused SFPLOADMACRO setup (clobbering LREG0).
+ */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_copy() {
     topk_xl_configure_alu_for_transposes();
     sfpu::_topk_xl_reinit_macros_<false>();
@@ -311,9 +322,18 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_separate_indices_row_major_advan
     topk_xl_run(0 /*dst_index*/, [] { sfpu::_topk_xl_separate_indices_row_major_advance_chunk_base_<K>(); });
 }
 
-// The stamp clobbers no state of the sort; the copy before it reprograms the ALU format the transposes depend on.
+/**
+ * @brief Restore fused sort state after a copy + stamp.
+ *
+ * @tparam K: Elements per sequence (defaults to 1024; pass 512 to skip fused macro programming when unused)
+ * @note Restores @ref AluCfgType::MOV_OPS_EXPLICIT_FORMAT clobbered by the copy and reprograms the fused SFPLOADMACRO
+ *       templates, sequences, and control (clobbering LREG0) so multi-segment rows that interleave unfused segment
+ *       merges return to the fused macro setup.
+ */
+template <std::uint32_t K = 1024>
 inline void llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp() {
     topk_xl_configure_alu_for_transposes();
+    sfpu::_topk_xl_reinit_macros_<true, K>();
 }
 
 /**

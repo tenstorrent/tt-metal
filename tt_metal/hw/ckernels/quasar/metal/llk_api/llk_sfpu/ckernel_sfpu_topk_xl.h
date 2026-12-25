@@ -551,6 +551,19 @@ constexpr std::uint32_t window_sort_len() {
 template <ReplayMode MODE>
 inline void sort_32_rows(const bool ascending, const bool dir);
 
+// Store two faces starting at Dest RWC and Dest RWC + FACE_INC, advancing Dest RWC by TWO_FACE_INC (+32) via two
+// ADDR_MOD_6 (+16) stores (zero INCRWC). Assumes ADDR_MOD_6 == FACE_INC.
+inline void store16_rows_x2_adv_two_faces() {
+    TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+    TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
+    TTI_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 8 /*dest_reg_addr*/);
+    TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 12 /*dest_reg_addr*/);
+    TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, FACE_INC /*dest_reg_addr*/);  // +16
+    TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
+    TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 8 /*dest_reg_addr*/);
+    TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, 12 /*dest_reg_addr*/);  // +16 -> +32
+}
+
 // sort_32_rows issued by this thread; out of line, so its 2 * K / 512 calls share one copy.
 template <>
 inline TOPK_XL_NOINLINE void sort_32_rows<ReplayMode::INLINE>(const bool ascending, const bool dir) {
@@ -558,47 +571,63 @@ inline TOPK_XL_NOINLINE void sort_32_rows<ReplayMode::INLINE>(const bool ascendi
     window_sort<WindowSize::TWO, Stride::ONE, Stride::ONE, Order::DESCENDING, Transposes::NO_TRAILING>();
     window_sort<WindowSize::FOUR, Stride::TWO, Stride::ONE, Transposes::NO_LEADING>(ascending);
     window_sort<WindowSize::EIGHT, Stride::FOUR, Stride::ONE>(ascending);
+#pragma GCC unroll 1
     for (std::uint32_t half = 0; half < 2; half++) {
         window_sort<WindowSize::SIXTEEN, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
         TTI_SFPTRANSP;
     }
     window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN>(dir);
-    for (std::uint32_t half = 0; half < 2; half++) {
-        window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR>(dir);
-        TTI_SFPTRANSP;
+    if (dir) {
+#pragma GCC unroll 1
+        for (std::uint32_t half = 0; half < 2; half++) {
+            window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, Order::ASCENDING>();
+            TTI_SFPTRANSP;
+        }
+    } else {
+#pragma GCC unroll 1
+        for (std::uint32_t half = 0; half < 2; half++) {
+            window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
+            TTI_SFPTRANSP;
+        }
     }
-    store16_rows_x2<FACE_INC, TWO_FACE_INC>();
+    store16_rows_x2_adv_two_faces();
 }
 
 template <ReplayMode MODE>
 inline void sort_32_rows(const bool ascending, const bool dir) {
     constexpr std::uint32_t w8_len = window_sort_len<WindowSize::EIGHT, Stride::FOUR, Stride::ONE>();
     constexpr std::uint32_t w16_half = window_sort_len<WindowSize::SIXTEEN, Stride::EIGHT, Stride::FOUR>() + 1;
-    constexpr std::uint32_t w32_half = window_sort_len<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR>() + 1;
     constexpr std::uint32_t w16_slot = w8_len;
-    constexpr std::uint32_t w32_slot = w16_slot + w16_half;
-    static_assert(w32_slot + w32_half <= REPLAY_BANK_DEPTH, "the W8 sort and the W16 / W32 halves must fit 32 slots");
+    constexpr std::uint32_t w8_w16_len = w16_slot + w16_half;
+    static_assert(w8_w16_len <= REPLAY_BANK_DEPTH, "the W8 sort and W16 half must fit 32 slots");
 
     load16_rows_x2<FACE_INC>();
     window_sort<WindowSize::TWO, Stride::ONE, Stride::ONE, Order::DESCENDING, Transposes::NO_TRAILING>();
     window_sort<WindowSize::FOUR, Stride::TWO, Stride::ONE, Transposes::NO_LEADING>(ascending);
     if constexpr (MODE == ReplayMode::RECORD) {
-        load_replay_buf<0, w32_slot>([ascending] {
+        load_replay_buf<0, w8_w16_len>([ascending] {
             window_sort<WindowSize::EIGHT, Stride::FOUR, Stride::ONE>(ascending);
             window_sort<WindowSize::SIXTEEN, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
             TTI_SFPTRANSP;
         });
     }
-    replay<0, w32_slot>();
+    replay<0, w8_w16_len>();
     replay<w16_slot, w16_half>();  // second W16 half
     window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN>(dir);
-    load_replay_buf<w32_slot, w32_half>([dir] {
-        window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR>(dir);
-        TTI_SFPTRANSP;
-    });
-    replay<w32_slot, w32_half>();
-    replay<w32_slot, w32_half>();  // second W32 half
-    store16_rows_x2<FACE_INC, TWO_FACE_INC>();
+    if (dir) {
+#pragma GCC unroll 1
+        for (std::uint32_t half = 0; half < 2; half++) {
+            window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, Order::ASCENDING>();
+            TTI_SFPTRANSP;
+        }
+    } else {
+#pragma GCC unroll 1
+        for (std::uint32_t half = 0; half < 2; half++) {
+            window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
+            TTI_SFPTRANSP;
+        }
+    }
+    store16_rows_x2_adv_two_faces();
 }
 
 template <WindowSize WINDOW, Stride FROM, Stride TO>
@@ -790,20 +819,20 @@ inline void fused_step_group(const bool ascending) {
 //
 //   slot  instruction                    macro swap   macro stores
 //   0     store-only   LREG0 <- near+0
-//   1     store-only   LREG1 <- near+4
-//   2     swap 0       LREG4 <- far+0
-//   3     store-only   LREG2 <- near+8    (0, 4)
-//   4     swap 1       LREG5 <- far+4
-//   5     store-only   LREG3 <- near+12   (1, 5)       LREG4
-//   6     swap 2       LREG6 <- far+8                  LREG0
-//   7     store-only   LREG7 <- far+12    (2, 6)       LREG1
-//   8     SFPNOP                                       LREG5
-//   9     SFPSWAP(3, 7)                                LREG2
-//   10-13 the next group, or the drain                 LREG6, LREG3, -, LREG7
+//   1     swap 0       LREG4 <- far+0
+//   2     store-only   LREG1 <- near+4    (0, 4)
+//   3     swap 1       LREG5 <- far+4
+//   4     store-only   LREG2 <- near+8    (1, 5)       LREG4
+//   5     swap 2       LREG6 <- far+8                  LREG0
+//   6     store-only   LREG3 <- near+12   (2, 6)       LREG5
+//   7     store-only   LREG7 <- far+12                 LREG1
+//   8     SFPSWAP(3, 7)                                LREG6
+//   9-12  the next group (0-3), or drain               LREG2, -, LREG3, LREG7
 //
 // An operation delayed d after a macro at slot t runs at slot t + d + 1. Every store runs at least two slots after the
-// swap that wrote its LREG, each in its own slot; no macro swap runs in the slot after another swap, which the Simple
-// unit spends on the first. A group's LREGs are stored before the next group reloads them.
+// swap that wrote its LREG, each in its own slot mod 9 (zero store collisions across back-to-back groups); no macro
+// swap runs in the slot after another swap, which the Simple unit spends on the first. A group's LREGs are stored
+// before the next group reloads them, with zero SFPNOP bubble before SFPSWAP(3, 7).
 
 #ifdef DISABLE_SFPLOADMACRO
 constexpr bool STEP_GROUP_MACROS = false;
@@ -811,9 +840,9 @@ constexpr bool STEP_GROUP_MACROS = false;
 constexpr bool STEP_GROUP_MACROS = true;
 #endif
 
-// Fused macros are programmed once in _topk_xl_init_ for K >= 1024 (at K = 512 a local sort only runs 2 step groups,
-// too few to repay programming the 4 templates and 4 sequences). Unfused macros pay off at every K (merge + rebuild
-// run >= 12 groups per init).
+// Fused macros are programmed once in _topk_xl_init_ for K >= 1024 (at K = 512 a local sort only runs 2 step groups
+// and 2 faces per transpose, too few to repay programming/recapturing templates and sequences). Unfused macros pay off
+// at every K (merge + rebuild run >= 12 groups per init).
 template <std::uint32_t K>
 constexpr bool uses_fused_step_group_macros = STEP_GROUP_MACROS && K >= 1024;
 
@@ -837,10 +866,10 @@ constexpr std::uint32_t unit_byte(
     return flags | (delay << 3) | select;
 }
 
-// Fused step groups: sequences 0-2 swap at once and store at 2, 3, 3; sequence 3 only stores, at 5.
-constexpr std::uint32_t SWAP_SEQUENCE_STORE_DELAY[3] = {2, 3, 3};
+// Fused step groups: sequences 0-2 swap at once and store at delay 2; sequence 3 only stores, at delay 4.
+constexpr std::uint32_t SWAP_SEQUENCE_STORE_DELAY[3] = {2, 2, 2};
 constexpr std::uint32_t STORE_ONLY = 3;
-constexpr std::uint32_t STORE_ONLY_DELAY = 5;
+constexpr std::uint32_t STORE_ONLY_DELAY = 4;
 
 constexpr std::uint32_t sequence_word(const std::uint32_t seq) {
     if (seq == STORE_ONLY) {
@@ -900,13 +929,21 @@ constexpr std::uint32_t unfused_sequence_word(const std::uint32_t seq) {
 // instructions [11:8], so a bubble in the stream cannot move a store ahead of its swap.
 constexpr std::uint32_t CTRL_WORD = 0x9F0;
 
-// Slots after a run's last group in which its pending stores still run.
-constexpr std::uint32_t DRAIN_SLOTS = 4;
+// Shadow of the SFPLOADMACRO layout last programmed by _topk_xl_init_ / _topk_xl_reinit_macros_.
+// _topk_xl_init_ always reprograms unconditionally (for callers returning from an unrelated SFPLOADMACRO user);
+// _topk_xl_reinit_macros_ skips reprogramming when the requested layout is already active.
+enum class Mode : std::uint8_t {
+    NONE = 0,
+    FUSED = 1,
+    UNFUSED = 2,
+};
+
+inline Mode programmed_mode = Mode::NONE;
 
 }  // namespace macro
 
 // Program the fused step-group macros (and template 3 for fused merge). Clobbers LREG0.
-inline void configure_step_group_macros() {
+inline TOPK_XL_NOINLINE void configure_step_group_macros() {
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();  // template capture needs the backdoor load enabled
     // Template m: SWAP(VC = LREG m, VD = the macro's LREG4+m); a VD of 12 + m captures it instead of running it.
     TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
@@ -925,7 +962,7 @@ inline void configure_step_group_macros() {
 
 // Program the unfused step-group macros (FP32 compare, index tracking enabled at run time via SFPU_CTRL). Clobbers
 // LREG0.
-inline void configure_unfused_step_group_macros() {
+inline TOPK_XL_NOINLINE void configure_unfused_step_group_macros() {
     set_sfpu_ctrl<0>();  // template capture needs the backdoor load enabled
     TTI_SFPSWAP(swap_imm12<Fused::No>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
     TTI_SFPSWAP(swap_imm12<Fused::No>(), p_sfpu::LREG1, p_sfpu::MACRO_CAPTURE_INSTR5, p_sfpswap::ALL_ROWS_MAX);
@@ -974,14 +1011,13 @@ inline void macro_step_group() {
     constexpr std::uint32_t far = ASCENDING ? 0 : G;
     constexpr std::uint32_t last_addr_mod = ADV == SORT_ADDR_MOD6_INC ? ADDR_MOD_6 : ADDR_MOD_7;
     macro_load<macro::STORE_ONLY, p_sfpu::LREG0, near + 0>();
-    macro_load<macro::STORE_ONLY, p_sfpu::LREG1, near + 4>();
     macro_load<0, p_sfpu::LREG4, far + 0>();
-    macro_load<macro::STORE_ONLY, p_sfpu::LREG2, near + 8>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG1, near + 4>();
     macro_load<1, p_sfpu::LREG5, far + 4>();
-    macro_load<macro::STORE_ONLY, p_sfpu::LREG3, near + 12>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG2, near + 8>();
     macro_load<2, p_sfpu::LREG6, far + 8>();
+    macro_load<macro::STORE_ONLY, p_sfpu::LREG3, near + 12>();
     macro_load<macro::STORE_ONLY, p_sfpu::LREG7, far + 12, last_addr_mod>();
-    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);  // the Simple unit is busy after swap 2
     TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
     if constexpr (ADV != 0 && ADV != SORT_ADDR_MOD6_INC) {
         TTI_INCRWC(0 /*rwc_cr*/, 0 /*rwc_a*/, 0 /*rwc_b*/, ADV);
@@ -1021,34 +1057,31 @@ inline void unfused_macro_step_group() {
     }
 }
 
-template <std::uint32_t IDX, std::uint32_t G, bool ASCENDING>
-inline void unfused_macro_step_groups_dir(const std::uint32_t groups) {
+// Unfused step-group cascade over both Dest columns (direction controlled via SFPU_CTRL_SWAP_INVERT by caller).
+// Expects ADDR_MOD_6 == HALF_FACE_INC and SFPU_CTRL_INDEX_TRACKING enabled.
+template <std::uint32_t IDX, std::uint32_t G>
+inline void unfused_macro_step_groups_columns(const std::uint32_t groups) {
     constexpr std::uint32_t bodies_per_group = G / HALF_FACE_INC;
+    for (std::uint32_t col = 0; col < 2; col++) {
+        reset_dest_rwc(col * ODD_COLUMN_RWC);
 #pragma GCC unroll 1
-    for (std::uint32_t g = 0; g < groups; g++) {
+        for (std::uint32_t g = 0; g < groups; g++) {
+            if constexpr (bodies_per_group == 2) {
+                unfused_macro_step_group<IDX, G, HALF_FACE_INC, false, HALF_FACE_INC>();
+                unfused_macro_step_group<IDX, G, G + HALF_FACE_INC, false, HALF_FACE_INC>();
+            } else {
 #pragma GCC unroll 1
-        for (std::uint32_t b = 0; b < bodies_per_group - 1; b++) {
-            unfused_macro_step_group<IDX, G, HALF_FACE_INC, ASCENDING, HALF_FACE_INC>();
+                for (std::uint32_t b = 0; b < bodies_per_group - 1; b++) {
+                    unfused_macro_step_group<IDX, G, HALF_FACE_INC, false, HALF_FACE_INC>();
+                }
+                unfused_macro_step_group<IDX, G, G + HALF_FACE_INC, false, HALF_FACE_INC>();
+            }
         }
-        unfused_macro_step_group<IDX, G, G + HALF_FACE_INC, ASCENDING, HALF_FACE_INC>();
     }
 }
-
-template <IndicesOffset INDICES, GroupOffset GROUP_OFFSET>
-inline void unfused_macro_step_groups(const std::uint32_t groups, const bool dir) {
-    constexpr std::uint32_t idx = static_cast<std::uint32_t>(INDICES);
-    constexpr std::uint32_t group = static_cast<std::uint32_t>(GROUP_OFFSET);
-    if (dir) {
-        unfused_macro_step_groups_dir<idx, group, true>(groups);
-    } else {
-        unfused_macro_step_groups_dir<idx, group, false>(groups);
-    }
-}
-
-// Let a run's last stores run before anything else writes Dest or waits for the SFPU.
-inline void drain_step_group_macros() { drain_macros<macro::DRAIN_SLOTS>(); }
 
 // `count` fused step groups in `dir`, each ADV rows after the last; needs configure_step_group_macros.
+// Pending stores (slots +0..+3) drain cleanly into a following macro_step_group or len32_macro_rows on disjoint rows.
 template <std::uint32_t G, std::uint32_t ADV>
 inline void macro_step_groups(const std::uint32_t count, const bool dir) {
     if (dir) {
@@ -1062,10 +1095,10 @@ inline void macro_step_groups(const std::uint32_t count, const bool dir) {
             macro_step_group<G, ADV, false>();
         }
     }
-    drain_step_group_macros();
 }
 
 // `pairs` x (the stride-32 group advancing one face, then the one advancing three), as fused_step_group pairs.
+// Pending stores (slots +0..+3) drain cleanly into a following step_group_pairs or len32_macro_rows on disjoint rows.
 template <bool MACROS>
 inline void step_group_pairs(const std::uint32_t pairs, const bool dir) {
     if constexpr (MACROS) {
@@ -1082,7 +1115,6 @@ inline void step_group_pairs(const std::uint32_t pairs, const bool dir) {
                 macro_step_group<TWO_FACE_INC, THREE_FACE_INC, false>();
             }
         }
-        drain_step_group_macros();
     } else {
         for (std::uint32_t i = 0; i < pairs; i++) {
             fused_step_group<TWO_FACE_INC, FACE_INC>(dir);
@@ -1122,7 +1154,11 @@ inline void len32_macro_body() {
     TTI_SFPLOAD(p_sfpu::LREG7, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, far + 12);
     TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG3, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
 
-    window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::ONE, order>();
+#pragma GCC unroll 1
+    for (std::uint32_t half = 0; half < 2; half++) {
+        window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, order>();
+        TTI_SFPTRANSP;
+    }
 
     // Store low face (rows 0..12), then high face (rows 16..28), folding both +16 advances into ADDR_MOD_6 (zero
     // INCRWC).
@@ -1167,8 +1203,6 @@ inline TOPK_XL_NOINLINE void len16_column_pair_macro_rows(const std::uint32_t fa
     if (dir) {
         set_sfpu_ctrl<SFPU_CTRL_SWAP_INVERT>();
     }
-    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
-    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
 
 #pragma GCC unroll 1
     for (std::uint32_t f = 0; f < faces; f++) {
@@ -1200,8 +1234,6 @@ inline TOPK_XL_NOINLINE void len8_column_pair_macro_rows(const std::uint32_t fac
     if (dir) {
         set_sfpu_ctrl<SFPU_CTRL_SWAP_INVERT>();
     }
-    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
-    TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
 
 #pragma GCC unroll 1
     for (std::uint32_t f = 0; f < faces; f++) {
@@ -1224,6 +1256,47 @@ inline TOPK_XL_NOINLINE void len8_column_pair_macro_rows(const std::uint32_t fac
     }
     TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG1, p_sfpu::MACRO_CAPTURE_INSTR5, p_sfpswap::ALL_ROWS_MAX);
     TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG2, p_sfpu::MACRO_CAPTURE_INSTR6, p_sfpswap::ALL_ROWS_MAX);
+}
+
+// Unfused W32 Stride::EIGHT -> ONE over both Dest columns using the already-programmed unfused SEQ0 macro
+// (SWAP(0, 2; 4, 6)) to hide the first swap behind the remaining 4 loads. Caller sets SFPU_CTRL_INDEX_TRACKING
+// (plus SFPU_CTRL_SWAP_INVERT when ascending) and ADDR_MOD_6 == FACE_INC.
+template <std::uint32_t IDX, ReplayMode MODE = ReplayMode::RECORD>
+inline TOPK_XL_NOINLINE void unfused_len16_macro_rows_columns(const std::uint32_t faces) {
+    constexpr std::uint32_t body_len =
+        8 /*loads (incl. macro_load<0>)*/ + 1 /*SWAP(1,3)*/ +
+        window_sort_len<WindowSize::THIRTY_TWO, Stride::FOUR, Stride::ONE, Transposes::BOTH, Fused::No>() +
+        store8_rows_x2_unfused_len<FACE_INC>();
+    static_assert(body_len <= REPLAY_BANK_DEPTH, "unfused len16 body must fit the 32-slot replay bank");
+    if constexpr (MODE == ReplayMode::RECORD) {
+        load_replay_buf<0, body_len>([] {
+            TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, IDX + 0);
+            TTI_SFPLOAD(p_sfpu::LREG6, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, IDX + 8);
+            TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::FP32, ADDR_MOD_7, 0 /*done*/, 0);
+            macro_load<0, p_sfpu::LREG2, 8, ADDR_MOD_7, p_sfpu::sfpmem::FP32>();
+            TTI_SFPLOAD(p_sfpu::LREG5, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, IDX + 4);
+            TTI_SFPLOAD(p_sfpu::LREG7, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, IDX + 12);
+            TTI_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::FP32, ADDR_MOD_7, 0 /*done*/, 4);
+            TTI_SFPLOAD(p_sfpu::LREG3, p_sfpu::sfpmem::FP32, ADDR_MOD_7, 0 /*done*/, 12);
+            TTI_SFPSWAP(swap_imm12<Fused::No>(), p_sfpu::LREG1, p_sfpu::LREG3, p_sfpswap::ALL_ROWS_MAX);
+
+            window_sort<
+                WindowSize::THIRTY_TWO,
+                Stride::FOUR,
+                Stride::ONE,
+                Order::DESCENDING,
+                Transposes::BOTH,
+                Fused::No>();
+            store8_rows_x2_unfused<IDX, HALF_FACE_INC, FACE_INC>();
+        });
+    }
+    for (std::uint32_t col = 0; col < 2; col++) {
+        reset_dest_rwc(col * ODD_COLUMN_RWC);
+        for (std::uint32_t f = 0; f < faces; f++) {
+            replay<0, body_len>();
+        }
+    }
+    set_dest_rwc<0>();
 }
 
 // =============================================================================
@@ -1324,6 +1397,8 @@ template <std::uint32_t N, Fused FUSED, std::uint32_t IDX>
 inline void transpose_faces() {
     static_assert(N % 2 == 0, "transpose_faces pairs consecutive faces through SrcB");
     constexpr std::uint32_t pairs = N / 2;
+    // A lone pair is issued here: the call overhead of transpose_face_pairs would stall the FPU between the MOVD2B /
+    // MOVB2D bursts, and with one pair there is no loop body to share.
     const auto transpose_region = [] {
         if constexpr (pairs == 1) {
             face_transpose_32b_pair();
@@ -1376,10 +1451,13 @@ inline TOPK_XL_NOINLINE void canonical_big_block(const std::uint32_t col_rwc, co
                 body_mode<RSF>()>(RSF, dir);
         }
         reset_dest_rwc(col_rwc);
+    } else if constexpr (macros) {
+        len32_macro_rows(1, dir);
+        reset_dest_rwc(col_rwc);
     } else {
         load16_rows_x2<FACE_INC>();
         window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::ONE>(dir);
-        store16_rows_x2<FACE_INC, TWO_FACE_INC>();
+        store16_rows_x2_adv_two_faces();
         reset_dest_rwc(col_rwc);
     }
 }
@@ -1404,6 +1482,10 @@ inline void sort_transposed_column_pairs(const bool dir) {
     } else if constexpr (macros && WINDOW == WindowSize::EIGHT && FROM == Stride::FOUR) {
         len8_column_pair_macro_rows(faces, dir);
     } else {
+        // LaneFlip is 0 here, so SFPU_CTRL_SWAP_INVERT handles ascending with one descending body (halving code size).
+        if (dir) {
+            set_sfpu_ctrl<SFPU_CTRL_SWAP_INVERT>();
+        }
         window_sort_rows<
             WINDOW,
             FROM,
@@ -1412,7 +1494,10 @@ inline void sort_transposed_column_pairs(const bool dir) {
             DstAdvance::ONE_FACE,
             Fused::Yes,
             IndicesOffset::NONE,
-            body_mode<RSF>()>(faces, dir);
+            body_mode<RSF>()>(faces, false /*dir*/);
+        if (dir) {
+            set_sfpu_ctrl<0>();
+        }
     }
     set_dest_rwc<0>();
     transpose_faces<faces, Fused::Yes, 0>();
@@ -1519,8 +1604,6 @@ struct StampLayout<true> {
     static constexpr std::uint32_t face_pair_step = ROWMAJOR_FACE_PAIR_STEP;
 };
 
-constexpr std::uint32_t STAMP_BLOCK_LEN = 20;
-
 // OR LREG0-3 into the four row groups at +0 / +2 (odd columns) / +16 / +18 (next face), key-encode, store, step.
 template <std::uint32_t ROW_STEP>
 inline void stamp_block() {
@@ -1560,10 +1643,32 @@ inline void add_to_stamp_lregs() {
     TTI_SFPIADD(STEP, p_sfpu::LREG3, p_sfpu::LREG3, SFPIADD_MOD1_IMM_NO_CC);
 }
 
+template <std::uint32_t K, bool ROW_MAJOR>
+inline TOPK_XL_NOINLINE void stamp_from_lreg0() {
+    using layout = StampLayout<ROW_MAJOR>;
+    // LREG1-3: the odd-column, next-face and next-face odd-column groups
+    TTI_SFPIADD(layout::odd_column_step, p_sfpu::LREG0, p_sfpu::LREG1, SFPIADD_MOD1_IMM_NO_CC);
+    TTI_SFPIADD(layout::face_step, p_sfpu::LREG0, p_sfpu::LREG2, SFPIADD_MOD1_IMM_NO_CC);
+    TTI_SFPIADD(layout::face_step + layout::odd_column_step, p_sfpu::LREG0, p_sfpu::LREG3, SFPIADD_MOD1_IMM_NO_CC);
+
+    for (std::uint32_t pair = 0; pair < Geometry<K>::rsf; pair++) {
+        if (pair > 0) {
+            // Skip the face the +16 group already covered
+            TTI_INCRWC(0 /*rwc_cr*/, 0 /*rwc_a*/, 0 /*rwc_b*/, FACE_INC);
+            if constexpr (layout::face_pair_step != 0) {
+                add_to_stamp_lregs<layout::face_pair_step>();
+            }
+        }
+#pragma GCC unroll 1
+        for (std::uint32_t block = 0; block < 4; block++) {
+            stamp_block<layout::row_step>();
+        }
+    }
+}
+
 // Stamp each element's index into the low 16 bits of its word, then key-encode it. `load_id` puts the id in LREG1.
 template <std::uint32_t K, bool ROW_MAJOR, typename LoadId>
 inline void stamp(LoadId load_id) {
-    using layout = StampLayout<ROW_MAJOR>;
     set_addr_mod6<QUARTER_FACE_INC>();
     set_dest_rwc<0>();
 
@@ -1585,24 +1690,7 @@ inline void stamp(LoadId load_id) {
     TTI_SFPSHFT(CHUNK_ID_SHIFT, 0 /*lreg_c*/, p_sfpu::LREG1, SFPSHFT_MOD1_IMM_LOGICAL);
     TTI_SFPOR(p_sfpu::LREG1, p_sfpu::LREG0);
 
-    // LREG1-3: the odd-column, next-face and next-face odd-column groups
-    TTI_SFPIADD(layout::odd_column_step, p_sfpu::LREG0, p_sfpu::LREG1, SFPIADD_MOD1_IMM_NO_CC);
-    TTI_SFPIADD(layout::face_step, p_sfpu::LREG0, p_sfpu::LREG2, SFPIADD_MOD1_IMM_NO_CC);
-    TTI_SFPIADD(layout::face_step + layout::odd_column_step, p_sfpu::LREG0, p_sfpu::LREG3, SFPIADD_MOD1_IMM_NO_CC);
-
-    load_replay_buf<0, STAMP_BLOCK_LEN>([] { stamp_block<layout::row_step>(); });
-    for (std::uint32_t pair = 0; pair < Geometry<K>::rsf; pair++) {
-        if (pair > 0) {
-            // Skip the face the +16 group already covered
-            TTI_INCRWC(0 /*rwc_cr*/, 0 /*rwc_a*/, 0 /*rwc_b*/, FACE_INC);
-            if constexpr (layout::face_pair_step != 0) {
-                add_to_stamp_lregs<layout::face_pair_step>();
-            }
-        }
-        for (std::uint32_t block = 0; block < 4; block++) {
-            replay<0, STAMP_BLOCK_LEN>();
-        }
-    }
+    stamp_from_lreg0<K, ROW_MAJOR>();
 }
 
 // =============================================================================
@@ -1610,22 +1698,30 @@ inline void stamp(LoadId load_id) {
 // =============================================================================
 
 // Instruction counts of the split helpers, for the replay bodies below.
-constexpr std::uint32_t SPLIT_FUSED_WORD_LEN = 5;
+template <bool CLEAR_UPPER = true>
+constexpr std::uint32_t split_fused_word_len() {
+    return CLEAR_UPPER ? 5 : 4;
+}
 constexpr std::uint32_t STORE_SPLIT_WORD_LEN = 2;
 
-// decode_row_major: col_low4 + col_hi (7) + row_low4 (4), and for K >= 1024 the adjacent [tile | row_hi] pair (4).
-template <std::uint32_t K>
+// decode_row_major: col_low4 + col_hi (7) + row_low4 (4, or 3 when clobbering LREG0 at K = 512), and for K >= 1024
+// the adjacent [tile | row_hi] pair (4, or 3 when clobbering LREG0).
+template <std::uint32_t K, bool PRESERVE_LREG0 = true>
 constexpr std::uint32_t decode_row_major_len() {
-    return K >= 1024 ? 15 : 11;
+    return (K >= 1024 ? 15u : 11u) - (PRESERVE_LREG0 ? 0u : 1u);
 }
 
-// Load a fused word and decode it: LREG1 = value word (bf16 << 16), LREG0 = raw u16 index.
+// Load a fused word and decode it: LREG1 = value word (bf16 << 16), LREG0 = raw u16 index (when CLEAR_UPPER; when
+// false, LREG0 retains the upper bf16 bits because every caller masks the fields it extracts from LREG0).
+template <bool CLEAR_UPPER = true>
 inline void split_fused_word() {
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
     TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);  // key -> [bf16 | u16]
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG1, SFPMOV_MOD1_COPY);
     TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_LOWER, HALF_WORD_ZERO);  // keep the value half
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);  // keep the index half
+    if constexpr (CLEAR_UPPER) {
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);  // keep the index half
+    }
 }
 
 template <std::uint32_t IDX, std::uint32_t IDX_LREG = p_sfpu::LREG0>
@@ -1644,8 +1740,9 @@ inline void load_row_decode_high_mask() {
 }
 
 // LREG0 raw [col 10:6 | tile 5 | row 4:0] -> LREG2 = row-major position in the chunk. Reads LREG0 (and LREG4 for
-// K >= 1024, preloaded by load_row_decode_high_mask<K>()) and leaves them unchanged; clobbers LREG3.
-template <std::uint32_t K>
+// K >= 1024, preloaded by load_row_decode_high_mask<K>()); preserves LREG0 when PRESERVE_LREG0, otherwise updates it
+// in place for the final field. Clobbers LREG3.
+template <std::uint32_t K, bool PRESERVE_LREG0 = true>
 inline void decode_row_major() {
     // col_low4 -> [3:0], saving (LREG0 >> 6) in LREG3 where col_hi sits at bit 4.
     TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG2, SFPMOV_MOD1_COPY);
@@ -1659,17 +1756,26 @@ inline void decode_row_major() {
     TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
 
     // row_low4 << 4 -> [7:4]
-    TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, SFPMOV_MOD1_COPY);
-    TTI_SFPAND(PROG_LREG13, p_sfpu::LREG3);
-    TTI_SFPSHFT(4 /*imm12_math*/, p_sfpu::LREG3, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_LOGICAL);
-    TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
+    if constexpr (K == 512 && !PRESERVE_LREG0) {
+        TTI_SFPAND(PROG_LREG13, p_sfpu::LREG0);
+        TTI_SFPSHFT(4 /*imm12_math*/, p_sfpu::LREG0, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_LOGICAL);
+        TTI_SFPOR(p_sfpu::LREG0, p_sfpu::LREG2);
+    } else {
+        TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, SFPMOV_MOD1_COPY);
+        TTI_SFPAND(PROG_LREG13, p_sfpu::LREG3);
+        TTI_SFPSHFT(4 /*imm12_math*/, p_sfpu::LREG3, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_LOGICAL);
+        TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
+    }
 
     // [tile (bit 5) | row_hi (bit 4)] << 5 -> [10:9] (at K = 512, row is 0..15 and tile is 0).
     if constexpr (K >= 1024) {
-        TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, SFPMOV_MOD1_COPY);
-        TTI_SFPSHFT(5 /*imm12_math*/, p_sfpu::LREG3, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_LOGICAL);
-        TTI_SFPAND(p_sfpu::LREG4, p_sfpu::LREG3);
-        TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
+        constexpr std::uint32_t hi_reg = PRESERVE_LREG0 ? p_sfpu::LREG3 : p_sfpu::LREG0;
+        if constexpr (PRESERVE_LREG0) {
+            TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, SFPMOV_MOD1_COPY);
+        }
+        TTI_SFPSHFT(5 /*imm12_math*/, hi_reg, hi_reg, SFPSHFT_MOD1_IMM_LOGICAL);
+        TTI_SFPAND(p_sfpu::LREG4, hi_reg);
+        TTI_SFPOR(hi_reg, p_sfpu::LREG2);
     }
 }
 
@@ -1682,32 +1788,65 @@ inline void load_row_decode_masks() {
 template <std::uint32_t K, bool OR_SEGMENT_BASE>
 inline void separate_indices_global() {
     using geometry = Geometry<K>;
-    // Chunk id sits at [15:11] = chunk_id * 2048; rescale to chunk_id * K.
-    constexpr std::uint32_t chunk_field_shift = (static_cast<int>(log2_u32(K)) - 11) & 0xFFF;
-    constexpr std::uint32_t body_len = SPLIT_FUSED_WORD_LEN + decode_row_major_len<K>() + 1 /*AND*/ +
-                                       (K != 2048 ? 1u : 0u) /*SHFT*/ + 1 /*OR*/ + (OR_SEGMENT_BASE ? 1u : 0u) +
-                                       STORE_SPLIT_WORD_LEN;
-    static_assert(body_len <= REPLAY_BANK_DEPTH, "the global split body must fit the replay bank");
-
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
-    load_row_decode_high_mask<K>();
-    load_replay_buf<0, body_len>([] {
-        split_fused_word();
-        decode_row_major<K>();
-        // LREG0 still holds the raw index: keep its chunk id field and OR in the decoded position.
-        TTI_SFPAND(PROG_LREG12, p_sfpu::LREG0);
-        if constexpr (K != 2048) {
-            TTI_SFPSHFT(chunk_field_shift, p_sfpu::LREG0, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_LOGICAL);
+    if constexpr (K == 512) {
+        // At K = 512, chunk_id [15:11] -> [13:9] and col_hi [10] -> [8] share the exact same >> 2 shift; extract both
+        // together via (LREG0 >> 2) & 0x3F00, saving 5 instructions per row pair.
+        constexpr std::uint32_t chunk_and_col_hi_mask = 0x3F00;
+        constexpr std::uint32_t shift_r2 = (-2) & 0xFFF;
+        constexpr std::uint32_t body_len = split_fused_word_len<false>() + 3 /*col_low4*/ + 4 /*row_low4*/ +
+                                           3 /*chunk|col_hi*/ + (OR_SEGMENT_BASE ? 1u : 0u) + STORE_SPLIT_WORD_LEN;
+        static_assert(body_len <= REPLAY_BANK_DEPTH, "the K=512 global split body must fit the replay bank");
+        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_USHORT, chunk_and_col_hi_mask);
+        load_replay_buf<0, body_len>([] {
+            split_fused_word<false>();
+            // col_low4 -> [3:0]
+            TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG2, SFPMOV_MOD1_COPY);
+            TTI_SFPSHFT(DECODE_SHIFT_R6, p_sfpu::LREG2, p_sfpu::LREG2, SFPSHFT_MOD1_IMM_LOGICAL);
+            TTI_SFPAND(PROG_LREG13, p_sfpu::LREG2);
+            // row_low4 << 4 -> [7:4]
+            TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG3, SFPMOV_MOD1_COPY);
+            TTI_SFPAND(PROG_LREG13, p_sfpu::LREG3);
+            TTI_SFPSHFT(4 /*imm12_math*/, p_sfpu::LREG3, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_LOGICAL);
+            TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
+            // [chunk_id (bits 15:11) | col_hi (bit 10)] >> 2 -> [13:8]
+            TTI_SFPSHFT(shift_r2, p_sfpu::LREG0, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_LOGICAL);
+            TTI_SFPAND(p_sfpu::LREG4, p_sfpu::LREG0);
+            TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
+            if constexpr (OR_SEGMENT_BASE) {
+                TTI_SFPOR(p_sfpu::LREG5, p_sfpu::LREG0);
+            }
+            store_split_word<geometry::indices_offset>();
+        });
+        for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+            replay<0, body_len>();
         }
-        TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
-        if constexpr (OR_SEGMENT_BASE) {
-            TTI_SFPOR(p_sfpu::LREG5, p_sfpu::LREG0);
+    } else {
+        // Chunk id sits at [15:11] = chunk_id * 2048; rescale to chunk_id * K.
+        constexpr std::uint32_t chunk_field_shift = (static_cast<int>(log2_u32(K)) - 11) & 0xFFF;
+        constexpr std::uint32_t body_len = split_fused_word_len<false>() + decode_row_major_len<K, true>() + 1 /*AND*/ +
+                                           (K != 2048 ? 1u : 0u) /*SHFT*/ + 1 /*OR*/ + (OR_SEGMENT_BASE ? 1u : 0u) +
+                                           STORE_SPLIT_WORD_LEN;
+        static_assert(body_len <= REPLAY_BANK_DEPTH, "the global split body must fit the replay bank");
+        load_row_decode_high_mask<K>();
+        load_replay_buf<0, body_len>([] {
+            split_fused_word<false>();
+            decode_row_major<K, true>();
+            // LREG0 still holds the raw index (and upper bf16 bits, masked off by PROG_LREG12 = 0xF800).
+            TTI_SFPAND(PROG_LREG12, p_sfpu::LREG0);
+            if constexpr (K != 2048) {
+                TTI_SFPSHFT(chunk_field_shift, p_sfpu::LREG0, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_LOGICAL);
+            }
+            TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
+            if constexpr (OR_SEGMENT_BASE) {
+                TTI_SFPOR(p_sfpu::LREG5, p_sfpu::LREG0);
+            }
+            store_split_word<geometry::indices_offset>();
+        });
+        for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
+            replay<0, body_len>();
         }
-        store_split_word<geometry::indices_offset>();
-    });
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
-        replay<0, body_len>();
     }
 }
 
@@ -1724,14 +1863,22 @@ inline void separate_indices_global() {
 //  Sort phases
 // =============================================================================
 
-template <bool fused>
+template <bool fused, std::uint32_t K = 1024>
 inline void _topk_xl_reinit_macros_() {
     using namespace topk_xl;
-    if constexpr (STEP_GROUP_MACROS) {
-        if constexpr (fused) {
-            configure_step_group_macros();
-        } else {
-            configure_unfused_step_group_macros();
+    if constexpr (fused) {
+        if constexpr (uses_fused_step_group_macros<K>) {
+            if (macro::programmed_mode != macro::Mode::FUSED) {
+                configure_step_group_macros();
+                macro::programmed_mode = macro::Mode::FUSED;
+            }
+        }
+    } else {
+        if constexpr (uses_unfused_step_group_macros<K>) {
+            if (macro::programmed_mode != macro::Mode::UNFUSED) {
+                configure_unfused_step_group_macros();
+                macro::programmed_mode = macro::Mode::UNFUSED;
+            }
         }
     }
 }
@@ -1742,10 +1889,12 @@ inline void _topk_xl_init_() {
     if constexpr (fused) {
         if constexpr (uses_fused_step_group_macros<K>) {
             configure_step_group_macros();
+            macro::programmed_mode = macro::Mode::FUSED;
         }
     } else {
         if constexpr (uses_unfused_step_group_macros<K>) {
             configure_unfused_step_group_macros();
+            macro::programmed_mode = macro::Mode::UNFUSED;
         }
     }
 }
@@ -1944,70 +2093,37 @@ inline void rebuild_impl(const bool ascending) {
         constexpr std::uint32_t idx = static_cast<std::uint32_t>(indices);
         constexpr ReplayMode mode = body_mode<rsf>();
         constexpr ReplayMode again = mode == ReplayMode::INLINE ? ReplayMode::INLINE : ReplayMode::REPLAY;
-        transpose_faces<n_iters_column_pairs, Fused::No, idx>();
-
-        window_sort_rows<
-            WindowSize::THIRTY_TWO,
-            Stride::EIGHT,
-            Stride::ONE,
-            GroupOffset::HALF_FACE,
-            DstAdvance::ONE_FACE,
-            Fused::No,
-            indices,
-            mode>(n_iters_column_pairs, ascending);
-        set_dest_rwc<ODD_COLUMN_RWC>();
-        window_sort_rows<
-            WindowSize::THIRTY_TWO,
-            Stride::EIGHT,
-            Stride::ONE,
-            GroupOffset::HALF_FACE,
-            DstAdvance::ONE_FACE,
-            Fused::No,
-            indices,
-            again>(n_iters_column_pairs, ascending);
-        set_dest_rwc<0>();
-
-        transpose_faces<n_iters_column_pairs, Fused::No, idx>();
-
         if constexpr (uses_unfused_step_group_macros<K>) {
-            // Run each step-group cascade across both disjoint columns under ADDR_MOD_6 == HALF_FACE_INC before
-            // draining once per cascade, then restore ADDR_MOD_6 == FACE_INC for the final window_sort_rows.
+            // Set SWAP_INVERT once for the whole unfused rebuild so all cascades and len16 passes share one body.
+            if (ascending) {
+                set_sfpu_ctrl<SFPU_CTRL_INDEX_TRACKING | SFPU_CTRL_SWAP_INVERT>();
+            }
+            transpose_faces<n_iters_column_pairs, Fused::No, idx>();
+            unfused_len16_macro_rows_columns<idx, ReplayMode::RECORD>(n_iters_column_pairs);
+            transpose_faces<n_iters_column_pairs, Fused::No, idx>();
+
+            // Run each step-group cascade across both disjoint columns under ADDR_MOD_6 == HALF_FACE_INC; each
+            // cascade's odd-column pending stores (slots +0..+5) drain cleanly into the next cascade's (and finally
+            // unfused_len16_macro_rows_columns's) even-column loads with zero drains.
             set_addr_mod6<HALF_FACE_INC>();
             if constexpr (rsf >= 4) {
-                if (ascending) {
-                    for (std::uint32_t col = 0; col < 2; col++) {
-                        reset_dest_rwc(col * ODD_COLUMN_RWC);
-#pragma GCC unroll 1
-                        for (std::uint32_t i = 0; i < 8; i++) {
-                            unfused_macro_step_group<idx, 4 * FACE_INC, HALF_FACE_INC, true, HALF_FACE_INC>();
-                        }
-                    }
-                } else {
-                    for (std::uint32_t col = 0; col < 2; col++) {
-                        reset_dest_rwc(col * ODD_COLUMN_RWC);
-#pragma GCC unroll 1
-                        for (std::uint32_t i = 0; i < 8; i++) {
-                            unfused_macro_step_group<idx, 4 * FACE_INC, HALF_FACE_INC, false, HALF_FACE_INC>();
-                        }
-                    }
-                }
-                drain_macros<macro::UNFUSED_DRAIN_SLOTS>();
-            }
-            if constexpr (rsf >= 2) {
                 for (std::uint32_t col = 0; col < 2; col++) {
                     reset_dest_rwc(col * ODD_COLUMN_RWC);
-                    unfused_macro_step_groups<indices, GroupOffset::TWO_FACES>(rsf >> 1, ascending);
+#pragma GCC unroll 1
+                    for (std::uint32_t i = 0; i < 8; i++) {
+                        unfused_macro_step_group<idx, 4 * FACE_INC, HALF_FACE_INC, false, HALF_FACE_INC>();
+                    }
                 }
-                drain_macros<macro::UNFUSED_DRAIN_SLOTS>();
             }
-            for (std::uint32_t col = 0; col < 2; col++) {
-                reset_dest_rwc(col * ODD_COLUMN_RWC);
-                unfused_macro_step_groups<indices, GroupOffset::ONE_FACE>(rsf, ascending);
+            if constexpr (rsf >= 2) {
+                unfused_macro_step_groups_columns<idx, TWO_FACE_INC>(rsf >> 1);
             }
-            drain_macros<macro::UNFUSED_DRAIN_SLOTS>();
+            unfused_macro_step_groups_columns<idx, FACE_INC>(rsf);
 
             set_addr_mod6<SORT_ADDR_MOD6_INC>();
-            set_dest_rwc<0>();
+            unfused_len16_macro_rows_columns<idx, ReplayMode::REPLAY>(n_iters_column_pairs);
+        } else {
+            transpose_faces<n_iters_column_pairs, Fused::No, idx>();
             window_sort_rows<
                 WindowSize::THIRTY_TWO,
                 Stride::EIGHT,
@@ -2028,7 +2144,7 @@ inline void rebuild_impl(const bool ascending) {
                 indices,
                 again>(n_iters_column_pairs, ascending);
             set_dest_rwc<0>();
-        } else {
+            transpose_faces<n_iters_column_pairs, Fused::No, idx>();
             for (std::uint32_t col = 0; col < 2; col++) {
                 const std::uint32_t col_rwc = col * ODD_COLUMN_RWC;
                 if constexpr (rsf >= 4) {
@@ -2132,28 +2248,30 @@ inline void _topk_xl_separate_indices_() {
     using namespace topk_xl;
     static_assert(group_id <= MAX_GROUP_ID, "group_id must fit 16 bits");
     using geometry = Geometry<K>;
-    constexpr std::uint32_t pairs_per_body = (K == 512) ? 2 : 4;
-    constexpr std::uint32_t per_pair_len = SPLIT_FUSED_WORD_LEN + 1 /*OR*/ + STORE_SPLIT_WORD_LEN;
-    constexpr std::uint32_t body_len = pairs_per_body * per_pair_len;
-    static_assert(body_len <= REPLAY_BANK_DEPTH, "the split body must fit the replay bank");
-    static_assert(
-        geometry::row_pair_iterations % pairs_per_body == 0,
-        "row_pair_iterations must be a multiple of pairs_per_body");
-    set_addr_mod6<EIGHTH_FACE_INC>();
+    set_addr_mod6<QUARTER_FACE_INC>();
     set_dest_rwc<0>();
-    // Hoist the loop-invariant group_id << LREG12 into LREG2 once before the replay loop.
+    // Hoist the loop-invariant group_id << LREG12 into LREG2 once before the loop.
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_USHORT, group_id);
     TTI_SFPSHFT(0 /*imm12_math*/, PROG_LREG12, p_sfpu::LREG2, SFPSHFT_MOD1_REG_LOGICAL);
-    load_replay_buf<0, body_len>([] {
-#pragma GCC unroll 4
-        for (std::uint32_t p = 0; p < pairs_per_body; p++) {
-            split_fused_word();
-            TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
-            store_split_word<geometry::indices_offset>();
-        }
-    });
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations / pairs_per_body; i++) {
-        replay<0, body_len>();
+#pragma GCC unroll 1
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations / 2; i++) {
+        // Interleave two row-pairs (+0 in LREG0/1, +2 in LREG3/4) to eliminate back-to-back LREG RAW stalls.
+        TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+        TTI_SFPLOAD(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 2 /*dest_reg_addr*/);
+        TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+        TTI_SFPMOV(p_sfpu::LREG0, p_sfpu::LREG1, SFPMOV_MOD1_COPY);
+        TTI_SFPMOV(p_sfpu::LREG3, p_sfpu::LREG4, SFPMOV_MOD1_COPY);
+        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_LOWER, HALF_WORD_ZERO);
+        TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, HALF_WORD_ZERO);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);
+        TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);
+        TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG0);
+        TTI_SFPOR(p_sfpu::LREG2, p_sfpu::LREG3);
+        TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+        TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 2 /*dest_reg_addr*/);
+        TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, geometry::indices_offset);
+        TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, geometry::indices_offset + 2);
     }
 }
 
@@ -2164,18 +2282,18 @@ inline void _topk_xl_separate_indices_row_major_init_(const std::uint32_t chunk_
 }
 
 template <std::uint32_t K>
-inline void _topk_xl_separate_indices_row_major_() {
+inline TOPK_XL_NOINLINE void _topk_xl_separate_indices_row_major_() {
     using namespace topk_xl;
     using geometry = Geometry<K>;
     constexpr std::uint32_t body_len =
-        SPLIT_FUSED_WORD_LEN + decode_row_major_len<K>() + 1 /*chunk-base OR*/ + STORE_SPLIT_WORD_LEN;
+        split_fused_word_len<false>() + decode_row_major_len<K, false>() + 1 /*chunk-base OR*/ + STORE_SPLIT_WORD_LEN;
     static_assert(body_len <= REPLAY_BANK_DEPTH, "the row-major split body must fit the replay bank");
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
     load_row_decode_high_mask<K>();
     load_replay_buf<0, body_len>([] {
-        split_fused_word();
-        decode_row_major<K>();
+        split_fused_word<false>();
+        decode_row_major<K, false>();
         TTI_SFPOR(PROG_LREG12, p_sfpu::LREG2);  // + chunk base
         store_split_word<geometry::indices_offset, p_sfpu::LREG2>();
     });
@@ -2217,25 +2335,27 @@ template <std::uint32_t K>
 inline void _topk_xl_remove_msb_values_() {
     using namespace topk_xl;
     using geometry = Geometry<K>;
-    constexpr std::uint32_t pairs_per_body = (K == 512) ? 2 : 4;
-    constexpr std::uint32_t body_len = 4 * pairs_per_body;
-    static_assert(body_len <= REPLAY_BANK_DEPTH, "the remove-msb body must fit the replay bank");
-    static_assert(
-        geometry::row_pair_iterations % pairs_per_body == 0,
-        "row_pair_iterations must be a multiple of pairs_per_body");
-    set_addr_mod6<EIGHTH_FACE_INC>();
+    set_addr_mod6<HALF_FACE_INC>();
     set_dest_rwc<0>();
-    load_replay_buf<0, body_len>([] {
-#pragma GCC unroll 4
-        for (std::uint32_t p = 0; p < pairs_per_body; p++) {
-            TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
-            TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);  // key -> [bf16 | u16]
-            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);            // [0 | u16]
-            TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, 0 /*dest_reg_addr*/);  // +2 rows
-        }
-    });
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations / pairs_per_body; i++) {
-        replay<0, body_len>();
+#pragma GCC unroll 1
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations / 4; i++) {
+        // Interleave four row-pairs (+0, +2, +4, +6 in LREG0..3) to eliminate RAW hazards and replay-record bubbles.
+        TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+        TTI_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 2 /*dest_reg_addr*/);
+        TTI_SFPLOAD(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
+        TTI_SFPLOAD(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 6 /*dest_reg_addr*/);
+        TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+        TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+        TTI_SFPCAST(p_sfpu::LREG3, p_sfpu::LREG3, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);
+        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);
+        TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);
+        TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_UPPER, HALF_WORD_ZERO);
+        TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+        TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 2 /*dest_reg_addr*/);
+        TTI_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
+        TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, 6 /*dest_reg_addr*/);  // +8 rows
     }
 }
 
@@ -2247,29 +2367,24 @@ template <std::uint32_t K>
 inline void _topk_large_indices_mark_neginf_indices_() {
     using namespace topk_xl;
     using geometry = Geometry<K>;
+    // 5 SFPU instructions per pair already hides the 3-cycle RISC-V replay loop while paying only 5 record cycles
+    // (instead of 20 for a 4x-unrolled body) and keeping the footprint tiny.
+    constexpr std::uint32_t body_len = 5;
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, FP32_NEG_INF_LO16);
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, FP32_NEG_INF_HI16);
     TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_LOWER, TOPK_INVALID_INDEX_HALF);
     TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_UPPER, TOPK_INVALID_INDEX_HALF);
-    constexpr std::uint32_t pairs_per_body = (K == 512) ? 2 : 4;
-    constexpr std::uint32_t body_len = 5 * pairs_per_body;
-    static_assert(body_len <= REPLAY_BANK_DEPTH, "the neginf marker body must fit the replay bank");
-    static_assert(
-        geometry::row_pair_iterations % pairs_per_body == 0,
-        "row_pair_iterations must be a multiple of pairs_per_body");
     load_replay_buf<0, body_len>([] {
-#pragma GCC unroll 4
-        for (std::uint32_t p = 0; p < pairs_per_body; p++) {
-            TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
-            TTI_SFPXOR(p_sfpu::LREG2, p_sfpu::LREG0);
-            TTI_SFPSETCC(SFPSETCC_IMM12_INT, p_sfpu::LREG0, SFPSETCC_MOD1_EQ0);  // lanes holding exactly -inf
-            TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, geometry::indices_offset);
-            TTI_SFPENCC(0 /*imm12_math*/, 0 /*instr_mod1*/);
-        }
+        TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
+        TTI_SFPXOR(p_sfpu::LREG2, p_sfpu::LREG0);
+        TTI_SFPSETCC(SFPSETCC_IMM12_INT, p_sfpu::LREG0, SFPSETCC_MOD1_EQ0);  // lanes holding exactly -inf
+        TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, geometry::indices_offset);
+        TTI_SFPENCC(0 /*imm12_math*/, 0 /*instr_mod1*/);
     });
-    for (std::uint32_t i = 0; i < geometry::row_pair_iterations / pairs_per_body; i++) {
+#pragma GCC unroll 1
+    for (std::uint32_t i = 0; i < geometry::row_pair_iterations; i++) {
         replay<0, body_len>();
     }
 }
@@ -2277,21 +2392,22 @@ inline void _topk_large_indices_mark_neginf_indices_() {
 inline void _topk_large_indices_move_segment_result_() {
     using namespace topk_xl;
     constexpr std::uint32_t destination_offset = MOVE_SEGMENT_TILES * TILE_ROWS;
-    constexpr std::uint32_t iterations = MOVE_SEGMENT_TILES * TILE_ROWS / EIGHTH_FACE_INC;
-    set_addr_mod6<EIGHTH_FACE_INC>();
+    constexpr std::uint32_t iterations = MOVE_SEGMENT_TILES * TILE_ROWS / HALF_FACE_INC;
+    set_addr_mod6<HALF_FACE_INC>();
     set_dest_rwc<0>();
-    constexpr std::uint32_t pairs_per_body = 8;
-    constexpr std::uint32_t body_len = 2 * pairs_per_body;
-    static_assert(iterations % pairs_per_body == 0, "the move must be a whole number of recorded bodies");
-    load_replay_buf<0, body_len>([] {
-#pragma GCC unroll 8
-        for (std::uint32_t p = 0; p < pairs_per_body; p++) {
+#pragma GCC unroll 1
+    for (std::uint32_t i = 0; i < iterations / 2; i++) {
+#pragma GCC unroll 2
+        for (std::uint32_t p = 0; p < 2; p++) {
             TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
-            TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, destination_offset);
+            TTI_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 2 /*dest_reg_addr*/);
+            TTI_SFPLOAD(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
+            TTI_SFPLOAD(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 6 /*dest_reg_addr*/);
+            TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, destination_offset + 0);
+            TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, destination_offset + 2);
+            TTI_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, destination_offset + 4);
+            TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, destination_offset + 6);
         }
-    });
-    for (std::uint32_t i = 0; i < iterations / pairs_per_body; i++) {
-        replay<0, body_len>();
     }
 }
 
