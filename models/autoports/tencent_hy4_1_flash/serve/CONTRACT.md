@@ -1,7 +1,7 @@
 # Hy4.1-flash: what the device generator must implement for vLLM
 
 Pinned stack: vllm-tt-plugin 5731313 (`bringup-base`), vLLM 0.32.0. Everything here was read from that code unless
-marked **measured** (host-only microbenchmarks) or **to verify** (needs the running server, deliverables 2-4).
+marked **measured** (host-only microbenchmarks) or **to verify** (needs the running server).
 
 Two layers:
 
@@ -16,73 +16,43 @@ If you only write the device model, read sections 1, 2, 3 and 9. Sections 4-8 ar
 
 | Item | Recommendation | Why |
 |---|---|---|
-| KV block | **256 tokens** (128 also possible; the backend's plan sets it) | Multiple of 4 chips x 32 rows, so one page table serves all chips (64 tokens per chip per block). Multiple of 4, so the compressed indexer has no partial group at a block edge. A 1M request has 4096 table entries (16 KB; 16 users 256 KB) against 8192 at 128. 512 needs a ring larger than 1024. |
+| KV block | **256 tokens** | One page table serves all chips: latents are split by sequence, group g of 4 tokens on chip g % 4, so each chip holds 64 tokens of every block. Multiple of 4, so the compressed indexer has no partial group at a block edge. A 1M request has 4096 table entries (16 KB; 16 users 256 KB) against 8192 at 128. 512 needs a ring larger than 1024. |
 | Pool | plan for 2,097,152 tokens (8192 blocks) + 1 block per user | 16 x 131072 exactly. Floor from run_spec: 1,048,576. |
 | Sliding-window ring | **1024 positions** per layer and slot, not 512 | A snapshot must lie on a block edge, up to 255 tokens behind the last token, plus 1-2 overrun steps, plus 511 of window: at most 772. With 512 the window at the edge is already overwritten. |
 | Slots | 16 physical slots, addressed through an index input (`slot_index[row]`) | The plugin renumbers slots whenever a request ends. With an index, a renumbering is a host table update; without it, rings must be copied. It also lets a batch-1 program serve any slot. |
 | Decode batches | **1 and 16** | Batch 1 is the speed gate. Add 4 only if measured step time at 4 is clearly below 16. Results must not depend on the bucket or the row (section 7). |
-| Prefill chunk | one fixed grid size C, a multiple of the block; start with **2048** | See section 6 for how C sets TTFT and the decode rate under load. One request per prefill call. |
+| Prefill chunk | one fixed grid size C, a multiple of the block, set by the backend's plan (2048-8192 expected) | See section 6 for how C sets TTFT and the decode rate under load. One request per prefill call. |
 | Sampler | full vocabulary (120832) on device: greedy and temperature, no top-k/top-p | The card's sampling (0.9, top_p 1, top_k -1) then stays on device. Everything else falls back to the host (section 7). |
 | Steady decode | the device feeds itself: token, position, RNG counter **and the n-gram history** | On steady async steps the host has not seen the previous token yet. The n-gram host thread must take each token from the device, not from the plugin. |
 | Command queues | design for **one** | The plugin opens the mesh without `num_command_queues`. |
 
-## 2. Backend interface (proposal for `tt/backend_api.py`)
+## 2. Backend interface
+
+`tt/backend_api.py` is the authority; this is its outline. `HY41_BACKEND=module:Class` selects the implementation, by
+default `tt/backend.py:DeviceBackend`. `plan` must run before the mesh is opened; the server's flags are derived from it.
 
 ```python
-@dataclass(frozen=True)
-class BackendPlan:            # host only; computed before the mesh is opened
-    slots: int                # 16
-    kv_block: int             # 256
-    pool_tokens: int          # without the plugin's extra block per user
-    max_len: int              # 1048576
-    prefill_chunk: int        # C
-    decode_buckets: tuple     # (1, 16)
-    ring: int                 # 1024
-    snapshots: int            # snapshot entries in device DRAM
-
-@dataclass(frozen=True)
-class Sampling:               # one row
-    temperature: float        # 0.0 = greedy
-    seed: int                 # always set, signed 64 bit; the adapter draws one for unseeded requests
+BackendPlan(slots, kv_block, pool_tokens, max_len, prefill_chunk, decode_buckets, ring, snapshots, vocab)
+Sampling(temperature, seed)                       # 0.0 = greedy; the seed is always set
+Reload(slot_index [B], position [B], last3 [B,3], sampling [B])   # numpy int32; position -1 = inactive row
+DecodeStep(bucket, want, reload)                  # want "token" | "logits"; reload None = steady step
 
 class Backend(ABC):
-    @classmethod
-    def plan(cls, hf_config, num_chips, max_len, slots) -> BackendPlan: ...
-    def __init__(self, mesh, hf_config, plan): ...
-    def allocate(self, num_blocks): ...              # paged latents + indexer keys, rings, snapshots
-    def warmup(self, trace: bool): ...               # called with False, then True; see section 8
-
-    def write_pages(self, slot, first_col, blocks): ...
-        # int32 block ids for table columns first_col.. of this slot; only changes are sent
-
-    def prefill(self, slot, tokens, start, end, want, sampling): ...
-        # tokens: int32 ids of positions start-2 .. end-1 (pad id 120002 before position 0)
-        # start: multiple of kv_block; end-start <= C. An end off the grid is the end of the sequence
-        #        or, rarely, a block edge.
-        # want: "none" | "token" | "logits"; token/logits are for the token that follows position end-1
-        # returns None, int, or float32 [120832]. Blocks until done. Touches no other slot.
-
-    def decode(self, step: DecodeStep) -> handle: ...    # non-blocking
-    def read_begin(self, handle) -> (host_handle, events): ...
-    def read_end(self, host_handle) -> Tensor: ...   # tokens int32 [B] or logits float32 [B,120832]
-
-    def snapshot_save(self, slot, pos, snap): ...    # window [pos-511, pos) of all 30 layers -> entry snap
-    def snapshot_load(self, snap, slot, pos): ...    # the reverse; the next prefill starts at pos
-    def release(self, slot): ...
-    def close(self): ...                             # mesh still open
-
-@dataclass
-class DecodeStep:
-    bucket: int                       # B, 1 or 16
-    want: str                         # "token" | "logits"
-    reload: Optional[Reload]          # None = steady step: use only device-resident state
-
-@dataclass
-class Reload:                         # row-aligned, length B
-    slot_index: Tensor                # physical slot per row
-    position: Tensor                  # position at which `last3[:, -1]` is consumed; -1 = inactive row
-    last3: Tensor                     # int32 [B,3]: ids at position-2, position-1, position
-    sampling: list[Sampling]
+    plan(text_config, num_chips, max_len, slots) -> BackendPlan           # classmethod, host only
+    __init__(mesh, model_path, text_config, plan)
+    allocate(num_blocks)                          # paged latents + indexer keys, rings, snapshot entries
+    warmup(trace)                                 # called with False, then True (section 8)
+    write_pages(slot, first_col, blocks)          # changed table columns only
+    prefill(slot, tokens, start, end, want, sampling)
+        # tokens: ids of positions start-2 .. end-1 (pad id 120002 before position 0); end-start <= C
+        # start is a block multiple. An end off the grid is the end of the sequence or, rarely, a block edge
+        # want "none" -> None, "token" -> int, "logits" -> float32 [vocab], for the token after end-1. Blocking
+    decode(step) -> handle                        # non-blocking
+    read_begin(handle) -> (host_handle, events)
+    read_end(host_handle)                         # tokens int32 [B] or logits float32 [B, vocab]; any thread
+    snapshot_save(slot, pos, snap)                # window [pos-511, pos) of all 30 layers -> entry snap
+    snapshot_load(snap, slot, pos)                # the reverse; the next prefill starts at pos
+    release(slot);  stats() -> dict;  close()     # close: mesh still open
 ```
 
 Rules for the backend:
@@ -140,7 +110,8 @@ Not planned; clipping to an older snapshot is the default.
 ## 4. Plugin calls the adapter answers
 
 Registration: the plugin prefixes the architecture with `TT`; map it with
-`TT_MODEL_CLASS_OVERRIDES="TT<Arch>=models.autoports.tencent_hy4_1_flash.tt.generator_vllm:<Class>"`. The log must show
+`TT_MODEL_CLASS_OVERRIDES="TT<Arch>=module:Class"` (`serve/vllm_main.py` does). An architecture vLLM does not ship must
+carry the `TT` prefix in `--hf-overrides` already, because vLLM looks it up before the plugin adds the prefix. The log must show
 `Applied TT_MODEL_CLASS_OVERRIDES`, in the engine process too.
 
 | Call | Semantics |
@@ -229,8 +200,7 @@ Longest chunk that keeps 5 tokens/s, **for illustration** with Td = 40 ms and Ts
   histories, 33 ms with 131072. This is part of Ts, once per chunk.
 - vLLM's `--long-prefill-token-threshold` cannot give "large chunk when idle, small under load": the plugin hides the
   decoding requests during the prefill pass, so vLLM sees one request and ignores the threshold.
-- With `--max-num-seqs 16` and 16 users decoding, a new prompt **waits for a free slot**. The mixed-load case is then
-  at most 15 decoding plus one in prefill (section 10, question 1).
+- With `--max-num-seqs 16` and 16 users decoding, a new prompt **waits for a free slot**.
 
 ## 7. Sampling
 
@@ -248,6 +218,9 @@ Routing is per step for the **whole batch**: one row that needs the host sends a
 A host step costs the full logits read-back, no overlap between steps, a full reload, and the sampler itself.
 **Measured** sampler time, 8 threads: 16 users 25 ms (plain), 43 ms (top_p), 40 ms (top_k 50), 37 ms (penalties);
 1 user 2-8 ms. Correct, but slow, so evals must send the card's sampling. The adapter counts decode steps by route.
+
+**Batch invariance is a requirement on the device programs**, not something for the adapter or the tests to work around:
+the test with 16 identical seed-0 answers must pass on real logits and is not special-cased anywhere.
 
 What the 22 API tests ask of the device model:
 
@@ -290,17 +263,15 @@ The device backend may rely on the adapter for these; the stand-in raises on any
 5. A snapshot loads only under the token prefix it was saved for, and its window was intact when saved.
 6. No slot is used after release without a new prefill.
 
-## 10. Open questions, with recommendations
+## 10. Decided (coordinator, 2026-12-25)
 
-1. **"16 users decoding while new prompts arrive".** Recommend 16 slots and a closed loop of 16 users (15 decoding, one
-   in prefill). Reading it as 16 decoding **plus** an arrival needs a 17th slot and a decode batch above 16.
-2. **Block size.** Recommend 256. The device author may choose 128.
-3. **Architecture name.** Recommend our own text-only architecture and config through `--hf-overrides`: transformers
-   5.16.1 does not know `hy_v4_flash`, and the original name leads into the multimodal path. To verify at first launch.
-4. **Sampler scope.** Recommend full vocabulary only, as above. Exact top-p on device (`max_device_top_k` with
-   `supports_device_top_k_unset`) is worth it only if an eval must send top_p < 1.
-5. **Second command queue.** Recommend one. A second needs a plugin change (a new option, which the plugin's AGENTS.md
-   allows only on a person's explicit request).
-6. **Chunk size by load.** Recommend one C for both. If the measured Tc makes TTFT and the 5 tokens/s target conflict,
-   the fix is a small plugin change so that vLLM's existing threshold counts decoding requests; no new option needed.
-7. **C and N.** Need the device's Tc(C), Td(16) and Ts. Please report Tc at 1024, 2048, 4096 and 8192 when available.
+1. **Mixed load.** 16 slots. The headline is the literal case: 16 users decoding long outputs and extra 32768-token
+   prompts arriving on top, time to first token counted from arrival, the wait for a slot also shown by itself. The
+   closed loop of 16 (15 decoding, one prefilling) is measured too and labelled as such. `serve/checks/mixed_load.py`.
+2. **KV block** 256.
+3. **Architecture**: our own text-only one through `--hf-overrides` (`tt/hf_config.py`). `serve/checks/identity.py` shows
+   that tokenizer, template, stop ids and default sampling are the snapshot's.
+4. **Device sampler**: full vocabulary only; everything else on the host path.
+5. **One command queue.**
+6. **One chunk size C**, from the backend's plan.
+7. **C and N** are set from the device's timings when they exist. The stand-in's times are parameters.

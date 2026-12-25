@@ -11,7 +11,7 @@ from pathlib import Path
 
 from transformers import PreTrainedConfig
 
-ARCH = "HYV4FlashTextForCausalLM"
+ARCH = "TTHYV4FlashTextForCausalLM"  # with the plugin's prefix: vLLM looks the name up before the plugin adds it
 MODEL_TYPE = "hy_v4_flash_text"
 HF_OVERRIDES = {"model_type": MODEL_TYPE, "architectures": [ARCH]}
 
@@ -35,11 +35,18 @@ class HYV4FlashTextConfig(PreTrainedConfig):
         super().__init__(**kwargs)
 
 
+class HYV4FlashCheckpointConfig(HYV4FlashTextConfig):
+    """The same under the checkpoint's own model_type, for the places where vLLM reads config.json without overrides."""
+
+    model_type = "hy_v4_flash"
+
+
 def register():
-    """Make the class known to vLLM and transformers in this process (idempotent)."""
+    """Make the classes known to vLLM and transformers in this process (idempotent)."""
     from vllm.transformers_utils import config as vllm_config
 
-    vllm_config._CONFIG_REGISTRY[MODEL_TYPE] = HYV4FlashTextConfig
+    for cls in (HYV4FlashTextConfig, HYV4FlashCheckpointConfig):
+        vllm_config._CONFIG_REGISTRY[cls.model_type] = cls
 
 
 def load_text_config(model_path) -> dict:

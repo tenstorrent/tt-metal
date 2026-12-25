@@ -46,6 +46,7 @@ class PrefixIndex:
         self.promised = {}  # digest -> step
         self.step = 0
         self._requests = OrderedDict()  # id(token_ids) -> (token_ids, BlockHashes)
+        self._last_clip = {}
         self.count = dict(saved=0, evicted=0, skipped=0, loaded=0, clips=0, clip_tokens_lost=0, hits_dropped=0)
 
     def tick(self):
@@ -56,7 +57,7 @@ class PrefixIndex:
         held = self._requests.pop(key, None) or (token_ids, BlockHashes(self.block))
         self._requests[key] = held  # holds the object, so the id stays unique
         while len(self._requests) > 17:  # 16 users and one waiting
-            self._requests.popitem(last=False)
+            self._last_clip.pop(self._requests.popitem(last=False)[0], None)
         if len(held[1].digests) * self.block < n:
             held[1].extend(_ids(token_ids, n))
         for m in range(n // self.block * self.block, 0, -self.block):
@@ -67,7 +68,8 @@ class PrefixIndex:
                 break
         else:
             m = 0
-        if m < n:
+        if m < n and self._last_clip.get(key) != (n, m):  # once per request, not per scheduling attempt
+            self._last_clip[key] = (n, m)
             self.count["clips"] += 1
             self.count["clip_tokens_lost"] += n - m
             self.count["hits_dropped"] += m == 0

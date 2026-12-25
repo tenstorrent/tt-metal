@@ -3,17 +3,21 @@
 """Adapter and stand-in backend, host only: a small driver calls the adapter as the plugin does, then breaks one rule
 at a time to show that the stand-in notices.
 
-    PYTHONPATH=<model>/serve/host_ttnn:$TT_METAL_HOME python -m pytest models/autoports/tencent_hy4_1_flash/tests/test_vllm_adapter.py
+    PYTHONPATH=$TT_METAL_HOME python -m pytest --noconftest models/autoports/tencent_hy4_1_flash/tests/test_vllm_adapter.py
 """
 
 import glob
 import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+# Importing the real ttnn opens the boards; this file never needs them.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "serve" / "host_ttnn"))
 os.environ.update(HY41_FAKE_CHUNK_MS="0", HY41_FAKE_CHUNK_MS_PER_1K="0", HY41_FAKE_DECODE_MS="1:0,16:0")
 os.environ.update(HY41_FAKE_SWITCH_MS="0", HY41_FAKE_SNAPSHOT_MS="0")
 
@@ -34,7 +38,7 @@ class Driver:
         text = load_text_config(SNAP)
         plan = FakeBackend.plan(text, 4, MAX, 16)
         self.fake = FakeBackend(None, SNAP, text, plan)
-        self.m = Hy41FlashForCausalLM(self.fake, plan)
+        self.m = Hy41FlashForCausalLM.on_backend(self.fake, plan)
         self.m.allocate_kv_cache((plan.pool_tokens // BLOCK + 17, 1, BLOCK, 512), torch.bfloat16, 42)
         self.m.warmup_model_prefill(None, enable_trace=False)
         self.next_block, self.reqs = 1, {}

@@ -13,7 +13,7 @@ import os
 import secrets
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -106,9 +106,11 @@ class Hy41FlashForCausalLM:
         path = hf_config.name_or_path
         text = load_text_config(path)
         plan = backend_class().plan(text, mesh_device.get_num_devices(), max_seq_len, max_batch_size)
-        return cls(backend_class()(mesh_device, path, text, plan), plan)
+        return cls.on_backend(backend_class()(mesh_device, path, text, plan), plan)
 
-    def __init__(self, backend, plan):
+    @classmethod
+    def on_backend(cls, backend, plan):
+        self = cls()  # no __init__ of our own: vLLM accepts a model class only if __init__ could take vllm_config
         import vllm_tt_plugin
 
         self.backend, self.plan = backend, plan
@@ -123,10 +125,12 @@ class Hy41FlashForCausalLM:
         self.lock = threading.Lock()  # process_decode_output_host may run on the executor's output thread
         self.counts = Counter()
         self.seconds = Counter()
+        self.seats = deque(maxlen=512)  # (unix time, prompt tokens, tokens from the cache): when a request got a slot
         self.outstanding = 0
         self.idle_since = None
         self.stats_path = os.environ.get("HY41_STATS_PATH")
         self.stats_written = 0.0
+        return self
 
     @classmethod
     def get_max_tokens_all_users(cls, model_name, num_devices, max_model_len, max_num_seqs, **_):
@@ -275,6 +279,7 @@ class Hy41FlashForCausalLM:
                 raise RuntimeError(f"slot {slot}: chunk at {start} continues another token history")
         else:
             self._seat(slot)
+            self.seats.append((time.time(), prompt_len, start))
         self._write_pages(slot, table)
         st.set_ids(st.known, ids[st.known : end])
         if not continues and start > 0:
@@ -466,6 +471,7 @@ class Hy41FlashForCausalLM:
             "seconds": dict(self.seconds),
             "host_sampled_share": host / (device + host) if device + host else 0.0,
             "snapshots": dict(self.prefix.count, held=len(self.prefix.lru)),
+            "seats": list(self.seats),
             "backend": self.backend.stats(),
         }
 
