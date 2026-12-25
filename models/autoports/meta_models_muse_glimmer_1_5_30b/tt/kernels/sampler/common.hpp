@@ -24,6 +24,16 @@ constexpr uint32_t DATA = 512;
 constexpr uint32_t MAXIMA = 256;                 // bytes of one row's tile maxima from one core (64 tiles)
 constexpr uint32_t LIST = K * sizeof(Cand);      // bytes of one row's candidates from one chip
 
+// The RISCs' small L1 cache is off by default: a word of L1 costs ~24 cycles without it. Write-through, not coherent:
+// everything another RISC or the NoC wrote is read after an invalidate.
+struct Cached {
+    Cached() {
+        set_l1_data_cache<true>();
+        invalidate_l1_cache();
+    }
+    ~Cached() { set_l1_data_cache<false>(); }
+};
+
 template <typename T = uint32_t>
 inline volatile T* at(uint32_t address) {
     return reinterpret_cast<volatile T*>(address);

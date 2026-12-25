@@ -13,6 +13,7 @@
 void kernel_main() {
     using namespace sampler;
     const uint32_t scratch = get_arg_val<uint32_t>(0), params = get_arg_val<uint32_t>(1), lists = get_arg_val<uint32_t>(2);
+    const Cached cached;
     auto* go = at(scratch + GO + 16 * PART);
     do {
         invalidate_l1_cache();

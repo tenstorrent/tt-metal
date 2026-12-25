@@ -9,7 +9,7 @@
 static void wait_and_clear(uint32_t address, uint32_t n) {
     auto* w = sampler::at(address);
     do {
-        invalidate_l1_cache();
+        const Cached cached;
     } while (*w != n);
     *w = 0;
 }

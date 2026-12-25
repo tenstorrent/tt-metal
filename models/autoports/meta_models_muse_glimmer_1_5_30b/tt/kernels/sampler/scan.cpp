@@ -14,7 +14,7 @@ void kernel_main() {
     using namespace sampler;
     const uint32_t scratch = get_arg_val<uint32_t>(0), logits = get_arg_val<uint32_t>(1), tiles = get_arg_val<uint32_t>(2);
     const uint32_t rows = get_arg_val<uint32_t>(3), face = get_arg_val<uint32_t>(4);
-    invalidate_l1_cache();
+    const Cached cached;
     scan(logits, tiles, rows, face, scratch + DATA, PART, PARTS);
 #ifndef COMPILE_FOR_BRISC
     *at(scratch + DONE + 16 * PART) = 1;
