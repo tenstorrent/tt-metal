@@ -383,13 +383,16 @@ def test_nd_under_two_loads_is_swept_once_per_load(tmp_path):
     }
 
 
-def test_duty_sweep_keeps_the_galaxy_mgd(tmp_path):
-    out = {"nd/duty-cycle-bursty-5": "fail", "nd/duty-cycle-bursty-5_vf_sweep/sweep": SWEEP_ND1350}
-    _, _, shell = _run(tmp_path, ["nd:duty-cycle-bursty-5"], outcomes=out)
-    (sweep,) = shell.workload_calls("nd/duty-cycle-bursty-5_vf_sweep/sweep")
+def test_sweep_keeps_the_mgd_and_drops_the_steps_timeout(tmp_path):
+    cfg = copy.deepcopy(WEEKLY)
+    step = next(s for s in cfg.steps if s.key == "nd:minimal")
+    step.env = {**step.env, "TT_MESH_GRAPH_DESC_PATH": "galaxy.textproto"}
+    step.opts = [o for o in step.opts if not o.startswith("--timeout")] + ["--timeout", "1800"]
+    out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": SWEEP_ND1350}
+    _, _, shell = _run(tmp_path, ["nd:minimal"], cfg=cfg, outcomes=out)
+    (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
     assert "TT_MESH_GRAPH_DESC_PATH" in sweep["env"]
-    # duty takes --timeout 1800 as two words: both are dropped; the wall timeout is the fallback's 3600 s, cut to the
-    # 2700 s budget
+    # --timeout 1800 as two words: both are dropped; the wall timeout is the fallback's 3600 s, cut to the 2700 s budget
     assert "--timeout" not in sweep["cmd"] and " 1800" not in sweep["cmd"] and sweep["timeout"] == 2700
 
 

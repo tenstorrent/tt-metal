@@ -137,7 +137,6 @@ def test_weekly_steps_and_fallbacks():
         "nd:ff1",
         "nd:minimal",
         "nd:lm-head",
-        "nd:duty-cycle-bursty-5",
         "nd:sdxl-conv-unet-resnet-2560x1280",
         "nd:sdxl-conv-vae-upsample-512",
         "nd:mcast-ack",
@@ -156,9 +155,6 @@ def test_weekly_steps_and_fallbacks():
     assert throttle.env == {"TT_MM_THROTTLE_PERF": "5"} and throttle.on == ("HANG",)
     assert sweep.freqs == (800, 1000, 1200, 1350) and sweep.margin and sweep.sweep_iterations is None
     assert (sweep.force, sweep.budget_s, sweep.timeout) == ("failing", 2700, 3600)
-    assert c.steps[3].env == {
-        "TT_MESH_GRAPH_DESC_PATH": "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
-    }
     by_key = {s.key: s for s in c.steps}
     ack = by_key["nd:mcast-ack"]
     assert (ack.runner, ack.env, ack.timeout) == ("each_chip", {"MATMUL_ITERS": "10"}, 1800)
