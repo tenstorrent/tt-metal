@@ -118,8 +118,8 @@ fallback keeps that load: a chip alone often does not reproduce what it did in t
 | attempt | chips |
 |---|---|
 | first | one pytest over the full 32-chip mesh; ND names chip and cores |
-| `throttle` (HANG) | the same full-mesh test with `TT_MM_THROTTLE_PERF=5`; its ND chips go on to `vf_sweep` |
-| `vf_sweep` (ND) | the same full-mesh test over the clocks, AICLK/VDD forced only on the ND chips (first attempt, or ND in `throttle`); the other chips run at the firmware's clock and voltage |
+| `throttle` (HANG) | the same full-mesh test with `TT_MM_THROTTLE_PERF=5`; its ND is reported, not swept |
+| `vf_sweep` (ND) | the same full-mesh test over the clocks, AICLK/VDD forced only on the first attempt's ND chips; the other chips run at the firmware's clock and voltage |
 | `vf_sweep` margin | the same again at the failing clocks, VDD +0/+25/+50 mV, forced on the chips whose sweep failed |
 
 `vf_sweep` passes `--didt-vf-sweep=800,1000,1200,1350 --sweep-iterations=<the step's iterations>
@@ -137,9 +137,8 @@ margin pass it stops leaves `margin_skipped` and an `INCOMPLETE` verdict. A pass
 triage CSV is a FAIL (`no_summary`), not a hang. When triage names the hung devices, only those get the `HANG`
 verdict; the other chips of the run are judged on the points they have.
 
-Each load gets its own sweep: chips with ND in the first attempt are swept at full load, chips with ND only in a
-later fallback (the throttled rerun after a hang) under that fallback's env and opts, and `trigger` names which (`nd` or the
-fallback). The reset before each pass can drop a chip and renumber `dev`: the runner finds each target by BDF in the
+Only ND in a first attempt that did not hang is swept: a throttled matmul takes more than twice as long, too slow for
+the budget, and shows far less ND. After a hang `vf_sweep` is a SKIP entry. The reset before each pass can drop a chip and renumber `dev`: the runner finds each target by BDF in the
 chip set after that reset, and `forced` lists the devs it passed to `--vf-sweep-devices` in that run.
 
 | `vf_sweep` verdict | status | meaning |
