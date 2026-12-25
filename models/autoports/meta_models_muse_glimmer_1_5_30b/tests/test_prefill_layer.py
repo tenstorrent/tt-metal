@@ -68,6 +68,9 @@ def main():
             same = all(torch.equal(o[0], o[i]) for o in out for i in range(4))
             y, g = torch.cat([o[0] for o in out]), golden(text, l, "output")[:n]
             print(f"LAYER {l} {text} n {n} R {R}: output {rel(y, g)}; update {rel(y - x, g - x)}; chips equal {same}", flush=True)
+            e = (y - g).norm(dim=-1) / g.norm(dim=-1)
+            print(f"  per token median {e.median():.2e} p99 {e.quantile(0.99):.2e} worst "
+                  f"{[(int(i), round(v.item(), 4)) for v, i in zip(*e.topk(6))]}", flush=True)  # fmt: skip
             for chip in (0, 2):
                 k, v = kv_read(kv[l], chip, table, n)
                 print(f"  chip {chip}: K {rel(k, golden(text, l, 'k')[chip // 2, :n])}; V {rel(v, golden(text, l, 'v')[chip // 2, :n])}", flush=True)
