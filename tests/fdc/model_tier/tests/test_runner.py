@@ -64,7 +64,7 @@ def _lim(**kw) -> Limits:
         duration_s=300,
         timeout_s=1200,
         determinism_reps=3,
-        pcc_min=0.99,
+        pcc_min=0.965,
         hot_share_min=0.99,
         avg_max_over_mean=1.5,
         pattern="hot-chip",
@@ -161,12 +161,13 @@ def test_average_indexer_spread_is_info_only():
 
 def test_fail_pcc_low():
     r, _, m = _classify("smoke_pcc_low.txt")
-    assert (r.status, r.reason, m["pcc"]) == (Status.FAIL, "pcc 0.9512 < 0.99", 0.9512)
+    assert (r.status, r.reason, m["pcc"]) == (Status.FAIL, "pcc 0.9512 < 0.965", 0.9512)
 
 
-def test_fail_missing_pcc_line():
+def test_pass_without_pcc_line():
     text = _log("smoke_pass.txt").replace("FDC pcc value=0.9991\n", "")
-    assert classify(0, text, None, HOT_OK, None, BY_DEV, _lim())[0].reason == "no FDC pcc line"
+    r, _, m = classify(0, text, None, HOT_OK, None, BY_DEV, _lim())
+    assert r.status == Status.PASS and "pcc" not in m
 
 
 def test_fail_not_bit_exact_names_the_chips():

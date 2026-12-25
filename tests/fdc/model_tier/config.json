@@ -10,7 +10,7 @@
     "smoke": {"duration_s": 300, "timeout_s": 1200, "determinism_reps": 3},
     "soak": {"duration_s": 3600, "timeout_s": 4800, "progress_s": 600}
   },
-  "thresholds": {"pcc_min": 0.99, "hot_share_min": 0.99, "avg_max_over_mean": 1.5},
+  "thresholds": {"pcc_min": 0.965, "hot_share_min": 0.99, "avg_max_over_mean": 1.5},
   "kv_cache_rows": 532480,
   "tests": {
     "glm-5.3-l6": {

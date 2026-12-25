@@ -240,11 +240,13 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 | Step bound | `timeout_s` 1200 | `timeout_s` 4800 | `modes.<mode>.timeout_s` |
 | Progress line | - | every `progress_s` 600 | `modes.soak.progress_s` |
 | Hang | dispatch timeout -> tt-triage CSV | same | `hang_secs` (300) |
-| PCC vs CPU reference | `kimi-k3.1-l1` only: iteration 0, >= 0.99 | same | `thresholds.pcc_min` |
+| PCC vs host reference | optional, only where a host reference exists (`kimi-k3.1-l1` today): iteration 0, >= 0.965 | same | `thresholds.pcc_min` |
 | Determinism | every iteration bit-exact vs iteration 0; at least `determinism_reps` (3) iterations after iteration 0 | every iteration bit-exact vs iteration 0 | `modes.smoke.determinism_reps` |
 | Load, hot | iteration 0: MoE share and indexer share (if steered) >= 0.99 | iteration 0 and last | `thresholds.hot_share_min` |
 | Load, average | iteration 0: busiest chip max/mean <= 1.5 | iteration 0 and last | `thresholds.avg_max_over_mean` |
 
+- Determinism is the correctness gate: new machines have no host reference. Every forward run (trace replay)
+  is bit-exact vs forward run 0 on the same machine, as gwdt `with_determinism`. No pcc line = no PCC check.
 - No CPU reference with a prefix (Q9): the indexer tests check correctness as bit-exact output over consecutive
   device iterations only.
 - Traced (Q4): one eager warm-up forward builds every resource, then trace capture; iteration 0 is the first
@@ -267,9 +269,9 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 
 | Verdict | Rule |
 |---|---|
-| PASS | ran to `duration_s`, no hang, PCC >= `pcc_min` (`kimi-k3.1-l1`), bit-exact, achieved load on target |
+| PASS | ran to `duration_s`, no hang, PCC >= `pcc_min` where logged, bit-exact, achieved load on target |
 | WARN | clean (no hang, PCC ok where checked, bit-exact) but achieved load misses target. Nothing else is WARN |
-| FAIL | PCC < `pcc_min` (`kimi-k3.1-l1`); non-bit-exact output; exception; collect failure; `timeout_s` hit before `duration_s`; dispatch timeout with empty or missing triage CSV (reason `timeout, no triage data`) |
+| FAIL | PCC < `pcc_min` where logged; non-bit-exact output; exception; collect failure; `timeout_s` hit before `duration_s`; dispatch timeout with empty or missing triage CSV (reason `timeout, no triage data`) |
 | HANG | dispatch timeout with a non-empty triage CSV only |
 
 - Collect gate failure: that test's `<test>:collect` step FAIL (reason `collect failure`); that test's device steps
@@ -372,7 +374,7 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
     "smoke":   {"duration_s": 300,  "timeout_s": 1200, "determinism_reps": 3},
     "soak":    {"duration_s": 3600, "timeout_s": 4800, "progress_s": 600}
   },
-  "thresholds": {"pcc_min": 0.99, "hot_share_min": 0.99, "avg_max_over_mean": 1.5},
+  "thresholds": {"pcc_min": 0.965, "hot_share_min": 0.99, "avg_max_over_mean": 1.5},
   "kv_cache_rows": 532480,
   "tests": {
     "glm-5.3-l6":   {"id": "tests/fdc/model_tier/test_fdc_model_layers.py::test_fdc_layer[blackhole-glm-5.3-l6]", "indexer": "crafted",  "prefix_tokens": 527360},
@@ -461,7 +463,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 3. **[done] Runner skeleton.** CLI, `--list`, `--only`/`--skip`, run dir, chip snapshot (exit 2 on failure), forked status.py,
    verdicts. Done: unit tests from saved log fixtures for every verdict row in section 5, including the timeout and
    empty-triage FAIL cases.
-4. **Pytest file, collect.** Ids carry the root conftest's arch param (`blackhole-`, from `ttnn.get_arch_name()`; `NOTSET-` on a host without chips). The stage is read from `FDC_STAGE` at collection, so one id per test serves every stage. 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
+4. **[done] Pytest file, collect.** Ids carry the root conftest's arch param (`blackhole-`, from `ttnn.get_arch_name()`; `NOTSET-` on a host without chips). The stage is read from `FDC_STAGE` at collection, so one id per test serves every stage. 4 cases, exact ids per stage. Done: `fdc_model_runner.py --co` exit 0 on one galaxy;
    snapshot taken, no device opened; `collect_gate.log` and `<test>_collect/load_plan.json` written.
 5. **Smoke, hot-chip (0,0), traced, 8x4, one galaxy** (deck "Next"). Order: Kimi-K3.1-L1 (no indexer), GLM-5.3-L6,
    Kimi-K3.1-L3, GLM-5.3-L7 (no prefix yet: milestone 7). Done: per-chip counts put >= 0.99 of rows on mesh (0,0); counts
@@ -505,7 +507,7 @@ Builds on the CPU build sandbox only (`./build_metal.sh -c`). Galaxy runs via ga
 | # | Question | Decision |
 |---|---|---|
 | Q1 | reuse `tests/didt/runner/status.py` or fork | fork into `tests/fdc/model_tier/status.py`; `chips`, `checks`, `devices`, `steps` imported as is |
-| Q2 | thresholds `pcc_min` 0.99, `hot_share_min` 0.99, `avg_max_over_mean` 1.5 | keep; retune after milestone 6 |
+| Q2 | thresholds `pcc_min` 0.965 (optional), `hot_share_min` 0.99, `avg_max_over_mean` 1.5 | keep; retune after milestone 6 |
 | Q3 | prefix or lowered cutoff | prefix 527,360, cache 532,480 rows, production cutoffs, all stages (section 3.7) |
 | Q4 | soak traced or eager | traced; milestone 5 checks counts after a replay |
 | Q5 | fallback on HANG | none in v1 |

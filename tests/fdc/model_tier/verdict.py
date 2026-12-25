@@ -8,7 +8,7 @@ chip_map.json and load.json. The test only measures and logs; every threshold is
 Log lines the test prints, one per line, from the line start:
 
   FDC iteration n=<i> elapsed_s=<s>          after each iteration; elapsed from the start of iteration 0
-  FDC pcc value=<pcc>                        kimi-k3.1-l1 only, iteration 0 vs the CPU reference
+  FDC pcc value=<pcc>                        optional: iteration 0 vs a host reference, where one exists
   FDC determinism n=<i> result=match         iteration i vs iteration 0, every iteration after 0
   FDC determinism n=<i> result=differ mesh=<r>,<c>;<r>,<c>
   FDC done iterations=<n> duration_s=<s>     last line of a run that reached its end
@@ -166,10 +166,9 @@ def classify(
     if duration < lim.duration_s:
         return Result(Status.FAIL, f"stopped at {duration:g} s of {lim.duration_s:g} s"), [], metrics
 
-    if lim.pcc_min is not None:
-        pcc = fdc_lines(log_text, "pcc")
-        if not pcc:
-            return Result(Status.FAIL, "no FDC pcc line"), [], metrics
+    # Machines without a host reference print no pcc line; determinism is the gate there.
+    pcc = fdc_lines(log_text, "pcc")
+    if lim.pcc_min is not None and pcc:
         metrics["pcc"] = float(pcc[-1]["value"])
         if metrics["pcc"] < lim.pcc_min:
             return Result(Status.FAIL, f"pcc {metrics['pcc']:.4f} < {lim.pcc_min:g}"), [], metrics
