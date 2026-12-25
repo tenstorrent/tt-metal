@@ -144,6 +144,29 @@ TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tile_(std::
 }
 
 /**
+ * @brief Unpacks the tile in vector register V when the tail of a call has a tile there.
+ *
+ * Tile t of the tail has its entries in register t, so the tail has a tile in V when it is longer than the number of
+ * the register.
+ *
+ * @tparam V: Vector register, see @ref _llk_unpack_face_compressed_custom_mm_tile_.
+ * @param tail: Number of tiles in the tail.
+ * @param tiles_left_in_row: See @ref _llk_unpack_face_compressed_custom_mm_tile_.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1.
+ * @return tiles_left_in_row for the next tile.
+ */
+template <vreg V>
+TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tail_tile_(
+    const std::uint32_t tail, const std::uint32_t tiles_left_in_row, const std::uint32_t ct_dim)
+{
+    if (tail > static_cast<std::uint32_t>(V))
+    {
+        return _llk_unpack_face_compressed_custom_mm_tile_<V>(tiles_left_in_row, ct_dim);
+    }
+    return tiles_left_in_row;
+}
+
+/**
  * @brief Unpacks operands for the face version of compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1
  *        [kt_dim, ct_dim] -> SrcA.
  *
@@ -225,31 +248,13 @@ inline void _llk_unpack_face_compressed_custom_mm_(
         (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
         _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
         vector_add<vreg::V0, vreg::V0>(stream_address);
-        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V0>(tiles_left_in_row, ct_dim);
-        if (tail > 1)
-        {
-            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V1>(tiles_left_in_row, ct_dim);
-        }
-        if (tail > 2)
-        {
-            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V2>(tiles_left_in_row, ct_dim);
-        }
-        if (tail > 3)
-        {
-            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V3>(tiles_left_in_row, ct_dim);
-        }
-        if (tail > 4)
-        {
-            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V4>(tiles_left_in_row, ct_dim);
-        }
-        if (tail > 5)
-        {
-            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V5>(tiles_left_in_row, ct_dim);
-        }
-        if (tail > 6)
-        {
-            tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tile_<vreg::V6>(tiles_left_in_row, ct_dim);
-        }
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V0>(tail, tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V1>(tail, tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V2>(tail, tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V3>(tail, tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V4>(tail, tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V5>(tail, tiles_left_in_row, ct_dim);
+        tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V6>(tail, tiles_left_in_row, ct_dim);
     }
 }
 
