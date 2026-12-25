@@ -35,7 +35,7 @@ chip's. Vocab padding: whole tiles, never scanned.
 ## Measured (QB2, tests/test_sampler_device.py)
 Tokens: 14 random cases of 16 rows and 28 of 1 row, 3 steps each (normal, sharp, all-negative, tied, flat, clustered and
 wide logits; seven recipes; idle rows): 0 differ from `sampling_ref.py`, all four chips alike.
-Time per step, repeated back to back in a trace (synthetic logits, so with every one of the 64 candidates alive):
+Time per step, repeated back to back in a trace (synthetic logits):
 
 | rows | recipe | normal logits | peaked | all negative |
 |---|---|---|---|---|
@@ -54,7 +54,7 @@ over the maxima (perhaps 25 us at either batch size, not tried), and the scan co
 `program(logits_address)` once and `run(program)` in the trace; `set_params`, `set_positions` on a reload only. Input
 contract: fp32 tiles (16 or 8 rows high, `face_rows`), raw logits before the softcap, row = slot, same L1 address on all
 logits cores, those cores in ascending id order. The logits cores, owners and hub must be distinct cores, and the
-scratch it allocates is about 4.6 KB per logits core, 17.4 KB per owner and 64.5 KB on the hub at 16 rows. The hub opens link 0 to both neighbours, so nothing else may hold those connections
+scratch it allocates is about 4.5 KB per logits core, 17.5 KB per owner and 64.5 KB on the hub at 16 rows. The hub opens link 0 to both neighbours, so nothing else may hold those connections
 while it runs. Prefill's last token: the same program with one row.
 Inside a persistent decode program: `scan()` can run on the stream cores' RISCs as soon as the head's last tile is packed,
 and owner and hub become loops; the buffers between cores of one chip then need the hub's two-parity scheme as well.

@@ -26,7 +26,7 @@ class Generator:
 ```
 
 ## KV
-- One pool of `num_blocks` blocks of `block` tokens; every layer, sliding ones too, uses the same block ids.
+- One pool of `num_blocks` blocks of `block` tokens (served with 128, serve/launch.sh); every layer, sliding ones too, uses the same block ids.
   Position `p` of a row lives in block `table[row, p // block]`, at `p % block`. Block 0 is vLLM's null block: never
   written, and table entries past a row's length are 0 or stale ids inside the pool. Reading them is harmless,
   writing through them is not.
@@ -56,6 +56,7 @@ class Generator:
 - `sampling`: row parameters to load (`SamplingRows`: temperature, top_k, top_p, seed uint64, each `[B]`), or `None` to
   keep them. The draw for the token at index `i` is `sampling_ref.uniform(seed, i)`, `i` = the consumed position + 1:
   a function of the seed and the position only, never of slot, batch or earlier draws. **[checked]**
+- `tt/sampler.py` implements this rule (serve/SAMPLER.md); it wants raw logits, before the softcap.
 - `device_sampling=False`: `read_finish` returns final logits; the next call always brings `inputs`.
 - `read_start` / `read_finish` may run after later `decode` calls were submitted (async scheduling keeps two steps in
   flight): the output of step N must survive step N + 1. **[checked]**
