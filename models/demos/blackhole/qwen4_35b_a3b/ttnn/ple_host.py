@@ -155,6 +155,20 @@ class PleTable:
         checkpoint = Qwen4Checkpoint(snapshot)
         return cls(HostPLEEmbedding(checkpoint, checkpoint.config), mode, advise)
 
+    def advise_rows(self, ids: np.ndarray) -> None:
+        """mmap mode, cold table: queue every row with ``posix_fadvise(WILLNEED)`` BEFORE the mapping is touched, so the N
+        page faults of the gather are one parallel disk round trip instead of N serial ones (a cold fault through the
+        mapping is a ~0.3-0.4 ms disk read per row: 3.6 s for a 1610-token prefill chunk, against 71 ms advised).  ~0.3 us
+        per row when the folios are already cached, so a warm chunk pays ~1 ms for the 4096-row batch."""
+        if self.mode != "mmap" or not self.advise:
+            return
+        ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        shard, local = np.divmod(ids, self.rows_per_shard)
+        row_bytes = self.width * 2
+        offsets = (self._byte_base[shard] + local * row_bytes).tolist()
+        for fd, offset in zip(self._fd_of[shard].tolist(), offsets):
+            os.posix_fadvise(fd, offset, row_bytes, os.POSIX_FADV_WILLNEED)
+
     def gather(self, ids: np.ndarray, out: np.ndarray) -> None:
         """Rows ``ids`` (int64 ``[N]``, request order) into ``out`` (C-contiguous int16 ``[N, width]``)."""
         shard, local = np.divmod(ids, self.rows_per_shard)

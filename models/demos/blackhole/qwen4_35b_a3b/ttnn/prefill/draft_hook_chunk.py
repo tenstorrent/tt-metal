@@ -57,7 +57,7 @@ class DraftChunkHook(DraftPrefillHook):
     def begin(self, ci, binding) -> None:
         super().begin(ci, binding)
         self._skip = not self._needed(binding.user, ci)
-        self._tr = dict(sync=0.0, read=0.0, acc=0.0, flush=0.0, t0=time.perf_counter()) if trace() else None
+        self._tr = dict(sync=0.0, read=0.0, tap=0.0, acc=0.0, flush=0.0, t0=time.perf_counter()) if trace() else None
 
     def a(self, li: int, block) -> None:
         if self._skip:
@@ -74,6 +74,28 @@ class DraftChunkHook(DraftPrefillHook):
         tr["sync"] += t1 - t0
         tr["read"] += time.perf_counter() - t1
 
+    def g(self, li: int, xf) -> None:
+        if self._skip or not self.gathered:
+            return
+        tr = self._tr
+        if tr is None:
+            return super().g(li, xf)
+        if (
+            self.device
+        ):  # D-800: nothing is read back, so there is no drain to time (and no queue stall to take): the phase is the slice launch
+            t0 = time.perf_counter()
+            super().g(li, xf)
+            tr["tap"] += time.perf_counter() - t0
+            return
+        sync = getattr(self, "sync", None)
+        t0 = time.perf_counter()
+        if sync is not None:
+            sync()  # trace only: drain the queue so the read below is the pure device-to-host transfer
+        t1 = time.perf_counter()
+        super().g(li, xf)
+        tr["sync"] += t1 - t0
+        tr["read"] += time.perf_counter() - t1
+
     def end_chunk(self) -> None:
         ci, user, tr = self._ci, self._binding.user, self._tr
         if self._skip:
@@ -85,10 +107,15 @@ class DraftChunkHook(DraftPrefillHook):
         t0 = time.perf_counter()
         super().end_chunk()  # accumulates the rolling window; flushes and forgets the request at the last chunk
         t1 = time.perf_counter()
-        if not ci.chunk.last:
+        if not ci.chunk.last and not self.device:
             self._flush(user, self._reqs[user])
         if tr is not None:
-            tr["acc"], tr["flush"] = t1 - t0, time.perf_counter() - t1
+            if (
+                self.device
+            ):  # D-800: the base call IS the flush (the tap slices -> ring programs); the bookkeeping is the rest
+                tr["acc"], tr["flush"] = time.perf_counter() - t1, t1 - t0
+            else:
+                tr["acc"], tr["flush"] = t1 - t0, time.perf_counter() - t1
             tr["last_flush"] = ci.chunk.last
         self._emit(ci, tr)
 
@@ -96,10 +123,13 @@ class DraftChunkHook(DraftPrefillHook):
         if tr is not None:
             self.log(
                 f"  prefill trace hook chunk={ci.chunk.index} [{ci.chunk.start},{ci.chunk.end}) skipped={int(skipped)} "
-                f"sync={tr['sync']:.3f} read={tr['read']:.3f} acc={tr['acc']:.3f} flush={tr['flush']:.3f} in_body={time.perf_counter() - tr['t0']:.3f} (flush incl. in acc on the last chunk)"
+                f"sync={tr['sync']:.3f} read={tr['read']:.3f} tap={tr['tap']:.3f} acc={tr['acc']:.3f} flush={tr['flush']:.3f} "
+                f"in_body={time.perf_counter() - tr['t0']:.3f} (flush incl. in acc on the last chunk)"
             )
 
     def _flush(self, user: int, r: dict) -> None:
+        if self.device:  # D-800: no host window to rebase (the chunk's own device taps are the rows the ring needs)
+            return DraftPrefillHook._flush(self, user, r)
         n, first = r["n"], r["first"]
         dl = int(self.dr.dlen[user])
         if (

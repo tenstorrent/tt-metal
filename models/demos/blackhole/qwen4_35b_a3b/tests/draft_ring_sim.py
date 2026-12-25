@@ -175,6 +175,49 @@ for lane, cores in ((1, None), (3, 5)):
                 and np.array_equal(ttnn.to_torch(rv_t[l]).float().numpy().reshape(B, RS, HD), ref_v[l])
             ):
                 bad.append(("chunk", lane, ci, p0, l))
+# layout 2 SLAB (D-797): 32 * NG consecutive rows of ONE lane in ONE program (straddling tile pairs, the ring wrap and
+# p >> RS; NG = 2 and NG = RS / 32 = the whole ring in one slab)
+L = 2
+for NG in (2, RS // 32):
+    for lane, cores in ((2, None), (0, 7)):  # cores < units: several units per core
+        rk_t = [up(torch.zeros(B, 1, RS, HD)) for _ in range(L)]
+        rv_t = [up(torch.zeros(B, 1, RS, HD)) for _ in range(L)]
+        pos_t = ttnn.from_torch(
+            torch.zeros(1, 1, 1, 16, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=dev,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        op = DraftRingWrite(
+            dev, B, RS, HD, rk_t, rv_t, pos_t, row_layout=2, cores=cores, lane=lane, lane_rows=R, rows_tiles=NG
+        )
+        ref_k = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
+        ref_v = [np.zeros((B, RS, HD), np.float32) for _ in range(L)]
+        for ci, p0 in enumerate([0, 17, RS - 33, 2 * RS + 7, 1_000_001, RS - 32 * NG + 1]):
+            kk = bf(rng.standard_normal((L, 32 * NG, HD)).astype(np.float32)).float().numpy()
+            vv = bf(rng.standard_normal((L, 32 * NG, HD)).astype(np.float32)).float().numpy()
+            words = [0] * 16
+            words[lane] = p0
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(
+                    torch.tensor(words, dtype=torch.int32).reshape(1, 1, 1, 16),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                ),
+                pos_t,
+            )
+            op.write(up(bf(kk).reshape(L, 1, 32 * NG, HD)), up(bf(vv).reshape(L, 1, 32 * NG, HD)))
+            total += L
+            for l in range(L):
+                ref_k[l], ref_v[l] = reference_ring_write(ref_k[l], kk[l], (lane, p0), 2), reference_ring_write(
+                    ref_v[l], vv[l], (lane, p0), 2
+                )
+                if not (
+                    np.array_equal(ttnn.to_torch(rk_t[l]).float().numpy().reshape(B, RS, HD), ref_k[l])
+                    and np.array_equal(ttnn.to_torch(rv_t[l]).float().numpy().reshape(B, RS, HD), ref_v[l])
+                ):
+                    bad.append(("slab", NG, lane, ci, p0, l))
 # the mutant must differ from the reference on the same data
 ring_k_t, ring_v_t = up(torch.zeros(B, 1, RS, HD)), up(torch.zeros(B, 1, RS, HD))
 op = DraftRingWrite(dev, B, RS, HD, ring_k_t, ring_v_t, pos_t, row_layout=0, mutant=1, lane_rows=R, rows_tiles=NT)

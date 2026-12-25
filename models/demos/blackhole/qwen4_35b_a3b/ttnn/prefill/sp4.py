@@ -210,6 +210,8 @@ def chunk_body(
         if tap is not None:
             tap.a(li, block)
         xf = yield Seam("ag", li, "attn", block)
+        if tap is not None and getattr(tap, "gathered", False):
+            tap.g(li, xf)  # D-799: the gathered block holds ALL rows on every device (one read instead of K)
         part = L.mixer(xf, ctx, carry)
         red = yield Seam("rs", li, "attn", part)
         R = L.hc_write("attn", red, R, coef)

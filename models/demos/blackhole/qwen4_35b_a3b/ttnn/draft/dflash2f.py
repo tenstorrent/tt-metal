@@ -375,32 +375,41 @@ class DraftFused(DraftTT):
         d = dev_tables or self.upload_ctx(T)
         self._append_rows(taps_cat, d, row_layout=1)
 
-    def prefill(self, taps_cat, lane: int, p0: int):
-        """A prefill chunk: 32 CONSECUTIVE rows of ONE lane at positions p0 .. p0 + 31 (``taps_cat`` [1, 1, 32, 5 hidden], row r = position p0 + r) into the lane's ring: the D5 chain with ``draft_ring`` row layout 2.
+    def prefill(self, taps_cat, lane: int, p0: int, rows: int = 32):
+        """A prefill chunk: ``rows`` CONSECUTIVE rows of ONE lane at positions p0 .. p0 + rows - 1 (``taps_cat`` [1, 1, rows, 5 hidden], row r = position p0 + r) into the lane's ring: the D5 chain with ``draft_ring`` row layout 2.
         Rows past the chunk's real tokens are garbage at positions >= the lane's DLEN (invisible: the ring has 32 slots of margin over the window). Needs ``d5``.
+        D-797: ``rows`` = 32 * NG is a SLAB (one ring program per 32 * NG rows + one cos / sin staging of the slab) - the prefill fill's host dispatch was ~0.9 ms per 32-row granule; ``rows == 32`` is the shipping granule.
         """
         if not (self.o.d5 and self.o.ring):
             raise ValueError("DraftFused.prefill needs the d5 + ring ops")
         cfg = self.cfg
-        cos, sin = R.rope_rows(np.arange(p0, p0 + 32), cfg.hd, cfg.theta, torch.bfloat16)
-        if self.n == 32:
+        if rows % 32 or rows < 32:
+            raise ValueError(f"prefill rows {rows}: whole 32-row tiles of one lane")
+        cos, sin = R.rope_rows(np.arange(p0, p0 + rows), cfg.hd, cfg.theta, torch.bfloat16)
+        if rows == 32 and self.n == 32:
             names = ("ctx_cos", "ctx_sin")
-        else:  # D-796: at 64 block rows the persistent ctx tables are 64 rows: a chunk (one 32-row tile of one lane) has its own, allocated on first use (prefill is eager, never traced)
-            names = ("pf_cos", "pf_sin")
+        else:  # D-796: at 64 block rows the persistent ctx tables are 64 rows; a prefill chunk (rows of one lane) has its own, allocated on first use (prefill is eager, never traced)
+            names = (f"pf_cos{rows}", f"pf_sin{rows}")
             for nm in names:
                 if nm not in self.P:
-                    self.P[nm] = self._t(torch.zeros(1, 1, 32, cfg.hd))
+                    self.P[nm] = self._t(torch.zeros(1, 1, rows, cfg.hd))
         self._stage(names[0], cos)
         self._stage(names[1], sin)
         pl = [0] * self.lanes
         pl[lane] = p0
         self.set_pos(self.pos_ctx, pl)
-        self._append_rows(taps_cat, dict(cos=self.P[names[0]], sin=self.P[names[1]]), row_layout=2, lane=lane)
+        self._append_rows(
+            taps_cat,
+            dict(cos=self.P[names[0]], sin=self.P[names[1]]),
+            row_layout=2,
+            lane=lane,
+            rows_tiles=rows // 32,
+        )
 
-    def _append_rows(self, taps_cat, d, row_layout: int, lane: int = 0):
+    def _append_rows(self, taps_cat, d, row_layout: int, lane: int = 0, rows_tiles: int = 1):
         cfg = self.cfg
         ctxh = self.ctx_kv_rows(taps_cat)
-        k5, v5 = self.mm(ctxh, self.D5["wk"]), self.mm(ctxh, self.D5["wv"])  # [L, 1, 32, hd]
+        k5, v5 = self.mm(ctxh, self.D5["wk"]), self.mm(ctxh, self.D5["wv"])  # [L, 1, 32 * NG, hd]
         kn = ttnn.rms_norm(k5, epsilon=cfg.eps, memory_config=DRAM, compute_kernel_config=self.ckc)
         kn = ttnn.multiply(kn, self.D5["gk"], memory_config=DRAM)  # per-layer gamma (rows broadcast)
         k = ttnn.addcmul(
@@ -422,7 +431,7 @@ class DraftFused(DraftTT):
             lane=lane,
             cores=self.o.ring_cores,
             lane_rows=self.R,
-            rows_tiles=1 if row_layout == 2 else self.tiles,
+            rows_tiles=rows_tiles if row_layout == 2 else self.tiles,
         ).write(k, v5)
         for t in (ctxh, k5, v5, kn, k):
             ttnn.deallocate(t)

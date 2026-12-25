@@ -276,6 +276,22 @@ def test_ring_layout2_reference_is_a_consecutive_chunk_write(lane):
     assert np.array_equal(got, want)
 
 
+@pytest.mark.parametrize("lane,ng,p0", [(0, 3, 0), (2, 5, 17), (3, 2, 96 - 7), (1, 4, 5 * 96 + 31)])
+def test_ring_layout2_slab_reference_is_a_consecutive_slab_write(lane, ng, p0):
+    """D-797 layout 2 slab: the ``32 * ng`` consecutive rows of ONE lane cover exactly the slots of ``ng`` granule writes (a slab == the granules one after the other)."""
+    RS, hd, B = 96, 32, 4
+    g = torch.Generator().manual_seed(100 + lane)
+    ring = torch.randn(B, RS, hd, generator=g).to(torch.bfloat16)
+    rows = torch.randn(32 * ng, hd, generator=g).to(torch.bfloat16)
+    got = reference_ring_write(ring.float().numpy(), rows.float().numpy(), (lane, p0), 2)
+    want = ring.float().numpy()
+    pos = p0
+    for _ in range(ng):  # one 32-row granule at a time == the shipping path
+        want = reference_ring_write(want, rows[pos - p0 : pos - p0 + 32].float().numpy(), (lane, pos), 2)
+        pos += 32
+    assert np.array_equal(got, want)
+
+
 def test_ring_lane_reference_is_a_lane_copy():
     rings = [np.random.RandomState(i).randn(4, 96, 32).astype(np.float32) for i in range(4)]
     rec = reference_snapshot(rings, 2)
@@ -289,6 +305,30 @@ def test_draft_ring_layout2_compiles_at_real_geometry(mesh):
     op = DraftRingWrite(mesh, B, RS, hd, ring_k, ring_v, pos, row_layout=2, lane=3)
     assert op.units == 2 * (hd // 32)
     op.write(*[up(mesh, torch.randn(1, 1, 32, hd).bfloat16(), BF, TILE) for _ in range(2)])
+
+
+@pytest.mark.parametrize("ng", [2, 16, 65])  # 65 = RS / 32: the whole ring in ONE slab program
+@pytest.mark.parametrize("B", [4, 8])
+def test_draft_ring_slab_compiles_at_real_geometry(mesh, B, ng):
+    """D-797: the prefill fill's slab program (``ring_write_slab.cpp``): 32 * ng rows of one lane in ONE ring program per layer and K / V."""
+    RS, hd, L = 2080, 128, 5
+    rk, rv = ([up(mesh, torch.zeros(B, 1, RS, hd).bfloat16(), BF, TILE) for _ in range(L)] for _ in range(2))
+    pos = up(mesh, torch.zeros(1, 1, 1, 16, dtype=torch.int64).to(torch.uint32), U32, RM)
+    op = DraftRingWrite(mesh, B, RS, hd, rk, rv, pos, row_layout=2, lane=1, rows_tiles=ng)
+    assert op.units == 2 * L * (hd // 32) and op.NT == ng
+    rows = [up(mesh, torch.randn(L, 1, 32 * ng, hd).bfloat16(), BF, TILE) for _ in range(2)]
+    op.write(*rows)  # builds + JIT-compiles the slab program (nothing executes on a mock device)
+
+
+def test_draft_ring_rejects_a_slab_wider_than_the_ring(mesh):
+    B, RS, hd = 4, 2080, 128
+    ring = up(mesh, torch.zeros(B, 1, RS, hd).bfloat16(), BF, TILE)
+    pos = up(mesh, torch.zeros(1, 1, 1, 16, dtype=torch.int64).to(torch.uint32), U32, RM)
+    try:
+        DraftRingWrite(mesh, B, RS, hd, ring, ring, pos, row_layout=2, rows_tiles=RS // 32 + 1)
+    except ValueError:
+        return
+    raise AssertionError("a slab wider than the ring must be rejected")
 
 
 @pytest.mark.parametrize("mode", [0, 1])

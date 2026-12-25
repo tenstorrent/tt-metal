@@ -47,6 +47,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import iface as I
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.dfl import wide_plan as WP
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_commit
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import program as fp
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused.gdn_commit import pages as gdn_pages
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.hc_chain import HcChain
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.model import Qwen4Model, Seam, StepCtx
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.mtp_rows import ROWS
@@ -69,6 +70,28 @@ READ0_DEFAULT = 8  # D-732: the wide path's default (G1 thread / spin A/B 17:02Z
 ENV_ABLATE = "QWEN4_WIDE_ABLATE"  # timing only (G1 per-term split): "gdn" runs the serial GDN at ONE row, "ple" the PLE at ONE call; tokens are garbage
 ENV_TIMING_ONLY = "QWEN4_WIDE_TIMING_ONLY"  # 1 acknowledges the ablation (the model refuses ENV_ABLATE without it)
 ABLATIONS = ("gdn", "ple")
+
+
+def _rows_scan_enabled(env=None) -> bool:
+    """Read the opt-in without importing the stock-off path's kernel package."""
+
+    env = os.environ if env is None else env
+    if env.get("QWEN4_GDN_ROWS_SCAN", "0") == "0":
+        return False
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_rows_scan
+
+    return gdn_rows_scan.enabled(env)
+
+
+def _check_rows_scan_widths(lanes, compile_width, env=None) -> None:
+    """Refuse every unsupported compiled width before model construction, not at its first launch."""
+
+    if not _rows_scan_enabled(env):
+        return
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_rows_scan
+
+    for width in WP.widths_from_env(compile_width, env):
+        gdn_rows_scan.check_rows(lanes, width)
 
 
 def ablations(env=None) -> frozenset:
@@ -327,7 +350,7 @@ class WideMixers:
             raise NotImplementedError(
                 f"{cls.ENV_CHUNK}=1: K-A's chunked GDN kernel is wired behind {CP.ENV_GDN}=chunk (D-722), not under this name"
             )
-        if CP.active(env):
+        if CP.active(env) and not _rows_scan_enabled(env):
             from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step
 
             CP.check_flags(env, kernel_real=gdn_step.KERNEL_REAL)
@@ -366,7 +389,7 @@ class WideMixers:
 
     @classmethod
     def gdn(cls, layer, block, lc, k):
-        if CP.active():
+        if CP.active() and not _rows_scan_enabled():
             return layer.mixer_chunk(block, lc, k)
         return layer.mixer_vk(block, lc, k=k)
 
@@ -416,7 +439,7 @@ class MtpWideModel(MtpVkModel):
     @property
     def commit_live(self) -> bool:
         """K-A G-A1: under ``QWEN4_WIDE_GDN=chunk`` the commit takes the live mask (``commit=(pos, adv, live)``): the idle lanes' table word is 0 (the real round replays nothing on them, the ring stays)."""
-        return bool(CP.active() and getattr(self, "committer", None) is not None)
+        return bool(CP.active() and not _rows_scan_enabled() and getattr(self, "committer", None) is not None)
 
     takes_feed = False  # K-F: no feed prefetch (``prefetch_candidates`` absent)
 
@@ -433,6 +456,7 @@ class MtpWideModel(MtpVkModel):
                     f"MtpWideModel: opts.mtp_k = {o0.mtp_k} but the width flag asks W = {w} (mtp_k = {w - 1})"
                 )
             c0 = WP.check_served(o0.live, w)
+            _check_rows_scan_widths(c0.B, w)  # refuse unsupported served/compiled geometry before the model build
             if c0.tiles > 1:  # K-V (D-796): the multi-tile requirements, refused before the build
                 WideMixers.check_tiles(c0)
         WP.check_k2(w)  # K-D audit F1: no wide round without the K2 index program
@@ -491,7 +515,7 @@ class MtpWideModel(MtpVkModel):
         self.v2 = self.vk = WideCtx(
             self.mesh, self.wcfg, self.build.shared, widths=self.widths, dead_rows=o.v2_dead_rows, pairs=pairs
         )
-        self.chunk = CP.active()
+        self.chunk = CP.active() and not _rows_scan_enabled()
         if (
             self.chunk
         ):  # K-A (D-722): the contract + L1 check of the chunked kernel BEFORE the persistent buffers (stack, records) are allocated
@@ -608,6 +632,21 @@ class MtpWideModel(MtpVkModel):
         ``GdnShard.enable_vk`` allocates separate per-page tensors, so the flag is refused there.  ``QWEN4_WIDE_GDN=chunk`` (K-A, ``GdnShard.enable_chunk``) provides the stack and no slab: the committer is built in PENDING
         mode (V2: the commit moves the conv ring only, the next round's GDN replays the pending records by the lane word ``adv``).  ``None`` = the interim where-chain commit (``commit_vk``, per layer).
         """
+        if _rows_scan_enabled():
+            # The scan writes the existing per-page roles/snapshots + head-major snapshots that commit_vk consumes, not
+            # K-A's ring_stack: the one-program commit over those SAME tensors is ``GdnCommitPages``.  Without it the
+            # commit falls back to ``commit_vk``: a ``where`` chain of 3 + 3 (k - 1) ring ops + k fp32 state ops PER
+            # LAYER -- on the served 32-lane tile, 12.7 ms (W = 4) / 29.7 ms (W = 8) for 30 layers of device time,
+            # against 3.3 / 3.9 ms for one program (silicon, trace replay).  That regression is what hid the fused
+            # GDN's isolated 1.42-1.53x in serving, so the pages commit is the DEFAULT here (0 = the where chain).
+            if gdn_pages.disabled():
+                return None
+            gdn = [layer.mix for layer in self.layers if layer.kind == "gdn"]
+            if not all(hasattr(s, "snaps") and s.snaps for s in gdn):
+                raise NotImplementedError(
+                    f"{gdn_pages.ENV}=0: the commit_vk fallback needs the per-page roles / snapshots of GdnShard.enable_vk too"
+                )
+            return gdn_pages.GdnCommitPages(gdn, self.mesh, self.W)
         if os.environ.get("QWEN4_GDN_COMMIT_WIDE", "0") != "1":
             if gdn_commit.enabled():  # the server catalog lists the k = 1 levers: not an error, not this round's commit
                 logger.info(

@@ -516,6 +516,9 @@ class SynthTable:
     def gather(self, ids, out):
         out[:] = (ids[:, None] * 31 + np.arange(self.width)[None]).astype(np.int16)
 
+    def advise_rows(self, ids):  # mmap mode: the WILLNEED pre-pass of the real table (counted here, no syscalls)
+        self.advised = getattr(self, "advised", 0) + int(np.asarray(ids).size)
+
     def release_mappings(self):
         self.released = True
 
@@ -558,3 +561,100 @@ def test_rows_prefetch_runs_in_the_background_and_releases_mappings():
         assert np.array_equal(rows, ref) and getattr(t, "released", False)
     finally:
         pf.close()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_every_row_is_advised_once_before_the_gather(threads):
+    """The mmap pre-pass: ``advise_rows`` sees every row of the chunk exactly once (WILLNEED before the mapping touch),
+    whatever the slice split is, so a cold chunk's faults are one parallel disk round trip."""
+    t = SynthTable()
+    n = 517
+    toks = np.random.default_rng(5).integers(0, 50, n).astype(np.int64)
+    with ThreadPoolExecutor(threads) as pool:
+        ple_rows.lookup_rows(t, toks, ple_rows.initial_tail(t), pool, threads)
+    assert t.advised == n * 4  # 4 heads per token in the fixture (len(head_vocab_sizes)); one advise per id
+
+
+# ---------------------------------------------------------------------------------------------------------------- D-798: admission prefetch
+def _ple_adapter(monkeypatch):
+    from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill import sp4_dev
+
+    monkeypatch.setenv(sp4_dev.PREFILL_GATHER_ENV, "same")  # the fixture table is its own prefill view
+    t = SynthTable()
+    return sp4_dev, t, sp4_dev.PleRowsAdapter(t, threads=2)
+
+
+def test_prefetched_span_slices_are_the_chunked_lookups(monkeypatch):
+    """D-798: the admission prefetch gathers the request's suffix once; each chunk's ``submit`` slices that same lookup (bit-identical
+    rows and tail: the same ``lookup_rows`` from the same history), the span is dropped by its last chunk, and a submit outside every
+    span falls back to its own lookup."""
+    sp4_dev, t, ple = _ple_adapter(monkeypatch)
+    monkeypatch.setenv(sp4_dev.PREFETCH_ENV, "1")
+    try:
+        toks = np.random.default_rng(3).integers(0, 50, 700).astype(np.int64)
+        start, chunks = 500, [(500, 640), (640, 700)]
+        ple.prefetch(toks, start)
+        tail, got = toks[start - 2 : start].copy(), []
+        for a, b in chunks:
+            rows, tail = ple.submit(toks[a:b], tail).result()
+            got.append(rows)
+        ref_tail, ref = toks[start - 2 : start].copy(), []
+        for a, b in chunks:
+            rows, ref_tail = ple_rows.lookup_rows(t, toks[a:b], ref_tail)
+            ref.append(rows)
+        assert np.array_equal(np.concatenate(got), np.concatenate(ref)) and np.array_equal(tail, ref_tail)
+        assert not ple._spans  # the last chunk consumed the span
+        rows, _ = ple.submit(toks[:64], ple_rows.initial_tail(t)).result()
+        want, _ = ple_rows.lookup_rows(t, toks[:64], ple_rows.initial_tail(t))
+        assert np.array_equal(rows, want)
+    finally:
+        ple.close()
+
+
+def test_prefetch_is_off_by_default_and_skips_a_span_without_history(monkeypatch):
+    sp4_dev, t, ple = _ple_adapter(monkeypatch)
+    toks = np.random.default_rng(4).integers(0, 50, 400).astype(np.int64)
+    try:
+        ple.prefetch(toks, 128)  # the flag is unset: nothing runs
+        assert not ple._spans
+        monkeypatch.setenv(sp4_dev.PREFETCH_ENV, "1")
+        for start in (0, 1, 400):  # < k (no history inside the prompt) / nothing left to gather
+            ple.prefetch(toks, start)
+        assert not ple._spans
+        ple.prefetch(toks, 2)
+        assert len(ple._spans) == 1 and ple._spans[0].start == 2
+        assert np.array_equal(ple._spans[0].tail, toks[:2])
+    finally:
+        ple.close()
+
+
+def test_prefetch_spans_are_bounded(monkeypatch):
+    sp4_dev, t, ple = _ple_adapter(monkeypatch)
+    monkeypatch.setenv(sp4_dev.PREFETCH_ENV, "1")
+    try:
+        toks = np.random.default_rng(6).integers(0, 50, 400).astype(np.int64)
+        for i in range(sp4_dev.MAX_SPANS + 3):
+            ple.prefetch(toks, 10 + i)
+        assert len(ple._spans) == sp4_dev.MAX_SPANS and ple._spans[-1].start == 10 + sp4_dev.MAX_SPANS + 2
+    finally:
+        ple.close()
+
+
+def test_prefetch_runs_once_per_admitted_span(monkeypatch):
+    """``admission.AdmissionGate.admit`` is idempotent (the scheduler asks on every pass until the prefill binds): a request's one
+    span is gathered once, not once per pass."""
+    sp4_dev, t, ple = _ple_adapter(monkeypatch)
+    monkeypatch.setenv(sp4_dev.PREFETCH_ENV, "1")
+    try:
+        toks = np.random.default_rng(7).integers(0, 50, 600).astype(np.int64)
+        for _ in range(5):  # the same admission, five passes
+            ple.prefetch(toks, 128)
+        assert len(ple._spans) == 1
+        fut = ple._spans[0].fut
+        for _ in range(3):
+            ple.prefetch(toks, 128)
+        assert len(ple._spans) == 1 and ple._spans[0].fut is fut  # no second lookup
+        ple.prefetch(toks, 200)  # a different hit: its own span
+        assert len(ple._spans) == 2
+    finally:
+        ple.close()

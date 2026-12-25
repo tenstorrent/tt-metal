@@ -42,6 +42,9 @@ def _slice_rows(table: PleTable, full: np.ndarray, k: int, a: int, b: int, out: 
         table.head_vocab_sizes,
         table.head_offsets,
     )
+    table.advise_rows(
+        ids
+    )  # mmap mode: WILLNEED the slice's rows so its faults are one parallel read, not N serial ones
     table.gather(ids.reshape(-1), out[a:b].reshape(-1, table.width))
 
 
@@ -74,6 +77,12 @@ def lookup_rows(
     return out, full[-k:].copy()
 
 
+def _slice_job(span: Future, tokens: np.ndarray, tail: np.ndarray, off: int) -> tuple[np.ndarray, np.ndarray]:
+    """D-798: one chunk's slice of an admitted span (``PleRowsAdapter.prefetch``): the span's lookup is already running, this waits for it."""
+    rows, _ = span.result()
+    return rows[off : off + tokens.size], next_tail(tail, tokens)
+
+
 class RowsPrefetch:
     """Chunk-ahead lookup: ``submit(tokens, tail) -> Future[(rows, tail_after)]`` runs on a background thread that fans out to ``threads``
     slice workers.  The caller submits chunk c+1 before running chunk c on the device and ``result()``s it afterwards.
@@ -93,6 +102,10 @@ class RowsPrefetch:
 
     def submit(self, tokens: np.ndarray, tail: np.ndarray) -> Future:
         return self.driver.submit(self._job, tokens, tail)
+
+    def submit_slice(self, span: Future, tokens: np.ndarray, tail: np.ndarray, off: int) -> Future:
+        """``submit`` for a chunk whose rows are ``off`` rows into an already submitted span (same driver thread: the slice runs after the span)."""
+        return self.driver.submit(_slice_job, span, np.asarray(tokens), np.asarray(tail), int(off))
 
     def close(self) -> None:
         self.driver.shutdown(wait=True)

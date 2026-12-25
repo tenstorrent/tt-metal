@@ -39,6 +39,7 @@ from models.demos.blackhole.qwen4_35b_a3b.ttnn import qsa_stock as qs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn import reset_fast
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import ar_pack
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import experts_stock as es
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_rows_scan
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gdn_step as gs
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import gr_read as grr
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.fused import moe_block as mb
@@ -482,7 +483,10 @@ class GdnShard:
         """K1 (``QWEN4_GDN_WY=1``, ``ttnn/gdn_wy.py``): ``r = k + 1`` rows per user in ONE ``gdn_step`` launch. The projection already has row s * B + u = user u, slot s
         (the V2 / Vk layout); the kernel writes the gated rows to lane s * B + u of ``self.out`` (no shift / add), updates the state in place to S_r and fills the snapshots
         S_1 .. S_{r-1} the commit rolls back to. Roles: history [A, B, C], writes W1 .. W_r (``self.ring[3]``, then ``self.w2`` or ``self.wk``).
+        ``QWEN4_GDN_ROWS_SCAN=1`` selects the separate Qwen4 scan builder below; with it unset this legacy path is unchanged.
         """
+        if gdn_rows_scan.enabled():
+            return self.mixer_rows_scan(block, r)
         if gs.rowbase_enabled():
             raise ValueError("QWEN4_GDN_WY replaces QWEN4_GDN_ROWBASE (the kernel moves the rows itself): unset one")
         gdn_wy.require(gs, self.rows, r)
@@ -501,6 +505,45 @@ class GdnShard:
         if self.packed_taps is not None:  # E1 (QWEN4_GDN_TAPS_PACKED)
             kw["packed_taps"] = self.packed_taps
         gs.run(view, [a, b, c], w1, self.taps, self.constants, self.norm, self.state, self.out, **kw)
+        ttnn.deallocate(proj)
+        return self.out_project()
+
+    def mixer_rows_scan(self, block, r: int):
+        """Default-off TP4 scan: one fused body, direct P3 snapshots/final state, raw W1..WR and gated rows.
+
+        Unlike ``mixer_vk``'s serial path this performs no RowShift, state copy or gated-row add. ``commit_vk`` remains
+        the sole advance/rollback implementation and consumes the same role and snapshot objects after this returns.
+        """
+        if gdn_wy.enabled():
+            raise ValueError(f"{gdn_rows_scan.ENV} and {gdn_wy.ENV} are mutually exclusive: select exactly one scan")
+        if gs.rowbase_enabled():
+            raise ValueError(f"{gdn_rows_scan.ENV} replaces {gs.ROWBASE_ENV}: unset one")
+        if not gdn_p3.enabled():
+            raise ValueError(f"{gdn_rows_scan.ENV} requires the P3 head-major state ({gdn_p3.ENV}=1)")
+        gdn_rows_scan.check_rows(self.rows, r)
+        seq = self._seq(r - 1)
+        snaps = getattr(self, "snaps", [self.snap])
+        if len(seq) != r + 3 or len(snaps) != r - 1:
+            raise ValueError(
+                f"{gdn_rows_scan.ENV}: r={r} needs {r} write roles and {r - 1} snapshots, got {len(seq) - 3} / {len(snaps)}"
+            )
+        proj = self.project(block)
+        view = ttnn.reshape(
+            proj, ttnn.Shape([1, 1, self.rows * r, proj.shape[-1]]), ttnn.Shape([1, 1, ROWS, proj.shape[-1]])
+        )
+        gdn_rows_scan.run(
+            view,
+            seq[:3],
+            seq[3:],
+            self.taps,
+            self.constants,
+            self.norm,
+            self.state,
+            snaps,
+            self.out,
+            lanes=self.rows,
+            rows=r,
+        )
         ttnn.deallocate(proj)
         return self.out_project()
 
@@ -537,6 +580,8 @@ class GdnShard:
         of group j are moved to lanes 0..B-1 (``up_j``) and the outputs merged back (``down_j``).  After the call the state is S_{k+1}, the roles are un-committed.
         """
         k = self.k if k is None else k
+        if gdn_rows_scan.enabled():  # default-off TP4 scan: direct state/snapshots/roles, commit_vk unchanged
+            return self.mixer_rows_scan(block, k + 1)
         if gdn_wy.enabled():  # K1 (QWEN4_GDN_WY): one launch for all k + 1 rows
             return self.mixer_wy(block, k + 1)
         seq = self._seq(k)

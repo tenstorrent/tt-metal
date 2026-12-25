@@ -9,7 +9,7 @@ NOT a pytest (opens a device):
 tp 4 fixture of ``draft_sim_check`` (ring 160, 2 layers), 4 lanes in ONE drafter.  (1) WARM vs RESTORED: all lanes run 24 rounds of adv 8 (the ring wraps), lane 1 is snapshotted, restored into lane 3, and from there lanes 1 and 3 get the
 SAME taps / anchors / ADV: their block hidden rows must be EQUAL (a restored record continues exactly like the warm lane: AL gap 0 by construction; G-E3's 2 % is the tolerance for the real model's numerics) and their
 proposals equal.  (2) COLD MISS: lane 0 restarts cold at the same position (``lo`` = position): it must run and differ from the warm lane (an empty ring is not a warm one).  (3) PREFILL FILL: lane 2 is rebuilt from 3 chunks of 32
-rows with ``prefill_rows``; its ring slots equal the ring of the lane that appended the same rows with D5 (K / V per layer) and the next block hidden equals.  (4) HOOK: ``DraftPrefillHook`` (window 128) feeds a 300-token prompt as 3 chunks into lane 2 (cold start at 172, unaligned, ring wraps); the ring slots and the next block hidden equal a lane that appended the same rows with D5. One SUMMARY line."""
+rows with ``prefill_rows``; its ring slots equal the ring of the lane that appended the same rows with D5 (K / V per layer) and the next block hidden equals.  (4) HOOK: ``DraftPrefillHook`` (window 128) feeds a 300-token prompt as 3 chunks into lane 2 (cold start at 172, unaligned, ring wraps); the ring slots and the next block hidden equal a lane that appended the same rows with D5.  (5) DEVICE TAPS (D-800): the same prompt and rows through the same hook with the taps kept on the device (``ttnn.slice`` views of the ``ag`` seam result) into lane 3: the ring equals lane 2's host-read ring. One SUMMARY line."""
 
 import sys
 import tempfile
@@ -150,7 +150,7 @@ if worst < 0.9999:
 
 # (4) the prefill hook (host-feed): lane 2 gets a 300-token prompt as chunks of 128 / 128 / 44 through DraftPrefillHook (window 128: the flush cold-starts at n - 128 = 172, UNALIGNED, and the ring (160 slots) wraps);
 # lane 0 is the reference: cold at 172, 16 D5 rounds of 8 rows.  Same ring slots, same next block hidden.
-from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.draft_hook import DraftPrefillHook
+from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.draft_hook import DraftPrefillHook, slab_rows
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.prefill.driver import Binding, Chunk, ChunkInputs
 
 N, WIN = 300, 128
@@ -194,14 +194,91 @@ for l in range(CFG.layers):
         )
 pp = [int(x) for x in dr.dlen]
 live = np.array([True, False, True, False])
-dr.step(taps_dev(pp), RoundIn(np.array(pp), np.full(B, 5), np.array([int(ids[0][pp[0] + 5])] * B), live), K).read()
+got_h, _ = dr.step(
+    taps_dev(pp), RoundIn(np.array(pp), np.full(B, 5), np.array([int(ids[0][pp[0] + 5])] * B), live), K
+).read()
 hid = ttnn.to_torch(dr.last_hid).reshape(B, LANE_ROWS, CFG.hidden)
 hook_hid_equal = bool(torch.equal(hid[0], hid[2]))
-print(f"  hook next-block hidden lane 0 == lane 2: {hook_hid_equal}", flush=True)
-if hook_pcc < 0.9999 or not hook_hid_equal:
-    bad.append(("hook", hook_pcc, hook_hid_equal))
+hook_prop_equal = bool((got_h[0] == got_h[2]).all())
+hid_d = (hid[0].float() - hid[2].float()).abs()
+print(
+    f"  hook next-block hidden lane 0 == lane 2: {hook_hid_equal} (proposals {hook_prop_equal}, max |dh| {float(hid_d.max()):.3e}, {int((hid_d > 0).sum())} of {hid_d.numel()})",
+    flush=True,
+)
+# D-797: the slab path runs the D5 chain with matmuls over 32 * ng rows (the stock auto config, in0_block_w 2) instead of the
+# explicit 1D-mcast config (mm_tiles) of the 32-row tiles: NOT bit-equal, a ~1 bf16 ulp rounding difference.  The slab's ring
+# values are the same function of the same rows; the gate is the served AL (proposals / hidden must stay within rounding).
+ring_d = max(
+    float(
+        (
+            ttnn.to_torch(t).reshape(B, CFG.ring_slots, CFG.hd)[0][pos_idx].float()
+            - ttnn.to_torch(t).reshape(B, CFG.ring_slots, CFG.hd)[2][pos_idx].float()
+        )
+        .abs()
+        .max()
+    )
+    for l in range(CFG.layers)
+    for t in (ranks[0].ringK[l], ranks[0].ringV[l])
+)
+print(f"  hook ring max |diff| lane 0 vs lane 2: {ring_d:.3e}", flush=True)
+exact = slab_rows() == 32
+if hook_pcc < 0.9999 or (exact and not hook_hid_equal) or (not exact and not hook_prop_equal):
+    bad.append(("hook", hook_pcc, exact, hook_hid_equal, hook_prop_equal))
+
+# (5) D-800: the same prompt, the same rows, the taps kept on the device (``ttnn.slice`` views of the ag seam result) -> lane 3 must end with
+# the same ring values at the positions lane 2's host path wrote; no read, no host window, no upload.
+
+# (5) D-800: the SAME prompt and the same rows, but the taps never leave the device: the hook gets them as ``ttnn.slice`` views of the
+# ``ag`` seam tensor (what chunk_body yields: [1, 1, n_pad, H] on every device) and the ring fill runs from those.  Lane 3 must end with the
+# SAME ring VALUES at the positions lane 2's host path wrote (the values are a function of (row, position) only), the reads/upload gone.
+dr.reset_lane(3)
+dev_hook = DraftPrefillHook(
+    dr,
+    read_all=None,
+    to_device=None,
+    window=WIN,
+    log=lambda s_: print(s_, flush=True),
+    dev_slice=lambda t, r0, cnt: ttnn.slice(
+        t, (0, 0, r0, 0), (1, 1, r0 + cnt, CFG.hidden), memory_config=ttnn.DRAM_MEMORY_CONFIG
+    ),
+    dev_free=lambda t: ttnn.deallocate(
+        t, force=False
+    ),  # same as server/spec_build.py: the slice copy is the sole owner
+)
+dev_hook.stack = lambda ts: ttnn.concat(list(ts), dim=0)  # SLAB=32: the stacked [5, 1, 32, H] form prefill_rows takes
+s0 = 0
+bind3 = Binding("r", 3, 0, 0)
+for ci_, nr in enumerate((128, 128, 44)):
+    ch = Chunk(ci_, s0, nr, 128, s0 + nr == N)
+    dev_hook.begin(ChunkInputs(ch, np.zeros(128, np.int64), None), bind3)
+    for k, li in enumerate((20, 24, 28, 32, 36)):  # the seam block of tap k: all rows on the device
+        seam = torch.zeros(1, 1, 128, CFG.hidden, dtype=torch.bfloat16)
+        seam[0, 0, :nr] = tp_rows[0][k, s0 : s0 + nr]
+        dev_hook.g(
+            li,
+            ttnn.from_torch(
+                seam, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG
+            ),
+        )
+    dev_hook.end_chunk()
+    s0 += nr
+assert dr.dlen[3] == N, dr.dlen.tolist()
+dev_pcc, dev_d = 1.0, 0.0
+for l in range(CFG.layers):
+    for name, t in (("K", ranks[0].ringK[l]), ("V", ranks[0].ringV[l])):
+        a_ = ttnn.to_torch(t).reshape(B, CFG.ring_slots, CFG.hd)
+        dev_pcc = min(dev_pcc, pcc(a_[2][pos_idx], a_[3][pos_idx]))
+        dev_d = max(dev_d, float((a_[2][pos_idx].float() - a_[3][pos_idx].float()).abs().max()))
+print(
+    f"  device-tap ring lane 2 (host read+upload) vs lane 3 (device slices): PCC {dev_pcc:.6f} max |diff| {dev_d:.3e} "
+    f"equal {bool(torch.equal(a_[2][pos_idx], a_[3][pos_idx]))}",
+    flush=True,
+)
+if dev_pcc < 0.9999:
+    bad.append(("device_taps", dev_pcc, dev_d))
+
 close_dev(dev)
 print(
-    f"SUMMARY sim=1 drafter_carry restored_equal={all(eq_hid)} proposals_equal={all(eq_prop)} cold_differs={all(cold_differs)} prefill_ring_pcc_min={worst:.6f} hook_ring_pcc_min={hook_pcc:.6f} hook_hidden_equal={hook_hid_equal} {'PASS' if not bad else 'FAIL'} {time.time() - t0:.0f}s"
+    f"SUMMARY sim=1 drafter_carry restored_equal={all(eq_hid)} proposals_equal={all(eq_prop)} cold_differs={all(cold_differs)} prefill_ring_pcc_min={worst:.6f} hook_ring_pcc_min={hook_pcc:.6f} hook_hidden_equal={hook_hid_equal} device_tap_pcc_min={dev_pcc:.6f} device_tap_max_diff={dev_d:.2e} {'PASS' if not bad else 'FAIL'} {time.time() - t0:.0f}s"
 )
 sys.exit(1 if bad else 0)

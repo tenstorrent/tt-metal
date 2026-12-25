@@ -421,11 +421,19 @@ class Qwen4MTPForCausalLM:
             split_trace=True,
             use_trace=True,
             share_qsa_inputs=True,
-            ple_mode=os.environ.get("QWEN4_PLE_MODE", "mmap"),
+            ple_mode=os.environ.get("QWEN4_PLE_MODE", "pread"),
             mtp_lanes=True,
             ring_devices=len(RING_CHIPS),
             mesh_chips=RING_CHIPS,
         )  # device_feed / early_positions off: the round feeds x | d from the host
+
+    # PLE gather mode: ``pread`` + WILLNEED, not ``mmap``.  This path builds ModelOptions directly (it never goes
+    # through ``ModelOptions.best``) and does NOT set ``ple_warm``, so the 41 GB ngram table is not held resident:
+    # on a box where other jobs own most of RAM ``mmap`` first-touches a fresh 2 MB page-cache folio per gathered
+    # row and maps it into the process (ttnn/ple_host.py), which costs 150-210 ms per 512-row round and grows RSS
+    # ~1 GB per round, while ``pread`` + ``posix_fadvise(WILLNEED)`` does the same 512 rows in ~4.5 ms (0.1-0.7 ms
+    # once resident) with RSS flat.  Measured on the four-chip box 2026-12-24 with both paths on the same ids.
+    # ``QWEN4_PLE_MODE=mmap`` restores the old gather (the right choice only when the table IS resident).
 
     VISION = False  # the image-capable subclass (server/vlm.py) sets True: the tower (device by default, host by QWEN4_VISION_TOWER=host) is loaded once at build
 
@@ -676,7 +684,20 @@ class Qwen4MTPForCausalLM:
     # ADM-2: the plugin's admission gate (capability ``gates_admission``); the methods are published as bound methods like ``confirm_prefix_cache_hit``
     def admit_request(self, request_id, prompt_token_ids, max_tokens, mm_items=()):
         """ADMIT (a hold exists: lane of ``pair``, pages, the hit chain pinned) or WAIT (nothing exists, nothing evicted); idempotent per ``request_id``.  ``hit_tokens`` is what the prefill will skip: the scheduler must start the request there."""
-        return self.gate.admit(str(request_id), prompt_token_ids, max_tokens, mm_items)
+        r = self.gate.admit(str(request_id), prompt_token_ids, max_tokens, mm_items)
+        ple = getattr(
+            self.driver, "ple", None
+        )  # D-798: the suffix rows of an admitted request are gathered NOW (the scheduler's
+        if (
+            ple is not None and r.verdict == adm.ADMIT
+        ):  # queue time before chunk 0 hides the gather that chunk 0 would wait on)
+            try:
+                ple.prefetch(prompt_token_ids, int(r.hit_tokens))
+            except (
+                Exception
+            ) as e:  # noqa: BLE001 - a prefetch is an optimization: the chunk's own lookup is the fallback
+                logger.warning("[qwen4] PLE prefetch for %s skipped: %r", request_id, e)
+        return r
 
     def release_admission(self, request_id):
         self.gate.release(str(request_id))

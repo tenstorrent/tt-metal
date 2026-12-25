@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import threading
 import time
 from typing import Callable, Sequence
 
@@ -787,20 +788,115 @@ def sp4_parts_factory(base: Callable):
     return factory
 
 
+PREFILL_GATHER_ENV = "QWEN4_PLE_PREFILL_MODE"  # the prefill row gather's read path: mmap | pread | same
+# A prefill chunk's gather is ONE call of n = 128..4096 rows (16 heads each) that the chunk cannot start without
+# (``driver.PrefillJob.step``: ``nxt.result()`` before ``run_chunk``), and it is the same ``lookup_rows`` path as decode.  The
+# per-row cost is the read path, not the row count: one ``preadv`` per 256 B row is ~42 us/token on this box (2.6 us per
+# syscall, 65 536 rows for a 4096-token chunk = 173 ms, flat when the rows are already cached, so a warm window pays it
+# every chunk), while the mmap gather is one numpy fancy-gather per shard file inside the thread pool: ~3 us/token
+# (12 ms per 4096-token chunk, 6 ms at the p50 1610-token suffix).  ``RowsPrefetch`` drops the mappings after every chunk
+# (``release_mappings``), so the mmap path does not grow the process RSS the way the served decode mapping once did - and
+# the decode round keeps the ``pread`` path it was measured best with (``PleTable`` of ``build.ple_host``, untouched).
+# Bit-identical: both paths copy the same table rows for the same ids into the same int16 buffer.
+# This only changes the host read path, not one device op.  Default ``mmap``; ``pread`` restores the pre-2026-12-25 behaviour.
+
+
+PREFETCH_ENV = "QWEN4_PLE_PREFETCH"  # D-798: 1 = gather the request's suffix rows at ADMISSION, 0 = the per-chunk lookahead of D-628
+PREFETCH_TOKENS = 4096  # rows of one admitted span: the first chunk of a long prompt (max_num_batched_tokens)
+MAX_SPANS = 8  # admitted spans kept (one per in-flight admission; a span is 4 KB per token)
+
+
+class _Span:
+    """One admitted span: ``tokens`` from ``start`` on (the first ``PREFETCH_TOKENS`` of them), its history ``tail``, and the lookup already running."""
+
+    __slots__ = ("start", "tokens", "tail", "fut")
+
+    def __init__(self, start: int, tokens: np.ndarray, tail: np.ndarray, fut):
+        self.start, self.tokens, self.tail, self.fut = int(start), tokens, tail, fut
+
+
 class PleRowsAdapter:
-    """``driver.PleRows`` over the decode parts' host PLE table (mmap mode, chunk-ahead prefetch)."""
+    """``driver.PleRows`` over a prefill-only view of the same host PLE table (``PREFILL_GATHER_ENV``, chunk-ahead prefetch)."""
 
     def __init__(self, table, threads: int = 8):
         self.table = table
-        self.pre = plr.RowsPrefetch(table, threads)
+        mode = os.environ.get(PREFILL_GATHER_ENV, "mmap").strip().lower()
+        if mode not in ("mmap", "pread", "same"):
+            raise ValueError(f"{PREFILL_GATHER_ENV}={mode!r}: mmap | pread | same")
+        pf = table
+        if mode not in ("same", table.mode):
+            from models.demos.blackhole.qwen4_35b_a3b.ttnn.ple_host import PleTable
+
+            pf = PleTable(
+                table.embedding, mode=mode, advise=True
+            )  # same shards, second read path (no device state); advise = WILLNEED before the mapping touch
+        self.pf = pf
+        self.pre = plr.RowsPrefetch(pf, threads)
+        self._spans: list[_Span] = []
+        self._lock = threading.Lock()
 
     def initial_tail(self):
         return plr.initial_tail(self.table)
 
+    def prefetch(self, tokens, start: int) -> None:
+        """D-798: gather the rows of the request's suffix [``start``, n) NOW, at admission, so the scheduler's queue time hides the gather
+        that chunk 0 would otherwise start with (``driver.PrefillJob.step``: ``ple_wait`` = 0.09 s of a p50 4K-token suffix).  Same
+        ``lookup_rows`` over the same history tail as ``begin_job`` (``prompt[start - k : start]``), so the rows are bit-identical;
+        ``submit`` of a chunk inside the span slices them out of it (a view, no second gather).  ``start`` = the prefix hit the
+        scheduler will resume at; a span is per admission and dropped by the chunk that reaches its end (or when MAX_SPANS is hit).
+        """
+        if os.environ.get(PREFETCH_ENV, "0") != "1":
+            return
+        tokens = np.asarray(tokens, dtype=np.int64)
+        tail = self.initial_tail()
+        k, n = tail.size, tokens.size
+        if (
+            not k <= start < n
+        ):  # no history inside the prompt (start < k) or nothing to gather: the per-chunk lookahead does it
+            return
+        span = tokens[start : start + PREFETCH_TOKENS].copy()
+        with self._lock:
+            for (
+                sp
+            ) in self._spans:  # ``admit`` is idempotent (the scheduler asks on every pass): one gather per admission
+                if sp.start == int(start) and np.array_equal(sp.tokens, span):
+                    return
+            if len(self._spans) >= MAX_SPANS:
+                self._spans.pop(0)
+            self._spans.append(
+                _Span(start, span, tokens[start - k : start].copy(), self.pre.submit(span, tokens[start - k : start]))
+            )
+
+    def _span_slice(self, tokens, tail):
+        """The admitted span whose rows cover ``tokens`` after history ``tail``, with its offset, else None."""
+        tokens = np.asarray(tokens)
+        if not tokens.size:
+            return None
+        n = tokens.size
+        for sp in self._spans:
+            for off in np.flatnonzero(sp.tokens[: sp.tokens.size - n + 1] == tokens[0]):
+                off = int(off)
+                if np.array_equal(sp.tokens[off : off + n], tokens) and np.array_equal(
+                    np.concatenate([sp.tail, sp.tokens[:off]])[-tail.size :], tail
+                ):
+                    return sp, off
+        return None
+
     def submit(self, tokens, tail):
-        return self.pre.submit(tokens, tail)
+        with self._lock:
+            hit = self._span_slice(tokens, tail)
+            if hit is None:
+                fut = self.pre.submit(tokens, tail)
+            else:
+                sp, off = hit
+                if off + np.asarray(tokens).size >= sp.tokens.size:  # the span's last chunk: nothing left to slice
+                    self._spans.remove(sp)
+                fut = self.pre.submit_slice(sp.fut, tokens, tail, off)
+        return fut
 
     def close(self):
+        with self._lock:
+            self._spans.clear()
         self.pre.close()
 
 

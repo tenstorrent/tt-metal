@@ -24,13 +24,13 @@ POS_WORDS = 16  # one 64 B page
 def reference_ring_write(
     ring: np.ndarray, rows: np.ndarray, p, row_layout: int, lane_rows: int = LANE_ROWS
 ) -> np.ndarray:  # rows [32 * NT, hd] (D-796: 64 rows at B 8 x 8)
-    """ring [B, RS, hd] (a copy is returned), rows [32, hd]; row of (lane u, j) = u * R + j (layout 0) or j * B + u (layout 1) lands in slot (p_u + j) % RS. Layout 2 (a prefill chunk): ``p`` = (lane, p0): row r of the 32
-    consecutive rows lands in slot (p0 + r) % RS of that lane."""
+    """ring [B, RS, hd] (a copy is returned), rows [32, hd]; row of (lane u, j) = u * R + j (layout 0) or j * B + u (layout 1) lands in slot (p_u + j) % RS. Layout 2 (a prefill chunk): ``p`` = (lane, p0): row r of the
+    ``32 * NT`` consecutive rows (a slab: D-797) lands in slot (p0 + r) % RS of that lane."""
     out = ring.copy()
     B, RS = ring.shape[0], ring.shape[1]
     if row_layout == 2:
         lane, p0 = p
-        for r in range(32):
+        for r in range(rows.shape[0]):
             out[lane, (int(p0) + r) % RS] = rows[r]
         return out
     for u in range(B):
@@ -71,9 +71,9 @@ class DraftRingWrite:
             or hd % 32
             or not 1 <= B <= POS_WORDS
             or row_layout not in (0, 1, 2)
-            or not 1 <= rows_tiles <= 2
+            or (row_layout != 2 and not 1 <= rows_tiles <= 2)
             or (row_layout != 2 and (not 1 <= lane_rows <= 8 or B * lane_rows > 32 * rows_tiles))
-            or (row_layout == 2 and rows_tiles != 1)
+            or (row_layout == 2 and not 1 <= rows_tiles <= RS // 32)
             or not 0 <= lane < B
             or len(rk) != len(rv)
             or not rk
@@ -125,9 +125,14 @@ class DraftRingWrite:
         cta.append(self.NT)
         addrs = [t.buffer_address() for t in (rows_k, rows_v, self.pos)]
         rings = [t.buffer_address() for t in self.ring_k + self.ring_v]
-        rta = [(w.core, addrs + [w.start, w.count] + rings) for w in work]
+        slab = self.layout == 2 and self.NT > 1  # D-797: NG granules per program; NG == 1 keeps ring_write.cpp
+        rta = [(w.core, addrs + [w.start, w.count] + ([self.NT] if slab else []) + rings) for w in work]
         kernel = fp.reader_kernel(
-            fp.kernel_source(NAME, "ring_write.cpp"), cores, cta, rta, defines=[("DR_MUTANT", str(self.mutant))]
+            fp.kernel_source(NAME, "ring_write_slab.cpp" if slab else "ring_write.cpp"),
+            cores,
+            cta,
+            rta,
+            defines=[("DR_MUTANT", str(self.mutant))],
         )
         cbs = [fp.cb_descriptor(0, UINT32, 64 + (2 + self.NT) * 2048 + 64, 1, cores)]
         return fp.program_descriptor([kernel], cbs)

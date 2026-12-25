@@ -149,6 +149,9 @@ class Drafter:
     def prefill_rows(self, taps, u: int, p0: int, n_real: int) -> None:
         raise NotImplementedError
 
+    def prefill_slab(self, taps, u: int, p0: int, n_real: int, ng: int) -> None:
+        raise NotImplementedError
+
 
 class LockstepDrafter(Drafter):
     def __init__(self, ranks, *, W: int = iface.MAX_W):
@@ -220,6 +223,21 @@ class LockstepDrafter(Drafter):
         cat = cat_taps(taps, self.cfg)  # a prefill chunk is always one 32-row tile of one lane
         for r in self.ranks:
             r.prefill(cat, u, int(p0))
+        self.dlen[u] = p0 + n_real
+
+    def prefill_slab(self, taps, u: int, p0: int, n_real: int, ng: int) -> None:
+        """D-797: ``ng`` granules = 32 * ng consecutive rows of lane ``u`` (positions p0 .. p0 + 32 * ng - 1, ``taps`` [5, 1, 32 * ng, h]) into the lane's ring in ONE ring program per rank (the prefill fill's
+        host dispatch was ~0.9 ms per 32-row granule). ``n_real`` rows are real (the rest are garbage past the lane's end, invisible: the ring keeps 32 slots of margin over the window). Slabs come in order: ``p0 == DLEN``.
+        """
+        if int(p0) != int(self.dlen[u]):
+            raise ValueError(f"lane {u}: prefill slab at {p0} but DLEN = {self.dlen[u]}")
+        if not 1 <= ng <= self.cfg.ring_slots // 32:
+            raise ValueError(f"slab ng {ng} outside [1, {self.cfg.ring_slots // 32}]")
+        if not 1 <= n_real <= 32 * ng:
+            raise ValueError(f"slab n_real {n_real} outside [1, {32 * ng}]")
+        cat = cat_taps(taps, self.cfg, 32 * ng)
+        for r in self.ranks:
+            r.prefill(cat, u, int(p0), 32 * ng)
         self.dlen[u] = p0 + n_real
 
     # -------------------------------------------------------------------------------------------------------------------------------- round

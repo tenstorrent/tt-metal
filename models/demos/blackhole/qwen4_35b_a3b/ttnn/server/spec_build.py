@@ -18,7 +18,9 @@ import os
 
 from models.demos.blackhole.qwen4_35b_a3b.ttnn.server import serve_drafter as sd
 
-HF_SNAPSHOTS = "~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/*"  # a local read of the cached files: no login, no network
+HF_SNAPSHOTS = "~/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/*"
+GATHERED_ENV = "QWEN4_DRAFT_HOOK_GATHERED"  # D-799: '1' = the tap read comes from the ag seam's result (one device, the same rows)  # a local read of the cached files: no login, no network
+DEVICE_TAPS_ENV = "QWEN4_DRAFT_HOOK_DEVICE_TAPS"  # D-800: '1' = the taps never leave the device (the ring fill runs on ttnn.slice views of the ag seam result: no read, no host window, no upload)
 
 
 def lane_rows(B: int) -> int:
@@ -151,14 +153,40 @@ def arm_prefill_hook(driver, drafter, mesh) -> None:
 
     ops = driver.backend.views[0]
     io = ops.io
+    gathered = (
+        os.environ.get(GATHERED_ENV, "0") == "1"
+    )  # D-799: read the tap from the ag seam's result, one device (the same rows)
+    device_taps = (
+        os.environ.get(DEVICE_TAPS_ENV, "0") == "1"
+    )  # D-800: keep the taps on the device (the ag seam result, sliced)
+
+    def dev_slice(t, r0: int, rows: int):
+        """Rows ``[r0, r0 + rows)`` of a ``[1, C, n_pad, H]`` device tensor as a NEW DRAM bf16 TILE tensor: a copy out of the model's
+        seam tensor, so the ring fill cannot be corrupted by the model reusing that buffer."""
+        H = int(t.shape[-1])
+        return ttnn.slice(
+            t,
+            (0, 0, int(r0), 0),
+            (int(t.shape[0]), int(t.shape[1]), int(r0) + int(rows), H),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
     ops.g0_tap = DraftChunkHook(
         drafter.dr,
         read_all=lambda t: torch.cat([io.read(t, d) for d in range(io.k)], dim=2),
         to_device=lambda x: ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+        read_one=(lambda t: io.read(t, 0)) if gathered else None,
+        dev_slice=dev_slice if device_taps else None,
+        dev_free=(lambda t: ttnn.deallocate(t, force=False)) if device_taps else None,
     )  # fmt: skip
-    ops.g0_tap.sync = (
-        io.sync
-    )  # QWEN4_PREFILL_TRACE=1 only: drain the queue before a tap read to time the transfer alone
+    if device_taps:
+        ops.g0_tap.stack = lambda taps: ttnn.concat(
+            list(taps), dim=0
+        )  # SLAB=32: the [5, 1, 32, H] form prefill_rows takes
+    else:
+        ops.g0_tap.sync = (
+            io.sync
+        )  # QWEN4_PREFILL_TRACE=1 only: drain the queue before a tap read to time the transfer alone
 
 
 def attach(model, mesh, driver, B: int, K: int, env=None):
