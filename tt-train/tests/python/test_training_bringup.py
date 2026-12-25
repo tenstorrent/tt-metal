@@ -375,7 +375,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
         safetensors_numpy.save_file(
             {
                 "base_model.model.model.q_proj.lora_A.weight": assigned_peft["M/qkv/lora_A"],
-                "base_model.model.model.q_proj.lora_B.weight": assigned_peft["M/qkv/lora_B"][:4],
+                "base_model.model.model.q_proj.lora_B.weight": assigned_peft["M/qkv/lora_B"][..., :4, :],
             },
             str(Path(out_dir) / "adapter_model.safetensors"),
         )
@@ -474,8 +474,35 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
             "training_config": {"sft_config": {"model": {"options": {"preset_only": "ok"}}}},
         }
     )
+    register_preset(
+        {
+            "preset": {
+                "name": "nested/p150-empty-opts",
+                "models": [str(hf_dir)],
+                "device_type": "p300x2",
+                "method": "lora",
+                "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
+            },
+            "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"options": {}}}},
+        }
+    )
     nested_checks = _by_name(check_bringup(hf_dir, preset="nested/p150-lora", max_sequence_length=32))
     assert nested_checks["its presets apply to a job"].ok is True, nested_checks["its presets apply to a job"]
+
+    # Selecting a preset that pins options without provider still inherits those options for a non-hf provider.
+    seen_preset_only: list[dict] = []
+
+    class _PresetOnlyProvider(HfModelProvider):
+        def __init__(self, settings, mesh):
+            seen_preset_only.append(dict(settings.options))
+            super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
+
+    register_model_provider("preset_only_prov", _PresetOnlyProvider)
+    po_checks = _by_name(
+        check_bringup(hf_dir, preset="nested/p150-other", model_provider="preset_only_prov", max_sequence_length=32)
+    )
+    assert po_checks["check_hf takes the checkpoint"].ok is True and seen_preset_only == [{"preset_only": "ok"}]
 
     override_checks = _by_name(
         check_bringup(hf_dir, preset="nested/p150-lora", model_provider="hf", max_sequence_length=32)
