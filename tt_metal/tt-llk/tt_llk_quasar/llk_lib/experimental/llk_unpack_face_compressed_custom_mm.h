@@ -177,11 +177,13 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     const std::uint32_t num_tiles     = kt_dim * ct_dim;
     const std::int32_t stream_address = static_cast<std::int32_t>(base_address_in1);
 
-    // Input0 starts from tile start_l1_tile_idx_0 of its buffer, the index scaled as in the tile version. The faces of
-    // a weight tile always unpack to Dst tiles 0 - 3.
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer, the index scaled as in the tile version.
     TT_SET_SRC_TILE_FACE_ROW_IDX(
         ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape));
-    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    // The faces of a weight tile always unpack to Dst tiles 0 - 3, from the addresses the ARG FIFO gives. As in the
+    // tile version, every counter of UNPACR0 is cleared and none is left to the op before.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
 
     // The vector mode of the call. It is set here and not in init: the compiler uses the vector unit for its own
     // code, so the mode does not survive from one call to the next.
