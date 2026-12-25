@@ -1,0 +1,49 @@
+# Bucket D tails: erf for |x| > 4, where erf'(x) * grad falls from ~1e-7 to below the smallest normal.
+#
+# sfpu_erf_bw_dest16_bf16.yaml covers the same kernel with atol 1e-6, which any result under ~1e-6
+# passes; here atol sits just above the smallest normal, so the asymptotic exp(-x^2) factoring and
+# the 2^-64 scaling are held to rtol (below one bf16 step), and only a result the flush region makes
+# (|x| > ~9.4, or a product below the smallest normal) passes on atol. Same layout and golden as
+# that file: x in Dest tile 0, grad in tile 1, the result over x; torch autograd in float64.
+
+dest_acc: false
+
+operands:
+  - name: "input_x"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - [-9.3, -4.01]
+        - [4.01, 9.3]
+        - [9.45, 20.0]
+        - [-20.0, -9.45]
+  - name: "input_grad"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - [-8.0, -1.01]
+        - [-0.99, -0.01]
+        - [0.01, 0.99]
+        - [1.01, 8.0]
+        - -1.0
+        - 1.0
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: Float16_b
+    atol: 1.0e-37  # just above the smallest normal (1.18e-38): only the flush region passes on atol
+    rtol: 0.003
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_x", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 0}}
+      - {type: "Fpu", in0: "input_grad", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 1}}
+      - type: "BinarySfpu"
+        operation: [SfpuErfBw]
+        approximation_mode: false
+        iterations: 32
+        block_size: [32, 32]
+        indexes: {src0: 0, src1: 1, dest: 0}
+    pack:
+      - {output: "sfpu_out", packer: "Packer", block_size: [32, 32], indexes: {dest: 0, out: 0}}
