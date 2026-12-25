@@ -51,11 +51,12 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, Mapping, Optional
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import Field, model_validator
 
-from ._block import Block, NonEmptyStr, StrictInt
+from ._block import Block, NonEmptyStr, StrictInt, read_block
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +71,43 @@ _PRESET_SFT_MODEL_KEYS = ("provider", "options")
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
-    return isinstance(a, bool) == isinstance(b, bool) and a == b
+    """Recursive JSON equality that never conflates ``bool`` with ``int`` (including inside nested dicts and lists)."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return a.keys() == b.keys() and all(_strict_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _check_finite_values(value: Any, path: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{path} must not contain non-finite float {value!r}")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            _check_finite_values(v, f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _check_finite_values(item, f"{path}[{idx}]")
+
+
+def _freeze(value: Any) -> Any:
+    """Recursively wrap mappings in ``MappingProxyType`` and lists in tuples so registered presets stay immutable."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(v) for v in value)
+    return copy.deepcopy(value)
+
+
+def _thaw(value: Any) -> Any:
+    """Convert frozen ``MappingProxyType`` / ``tuple`` preset fragments back into plain mutable dicts / lists."""
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(v) for v in value]
+    return copy.deepcopy(value)
 
 
 class Limits(Block):
@@ -126,7 +163,7 @@ class Preset:
     def model_options(self) -> Mapping[str, Any]:
         """The ``sft_config.model.options`` this preset pins (empty mapping when unset)."""
         sft = (self.config.get("training_config") or {}).get("sft_config") or {}
-        return (sft.get("model") or {}).get("options") or {}
+        return (sft.get("model") or {}).get("options") or MappingProxyType({})
 
     def covers(self, model: str) -> bool:
         """Whether the preset trains *model*: a name in ``models``, or a local HuggingFace directory whose
@@ -167,10 +204,14 @@ class Preset:
         if not isinstance(raw, Mapping) or "preset" not in raw:
             raise ValueError(f"{source}: a preset needs a preset block (name, models, device_type, method, limits)")
         try:
-            header = PresetHeader.model_validate(raw["preset"])
-        except ValidationError as error:
-            problems = "; ".join(f"preset.{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors())
-            raise ValueError(f"{source}: {problems}") from None
+            header = read_block(PresetHeader, raw["preset"], "preset")
+        except ValueError as error:
+            raise ValueError(f"{source}: {error}") from None
+        if header.hf_config is not None:
+            try:
+                _check_finite_values(header.hf_config, "preset.hf_config")
+            except ValueError as error:
+                raise ValueError(f"{source}: {error}") from None
         config = {key: value for key, value in raw.items() if key != "preset"}
         for block, value in config.items():
             if block not in PRESET_KEYS:
@@ -187,26 +228,36 @@ class Preset:
             probe["device_config"] = dict(config["device_config"])
         if "transformer_config" in config:
             probe["transformer_config"] = dict(config["transformer_config"])
+        transformer = None
         try:
             device = read_device(probe)
             if "transformer_config" in config:
-                read_transformer(probe)
+                transformer = read_transformer(probe)
             if "precision" in probe["training_config"]:
                 read_precision(probe)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, RuntimeError) as error:
             raise ValueError(f"{source}: {error}") from None
         if device.enable_fsdp and header.method == "lora":
             raise ValueError(f"{source}: LoRA under FSDP isn't supported yet")
+        if (
+            transformer is not None
+            and transformer.embedding_placement not in (None, "replicated")
+            and not device.enable_tp
+        ):
+            raise ValueError(
+                f"{source}: transformer_config.embedding_placement {transformer.embedding_placement!r} "
+                "requires device_config.enable_tp: true"
+            )
         return cls(
-            name=header.name,
-            models=tuple(header.models),
-            device_type=header.device_type.lower(),
+            name=header.name.strip(),
+            models=tuple(m.strip() for m in header.models),
+            device_type=header.device_type.strip().lower(),
             method=header.method,
             limits=header.limits,
-            config=copy.deepcopy(config),
+            config=_freeze(config),
             source=source,
             description=header.description,
-            hf_config=copy.deepcopy(header.hf_config),
+            hf_config=_freeze(header.hf_config) if header.hf_config is not None else None,
         )
 
 
@@ -226,6 +277,19 @@ def builtin_presets_dir() -> Optional[Path]:
     return next((path for path in candidates if path.is_dir()), None)
 
 
+def _parse_preset_source(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
+    if isinstance(source, Mapping):
+        return Preset.from_mapping(source, "a preset mapping")
+    import yaml
+
+    path = Path(source)
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise ValueError(f"{path}: invalid YAML: {error}") from error
+    return Preset.from_mapping(loaded, str(path))
+
+
 def _load_builtins() -> None:
     global _builtins_loaded
     with _lock:
@@ -236,32 +300,30 @@ def _load_builtins() -> None:
             _builtins_loaded = True
             logger.warning("no tt-train/configs/training_presets found: only registered presets are available")
             return
+        staged: dict[str, Preset] = {}
         for path in sorted(directory.rglob("*.yaml")):
-            _register_preset(path, load_builtins=False)
+            preset = _parse_preset_source(path)
+            if preset.name in staged:
+                raise ValueError(f"a preset named {preset.name!r} is already registered ({staged[preset.name].source})")
+            if preset.name in _PRESETS:
+                raise ValueError(
+                    f"a preset named {preset.name!r} is already registered ({_PRESETS[preset.name].source})"
+                )
+            staged[preset.name] = preset
+        _PRESETS.update(staged)
         _builtins_loaded = True
-
-
-def _register_preset(source: str | os.PathLike | Mapping[str, Any], *, load_builtins: bool) -> Preset:
-    with _lock:
-        if load_builtins:
-            _load_builtins()
-        if isinstance(source, Mapping):
-            preset = Preset.from_mapping(source, "a preset mapping")
-        else:
-            import yaml
-
-            path = Path(source)
-            preset = Preset.from_mapping(yaml.safe_load(path.read_text(encoding="utf-8")), str(path))
-        if preset.name in _PRESETS:
-            raise ValueError(f"a preset named {preset.name!r} is already registered ({_PRESETS[preset.name].source})")
-        _PRESETS[preset.name] = preset
-        return preset
 
 
 def register_preset(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
     """Register the preset in the YAML file *source*, or in the mapping *source*, and return it. A name is
     registered once: registering it again raises ``ValueError``."""
-    return _register_preset(source, load_builtins=True)
+    with _lock:
+        _load_builtins()
+        preset = _parse_preset_source(source)
+        if preset.name in _PRESETS:
+            raise ValueError(f"a preset named {preset.name!r} is already registered ({_PRESETS[preset.name].source})")
+        _PRESETS[preset.name] = preset
+        return preset
 
 
 def presets() -> list[Preset]:
@@ -284,7 +346,9 @@ def get_preset(name: str) -> Preset:
 def find_presets(model: str, device_type: str, method: str) -> list[Preset]:
     """The presets that train *model* (a hub id, or a local directory: ``Preset.covers``) on *device_type* with
     *method* (``lora`` or ``full``)."""
-    return [p for p in presets() if p.device_type == device_type.lower() and p.method == method and p.covers(model)]
+    return [
+        p for p in presets() if p.device_type == device_type.strip().lower() and p.method == method and p.covers(model)
+    ]
 
 
 def method_of(config: Mapping[str, Any]) -> str:
@@ -356,7 +420,7 @@ def _merge_preset_sft_model(preset_name: str, held_training: dict[str, Any], pre
         raise ValueError(
             f"the preset {preset_name!r} sets training_config.sft_config.model {sorted(clash)}: the job may not"
         )
-    held_model.update(copy.deepcopy(dict(preset_model)))
+    held_model.update(_thaw(preset_model))
 
 
 def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
@@ -367,7 +431,10 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
 
     if not isinstance(job, Mapping):
         raise ValueError(f"the job config must be a mapping, got {job!r}")
-    preset = get_preset(preset) if isinstance(preset, str) else preset
+    if isinstance(preset, str):
+        preset = get_preset(preset)
+    elif not isinstance(preset, Preset):
+        raise TypeError(f"preset must be a Preset or str, got {type(preset).__name__}")
     config = copy.deepcopy(dict(job))
     raw_training = config.get("training_config")
     if raw_training is not None and not isinstance(raw_training, Mapping):
@@ -398,16 +465,16 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
             other = {k: v for k, v in fragment.items() if k != "sft_config"}
             if clash := sorted(set(held) & set(other)):
                 raise ValueError(f"the preset {preset.name!r} sets {block} {clash}: the job may not")
-            held.update(copy.deepcopy(other))
+            held.update(_thaw(other))
             _merge_preset_sft_model(preset.name, held, fragment["sft_config"])
             continue
         clash = sorted(held if keys is None else set(held) & set(fragment))
         if clash:
             raise ValueError(f"the preset {preset.name!r} sets {block} {clash}: the job may not")
         if keys is None:
-            config[block] = copy.deepcopy(dict(fragment))
+            config[block] = _thaw(fragment)
         else:
-            held.update(copy.deepcopy(dict(fragment)))
+            held.update(_thaw(fragment))
     training = config.get("training_config") or {}
     name = f"the preset {preset.name!r}"
     source = training.get("model_source")
