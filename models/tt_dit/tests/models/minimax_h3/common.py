@@ -16,6 +16,8 @@ from PIL import Image
 import ttnn
 from models.common.utility_functions import is_blackhole
 
+from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
+from ....pipelines.minimax_h3.packing_ref2va import MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS, MiniMaxH3Reference
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_weights_dir
 from ....utils.tensor import from_torch
 from ....utils.test import (
@@ -102,15 +104,51 @@ def psnr(reference: torch.Tensor, test: torch.Tensor) -> float:
     return float("inf") if peak == 0.0 else 20.0 * math.log10(peak) - 10.0 * math.log10(mse)
 
 
-def create_fractal_image(width: int, height: int) -> Image.Image:
+def create_fractal_image(
+    width: int, height: int, *, zoom: float = 1.0, center: tuple[float, float] = (-0.5, 0.0)
+) -> Image.Image:
     """Mandelbrot I2V seed: content the model would never generate, so a pipeline that ignores the keyframe cannot pass."""
-    c = np.linspace(-2.0, 1.0, width)[None, :] + 1j * np.linspace(-1.5, 1.5, height)[:, None]
+    half = 1.5 / zoom
+    real = np.linspace(center[0] - half, center[0] + half, width)
+    imag = np.linspace(center[1] - half, center[1] + half, height)
+    c = real[None, :] + 1j * imag[:, None]
     z = np.zeros_like(c)
     img = np.zeros(c.shape, dtype=np.uint8)
     for i in range(32):
         z = z * z + c
         img[(img == 0) & (np.abs(z) > 2)] = 255 - 8 * i
     return Image.fromarray(np.dstack((img, np.roll(img, width // 10, 1), np.roll(img, height // 10, 0))), "RGB")
+
+
+# The audio VAE's rate: a reference at this rate is conditioned on without resampling.
+AUDIO_VAE_SAMPLE_RATE = 32000
+
+
+def create_test_tone(duration_s: float, sample_rate: int = AUDIO_VAE_SAMPLE_RATE) -> tuple[torch.Tensor, int]:
+    """Stereo `(2, samples)` soundtrack of two slowly sweeping sines, so the channels differ and it is never silence."""
+    t = torch.arange(round(duration_s * sample_rate), dtype=torch.float64) / sample_rate
+    sweep = 20.0 * t * t / duration_s
+    left = torch.sin(2 * math.pi * (220.0 * t + sweep))
+    right = torch.sin(2 * math.pi * (330.0 * t - sweep))
+    return (0.25 * torch.stack([left, right])).float(), sample_rate
+
+
+def create_fractal_video(
+    width: int, height: int, duration_s: float, *, with_audio: bool = True, fps: int = MINIMAX_H3_FPS
+) -> MiniMaxH3Reference:
+    """Mandelbrot zoom clip: one distinct keyframe per frame the conditioner samples at 2 fps, held between samples."""
+    hold = round(fps / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS)
+    keyframes = [
+        np.asarray(create_fractal_image(width, height, zoom=1.1**k, center=(-0.75, 0.1)))
+        for k in range(math.ceil(MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS * duration_s))
+    ]
+    frames = np.repeat(np.stack(keyframes), hold, axis=0)
+    num_frames = round(duration_s * fps)
+    frames = np.concatenate([frames, np.repeat(frames[-1:], max(0, num_frames - len(frames)), axis=0)])[:num_frames]
+    if not with_audio:
+        return MiniMaxH3Reference(video=frames, fps=fps)
+    waveform, sample_rate = create_test_tone(duration_s)
+    return MiniMaxH3Reference(video=frames, fps=fps, audio=waveform, sample_rate=sample_rate)
 
 
 # The mesh shapes MiniMax-H3 is tuned for, named individually and composed into a list -- the shape
@@ -146,6 +184,7 @@ _WH_ONLY = pytest.mark.skipif(is_blackhole(), reason="Wormhole-only mesh configu
 
 MESH_4X8_RING = pytest.param((4, 8), _ring_8k, id="4x8", marks=_BH_ONLY)
 MESH_4X8_LINE = pytest.param((4, 8), _line_8k, id="4x8_line", marks=[_BH_ONLY, _LINE_OPT_IN])
+MESH_4X32_RING = pytest.param((4, 32), _ring_8k, id="4x32", marks=_BH_ONLY)
 MESH_4X32_RING_TRACED = pytest.param((4, 32), _ring_8k_trace, id="4x32_TRACED", marks=_BH_ONLY)
 # Links and residency come from the pipeline's `_PRESETS_WH`, so the row carries only device params.
 MESH_4X8_RING_WH = pytest.param((4, 8), _ring_4k, id="4x8_WH", marks=_WH_ONLY)
@@ -153,9 +192,13 @@ MESH_4X8_RING_WH = pytest.param((4, 8), _ring_4k, id="4x8_WH", marks=_WH_ONLY)
 GALAXY_MESHES = [MESH_4X8_RING, MESH_4X8_LINE, MESH_4X32_RING_TRACED, MESH_4X8_RING_WH]
 
 
-def fabric_topology() -> ttnn.Topology:
+def fabric_topology(mesh_device) -> ttnn.Topology:
     """CCL topology for the open fabric: a ring collective on a `FABRIC_1D` line has no forwarding direction."""
-    return ttnn.Topology.Linear if ttnn.get_fabric_config() == ttnn.FabricConfig.FABRIC_1D else ttnn.Topology.Ring
+    return (
+        ttnn.Topology.Linear
+        if ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_1D
+        else ttnn.Topology.Ring
+    )
 
 
 def randomize_norm_weights(module: torch.nn.Module, *, scale: float = 0.5) -> torch.nn.Module:
@@ -208,6 +251,26 @@ GALAXY_RING = pytest.mark.parametrize(
     indirect=["mesh_device", "device_params"],
 )
 
+# The ring rows plus the opt-in line-fabric row.
+GALAXY_RING_AND_LINE = pytest.mark.parametrize(
+    GALAXY_RING.args[0],
+    [
+        *GALAXY_RING.args[1],
+        pytest.param(
+            (4, 8),
+            1,
+            0,
+            2,
+            _line_8k,
+            ttnn.Topology.Linear,
+            False,
+            id="4x8sp1tp0nl2_line_is_fsdp0",
+            marks=[_BH_ONLY, _LINE_OPT_IN],
+        ),
+    ],
+    indirect=["mesh_device", "device_params"],
+)
+
 REAL_BLOCK_CONFIG = dict(
     hidden_size=5376,
     num_attention_heads=56,
@@ -219,6 +282,19 @@ REAL_BLOCK_CONFIG = dict(
 )
 ROPE_FREQ_DIM = 16
 ROPE_THETA = 10000.0
+
+# Omni benchmark prefixes of the REF2VA-M 10 s and REF2VA-H 15 s requests.
+REF2VA_M_10S_SEGMENTS = (
+    6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096,
+    402, 32256, 1370,
+)  # fmt: skip
+REF2VA_H_15S_SEGMENTS = (
+    6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6,
+    1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330,
+)  # fmt: skip
+# The same requests with their last reference video as a VSA region and the target appended: full segments.
+REF2VA_M_10S_REGIONS = (*REF2VA_M_10S_SEGMENTS[:-2], (32, 24, 42), REF2VA_M_10S_SEGMENTS[-1], (72, 24, 42))
+REF2VA_H_15S_REGIONS = (*REF2VA_H_15S_SEGMENTS[:-2], (97, 24, 42), REF2VA_H_15S_SEGMENTS[-1], (107, 24, 42))
 
 TT_BLOCK_CONFIG = dict(
     hidden_size=REAL_BLOCK_CONFIG["hidden_size"],
@@ -293,6 +369,21 @@ def upload_rope(rope_cos: torch.Tensor, rope_sin: torch.Tensor, *, mesh_device, 
         )
 
     return _upload(rope_cos), _upload(rope_sin)
+
+
+def format_host_times(host_ms: dict[str, float]) -> str:
+    """One line per step and the total."""
+    lines = [f"  {name:<26} {ms:10.3f} ms" for name, ms in host_ms.items()]
+    lines.append(f"  {'total':<26} {sum(host_ms.values()):10.3f} ms")
+    return "\n".join(lines)
+
+
+def grid_position_ids(seq_len: int) -> torch.Tensor:
+    """A (t, h, w) grid covering `seq_len` rows: 768p-like 48x84 frames, t-major, truncated."""
+    grid_h, grid_w = 48, 84
+    grid_t = -(-seq_len // (grid_h * grid_w))
+    coords = torch.meshgrid(torch.arange(grid_t), torch.arange(grid_h), torch.arange(grid_w), indexing="ij")
+    return torch.stack([c.reshape(-1) for c in coords], dim=-1)[:seq_len]
 
 
 def build_visual_encoder(config: dict, mesh_device, num_frames: int, **overrides):

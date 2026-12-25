@@ -8,9 +8,10 @@
 
 #include <optional>
 #include <variant>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <ttnn/metal_v2_artifacts.hpp>
 #include <cstdint>
+#include "ttnn/command_list_params.hpp"
 #include "ttnn/types.hpp"
 #include "ttnn/operation.hpp"
 
@@ -66,6 +67,11 @@ struct SoftmaxDeviceOperation {
     struct SoftmaxProgramFactoryAttentionOptimized {
         static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t&, const tensor_args_t&, tensor_return_value_t&);
+        static ttnn::command_list::CmdListBindings map_cmd_list_parameters(
+            const operation_attributes_t&,
+            const tensor_args_t&,
+            const tt::tt_metal::ProgramSpec&,
+            const tt::tt_metal::ProgramRunArgs&);
     };
 
     using program_factory_t = std::variant<
@@ -93,7 +99,8 @@ Tensor softmax(
     std::int8_t dim = -1,
     const tt::tt_metal::MemoryConfig& output_mem_config = {},
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true);
+    bool numeric_stable = true,
+    bool fast_and_approximate_mode = false);
 Tensor scale_mask_softmax(
     const Tensor& input_tensor,
     std::optional<float> scale = std::nullopt,
@@ -101,13 +108,15 @@ Tensor scale_mask_softmax(
     const tt::tt_metal::MemoryConfig& output_mem_config = {},
     bool is_causal_mask = false,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true);
+    bool numeric_stable = true,
+    bool fast_and_approximate_mode = false);
 Tensor softmax_in_place(
     Tensor& input_tensor,
     std::int8_t dim = -1,
     SoftmaxProgramConfig program_config = {},
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true);
+    bool numeric_stable = true,
+    bool fast_and_approximate_mode = false);
 Tensor scale_mask_softmax_in_place(
     Tensor& input_tensor,
     std::optional<float> scale = std::nullopt,
@@ -115,14 +124,16 @@ Tensor scale_mask_softmax_in_place(
     SoftmaxProgramConfig program_config = {},
     bool is_causal_mask = false,
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true);
+    bool numeric_stable = true,
+    bool fast_and_approximate_mode = false);
 Tensor scale_causal_mask_hw_dims_softmax_in_place(
     Tensor& input_tensor,
     std::optional<float> scale = std::nullopt,
     const std::optional<const Tensor>& mask = std::nullopt,
     SoftmaxProgramConfig program_config = {},
     std::optional<const DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool numeric_stable = true);
+    bool numeric_stable = true,
+    bool fast_and_approximate_mode = false);
 
 Tensor softmax(
     SoftmaxOperationType softmax_type,
@@ -137,6 +148,7 @@ Tensor softmax(
     DeviceComputeKernelConfig compute_kernel_config = {},
     bool is_scale_causal_mask_hw_dims_softmax = false,
     bool numeric_stable = true,
-    bool has_explicit_compute_kernel_config = false);
+    bool has_explicit_compute_kernel_config = false,
+    bool fast_and_approximate_mode = false);
 
 }  // namespace ttnn::prim

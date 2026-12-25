@@ -11,23 +11,33 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <tuple>
+#include <utility>
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/experimental/mock_device/mock_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 
 #include "device_fixture.hpp"
 #include "multi_device_fixture.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include "tt_metal/impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 
 using namespace tt;
@@ -36,7 +46,7 @@ using NamedArgsTest = MeshDevice1x1Fixture;
 
 TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core0 = {0, 0};
@@ -63,7 +73,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -80,7 +90,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCommonAndPerCoreRuntimeArgs) {
 
 TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -117,7 +127,7 @@ TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -131,7 +141,7 @@ TEST_F(NamedArgsTest, TensixTestNamedArrayRuntimeArgs) {
 // Both header channels must remain usable together on the data-movement path.
 TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -158,7 +168,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -172,7 +182,7 @@ TEST_F(NamedArgsTest, TensixTestNamedCompileTimeArgs) {
 
 TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core0 = {0, 0};
@@ -211,7 +221,7 @@ TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -230,7 +240,7 @@ TEST_F(NamedArgsTest, TensixTestNamedPerCoreArrayRuntimeArgs) {
 // the Blaze header included by build_trisc_prolog. Both values must reach device L1.
 TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -254,7 +264,7 @@ TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -273,7 +283,7 @@ TEST_F(NamedArgsTest, TensixTestMixedNamedCompileTimeArgsComputeKernel) {
 // is correct: positional at [0..N-1], named at [N..].
 TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -305,7 +315,7 @@ TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -321,7 +331,7 @@ TEST_F(NamedArgsTest, TensixTestMixedPositionalAndNamedRuntimeArgs) {
 // Test 2a: The legacy field still accepts repeated names with the same value.
 TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
     auto mesh_device = get_mesh_device();
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 
     CoreCoord core = {0, 0};
@@ -348,7 +358,7 @@ TEST_F(NamedArgsTest, TensixTestLegacyCTArgDedupSameValue) {
     };
 
     distributed::MeshWorkload workload;
-    Program program(ProgramDescriptor{.kernels = {kernel}});
+    Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}});
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, false);
 
@@ -384,7 +394,7 @@ TEST_F(NamedArgsTest, TensixTestCTArgConflictFails) {
         .config = DataMovementConfigDescriptor{},
     };
 
-    EXPECT_THROW(Program program(ProgramDescriptor{.kernels = {kernel}}), std::exception);
+    EXPECT_THROW(Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel}}), std::exception);
 }
 
 // Test 3: Invalid named arg identifiers fail during Program construction.
@@ -412,7 +422,7 @@ TEST_F(NamedArgsTest, TensixTestInvalidIdentifierFails) {
         .config = DataMovementConfigDescriptor{},
     };
 
-    EXPECT_THROW(Program program(ProgramDescriptor{.kernels = {kernel_bad_ns}}), std::exception);
+    EXPECT_THROW(Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel_bad_ns}}), std::exception);
 
     // Invalid field: contains a hyphen
     KernelDescriptor kernel_bad_field = {
@@ -428,7 +438,7 @@ TEST_F(NamedArgsTest, TensixTestInvalidIdentifierFails) {
         .config = DataMovementConfigDescriptor{},
     };
 
-    EXPECT_THROW(Program program(ProgramDescriptor{.kernels = {kernel_bad_field}}), std::exception);
+    EXPECT_THROW(Program program(*get_mesh_device(), ProgramDescriptor{.kernels = {kernel_bad_field}}), std::exception);
 }
 
 // ============================================================================
@@ -501,6 +511,18 @@ void blaze_expect_cache_hit_values(
 
 }  // namespace
 
+namespace {
+
+// Programs are bound to a MetalEnv. The CPU tests below build Programs but never run them, so they
+// get a mock MetalEnv's mesh device and stay hardware-free.
+struct MockMesh {
+    MetalEnv env{{.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 1)}};
+    std::shared_ptr<distributed::MeshDevice> device =
+        distributed::MeshDevice::open_mesh_device(env, distributed::MeshDeviceConfig(distributed::MeshShape(1)));
+};
+
+}  // namespace
+
 TEST(NamedArgsDescriptorCacheHit, CPU_SameSchemaDifferentValuesShareProgramHash) {
     // Premise of the staleness bug (and of the regression test below): the two
     // invocations must land on the SAME cache entry.  Values are deliberately
@@ -524,7 +546,8 @@ TEST(NamedArgsDescriptorCacheHit, CPU_NamedValuesReappliedOnCacheHit) {
 
     // "Cache miss": first invocation constructs the program; process_named_args
     // merges the named values after the positional slots.
-    Program program{desc_v1};
+    MockMesh mock;
+    Program program{*mock.device, desc_v1};
     blaze_expect_cache_hit_values(program, core0, core1, 0);
 
     // "Cache hit": second invocation, same schema, new values — exactly the
@@ -559,7 +582,8 @@ TEST(NamedArgsDescriptorCacheHit, CPU_NamedOnlyValuesReappliedOnCacheHit) {
     ASSERT_EQ(std::hash<ProgramDescriptor>{}(desc_v1), std::hash<ProgramDescriptor>{}(desc_v2))
         << "Test premise: both invocations target the same cache entry";
 
-    Program program{desc_v1};
+    MockMesh mock;
+    Program program{*mock.device, desc_v1};
     apply_descriptor_runtime_args(program, desc_v2);
 
     const auto& per_core_args = GetRuntimeArgs(program, 0, core);
@@ -587,7 +611,8 @@ TEST(NamedArgsDescriptorCacheHit, CPU_RepeatedCacheHitsKeepReapplyingValues) {
     ASSERT_EQ(std::hash<ProgramDescriptor>{}(desc_v1), std::hash<ProgramDescriptor>{}(desc_v3))
         << "Test premise: all invocations target the same cache entry";
 
-    Program program{desc_v1};
+    MockMesh mock;
+    Program program{*mock.device, desc_v1};
     apply_descriptor_runtime_args(program, desc_v2);
     blaze_expect_cache_hit_values(program, core0, core1, 1000);
 
@@ -639,7 +664,8 @@ TEST(NamedArgsDescriptorCacheHit, CPU_MultipleNamedArgsPerVariantReappliedOnCach
         }
     };
 
-    Program program{desc_v1};
+    MockMesh mock;
+    Program program{*mock.device, desc_v1};
     expect_values(program, 0);
 
     apply_descriptor_runtime_args(program, desc_v2);
@@ -655,7 +681,8 @@ TEST(NamedArgsDescriptorCacheHit, CPU_PositionalRuntimeArgCountChangeIsRejected)
     EXPECT_EQ(std::hash<ProgramDescriptor>{}(desc), std::hash<ProgramDescriptor>{}(changed))
         << "Per-core length is not part of the cache key";
 
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     const uint32_t core0_positional = GetRuntimeArgs(program, 0, core0)[0];
     const uint32_t core0_named = GetRuntimeArgs(program, 0, core0)[1];
     EXPECT_THROW(apply_descriptor_runtime_args(program, changed), std::runtime_error);
@@ -683,7 +710,8 @@ TEST(NamedArgsDescriptorCacheHit, CPU_DroppedNamedOnlyCoreIsRejected) {
     EXPECT_EQ(std::hash<ProgramDescriptor>{}(desc), std::hash<ProgramDescriptor>{}(dropped))
         << "Named-arg schema hash does not include which cores carry values";
 
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     const uint32_t core1_before = GetRuntimeArgs(program, 0, core1)[0];
     EXPECT_THROW(apply_descriptor_runtime_args(program, dropped), std::runtime_error);
     EXPECT_EQ(GetRuntimeArgs(program, 0, core1)[0], core1_before);
@@ -699,7 +727,8 @@ TEST(RuntimeArgCountCacheHit, CPU_PaddedDispatchCapacityIsNotTheLogicalCount) {
             .runtime_args = {{core0, {1u, 2u}}, {core1, {5u, 6u, 7u, 8u}}},
             .config = DataMovementConfigDescriptor{},
         }}};
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     auto kernel = program.impl().get_kernel(0);
     uint32_t max_stored = 0;
     for (const CoreCoord& core : {core0, core1}) {
@@ -739,7 +768,8 @@ TEST(RuntimeArgCountCacheHit, CPU_DuplicateCoreEntryCannotExceedCachedCount) {
             .runtime_args = {{core0, core0_args}, {core0, core0_args}, {core1, core1_args}},
             .config = DataMovementConfigDescriptor{},
         }}};
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     ASSERT_EQ(GetRuntimeArgs(program, 0, core0).size(), 4u);
     ASSERT_EQ(GetRuntimeArgs(program, 0, core1).size(), 4u);
 
@@ -777,7 +807,8 @@ TEST(RuntimeArgCountCacheHit, CPU_TrailingEmptyDuplicateReusesCachedCount) {
             .runtime_args = {{core0, core0_args}, {core0, {}}, {core1, core1_args}},
             .config = DataMovementConfigDescriptor{},
         }}};
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     ASSERT_EQ(GetRuntimeArgs(program, 0, core0).size(), core0_args.size());
     ASSERT_EQ(GetRuntimeArgs(program, 0, core1).size(), core1_args.size());
 
@@ -814,7 +845,8 @@ TEST(RuntimeArgCountCacheHit, CPU_OmittedCoreIsRejected) {
             .runtime_args = {{core0, {1u, 2u, 3u, 4u}}, {core1, {5u, 6u, 7u, 8u}}},
             .config = DataMovementConfigDescriptor{},
         }}};
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     const uint32_t core1_before = GetRuntimeArgs(program, 0, core1)[0];
 
     ProgramDescriptor missing = desc;
@@ -832,7 +864,8 @@ TEST(RuntimeArgCountCacheHit, CPU_EmptyCommonArgsSurviveCountFinalization) {
             .runtime_args = {{core, {1u, 2u, 3u, 4u}}},
             .config = DataMovementConfigDescriptor{},
         }}};
-    Program program{desc};
+    MockMesh mock;
+    Program program{*mock.device, desc};
     auto kernel = program.impl().get_kernel(0);
     kernel->set_common_runtime_args_count(static_cast<uint32_t>(kernel->common_runtime_args().size()));
     apply_descriptor_runtime_args(program, desc);
@@ -843,10 +876,194 @@ TEST(RuntimeArgCountCacheHit, CPU_EmptyCommonArgsSurviveCountFinalization) {
 
     ProgramDescriptor with_common = desc;
     with_common.kernels[0].common_runtime_args = {10u, 11u};
-    Program populated{with_common};
+    Program populated{*mock.device, with_common};
     ProgramDescriptor cleared = with_common;
     cleared.kernels[0].common_runtime_args.clear();
     const uint32_t common_before = GetCommonRuntimeArgs(populated, 0)[0];
     EXPECT_THROW(apply_descriptor_runtime_args(populated, cleared), std::runtime_error);
     EXPECT_EQ(GetCommonRuntimeArgs(populated, 0)[0], common_before);
+}
+
+// ============================================================================
+// Kernels built from the same named args share one namespace map (process_named_args builds each distinct map once).
+// The shared map must be the one each kernel would build, so the generated header and the kernel hash are unchanged.
+// ============================================================================
+
+namespace {
+
+ProgramDescriptor blaze_shared_namespaces_program(uint32_t base, uint32_t ct_value) {
+    KernelDescriptor kernel = blaze_cache_hit_kernel(CoreCoord{0, 0}, CoreCoord{1, 0}, base);
+    kernel.named_compile_time_args = {{"legacy.param", 7}};
+    kernel.blaze_named_args.named_compile_time_args = {{"my_kernel.param", ct_value}, {"top_level", 3}};
+    return ProgramDescriptor{.kernels = {kernel}};
+}
+
+void blaze_expect_runtime_namespaces(const NamedRuntimeArgNamespaces& namespaces) {
+    ASSERT_EQ(namespaces.size(), 1u);
+    const auto& entries = namespaces.at("my_kernel");
+    // Common slots follow the one positional common arg, per-core slots the one positional per-core arg.
+    const std::vector<std::tuple<std::string, uint32_t, uint32_t, RuntimeArgDispatch>> expected = {
+        {"marker", 1, 1, RuntimeArgDispatch::COMMON},
+        {"data", 2, 2, RuntimeArgDispatch::COMMON},
+        {"core_idx", 1, 1, RuntimeArgDispatch::PER_CORE},
+        {"weights", 2, 2, RuntimeArgDispatch::PER_CORE},
+    };
+    ASSERT_EQ(entries.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(std::tie(entries[i].field, entries[i].index, entries[i].length, entries[i].dispatch), expected[i])
+            << "entry " << i;
+    }
+}
+
+std::string blaze_construction_error(
+    const std::shared_ptr<distributed::MeshDevice>& device, const ProgramDescriptor& desc) {
+    try {
+        Program program{*device, desc};
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+}  // namespace
+
+TEST(NamedArgsSharedNamespaces, CPU_SameNamedArgsShareTheMapEachWouldBuild) {
+    MockMesh mock;
+    Program first{*mock.device, blaze_shared_namespaces_program(0, 5)};
+    // Other runtime values, same names: the same maps.
+    Program same{*mock.device, blaze_shared_namespaces_program(1000, 5)};
+    // One compile-time value differs: its own CT map, the same RT map.
+    Program other{*mock.device, blaze_shared_namespaces_program(0, 6)};
+    const auto first_kernel = first.impl().get_kernel(0);
+    const auto same_kernel = same.impl().get_kernel(0);
+    const auto other_kernel = other.impl().get_kernel(0);
+
+    EXPECT_EQ(&first_kernel->named_ct_arg_namespaces(), &same_kernel->named_ct_arg_namespaces());
+    EXPECT_EQ(&first_kernel->named_runtime_arg_namespaces(), &same_kernel->named_runtime_arg_namespaces());
+    EXPECT_NE(&first_kernel->named_ct_arg_namespaces(), &other_kernel->named_ct_arg_namespaces());
+    EXPECT_EQ(&first_kernel->named_runtime_arg_namespaces(), &other_kernel->named_runtime_arg_namespaces());
+
+    const NamedCTArgNamespaces expected_first = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 5}}}};
+    const NamedCTArgNamespaces expected_other = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 6}}}};
+    EXPECT_EQ(first_kernel->named_ct_arg_namespaces(), expected_first);
+    EXPECT_EQ(other_kernel->named_ct_arg_namespaces(), expected_other);
+    blaze_expect_runtime_namespaces(first_kernel->named_runtime_arg_namespaces());
+
+    EXPECT_EQ(first_kernel->compute_hash(), same_kernel->compute_hash());
+    EXPECT_NE(first_kernel->compute_hash(), other_kernel->compute_hash());
+    // Runtime values still land per program.
+    blaze_expect_cache_hit_values(first, CoreCoord{0, 0}, CoreCoord{1, 0}, 0);
+    blaze_expect_cache_hit_values(same, CoreCoord{0, 0}, CoreCoord{1, 0}, 1000);
+}
+
+TEST(NamedArgsSharedNamespaces, CPU_RuntimeSlotsFollowThePositionalCounts) {
+    // Same names, one more positional common arg: the named common slots move, so the RT map is not shared.
+    MockMesh mock;
+    ProgramDescriptor shifted = blaze_shared_namespaces_program(0, 5);
+    shifted.kernels[0].common_runtime_args.push_back(99);
+    Program first{*mock.device, blaze_shared_namespaces_program(0, 5)};
+    Program moved{*mock.device, shifted};
+    const auto& moved_entries = moved.impl().get_kernel(0)->named_runtime_arg_namespaces().at("my_kernel");
+    EXPECT_NE(
+        &first.impl().get_kernel(0)->named_runtime_arg_namespaces(),
+        &moved.impl().get_kernel(0)->named_runtime_arg_namespaces());
+    ASSERT_EQ(moved_entries.size(), 4u);
+    EXPECT_EQ(moved_entries[0].index, 2u) << "marker follows two positional common args";
+    EXPECT_EQ(moved_entries[1].index, 3u) << "data follows marker";
+    EXPECT_EQ(moved_entries[2].index, 1u) << "per-core slots are unchanged";
+}
+
+TEST(NamedArgsSharedNamespaces, CPU_InvalidNamedArgsFailEveryTime) {
+    // An input that fails validation is never recorded: it fails again, and a valid input like it does not mask it.
+    MockMesh mock;
+    ProgramDescriptor duplicate = blaze_shared_namespaces_program(0, 5);
+    duplicate.kernels[0].blaze_named_args.named_compile_time_args.push_back({"my_kernel.param", 5});
+    ProgramDescriptor bad_rt_name = blaze_shared_namespaces_program(0, 5);
+    bad_rt_name.kernels[0].blaze_named_args.named_common_runtime_args[0].name = "my_kernel.bad-name";
+    // Keeps the valid input's maps live across the invalid attempts.
+    Program valid{*mock.device, blaze_shared_namespaces_program(0, 5)};
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_NE(
+            blaze_construction_error(mock.device, duplicate).find("duplicate name 'my_kernel.param'"),
+            std::string::npos)
+            << "attempt " << attempt;
+        EXPECT_NE(
+            blaze_construction_error(mock.device, bad_rt_name).find("'bad-name' is not a valid"), std::string::npos)
+            << "attempt " << attempt;
+        EXPECT_EQ(blaze_construction_error(mock.device, blaze_shared_namespaces_program(0, 5)), "")
+            << "attempt " << attempt;
+    }
+}
+
+TEST(NamedArgsSharedNamespaces, CPU_EachContextBuildsItsOwnMaps) {
+    // Two live contexts each build their own maps. A context created after one is torn down (it may reuse the
+    // context id) does not find the old context's maps either, even while a kernel from it still holds them.
+    std::shared_ptr<Kernel> torn_down_kernel;
+    {
+        MockMesh first;
+        MockMesh second;
+        Program in_first{*first.device, blaze_shared_namespaces_program(0, 5)};
+        Program in_second{*second.device, blaze_shared_namespaces_program(0, 5)};
+        ASSERT_NE(in_first.impl().get_context_id().get(), in_second.impl().get_context_id().get());
+        const auto first_kernel = in_first.impl().get_kernel(0);
+        const auto second_kernel = in_second.impl().get_kernel(0);
+        EXPECT_NE(&first_kernel->named_ct_arg_namespaces(), &second_kernel->named_ct_arg_namespaces());
+        EXPECT_NE(&first_kernel->named_runtime_arg_namespaces(), &second_kernel->named_runtime_arg_namespaces());
+        EXPECT_EQ(first_kernel->named_ct_arg_namespaces(), second_kernel->named_ct_arg_namespaces());
+        blaze_expect_runtime_namespaces(second_kernel->named_runtime_arg_namespaces());
+        torn_down_kernel = first_kernel;
+    }
+    MockMesh later;
+    Program in_later{*later.device, blaze_shared_namespaces_program(0, 5)};
+    const auto later_kernel = in_later.impl().get_kernel(0);
+    EXPECT_NE(&torn_down_kernel->named_ct_arg_namespaces(), &later_kernel->named_ct_arg_namespaces());
+    EXPECT_NE(&torn_down_kernel->named_runtime_arg_namespaces(), &later_kernel->named_runtime_arg_namespaces());
+    EXPECT_EQ(torn_down_kernel->named_ct_arg_namespaces(), later_kernel->named_ct_arg_namespaces());
+    blaze_expect_runtime_namespaces(later_kernel->named_runtime_arg_namespaces());
+}
+
+namespace {
+
+// Runs `lookup` on two threads over one fresh cache. Each build waits until the other thread has built too, so both
+// lookups miss and both build before either publishes.
+template <typename Lookup>
+auto blaze_concurrent_misses(Lookup lookup) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    int built = 0;
+    experimental::blaze::NamedArgNamespaceCache cache([&] {
+        std::unique_lock lock(mutex);
+        ++built;
+        cv.notify_all();
+        EXPECT_TRUE(cv.wait_for(lock, std::chrono::seconds(30), [&] { return built == 2; }))
+            << "the other lookup did not build";
+    });
+    decltype(lookup(cache)) results[2];
+    std::thread other([&] { results[1] = lookup(cache); });
+    results[0] = lookup(cache);
+    other.join();
+    return std::pair(results[0], results[1]);
+}
+
+}  // namespace
+
+TEST(NamedArgsSharedNamespaces, CPU_ConcurrentMissesReturnTheFirstPublishedMap) {
+    const KernelDescriptor kernel = blaze_shared_namespaces_program(0, 5).kernels[0];
+
+    const auto [ct_first, ct_second] =
+        blaze_concurrent_misses([&](auto& cache) { return cache.ct_arg_namespaces(kernel); });
+    ASSERT_NE(ct_first, nullptr);
+    EXPECT_EQ(ct_first.get(), ct_second.get()) << "the second to publish must return the first one's map";
+    const NamedCTArgNamespaces expected_ct = {
+        {"", {{"top_level", 3}}}, {"legacy", {{"param", 7}}}, {"my_kernel", {{"param", 5}}}};
+    EXPECT_EQ(*ct_first, expected_ct);
+
+    const auto [rt_first, rt_second] =
+        blaze_concurrent_misses([&](auto& cache) { return cache.runtime_arg_namespaces(kernel); });
+    ASSERT_NE(rt_first, nullptr);
+    EXPECT_EQ(rt_first.get(), rt_second.get()) << "the second to publish must return the first one's map";
+    blaze_expect_runtime_namespaces(*rt_first);
 }

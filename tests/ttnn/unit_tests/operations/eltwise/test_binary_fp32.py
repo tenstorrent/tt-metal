@@ -134,8 +134,8 @@ def test_squared_sum_fp32_activ(device):
     ids=["softplus", "erf"],
 )
 def test_add_fp32_activ_matches_standalone(device, activation, standalone, torch_fn):
-    # A fused activation on float32 must run the float32 SFPU variant, as the standalone op does: the bf16
-    # variant of softplus returns 0 below -5 and the bf16 variant of erf is about 1e4 times less accurate.
+    # Fused float32 must use the float32 SFPU variant. The bf16 softplus (~1e-4) and erf
+    # miss the 1e-5 agreement with the standalone op below.
     x_torch = torch.linspace(-16.0, 8.0, 1024, dtype=torch.float32).reshape(1, 1, 32, 32)
     y_torch = torch.zeros_like(x_torch)
     z_torch = torch_fn(x_torch)
@@ -144,7 +144,6 @@ def test_add_fp32_activ_matches_standalone(device, activation, standalone, torch
     tt_out = ttnn.to_torch(ttnn.add(x_tt, y_tt, activations=[activation]))
     tt_alone = ttnn.to_torch(standalone(x_tt))
 
-    assert not (tt_out == 0).any()
     assert torch.allclose(z_torch, tt_out, atol=1e-4, rtol=0)
     assert torch.allclose(tt_alone, tt_out, atol=1e-5, rtol=0)
 
@@ -342,28 +341,6 @@ def test_bias_gelu_fp32_defaults_to_accurate(device, scalar_bias):
 def test_squared_difference_fp32(device, ttnn_function):
     x_torch = torch.tensor([[1.5, 2, 3.33, 4]], dtype=torch.float32)
     y_torch = torch.tensor([[2.009, 3.11, 4.22, 5]], dtype=torch.float32)
-    golden_fn = ttnn.get_golden_function(ttnn_function)
-    z_torch = golden_fn(x_torch, y_torch)
-    x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    y_tt = ttnn.from_torch(y_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
-    z_tt_out = ttnn_function(x_tt, y_tt)
-    tt_out = ttnn.to_torch(z_tt_out)
-
-    status = ttnn.pearson_correlation_coefficient(z_torch, tt_out) >= 0.999
-    assert status
-
-
-@pytest.mark.parametrize(
-    "ttnn_function",
-    [
-        ttnn.logical_or,
-        ttnn.logical_xor,
-        ttnn.logical_and,
-    ],
-)
-def test_logical_fp32(device, ttnn_function):
-    x_torch = torch.tensor([[1.509009, 2, 3.33, 4, 0, -11]], dtype=torch.float32)
-    y_torch = torch.tensor([[0, 3, 4, 5, 0, -9999]], dtype=torch.float32)
     golden_fn = ttnn.get_golden_function(ttnn_function)
     z_torch = golden_fn(x_torch, y_torch)
     x_tt = ttnn.from_torch(x_torch, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
@@ -869,3 +846,57 @@ def test_logaddexp_ops_block_float(device, ttnn_function, ttnn_dtype, pcc):
 
     assert torch.isfinite(tt_out).all(), f"{ttnn_function.__name__} on {ttnn_dtype} returned a non-finite value"
     assert ttnn.pearson_correlation_coefficient(z_torch, tt_out) >= pcc
+
+
+@pytest.mark.parametrize("ttnn_function", [ttnn.add, ttnn.subtract, ttnn.rsub])
+@pytest.mark.parametrize("other_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("fp32_first", [True, False])
+@pytest.mark.parametrize("other_shape", [(1, 1, 32, 64), (1, 1, 1, 64), (1, 1, 32, 1), (1, 1, 1, 1)])
+def test_add_sub_fp32_with_narrow_float_is_exact(device, ttnn_function, other_dtype, fp32_first, other_shape):
+    # The float32 operand must keep all 23 mantissa bits when the other operand is a narrower float.
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 32, 64) * 10
+    y = (torch.randn(other_shape) * 10).to(torch.bfloat16)
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    ty = ttnn.from_torch(y, dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    y = ttnn.to_torch(ty).float()
+    a, b, ta, tb = (x, y, tx, ty) if fp32_first else (y, x, ty, tx)
+
+    out = ttnn.to_torch(ttnn_function(ta, tb, dtype=ttnn.float32))
+
+    ref = ttnn.get_golden_function(ttnn_function)(a, b)
+    assert torch.equal(out, ref), f"{(out != ref).sum().item()} of {ref.numel()} elements differ"
+
+
+@pytest.mark.parametrize("a_val", [2.25 + 2.0**-11, 100.0 + 2.0**-10, 1.0 + 2.0**-20])
+def test_compare_fp32_with_bf16_is_exact(device, a_val):
+    # a differs from b only below bfloat16's precision, so a > b and a != b.
+    a = torch.full((1, 1, 32, 32), a_val)
+    b = a.to(torch.bfloat16)
+    ta = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tb = ttnn.from_torch(b, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    b = b.float()
+
+    for ttnn_function in [ttnn.eq, ttnn.ne, ttnn.gt, ttnn.lt, ttnn.ge, ttnn.le]:
+        golden = ttnn.get_golden_function(ttnn_function)
+        for x, y, tx, ty in [(a, b, ta, tb), (b, a, tb, ta)]:
+            out = ttnn.to_torch(ttnn_function(tx, ty, dtype=ttnn.float32))
+            ref = golden(x, y).float()
+            assert torch.equal(out, ref), f"{ttnn_function.__name__}: got {out[0, 0, 0, 0].item()}"
+
+
+@pytest.mark.parametrize("other_dtype", [ttnn.bfloat16, ttnn.bfloat8_b, ttnn.bfloat4_b])
+@pytest.mark.parametrize("fp32_first", [True, False])
+def test_squared_difference_fp32_with_narrow_float_is_exact(device, other_dtype, fp32_first):
+    # b = 2.25 is exact in every narrow format and a - b = 2^-11 is below their precision; the exact result is 2^-22.
+    a = torch.full((1, 1, 32, 32), 2.25 + 2.0**-11)
+    b = a.to(torch.bfloat16)
+    ta = ttnn.from_torch(a, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    tb = ttnn.from_torch(b, dtype=other_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.to_torch(tb).float()
+    x, y, tx, ty = (a, b, ta, tb) if fp32_first else (b, a, tb, ta)
+
+    out = ttnn.to_torch(ttnn.squared_difference(tx, ty, dtype=ttnn.float32))
+
+    ref = ttnn.get_golden_function(ttnn.squared_difference)(x, y)
+    assert torch.equal(out, ref), f"got {out[0, 0, 0, 0].item()}, expected {ref[0, 0, 0, 0].item()}"

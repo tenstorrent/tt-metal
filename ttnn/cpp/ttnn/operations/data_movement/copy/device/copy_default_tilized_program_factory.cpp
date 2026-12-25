@@ -7,20 +7,21 @@
 #include <cmath>
 #include <filesystem>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
-#include <tt-metalium/experimental/metal2_host_api/compute_hardware_config.hpp>
-#include <tt-metalium/experimental/metal2_host_api/dataflow_buffer_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/kernel_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/node_coord.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/tensor_parameter.hpp>
+#include <tt-metalium/workload/specification/compute_hardware_config.hpp>
+#include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/vocabulary/node_coord.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <cstdint>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
@@ -30,7 +31,7 @@ namespace ttnn::prim {
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
 
 namespace {
 
@@ -41,7 +42,7 @@ constexpr const char* KERNEL_READER_INTERLEAVED =
     "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/reader_unary_interleaved_start_id_metal2.cpp";
 constexpr const char* KERNEL_WRITER_INTERLEAVED =
     "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/writer_unary_interleaved_start_id_metal2.cpp";
-constexpr const char* KERNEL_COMPUTE_ELTWISE_COPY =
+constexpr const char* KERNEL_COMPUTE_ELTWISE_COPY_METAL2 =
     "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/compute/eltwise_copy_metal2.cpp";
 
 }  // namespace
@@ -57,20 +58,23 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     auto compute_with_storage_grid_size =
         device->compute_with_storage_grid_size();  // This can be replaced with get_worker_cores in subdevices
 
-    const auto& logical_shape = input.logical_shape();
+    // Tiles are copied in order, so when both tensors share a padded shape every one of its pages is copied:
+    // whole padding tiles past the logical shape are still pages, and later tiles sit after them.
+    const auto& copied_shape =
+        input.padded_shape() == output.padded_shape() ? input.padded_shape() : input.logical_shape();
     const auto& tile = input.tensor_spec().tile();
     const std::uint32_t tile_height = tile.get_height();
     const std::uint32_t tile_width = tile.get_width();
-    const std::uint32_t rank = logical_shape.rank();
+    const std::uint32_t rank = copied_shape.rank();
     std::uint32_t total_tiles = 1;
     if (rank >= 1) {
-        total_tiles = tt::div_up(logical_shape[-1], tile_width);
+        total_tiles = tt::div_up(copied_shape[-1], tile_width);
     }
     if (rank >= 2) {
-        total_tiles *= tt::div_up(logical_shape[-2], tile_height);
+        total_tiles *= tt::div_up(copied_shape[-2], tile_height);
     }
     for (std::uint32_t i = 0; i + 2 < rank; ++i) {
-        total_tiles *= logical_shape[i];
+        total_tiles *= copied_shape[i];
     }
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, total_tiles);
@@ -89,7 +93,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     const m2::KernelSpecName WRITER{"writer"};
     const m2::KernelSpecName COMPUTE{"compute"};
 
-    const auto aligned_input_page_size = input.buffer()->aligned_page_size();
+    const auto aligned_input_page_size = input.mesh_buffer().aligned_page_size();
     m2::DataflowBufferSpec in_dfb{
         .unique_id = IN,
         .entry_size = aligned_input_page_size,
@@ -100,7 +104,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     // When converting data formats through the compute kernel, output pages land in a separate DFB.
     // Double buffered, and the output page_size is aligned so the noc_write reads from an aligned
     // address in the DFB.
-    const auto aligned_output_page_size = output.buffer()->aligned_page_size();
+    const auto aligned_output_page_size = output.mesh_buffer().aligned_page_size();
     m2::DataflowBufferSpec out_dfb{
         .unique_id = OUT,
         .entry_size = aligned_output_page_size,
@@ -112,9 +116,25 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     // reader-produced IN directly.
     const m2::DFBSpecName& writer_dfb = convert_df ? OUT : IN;
 
+    // The kernels move a whole DFB entry per page unless told the page size. An entry is the page size rounded up
+    // to its buffer's alignment, so it can be longer than a page of the other buffer: an MX tile (e.g. 1056 bytes)
+    // has a 1088-byte entry when it comes from DRAM on Quasar, and writing all of it would overrun the next L1 page.
+    const auto page_defines = [](std::uint32_t page_size, std::uint32_t entry_size) {
+        m2::KernelSpec::CompilerOptions::Defines defines;
+        if (page_size != entry_size) {
+            defines["ENTRIES_PER_PAGE"] = "1";
+            defines["PAGE_BYTES"] = std::to_string(page_size);
+        }
+        return defines;
+    };
+    const std::uint32_t input_page_size = input.mesh_buffer().page_size();
+    const std::uint32_t output_page_size = output.mesh_buffer().page_size();
+    const std::uint32_t writer_entry_size = convert_df ? aligned_output_page_size : aligned_input_page_size;
+
     m2::KernelSpec reader{
         .unique_id = READER,
         .source = KERNEL_READER_INTERLEAVED,
+        .compiler_options = {.defines = page_defines(input_page_size, aligned_input_page_size)},
         .dfb_bindings =
             {
                 m2::DFBBinding{
@@ -137,6 +157,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     m2::KernelSpec writer{
         .unique_id = WRITER,
         .source = KERNEL_WRITER_INTERLEAVED,
+        .compiler_options = {.defines = page_defines(output_page_size, writer_entry_size)},
         .dfb_bindings =
             {
                 m2::DFBBinding{
@@ -161,7 +182,7 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     // to O3 explicitly (legacy compute defaults to O3; Metal 2.0 CompilerOptions defaults to O2).
     m2::KernelSpec compute{
         .unique_id = COMPUTE,
-        .source = KERNEL_COMPUTE_ELTWISE_COPY,
+        .source = KERNEL_COMPUTE_ELTWISE_COPY_METAL2,
         .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings =
             {

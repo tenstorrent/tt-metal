@@ -52,7 +52,7 @@
 | `flush_l2_cache_line(addr)` | Single 64B line | L2 → TL1 (probes L1 D$ first) | Tested |
 | `flush_l2_cache_range(addr, size)` | Address range | L2 → TL1 (loops over lines) | Tested |
 | `flush_l2_cache_full()` | Entire 128KB | L2 → TL1 (probes L1 D$ first) | Tested |
-| `invalidate_l2_cache_line(addr)` | Single 64B line | Discard L2 line (no writeback) | Tested |
+| `invalidate_l2_cache_line(addr)` | Single 64B line | Drop line from L2 and every L1 D$ (writes it back first if dirty) | Tested |
 | `invalidate_l2_cache(hartid)` | Entire 128KB | Discard L2 (requires all DM cores?) | Not tested |
 
 ---
@@ -80,6 +80,11 @@
 │   DANGER: If line is dirty, modifications are lost!         │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+The L1 D$ invalidate (`invalidate_l1_dcache`) is a true discard. The L2 line invalidate (`invalidate_l2_cache_line`)
+uses the cache controller's INVALIDATEFLUSHDIRTY register: a dirty line is written back to TL1 before it is dropped,
+so no data is lost. Throwing away dirty data is never needed: a dirty line can be evicted (and written back) at any
+moment anyway, so code can't rely on a discard happening.
 
 **(?)** Whether flush also invalidates the line, or just writes back and keeps it cached, is unclear from documentation. SiFive docs suggest CFLUSH.D.L1 does both writeback + invalidate.
 
@@ -125,7 +130,7 @@ void flush_l2_cache_range(uintptr_t start_addr, size_t size);
 // Entire 128KB cache
 void flush_l2_cache_full();
 
-// Invalidate single line (no writeback)
+// Invalidate single line (written back first if dirty)
 void invalidate_l2_cache_line(uintptr_t addr);
 
 // Invalidate entire L2 - requires coordination across all DM cores
@@ -134,7 +139,7 @@ void invalidate_l2_cache(uint32_t hartid);
 
 **Implementation:** Memory-mapped registers in cache controller
 - `L2_FLUSH_ADDR`: Write address to flush that line
-- `L2_INVALIDATE_ADDR`: Write address to invalidate that line
+- `L2_INVALIDATE_ADDR`: Write address to invalidate that line (INVALIDATEFLUSHDIRTY: writes it back first if dirty)
 - `L2_FULL_INVALIDATE_ADDR`: Bitmask register for full cache invalidation
 
 ---
@@ -242,7 +247,7 @@ L1 D$ size: 4 KB — per SiFive X280 documentation (?)
 | `flush_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.FlushLine` |
 | `flush_l2_cache_range(...)` | Yes | `QuasarL2CacheFlush.FlushRange` |
 | `flush_l2_cache_full()` | Yes | `QuasarL2CacheFlush.FlushFull` |
-| `invalidate_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.InvalidateLine` |
+| `invalidate_l2_cache_line(addr)` | Yes | `QuasarL2CacheFlush.InvalidateLine`, `QuasarL2CacheOps.InvalidateDirtyLine` |
 | `invalidate_l2_cache(hartid)` | No | — (requires multi-core coordination) |
 
 ---

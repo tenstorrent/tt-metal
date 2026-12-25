@@ -42,9 +42,10 @@ CASES = [
 @pytest.mark.parametrize("shapes, dim, layout, dt, mems, out_mem", CASES)
 def test_concat(ttnn_mesh_device, reset_seeds, shapes, dim, layout, dt, mems, out_mem):
     mesh = ttnn_mesh_device
+    U.xfail_bf8_on_quasar(dt)
     torch_dtype = torch.float32 if dt == "fp32" else torch.bfloat16
     parts = [U.torch_rand(s, dtype=torch_dtype) for s in shapes]
-    tt_parts = [U.to_tt_mem(p, mesh, m, dtype=U.DTYPES[dt], layout=layout) for p, m in zip(parts, mems)]
+    tt_parts = [U.to_tt_mem(p, mesh, m, dtype=U.bf8_dtype(dt), layout=layout) for p, m in zip(parts, mems)]
     refs = [U.seen(t, p, mesh) for t, p in zip(tt_parts, parts)]
     out = ttnn.concat(tt_parts, dim=dim, memory_config=U.resolve_memcfg(out_mem, mesh))
     U.assert_lossless(torch.cat(refs, dim=dim), out, mesh_device=mesh)

@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <enchantum/enchantum.hpp>
+#include <tt_stl/cleanup.hpp>
 #include <tt_stl/fmt.hpp>
 #include <limits>
 #include <optional>
@@ -18,18 +20,22 @@
 #include "device/device_manager.hpp"
 #include "firmware_capability.hpp"
 #include "get_platform_architecture.hpp"
-#include "profiler_state_manager.hpp"
+#include "impl/buffers/dram_sender_topology.hpp"
+#include "impl/drisc_service/seat_lock.hpp"
+#include "impl/profiler/profiler_state_manager.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/hal.hpp"
+#include "tt_metal/llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include "tt_metal/common/tt_backend_api_types.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
 
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/mesh_graph.hpp>
-#include <distributed_context.hpp>
-#include <system_mesh.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/discovery/system_mesh.hpp>
 #include "fabric/fabric_host_utils.hpp"
 #include "fabric/channel_trimming_export.hpp"
 #include "fabric/fabric_context.hpp"
@@ -58,6 +64,12 @@ MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::mov
     if (rtoptions_->is_custom_fabric_mesh_graph_desc_path_specified()) {
         custom_mesh_graph_desc_path_ = rtoptions_->get_custom_fabric_mesh_graph_desc_path();
     }
+
+    // Pick up the launcher's mesh binding (TT_MESH_ID / TT_MESH_HOST_RANK) from env/rtoptions
+    fabric_desc_.mesh_id = rtoptions_->get_fabric_mesh_id();
+    fabric_desc_.host_rank = rtoptions_->get_fabric_mesh_host_rank();
+    fabric_mesh_id_ = fabric_desc_.mesh_id;
+    fabric_host_rank_ = fabric_desc_.host_rank;
 
     // Initialize distributed context
     distributed_context_ = distributed::multihost::DistributedContext::get_current_world();
@@ -139,6 +151,66 @@ bool should_enable_blackhole_dram_programmable_cores(const Cluster& cluster, con
     return res.dram_programmable_cores;
 }
 
+// The message of an error thrown by TT_FATAL or TT_THROW, without its location and backtrace; e.what() otherwise.
+std::string error_message(const std::exception& e) {
+    const std::string_view what = e.what();
+    constexpr std::string_view info = "info:\n";
+    const size_t start = what.find(info);
+    if (start == std::string_view::npos) {
+        return std::string(what);
+    }
+    const std::string_view message = what.substr(start + info.size());
+    return std::string(message.substr(0, message.find('\n')));
+}
+
+// Takes the seat lock of every DRAM core metal programs and resets, so no DRISC service can start on one while this
+// env exists. Holds them all in `held`, or holds none and returns why: another process holds one, or taking one
+// failed.
+std::optional<std::string> hold_dram_core_seats(
+    const Cluster& cluster, std::vector<internal::drisc_service::SeatLock>& held) {
+    for (const ChipId chip : cluster.all_chip_ids()) {
+        const uint64_t asic_id = cluster.get_unique_chip_ids().at(chip);
+        for (const CoreCoord& core : cluster.get_soc_desc(chip).get_metal_dram_cores(CoordSystem::NOC0)) {
+            std::optional<internal::drisc_service::SeatLock> lock;
+            try {
+                lock = internal::drisc_service::SeatLock::try_acquire_exclusive(
+                    {.asic_id = asic_id,
+                     .noc0_x = static_cast<uint32_t>(core.x),
+                     .noc0_y = static_cast<uint32_t>(core.y)});
+            } catch (const std::exception& e) {
+                held.clear();
+                return fmt::format("taking the DRAM cores' DRISC seat locks failed ({})", error_message(e));
+            }
+            if (!lock.has_value()) {
+                held.clear();
+                return fmt::format(
+                    "another process (a DRISC service client or metal) holds the seat of chip {} DRAM core {} (ASIC "
+                    "{})",
+                    chip,
+                    core.str(),
+                    asic_id);
+            }
+            held.push_back(std::move(*lock));
+        }
+    }
+    return std::nullopt;
+}
+
+// Narrows the DRAM cores metal takes, on every chip, to the seats TT_METAL_DRAM_KERNEL_SEATS names. Throws when a seat
+// names a bank the chip does not have.
+void reserve_dram_kernel_seats(Cluster& cluster, const std::vector<std::pair<uint32_t, uint32_t>>& seats) {
+    for (const ChipId chip : cluster.all_chip_ids()) {
+        const metal_SocDescriptor& soc_desc = cluster.get_soc_desc(chip);
+        std::vector<CoreCoord> reserved;
+        reserved.reserve(seats.size());
+        for (const auto& [bank, noc] : seats) {
+            reserved.push_back(
+                soc_desc.get_physical_dram_core_from_logical(dram_seat_logical_core(soc_desc, bank, noc, chip)));
+        }
+        cluster.restrict_metal_dram_cores(chip, reserved);
+    }
+}
+
 // The qsr.s1 emulator model only routes device NoC traffic through the boot-programmed
 // address-translation tables, so tt-metal defaults it to the grendel_qsr1 ATT map.
 // Set the qsr.s1 ATT default from the simulator path alone. Only called when the user did not set
@@ -153,6 +225,27 @@ void default_quasar_noc_att_from_path(llrt::RunTimeOptions& rtoptions) {
         "TT_METAL_NOC_ATT defaulted to grendel_qsr1 for the qsr.s1 simulator '{}' (set TT_METAL_NOC_ATT=off to opt "
         "out)",
         rtoptions.get_simulator_name());
+}
+
+// A listed emulator model whose soc descriptor declares the full DRAM tile backs all of it, so an ATT run of
+// quasar_aether_2x3 (64 MiB DRAM window) moves to quasar_aether_2x3_uncapped, whose DRAM window covers the tile.
+void switch_quasar_noc_att_for_full_dram(const Cluster& cluster, llrt::RunTimeOptions& rtoptions) {
+    const std::set<ChipId> chips = cluster.all_chip_ids();
+    if (rtoptions.get_noc_att_map() != "quasar_aether_2x3" || chips.empty() ||
+        quasar_emu::find_model(rtoptions.get_simulator_name()) == nullptr) {
+        return;
+    }
+    const uint64_t declared_dram_size = cluster.get_soc_desc(*chips.begin()).dram_bank_size;
+    if (!quasar_emu::backs_declared_dram(declared_dram_size)) {
+        return;
+    }
+    rtoptions.set_noc_att_map("quasar_aether_2x3_uncapped");
+    log_info(
+        tt::LogMetal,
+        "Quasar emulator model '{}' backs its full {} MiB DRAM tile: TT_METAL_NOC_ATT map quasar_aether_2x3 switched "
+        "to quasar_aether_2x3_uncapped",
+        rtoptions.get_simulator_name(),
+        declared_dram_size >> 20);
 }
 
 }  // namespace
@@ -178,6 +271,9 @@ void MetalEnvImpl::initialize_base_objects() {
     }
 
     cluster_ = std::make_unique<Cluster>(*this->rtoptions_);
+    if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_simulator_enabled()) {
+        switch_quasar_noc_att_for_full_dram(*cluster_, *this->rtoptions_);
+    }
     this->verify_fw_capabilities();
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {
@@ -193,6 +289,40 @@ void MetalEnvImpl::initialize_base_objects() {
     // Get is_base_routing_fw_enabled from the already-constructed Cluster instead of running
     // a throwaway TopologyDiscovery via get_cluster_type_from_cluster_desc().
     const bool is_base_routing_fw_enabled = cluster_->is_base_routing_fw_enabled();
+    const auto dram_cores_override = this->rtoptions_->get_blackhole_dram_programmable_cores_override();
+    bool enable_dram_cores = should_enable_blackhole_dram_programmable_cores(*this->cluster_, *this->rtoptions_);
+    const bool dram_kernel_seats_named = !this->rtoptions_->get_dram_kernel_seats().empty();
+    if (dram_kernel_seats_named) {
+        TT_FATAL(
+            platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon,
+            "TT_METAL_DRAM_KERNEL_SEATS names DRAM cores of Blackhole silicon");
+        TT_FATAL(
+            enable_dram_cores,
+            "TT_METAL_DRAM_KERNEL_SEATS needs the DRAM programmable cores, which are off: the firmware is older than "
+            "19.12.0.0, or TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0");
+        reserve_dram_kernel_seats(*this->cluster_, this->rtoptions_->get_dram_kernel_seats());
+    }
+    if (!enable_dram_cores) {
+        dram_cores_off_reason_ = dram_cores_override.has_value()
+                                     ? "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0"
+                                     : "they auto-enable on Blackhole with firmware >= 19.12.0.0";
+    } else if (
+        platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon) {
+        if (auto reason = hold_dram_core_seats(*this->cluster_, this->dram_core_seat_locks_)) {
+            TT_FATAL(
+                !dram_kernel_seats_named,
+                "TT_METAL_DRAM_KERNEL_SEATS is set, but {}, so metal cannot take the seats it names",
+                *reason);
+            TT_FATAL(
+                !dram_cores_override.has_value(),
+                "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1, but {}, so metal cannot safely turn its DRAM "
+                "programmable cores on. Unset the variable to run with them off.",
+                *reason);
+            log_warning(tt::LogMetal, "Disabling Blackhole DRAM programmable cores for this process: {}", *reason);
+            enable_dram_cores = false;
+            dram_cores_off_reason_ = std::move(*reason);
+        }
+    }
     this->hal_ = std::make_unique<Hal>(
         platform_arch,
         is_base_routing_fw_enabled,
@@ -200,10 +330,14 @@ void MetalEnvImpl::initialize_base_objects() {
         get_profiler_dram_bank_size_for_hal_allocation(*this->rtoptions_),
         this->rtoptions_->get_dram_backed_cq(),
         this->rtoptions_->get_simulator_enabled(),
-        should_enable_blackhole_dram_programmable_cores(*this->cluster_, *this->rtoptions_),
+        enable_dram_cores,
         this->rtoptions_->get_eth_ptp_trace(),
         // just take the descriptor of the first device
         this->cluster_->get_quasar_ip_variant());
+    if (!this->hal_->has_programmable_core_type(HalProgrammableCoreType::DRAM) && dram_cores_off_reason_.empty()) {
+        dram_cores_off_reason_ =
+            platform_arch == tt::ARCH::BLACKHOLE ? "the simulator does not support them" : "only Blackhole has them";
+    }
     if (platform_arch == tt::ARCH::QUASAR) {
         log_info(tt::LogMetal, "Quasar IP variant: {}", this->cluster_->get_quasar_ip_variant());
     }
@@ -241,7 +375,7 @@ tt_fabric::FabricManagerMode MetalEnvImpl::get_fabric_manager() const { return f
 
 uint8_t MetalEnvImpl::get_num_fabric_active_routing_planes() const { return num_fabric_active_routing_planes_; }
 
-void MetalEnvImpl::configure_fabric(const FabricConfigDescriptor& fabric) {
+void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
     // The control plane is the first object built from the fabric configuration, so its existence marks the
     // configuration as committed.
     std::lock_guard<std::mutex> lock(control_plane_mutex_);
@@ -276,6 +410,8 @@ void MetalEnvImpl::configure_fabric(const FabricConfigDescriptor& fabric) {
     fabric_udm_mode_ = fabric.fabric_udm_mode;
     fabric_manager_ = fabric.fabric_manager;
     fabric_router_config_ = fabric.router_config;
+    fabric_mesh_id_ = fabric.mesh_id;
+    fabric_host_rank_ = fabric.host_rank;
 }
 
 namespace {
@@ -349,6 +485,25 @@ bool MetalEnvImpl::set_fabric_config(
             enchantum::to_string(fabric_config));
     }
 
+    // On failure, restore the previous config; the next control plane access rebuilds from it.
+    auto rollback = ttsl::make_cleanup([this,
+                                        prev_fabric_config = fabric_config_,
+                                        prev_reliability_mode = fabric_reliability_mode_,
+                                        prev_tensix_config = fabric_tensix_config_,
+                                        prev_udm_mode = fabric_udm_mode_,
+                                        prev_manager = fabric_manager_,
+                                        prev_router_config = fabric_router_config_,
+                                        prev_routing_planes = num_fabric_active_routing_planes_]() {
+        fabric_config_ = prev_fabric_config;
+        fabric_reliability_mode_ = prev_reliability_mode;
+        fabric_tensix_config_ = prev_tensix_config;
+        fabric_udm_mode_ = prev_udm_mode;
+        fabric_manager_ = prev_manager;
+        fabric_router_config_ = prev_router_config;
+        num_fabric_active_routing_planes_ = prev_routing_planes;
+        control_plane_.reset();
+    });
+
     force_reinit_ = true;
 
     // Export channel trimming capture data before fabric config changes.
@@ -378,6 +533,7 @@ bool MetalEnvImpl::set_fabric_config(
                 "Got num_routing_planes while disabling fabric, ignoring it and disabling all active routing planes");
         }
 
+        std::move(rollback).cancel();
         this->teardown_fabric_config();
         return false;
     }
@@ -392,6 +548,7 @@ bool MetalEnvImpl::set_fabric_config(
             "Got num_routing_planes: {}, which is less than current value: {}, ignoring the override",
             num_routing_planes.value(),
             this->num_fabric_active_routing_planes_);
+        std::move(rollback).cancel();
         return false;
     }
 
@@ -430,6 +587,9 @@ bool MetalEnvImpl::set_fabric_config(
         }
         system_mesh_.reset();
         this->initialize_control_plane_impl();
+    } else if (this->fabric_config_ == tt_fabric::FabricConfig::MGD_DEFAULT) {
+        // Resolve now so the routing setup below sees the concrete config.
+        this->get_control_plane();
     }
 
     // Active tt-fabric: refresh routing tables (control plane rebuild is not enough).
@@ -437,6 +597,7 @@ bool MetalEnvImpl::set_fabric_config(
         this->initialize_fabric_config();
     }
 
+    std::move(rollback).cancel();
     return true;
 }
 
@@ -468,10 +629,26 @@ void MetalEnvImpl::initialize_fabric_config() {
         return;
     }
 
-    this->get_cluster().configure_ethernet_cores_for_fabric_routers(
-        this->fabric_config_, this->num_fabric_active_routing_planes_);
     auto& cp = this->get_control_plane();
-    cp.configure_routing_tables_for_fabric_ethernet_channels();
+    // Fabric-over-NoC reaches every device directly, so it only implements the all-to-all topology. The
+    // converse does not hold: all-to-all is a logical topology that ethernet systems can implement too.
+    TT_FATAL(
+        !cp.fabric_uses_flat_addressing() || this->fabric_config_ == tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL,
+        "Fabric over NoC requires FabricConfig::FABRIC_ALL_TO_ALL, got {}",
+        enchantum::to_string(this->fabric_config_));
+    TT_FATAL(
+        cp.fabric_uses_flat_addressing() || this->fabric_config_ != tt_fabric::FabricConfig::FABRIC_ALL_TO_ALL,
+        "FabricConfig::FABRIC_ALL_TO_ALL is not yet supported over ethernet fabric routers");
+    if (cp.fabric_uses_flat_addressing()) {
+        // Horizon (QUASAR arch + HORIZON variant): no Ethernet fabric routers.
+        // Routing tables are built from crossbar flat addresses via get_flat_address().
+        cp.configure_routing_tables_for_fabric_flat_address();
+    } else {
+        // WH/BH/Quasar: Ethernet-based routing.
+        this->get_cluster().configure_ethernet_cores_for_fabric_routers(
+            this->fabric_config_, this->num_fabric_active_routing_planes_);
+        cp.configure_routing_tables_for_fabric_ethernet_channels();
+    }
 }
 
 void MetalEnvImpl::initialize_fabric_tensix_datamover_config(const tt_fabric::FabricTensixSessionInputs& inputs) {
@@ -566,12 +743,7 @@ void MetalEnvImpl::construct_control_plane(const std::filesystem::path& mesh_gra
             *distributed_context_,
             mesh_graph_desc_path.string(),
             logical_mesh_chip_id_to_physical_chip_id_mapping_,
-            this->fabric_config_,
-            this->fabric_reliability_mode_,
-            this->fabric_tensix_config_,
-            this->fabric_udm_mode_,
-            this->fabric_router_config_,
-            this->fabric_manager_);
+            this->control_plane_config());
     } else {
         control_plane_ = std::make_unique<tt::tt_fabric::ControlPlane>(
             get_cluster(),
@@ -579,13 +751,9 @@ void MetalEnvImpl::construct_control_plane(const std::filesystem::path& mesh_gra
             get_hal(),
             *distributed_context_,
             mesh_graph_desc_path.string(),
-            this->fabric_config_,
-            this->fabric_reliability_mode_,
-            this->fabric_tensix_config_,
-            this->fabric_udm_mode_,
-            this->fabric_router_config_,
-            this->fabric_manager_);
+            this->control_plane_config());
     }
+    fabric_config_ = control_plane_->get_fabric_config();
 }
 
 void MetalEnvImpl::construct_control_plane() {
@@ -598,16 +766,21 @@ void MetalEnvImpl::construct_control_plane() {
     }
     log_info(tt::LogDistributed, "Constructing control plane using auto-discovery (no mesh graph descriptor).");
     control_plane_ = std::make_unique<tt::tt_fabric::ControlPlane>(
-        get_cluster(),
-        *rtoptions_,
-        get_hal(),
-        *distributed_context_,
-        this->fabric_config_,
-        this->fabric_reliability_mode_,
-        this->fabric_tensix_config_,
-        this->fabric_udm_mode_,
-        this->fabric_router_config_,
-        this->fabric_manager_);
+        get_cluster(), *rtoptions_, get_hal(), *distributed_context_, this->control_plane_config());
+    fabric_config_ = control_plane_->get_fabric_config();
+}
+
+FabricSettings MetalEnvImpl::control_plane_config() const {
+    return FabricSettings{
+        .fabric_config = fabric_config_,
+        .reliability_mode = fabric_reliability_mode_,
+        .num_routing_planes = num_fabric_active_routing_planes_,
+        .fabric_tensix_config = fabric_tensix_config_,
+        .fabric_udm_mode = fabric_udm_mode_,
+        .fabric_manager = fabric_manager_,
+        .router_config = fabric_router_config_,
+        .mesh_id = fabric_mesh_id_,
+        .host_rank = fabric_host_rank_};
 }
 
 // ─── System mesh ──────────────────────────────────────────────────────────────
@@ -733,11 +906,9 @@ MetalEnv::~MetalEnv() {
 
 const MetalEnvDescriptor& MetalEnv::get_descriptor() const { return impl_->get_descriptor(); }
 
-void MetalEnv::configure_fabric(const FabricConfigDescriptor& fabric) { impl_->configure_fabric(fabric); }
+void MetalEnv::configure_fabric(const FabricSettings& fabric) { impl_->configure_fabric(fabric); }
 
-const FabricConfigDescriptor& MetalEnv::get_fabric_config_descriptor() const {
-    return impl_->get_fabric_config_descriptor();
-}
+const FabricSettings& MetalEnv::get_fabric_settings() const { return impl_->get_fabric_settings(); }
 
 uint32_t MetalEnv::get_num_pcie_devices() const { return impl_->get_cluster().number_of_pci_devices(); }
 uint32_t MetalEnv::get_num_available_devices() const { return impl_->get_cluster().number_of_user_devices(); }
@@ -752,6 +923,15 @@ uint32_t MetalDeviceProperties::node_local_mem_size() const {
 uint32_t MetalDeviceProperties::dram_alignment() const { return impl_->get_hal().get_alignment(HalMemType::DRAM); }
 uint32_t MetalDeviceProperties::node_local_mem_alignment() const {
     return impl_->get_hal().get_alignment(HalMemType::L1);
+}
+uint32_t MetalDeviceProperties::alignment(BufferType buffer_type) const {
+    switch (buffer_type) {
+        case BufferType::DRAM:
+        case BufferType::TRACE: return dram_alignment();
+        case BufferType::L1:
+        case BufferType::L1_SMALL: return node_local_mem_alignment();
+        default: TT_THROW("No alignment for buffer type {}", enchantum::to_string(buffer_type));
+    }
 }
 uint32_t MetalDeviceProperties::num_dataflow_buffers() const { return impl_->get_hal().get_num_dataflow_buffers(); }
 uint32_t MetalDeviceProperties::max_worker_node_local_mem_unreserved_size() const {

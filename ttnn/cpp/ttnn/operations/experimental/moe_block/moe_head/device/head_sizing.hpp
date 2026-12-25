@@ -1,0 +1,430 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// The MoE head's host sizing, no device: the pieces head_plan_fit needs to decide whether a layout builds.
+//  * ReduceScatterPlan: the SE down + reduce-scatter's tiling and transport schedule (over plan_transport).
+//  * SharedExpertSizing: the matmul cores' arena plan.
+//  * router_layout: the router cores' arena regions.
+//  * RoutingShape: the routing exchange's buffers.
+//  * routing_paths: the routing exchange's senders.
+// A requirement a layout does not meet is a SizingError saying which one, with its numbers.
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <stdexcept>
+#include <tuple>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "kernels/head_shared_words.hpp"
+
+namespace ttnn::operations::experimental::moe_block::moe_head {
+
+namespace head_math {
+inline int64_t align_to_64(int64_t value) { return (value + 63) / 64 * 64; }
+inline int64_t align_to_16(int64_t value) { return (value + 15) / 16 * 16; }
+inline int64_t ceil_div(int64_t value, int64_t divisor) { return (value + divisor - 1) / divisor; }
+// value mod modulus in [0, modulus)
+inline int64_t positive_modulo(int64_t value, int64_t modulus) { return ((value % modulus) + modulus) % modulus; }
+}  // namespace head_math
+
+// At most half a ring, or all other ranks on a line, share one direction.
+inline uint32_t max_direction_destinations(uint32_t tp_size, bool ring) {
+    return ring && tp_size > 2 ? tp_size / 2 : tp_size - 1;
+}
+
+// Stripe the sequence [iteration bank][destination][router core] across links.
+// Each destination uses the same active links for its ready and credit signals.
+struct RouterLogitsLayout {
+    uint32_t cores;
+    uint32_t links;
+    uint32_t destinations;
+
+    uint32_t active_links() const { return std::min(links, cores); }
+    uint32_t slots(uint32_t link, uint32_t banks) const {
+        const uint32_t rows = banks * destinations * cores;
+        return link < active_links() && link < rows ? 1 + (rows - 1 - link) / active_links() : 0;
+    }
+    std::pair<uint32_t, uint32_t> port_slot(uint32_t bank, uint32_t destination, uint32_t core) const {
+        const uint32_t row = (bank * destinations + destination) * cores + core;
+        return {row % active_links(), row / active_links()};
+    }
+    std::pair<uint32_t, uint32_t> destination_core(uint32_t link, uint32_t slot) const {
+        const uint32_t row = slot * active_links() + link;
+        return {(row / cores) % destinations, row % cores};
+    }
+};
+
+// A requirement of the build failed (what(): which one, with its numbers).
+struct SizingError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// The matmul cores' arena does not fit its cap at any W ring / h slot count.
+struct ArenaTooLarge : SizingError {
+    ArenaTooLarge(const std::string& what, int64_t need, int64_t cap) : SizingError(what), need(need), cap(cap) {}
+    int64_t need;
+    int64_t cap;
+};
+
+// Ordered (name, bytes) regions, in arena order.
+using Regions = std::vector<std::pair<std::string, int64_t>>;
+int64_t region_bytes(const Regions& regions, const std::string& name);  // (the named region's int; SizingError if none)
+
+inline constexpr int64_t kArenaMax = 1344 * 1024;  // the arena's largest size a core
+// Per-core space beyond the arena for both dataflow argument blocks. The compute argument page
+// shares the RISCV_0 allocation (head_workload.cpp).
+inline constexpr int64_t kHeadArgsBytes = 12 * 1024;
+// The compute kernel's DEST: half-sync, kDestTiles fp32 tiles a half
+inline constexpr uint32_t kDestTiles = 4;
+// A wide pass's output tiles: its K steps through DEST windows, L1-accumulated
+inline constexpr uint32_t kWidePassTiles = 2 * kDestTiles;
+// A flag word's stride: the head's flag / counter words sit 16 B apart (a word each, the rest of its 16 B unused)
+inline constexpr uint32_t kFlagBytes = 16;
+inline constexpr uint32_t kFlagWords = kFlagBytes / 4;  // (in uint32 words: a word-tensor size of N flags is N x 4)
+
+// The head's grid: the matmul cores (at most kMaxEngineColumns columns) left of the movers' column, the grid's last -
+// a compute grid of 2 .. kMaxGridColumns columns (head_plan.cpp shape_checks, head_model.cpp make_head_model).
+// TODO: derive these from the device's compute grid (kMaxEngineColumns: source not recorded)
+inline constexpr uint32_t kMaxEngineColumns = 11;
+inline constexpr uint32_t kMaxGridColumns = kMaxEngineColumns + 1;  // 12: the movers' column
+// Host-only default (a shape planned without a device): a Galaxy chip's compute grid, columns x rows. A block plans on
+// its device's grid (head_model.cpp make_head_model checks the plan's grid is the device's).
+inline constexpr std::array<uint32_t, 2> kHeadGrid = {12, 10};
+// (the layouts' default matmul cores: kHeadGrid's whole engine - every column left of the movers', every row)
+inline constexpr uint32_t kHeadEngineColumns = kHeadGrid[0] - 1, kHeadEngineRows = kHeadGrid[1];
+static_assert(kHeadGrid[0] >= 2 && kHeadGrid[0] <= kMaxGridColumns, "the host-only grid: one the head plans on");
+static_assert(kHeadEngineColumns == 11 && kHeadEngineRows == 10, "the layouts' default matmul cores: 11 x 10");
+
+uint32_t port_packet_tiles(uint32_t k_step_tiles, uint32_t payload);
+// port_cb_bytes: a port core's packet CB at K step k_step_tiles (an arena region on the port cores).
+int64_t port_cb_bytes(uint32_t k_step_tiles, uint32_t payload, uint32_t group);
+// arena_cap_of: L1 the arena may take from a free-L1 figure, above cb_floor bytes of other static CBs (every
+// head CB is in the arena; the MoE block's programs that run in it after the head have none either: 0 there) and below
+// the kernels' args region (kHeadArgsBytes).
+int64_t arena_cap_of(int64_t l1_free, int64_t cb_floor);
+
+// ---- the reduce-scatter's transport schedule (mirror off, one wave) ----
+enum class ReduceScatterKind : uint8_t { Line, RingBalanced, RingUnbalanced };
+enum class ReduceScatterDirection : uint8_t { Forward = 0, Backward = 1, Final = 2 };
+ReduceScatterKind reduce_scatter_kind(uint32_t tp_size, bool ring);
+
+struct ReduceScatterRole {
+    ReduceScatterDirection direction;
+    bool start;
+    uint32_t distance;
+};
+
+struct ReduceScatterChip {
+    std::map<std::pair<uint32_t, uint32_t>, ReduceScatterRole> roles;  // (block, half)
+    std::vector<uint32_t> entries[2];                                  // per half
+    std::map<std::pair<uint32_t, ReduceScatterDirection>, std::vector<uint32_t>>
+        arrivals;  // (half, forward | backward)
+};
+
+struct ReduceScatterTransport {
+    std::vector<ReduceScatterChip> chips;
+    uint32_t slots[2] = {1, 1};  // forward, backward
+};
+ReduceScatterTransport plan_transport(uint32_t tp_size, ReduceScatterKind kind);
+
+// ---- ReduceScatterPlan (the parts the sizing reads) ----
+class ReduceScatterPlan {
+public:
+    struct Pass {
+        uint32_t first_column;
+        uint32_t width;
+        std::optional<uint32_t> entry;
+    };
+    using Operation = moe_head_reduce_scatter_words::Operation;
+
+    ReduceScatterPlan(
+        uint32_t tp_size,
+        bool ring,
+        uint32_t engine_columns,
+        uint32_t engine_rows,
+        uint32_t row_tiles_per_core,
+        uint32_t hidden_tiles,
+        int scatter,
+        uint32_t links,
+        uint32_t max_pass_width,
+        uint32_t packet_tiles,
+        bool compact_reduce_scatter_zones,
+        bool defer_relay_finishes,
+        uint32_t owner_chunk_tiles);
+
+    uint32_t tp_size, engine_columns, engine_rows, row_tiles_per_core, hidden_tiles, links, max_pass_width,
+        chunk_row_tiles, num_cores;
+    int scatter;
+    bool compact_reduce_scatter_zones;
+    // Defer trailing relays through the next gate/up. With DEST accumulation
+    // the four-rank ring instead finishes its relay after the first local shard.
+    bool defer_relay_finishes;
+    ReduceScatterKind kind;
+    ReduceScatterTransport transport;
+    uint32_t core_block_tiles = 0;
+    // scatter -1
+    uint32_t block_columns = 0, passes_per_block = 0, column_rotation = 0;
+    std::vector<uint32_t> block_column_widths, block_column_starts;
+    // scatter -2
+    uint32_t block_row_tiles = 0;
+    std::vector<uint32_t> column_widths, column_starts;
+    std::optional<uint32_t> half_split_column;
+    // A pass-major block is laid out by pass, then by row and column. Zero
+    // piece columns means that this producer hands off its entire block at once.
+    bool pass_major = false;
+    uint32_t num_passes = 0;
+    std::vector<uint32_t> piece_columns;
+
+    uint32_t core_index(uint32_t core_x, uint32_t core_y) const { return core_y * engine_columns + core_x; }
+    uint32_t half(uint32_t core) const;
+    std::pair<uint32_t, uint32_t> rows_in(uint32_t core_y, uint32_t block) const;
+    uint32_t count(uint32_t core_x, uint32_t core_y, uint32_t block) const;
+    const std::vector<uint32_t>& entries(uint32_t position, uint32_t half_index = 0) const {
+        return transport.chips[position].entries[half_index];
+    }
+    const ReduceScatterRole& role(uint32_t position, uint32_t block, uint32_t half_index) const;
+    std::vector<Pass> column_passes(uint32_t position, uint32_t core_x) const;
+    bool overlap_ring_relay() const {
+        return scatter == -1 && kind == ReduceScatterKind::RingBalanced && tp_size == 4 && !defer_relay_finishes &&
+               passes_per_block > 1;
+    }
+    bool backward_neighbor_first(uint32_t core_x) const { return core_x >= engine_columns / 2; }
+    // Every rank uses the same producer for a given destination block.
+    uint32_t block_column(uint32_t core_x, uint32_t block) const {
+        return (core_x + block * column_rotation) % engine_columns;
+    }
+    uint32_t final_block_tiles(uint32_t core_x, uint32_t core_y) const;
+    // (offsets by entry, HOLD tiles used)
+    std::pair<std::map<uint32_t, uint32_t>, uint32_t> hold_offsets(
+        uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<std::pair<Operation, uint32_t>> operations(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<bool> deferred_relays(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<std::pair<uint32_t, ReduceScatterDirection>> handoffs(
+        uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::optional<uint32_t> down(uint32_t position, ReduceScatterDirection direction) const;
+    std::optional<uint32_t> piece_entry(uint32_t position, uint32_t half_index, ReduceScatterDirection direction) const;
+    uint32_t arrival_tiles(uint32_t position, uint32_t core_x, uint32_t core_y, ReduceScatterDirection direction) const;
+    uint32_t zone_tiles(ReduceScatterDirection direction) const;
+
+    // ---- the device build's tables ----
+    struct PortUnit {
+        uint32_t entry, block, mask;
+        bool pieces;
+    };
+    uint32_t link(uint32_t core) const;
+    std::vector<PortUnit> port_units(uint32_t position, ReduceScatterDirection direction) const;
+    std::pair<uint32_t, uint32_t> producer_range(
+        const PortUnit& unit, const std::vector<std::pair<uint32_t, uint32_t>>& cores) const;
+    bool reads_final_block(const PortUnit& unit, uint32_t core_x, uint32_t core_y) const;
+    bool reads_final_block(const std::vector<PortUnit>& units, uint32_t core_x, uint32_t core_y) const;
+    std::vector<ReduceScatterDirection> final_block_readers(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    // (core_x, core_y) of link link_index, in core index order
+    std::vector<std::pair<uint32_t, uint32_t>> port_cores(uint32_t link_index) const;
+    std::tuple<uint32_t, uint32_t, uint32_t> final_map(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    uint32_t counts_word(uint32_t core_x, uint32_t core_y) const;
+    uint32_t final_block_offset(uint32_t position, uint32_t core_x, uint32_t core_y, uint32_t entry) const;
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> pass_bases(
+        uint32_t position, uint32_t core_x, uint32_t core_y) const;
+    std::vector<uint32_t> compute_args(uint32_t position, uint32_t core_x, uint32_t core_y) const;
+
+private:
+    bool needs_hold(uint32_t position, uint32_t core_x, uint32_t core_y, uint32_t entry) const;
+};
+
+// ---- the shared expert's (matmul cores') host sizing ----
+enum class WeightDtype : uint8_t { Bf4, Bf8, Bf16 };
+
+struct SharedExpertArgs {
+    uint32_t rows = 0, hidden_dim = 0, shared_expert_dim = 0;
+    uint32_t engine_columns = kHeadEngineColumns, engine_rows = kHeadEngineRows, row_tiles_per_core = 1,
+             k_step_tiles = 16;
+    uint32_t shards = 1;
+    std::optional<uint32_t> latent;        // tiles a chip
+    std::pair<uint32_t, uint32_t> router;  // (expert tiles, router K tiles): the router logits, on the engine
+    uint32_t router_iterations = 1;        // the router stage over row_chunks / router_iterations row chunks at a time
+    int64_t arena_max = kArenaMax;
+    WeightDtype w_dtype = WeightDtype::Bf8;
+    // gate / up holds a DEST window over a shard's K, else wide passes (head_plan.hpp HeadShape)
+    bool gate_up_holds_dest = false;
+    // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
+    bool whole_k_families = false;
+    uint32_t segment_steps = 0;  // Preserve a planned K segment, or derive one from the gate/up passes.
+};
+
+struct SharedExpertSizing {
+    SharedExpertSizing(
+        const SharedExpertArgs& sizing_args,
+        const ReduceScatterPlan& reduce_scatter);  // throws SizingError / ArenaTooLarge
+
+    SharedExpertArgs args;
+    bool scatter_columns;
+    uint32_t engine_columns, engine_rows, row_tiles_per_core, chunk_row_tiles, rows, shards;
+    uint32_t row_chunks, hidden_tiles, shared_expert_tiles, k_step_tiles, num_k_steps, k_steps_per_shard, family0_size,
+        family1_size, gate_up_passes, down_passes, down_k_step_tiles, down_k_steps, w_blocks_per_chunk, w_slot_tiles,
+        w_tile_bytes;
+    uint32_t max_column_pairs, max_down_column_tiles = 0, gate_up_pass_width, max_latent_column_tiles = 0,
+                               latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
+                               prep_block_column_tiles = 0;
+    int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, accumulator_pages = 0;
+    std::vector<int64_t> weight_region_tiles;  // largest assignment per (column, logical weight row) across ranks
+    std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
+    std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
+    std::vector<std::vector<uint32_t>> gate_up_pass_widths;
+    // a gate / up pass's latent tiles: its last ones (the rest gate / up pairs - a pass may hold both)
+    std::vector<std::vector<uint32_t>> gate_up_pass_latent;
+    // the kernels' gate / up pass words: width | latent tiles << 8
+    std::vector<uint32_t> gate_up_pass_words(uint32_t column) const {
+        std::vector<uint32_t> out;
+        out.reserve(gate_up_pass_widths[column].size());
+        for (size_t pass = 0; pass < gate_up_pass_widths[column].size(); ++pass) {
+            out.push_back(gate_up_pass_widths[column][pass] | (gate_up_pass_latent[column][pass] << 8));
+        }
+        return out;
+    }
+    // the router logits on the engine (args.router)
+    uint32_t router_expert_tiles_per_column = 0, router_row_tiles_per_group = 0, router_k_chunk_tiles = 0;
+    bool router_overlays_zones = false, router_overlays_latent = false, router_overlay = false;
+    // the last router iteration's partial logits (ro) sent from the W stream's loop, after the W stream starts: ro
+    // not over a region written before the engine's first down pass (hall: other cores' h; lat: the latent pass) -
+    // the column dataflow holds the down pass's W until ro is out
+    bool router_out_deferred = false;
+    Regions reduce_scatter_sizes;  // the reduce-scatter's regions
+    int64_t arena_bytes = 0;
+    Regions offsets;  // region offsets, arena order
+
+    int64_t dram_w_bytes() const {
+        return int64_t(hidden_tiles * 2 * shared_expert_tiles + shared_expert_tiles * hidden_tiles) * w_tile_bytes;
+    }
+    int64_t at(const std::string& region_name) const;  // offsets[region_name]
+    bool in_family0(uint32_t column) const;
+    bool in_family1(uint32_t column) const;
+    // (x slots column owns a row chunk: its family 0 ones, all of them)
+    uint32_t family0_slots(uint32_t column) const;
+    uint32_t x_segment_steps() const;
+    bool can_retain_x_segment() const;
+    uint32_t owned_slots(uint32_t column) const;
+    // family0_columns, family1_columns, then per column (owned slots, family 0 slots)
+    std::vector<uint32_t> family_table() const;
+    // (owner column, family, index in the family) of x step `step`
+    std::tuple<uint32_t, uint32_t, uint32_t> owner(uint32_t step) const;
+    // chunk `chunk`'s local row tile local_row_tile -> the global row tile
+    uint32_t global_row_tile(uint32_t chunk, uint32_t local_row_tile) const;
+    // (first local row, rows) of core row core_y's row_tiles_per_core row tiles in owner block `block` (latent / prep)
+    std::pair<uint32_t, uint32_t> latent_rows(uint32_t core_y, uint32_t block) const;
+    int64_t latent_ready_bytes() const { return kFlagBytes * int64_t(std::max<uint32_t>(4, row_chunks)); }
+    bool final_rows() const;
+};
+
+// ---- the router cores ----
+// (offsets, bytes) of the router cores' arena regions.
+// arrivals_first (row blocks): the peers' logits arrivals before the bias, so the last block's routing planner overlays
+// them once all router rows are written. Earlier blocks leave the region intact because a peer
+// one block ahead can already be writing the next logits there.
+std::pair<Regions, int64_t> router_layout(
+    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false);
+
+// ---- the routing exchange ----
+int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances);
+struct RoutingSizes {
+    int64_t entries_capacity, planner_l1_bytes;
+    bool fits;
+    std::string reason;
+};
+
+// A folded router can choose multiple candidates belonging to the same expert.
+// Count the picks independently in the packet and in the receiving planner.
+struct RoutingShape {
+    uint32_t num_chips, tokens_per_chip, top_k, experts_per_chip, accumulators, fold;
+    uint32_t max_picks_per_chip() const { return std::min(top_k, experts_per_chip * fold); }
+    int64_t slot_bytes(uint32_t instances) const;
+    int64_t worst_rows() const;
+    RoutingSizes sizes(uint32_t instances) const;
+};
+
+// The routing planner's instances on the router cores (num_router_cores of them, one each - its BRISC, NOC1): the
+// most instances (<= num_router_cores + num_planner_only_cores, experts_per_chip, accumulators, kPlannerCores) whose
+// regions (one a core, step bytes) fit - over the router's dead buffers [0, overlay) when they fit there, else past the
+// router's bytes (router_bytes) - in the arena.
+// num_planner_only_cores (row blocks): planner-only cores - their whole arena the planner's. The instances fill the
+// planner-only cores first (instance < num_planner_only_cores: that core), then the router cores (instance -
+// num_planner_only_cores); without planner-only cores instance i is router core i's.
+// Every instance runs on its core's BRISC, on NOC1 - the fabric routers' NoC: the routing packets land in DRAM through
+// the NOC1 endpoint and the router's rows are written on NOC1, so every planner reads them through the port they were
+// written through (a read through the other NoC's endpoint can return the page's previous contents after the write's
+// ack: the BH DRAM cross-port stale read). One NOC1 RISC a core (two RISCs on one NoC share its counters).
+// planner_base(instance): its region's offset.
+struct PlannerPlace {
+    bool ok = false;
+    uint32_t planner_instances = 0;
+    RoutingSizes sizes{};
+    int64_t step = 0, router_region_start = 0;
+    uint32_t num_planner_only_cores = 0;
+    int64_t planner_base(uint32_t instance) const {
+        return instance < num_planner_only_cores ? 0 : router_region_start;
+    }
+};
+PlannerPlace place_planner(
+    const RoutingShape& routing,
+    uint32_t num_router_cores,
+    int64_t overlay,
+    int64_t router_bytes,
+    int64_t arena,
+    uint32_t num_planner_only_cores = 0);
+// Each planner instance writes a count in the first 64-byte control line. The last two
+// words hold parity and chip ID. The port sender checks the bound at compile time.
+inline constexpr uint32_t kPlannerCores = 64 / sizeof(uint32_t) - 2;
+// The cells no head piece takes, (x, y): left of the mover column (the grid's last), past the matmul cores
+// (engine_columns x engine_rows), less the router cores placed under the matmul cores (the first `under` of rows
+// engine_rows .. by row, columns 0 .. engine_columns); the planner-only cores (row blocks) are the first of them.
+inline std::vector<std::pair<uint32_t, uint32_t>> head_free_cells(
+    uint32_t grid_x, uint32_t grid_y, uint32_t engine_columns, uint32_t engine_rows, uint32_t under) {
+    std::vector<std::pair<uint32_t, uint32_t>> cells;
+    uint32_t skipped = 0;
+    for (uint32_t y = engine_rows; y < grid_y; ++y) {
+        for (uint32_t x = 0; x < engine_columns; ++x) {
+            if (skipped < under) {
+                ++skipped;
+                continue;
+            }
+            cells.emplace_back(x, y);
+        }
+    }
+    for (uint32_t y = 0; y < grid_y; ++y) {
+        for (uint32_t x = engine_columns; x + 1 < grid_x; ++x) {
+            cells.emplace_back(x, y);
+        }
+    }
+    return cells;
+}
+// Dedicate spare cores to the full routing plan for multi-block heads.
+inline uint32_t planner_only_cores(uint32_t row_blocks, size_t free) {
+    if (row_blocks <= 1) {
+        return 0;
+    }
+    return static_cast<uint32_t>(std::min<size_t>(free, kPlannerCores));
+}
+// ---- routing_paths ----
+struct RoutingPaths {
+    uint32_t max_x_packets;  // the most packets an X sender sends
+    uint32_t max_y_packets;  // ... a Y sender
+    uint32_t max_senders;    // the most senders a chip
+};
+// The routing exchange's paths on a mesh_rows x mesh_columns mesh, or why they do not build.
+// first_hops: the fabric's first hop between every pair of chips (HeadShape.first_hops).
+std::variant<RoutingPaths, std::string> routing_paths(
+    uint32_t mesh_rows, uint32_t mesh_columns, bool ring, uint32_t links, const std::vector<uint8_t>& first_hops);
+
+// "%.<precision>f" of value, and "[a, b, ...]" of a list (the planner's messages).
+std::string format_fixed(double value, int precision);
+std::string list_string(const std::vector<uint32_t>& values);
+
+}  // namespace ttnn::operations::experimental::moe_block::moe_head

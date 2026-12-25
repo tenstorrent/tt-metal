@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+
+"""Operations, each declaring a chain of data-transfer blocks.
+
+The operations live in :mod:`.pipelines`. Everything here is the machinery
+that builds and runs them. Ask the factory for the golden you want::
+
+    get_golden(MatmulSpec(MathFidelity.HiFi4), QUASAR)
+
+The pipeline classes are exported too, for a caller subclassing one or passing
+``blocks=`` directly.
+"""
+
+from .arch import (
+    BLACKHOLE,
+    QUASAR,
+    WORMHOLE,
+    Arch,
+    ArchProfile,
+    get_golden,
+    profile_for,
+)
+from .chain import Chain, Dest, In, Out, Reg, Registers, Slot, StageRecord, Step
+from .golden import FoldLayout, Golden, OpConfig, PackEffects
+from .pipelines.datacopy import DataCopyGolden
+from .pipelines.eltwise import EltwiseBinaryGolden
+from .pipelines.matmul import MatmulGolden, MatmulLayout
+from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
+from .specs import (
+    OP_SPECS,
+    DataCopySpec,
+    EltwiseBinaryReuseDestSpec,
+    EltwiseBinarySpec,
+    MatmulSpec,
+    Op,
+    OpSpec,
+)
+
+__all__ = [
+    "BLACKHOLE",
+    "QUASAR",
+    "WORMHOLE",
+    "OP_SPECS",
+    "Arch",
+    "ArchProfile",
+    "DataCopySpec",
+    "EltwiseBinaryReuseDestSpec",
+    "EltwiseBinarySpec",
+    "MatmulSpec",
+    "OpSpec",
+    "profile_for",
+    "Chain",
+    "DataCopyGolden",
+    "Dest",
+    "EltwiseBinaryGolden",
+    "EltwiseBinaryReuseDestGolden",
+    "FoldLayout",
+    "Golden",
+    "In",
+    "MatmulGolden",
+    "MatmulLayout",
+    "OpConfig",
+    "Out",
+    "PackEffects",
+    "Reg",
+    "Registers",
+    "ReuseDestLayout",
+    "Slot",
+    "Op",
+    "StageRecord",
+    "Step",
+    "get_golden",
+]

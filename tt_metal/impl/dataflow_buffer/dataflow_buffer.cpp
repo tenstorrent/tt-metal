@@ -15,16 +15,60 @@
 #include <string>
 #include <type_traits>
 
+#include <tt-metalium/mesh/allocator.hpp>
 #include "impl/context/metal_context.hpp"
 #include "jit_build/jit_build_options.hpp"
 #include "llrt/tt_cluster.hpp"
-#include "tt_metal/impl/allocator/allocator.hpp"
+#include <tt-metalium/utils/math.hpp>
 #include "tt_metal/impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/impl/kernels/kernel.hpp"
 #include "tt_metal/tools/profiler/tracy_debug_zones.hpp"
 
 namespace tt::tt_metal::experimental::dfb::detail {
+
+static bool dfb_is_blocked_strided(const DataflowBufferConfig& config) {
+    return (config.pap == ::dfb::AccessPattern::BLOCKED && config.cap == ::dfb::AccessPattern::STRIDED) ||
+           (config.pap == ::dfb::AccessPattern::STRIDED && config.cap == ::dfb::AccessPattern::BLOCKED);
+}
+
+// Split credits: one whole-block op is shared by all of this hart's counters (the BLOCKED side
+// of a BLOCKED<->STRIDED ring with more than one peer).
+static bool dfb_dm_side_credits_split(const DataflowBufferImpl& dfb, bool is_producer) {
+    const DataflowBufferConfig& config = dfb.config;
+    const bool side_blocked = (is_producer ? config.pap : config.cap) == ::dfb::AccessPattern::BLOCKED;
+    const uint32_t other_side_count = is_producer ? config.num_consumers : config.num_producers;
+    return dfb_is_blocked_strided(config) && side_blocked && other_side_count > 1;
+}
+
+// Entries one implicit-sync op moves on a DM of this side: DataflowBuffer::side_share(). A BLOCKED side
+// moves the block size written into every hart's interface, which is the producer block when both sides
+// are BLOCKED. The STRIDED side of a mixed ring moves block / stride_in_entries entries, or 1 when the
+// block is no larger than that stride. A DM on that STRIDED side keeps stride_in_entries; the widened
+// hops belong to the BLOCKED DM side, and that side does not divide. Every issuer on a side gets the same
+// value, so DM0 reads it from the txn descriptor instead of from each hart's exit record.
+static uint32_t dfb_dm_side_op_entries(const DataflowBufferImpl& dfb, bool is_producer) {
+    const DataflowBufferConfig& config = dfb.config;
+    const bool producer_blocked = config.pap == ::dfb::AccessPattern::BLOCKED;
+    const bool consumer_blocked = config.cap == ::dfb::AccessPattern::BLOCKED;
+    const bool this_blocked = is_producer ? producer_blocked : consumer_blocked;
+    const bool peer_blocked = is_producer ? consumer_blocked : producer_blocked;
+    uint32_t block = 1u;
+    if (producer_blocked) {
+        block = std::max<uint32_t>(config.producer_block_size, 1u);
+    } else if (consumer_blocked) {
+        block = std::max<uint32_t>(config.consumer_block_size, 1u);
+    }
+    if (this_blocked) {
+        return block;
+    }
+    if (!peer_blocked) {
+        return 1u;
+    }
+    const uint32_t stride = dfb.stride_in_entries;
+    TT_FATAL(stride != 0, "DFB {}: stride_in_entries is 0", dfb.id);
+    return block > stride ? block / stride : 1u;
+}
 
 namespace {
 
@@ -74,7 +118,10 @@ uint32_t align_dfb_config_transfer_size(const Hal& hal, uint32_t payload_bytes) 
 }
 
 dfb_dm0_txn_descriptor_image_t build_dm0_txn_descriptor_image(
-    uint8_t num_tcs, const std::vector<::dfb::PackedTileCounter>& tcs, uint8_t tiles_to_post_or_ack) {
+    uint8_t num_tcs,
+    const std::vector<::dfb::PackedTileCounter>& tcs,
+    uint16_t tiles_to_post_or_ack,
+    const dfb_dm0_finish_info_t& finish) {
     TT_FATAL(
         num_tcs <= ::dfb::MAX_TCS_PER_TXN,
         "Implicit-sync DFB txn descriptor lists {} tile counters, but the ISR image holds at most {}; "
@@ -87,6 +134,7 @@ dfb_dm0_txn_descriptor_image_t build_dm0_txn_descriptor_image(
         img.tile_counters[j] = tcs[j];
     }
     img.tiles_to_post_or_ack = tiles_to_post_or_ack;
+    img.finish = finish;
     return img;
 }
 
@@ -109,7 +157,7 @@ std::vector<uint8_t> serialize_dm0_isr_txn_hw_pool_for_core(
 
     const uint32_t all_mask = producer_txn_id_mask | consumer_txn_id_mask;
     std::vector<uint8_t> pool(hw_bytes, 0);
-    auto write_threshold = [&](uint8_t txn_id, uint8_t threshold) {
+    auto write_threshold = [&](uint8_t txn_id, uint16_t threshold) {
         dfb_dm0_isr_txn_threshold_t entry = {};
         entry.threshold = threshold;
         std::memcpy(
@@ -155,8 +203,12 @@ std::vector<uint8_t> serialize_dm0_isr_txn_desc_pool_for_core(
         // sync), so its tile counters are neither listed nor held to the ISR image limit.
         const bool producer_live = dfb->producer_txn_descriptor.num_txn_ids > 0;
         const bool consumer_live = dfb->consumer_txn_descriptor.num_txn_ids > 0;
+        // Counters are listed per issuing hart in ascending hart order, num_tcs_to_rr each. DM0's
+        // kernel-exit flush relies on that order to find each issuer's counters (dfb_dm0_flush_side).
         std::vector<::dfb::PackedTileCounter> blob_producer_tcs;
         std::vector<::dfb::PackedTileCounter> blob_consumer_tcs;
+        dfb_dm0_finish_info_t prod_finish = {};
+        dfb_dm0_finish_info_t cons_finish = {};
         for (int bit = 0; bit < 16; bit++) {
             if (!(dfb->risc_mask & (1 << bit))) {
                 continue;
@@ -180,20 +232,36 @@ std::vector<uint8_t> serialize_dm0_isr_txn_desc_pool_for_core(
                     blob_consumer_tcs.push_back(rc->config.packed_tile_counter[j]);
                 }
             }
+            // Only DMs issue implicit-sync transactions; risc ids below TENSIX_RISC_OFFSET are DM hart ids.
+            if (bit < ::dfb::TENSIX_RISC_OFFSET) {
+                dfb_dm0_finish_info_t& finish = rc->is_producer ? prod_finish : cons_finish;
+                finish.issuer_hart_mask |= static_cast<uint8_t>(1u << bit);
+                finish.flags = static_cast<uint8_t>(
+                    (dfb_dm_side_credits_split(*dfb, rc->is_producer) ? DFB_DM0_FINISH_FLAG_SPLIT : 0u) |
+                    (rc->config.broadcast_tc ? DFB_DM0_FINISH_FLAG_BROADCAST : 0u));
+            }
         }
 
+        prod_finish.num_txn_ids = dfb->producer_txn_descriptor.num_txn_ids;
+        cons_finish.num_txn_ids = dfb->consumer_txn_descriptor.num_txn_ids;
+        prod_finish.op_entries = dfb_narrow_field<uint8_t>(
+            dfb_dm_side_op_entries(*dfb, /*is_producer=*/true), dfb->id, "producer op_entries");
+        cons_finish.op_entries = dfb_narrow_field<uint8_t>(
+            dfb_dm_side_op_entries(*dfb, /*is_producer=*/false), dfb->id, "consumer op_entries");
         const uint8_t num_prod_tcs = static_cast<uint8_t>(blob_producer_tcs.size());
         const uint8_t num_cons_tcs = static_cast<uint8_t>(blob_consumer_tcs.size());
-        const auto prod_desc =
-            producer_live
-                ? build_dm0_txn_descriptor_image(
-                      num_prod_tcs, blob_producer_tcs, dfb->producer_txn_descriptor.num_entries_per_txn_id_per_tc)
-                : dfb_dm0_txn_descriptor_image_t{};
-        const auto cons_desc =
-            consumer_live
-                ? build_dm0_txn_descriptor_image(
-                      num_cons_tcs, blob_consumer_tcs, dfb->consumer_txn_descriptor.num_entries_per_txn_id_per_tc)
-                : dfb_dm0_txn_descriptor_image_t{};
+        const auto prod_desc = producer_live ? build_dm0_txn_descriptor_image(
+                                                   num_prod_tcs,
+                                                   blob_producer_tcs,
+                                                   dfb->producer_txn_descriptor.num_entries_per_txn_id_per_tc,
+                                                   prod_finish)
+                                             : dfb_dm0_txn_descriptor_image_t{};
+        const auto cons_desc = consumer_live ? build_dm0_txn_descriptor_image(
+                                                   num_cons_tcs,
+                                                   blob_consumer_tcs,
+                                                   dfb->consumer_txn_descriptor.num_entries_per_txn_id_per_tc,
+                                                   cons_finish)
+                                             : dfb_dm0_txn_descriptor_image_t{};
 
         for (uint8_t i = 0; i < dfb->producer_txn_descriptor.num_txn_ids; i++) {
             const uint8_t txn_id = dfb->producer_txn_descriptor.txn_ids[i];
@@ -342,14 +410,21 @@ void populate_dfb_global_header_participation(
         "DFB count {} exceeds maximum {}",
         dfbs_on_core.size(),
         ::dfb::NUM_DFBS);
+    // A DFB's slot is free on all of its cores, so one core's slots can have gaps; an unused slot is in
+    // no participation mask, so no hart initializes or waits on it.
     uint32_t id_mask = 0;
     for (const auto& dfb : dfbs_on_core) {
         TT_FATAL(
-            dfb->device_slot < ghdr.num_dfbs,
-            "DFB {} device slot {} out of range (num_dfbs {})",
+            dfb->device_slot < ::dfb::NUM_DFBS,
+            "DFB {} device slot {} out of range (maximum {})",
             dfb->id,
             dfb->device_slot,
-            ghdr.num_dfbs);
+            ::dfb::NUM_DFBS);
+        TT_FATAL(
+            !(id_mask & (1u << dfb->device_slot)),
+            "DFB {} device slot {} is shared with another DFB on the same core",
+            dfb->id,
+            dfb->device_slot);
         id_mask |= (1u << dfb->device_slot);
         for (uint8_t hartid = 0; hartid < ::dfb::NUM_PARTICIPATING_HARTIDS; ++hartid) {
             if (dfb->risc_mask & (1u << hartid)) {
@@ -385,12 +460,6 @@ void populate_dfb_global_header_participation(
             tc_slots,
             ::dfb::MAX_TRISC_TC_SLOTS);
     }
-    const uint32_t expected_id_mask = ghdr.num_dfbs >= 32 ? ~0u : ((1u << ghdr.num_dfbs) - 1u);
-    TT_FATAL(
-        id_mask == expected_id_mask,
-        "DFB device slots must be contiguous 0..{}-1 (id_mask=0x{:x})",
-        ghdr.num_dfbs,
-        id_mask);
 }
 
 void verify_dfb_hart_blobs(
@@ -445,12 +514,12 @@ void verify_dfb_hart_blobs(
                 e,
                 entry->num_tcs);
             TT_FATAL(
-                entry->logical_dfb_id < ghdr->num_dfbs,
-                "hart {} init entry {} logical_dfb_id={} >= num_dfbs={}",
+                entry->logical_dfb_id < ::dfb::NUM_DFBS,
+                "hart {} init entry {} logical_dfb_id={} out of range (maximum {})",
                 hartid,
                 e,
                 entry->logical_dfb_id,
-                ghdr->num_dfbs);
+                ::dfb::NUM_DFBS);
             TT_FATAL(
                 (ghdr->participation_mask[hartid] & (1u << entry->logical_dfb_id)) != 0,
                 "hart {} init entry {} logical_dfb_id={} not in participation_mask=0x{:x}",
@@ -473,7 +542,6 @@ void verify_dfb_hart_blobs(
 
 void verify_dfb_global_header_participation(
     const dfb_global_header_t& ghdr, const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core) {
-    const uint32_t valid_dfb_mask = ghdr.num_dfbs >= 32 ? ~0u : ((1u << ghdr.num_dfbs) - 1u);
     for (uint8_t hartid = 0; hartid < ::dfb::NUM_PARTICIPATING_HARTIDS; ++hartid) {
         uint32_t expected = 0;
         for (const auto& dfb : dfbs_on_core) {
@@ -487,12 +555,6 @@ void verify_dfb_global_header_participation(
             hartid,
             ghdr.participation_mask[hartid],
             expected);
-        TT_FATAL(
-            (ghdr.participation_mask[hartid] & ~valid_dfb_mask) == 0,
-            "participation_mask[{}]=0x{:x} has bits >= num_dfbs {}",
-            hartid,
-            ghdr.participation_mask[hartid],
-            ghdr.num_dfbs);
     }
 }
 
@@ -508,21 +570,181 @@ static uint32_t dfb_effective_block_entries(const DataflowBufferImpl& dfb, bool 
     return std::max<uint32_t>(is_producer ? config.producer_block_size : config.consumer_block_size, 1u);
 }
 
-// BLOCKED <-> STRIDED rings: every (producer, consumer) pair shares one tile counter.
-static bool dfb_is_blocked_strided(const DataflowBufferConfig& config) {
-    return (config.pap == ::dfb::AccessPattern::BLOCKED && config.cap == ::dfb::AccessPattern::STRIDED) ||
-           (config.pap == ::dfb::AccessPattern::STRIDED && config.cap == ::dfb::AccessPattern::BLOCKED);
+// DRAM banks of the device.
+static uint32_t dfb_num_dram_banks(ContextId context_id) {
+    const auto& cluster = MetalContext::instance(context_id).get_cluster();
+    const auto chips = cluster.all_chip_ids();
+    if (chips.empty()) {
+        return 1u;
+    }
+    return static_cast<uint32_t>(cluster.get_soc_desc(*chips.begin()).get_num_dram_views());
 }
 
-// Split credits: one whole-block op is shared by all of this hart's counters (the BLOCKED side
-// of a BLOCKED<->STRIDED ring with more than one peer).
-static bool dfb_dm_side_credits_split(const DataflowBufferImpl& dfb, bool is_producer) {
+// An implicit-sync DM side whose op is a block of more than one entry.
+static bool dfb_dm_side_implicit_blocked(const DataflowBufferImpl& dfb, bool is_producer) {
     const DataflowBufferConfig& config = dfb.config;
-    const bool side_blocked = (is_producer ? config.pap : config.cap) == ::dfb::AccessPattern::BLOCKED;
-    const uint32_t other_side_count = is_producer ? config.num_consumers : config.num_producers;
-    return dfb_is_blocked_strided(config) && side_blocked && other_side_count > 1;
+    const bool implicit_sync =
+        is_producer ? config.enable_producer_implicit_sync : config.enable_consumer_implicit_sync;
+    const bool has_dm = has_dm_risc(is_producer ? config.producer_risc_mask : config.consumer_risc_mask);
+    return implicit_sync && has_dm && dfb_effective_block_entries(dfb, is_producer) > 1u;
 }
 
+// NoC packets in one implicit-sync op. Each of its transactions (one per DRAM bank on a bank-major ring, one per
+// entry on a side that moves entries, else one) makes its bytes over the HAL's max bytes per packet, rounded up.
+// Quasar's overlay splits a transaction into packets of at most that size, and the tiles-to-process
+// counters count one per packet, so the ISR threshold must be in packets.
+static uint32_t dfb_packets_per_txn(const DataflowBufferImpl& dfb, bool is_producer) {
+    const uint32_t max_bytes_in_packet =
+        MetalContext::instance(dfb.get_context_id()).hal().get_noc_max_bytes_in_packet();
+    TT_ASSERT(max_bytes_in_packet != 0, "HAL does not report the NoC max bytes per packet");
+    const uint32_t block = dfb_effective_block_entries(dfb, is_producer);
+    const bool entry_transfers = is_producer ? dfb.producer_entry_transfers : dfb.consumer_entry_transfers;
+    const uint32_t runs = entry_transfers ? block : ::dfb::bank_major_num_runs(block, dfb.block_banks);
+    uint32_t packets = 0;
+    for (uint32_t r = 0; r < runs; ++r) {
+        packets +=
+            tt::div_up(::dfb::bank_major_run_length(block, runs, r) * dfb.config.entry_size, max_bytes_in_packet);
+    }
+    return std::max<uint32_t>(packets, 1u);
+}
+
+// What the tensors bound by an implicit-sync BLOCKED DM side's kernels mean for how it moves a block.
+struct DfbSideTensors {
+    // Every tensor is DRAM-interleaved with one entry per page, so the ring can be bank-major.
+    bool dram_entry_pages = false;
+    // Some interleaved tensor has one entry of more than 32 bytes per page and its pages are not back to back.
+    bool spread_pages = false;
+};
+static DfbSideTensors dfb_dm_side_tensors(
+    const std::vector<std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>>& kernels,
+    const tt::tt_metal::detail::ProgramImpl& program,
+    const DataflowBufferImpl& dfb,
+    bool is_producer,
+    uint32_t num_dram_banks,
+    uint32_t entry_size) {
+    const auto& hal = MetalContext::instance(dfb.get_context_id()).hal();
+    const uint16_t side_mask = is_producer ? dfb.config.producer_risc_mask : dfb.config.consumer_risc_mask;
+    // Entries of 32 bytes or less never move one per transaction
+    const bool entry_fills_page = 2u * entry_size > hal.get_alignment(HalMemType::DRAM);
+    DfbSideTensors side{};
+    bool any_kernel = false;
+    bool all_dram_entry_pages = true;
+    for (const auto& kernels_of_type : kernels) {
+        for (const auto& [id, kernel] : kernels_of_type) {
+            auto* dm_kernel = dynamic_cast<experimental::quasar::QuasarDataMovementKernel*>(kernel.get());
+            if (dm_kernel == nullptr) {
+                continue;
+            }
+            // Device slots repeat across DFBs on disjoint nodes, so only a kernel on this DFB's nodes can bind it.
+            if (!kernel->core_range_set().intersects(dfb.core_ranges)) {
+                continue;
+            }
+            uint16_t kernel_mask = 0;
+            for (const auto proc : dm_kernel->get_dm_processors()) {
+                kernel_mask |= static_cast<uint16_t>(1u << static_cast<uint32_t>(proc));
+            }
+            if ((kernel_mask & side_mask) == 0) {
+                continue;
+            }
+            bool binds_dfb = false;
+            kernel->process_dataflow_buffer_binding_handles(
+                [&](const std::string&,
+                    uint16_t logical_dfb_id,
+                    bool,
+                    uint8_t,
+                    const std::optional<LLKMetadata>&,
+                    uint8_t,
+                    uint8_t,
+                    uint8_t) { binds_dfb |= logical_dfb_id == dfb.device_slot; });
+            if (!binds_dfb) {
+                continue;
+            }
+            any_kernel = true;
+            all_dram_entry_pages &= !kernel->tensor_binding_handles().empty();
+            for (const auto& binding : kernel->tensor_binding_handles()) {
+                const TensorSpec* spec = program.get_tensor_parameter_layout(binding.tensor_parameter_name);
+                // A page size set at run time is not known here.
+                const bool page_known = spec != nullptr && !binding.runtime_field_is_page_size;
+                const bool dram = spec != nullptr && spec->memory_config().buffer_type() == BufferType::DRAM;
+                const bool interleaved = spec == nullptr || !spec->memory_config().is_sharded();
+                const uint32_t alignment = hal.get_alignment(dram ? HalMemType::DRAM : HalMemType::L1);
+                const bool entry_page =
+                    page_known && spec->compute_page_size_bytes() <= entry_size &&
+                    tt::align(spec->compute_page_size_bytes(), alignment) == tt::align(entry_size, alignment);
+                all_dram_entry_pages &= dram && interleaved && entry_page;
+                const bool consecutive =
+                    dram && num_dram_banks <= 1u && (!page_known || spec->compute_page_size_bytes() % alignment == 0u);
+                side.spread_pages |= entry_fills_page && interleaved && (entry_page || !page_known) && !consecutive;
+            }
+        }
+    }
+    side.dram_entry_pages = any_kernel && all_dram_entry_pages;
+    return side;
+}
+
+// Builds a Quasar compute kernel without the bank-major block lookup to save space.
+static constexpr const char* DFB_PAGE_ORDER_ONLY_DEFINE = "DFB_PAGE_ORDER_ONLY";
+
+// Picks the ring order and how each implicit-sync BLOCKED DM side moves a block. Bank-major (a block stored one DRAM
+// bank chunk after the other, one NoC transaction per bank) only when the host is sure every such side moves
+// DRAM-interleaved tensors with one entry per page, on a device with more than one DRAM bank. Anything else keeps
+// page order. A side whose kernel binds an interleaved tensor with one entry of more than 32 bytes per page moves one
+// entry per transaction, unless its pages sit back to back. Every other side moves a block in one transaction.
+static void dfb_choose_block_layout(
+    const std::vector<std::unordered_map<KernelHandle, std::shared_ptr<Kernel>>>& kernels,
+    const tt::tt_metal::detail::ProgramImpl& program,
+    DataflowBufferImpl& dfb,
+    uint32_t num_dram_banks,
+    uint32_t entry_size) {
+    const auto& hal = MetalContext::instance(dfb.get_context_id()).hal();
+    const DataflowBufferConfig& config = dfb.config;
+    const bool producer_blocked = dfb_dm_side_implicit_blocked(dfb, /*is_producer=*/true);
+    const bool consumer_blocked = dfb_dm_side_implicit_blocked(dfb, /*is_producer=*/false);
+    const DfbSideTensors producer_tensors =
+        producer_blocked ? dfb_dm_side_tensors(kernels, program, dfb, /*is_producer=*/true, num_dram_banks, entry_size)
+                         : DfbSideTensors{};
+    const DfbSideTensors consumer_tensors =
+        consumer_blocked ? dfb_dm_side_tensors(kernels, program, dfb, /*is_producer=*/false, num_dram_banks, entry_size)
+                         : DfbSideTensors{};
+    // The other end of such a side may be a Tensix side that looks tiles up (not trisc3), or a STRIDED DM side that
+    // also moves through implicit sync.
+    const auto other_end_supported = [&](bool is_producer) {
+        const uint16_t mask = is_producer ? config.producer_risc_mask : config.consumer_risc_mask;
+        if (!has_dm_risc(mask)) {
+            return has_tensix_risc(mask) && !(is_producer ? config.pack_on_trisc3 : config.unpack_on_trisc3);
+        }
+        return !has_tensix_risc(mask) && (is_producer ? config.pap : config.cap) == ::dfb::AccessPattern::STRIDED &&
+               (is_producer ? config.enable_producer_implicit_sync : config.enable_consumer_implicit_sync);
+    };
+    const bool ends_supported =
+        (producer_blocked || consumer_blocked) && (producer_blocked || other_end_supported(/*is_producer=*/true)) &&
+        (consumer_blocked || other_end_supported(/*is_producer=*/false)) &&
+        (!producer_blocked || !consumer_blocked || config.producer_block_size == config.consumer_block_size);
+    // A ring that borrows a tensor's memory, shares its memory with another DFB or relays a pipe keeps page order.
+    const bool bank_major = ends_supported && num_dram_banks > 1u && num_dram_banks <= 0xFFu && !dfb.borrows_memory() &&
+                            !dfb.alias_primary_id.has_value() && dfb.alias_secondary_ids.empty() && !config.is_relay &&
+                            entry_size % hal.get_alignment(HalMemType::DRAM) == 0u &&
+                            (!producer_blocked || producer_tensors.dram_entry_pages) &&
+                            (!consumer_blocked || consumer_tensors.dram_entry_pages);
+    dfb.block_banks = static_cast<uint8_t>(bank_major ? num_dram_banks : 1u);
+    dfb.producer_entry_transfers = !bank_major && producer_tensors.spread_pages;
+    dfb.consumer_entry_transfers = !bank_major && consumer_tensors.spread_pages;
+    if (bank_major) {
+        for (const auto& kernels_of_type : kernels) {
+            for (const auto& [id, kernel] : kernels_of_type) {
+                TT_FATAL(
+                    !kernel->core_range_set().intersects(dfb.core_ranges) ||
+                        !kernel->defines().contains(DFB_PAGE_ORDER_ONLY_DEFINE),
+                    "DFB {} is bank-major, but kernel {} on its cores is built with {} (no block lookup)",
+                    dfb.id,
+                    kernel->name(),
+                    DFB_PAGE_ORDER_ONLY_DEFINE);
+            }
+        }
+    }
+}
+
+// BLOCKED <-> STRIDED rings: every (producer, consumer) pair shares one tile counter.
 // Transactions a DM hart does on one counter before moving to the next (0 = split: every
 // transaction touches all counters).
 static uint32_t dfb_dm_side_counter_share(const DataflowBufferImpl& dfb, bool is_producer) {
@@ -542,44 +764,22 @@ static uint32_t dfb_dm_side_counter_share(const DataflowBufferImpl& dfb, bool is
     return dfb_dm_side_credits_split(dfb, is_producer) ? 0u : 1u;
 }
 
-// A block must fit one NoC packet, or the ISR would fire on the first fragment.
-static void validate_implicit_burst_fits_one_packet(const DataflowBufferImpl& dfb) {
+static void validate_implicit_bank_runs_aligned(const DataflowBufferImpl& dfb) {
     const auto& hal = MetalContext::instance(dfb.get_context_id()).hal();
-    if (!hal.has_tile_counter_registers()) {
-        return;
-    }
-    const DataflowBufferConfig& config = dfb.config;
-    if (!config.enable_producer_implicit_sync && !config.enable_consumer_implicit_sync) {
-        return;
-    }
-    const uint32_t noc_max_burst_bytes = hal.get_noc_max_burst_size_bytes();
-    const auto check_side = [&](bool is_producer) {
-        const bool implicit_sync =
-            is_producer ? config.enable_producer_implicit_sync : config.enable_consumer_implicit_sync;
-        const bool has_dm = has_dm_risc(is_producer ? config.producer_risc_mask : config.consumer_risc_mask);
-        const uint32_t burst = dfb_effective_block_entries(dfb, is_producer);
-        if (!(implicit_sync && has_dm && burst > 1)) {
-            return;
-        }
-        TT_FATAL(
-            burst * config.entry_size <= noc_max_burst_bytes,
-            "DFB {}: implicit-sync BLOCKED {} requires block_size * entry_size <= {} bytes (one NoC "
-            "packet); got {} B ({} x {}). Use explicit sync for larger blocks.",
-            dfb.id,
-            is_producer ? "producer" : "consumer",
-            noc_max_burst_bytes,
-            burst * config.entry_size,
-            burst,
-            config.entry_size);
-    };
-    check_side(/*is_producer=*/true);
-    check_side(/*is_producer=*/false);
+    TT_FATAL(
+        dfb.block_banks <= 1u || dfb.config.entry_size % hal.get_alignment(HalMemType::DRAM) == 0u,
+        "DFB {}: entry_size {} is not a multiple of the DRAM alignment ({} B), so the pages of one DRAM bank are "
+        "not entry_size apart and an implicit-sync BLOCKED side cannot move a block one bank at a time",
+        dfb.id,
+        dfb.config.entry_size,
+        hal.get_alignment(HalMemType::DRAM));
 }
 
 size_t serialize_dfb_config_for_core(
     const CoreCoord& core,
     const std::vector<std::shared_ptr<DataflowBufferImpl>>& dfbs_on_core,
-    std::span<uint8_t> out) {
+    std::span<uint8_t> out,
+    std::vector<DfbConfigAddressWord>* address_words) {
     if (dfbs_on_core.empty()) {
         return 0;
     }
@@ -620,6 +820,13 @@ size_t serialize_dfb_config_for_core(
                 dfb->config.entry_size,
             };
             std::memcpy(out.data() + byte_offset, words, sizeof(words));
+            if (address_words != nullptr) {
+                address_words->push_back(
+                    {.dfb_id = dfb->id,
+                     .byte_offset = static_cast<uint32_t>(byte_offset),
+                     .address = alloc_addr,
+                     .shift = 0});
+            }
         }
         return bytes_written;
     }
@@ -811,7 +1018,7 @@ size_t serialize_dfb_config_for_core(
             const uint32_t entry_sz = dfb_hart_init_entry_byte_size(num_tcs);
             TT_FATAL(offset + entry_sz <= out.size(), "DFB config overflow (init entry dfb={} hart={})", dfb->id, h);
 
-            // Header (32B fixed). capacity is uint16 at bytes 26-27 (HW BUFFER_CAPACITY width).
+            // Header (36B fixed). capacity is uint16 at bytes 26-27 (HW BUFFER_CAPACITY width).
             dfb_hart_init_entry_t entry = {};
             entry.logical_dfb_id = dfb_narrow_field<uint8_t>(dfb->device_slot, dfb->id, "logical_dfb_id");
             entry.num_tcs = num_tcs;
@@ -859,7 +1066,19 @@ size_t serialize_dfb_config_for_core(
                 }
             }
             entry.block_size = dfb_narrow_field<uint16_t>(block_out, dfb->id, "block_size");
+            // Where in its block this hart's first slot is. Only a bank-major ring looks entries up using it.
+            const uint32_t alloc_addr = dfb->core_lookup_.at(core).second;
+            const uint32_t first_entry_in_block =
+                (block_out > 1u && num_tcs > 0u && dfb->block_banks > 1u)
+                    ? ((rc.config.base_addr[0] - alloc_addr) / dfb->config.entry_size) % block_out
+                    : 0u;
             entry.split_tc = dfb_dm_side_credits_split(*dfb, rc.is_producer) ? 1u : 0u;
+            entry.first_entry_in_block =
+                dfb_narrow_field<uint8_t>(first_entry_in_block, dfb->id, "first_entry_in_block");
+            // A DM hart of a side that moves entries is told so in place of the bank count.
+            const bool entry_transfers =
+                is_dm_hart && (rc.is_producer ? dfb->producer_entry_transfers : dfb->consumer_entry_transfers);
+            entry.block_banks = entry_transfers ? ::dfb::BLOCK_BANKS_ENTRY_TRANSFERS : dfb->block_banks;
             entry.entries_to_jump = dfb_narrow_field<uint16_t>(jump_entries, dfb->id, "entries_to_jump");
             entry.capacity = rc.is_producer ? dfb_narrow_field<uint16_t>(dfb->capacity, dfb->id, "capacity")
                                             : static_cast<uint16_t>(0);
@@ -899,14 +1118,16 @@ size_t serialize_dfb_config_for_core(
             flags |= static_cast<uint8_t>(dfb->tensix_trisc_mask & DFB_HART_FLAG_TRISC_MASK);
             entry.flags = flags;
 
-            // Txn descriptor (DM harts 0-7 only; TRISC leaves zero).
+            // Txn descriptor (DM harts 0-7 only; TRISC leaves zero). The 16-bit counts go straight into the DM
+            // scalar pack below, not through `entry`.
+            uint16_t num_entries_per_txn_id = 0;
+            uint16_t num_entries_per_txn_id_per_tc = 0;
             if (is_dm_hart) {
                 const dfb_txn_id_descriptor_t& txn =
                     rc.is_producer ? dfb->producer_txn_descriptor : dfb->consumer_txn_descriptor;
                 entry.num_txn_ids = txn.num_txn_ids;
-                entry.threshold = txn.num_entries_to_process_threshold;
-                entry.num_entries_per_txn_id = txn.num_entries_per_txn_id;
-                entry.num_entries_per_txn_id_per_tc = txn.num_entries_per_txn_id_per_tc;
+                num_entries_per_txn_id = txn.num_entries_per_txn_id;
+                num_entries_per_txn_id_per_tc = txn.num_entries_per_txn_id_per_tc;
                 for (uint8_t t = 0; t < txn.num_txn_ids && t < ::dfb::NUM_TXN_IDS; t++) {
                     entry.txn_ids[t] = txn.txn_ids[t];
                 }
@@ -924,23 +1145,21 @@ size_t serialize_dfb_config_for_core(
             // Write fixed header.
             std::memcpy(out.data() + offset, &entry, sizeof(entry));
 
-            // DM harts: mirror bytes [12,24) in LocalDFBInterface DTCM order so
-            // dfb_unpack_entry_header_dm stays consistent with on-disk layout.
+            // DM harts: bytes [12,24) carry the txn-id scalars in the layout
+            // dfb_unpack_entry_header_dm reads.
             if (is_dm_hart) {
                 dfb_write_dm_scalar_pack_to_blob(
                     out.data() + offset,
-                    num_tcs,
+                    entry.remapper_pair_index,
                     producer_signal_bit[di][h],
                     entry.txn_ids,
-                    entry.threshold,
-                    entry.num_entries_per_txn_id,
-                    entry.num_entries_per_txn_id_per_tc,
+                    num_entries_per_txn_id,
+                    num_entries_per_txn_id_per_tc,
                     entry.num_txn_ids,
-                    static_cast<uint8_t>((flags & DFB_HART_FLAG_BROADCAST_TC) ? 1u : 0u),
-                    entry.remapper_pair_index);
+                    static_cast<uint8_t>((flags & DFB_HART_FLAG_BROADCAST_TC) ? 1u : 0u));
             }
 
-            // Write AoP TC tail: dfb_blob_tc_pair_t[num_tcs] immediately after the 32B header,
+            // Write AoP TC tail: dfb_blob_tc_pair_t[num_tcs] immediately after the 36B header,
             // followed by uint8_t packed_tile_counter[num_tcs] padded to 4B.
             // Each pair is {base_addr(4B), limit(4B)} = 8B; ptc bytes are packed contiguously.
             // Total TC section = (num_tcs*9 + 3) & ~3 — identical to original SoA byte count.
@@ -949,12 +1168,20 @@ size_t serialize_dfb_config_for_core(
             uint32_t tc_pairs_off = offset + static_cast<uint32_t>(sizeof(entry));
             for (uint8_t t = 0; t < num_tcs; t++) {
                 dfb_blob_tc_pair_t pair = {};
-                if (h >= ::dfb::TENSIX_RISC_OFFSET) {
-                    pair.base_addr = rc.config.base_addr[t] >> kTRISCCbAddrShift;
-                    pair.limit = rc.config.limit[t] >> kTRISCCbAddrShift;
-                } else {
-                    pair.base_addr = rc.config.base_addr[t];
-                    pair.limit = rc.config.limit[t];
+                const uint8_t shift = h >= ::dfb::TENSIX_RISC_OFFSET ? static_cast<uint8_t>(kTRISCCbAddrShift) : 0;
+                pair.base_addr = rc.config.base_addr[t] >> shift;
+                pair.limit = rc.config.limit[t] >> shift;
+                if (address_words != nullptr) {
+                    address_words->push_back(
+                        {.dfb_id = dfb->id,
+                         .byte_offset = tc_pairs_off + static_cast<uint32_t>(offsetof(dfb_blob_tc_pair_t, base_addr)),
+                         .address = rc.config.base_addr[t],
+                         .shift = shift});
+                    address_words->push_back(
+                        {.dfb_id = dfb->id,
+                         .byte_offset = tc_pairs_off + static_cast<uint32_t>(offsetof(dfb_blob_tc_pair_t, limit)),
+                         .address = rc.config.limit[t],
+                         .shift = shift});
                 }
                 std::memcpy(out.data() + tc_pairs_off, &pair, sizeof(pair));
                 tc_pairs_off += static_cast<uint32_t>(sizeof(pair));
@@ -1060,6 +1287,12 @@ void BindDataflowBufferToProducerConsumerKernels(
             dfb_id,
             qc.num_threads_per_cluster,
             dfb->config.num_producers);
+        TT_FATAL(
+            !dfb->config.pack_on_trisc3 || qc.uses_sfpu_pipeline_dfbs,
+            "DFB {}: pack_on_trisc3 is set but the compute producer declares no SFPU-pipeline DFBs, so its "
+            "trisc3 image compiles no DFB ops and nothing would ever post this DFB's credit. On Metal 2.0, "
+            "list this DFB in the kernel's sfpu_pipeline_produced_dfbs",
+            dfb_id);
         dfb->config.producer_risc_mask =
             static_cast<uint16_t>(((1u << dfb->config.num_producers) - 1u) << ::dfb::TENSIX_RISC_OFFSET);
     } else if (
@@ -1104,6 +1337,12 @@ void BindDataflowBufferToProducerConsumerKernels(
             dfb_id,
             qc.num_threads_per_cluster,
             dfb->config.num_consumers);
+        TT_FATAL(
+            !dfb->config.unpack_on_trisc3 || qc.uses_sfpu_pipeline_dfbs,
+            "DFB {}: unpack_on_trisc3 is set but the compute consumer declares no SFPU-pipeline DFBs, so its "
+            "trisc3 image compiles no DFB ops and nothing would ever ack this DFB's credit. On Metal 2.0, "
+            "list this DFB in the kernel's sfpu_pipeline_consumed_dfbs",
+            dfb_id);
         dfb->config.consumer_risc_mask =
             static_cast<uint16_t>(((1u << dfb->config.num_consumers) - 1u) << ::dfb::TENSIX_RISC_OFFSET);
     } else if (
@@ -1262,7 +1501,8 @@ std::vector<uint8_t> TxnIdAllocator::allocate(uint8_t count) {
         DFB_TXN_ID_BASE,
         HW_TXN_ID_MAX,
         USER_TXN_ID_MAX);
-    // Hand out a contiguous ascending block from the top of the remaining pool.
+    // Hand out a contiguous ascending block from the top of the remaining pool. Quasar firmware relies on
+    // the ascending order: txn_ids[0] is a side's lowest id, which keys its kernel-exit record.
     const uint8_t first = static_cast<uint8_t>(next_id_ - count + 1);
     std::vector<uint8_t> ids;
     ids.reserve(count);
@@ -1313,7 +1553,8 @@ static std::optional<std::string> dfb_txn_descriptor_violation(
     bool consumes_all,
     uint32_t block_size,
     bool credits_split,
-    uint32_t counter_share) {
+    uint32_t counter_share,
+    uint32_t packets_per_txn) {
     const uint32_t required_divisor = consumes_all
                                           ? static_cast<uint32_t>(num_txn_ids) * num_tcs_per_risc
                                           : static_cast<uint32_t>(num_txn_ids) * num_prods_or_cons * num_tcs_per_risc;
@@ -1333,15 +1574,23 @@ static std::optional<std::string> dfb_txn_descriptor_violation(
             entry_threshold,
             block_size);
     }
-    if (entry_threshold / block_size > 0xFFu || per_txn_all > 0xFFu) {
+    if (entry_threshold / block_size * packets_per_txn > 0xFFFFu || per_txn_all > 0xFFFFu) {
         return fmt::format(
-            "Implicit-sync DFB descriptor overflow: threshold {} / per_txn {} exceed uint8_t (num_entries {}, "
-            "num_txn_ids {}, num_prods_or_cons {}). Reduce num_entries or use explicit sync.",
-            entry_threshold / block_size,
+            "Implicit-sync DFB descriptor overflow: threshold {} (NoC packets) / per_txn {} exceed uint16_t "
+            "(num_entries {}, num_txn_ids {}, num_prods_or_cons {}). Reduce num_entries or use explicit sync.",
+            entry_threshold / block_size * packets_per_txn,
             per_txn_all,
             num_entries,
             num_txn_ids,
             num_prods_or_cons);
+    }
+    // DM0's finish info stores the op size in one byte (dfb_dm0_finish_info_t::op_entries).
+    if (std::max<uint32_t>(block_size, counter_share) > 0xFFu) {
+        return fmt::format(
+            "Implicit-sync DFB op size overflow: block_size {} / counter_share {} exceed uint8_t. Use explicit "
+            "sync on this side or a smaller block.",
+            block_size,
+            counter_share);
     }
     if (!consumes_all && entry_threshold % num_prods_or_cons != 0) {
         return fmt::format(
@@ -1353,6 +1602,24 @@ static std::optional<std::string> dfb_txn_descriptor_violation(
     if (per_txn % num_tcs_per_risc != 0) {
         return fmt::format(
             "num_entries_per_txn_id {} must be divisible by num_tcs_per_risc {}", per_txn, num_tcs_per_risc);
+    }
+    // One uncredited batch moves per_tc entries on a counter. prepare_implicit_* and
+    // dfb_dm0_flush_side read that gap as a signed 16-bit distance, so it must be below
+    // 32768: 32768 is int16's minimum and every larger gap looks non-negative. The wait then
+    // returns as if the counter had caught up, and the exit top-up skips the increment and
+    // clears the count, so the other side waits forever.
+    const uint32_t per_tc = per_txn / num_tcs_per_risc;
+    if (per_tc >= 0x8000u) {
+        return fmt::format(
+            "Implicit-sync DFB per-counter batch {} is at least 32768 entries (num_entries {}, num_txn_ids {}, "
+            "num_prods_or_cons {}, num_tcs_per_risc {}). The tile counters are 16-bit and these credit checks are "
+            "signed, so an uncredited batch this large is lost. Reduce num_entries so it divides into smaller "
+            "batches, or use explicit sync on this side.",
+            per_tc,
+            num_entries,
+            num_txn_ids,
+            num_prods_or_cons,
+            num_tcs_per_risc);
     }
     if (counter_share > 1 && per_txn % (counter_share * num_tcs_per_risc) != 0) {
         return fmt::format(
@@ -1397,7 +1664,8 @@ static dfb_txn_id_descriptor_t compute_txn_descriptor(
     ::dfb::AccessPattern access_pattern,
     uint32_t block_size,
     bool credits_split,
-    uint32_t counter_share) {
+    uint32_t counter_share,
+    uint32_t packets_per_txn) {
     const uint8_t num_prods_or_cons = is_producer ? num_producers : num_consumers;
     const uint8_t num_txn_ids = static_cast<uint8_t>(txn_ids.size());
     const bool consumes_all = !is_producer && (access_pattern == ::dfb::AccessPattern::ALL);
@@ -1409,7 +1677,8 @@ static dfb_txn_id_descriptor_t compute_txn_descriptor(
         consumes_all,
         block_size,
         credits_split,
-        counter_share);
+        counter_share,
+        packets_per_txn);
     TT_FATAL(!violation, "{}", *violation);
 
     // The threshold counts transactions (one per block), credits count entries. ALL consumers
@@ -1419,10 +1688,11 @@ static dfb_txn_id_descriptor_t compute_txn_descriptor(
 
     dfb_txn_id_descriptor_t desc = {};
     desc.num_txn_ids = num_txn_ids;
-    desc.num_entries_to_process_threshold = static_cast<uint8_t>(entry_threshold / block_size);
+    // The hardware counts NoC packets, so a transaction larger than one packet counts packets_per_txn times.
+    desc.num_entries_to_process_threshold = static_cast<uint16_t>(entry_threshold / block_size * packets_per_txn);
     // Transactions each DM producer/consumer contributes per txn id, and each of its TCs.
-    desc.num_entries_per_txn_id = static_cast<uint8_t>(consumes_all ? per_txn_all : per_txn_all / num_prods_or_cons);
-    desc.num_entries_per_txn_id_per_tc = static_cast<uint8_t>(desc.num_entries_per_txn_id / num_tcs_per_risc);
+    desc.num_entries_per_txn_id = static_cast<uint16_t>(consumes_all ? per_txn_all : per_txn_all / num_prods_or_cons);
+    desc.num_entries_per_txn_id_per_tc = static_cast<uint16_t>(desc.num_entries_per_txn_id / num_tcs_per_risc);
     for (uint8_t i = 0; i < num_txn_ids; i++) {
         desc.txn_ids[i] = txn_ids[i];
     }
@@ -1440,7 +1710,8 @@ static uint8_t compute_optimal_txn_id_count(
     bool consumes_all,
     uint32_t block_size,
     bool credits_split,
-    uint32_t counter_share) {
+    uint32_t counter_share,
+    uint32_t packets_per_txn) {
     for (uint8_t n = 2; n <= ::dfb::NUM_TXN_IDS; n++) {
         if (!dfb_txn_descriptor_violation(
                 num_entries,
@@ -1450,7 +1721,8 @@ static uint8_t compute_optimal_txn_id_count(
                 consumes_all,
                 block_size,
                 credits_split,
-                counter_share)) {
+                counter_share,
+                packets_per_txn)) {
             return n;
         }
     }
@@ -1460,6 +1732,25 @@ static uint8_t compute_optimal_txn_id_count(
 bool has_dm_risc(uint16_t risc_mask) { return (risc_mask & 0xFF) != 0; }
 
 bool has_tensix_risc(uint16_t risc_mask) { return (risc_mask & 0x0F00) != 0; }
+
+// A side with implicit sync gets txn ids unless it is Tensix-only.
+static bool dfb_side_uses_txn_ids(const DataflowBufferConfig& config, bool is_producer) {
+    const uint16_t mask = is_producer ? config.producer_risc_mask : config.consumer_risc_mask;
+    const bool implicit_sync =
+        is_producer ? config.enable_producer_implicit_sync : config.enable_consumer_implicit_sync;
+    return implicit_sync && (has_dm_risc(mask) || !has_tensix_risc(mask));
+}
+
+uint8_t tensix_trisc_mask_for(const DataflowBufferConfig& config) {
+    uint8_t mask = 0;
+    if (has_tensix_risc(config.producer_risc_mask)) {
+        mask |= config.pack_on_trisc3 ? DFB_TRISC_ROLE_PRODUCER_T3 : DFB_TRISC_ROLE_PRODUCER_T2;
+    }
+    if (has_tensix_risc(config.consumer_risc_mask)) {
+        mask |= config.unpack_on_trisc3 ? DFB_TRISC_ROLE_CONSUMER_T3 : DFB_TRISC_ROLE_CONSUMER_T0;
+    }
+    return mask;
+}
 
 static std::pair<uint8_t, uint8_t> get_tc_counts(const DfbGroup& group) {
     uint8_t num_producer_tcs = 0;
@@ -1536,8 +1827,10 @@ static std::pair<uint16_t, uint32_t> compute_capacity_and_stride(const DataflowB
             // producer. Relay DFBs borrow a PrefetcherPipe / CrossNode ring whose producer h (pipe
             // credit lane h) owns entries h, h+P, ..., so interleave instead (stride P) to keep the
             // TC layout in step with the ring. TC counts are unaffected; consumers still round-robin
-            // one TC per producer and now see entries in ring order.
-            stride_in_entries = config.is_relay ? config.num_producers : 1;
+            // one TC per producer and now see entries in ring order. A BLOCKED relay producer already
+            // owns whole blocks h, h+P, ... (one block per pipe entry), so it keeps the block layout.
+            stride_in_entries =
+                (config.is_relay && config.pap != ::dfb::AccessPattern::BLOCKED) ? config.num_producers : 1;
             break;
         case ::dfb::AccessPattern::BLOCKED: {
             const uint32_t L = std::lcm(config.num_producers, config.num_consumers);
@@ -1664,7 +1957,8 @@ static dfb_txn_id_descriptor_t make_txn_descriptor(
         is_producer ? config.pap : config.cap,
         effective_block_size,
         dfb_dm_side_credits_split(dfb, is_producer),
-        dfb_dm_side_counter_share(dfb, is_producer));
+        dfb_dm_side_counter_share(dfb, is_producer),
+        dfb_packets_per_txn(dfb, is_producer));
 }
 
 uint8_t calculate_num_tile_counters(const DataflowBufferConfig& config, bool is_producer) {
@@ -1808,6 +2102,21 @@ uint32_t DataflowBufferImpl::serialized_size() const {
     return sz;
 }
 
+void DataflowBufferImpl::set_configured_address(uint32_t alloc_addr) {
+    // Fill alloc_addr per core in each group. All configured cores get the same address,
+    // including cores on which the DFB does not reserve backing memory.
+    if (core_lookup_.empty() || uniform_alloc_addr() != alloc_addr) {
+        ++config_generation_;
+    }
+    core_lookup_.clear();
+    for (size_t gi = 0; gi < groups.size(); gi++) {
+        for (auto& [core, addr] : groups[gi].l1_by_core) {
+            addr = alloc_addr;
+            core_lookup_.emplace(core, std::make_pair(gi, alloc_addr));
+        }
+    }
+}
+
 void DataflowBufferImpl::update_size(std::optional<uint32_t> new_entry_size, std::optional<uint32_t> new_num_entries) {
     if (!new_entry_size.has_value() && !new_num_entries.has_value()) {
         return;
@@ -1829,7 +2138,7 @@ void DataflowBufferImpl::update_size(std::optional<uint32_t> new_entry_size, std
 
     std::tie(capacity, stride_in_entries) = compute_capacity_and_stride(*this);
     validate_ring_extent(*this);
-    validate_implicit_burst_fits_one_packet(*this);
+    validate_implicit_bank_runs_aligned(*this);
 
     if (configs_finalized && MetalContext::instance(context_id_).hal().has_tile_counter_registers()) {
         const bool producer_is_tensix_only =
@@ -2181,7 +2490,7 @@ using namespace tt::tt_metal::experimental::dfb::detail;
 // DFB count rather than growing with the number of DFBs elsewhere in the program.
 uint32_t ProgramImpl::assign_dfb_device_slot(const DataflowBufferImpl& dfb) const {
     const auto& hal = MetalContext::instance(context_id_).hal();
-    const uint32_t max_slots = hal.has_tile_counter_registers() ? ::dfb::NUM_DFBS : hal.get_num_dataflow_buffers();
+    const uint32_t max_slots = hal.get_num_dataflow_buffers();
 
     uint64_t used_slots = 0;
     for (const auto& other : this->dataflow_buffers_) {
@@ -2201,7 +2510,10 @@ uint32_t ProgramImpl::assign_dfb_device_slot(const DataflowBufferImpl& dfb) cons
     return slot;
 }
 
-uint32_t ProgramImpl::add_dataflow_buffer(const CoreRangeSet& core_range_set, const DataflowBufferConfig& config) {
+uint32_t ProgramImpl::add_dataflow_buffer(
+    const CoreRangeSet& core_range_set,
+    const DataflowBufferConfig& config,
+    ttsl::optional_reference<const CoreRangeSet> allocation_core_range_set) {
     TT_FATAL(this->compiled_.empty(), "Cannot add dataflow buffer to an already compiled program {}", this->id);
 
     TT_FATAL(this->circular_buffers_.empty(), "Cannot add dataflow buffer to a program with circular buffers");
@@ -2244,6 +2556,9 @@ uint32_t ProgramImpl::add_dataflow_buffer(const CoreRangeSet& core_range_set, co
     dfb->context_id_ = this->context_id_;
 
     dfb->core_ranges = core_range_set.merge_ranges();
+    if (allocation_core_range_set.has_value()) {
+        dfb->allocation_placement = allocation_core_range_set->merge_ranges();
+    }
     dfb->config = config;
 
     dfb->device_slot = this->assign_dfb_device_slot(*dfb);
@@ -2286,13 +2601,33 @@ uint32_t ProgramImpl::add_dataflow_buffer(const CoreRangeSet& core_range_set, co
         }
     }
     if (!dfb->borrows_memory()) {  // borrowed dfb does not need to allocate
-        register_ephemeral_allocation(this->dfb_allocation_metadata_, dfb->core_ranges);
+        register_ephemeral_allocation(this->dfb_allocation_metadata_, dfb->allocation_core_ranges());
     }
 
     this->local_dataflow_buffer_allocation_needed_ = true;
     this->compile_and_allocate_needed_ = true;
 
     return dfb->id;
+}
+
+void ProgramImpl::validate_dataflow_buffer_noc_api_version(ContextId device_context_id) const {
+    const auto& context = MetalContext::instance(device_context_id);
+    // An ATT map selects NOC API v3 whatever the version option says.
+    if (!context.hal().has_tile_counter_registers() || context.rtoptions().get_quasar_noc_api_version() != 1 ||
+        context.rtoptions().get_noc_att_map().has_value()) {
+        return;
+    }
+    // NOC API v1 sends implicit-sync reads and writes as NIU commands, whose txn id is 4 bits, so a response counts
+    // against id & 15. The DFB pool hands out ids from HW_TXN_ID_MAX (31) down, so the ISR never sees a DFB's own
+    // ids complete and its kernels hang.
+    for (const auto& dfb : this->dataflow_buffers_) {
+        TT_FATAL(
+            !dfb_side_uses_txn_ids(dfb->config, /*is_producer=*/true) &&
+                !dfb_side_uses_txn_ids(dfb->config, /*is_producer=*/false),
+            "DFB {} uses implicit sync on a DM side, which TT_METAL_QUASAR_NOC_API_VERSION=1 does not support: "
+            "use NOC API v2 (the default) or explicit sync",
+            dfb->id);
+    }
 }
 
 // Allocates TCs and remapper indices, per (dfb, core).
@@ -2309,6 +2644,10 @@ void ProgramImpl::finalize_dataflow_buffer_configs() {
             if (dfb->configs_finalized) {
                 continue;
             }
+            TT_FATAL(
+                !dfb->config.unpack_on_trisc3 && !dfb->config.pack_on_trisc3,
+                "DFB {}: unpack_on_trisc3 / pack_on_trisc3 needs a Quasar device",
+                dfb->id);
             dfb->risc_mask = dfb->config.producer_risc_mask | dfb->config.consumer_risc_mask;
 
             DfbGroup group;
@@ -2396,6 +2735,7 @@ void ProgramImpl::finalize_single_dfb_config(
     std::shared_ptr<DataflowBufferImpl>& dfb, const CoreCoord& core, bool core_has_remapper) {
     const auto& config = dfb->config;
     std::vector<DFBRiscConfig> new_hw_risc_configs;
+    dfb_choose_block_layout(kernels_, *this, *dfb, dfb_num_dram_banks(context_id_), config.entry_size);
 
     // Finds the DfbGroup whose hw_risc_configs match new_hw_risc_configs (creating one
     // if none exists), extends its core_ranges to include `core`, and appends an
@@ -2460,14 +2800,21 @@ void ProgramImpl::finalize_single_dfb_config(
         "BindDataflowBufferToProducerConsumerKernels after creating kernels");
 
     // Quasar-only:
-    // Derive tensix_trisc_mask from the (now-final) risc masks.
+    // Derive tensix_trisc_mask (DFB_TRISC_ROLE_* bits) from the (now-final) risc masks.
     // has_tensix_risc checks bits 8-11 (zero on Gen1 masks).
-    //  - producer compute -> set trisc2 (bit 2)
-    //  - consumer compute -> set trisc0 (bit 0)
-    // TODO: if/when consumer-compute can target trisc3 instead of trisc0, that
-    // selection would need a dedicated DataflowBufferConfig field.
-    dfb->tensix_trisc_mask = (has_tensix_risc(config.producer_risc_mask) ? (1u << 2) : 0u) |
-                             (has_tensix_risc(config.consumer_risc_mask) ? (1u << 0) : 0u);
+    TT_FATAL(
+        !config.pack_on_trisc3 || has_tensix_risc(config.producer_risc_mask),
+        "DFB {}: pack_on_trisc3 needs a Quasar compute producer",
+        dfb->id);
+    TT_FATAL(
+        !config.unpack_on_trisc3 || has_tensix_risc(config.consumer_risc_mask),
+        "DFB {}: unpack_on_trisc3 needs a Quasar compute consumer",
+        dfb->id);
+    TT_FATAL(
+        !config.is_relay || !(config.pack_on_trisc3 || config.unpack_on_trisc3),
+        "DFB {}: a relay DFB cannot be packed or unpacked on trisc3 (relays run on trisc0 / trisc2 only)",
+        dfb->id);
+    dfb->tensix_trisc_mask = tensix_trisc_mask_for(config);
 
     const bool is_intra_tensix = config.tensix_scope.has_value() && *config.tensix_scope == TensixScope::INTRA;
 
@@ -2498,8 +2845,6 @@ void ProgramImpl::finalize_single_dfb_config(
             dfb->id,
             std::max(config.producer_block_size, config.consumer_block_size));
     }
-
-    validate_implicit_burst_fits_one_packet(*dfb);
 
     // TRISC pack/unpack store ring extent in uint32_t L1-aligned units; host rejects rings > L1 / uint32.
     validate_ring_extent(*dfb);
@@ -2896,7 +3241,7 @@ void ProgramImpl::finalize_single_dfb_config(
     // Producer and consumer sides are checked independently — the underlying hardware mechanism
     // is per-side (separate IE_1/IE_2 masks driving separate ISR handlers).
     if (dfb->groups.empty()) {
-        if (config.enable_producer_implicit_sync && !producer_is_tensix_only) {
+        if (dfb_side_uses_txn_ids(config, /*is_producer=*/true)) {
             const uint32_t producer_block_size = dfb_effective_block_entries(*dfb, /*is_producer=*/true);
             const bool producer_credits_split = dfb_dm_side_credits_split(*dfb, /*is_producer=*/true);
             const uint32_t producer_counter_share = dfb_dm_side_counter_share(*dfb, /*is_producer=*/true);
@@ -2907,7 +3252,8 @@ void ProgramImpl::finalize_single_dfb_config(
                 /*consumes_all=*/false,
                 producer_block_size,
                 producer_credits_split,
-                producer_counter_share);
+                producer_counter_share,
+                dfb_packets_per_txn(*dfb, /*is_producer=*/true));
             auto producer_txn_ids = txn_id_allocator_.allocate(num_prod_txn_ids);
             dfb->producer_txn_descriptor = compute_txn_descriptor(
                 config.num_entries,
@@ -2919,7 +3265,8 @@ void ProgramImpl::finalize_single_dfb_config(
                 config.pap,
                 producer_block_size,
                 producer_credits_split,
-                producer_counter_share);
+                producer_counter_share,
+                dfb_packets_per_txn(*dfb, /*is_producer=*/true));
             log_debug(
                 tt::LogMetal,
                 "DFB {} implicit sync: producer txn_ids=[{}] threshold={} per_txn={} per_tc={}",
@@ -2930,7 +3277,7 @@ void ProgramImpl::finalize_single_dfb_config(
                 dfb->producer_txn_descriptor.num_entries_per_txn_id_per_tc);
         }
 
-        if (config.enable_consumer_implicit_sync && !consumer_is_tensix_only) {
+        if (dfb_side_uses_txn_ids(config, /*is_producer=*/false)) {
             const bool consumes_all = (config.cap == ::dfb::AccessPattern::ALL);
             const uint32_t consumer_block_size = dfb_effective_block_entries(*dfb, /*is_producer=*/false);
             const bool consumer_credits_split = dfb_dm_side_credits_split(*dfb, /*is_producer=*/false);
@@ -2942,7 +3289,8 @@ void ProgramImpl::finalize_single_dfb_config(
                 /*consumes_all=*/consumes_all,
                 consumer_block_size,
                 consumer_credits_split,
-                consumer_counter_share);
+                consumer_counter_share,
+                dfb_packets_per_txn(*dfb, /*is_producer=*/false));
             auto consumer_txn_ids = txn_id_allocator_.allocate(num_cons_txn_ids);
             dfb->consumer_txn_descriptor = compute_txn_descriptor(
                 config.num_entries,
@@ -2954,7 +3302,8 @@ void ProgramImpl::finalize_single_dfb_config(
                 config.cap,
                 consumer_block_size,
                 consumer_credits_split,
-                consumer_counter_share);
+                consumer_counter_share,
+                dfb_packets_per_txn(*dfb, /*is_producer=*/false));
             log_debug(
                 tt::LogMetal,
                 "DFB {} implicit sync: consumer txn_ids=[{}] threshold={} per_txn={} per_tc={}",
@@ -3006,38 +3355,17 @@ void ProgramImpl::allocate_dataflow_buffers(const IDevice* device) {
         } else {
             const uint64_t computed_addr = allocate_dfb(
                 this->dfb_allocation_metadata_,
-                dfb->core_ranges,
+                dfb->allocation_core_ranges(),
                 dfb->total_size(),
                 device->allocator()->get_alignment(BufferType::DRAM));
             alloc_addr = static_cast<uint32_t>(computed_addr);
         }
-        // Fill alloc_addr per core in each group.  All cores of a DFB get the same alloc_addr so the L1 buffer is at a
-        // uniform absolute address on every physical core.
-        if (dfb->core_lookup_.empty() || dfb->uniform_alloc_addr() != alloc_addr) {
-            ++dfb->config_generation_;
-        }
-        dfb->core_lookup_.clear();
-        for (size_t gi = 0; gi < dfb->groups.size(); gi++) {
-            for (auto& [core, addr] : dfb->groups[gi].l1_by_core) {
-                addr = alloc_addr;
-                dfb->core_lookup_.emplace(core, std::make_pair(gi, alloc_addr));
-            }
-        }
+        dfb->set_configured_address(alloc_addr);
 
         // Propagate this primary's address to all alias secondaries immediately,
         // so they share the same L1 region without an additional allocator call.
         for (uint32_t sec_id : dfb->alias_secondary_ids) {
-            auto& sec = this->dataflow_buffers_[sec_id];
-            if (sec->core_lookup_.empty() || sec->uniform_alloc_addr() != alloc_addr) {
-                ++sec->config_generation_;
-            }
-            sec->core_lookup_.clear();
-            for (size_t gi = 0; gi < sec->groups.size(); gi++) {
-                for (auto& [core, addr] : sec->groups[gi].l1_by_core) {
-                    addr = alloc_addr;
-                    sec->core_lookup_.emplace(core, std::make_pair(gi, alloc_addr));
-                }
-            }
+            this->dataflow_buffers_[sec_id]->set_configured_address(alloc_addr);
         }
     }
     this->local_dataflow_buffer_allocation_needed_ = false;
@@ -3081,10 +3409,13 @@ ProgramImpl::dataflow_buffers() const {
 
 std::shared_ptr<tt::tt_metal::experimental::dfb::detail::DataflowBufferImpl> ProgramImpl::get_dataflow_buffer(
     uint32_t dfb_id) const {
-    if (!this->dataflow_buffer_by_id_.contains(dfb_id)) {
-        TT_THROW("No dataflow buffer with id {} exists in Program {}", dfb_id, this->id);
-    }
-    return dataflow_buffer_by_id_.at(dfb_id);
+    const auto it = this->dataflow_buffer_by_id_.find(dfb_id);
+    TT_FATAL(
+        it != this->dataflow_buffer_by_id_.end(),
+        "No dataflow buffer with id {} exists in Program {}",
+        dfb_id,
+        this->id);
+    return it->second;
 }
 
 void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& overrides) {
@@ -3125,7 +3456,7 @@ void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& o
                 "Aliased DFB {} was not overridden in alias group with "
                 "primary DFB {}. Aliased DFBs must have the same total size (entry_size * num_entries): when "
                 "one member is resized, every member of the group must be overridden to the same new total size "
-                "in one SetProgramRunArgs call.",
+                "in one Program::set_program_run_args call.",
                 member_id,
                 primary_id);
             if (!agreed_total.has_value()) {
@@ -3136,7 +3467,7 @@ void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& o
                 "Aliased DFBs in the alias group (primary DFB {}) have different total sizes ({} vs {} bytes) "
                 "after the requested override. Aliased DFBs must have the same total size (entry_size * "
                 "num_entries): every member of the group must be overridden to the same new total size in one "
-                "SetProgramRunArgs call.",
+                "Program::set_program_run_args call.",
                 primary_id,
                 agreed_total.value(),
                 it->second);
@@ -3144,7 +3475,14 @@ void ProgramImpl::apply_dfb_size_overrides(const std::vector<DfbSizeOverride>& o
     }
 
     for (const auto& o : overrides) {
-        get_dataflow_buffer(o.dfb_id)->update_size(o.entry_size, o.num_entries);
+        auto dfb = get_dataflow_buffer(o.dfb_id);
+        if (dfb->configs_finalized) {
+            // The block layout depends on entry_size: choose it for the new size before update_size checks the size
+            // and recomputes the txn descriptors with it.
+            dfb_choose_block_layout(
+                kernels_, *this, *dfb, dfb_num_dram_banks(context_id_), o.entry_size.value_or(dfb->config.entry_size));
+        }
+        dfb->update_size(o.entry_size, o.num_entries);
     }
 
     invalidate_dataflow_buffer_allocation();
@@ -3231,6 +3569,22 @@ std::vector<CoreRange> ProgramImpl::dataflow_buffers_unique_coreranges() const {
         i = 0;
     }
     return result;
+}
+
+// A ring is bank-major only if it has a BLOCKED side, so a Quasar compute kernel whose cores hold no such DFB is built
+// without the block lookup to save space.
+void ProgramImpl::set_dfb_page_order_define(const std::shared_ptr<Kernel>& kernel) const {
+    if (dynamic_cast<experimental::quasar::QuasarComputeKernel*>(kernel.get()) == nullptr) {
+        return;
+    }
+    for (const auto& logical_cr : kernel->logical_coreranges()) {
+        for (const auto& dfb : this->dataflow_buffers_on_corerange(logical_cr)) {
+            if (dfb->config.pap == AccessPattern::BLOCKED || dfb->config.cap == AccessPattern::BLOCKED) {
+                return;
+            }
+        }
+    }
+    kernel->add_defines({{DFB_PAGE_ORDER_ONLY_DEFINE, "1"}});
 }
 
 void ProgramImpl::set_dfb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const {

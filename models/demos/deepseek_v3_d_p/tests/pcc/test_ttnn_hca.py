@@ -4,7 +4,7 @@
 
 """
 PCC tests for the DeepSeek-V4 Heavily Compressed Attention (HCA) block (prefill), against the
-reference modeling_deepseek_v4.py.
+reference attention_ops.py.
 
 Every test drives a public forward -- no TtHCA private method is called directly:
   - TtHCACompressor.forward        compressed KV entries + block bias
@@ -23,19 +23,18 @@ from tracy import signpost
 
 import ttnn
 from models.common.utility_functions import comp_pcc
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4.modeling_deepseek_v4 import (
+from models.demos.deepseek_v3_d_p.reference.attention_ops import (
+    AttentionConfig,
     DeepseekV4Attention,
     DeepseekV4HCACache,
     DeepseekV4HCACompressor,
 )
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import V4_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tests.pcc.v4_test_utils import V4_CACHE_PCC, report_chunk_pccs
 from models.demos.deepseek_v3_d_p.tt.mla.compressor import TtHCACompressor
 from models.demos.deepseek_v3_d_p.tt.mla.heavily_compressed_attention import TtHCA
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 # Real (pre-pad) prompt lengths. prepare_input pads each up to compress_rate*sp, so the ragged ones
 # exercise the pad + trim + mask path.
@@ -52,11 +51,11 @@ _COMPRESSOR_PCC = 0.999
 def _config(model_config, num_hidden_layers=4):
     """Reference config from one variant's dimension constants.
 
-    ``q_lora_rank`` and ``o_groups`` are passed explicitly because DeepseekV4Config's defaults happen to
+    ``q_lora_rank`` and ``o_groups`` are passed explicitly because AttentionConfig's defaults happen to
     be Flash's values -- a Pro config that left them out would build Pro widths with Flash's latent and
     grouping, and the reference would agree with it, so PCC would pass on the wrong model."""
     m = model_config
-    cfg = DeepseekV4Config(
+    cfg = AttentionConfig(
         hidden_size=m.EMB_SIZE,
         head_dim=m.HEAD_DIM,
         num_attention_heads=m.NUM_ATTENTION_HEADS,
@@ -84,8 +83,8 @@ def _config(model_config, num_hidden_layers=4):
 # allocate_kv_cache become writable. The adapter would own the config, these floors and the golden-trace
 # dir, and serve both the `variant` fixture and whatever runtime is built.
 _VARIANTS = [
-    ("flash", DeepSeekV4FlashConfig, 0.997, 0.99, 0.998),
-    ("pro", DeepSeekV4ProConfig, 0.994, 0.98, 0.997),
+    ("flash", FlashShape, 0.997, 0.99, 0.998),
+    ("pro", ProShape, 0.994, 0.98, 0.997),
 ]
 _MODEL_CONFIGS = [pytest.param(cfg, id=name) for name, cfg, *_ in _VARIANTS]
 _MODEL_CONFIGS_CHUNKED = [pytest.param(cfg, chunked, id=name) for name, cfg, chunked, _, _ in _VARIANTS]

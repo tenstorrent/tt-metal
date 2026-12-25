@@ -58,20 +58,22 @@ void generate_unpack_tile_descriptor(ckernel::unpacker::unpack_tile_descriptor_t
     tile_descriptor.digest_size = 0;
 }
 
+// Pack/unpack config and counter values below are ones the LLK init/tilize/reduce paths write; fields they never
+// program stay 0.
 void generate_unpack_config(ckernel::unpacker::unpack_config_t& config) {
     config.out_data_format = 0;
-    config.throttle_mode = 1;
-    config.context_count = 2;
+    config.throttle_mode = 2;
+    config.context_count = 0;
     config.haloize_mode = 0;
     config.tileize_mode = 1;
-    config.upsample_rate = 3;
+    config.upsample_rate = 0;
     config.reserved_1 = 0;
     config.upsamle_and_interlave = 0;
     config.shift_amount = 16;
-    config.uncompress_cntx0_3 = 5;
+    config.uncompress_cntx0_3 = 0xf;
     config.force_shared_exp = 0;
     config.reserved_2 = 0;
-    config.uncompress_cntx4_7 = 2;
+    config.uncompress_cntx4_7 = 0xf;
     config.limit_addr = 28;
     config.fifo_size = 29;
 
@@ -81,57 +83,57 @@ void generate_unpack_config(ckernel::unpacker::unpack_config_t& config) {
     config.reserved_3 = 0;
     config.reserved_4 = 0;
     config.reserved_5 = 0;
-    config.unpack_if_sel_cntx0_3 = 6;
-    config.unpack_if_sel_cntx4_7 = 3;
-    config.unpack_src_reg_set_update = 1;
+    config.unpack_if_sel_cntx0_3 = 0;
+    config.unpack_if_sel_cntx4_7 = 0;
+    config.unpack_src_reg_set_update = 0;
     config.unpack_if_sel = 0;
 #endif
 }
 
 void generate_pack_config(ckernel::packer::pack_config_t& config) {
-    config.row_ptr_section_size = 12;
+    config.row_ptr_section_size = 0;
     config.exp_section_size = 24;
     config.l1_dest_addr = 16;
-    config.uncompress = 0;
-    config.add_l1_dest_addr_offset = 1;
+    config.uncompress = 1;
+    config.add_l1_dest_addr_offset = 0;
 #ifdef ARCH_WORMHOLE
-    config.addr_cnt_context = 2;
+    config.addr_cnt_context = 0;
 #elif defined(ARCH_BLACKHOLE)
     config.reserved_0 = 0;
 #endif
     config.out_data_format = 5;
     config.in_data_format = 5;
-    config.src_if_sel = 1;
-    config.l1_src_addr = 8;
+    config.src_if_sel = 0;
+    config.l1_src_addr = 0;
 #ifdef ARCH_WORMHOLE
-    config.dis_shared_exp_assembler = 1;
-    config.force_pack_per_max_xy_plane = 1;
-    config.enable_out_fifo = 1;
-    config.sub_l1_tile_header_size = 1;
+    config.dis_shared_exp_assembler = 0;
+    config.force_pack_per_max_xy_plane = 0;
+    config.enable_out_fifo = 0;
+    config.sub_l1_tile_header_size = 0;
     // REG8 banks have a different word-2 layout than REG1 (no all_pack_* fields,
     // add_tile_header_size at bit 17 per cfg_defines.h), so REG1-layout bits 18-23
     // read back 0 there; keep these mirror-compatible across all 4 banks
-    config.all_pack_disable_zero_compress = 1;
+    config.all_pack_disable_zero_compress = 0;
     config.all_pack_disable_zero_compress_ovrd = 0;
     config.add_tile_header_size = 0;
     config.reserved_1 = 0;
-    config.downsample_mask = 12;
-    config.downsample_shift_count = 4;
+    config.downsample_mask = 0;
+    config.downsample_shift_count = 0;
     config.read_mode = 0;
     config.exp_threshold_en = 1;
-    config.pack_l1_acc_disable_pack_zero_flag = 2;
+    config.pack_l1_acc_disable_pack_zero_flag = 0;
     config.reserved_2 = 0;
-    config.exp_threshold = 12;
+    config.exp_threshold = 113;
 #endif
 #ifdef ARCH_BLACKHOLE
-    config.disable_pack_zero_flag = 1;
+    config.disable_pack_zero_flag = 0;
     config.dis_shared_exp_assembler = 0;
     config.auto_set_last_pacr_intf_sel = 0;
-    config.enable_out_fifo = 1;
+    config.enable_out_fifo = 0;
     config.sub_l1_tile_header_size = 0;
-    config.pack_start_intf_pos = 2;
+    config.pack_start_intf_pos = 0;
     config.all_pack_disable_zero_compress_ovrd = 0;
-    config.add_tile_header_size = 1;
+    config.add_tile_header_size = 0;
     config.pack_dis_y_pos_start_offset = 0;
 #endif
 }
@@ -172,11 +174,11 @@ void generate_pack_edge_offset(ckernel::packer::pck_edge_offset_t& edge) {
 }
 
 void generate_pack_counters(ckernel::packer::pack_counters_t& counter) {
-    counter.pack_per_xy_plane = 4;
+    counter.pack_per_xy_plane = 0;
     counter.pack_reads_per_xy_plane = 8;
-    counter.pack_xys_per_til = 2;
+    counter.pack_xys_per_til = 0;
     counter.pack_yz_transposed = 0;
-    counter.pack_per_xy_plane_offset = 6;
+    counter.pack_per_xy_plane_offset = 0;
 }
 
 #if defined(ARCH_WORMHOLE) or defined(ARCH_BLACKHOLE)

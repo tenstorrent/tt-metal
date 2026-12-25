@@ -6,56 +6,65 @@
 
 #include <cstdint>
 #include <optional>
-#include <ranges>
 #include <algorithm>
+#include <set>
 
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
-#include "ttnn/operations/math.hpp"
-#include "ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
-#include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
-#include "ttnn/operations/ccl/common/types/ccl_types_args_emitters.hpp"
-#include "ttnn/operations/ccl/common/uops/command_lowering.hpp"
-#include "ttnn/operations/ccl/common/host/ccl_command_stream_builders.hpp"
-#include "ttnn/operations/ccl/common/host/ccl_worker_builder.hpp"
-#include "ttnn/operations/ccl/common/host/command_backend_runtime_args_overrider.hpp"
-
-using namespace tt::tt_metal;
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
-SliceReshardAsyncProgramFactory::cached_mesh_workload_t SliceReshardAsyncProgramFactory::create_mesh_workload(
-    const SliceReshardAsyncParams& args,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords,
-    const Tensor& tensor_args,
-    Tensor& tensor_return_value) {
-    tt::tt_metal::distributed::MeshWorkload mesh_workload;
-    std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_vars;
+namespace {
+// ccl/ is a unity build, so this file's helpers live in a per-source namespace.
+namespace CMAKE_UNIQUE_NAMESPACE {
 
-    for (const auto& coord : tensor_coords.coords()) {
-        auto cached_program = create_at(args, coord, tensor_args, tensor_return_value);
-        mesh_workload.add_program(ttnn::MeshCoordinateRange(coord), std::move(cached_program.program));
-        shared_vars.emplace(ttnn::MeshCoordinateRange(coord), std::move(cached_program.shared_variables));
+constexpr uint32_t kNumDirections = 2;
+constexpr const char* INPUT = "input";
+constexpr const char* OUTPUT = "output";
+constexpr const char* FINAL_SEM = "final";
+constexpr const char* BARRIER_SEM = "barrier";
+
+// The fabric target toward `peer`. Same resolution as legacy append_fabric_connection_rt_args: on a 2D fabric the
+// peer itself; on a 1D fabric the first direction, in the order N, S, E, W, Z, in which it is a neighbour.
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    tt::tt_fabric::FabricNodeId self,
+    tt::tt_fabric::FabricNodeId peer) {
+    using tt::tt_fabric::RoutingDirection;
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return tt::tt_metal::experimental::Fabric2DTargets{peer};
     }
-
-    return cached_mesh_workload_t{std::move(mesh_workload), std::move(shared_vars)};
+    for (const auto direction :
+         {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
+        const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
+        const auto it = neighbours.find(*peer.mesh_id);
+        if (it != neighbours.end() && std::ranges::find(it->second, peer.chip_id) != it->second.end()) {
+            return tt::tt_metal::experimental::Fabric1DTargets{direction};
+        }
+    }
+    TT_THROW("slice_reshard_async: no fabric direction from {} to {}", self, peer);
 }
 
-SliceReshardAsyncProgramFactory::cached_program_t SliceReshardAsyncProgramFactory::create_at(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     const SliceReshardAsyncParams& args,
     const ttnn::MeshCoordinate& mesh_coord,
-    const Tensor& tensor_args,
-    Tensor& tensor_return_value) {
-    const ttnn::Tensor& input_tensor = tensor_args;
-    const ttnn::Tensor& output_tensor = tensor_return_value;
-
-    tt::tt_metal::Program program{};
+    const Tensor& input_tensor,
+    const Tensor& output_tensor) {
+    using namespace tt::tt_metal;
+    const DFBSpecName OUT{"out"};
+    const TensorParamName INPUT_TENSOR{INPUT};
+    const TensorParamName OUTPUT_TENSOR{OUTPUT};
+    const GlobalSemaphoreParamName FINAL{FINAL_SEM};
+    const GlobalSemaphoreParamName BARRIER{BARRIER_SEM};
 
     auto* mesh_device = input_tensor.device();
     const auto& mesh_view = mesh_device->get_view();
@@ -78,11 +87,13 @@ SliceReshardAsyncProgramFactory::cached_program_t SliceReshardAsyncProgramFactor
     // Tensor Info
     const auto& input_tensor_shape = input_tensor.padded_shape();
     const auto& output_tensor_shape = output_tensor.padded_shape();
-    tt::tt_metal::Buffer* input_buffer = input_tensor.buffer();
-    tt::tt_metal::Buffer* output_buffer = output_tensor.buffer();
+    TT_FATAL(input_tensor.is_allocated(), "slice_reshard_async: input tensor buffer is null");
+    TT_FATAL(output_tensor.is_allocated(), "slice_reshard_async: output tensor buffer is null");
+    const auto& input_mesh_tensor = input_tensor.mesh_tensor();
+    const auto& output_mesh_tensor = output_tensor.mesh_tensor();
 
     // Get OP Config, topology config
-    uint32_t page_size = input_tensor.buffer()->page_size();
+    const uint32_t page_size = static_cast<uint32_t>(input_mesh_tensor.mesh_buffer().page_size());
     uint32_t num_sticks_per_outer_dim = input_tensor_shape[1] * input_tensor_shape[2];
     uint32_t input_outer_dim_size = input_tensor_shape[0];
     uint32_t output_outer_dim_size = output_tensor_shape[0];
@@ -113,7 +124,7 @@ SliceReshardAsyncProgramFactory::cached_program_t SliceReshardAsyncProgramFactor
         is_last_device ? 0 : std::max((int32_t)global_input_outer_dim_end - forward_device_output_start + 1, 0);
 
     // Get worker cores
-    CoreCoord core_grid(args.num_links * 2, 1);
+    CoreCoord core_grid(args.num_links * kNumDirections, 1);
     auto
         [num_cores,
          worker_core_ranges,
@@ -122,168 +133,221 @@ SliceReshardAsyncProgramFactory::cached_program_t SliceReshardAsyncProgramFactor
          num_sticks_per_core_group_1,
          num_sticks_per_core_group_2] = tt::tt_metal::split_work_to_cores(core_grid, num_sticks_per_outer_dim * 2);
 
-    // L1 Scratch CB Creation
-    uint32_t l1_scratch_cb_page_size_bytes = page_size;
-
+    // Reader -> writer DFB, triple buffered
     uint32_t num_sticks_to_write_per_packet = 1;
-    uint32_t cb_num_pages = 3 * num_sticks_to_write_per_packet;  // triple buffering
+    uint32_t dfb_num_entries = 3 * num_sticks_to_write_per_packet;  // triple buffering
     tt::DataFormat df = tt::tt_metal::datatype_to_dataformat_converter(input_tensor.dtype());
 
-    // CBs for transferring data between reader and writer
-    uint32_t sender_cb_index = tt::CB::c_in0;
-    tt::tt_metal::CircularBufferConfig cb_sender_config =
-        tt::tt_metal::CircularBufferConfig(cb_num_pages * l1_scratch_cb_page_size_bytes, {{sender_cb_index, df}})
-            .set_page_size(sender_cb_index, l1_scratch_cb_page_size_bytes);
-    CreateCircularBuffer(program, worker_core_ranges, cb_sender_config);
+    // One reader and one writer kernel per direction, on cores {link * 2 + direction, 0}. Direction 1 sends forward,
+    // direction 0 backward; is_first_chip/is_last_chip are as seen along the direction of travel.
+    ProgramSpec spec{.name = "slice_reshard_async"};
+    ProgramRunArgs run_args;
+    const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
+    for (uint32_t direction = 0; direction < kNumDirections; direction++) {
+        const KernelSpecName READER{direction ? "reader_fwd" : "reader_bwd"};
+        const KernelSpecName WRITER{direction ? "writer_fwd" : "writer_bwd"};
+        const auto& peer = direction ? forward_fabric_node_id : backward_fabric_node_id;
+        const uint32_t is_first_chip = direction ? is_first_device : is_last_device;
+        const uint32_t is_last_chip = direction ? is_last_device : is_first_device;
+        const uint32_t outer_dims_to_send = direction ? outer_dims_to_forward : outer_dims_to_backward;
 
-    // KERNEL CREATION
-    uint32_t num_directions = 2;
-    std::vector<tt::tt_metal::KernelHandle> reader_kernel_ids;
-    reader_kernel_ids.reserve(args.num_links * num_directions);
-    std::vector<tt::tt_metal::KernelHandle> writer_kernel_ids;
-    writer_kernel_ids.reserve(args.num_links * num_directions);
-    uint32_t stick_start_id = 0;
-    for (uint32_t link = 0; link < args.num_links; link++) {
-        uint32_t num_sticks_to_read = 0;
-        for (uint32_t direction = 0; direction < num_directions; direction++) {
-            CoreCoord core = {(link * num_directions) + direction, 0};
-            CoreCoord opposite_core = {(link * num_directions) + (1 - direction), 0};
-            CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
-            CoreCoord virtual_opposite_core = mesh_device->worker_core_from_logical_core(opposite_core);
-            if (core_group_1.contains(core)) {
-                num_sticks_to_read = num_sticks_per_core_group_1;
-            } else {
-                num_sticks_to_read = num_sticks_per_core_group_2;
-            }
-
-            // Reader
-            auto reader_kernel_config = tt::tt_metal::ReaderDataMovementConfig{};
-            reader_kernel_config.compile_args = {
-                direction ? is_first_device : is_last_device,
-                direction ? is_last_device : is_first_device,
-                sender_cb_index,  // cb_forward_id
-                direction,
-                page_size,
-            };
-            TensorAccessorArgs(*input_buffer).append_to(reader_kernel_config.compile_args);
-            auto worker_reader_kernel_id = tt::tt_metal::CreateKernel(
-                program,
-                "ttnn/cpp/ttnn/operations/experimental/ccl/slice_reshard_async/device/kernels/"
-                "minimal_default_reader.cpp",
-                {core},
-                reader_kernel_config);
-            reader_kernel_ids.push_back(worker_reader_kernel_id);
-
-            std::vector<uint32_t> reader_rt_args = {
-                input_tensor.buffer()->address(),                            // input_tensor_address
-                stick_start_id,                                              // stick_start_id
-                num_sticks_to_read,                                          // num_sticks_to_read
-                input_outer_dim_size,                                        // input_outer_dim_size
-                direction ? outer_dims_to_forward : outer_dims_to_backward,  // outer_dims_to_forward
-                outer_dims_from_forward,                                     // outer_dims_from_forward
-                outer_dims_to_keep_start,                                    // outer_dims_to_keep
-                outer_dims_to_keep_end,                                      // outer_dims_to_keep
-                num_sticks_per_outer_dim,                                    // num_sticks_per_outer_dim
-                args.final_semaphore.address()  // out_ready_sem_bank_addr (absolute address)
-            };
-            tt::tt_metal::SetRuntimeArgs(program, worker_reader_kernel_id, {core}, reader_rt_args);
-
-            // Writer
-            auto writer_kernel_config = tt::tt_metal::WriterDataMovementConfig{};
-            writer_kernel_config.compile_args = {
-                direction ? is_first_device : is_last_device,
-                direction ? is_last_device : is_first_device,
-                sender_cb_index,  // cb_forward_id
-                direction,
-            };
-            TensorAccessorArgs(*output_buffer).append_to(writer_kernel_config.compile_args);
-            auto worker_writer_kernel_id = tt::tt_metal::CreateKernel(
-                program,
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = READER,
+            .source = "ttnn/cpp/ttnn/operations/experimental/ccl/slice_reshard_async/device/kernels/"
+                      "minimal_default_reader.cpp",
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "input"}},
+            .global_semaphore_bindings = {GlobalSemaphoreBinding{
+                .global_semaphore_parameter_name = FINAL, .accessor_name = "out_ready_sem"}},
+            .compile_time_args =
+                {
+                    {"is_first_chip", is_first_chip},
+                    {"is_last_chip", is_last_chip},
+                    {"direction", direction},
+                    {"stick_size", page_size},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names = {"stick_start_id", "num_sticks_to_read"},
+                 .common_runtime_arg_names =
+                     {"input_outer_dim_size",
+                      "outer_dims_to_forward",
+                      "outer_dims_from_forward",
+                      "outer_dims_to_keep_start",
+                      "outer_dims_to_keep_end",
+                      "num_sticks_per_outer_dim"}},
+            .hw_config = ttnn::create_reader_datamovement_config(),
+        });
+        KernelSpec writer{
+            .unique_id = WRITER,
+            .source =
                 "ttnn/cpp/ttnn/operations/experimental/ccl/slice_reshard_async/device/kernels/"
                 "minimal_default_writer.cpp",
-                {core},
-                writer_kernel_config);
-            writer_kernel_ids.push_back(worker_writer_kernel_id);
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = DFBEndpointType::CONSUMER}},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "output"}},
+            .global_semaphore_bindings =
+                {
+                    GlobalSemaphoreBinding{.global_semaphore_parameter_name = FINAL, .accessor_name = "out_ready_sem"},
+                    GlobalSemaphoreBinding{.global_semaphore_parameter_name = BARRIER, .accessor_name = "barrier_sem"},
+                },
+            .compile_time_args =
+                {
+                    {"is_first_chip", is_first_chip},
+                    {"is_last_chip", is_last_chip},
+                    {"direction", direction},
+                    {"stick_size", page_size},
+                },
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"stick_start_id",
+                      "num_sticks_to_read",
+                      "out_ready_sem_noc0_x",
+                      "out_ready_sem_noc0_y",
+                      "barrier_sem_noc0_x",
+                      "barrier_sem_noc0_y"},
+                 .common_runtime_arg_names =
+                     {"output_outer_dim_size",
+                      "outer_dims_to_forward",
+                      "outer_dims_to_keep_start",
+                      "outer_dims_to_keep_end",
+                      "outer_dims_to_receive",
+                      "outer_dims_from_forward",
+                      "num_sticks_per_outer_dim",
+                      "use_barrier_sem"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        };
 
-            std::vector<uint32_t> writer_rt_args = {
-                input_tensor.buffer()->address(),                                // input_tensor_address
-                output_tensor.buffer()->address(),                               // output_tensor_address
-                page_size,                                                       // stick_size
-                stick_start_id,                                                  // stick_start_id
-                num_sticks_to_read,                                              // num_sticks_to_read
-                output_outer_dim_size,                                           // output_outer_dim_size
-                direction ? outer_dims_to_forward : outer_dims_to_backward,      // outer_dims_to_forward
-                outer_dims_to_keep_start,                                        // outer_dims_to_keep
-                outer_dims_to_keep_end,                                          // outer_dims_to_keep
-                direction ? outer_dims_from_backward : outer_dims_from_forward,  // outer_dims_to_receive
-                outer_dims_from_forward,                                         // outer_dims_from_forward
-                num_sticks_per_outer_dim,                                        // num_sticks_per_outer_dim
-                virtual_core.x,                                                  // out_ready_sem_noc0_x
-                virtual_core.y,                                                  // out_ready_sem_noc0_y
-                args.final_semaphore.address(),  // out_ready_sem_bank_addr (absolute address)
-                true,                            // use_barrier_semaphore
-                virtual_opposite_core.x,         // barrier_sem_noc0_x
-                virtual_opposite_core.y,         // barrier_sem_noc0_y
-                args.barrier_semaphore.address(),
-            };
-            if (direction) {
-                writer_rt_args.push_back(forward_fabric_node_id.has_value());
-                if (forward_fabric_node_id.has_value()) {
-                    const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
-                    tt::tt_fabric::append_fabric_connection_rt_args(
-                        src_fabric_node_id, forward_fabric_node_id.value(), link, program, {core}, writer_rt_args);
-                }
-                writer_rt_args.push_back(false);
-            } else {
-                writer_rt_args.push_back(false);
-                writer_rt_args.push_back(backward_fabric_node_id.has_value());
-                if (backward_fabric_node_id.has_value()) {
-                    const auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coord);
-                    tt::tt_fabric::append_fabric_connection_rt_args(
-                        src_fabric_node_id, backward_fabric_node_id.value(), link, program, {core}, writer_rt_args);
-                }
-            }
-            tt::tt_metal::SetRuntimeArgs(program, worker_writer_kernel_id, {core}, writer_rt_args);
+        KernelRunArgs reader_run_args{.kernel = READER};
+        reader_run_args.common_runtime_arg_values = {
+            {"input_outer_dim_size", input_outer_dim_size},
+            {"outer_dims_to_forward", outer_dims_to_send},
+            {"outer_dims_from_forward", outer_dims_from_forward},
+            {"outer_dims_to_keep_start", outer_dims_to_keep_start},
+            {"outer_dims_to_keep_end", outer_dims_to_keep_end},
+            {"num_sticks_per_outer_dim", num_sticks_per_outer_dim},
+        };
+        KernelRunArgs writer_run_args{.kernel = WRITER};
+        writer_run_args.common_runtime_arg_values = {
+            {"output_outer_dim_size", output_outer_dim_size},
+            {"outer_dims_to_forward", outer_dims_to_send},
+            {"outer_dims_to_keep_start", outer_dims_to_keep_start},
+            {"outer_dims_to_keep_end", outer_dims_to_keep_end},
+            {"outer_dims_to_receive", direction ? outer_dims_from_backward : outer_dims_from_forward},
+            {"outer_dims_from_forward", outer_dims_from_forward},
+            {"num_sticks_per_outer_dim", num_sticks_per_outer_dim},
+            {"use_barrier_sem", 1u},
+        };
+
+        std::set<CoreRange> direction_cores;
+        Table<NodeCoord, uint32_t> fabric_links;
+        uint32_t stick_start_id = 0;
+        for (uint32_t link = 0; link < args.num_links; link++) {
+            CoreCoord core = {(link * kNumDirections) + direction, 0};
+            CoreCoord opposite_core = {(link * kNumDirections) + (1 - direction), 0};
+            CoreCoord virtual_core = mesh_device->worker_core_from_logical_core(core);
+            CoreCoord virtual_opposite_core = mesh_device->worker_core_from_logical_core(opposite_core);
+            // Both cores of a link take the same sticks; the link's share is that of its direction-1 core.
+            const CoreCoord link_last_core = {(link * kNumDirections) + 1, 0};
+            const uint32_t num_sticks_to_read =
+                core_group_1.contains(link_last_core) ? num_sticks_per_core_group_1 : num_sticks_per_core_group_2;
+            const uint32_t core_sticks_to_read =
+                core_group_1.contains(core) ? num_sticks_per_core_group_1 : num_sticks_per_core_group_2;
+
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"stick_start_id", stick_start_id}, {"num_sticks_to_read", core_sticks_to_read}});
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {
+                    {"stick_start_id", stick_start_id},
+                    {"num_sticks_to_read", core_sticks_to_read},
+                    {"out_ready_sem_noc0_x", virtual_core.x},
+                    {"out_ready_sem_noc0_y", virtual_core.y},
+                    {"barrier_sem_noc0_x", virtual_opposite_core.x},
+                    {"barrier_sem_noc0_y", virtual_opposite_core.y},
+                });
+            direction_cores.insert(CoreRange(core));
+            fabric_links.emplace(core, link);
+            stick_start_id += num_sticks_to_read;
         }
-        stick_start_id += num_sticks_to_read;
+
+        if (peer.has_value()) {
+            const tt::tt_metal::experimental::FabricConnectionsSpecName routes{direction ? "fwd_routes" : "bwd_routes"};
+            spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+                .unique_id = routes,
+                .targets = fabric_target(*mesh_device, src_fabric_node_id, *peer),
+                .links = std::move(fabric_links),
+            });
+            writer.advanced_options.fabric_connection_bindings.push_back(
+                tt::tt_metal::experimental::FabricConnectionBinding{
+                    .fabric_connections_spec_name = routes, .accessor_name = direction ? "fwd" : "bwd"});
+        }
+        spec.kernels.push_back(std::move(writer));
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = direction ? "fwd" : "bwd",
+            .kernels = {READER, WRITER},
+            .target_nodes = CoreRangeSet(direction_cores)});
+        run_args.kernel_run_args.push_back(std::move(reader_run_args));
+        run_args.kernel_run_args.push_back(std::move(writer_run_args));
     }
 
-    return cached_program_t{std::move(program), {num_directions, reader_kernel_ids, writer_kernel_ids}};
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT, .entry_size = page_size, .num_entries = dfb_num_entries, .data_format_metadata = df});
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_TENSOR, .spec = input_mesh_tensor.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT_TENSOR, .spec = output_mesh_tensor.tensor_spec()},
+    };
+    spec.global_semaphore_parameters = {
+        GlobalSemaphoreParameter{.unique_id = FINAL}, GlobalSemaphoreParameter{.unique_id = BARRIER}};
+
+    run_args.tensor_args.emplace(INPUT_TENSOR, input_mesh_tensor);
+    run_args.tensor_args.emplace(OUTPUT_TENSOR, output_mesh_tensor);
+    run_args.global_semaphore_args.emplace(FINAL, std::cref(args.final_semaphore));
+    run_args.global_semaphore_args.emplace(BARRIER, std::cref(args.barrier_semaphore));
+
+    return {
+        .range = ttnn::MeshCoordinateRange(mesh_coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-void SliceReshardAsyncProgramFactory::override_runtime_arguments(
-    cached_mesh_workload_t& cached_workload,
+}  // namespace CMAKE_UNIQUE_NAMESPACE
+}  // namespace
+
+ttnn::device_operation::MeshWorkloadArtifacts SliceReshardAsyncProgramFactory::create_mesh_workload_artifacts(
     const SliceReshardAsyncParams& args,
     const Tensor& tensor_args,
-    Tensor& tensor_return_value) {
-    const ttnn::Tensor& output_tensor = tensor_return_value;
-
-    for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
-        auto& shared_vars = cached_workload.shared_variables.at(coordinate_range);
-
-        uint32_t core_idx = 0;
-        for (uint32_t link = 0; link < args.num_links; link++) {
-            for (uint32_t direction = 0; direction < shared_vars.num_directions; direction++) {
-                CoreCoord core = {(link * shared_vars.num_directions) + direction, 0};
-                auto& reader_runtime_args = GetRuntimeArgs(program, shared_vars.reader_kernel_ids[core_idx]);
-                auto& writer_runtime_args = GetRuntimeArgs(program, shared_vars.writer_kernel_ids[core_idx]);
-
-                // reader
-                auto& worker_reader_runtime_args = reader_runtime_args[core.x][core.y];
-                worker_reader_runtime_args[0] = tensor_args.buffer()->address();
-                worker_reader_runtime_args[9] = args.final_semaphore.address();
-
-                // writer
-                auto& worker_writer_runtime_args = writer_runtime_args[core.x][core.y];
-                worker_writer_runtime_args[0] = tensor_args.buffer()->address();
-                worker_writer_runtime_args[1] = output_tensor.buffer()->address();
-                worker_writer_runtime_args[14] = args.final_semaphore.address();
-                worker_writer_runtime_args[18] = args.barrier_semaphore.address();
-
-                core_idx++;
-            }
-        }
+    Tensor& tensor_return_value,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    const auto coords = tensor_coords.coords();
+    artifacts.programs.reserve(coords.size());
+    // Ring index and forward/backward neighbors depend on the coordinate, so each coord gets its own program.
+    for (const auto& coord : coords) {
+        artifacts.programs.push_back(
+            CMAKE_UNIQUE_NAMESPACE::build_program_at(args, coord, tensor_args, tensor_return_value));
     }
+    return artifacts;
+}
+
+tt::tt_metal::ProgramRunArgs SliceReshardAsyncProgramFactory::override_runtime_arguments(
+    const SliceReshardAsyncParams& args,
+    const Tensor& tensor_args,
+    Tensor& tensor_return_value,
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    tt::tt_metal::ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(tt::tt_metal::TensorParamName{INPUT}, tensor_args.mesh_tensor());
+    run_args.tensor_args.emplace(tt::tt_metal::TensorParamName{OUTPUT}, tensor_return_value.mesh_tensor());
+    run_args.global_semaphore_args.emplace(
+        tt::tt_metal::GlobalSemaphoreParamName{FINAL_SEM}, std::cref(args.final_semaphore));
+    run_args.global_semaphore_args.emplace(
+        tt::tt_metal::GlobalSemaphoreParamName{BARRIER_SEM}, std::cref(args.barrier_semaphore));
+    return run_args;
 }
 
 }  // namespace ttnn::experimental::prim

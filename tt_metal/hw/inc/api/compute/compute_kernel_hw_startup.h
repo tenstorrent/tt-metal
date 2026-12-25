@@ -15,6 +15,9 @@
 
 #ifdef TRISC_MATH
 #include "llk_math_common_api.h"
+#ifdef ARCH_QUASAR
+#include "llk_sfpu_common_api.h"
+#endif
 #include "llk_math_eltwise_unary_sfpu_init.h"
 #endif
 
@@ -77,13 +80,12 @@ ALWI void compute_kernel_hw_startup(uint32_t icb0, uint32_t icb1, uint32_t ocb) 
     PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
     PACK((llk_pack_init<PackMode::Default>(ocb)));
     PACK((llk_pack_dest_init<DST_ACCUM_MODE, PackMode::Default>(ocb)));
-
-    ComputeKernelSentinel::instance().set_srca(src_a_cb).set_srcb(src_b_cb).set_pack(ocb);
 #else
     UNPACK((llk_unpack_hw_configure(src_a_cb, src_b_cb)));
 
     MATH((llk_math_pack_sync_init()));
     MATH((llk_math_hw_configure<DST_ACCUM_MODE>(src_a_cb, src_b_cb)));
+    MATH((llk_sfpu_hw_configure<DST_ACCUM_MODE>()));
 
     PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(ocb)));
     PACK((llk_pack_init(ocb)));
@@ -93,9 +95,10 @@ ALWI void compute_kernel_hw_startup(uint32_t icb0, uint32_t icb1, uint32_t ocb) 
     // TODO: once the Quasar compute API is ported to 2.0, move this into compute_semaphore_hw_startup()
     // (semaphore_compute_impl.h) as an ARCH_QUASAR branch, called from the 2.0 hw_startup, and drop it here.
     // https://github.com/tenstorrent/tt-metal/issues/60164
-    PACK((ckernel::trisc::t6_semaphore_init(ckernel::trisc::semaphore::PACK_UNPACK, 0, COMPUTE_SEMAPHORE_MAX)));
+    PACK((ckernel::trisc::t6_semaphore_init(ckernel::trisc::semaphore::PACK_UNPACK_L1, 0, COMPUTE_SEMAPHORE_MAX)));
 #endif
 #endif
+    ComputeKernelSentinel::instance().set_srca(src_a_cb).set_srcb(src_b_cb).set_pack(ocb);
 }
 
 // clang-format off

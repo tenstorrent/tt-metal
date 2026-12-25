@@ -14,22 +14,76 @@ using namespace ckernel::trisc;
 using namespace ckernel::math;
 
 /**
+ * @brief Shape the phase-major gate and schedule see for a broadcast tile.
+ *
+ * The scalar schedule steps FPU row groups over the whole tile, so for a HiFi multiply it takes the tile as 16-row faces of its padded rows
+ * (@ref padded_tile_rows): two tiny faces, one row group each, are one 16-row face, and a tile of 16-row faces keeps its face count. One tiny face does not
+ * fill a 16-row face: its shape has 0 faces, which the scalar gate rejects, so that tile runs the per-face fallback. Every other broadcast keeps the tile
+ * shape.
+ *
+ * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
+ * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity
+ * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
+ */
+template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline decltype(auto) broadcast_phase_major_shape(const TensorShape& tensor_shape)
+{
+    if constexpr (
+        BROADCAST_TYPE == BroadcastType::SCALAR && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+    {
+        return make_tensor_shape(MAX_FACE_R_DIM, MAX_FACE_C_DIM, 1 /*num_faces_r_dim*/, padded_tile_rows(tensor_shape) / MAX_FACE_R_DIM /*num_faces_c_dim*/);
+    }
+    else
+    {
+        return (tensor_shape);
+    }
+}
+
+/**
  * @brief Sets up mop config for elementwise binary broadcast operations.
  *
  * Broadcast only operates on the SrcB register.
  *
  * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam BROADCAST_TYPE: Sets the broadcast type (must not be NONE for this op), values = <COL/ROW/SCALAR>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, see @ref _llk_math_eltwise_binary_phase_major_selected_ for the phase-major gate
  * @param fidelity: Resolved source-format phase schedule.
  * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
  * @param acc_to_dest: When true, accumulate into dest even at LoFi. HiFi partial products still accumulate; without this flag the first phase overwrites.
+ * @param phase_major_shape: The shape the phase-major gate and schedule see; must be @ref broadcast_phase_major_shape of tensor_shape, and the same shape
+ * @ref _llk_math_eltwise_binary_broadcast_addrmod_ got, so both gates take the same schedule
+ * @note Run after @ref _llk_math_eltwise_binary_broadcast_addrmod_ with the same template arguments: the phase-major schedule uses the address mods it
+ * programs.
  */
-template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE>
-inline void _llk_math_eltwise_binary_broadcast_mop_config_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape, bool acc_to_dest = false)
+template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline void _llk_math_eltwise_binary_broadcast_mop_config_(
+    const MathFidelitySchedule fidelity, const TensorShape& tensor_shape, bool acc_to_dest, const TensorShape& phase_major_shape)
 {
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
+    if constexpr (
+        BROADCAST_TYPE == BroadcastType::SCALAR && ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
+    {
+        [[maybe_unused]] const TensorShape expected_shape = broadcast_phase_major_shape<ELTWISE_BINARY_TYPE, BROADCAST_TYPE, MATH_FIDELITY_TYPE>(tensor_shape);
+        LLK_ASSERT(phase_major_shape == expected_shape, "The phase-major shape must be the one broadcast_phase_major_shape derives from the tile shape");
+    }
+
+    if (_llk_math_eltwise_binary_phase_major_selected_<
+            ELTWISE_BINARY_TYPE,
+            BROADCAST_TYPE,
+            EltwiseBinaryReuseDestType::NONE,
+            MATH_FIDELITY_TYPE,
+            false /*ENABLE_DIRECT_INDEXING*/>(fidelity, phase_major_shape, acc_to_dest))
+    {
+        // The shared phase-major MOP; the replay buffer holds only the non-accumulating phase 0 (and for scalar the later phases' step ops), as main's HiFi
+        // broadcast does.
+        _llk_math_eltwise_binary_phase_major_mop_<phase_major_path<BROADCAST_TYPE, EltwiseBinaryReuseDestType::NONE>()>(
+            fidelity, phase_major_shape, acc_to_dest);
+        return;
+    }
+
     // Same count as non-broadcast math: two ELWs per tiny face on quasar_4row.
-    const std::uint32_t num_eltwise_instrn_per_face = _eltwise_binary_rows_per_face_(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
+    const std::uint32_t num_eltwise_instrn_per_face = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
 
     constexpr auto SRCB_BROADCAST_TYPE = (BROADCAST_TYPE == BroadcastType::COL)
                                              ? p_elwise::SRCB_BCAST_COL
@@ -48,11 +102,14 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(const MathFidelitySch
         eltwise_binary_func<ELTWISE_BINARY_TYPE, p_elwise::CLR_SRCAB_VLD, SRCB_BROADCAST_TYPE, ADDR_MOD_1>(advancing_acc);
 
     const std::uint32_t replay_buf_len = fidelity.phase_count - 1;
+    LLK_ASSERT(replay_buf_len <= FALLBACK_BROADCAST_REPLAY_LEN_MAX, "The high-fidelity broadcast replay is at most three slots");
+    // At the top of replay bank 0, out of the way of the SFPU bodies recorded from slot 0 upwards, like the phase-major schedules.
+    constexpr std::uint32_t replay_buf_base = broadcast_replay_base<FALLBACK_BROADCAST_REPLAY_LEN_MAX>();
 
     if (high_fidelity)
     {
         load_replay_buf(
-            0 /*start*/,
+            replay_buf_base /*start*/,
             replay_buf_len,
             false /*exec_while_loading*/,
             0 /*set_mutex*/,
@@ -81,8 +138,9 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(const MathFidelitySch
     ROW -> Unpacker unpacks 4 (default in 32x32 tile) faces: F0, F1, F0, F1, SrcB Inc = 0
     COL -> Unpacker unpacks 4 (default in 32x32 tile) faces: F0, F0, F2, F2, SrcB Inc += ELTWISE_MATH_ROWS
     */
-    ckernel_template temp = high_fidelity ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(0, replay_buf_len, 0, 0, 0, 0), eltwise_binary_op)
-                                          : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, eltwise_binary_op);
+    ckernel_template temp = high_fidelity
+                                ? ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, TT_OP_REPLAY(replay_buf_base, replay_buf_len, 0, 0, 0, 0), eltwise_binary_op)
+                                : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, eltwise_binary_op);
 
     // Only need to clear per face for ROW/COL, since SCALAR only has 1 face from the unpacker.
     // COL clears the SrcB counter (ADDR_MOD_2); ROW keeps the counter (ADDR_MOD_0).
@@ -101,13 +159,28 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(const MathFidelitySch
 /**
  * @brief Sets up addrmods for elementwise binary broadcast operations.
  *
+ * @tparam ELTWISE_BINARY_TYPE: Type of eltwise binary op, values = <ELWADD/ELWSUB/ELWMUL>
  * @tparam BROADCAST_TYPE: Sets the broadcast type (must not be NONE for this op), values = <COL/ROW/SCALAR>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity, see @ref _llk_math_eltwise_binary_phase_major_selected_ for the phase-major gate
  * @param fidelity: Resolved source-format phase schedule.
+ * @param phase_major_shape: The shape the phase-major gate sees, from @ref broadcast_phase_major_shape of the operand tile (not the operand tile itself); the
+ * same shape @ref _llk_math_eltwise_binary_broadcast_mop_config_ gets
  */
-template <BroadcastType BROADCAST_TYPE>
-inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedule fidelity)
+template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& phase_major_shape)
 {
     static_assert((BROADCAST_TYPE != BroadcastType::NONE), "Broadcast type cannot be NONE for this operation");
+
+    if (_llk_math_eltwise_binary_phase_major_selected_<
+            ELTWISE_BINARY_TYPE,
+            BROADCAST_TYPE,
+            EltwiseBinaryReuseDestType::NONE,
+            MATH_FIDELITY_TYPE,
+            false /*ENABLE_DIRECT_INDEXING*/>(fidelity, phase_major_shape, false /*acc_to_dest*/))
+    {
+        _llk_math_eltwise_binary_phase_major_addrmod_<phase_major_path<BROADCAST_TYPE, EltwiseBinaryReuseDestType::NONE>()>(fidelity);
+        return;
+    }
 
     constexpr std::uint8_t num_srb_rows_inc = (BROADCAST_TYPE == BroadcastType::COL) ? ELTWISE_MATH_ROWS : 0;
     const bool math_fidelity_enable         = fidelity.phase_count > 1;
@@ -135,6 +208,109 @@ inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedu
     if (math_fidelity_enable)
     {
         addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}, .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}.set(ADDR_MOD_3);
+    }
+}
+
+/**
+ * @brief True when a HiFi3 or HiFi4 column broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_column_pairs_: three or more fidelity phases after
+ * the source formats, four faces of 16 rows, and two row groups per face. The 16-row check is the one the face-local phase-major gate makes
+ * (@ref _llk_math_eltwise_binary_phase_major_selected_), so the pass takes only tiles that schedule takes.
+ *
+ * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
+ * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity
+ * @param fidelity: Resolved source-format phase schedule.
+ * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
+ */
+template <BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+inline bool broadcast_column_pairs_selected(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
+{
+    if constexpr (
+        BROADCAST_TYPE != BroadcastType::COL || (MATH_FIDELITY_TYPE != ckernel::MathFidelity::HiFi3 && MATH_FIDELITY_TYPE != ckernel::MathFidelity::HiFi4) ||
+        MAX_FACE_R_DIM != 2 * ELTWISE_MATH_ROWS)
+    {
+        return false;
+    }
+    else
+    {
+        return fidelity.phase_count > 2 && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM;
+    }
+}
+
+/**
+ * @brief Sets up addrmods and mop config for a HiFi3 or HiFi4 column broadcast multiply of a four-face tile, see @ref broadcast_column_pairs_selected.
+ *
+ * The unpacker posts each SrcB face once per face, and both faces of a face row broadcast the same source face. Math runs a face row in one pass,
+ * phase-major over its four row groups, so a dependent phase issues four instructions behind its producer. Phase 0 releases the first face's SrcB post
+ * after its two row groups and reads the second post from then on.
+ *
+ * Only ELWMUL has a fidelity above LoFi (init static_asserts it), so the gate that reaches this function is false for ELWADD and ELWSUB.
+ *
+ * @tparam FPU_ROWS: Rows one FPU instruction covers; the pass is built for the 8-row FPU and does nothing for another value (it is never taken there)
+ * @param fidelity: Resolved source-format phase schedule with phase_count > 2.
+ * @param acc_to_dest: When true, the first phase accumulates into dest as well.
+ */
+template <std::uint32_t FPU_ROWS = ELTWISE_MATH_ROWS>
+inline void _llk_math_eltwise_binary_broadcast_column_pairs_(const MathFidelitySchedule fidelity, const bool acc_to_dest)
+{
+    // The pass spans the two row groups of a face of the 8-row FPU. A four-row build never takes it (broadcast_column_pairs_selected is false at compile
+    // time there) but still compiles this function, so its instantiation is empty; the static_assert holds for every build that runs the pass.
+    if constexpr (MAX_FACE_R_DIM == 2 * FPU_ROWS)
+    {
+        constexpr std::uint32_t BCAST       = p_elwise::SRCB_BCAST_COL;
+        constexpr std::uint32_t PASS_GROUPS = 2 * (MAX_FACE_R_DIM / FPU_ROWS);
+        static_assert(PASS_GROUPS == 4, "the pass is unrolled by hand for four row groups");
+        // Back to the first row group of the pass: two's complement, val() masks the increment to the field width.
+        constexpr std::uint32_t rewind = (PASS_GROUPS - 1) * FPU_ROWS;
+
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.incr = FPU_ROWS}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_0);
+        // Second face of the pass: SrcB back to the start of the face.
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 0}}.set(ADDR_MOD_1);
+        // End of the pass: next face row, first fidelity phase.
+        addr_mod_t {.srca = {.incr = FPU_ROWS}, .srcb = {.clr = 1}, .dest = {.incr = FPU_ROWS}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_2);
+        addr_mod_t {
+            .srca     = {.incr = static_cast<std::uint8_t>(-rewind)},
+            .srcb     = {.clr = 1},
+            .dest     = {.incr = static_cast<std::uint16_t>(-rewind)},
+            .fidelity = {.incr = fidelity.phase_increment, .clr = 0}}
+            .set(ADDR_MOD_3);
+
+        // Four slots hold phase 0, three the steps of a later phase. TTI encodings must be immediates, so the accumulate bit is a literal in each branch.
+        constexpr std::uint32_t PHASE0_SLOTS      = PASS_GROUPS;
+        constexpr std::uint32_t LATER_PHASE_SLOTS = PASS_GROUPS - 1;
+        constexpr std::uint32_t REPLAY_LEN        = PHASE0_SLOTS + LATER_PHASE_SLOTS;
+        constexpr std::uint32_t REPLAY_BASE       = broadcast_replay_base<REPLAY_LEN>();
+        load_replay_buf<REPLAY_BASE, REPLAY_LEN>(
+            [acc_to_dest]
+            {
+                if (acc_to_dest)
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+                }
+                else
+                {
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_SRCB_VLD, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                    TTI_ELWMUL(p_elwise::CLR_NONE, 0 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/);
+                }
+                TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_1, 0 /*dst*/);
+                TTI_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_0, 0 /*dst*/);
+            });
+        ckernel_template temp(
+            2 /*outer loop: face rows*/,
+            fidelity.phase_count - 1 /*inner loop: later phases*/,
+            TT_OP_REPLAY(
+                REPLAY_BASE + PHASE0_SLOTS /*start_idx*/, LATER_PHASE_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+            TT_OP_ELWMUL(p_elwise::CLR_NONE, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_3, 0 /*dst*/));
+        temp.set_start_op(
+            TT_OP_REPLAY(REPLAY_BASE /*start_idx*/, PHASE0_SLOTS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        temp.set_last_inner_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+        temp.set_last_outer_loop_instr(TT_OP_ELWMUL(p_elwise::CLR_SRCAB_VLD, 1 /*en_dst_acc*/, BCAST, ADDR_MOD_2, 0 /*dst*/));
+        temp.program_bank0_sw_cntl(instrn_buffer);
     }
 }
 
@@ -192,11 +368,21 @@ inline void _llk_math_eltwise_binary_broadcast_init_(
         MATH_FIDELITY_TYPE == ckernel::MathFidelity::LoFi || ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL,
         "Math fidelity larger than LoFi only works with Eltwise MUL");
     const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
-    _llk_math_eltwise_binary_broadcast_addrmod_<BROADCAST_TYPE>(fidelity);
-    _llk_math_eltwise_binary_broadcast_mop_config_<ELTWISE_BINARY_TYPE, BROADCAST_TYPE>(fidelity, tensor_shape, acc_to_dest);
+    if (broadcast_column_pairs_selected<BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, tensor_shape))
+    {
+        _llk_math_eltwise_binary_broadcast_column_pairs_(fidelity, acc_to_dest);
+    }
+    else
+    {
+        // The address mods depend on the shape only through the phase-major gate.
+        const TensorShape& phase_major_shape = broadcast_phase_major_shape<ELTWISE_BINARY_TYPE, BROADCAST_TYPE, MATH_FIDELITY_TYPE>(tensor_shape);
+        _llk_math_eltwise_binary_broadcast_addrmod_<ELTWISE_BINARY_TYPE, BROADCAST_TYPE, MATH_FIDELITY_TYPE>(fidelity, phase_major_shape);
+        _llk_math_eltwise_binary_broadcast_mop_config_<ELTWISE_BINARY_TYPE, BROADCAST_TYPE, MATH_FIDELITY_TYPE>(
+            fidelity, tensor_shape, acc_to_dest, phase_major_shape);
+    }
 
-    // Each dest tile uses its total face rows, but takes at least one full face.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    // Each face takes at least MAX_FPU_ROWS (8) Dest rows: face_r_dim >= 8 is dense, face_r_dim < 8 is sparse with one face per 8-row slot.
+    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();

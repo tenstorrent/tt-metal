@@ -31,7 +31,7 @@
 // effect is "the face starting at Dst row OFFSET_ROWS is negated".
 //
 // Units. The offset register counts Dst ROWS, and one 32x32 tile is 64 of them
-// (DstTileSizeLog2[DstTileShape::Tile32x32] == 6, and math::set_dst_write_addr computes
+// (DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)] == 6, and math::set_dst_write_addr computes
 // tile_index << 6). That is what makes the two real call patterns meaningful:
 //   64  whole-tile rebase   -- deepseek_top32_rm's `tile_offset` (dst_index << 6)
 //    2  column-group flip   -- topk_xl's `odd_col_offset`, and deepseek's too
@@ -78,7 +78,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-        formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+        formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
 
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
@@ -117,7 +117,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
 
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /* is_int_fpu_en */, PackMode::Default>(
-        TILE_NUM_FACES, formats.math);
+        ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
 
     _llk_math_eltwise_unary_sfpu_init_<SfpuType::unused>();
 

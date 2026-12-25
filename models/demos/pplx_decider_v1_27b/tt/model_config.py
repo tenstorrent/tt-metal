@@ -48,11 +48,16 @@ class PplxDeciderModelArgs(Qwen36ModelArgs):
         # (tests/test_conv_bench.py): C=1280, chunk 128 vs default 320: T=256 25.9 vs 31.8 us, T=1024 57.3 vs 74.6 us,
         # bit-exact. PPLX_KDA_CONV_CHUNK overrides.
         self.kda_conv_chunk_cap = int(os.environ.get("PPLX_KDA_CONV_CHUNK", "128"))
+        # Dense-MLP precision: BFP4 gate/up + LoFi, the point this model's latency and decision accuracy were validated
+        # at (qwen36's default is BFP8 + HiFi2).
+        self.mlp_gateup_dtype = ttnn.bfloat4_b
+        self.mlp_math_fidelity = ttnn.MathFidelity.LoFi
         if self.num_devices > 1:
             logger.info(
                 f"pplx prefill CCL: fused_dist_norm={self.prefill_fused_dist_norm} agmm_bf8={self.prefill_agmm_bf8} "
                 f"ccl_topology={self.ccl_topology()} (num_devices={self.num_devices}, "
-                f"fabric={ttnn.get_fabric_config()}) tuned sdpa={self.prefill_sdpa_config_fn is not None} "
+                f"fabric={ttnn.get_fabric_config(self.mesh_device)}) "
+                f"tuned sdpa={self.prefill_sdpa_config_fn is not None} "
                 f"agmm={self.prefill_agmm_config_fn is not None} rs={self.prefill_rs_hparams} "
                 f"rs_bf8={self.prefill_rs_bf8} small_m_max={self.prefill_small_m_max}"
             )
@@ -77,7 +82,7 @@ class PplxDeciderModelArgs(Qwen36ModelArgs):
             ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
             ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         )
-        fabric = ttnn.get_fabric_config()
+        fabric = ttnn.get_fabric_config(self.mesh_device)
         if self.num_devices > 2 and fabric in ring_fabrics:
             return ttnn.Topology.Ring
         if mode == "ring" and not getattr(self, "_ccl_ring_warned", False):

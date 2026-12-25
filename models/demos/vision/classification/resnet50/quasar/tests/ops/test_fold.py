@@ -50,8 +50,8 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import _nearest_y
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from models.common.utility_functions import _nearest_y, is_quasar, is_ttsim
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
 def pad_and_fold_conv_activation_for_unity_stride(activation_pyt_nchw_tensor, pad_h, pad_w, stride_h, stride_w):
@@ -94,6 +94,15 @@ def _fit_cores(total_rows, device):
     return num_cores, grid
 
 
+# On Quasar, the sharded row-major width-height transpose copies rows with the RoCC address generator
+# (idma_copy_rows). ttsim doesn't model that instruction and aborts the whole pytest process, so these cases are
+# skipped there (an xfail can't catch the abort). They run on the Quasar emulator.
+_SKIP_TTSIM_ADDRGEN = pytest.mark.skipif(
+    is_ttsim() and is_quasar(), reason="ttsim doesn't model the Quasar address generator used by the sharded transpose"
+)
+
+
+@_SKIP_TTSIM_ADDRGEN
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize("batch_size", [1, 2], ids=["b1", "b2"])
 def test_quasar_fold(mesh_device, batch_size):

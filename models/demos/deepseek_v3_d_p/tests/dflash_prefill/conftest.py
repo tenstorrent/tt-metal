@@ -21,7 +21,7 @@ def is_drafter(m) -> bool:
 
 
 def normalize_rope_config(config):
-    """K2.6 ships its yarn rope under DeepSeek's ``deepseek_yarn`` type in the new ``rope_parameters``
+    """A drafter can supply YaRN settings under DeepSeek's ``deepseek_yarn`` type in the new ``rope_parameters``
     schema. transformers' ROPE_INIT_FUNCTIONS has no ``deepseek_yarn`` entry, so the reference's rotary
     embedding raises ``KeyError: 'deepseek_yarn'`` at build time. Remap it to the standard ``yarn`` init in
     whichever field this transformers version actually reads (``rope_parameters`` and/or ``rope_scaling``),
@@ -76,7 +76,7 @@ def _load_hf_drafter(load_weights: bool = True):
     (a soft/expected condition); raises ``RuntimeError`` when the model/config genuinely fails to build."""
     path = os.environ.get(HF_ENV)
     if not path or not os.path.exists(path):
-        pytest.skip(f"set {HF_ENV}=/path/to/Kimi-K2.x-DFlash (dir with config.json [+ model.safetensors])")
+        pytest.skip(f"set {HF_ENV}=/path/to/Kimi-K3-DSpark (dir with config.json [+ model.safetensors])")
     try:
         config = normalize_rope_config(AutoConfig.from_pretrained(path, trust_remote_code=True))
         model = DFlashDraftModel(config).float().eval()

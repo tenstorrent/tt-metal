@@ -60,6 +60,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig(&formats_array)[2] = params.formats;
 #endif
     const std::uint32_t num_faces = params.num_faces;
+    const bool narrow_tile        = params.NARROW_TILE;
     // face_r_dim = 16 → normal tile (Phase 1); face_r_dim < 16 → tiny tile (Phase 2),
     // which exercises the `canonical_unpA_tile_x_dim_cntx(face_r_dim)` restore branch.
     const std::uint32_t face_r_dim = params.TEST_FACE_R_DIM;
@@ -71,16 +72,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats_array[run].unpack_B_src,
         formats_array[run].unpack_A_dst,
         formats_array[run].unpack_B_dst,
-        face_r_dim,
-        face_r_dim,
-        num_faces,
-        num_faces);
+        ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces),
+        ckernel::make_tensor_shape_from_legacy(face_r_dim, num_faces));
 
     const std::uint32_t tilize_num_faces = num_faces;
     const std::uint32_t block_ct_dim     = _llk_unpack_tilize_block_ct_dim_wrapper_(1);
 
     _llk_unpack_tilize_init_wrapper_(
-        formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /* ct_dim */, face_r_dim, false /* narrow_tile */, tilize_num_faces);
+        formats_array[run].unpack_A_src, formats_array[run].unpack_A_dst, 1 /* ct_dim */, face_r_dim, narrow_tile, tilize_num_faces);
     _llk_unpack_tilize_wrapper_(
         L1_ADDRESS(params.buffer_A[0]),
         0 /* tile_index */,
@@ -89,7 +88,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         block_ct_dim,
         face_r_dim,
         tilize_num_faces,
-        false /* narrow_tile */);
+        narrow_tile);
 
     // Wait until the packer has written the tilized tile to the scratch buffer.
     t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE);
@@ -127,6 +126,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool is_int_fpu_en        = false;
     const std::uint32_t res_dst_idx = 0;
 
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(params.TEST_FACE_R_DIM, num_faces);
+
     // ---- Run 0: datacopy with tilize ----
     int run                      = 0;
     static constexpr bool TILIZE = true;
@@ -135,13 +136,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         is_fp32_dest_acc_en,
         BroadcastType::NONE,
         is_int_fpu_en,
-        llk_test_pack_mode_v<false, TILIZE>>(num_faces, formats_array[run].math);
+        llk_test_pack_mode_v<false, TILIZE>>(tensor_shape, formats_array[run].math);
     _llk_math_pack_sync_init_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
     _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats_array[run].math, formats_array[run].math);
 
     _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
     _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-        res_dst_idx, formats_array[run].math, formats_array[run].math, num_faces);
+        res_dst_idx, formats_array[run].math, formats_array[run].math, tensor_shape);
     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
 
     // ---- Run 1: plain datacopy (no tilize) ----
@@ -152,11 +153,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         is_fp32_dest_acc_en,
         BroadcastType::NONE,
         is_int_fpu_en,
-        llk_test_pack_mode_v<false, NO_TILIZE>>(num_faces, formats_array[run].math);
+        llk_test_pack_mode_v<false, NO_TILIZE>>(tensor_shape, formats_array[run].math);
 
     _llk_math_wait_for_dest_available_<DstSync::SyncHalf>();
     _llk_math_eltwise_unary_datacopy_wrapper_<DataCopyType::A2D, DstSync::SyncHalf, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
-        res_dst_idx, formats_array[run].math, formats_array[run].math, num_faces);
+        res_dst_idx, formats_array[run].math, formats_array[run].math, tensor_shape);
     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
 }
 
@@ -176,6 +177,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t face_r_dim  = params.TEST_FACE_R_DIM;
     const std::uint32_t res_dst_idx = 0;
+    const bool narrow_tile          = params.NARROW_TILE;
+    const std::uint32_t tile_c_dim  = narrow_tile ? FACE_C_DIM : TILE_C_DIM;
     // Tilized datum count for the (possibly tiny) tile being packed.
     const std::uint32_t tile_size  = face_r_dim * params.TEST_FACE_C_DIM * num_faces;
     static constexpr bool UNTILIZE = false;
@@ -184,10 +187,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // ---- Run 0: pack the tilized tile to the scratch buffer ----
     int run = 0;
     _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, TILE_C_DIM, num_faces);
+        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, narrow_tile);
     _llk_pack_init_wrapper_<llk_unpack_tilize_sweep_pack_cfg_mode_v<UNTILIZE, TILIZE>, false /* zero_output */>(
-        formats_array[run].pack_dst, face_r_dim, TILE_C_DIM, num_faces);
-    _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>();
+        formats_array[run].pack_dst, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, narrow_tile);
+    _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, llk_test_pack_mode_v<UNTILIZE, false>>(face_r_dim, narrow_tile);
 
     _llk_packer_wait_for_math_done_();
     _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, pack_exec_mode_v<UNTILIZE>>(res_dst_idx, L1_ADDRESS(buffer_A_tilized));
@@ -203,8 +206,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // for the plain datacopy result. Wormhole's tilize pack cfg mode is already
     // Default, so it needs no reconfig here.
     _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(
-        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, TILE_C_DIM, num_faces);
-    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats_array[run].pack_dst, face_r_dim, TILE_C_DIM, num_faces);
+        formats_array[run].pack_src, formats_array[run].pack_dst, tile_size, face_r_dim, tile_c_dim, num_faces);
+    _llk_pack_init_wrapper_<ckernel::PackMode::Default, false /* zero_output */>(formats_array[run].pack_dst, face_r_dim, tile_c_dim, num_faces);
 #endif
 
     _llk_packer_wait_for_math_done_();

@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// Hash-gate writer: gather the unbiased activated scores at the (reader-produced) hash indices,
+// sentinel-patch padded token rows, and write the weights + indices out. Shares gather()/scalar gen/
+// sentinel helpers with moe_grouped_topk via the common header.
+#include "experimental/kernel_args.h"
+#include "ttnn/operations/experimental/quasar/deepseek_prefill/moe_grouped_topk/device/kernels/dataflow/moe_gate_common_dataflow.hpp"
+
+void kernel_main() {
+    constexpr uint32_t cb_out_weights = dfb::out_weights;
+    constexpr uint32_t cb_out_indices = dfb::out_indices;
+    DataflowBuffer cb_sigmoid_scores(dfb::sigmoid_scores);
+    DataflowBuffer cb_gathered_sigmoid(dfb::gathered_sigmoid);
+    DataflowBuffer cb_reduce_ones_scalar(dfb::reduce_ones_scalar);
+    DataflowBuffer cb_epsilon_scalar(dfb::epsilon_scalar);
+    DataflowBuffer cb_route_scale_scalar(dfb::route_scale_scalar);
+
+    constexpr uint32_t scores_page_size = get_arg(args::scores_page_size);
+    constexpr uint32_t weights_page_size = get_arg(args::weights_page_size);
+    constexpr uint32_t indices_page_size = get_arg(args::indices_page_size);
+    constexpr uint32_t experts = get_arg(args::experts);
+    constexpr uint32_t width_tiles = get_arg(args::width_tiles);
+    constexpr uint32_t tile_height = get_arg(args::tile_height);
+    constexpr uint32_t tokens = get_arg(args::tokens);
+    constexpr uint32_t n_activated_experts = get_arg(args::n_activated_experts);
+    constexpr uint32_t n_activated_expert_tiles = get_arg(args::n_activated_expert_tiles);
+    constexpr uint32_t packed_one_scalar = get_arg(args::packed_one_scalar);
+    constexpr uint32_t packed_epsilon = get_arg(args::packed_epsilon);
+    constexpr uint32_t packed_route_scale = get_arg(args::packed_route_scale);
+    constexpr uint32_t seq_len_tiles = get_arg(args::seq_len_tiles);
+    constexpr uint32_t remainder_tokens_per_tile = get_arg(args::remainder_tokens_per_tile);
+
+    const uint32_t start_height_tile = get_arg(args::start_height_tile);
+    const uint32_t end_height_tile = get_arg(args::end_height_tile);
+
+    const auto weights_accessor = TensorAccessor(tensor::weights);
+    const auto indices_accessor = TensorAccessor(tensor::indices);
+
+    // Optional padding awareness: when a per-device [num_real_tokens, pad_side] row is supplied,
+    // padded token rows have their output expert indices overwritten with the sentinel
+    // (= experts), so downstream masked_bincount / dispatch / combine skip them.
+    uint32_t num_real_tokens = 0xFFFFFFFF;  // default: no padding -> every row is real
+    uint32_t pad_side = 0;
+    Noc noc;
+#ifdef HAS_PADDING_CONFIG
+    {
+        const auto padding_config_accessor = TensorAccessor(tensor::padding_config);
+        Scratchpad<uint32_t> padding_config_scratch(scratch::padding_config);
+        noc.async_read(
+            padding_config_accessor,
+            padding_config_scratch,
+            padding_config_accessor.get_aligned_page_size(),
+            {.page_id = 0},
+            {.offset_bytes = 0});
+        noc.async_read_barrier();
+
+        volatile tt_l1_ptr uint32_t* padding_config_ptr =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cpu_l1_addr(padding_config_scratch));
+        num_real_tokens = padding_config_ptr[0];
+        pad_side = padding_config_ptr[1];
+    }
+#endif
+
+    DataflowBuffer out_indices_cb(cb_out_indices);
+    DataflowBuffer out_weights_cb(cb_out_weights);
+
+    // Scalars consumed by normalize_scores / scale on the compute kernel.
+    generate_reduce_scalar(cb_reduce_ones_scalar, packed_one_scalar, n_activated_experts);
+    write_single_scalar(cb_epsilon_scalar, packed_epsilon);
+    write_single_scalar(cb_route_scale_scalar, packed_route_scale);
+
+    for (uint32_t height_tile = start_height_tile; height_tile < end_height_tile; height_tile++) {
+        // Use remainder_tokens_per_tile only for the LAST tile of the sequence, otherwise full tile_height.
+        uint32_t tokens_per_tile = ((height_tile + 1) % seq_len_tiles == 0) ? remainder_tokens_per_tile : tile_height;
+
+        out_indices_cb.wait_front(1);
+
+        // Gather the unbiased activated scores at the hash indices produced by the reader.
+        gather<width_tiles, n_activated_experts, n_activated_expert_tiles>(
+            out_indices_cb, cb_sigmoid_scores, cb_gathered_sigmoid, tokens_per_tile);
+
+        // Overwrite indices for padded token rows with SENTINEL = experts (num_routed_experts).
+        if (num_real_tokens < tokens) {
+            constexpr uint16_t sentinel = static_cast<uint16_t>(experts);
+            uint32_t tile_start_row = height_tile * tile_height;
+            volatile tt_l1_ptr uint16_t* idx_ptr =
+                reinterpret_cast<volatile tt_l1_ptr uint16_t*>(out_indices_cb.get_read_ptr());
+
+            for (uint32_t row = 0; row < tokens_per_tile; row++) {
+                uint32_t global_row = tile_start_row + row;
+                bool is_padded = (pad_side == 0) ? (global_row >= num_real_tokens)           // right-pad
+                                                 : (global_row < tokens - num_real_tokens);  // left-pad
+                if (is_padded) {
+                    overwrite_index_row_with_sentinel(idx_ptr, row, n_activated_experts, sentinel);
+                }
+            }
+        }
+
+        noc.async_write(out_indices_cb, indices_accessor, indices_page_size, {}, {.page_id = height_tile});
+        out_weights_cb.wait_front(1);
+        noc.async_write(out_weights_cb, weights_accessor, weights_page_size, {}, {.page_id = height_tile});
+        noc.async_writes_flushed();
+        out_indices_cb.pop_front(1);
+        out_weights_cb.pop_front(1);
+    }
+    noc.async_write_barrier();
+}

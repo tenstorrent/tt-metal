@@ -490,7 +490,7 @@ PROFILER_INLINE_ATTR void record_event(uint32_t data_id) {
 // intact canary reads as painted-and-unused to measure_stack_usage(). Compiled out for firmware
 // (__stack_base is a kernel-link symbol) and active ERISC (stack guarded by -Werror=stack-usage).
 #if defined(KERNEL_BUILD) && !defined(COMPILE_FOR_ERISC)
-TT_ZONE_DEFINE_ID(STACK_CANARY_DEAD_ID, "STACK-OVERFLOW");
+TT_EVENT_DESCRIPTOR_DEFINE_ID(STACK_CANARY_DEAD_ID, "STACK-OVERFLOW");
 constexpr uint32_t STACK_CANARY_PATTERN = 0xBABABABA;  // == watcher stack_usage_pattern
 struct stackCanaryScope {
     FORCE_INLINE stackCanaryScope() { ::__stack_base[0] = STACK_CANARY_PATTERN; }
@@ -510,12 +510,12 @@ struct stackCanaryScope {};  // FW builds and active ERISC: no kernel stack floo
 #include "perf_counters.hpp"
 #include "internal/profiler/synchronization_event_profiler.hpp"
 
-#define DeviceZoneScopedN(name)    \
-    TT_ZONE_DEFINE_ID(hash, name); \
+#define DeviceZoneScopedN(name)                \
+    TT_EVENT_DESCRIPTOR_DEFINE_ID(hash, name); \
     kernel_profiler::profileScope<hash> zone = kernel_profiler::profileScope<hash>();
 
-#define DeviceZoneScopedNIf(name, active) \
-    TT_ZONE_DEFINE_ID(hash, name);        \
+#define DeviceZoneScopedNIf(name, active)      \
+    TT_EVENT_DESCRIPTOR_DEFINE_ID(hash, name); \
     kernel_profiler::profileScopeIf<hash> zone = kernel_profiler::profileScopeIf<hash>(active);
 
 // DeviceTimestampedData carries a payload; DeviceRecordEvent is a bare 2-word marker. Both have a compile-time
@@ -523,14 +523,14 @@ struct stackCanaryScope {};  // FW builds and active ERISC: no kernel stack floo
 // names every point marker from the ELF, so the argument is a compile-time name like the other macros'.
 #define DeviceTimestampedData(name, data)               \
     {                                                   \
-        TT_ZONE_DEFINE_ID(hash, name);                  \
+        TT_EVENT_DESCRIPTOR_DEFINE_ID(hash, name);      \
         kernel_profiler::time_stamped_data(hash, data); \
     }
 
-#define DeviceRecordEvent(name)              \
-    {                                        \
-        TT_ZONE_DEFINE_ID(hash, name);       \
-        kernel_profiler::record_event(hash); \
+#define DeviceRecordEvent(name)                    \
+    {                                              \
+        TT_EVENT_DESCRIPTOR_DEFINE_ID(hash, name); \
+        kernel_profiler::record_event(hash);       \
     }
 
 #define DeviceValidateProfiler(condition) kernel_profiler::set_profiler_zone_valid(condition);
@@ -554,33 +554,33 @@ struct stackCanaryScope {};  // FW builds and active ERISC: no kernel stack floo
 // NOT SUPPORTED on this backend, kept as null macros so the shared call sites compile: sum zones
 // (llk_io_{pack,unpack}.h "CB-COMPUTE-*" accumulators) are a DRAM-profiler feature; the streaming wire ships
 // every zone whole instead of summing on device.
-#define DeviceZoneScopedSumN1(name) (void(name))
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 
 #else
 
 // Zero codegen when profiling is off.
-#define DeviceValidateProfiler(condition) (void(sizeof(condition)))
+#define DeviceValidateProfiler(condition) (static_cast<void>(sizeof(condition)))
 
-#define DeviceZoneScopedMainN(name) (void(name))
+#define DeviceZoneScopedMainN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedMainChildN(name) (void(name))
+#define DeviceZoneScopedMainChildN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedN(name) (void(name))
+#define DeviceZoneScopedN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedNIf(name, active) (void(name), void(sizeof(active)))
+#define DeviceZoneScopedNIf(name, active) (static_cast<void>(name), static_cast<void>(sizeof(active)))
 
-#define DeviceZoneScopedSumN1(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 
-#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+#define DeviceRecordEvent(event_id) (static_cast<void>(sizeof(event_id)))
 
 #define DeviceTraceOnlyProfilerInit()
 
-#define DeviceZoneSetCounter(counter) (void(sizeof(counter)))
+#define DeviceZoneSetCounter(counter) (static_cast<void>(sizeof(counter)))
 
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 
 #define DeviceProfilerInit()
 
@@ -600,10 +600,10 @@ struct stackCanaryScope {};  // FW builds and active ERISC: no kernel stack floo
 #define StopPerfCounters()
 #define RecordPerfCounters()
 
-#define SYNC_WAIT(name, key) (void(sizeof(key)))
+#define SYNC_WAIT(name, key) (static_cast<void>(sizeof(key)))
 #define SYNC_WAIT_ZONE(name)
-#define SYNC_WAIT_KEY(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (void(sizeof(addr) + sizeof(noc)))
+#define SYNC_WAIT_KEY(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (static_cast<void>(sizeof(addr) + sizeof(noc)))
 
 #endif

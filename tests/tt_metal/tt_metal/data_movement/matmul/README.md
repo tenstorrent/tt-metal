@@ -523,6 +523,7 @@ In the 2D variant, both in0 and in1 have separate source and multicast output re
 
 - All test cases use bfloat16 data format and architecture-specific page sizes (32B for Wormhole, 64B for Blackhole).
 - For single-column grids (C = 1), the in0 kernel uses a unicast self-write instead of multicast loopback due to a known hardware limitation. Similarly, for single-row grids (R = 1) in 2D, the in1 kernel uses a unicast self-write.
-- Tests that request a grid exceeding the device's compute grid are automatically skipped (not failed).
+- Tests that request a grid exceeding the device's compute grid are skipped (`GTEST_SKIP`). On Quasar (7x4 compute grid with Tensix dispatch) these are IDs 1007, 1008, 1009, 1011 and 1031.
+- Quasar has no legacy kernels, so there the same kernels run as a Metal 2.0 program (`kernels/*_2_0.cpp`, shared steps in `kernels/matmul_2_0.hpp`) with named arguments and bound semaphores. Quasar has one NOC, so both kernels use it.
 - Barrier synchronization uses a coordinator-based polling pattern from `barrier_sync.hpp`, shared with other data movement test suites.
 - This test suite uses the TT-Metal Mesh Device API with `UnitMeshFastDispatchFixture`, running on single-device unit meshes. The Mesh Device API only supports fast dispatch mode.

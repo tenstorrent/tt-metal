@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <tt_stl/reflection.hpp>
+#include <algorithm>
 #include <chrono>
 #include <fmt/base.h>
 #include <gtest/gtest.h>
@@ -16,23 +17,24 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llk_device_fixture.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt_stl/span.hpp>
 #include "test_golden_impls.hpp"
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 #include "tt_metal/test_utils/env_vars.hpp"
 #include <tt-umd/types/arch.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/test_utils/comparison.hpp"
 #include "tt_metal/test_utils/df/float32.hpp"
 #include "tt_metal/test_utils/packing.hpp"
@@ -91,48 +93,47 @@ constexpr float k_broadcast_rtol = 0.0155;
 
 // Quasar drives dataflow through the Gen2 config and takes its DFB sync explicitly; Gen1 arches pin
 // the processor/NOC pair per direction. Identical for every runner in this file, hence the helpers.
-experimental::DataMovementHardwareConfig make_reader_hw_config(const distributed::MeshDevice& mesh_device) {
+DataMovementHardwareConfig make_reader_hw_config(const distributed::MeshDevice& mesh_device) {
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        return experimental::DataMovementHardwareConfig{
+        return DataMovementHardwareConfig{
             .config_2xx =
-                experimental::DataMovementHardwareConfig::DataMovement2XXConfig{
+                DataMovementHardwareConfig::DataMovement2XXConfig{
                     .disable_dfb_implicit_sync_for_all = true,
                 },
         };
     }
-    return experimental::DataMovementHardwareConfig{
+    return DataMovementHardwareConfig{
         .config_1xx =
-            experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+            DataMovementHardwareConfig::DataMovement1XXConfig{
                 .processor = tt_metal::DataMovementProcessor::RISCV_1,
                 .noc = tt_metal::NOC::RISCV_1_default,
             },
     };
 }
 
-experimental::DataMovementHardwareConfig make_writer_hw_config(const distributed::MeshDevice& mesh_device) {
+DataMovementHardwareConfig make_writer_hw_config(const distributed::MeshDevice& mesh_device) {
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        return experimental::DataMovementHardwareConfig{
+        return DataMovementHardwareConfig{
             .config_2xx =
-                experimental::DataMovementHardwareConfig::DataMovement2XXConfig{
+                DataMovementHardwareConfig::DataMovement2XXConfig{
                     .disable_dfb_implicit_sync_for_all = true,
                 },
         };
     }
-    return experimental::DataMovementHardwareConfig{
+    return DataMovementHardwareConfig{
         .config_1xx =
-            experimental::DataMovementHardwareConfig::DataMovement1XXConfig{
+            DataMovementHardwareConfig::DataMovement1XXConfig{
                 .processor = tt_metal::DataMovementProcessor::RISCV_0,
                 .noc = tt_metal::NOC::RISCV_0_default,
             },
     };
 }
 
-experimental::ComputeHardwareConfig make_compute_hw_config(
-    const distributed::MeshDevice& mesh_device, MathFidelity math_fidelity) {
+ComputeHardwareConfig make_compute_hw_config(const distributed::MeshDevice& mesh_device, MathFidelity math_fidelity) {
     if (mesh_device.arch() == tt::ARCH::QUASAR) {
-        return experimental::ComputeHardwareConfig{.fpu_math_fidelity = math_fidelity};
+        return ComputeHardwareConfig{.fpu_math_fidelity = math_fidelity};
     }
-    return experimental::ComputeHardwareConfig{.fpu_math_fidelity = math_fidelity};
+    return ComputeHardwareConfig{.fpu_math_fidelity = math_fidelity};
 }
 
 struct BroadcastConfig {
@@ -142,6 +143,8 @@ struct BroadcastConfig {
     TileShape tile_shape = TileShape::FULL_TILE;
     MathFidelity math_fidelity = MathFidelity::HiFi4;
     std::uint32_t bcast_row_idx = 0;
+    // Tiles processed under one init; the compute kernel reads tile i of both inputs at index i.
+    std::uint32_t num_tiles = 1;
 };
 
 void mask_src_b_for_broadcast(
@@ -247,8 +250,6 @@ std::vector<bfloat16> gold_broadcast(
     return golden;
 }
 
-constexpr std::uint32_t k_num_tiles_broadcast_test = 1;
-
 auto CreateDramBufferForPageSize(
     distributed::MeshDevice& mesh_device, std::uint32_t page_size_bytes, std::uint32_t num_pages) {
     distributed::DeviceLocalBufferConfig dram_config{
@@ -258,12 +259,12 @@ auto CreateDramBufferForPageSize(
 }
 
 void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const BroadcastConfig& test_config) {
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
 
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     tt_metal::Tile tile_dims = tile_shape_to_tile.at(test_config.tile_shape);
     std::uint32_t tile_width = tile_dims.get_tile_shape()[1];
@@ -273,14 +274,17 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
     }
 
     std::uint32_t single_tile_size = tile_width * tile_height * sizeof(bfloat16);
+    const std::uint32_t num_tiles = test_config.num_tiles;
+    const std::uint32_t buffer_size = single_tile_size * num_tiles;
 
-    auto src_a_dram_buffer = CreateDramBufferForPageSize(mesh_device, single_tile_size, k_num_tiles_broadcast_test);
+    // One page per buffer: the reader and writer walk bank 0 linearly (see run_sub_bcast_col_custom).
+    auto src_a_dram_buffer = CreateDramBufferForPageSize(mesh_device, buffer_size, 1);
     std::uint32_t dram_buffer_src_a_addr = src_a_dram_buffer->address();
 
-    auto src_b_dram_buffer = CreateDramBufferForPageSize(mesh_device, single_tile_size, k_num_tiles_broadcast_test);
+    auto src_b_dram_buffer = CreateDramBufferForPageSize(mesh_device, buffer_size, 1);
     std::uint32_t dram_buffer_src_b_addr = src_b_dram_buffer->address();
 
-    auto dst_dram_buffer = CreateDramBufferForPageSize(mesh_device, single_tile_size, k_num_tiles_broadcast_test);
+    auto dst_dram_buffer = CreateDramBufferForPageSize(mesh_device, buffer_size, 1);
     std::uint32_t dram_buffer_dst_addr = dst_dram_buffer->address();
 
     const bool is_quasar = mesh_device.arch() == ARCH::QUASAR;
@@ -289,7 +293,8 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
         {"BCAST_LLKOP", eltwise_op_to_type.at(test_config.eltwise_op)},
         {"BCAST_DIM", broadcast_dim_to_type.at(test_config.broadcast_dim)},
         {"BCAST_OP", eltwise_op_to_api_prefix.at(test_config.eltwise_op) + "_tiles_bcast"},
-        {"BCAST_ROW_IDX", std::to_string(test_config.bcast_row_idx)}};
+        {"BCAST_ROW_IDX", std::to_string(test_config.bcast_row_idx)},
+        {"BCAST_NUM_TILES", std::to_string(num_tiles)}};
 
     // Add a helper define to indicate if this is a row broadcast
     if (test_config.broadcast_dim == BroadcastDim::ROW) {
@@ -321,34 +326,34 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
 
     log_info(tt::LogTest, "Compute function is {}", defines["BCAST_OP"]);
 
-    experimental::KernelSpec::CompilerOptions::Defines defines_vec;
+    KernelSpec::CompilerOptions::Defines defines_vec;
     for (auto& kv : defines) {
         defines_vec.emplace(kv.first, kv.second);
     }
 
-    const experimental::DFBSpecName INP0_DFB{"inp0_dfb"};
-    const experimental::DFBSpecName INP1_DFB{"inp1_dfb"};
-    const experimental::DFBSpecName OUT_DFB{"out_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INP0_DFB{"inp0_dfb"};
+    const DFBSpecName INP1_DFB{"inp1_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    auto make_dfb = [&](const experimental::DFBSpecName& name) {
-        return experimental::DataflowBufferSpec{
+    auto make_dfb = [&](const DFBSpecName& name) {
+        return DataflowBufferSpec{
             .unique_id = name,
             .entry_size = single_tile_size,
-            .num_entries = k_num_tiles_broadcast_test,
+            .num_entries = num_tiles,
             .data_format_metadata = tt::DataFormat::Float16_b,
             .tile_format_metadata = tile_dims,
         };
     };
 
-    experimental::DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB);
-    experimental::DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB);
-    experimental::DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB);
+    DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB);
+    DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB);
+    DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB);
 
-    experimental::DataMovementHardwareConfig reader_hw_config = make_reader_hw_config(mesh_device);
-    experimental::KernelSpec reader_spec{
+    DataMovementHardwareConfig reader_hw_config = make_reader_hw_config(mesh_device);
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source =
 
@@ -358,36 +363,35 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
             {{
                  .dfb_spec_name = INP0_DFB,
                  .accessor_name = "in0",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = INP1_DFB,
                  .accessor_name = "in1",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .runtime_arg_schema =
             {.runtime_arg_names = {"src0_addr", "src0_bank_id", "src1_addr", "src1_bank_id", "num_tiles"}},
         .hw_config = reader_hw_config,
     };
 
-    experimental::DataMovementHardwareConfig writer_hw_config = make_writer_hw_config(mesh_device);
-    experimental::KernelSpec writer_spec{
+    DataMovementHardwareConfig writer_hw_config = make_writer_hw_config(mesh_device);
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source =
 
             "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(OUT_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
         .hw_config = writer_hw_config,
     };
 
-    experimental::ComputeHardwareConfig compute_hw_config =
-        make_compute_hw_config(mesh_device, test_config.math_fidelity);
+    ComputeHardwareConfig compute_hw_config = make_compute_hw_config(mesh_device, test_config.math_fidelity);
 
-    experimental::KernelSpec compute_spec{
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source =
 
@@ -398,87 +402,97 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
             {{
                  .dfb_spec_name = INP0_DFB,
                  .accessor_name = "in0",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = INP1_DFB,
                  .accessor_name = "in1",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = OUT_DFB,
                  .accessor_name = "out",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .hw_config = compute_hw_config,
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "single_core_broadcast",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {inp0_dfb_spec, inp1_dfb_spec, out_dfb_spec},
         .work_units = {wu},
     };
 
-    Program built_program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program built_program(mesh_device, spec);
     workload.add_program(device_range, std::move(built_program));
     auto& program_run = workload.get_programs().at(device_range);
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"src0_addr", static_cast<std::uint32_t>(dram_buffer_src_a_addr)},
                  {"src0_bank_id", 0u},
                  {"src1_addr", static_cast<std::uint32_t>(dram_buffer_src_b_addr)},
                  {"src1_bank_id", 0u},
-                 {"num_tiles", static_cast<std::uint32_t>(k_num_tiles_broadcast_test)}}),
+                 {"num_tiles", num_tiles}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"dst_addr", static_cast<std::uint32_t>(dram_buffer_dst_addr)},
                  {"bank_id", 0u},
-                 {"num_tiles", static_cast<std::uint32_t>(k_num_tiles_broadcast_test)}}),
+                 {"num_tiles", num_tiles}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
-    experimental::SetProgramRunArgs(program_run, params);
+    program_run.set_program_run_args(params);
 
+    // The tiles form a column, so tile t is the contiguous row-major slice [t * tile_elems, (t + 1) * tile_elems).
+    const std::uint32_t tile_elems = tile_height * tile_width;
     std::vector<bfloat16> input0 = generate_uniform_random_vector<bfloat16>(
-        -1.0f, 1.0f, single_tile_size / sizeof(bfloat16), std::chrono::system_clock::now().time_since_epoch().count());
+        -1.0f, 1.0f, tile_elems * num_tiles, std::chrono::system_clock::now().time_since_epoch().count());
 
     std::vector<bfloat16> input1 = generate_uniform_random_vector<bfloat16>(
-        -1.0f, 1.0f, single_tile_size / sizeof(bfloat16), std::chrono::system_clock::now().time_since_epoch().count());
+        -1.0f, 1.0f, tile_elems * num_tiles, std::chrono::system_clock::now().time_since_epoch().count());
 
-    mask_src_b_for_broadcast(input1, {tile_height, tile_width}, test_config.broadcast_dim, test_config.bcast_row_idx);
-
-    std::vector<bfloat16> golden = gold_broadcast(
-        input0,
-        input1,
-        {tile_height, tile_width},
-        test_config.eltwise_op,
-        test_config.broadcast_dim,
-        test_config.bcast_row_idx,
-        test_config.math_fidelity);
+    std::vector<bfloat16> golden;
+    golden.reserve(tile_elems * num_tiles);
+    for (std::uint32_t t = 0; t < num_tiles; t++) {
+        std::vector<bfloat16> tile0(input0.begin() + (t * tile_elems), input0.begin() + ((t + 1) * tile_elems));
+        std::vector<bfloat16> tile1(input1.begin() + (t * tile_elems), input1.begin() + ((t + 1) * tile_elems));
+        mask_src_b_for_broadcast(
+            tile1, {tile_height, tile_width}, test_config.broadcast_dim, test_config.bcast_row_idx);
+        std::copy(tile1.begin(), tile1.end(), input1.begin() + (t * tile_elems));
+        std::vector<bfloat16> tile_golden = gold_broadcast(
+            tile0,
+            tile1,
+            {tile_height, tile_width},
+            test_config.eltwise_op,
+            test_config.broadcast_dim,
+            test_config.bcast_row_idx,
+            test_config.math_fidelity);
+        golden.insert(golden.end(), tile_golden.begin(), tile_golden.end());
+    }
 
     auto packed_input0 = pack_vector<std::uint32_t, bfloat16>(input0);
     auto packed_input1 = pack_vector<std::uint32_t, bfloat16>(input1);
     auto packed_golden = pack_vector<std::uint32_t, bfloat16>(golden);
     ::unit_tests::compute::GoldenConfig config = {
-        .num_tiles_r_dim = 1,
+        .num_tiles_r_dim = static_cast<int>(num_tiles),
         .num_tiles_c_dim = 1,
         .num_faces = tile_width / 16 * tile_height / 16,
         .tiny_tile = test_config.tile_shape != TileShape::FULL_TILE};
@@ -524,12 +538,12 @@ struct SubBcastColCustomConfig {
 };
 
 void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBcastColCustomConfig& test_config) {
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
 
-    const experimental::NodeCoord node{0, 0};
+    const NodeCoord node{0, 0};
 
     tt_metal::Tile tile_dims = tile_shape_to_tile.at(test_config.tile_shape);
     const std::uint32_t tile_width = tile_dims.get_tile_shape()[1];
@@ -569,20 +583,20 @@ void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBca
 
     const bool is_quasar = mesh_device.arch() == ARCH::QUASAR;
 
-    experimental::KernelSpec::CompilerOptions::Defines defines_vec;
+    KernelSpec::CompilerOptions::Defines defines_vec;
     defines_vec.emplace("CT_DIM", std::to_string(test_config.ct_dim));
     defines_vec.emplace("RT_DIM", std::to_string(test_config.rt_dim));
     defines_vec.emplace("NUM_BLOCKS", std::to_string(test_config.num_blocks));
 
-    const experimental::DFBSpecName INP0_DFB{"inp0_dfb"};
-    const experimental::DFBSpecName INP1_DFB{"inp1_dfb"};
-    const experimental::DFBSpecName OUT_DFB{"out_dfb"};
-    const experimental::KernelSpecName READER{"reader"};
-    const experimental::KernelSpecName WRITER{"writer"};
-    const experimental::KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INP0_DFB{"inp0_dfb"};
+    const DFBSpecName INP1_DFB{"inp1_dfb"};
+    const DFBSpecName OUT_DFB{"out_dfb"};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
 
-    auto make_dfb = [&](const experimental::DFBSpecName& name, std::uint32_t num_entries) {
-        return experimental::DataflowBufferSpec{
+    auto make_dfb = [&](const DFBSpecName& name, std::uint32_t num_entries) {
+        return DataflowBufferSpec{
             .unique_id = name,
             .entry_size = single_tile_size,
             .num_entries = num_entries,
@@ -594,12 +608,12 @@ void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBca
     // in0/out hold one whole block: the compute kernel indexes every row of the block off the read
     // pointer inside a single dest acquire, so all rt_dim * ct_dim tiles must be resident. in1 holds
     // the rt_dim reused tiles.
-    experimental::DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB, tiles_per_block);
-    experimental::DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB, test_config.rt_dim);
-    experimental::DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB, tiles_per_block);
+    DataflowBufferSpec inp0_dfb_spec = make_dfb(INP0_DFB, tiles_per_block);
+    DataflowBufferSpec inp1_dfb_spec = make_dfb(INP1_DFB, test_config.rt_dim);
+    DataflowBufferSpec out_dfb_spec = make_dfb(OUT_DFB, tiles_per_block);
 
-    experimental::DataMovementHardwareConfig reader_hw_config = make_reader_hw_config(mesh_device);
-    experimental::KernelSpec reader_spec{
+    DataMovementHardwareConfig reader_hw_config = make_reader_hw_config(mesh_device);
+    KernelSpec reader_spec{
         .unique_id = READER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_binary_bcast_col_reuse.cpp",
         .num_threads = 1,
@@ -607,14 +621,14 @@ void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBca
             {{
                  .dfb_spec_name = INP0_DFB,
                  .accessor_name = "in0",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = INP1_DFB,
                  .accessor_name = "in1",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .runtime_arg_schema =
             {.runtime_arg_names =
@@ -622,20 +636,19 @@ void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBca
         .hw_config = reader_hw_config,
     };
 
-    experimental::DataMovementHardwareConfig writer_hw_config = make_writer_hw_config(mesh_device);
-    experimental::KernelSpec writer_spec{
+    DataMovementHardwareConfig writer_hw_config = make_writer_hw_config(mesh_device);
+    KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = "tests/tt_metal/tt_metal/test_kernels/dataflow/writer_unary_2_0.cpp",
         .num_threads = 1,
-        .dfb_bindings = {experimental::ConsumerOf(OUT_DFB, "in")},
+        .dfb_bindings = {ConsumerOf(OUT_DFB, "in")},
         .runtime_arg_schema = {.runtime_arg_names = {"dst_addr", "bank_id", "num_tiles"}},
         .hw_config = writer_hw_config,
     };
 
-    experimental::ComputeHardwareConfig compute_hw_config =
-        make_compute_hw_config(mesh_device, test_config.math_fidelity);
+    ComputeHardwareConfig compute_hw_config = make_compute_hw_config(mesh_device, test_config.math_fidelity);
 
-    experimental::KernelSpec compute_spec{
+    KernelSpec compute_spec{
         .unique_id = COMPUTE,
         .source = "tests/tt_metal/tt_metal/test_kernels/compute/sub_bcast_col_custom.cpp",
         .num_threads = 1,
@@ -644,46 +657,46 @@ void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBca
             {{
                  .dfb_spec_name = INP0_DFB,
                  .accessor_name = "in0",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = INP1_DFB,
                  .accessor_name = "in1",
-                 .endpoint_type = experimental::DFBEndpointType::CONSUMER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::CONSUMER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              },
              {
                  .dfb_spec_name = OUT_DFB,
                  .accessor_name = "out",
-                 .endpoint_type = experimental::DFBEndpointType::PRODUCER,
-                 .access_pattern = experimental::DFBAccessPattern::STRIDED,
+                 .endpoint_type = DFBEndpointType::PRODUCER,
+                 .access_pattern = DFBAccessPattern::STRIDED,
              }},
         .hw_config = compute_hw_config,
     };
 
-    experimental::WorkUnitSpec wu{
+    WorkUnitSpec wu{
         .name = "main",
         .kernels = {READER, WRITER, COMPUTE},
         .target_nodes = node,
     };
 
-    experimental::ProgramSpec spec{
+    ProgramSpec spec{
         .name = "single_core_sub_bcast_col_custom",
         .kernels = {reader_spec, writer_spec, compute_spec},
         .dataflow_buffers = {inp0_dfb_spec, inp1_dfb_spec, out_dfb_spec},
         .work_units = {wu},
     };
 
-    Program built_program = experimental::MakeProgramFromSpec(mesh_device, spec);
+    Program built_program(mesh_device, spec);
     workload.add_program(device_range, std::move(built_program));
     auto& program_run = workload.get_programs().at(device_range);
 
-    experimental::ProgramRunArgs params;
+    ProgramRunArgs params;
     params.kernel_run_args = {
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = READER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"src0_addr", static_cast<std::uint32_t>(dram_buffer_src_a_addr)},
                  {"src0_bank_id", 0u},
@@ -693,17 +706,17 @@ void run_sub_bcast_col_custom(distributed::MeshDevice& mesh_device, const SubBca
                  {"num_tiles", static_cast<std::uint32_t>(total_tiles)},
                  {"num_bcast_tiles", static_cast<std::uint32_t>(test_config.rt_dim)}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{
+        ProgramRunArgs::KernelRunArgs{
             .kernel = WRITER,
-            .runtime_arg_values = experimental::MakeRuntimeArgsForSingleNode(
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
                 node,
                 {{"dst_addr", static_cast<std::uint32_t>(dram_buffer_dst_addr)},
                  {"bank_id", 0u},
                  {"num_tiles", static_cast<std::uint32_t>(total_tiles)}}),
         },
-        experimental::ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
+        ProgramRunArgs::KernelRunArgs{.kernel = COMPUTE},
     };
-    experimental::SetProgramRunArgs(program_run, params);
+    program_run.set_program_run_args(params);
 
     const std::uint32_t tile_elems = tile_height * tile_width;
     // Row-major host geometry of the srcA / output tile grid, and of the srcB tile column.
@@ -907,6 +920,29 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeBinaryBroadcastQuasarD
                     math_fid);
                 unit_tests::compute::broadcast::run_single_core_broadcast(this->device(), cfg);
             }
+        }
+    }
+}
+
+// 16x32 tiles unpack one face per L1 hardware tile, so llk_unpack_AB must use the operand's tile shape in both
+// init and the per-tile call. Two tiles under one init give both operands a nonzero tile index on the second
+// tile, which a whole-tile L1 stride would map to the wrong face.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeBinaryBroadcastQuasarDfbTinyTile) {
+    for (std::uint8_t op = std::uint8_t(EltwiseOp::ADD); op <= std::uint8_t(EltwiseOp::MUL); op++) {
+        for (std::uint8_t dim = std::uint8_t(BroadcastDim::ROW); dim <= std::uint8_t(BroadcastDim::SCALAR); dim++) {
+            // Fidelity phases are MUL-only on Quasar.
+            const MathFidelity math_fidelity =
+                EltwiseOp(op) == EltwiseOp::MUL ? MathFidelity::HiFi4 : MathFidelity::LoFi;
+            unit_tests::compute::broadcast::BroadcastConfig cfg = {
+                .api_convention = ApiConvention::DEFAULT,
+                .eltwise_op = EltwiseOp(op),
+                .broadcast_dim = BroadcastDim(dim),
+                .tile_shape = TileShape::TINY_TILE_16x32,
+                .math_fidelity = math_fidelity,
+                .num_tiles = 2,
+            };
+            SCOPED_TRACE(eltwise_op_to_type.at(EltwiseOp(op)) + " " + broadcast_dim_to_type.at(BroadcastDim(dim)));
+            unit_tests::compute::broadcast::run_single_core_broadcast(this->device(), cfg);
         }
     }
 }

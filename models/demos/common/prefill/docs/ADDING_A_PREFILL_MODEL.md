@@ -57,15 +57,22 @@ class MyModelAdapter(PrefillModelAdapter):
     l1_small_size: int = 0     # L1_SMALL carve-out at mesh-open (only if an op routes semaphores there)
     supports_dflash: bool = False  # may PREFILL_DFLASH=1 attach the DFlash drafter to this model? The
                                # drafter is a separate checkpoint targeting ONE architecture (today only
-                               # Kimi-K2.7), so leave it False unless a matching drafter exists.
+                               # Kimi-K3 with DSpark), so leave it False unless a matching drafter exists.
+    supports_packed_forward: bool = False  # does the runtime implement prefill_forward (section 2.1)? Without
+                               # it, a forward of several chunks runs prefill_chunk once per chunk.
+    passes_indexer_indices: bool = False  # can a pipeline split hand indexer indices between ranks? Unless
+                               # supports_packed_forward_indexer_indices, the runner refuses F > 1 across ranks.
+    supports_media: bool = False  # does the first rank's runtime splice media embeddings (section 2.2)? Without
+                               # it, the runner refuses PREFILL_MEDIA_MAX_REFS > 0.
 
     def load_hf_config(self):
         """Load and normalize the HF config from PREFILL_HF_MODEL (falling back to
         hf_model_default). The engine sets `.max_seq_len` on the returned config."""
 
-    def weight_cache_path(self, mesh_shape: tuple):
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0):
         """The TTNN weight-cache dir for this model + mesh (or None if disabled).
-        Mirror the layout the cache-populate run wrote so the runner reads the same files."""
+        Mirror the layout the cache-populate run wrote so the runner reads the same files.
+        `sp_axis` is the mesh axis SP runs on (the runner passes 0); raise if your model does not support it."""
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
         """Allocate (and zero) this model's KV cache(s) on device and return them as a `KvCaches` — your
@@ -135,10 +142,9 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
         hidden state on a non-last pipeline rank, or None on the last/single rank (the
         populated cache is the output).
 
-        `request_id` is the engine's chunk counter; the runner ALWAYS passes it, so accept it
-        even if unused. Only the pipelined layer-completion sink consumes it (to build a
-        globally-dense `seq = request_id * num_layers + layer_idx`); a single-rank LayerAck
-        channel carries no payload and can ignore it."""
+        `request_id` increases with every call: the runner's forward index, or `c * F + k` for chunk k of
+        forward c when a packed forward runs chunk by chunk. No runtime keys on it (TODO: drop it from the
+        contract); the runner ALWAYS passes it, so accept it even if unused."""
 
     def capture_trace(self, kv_cache) -> None:
         """OPTIONAL — implement only if your model supports segmented trace capture/replay. The
@@ -178,7 +184,7 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
     # state as configs 1 and 2 this way (models/demos/deepseek_v3_d_p/tt/kda/KDA_STATE_MIGRATION.md).
     # If a layer's cache is not on the token axis, also override `layer_position_range(layer_idx,
     # real_len)` (default `(0, real_len)`): the driver issues one /migrate per run of consecutive layers
-    # with equal ranges and byte-verifies that range. Kimi-K3 returns the KDA version window there.
+    # with equal ranges and byte-verifies that range. Kimi-K3 returns its KDA window there.
 
     def set_layer_completion_sink(self, sink) -> None:
         """Register the per-layer completion sink. Required at any rank count, unless the runner runs
@@ -186,16 +192,132 @@ class PrefillRuntime:  # structural contract — not a base class you must inher
         `set_d2h_ack_service(service)` on the runtime; without it the runner refuses
         PREFILL_LAYER_ACK_D2H=1 right after building the runtime.
 
-        Call `sink(layer_idx, request_id)` once per layer, where `request_id` is the one
-        `prefill_chunk` was given -- bind it per call rather than reading mutable state, since the
-        callback fires synchronously mid-forward.
+        As KV-writing layers finish, call `sink.layers_completed(layer_start, layer_end, slot_id,
+        actual_start, actual_end)` for the layers `[layer_start, layer_end)` (one layer, or a span), naming
+        the chunk `prefill_chunk` was given -- bind it per call rather than reading mutable state, since the
+        callback fires synchronously mid-forward. The consumer retires a chunk once completions cover all of
+        its KV-writing layers.
 
-        `layer_idx` MUST be the layer's GLOBAL index. The sink keys on
-        seq = request_id * num_layers + layer_idx, so a rank-local index makes every rank's local
-        layer k collide on one seq and all but one completion is dropped -- silently, since the
-        router just sees a duplicate. If your model enumerates only its own slice, add
+        Layer indices MUST be GLOBAL: with rank-local indices every rank reports the same layers and the
+        chunk never retires. If your model enumerates only its own slice, add
         `config.first_layer_idx`; if it numbers its blocks globally at build time, pass it through."""
 ```
+
+A runtime that can fail one request instead of stopping (MiniMax-M3, when an image's embeddings cannot be served)
+calls `sink.chunk_failed(slot_id, actual_start, actual_end)` for that chunk, on a rank that reports its layers and no
+later than that rank's last layer of it, and still reports every layer. With `PREFILL_LAYER_ACK_D2H=1` there is no
+layer sink, so on the first rank with `PREFILL_MEDIA_MAX_REFS > 0` the runner passes one through
+`set_chunk_failure_sink(sink)` if the runtime has it.
+
+### 2.1 Packed forwards (optional)
+
+Empty chunks must trail the live chunks. Each live chunk occupies a complete slot, even when the last
+token only fills part of it. With tile-aligned chunk rows per SP shard, the runner automatically transfers
+only the live rows of each activation plane. The backing tensor keeps its full shape and plane stride.
+Treat the remaining rows as stale, including during a full trace replay with fewer live chunks. Auxiliary
+segments such as indexer indices and MTP lookahead IDs still travel in full.
+
+Use `packed_activations.py` to keep only the live rows across layers. Keep the full chunk list for routing
+and acknowledgements. Warm up each supported live count before capture and restore the packed shape for
+fixed-size consumers and pipeline outputs.
+
+Adapters using the shared MoE block accept **one to eight chunks** per forward. The block skips
+trailing empty chunks when each chunk maps to whole row blocks on the chosen mesh and split layout.
+Otherwise it runs the ordinary schedule with padding metadata. Fully occupied splits may group chunks
+when their weights and scratch buffers are compatible. The runtime warms only reachable live counts
+and keeps a full-capacity trace for fallback.
+
+With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
+F = `forward_tokens_budget // chunk_size` chunks (`PrefillRunParams.forward_chunks`): `forward_tokens_budget`
+rows. F = 1 is the `prefill_chunk` path above, unchanged. At F > 1 the runner calls `prefill_chunk` once per
+non-empty chunk, each with its own slot, range, `request_id` and 12 B metadata tensor, and joins the outputs back
+into the forward's layout; each call returns its chunk's activation on a non-last rank and None on the last. A
+runtime that sets `supports_packed_forward = True` on the adapter gets the whole forward through `prefill_forward`
+instead. At F > 1 the runner refuses a runtime whose `prefill_forward` does not match the flag:
+
+```python
+    def prefill_forward(self, input_tensor, kv_cache, chunks, request_id=0, d2h_service=None, *, metadata_msg=None):
+        """One forward of `params.forward_chunks` chunks
+        (`prefill_chunk.PrefillChunk(slot_id, actual_start, actual_end)`, in pack order). `input_tensor` is the
+        forward's packed H2D tokens on the first rank (chip c holds slice c of every chunk's rotated tokens, in
+        chunk order: `chunk_layout.pack_forward_tokens`), or the `[1, 1, forward_tokens_budget, H]` activation
+        from the previous rank. Return the forward_tokens_budget-row activation on a non-last rank, None on the
+        last. Size the non-first-rank placeholder input to forward_tokens_budget. Report layer completions as
+        `prefill_chunk` does, once for each non-empty chunk, after that chunk's layers ran. `request_id` is as
+        for `prefill_chunk`."""
+```
+
+Metadata (`prefill_chunk`), little-endian uint32: at F = 1 today's 12 B `(slot_id, actual_start, actual_end)`
+record; at F > 1 tt-d-gen's `PrefillBatchMetadata`, 8 + 12 * F B: `{num_chunks, 0}` then F records, those
+past `num_chunks` set to `(0xFFFFFFFF, 0, 0)`. `num_chunks` (1..F) is the forward's non-empty chunk count; the
+runtime gets F chunks, the ones past `num_chunks` empty. The H2D producer must use the same F (tt-d-gen's
+`max_chunks_per_batch`), as `prefill_producer.py` and `migration_driver.py` do.
+`[actual_start, actual_end)` keeps its single-chunk meaning; `actual_start == actual_end` is an empty chunk
+(no attention, no KV write, slot ignored). The SHUTDOWN / WARMUP sentinels fill every word with -1 / -2. Order
+contract, validated on the first rank (`prefill_chunk.validate_chunks`):
+
+- at least one non-empty chunk; empty chunks only after every non-empty one;
+- a slot's chunks are one run of consecutive chunks (`actual_start` of each = `actual_end` of the previous),
+  and only the run's last chunk may be partial; chunks never overlap, so a last chunk near the cache end pads
+  into the cache instead of moving back over its predecessor;
+- `actual_start % 32 == 0`, `actual_start < actual_end <= actual_start + chunk_size`,
+  `actual_start + chunk_size <= max_seq_len`;
+- runs of different slots may come in any order, and partial chunks may sit anywhere in the forward. The MoE block
+  reads the bounds of each chunk from `MoEBlockPacking` and skips padding wherever it occurs. The producer puts
+  partial chunks last to shorten the dispatch loop for models that use `packed_real_rows`.
+
+Each layer completion names one chunk, on either path, so a consumer retires each chunk on its own.
+
+The runner refuses F > 1 at startup, before the model loads, together with `PREFILL_MTP_LEVELS > 0`,
+`PREFILL_DFLASH=1` or `PREFILL_USE_TRACE=1`, and `PREFILL_LAYER_ACK_D2H=1` with `prefill_forward`. An adapter
+whose `prefill_forward` handles them lifts the last two: `supports_packed_forward_trace = True` (it stages each
+chunk's inputs before a trace replay) and `supports_packed_forward_d2h_acks = True` (it sends one 12 B
+`(slot_id, actual_start, actual_end)` record per chunk per KV-writing layer through the D2H ack service, each
+chunk's records in layer order). The runner's LayerAckService takes `open_chunks = F`: chunks may interleave, a
+layer at a time in pack order, and a chunk starts only while every chunk in progress has one record. An empty
+position that a traced capture still runs sends `(INVALID_SLOT, 0, 0)`, the same marker as the packed H2D
+metadata's empty positions; the service skips those records. Any other record on `INVALID_SLOT`, or one with an
+empty range (`actual_end <= actual_start`), fails the run.
+
+A pipeline split that passes indexer indices between ranks (`passes_indexer_indices`, GLM-5.3's cross-layer reuse) is
+refused at F > 1 too, unless `supports_packed_forward_indexer_indices = True`: the runtime's
+`indexer_indices_shape()` then covers all F chunks (GLM-5.3 stacks them chunk-major along rows), `prefill_forward`
+takes the upstream rank's as `indexer_indices=`, and `outbound_indexer_indices` holds its own for every chunk, so the
+runner sends one index tensor per forward exactly as it does per chunk at F = 1. On any rank but the first,
+`prefill_forward` takes the upstream rank's packed activation (every chunk's rows back to back on each chip) and a
+non-last rank returns its own.
+
+MTP is refused at F > 1 too, unless `supports_packed_forward_mtp = True` (GLM-5.3), eager or traced. A packed
+forward then carries every chunk's MTP lookahead, chunk by chunk:
+
+- **H2D row, per SP chip**: every chunk's ids back to back (as above), then one `num_mtp_tokens(K)`-id lookahead
+  block per chunk, in chunk order: `F * (chunk_size / sp + num_mtp_tokens(K))` ids
+  (`make_h2d_spec(..., forward_chunks=F)`). Block k is exactly what a one-chunk forward of chunk k sends after its
+  ids; an empty chunk's block is all `MTP_PAD_TOKEN_ID`. The H2D metadata is unchanged.
+- **D2D record**: the forward's chunk metadata, then one provided-levels word per chunk (empty chunks 0), which
+  the first rank's runner counts from each chunk's block (`chunk_provided_levels`). At F = 1 this is today's single
+  word, so the record is unchanged.
+- **D2D id segments**: as at F = 1, the ids ride as two segments of the activation's service, split per chip as
+  the first rank cuts its H2D row: every chunk's ids (`F * chunk_size / sp`), then every chunk's lookahead block
+  (`F * num_mtp_tokens(K)`; `mtp_id_segment_specs(..., forward_chunks=F)`). The activation itself is the forward's
+  hidden rows only.
+- **`prefill_forward(..., mtp_tokens=, mtp_id_segments=, provided_levels=)`**: the first rank's lookahead blocks
+  (`[sp, 1, F * num_mtp_tokens]`), a downstream rank's two id segments, and one provided-levels count per chunk. A
+  non-last rank returns `[activation, chunk ids, lookahead ids]`. The last rank builds each chunk's MTP input from
+  that chunk's ids and block alone, then runs the MTP layer packed like a trunk layer; each chunk's acks include
+  its MTP layers (`layer_ack_layers`).
+- **Traced** (`PREFILL_USE_TRACE=1`): the first rank keeps the lookahead blocks in a persistent buffer
+  (`claim_persistent_overhang`), a downstream rank its id segments (`claim_persistent_extras`), and the last rank
+  refreshes one level geometry per chunk position before each replay
+  (an empty chunk provides every level). The MTP region is captured twice: "generate", replayed when any chunk
+  generates a level, and "provided", when none does.
+
+### 2.2 Media embeddings (optional)
+
+For a model whose first rank splices media embeddings into its token embeddings, the adapter sets
+`supports_media = True` (the runner checks the adapter's flag at startup) and the runtime takes `media_refs=` in
+`prefill_forward` / `prefill_chunk`. What the runner passes, what it refuses, the shared splice code and how to add
+a model's media module are in [`../media/README.md`](../media/README.md).
 
 ---
 
@@ -207,13 +329,12 @@ lazily, so the common module never imports your model at load):
 
 ```python
 ADAPTER_PATHS = {
-    "deepseek_v3_d_p": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v3:DeepSeekV3Adapter",
-    "kimi_k2_7": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k2_7:KimiK27Adapter",
+    "kimi_k3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3:KimiK3Adapter",
     "my_model": "models.demos.my_model.tt.runners.adapters.my_model:MyModelAdapter",
 }
 ```
 
-`PREFILL_MODEL` selects it (default `deepseek_v3_d_p`). Under `tt-run` (which does not
+Set `PREFILL_MODEL` explicitly or through a manifest. Under `tt-run` (which does not
 propagate shell `PREFILL_*`), set it in the binding YAML's `global_env`. The same
 registry feeds the pytest `variant` fixture (`tests/conftest.py`), so the adapter is
 the single source of truth for both the runner and the tests.
@@ -282,8 +403,9 @@ runner with `PREFILL_ENABLE_MIGRATION=0` (the default, so the table stays on dis
 `PREFILL_PRODUCER_CHECK_PCC=1`. Full two-terminal
 recipe in `docs/PREFILL_MIGRATION_TESTING.md` Gate 1. The runner PCCs nothing on any path — it publishes
 the table and the device map, and every read-back runs in the reader's own process. The producer's reader
-knows two cache layouts — merged MLA (DeepSeek / Kimi) and MiniMax-M3's triple cache; a third
-layout needs a branch in `_read_slot_kv_and_check_pcc`, since that read-back is not adapter-dispatched.
+dispatches a few models by name and otherwise takes the merged MLA layout (DeepSeek / Kimi); an adapter with
+another layout defines `read_slot_kv_and_check_pcc(table, device_map, slot_id, real_len, trace_dir)`, which the
+producer calls before the MLA fallback.
 
 **Live migration** — `PREFILL_ENABLE_MIGRATION=1` hands the same table to a migration worker instead
 and blocks on its ready, so the endpoint must be up (see

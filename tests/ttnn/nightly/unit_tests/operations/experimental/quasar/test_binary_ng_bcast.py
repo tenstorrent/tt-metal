@@ -34,12 +34,14 @@ import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
     _run,
     _run_mixed,
-    _block_sharded_config,
     _height_sharded_config,
-    _dram_height_sharded_config,
     _width_sharded_config,
 )
-from tt_py_test_utils_common.utility_functions import is_quasar
+
+# Every test in this module takes the function-scoped `device` fixture without
+# parametrizing device_params, so the device is opened once per module rather than
+# once per test.
+pytestmark = pytest.mark.use_module_device
 
 
 # a is the full [H,W]; the other operand broadcasts. ROW_B: b has one (logical) row. ROW_A: a has one.
@@ -174,10 +176,12 @@ def test_bcast_several_calls_per_core(device, op_name, a_shape, b_shape):
 
 
 # --- Layout generality: the broadcast operand may be sharded, and a/b/out may mix independently --------
-# (per-operand independence). borrow_shards in the DFB factory (binary_ng_metal_v2_factory.cpp) is
-# ALL-OR-NOTHING across a/b/out: is_native_L1_sharding (binary_ng_utils.cpp) returns false immediately
-# unless the OUTPUT is L1-sharded, and the factory additionally requires a/b/out to EACH be genuinely
-# `.is_sharded()` before setting a_borrowed/b_borrowed/c_borrowed -- so num_tiles_per_cycle only exceeds 1
+# (per-operand independence). On Quasar the native factory runs these cases and borrows each operand where it
+# sits. On Wormhole, Blackhole and with TTNN_QSR_NATIVE=0 (the Metal 2.0 factory): borrow_shards in the DFB
+# factory (binary_ng_metal_v2_factory.cpp) is ALL-OR-NOTHING across a/b/out: is_native_L1_sharding
+# (binary_ng_utils.cpp) returns false immediately unless the OUTPUT is L1-sharded, and the factory additionally
+# requires a/b/out to EACH be genuinely `.is_sharded()` before setting a_borrowed/b_borrowed/c_borrowed -- so
+# num_tiles_per_cycle only exceeds 1
 # (which would trip the bcast branch's TT_FATAL(num_tiles_per_cycle == 1)) when EVERY operand is
 # co-resident L1-sharded on one matching grid. Every case below keeps at least one operand interleaved,
 # which guarantees borrow_shards stays false: a (possibly sharded) broadcast operand is instead read
@@ -280,47 +284,6 @@ def test_bcast_mixed_layout(device, op_name, a_shape, b_shape, bcast, a_mem, b_m
     _run_mixed(device, op_name, a_mem, b_mem, out_mem, ttnn.bfloat16, shape=(a_shape, b_shape))
 
 
-# --- Descriptor-path native sharding router (#58407 item 15) --------------------------------------------
-# A sharded, non-broadcast `a` against an interleaved COL_B `b` with a sharded output reaches the descriptor
-# ProgramFactory (metal_v2 declines DRAM shards and non-bf16 broadcast), which borrows a and c as CBs when
-# is_native_L1_sharding holds. CBs can alias only L1, and per-core work comes from a's shard, so a DRAM shard
-# or an output shard spec that differs from a's must decline to the TensorAccessor path. The descriptor path
-# cannot run on Quasar.
-_COL_B_ROUTER_SHAPES = ([1, 1, 128, 128], [1, 1, 128, 1])
-_COL_B_ROUTER_L1 = _height_sharded_config([32, 128], ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (3, 0))}))
-# One shard spec, two layouts: HEIGHT puts the second [64, 128] shard on (1, 0), BLOCK on (0, 1).
-_COL_B_ROUTER_GRID_2X2 = ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (1, 1))})
-_COL_B_ROUTER_HEIGHT_2X2 = _height_sharded_config([64, 128], _COL_B_ROUTER_GRID_2X2)
-_COL_B_ROUTER_BLOCK_2X2 = _block_sharded_config([64, 128], _COL_B_ROUTER_GRID_2X2)
-_COL_B_ROUTER_DRAM = _dram_height_sharded_config([32, 128], ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (3, 0))}))
-
-
-@pytest.mark.skipif(is_quasar(), reason="these configs route to the descriptor path, which Quasar lacks")
-@pytest.mark.parametrize(
-    "dtype,a_mem,out_mem",
-    [
-        pytest.param(ttnn.float32, _COL_B_ROUTER_L1, _COL_B_ROUTER_L1, id="l1_same_spec"),
-        pytest.param(ttnn.bfloat16, _COL_B_ROUTER_DRAM, _COL_B_ROUTER_DRAM, id="dram_sharded"),
-        pytest.param(
-            ttnn.float32,
-            _COL_B_ROUTER_L1,
-            _height_sharded_config([64, 128], ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (1, 0))})),
-            id="l1_output_on_other_grid",
-        ),
-        pytest.param(
-            ttnn.float32,
-            _COL_B_ROUTER_HEIGHT_2X2,
-            _COL_B_ROUTER_BLOCK_2X2,
-            id="same_shard_spec_different_layout",
-        ),
-    ],
-)
-def test_bcast_col_b_sharded_native_routing(device, dtype, a_mem, out_mem):
-    _run_mixed(
-        device, "add", a_mem, ttnn.DRAM_MEMORY_CONFIG, out_mem, dtype, shape=_COL_B_ROUTER_SHAPES, ulp_threshold=1
-    )
-
-
 # --- Activation fusion over subtile broadcast -------------------------------------------------------------
 # The bcast compute kernels (eltwise_binary_*_bcast_dfb.cpp / eltwise_binary_sfpu_*_bcast_dfb.cpp) share the
 # SAME PREPROCESS(LHS)/PREPROCESS(RHS)/PROCESS_POST_ACTIVATIONS macros as the no-broadcast kernels, so
@@ -338,18 +301,11 @@ def test_bcast_col_b_sharded_native_routing(device, dtype, a_mem, out_mem):
 # All on `multiply` (the SFPU compute kernel -- the bf16-FPU add/subtract path has no activation-fusion
 # concern beyond what the no-bcast suite already covers), bf16, DRAM-interleaved.
 #
-# RELU is the load-bearing case here: `create_no_bcast_artifacts` in binary_ng_metal_v2_factory.cpp (the
-# Metal 2.0 DFB factory function that -- despite its "no_bcast" name -- also builds the ROW/COL/SCALAR
-# subtile-broadcast program artifacts, dispatching kernel sources per type via select_dfb_kernel_sources)
-# disables the PACK_RELU packer-config fast path whenever its local is_subtile_broadcast flag is true.
-# Broadcasting a subtile (ROW/COL/SCALAR) routes the broadcast operand through an intermediate
-# llk_post_lhs/llk_post_rhs DFB pack + pack_reconfig (the unary_bcast fill itself), which clears the
-# packer's ZERO_RELU state; if PACK_RELU stayed enabled under broadcast, that reconfig would silently drop
-# the RELU clip on the FINAL output pack. Under broadcast, RELU instead expands to the generic
-# PROCESS_POST_ACTIVATIONS SFPU chain like any other activation (add_activation_defines(..., "POST", ...),
-# not the PACK_RELU branch). The (bcast, position=post, act=RELU) cases below exercise exactly that guard:
-# a dropped clip would leak negative values through and show up as a PCC failure against the
-# torch.relu(...) golden.
+# RELU is the load-bearing case here: both factories keep PACK_RELU off under a subtile broadcast. The
+# broadcast operand is packed into an intermediate ring, and a packer RELU set for the final output would
+# clamp that pack too. Under broadcast, RELU instead expands to the generic PROCESS_POST_ACTIVATIONS SFPU
+# chain like any other activation (add_activation_defines(..., "POST", ...), not the PACK_RELU branch). The
+# (bcast, position=post, act=RELU) cases below check that guard against the torch.relu(...) golden.
 _BCAST_ACT_SHAPES = [
     pytest.param([2, 1, 64, 128], [1, 2, 1, 128], "ROW_B", id="ROW_B"),
     pytest.param([1, 2, 64, 1], [2, 1, 64, 128], "COL_A", id="COL_A"),

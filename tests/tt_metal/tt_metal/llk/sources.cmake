@@ -6,6 +6,7 @@ set(UNIT_TESTS_LLK_SRC
     test_broadcast.cpp
     test_compute_kernel_sentinel.cpp
     test_copy_block_matmul_partials.cpp
+    test_copy_dest_rows.cpp
     test_csa_index_remap_compute.cpp
     test_cumsum.cpp
     test_custom_mm_operands.cpp
@@ -23,16 +24,28 @@ set(UNIT_TESTS_LLK_SRC
     test_norm_fidelity.cpp
     test_quasar_mailboxes.cpp
     test_quasar_bfd_datacopy.cpp
+    test_compute_api_2_0_datacopy.cpp
+    test_compute_api_2_0_eltwise_binary.cpp
+    test_compute_api_2_0_matmul.cpp
+    test_compute_api_2_0_tilize.cpp
+    test_compute_api_2_0_reduce.cpp
+    test_rand_sfpu_compute.cpp
     test_reconfig.cpp
     test_reduce.cpp
     test_rmsnorm_chunked.cpp
     test_rope_fused_compute.cpp
+    test_row_norm.cpp
     test_sdpa_reconciliation.cpp
+    test_sfpu_band_ops.cpp
     test_sfpu_binary_bcast.cpp
+    test_sfpu_binary_int32_after_fpu_init.cpp
     test_sfpu_compute.cpp
+    test_sfpu_exp_fp32_replay.cpp
+    test_sfpu_exp_scaled.cpp
     test_sfpu_reduce.cpp
     test_single_core_binary_compute.cpp
     test_single_core_matmul_compute.cpp
+    test_softmax_k.cpp
     test_stochastic_rounding.cpp
     test_sum_reduce_scalar.cpp
     test_single_core_matmul_int8.cpp

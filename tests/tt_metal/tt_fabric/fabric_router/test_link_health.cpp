@@ -21,17 +21,18 @@
 
 #include <gtest/gtest.h>
 
-#include <tt-metalium/cluster.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/link_health.hpp>
+#include "tt_metal/fabric/link_health.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/physical_node_id.hpp>
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/physical_node_id.hpp"
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
+#include "tests/tt_metal/tt_fabric/common/fabric_fixture.hpp"
 
 namespace tt::tt_fabric {
 namespace {
@@ -92,6 +93,7 @@ void unplug(PhysicalSystemDescriptor& descriptor, const CableRef& cable) {
 class LinkHealthTest : public ::testing::Test {
 protected:
     void SetUp() override {
+        SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
         setenv("TT_METAL_OPERATION_TIMEOUT_SECONDS", "10", 1);
 
         expected_ = discover();
@@ -102,16 +104,16 @@ protected:
             "tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto";
         mesh_graph_ = std::make_unique<MeshGraph>(tt::tt_metal::ClusterType::T3K, mesh_graph_desc_path.string());
 
-        LocalMeshBinding local_mesh_binding;
-        local_mesh_binding.mesh_ids = {MeshId{0}};
-        local_mesh_binding.host_rank = MeshHostRankId{0};
+        const MeshId bound_mesh_id = MeshId{0};
+        const MeshHostRankId bound_host_rank = MeshHostRankId{0};
 
         mapper_ = std::make_unique<TopologyMapper>(
             tt::tt_metal::MetalContext::instance().get_cluster(),
             tt::tt_metal::MetalContext::instance().global_distributed_context(),
             *mesh_graph_,
             *expected_,
-            local_mesh_binding);
+            bound_mesh_id,
+            bound_host_rank);
     }
 
     void TearDown() override {

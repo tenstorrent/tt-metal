@@ -6,14 +6,27 @@ import json
 import os
 import secrets
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 from loguru import logger
 
 import ttnn
-from models.demos.qwen38_27b_qb2.tt.generator import build_generator
+from models.demos.qwen38_27b_qb2.tt.generator import Qwen38Generator, build_generator, fabric_router_config
 from models.demos.qwen38_27b_qb2.tt.model import ModelCache
+
+
+@dataclass(frozen=True, eq=False)
+class DeferredDecode:
+    """Sampler inputs of one model-only decode, consumed by ``sample_deferred_decode``.
+
+    ``reset`` and ``output_positions`` are the ``_sampling`` arguments an immediate
+    decode would have used; the logits stay in the generator's decode buffer.
+    """
+
+    reset: bool
+    output_positions: list[int] | None
 
 
 class Qwen38ForCausalLM:
@@ -26,8 +39,11 @@ class Qwen38ForCausalLM:
         "supports_prefix_caching": False,
         "supports_async_decode": True,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         "max_device_top_k": 32,
         "supports_device_penalties": False,
+        # The TT plugin applies this before opening the mesh, like text_demo.py's configure_fabric().
+        "fabric_config": {"config": ttnn.FabricConfig.FABRIC_1D_RING, "router_config": fabric_router_config()},
     }
 
     @classmethod
@@ -41,7 +57,7 @@ class Qwen38ForCausalLM:
         if os.getenv("QWEN_DECODE_BUCKETS", "0") == "1" and max_batch_size not in (1, 8, 16):
             raise ValueError("Bucketed decode requires max_num_seqs of 1, 8, or 16; capacity above 16 is unsupported")
         root = Path(__file__).parents[1]
-        generator = build_generator(
+        generator: Qwen38Generator = build_generator(
             root,
             mesh_device,
             precision_config=root / "config/precision.json",
@@ -50,7 +66,7 @@ class Qwen38ForCausalLM:
         return cls(generator, max_batch_size, max_seq_len)
 
     def __init__(self, generator, batch_size, context, *, vllm_config=None):
-        self.generator = generator
+        self.generator: Qwen38Generator = generator
         self.batch_size, self.context = batch_size, context
         self.host_compatibility = os.environ.get("QWEN_VLLM_HOST_COMPATIBILITY") in ("1", "all")
         self.cache = None
@@ -58,6 +74,10 @@ class Qwen38ForCausalLM:
         self._decode_bound = False
         self._last_device_sampling = None
         self.prefill_startup_warmup = os.getenv("QWEN_PREFILL_STARTUP_WARMUP", "0") == "1"
+        self.device_grammar_enabled = False
+        self._pending_deferred_decode = None
+        self._deferred_sampling_failed = False
+        self._grammar_sampler_warmed = False
 
     # vLLM inspects this protocol before selecting the TT loader. Execution is
     # through the TT plugin's prefill/decode APIs, never the GPU forward API.
@@ -200,6 +220,7 @@ class Qwen38ForCausalLM:
         empty_slots=None,
         **kwargs,
     ):
+        self._raise_if_deferred_sampling_failed()
         self._cache(kv_cache)
         ends = torch.as_tensor(prompt_lens).reshape(-1).tolist()
         starts = [0] * len(ends) if start_pos is None else torch.as_tensor(start_pos).reshape(-1).tolist()
@@ -248,19 +269,25 @@ class Qwen38ForCausalLM:
         sampling_params=None,
         reset_batch=True,
         slot_remap=None,
+        defer_device_sampling=False,
         **kwargs,
     ):
+        self._raise_if_deferred_sampling_failed()
+        if self._pending_deferred_decode is not None:
+            raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
         self._cache(kv_cache)
         if slot_remap is not None:
             self.generator.remap_recurrent_slots(slot_remap)
         refresh = (
             reset_batch
             or not self._decode_bound
-            or (sampling_params is not None and self._last_device_sampling is False)
+            or ((sampling_params is not None or defer_device_sampling) and self._last_device_sampling is False)
         )
         positions = torch.as_tensor(start_pos).reshape(-1)
-        device_sampling = self._sampling(
-            sampling_params, reset=refresh, output_positions=(positions + 1).tolist() if refresh else None
+        output_positions = (positions + 1).tolist() if refresh else None
+        # A deferred decode binds its sampling parameters at sample time.
+        device_sampling = defer_device_sampling or self._sampling(
+            sampling_params, reset=refresh, output_positions=output_positions
         )
         active = (positions >= 0).nonzero().reshape(-1).tolist() if refresh else None
         # Page growth is independent of reset_batch. The generator compares tables
@@ -275,14 +302,50 @@ class Qwen38ForCausalLM:
             read_from_device=False,
             active_slots=active,
             host_sampling=not device_sampling,
+            defer_sampling=defer_device_sampling,
         )
         self._decode_bound = True
         self._last_device_sampling = device_sampling
+        if defer_device_sampling:
+            self._pending_deferred_decode = DeferredDecode(reset=refresh, output_positions=output_positions)
+            return self._pending_deferred_decode
         if not device_sampling:
             return result.reshape(self.batch_size, 1, -1)
         if read_from_device:
             return self.process_decode_output_host(self.read_decode_output(result), is_tokens=True)
         return result
+
+    def sample_deferred_decode(self, payload, sampling_params, *, grammar_bitmask=None):
+        """Sample the pending deferred decode once, masked when ``grammar_bitmask`` is given.
+
+        A stale payload raises and leaves the pending one intact. Any later failure
+        blocks all further prefill and decode: the model replay was already submitted.
+        """
+        self._raise_if_deferred_sampling_failed()
+        if payload is not self._pending_deferred_decode:
+            raise RuntimeError("Deferred decode payload is stale or was already consumed")
+        self._pending_deferred_decode = None
+        try:
+            grammar = grammar_bitmask is not None
+            if sampling_params is None:
+                raise ValueError("Deferred sampling requires device sampling parameters")
+            if grammar:
+                if not self.device_grammar_enabled:
+                    raise RuntimeError("A grammar mask requires enable_device_grammar")
+                if sampling_params.enable_log_probs is not None and any(sampling_params.enable_log_probs):
+                    raise ValueError("Device grammar sampling does not return logprobs")
+                self.generator.sampler.validate_grammar_bitmask(grammar_bitmask)
+            self._sampling(sampling_params, reset=payload.reset, output_positions=payload.output_positions)
+            if grammar:
+                self.generator.sampler.update_grammar_bitmask(grammar_bitmask)
+            return self.generator.sample_decode(grammar=grammar)
+        except BaseException:
+            self._deferred_sampling_failed = True
+            raise
+
+    def _raise_if_deferred_sampling_failed(self):
+        if self._deferred_sampling_failed:
+            raise RuntimeError("A deferred decode failed after submission; restart the model runner")
 
     def read_decode_output(self, tt_out, async_read=False):
         if isinstance(tt_out, torch.Tensor):
@@ -360,9 +423,19 @@ class Qwen38ForCausalLM:
             ),
         )
 
-    def warmup_model_decode(self, **kwargs):
+    def enable_device_grammar(self) -> bool:
+        if not self.device_grammar_enabled:
+            self.generator.sampler.enable_device_grammar()
+            self.device_grammar_enabled = True
+        return self.device_grammar_enabled
+
+    def warmup_model_decode(self, *, can_sample_device_grammar=False, **kwargs):
         # Warmup/capture restores request state; first decode uses that same path.
-        pass
+        # The masked sampler is compiled here so the first capture does not pay for it.
+        if can_sample_device_grammar and self.device_grammar_enabled and not self._grammar_sampler_warmed:
+            self.generator.warm_grammar_sampler()
+            self._grammar_sampler_warmed = True
+            self._decode_bound = False
 
     def teardown(self):
         self.close()

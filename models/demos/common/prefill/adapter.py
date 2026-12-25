@@ -16,7 +16,7 @@ Two layers:
     the model registry (``get_adapter`` / ``ADAPTER_PATHS``). Both are common.
   * A concrete adapter per model, living in that model's own package. The
     DeepSeek-V3 family ships a shared ``MLAPrefillAdapter`` base (MLA attention +
-    MoE) with thin ``DeepSeekV3Adapter`` / ``KimiK27Adapter`` subclasses; a
+    MoE) with thin ``GLM53Adapter`` / ``KimiK3Adapter`` subclasses; a
     different architecture subclasses ``PrefillModelAdapter`` directly with its own
     KV layout. See ``docs/ADDING_A_PREFILL_MODEL.md``.
 
@@ -31,6 +31,7 @@ properties that import lazily.
 from __future__ import annotations
 
 import importlib
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -90,6 +91,15 @@ class PrefillRunParams:
     mtp_levels: int = 0
     # Decode's MTP level count, 0 = mtp_levels. Levels past mtp_levels reuse its KV: table aliases + acks.
     mtp_decode_levels: int = 0
+    # Chunks per forward, PREFILL_FORWARD_TOKENS_BUDGET // chunk_size.
+    forward_chunks: int = 1
+    # A looped model (pipeline_schedule() not None): the loop passes this rank runs its loop layers in, from the
+    # rank's position range (PassSchedule.rank_slice). None for a model without a loop.
+    loop_passes: Optional[tuple] = None
+    # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
+    media_max_refs: int = 0
+    # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
+    indexer_cache_dtype: Optional[ttnn.DataType] = None
 
     @property
     def sp_factor(self) -> int:
@@ -144,17 +154,60 @@ class PrefillModelAdapter(ABC):
     # model declares no drafter of its own; DFLASH_HF_MODEL / PREFILL_DFLASH_GOLDEN_KV_DIR override.
     dflash_model_default: str = ""
     dflash_golden_default: str = ""
-    # Whether the runner may build the drafter with PREFILL_USE_TRACE=0. Off by default: DFlash is gated
-    # traced. A model whose trace serves one slot only turns it on for multi-user runs.
-    dflash_allows_eager: bool = False
     # The drafter partial travels as its own D2D plane next to the model's planes; False packs it beside the
     # hidden instead, widening the activation to 2H.
     dflash_partial_separate_plane: bool = False
+    # Stored drafter K layout used when comparing against half-split HF goldens.
+    dflash_rope_convention: str = "interleaved"
     supports_mtp: bool = False
+    # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
+    supports_media: bool = False
     supports_tp_shard_kv: bool = False
+    # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.
+    builds_missing_weight_cache: bool = False
     tp_shard_kv_default: bool = False
+    # The runtime implements prefill_forward; without it a forward of several chunks runs prefill_chunk per chunk.
+    supports_packed_forward: bool = False
+    # With supports_packed_forward, whether prefill_forward also serves PREFILL_USE_TRACE=1 (it stages each chunk's
+    # inputs before a trace replay) and PREFILL_LAYER_ACK_D2H=1 (it sends one 12-byte (slot, start, end) record per
+    # chunk per KV-writing layer; chunks may interleave layer by layer). Otherwise the runner refuses those at F > 1.
+    supports_packed_forward_trace: bool = False
+    supports_packed_forward_d2h_acks: bool = False
+    # With supports_packed_forward and passes_indexer_indices, whether prefill_forward takes a pipeline boundary's
+    # indexer indices for every chunk of the forward (indexer_indices=..., one tensor of indexer_indices_shape(), which
+    # covers all forward_chunks chunks) and leaves its own the same way (outbound_indexer_indices). Otherwise the runner
+    # refuses F > 1 on a split that passes indices.
+    supports_packed_forward_indexer_indices: bool = False
+    # Whether prefill_forward runs MTP over a packed forward (one lookahead block and one provided-levels count per
+    # chunk). Otherwise the runner refuses PREFILL_MTP_LEVELS > 0 at F > 1.
+    supports_packed_forward_mtp: bool = False
+    # Whether a pipeline split can hand indexer indices from one rank to the next (cross-layer indexer reuse).
+    passes_indexer_indices: bool = False
     # Fail PCC verification unless the producer drained exactly one completion per layer per chunk.
     verify_layer_completions: bool = False
+    # Send the D2D traffic between galaxies over the direct cables through relay cores, with the inter-mesh
+    # fabric traffic on VC0 (fabric intermesh VC disabled). TT_METAL_FABRIC_DISABLE_INTERMESH_VC overrides.
+    d2d_relay_default: bool = False
+    # The MoE the model's prefill blocks build (deepseek_v3_d_p/tt/moe_impl.py): "ttmoe" (TtMoe) or "block" (the MoE
+    # block, ttnn.experimental.moe_block: its dims from model_config's fields, its weights from the two methods below).
+    # Only explicit moe_impl arguments can select TtMoe for a block adapter.
+    moe_impl: str = "ttmoe"
+    # The MoE block's persistent words' slab a core (bytes, in L1_SMALL: the model's L1_SMALL_SIZE holds it); None:
+    # MoEBlockConfig.words_slab_bytes.
+    moe_block_words_slab: Optional[int] = None
+
+    def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
+        """A MoE layer's non-routed weights for the MoE block, from the model's checkpoint, in the checkpoint's expert
+        order: float32 torch tensors router_weight [E, H], router_bias [E] (left out by a model whose router has no
+        score correction bias; a softmax router takes none), the shared expert's gate / up [I, H] and down [H, I]; a
+        latent MoE also latent_down / latent_up / latent_norm. A model that runs the block on its checkpoint implements
+        it."""
+        raise NotImplementedError(f"{type(self).__name__}: the MoE block's non-routed weights")
+
+    def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
+        """The TtMoe tensorbin cache the MoE block reads a layer's routed experts from when its caller gives no
+        cache_path; None: the caller must give it."""
+        return None
 
     def fabric_payload_size(self) -> int:
         """The fabric packet payload the mesh is opened with. It is fixed at mesh open, before the model is
@@ -175,7 +228,7 @@ class PrefillModelAdapter(ABC):
     def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
         """Table positions one /migrate of layer ``layer_idx`` covers after a ``real_len``-token prefill.
         A token cache migrates ``[0, real_len)``. A model whose layer holds a cache on another axis
-        (Kimi-K3's KDA state: one of decode's eight version windows) overrides this; the migration driver
+        (Kimi-K3's KDA state: one synthetic window per layer) overrides this; the migration driver
         issues one call per run of consecutive layers with equal ranges and byte-verifies that range."""
         return 0, real_len
 
@@ -202,6 +255,17 @@ class PrefillModelAdapter(ABC):
         to ``hf_model_default``). The runner sets ``max_seq_len`` on the result."""
 
     @property
+    def hf_model_path(self) -> str:
+        """The checkpoint this model serves from: PREFILL_HF_MODEL, else ``hf_model_default``. An adapter that
+        resolves its checkpoint another way overrides this with that precedence."""
+        return os.environ.get("PREFILL_HF_MODEL") or self.hf_model_default
+
+    @property
+    def indexer_cache_dtypes(self) -> dict[str, ttnn.DataType]:
+        """Supported PREFILL_INDEXER_CACHE_DTYPE overrides. Empty for a fixed or absent index cache."""
+        return {}
+
+    @property
     def default_sparse_kv_cache_format(self) -> Optional[object]:
         """Semantic primary-cache format used when the runner builds ``PrefillRunParams``.
 
@@ -215,9 +279,10 @@ class PrefillModelAdapter(ABC):
         return self.default_sparse_kv_cache_format if requested is None else requested
 
     @abstractmethod
-    def weight_cache_path(self, mesh_shape: tuple) -> Optional[Path]:
+    def weight_cache_path(self, mesh_shape: tuple, sp_axis: int = 0) -> Optional[Path]:
         """The TTNN weight-cache dir for this model + mesh, mirroring the layout
-        the cache-populate run wrote. None only if the cache is explicitly empty."""
+        the cache-populate run wrote. None only if the cache is explicitly empty.
+        ``sp_axis`` is the mesh axis SP runs on; a model that only supports axis 0 raises on any other."""
 
     @abstractmethod
     def allocate_kv_cache(self, *, mesh_device: "ttnn.MeshDevice", hf_config, params: PrefillRunParams) -> KvCaches:
@@ -226,6 +291,12 @@ class PrefillModelAdapter(ABC):
         place a model's KV layout is defined; the engine OWNS the returned handle's lifetime (see
         ``KvCaches``). ``params`` carries the per-rank knobs (max_seq_len, mesh_shape, this rank's
         num_layers, num_users, …)."""
+
+    def pipeline_schedule(self):
+        """A looped model's pipeline positions, one per layer pass (``runners.pass_schedule.PassSchedule``), which
+        the runner splits over ranks instead of the layers. ``None`` (default): every layer runs once, positions are
+        layers."""
+        return None
 
     def layer_split_boundaries(self, num_layers: int) -> Optional[set]:
         """Layer indices at which a pipeline rank may START (its ``first_layer_idx`` must be one of
@@ -239,8 +310,9 @@ class PrefillModelAdapter(ABC):
         """Construct the model for this rank and return a runtime handle. The runtime
         is stateless w.r.t. the KV cache — it receives the engine-owned ``KvCaches`` as an
         argument on each call. The engine then calls ``.compile(kv_caches)`` and drives
-        it (make_chunk_input, prefill_chunk, and — when enabled — build_kv_chunk_table /
-        set_layer_completion_sink). ``params`` carries the per-rank knobs."""
+        it (make_chunk_input, prefill_chunk — or prefill_forward with ``supports_packed_forward`` — and,
+        when enabled, build_kv_chunk_table / set_layer_completion_sink). ``params`` carries the per-rank
+        knobs."""
 
     # =====================================================================
     # Test-only metadata (HF download coordinates + reference modeling).
@@ -260,10 +332,6 @@ class PrefillModelAdapter(ABC):
     mla_ref_cache_env: Optional[str] = None
     moe_pcc_threshold: float = 0.999
     mla_pcc_threshold: float = 0.999
-    # Gate hidden-state PCCs on the per-token RMS-normalised score instead of the raw one. Set True
-    # for a model with massive activation channels, where a raw whole-tensor PCC measures a few
-    # hundred outliers rather than the layer (Mistral Small 4: absmax/rms ~150 by layer 30).
-    gate_hidden_states_on_npcc: bool = False
     supports_pretrained: bool = True
     # Model layer whose ``self_attn.*`` holds the MLA weights; None if no checkpoint is reachable.
     pretrained_mla_layer: Optional[int] = 0
@@ -334,31 +402,50 @@ class PrefillModelAdapter(ABC):
 # model is one line here (plus the adapter class in that model's package). Keeping
 # these as strings means importing this common module never imports a model's
 # device/runtime stack — only the selected model is imported, at get_adapter time.
-DEFAULT_MODEL = "kimi_k2_7"
 
 ADAPTER_PATHS = {
     "llama_3p1_8b": "models.demos.llama_3p1_8b_d_p.tt.runners.adapters.llama_3p1_8b:Llama31PrefillAdapter",
-    # DeepSeek-V3.2-Exp: DSA, still test-only (config + sparse-MLA reference parity; serving not wired).
-    "deepseek_v32": "models.demos.deepseek_v3_d_p.tt.runners.adapters.sparse_mla:DeepSeekV32Adapter",
-    "deepseek_v3_d_p": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v3:DeepSeekV3Adapter",
-    # DeepSeek-V4: hyper-connection residual, per-layer SWA / HCA / CSA attention; serving is single-rank, eager.
-    "deepseek_v4_flash": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v4:DeepSeekV4FlashAdapter",
-    "deepseek_v4_pro": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v4:DeepSeekV4ProAdapter",
-    "gemma4_d_p": "models.demos.gemma4_d_p.tt.runners.adapters.gemma4:Gemma4PrefillAdapter",
-    # GLM-5.2: runnable through the runner only (no tests / CI); same architecture as GLM-5.3.
-    "glm_5_2": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_2:GLM52Adapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
+    # GLM-5.4 runs layers 27-54 twice (damp gates, two-bank attention on pass 2).
+    # It defaults to GLM-5.4 BF16. An explicit GLM-5.3 checkpoint selects the legacy benchmark.
+    "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",
     # GPT-OSS-120B: GQA (not MLA) + attention sinks + sliding/full alternation + EP MoE.
     "gpt_oss_d_p": "models.demos.gpt_oss_d_p.tt.runners.adapters.gpt_oss:GptOssPrefillAdapter",
-    # Kimi-K2.7-Code: DeepSeek-V3 architecture (MLA + MoE), single expert group (adapters/kimi_k2_7.py).
-    "kimi_k2_7": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k2_7:KimiK27Adapter",
     "kimi_k3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3:KimiK3Adapter",
+    # Kimi-K3.1: K3 + DSA indexer on its 24 MLA layers; selected through K3's stack (adapters/kimi_k3_1.py).
+    "kimi_k3_1": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1:KimiK31Adapter",
     "minimax_m3": "models.demos.minimax_m3.tt.runners.adapters.minimax_m3:MiniMaxM3PrefillAdapter",
-    # Mistral-Small-4-119B: dense MLA + MoE; config hand-built (transformers 5.x rope_parameters).
-    "mistral_small_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_small_4:MistralSmall4Adapter",
+    # Mistral Large 4: DSA MLA + MoE on the GLM-5.3 path; config hand-built.
+    "mistral_large_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4:MistralLarge4Adapter",
 }
 
 _ADAPTER_INSTANCES: dict = {}
+_ADAPTERS_OF_CONFIG: dict = {}
+
+
+def validate_manifest_model(manifest: dict) -> None:
+    """Validate both manifest formats before applying any environment defaults."""
+    names = {
+        name
+        for name in (
+            os.environ.get("PREFILL_MODEL"),
+            (manifest.get("env") or {}).get("PREFILL_MODEL"),
+            (manifest.get("model") or {}).get("variant"),
+        )
+        if name
+    }
+    if len(names) > 1:
+        raise ValueError(f"Conflicting PREFILL_MODEL selections: {sorted(names)}")
+    if names and not names.issubset(ADAPTER_PATHS):
+        raise ValueError(f"Unknown PREFILL_MODEL {sorted(names)}. Choose from {sorted(ADAPTER_PATHS)}")
+
+
+def selected_adapter() -> PrefillModelAdapter:
+    """Resolve the launch selection without falling back to another checkpoint."""
+    name = os.environ.get("PREFILL_MODEL")
+    if not name:
+        raise ValueError(f"Set PREFILL_MODEL explicitly or select a manifest. Choices: {sorted(ADAPTER_PATHS)}")
+    return get_adapter(name)
 
 
 def get_adapter(name: str) -> PrefillModelAdapter:
@@ -373,3 +460,27 @@ def get_adapter(name: str) -> PrefillModelAdapter:
         adapter_cls = getattr(importlib.import_module(module_path), cls_name)
         _ADAPTER_INSTANCES[name] = adapter_cls()
     return _ADAPTER_INSTANCES[name]
+
+
+def adapter_of_model_config(model_config) -> Optional[PrefillModelAdapter]:
+    """The registered adapter whose class declares this model_config, or None if no adapter declares it.
+    Results are memoized. Adapters in the config's own demo package
+    are looked at first; one that does not import here is skipped."""
+    if not isinstance(model_config, type):  # (a test's stand-in config: no adapter)
+        return None
+    if model_config in _ADAPTERS_OF_CONFIG:
+        return _ADAPTERS_OF_CONFIG[model_config]
+    package = ".".join(getattr(model_config, "__module__", "").split(".")[:3])
+    names = sorted(ADAPTER_PATHS, key=lambda n: not ADAPTER_PATHS[n].startswith(package))
+    found = None
+    for name in names:
+        module_path, cls_name = ADAPTER_PATHS[name].split(":")
+        try:
+            cls = getattr(importlib.import_module(module_path), cls_name)
+        except Exception:  # (an adapter whose module cannot import here declares no config we can use)
+            continue
+        if cls.__dict__.get("model_config") is model_config:
+            found = get_adapter(name)
+            break
+    _ADAPTERS_OF_CONFIG[model_config] = found
+    return found

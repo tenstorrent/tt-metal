@@ -5,7 +5,7 @@
 #pragma once
 
 #include "ttnn/tensor/tensor.hpp"
-#include "tt-metalium/core_coord.hpp"
+#include "tt-metalium/vocabulary/core_coord.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 #include <cstdint>
@@ -56,6 +56,8 @@ struct SoftmaxParams {
     // bulk intermediate buffers in Float32 for an explicit fp32_dest_acc_en, as it did before the
     // defaulted path started enabling fp32 accumulation with 16-bit bulk buffers.
     const bool has_explicit_compute_kernel_config = false;
+    // FLOAT32 only: keep the row sum and the final multiply on the FPU (see the softmax nanobind docs).
+    const bool fast_and_approximate_mode = false;
 };
 
 struct SoftmaxInputs {

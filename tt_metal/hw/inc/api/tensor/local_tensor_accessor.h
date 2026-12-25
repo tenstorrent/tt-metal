@@ -14,6 +14,10 @@
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
 
+// Forward declared from dataflow_api.h / compute/common.h
+template <typename T>
+T get_arg_val(int arg_idx);
+
 /**
  * @brief A minimal accessor for a tensor's node-local L1 region.
  * LocalTensorAccessor is the local-only counterpart to TensorAccessor.
@@ -72,6 +76,23 @@ public:
         tt_buf_rw::note_read_write<ADDR_CRTA_OFFSET>();
     }
 
+    // Construct from a Metal 2.0 per-node binding token.
+    template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+    [[nodiscard]] explicit LocalTensorAccessor(
+        tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>) noexcept :
+        LocalTensorAccessor(get_arg_val<uint32_t>(ADDR_RTA_OFFSET / sizeof(uint32_t))) {
+        static_assert(
+            !tensor_accessor::PerNodeTensorBindingToken<CTA_OFFSET, ADDR_RTA_OFFSET>::args_t::is_dram,
+            "LocalTensorAccessor requires an L1-resident tensor, but this binding token is for a DRAM "
+            "tensor. A DRAM tensor has no node-local L1 region; use TensorAccessor instead.");
+        static_assert(
+            ADDR_RTA_OFFSET % sizeof(uint32_t) == 0,
+            "PerNodeTensorBindingToken: ADDR_RTA_OFFSET must be 4-byte aligned");
+        // Op-to-op R/W inference keys a binding by its one address, which a per-node tensor doesn't have.
+        // The accesses can't be attributed, so give up on the kernel rather than miss one.
+        tt_buf_rw::note_opaque();
+    }
+
     // Construct from the "binding not present" token.
     // Meant to be used with `get_token_if_present` to make the token-not-exist branch compile.
     // This will never be run in runtime & NullTensorBindingToken is not constructible.
@@ -103,7 +124,12 @@ public:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<tensor::token>)
     template <typename Operand>
     [[nodiscard]] Operand operand() const noexcept {
+#ifdef ARCH_QUASAR
+        // Buffer-descriptor base (16B units), as DataflowBuffer::front/back pass it.
+        return Operand{static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_)) >> 4};
+#else
         return Operand{(static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_)) >> 4) - 1};
+#endif
     }
 #endif
 

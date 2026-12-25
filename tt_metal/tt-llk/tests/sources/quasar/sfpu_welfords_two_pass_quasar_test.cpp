@@ -14,7 +14,10 @@ using namespace ckernel;
 #include "params.h" // TWO_PASS_*, is_fp32_dest_acc_en
 
 // Two-pass statistics. STREAM sends the tiles through Dest once per pass, one block per section, so the
-// state crosses section handoffs; COMBINE and SWITCH run in-place blocks within one section.
+// state crosses section handoffs; COMBINE, SWITCH and WIDTH_SHARD run in-place blocks within one section.
+//
+// WIDTH_SHARD is one core's view of a width-sharded reduction: TWO_PASS_SHARDS shards sharing the
+// anchor in input tile 0, each folding both passes a tile at a time into one compact state.
 
 constexpr std::uint32_t two_pass_tiles_per_block(std::uint32_t tile_cnt)
 {
@@ -25,10 +28,10 @@ constexpr std::uint32_t TWO_PASS_SWEEPS = TWO_PASS_MODE == 0 ? 2 : 1;
 
 #ifdef LLK_TRISC_UNPACK
 
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_math_common.h"
 #include "llk_unpack_common.h"
-#include "llk_unpack_unary_operand.h"
+#include "llk_unpack_unary_operand_to_dest.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -48,17 +51,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_per_block = two_pass_tiles_per_block(TILE_CNT);
     const std::uint32_t num_blocks      = TILE_CNT / tiles_per_block;
 
-    ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Unp0>(
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(
         ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_A[0]), formats.unpack_A_src);
 
     _llk_unpack_configure_unary_<UNPACKER_ENGINE_SEL>(static_cast<DataFormat>(formats.unpack_A_dst));
-    _llk_unpack_unary_operand_init_<UNPACKER_ENGINE_SEL, false /*transpose*/, is_fp32_dest_acc_en>(
-        ckernel::trisc::bfd_current<ckernel::trisc::BfdResource::Unp0>(), ckernel::DEFAULT_TENSOR_SHAPE, tiles_per_block);
+    _llk_unpack_dest_init_();
+    _llk_unpack_unary_operand_to_dest_init_(ckernel::trisc::BFD_ID_UNP0);
     for (std::uint32_t sweep = 0; sweep < TWO_PASS_SWEEPS; ++sweep)
     {
         for (std::uint32_t block = 0; block < num_blocks; ++block)
         {
-            _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(block * tiles_per_block /*l1_tile_idx*/, ckernel::DEFAULT_TENSOR_SHAPE);
+            _llk_unpack_unary_operand_to_dest_block_(block * tiles_per_block /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tiles_per_block);
             _llk_unpack_dest_dvalid_section_done_<dest_sync>();
         }
     }
@@ -73,7 +76,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_common.h"
 #include "llk_sfpu/ckernel_sfpu_welfords.h"
 #include "llk_sfpu/llk_math_eltwise_unary_sfpu_macros.h"
+#include "llk_sfpu_common.h"
 #include "params.h"
+
+// The width-shard helpers each have an llk_math_two_pass_sfpu_* entry point, which welford.h is the
+// only other caller of, so WIDTH_SHARD goes through those rather than the sfpu:: helpers under them.
+// Those entry points read DST_SYNC_MODE and DST_ACCUM_MODE, which the metal build supplies as macros
+// and params.h gives under its own names.
+#define DST_SYNC_MODE  dest_sync
+#define DST_ACCUM_MODE is_fp32_dest_acc_en
+#include "llk_sfpu/llk_math_welfords_sfpu_entry.h"
+#undef DST_SYNC_MODE
+#undef DST_ACCUM_MODE
 
 using namespace ckernel;
 using namespace ckernel::math;
@@ -105,6 +119,41 @@ RowWindow tile_window(std::uint32_t tile, std::uint32_t last_tile)
         return {TWO_PASS_START_ROW, TWO_PASS_NUM_ROWS};
     }
     return {0, TILE_R_DIM};
+}
+
+// A sharded width is rarely a whole number of tiles per core, so each shard names its own tile count
+// and the last shard's final tile holds only TWO_PASS_TAIL_ROWS rows.
+constexpr std::uint32_t TWO_PASS_SHARDS    = sizeof(TWO_PASS_SHARD_TILES) / sizeof(TWO_PASS_SHARD_TILES[0]);
+constexpr std::uint32_t TWO_PASS_TAIL_ROWS = TWO_PASS_PARTIAL_LAST_TILE ? TWO_PASS_NUM_ROWS : TILE_R_DIM;
+
+constexpr std::uint32_t shard_tiles(std::uint32_t shard)
+{
+    return TWO_PASS_SHARD_TILES[shard];
+}
+
+// An empty shard would make its mean offset 0 * inf, since 1 / 0 rows is the reciprocal passed in.
+constexpr bool every_shard_has_a_tile()
+{
+    for (std::uint32_t shard = 0; shard < TWO_PASS_SHARDS; ++shard)
+    {
+        if (shard_tiles(shard) == 0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr std::uint32_t shard_rows(std::uint32_t shard)
+{
+    return shard_tiles(shard) * TILE_R_DIM - (shard + 1 == TWO_PASS_SHARDS ? TILE_R_DIM - TWO_PASS_TAIL_ROWS : 0);
+}
+
+// Only the last shard's last tile is ever short.
+constexpr std::uint32_t shard_tile_rows(std::uint32_t shard, std::uint32_t block)
+{
+    const bool tail = (shard + 1 == TWO_PASS_SHARDS) && (block + 1 == shard_tiles(shard));
+    return tail ? TWO_PASS_TAIL_ROWS : TILE_R_DIM;
 }
 
 template <bool INITIALIZE_ANCHOR>
@@ -233,6 +282,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
 
     _llk_math_eltwise_sfpu_init_();
     _two_pass_clear_stats_();
@@ -328,6 +378,56 @@ void run_kernel(RUNTIME_PARAMETERS params)
             fp32_reciprocal_bits(total_rows));
         _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
     }
+    else if constexpr (TWO_PASS_MODE == 3)
+    {
+        // Guarded as implications: a discarded if-constexpr branch of a non-template still asserts.
+        static_assert(TWO_PASS_MODE != 3 || TWO_PASS_DUAL, "width shards fold two accumulators per block");
+        static_assert(TWO_PASS_MODE != 3 || TWO_PASS_SHARDS >= 2, "the merge needs at least two shard states");
+        static_assert(TWO_PASS_MODE != 3 || every_shard_has_a_tile(), "every shard needs a tile");
+        static_assert(
+            TWO_PASS_MODE != 3 || !TWO_PASS_PARTIAL_LAST_TILE || TWO_PASS_START_ROW == 0, "a width shard's short tile is its tail, counted from row 0");
+        static_assert(TWO_PASS_MODE != 3 || TWO_PASS_TAIL_ROWS > 0, "the last shard needs a non-empty tail tile");
+
+        const std::uint32_t scratch = dst + TWO_PASS_FINAL_DST;
+
+        std::uint32_t first_tile = 0;
+        for (std::uint32_t shard = 0; shard < TWO_PASS_SHARDS; ++shard)
+        {
+            const std::uint32_t tiles = shard_tiles(shard);
+            // The anchor row contributes a zero shifted sample, so it leaves the population alone.
+            // This also zeroes the shard's accumulators.
+            pass_one<true>(dst + 0, RowWindow {0, 1});
+            for (std::uint32_t block = 0; block < tiles; ++block)
+            {
+                pass_one<false>(dst + first_tile + block, RowWindow {0, shard_tile_rows(shard, block)});
+                llk_math_two_pass_sfpu_fold_accumulator_block(scratch, block == 0 /*first*/, block + 1 == tiles /*last*/);
+            }
+            // The offset must not round back onto the shared anchor before the merge weighs it.
+            llk_math_two_pass_sfpu_finish_mean_offset(fp32_reciprocal_bits(shard_rows(shard)));
+            for (std::uint32_t block = 0; block < tiles; ++block)
+            {
+                llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(dst + first_tile + block, shard_tile_rows(shard, block));
+                llk_math_two_pass_sfpu_fold_accumulator_block(scratch, block == 0 /*first*/, block + 1 == tiles /*last*/);
+            }
+            llk_math_two_pass_sfpu_store_compact_state<false /*dual_m2*/>(dst + TWO_PASS_STATE_DST + shard);
+            first_tile += tiles;
+        }
+
+        llk_math_two_pass_sfpu_load_compact_state(dst + TWO_PASS_STATE_DST + 0 /*shard*/);
+        llk_math_two_pass_sfpu_store_mean_m2_to_dst<false /*dual_m2*/>(scratch);
+        std::uint32_t merged_rows = shard_rows(0);
+        for (std::uint32_t shard = 1; shard < TWO_PASS_SHARDS; ++shard)
+        {
+            merged_rows += shard_rows(shard);
+            llk_math_two_pass_sfpu_load_compact_state(dst + TWO_PASS_STATE_DST + shard);
+            llk_math_two_pass_sfpu_combine_block_to_dst<false /*dual_m2*/>(scratch, fp32_reciprocal_bits(merged_rows), fp32_bits(shard_rows(shard)));
+        }
+
+        // Unit scale keeps the second output row as M2 itself: a variance divide here would flush
+        // the small-delta correction the merge has to keep.
+        llk_math_two_pass_sfpu_store_mean_var_to_dst_row<false /*dual_m2*/, true /*store_mean*/>(scratch, __builtin_bit_cast(std::uint32_t, 1.0f));
+        _llk_math_set_dvalid_<p_cleardvalid::SFPU, dest_sync>();
+    }
     else
     {
         static_assert(TWO_PASS_MODE != 2 || !TWO_PASS_DUAL, "group switching is single-accumulator only");
@@ -373,7 +473,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifdef LLK_TRISC_PACK
 
 #include "cfg_defines.h"
-#include "llk_bfd_alloc.h"
+#include "ckernel_buf_desc.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
 #include "params.h"
@@ -396,11 +496,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_per_block = two_pass_tiles_per_block(TILE_CNT);
     const std::uint32_t num_blocks      = TILE_CNT / tiles_per_block;
 
-    ckernel::trisc::bfd_alloc_and_program<ckernel::trisc::BfdResource::Pack0>(
+    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(
         ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
 
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-    _llk_pack_init_(ckernel::trisc::bfd_current<ckernel::trisc::BfdResource::Pack0>(), ckernel::DEFAULT_TENSOR_SHAPE, tiles_per_block);
+    _llk_pack_init_(ckernel::trisc::BFD_ID_PACK0, ckernel::DEFAULT_TENSOR_SHAPE, tiles_per_block);
     for (std::uint32_t sweep = 0; sweep < TWO_PASS_SWEEPS; ++sweep)
     {
         for (std::uint32_t block = 0; block < num_blocks; ++block)

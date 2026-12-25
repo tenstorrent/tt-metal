@@ -5,64 +5,45 @@
 from typing import TYPE_CHECKING
 
 from fuser.fpu_node import FpuNode
-from helpers.format_config import DataFormat
+from helpers.tile_shape import cpp_tensor_shape
 
 if TYPE_CHECKING:
     from fuser.fuser_config import GlobalConfig
     from fuser.l1_operation import L1Operation
 
 
-def is_datacopy_node(compute_node: FpuNode) -> bool:
-    return False
-
-
-def hw_configure_unpack(
-    compute_node: FpuNode,
-    dest_acc: str,
-    unpack_A_src: DataFormat,
-    unpack_A_dst: DataFormat,
-    unpack_B_src: DataFormat,
-    unpack_B_dst: DataFormat,
-) -> str:
+def hw_configure_unpack(config: "GlobalConfig", compute_node: FpuNode) -> str:
+    dest_acc = config.dest_acc.cpp_enum_value
+    unpack_A_src, unpack_A_dst = compute_node.unpack_A_src, compute_node.unpack_A_dst
+    unpack_B_src, unpack_B_dst = compute_node.unpack_B_src, compute_node.unpack_B_dst
     operand_a, operand_b = compute_node.unpacker.physical_operands(compute_node)
-    face_r_dim_a = operand_a.tile_shape.face_r_dim
-    num_faces_a = operand_a.tile_shape.total_num_faces()
     tile_size_a = operand_a.tile_size
-    face_r_dim_b = operand_b.tile_shape.face_r_dim
-    num_faces_b = operand_b.tile_shape.total_num_faces()
     tile_size_b = operand_b.tile_size
 
     return (
         f"_llk_unpack_hw_configure_<{dest_acc}>(\n"
         f"    {unpack_A_src.cpp_underlying_value}, {unpack_B_src.cpp_underlying_value},\n"
         f"    {unpack_A_dst.cpp_underlying_value}, {unpack_B_dst.cpp_underlying_value},\n"
-        f"    {face_r_dim_a}, {face_r_dim_b}, {num_faces_a}, {num_faces_b},\n"
+        f"    {cpp_tensor_shape(operand_a.tile_shape)}, {cpp_tensor_shape(operand_b.tile_shape)},\n"
         f"    {tile_size_a}, {tile_size_b}\n"
         f");\n"
     )
 
 
 def configure_unpack(
-    compute_node: FpuNode,
-    dest_acc: str,
-    old_A_src: DataFormat,
-    new_A_src: DataFormat,
-    new_A_dst: DataFormat,
-    old_B_src: DataFormat,
-    new_B_src: DataFormat,
-    new_B_dst: DataFormat,
-    srca_changed: bool,
-    srcb_changed: bool,
-    srca_tile_changed: bool,
-    srcb_tile_changed: bool,
+    config: "GlobalConfig", compute_node: FpuNode, previous: FpuNode
 ) -> str:
+    dest_acc = config.dest_acc.cpp_enum_value
+    old_A_src, old_B_src = previous.unpack_A_src, previous.unpack_B_src
+    new_A_src, new_A_dst = compute_node.unpack_A_src, compute_node.unpack_A_dst
+    new_B_src, new_B_dst = compute_node.unpack_B_src, compute_node.unpack_B_dst
+    srca_changed, srcb_changed, srca_tile_changed, srcb_tile_changed = (
+        compute_node.unpack_changes(previous)
+    )
     code = ""
     operand_a, operand_b = compute_node.unpacker.physical_operands(compute_node)
 
     if srca_changed:
-        new_face_r_dim_a = operand_a.tile_shape.face_r_dim
-        new_num_faces_a = operand_a.tile_shape.total_num_faces()
-
         to_from_int8 = (
             "true"
             if old_A_src.needs_int8_math_config() or new_A_src.needs_int8_math_config()
@@ -78,13 +59,11 @@ def configure_unpack(
             f"    {new_A_src.cpp_underlying_value}, {new_A_dst.cpp_underlying_value}, {operand_a.tile_size}"
         )
         if srca_tile_changed:
-            code += f", {new_face_r_dim_a}, {new_num_faces_a}"
+            code += f", {cpp_tensor_shape(operand_a.tile_shape)}"
         code += "\n);\n"
 
     if srcb_changed:
         srcb_tile_size = operand_b.tile_size
-        new_face_r_dim_b = operand_b.tile_shape.face_r_dim
-        new_num_faces_b = operand_b.tile_shape.total_num_faces()
 
         to_from_int8 = (
             "true"
@@ -101,7 +80,7 @@ def configure_unpack(
             f"    {new_B_src.cpp_underlying_value}, {new_B_dst.cpp_underlying_value}, {srcb_tile_size}"
         )
         if srcb_tile_changed:
-            code += f", {new_face_r_dim_b}, {new_num_faces_b}"
+            code += f", {cpp_tensor_shape(operand_b.tile_shape)}"
         code += "\n);\n"
 
     return code

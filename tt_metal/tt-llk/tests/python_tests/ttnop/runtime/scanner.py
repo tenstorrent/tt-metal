@@ -72,7 +72,9 @@ def scan(elf: str, mode: str = "sync") -> Scan:
     command = SCAN_COMMANDS[mode]
     elf_path = Path(elf).resolve()
     build_root = (
-        Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()) / "tt-llk-build"
+        Path(os.environ["RUNNER_TEMP"]) / "tt-llk-build"
+        if os.environ.get("RUNNER_TEMP")
+        else Path(tempfile.gettempdir()) / f"tt-llk-build-{os.getuid()}"
     ).resolve()
     elf_path.relative_to(build_root)
     safe_elf_name = TTNOP_ELF_NAMES[elf_path.name]

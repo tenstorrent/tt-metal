@@ -9,7 +9,7 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, run_for_wormhole_b0_or_blackhole
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.utils_for_testing import assert_numeric_metrics, merge_gate_subset
 
 pytestmark = pytest.mark.use_module_device
 
@@ -24,34 +24,28 @@ class AllCloseThresholds:
 PAD_VALUE = -42
 
 
-@pytest.mark.parametrize("sharded", [False, True])
-@pytest.mark.parametrize("legacy_reduction", [False, True])
-@pytest.mark.parametrize("use_welford", [False, True])
-@pytest.mark.parametrize("legacy_rsqrt", [False, True])
-def test_layer_norm_deprecated_legacy_rsqrt(sharded, legacy_reduction, use_welford, legacy_rsqrt):
-    config_type = ttnn.LayerNormDefaultProgramConfig
+def _layer_norm_config_kwargs(sharded, legacy_reduction, use_welford):
     kwargs = {"legacy_reduction": legacy_reduction, "use_welford": use_welford}
-    if sharded:
-        config_type = ttnn.LayerNormShardedMultiCoreProgramConfig
-        kwargs.update(
-            compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
-            subblock_w=1,
-            block_h=1,
-            block_w=1,
-            inplace=False,
-        )
-    expected = config_type(**kwargs)
-    config = config_type(**kwargs, legacy_rsqrt=legacy_rsqrt)
-    assert config.legacy_rsqrt is False
-    assert config.legacy_reduction is legacy_reduction
-    assert config.use_welford is use_welford
-    assert repr(config) == repr(expected)
-    config.legacy_rsqrt = True
-    assert config.legacy_rsqrt is False
-    assert repr(config) == repr(expected)
-    config.legacy_rsqrt = False
-    assert repr(config) == repr(expected)
-    assert "deprecated" in config_type.__init__.__doc__.lower()
+    if not sharded:
+        return ttnn.LayerNormDefaultProgramConfig, kwargs
+    kwargs.update(
+        compute_with_storage_grid_size=ttnn.CoreCoord(1, 1),
+        subblock_w=1,
+        block_h=1,
+        block_w=1,
+        inplace=False,
+    )
+    return ttnn.LayerNormShardedMultiCoreProgramConfig, kwargs
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_layer_norm_legacy_rsqrt_removed(sharded, expect_error):
+    """legacy_rsqrt is removed (#56336): neither constructor accepts it and neither config has the attribute."""
+    config_type, kwargs = _layer_norm_config_kwargs(sharded, False, False)
+    with expect_error(TypeError, "incompatible function arguments"):
+        config_type(**kwargs, legacy_rsqrt=False)
+    assert not hasattr(config_type(**kwargs), "legacy_rsqrt")
+    assert ".. versionchanged:: 0.85" in config_type.__init__.__doc__
 
 
 def assert_output_accuracy(torch_output, ttnn_output, use_welford=False):
@@ -158,11 +152,19 @@ def test_layer_norm_streaming_welford_requires_reciprocal_tensor(device, expect_
         )
 
 
-@pytest.mark.merge_gate
-@pytest.mark.parametrize("h", [32, 42])
-@pytest.mark.parametrize("w", [24, 64])
-@pytest.mark.parametrize("use_welford", [True, False])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+# fp32 Welford trips the unp_A_dst_format LLK assert on Wormhole, which hangs the device under
+# TT_METAL_LLK_ASSERTS=1, so those cases stay out of the merge gate. Re-gate once #60764 is fixed.
+@pytest.mark.parametrize(
+    *merge_gate_subset(
+        {
+            "dtype": [torch.bfloat16, torch.float32],
+            "use_welford": [True, False],
+            "w": [24, 64],
+            "h": [32, 42],
+        },
+        keep=lambda dtype, use_welford, **_: not (dtype == torch.float32 and use_welford),
+    )
+)
 def test_layer_norm(device, h, w, use_welford, dtype):
     torch.manual_seed(0)
 
@@ -218,6 +220,42 @@ def test_layer_norm_welford_fp32_single_tile_after_nan_op(device, w):
     output_tensor = ttnn.to_torch(output_tensor)
 
     assert_output_accuracy(torch_output_tensor, output_tensor, use_welford=True)
+
+
+@run_for_blackhole("Blackhole takes the FP32 two-pass statistics by default")
+@pytest.mark.parametrize("w", [128, 1024])
+@pytest.mark.parametrize("offset", [100, 1000])
+def test_layer_norm_fp32_large_row_mean_default_config(device, w, offset):
+    # The default config must not lose variation below a large row mean.
+    torch.manual_seed(0)
+    torch_input_tensor = torch.randn((32, w), dtype=torch.float32) + offset
+    torch_output_tensor = torch.nn.functional.layer_norm(torch_input_tensor.double(), [w], eps=1e-5)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    output_tensor = ttnn.to_torch(ttnn.layer_norm(input_tensor, epsilon=1e-5)).double()
+
+    assert (output_tensor - torch_output_tensor).abs().max().item() < 1e-2
+
+
+@run_for_blackhole("Blackhole takes the FP32 two-pass statistics by default")
+@pytest.mark.parametrize("provide_reciprocal", [False, True])
+def test_layer_norm_fp32_large_row_mean_default_config_wide(device, provide_reciprocal):
+    # Rows this wide stream through L1; the two-pass path then needs the reciprocal table.
+    torch.manual_seed(0)
+    w, offset = 16384, 100
+    torch_input_tensor = torch.randn((32, w), dtype=torch.float32) + offset
+    torch_output_tensor = torch.nn.functional.layer_norm(torch_input_tensor.double(), [w], eps=1e-5)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    recip_tensor = create_recip_tensor(device, w, provide_reciprocal)
+    output_tensor = ttnn.to_torch(ttnn.layer_norm(input_tensor, epsilon=1e-5, recip_tensor=recip_tensor)).double()
+
+    max_error = (output_tensor - torch_output_tensor).abs().max().item()
+    if provide_reciprocal:
+        assert max_error < 1e-2
+    else:
+        # Without the table the call still runs, on the tile reducer.
+        assert max_error < 0.2
 
 
 @pytest.mark.parametrize("tile_shape", [(16, 32), (32, 16)])
@@ -554,6 +592,103 @@ def test_large_layer_norm_with_bias(device, h, w, use_welford):
     output_tensor = ttnn.to_torch(output_tensor)
 
     assert_output_accuracy(torch_output_tensor, output_tensor, use_welford=use_welford)
+
+
+# Rows too wide for L1 with gamma and beta select the large-tensor kernel, which streams each row in blocks and
+# switches the packer between several output buffers. Issue #62517: on Quasar this hung with fp32_dest_acc_en.
+# The row width alone selects the kernel; #62517 reproduced on a single tile row. Sanity runs h=32, the
+# original h=4096 runs nightly (#62486).
+LARGE_LAYER_NORM_WIDE_ROWS_HEIGHTS = [32, 4096]
+LARGE_LAYER_NORM_WIDE_ROWS_SANITY_HEIGHTS = [32]
+
+
+@pytest.mark.parametrize("h", LARGE_LAYER_NORM_WIDE_ROWS_SANITY_HEIGHTS)
+@pytest.mark.parametrize("w", [8192, 16384])
+def test_large_layer_norm_wide_rows_with_weight_and_bias(device, h, w):
+    torch.manual_seed(0)
+    dtype = torch.bfloat16
+
+    torch_input_tensor = torch.rand((h, w), dtype=dtype)
+    torch_weight = torch.rand((w,), dtype=dtype)
+    torch_bias = torch.rand((w,), dtype=dtype)
+
+    torch_output_tensor = torch.nn.functional.layer_norm(
+        torch_input_tensor, normalized_shape=[w], weight=torch_weight, bias=torch_bias
+    )
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
+    weight = ttnn.from_torch(torch_weight, layout=ttnn.TILE_LAYOUT, device=device)
+    bias = ttnn.from_torch(torch_bias, layout=ttnn.TILE_LAYOUT, device=device)
+
+    program_config = ttnn.LayerNormDefaultProgramConfig(use_welford=False)
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    output_tensor = ttnn.layer_norm(
+        input_tensor,
+        weight=weight,
+        bias=bias,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+    )
+    output_tensor = ttnn.from_device(output_tensor)
+    output_tensor = ttnn.to_torch(output_tensor)
+
+    # Packing into the wrong buffer left the output all zeros.
+    assert torch.isfinite(output_tensor).all()
+    assert output_tensor.count_nonzero() > 0
+
+    assert_output_accuracy(torch_output_tensor, output_tensor)
+
+
+# Rows too wide for L1 select the large-tensor kernel; fp32 without a residual builds it with WELFORD_FP32_ALIAS.
+# That kernel takes TILE gamma/beta only.
+@pytest.mark.parametrize(
+    "dtype, w, has_affine, atol, frobenius_threshold, pcc_threshold",
+    [
+        (torch.float32, 32768, False, 0.02, 0.02, 0.999),
+        (torch.float32, 32768, True, 0.02, 0.02, 0.999),
+        (torch.bfloat16, 8192, True, 0.3, 0.12, 0.995),
+    ],
+    ids=["fp32", "fp32_affine", "bf16_affine"],
+)
+def test_large_layer_norm_welford_wide_rows(device, dtype, w, has_affine, atol, frobenius_threshold, pcc_threshold):
+    torch.manual_seed(0)
+    h = 32
+    torch_input_tensor = (torch.rand((h, w)) + 100).to(dtype)
+    torch_weight = torch.rand((w,), dtype=dtype) if has_affine else None
+    torch_bias = torch.rand((w,), dtype=dtype) if has_affine else None
+    torch_output_tensor = torch.nn.functional.layer_norm(
+        torch_input_tensor.double(),
+        normalized_shape=[w],
+        weight=torch_weight.double() if has_affine else None,
+        bias=torch_bias.double() if has_affine else None,
+    )
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
+    weight = ttnn.from_torch(torch_weight, layout=ttnn.TILE_LAYOUT, device=device) if has_affine else None
+    bias = ttnn.from_torch(torch_bias, layout=ttnn.TILE_LAYOUT, device=device) if has_affine else None
+    output_tensor = ttnn.layer_norm(
+        input_tensor,
+        weight=weight,
+        bias=bias,
+        program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=True),
+        recip_tensor=create_recip_tensor(device, w, use_welford=True),
+    )
+    output_tensor = ttnn.to_torch(output_tensor)
+
+    assert torch.isfinite(output_tensor).all()
+    assert_numeric_metrics(
+        torch_output_tensor,
+        output_tensor,
+        rtol=0,
+        atol=atol,
+        frobenius_threshold=frobenius_threshold,
+        pcc_threshold=pcc_threshold,
+    )
 
 
 @pytest.mark.parametrize("h, w", [(24, 42), (2048, 2048)])
@@ -934,3 +1069,62 @@ def test_large_layer_norm_row_major_input_affine(device, dtype, expect_error):
     bias_rm = ttnn.from_torch(torch_bias.reshape(w // 32, 32), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     with expect_error(RuntimeError, "does not support row-major gamma/beta"):
         ttnn.layer_norm(input_tensor, weight=weight_rm, bias=bias_rm)
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    [
+        (torch.bfloat16, ttnn.bfloat8_b),
+        (torch.bfloat16, ttnn.float32),
+        (torch.float32, ttnn.bfloat16),
+    ],
+)
+@pytest.mark.parametrize("use_welford", [True, False])
+@pytest.mark.parametrize("fp32_dest_acc_en", [True, False])
+def test_layer_norm_output_dtype(device, input_dtype, output_dtype, use_welford, fp32_dest_acc_en):
+    """dtype sets the output data type on the interleaved path."""
+    torch.manual_seed(0)
+    h, w, eps = 640, 128, 1e-5
+    torch_input = torch.rand((1, 1, h, w), dtype=input_dtype)
+    torch_weight = torch.rand((w,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((w,), dtype=torch.bfloat16)
+    torch_output = torch.nn.functional.layer_norm(
+        torch_input.float(), normalized_shape=[w], weight=torch_weight.float(), bias=torch_bias.float(), eps=eps
+    )
+
+    input_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    weight = ttnn.from_torch(torch_weight, layout=ttnn.TILE_LAYOUT, device=device)
+    bias = ttnn.from_torch(torch_bias, layout=ttnn.TILE_LAYOUT, device=device)
+    output = ttnn.layer_norm(
+        input_tensor,
+        epsilon=eps,
+        weight=weight,
+        bias=bias,
+        program_config=ttnn.LayerNormDefaultProgramConfig(use_welford=use_welford),
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
+        ),
+        recip_tensor=create_recip_tensor(device, w, use_welford),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        dtype=output_dtype,
+    )
+    assert output.dtype == output_dtype
+    atol = 0.1 if output_dtype == ttnn.bfloat8_b else 0.05
+    assert_numeric_metrics(
+        torch_output, ttnn.to_torch(output).float(), rtol=0.0, atol=atol, pcc_threshold=0.999, check_frobenius=False
+    )
+
+
+def test_layer_norm_output_dtype_rejects_row_major(device, expect_error):
+    input_tensor = ttnn.from_torch(
+        torch.rand((32, 64), dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "needs a TILE input"):
+        ttnn.layer_norm(input_tensor, dtype=ttnn.float32)
+
+
+def test_layer_norm_output_dtype_rejects_integer(device, expect_error):
+    input_tensor = ttnn.from_torch(torch.rand((32, 64), dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "Output dtype must be FLOAT32, BFLOAT16, BFLOAT8_B or an MX format"):
+        ttnn.layer_norm(input_tensor, dtype=ttnn.uint32)

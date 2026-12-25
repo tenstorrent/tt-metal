@@ -1,0 +1,122 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <vector>
+
+#include <tt-metalium/data_formats/data_format.hpp>
+
+#include "ttnn/tensor/tensor.hpp"
+
+namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
+
+// Layout options are part of both the plan cache key and the program hash.
+// The four direct X feeders use per-head semaphores to reclaim ring slots.
+struct FlatLayoutOptions {
+    // the arena's L1 budget, bytes a core (-1: the L1 bank). The plan fits it: 128-row sub-blocks with 3 down-core h
+    // buffers, then 2 h buffers, then fewer sub-block rows (the MoE block: the combine's arena)
+    int32_t arena_bytes = -1;
+    // x's data format after the tilize (the feeders' tilized super-blocks, the gate/up cores' x CB): bf16 (else
+    // bfp8, the default). Doubles x's L1 a slot.
+    bool x_bf16 = false;
+    // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
+    // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
+    bool h_bf16 = false;
+
+    // the tile bytes of x / h in these formats
+    uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
+    uint32_t h_tile() const { return tt::tile_size(h_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
+
+    // every field, for the plan cache key and the program hashes
+    std::vector<uint32_t> key() const;
+    // one line for the logs
+    std::string str() const;
+    bool operator==(const FlatLayoutOptions&) const = default;
+};
+
+// What the flat routed expert is built for: the device operation's attributes (every field is in the program hash).
+struct FlatRoutedExpertParams {
+    uint32_t hidden = 0;              // H (x / y width)
+    uint32_t intermediate = 0;        // I (per device: I / TP)
+    uint32_t experts_per_chip = 0;    // E
+    uint32_t num_global_experts = 0;  // NG: the counts / regions rows' length
+    uint32_t max_tokens = 0;          // m: tokens per expert the program is built for (dispatch capacity)
+    bool x_packed = false;            // indexed BFP8 rows from dispatch, independent of the compute tile format
+    bool weights_bf8 = false;         // weight tiles bfp8 (else bfp4)
+    uint32_t activation = 0;          // expert_activation::Kind: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU
+    uint32_t pin = 1;          // pinning: the hot expert's chunk in sub-blocks (expert_schedule.hpp; 0: no pinning)
+    bool y_row_major = false;  // y as row-major bf16 [rows, H] (else bfp8 tiles); no effect on the plan
+    // down projection accumulated in fp32 DEST in a full-sync DST (else bf16 DEST, whose ties-away rounding over
+    // K = I inflates y by ~3-4% with bfp4 weights); no effect on the plan
+    bool down_fp32 = false;
+    // the expert matmuls' fidelity (MathFidelity: 0 LoFi, 2 HiFi2, 3 HiFi3, 4 HiFi4): LoFi is exact for bfp4 weights,
+    // bfp8 weights need HiFi2; no effect on the plan
+    uint32_t math_fidelity = 0;
+    // combine overlap (flat_program.hpp): the y writers report each local expert to the combine's collector once its
+    // rows have landed; the 4 report args sit at this runtime-arg index (0: off)
+    uint32_t cmb_rt = 0;
+    // Stream Y to combine through L1. Select this before planning since it affects the sub-block size.
+    bool y_l1 = false;
+    FlatLayoutOptions layout;
+
+    static constexpr auto attribute_names = std::forward_as_tuple(
+        "hidden",
+        "intermediate",
+        "experts_per_chip",
+        "num_global_experts",
+        "max_tokens",
+        "x_packed",
+        "weights_bf8",
+        "activation",
+        "pin",
+        "y_row_major",
+        "down_fp32",
+        "math_fidelity",
+        "cmb_rt",
+        "y_l1",
+        "layout");
+    auto attribute_values() const {
+        return std::make_tuple(
+            hidden,
+            intermediate,
+            experts_per_chip,
+            num_global_experts,
+            max_tokens,
+            x_packed,
+            weights_bf8,
+            activation,
+            pin,
+            y_row_major,
+            down_fp32,
+            math_fidelity,
+            cmb_rt,
+            y_l1,
+            layout);
+    }
+};
+
+// The plan's name for the same struct (what the program is built for).
+using FlatRoutedExpertConfig = FlatRoutedExpertParams;
+
+struct FlatRoutedExpertInputs {
+    Tensor x;                  // indexed packed dispatch rows or standalone BF16 [rows * P, H / P]
+    Tensor counts;             // [1, NG] uint32 row major, DRAM interleaved: tokens per global expert
+    Tensor regions;            // [1, NG] uint32: each global expert's first row in x
+    Tensor global_expert_ids;  // [E] uint32 row major, DRAM: this device's local experts' global ids
+    Tensor gate_up_weights;    // per-weight-slot bank regions (the plan's layout)
+    Tensor down_weights;       // per-down-core bank regions
+    Tensor done_words;         // persistent L1 words on the down coordinators (zero; the op leaves them zero)
+    Tensor arena;              // L1 scratch on every role core (FlatRoutedExpertPlan::arena_tiles x 32 rows a core)
+    Tensor output;             // y [rows, H], DRAM interleaved (only active experts' rows written)
+    // indexed mode: [1, rows] uint32 row-major DRAM; flat row r reads x row token_index[r] (x = e.g. all-gathered
+    // tokens instead of a dispatch buffer)
+    std::optional<Tensor> token_index;
+};
+
+}  // namespace ttnn::operations::experimental::moe_block::flat_routed_expert

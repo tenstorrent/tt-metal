@@ -24,11 +24,11 @@ from helpers.test_variant_parameters import (
     UNPACKER_ENGINE_SEL,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
-from helpers.utils import passed_test
+from helpers.utils import passed_test, result_tensor
+from helpers.welfords_two_pass import row_slot, tile_view
 
 FORMATS = [
-    InputOutputFormat(fmt, fmt)
-    for fmt in (DataFormat.Float16_b, DataFormat.Float16, DataFormat.Float32)
+    InputOutputFormat(fmt, fmt) for fmt in (DataFormat.Float16_b, DataFormat.Float32)
 ]
 
 # Two output steps of relative slack. The near-zero floor is that slack times the smallest
@@ -195,10 +195,6 @@ def make_stimuli(tile_count, torch_format, large_mean=False):
     return block.to(torch_format)
 
 
-def tile_view(block, tile):
-    return block[:, tile * TILE_DIM : (tile + 1) * TILE_DIM]
-
-
 def selected_rows(block, scenario, tiles):
     """The rows of `tiles` the kernel folds, in order, as float64."""
     rows = []
@@ -253,13 +249,6 @@ def floor_atol(golden, rtol, scale=None):
     magnitude = golden.abs()
     magnitude = magnitude[magnitude > 0]
     return rtol * magnitude.min().item() if magnitude.numel() else 0.0
-
-
-def row_slot(tile, stat, row=0):
-    """(golden, device) of tile row `row` = stat with the next three rows zero."""
-    golden = torch.zeros(4, TILE_DIM, dtype=torch.float64)
-    golden[0] = stat
-    return golden.flatten(), tile[row : row + 4].flatten()
 
 
 VARIANTS = [
@@ -333,7 +322,7 @@ def test_sfpu_welfords_two_pass_quasar(formats, scenario_name):
 
     res_from_L1 = configuration.run().result
     res = untilize_block(
-        torch.tensor(res_from_L1, dtype=format_dict[formats.output_format]),
+        result_tensor(res_from_L1, formats.output_format),
         formats.output_format,
         dims,
     ).to(torch.float64)

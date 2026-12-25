@@ -7,11 +7,13 @@
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>  // FabricType
-#include <tt-umd/types/cluster_descriptor_types.hpp>   // ChipId
 #include <memory>
 #include <map>
+#include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
+#include "tt_metal/fabric/inter_domain_mesh.hpp"
 #include "tt_metal/fabric/fabric_tensix_builder.hpp"
+#include "tt_metal/fabric/packet_header_types.hpp"
 
 namespace tt::llrt {
 class RunTimeOptions;
@@ -26,7 +28,7 @@ namespace tt::tt_fabric {
 // Forward declarations
 class ControlPlane;
 class FabricBuilderContext;
-
+struct PacketHeaderConfig;
 
 /**
  * FabricContext
@@ -72,14 +74,21 @@ public:
     bool is_wrap_around_mesh(MeshId mesh_id) const;
     tt::tt_fabric::Topology get_fabric_topology() const { return topology_; }
     bool is_2D_routing_enabled() const { return is_2D_routing_enabled_; }
+    bool is_all_to_all_routing_enabled() const { return is_all_to_all_routing_enabled_; }
     bool is_bubble_flow_control_enabled() const { return bubble_flow_control_enabled_; }
-    // Whether a router on this axis needs protected (bubble) flow control compiled in.
-    //
-    // Express meshes derive it from whether the axis actually carries protected rings, since express
-    // chords can close a ring on an axis that is not a torus. Other meshes keep the topology-derived
-    // answer unchanged.
-    bool need_deadlock_avoidance_support(
+    // Whether the ring along this direction's axis of the node's mesh needs protected (bubble) flow control: a torus
+    // or ring axis, or, on an express mesh, an axis whose express chords close a protected ring. Says nothing about a
+    // particular link; router_needs_deadlock_avoidance adds that.
+    bool axis_has_protected_ring(
         const ControlPlane& control_plane, const FabricNodeId& fabric_node_id, eth_chan_directions direction) const;
+    // Whether a router runs deadlock avoidance (bubble flow control, and first-level ACKs with it): its link is on a
+    // ring (link_is_on_ring) and that axis's ring is protected (axis_has_protected_ring). The router builder, the trim
+    // fast path and the fabric graph all ask this, so they agree by construction.
+    bool router_needs_deadlock_avoidance(
+        const ControlPlane& control_plane,
+        const FabricNodeId& fabric_node_id,
+        eth_chan_directions direction,
+        EdgeCapability capability) const;
     bool is_ubb_galaxy() const { return is_ubb_galaxy_; }
 
     // ============ Mesh Type Queries ============
@@ -116,11 +125,21 @@ public:
         TT_FATAL(is_2D_routing_enabled(), "Cannot query 2D route buffer size in 1D routing mode");
         return routing_2d_buffer_size_;
     }
+    // What picks the run's packet header type (visit_packet_header_type).
+    PacketHeaderConfig get_packet_header_config() const;
 
     // Configuration-wide kernel defines. Exact 2D mesh shape is runtime routing metadata; express
     // capacity is enabled for all local kernels when any locally bound mesh uses express routing.
     // Returns empty map if routing mode is undefined.
     std::map<std::string, std::string> get_fabric_kernel_defines(const ControlPlane& control_plane) const;
+
+    // inter-domain only
+    const InterDomainMesh& get_inter_domain_mesh() const {
+        TT_FATAL(inter_domain_mesh_.has_value(), "no inter-domain mesh: inter-domain is off");
+        return *inter_domain_mesh_;
+    }
+    // Once the control plane's routing plane count is set: VC2-only links beyond it carry nothing
+    void keep_vc2_links_on_planes();
 
     // ============ Builder Context Access ============
     // For build-time operations (config selection, per-device state, router addresses)
@@ -135,35 +154,15 @@ public:
 private:
     // ============ Packet Sizing Constants (Implementation Details) ============
 
-    // Implementation limits (memory map & buffer size constraints)
+    // Implementation limits (memory map & buffer size constraints). The header sizes fabric can choose from are in
+    // packet_header_types.hpp.
     struct Limits {
         // 1D: Max hops supported by L1 memory map
         //     ROUTING_PATH_SIZE_1D = 1024 bytes / 16 bytes per entry = 64 chips max (63 hops)
         static constexpr uint32_t MAX_1D_HOPS = 63;
 
-        // Maximum supported 2D shape is 64x4 in either orientation, so packets need 68 action bytes.
-        static constexpr uint32_t MAX_2D_ACTION_MAP_BYTES = 68;
-    };
-
-    // 1D routing: hops per routing word (base word supports 16 hops)
-    static constexpr uint32_t ROUTING_1D_HOPS_PER_WORD = 16;
-
-    // 2D routing: buffer tiers optimized to maximize capacity per header size
-    // Header base = 60 B, aligned to 16 B boundaries
-    // Strategy: One tier per header size (max capacity) to avoid bloat
-    //   80 B: 60 + 20 = 80
-    //   96 B: 60 + 36 = 96
-    // FabricContext selects the smallest header that holds the topology's action map.
-    struct Routing2DHeaderTier {
-        uint32_t max_action_map_bytes;
-        uint32_t route_buffer_size;
-    };
-    static constexpr Routing2DHeaderTier ROUTING_2D_HEADER_TIERS[] = {
-        // NOTE: 80B header size de-stabilized some Mesh benchmarks for 8X4 mesh, so disabling for now
-        //{20, 20},  // 80B header - max capacity (60+20=80)
-        {36, 36},                                                           // 96B header - max capacity (60+36=96)
-        {52, 52},                                                           // 112B header - max capacity (60+52=112)
-        {Limits::MAX_2D_ACTION_MAP_BYTES, Limits::MAX_2D_ACTION_MAP_BYTES}  // 128B header
+        // 2D: the largest action map a packet carries, the largest 2D header's route buffer
+        static constexpr auto MAX_2D_ACTION_MAP_BYTES = static_cast<uint32_t>(PKT_HDR_2D_ROUTE_BUFFER_SIZES.back());
     };
 
     // ============ Private Implementation ============
@@ -178,14 +177,7 @@ private:
     // Topology-based sizing
     uint32_t get_max_1d_hops_from_topology(const ControlPlane& control_plane) const;
     uint32_t get_max_2d_action_map_bytes_from_topology(const ControlPlane& control_plane) const;
-    uint32_t compute_1d_pkt_hdr_extension_words(uint32_t max_hops) const;
-    uint32_t compute_2d_pkt_hdr_route_buffer_size(uint32_t required_route_bytes) const;
     void compute_packet_specifications(const ControlPlane& control_plane, const tt_metal::Hal& hal, tt::ARCH arch);
-
-    // Header size helpers (use explicit template instantiation for type safety)
-    size_t get_1d_header_size(uint32_t extension_words) const;
-    size_t get_2d_header_size(uint32_t route_buffer_size) const;
-    size_t get_udm_header_size(uint32_t route_buffer_size) const;
 
     ControlPlane& control_plane_;
     const tt_metal::Hal& hal_;
@@ -198,6 +190,7 @@ private:
     FabricRouterConfig router_config_{};
 
     bool is_2D_routing_enabled_ = false;
+    bool is_all_to_all_routing_enabled_ = false;
     bool bubble_flow_control_enabled_ = false;
     bool is_ubb_galaxy_ = false;
 
@@ -214,7 +207,10 @@ private:
 
     uint16_t routing_mode_ = 0;  // ROUTING_MODE_UNDEFINED by default
 
+    std::optional<InterDomainMesh> inter_domain_mesh_;
+
     // Builder context (lazy init on first access)
+    mutable std::once_flag builder_context_init_flag_;
     mutable std::unique_ptr<FabricBuilderContext> builder_context_;
 };
 
