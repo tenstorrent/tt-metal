@@ -16,12 +16,12 @@
 
 #include "aiclk_control.hpp"
 
-// C++ twin of OpTestBase's VF sweep (tt_py_test_utils_common/op_test_base.py) for the C++ NOC test: one step per
+// C++ twin of OpTestBase's VF sweep (tt_py_test_utils_common/op_test_base.py) for the NOC integrity screens: one step per
 // (AICLK, VDD offset) point, sweep_iterations passes each, the forces through AiclkController, ND counted per step and
 // device, and the summary the didt runner reads (tests/didt/runner/checks.py sweep_points, sweep_last_step). Its lines
-// are OpTestBase's, byte for byte, for a test that takes each point's reference from its first run there
-// (reference_from_loop) and judges every output on its own, as the NOC test does. It has no ND core attribution (the
-// NOC test has no core map), so no "failing cores".
+// are OpTestBase's, byte for byte, for a test that takes each point's reference from its first run there and judges
+// every output on its own, as the NOC screens do. It has no ND core attribution (the NOC screens have no core map), so
+// no "failing cores".
 //
 // The pass loop, where OpTestBase._run_op_test runs the sweep:
 //
@@ -52,11 +52,11 @@
 //       sweep->release();  // or let the destructor do it, as it does on any exception
 //   }
 //
-// A path that ends the process with _exit() (a wedged chip) skips the destructor, so it calls release() first, as the
-// Python NOC test calls stop_vf_sweep(): the forces would otherwise hold until the boards are reset. release() takes
+// A path that ends the process with _exit() (a wedged chip) skips the destructor, so it calls release() first: the
+// forces would otherwise hold until the boards are reset. release() takes
 // the lock every other method holds while it runs, so it may run on another thread while the main thread is blocked
 // outside this class (in a launch). A chip that no longer answers makes it slow (each ARC message waits up to 1 s), so
-// that path bounds its wait, as the Python test does (RELEASE_S), on a thread it can leave behind: std::async's future
+// that path bounds its wait (RELEASE_S), on a thread it can leave behind: std::async's future
 // would block in its destructor.
 namespace tt::tt_metal::didt {
 

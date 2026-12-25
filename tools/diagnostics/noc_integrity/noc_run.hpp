@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -22,9 +24,9 @@ namespace tt::tt_metal::didt {
 class VfSweep;
 }  // namespace tt::tt_metal::didt
 
-// One run of a case on the mesh: test_noc_integrity.py's OpTestBase hooks (run_device_operation, read_outputs,
-// output_failures) with its kernels, launches, per-chip waits, launch watchdog and wedge exit.
-namespace tt::tt_metal::noc_eth {
+// One run of a case on the mesh, in OpTestBase's terms (run_device_operation, read_outputs, output_failures): its
+// kernels, launches, per-chip waits, launch watchdog and wedge exit; or, from_host_multicast, the host's multicasts.
+namespace tt::tt_metal::noc_integrity {
 
 struct ChipWait;
 
@@ -40,6 +42,7 @@ public:
     // One pass (run_device_operation): every source's records reset to STATUS_STALE, then each launch, NOC0 then NOC1
     // (both at once where the plan runs them together), waited for chip by chip. Every chip that does not finish a
     // launch is named, then the process exits with EXIT_WEDGED (NOC_TEST_EXIT_ON_HANG=0: throws instead).
+    // from_host_multicast: the host's multicasts and read-backs instead (run_host_pass).
     void run_pass();
     // OpTestBase synchronizes every device after a pass
     void synchronize();
@@ -57,7 +60,8 @@ private:
     // The kernels of one launch on nocs, a program per chip with work in it (none: no chip has any)
     std::unique_ptr<distributed::MeshWorkload> make_workload(
         const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch, const Round& round) const;
-    std::vector<uint32_t> compile_args(uint32_t noc, uint32_t batch, ChipId chip, const Round& round) const;
+    std::vector<uint32_t> compile_args(
+        const CoreLayout& layout, uint32_t noc, uint32_t batch, ChipId chip, const Round& round) const;
     // Every launch of the pass in the current round, NOC0 then NOC1
     void run_launches();
     // plan_.where, then the round of the launches running now when the case runs more than one
@@ -65,6 +69,16 @@ private:
     // The round of the launches running now when the case runs more than one, else "" (wedged_line leaves it out)
     std::string round_label() const { return plan_.p.rounds.size() > 1 ? round_name(plan_.p, round_) : std::string(); }
     void clear_results();
+    // from_host_multicast's pass: per NOC, chip and group, the leak cores poisoned, each pattern multicast from the host
+    // through the PCIe tile as a slice and a 4-byte flag, every core read back over the host's unicast path and
+    // compared, one record per core, latched as a kernel's would be
+    void run_host_pass();
+    // {source index: what its L1 ECC halt record says} for the Tensix sources among these whose BRISC tt-metal's L1
+    // ECC handler halted: an L1 defect, where the core then never finishes a launch. Empty off Blackhole and before
+    // any Tensix source of the chip has run. read(source index, address, bytes) may throw: the first read that fails
+    // ends the search.
+    template <typename Read>
+    std::map<size_t, std::string> l1_ecc_halts(const ChipPlan& chip, const std::vector<size_t>& sources, Read read) const;
     // Enqueues the launch under a watchdog: past wait_s_ it names the chip the launch never reached and exits
     void launch(distributed::MeshWorkload& workload, const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch);
     [[noreturn]] void launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const;
@@ -87,6 +101,11 @@ private:
     std::map<ChipId, std::string> aborted_;  // device -> its first source that stopped on a barrier timeout
     std::map<ChipId, std::string> wedged_;   // device -> why it did not finish the launch
     didt::VfSweep* vf_sweep_ = nullptr;
+    uint32_t flag_seq_ = 0;  // from_host_multicast: the last 4-byte flag value the host multicast
+    // Where tt-metal's L1 ECC halt record is on a Tensix core, once a Tensix source has reported it in its progress
+    // block (the chip threads of a wait share it)
+    mutable std::mutex halt_addr_mutex_;
+    mutable std::optional<uint64_t> l1_ecc_halt_addr_;
 };
 
-}  // namespace tt::tt_metal::noc_eth
+}  // namespace tt::tt_metal::noc_integrity

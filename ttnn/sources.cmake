@@ -151,7 +151,6 @@ set(TTNN_SRC_PYBIND
     cpp/ttnn-nanobind/operations/command_list.cpp
     cpp/ttnn-nanobind/tensor_accessor_args.cpp
     cpp/ttnn-nanobind/mcast_host.cpp
-    cpp/ttnn-nanobind/noc_test.cpp
     cpp/ttnn-nanobind/pipeline_module_nanobind.cpp
 )
 

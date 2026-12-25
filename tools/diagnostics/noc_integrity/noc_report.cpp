@@ -14,7 +14,7 @@
 
 #include "didt_report.hpp"
 
-namespace tt::tt_metal::noc_eth {
+namespace tt::tt_metal::noc_integrity {
 namespace {
 
 constexpr uint32_t MAX_LOGGED_FAILURES = 40;
@@ -91,9 +91,17 @@ std::string dst_kind(const Dest& d) {
     return d.kind;
 }
 
+// from_host_multicast's one transaction type has a name of its own (set_host_txn_name)
+bool host_txn_named = false;
+
 }  // namespace
 
+void set_host_txn_name(bool host) { host_txn_named = host; }
+
 std::string txn_str(uint32_t txn, int64_t packet_size) {
+    if (host_txn_named && txn == PCIE_TXN) {
+        return "host multicast through the PCIe tile";
+    }
     const bool mcast = (txn & NOC_TXN_MCAST) != 0;
     return fmt::format(
         "{}vc {}, {}{}{} B",
@@ -219,6 +227,40 @@ std::string describe(const Plan& plan, const Record& record) {
         return fmt::format("{} ({}){}", status_name(status), at, failing);
     }
     return status_name(status);
+}
+
+std::optional<std::string> l1_ecc_halt_str(const std::vector<uint32_t>& record) {
+    const uint32_t reason = record.at(0);
+    const uint32_t counts = record.at(2);
+    const uint32_t banks_lo = record.at(3);
+    const uint32_t banks_hi = record.at(4);
+    const uint32_t program = record.at(5);
+    std::string cause;
+    if (reason == L1_ECC_HALT_UNEXPECTED) {
+        cause = "an unexpected IRQ 3";
+    } else if (reason != L1_ECC_HALT_DBE) {
+        return std::nullopt;
+    } else {
+        const uint32_t lo = (banks_lo >> 12) & 0xFFFF;
+        const uint32_t hi = (banks_hi >> 12) & 0xFFFF;
+        std::string where = "unknown location";
+        if ((banks_lo >> 31) != 0 && (lo | hi) != 0) {
+            const int bank = lo != 0 ? std::countr_zero(lo) : 16 + std::countr_zero(hi);
+            const uint32_t row = banks_lo & 0xFFF;
+            where = fmt::format("bank {} row {} (L1 {:#x})", bank, row, (row * 32 + bank) * 16);
+        }
+        cause = fmt::format("an L1 double-bit error at {}", where);
+    }
+    return fmt::format(
+        "halted on {} (program {}, L1 DBE count {}, L1 SBE count {})",
+        cause,
+        program,
+        counts & 0x3F,
+        (counts >> 7) & 0xFF);
+}
+
+std::string l1_ecc_halt_note(const std::vector<std::string>& halted) {
+    return halted.empty() ? std::string() : fmt::format("; L1 ECC halt on src {}", fmt::join(halted, ", "));
 }
 
 std::string pair_line(
@@ -526,4 +568,4 @@ void Report::log_link_report() const {
     log_error(tt::LogTest, "{}", fmt::join(lines, "\n"));
 }
 
-}  // namespace tt::tt_metal::noc_eth
+}  // namespace tt::tt_metal::noc_integrity

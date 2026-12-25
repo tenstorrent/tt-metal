@@ -169,13 +169,11 @@ set(TT_METAL_PUBLIC_API
     api/internal/mesh_device.hpp
     api/internal/disaggregation/kv_chunk_address_table.hpp
     api/internal/disaggregation/kv_chunk_table_cache.hpp
-    api/internal/ethernet_cores.hpp
     api/internal/fabric.hpp
     api/internal/fabric/inter_domain.hpp
     api/internal/graph_function_abort.hpp
     api/internal/host_rdma_services.hpp
     api/internal/l1_ecc_halt.hpp
-    api/internal/noc_test_endpoints.hpp
     api/tt-metalium/workload/legacy/kernel_types.hpp
     api/tt-metalium/utils/math.hpp
     api/tt-metalium/vocabulary/maybe_remote.hpp
