@@ -206,6 +206,7 @@ def run_compressed_custom_mm(
     source="sources/quasar/compressed_custom_mm_quasar_test.cpp",
     pack_in1=pack_compressed_in1,
     requires_vector_ext=False,
+    ttsim_skip_reason=TTSIM_SKIP_REASON,
 ):
     """Run one variant: check it against the golden, or measure it when is_perf is set.
 
@@ -213,8 +214,8 @@ def run_compressed_custom_mm(
     test source implements the L1_TO_L1 run type only, see there.
 
     The other keyword arguments select the kernel. Their defaults are the tile version of this
-    module; test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing and the
-    build option of the face version.
+    module; test_face_compressed_custom_mm_quasar.py passes the test source, the in1 packing, the
+    build option and the ttsim skip reason of the face version.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -222,7 +223,7 @@ def run_compressed_custom_mm(
         run_types = [PerfRunType.L1_TO_L1]
 
     if TestTargetConfig().runs_on_ttsim():
-        pytest.skip(TTSIM_SKIP_REASON)
+        pytest.skip(ttsim_skip_reason)
 
     # The test source runs an output that is wider than one Dest section as blocks of one section.
     ct_dim_per_block = min(ct_dim, max_output_tiles(dest_acc, dest_sync))
