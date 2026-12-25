@@ -109,7 +109,8 @@ dense is used with num_faces == 2 and even block_ct_dim, where two 16x32 (or sma
  * @tparam full_ct_dim: Total number of input tiles across all blocks.
  * @tparam narrow_row: True when faces occupy only the first column of the tile (single packer interface).
  * @tparam dense: True to pack two tiles into one 32x32 dest region using all interfaces; requires num_faces == 2 and even block_ct_dim.
- * @tparam unpack_to_dest: True when unpack unpacks directly into Dest (retains baseline W-step and replay advance).
+ * @tparam unpack_to_dest: True when the unpacker writes Dest directly. Keeps the baseline W-step and replay advance
+ *                         on those configs. The reason is measured Dest-port contention, not a different Dest layout.
  * @param face_r_dim: Number of rows per face.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  */
@@ -238,7 +239,8 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
  * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums).
  * @tparam row_num_datums: Number of datums per output row; 1 to FACE_C_DIM when narrow_row is set.
  * @tparam dense: True to pack two tiles into one dest region; requires num_faces == 2 and even block_ct_dim.
- * @tparam unpack_to_dest: True when unpack unpacks directly into Dest (retains baseline W-step and replay advance).
+ * @tparam unpack_to_dest: True when the unpacker writes Dest directly. Keeps the baseline W-step and replay advance
+ *                         on those configs. The reason is measured Dest-port contention, not a different Dest layout.
  * @param pack_src_format: Source (dest register) data format.
  * @param pack_dst_format: Destination (L1) data format.
  * @param face_r_dim: Number of rows per face.
@@ -391,7 +393,8 @@ inline void _llk_pack_untilize_init_(
  * @tparam narrow_row: True when packing narrow rows of 1 to FACE_C_DIM datums (row_num_datums).
  * @tparam tile_dst_ct_offset: Compile-time column-tile offset into the destination register.
  * @tparam dense: True to pack two tiles into one dest region; requires num_faces == 2 and even block_ct_dim.
- * @tparam unpack_to_dest: True when unpack unpacks directly into Dest (retains baseline W-step and replay advance).
+ * @tparam unpack_to_dest: True when the unpacker writes Dest directly. Keeps the baseline W-step and replay advance
+ *                         on those configs. The reason is measured Dest-port contention, not a different Dest layout.
  * @param address: L1 destination base address for the block.
  * @param num_faces: Faces per tile, valid values = <1, 2, 4>
  * @param tile_dst_rt_offset: Runtime row-tile offset into the destination register.
