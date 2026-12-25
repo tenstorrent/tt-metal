@@ -81,9 +81,13 @@ def test_two_bank_index_rejects_invalid_inputs(device, expect_error):
     with expect_error(RuntimeError, "Invalid query row count"):
         ttnn.experimental.prepare_two_bank_window(start, end, offsets, rows=0, chunk=CHUNK, local=LOCAL, base=BASE)
     windows = _u32(device, torch.ones(1, 1, 1, WINDOW))
-    with expect_error(RuntimeError, "distinct buffers"):
-        ttnn.experimental.prepare_two_bank_window(
-            start, end, offsets, rows=1, chunk=CHUNK, local=LOCAL, base=BASE, output_tensors=(windows, start, end)
-        )
+    bound = _u32(device, torch.zeros(1, 1, 1, 1))
+    for source in (start, bound):
+        # A different buffer object can still share the input or the other output's address.
+        alias = ttnn.view(ttnn.view(source, (1, 1)), source.shape)
+        with expect_error(RuntimeError, "distinct buffers"):
+            ttnn.experimental.prepare_two_bank_window(
+                start, end, offsets, rows=1, chunk=CHUNK, local=LOCAL, base=BASE, output_tensors=(windows, bound, alias)
+            )
     with expect_error(RuntimeError, "32-aligned k"):
         ttnn.experimental.build_two_bank_indices(windows, _u32(device, torch.zeros(1, 1, 1, 144)))

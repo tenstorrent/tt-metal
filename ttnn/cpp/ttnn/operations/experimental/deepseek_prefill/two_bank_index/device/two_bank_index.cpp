@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/experimental/deepseek_prefill/two_bank_index/two_bank_index.hpp"
+#include <initializer_list>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
@@ -20,7 +21,22 @@ void check_tensor(const Tensor& x, const Tensor& reference) {
     TT_FATAL(x.logical_shape() == x.padded_shape(), "Expected unpadded tensors");
 }
 
+// Views can share DRAM even when their Buffer objects differ. Compare the span in each bank.
+void check_disjoint(const Tensor& output, std::initializer_list<const Tensor*> others) {
+    const auto* out = output.buffer();
+    const auto begin = out->address();
+    const auto end = begin + out->aligned_size_per_bank();
+    for (const auto* tensor : others) {
+        const auto* other = tensor->buffer();
+        TT_FATAL(
+            end <= other->address() || other->address() + other->aligned_size_per_bank() <= begin,
+            "Two-bank index outputs must use distinct buffers and cannot overlap inputs");
+    }
+}
+
 ProgramDescriptor row_program(const Tensor& reference, uint32_t rows, uint32_t bytes, KernelDescriptor k) {
+    // Both kernels access NoC scratch through raw L1 pointers, which are cached on Quasar.
+    TT_FATAL(reference.device()->arch() != tt::ARCH::QUASAR, "Two-bank index kernels do not support Quasar");
     const auto [n, cores, first, second, more, fewer] =
         split_work_to_cores(reference.device()->compute_with_storage_grid_size(), rows, true);
     k.source_type = KernelDescriptor::SourceType::FILE_PATH;
@@ -106,13 +122,10 @@ struct Prepare {
                 TT_FATAL(
                     out.device() == m.start.device() && out.tensor_spec() == specs[i], "Invalid window output {}", i);
             }
-            // The kernel writes both bounds while other cores may still be reading the inputs.
-            const auto* left = (*m.outputs)[1].buffer();
-            const auto* right = (*m.outputs)[2].buffer();
-            TT_FATAL(
-                left != right && left != m.start.buffer() && left != m.end.buffer() && right != m.start.buffer() &&
-                    right != m.end.buffer(),
-                "Write bounds must use distinct buffers");
+            const auto& [windows, left, right] = *m.outputs;
+            check_disjoint(windows, {&m.start, &m.end, &m.offsets});
+            check_disjoint(left, {&m.start, &m.end, &m.offsets, &windows});
+            check_disjoint(right, {&m.start, &m.end, &m.offsets, &windows, &left});
             return *m.outputs;
         }
         auto* mesh = m.start.device();
@@ -171,6 +184,7 @@ struct Merge {
         const auto spec = compute_output_specs(p, m);
         if (m.output) {
             TT_FATAL(m.output->device() == m.topk.device() && m.output->tensor_spec() == spec, "Invalid joint output");
+            check_disjoint(*m.output, {&m.window_rows, &m.topk});
             return *m.output;
         }
         return create_device_tensor(spec, m.topk.device());
