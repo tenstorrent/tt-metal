@@ -267,7 +267,7 @@ read), `into` (slot written), `index` (which entry of `cfg.in_formats` applies).
 | `dest_to_srcB(cfg, source=Dest(), into=Reg.SRC_B, src_format=None)` | `dest` → `srcB` | |
 | `dest_to_l1(cfg, into=Out(), source=Dest())` | `dest` → `out` | Applies Dest precision, ReLU, edge mask, then really packs. |
 
-### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, name=None)`
+### `src_to_dest(cfg, fn, *, reads=(Reg.SRC_A,), into=Dest(), accumulate=False, mov=False, name=None)`
 
 The only factory taking a function. `fn(regs) -> Tensor` supplies the arithmetic
 — the operation's business — while the block decides how the result lands in a
@@ -279,6 +279,7 @@ Dest slot.
 | `reads` | Declared for the trace and `dry_run`; must match what `fn` touches. |
 | `into` | Dest slot. |
 | `accumulate` | Add to Dest's existing contents instead of replacing, and **round to Dest precision on every pass** — the FPU has an accumulate-enable bit, not a wide accumulator. The step's trace name gains `+=`, and `into` joins `reads`. |
+| `mov` | The write is a MOVA2D or MOVB2D. Into a 16-bit Dest it then drops the low bits instead of rounding, on an architecture whose FPU sets `mov_truncates` (Quasar). Elsewhere it rounds like any other write. |
 | `name` | Trace label. Defaults to the operation's name, which is right for the step that *is* the operation; pass it where a chain has a second src-to-Dest step that is something else — the datacopy seeding a reuse-dest chain, or matmul's per-phase, per-K-face writes. |
 
 ### Running
