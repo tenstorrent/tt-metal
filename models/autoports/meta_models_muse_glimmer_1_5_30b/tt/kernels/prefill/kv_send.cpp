@@ -22,8 +22,9 @@ void kernel_main() {
         if (b % KV_HALF == 0 && half >= 2) wait_ge(sem_ptr(SEM_KACK0 + (half & 1)), 96 * (half / 2));
         cb_wait_front(CB_KV, 32);
         const uint32_t a = base + (b % KV_SLOTS) * 34816;
-        noc_async_write_multicast(a, get_noc_multicast_addr(x1, y1, x0, y0, a), 34816, 109);
+        noc_async_write_barrier();  // no multicast of ours in flight when a new chain starts (dm.cpp, mcast)
         *word = b + 1;
+        noc_async_write_multicast(a, get_noc_multicast_addr(x1, y1, x0, y0, a), 34816, 109, true);
         noc_semaphore_set_multicast(get_semaphore(SEM_KVN), fl, 109);
         noc_async_writes_flushed();
         cb_pop_front(CB_KV, 32);

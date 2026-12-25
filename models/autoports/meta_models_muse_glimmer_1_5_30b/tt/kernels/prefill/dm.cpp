@@ -25,25 +25,24 @@ inline void ts(uint32_t id) {
 #endif
 }
 
-inline void mcast(uint32_t src, uint32_t dst, uint32_t bytes, bool self) {
+// `bytes` at src, then the flag word at fsrc, to the same addresses' dst / fdst on the team's cores. Per rectangle the
+// data and the flag are one linked chain, and a chain starts only when all earlier writes of this core are acknowledged:
+// unlinked multicasts in flight from one sender hang on the path reservation (cq_dispatch.cpp has the same barrier).
+inline void mcast(uint32_t src, uint32_t dst, uint32_t bytes, uint32_t fsrc, uint32_t fdst, bool self) {
     for (auto& r : rect) {
         const uint64_t a = get_noc_multicast_addr(r[0], r[1], r[2], r[3], dst);
-        if (self && (r[4] & 0x100)) {
-            noc_async_write_multicast_loopback_src(src, a, bytes, r[4] & 0xFF);
+        const uint64_t f = get_noc_multicast_addr(r[0], r[1], r[2], r[3], fdst);
+        const uint32_t n = r[4] & 0xFF, in_rect = r[4] >> 8;
+        noc_async_write_barrier();
+        if (self && in_rect) {
+            noc_async_write_multicast_loopback_src(src, a, bytes, n, true);
+            noc_semaphore_set_multicast_loopback_src(fsrc, f, n);
         } else {
-            noc_async_write_multicast(src, a, bytes, (r[4] & 0xFF) - (r[4] >> 8));
+            noc_async_write_multicast(src, a, bytes, n - in_rect, true);
+            noc_semaphore_set_multicast(fsrc, f, n - in_rect);
         }
     }
-}
-inline void mcast_word(uint32_t src, uint32_t dst, bool self) {
-    for (auto& r : rect) {
-        const uint64_t a = get_noc_multicast_addr(r[0], r[1], r[2], r[3], dst);
-        if (self && (r[4] & 0x100)) {
-            noc_semaphore_set_multicast_loopback_src(src, a, r[4] & 0xFF);
-        } else {
-            noc_semaphore_set_multicast(src, a, (r[4] & 0xFF) - (r[4] >> 8));
-        }
-    }
+    noc_async_write_barrier();
 }
 
 // KV ring halves this core has finished with -> the broadcaster
@@ -57,10 +56,9 @@ inline void kv_ack() {
 
 Popped* inpop;
 uint32_t in, rs, ag;
-// One sender per team at a time. NOT sufficient: R = 4 full chunks still hang with it, on multicasts of different teams
-// that wait for each other (PREFILL.md, "Open: hang"). The token sits in word 5 of the persistent tensor and moves on
-// once the sender's writes are acknowledged; the first block of every stage is core 0's. No token can come before this
-// kernel has read the start value: a sender needs this core's grant first.
+// One sender per team at a time. The token sits in word 5 of the persistent tensor and moves on once the sender's writes
+// are acknowledged; the first block of every stage is core 0's. No token can come before this kernel has read the start
+// value: a sender needs this core's grant first.
 uint32_t tokens;
 bool first_send = true;  // nobody sends before block 0 of the launch
 // One matmul's activations: block b comes from core own * b of the team (xn of that core), 8 R tiles per ring slot.
@@ -79,11 +77,9 @@ void summa(uint32_t nb, uint32_t own, uint32_t tiles) {
         const bool my_turn = (first_send && s == 0) || rd_word(sync + 16 * 5) != tokens;
         if (!sent && my_turn && ga > mine && *sem_ptr(SEM_IACK) >= 25 * (turns + 1)) {
             const uint32_t q = seq0 + mine, slot = q % IN_SLOTS;
-            mcast(ar + O_XN, in + slot * 8 * R * T16, tiles * T16, true);
             vu32* w = sem_ptr(SEM_WORD);
             *w = q + 1;
-            mcast_word(get_semaphore(SEM_WORD), get_semaphore(SEM_IFLAG0 + slot), true);
-            noc_async_write_barrier();
+            mcast(ar + O_XN, in + slot * 8 * R * T16, tiles * T16, get_semaphore(SEM_WORD), get_semaphore(SEM_IFLAG0 + slot), true);
             if (first_send && s == 0) first_send = false;
             else tokens++;
             inc_xy(xy[mine + 1 < nb ? (mine + 1) * own : 0], sync + 16 * 5);
@@ -110,11 +106,9 @@ void norm() {
         wait_ge(sem_ptr(SEM_RED), 26 * norms);
         tok_push(CB_TD);
         tok_wait(CB_TC);
-        mcast(ar + O_WT, ar + O_WT, T32, false);
         vu32* f = sem_ptr(SEM_NF);
         *f = norms;
-        mcast_word(get_semaphore(SEM_NF), get_semaphore(SEM_NF), false);
-        noc_async_writes_flushed();
+        mcast(ar + O_WT, ar + O_WT, T32, get_semaphore(SEM_NF), get_semaphore(SEM_NF), false);
     } else {
         wait_ge(sem_ptr(SEM_NF), norms);
     }
