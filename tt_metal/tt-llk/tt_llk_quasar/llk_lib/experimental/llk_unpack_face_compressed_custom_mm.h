@@ -208,6 +208,8 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     // format field. A register is a template argument, so the eight tiles of a group are written out.
     // One add over all eight registers (LMUL 8) would be fewer instructions, but it was measured slower than the
     // eight adds: the first tile then waits for the add of the whole group.
+    // The load of a group is issued when the tiles of the group before it have been pushed. Issuing it a group
+    // earlier, into v8 - v15 while those tiles are pushed, was measured too and is not faster.
     std::uint32_t tiles_left_in_row = 0;
     std::uint32_t i                 = 0;
     for (; i + COMPRESSED_FACE_MM_GROUP <= num_tiles; i += COMPRESSED_FACE_MM_GROUP)
