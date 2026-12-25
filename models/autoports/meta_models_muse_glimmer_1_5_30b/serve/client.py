@@ -40,7 +40,8 @@ def prompt(n: int, rng: random.Random) -> list[int]:
 
 def session() -> aiohttp.ClientSession:
     return aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=None, sock_read=1800), connector=aiohttp.TCPConnector(limit=0)
+        timeout=aiohttp.ClientTimeout(total=None, sock_read=1800), connector=aiohttp.TCPConnector(limit=0),
+        read_bufsize=2**25,  # the first chunk repeats the prompt's ids on one line
     )
 
 
