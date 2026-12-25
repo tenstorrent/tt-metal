@@ -296,7 +296,12 @@ def test_normal_mode_shows_real_addresses():
 
 
 def test_extract_resource_usage_per_core():
-    """Test per-core resource usage extraction from graph trace"""
+    """Test per-core resource usage extraction from graph trace.
+
+    peak_total counts every per-core kind: circular buffers, tensor L1, Metal 2.0 dataflow
+    buffers, and kernel scratchpads. ttnn.add is binary_ng on Metal 2.0, so its program-scope
+    L1 is peak_dataflow_buffer and peak_cb stays 0.
+    """
     with ttnn.manage_device(device_id=0) as device:
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NO_DISPATCH)
 
@@ -324,29 +329,42 @@ def test_extract_resource_usage_per_core():
         # Verify the struct has correct attributes
         assert hasattr(usage, "peak_cb"), "PeakMemoryUsagePerCore should have peak_cb attribute"
         assert hasattr(usage, "peak_l1"), "PeakMemoryUsagePerCore should have peak_l1 attribute"
+        assert hasattr(
+            usage, "peak_dataflow_buffer"
+        ), "PeakMemoryUsagePerCore should have peak_dataflow_buffer attribute"
+        assert hasattr(usage, "peak_scratchpad"), "PeakMemoryUsagePerCore should have peak_scratchpad attribute"
         assert hasattr(usage, "peak_total"), "PeakMemoryUsagePerCore should have peak_total attribute"
 
         # Verify types and values
         assert isinstance(usage.peak_cb, int), "peak_cb should be an integer"
         assert isinstance(usage.peak_l1, int), "peak_l1 should be an integer"
+        assert isinstance(usage.peak_dataflow_buffer, int), "peak_dataflow_buffer should be an integer"
+        assert isinstance(usage.peak_scratchpad, int), "peak_scratchpad should be an integer"
         assert isinstance(usage.peak_total, int), "peak_total should be an integer"
 
         assert usage.peak_cb >= 0, "peak_cb should be non-negative"
         assert usage.peak_l1 >= 0, "peak_l1 should be non-negative"
+        assert usage.peak_dataflow_buffer >= 0, "peak_dataflow_buffer should be non-negative"
+        assert usage.peak_scratchpad >= 0, "peak_scratchpad should be non-negative"
         assert usage.peak_total >= 0, "peak_total should be non-negative"
 
-        # Verify relationship: total should be sum of CB and L1
-        assert (
-            usage.peak_total == usage.peak_cb + usage.peak_l1
-        ), f"peak_total ({usage.peak_total}) should equal peak_cb ({usage.peak_cb}) + peak_l1 ({usage.peak_l1})"
+        # peak_total is the L1 budget figure: CB + tensor L1 + dataflow buffers + scratchpads.
+        accounted = usage.peak_cb + usage.peak_l1 + usage.peak_dataflow_buffer + usage.peak_scratchpad
+        assert usage.peak_total == accounted, (
+            f"peak_total ({usage.peak_total}) should equal peak_cb ({usage.peak_cb}) "
+            f"+ peak_l1 ({usage.peak_l1}) + peak_dataflow_buffer ({usage.peak_dataflow_buffer}) "
+            f"+ peak_scratchpad ({usage.peak_scratchpad})"
+        )
 
         # Should have some memory usage for this operation
         assert usage.peak_total > 0, "Expected non-zero memory usage for add operation"
 
-        print(f"\nPer-core resource usage:")
-        print(f"  Peak CB:    {usage.peak_cb:,} bytes")
-        print(f"  Peak L1:    {usage.peak_l1:,} bytes")
-        print(f"  Peak Total: {usage.peak_total:,} bytes")
+        print("\nPer-core resource usage:")
+        print(f"  Peak CB:         {usage.peak_cb:,} bytes")
+        print(f"  Peak L1:         {usage.peak_l1:,} bytes")
+        print(f"  Peak DFB:        {usage.peak_dataflow_buffer:,} bytes")
+        print(f"  Peak Scratchpad: {usage.peak_scratchpad:,} bytes")
+        print(f"  Peak Total:      {usage.peak_total:,} bytes")
 
 
 def test_extract_resource_usage_per_core_repr():
@@ -370,6 +388,8 @@ def test_extract_resource_usage_per_core_repr():
         assert "PeakMemoryUsagePerCore" in repr_str, "__repr__ should contain class name"
         assert "peak_cb=" in repr_str, "__repr__ should contain peak_cb"
         assert "peak_l1=" in repr_str, "__repr__ should contain peak_l1"
+        assert "peak_dataflow_buffer=" in repr_str, "__repr__ should contain peak_dataflow_buffer"
+        assert "peak_scratchpad=" in repr_str, "__repr__ should contain peak_scratchpad"
         assert "peak_total=" in repr_str, "__repr__ should contain peak_total"
 
         # Test __str__ - should return a nicely formatted string
@@ -377,6 +397,8 @@ def test_extract_resource_usage_per_core_repr():
         assert "Peak Memory Usage Per Core" in str_repr, "__str__ should have header"
         assert "CB:" in str_repr, "__str__ should show CB usage"
         assert "L1:" in str_repr, "__str__ should show L1 usage"
+        assert "DFB:" in str_repr, "__str__ should show dataflow buffer usage"
+        assert "Scratchpad:" in str_repr, "__str__ should show scratchpad usage"
         assert "Total:" in str_repr, "__str__ should show total usage"
         assert "bytes" in str_repr, "__str__ should include unit"
 
@@ -394,6 +416,8 @@ def test_extract_resource_usage_per_core_empty():
     # Empty trace should have zero usage
     assert usage.peak_cb == 0, "Empty trace should have zero CB usage"
     assert usage.peak_l1 == 0, "Empty trace should have zero L1 usage"
+    assert usage.peak_dataflow_buffer == 0, "Empty trace should have zero dataflow buffer usage"
+    assert usage.peak_scratchpad == 0, "Empty trace should have zero scratchpad usage"
     assert usage.peak_total == 0, "Empty trace should have zero total usage"
 
 
@@ -535,4 +559,6 @@ def test_extract_resource_usage_per_core_deprecated_kwarg():
     ], f"unexpected warnings: {found}"
     assert legacy.peak_cb == baseline.peak_cb
     assert legacy.peak_l1 == baseline.peak_l1
+    assert legacy.peak_dataflow_buffer == baseline.peak_dataflow_buffer
+    assert legacy.peak_scratchpad == baseline.peak_scratchpad
     assert legacy.peak_total == baseline.peak_total
