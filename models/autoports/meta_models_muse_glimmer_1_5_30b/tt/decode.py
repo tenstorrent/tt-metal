@@ -25,14 +25,19 @@ def crs(cores):
     return ttnn.CoreRangeSet([ttnn.CoreRange(CC(*c), CC(*c)) for c in cores])
 
 
-def l1_sharded(mesh, cores, data, dtype, tile=None):
-    """data [4 or 1, len(cores), h, w] -> one L1 shard per core of `cores` (chips differ in dim 0)"""
+def l1_sharded(mesh, cores, data, dtype, tile=None, into=None):
+    """data [4 or 1, len(cores), h, w] -> one L1 shard per core of `cores` (chips differ in dim 0). `into`: write an
+    existing tensor from the host (ttnn.copy loses half of a 16-row fp32 tile and writes outside its buffer)"""
     order = [(int(c.x), int(c.y)) for c in ttnn.corerange_to_cores(crs(cores), None, True)]
     data = data[:, [cores.index(c) for c in order]].expand(L.CHIPS, -1, -1, -1)
     h, w = data.shape[-2:]
     mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
                            ttnn.ShardSpec(crs(cores), [h, w], ttnn.ShardOrientation.ROW_MAJOR))  # fmt: skip
     kw = dict(layout=ttnn.TILE_LAYOUT, tile=tile) if tile else dict(layout=ttnn.ROW_MAJOR_LAYOUT)
+    if into is not None:
+        host = ttnn.from_torch(data.reshape(L.CHIPS, 1, -1, w), dtype=dtype,
+                               mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0), **kw)  # fmt: skip
+        return ttnn.copy_host_to_device_tensor(host, into)
     return ttnn.from_torch(data.reshape(L.CHIPS, 1, -1, w), dtype=dtype, device=mesh, memory_config=mc,
                            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0), **kw)  # fmt: skip
 
@@ -170,9 +175,7 @@ class Decode:
     # ---------------------------------------------------------------- test access
     def set_x(self, x: torch.Tensor):
         """x [rows, 6656]"""
-        t = l1_sharded(self.mesh, self.st, x.reshape(self.rows, 26, 256).permute(1, 0, 2)[None], ttnn.float32, self.tile)
-        ttnn.copy(t, self.x)
-        ttnn.deallocate(t)
+        l1_sharded(self.mesh, self.st, x.reshape(self.rows, 26, 256).permute(1, 0, 2)[None], ttnn.float32, self.tile, self.x)
 
     def get_x(self) -> torch.Tensor:
         """[4, rows, 6656]"""
