@@ -103,6 +103,7 @@ class MoEBlockFfnOptions:
     combine_landing: Optional[str] = None
     sp_axis: int = 0
     frozen_flash: bool = False
+    owner_output: bool = False
 
 
 @dataclass
@@ -289,6 +290,7 @@ class TtMoEBlockFfn:
                 # fitted into the combine's arena)
                 layout=layout,
                 combine=_combine_config(opts),
+                owner_output=opts.owner_output,
             )
             logger.info(f"MoE block: {opts}, flat layout {block.expert_kw['layout']}")
             logger.info(

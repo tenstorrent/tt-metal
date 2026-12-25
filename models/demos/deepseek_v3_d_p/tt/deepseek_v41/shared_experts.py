@@ -93,7 +93,7 @@ class SharedFlashExperts:
             layer,
             hf_config=weights,
             cache_path=cache,
-            options=MoEBlockFfnOptions(combine_snap=2.0**-15, frozen_flash=True),
+            options=MoEBlockFfnOptions(combine_snap=2.0**-15, frozen_flash=True, owner_output=True),
         )
 
     def __call__(self, norm, span):
@@ -102,4 +102,7 @@ class SharedFlashExperts:
         # FlashInput has already undone rotation. Pass the relative live span.
         split = _exchange(norm, 2, 3)
         y = self.ffn(split, forward_metadata=span)
+        # A split or padded planner fallback still returns width-sharded rows.
+        if y.shape[-1] == HIDDEN:
+            return y
         return _exchange(y, 3, 2)
