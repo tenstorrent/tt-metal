@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -31,10 +32,12 @@
 #include <tt-umd-workload/cluster.hpp>
 
 #include "impl/buffers/dram_sender_topology.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
+#include "llrt/tt_cluster.hpp"
 #include "llrt/tt_elffile.hpp"
 
 namespace tt::tt_metal::internal::drisc_service {
@@ -48,9 +51,6 @@ constexpr uint64_t pcie_direct_window_end = 1ULL << 58;
 bool below_pcie_direct_window_end(uint64_t iova, uint64_t size) {
     return iova <= pcie_direct_window_end && size <= pcie_direct_window_end - iova;
 }
-
-// The NoC the free-tile seat runs on (bank_seats).
-constexpr uint32_t free_tile_noc = 1;
 
 // Covers a launching client's whole attach, the longest any client holds the gate.
 constexpr std::chrono::milliseconds gate_timeout{4 * abi::BOOT_TIMEOUT_MS};
@@ -68,11 +68,19 @@ uint32_t pcie_noc_xy(tt::umd::Cluster& cluster, ChipId chip) {
 static_assert(max_clients_per_seat == abi::MAX_CLIENTS);
 static_assert(queue_capacity == abi::CLIENT_QUEUE_CAPACITY);
 static_assert(max_batch_copies == abi::BATCH_MAX_COMMANDS);
+static_assert(max_list_copies == abi::LIST_MAX_COMMANDS);
+static_assert(sizeof(DeviceCommand) == sizeof(abi::KernelCommand));
 static_assert(stream_max_recv == abi::STREAM_MAX_RECV);
 static_assert(stream_max_txn_bytes == l1::BOUNCE_BUFFER_SIZE / 2);
 static_assert(stream_dram_alignment == DRAM_ALIGNMENT);
 static_assert(num_nocs == NUM_NOCS);
+static_assert(num_unicast_vcs == NOC_BCAST_VC_START);
+static_assert(noc_coord_bits == abi::NOC_COORD_BITS);
 static_assert(num_mpfe_ports == abi::MPFE_NUM_PORTS);
+static_assert(device_page_bytes == sizeof(abi::ControlPage));
+static_assert(device_page_done_word * sizeof(uint32_t) == offsetof(abi::ControlPage, done_count));
+static_assert(device_page_holds_acked_word * sizeof(uint32_t) == offsetof(abi::ControlPage, holds_acked));
+static_assert(device_page_retired_word * sizeof(uint32_t) == offsetof(abi::ControlPage, retired_bytes));
 static_assert(__builtin_popcount(abi::NOC_ALIGNMENT) == 1, "validate_command checks it with a mask");
 
 // The kernel trusts every field.
@@ -295,6 +303,21 @@ SeatClientImpl::SeatClientImpl(
             mpfe_weights_[p],
             max_mpfe_weight);
     }
+    TT_FATAL(
+        !device_page_.has_value() || device_page_->local_addr % NOC_L1_WRITE_ALIGNMENT_BYTES == 0,
+        "drisc_service: device control page {:#x} must be {} B aligned",
+        device_page_.has_value() ? device_page_->local_addr : 0,
+        NOC_L1_WRITE_ALIGNMENT_BYTES);
+    if (device_page_.has_value() && device_page_->noc0_write_vc.has_value()) {
+        const bool noc0_in_stream_mode = (seat.noc2axi_mask & 1u) == 0;
+        TT_FATAL(
+            seat.noc == free_tile_noc && noc0_in_stream_mode && *device_page_->noc0_write_vc < num_unicast_vcs,
+            "drisc_service: chip {} bank {} NoC{} seat cannot write on NoC0 VC {}",
+            seat.chip,
+            seat.bank,
+            seat.noc,
+            *device_page_->noc0_write_vc);
+    }
     gate_.emplace(seat.id, gate_timeout);
     lock_ = SeatLock::try_acquire_client(seat.id);
     TT_FATAL(
@@ -479,6 +502,11 @@ void SeatClientImpl::request_attach(uint32_t slot) {
                                                        mpfe_weights_[mpfe_noc0_endpoint_tile])
                                                  : 0u;
     core_.write_l1_u32(abi::L1CommandBlockLayout::mpfe_weights_addr(slot), packed_weights);
+    abi::DevicePacing pacing{.enabled = device_page_.has_value() && device_page_->paced};
+    if (device_page_.has_value() && device_page_->noc0_write_vc.has_value()) {
+        pacing.noc0_write_vc_plus_1 = *device_page_->noc0_write_vc + 1;
+    }
+    core_.write_l1(abi::L1CommandBlockLayout::pacing_addr(slot), &pacing, sizeof(pacing));
     core_.write_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot), 0);
     tt_driver_atomics::sfence();
     core_.write_l1_u32(abi::L1CommandBlockLayout::request_addr(slot), abi::slot_word(abi::SLOT_ATTACH, gen_));
@@ -496,7 +524,12 @@ bool SeatClientImpl::acked() const {
     return core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)) == abi::slot_word(abi::SLOT_ATTACH, gen_);
 }
 
-SeatClientImpl::~SeatClientImpl() {
+SeatClientImpl::~SeatClientImpl() { detach(); }
+
+bool SeatClientImpl::detach() {
+    if (detached_.has_value()) {
+        return *detached_;
+    }
     if (!device_page_.has_value()) {
         try {
             drain_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS));
@@ -573,6 +606,8 @@ SeatClientImpl::~SeatClientImpl() {
         const std::lock_guard lock(window_count_mutex);
         window_count[seat_.chip]--;
     }
+    detached_ = freed;
+    return freed;
 }
 
 // Every DRAM endpoint resolves to the bank's endpoint for the seat's NoC, so one endpoint names the bank.
@@ -595,6 +630,7 @@ abi::KernelCommand SeatClientImpl::prepare(const Copy& copy) const {
 std::optional<uint64_t> SeatClientImpl::issue(const Copy& copy) { return post(prepare(copy)); }
 
 std::optional<uint64_t> SeatClientImpl::post(const abi::KernelCommand& command) {
+    check_attached();
     TT_FATAL(
         !device_page_.has_value(),
         "drisc_service: chip {} DRISC {} slot {} was attached with a device control page; the device issues on it",
@@ -638,6 +674,7 @@ std::optional<uint64_t> SeatClientImpl::issue_batch(std::span<const Copy> copies
         seat_.chip,
         seat_.translated.str(),
         slot_);
+    check_attached();
     TT_FATAL(
         !copies.empty() && copies.size() <= abi::BATCH_MAX_COMMANDS,
         "drisc_service: a batch carries 1 to {} copies, got {}",
@@ -698,10 +735,12 @@ std::array<uint32_t, num_mpfe_ports> SeatClientImpl::mpfe_status() const {
 
 std::string SeatClientImpl::describe_state() const {
     const auto status = mpfe_status();
+    abi::DevicePacing pacing{};
+    core_.read_l1(abi::L1CommandBlockLayout::pacing_addr(slot_), &pacing, sizeof(pacing));
     return fmt::format(
         "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x}] stream_refused {:#x} slot {} request {:#x} "
         "ack {:#x} "
-        "exit {:#x} done_count {}",
+        "exit {:#x} doorbell {} done_count {} paced {} run {} holds {} discard {}",
         state(),
         l1_heartbeat(),
         core_.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr),
@@ -711,7 +750,12 @@ std::string SeatClientImpl::describe_state() const {
         core_.read_l1_u32(abi::L1CommandBlockLayout::request_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::exit_mailbox_addr(slot_)),
-        done_count());
+        core_.read_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot_)),
+        device_page_.has_value() ? "on its device page" : fmt::to_string(done_count()),
+        pacing.enabled,
+        pacing.run,
+        pacing.holds,
+        pacing.discard);
 }
 
 SeatClient::SeatClient(std::unique_ptr<SeatClientImpl> impl) : impl_(std::move(impl)) {}
@@ -730,8 +774,27 @@ uint32_t SeatClient::heartbeat() const { return impl_->heartbeat(); }
 std::array<uint32_t, num_mpfe_ports> SeatClient::mpfe_status() const { return impl_->mpfe_status(); }
 std::string SeatClient::describe_state() const { return impl_->describe_state(); }
 DeviceSeat SeatClient::device_seat() const { return impl_->device_seat(); }
+int32_t SeatClient::run_count() const { return impl_->run_count(); }
+bool SeatClient::detach() { return impl_->detach(); }
+
+void SeatClientImpl::check_attached() const {
+    TT_FATAL(
+        !detached_.has_value(),
+        "drisc_service: chip {} bank {} NoC{} seat is detached",
+        seat_.chip,
+        seat_.bank,
+        seat_.noc);
+}
+
+int32_t SeatClientImpl::run_count() const {
+    check_attached();
+    return static_cast<int32_t>(
+        core_.read_l1_u32(abi::L1CommandBlockLayout::pacing_addr(slot_) + offsetof(abi::DevicePacing, run)));
+}
 
 DeviceSeat SeatClientImpl::device_seat() const {
+    check_attached();
+    const uint32_t pacing = abi::L1CommandBlockLayout::pacing_addr(slot_);
     return DeviceSeat{
         .drisc_x = static_cast<uint32_t>(seat_.translated.x),
         .drisc_y = static_cast<uint32_t>(seat_.translated.y),
@@ -743,7 +806,50 @@ DeviceSeat SeatClientImpl::device_seat() const {
         .bank_noc_xy_addr = seat_.bank_endpoint,
         .bank_size = seat_.bank_size,
         .stream_desc_addr = l1::stream_desc_addr(slot_, 0),
+        .run_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, run)),
+        .holds_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, holds)),
+        .discard_addr = pacing + static_cast<uint32_t>(offsetof(abi::DevicePacing, discard)),
     };
+}
+
+namespace {
+void check_in_bank(const DeviceSeat& seat, uint64_t addr, uint64_t bytes) {
+    TT_FATAL(
+        bytes <= seat.bank_size && addr <= seat.bank_size - bytes,
+        "drisc_service: [{:#x}, +{:#x}) runs past the {:#x} B bank",
+        addr,
+        bytes,
+        seat.bank_size);
+}
+}  // namespace
+
+DeviceCommand bank_copy_command(
+    const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size) {
+    const abi::KernelCommand command = abi::make_single_command(
+        abi::NocEndpoint{src_addr, seat.bank_noc_xy_addr}, abi::NocEndpoint{dst_addr, pack_noc_xy(dst_x, dst_y)}, size);
+    validate_command(command);
+    check_in_bank(seat, src_addr, size);
+    return std::bit_cast<DeviceCommand>(command);
+}
+
+DeviceCommand bank_list_command(const DeviceSeat& seat, uint64_t list_addr, uint32_t count) {
+    TT_FATAL(
+        count >= 1 && count <= max_list_copies,
+        "drisc_service: a list runs 1 to {} copies, got {}",
+        max_list_copies,
+        count);
+    TT_FATAL(
+        list_addr % abi::NOC_ALIGNMENT == 0,
+        "drisc_service: list {:#x} must be {} B aligned",
+        list_addr,
+        abi::NOC_ALIGNMENT);
+    check_in_bank(seat, list_addr, uint64_t{count} * sizeof(DeviceCommand));
+    return std::bit_cast<DeviceCommand>(
+        abi::make_batch_command(abi::NocEndpoint{list_addr, seat.bank_noc_xy_addr}, count));
+}
+
+tt::umd::Cluster& umd_cluster(const IDevice& device) {
+    return *MetalContext::instance(extract_context_id(&device)).get_cluster().get_driver();
 }
 
 Client::Client(
@@ -812,6 +918,14 @@ void Client::drain(std::chrono::milliseconds timeout) const {
     for (const auto& seat : seats_) {
         seat->impl_->drain_until(deadline);
     }
+}
+
+bool Client::detach() {
+    bool freed = true;
+    for (const auto& seat : seats_) {
+        freed &= seat->detach();
+    }
+    return freed;
 }
 
 SeatClient& Client::seat(uint32_t bank, uint32_t noc) {

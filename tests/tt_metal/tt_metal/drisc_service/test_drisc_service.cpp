@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Runs the DRISC service on chip 0, or the chip DRISC_SERVICE_TEST_CHIP names, through a bare UMD cluster, as a client
-// process would, with no metal device in this process (metal would take the seat locks itself). Copies are checked
-// through UMD's own DRAM reads and writes, never through the service, with a pattern unique to each (nonce, bank,
-// address).
+// process would, with no metal device in this process (metal would take the seat locks itself);
+// DriscServiceTensixDriven opens one with its DRAM cores off. Copies are checked through UMD's own DRAM reads and
+// writes, never through the service, with a pattern unique to each (nonce, bank, address).
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -30,19 +30,27 @@
 
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/cleanup.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/driver_atomics.hpp>
 
 #include "hostdev/remote_dfb_config_layout.h"
+#include "impl/context/metal_env_accessor.hpp"
 #include "impl/drisc_service/drisc_core.hpp"
 #include "impl/drisc_service/kernel/l1_layout.hpp"
 #include "impl/drisc_service/service.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
+#include "llrt/tt_cluster.hpp"
 #include "llrt/tt_elffile.hpp"
 
 namespace tt::tt_metal {
@@ -51,12 +59,22 @@ namespace {
 namespace abi = internal::drisc_service::abi;
 using internal::drisc_service::Client;
 using internal::drisc_service::Copy;
+using internal::drisc_service::device_page_bytes;
+using internal::drisc_service::device_page_done_word;
+using internal::drisc_service::device_page_holds_acked_word;
+using internal::drisc_service::device_page_retired_word;
+using internal::drisc_service::DeviceCommand;
 using internal::drisc_service::DeviceControlPage;
+using internal::drisc_service::DeviceSeat;
 using internal::drisc_service::DriscCore;
+using internal::drisc_service::free_tile_noc;
 using internal::drisc_service::IssuePath;
+using internal::drisc_service::max_list_copies;
 using internal::drisc_service::max_mpfe_weight;
 using internal::drisc_service::MpfeWeights;
 using internal::drisc_service::num_nocs;
+using internal::drisc_service::pack_noc_xy;
+using internal::drisc_service::queue_capacity;
 using internal::drisc_service::Seat;
 using internal::drisc_service::seat_of;
 using internal::drisc_service::SeatClient;
@@ -429,7 +447,13 @@ public:
     };
 
     // `num_receivers` is what the config page says; at most 8 rings exist.
-    StreamPipe(Device& device, uint32_t noc, uint32_t num_receivers, uint32_t ring_bytes, uint8_t stream_opts = 0) :
+    StreamPipe(
+        Device& device,
+        uint32_t noc,
+        uint32_t num_receivers,
+        uint32_t ring_bytes,
+        uint8_t stream_opts = 0,
+        bool paced = false) :
         device_(device),
         core_(device.core(device.seats(dram_bank)[noc])),
         ring_bytes_(ring_bytes),
@@ -448,9 +472,12 @@ public:
                 if (seat_noc != noc) {
                     return std::nullopt;
                 }
-                return DeviceControlPage{page_addr, abi::noc_xy(tensix_[0].x, tensix_[0].y)};
+                return DeviceControlPage{page_addr, abi::noc_xy(tensix_[0].x, tensix_[0].y), paced};
             });
         seat_ = client_->seat(dram_bank, noc).device_seat();
+        if (paced) {
+            core_.write_l1_u32(seat_.run_addr, 1);
+        }
 
         std::vector<uint32_t> config(config_bytes / sizeof(uint32_t), 0);
         config[REMOTE_DFB_CFG_IS_SENDER] = 1;
@@ -1038,6 +1065,8 @@ TEST_F(DriscService, SecondClientJoinsAndOutlivesTheFirst) {
             SeatClientAccess::impl(second->seat(0, noc)).slot(), SeatClientAccess::impl(first->seat(0, noc)).slot())
             << "NoC" << noc;
     }
+    EXPECT_TRUE(first->detach());
+    EXPECT_TRUE(first->detach()) << "a second detach differs";
     first.reset();
     Exerciser exerciser(device(), *second, 0, 2);
     for (uint32_t noc = 0; noc < num_nocs; noc++) {
@@ -1362,6 +1391,7 @@ TEST_F(DriscService, HungKernelIsRelaunchedOnlyBySoleClient) {
         EXPECT_NE(std::string_view(e.what()).find("and serves other clients"), std::string_view::npos) << e.what();
     }
     // Its slot is never freed, so this logs and leaks the client's host buffers.
+    EXPECT_FALSE(first->detach());
     first.reset();
 
     std::optional<Client> sole;
@@ -1470,6 +1500,46 @@ TEST_F(DriscService, SharedSeatKeepsEveryByte) {
         client.reset();
     }
     expect_all_stopped({0});
+}
+
+// Each page carries its own client's count.
+TEST_F(DriscService, SharedSeatPublishesEachClientsOwnCount) {
+    constexpr uint32_t num_clients = 2;
+    constexpr uint32_t copies = 100000;
+    constexpr uint32_t head_start = 1000;
+    constexpr std::array<uint32_t, num_clients> sizes = {abi::CHUNK_SIZE, 4096};
+    for (uint32_t noc = 0; noc < NUM_NOCS; noc++) {
+        HostMemory host(device(), num_clients * slot_size);
+        std::array<std::optional<Client>, num_clients> clients;
+        std::array<uint32_t, num_clients> issued{};
+        std::array<uint32_t, num_clients> seen{};
+        const auto step = [&](uint32_t i) {
+            SeatClient& seat = clients[i]->seat(0, noc);
+            const Copy copy{
+                clients[i]->dram(0, dram_test_offset), clients[i]->host(host.device_addr(i * slot_size)), sizes[i]};
+            issued[i] += seat.issue(copy).has_value() ? 1 : 0;
+            const uint32_t done = seat.done_count();
+            const bool own = done >= seen[i] && done <= issued[i];
+            EXPECT_TRUE(own) << "NoC" << noc << " client " << i << ": done_count " << done << " after " << seen[i]
+                             << ", with " << issued[i] << " issued";
+            seen[i] = done;
+            return own;
+        };
+        for (auto& client : clients) {
+            attach(client, {0});
+        }
+        // Unequal counts, so a swapped page shows.
+        while (issued[0] < head_start) {
+            ASSERT_TRUE(step(0));
+        }
+        while (issued[1] < copies) {
+            ASSERT_TRUE(step(0));
+            ASSERT_TRUE(step(1));
+        }
+        for (auto& client : clients) {
+            client->drain(drain_timeout);
+        }
+    }
 }
 
 // A client on IssuePath::Shared maps no window, and runs random verified rounds on both seats of two banks.
@@ -1786,6 +1856,25 @@ TEST_F(DriscService, DevicePageSeatRefusesHostIssue) {
     EXPECT_ANY_THROW(client.drain(drain_timeout));
 }
 
+// Only the NoC1 seat writes on NoC0, and only on a unicast VC.
+TEST_F(DriscService, RejectsBadNoc0WriteVc) {
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
+    constexpr uint32_t first_multicast_vc = 4;
+    for (const auto& [vc_noc, vc] : {std::pair{0u, 0u}, std::pair{free_tile_noc, first_multicast_vc}}) {
+        const auto page = [&](uint32_t /*bank*/, uint32_t noc) -> std::optional<DeviceControlPage> {
+            DeviceControlPage page{page_addr + noc * abi::CONTROL_PAGE_SIZE, abi::noc_xy(tensix.x, tensix.y)};
+            if (noc == vc_noc) {
+                page.noc0_write_vc = vc;
+            }
+            return page;
+        };
+        EXPECT_ANY_THROW(
+            Client(device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Shared, MpfeWeights{}, page))
+            << "noc=" << vc_noc << " vc=" << vc;
+    }
+}
+
 // Every layout reaches 1 and 8 receivers intact, through rings that hold a few blocks and wrap many times. The ring is
 // not a whole number of blocks, and the second stream changes the block size, so both kinds of skipped credit occur.
 TEST_F(DriscService, StreamsReachEveryReceiver) {
@@ -1914,8 +2003,8 @@ TEST_F(DriscService, DetachMidStream) {
     expect_all_stopped({StreamPipe::dram_bank});
 }
 
-// The kernel refuses a malformed stream: it says why, sends nothing, keeps serving another client of the seat, and
-// frees the slot at detach.
+// The kernel refuses a malformed stream, or any on a paced slot: it says why, sends nothing, keeps serving another
+// client of the seat, and frees the slot at detach.
 TEST_F(DriscService, MalformedStreamIsRefused) {
     constexpr uint32_t ring_bytes = 16 * 1024;
     abi::StreamDesc good{};
@@ -1942,6 +2031,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
         abi::StreamDesc desc;
         abi::StreamRefusal reason;
         uint32_t ring = ring_bytes;
+        bool paced = false;
     };
     const std::vector<Case> cases = {
         {"no flags", 1, with([](abi::StreamDesc& d) { d.pipe_flags = 0; }), abi::STREAM_REFUSED_FLAGS},
@@ -1970,6 +2060,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
          abi::STREAM_REFUSED_BLOCK_COUNT},
         {"no row bytes", 1, krow(0), abi::STREAM_REFUSED_ROW_BYTES},
         {"rows do not fill the block", 1, krow(3072), abi::STREAM_REFUSED_ROW_BYTES},
+        {"paced slot", 1, good, abi::STREAM_REFUSED_PACED, ring_bytes, true},
         // Last: without the check this one hangs the kernel.
         {"empty block", 1, with([](abi::StreamDesc& d) { d.block_bytes = 0; }), abi::STREAM_REFUSED_BLOCK_BYTES},
     };
@@ -1979,7 +2070,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
             std::optional<Client> client;
             attach(client, {StreamPipe::dram_bank});
             Exerciser copies(device(), *client, 0, 0xBAD + noc);
-            StreamPipe pipe(device(), noc, c.receivers, c.ring);
+            StreamPipe pipe(device(), noc, c.receivers, c.ring, 0, c.paced);
             EXPECT_EQ(pipe.refused(), 0u);
             pipe.issue(c.desc);
             const uint32_t expected = (pipe.slot() << abi::STREAM_REFUSED_SLOT_SHIFT) | c.reason;
@@ -1994,6 +2085,463 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
         }
     }
     expect_all_stopped({StreamPipe::dram_bank});
+}
+
+// Tensix-driven seats: start, stop, discard and long lists.
+class DriscServiceDeviceDriven : public DriscService, public ::testing::WithParamInterface<std::optional<uint32_t>> {};
+INSTANTIATE_TEST_SUITE_P(
+    SeatNocAndNoc0, DriscServiceDeviceDriven, ::testing::Values(std::nullopt, std::optional(0u), std::optional(2u)));
+
+TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
+    constexpr uint32_t bank = 0;
+    constexpr uint32_t noc = 1;
+    constexpr uint64_t page_addr = MEM_L1_SIZE / 2;
+    constexpr uint64_t dst_addr = page_addr + num_nocs * device_page_bytes;
+    constexpr uint32_t short_entries = 8;
+    constexpr uint32_t short_bytes = 4 * 1024;
+    constexpr uint32_t short_total = short_entries * short_bytes;
+    // Copies one range over and over: about half a second, so a stop right after a start always lands inside it.
+    constexpr uint32_t long_entries = max_list_copies;
+    constexpr uint32_t long_bytes = 20 * abi::CHUNK_SIZE;
+    constexpr uint64_t long_total = uint64_t{long_entries} * long_bytes;
+    constexpr uint64_t long_src = dram_test_offset + short_total;
+    // Entries of two packets, each with its own source and destination.
+    constexpr uint32_t resumed_entries = 40;
+    constexpr uint32_t resumed_bytes = NOC_MAX_BURST_SIZE + 1024;
+    constexpr uint32_t resumed_total = resumed_entries * resumed_bytes;
+    static_assert(dst_addr + resumed_total <= MEM_L1_SIZE);
+    constexpr uint64_t resumed_src = long_src + long_bytes;
+    constexpr uint64_t short_list_addr = resumed_src + resumed_total;
+    constexpr uint64_t resumed_list_addr = short_list_addr + short_entries * sizeof(DeviceCommand);
+    constexpr uint64_t long_list_addr = resumed_list_addr + resumed_entries * sizeof(DeviceCommand);
+    constexpr std::chrono::milliseconds quiet{20};
+    constexpr std::chrono::milliseconds long_list_timeout = 10 * reply_timeout;
+
+    const tt::umd::CoreCoord tensix = device().soc->get_cores(tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED).at(0);
+    const auto read_tensix = [&](void* data, uint64_t addr, uint32_t size) {
+        device().umd.read_from_device(data, chip_id, tensix, addr, size);
+    };
+    const auto clear_tensix = [&](uint64_t addr, uint32_t size) {
+        const std::vector<uint8_t> zeros(size);
+        device().umd.write_to_device(zeros.data(), size, chip_id, tensix, addr);
+    };
+    clear_tensix(page_addr, num_nocs * device_page_bytes);
+    clear_tensix(dst_addr, short_total);
+
+    Client client(device().umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t seat_noc) {
+        return DeviceControlPage{
+            .local_addr = page_addr + seat_noc * device_page_bytes,
+            .noc_xy_addr = abi::noc_xy(tensix.x, tensix.y),
+            .paced = true,
+            .noc0_write_vc = seat_noc == noc ? GetParam() : std::nullopt};
+    });
+    SeatClient& seat = client.seat(bank, noc);
+    const DeviceSeat slot = seat.device_seat();
+    EXPECT_ANY_THROW((void)seat.issue({client.dram(bank, 0), client.l1(tensix, dst_addr), short_bytes}));
+
+    // Entry i copies `stride` * i bytes further on.
+    const uint64_t bank_base = device().bank_offset(bank);
+    const auto list = [&](uint64_t src, uint32_t entries, uint32_t bytes, uint32_t stride) {
+        std::vector<DeviceCommand> commands;
+        commands.reserve(entries);
+        for (uint32_t i = 0; i < entries; i++) {
+            commands.push_back(bank_copy_command(
+                slot,
+                bank_base + src + uint64_t{i} * stride,
+                tensix.x,
+                tensix.y,
+                dst_addr + uint64_t{i} * stride,
+                bytes));
+        }
+        return commands;
+    };
+    const uint64_t nonce = next_nonce();
+    std::vector<uint32_t> words(short_total / sizeof(uint32_t));
+    fill_pattern(words.data(), short_total, nonce, bank, dram_test_offset);
+    device().write_dram(bank, dram_test_offset, words.data(), short_total);
+    const std::vector<DeviceCommand> short_list = list(dram_test_offset, short_entries, short_bytes, short_bytes);
+    const std::vector<DeviceCommand> long_list = list(long_src, long_entries, long_bytes, 0);
+    device().write_dram(bank, short_list_addr, short_list.data(), short_entries * sizeof(DeviceCommand));
+    device().write_dram(bank, long_list_addr, long_list.data(), long_entries * sizeof(DeviceCommand));
+    const DeviceCommand run_short = bank_list_command(slot, bank_base + short_list_addr, short_entries);
+    const DeviceCommand run_long = bank_list_command(slot, bank_base + long_list_addr, long_entries);
+
+    const DriscCore core = device().core(seat_of(seat));
+    uint32_t posted = 0;
+    const auto post = [&](const DeviceCommand& command) {
+        core.write_l1(
+            slot.command_queue_addr + (posted % queue_capacity) * sizeof(command), command.data(), sizeof(command));
+        core.write_l1_u32(slot.doorbell_addr, ++posted);
+    };
+    const auto page = [&](uint32_t word) {
+        uint32_t value = 0;
+        read_tensix(&value, page_addr + noc * device_page_bytes + word * sizeof(uint32_t), sizeof(value));
+        return value;
+    };
+    const auto done = [&](uint32_t count, std::chrono::milliseconds timeout = reply_timeout) {
+        return wait_until(timeout, [&] { return page(device_page_done_word) == count; });
+    };
+    uint32_t holds = 0;
+    const auto start = [&] { core.write_l1_u32(slot.run_addr, 1); };
+    const auto stop = [&] {
+        core.write_l1_u32(slot.run_addr, 0);
+        core.write_l1_u32(slot.holds_addr, ++holds);
+        return wait_until(reply_timeout, [&] { return page(device_page_holds_acked_word) == holds; });
+    };
+    const auto landed = [&] { return page(device_page_retired_word); };
+    const auto niu_count = [&](uint32_t niu, uint32_t counter) {
+        uint32_t value = 0;
+        device().umd.read_from_device_reg(
+            &value, chip_id, seat_of(seat).translated, NOC_STATUS(counter) + niu * NOC_INSTANCE_OFFSET, sizeof(value));
+        return value;
+    };
+    const auto list_reads = [&] { return niu_count(noc, NIU_MST_RD_REQ_SENT); };
+    const auto check_short = [&] {
+        read_tensix(words.data(), dst_addr, short_total);
+        EXPECT_EQ(pattern_mismatch(words.data(), short_total, nonce, bank, dram_test_offset), "");
+    };
+
+    const uint32_t reads_at_attach = list_reads();
+    post(run_short);
+    std::this_thread::sleep_for(quiet);
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(list_reads(), reads_at_attach) << "read a list before a start";
+    EXPECT_EQ(page(device_page_done_word), 0u);
+    read_tensix(words.data(), dst_addr, short_total);
+    EXPECT_TRUE(std::ranges::all_of(words, [](uint32_t w) { return w == 0; })) << "copied before a start";
+    EXPECT_EQ(landed(), 0u);
+
+    const uint32_t noc0_writes = niu_count(0, NIU_MST_NONPOSTED_WR_REQ_SENT);
+    start();
+    EXPECT_EQ(seat.run_count(), 1);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    EXPECT_EQ(landed(), short_total);
+    static_assert(short_bytes <= NOC_MAX_BURST_SIZE, "one packet per entry");
+    EXPECT_EQ(niu_count(0, NIU_MST_NONPOSTED_WR_REQ_SENT) - noc0_writes, GetParam().has_value() ? short_entries : 0u);
+
+    // Stop part way: the acked stop leaves nothing in flight, so what landed is exact and stays.
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    post(run_long);
+    ASSERT_TRUE(wait_until(reply_timeout, [&] {
+        start();
+        return stop() && landed() != short_total;
+    })) << seat.describe_state();
+    const uint32_t stopped_at = landed();
+    const uint32_t reads_at_stop = list_reads();
+    EXPECT_EQ(page(device_page_done_word), posted - 1);
+    EXPECT_TRUE(wait_until(reply_timeout, [&] {
+        return core.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr) == abi::PULL_TRIDS;
+    })) << "a list read outlived its hold";
+    std::this_thread::sleep_for(quiet);
+    EXPECT_EQ(landed(), stopped_at) << "copied after a stop";
+    EXPECT_EQ(list_reads(), reads_at_stop) << "read a list after a stop";
+
+    core.write_l1_u32(slot.discard_addr, posted);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    start();
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(landed(), stopped_at) << "copied a discarded list";
+
+    clear_tensix(dst_addr, short_total);
+    post(run_short);
+    start();
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    EXPECT_EQ(landed(), stopped_at + short_total);
+
+    post(run_long);
+    ASSERT_TRUE(done(posted, long_list_timeout)) << seat.describe_state();
+    EXPECT_EQ(landed(), static_cast<uint32_t>(stopped_at + short_total + long_total));
+
+    // Stopped and restarted until it ends, a list copies every entry once. A pass the host stops too late runs again.
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    std::vector<uint32_t> resumed_words(resumed_total / sizeof(uint32_t));
+    fill_pattern(resumed_words.data(), resumed_total, nonce, bank, resumed_src);
+    device().write_dram(bank, resumed_src, resumed_words.data(), resumed_total);
+    const std::vector<DeviceCommand> resumed_list = list(resumed_src, resumed_entries, resumed_bytes, resumed_bytes);
+    device().write_dram(bank, resumed_list_addr, resumed_list.data(), resumed_entries * sizeof(DeviceCommand));
+    ASSERT_TRUE(wait_until(reply_timeout, [&] {
+        clear_tensix(dst_addr, resumed_total);
+        const uint32_t landed_at_list = landed();
+        post(bank_list_command(slot, bank_base + resumed_list_addr, resumed_entries));
+        uint32_t partial_stops = 0;
+        bool stopped = true;
+        const auto deadline = std::chrono::steady_clock::now() + long_list_timeout;
+        while (stopped && page(device_page_done_word) != posted && std::chrono::steady_clock::now() < deadline) {
+            start();
+            stopped = stop();
+            const uint32_t copied = landed() - landed_at_list;
+            partial_stops += copied != 0 && copied != resumed_total;
+        }
+        EXPECT_EQ(landed() - landed_at_list, resumed_total);
+        return partial_stops > 1;
+    })) << seat.describe_state();
+    read_tensix(resumed_words.data(), dst_addr, resumed_total);
+    EXPECT_EQ(pattern_mismatch(resumed_words.data(), resumed_total, nonce, bank, resumed_src), "");
+
+    // A discard right before a start, while a list runs, and ahead of the doorbell drops only what it covers.
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    clear_tensix(dst_addr, short_total);
+    uint32_t landed_so_far = landed();
+    post(run_long);
+    post(run_short);
+    core.write_l1_u32(slot.discard_addr, posted - 1);
+    start();
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    EXPECT_EQ(landed(), landed_so_far + short_total) << "copied a list discarded before the start";
+
+    post(run_long);
+    ASSERT_TRUE(wait_until(reply_timeout, [&] { return landed() != landed_so_far + short_total; }))
+        << seat.describe_state();
+    core.write_l1_u32(slot.discard_addr, posted);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    landed_so_far = landed();
+    core.write_l1_u32(slot.discard_addr, posted + 1);
+    post(run_long);
+    start();
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    EXPECT_EQ(landed(), landed_so_far) << "copied a list discarded before it was posted";
+
+    // The same on a running slot, for more than one command.
+    const DeviceCommand copy_one =
+        bank_copy_command(slot, bank_base + dram_test_offset, tensix.x, tensix.y, dst_addr, short_bytes);
+    core.write_l1_u32(slot.discard_addr, posted + 2);
+    post(copy_one);
+    post(copy_one);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    ASSERT_TRUE(stop()) << seat.describe_state();
+    EXPECT_EQ(landed(), landed_so_far) << "copied a command discarded before it was posted to a running slot";
+
+    // Two starts and one stop leave the slot running, and a stop before its start leaves it stopped.
+    const auto add_to_run = [&](int32_t steps) {
+        core.write_l1_u32(slot.run_addr, static_cast<uint32_t>(seat.run_count() + steps));
+    };
+    clear_tensix(dst_addr, short_total);
+    add_to_run(2);
+    add_to_run(-1);
+    post(run_short);
+    ASSERT_TRUE(done(posted)) << seat.describe_state();
+    check_short();
+    add_to_run(-2);
+    post(run_long);
+    const uint32_t landed_before = landed();
+    add_to_run(1);
+    std::this_thread::sleep_for(quiet);
+    EXPECT_EQ(landed(), landed_before) << "copied after a stop and its start";
+
+    // A client on the host copies through the same seat, whether the slot is running, stopping or stopped.
+    std::optional<Client> neighbour;
+    attach(neighbour, {bank});
+    Exerciser exerciser(device(), *neighbour, 1, 41);
+    for (uint32_t r = 0; r < 2 * all_ops.size(); r++) {
+        const bool running = r % 2 == 0;
+        if (running) {
+            start();
+        }
+        exerciser.start(bank, noc, all_ops[r / 2], max_round_commands, /*batch=*/true);
+        if (running) {
+            ASSERT_TRUE(stop()) << seat.describe_state();
+        }
+        const uint32_t stopped = landed();
+        const std::string mismatch = exerciser.finish();
+        EXPECT_TRUE(mismatch.empty()) << "round " << r << ": " << mismatch;
+        EXPECT_EQ(landed(), stopped) << "copied after a stop beside another client";
+    }
+    EXPECT_NE(landed(), landed_before) << "copied nothing while running";
+
+    // A second paced client's starts and stops are its own.
+    {
+        constexpr uint64_t peer_page_addr = dst_addr + short_total;
+        const std::vector<uint32_t> old_counts(num_nocs * device_page_bytes / sizeof(uint32_t), ~0u);
+        device().umd.write_to_device(old_counts.data(), num_nocs * device_page_bytes, chip_id, tensix, peer_page_addr);
+        Client peer(device().umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t seat_noc) {
+            return DeviceControlPage{
+                .local_addr = peer_page_addr + seat_noc * device_page_bytes,
+                .noc_xy_addr = pack_noc_xy(tensix.x, tensix.y),
+                .paced = true};
+        });
+        const DeviceSeat peer_slot = peer.seat(bank, noc).device_seat();
+        const auto peer_page = [&](uint32_t word) {
+            uint32_t value = 0;
+            read_tensix(&value, peer_page_addr + noc * device_page_bytes + word * sizeof(uint32_t), sizeof(value));
+            return value;
+        };
+        for (const uint32_t word : {device_page_done_word, device_page_holds_acked_word, device_page_retired_word}) {
+            EXPECT_EQ(peer_page(word), 0u) << "word " << word << " outlived the page's earlier client";
+        }
+        core.write_l1(peer_slot.command_queue_addr, run_short.data(), sizeof(run_short));
+        core.write_l1_u32(peer_slot.doorbell_addr, 1);
+        core.write_l1_u32(slot.discard_addr, posted);
+        post(run_short);
+        start();
+        ASSERT_TRUE(done(posted)) << seat.describe_state();
+        ASSERT_TRUE(stop()) << seat.describe_state();
+        EXPECT_EQ(peer_page(device_page_done_word), 0u) << "one client's start ran the other's list";
+
+        const uint32_t landed_alone = landed();
+        post(run_short);
+        core.write_l1_u32(peer_slot.run_addr, 1);
+        ASSERT_TRUE(wait_until(reply_timeout, [&] { return peer_page(device_page_done_word) == 1; }))
+            << peer.seat(bank, noc).describe_state();
+        core.write_l1_u32(peer_slot.run_addr, 0);
+        core.write_l1_u32(peer_slot.holds_addr, 1);
+        ASSERT_TRUE(wait_until(reply_timeout, [&] { return peer_page(device_page_holds_acked_word) == 1; }))
+            << peer.seat(bank, noc).describe_state();
+        EXPECT_EQ(peer_page(device_page_retired_word), short_total);
+        EXPECT_EQ(landed(), landed_alone) << "the other client's start ran a stopped slot";
+        EXPECT_EQ(page(device_page_done_word), posted - 1);
+    }
+
+    // Only addresses need alignment.
+    {
+        constexpr uint32_t odd_bytes = abi::NOC_ALIGNMENT + 16;
+        core.write_l1_u32(slot.discard_addr, posted);
+        ASSERT_TRUE(done(posted)) << seat.describe_state();
+        clear_tensix(dst_addr, short_total);
+        const uint32_t landed_even = landed();
+        post(bank_copy_command(slot, bank_base + dram_test_offset, tensix.x, tensix.y, dst_addr, odd_bytes));
+        start();
+        ASSERT_TRUE(done(posted)) << seat.describe_state();
+        ASSERT_TRUE(stop()) << seat.describe_state();
+        read_tensix(words.data(), dst_addr, 2 * odd_bytes);
+        EXPECT_EQ(pattern_mismatch(words.data(), odd_bytes, nonce, bank, dram_test_offset), "");
+        EXPECT_TRUE(std::all_of(
+            words.begin() + odd_bytes / sizeof(uint32_t),
+            words.begin() + 2 * odd_bytes / sizeof(uint32_t),
+            [](uint32_t w) { return w == 0; }))
+            << "wrote past the copy";
+        EXPECT_EQ(landed(), landed_even + odd_bytes);
+    }
+
+    // A coordinate the kernel would take wrongly, then one byte range or list entry too many for the bank.
+    EXPECT_ANY_THROW((void)bank_copy_command(slot, bank_base, 1u << 6, tensix.y, dst_addr, abi::NOC_ALIGNMENT));
+    EXPECT_ANY_THROW((void)bank_copy_command(
+        slot, slot.bank_size - abi::NOC_ALIGNMENT, tensix.x, tensix.y, dst_addr, 2 * abi::NOC_ALIGNMENT));
+    const uint64_t last_list_addr = slot.bank_size - abi::NOC_ALIGNMENT;
+    EXPECT_NO_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand)));
+    EXPECT_ANY_THROW((void)bank_list_command(slot, last_list_addr, abi::NOC_ALIGNMENT / sizeof(DeviceCommand) + 1));
+
+    // Detached while its list runs, the client writes nothing more to its destination or page.
+    const uint32_t landed_before_detach = landed();
+    post(run_long);
+    start();
+    ASSERT_TRUE(wait_until(reply_timeout, [&] { return landed() != landed_before_detach; })) << seat.describe_state();
+    ASSERT_TRUE(seat.detach());
+    EXPECT_EQ(page(device_page_done_word), posted - 1) << "the list ended before the detach";
+    clear_tensix(page_addr + noc * device_page_bytes, device_page_bytes);
+    clear_tensix(dst_addr, long_bytes);
+    std::this_thread::sleep_for(scan_wait);
+    std::vector<uint32_t> detached_words(long_bytes / sizeof(uint32_t));
+    read_tensix(detached_words.data(), dst_addr, long_bytes);
+    EXPECT_TRUE(std::ranges::all_of(detached_words, [](uint32_t w) { return w == 0; })) << "copied after the detach";
+    for (uint32_t word = 0; word < device_page_bytes / sizeof(uint32_t); word++) {
+        EXPECT_EQ(page(word), 0u) << "wrote word " << word << " of the page after the detach";
+    }
+}
+
+// A data movement kernel drives a paced slot of each seat, with the chip open as a metal device beside the service.
+TEST(DriscServiceTensixDriven, KernelStartsWaitsAndStops) {
+    // Leaves every DRISC to the service.
+    constexpr const char* dram_cores_var = "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES";
+    const char* const dram_cores = std::getenv(dram_cores_var);
+    const std::optional<std::string> saved = dram_cores ? std::optional<std::string>(dram_cores) : std::nullopt;
+    setenv(dram_cores_var, "0", /*overwrite=*/1);
+    const auto restore = ttsl::make_cleanup([&] {
+        if (saved.has_value()) {
+            setenv(dram_cores_var, saved->c_str(), /*overwrite=*/1);
+        } else {
+            unsetenv(dram_cores_var);
+        }
+    });
+
+    MetalEnv env;
+    const auto& cluster = MetalEnvAccessor(env).impl().get_cluster();
+    if (cluster.arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "The DRISC service is Blackhole-only";
+    }
+    const std::shared_ptr<distributed::MeshDevice> mesh = distributed::MeshDevice::open_unit_mesh(env, chip_id);
+    tt::umd::Cluster& umd = *cluster.get_driver();
+    const metal_SocDescriptor soc = internal::drisc_service::soc_descriptor(umd, chip_id);
+
+    constexpr uint32_t bank = 0;
+    // Wraps the queue, so commands land at every entry.
+    constexpr uint32_t num_commands = queue_capacity + 1;
+    constexpr uint32_t copy_bytes = 16 * 1024;
+    constexpr uint32_t bytes = num_commands * copy_bytes;
+    constexpr CoreCoord logical{0, 0};
+    const CoreCoord tensix = mesh->worker_core_from_logical_core(logical);
+    const tt::umd::CoreCoord tensix_core{tensix.x, tensix.y, tt::CoreType::TENSIX, tt::CoordSystem::TRANSLATED};
+    const auto l1_base =
+        static_cast<uint32_t>(align(mesh->allocator()->get_base_allocator_addr(HalMemType::L1), device_page_bytes));
+    const auto page_addr = [&](uint32_t noc) { return l1_base + noc * device_page_bytes; };
+    const uint32_t commands_addr = page_addr(num_nocs);
+    const uint32_t dst_addr =
+        static_cast<uint32_t>(align(commands_addr + num_commands * sizeof(DeviceCommand), device_page_bytes));
+    const std::vector<uint32_t> zeros((dst_addr + bytes - l1_base) / sizeof(uint32_t));
+    umd.write_to_device(zeros.data(), dst_addr + bytes - l1_base, chip_id, tensix_core, l1_base);
+
+    Client client(umd, chip_id, {bank}, IssuePath::Shared, {}, [&](uint32_t, uint32_t noc) {
+        return DeviceControlPage{
+            .local_addr = page_addr(noc), .noc_xy_addr = pack_noc_xy(tensix.x, tensix.y), .paced = true};
+    });
+    const uint64_t src_addr = soc.get_address_offset(bank) + dram_test_offset;
+    const CoreCoord dram = soc.get_preferred_worker_core_for_dram_view(bank, 0);
+    const tt::umd::CoreCoord dram_core{dram.x, dram.y, tt::CoreType::DRAM, tt::CoordSystem::TRANSLATED};
+    std::vector<uint32_t> words(bytes / sizeof(uint32_t));
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        const uint64_t nonce = next_nonce();
+        fill_pattern(words.data(), bytes, nonce, bank, dram_test_offset);
+        umd.write_to_device(words.data(), bytes, chip_id, dram_core, src_addr);
+
+        const DeviceSeat seat = client.seat(bank, noc).device_seat();
+        std::array<DeviceCommand, num_commands> commands{};
+        for (uint32_t i = 0; i < num_commands; i++) {
+            const uint32_t offset = i * copy_bytes;
+            commands[i] = bank_copy_command(seat, src_addr + offset, tensix.x, tensix.y, dst_addr + offset, copy_bytes);
+        }
+        umd.write_to_device(commands.data(), sizeof(commands), chip_id, tensix_core, commands_addr);
+
+        Program program = CreateProgram();
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/dataflow/drisc_service_issuer.cpp",
+            logical,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = noc == 0 ? NOC::NOC_0 : NOC::NOC_1,
+                .compile_args = {
+                    seat.drisc_x,
+                    seat.drisc_y,
+                    seat.command_queue_addr,
+                    seat.doorbell_addr,
+                    seat.run_addr,
+                    seat.holds_addr,
+                    commands_addr,
+                    static_cast<uint32_t>(sizeof(DeviceCommand)),
+                    page_addr(noc) + device_page_done_word * static_cast<uint32_t>(sizeof(uint32_t)),
+                    page_addr(noc) + device_page_holds_acked_word * static_cast<uint32_t>(sizeof(uint32_t)),
+                    num_commands,
+                    queue_capacity,
+                    seat.discard_addr}});
+        distributed::MeshWorkload workload;
+        workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
+        distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(), workload, /*blocking=*/true);
+
+        umd.read_from_device(words.data(), chip_id, tensix_core, dst_addr, bytes);
+        EXPECT_EQ(pattern_mismatch(words.data(), bytes, nonce, bank, dram_test_offset), "") << "NoC" << noc;
+        uint32_t landed = 0;
+        umd.read_from_device(
+            &landed,
+            chip_id,
+            tensix_core,
+            page_addr(noc) + device_page_retired_word * sizeof(uint32_t),
+            sizeof(landed));
+        EXPECT_EQ(landed, bytes) << "copied the discarded command, NoC" << noc;
+        EXPECT_EQ(client.seat(bank, noc).run_count(), 0) << "NoC" << noc;
+    }
 }
 
 }  // namespace

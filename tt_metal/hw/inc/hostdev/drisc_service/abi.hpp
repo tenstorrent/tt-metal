@@ -16,7 +16,7 @@
 namespace tt::tt_metal::internal::drisc_service::abi {
 
 // Bump on any change to this file that the kernel and the host must agree on.
-inline constexpr uint32_t ABI_VERSION = 15;
+inline constexpr uint32_t ABI_VERSION = 16;
 
 // GDDR6 MC MPFE round-robin weight: 0 = hardware default, 1..7 = extra round-robin slots.
 // Only the bank's free-tile seat accesses MC registers (SYSIP-400 single-writer rule). It manages the MPFE ports of
@@ -90,8 +90,11 @@ static_assert(sizeof(KernelCommand) == 24);
 // addresses are byte offsets within that bank, its coords are unused, and its size must be a multiple of
 // LOCAL_SIZE_ALIGN. A batch may carry CMD_SINGLE and CMD_LOCAL entries.
 //
+// A CMD_BATCH lists up to LIST_MAX_COMMANDS copies. Its list lies in host memory for a client on the host, which sends
+// at most BATCH_MAX_COMMANDS, or in any memory the seat can read for a client on the device.
+//
 // The kernel checks none of this, and only the shape of a CMD_STREAM (StreamRefusal). A command of size 0, or a batch
-// that is empty, holds more than BATCH_MAX_COMMANDS entries or holds a CMD_BATCH, is undefined: an empty batch stalls
+// that is empty, holds more than LIST_MAX_COMMANDS entries or holds a CMD_BATCH, is undefined: an empty batch stalls
 // the client's slot for good.
 enum CommandKind : uint16_t {
     CMD_SINGLE = 0,
@@ -122,6 +125,7 @@ enum StreamRefusal : uint32_t {
     STREAM_REFUSED_BLOCK_BYTES = 3,
     STREAM_REFUSED_BLOCK_COUNT = 4,  // total_blocks is above STREAM_MAX_BLOCKS
     STREAM_REFUSED_ROW_BYTES = 5,    // KRowMajor: row bytes are 0, unaligned, or do not divide block_bytes
+    STREAM_REFUSED_PACED = 6,        // the slot is device-paced, and a stream does not stop
 };
 inline constexpr uint32_t STREAM_REFUSED_SLOT_SHIFT = 8;
 inline constexpr uint32_t STREAM_MAX_BLOCKS = 0xFFFF;
@@ -182,8 +186,10 @@ inline constexpr uint32_t MAX_CLIENTS = 8;
 inline constexpr uint32_t CLIENT_QUEUE_CAPACITY = 8;
 static_assert(__builtin_popcount(CLIENT_QUEUE_CAPACITY) == 1, "CLIENT_QUEUE_CAPACITY must be a power of two");
 
-// Most commands one batch carries.
+// Most commands one batch from the host carries.
 inline constexpr uint32_t BATCH_MAX_COMMANDS = 64;
+// Most commands one CMD_BATCH runs.
+inline constexpr uint32_t LIST_MAX_COMMANDS = UINT16_MAX;
 inline constexpr size_t CONTROL_PAGE_SIZE = 4096;
 
 // The kernel's build. Its ELF carries one in section BUILD_BLOCK_SECTION, which the host checks before loading it,
@@ -261,7 +267,20 @@ static_assert(offsetof(ServiceHeader, mpfe_ports) == 39);
 static_assert(offsetof(ServiceHeader, mpfe_status) == 44);
 static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 
-// One client's slot. The host fills control_page, mpfe_weights and doorbell, then writes
+// How Tensix cores pace the slot they drive; DeviceSeat in client.hpp gives the order an issuer writes these in. The
+// slot takes copies and lists, and refuses a CMD_STREAM. The kernel acks holds in ControlPage::holds_acked once run is
+// not positive and none of the slot's reads or writes is in flight; until the next start it then sends nothing for
+// this client but control pages.
+struct DevicePacing {
+    uint32_t enabled;               // host: nonzero for a device-paced slot
+    int32_t run;                    // device: copies while positive
+    uint32_t holds;                 // device: stops so far
+    uint32_t discard;               // device: commands below this index are dropped, and count as completed.
+                                    // A refused stream may instead stay until the detach.
+    uint32_t noc0_write_vc_plus_1;  // host: 0 writes on the seat's NoC
+};
+
+// One client's slot. The host fills control_page, mpfe_weights, pacing and doorbell, then writes
 // request = ATTACH|gen. The kernel attaches when request is an ATTACH whose
 // gen differs from ack's and exit_mailbox holds no DETACH of that gen, applies
 // any needed MPFE weight changes (on the bank's free-tile seat), and answers
@@ -280,6 +299,7 @@ struct ClientSlot {
     uint32_t doorbell;                        // host: commands submitted
     NocEndpoint control_page;                 // host: {host IOVA, PCIe tile coord}
     uint32_t mpfe_weights;                    // host: pack_mpfe_weights() on the free-tile seat; 0 otherwise
+    DevicePacing pacing;
     alignas(NOC_ALIGNMENT) KernelCommand command_queue[CLIENT_QUEUE_CAPACITY];
 };
 static_assert(offsetof(ClientSlot, control_page) == 16);
@@ -332,6 +352,7 @@ struct L1CommandBlockLayout {
     static constexpr uint32_t mpfe_weights_addr(uint32_t slot) {
         return slot_addr(slot) + offsetof(ClientSlot, mpfe_weights);
     }
+    static constexpr uint32_t pacing_addr(uint32_t slot) { return slot_addr(slot) + offsetof(ClientSlot, pacing); }
     static constexpr uint32_t command_queue_addr(uint32_t slot) {
         return slot_addr(slot) + offsetof(ClientSlot, command_queue);
     }
@@ -340,7 +361,7 @@ struct L1CommandBlockLayout {
 static_assert(L1CommandBlockLayout::base_addr % NOC_ALIGNMENT == 0);
 
 // Kernel -> client channel, one per attached client: in host memory, or at the device address given by a client
-// attached with a device control page (the X280's LIM). The kernel writes both words together, so the client reads
+// attached with a device control page (the X280's LIM). The kernel writes all the words together, so the client reads
 // them from its own memory, not over PCIe.
 struct ControlPage {
     // Commands completed (a batch counts once). A command counts when:
@@ -350,11 +371,16 @@ struct ControlPage {
     //   follows its data on the same static VC, so its data is visible.
     // - CMD_STREAM with no blocks: its credit atomics have acked. DRAIN: every receiver has acked all it was sent.
     //   WAIT_SIG: the signal word reached the wait value and its forward write was issued.
-    // A detaching client's writes are dropped; its commands still count.
+    // A detaching client's writes are dropped; its commands still count. So do commands below DevicePacing::discard.
     alignas(NOC_ALIGNMENT) uint32_t done_count;
-    uint32_t heartbeat;  // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
+    uint32_t heartbeat;    // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
+    uint32_t holds_acked;  // DevicePacing::holds, once its writes have landed
+    // Bytes of the slot's copies landed, in issue order; wraps. A lower bound between publishes, exact once
+    // holds_acked has reached holds.
+    uint32_t retired_bytes;
 };
-static_assert(offsetof(ControlPage, heartbeat) == offsetof(ControlPage, done_count) + sizeof(uint32_t));
+inline constexpr uint32_t CONTROL_PAGE_WORDS = 4;
+static_assert(offsetof(ControlPage, retired_bytes) == (CONTROL_PAGE_WORDS - 1) * sizeof(uint32_t));
 static_assert(sizeof(ControlPage) <= CONTROL_PAGE_SIZE);
 
 // Kernel wall-clock ticks (AICLK cycles) between heartbeat publishes to the control pages: 6.2 ms at 1.35 GHz, 10.5 ms
