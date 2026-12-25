@@ -152,15 +152,17 @@ class Generator:
                   if (text[i : i + n] == self.copy_after).all()]  # fmt: skip
             if at:
                 forced = int(text[at[-1] + n + count])
-        # Halves of the mean are always said; then each token ends the message with a fixed chance.
-        if forced is None and count > self.mean // 2 and (h >> 40) % max(1, self.mean // 2) == 0:
-            forced = EOM if mode == THINK else EOT
+        # Thinking ends by chance after half the mean; an answer has a fixed length, so word statistics compare.
+        if mode == ANSWER and forced is None and count >= self.mean:
+            forced = EOT
+        if mode == THINK and count > self.mean // 2 and (h >> 40) % max(1, self.mean // 2) == 0:
+            forced = EOM
         r = np.random.Generator(np.random.PCG64(h))
         ids = r.choice(self.words, 200, replace=False)
         values = np.sort(r.gumbel(size=200))[::-1].astype(np.float32) * 1.5
         # Three words it cannot stop saying: repetition for the penalties to reduce.
         ids = np.concatenate([r.permutation(self.favourites), ids])
-        values = np.concatenate([values[0] + np.array([1.5, 1, 0.5], np.float32), values])
+        values = np.concatenate([values[0] + np.array([1, 0.7, 0.4], np.float32), values])
         if forced is not None:
             ids, values = np.concatenate([[forced], ids]), np.concatenate([[np.float32(20)], values - 10])
         return ids, values
