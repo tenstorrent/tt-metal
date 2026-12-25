@@ -40,9 +40,24 @@ inline void _llk_unpack_unary_operand_variable_tile_size_mop_config_(
     std::uint32_t unpack_tile_w_dvalid_instrn;
     std::uint32_t reset_dest_tile_cnt_instrn = TT_OP_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 0 /*Value*/);
 
-    const std::uint32_t dest_tile_idx_inc = tiny_face_stride(tensor_shape);
+    const std::uint32_t dest_tile_idx_inc = (MOP_INNER_LOOP == 1) ? 0u : tiny_face_stride(tensor_shape);
+    const bool use_row_2face              = (tensor_shape.face_r_dim == 1 && MOP_INNER_LOOP == 2);
 
-    if constexpr (UNP_SEL == p_unpacr::UNP_A)
+    if (use_row_2face)
+    {
+        // Two 1x16 faces land at Src rows 0 and 8 via explicit row indices, avoiding per-tile SET_DST(0).
+        if constexpr (UNP_SEL == p_unpacr::UNP_A)
+        {
+            unpack_tile_instrn          = TT_OP_UNPACR0_ROW(0, 0, 0, 0, 0 /*Dst_Tile_Inc*/, 1 /*Src_Tile_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
+            unpack_tile_w_dvalid_instrn = TT_OP_UNPACR0_ROW(8, 0, 0, 0, 0 /*Dst_Tile_Inc*/, 1 /*Src_Tile_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+        }
+        else if constexpr (UNP_SEL == p_unpacr::UNP_B)
+        {
+            unpack_tile_instrn          = TT_OP_UNPACR1_ROW(0, 0, 0, 0, 0 /*Dst_Tile_Inc*/, 1 /*Src_Tile_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
+            unpack_tile_w_dvalid_instrn = TT_OP_UNPACR1_ROW(8, 0, 0, 0, 0 /*Dst_Tile_Inc*/, 1 /*Src_Tile_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+        }
+    }
+    else if constexpr (UNP_SEL == p_unpacr::UNP_A)
     {
         unpack_tile_instrn          = TT_OP_UNPACR0_TILE_INC(dest_tile_idx_inc, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 0 /*SetDatValid*/);
         unpack_tile_w_dvalid_instrn = TT_OP_UNPACR0_TILE_INC(dest_tile_idx_inc, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
@@ -53,11 +68,15 @@ inline void _llk_unpack_unary_operand_variable_tile_size_mop_config_(
         unpack_tile_w_dvalid_instrn = TT_OP_UNPACR1_TILE_INC(dest_tile_idx_inc, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
     }
 
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn);
+    ckernel_template temp = use_row_2face
+                                ? ckernel_template(MOP_OUTER_LOOP, 1, unpack_tile_instrn, unpack_tile_w_dvalid_instrn)
+                                : ckernel_template(MOP_OUTER_LOOP, MOP_INNER_LOOP, (MOP_INNER_LOOP == 1) ? unpack_tile_w_dvalid_instrn : unpack_tile_instrn);
 
-    // TODO: Figure out why setting unpack_tile_w_dvalid_instrn using set_last_outer_loop_instr did not work
-    temp.set_inner_loop_len(MOP_INNER_LOOP - 1); // Inner loop iterates over num_faces-1 where the dvalid unpacking is done as the END_OP
-    temp.set_end_ops(unpack_tile_w_dvalid_instrn, reset_dest_tile_cnt_instrn);
+    if (!use_row_2face && MOP_INNER_LOOP > 1)
+    {
+        temp.set_inner_loop_len(MOP_INNER_LOOP - 1);
+        temp.set_end_ops(unpack_tile_w_dvalid_instrn, reset_dest_tile_cnt_instrn);
+    }
 
     // If EN_32BIT_DEST and UNP_SEL = UNP_A, zero out the SRCB reg
     // The only test in which there is a unary upk to SRCA with 32b DF is the datacopy kernel, which uses ELWADD
@@ -320,7 +339,7 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
  * @note @ref _llk_unpack_unary_operand_ is the matching execute call on this thread.
  * @note To unpack straight into DEST, use @ref _llk_unpack_unary_operand_to_dest_init_ (llk_unpack_unary_operand_to_dest.h) instead.
  */
-template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN, bool EN_32BIT_DEST, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
+template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN, bool EN_32BIT_DEST, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE, bool HOLD_ZERO_SRC = false>
 inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t num_tiles)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
@@ -349,17 +368,27 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
     else if constexpr (TRANSPOSE_EN)
     {
         _llk_unpack_unary_operand_transpose_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
+        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 0 /*Value*/);
     }
     else
     {
         if (tensor_shape.total_num_faces() == NUM_FACES || tensor_shape.total_num_faces() == 1) // Using regular tile dimensions
         {
-            _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
+            _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST && !HOLD_ZERO_SRC>(buf_desc_id, num_tiles);
         }
         else // Using tiny-tiles
         {
-            _llk_unpack_unary_operand_variable_tile_size_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles, tensor_shape);
+            _llk_unpack_unary_operand_variable_tile_size_mop_config_<UNP_SEL, EN_32BIT_DEST && !HOLD_ZERO_SRC>(buf_desc_id, num_tiles, tensor_shape);
         }
+        if constexpr (EN_32BIT_DEST && HOLD_ZERO_SRC)
+        {
+            if constexpr (UNP_SEL == p_unpacr::UNP_A)
+            {
+                TT_INSN(retag_insn_for_cleared_srcb(buf_desc_id));
+            }
+            TT_INSN(nop_insn_for_unused_unpacker_engine<UNP_SEL>());
+        }
+        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 0 /*Value*/);
     }
 }
 
@@ -372,7 +401,7 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @note Call @ref _llk_unpack_unary_operand_init_ with matching template args before this function.
  */
-template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE>
+template <std::uint32_t UNP_SEL, EltwiseBinaryReuseDestType reuse_dest = EltwiseBinaryReuseDestType::NONE, bool SKIP_DST_ZERO = false>
 inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape)
 {
     static_assert(
@@ -402,7 +431,10 @@ inline void _llk_unpack_unary_operand_(const std::uint32_t l1_tile_idx, const Te
         // offset.
         TT_SET_SRC_TILE_FACE_ROW_IDX(
             p_set_inc_sel::TILE_SEL, UNP_SEL, (tensor_shape.total_num_faces() == NUM_FACES) ? l1_tile_idx : l1_tile_idx * tensor_shape.total_num_faces());
-        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 0 /*Value*/);
+        if constexpr (!SKIP_DST_ZERO)
+        {
+            TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 0 /*Value*/);
+        }
     }
 
     // Runs MOP

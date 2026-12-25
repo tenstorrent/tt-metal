@@ -23,7 +23,8 @@ template <
     bool unpack_to_dest = false,
     bool is_int_fpu_en /*maybe_unused*/ = false,
     bool tilize /*maybe_unused*/ = false,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool hold_zero_src = false>
 inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t operand, const std::uint32_t num_tiles = 1) {
     const std::uint32_t operand_id = get_operand_id(operand);
     const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
@@ -41,7 +42,7 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
         _configure_alu_cfg_<AluCfgType::DEFAULT, EN_32BIT_DEST>(srcA_format, srcB_format);
         // Unpack-to-dest: the unpacker writes Dest under a loan, so math has nothing to do.
         if constexpr (!unpack_to_dest) {
-            _llk_math_eltwise_unary_datacopy_init_<type, EN_32BIT_DEST>(get_operand_tensor_shape(operand), num_tiles);
+            _llk_math_eltwise_unary_datacopy_init_<type, EN_32BIT_DEST, hold_zero_src>(get_operand_tensor_shape(operand), num_tiles);
         }
     } else {
         static_assert(unpack_to_dest || type == DataCopyType::B2D, "Unary broadcast from SrcB requires B2D");
@@ -87,7 +88,8 @@ template <
     bool unpack_to_dest = false,
     bool is_int_fpu_en /*maybe_unused*/ = false,
     bool tilize /*maybe_unused*/ = false,
-    bool acc_to_dest = false>
+    bool acc_to_dest = false,
+    bool hold_zero_src = false>
 inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand, const std::uint32_t num_tiles = 1) {
     if constexpr (unpack_to_dest) {
         if (operand_fits_unpack_to_dest<(src_b_bcast_type != BroadcastType::NONE)>(get_operand_id(operand))) {
@@ -98,7 +100,8 @@ inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand, co
                 true,
                 is_int_fpu_en,
                 tilize,
-                acc_to_dest>(operand, num_tiles);
+                acc_to_dest,
+                false>(operand, num_tiles);
             return;
         }
     }
@@ -109,7 +112,8 @@ inline void llk_math_eltwise_unary_datacopy_init(const std::uint32_t operand, co
         false,
         is_int_fpu_en,
         tilize,
-        acc_to_dest>(operand, num_tiles);
+        acc_to_dest,
+        hold_zero_src>(operand, num_tiles);
 }
 
 /** @brief Body of llk_math_eltwise_unary_datacopy for an already-resolved route: `unpack_to_dest` true means this
@@ -226,7 +230,8 @@ template <
     DataCopyType type = DataCopyType::A2D,
     bool EN_32BIT_DEST = false,
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool skip_dst_addr = false>
 inline void llk_math_eltwise_unary_datacopy_block_mop(const std::uint32_t start_dst_index, const std::uint32_t operand) {
     static_assert(src_b_bcast_type == BroadcastType::NONE, "block MOP datacopy is only for non-broadcast copies");
     if constexpr (unpack_to_dest) {
@@ -234,7 +239,7 @@ inline void llk_math_eltwise_unary_datacopy_block_mop(const std::uint32_t start_
             return;
         }
     }
-    _llk_math_eltwise_unary_datacopy_(start_dst_index);
+    _llk_math_eltwise_unary_datacopy_<skip_dst_addr>(start_dst_index);
 }
 
 template <

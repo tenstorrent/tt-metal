@@ -33,7 +33,8 @@
  * @note Use a non-MX output format for tiles other than 32x32.
  */
 template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim = block_ct_dim>
-inline void llk_pack_untilize_init(std::uint32_t pack_output, const std::uint32_t block_rt_dim_mop = 1) {
+inline void llk_pack_untilize_init(
+    std::uint32_t pack_output, const std::uint32_t block_rt_dim_mop = 1, const bool clr_dvalid = false) {
     const std::uint32_t output_id = get_output_id(pack_output);
 
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
@@ -50,7 +51,7 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output, const std::uint32_
     } else {
         llk_pack_program_bfd(output_id);
     }
-    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape, block_rt_dim_mop);
+    _llk_pack_untilize_init_<full_ct_dim, block_ct_dim>(ckernel::trisc::BFD_ID_PACK0, tensor_shape, block_rt_dim_mop, clr_dvalid);
 }
 
 /**
@@ -136,5 +137,36 @@ inline void llk_pack_untilize_sync_dest_registers(const std::uint32_t pack_outpu
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(get_output_id(pack_output));
     if (!_llk_pack_untilize_is_strided_(tensor_shape)) {
         _set_packer_dest_registers_<p_pacr::PACK0, DST_SYNC_MODE>();
+    }
+}
+
+namespace llk_pack_untilize_dvalid_detail {
+inline bool pack_dvalid_active = false;
+}
+
+inline void llk_pack_untilize_pack_dvalid_enter() {
+    if (!llk_pack_untilize_dvalid_detail::pack_dvalid_active) {
+        TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, 0, 0, ckernel::p_stall::PACK);
+        ckernel::tensix_sync();
+        _llk_pack_dest_init_<ckernel::p_pacr::PACK0, DST_SYNC_MODE>();
+        // Pack's 2-client dvalid wait/clear mask is identical for both {FPU, PACK} and {UNPACK, PACK}.
+        ckernel::set_up_dest_dvalid_per_thread<ckernel::dest_dvalid_client::PACK>(
+            {ckernel::dest_dvalid_client::FPU, ckernel::dest_dvalid_client::PACK});
+        llk_pack_untilize_dvalid_detail::pack_dvalid_active = true;
+    }
+}
+
+template <bool EN_32BIT_DEST>
+inline void llk_pack_untilize_pack_dvalid_exit() {
+    if (llk_pack_untilize_dvalid_detail::pack_dvalid_active) {
+        TTI_STALLWAIT(ckernel::p_stall::STALL_MATH, 0, 0, ckernel::p_stall::PACK);
+        TTI_ZEROACC(ckernel::p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ckernel::ADDR_MOD_0, 0);
+        TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, 0, 0, ckernel::p_stall::PACK);
+        ckernel::tensix_sync();
+        reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE)[PACK_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
+        _llk_pack_dest_init_<ckernel::p_pacr::PACK0, DST_SYNC_MODE>();
+        ckernel::trisc::t6_semaphore_post<>(ckernel::trisc::semaphore::MATH_PACK);
+        ckernel::trisc::t6_semaphore_post<>(ckernel::trisc::semaphore::PACK_UNPACK);
+        llk_pack_untilize_dvalid_detail::pack_dvalid_active = false;
     }
 }

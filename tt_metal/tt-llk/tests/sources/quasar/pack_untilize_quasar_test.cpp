@@ -71,11 +71,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
             if constexpr (unpack_to_dest)
             {
-                // Isolates have no consumer, so clear the persisted wait mask rather than leaving UNP_DEST blocked.
+                set_up_unpack_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
+            }
+            else
+            {
+                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
+            }
+        }
+        else
+        {
+            if constexpr (unpack_to_dest)
+            {
                 set_up_zero_dest_dvalid_handshake_for_unpack();
             }
             else
@@ -105,11 +115,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack, tensor_shape_A, section_tiles);
+            _llk_unpack_unary_operand_to_dest_init_<PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && dest_sync == DstSync::SyncHalf>(bfd_unpack, tensor_shape_A, section_tiles);
         }
         else
         {
-            _llk_unpack_unary_operand_init_<SELECTED_UNPACKER, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, section_tiles);
+            _llk_unpack_unary_operand_init_<SELECTED_UNPACKER, false /*transpose*/, is_fp32_dest_acc_en, EltwiseBinaryReuseDestType::NONE, (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) /*HOLD_ZERO_SRC*/>(bfd_unpack, tensor_shape_A, section_tiles);
         }
         PROFILER_SYNC();
     }
@@ -143,14 +153,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                    }
                     _llk_unpack_unary_operand_to_dest_tile_(0 /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tensor_shape_A);
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && dest_sync == DstSync::SyncFull)
                     {
-                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                        _llk_unpack_dest_dvalid_section_done_<dest_sync>();
                     }
                 }
             }
@@ -160,14 +166,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt += rows_per_section)
                     {
-                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                        {
-                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                        }
                         _llk_unpack_unary_operand_to_dest_tile_(block_rt * BLOCK_CT_DIM /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tensor_shape_A);
-                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && dest_sync == DstSync::SyncFull)
                         {
-                            _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                            _llk_unpack_dest_dvalid_section_done_<dest_sync>();
                         }
                     }
                 }
@@ -180,7 +182,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    _llk_unpack_unary_operand_<SELECTED_UNPACKER>(0 /*l1_tile_idx*/, tensor_shape_A);
+                    _llk_unpack_unary_operand_<SELECTED_UNPACKER, EltwiseBinaryReuseDestType::NONE, true /*SKIP_DST_ZERO*/>(0 /*l1_tile_idx*/, tensor_shape_A);
                 }
             }
             else
@@ -189,7 +191,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt += rows_per_section)
                     {
-                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape_A);
+                        _llk_unpack_unary_operand_<SELECTED_UNPACKER, EltwiseBinaryReuseDestType::NONE, true /*SKIP_DST_ZERO*/>(block_rt * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape_A);
                     }
                 }
             }
@@ -219,15 +221,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
-        _llk_math_pack_sync_init_<dest_sync>();
+        _reset_dest_register_offset_();
+        _set_dest_section_base_<TRISC_ID>(0);
     }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (!unpack_to_dest)
         {
-            // PACK_ISOLATE measures pack without the
-            // FPU→PACK dest-dvalid handshake (WH/BH style).
-            if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE && PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+            if constexpr (PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE)
             {
                 set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
             }
@@ -239,7 +240,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         if constexpr (!unpack_to_dest)
         {
             const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM>(tensor_shape);
-            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape, rows_per_section * BLOCK_CT_DIM);
+            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en, (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) /*HOLD_ZERO_SRC*/>(tensor_shape, rows_per_section * BLOCK_CT_DIM);
         }
         PROFILER_SYNC();
     }
@@ -275,26 +276,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM>(tensor_shape);
                 const std::uint32_t total_sections   = LOOP_FACTOR * (BLOCK_RT_DIM / rows_per_section);
+                _set_dst_write_addr_by_rows_(0);
                 for (std::uint32_t section = 0; section < total_sections; section++)
                 {
-                    _llk_math_wait_for_dest_available_();
-                    _llk_math_eltwise_unary_datacopy_(0);
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    _llk_math_eltwise_unary_datacopy_<true /*SKIP_DST_ADDR*/>(0);
+                    _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                }
+                if constexpr (is_fp32_dest_acc_en)
+                {
+                    TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
                 }
             }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            // Math owns each Dest section and lends it to the unpack-to-dest copy.
-            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM>(tensor_shape);
-            const std::uint32_t total_sections   = LOOP_FACTOR * (BLOCK_RT_DIM / rows_per_section);
-            for (std::uint32_t section = 0; section < total_sections; section++)
-            {
-                _llk_math_wait_for_dest_available_();
-                _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
-                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-            }
+            // Unpack-to-dest directly hands off to Pack via hardware dest-dvalid; Math does nothing.
         }
         PROFILER_SYNC();
     }
@@ -357,6 +353,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             set_up_zero_dest_dvalid_handshake_for_pack();
         }
+        else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            if constexpr (unpack_to_dest)
+            {
+                set_up_unpack_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+            }
+            else
+            {
+                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
+            }
+        }
 
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         if (_llk_pack_untilize_is_strided_(tensor_shape))
@@ -374,7 +381,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM>(tensor_shape);
         const std::uint32_t mop_rt_dim       = _llk_pack_untilize_mop_rt_dim_<FULL_CT_DIM, BLOCK_CT_DIM>(tensor_shape, rows_per_section);
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM>(bfd_pack, tensor_shape, mop_rt_dim);
+        const bool single_call_section = (mop_rt_dim == rows_per_section);
+        const bool split_32x32_clr     = (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) && (dest_sync == DstSync::SyncHalf) && !single_call_section &&
+                                         !_llk_pack_untilize_is_strided_(tensor_shape) && (BLOCK_CT_DIM > 1);
+        const bool inline_clr_dvalid   = (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) && (dest_sync == DstSync::SyncHalf) && single_call_section;
+        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM>(bfd_pack, tensor_shape, mop_rt_dim, inline_clr_dvalid, split_32x32_clr);
         PROFILER_SYNC();
     }
     {
@@ -419,27 +430,39 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y += rows_per_section)
                 {
-                    _llk_packer_wait_for_math_done_();
-                    if (mop_rt_dim > 1)
+                    const bool split_32x32_clr = (dest_sync == DstSync::SyncHalf) && (mop_rt_dim != rows_per_section) &&
+                                                 !_llk_pack_untilize_is_strided_(tensor_shape) && (BLOCK_CT_DIM > 1);
+                    const bool inline_clr      = (dest_sync == DstSync::SyncHalf) && (mop_rt_dim == rows_per_section || split_32x32_clr);
+                    if (mop_rt_dim == rows_per_section)
                     {
                         _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape, mop_rt_dim);
                     }
                     else
                     {
-                        for (std::uint32_t r = 0; r < rows_per_section; r++)
+                        for (std::uint32_t r = 0; r < rows_per_section; r += mop_rt_dim)
                         {
-                            _llk_pack_untilize_(r * BLOCK_CT_DIM /*dest_idx*/, (y + r) * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                            const bool last_in_section = split_32x32_clr && (r + mop_rt_dim >= rows_per_section);
+                            _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM>(
+                                r * BLOCK_CT_DIM /*dest_idx*/,
+                                (y + r) * y_stride_external /*l1_tile_idx*/,
+                                tensor_shape,
+                                mop_rt_dim,
+                                split_32x32_clr,
+                                last_in_section);
                         }
                     }
-                    if (_llk_pack_untilize_is_strided_(tensor_shape))
+                    if (!inline_clr)
                     {
-                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en, true>();
-                    }
-                    else
-                    {
-                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en, false>();
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
+            }
+            const bool any_inline_clr = (dest_sync == DstSync::SyncHalf) &&
+                                        (mop_rt_dim == rows_per_section || (!_llk_pack_untilize_is_strided_(tensor_shape) && BLOCK_CT_DIM > 1));
+            if (any_inline_clr)
+            {
+                TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK);
+                TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_0, 0);
             }
             if (!_llk_pack_untilize_is_strided_(tensor_shape))
             {

@@ -14,6 +14,12 @@
 
 using namespace ckernel;
 
+namespace llk_pack_untilize_detail
+{
+inline bool strided_mop_leaves_src_zero = false;
+inline std::uint32_t strided_last_src_row_idx = 0;
+}
+
 /**
  * @brief Sets the L1 destination offset that carries untilize past each completed row of tiles.
  *
@@ -43,19 +49,20 @@ inline void _llk_pack_untilize_set_dst_offset_(const TensorShape& tensor_shape, 
  *        stored in the buffer descriptor table, values = 16 - 31
  */
 template <std::uint32_t BLOCK_CT_DIM>
-inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id, const std::uint32_t num_tiles = BLOCK_CT_DIM)
+inline void _llk_pack_untilize_mop_config_(
+    const std::uint8_t buf_desc_id, const std::uint32_t num_tiles = BLOCK_CT_DIM, const bool clr_dvalid = false, const bool split_last_tile = false)
 {
     constexpr std::uint32_t MOP_OUTER_LOOP = 1;
-    const std::uint32_t MOP_INNER_LOOP     = num_tiles;
+    const std::uint32_t MOP_INNER_LOOP     = split_last_tile ? (num_tiles - 1u) : num_tiles;
 
     std::uint32_t pack_instrn = TT_OP_PACR_UNTILIZE(0, 0, 1 /*inc Dst (L1) ctr*/, 1 /*inc Src ctr*/, 0 /*Packer 0 Sel*/, buf_desc_id, 0);
-    // reset_src_and_dst_reg_instrn will reset Src (DEST reg) and Dst (L1) counters when the DEST reg bank is flipped aka at the last tile of the
-    // block
-    std::uint32_t reset_src_and_dst_reg_instrn =
-        TT_OP_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0 /*inc Dst (L1) ctr*/, 0 /*inc Src ctr*/, 0, buf_desc_id, 0 /*Clr Dvalid*/);
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, pack_instrn);
-    temp.set_last_outer_loop_instr(reset_src_and_dst_reg_instrn);
-
+    if (!split_last_tile)
+    {
+        std::uint32_t reset_src_and_dst_reg_instrn =
+            TT_OP_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0 /*inc Dst (L1) ctr*/, 0 /*inc Src ctr*/, 0, buf_desc_id, clr_dvalid ? 1u : 0u /*Clr Dvalid*/);
+        temp.set_last_outer_loop_instr(reset_src_and_dst_reg_instrn);
+    }
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
@@ -70,7 +77,10 @@ inline void _llk_pack_untilize_mop_config_(const std::uint8_t buf_desc_id, const
  */
 template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
 inline void _llk_pack_untilize_strided_mop_config_(
-    const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t block_rt_dim_mop = 1)
+    const std::uint8_t buf_desc_id,
+    const TensorShape& tensor_shape,
+    const std::uint32_t block_rt_dim_mop = 1,
+    const bool clr_dvalid = false)
 {
     using ckernel::pack::PACR_STRIDE_ROWS;
     const std::uint32_t face_dest_rows      = padded_face_rows(tensor_shape);
@@ -86,7 +96,7 @@ inline void _llk_pack_untilize_strided_mop_config_(
 
     // Packs one 4-row group of a face, then steps L1 by 2^l1_inc_log2 face columns and Dest by dest_rows_to_next_face
     // (0 resets the Src row counter instead of stepping it).
-    const auto pack_face_rows = [buf_desc_id](const std::uint32_t dest_rows_to_next_face, const std::uint32_t l1_inc_log2 = 0)
+    const auto pack_face_rows = [buf_desc_id](const std::uint32_t dest_rows_to_next_face, const std::uint32_t l1_inc_log2 = 0, const std::uint32_t clr_dv = 0)
     {
         return TT_OP_PACR_STRIDE(
             dest_rows_to_next_face / PACR_STRIDE_ROWS /*Src_Row_Idx_or_Inc_Mul4*/,
@@ -96,7 +106,7 @@ inline void _llk_pack_untilize_strided_mop_config_(
             0 /*L1_16datums_Row_Index*/,
             buf_desc_id,
             0 /*PackerSel*/,
-            0 /*ClrDatValid*/);
+            clr_dv /*ClrDatValid*/);
     };
 
     constexpr std::uint32_t MAX_PACR_STRIDE_L1_INC = 128;
@@ -112,7 +122,7 @@ inline void _llk_pack_untilize_strided_mop_config_(
         {
             // Fully contiguous across both columns and rows (e.g. 1x32 with FULL_CT_DIM == BLOCK_CT_DIM): zero end ops.
             ckernel_template temp(block_rt_dim_mop, BLOCK_CT_DIM, pack_face_rows(face_dest_rows, 0), pack_face_rows(next_tile_dest_rows, 0));
-            temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+            temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u));
             temp.program_bank0_sw_cntl(instrn_buffer);
             return;
         }
@@ -123,13 +133,14 @@ inline void _llk_pack_untilize_strided_mop_config_(
         {
             const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(last_l1_step));
             ckernel_template temp(block_rt_dim_mop, 1, pack_face_rows(face_dest_rows, 0), pack_face_rows(next_tile_dest_rows, l1_inc_log2));
-            temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+            temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u));
             temp.program_bank0_sw_cntl(instrn_buffer);
             return;
         }
         ckernel_template temp(block_rt_dim_mop, BLOCK_CT_DIM, pack_face_rows(face_dest_rows, 0), pack_face_rows(next_tile_dest_rows, 0));
-        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u));
         temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, row_l1_gap));
+        llk_pack_untilize_detail::strided_mop_leaves_src_zero = true;
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
@@ -142,11 +153,54 @@ inline void _llk_pack_untilize_strided_mop_config_(
     const bool fold_single_col_step =
         (BLOCK_CT_DIM == 1) && (tensor_shape.num_faces_c_dim == 1) && (total_single_col_groups > 1) && group_l1_step_pow2;
 
+    llk_pack_untilize_detail::strided_mop_leaves_src_zero = true;
     if (fold_single_col_step)
     {
         const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
         ckernel_template temp(total_single_col_groups, 1, pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2));
-        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
+    // Multi-row tile-major replay MOP for 1-face-column blocks (16x16/32x16 2x2 etc., FULL_CT_DIM == BLOCK_CT_DIM):
+    // Record one tile row (col 0..BLOCK_CT_DIM-1 with L1 rewind between cols, final col ending at +1 = start of next tile row!)
+    // in replay buffer; MOP runs (block_rt_dim_mop - 1) full rows + last row ending with Src reset + optional ClrDatValid!
+    if (block_rt_dim_mop > 1 && FULL_CT_DIM == BLOCK_CT_DIM && tensor_shape.num_faces_c_dim == 1 && BLOCK_CT_DIM > 1 && BLOCK_CT_DIM <= 4 &&
+        num_outer_loops > 1 && group_l1_step_pow2 && (BLOCK_CT_DIM * num_outer_loops + BLOCK_CT_DIM - 2 <= 16u))
+    {
+        const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
+        const std::uint32_t l1_rewind   = (num_outer_loops - 1) * group_l1_step;
+        const std::uint32_t neg_rewind  = (ckernel::trisc::TILE_SEL_IDX_LIMIT - l1_rewind) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
+        // Record all instructions of one tile row except its final PACR_STRIDE into the replay buffer, then emit that
+        // final PACR_STRIDE as MOP op1 so set_last_outer_loop_instr can swap in Src reset and optional ClrDatValid.
+        const std::uint32_t prefix_len = BLOCK_CT_DIM * num_outer_loops + (BLOCK_CT_DIM - 1) - 1;
+        load_replay_buf(0, prefix_len, false, 0, 0, [&] {
+            for (std::uint32_t col = 0; col < BLOCK_CT_DIM; ++col)
+            {
+                const std::uint32_t g_end = (col + 1 == BLOCK_CT_DIM) ? (num_outer_loops - 1) : num_outer_loops;
+                for (std::uint32_t g = 0; g < g_end; ++g)
+                {
+                    if (g + 1 < num_outer_loops)
+                    {
+                        TT_INSN(pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2));
+                    }
+                    else
+                    {
+                        // Last group of a non-final col: step L1 +1 then rewind to row 0 of next col
+                        TT_INSN(pack_face_rows(PACR_STRIDE_ROWS, 0));
+                        TT_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, neg_rewind);
+                    }
+                }
+            }
+        });
+        const std::uint32_t replay_insn = TT_OP_REPLAY(0, prefix_len, 0, 0, 0, 0);
+        ckernel_template temp(block_rt_dim_mop, 1, replay_insn, pack_face_rows(PACR_STRIDE_ROWS, 0));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u));
+        if (group_l1_step > BLOCK_CT_DIM)
+        {
+            temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, group_l1_step - BLOCK_CT_DIM));
+        }
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
@@ -158,12 +212,32 @@ inline void _llk_pack_untilize_strided_mop_config_(
     if (tensor_shape.num_faces_c_dim == 1 && BLOCK_CT_DIM > 1 && BLOCK_CT_DIM <= 4 && FULL_CT_DIM <= 4 &&
         num_outer_loops > 1 && group_l1_step_pow2 && (BLOCK_CT_DIM <= num_outer_loops))
     {
-        const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
-        const std::uint32_t l1_rewind   = (num_outer_loops - 1) * group_l1_step;
-        const std::uint32_t neg_rewind  = (ckernel::trisc::TILE_SEL_IDX_LIMIT - l1_rewind) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
+        const std::uint32_t l1_inc_log2  = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
+        const std::uint32_t l1_rewind    = (num_outer_loops - 1) * group_l1_step;
+        const std::uint32_t neg_rewind   = (ckernel::trisc::TILE_SEL_IDX_LIMIT - l1_rewind) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
+        const std::uint32_t tile_rep_len = num_outer_loops + 1;
+        const std::uint32_t last_rep_len = num_outer_loops;
+        if (tile_rep_len + last_rep_len <= 16u)
+        {
+            const std::uint32_t step_op     = pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2);
+            const std::uint32_t last_grp_op = pack_face_rows(PACR_STRIDE_ROWS, 0 /*l1 +1 to next col*/);
+            const std::uint32_t final_op    = pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u);
+            const std::uint32_t rewind_op   = TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, neg_rewind);
+            load_replay_buf(0, tile_rep_len + last_rep_len, false, 0, 0, [&] {
+                for (std::uint32_t g = 0; g + 1 < num_outer_loops; ++g) { TT_INSN(step_op); }
+                TT_INSN(last_grp_op);
+                TT_INSN(rewind_op);
+                for (std::uint32_t g = 0; g + 1 < num_outer_loops; ++g) { TT_INSN(step_op); }
+                TT_INSN(final_op);
+            });
+            ckernel_template temp(BLOCK_CT_DIM, 1, TT_OP_REPLAY(0, tile_rep_len, 0, 0, 0, 0));
+            temp.set_last_outer_loop_instr(TT_OP_REPLAY(tile_rep_len, last_rep_len, 0, 0, 0, 0));
+            temp.program_bank0_sw_cntl(instrn_buffer);
+            return;
+        }
         ckernel_template temp(BLOCK_CT_DIM, num_outer_loops, pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2));
         temp.set_last_inner_loop_instr(pack_face_rows(PACR_STRIDE_ROWS, 0 /*l1 +1 to next col*/));
-        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0, clr_dvalid ? 1u : 0u));
         temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, neg_rewind));
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
@@ -176,9 +250,10 @@ inline void _llk_pack_untilize_strided_mop_config_(
                                 : ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
     const std::uint32_t reset_row_idx = pack_face_rows(0 /*dest_rows_to_next_face*/);
     temp.set_last_inner_loop_instr(reset_row_idx);
-    temp.set_last_outer_loop_instr(reset_row_idx);
+    temp.set_last_outer_loop_instr(pack_face_rows(0 /*dest_rows_to_next_face*/, 0, clr_dvalid ? 1u : 0u));
     if (total_single_col_groups > 1)
     {
+        llk_pack_untilize_detail::strided_mop_leaves_src_zero = false;
         temp.set_end_ops(
             TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, group_l1_step - block_face_columns),
             TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS));
@@ -213,9 +288,21 @@ constexpr std::uint32_t _llk_pack_untilize_mop_rt_dim_(const TensorShape& tensor
     }
     if constexpr (BLOCK_CT_DIM != 1)
     {
+        if (!_llk_pack_untilize_is_strided_(tensor_shape))
+        {
+            return 1;
+        }
         const std::uint32_t num_row_groups = (tensor_shape.face_r_dim + ckernel::pack::PACR_STRIDE_ROWS - 1) / ckernel::pack::PACR_STRIDE_ROWS;
-        if (_llk_pack_untilize_is_strided_(tensor_shape) && FULL_CT_DIM == BLOCK_CT_DIM &&
-            tensor_shape.num_faces_c_dim == 2 && tensor_shape.num_faces_r_dim == 1 && num_row_groups == 1)
+        if (FULL_CT_DIM == BLOCK_CT_DIM && tensor_shape.num_faces_c_dim == 2 && tensor_shape.num_faces_r_dim == 1 && num_row_groups == 1)
+        {
+            return (rows_per_section <= MOP_LOOP_LEN_MAX) ? rows_per_section : 1;
+        }
+        // 1-face-col multi-row tile-major replay (16x16/32x16 2x2 etc., 1 row fits <= 32 replay slots)
+        const std::uint32_t groups_per_tile = tensor_shape.num_faces_r_dim * num_row_groups;
+        const std::uint32_t group_l1_step   = ckernel::pack::PACR_STRIDE_ROWS * FULL_CT_DIM;
+        const bool step_pow2                = (group_l1_step <= 128u) && ((group_l1_step & (group_l1_step - 1)) == 0);
+        if (FULL_CT_DIM == BLOCK_CT_DIM && tensor_shape.num_faces_c_dim == 1 && BLOCK_CT_DIM <= 4 && groups_per_tile > 1 && step_pow2 &&
+            (BLOCK_CT_DIM * groups_per_tile + BLOCK_CT_DIM - 2 <= 16u))
         {
             return (rows_per_section <= MOP_LOOP_LEN_MAX) ? rows_per_section : 1;
         }
@@ -260,7 +347,12 @@ constexpr std::uint32_t _llk_pack_untilize_mop_rt_dim_(const TensorShape& tensor
  * @note @ref _llk_pack_untilize_ is the matching execute call on this thread.
  */
 template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
-inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const TensorShape& tensor_shape, const std::uint32_t block_rt_dim_mop = 1)
+inline void _llk_pack_untilize_init_(
+    const std::uint8_t buf_desc_id,
+    const TensorShape& tensor_shape,
+    const std::uint32_t block_rt_dim_mop = 1,
+    const bool clr_dvalid = false,
+    const bool split_last_tile = false)
 {
     static_assert(FULL_CT_DIM % BLOCK_CT_DIM == 0, "FULL_CT_DIM must be divisible by BLOCK_CT_DIM");
     static_assert(BLOCK_CT_DIM <= MOP_LOOP_LEN_MAX, "BLOCK_CT_DIM exceeds the MOP inner loop length");
@@ -271,6 +363,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
         "Unsupported multi-row pack untilize MOP geometry");
 
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
+    llk_pack_untilize_detail::strided_last_src_row_idx = 0;
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
 
     if (!_llk_pack_untilize_is_strided_(tensor_shape))
@@ -288,7 +381,9 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
         // Keep UNTILIZE_DST_ADDR_OFFSET at 0 so calls within the 11-bit Dst Z counter range avoid per-call cfg writes.
         cfg[THCON_PACKER0_REG0_UNTILIZE_DST_ADDR_OFFSET_ADDR32] = 0;
 
-        _llk_pack_untilize_mop_config_<BLOCK_CT_DIM>(buf_desc_id, multirow_col1 ? block_rt_dim_mop : BLOCK_CT_DIM);
+        const std::uint32_t mop_tiles = multirow_col1 ? block_rt_dim_mop : BLOCK_CT_DIM;
+        const bool use_split          = split_last_tile && (mop_tiles > 1);
+        _llk_pack_untilize_mop_config_<BLOCK_CT_DIM>(buf_desc_id, mop_tiles, clr_dvalid, use_split);
         return;
     }
 
@@ -307,7 +402,7 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
         (row_mask << (THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_SHAMT - THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_SHAMT));
     cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_ADDR32, THCON_PACKER0_REG3_PACK_STRIDE_VAL_SOURCE_SHAMT, PACK_STRIDE_CTRL_MASK, stride_ctrl_val);
 
-    _llk_pack_untilize_strided_mop_config_<FULL_CT_DIM, BLOCK_CT_DIM>(buf_desc_id, tensor_shape, block_rt_dim_mop);
+    _llk_pack_untilize_strided_mop_config_<FULL_CT_DIM, BLOCK_CT_DIM>(buf_desc_id, tensor_shape, block_rt_dim_mop, clr_dvalid);
 }
 
 /**
@@ -326,9 +421,14 @@ inline void _llk_pack_untilize_init_(const std::uint8_t buf_desc_id, const Tenso
  *       not document this; tests/python_tests/quasar/test_pack_untilize_semaphore_sync_quasar.py establishes it for
  *       1x32, 2x32 and 8x32 tiles.
  */
-template <std::uint32_t FULL_CT_DIM = 1, std::uint32_t BLOCK_CT_DIM = 0>
+template <std::uint32_t FULL_CT_DIM = 1, std::uint32_t BLOCK_CT_DIM = 0, std::uint8_t BUF_DESC_ID = ckernel::trisc::BFD_ID_PACK0>
 inline void _llk_pack_untilize_(
-    const std::uint32_t dest_idx, const std::uint32_t l1_tile_idx, const TensorShape& tensor_shape, const std::uint32_t block_rt_dim_mop = 1)
+    const std::uint32_t dest_idx,
+    const std::uint32_t l1_tile_idx,
+    const TensorShape& tensor_shape,
+    const std::uint32_t block_rt_dim_mop = 1,
+    const bool split_last_tile = false,
+    const bool clr_dvalid = false)
 {
     if (!_llk_pack_untilize_is_strided_(tensor_shape))
     {
@@ -351,6 +451,17 @@ inline void _llk_pack_untilize_(
         if (l1_tile_idx == 0)
         {
             ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            if (split_last_tile)
+            {
+                if (clr_dvalid)
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 1 /*Clr Dvalid*/);
+                }
+                else
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 0 /*Clr Dvalid*/);
+                }
+            }
             return;
         }
         if (BLOCK_CT_DIM == 1 && block_rt_dim_mop > 1)
@@ -361,6 +472,17 @@ inline void _llk_pack_untilize_(
             {
                 TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, dst_z_idx);
                 ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            if (split_last_tile)
+            {
+                if (clr_dvalid)
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 1 /*Clr Dvalid*/);
+                }
+                else
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 0 /*Clr Dvalid*/);
+                }
+            }
                 return;
             }
         }
@@ -368,10 +490,32 @@ inline void _llk_pack_untilize_(
         {
             TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_pacr::PACK0, l1_tile_idx);
             ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            if (split_last_tile)
+            {
+                if (clr_dvalid)
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 1 /*Clr Dvalid*/);
+                }
+                else
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 0 /*Clr Dvalid*/);
+                }
+            }
             return;
         }
         _llk_pack_untilize_set_dst_offset_(tensor_shape, l1_tile_idx);
         ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+            if (split_last_tile)
+            {
+                if (clr_dvalid)
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 1 /*Clr Dvalid*/);
+                }
+                else
+                {
+                    TTI_PACR_UNTILIZE(0, 3 /*Cntr_Reset_Mask*/, 0, 0, 0, BUF_DESC_ID, 0 /*Clr Dvalid*/);
+                }
+            }
         cfg[THCON_PACKER0_REG0_UNTILIZE_DST_ADDR_OFFSET_ADDR32] = 0;
         return;
     }
@@ -381,6 +525,11 @@ inline void _llk_pack_untilize_(
     LLK_ASSERT(l1_row_idx < ckernel::trisc::TILE_SEL_IDX_LIMIT, "L1 row index exceeds the 18-bit SET_DST_TILE_FACE_ROW_IDX value field");
     LLK_ASSERT(dest_row_idx < ckernel::trisc::TILE_SEL_IDX_LIMIT, "Dest row index exceeds the 18-bit SET_SRC_TILE_FACE_ROW_IDX value field");
     TT_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, l1_row_idx);
-    TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, dest_row_idx);
+    if (dest_row_idx != 0 || llk_pack_untilize_detail::strided_last_src_row_idx != 0 || !llk_pack_untilize_detail::strided_mop_leaves_src_zero)
+    {
+        TT_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, dest_row_idx);
+        llk_pack_untilize_detail::strided_last_src_row_idx = dest_row_idx;
+    }
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+
 }

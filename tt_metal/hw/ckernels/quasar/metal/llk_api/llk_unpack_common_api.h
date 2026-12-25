@@ -67,8 +67,45 @@ inline void llk_unpack_hw_configure(const std::uint32_t unpA_operand, const std:
         static_cast<DataFormat>(unpack_dst_format[unpA_operand_id]),
         static_cast<DataFormat>(unpack_dst_format[unpB_operand_id]));
 
+    reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE)[UNPACK_TO_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
     if constexpr (UnpackToDestEn) {
         _llk_unpack_dest_init_();
+    }
+}
+
+namespace llk_pack_untilize_dvalid_detail {
+inline bool unpack_dvalid_active = false;
+}
+
+inline void llk_pack_untilize_unpack_dvalid_enter(const std::uint32_t operand) {
+    if (!llk_pack_untilize_dvalid_detail::unpack_dvalid_active) {
+        if constexpr (UnpackToDestEn) {
+            if (operand_fits_unpack_to_dest<false>(get_operand_id(operand))) {
+                while (ckernel::semaphore_read(ckernel::trisc::semaphore::MATH_PACK) > 0) {
+                }
+                _llk_unpack_dest_init_();
+                TTI_CLEARDVALID(0, 0, 0xF, 0xF, 0, 0);
+                ckernel::tensix_sync();
+                ckernel::set_up_dest_dvalid_per_thread<ckernel::dest_dvalid_client::UNPACK>(
+                    {ckernel::dest_dvalid_client::UNPACK, ckernel::dest_dvalid_client::PACK});
+            }
+        }
+        llk_pack_untilize_dvalid_detail::unpack_dvalid_active = true;
+    }
+}
+
+inline void llk_pack_untilize_unpack_dvalid_exit() {
+    if (llk_pack_untilize_dvalid_detail::unpack_dvalid_active) {
+        while (ckernel::semaphore_read(ckernel::trisc::semaphore::PACK_UNPACK) == 0) {
+        }
+        ckernel::trisc::t6_semaphore_get<>(ckernel::trisc::semaphore::PACK_UNPACK);
+        TTI_STALLWAIT(ckernel::p_stall::STALL_CFG, 0, 0, ckernel::p_stall::UNPACK0);
+        ckernel::tensix_sync();
+        reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE)[UNPACK_TO_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
+        if constexpr (UnpackToDestEn) {
+            _llk_unpack_dest_init_();
+        }
+        llk_pack_untilize_dvalid_detail::unpack_dvalid_active = false;
     }
 }
 
