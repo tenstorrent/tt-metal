@@ -75,7 +75,9 @@ class FlashAttention:
             self.pairs.update(norm, latent, rope, metadata, angles, positions)
         q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
         options = dict(
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
+            kv_format=(
+                ttnn.transformer.SparseKVFormat.BF16 if self.pairs is None else ttnn.transformer.SparseKVFormat.ROW_BFP4
+            ),
             scale=self.scale,
             k_chunk_size=128,
             attention_sink=self.sink,

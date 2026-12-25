@@ -16,6 +16,7 @@ from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     to_dev,
 )
 from tt_py_test_utils_common.accuracy import assert_equal
+from tt_py_test_utils_common.flash_bfp4_reference import decode_rows, encode_rows
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 pytestmark = pytest.mark.use_module_device
@@ -168,11 +169,11 @@ def test_sparse_sdpa_two_source_split_k(device):
         pytest.param("staged-64", "stage_history requires 512-wide history rows", id="staged-64"),
         pytest.param("width", "history must have shape", id="width"),
         pytest.param("empty-history", "history must have shape", id="empty-history"),
-        pytest.param("q-fp8", "q, window and history must be BF16", id="q-fp8"),
+        pytest.param("q-fp8", "q and window must be BF16", id="q-fp8"),
         pytest.param("rank", "history must have shape", id="rank"),
         pytest.param("batch", "history must have shape", id="batch"),
         pytest.param("kv-heads", "history must have shape", id="kv-heads"),
-        pytest.param("dtype", "q, window and history must be BF16", id="dtype"),
+        pytest.param("dtype", "expected BF16 history", id="dtype"),
         pytest.param("layout", "history must be unpadded ROW_MAJOR", id="layout"),
         pytest.param("l1", "window and history must be interleaved DRAM", id="l1"),
         pytest.param("sharded-history", "window and history must be interleaved DRAM", id="sharded-history"),
@@ -234,3 +235,96 @@ def test_sparse_sdpa_two_source_rejects_invalid_sources(device, expect_error, ca
             ttnn.transformer.sparse_sdpa(q, window, ids, 64, **options)
     with expect_error(RuntimeError, message):
         op(q, window, history, ids, 64, **options)
+
+
+@run_for_blackhole()
+def test_sparse_sdpa_two_source_bfp4(device, expect_error):
+    """Exercise mixed picks, the packed suffix, staging, rebinding and trace replay."""
+    gen = torch.Generator().manual_seed(74)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=gen, dtype=torch.bfloat16)
+
+    split = 2 * 5248
+    formats = ttnn.transformer.SparseKVFormat
+    q = to_dev(random(1, 64, 160, 512), device, ttnn.bfloat16)
+    options = dict(
+        k_chunk_size=128,
+        scale=512**-0.5,
+        attention_sink=to_dev(random(1, 1, 1, 64), device, ttnn.bfloat16),
+        compute_kernel_config=ttnn.types.BlackholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
+        ),
+    )
+
+    def inputs(rows):
+        ids = _indices(split, split + rows)
+        # Keep the sampler and mixed rows, plus partial and full Flash-order
+        # suffixes.
+        ids[:, :, 12:] = ids[:, :, 3:4].clone()
+        ids[:, :, 12, 129:] = -1
+        ids[:, :, 13, 639:] = -1
+        return (
+            to_dev(random(1, 1, split, 512), device, ttnn.bfloat16),
+            to_dev(encode_rows(random(1, 1, rows, 512)), device, ttnn.uint8),
+            to_dev(ids, device, ttnn.uint32),
+        )
+
+    def run(args, fmt=formats.ROW_BFP4, stage=False):
+        return ttnn.transformer.sparse_sdpa_two_source(q, *args, 512, kv_format=fmt, stage_history=stage, **options)
+
+    def bits(tensor):
+        return ttnn.to_torch(tensor).view(torch.int16)
+
+    def reference(args):
+        window, history, ids = args
+        decoded = to_dev(decode_rows(ttnn.to_torch(history)), device, ttnn.bfloat16)
+        return bits(run((window, decoded, ids), formats.BF16))
+
+    a, b = inputs(1280), inputs(2560)
+    device.clear_program_cache()
+    expected_a, expected_b = reference(a), reference(b)
+    assert device.num_program_cache_entries() == 1
+    for stage in (False, True, False):
+        assert torch.equal(bits(run(a, stage=stage)), expected_a)
+        assert torch.equal(bits(run(b, stage=stage)), expected_b)
+    assert device.num_program_cache_entries() == (3 if kv_staging_supported(device) else 2)
+
+    window, history, ids = b
+    with expect_error(RuntimeError, "UINT8"):
+        run((window, window, ids))
+    with expect_error(RuntimeError, "shape"):
+        run((window, to_dev(torch.zeros(1, 1, 2560, 288), device, ttnn.uint8), ids))
+    with expect_error(RuntimeError, "ROW_BFP4"):
+        ttnn.transformer.sparse_sdpa(q, window, ids, 512, kv_format=formats.ROW_BFP4, **options)
+
+    replacement = inputs(2560)
+    expected_new = reference(replacement)
+    with ExitStack() as cleanup:
+        trace = ttnn.begin_trace_capture(device, cq_id=0)
+        cleanup.callback(ttnn.release_trace, device, trace)
+        try:
+            out_a, out_b = run(a), run(b, stage=True)
+        finally:
+            ttnn.end_trace_capture(device, trace, cq_id=0)
+        for src, dst in zip(replacement[:2], b[:2], strict=True):
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(ttnn.to_torch(src), dtype=dst.dtype), dst)
+        ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
+        assert torch.equal(bits(out_a), expected_a)
+        assert torch.equal(bits(out_b), expected_new)
+
+    # With no sink and 2*S <= cores the small-query plan splits each token
+    # across two cores. The second segment starts inside the packed suffix
+    # for Flash order, and is empty when the sentinel tail starts early.
+    short_q = to_dev(random(1, 32, 16, 512), device, ttnn.bfloat16)
+    short_ids = to_dev(_indices(split, split + 1280)[:, :, :16], device, ttnn.uint32)
+    decoded = to_dev(decode_rows(ttnn.to_torch(a[1])), device, ttnn.bfloat16)
+
+    def short(history, fmt):
+        return bits(
+            ttnn.transformer.sparse_sdpa_two_source(
+                short_q, a[0], history, short_ids, 512, kv_format=fmt, k_chunk_size=128
+            )
+        )
+
+    assert torch.equal(short(a[1], formats.ROW_BFP4), short(decoded, formats.BF16))

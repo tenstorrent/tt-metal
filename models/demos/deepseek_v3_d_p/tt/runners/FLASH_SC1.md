@@ -114,8 +114,11 @@ this path. Keep migration and the generic MLA output checker disabled.
 
 ## Flash KV delivery
 
-The three compressed history owners overlap single-level top-k (1024
-candidates) with BF16 gathering using the shared GLM `auto` profile.
+Each owner gathers the current 2,560 rounded BF16 rows for publication.
+It packs those rows once into 320-byte BFP4 records for private KV storage,
+gather and dispatch. Both delivery paths keep the window and index keys
+in BF16. The three owners overlap single-level top-k (1024 candidates)
+with the packed gather using the shared GLM `auto` profile.
 `TT_SPARSE_MLA_OVERLAP_PROFILE=off` serializes those operations. At a
 chunk start of 128,000 cached tokens or later the owner instead ranks
 2048 candidates in two levels and dispatches only selected rows. Only

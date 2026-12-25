@@ -7,13 +7,12 @@ import statistics
 from pathlib import Path
 
 import pytest
-import torch
 from loguru import logger
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import to_dev
+from tt_py_test_utils_common.flash_sdpa_fixture import flash_step
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 
@@ -27,43 +26,6 @@ MEASURED_MEDIAN_US = {
     "p150b": 342.392,
 }
 TIMING_MARGIN_FRACTION = 0.05
-
-
-def flash_step(device):
-    # 160 queries per chip, 64 heads. Each query reads 128 window rows and 512 distinct history rows.
-    rng = torch.Generator().manual_seed(70775)
-
-    def bf16(shape):
-        return to_dev(torch.randn(shape, generator=rng, dtype=torch.bfloat16), device, ttnn.bfloat16)
-
-    q = bf16((1, 64, 160, 512))
-    window = bf16((1, 1, 10496, 512))
-    history = bf16((1, 1, 10240, 512))
-    windows = torch.arange(160)[:, None] + torch.arange(128)
-    picked = torch.stack([torch.randperm(10240, generator=rng)[:512].sort().values for _ in range(160)])
-    host_ids = torch.cat((windows, picked + window.shape[2]), dim=1)
-    indices = to_dev(host_ids[None, None], device, ttnn.uint32)
-    sink = bf16((1, 1, 1, 64))
-
-    def step():
-        return ttnn.transformer.sparse_sdpa_two_source(
-            q,
-            window,
-            history,
-            indices,
-            q.shape[-1],
-            kv_format=ttnn.transformer.SparseKVFormat.BF16,
-            attention_sink=sink,
-            k_chunk_size=128,
-            compute_kernel_config=ttnn.types.BlackholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.HiFi4,
-                math_approx_mode=False,
-                fp32_dest_acc_en=True,
-                packer_l1_acc=False,
-            ),
-        )
-
-    return step, q.shape, host_ids
 
 
 @run_for_blackhole()

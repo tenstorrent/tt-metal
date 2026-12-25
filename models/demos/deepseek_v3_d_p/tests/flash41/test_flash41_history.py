@@ -30,6 +30,19 @@ def test_stage_history_bounds(expect_error):
     prefix = ttnn.from_torch(torch.zeros(1, 1, 1, 1), dtype=ttnn.uint32)
     with expect_error(RuntimeError, "Expected 2560 paired history rows"):
         stage(record, full, full, full, prefix, 2560)
+    # Both legacy BF16 KV and packed KV are supported. Any other width fails before dispatch.
+    unknown = ttnn.from_torch(torch.zeros(1, 1, 2560, 256, dtype=torch.bfloat16))
+    with expect_error(RuntimeError, "Expected 128 BF16 keys, 512 BF16 KV channels, or 320 packed KV bytes"):
+        stage(record, unknown, full, full, prefix, 2560)
+
+    # The 320-byte page format is UINT8 throughout, including destinations.
+    packed = ttnn.from_torch(torch.zeros(1, 1, 2560, 320, dtype=torch.uint8))
+    shard = ttnn.from_torch(torch.zeros(1, 1, 96, 320, dtype=torch.uint8))
+    wrong = ttnn.from_torch(torch.zeros(1, 1, 96, 320, dtype=torch.bfloat16))
+    with expect_error(RuntimeError, "Expected unpadded"):
+        stage(record, packed, wrong, shard, prefix, 2560)
+    with expect_error(RuntimeError, "Expected unpadded"):
+        stage(record, packed, shard, wrong, prefix, 2560)
     with expect_error(RuntimeError, "Invalid window slot count"):
         ttnn.experimental.deepseek_prefill.attach_flash_window(record, full, full, 0)
     with expect_error(RuntimeError, "Expected unpadded"):
