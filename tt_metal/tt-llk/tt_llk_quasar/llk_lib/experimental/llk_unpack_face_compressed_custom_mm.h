@@ -201,7 +201,7 @@ inline void _llk_unpack_face_compressed_custom_mm_(
 
     // The vector mode of the groups. It is set here and not in init: the compiler uses the vector unit for its own
     // code, so the mode does not survive from one call to the next.
-    (void)vsetvl<vdatasz::E32, vregmult::M1, COMPRESSED_FACE_MM_ENTRIES_PER_TILE>();
+    (void)vsetvl<vdatasz::E32, vregmult::M1, COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*appn_vec_len*/>();
 
     // The stream address turns a metadata word into an ARG FIFO entry, so it is added to every register of a group
     // before the first one is stored. An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the
@@ -214,7 +214,7 @@ inline void _llk_unpack_face_compressed_custom_mm_(
     std::uint32_t i                 = 0;
     for (; i + COMPRESSED_FACE_MM_GROUP <= num_tiles; i += COMPRESSED_FACE_MM_GROUP)
     {
-        _llk_unpack_face_compressed_custom_mm_load_group_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
+        _llk_unpack_face_compressed_custom_mm_load_group_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*group_meta*/);
         vector_add<vreg::V0, vreg::V0>(stream_address);
         vector_add<vreg::V1, vreg::V1>(stream_address);
         vector_add<vreg::V2, vreg::V2>(stream_address);
@@ -239,8 +239,8 @@ inline void _llk_unpack_face_compressed_custom_mm_(
         // of the call. The add runs in that mode over all of them, and the stores push whole registers, so the mode
         // is not switched back.
         const std::uint32_t tail = num_tiles - i;
-        (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
-        _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE);
+        (void)vsetvl<vdatasz::E32, vregmult::M8>(tail * COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*appn_vec_len*/);
+        _llk_unpack_face_compressed_custom_mm_load_tail_(meta + i * COMPRESSED_FACE_MM_ENTRIES_PER_TILE /*tail_meta*/);
         vector_add<vreg::V0, vreg::V0>(stream_address);
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V0>(tail, tiles_left_in_row, ct_dim);
         tiles_left_in_row = _llk_unpack_face_compressed_custom_mm_tail_tile_<vreg::V1>(tail, tiles_left_in_row, ct_dim);
