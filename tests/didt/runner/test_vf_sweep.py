@@ -92,13 +92,61 @@ def _name(dev: int) -> str:
     return f"device {dev} ({CHIPS[dev].bdf})"
 
 
-def _run(tmp_path, only, cfg=WEEKLY, snap=None, **fake):
+def _run(tmp_path, only, cfg=WEEKLY, snap=None, shell_class=None, **fake):
     run_dir = tmp_path / "LOG_2026_11_29_04_00_host_abcdef12345"
     run_dir.mkdir()
-    shell = FakeShell(run_dir, **fake)
+    shell = (shell_class or FakeShell)(run_dir, **fake)
     rc = run(cfg, run_dir, CHIPS, set(only), set(), False, shell=shell, snap=snap, shell_all=shell.all)
     doc = json.loads((run_dir / "status.json").read_text())
     return rc, {s["key"]: s for s in doc["steps"]}, shell
+
+
+class GtestShell(FakeShell):
+    """FakeShell plus the gtest binaries: the listing of the filter's test, and per attempt dir (log text, exit code)
+    or (log text, exit code, JSON report or None). Without a report in the outcome, one from the exit code: 0 passes,
+    1 fails with the log's "devices non-deterministic" line, any other code (a wedge exit, a kill) leaves none."""
+
+    def __call__(self, cmd, log, env, cwd, timeout):
+        test = re.search(r"--gtest_filter=(\S+)", cmd)
+        if "--gtest_list_tests" in cmd:
+            self.calls.append({"cmd": cmd, "log": log, "env": env, "timeout": timeout})
+            log.parent.mkdir(parents=True, exist_ok=True)
+            suite, name = test[1].split(".", 1)
+            log.write_text(f"Running main() from gtest_main.cc\n{suite}.\n  {name}\n")
+            return 0
+        report = re.search(r"--gtest_output=json:(\S+)", cmd)
+        if not report:
+            return super().__call__(cmd, log, env, cwd, timeout)
+        self.calls.append({"cmd": cmd, "log": log, "env": env, "timeout": timeout})
+        log.parent.mkdir(parents=True, exist_ok=True)
+        outcome = self.outcomes.get(str(log.parent.relative_to(self.run_dir)), ("", 0))
+        text, rc = outcome[:2]
+        name = test[1].split(".", 1)[1]
+        if len(outcome) > 2:
+            doc = outcome[2]
+        elif rc == 0:
+            doc = {"testsuites": [{"testsuite": [{"name": name, "result": "COMPLETED"}]}]}
+        elif rc == 1:
+            why = next((l for l in text.splitlines() if "devices non-deterministic" in l), "failed")
+            doc = {"testsuites": [{"testsuite": [{"name": name, "failures": [{"failure": why}]}]}]}
+        else:
+            doc = None
+        log.write_text(text)
+        if doc is not None:
+            Path(report[1]).write_text(json.dumps(doc))
+        return rc
+
+
+def _run_gtest_steps(tmp_path, monkeypatch, only, cfg=WEEKLY, **fake):
+    """_run with every gtest binary of cfg built (empty files in a repo of its own) and GtestShell"""
+    repo = tmp_path / "repo"
+    for s in cfg.steps:
+        for i in s.ids if s.runner == "gtest" else []:
+            binary = repo / i.split("::", 1)[0]
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("")
+    monkeypatch.setattr(steps_mod, "REPO", repo)
+    return _run(tmp_path, only, cfg, shell_class=GtestShell, **fake)
 
 
 def test_sweep_points_from_real_log():

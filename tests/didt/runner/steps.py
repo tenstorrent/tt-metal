@@ -93,21 +93,22 @@ NOT_FOUND_RC = 127  # a shell's code for a program it cannot run
 
 
 # The only programs the runner starts: a command's first word must be one of these names, or a gtest binary the build
-# put under build/test. Anything else is refused before it runs.
+# put under build/test or build/tools/diagnostics (the NOC integrity screens). Anything else is refused before it runs.
 PROGRAMS = {"pytest": "pytest", "tt-smi": "tt-smi"}
-GTEST_DIR = REPO / "build" / "test"
+GTEST_DIRS = (REPO / "build" / "test", REPO / "build" / "tools" / "diagnostics")
 
 
 def _argv(cmd: str) -> list[str]:
-    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIR."""
+    """cmd split into words as a shell would (shlex), its program checked against PROGRAMS / GTEST_DIRS."""
     words = shlex.split(cmd)
     if not words:
         raise ValueError("empty command")
     program = PROGRAMS.get(words[0])
     if program is None:
         binary = Path(words[0]).resolve()
-        if not binary.is_relative_to(GTEST_DIR.resolve()):
-            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {GTEST_DIR})")
+        if not any(binary.is_relative_to(d.resolve()) for d in GTEST_DIRS):
+            dirs = " or ".join(str(d) for d in GTEST_DIRS)
+            raise ValueError(f"not a program the runner starts (pytest, tt-smi or a gtest under {dirs})")
         program = str(binary)
     return [program, *words[1:]]
 
@@ -409,7 +410,8 @@ class Runner:
             binary, test = i.split("::", 1)
             log = self.run_dir / "collect" / f"{step.key.replace(':', '_')}.log"
             if not (REPO / binary).is_file():
-                gone.append(f"{i} (binary not built: {binary}, build with --build-metal-tests)")
+                tests = ", build with --build-metal-tests" if binary.startswith("build/test/") else ""
+                gone.append(f"{i} (binary not built: {binary}{tests})")
                 continue
             cmd = f"{_quote([str(REPO / binary)])} --gtest_list_tests {_quote(['--gtest_filter=' + test])}"
             self.shell(cmd, log, base_env(), REPO, self.cfg.collect["timeout"])

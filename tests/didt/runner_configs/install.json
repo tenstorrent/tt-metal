@@ -249,7 +249,7 @@
       "key": "nd:noc-from-eth-unicast",
       "runner": "gtest",
       "ids": [
-        "build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Unicast"
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthUnicast"
       ],
       "opts": [
         "--didt-workload-iterations=20",
@@ -263,18 +263,17 @@
       "fallbacks": [
         "vf_sweep"
       ],
-      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocFromEth.Unicast): every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier single-type burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromEthUnicast): every Ethernet core as a source, to every Tensix core, Ethernet L1 and DRAM bank on NOC0 and NOC1; all 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier single-type burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
     },
     {
       "key": "nd:noc-from-tensix-unicast",
-      "runner": "pytest",
+      "runner": "gtest",
       "ids": [
-        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-from_tensix_unicast]"
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromTensixUnicast"
       ],
       "opts": [
         "--didt-workload-iterations=20",
-        "--determinism-check-interval=5",
-        "--timeout=1200"
+        "--determinism-check-interval=5"
       ],
       "env": {
         "TT_METAL_SLOW_DISPATCH_MODE": "1"
@@ -285,34 +284,13 @@
         "vf_sweep",
         "noc_every_tensix"
       ],
-      "note": "NOC data integrity on OpTestBase (replaces the deployment C++ NOC test's Tensix case), every Tensix core as a source: 20 of them, two in every row on two diagonals with every column used, to every Tensix core, Ethernet L1 and DRAM bank, and where safe host memory, ARC and X280, on NOC0 and NOC1; every other core to every Ethernet core and the next core in its row. On NOC0 a request runs along its sender's row, then down the destination's column, and its response back along the destination's row (NOC1 the other way round), so the 20 turn at every router and use every link for requests and responses, and the next core in a row adds each core's own ways in and out that traffic to the Ethernet row never takes. All 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier corners-only burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for every pair of sender and destination; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromTensixUnicast; replaces the deployment C++ NOC test's Tensix case), every Tensix core as a source: 20 of them, two in every row on two diagonals with every column used, to every Tensix core, Ethernet L1 and DRAM bank, and where safe host memory, ARC and X280, on NOC0 and NOC1; every other core to every Ethernet core and the next core in its row. On NOC0 a request runs along its sender's row, then down the destination's column, and its response back along the destination's row (NOC1 the other way round), so the 20 turn at every router and use every link for requests and responses, and the next core in a row adds each core's own ways in and out that traffic to the Ethernet row never takes. All 16 transaction types (VC 0-3, unlinked and linked, 2048 B and 64 B), each pass at burst 1 and then at burst 8 (each slice written 8 times before its barrier, as fabric forwards to local cores): the earlier corners-only burst-8 step and the all-types burst-1 step in one. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept; after a FAIL (diagnostics only, the step's status stays the first attempt's), noc_every_tensix reruns it for 5 passes with every Tensix core as a source to every destination, for every pair of sender and destination; a failure line names its burst, and the link report adds \"burst N only\" when every failing pair failed at one burst"
     },
     {
       "key": "nd:noc-from-tensix-multicast",
-      "runner": "pytest",
-      "ids": [
-        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-from_tensix_multicast]"
-      ],
-      "opts": [
-        "--didt-workload-iterations=20",
-        "--determinism-check-interval=5",
-        "--timeout=1200"
-      ],
-      "env": {
-        "TT_METAL_SLOW_DISPATCH_MODE": "1"
-      },
-      "timeout": 2400,
-      "check": "nd_report",
-      "fallbacks": [
-        "vf_sweep"
-      ],
-      "note": "NOC data integrity, multicast: every Tensix core to its next core in each NOC's direction (a chain over every router hop, through harvested and non-worker columns: SYS-5241), one core per row to its row, one per column down its column and one per two-row band to its band in four sweep launches, so every router splits a multicast and not only the corners' rows and columns, and the four corners to the grid, their own row and column and the opposite ones; no two multicasts of a launch share a router (Blackhole path-reservation bug: the hop chains and each sweep in router-disjoint launches, then each corner alone), both NOCs at once as the 2D matmul does; all 16 multicast transaction types (VC 4 and 5, linked or not, 2048 B and 64 B, with and without loopback), burst 1, each chain closed by a 4-byte flag and multicast atomic increments as production sends them, every receiver read back; each pass then runs the sweeps and the corners' fan-outs again back to back, several in flight and one barrier per chain, as kernels that send several multicasts before one barrier do; a failure line says when it failed in one round only. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept. No diagnostic reruns: every type and every Tensix core already run"
-    },
-    {
-      "key": "nd:noc-from-eth-multicast",
       "runner": "gtest",
       "ids": [
-        "build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Multicast"
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromTensixMulticast"
       ],
       "opts": [
         "--didt-workload-iterations=20",
@@ -326,18 +304,17 @@
       "fallbacks": [
         "vf_sweep"
       ],
-      "note": "NOC data integrity in C++ (tests/didt/noc_eth NocFromEth.Multicast), multicast from every Ethernet core (idle and active) to the whole Tensix grid: the only multicast traffic on the links under an Ethernet tile, harvested columns included (on k14u02 it catches SYS-5613); one Ethernet core at a time per chip, so no two multicasts share a router, both NOCs at once where each core has two RISCs; the 8 types without loopback, each chain closed by a 4-byte flag, multicast atomic increments, every receiver read back; each pass one at a time, then again back to back, several in flight and one barrier per chain, as fabric forwards; a failure line says when it failed in one round only. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromTensixMulticast), multicast: every Tensix core to its next core in each NOC's direction (a chain over every router hop, through harvested and non-worker columns: SYS-5241), one core per row to its row, one per column down its column and one per two-row band to its band in four sweep launches, so every router splits a multicast and not only the corners' rows and columns, and the four corners to the grid, their own row and column and the opposite ones; no two multicasts of a launch share a router (Blackhole path-reservation bug: the hop chains and each sweep in router-disjoint launches, then each corner alone), both NOCs at once as the 2D matmul does; all 16 multicast transaction types (VC 4 and 5, linked or not, 2048 B and 64 B, with and without loopback), burst 1, each chain closed by a 4-byte flag and multicast atomic increments as production sends them, every receiver read back; each pass then runs the sweeps and the corners' fan-outs again back to back, several in flight and one barrier per chain, as kernels that send several multicasts before one barrier do; a failure line says when it failed in one round only. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND, all failing chips forced together; a hang is reported as HANG on its chip (from the test's own lines), not swept. No diagnostic reruns: every type and every Tensix core already run"
     },
     {
-      "key": "nd:noc-from-host-multicast",
-      "runner": "pytest",
+      "key": "nd:noc-from-eth-multicast",
+      "runner": "gtest",
       "ids": [
-        "tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-from_host_multicast]"
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthMulticast"
       ],
       "opts": [
         "--didt-workload-iterations=20",
-        "--determinism-check-interval=5",
-        "--timeout=1200"
+        "--determinism-check-interval=5"
       ],
       "env": {
         "TT_METAL_SLOW_DISPATCH_MODE": "1"
@@ -347,7 +324,27 @@
       "fallbacks": [
         "vf_sweep"
       ],
-      "note": "NOC data integrity, multicast from the host through each chip's PCIe tile, as firmware load sends binaries and launch messages: each pattern as a 4 KiB slice and a 4-byte flag to the Tensix grid and its first and last row and column, every core read back by the host; NOC0 (as firmware load uses it), then NOC1. No kernel runs. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND"
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromEthMulticast), multicast from every Ethernet core (idle and active) to the whole Tensix grid: the only multicast traffic on the links under an Ethernet tile, harvested columns included (on k14u02 it catches SYS-5613); one Ethernet core at a time per chip, so no two multicasts share a router, both NOCs at once where each core has two RISCs; the 8 types without loopback, each chain closed by a 4-byte flag, multicast atomic increments, every receiver read back; each pass one at a time, then again back to back, several in flight and one barrier per chain, as fabric forwards; a failure line says when it failed in one round only. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND; a hang is reported as HANG on its chip (from the test's own lines), not swept"
+    },
+    {
+      "key": "nd:noc-from-host-multicast",
+      "runner": "gtest",
+      "ids": [
+        "build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromHostMulticast"
+      ],
+      "opts": [
+        "--didt-workload-iterations=20",
+        "--determinism-check-interval=5"
+      ],
+      "env": {
+        "TT_METAL_SLOW_DISPATCH_MODE": "1"
+      },
+      "timeout": 2400,
+      "check": "nd_report",
+      "fallbacks": [
+        "vf_sweep"
+      ],
+      "note": "NOC data integrity (tools/diagnostics/noc_integrity NocIntegrity.FromHostMulticast), multicast from the host through each chip's PCIe tile, as firmware load sends binaries and launch messages: each pattern as a 4 KiB slice and a 4-byte flag to the Tensix grid and its first and last row and column, every core read back by the host; NOC0 (as firmware load uses it), then NOC1. No kernel runs. Weekly health check and deployment suite (install) alike: the vf_sweep fallback sweeps ND"
     }
   ]
 }

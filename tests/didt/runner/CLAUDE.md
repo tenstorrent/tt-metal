@@ -28,8 +28,9 @@ Read by the tests the runner launches, never imported by `runner/`:
 
 - `tests/didt/didt_chip.py`: `pick_submesh`, `DIDT_DEVICE_ID` picks a per-chip test's submesh by device id.
 - `tt_py_test_utils_common/op_test_base.py`: writes the `Chip map`, `ND summary` and iteration lines the parsers read.
-- `tests/didt/noc_eth/`: the C++ NOC test (the Ethernet cases); `didt_report.cpp` writes the same `Chip map` and
-  `ND summary` lines, its other files the same NOC lines as `tests/didt/test_noc_integrity.py`.
+- `tools/diagnostics/noc_integrity/`: the NOC integrity screens, one C++ gtest binary (the five `nd:noc-from-*`
+  steps); `didt_report.cpp` writes the same `Chip map` and `ND summary` lines as OpTestBase, its other files the NOC
+  lines (`noc_report.py`, `noc_hang.py`).
 - `tt_py_test_utils_common/nd_core_map.py`: per-core ND attribution (cores, pattern) inside those lines.
 
 ## Invariants (never break)
@@ -48,7 +49,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 | `runner/` imports without ttnn | unit tests run anywhere, with `--noconftest` |
 | Nothing from `models/demos/...` | tests must not depend on a model demo. One exception: `nd:mla-soak` runs the DeepSeek demo's own `test_mla.py` case, as gwdt did; the collect gate catches a renamed id first |
 | `status.json` written atomically after every change | a killed run still leaves valid JSON |
-| Commands run without a shell, and only `steps.PROGRAMS` (pytest, tt-smi) or a gtest under `build/test` | a config or test id is words, never a command line (Cycode) |
+| Commands run without a shell, and only `steps.PROGRAMS` (pytest, tt-smi) or a gtest under `build/test` or `build/tools/diagnostics` | a config or test id is words, never a command line (Cycode) |
 
 ## Where things go
 
@@ -111,7 +112,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 - Return the `devices[]` shape above; identity joined from the chip snapshot on `dev`.
 - A per-chip child process sees itself as `device 0`: join on the parent's chip id.
 - Log format comes from the test (`op_test_base.py`, test file). Change both together, never one. The NOC lines have
-  two producers, `tests/didt/test_noc_integrity.py` and the C++ test in `tests/didt/noc_eth/`: change all of them.
+  one producer, the tool in `tools/diagnostics/noc_integrity/`.
 
 ## each_chip runner
 
@@ -174,7 +175,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 - `gtest` runner: ids `<binary>::<gtest filter>`; the collect gate lists the binary; JSON report decides (skip or no
   test = FAIL). Hang = triage CSV, or the NOC integrity test's wedged-chip lines, as pytest (checked before the wall
   timeout and the JSON: a wedge exits without a report). Check `gtest` (max_util: no devices) or `nd_report` (the C++
-  NOC test, `tests/didt/noc_eth`: devices from its `Chip map`, `ND summary` and `NOC link report` lines).
+  NOC integrity tool, `tools/diagnostics/noc_integrity`: devices from its `Chip map`, `ND summary` and `NOC link
+  report` lines).
 - A new fallback kind consumes `devices[]` of the attempt before it. Never re-parse logs for it.
 - `TT_VISIBLE_DEVICES`: dropped from the caller's env (`DROPPED_ENV`), so `dev` = BDF rank. An `each_chip` child
   gets the rank: UMD maps an integer through its BDF-sorted device list, and the mcast test parses it as an integer.

@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""tests/didt/test_noc_integrity.py's own hang lines. It runs in slow dispatch, so a wedged NOC leaves no triage CSV:
-the test names the chip itself when its host read of a source times out or fails, then re-raises."""
+"""The NOC integrity tool's own hang lines (tools/diagnostics/noc_integrity). It runs in slow dispatch, so a wedged NOC
+leaves no triage CSV: the tool names the chip itself when its host read of a source times out or fails, then exits."""
 
 import re
 

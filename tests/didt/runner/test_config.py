@@ -78,15 +78,15 @@ def test_daily_is_minimal_matmul_with_its_fallbacks():
     assert daily.hang_secs == load(WEEKLY).hang_secs
 
 
-# Unicast: one step per sender, every transaction type at burst 1 and at burst 8. The Ethernet-source cases run in the
-# C++ test (tests/didt/noc_eth), the others in test_noc_integrity.py.
-NOC_GTEST = {"from_eth_unicast": "Unicast", "from_eth_multicast": "Multicast"}
+# Unicast: one step per sender, every transaction type at burst 1 and at burst 8. Every case is a gtest of the NOC
+# integrity tool (tools/diagnostics/noc_integrity), which opens the whole system mesh.
+NOC_TOOL = "build/tools/diagnostics/noc_integrity/noc_integrity"
 NOC_INTEGRITY_CASES = {
-    "nd:noc-from-eth-unicast": "from_eth_unicast",
-    "nd:noc-from-tensix-unicast": "from_tensix_unicast",
-    "nd:noc-from-tensix-multicast": "from_tensix_multicast",
-    "nd:noc-from-eth-multicast": "from_eth_multicast",
-    "nd:noc-from-host-multicast": "from_host_multicast",
+    "nd:noc-from-eth-unicast": "FromEthUnicast",
+    "nd:noc-from-tensix-unicast": "FromTensixUnicast",
+    "nd:noc-from-tensix-multicast": "FromTensixMulticast",
+    "nd:noc-from-eth-multicast": "FromEthMulticast",
+    "nd:noc-from-host-multicast": "FromHostMulticast",
 }
 NOC_INTEGRITY_KEYS = list(NOC_INTEGRITY_CASES)
 
@@ -103,21 +103,16 @@ def test_install_noc_integrity_steps():
         n = len(NOC_INTEGRITY_KEYS)
         assert [s.key for s in steps[-n:]] == NOC_INTEGRITY_KEYS
         for s in steps[-n:]:
-            src = NOC_INTEGRITY_CASES[s.key]
-            cpp = src in NOC_GTEST
-            if cpp:  # the C++ test opens the whole system mesh, as the galaxy id does
-                assert s.ids == [f"build/test/didt/unit_tests_didt_noc_eth::NocFromEth.{NOC_GTEST[src]}"]
-            else:
-                assert s.ids == [f"tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-galaxy-{src}]"]
-            runner = "gtest" if cpp else "pytest"
-            assert (s.runner, s.check, s.env) == (runner, "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
-            # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval
-            assert "--didt-workload-iterations=20" in s.opts and "--determinism-check-interval=5" in s.opts
+            assert s.ids == [f"{NOC_TOOL}::NocIntegrity.{NOC_INTEGRITY_CASES[s.key]}"]
+            assert (s.runner, s.check, s.env) == ("gtest", "nd_report", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
+            # the vf_sweep fallback sweeps at the step's own iterations: a multiple of the check interval; no pytest
+            # option, which the gtest would refuse
+            assert s.opts == ["--didt-workload-iterations=20", "--determinism-check-interval=5"]
             # the sweep first, so it sweeps the screen's own load; then, after a FAIL only, the Tensix unicast step
             # reruns with every Tensix core as a source to every destination (a Tensix rerun, so not for the C++
             # Ethernet steps). The unicast steps run all 16 types at both bursts, and the multicast cases all their
             # types from every sender: no rerun adds types
-            every_tensix = src == "from_tensix_unicast"
+            every_tensix = s.key == "nd:noc-from-tensix-unicast"
             assert [(f.name, f.kind) for f in s.fallbacks] == [("vf_sweep", "vf_sweep")] + (
                 [("noc_every_tensix", "env")] if every_tensix else []
             )
@@ -230,7 +225,7 @@ def test_vf_sweep_on_a_gtest_step_loads(tmp_path):
     cfg = _sweep_cfg()
     cfg["steps"][0] |= {
         "runner": "gtest",
-        "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Unicast"],
+        "ids": ["build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthUnicast"],
         "opts": [],
     }
     path = tmp_path / "c.json"
@@ -326,7 +321,11 @@ def test_each_chip_needs_nd_report(tmp_path):
 
 def test_gtest_step_with_nd_report_loads(tmp_path):
     path = tmp_path / "c.json"
-    step = {"runner": "gtest", "ids": ["build/test/didt/unit_tests_didt_noc_eth::NocFromEth.Unicast"], "opts": []}
+    step = {
+        "runner": "gtest",
+        "ids": ["build/tools/diagnostics/noc_integrity/noc_integrity::NocIntegrity.FromEthUnicast"],
+        "opts": [],
+    }
     path.write_text(json.dumps(_with_step(**step)))
     s = load(path).steps[0]
     assert (s.runner, s.check) == ("gtest", "nd_report")

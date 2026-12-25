@@ -533,13 +533,23 @@ def test_sh_starts_only_the_runners_programs(tmp_path):
     victim.write_text("x")
     assert sh(f"rm {victim}", tmp_path / "log", dict(os.environ), tmp_path, None) == 127
     assert "not a program the runner starts" in (tmp_path / "log").read_text() and victim.exists()
-    gtest = steps_mod.GTEST_DIR / "didt" / "unit_tests_x"
-    assert steps_mod._argv(f"{gtest} --gtest_list_tests") == [str(gtest.resolve()), "--gtest_list_tests"]
+    for gtest in (
+        steps_mod.GTEST_DIRS[0] / "didt" / "unit_tests_x",
+        steps_mod.GTEST_DIRS[1] / "noc_integrity" / "noc_integrity",
+    ):
+        assert steps_mod._argv(f"{gtest} --gtest_list_tests") == [str(gtest.resolve()), "--gtest_list_tests"]
     assert steps_mod._argv("pytest -q a.py::t") == ["pytest", "-q", "a.py::t"]
-    # a path that leaves build/test is refused like any other program
-    escape = f"{steps_mod.GTEST_DIR}/../../../bin/sh -c x"
-    assert sh(escape, tmp_path / "log2", dict(os.environ), tmp_path, None) == 127
-    assert "not a program the runner starts" in (tmp_path / "log2").read_text()
+    # a path that leaves build/test or build/tools/diagnostics is refused like any other program
+    for i, escape in enumerate(
+        (
+            f"{steps_mod.GTEST_DIRS[0]}/../../../bin/sh -c x",
+            f"{steps_mod.GTEST_DIRS[1]}/../scaleout/run_cluster_validation",
+            f"{steps_mod.REPO}/build/tools/diagnostics_x/noc_integrity",
+        )
+    ):
+        log = tmp_path / f"log{i + 2}"
+        assert sh(escape, log, dict(os.environ), tmp_path, None) == 127
+        assert "not a program the runner starts" in log.read_text()
 
 
 def test_cli_unknown_only_key_exit_2(capsys):
