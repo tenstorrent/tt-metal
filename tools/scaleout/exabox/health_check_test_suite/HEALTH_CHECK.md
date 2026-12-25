@@ -300,8 +300,8 @@ recorded as FAIL, the same trap as the zero-match gtest filters above.
 
 **The DIDT runner.** `daily` then runs `didt_runner_daily`, and `weekly` and `full` `didt_runner_weekly`, the last device test before
 the galaxy load: each runs [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config
-from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
+from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (3000 iterations on the full galaxy mesh,
+every output checked by tile hash); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
 (`nd:noc-from-*`: the Ethernet-source ones in C++, `tests/didt/noc_eth`, the others in
 `tests/didt/test_noc_integrity.py`). A failing screen gets its fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a

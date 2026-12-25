@@ -194,7 +194,7 @@ def test_nd_sweeps_failing_chips_on_the_full_mesh_then_margin(tmp_path):
     (sweep,) = shell.workload_calls("nd/minimal_vf_sweep/sweep")
     assert GALAXY_MINIMAL in sweep["cmd"] and "TT_VISIBLE_DEVICES" not in sweep["env"]
     assert "--didt-vf-sweep=800,1000,1200,1350" in sweep["cmd"] and "--vf-sweep-devices=19,26" in sweep["cmd"]
-    assert "--sweep-iterations=1000" in sweep["cmd"] and "--timeout" not in sweep["cmd"]
+    assert "--sweep-iterations=3000" in sweep["cmd"] and "--timeout" not in sweep["cmd"]
     assert "TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE" in sweep["env"]
     (margin,) = shell.workload_calls("nd/minimal_vf_sweep/margin")
     assert "--didt-vf-sweep=800,1350" in margin["cmd"] and "--enable-vdd-offsets" in margin["cmd"]
