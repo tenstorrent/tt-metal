@@ -15,6 +15,7 @@ also runs again the trials that ended in a harness error (never a timeout or a w
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -73,6 +74,7 @@ def harbor_run(name: str, out: Path, flags: dict, max_model_len: int) -> list[st
     call |= {"timeout": 10800, "max_retries": 0}
     cmd += ["-a", "terminus-2", "--ak", "max_turns=250", "--ak", f"temperature={SAMPLING['temperature']}"]
     cmd += ["--ak", f"reasoning_effort={SAMPLING['reasoning_effort']}", "--ak", "interleaved_thinking=true"]
+    cmd += ["--ak", 'session_id_headers=["X-Session-ID"]']
     return cmd + ["--ak", f"model_info={json.dumps(info)}", "--ak", f"llm_call_kwargs={json.dumps(call)}"]
 
 
@@ -81,7 +83,14 @@ def harbor(cmd: list[str], log: Path) -> None:
     with log.open("a") as f:
         f.write(f"\n$ {' '.join(cmd)}\n")
         f.flush()
-        subprocess.run(cmd, env=env, stdout=f, stderr=f, cwd=WORK, check=False)
+        run = subprocess.Popen(cmd, env=env, stdout=f, stderr=f, cwd=WORK, start_new_session=True)
+        try:
+            run.wait()
+        except KeyboardInterrupt:  # harbor takes its containers down on SIGINT; the next start resumes the job
+            print("stopping harbor and its containers", flush=True)
+            run.send_signal(signal.SIGINT)
+            run.wait()
+            raise
 
 
 def unfinished(job: Path, n_tasks: int) -> int:
@@ -107,6 +116,9 @@ def main() -> None:
     p.add_argument("--agent-timeout-multiplier", type=float, default=1.0, help="1.0 is the benchmark's own limit")
     p.add_argument("--rerun-errors", action="store_true")
     a = p.parse_args()
+    # Both stop a run cleanly, also when it was started in the background, where bash has SIGINT ignored.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
 
     names = QA + SWE + ("terminal-bench",)
     server = f"http://127.0.0.1:{a.port}"

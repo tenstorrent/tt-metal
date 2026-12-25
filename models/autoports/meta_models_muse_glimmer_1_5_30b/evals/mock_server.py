@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """A stand-in for the vLLM server, to test the harness without the model.
 
-With tools it plays a short agent: look around, apply PATCH if one is mounted at /tmp/oracle.patch, submit.
+With tools it plays a short mini-swe-agent run: look around, commit a file, submit. To Terminus 2 it answers in JSON.
 Without tools it answers a multiple-choice prompt with A, an Omniscience prompt with "I do not know", and a grader
 prompt with D. Every reply carries reasoning the way vLLM returns it (`reasoning`).
 """
@@ -39,7 +39,13 @@ async def chat(request: web.Request) -> web.Response:
         finish = "tool_calls"
     else:
         text = body["messages"][-1]["content"]
-        if "Gold target:" in text:
+        if "task_complete" in body["messages"][0]["content"]:  # Terminus 2, which takes JSON in the text
+            turn = sum(m["role"] == "assistant" for m in body["messages"])
+            keys = [{"keystrokes": "pwd; ls\n", "duration": 0.5}] if turn == 0 else []
+            message["content"] = json.dumps(
+                {"analysis": "a", "plan": "p", "commands": keys, "task_complete": turn > 0}
+            )
+        elif "Gold target:" in text:
             message["content"] = "D"
         elif "multiple choice" in text:
             message["content"] = "Because.\n\nAnswer: A"

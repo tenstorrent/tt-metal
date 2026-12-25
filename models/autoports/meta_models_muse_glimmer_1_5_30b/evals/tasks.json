@@ -2,7 +2,8 @@
   "about": "Drawn by pick_tasks.py before any model run; do not edit by hand except `excluded`.",
   "seed": 20261225,
   "excluded": {
-    "mcmc-sampling-stan": "2026-12-25, reference solution fails: it installs rstan from CRAN, whose current RcppParallel needs cmake, which the image does not have"
+    "mcmc-sampling-stan": "2026-12-25, reference solution fails: it installs rstan from CRAN, whose current RcppParallel needs cmake, which the image does not have",
+    "eicrud-keyset-pagination-cursor": "2026-12-25, reference solution fails 3 of 3 times on this host (twice alone): MongoDB drops the connection during the verifier's inserts, then every test times out"
   },
   "deepswe": {
     "source": "github.com/datacurve-ai/deep-swe @ 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea (v1.1)",
@@ -17,7 +18,7 @@
         "level": "go"
       },
       {
-        "id": "koota-composite-trait-aspects",
+        "id": "kysely-window-grouping-helpers",
         "level": "typescript"
       },
       {
@@ -29,7 +30,7 @@
         "level": "go"
       },
       {
-        "id": "kea-atomic-signal-selectors",
+        "id": "arktype-json-schema-refs-dependencies",
         "level": "typescript"
       },
       {
@@ -37,7 +38,7 @@
         "level": "python"
       },
       {
-        "id": "kysely-window-grouping-helpers",
+        "id": "ts-pattern-match-each",
         "level": "typescript"
       },
       {
@@ -49,7 +50,7 @@
         "level": "go"
       },
       {
-        "id": "query-persist-restored-query-state",
+        "id": "kea-atomic-signal-selectors",
         "level": "typescript"
       },
       {
@@ -57,7 +58,7 @@
         "level": "python"
       },
       {
-        "id": "eicrud-keyset-pagination-cursor",
+        "id": "koota-composite-trait-aspects",
         "level": "typescript"
       },
       {
@@ -77,7 +78,7 @@
         "level": "go"
       },
       {
-        "id": "ts-pattern-match-each",
+        "id": "query-persist-restored-query-state",
         "level": "typescript"
       },
       {
@@ -117,11 +118,11 @@
         "oxvg-structural-selector-preservation"
       ],
       "typescript": [
-        "arktype-json-schema-refs-dependencies",
         "awilix-async-container-initialization",
         "effect-sse-httpapi-streaming",
         "superjson-error-stack-serialization",
-        "valibot-recursive-schema-composition"
+        "valibot-recursive-schema-composition",
+        "ink-grid-box-layout"
       ]
     },
     "population": {
