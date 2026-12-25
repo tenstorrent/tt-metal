@@ -245,7 +245,9 @@ class HfModelProvider:
         if settings.options:
             raise ValueError(f"the hf model provider takes no model.options, got {sorted(settings.options)}")
         if hf_source_dir is not None:
-            source = str(Path(hf_source_dir))
+            from ttml.common.utils import resolve_str_path
+
+            source = resolve_str_path(hf_source_dir, "hf_source_dir")
             revision = None
         else:
             if not isinstance(settings.name, str) or not settings.name.strip():

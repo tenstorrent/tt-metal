@@ -245,7 +245,7 @@ def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_
 
 
 def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_and_lora(
-    hf_dir, tmp_path, monkeypatch, capsys
+    hf_dir, tmp_path, monkeypatch, capsys, expect_error
 ):
     from ttml.formats import hf as hf_mod
     from ttml.formats import peft as peft_mod
@@ -294,6 +294,16 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
     assert seen_hf["hf_source_dir"] == str(config_only)
     assert seen_hf["max_shard_size"] == "256MB" and seen_hf["dtype"] == "float32"
     assert seen_hf["spec"].rules
+
+    # Tilde-expanded hf_source_dir resolves through provider.hf_source_dir, and blank hf_source_dir is refused.
+    seen_hf.clear()
+    with monkeypatch.context() as mp:
+        mp.setenv("HOME", str(tmp_path))
+        mp.setattr(hf_mod, "export_from_checkpoint", _fake_hf_export)
+        export_training_checkpoint(ckpt, tmp_path / "tilde_out", hf_source_dir="~/config_only_hf")
+    assert seen_hf["hf_source_dir"] == str(config_only)
+    with expect_error(ValueError, "hf_source_dir"):
+        export_training_checkpoint(ckpt, tmp_path / "blank_out", hf_source_dir="")
 
     # CLI wires --plugin, --hf-source-dir, --max-shard-size, and --dtype cleanly.
     loaded_plugins: list[list[str]] = []
