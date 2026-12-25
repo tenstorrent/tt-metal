@@ -50,7 +50,7 @@ def record(kind):
     prefix = f"{time.monotonic_ns():020d}-"
     with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
-                        if key.startswith(("PREFILL_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
+                        if key.startswith(("PREFILL_", "GLM54_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
 
 def shell_command():
@@ -1314,8 +1314,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
         self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
-        # Slots are the manifest's, as GLM-5.3's are glm53.json's: the launcher does not override them.
+        # SC4 takes its slot count directly from the manifest.
         self.assertNotIn("PREFILL_NUM_USERS", runner)
+        manifest = json.loads(Path(runner["PREFILL_MANIFEST"]).read_text())["env"]
+        self.assertEqual(manifest["PREFILL_NUM_USERS"], "36")
         # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
         self.assertEqual(len(producer_mpi), 1)
@@ -1330,11 +1332,10 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for command in (launch[-1], producer_mpi[0]["args"][-1]):
             self.assertIn(r"export GLM54_HF_MODEL=/weka/released\ checkpoint;", command)
             self.assertIn(r"export PREFILL_TTNN_CACHE=/weka/released\ cache;", command)
+            self.assertNotIn("TT_GLM53_MTP_TTNN_CACHE", command)
         # GLM-5.3's production MTP settings, on both sides.
         for env in (runner, producer):
             self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
-        # GLM-5.3's MTP cache tree, read only (the stub records no TT_GLM53_* env, so read the rank's command).
-        self.assertIn("export TT_GLM53_MTP_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/", launch[-1])
         summary = self.one_record(records, "summary")["args"]
         # 5k, 50k, 100k, 255k, 510k and 1020k into the 204-chunk request.
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
@@ -1342,12 +1343,17 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("PCC GATE SKIPPED", result.stdout)
         self.assertNotIn("PCC GATE PASS", result.stdout)
 
-    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_five_slots(self):
+    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_six_slots(self):
         result, records = self.run_harness(
             "glm54",
             config="sc1",
             hosts=self.SC4_HOSTS[:1],
-            extra_env={"TEST_READY_RANKS": "1", "TEST_DISCOVERY_RANKS": "1"},
+            extra_env={
+                "TEST_READY_RANKS": "1",
+                "TEST_DISCOVERY_RANKS": "1",
+                "PREFILL_HF_MODEL": None,
+                "PREFILL_TTNN_CACHE": None,
+            },
         )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
@@ -1356,14 +1362,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
         # One 8x4 stage over all 106 passes: the runner's default, so no layout, layer count or depth override.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
-        # The manifest's 1M context, at the 5 slots one galaxy holds.
-        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "5"))
+        # SC1 keeps the manifest's 1M context and overrides its slot count.
+        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "6"))
         # As on sc4: one producer user sends the 1M request, perf only, with GLM-5.3's production MTP settings.
         producer = self.one_record(records, "producer")["env"]
         self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
         self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
         for env in (runner, producer):
+            self.assertEqual(env["GLM54_HF_MODEL"], "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16")
+            self.assertNotIn("PREFILL_TTNN_CACHE", env)
             self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
         summary = self.one_record(records, "summary")["args"]
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")

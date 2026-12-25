@@ -3,15 +3,13 @@
 
 """GLM-5.4 prefill adapter: GLM-5.3 with layers 27-54 (0-indexed 26-53) run twice (``reference/glm_5_4_config.py``).
 
-* Weights: set GLM54_HF_MODEL to the released MXFP8 checkpoint (or point PREFILL_HF_MODEL at it) to load the
-  published loop gates and GLM-5.4 prefill cache. With the legacy GLM-5.3 checkpoint, performance runs still use
-  its TTNN cache and the seeded synthetic gates. Both caches are prepared offline.
+* GLM-5.4 defaults to BF16. Set GLM54_HF_MODEL to select MXFP8 and its matching cache, or PREFILL_TTNN_CACHE
+  to override the cache root. For the legacy benchmark with synthetic gates, point PREFILL_HF_MODEL at GLM-5.3.
 * Placement: the runner splits the 106 layer passes (``pipeline_schedule``), not the 78 layers. With four ranks the
   split is G0 = L1-26, G1 = L27-54 pass 1 + gate 1, G2 = L27-54 pass 2 + gate 2 (its own copy of the loop weights,
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
-* Caches: a stage running loop pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's pass-1
-  positions (``kv_cache_slot_rows``, ``tt.mla.two_bank``).
+* Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -48,13 +46,17 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_mtp = False
 
     def __init__(self):
-        # GLM-5.3 remains the explicit synthetic-weight baseline for the existing benchmark.
         self._release_path = os.environ.get("GLM54_HF_MODEL")
-        generic_path = os.environ.get("PREFILL_HF_MODEL")
-        if not self._release_path and generic_path:
-            config = Path(generic_path) / "config.json"
-            if config.is_file() and json.loads(config.read_text()).get("model_type") == "glm_loop":
-                self._release_path = generic_path
+        override = self._release_path or os.environ.get("PREFILL_HF_MODEL")
+        config = {}
+        if override:
+            config_path = Path(override) / "config.json"
+            if config_path.is_file():
+                config = json.loads(config_path.read_text())
+            if config.get("model_type") == "glm_loop":
+                self._release_path = override
+        elif not os.environ.get("GLM53_HF_MODEL"):
+            self._release_path = "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16"
         if self._release_path:
             self.weight_cache_model = self.name
             self.hf_model_default = self._release_path
@@ -62,11 +64,11 @@ class GLM54Adapter(GLM53Adapter):
             # A release accuracy run supplies its own trace via PREFILL_TRACE_DIR.
             self.prefill_trace_default = ""
             self.test_prefill_trace_default = None
-            self.hf_repo_id = "zai-org/GLM-5.4"
             self.ttnn_cache_env = "TT_GLM54_PREFILL_TTNN_CACHE"
-            self.ttnn_cache_default = os.environ.get(
-                self.ttnn_cache_env, "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/GLM-5.4-Cache-prefill"
-            )
+            model = "GLM-5.4-BF16" if config.get("quantization_config") is None else "GLM-5.4"
+            self.hf_repo_id = f"zai-org/{model}"
+            cache = f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
+            self.ttnn_cache_default = os.environ.get(self.ttnn_cache_env, cache)
 
     @property
     def hf_model_path(self) -> str:
@@ -170,20 +172,11 @@ class GLM54Adapter(GLM53Adapter):
         )
 
     def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
-        """The stage's slot length as its blocks address it (``stage_kv_cache_seq_len``, the model's own function): a
-        stage that runs a loop layer in pass 2 (one rank, or G2) keeps pass 2's window in a ring past each slot's
-        pass-1 positions (tt.mla.two_bank). Such a cache is never migrated (prefill_runner builds no chunk table for a
-        looped model), so its slots need no bank alignment; any other stage's are GLM-5.3's."""
-        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
+        """SC1 shares one Bank A across both passes. Check its alignment at export.
+        A pass-2-only stage never publishes its local Bank A copy.
+        """
+        from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_pass2_layers
 
-        rows = stage_kv_cache_seq_len(
-            hf_config,
-            params.first_layer_idx,
-            params.num_layers,
-            params.loop_passes,
-            params.max_seq_len,
-            params.chunk_size,
-        )
-        if rows == params.max_seq_len:
+        if not stage_pass2_layers(hf_config, params.first_layer_idx, params.num_layers, params.loop_passes):
             return super().kv_cache_slot_rows(hf_config, params)
-        return rows, False
+        return params.max_seq_len, False

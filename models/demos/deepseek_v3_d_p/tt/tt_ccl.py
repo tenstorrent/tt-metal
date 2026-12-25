@@ -60,6 +60,16 @@ _SPARSE_MLA_OVERLAP_PROFILE_ALIASES = {"galaxy_rows1": "loudbox_rows1"}
 _SPARSE_MLA_OVERLAP_GATHER_ROWS = 1
 
 
+def attention_and_communication_grids(grid) -> tuple[ttnn.CoreRangeSet, ttnn.CoreRangeSet]:
+    """Reserve the worker row by Ethernet for communication and give attention the remaining rows."""
+    rows = _SPARSE_MLA_OVERLAP_GATHER_ROWS
+
+    def rectangle(first, last):
+        return ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, first), ttnn.CoreCoord(grid.x - 1, last))])
+
+    return rectangle(rows, grid.y - 1), rectangle(0, rows - 1)
+
+
 def get_tt_ccl(mesh_device: ttnn.MeshDevice) -> "TT_CCL":
     """Get or create TT_CCL for mesh_device (cached per device id)."""
     mesh_id = mesh_device.id()
@@ -111,8 +121,10 @@ class TT_CCL:
 
         self.ring_attention_ccl_core_grid_offset = (full_compute_grid.x - 1, 0)
 
-        # create global semaphore handles
-        self.ring_attention_ccl_semaphore_handles = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
+        # Reserve the same two L1 words up front. Sparse layers never use
+        # dense ring attention. Assign each word to a single protocol for
+        # the lifetime of this mesh, even when both models share it.
+        self._unclaimed_attention_semaphores = create_global_semaphores(mesh_device, self.sub_device_crs, 0)
 
         self.barrier_semaphore_idx = [0, 0, 0]
         self.barrier_semaphore_handles = [[], [], []]
@@ -332,13 +344,7 @@ class TT_CCL:
                 f"Tensix grid, got {grid.x}x{grid.y}"
             )
 
-        rows = _SPARSE_MLA_OVERLAP_GATHER_ROWS
-        gather_core_grid = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, rows - 1))]
-        )
-        topk_core_grid = ttnn.CoreRangeSet(
-            [ttnn.CoreRange(ttnn.CoreCoord(0, rows), ttnn.CoreCoord(grid.x - 1, grid.y - 1))]
-        )
+        topk_core_grid, gather_core_grid = attention_and_communication_grids(grid)
 
         semaphores = self.sparse_mla_overlap_semaphores.get(profile)
         if semaphores is None:
@@ -484,6 +490,28 @@ class TT_CCL:
                 ),
             )
         return self.mla_chunked_kv_buffers[key]
+
+    def _claim_attention_semaphore(self):
+        if self._unclaimed_attention_semaphores:
+            return self._unclaimed_attention_semaphores.pop(0)
+        return ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)
+
+    def get_ring_attention_semaphores(self):
+        """Claim both handles at dense MLA construction, before trace capture."""
+        return self.get_layer_shared(
+            "ring_attention_semaphores", lambda: [self._claim_attention_semaphore() for _ in range(2)]
+        )
+
+    def get_sliding_window_semaphore(self):
+        """Only sliding window cache transfers may increment this persistent tree counter."""
+
+        def claim():
+            semaphore = self._claim_attention_semaphore()
+            # No peer may enter the gather until initialization lands everywhere.
+            ttnn.synchronize_device(self.mesh_device)
+            return semaphore
+
+        return self.get_layer_shared("glm54_window_semaphore", claim)
 
     def get_layer_shared(self, key, build):
         """The object ``build()`` made for ``key`` on this mesh, built on first use: state a model variant's layers

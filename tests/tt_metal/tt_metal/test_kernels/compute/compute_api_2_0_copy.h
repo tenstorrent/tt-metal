@@ -25,13 +25,13 @@ void copy_init(In in) {
 }
 
 template <std::uint32_t N, typename In>
-void copy_block(In in, std::uint32_t start_itile = 0) {
+void copy_block(In in, std::uint32_t start_itile = 0, std::uint32_t start_idst = 0) {
     if constexpr (DIRECT<In>) {
         // One Dest loan for the whole block; the copies do not borrow.
         ckernel::experimental::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-        ckernel::experimental::copy_direct_to_dest_block<N, 1>(in, start_itile);
+        ckernel::experimental::copy_direct_to_dest_block<N, 1>(in, start_itile, start_idst);
         ckernel::experimental::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
     } else {
-        ckernel::experimental::copy_src_to_dest_block<N, 1>(in, start_itile);
+        ckernel::experimental::copy_src_to_dest_block<N, 1>(in, start_itile, start_idst);
     }
 }

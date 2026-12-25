@@ -107,7 +107,7 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 # Galaxy 8x4 gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
 _REAL_TARGETS_MS = {
     "glm_5_3": {
-        "L58-median": (2.03, 1.82, 4.00, 3.80),
+        "L58-median": (2.03, 1.82, 4.00, 3.69),
         "L42-max": (2.15, 1.91, 5.24, 5.07),
     },
     "glm_5_3-no_indexer": {

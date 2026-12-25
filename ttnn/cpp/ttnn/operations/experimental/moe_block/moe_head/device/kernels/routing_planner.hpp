@@ -509,9 +509,14 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     // arrivals need the invalidations this kernel already does; off again before returning, for the firmware)
     set_l1_data_cache<true>();
 
+    // Keep the full layout for indexing, but never read or route an unwritten
+    // suffix. Trace warmup can mark every metadata record real even for a short loop.
+    constexpr uint32_t active_tokens = planner_tokens * row_block::ACTIVE_BLOCKS / row_block::TOTAL_BLOCKS;
+    static_assert(active_tokens % tokens_per_page == 0);
+    const uint32_t planned_tokens = idle ? 0 : active_tokens;
     if (!idle) {  // (an earlier row block's planner plans no token: no rows to read)
         const auto routing_rows = TensorAccessor(routing_rows_accessor_args, args.routing_rows_address, page_bytes);
-        for (uint32_t page = 0; page < layout.pages; ++page) {
+        for (uint32_t page = 0; page < active_tokens / tokens_per_page; ++page) {
             noc_async_read(
                 routing_rows.get_noc_addr(page),
                 region_base + layout.routing_rows_offset + page * page_stride,
@@ -538,9 +543,6 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
     }
     noc_async_read_barrier();
     invalidate_l1_cache();
-    // (row blocks, an earlier block: no token planned - the exchange runs empty, the chips' barrier between blocks;
-    // the last block plans every block's tokens)
-    const uint32_t planned_tokens = idle ? 0 : layout.tokens;
     // (padded_chunk, a padded forward: my owned token t - block t / owner_rows's, row first_block_first_row + (t /
     // owner_rows) block_rows + t % owner_rows of my SP row - is planned only when its row is real; the rest are
     // padding, unplanned)

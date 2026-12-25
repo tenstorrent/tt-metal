@@ -93,6 +93,23 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
             t.replay_buffer->buffer() != nullptr && t.replay_buffer->device() == mesh_device,
             "sparse_kv_dispatch replay_buffer must be allocated on the input's mesh device");
     }
+    if (t.workspace) {
+        const auto& w = *t.workspace;
+        TT_FATAL(
+            w.buffer() && w.device() == mesh_device &&
+                ttnn::operations::ccl::common::tensor_dim_shard_factor(w, 2) == mesh_device->shape().mesh_size(),
+            "workspace must be row-sharded over the input mesh");
+        for (const auto* x :
+             {&t.input_tensor,
+              &t.output_tensor,
+              &t.table,
+              &t.rank_table,
+              &t.inbox,
+              t.replay_buffer ? &*t.replay_buffer : nullptr,
+              t.batch_index_tensor ? &*t.batch_index_tensor : nullptr}) {
+            TT_FATAL(!x || disjoint(w.buffer(), x->buffer()), "workspace must be disjoint from dispatch buffers");
+        }
+    }
     check_semaphores(p, mesh_device);
     if (t.batch_index_tensor.has_value()) {
         TT_FATAL(
@@ -184,10 +201,27 @@ void validate_config(const SparseKvDispatchParams& p, const SparseKvDispatchInpu
     // entry fields: hops are 3 bits (an axis of at most 8 chips), generations 4 bits
     TT_FATAL(
         mesh.cols <= 8 && mesh.rows <= 8 && mesh.gmax() <= 15, "sparse_kv_dispatch supports axes of up to 8 chips");
-    TT_FATAL(
-        t.input_tensor.padded_shape()[2] >= p.max_rows / n,
-        "sparse_kv_dispatch input needs at least {} rows per chip and slot",
-        p.max_rows / n);
+    const auto split = t.input_tensor.padded_shape()[2];
+    if (t.workspace) {
+        const auto& w = *t.workspace;
+        const auto& shape = w.logical_shape();
+        TT_FATAL(
+            split > 0 && split % p.stripe_chunk == 0 && split < p.max_rows / n &&
+                t.input_tensor.logical_shape()[2] == split,
+            "workspace split must be a whole slab inside max_rows");
+        TT_FATAL(
+            shape.rank() == 4 && shape[0] == 1 && shape[1] == 1 && shape[2] == p.max_rows / n - split &&
+                shape[3] == t.input_tensor.logical_shape()[3] && w.layout() == Layout::ROW_MAJOR &&
+                w.dtype() == t.input_tensor.dtype() && w.buffer()->buffer_type() == BufferType::DRAM &&
+                w.buffer()->aligned_page_size() == t.input_tensor.buffer()->aligned_page_size() &&
+                w.buffer()->num_pages() == shape[2],
+            "workspace must hold exactly the virtual suffix in matching DRAM rows");
+    } else {
+        TT_FATAL(
+            split >= p.max_rows / n,
+            "sparse_kv_dispatch input needs at least {} rows per chip and slot",
+            p.max_rows / n);
+    }
 
     const auto& out_shape = t.output_tensor.padded_shape();
     TT_FATAL(
@@ -254,6 +288,7 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             fabric_nodes,
             sparse_kv_dispatch_l1_budget(t.input_tensor.device()),
             t.input_tensor.tensor_spec(),
+            t.workspace ? std::optional(t.workspace->tensor_spec()) : std::nullopt,
             t.output_tensor.tensor_spec(),
             t.table.tensor_spec(),
             t.inbox.tensor_spec(),
@@ -320,7 +355,8 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool single_program) {
+    bool single_program,
+    const std::optional<Tensor>& workspace) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
     TT_FATAL(mesh_device != nullptr, "sparse_kv_dispatch input must be on device");
@@ -353,7 +389,8 @@ Tensor sparse_kv_dispatch(
             .rank_table = rank_table,
             .inbox = inbox,
             .batch_index_tensor = batch_index_tensor,
-            .replay_buffer = replay_buffer});
+            .replay_buffer = replay_buffer,
+            .workspace = workspace});
 }
 
 }  // namespace ttnn::prim

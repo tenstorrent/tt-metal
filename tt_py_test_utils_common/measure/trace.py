@@ -110,21 +110,36 @@ def time_traced(traced):
     return [(time.perf_counter() - t0) * 1e3]
 
 
-def measure_host(mesh_device, step, *, attach=None, detach=None, check_output=None, controller_factory=_SingleTrace):
+def measure_host(
+    mesh_device, step, *, attach=None, detach=None, check_output=None, prepare=None, controller_factory=_SingleTrace
+):
     """Untraced and traced host ms of `step` (time_untraced, then one replay) and the minimum per-device PCC of the
-    traced output against the last timed eager output. An optional per-chip assertion runs before PCC."""
+    traced output against the last timed eager output. An optional per-chip assertion runs before PCC.
+    prepare restores mutable inputs outside each timed interval. It must reuse preallocated buffers during replay."""
     from tt_py_test_utils_common.utility_functions import comp_pcc
 
     def per_device(t):
         return [ttnn.to_torch(x) for x in ttnn.get_device_tensors(ttnn.from_device(t))]
 
-    untraced, out = time_untraced(step, lambda: ttnn.synchronize_device(mesh_device))
+    untraced, out = time_untraced(step, lambda: ttnn.synchronize_device(mesh_device), prepare=prepare)
     try:
         eager = per_device(out)
     finally:
         ttnn.deallocate(out)
-    with TracedStep(mesh_device, step, attach=attach, detach=detach, controller_factory=controller_factory) as traced:
+    # A prepared step already compiled during warm-up. Capture with the same fresh inputs.
+    with TracedStep(
+        mesh_device,
+        step,
+        attach=attach,
+        detach=detach,
+        compile_runs=int(prepare is None),
+        controller_factory=controller_factory,
+    ) as traced:
+        if prepare is not None:
+            prepare()
         traced.capture()
+        if prepare is not None:
+            prepare()
         traced_ms = time_traced(traced)
         replayed = per_device(traced.output)
     if check_output is not None:

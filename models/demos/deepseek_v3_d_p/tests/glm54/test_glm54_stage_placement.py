@@ -27,7 +27,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     stage_indexer_types,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import pass1_index_set
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 G0, G1, G2, G3 = (0, 26), (26, 28), (54, 28), (82, 24)
@@ -35,7 +35,9 @@ STAGES = [G0, G1, G2, G3]
 
 
 @pytest.fixture
-def schedule() -> PassSchedule:
+def schedule(monkeypatch) -> PassSchedule:
+    # Stage placement tests run on hosts without the release mounted.
+    monkeypatch.setattr(GLM54Adapter, "config_builder", staticmethod(glm_5_4_hf_config))
     return pass_schedule(glm_5_4_hf_config())
 
 
@@ -84,11 +86,23 @@ def test_g2_runs_no_indexer_and_injects_layer_ls_own_set():
     assert [pass1_index_set(config, layer) for layer in range(26, 54)] == [g for g in range(7) for _ in range(4)]
 
 
+def test_adapter_defaults_to_bf16_and_shared_cache(monkeypatch):
+    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL", "TT_GLM54_PREFILL_TTNN_CACHE"):
+        monkeypatch.delenv(key, raising=False)
+    adapter = GLM54Adapter()
+    assert adapter.hf_model_path == "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16"
+    assert (
+        adapter.ttnn_cache_default
+        == "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/GLM-5.4-BF16-Cache-prefill"
+    )
+
+
 def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     import models.demos.deepseek_v3_d_p.tt.runners.adapters.mla as mla_adapter
 
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
     monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
     glm53_dir = tmp_path / "glm_5_3_bh_32dev" / "8x4"
     glm53_dir.mkdir(parents=True)
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
@@ -102,8 +116,8 @@ def test_adapter_reads_glm53_cache_dir_and_creates_none(tmp_path, monkeypatch):
     assert adapter.ttnn_cache_default.startswith("/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache")
 
 
-@pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL"])
-def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, expect_error, env):
+@pytest.mark.parametrize("env,model", [("GLM54_HF_MODEL", "GLM-5.4"), ("PREFILL_HF_MODEL", "GLM-5.4-BF16")])
+def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, expect_error, env, model):
     import json
     from types import SimpleNamespace
 
@@ -117,22 +131,24 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
 
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
     monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    monkeypatch.delenv("TT_GLM54_PREFILL_TTNN_CACHE", raising=False)
     monkeypatch.setenv(env, str(tmp_path))
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path / "cache"))
     monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
     monkeypatch.setattr(mla_adapter.ttnn, "get_num_devices", lambda: 32)
-    quant = {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]}
     text = {
         "model_type": "glm_loop_text",
+        "dtype": "bfloat16",
         "indexer_types": glm_5_4_hf_config().indexer_types,
         "loop_prelude_layers": 26,
         "loop_layers": 28,
         "loop_cycles": 2,
         "loop_swa_window": 128,
     }
-    (tmp_path / "config.json").write_text(
-        json.dumps({"model_type": "glm_loop", "text_config": text, "quantization_config": quant})
-    )
+    release = {"model_type": "glm_loop", "text_config": text}
+    if model == "GLM-5.4":
+        release["quantization_config"] = {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [1, 32]}
+    (tmp_path / "config.json").write_text(json.dumps(release))
     tensors = {}
     for i in range(2):
         tensors[f"loop_region_gate_1_{i}.weight"] = torch.full((1, 6144), i + 1, dtype=torch.bfloat16)
@@ -145,7 +161,9 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     adapter = GLM54Adapter()
     config = adapter.load_hf_config()
     assert adapter.hf_model_path == str(tmp_path)
-    assert config.quantization_config == quant
+    assert adapter.hf_repo_id == f"zai-org/{model}"
+    assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
+    assert config.quantization_config == release.get("quantization_config")
     assert config.loop_gate_eps == torch.finfo(torch.float32).eps
     gates = adapter.loop_gate_weights(config)
     assert len(gates) == 2
@@ -205,12 +223,13 @@ def test_glm54_reduced_config_runs_the_production_moe(monkeypatch):
     assert model_fabric_payload("glm_5_4") == runner == reduced == 6208
 
 
-def test_adapter_gates_are_the_synthetic_seed_gates(monkeypatch):
+def test_explicit_glm53_checkpoint_uses_synthetic_seed_gates(monkeypatch, tmp_path):
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 
     config = glm_5_4_hf_config()
     monkeypatch.delenv("GLM54_HF_MODEL", raising=False)
-    monkeypatch.delenv("PREFILL_HF_MODEL", raising=False)
+    (tmp_path / "config.json").write_text('{"model_type": "glm_moe_dsa"}')
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
     gates = GLM54Adapter().loop_gate_weights(config)
     expected = synthetic_gates(config.hidden_size, 2, seed=GLM54_SYNTHETIC_SEED)
     assert len(gates) == 2
@@ -295,6 +314,23 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     assert acks == [106]
 
 
+def test_sliding_window_cache_transfer_and_prefix_presend_boundaries(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    model._model_config = glm_5_4_hf_config()
+    model.steps, _ = _stage(monkeypatch, 26, 28, (2,))
+    transfers = {k for k in range(len(model.steps)) if model._consecutive_pass2(k)}
+    sends = {k for k in range(len(model.steps)) if model._pass2_presends_next(k)}
+    assert transfers == set(range(27))
+    assert transfers - sends == {3, 7, 11, 15, 19, 23}
+    assert len(sends) == 21
+    for successor in (LoopStep("gate", 2), LoopStep("layer", 1, 27), LoopStep("layer", 2, 28)):
+        model.steps = [LoopStep("layer", 2, 26), successor]
+        assert not model._consecutive_pass2(0)
+        assert not model._pass2_presends_next(0)
+
+
 def test_transformer_handoff_roles():
     import models.demos.deepseek_v3_d_p.tt.glm54.transformer as tpt
 
@@ -310,14 +346,12 @@ def test_transformer_handoff_roles():
 
 
 @pytest.mark.parametrize(
-    "stage, loop_passes, ring",
+    "stage, loop_passes, pass2",
     [(G0, (), False), (G1, (1,), False), (G2, (2,), True), (G3, (), False), ((0, 106), (1, 2), True)],
     ids=["G0", "G1", "G2", "G3", "whole_trunk"],
 )
-def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
-    """The KVPE slot the adapter allocates per stage (kv_cache_slot_rows, which derives it from the model's
-    stage_kv_cache_seq_len): max_seq_len, bank-aligned for migration, except on a stage that runs loop pass 2 (G2,
-    the whole trunk), whose slots also hold pass 2's 4-chunk window ring and are never migrated."""
+def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, pass2):
+    """Every stage uses max_seq_len. Pass-2 stages check alignment separately at export."""
     from types import SimpleNamespace
 
     max_seq, chunk = 1064960, 5120
@@ -330,18 +364,20 @@ def test_allocated_slot_rows_per_stage(schedule, stage, loop_passes, ring):
         max_seq_len=max_seq,
         chunk_size=chunk,
     )
-    expected = (max_seq + 4 * chunk, False) if ring else (max_seq, True)
+    expected = (max_seq, not pass2)
     assert GLM54Adapter().kv_cache_slot_rows(glm_5_4_hf_config(), params) == expected
 
 
 def test_glm53_stage_slot_length_is_max_seq_len():
-    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
-    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_kv_cache_seq_len
+    from types import SimpleNamespace
 
-    config = glm_5_3_hf_config()
-    assert [stage_kv_cache_seq_len(config, first, n, None, 1064960, 5120) for first, n in [(0, 78), (54, 24)]] == [
-        1064960
-    ] * 2
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+
+    for first, n in [(0, 78), (54, 24)]:
+        params = SimpleNamespace(
+            first_layer_idx=first, num_layers=n, loop_passes=None, max_seq_len=1064960, chunk_size=5120
+        )
+        assert GLM54Adapter().kv_cache_slot_rows(glm_5_3_hf_config(), params) == (1064960, True)
 
 
 def test_stage_loop_predicates():

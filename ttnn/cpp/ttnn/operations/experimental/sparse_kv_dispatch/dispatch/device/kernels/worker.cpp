@@ -47,6 +47,7 @@ FORCE_INLINE void clear_sequence_stamps(uint32_t slot_l1, uint32_t row_data_offs
 constexpr auto coordinate_args_base = get_named_compile_time_arg_val("coordinate_args_base");
 constexpr auto core_count = get_named_compile_time_arg_val("core_count");
 constexpr auto has_batch_index = get_named_compile_time_arg_val("has_batch_index");
+constexpr bool dual_source = get_named_compile_time_arg_val("has_workspace");
 constexpr auto inbox_cb = get_named_compile_time_arg_val("inbox_cb");
 constexpr auto inbox_slot_bytes = get_named_compile_time_arg_val("inbox_slot_bytes");
 constexpr auto link_count = get_named_compile_time_arg_val("link_count");
@@ -92,7 +93,9 @@ constexpr auto output_args = TensorAccessorArgs<0>();
 // bitmap words); a row lands at run_base[owner] + its rank within its owner's run (the plan's compact indices)
 constexpr auto rank_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
 constexpr auto input_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
-constexpr auto inbox_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+constexpr auto workspace_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+constexpr auto inbox_args = TensorAccessorArgs<
+    dual_source ? workspace_args.next_compile_time_args_offset() : input_args.next_compile_time_args_offset()>();
 constexpr auto table_args = TensorAccessorArgs<inbox_args.next_compile_time_args_offset()>();
 constexpr auto batch_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 constexpr auto rec_args = TensorAccessorArgs<
@@ -493,6 +496,19 @@ struct OriginRows {
         reinterpret_cast<volatile tt_l1_ptr OriginRoutingParameters*>(origin_base);
     decltype(TensorAccessor(input_args, 0u, 0u)) input{
         input_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::input), row_bytes};
+    // Record and replay virtual rows. Resolve the physical source only at the read,
+    // so local copies and remote packets use the same split on every layer.
+    uint64_t source_address(uint32_t local) const {
+        if constexpr (dual_source) {
+            constexpr uint32_t split = pages_per_slot;
+            if (local >= split) {
+                auto workspace = TensorAccessor(
+                    workspace_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::workspace), row_bytes);
+                return workspace.get_noc_addr(local - split);
+            }
+        }
+        return input.get_noc_addr(slot_base + local);
+    }
     uint32_t slot_base = 0;
     uint32_t local_owner = 0;  // (this chip's owner index: from the params)
     uint32_t published_slots[kPortCount]{};
@@ -527,8 +543,7 @@ struct OriginRows {
         auto* de = addr_to_l1_ptr(dst + kSlotHeaderBytes);
         de[2 * open_slot_rows[q]] = e1;
         de[2 * open_slot_rows[q] + 1] = e2;
-        noc_async_read(
-            input.get_noc_addr(slot_base + local), dst + row_data_offset + open_slot_rows[q] * row_bytes, row_bytes);
+        noc_async_read(source_address(local), dst + row_data_offset + open_slot_rows[q] * row_bytes, row_bytes);
         if (++open_slot_rows[q] == rows_per_packet) {
             noc_async_read_barrier();
             publish_open_slot(q);
@@ -546,7 +561,7 @@ struct OriginRows {
         uint32_t last_lb = ~0u;
         uint32_t pages = 0;
         for (uint32_t i = 0; i < copies; ++i) {
-            noc_async_read(input.get_noc_addr(slot_base + copy_rows[i]), row_buffer_address + i * row_bytes, row_bytes);
+            noc_async_read(source_address(copy_rows[i]), row_buffer_address + i * row_bytes, row_bytes);
             // (local row lb * stripe + r is global row (local_owner + lb * N) * stripe + r; one rank page read a block)
             if (copy_rows[i] / stripe != last_lb) {
                 last_lb = copy_rows[i] / stripe;

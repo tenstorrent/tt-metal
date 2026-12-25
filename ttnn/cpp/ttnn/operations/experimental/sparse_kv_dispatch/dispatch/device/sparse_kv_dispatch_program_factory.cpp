@@ -167,11 +167,17 @@ void common_args(tt::tt_metal::KernelDescriptor& k, const SparseKvDispatchParams
         c.push_back(0u);
     }
     c.push_back(p.replay_generation);  // 14: the plan build's generation (replay)
+    if (t.workspace) {
+        c.push_back(t.workspace->buffer());
+    }
     k.emplace_common_runtime_args(c);
 }
 
 template <typename Args>
 void patch_common(Args& c, const SparseKvDispatchParams& p, const SparseKvDispatchInputs& t) {
+    if (t.workspace) {
+        c[DispatchRuntimeArgs::workspace] = t.workspace->buffer()->address();
+    }
     c[DispatchRuntimeArgs::input] = t.input_tensor.buffer()->address();
     c[DispatchRuntimeArgs::output] = t.output_tensor.buffer()->address();
     c[DispatchRuntimeArgs::inbox] = t.inbox.buffer()->address();
@@ -844,6 +850,9 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
     acc(w_ct, t.output_tensor);
     acc(w_ct, t.rank_table);
     acc(w_ct, t.input_tensor);
+    if (t.workspace) {
+        acc(w_ct, *t.workspace);
+    }
     acc(w_ct, t.inbox);
     acc(w_ct, t.table);
     acc(w_ct, has_batch ? *t.batch_index_tensor : t.table);  // (any valid accessor without one)
@@ -914,6 +923,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         {"inbox_slot_bytes", inbox_slot},
         {"pages_per_slot", pages_per_slot},
         {"has_batch_index", has_batch},
+        {"has_workspace", t.workspace.has_value()},
         {"slot_count", num_slots},
         {"owner_blocks", owner_blocks},
         {"inbox_cb", kInbox},

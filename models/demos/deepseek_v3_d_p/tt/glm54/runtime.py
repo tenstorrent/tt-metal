@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer, stage_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime, TtPrefillRuntimeConfig
@@ -62,17 +62,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
-
-    def _kv_cache_seq_len(self) -> int:
-        """On a stage running loop pass 2 every slot holds the window ring past max_seq_len."""
-        return stage_kv_cache_seq_len(
-            self.hf_config,
-            self.config.first_layer_idx,
-            self.config.num_layers,
-            self.config.loop_passes,
-            self.config.max_seq_len,
-            self.config.chunk_size,
-        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""
