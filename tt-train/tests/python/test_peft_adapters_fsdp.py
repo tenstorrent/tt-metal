@@ -52,7 +52,8 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
     """Under FSDP with ``reshard_after_forward=False``:
     - ``export_peft`` refuses while modules are gathered.
     - After ``reshard()``, ``export_peft`` matches an unsharded model and ``export_peft_from_checkpoint`` bit-for-bit.
-    - A failing ``load_peft`` leaves gathered FSDP state untouched; a valid ``load_peft`` reshards and restores weights.
+    - A pre-reshard failing ``load_peft`` leaves gathered FSDP state untouched; a post-reshard ``validate_model``
+      failure reshards without writing weights; a valid ``load_peft`` reshards and restores weights.
     """
     with fresh_device_mesh((1, 2), ("dp", "fsdp"), what="PEFT FSDP export"):
         source = tmp_path / "source"
