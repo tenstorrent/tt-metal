@@ -109,7 +109,7 @@ struct alignas(128) Client {
     SlotState state = SLOT_IDLE;
     uint8_t mpfe_weight[abi::MPFE_NUM_PORTS] = {};
     uint8_t noc0_write_vc_plus_1 = 0;  // abi::DevicePacing's
-    uint32_t attach_seq = 0;  // attach order, for the seat's MPFE weights
+    uint32_t attach_seq = 0;           // attach order, for the seat's MPFE weights
     CarveCursor carve;
     uint32_t holds_acked = 0;
     uint32_t retired_bytes = 0;

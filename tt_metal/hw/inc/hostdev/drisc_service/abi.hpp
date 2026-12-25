@@ -377,7 +377,7 @@ struct ControlPage {
     //   WAIT_SIG: the signal word reached the wait value and its forward write was issued.
     // A detaching client's writes are dropped; its commands still count. So do commands below DevicePacing::discard.
     alignas(NOC_ALIGNMENT) uint32_t done_count;
-    uint32_t heartbeat;  // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
+    uint32_t heartbeat;    // ServiceHeader::heartbeat, at least every CONTROL_PAGE_HEARTBEAT_TICKS
     uint32_t holds_acked;  // DevicePacing::holds, once its writes have landed
     // Bytes of the slot's copies landed, in issue order; wraps. A lower bound between publishes, exact once
     // holds_acked has reached holds.
