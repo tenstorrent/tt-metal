@@ -217,14 +217,14 @@ class TT_CCL:
         # ttnn.experimental.indexer_fused's ready_semaphore; see get_indexer_fused_semaphore.
         self.indexer_fused_semaphore = None
 
-    def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None):
-        """The next (semaphores, stats) pair for this input. A caller that always passes the same axis and links can
-        pass a memo ([None, None, None], kept by the caller): its entry is then reused while x's spec and the weight
-        object are unchanged, which skips building the lookup key (~5 us) on every call."""
+    def get_fused_rmsnorm_resources(self, x, weight, cluster_axis, num_links, memo=None, *, row_capacity=None):
+        """Return the next (semaphores, stats) pair. A caller with fixed axis, links and capacity can
+        pass a private [None, None, None] memo. Reusing it while the input spec and weight are unchanged
+        avoids rebuilding the lookup key (~5 us per call)."""
         if memo is not None and memo[2] is weight and x.spec == memo[0]:
             resources = memo[1]
         else:
-            resources = self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
+            resources = self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links, row_capacity)
             if memo is not None:
                 memo[0], memo[1], memo[2] = x.spec, resources, weight
         index = resources["next"]
@@ -239,10 +239,15 @@ class TT_CCL:
         self._fused_rmsnorm_entry(x, weight, cluster_axis, num_links)
         ttnn.deallocate(x)
 
-    def _fused_rmsnorm_entry(self, x, weight, cluster_axis, num_links):
+    def _fused_rmsnorm_entry(self, x, weight, cluster_axis, num_links, row_capacity=None):
+        # The fused program and its statistics buffers depend on capacity, not the live prefix.
+        geometry = (
+            (tuple(x.shape), tuple(x.padded_shape))
+            if row_capacity is None
+            else (row_capacity, x.shape[-1], x.padded_shape[-1])
+        )
         key = (
-            tuple(x.shape),
-            tuple(x.padded_shape),
+            geometry,
             x.dtype,
             tuple(weight.shape),
             weight.dtype,
@@ -255,7 +260,7 @@ class TT_CCL:
             for _ in range(2):
                 semaphores = [ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)]
                 stats = ttnn.experimental.dit_fused_distributed_rmsnorm_create_stats_buffer(
-                    x, cluster_axis, self.mesh_device, num_links=num_links, weight=weight
+                    x, cluster_axis, self.mesh_device, num_links=num_links, weight=weight, row_capacity=row_capacity
                 )
                 pairs.append((semaphores, stats))
             # All chips must initialize their semaphores before any peer sends.

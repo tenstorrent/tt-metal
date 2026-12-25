@@ -68,6 +68,7 @@ class TtKimiK3Block(LightweightModule):
         routing_use_l1_small_for_semaphores: bool = False,
         overlap_shared_expert_with_dispatch: bool = True,
         forward_chunks: int = 1,
+        norm_row_capacity: Optional[int] = None,
         moe_impl: Optional[str] = None,  # tt/moe_impl.py: "block" (K3's default) / "ttmoe"
     ):
         super().__init__()
@@ -103,6 +104,7 @@ class TtKimiK3Block(LightweightModule):
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
             use_fused=True,
+            row_capacity=norm_row_capacity,
         )
 
         if kv_only:
@@ -123,6 +125,7 @@ class TtKimiK3Block(LightweightModule):
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
             use_fused=True,
+            row_capacity=norm_row_capacity,
         )
 
         self.moe_block = self.is_moe and moe_block_enabled(model_cfg, moe_impl)
