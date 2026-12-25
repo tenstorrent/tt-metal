@@ -67,9 +67,9 @@ private:
     tt::tt_metal::NOC noc_;
 };
 
-// One chip's ports on the allowed cores, in (direction, link) order; placed by the rank that owns the chip. A port sends
-// its rows to its Ethernet core over NOC1, which goes north (up the port core's column) first, so ports in the same
-// column share that column's links. To spread them:
+// One chip's ports on the allowed cores, in (direction, link) order; placed by the rank that owns the chip. A port
+// sends its rows to its Ethernet core over NOC1, which goes north (up the port core's column) first, so ports in the
+// same column share that column's links. To spread them:
 //  - a port's load is the number of destination chips the fabric routes through it (its first hop);
 //  - ports are placed heaviest first, each on the free core with the lowest cost: NOC1 hops to its Ethernet core plus
 //    kColumnLoadHops for each unit of load already placed in that core's column;
