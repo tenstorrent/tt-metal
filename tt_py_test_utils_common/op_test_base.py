@@ -655,13 +655,10 @@ class OpTestBase:
         determinism check. Bitwise, so a deterministic NaN equals itself (torch.equal would call it a mismatch)."""
         return t.contiguous().reshape(-1).view(torch.uint8)  # reshape: a 0-dim tensor has no last dim to view
 
-    def _nd_queue(self, clock):
+    def _nd_queue(self):
         """DIDT_ND_QUEUE=N: ops queued between device syncs, their outputs checked by tile hash. 0 = the synced loop."""
         queue = int(os.environ.get("DIDT_ND_QUEUE") or 0)
         if not queue or not self.determinism_check_enabled:
-            return 0
-        if clock is not None:
-            logger.info("VF sweep: DIDT_ND_QUEUE ignored, each point needs the synced loop and full outputs")
             return 0
         judges = any(getattr(type(self), f) is not getattr(OpTestBase, f) for f in ("read_outputs", "output_failures"))
         if judges or self.reference_from_loop or self.holds_results:
@@ -679,19 +676,25 @@ class OpTestBase:
     def _as_int32(hashes):
         return ttnn.to_torch(hashes).contiguous().view(torch.int32)  # torch supports few operations on uint32
 
-    def _run_queued(self, queue, a_t, reference_hash, num_nd_outputs, min_loop_seconds):
+    def _run_queued(self, queue, a_t, reference_hash, num_nd_outputs, min_loop_seconds, clock):
         """The iteration loop with the devices kept busy: queue `queue` ops, hash the output of every
         determinism_check_interval-th one, then sync once and compare all the hashes. The outputs are gone by then, so
         a mismatch names tiles and cores, not a PCC. Returns the number of outputs checked."""
         start = time.monotonic()
         i = batch = checks = 0
+        step, base_vcore, at_clock = None, None, ""
         while i < self.loop_count or time.monotonic() - start < min_loop_seconds:
+            if clock is not None and i % self.sweep_iterations == 0:
+                step, base_vcore = self._start_sweep_step(clock, i, self._sweep_steps, base_vcore, len(num_nd_outputs))
+                at_clock = f" (VF sweep AICLK {step['mhz']} MHz, VDD +{step['offset']} mV)"
             act = batch % len(a_t)
             if batch:
                 if self.activation.mem_config.buffer_type == ttnn.BufferType.L1:
                     self.deallocate_activations()
                 self.activations = self.convert_activations_to_memory_config(a_t[act])
             n = min(queue, self.loop_count - i) if i < self.loop_count else queue
+            if step is not None:
+                n = min(n, self.sweep_iterations - i % self.sweep_iterations)  # a batch runs at one clock and VDD
             hashes, hashed = [], []
             for iteration in range(i, i + n):
                 out = self.run_device_operation()
@@ -709,17 +712,26 @@ class OpTestBase:
                     differs = (got != ref.reshape(1, *ref.shape[-2:])).flatten(1).any(1)
                     for k in differs.nonzero().flatten().tolist():
                         num_nd_outputs[output_id] += 1
-                        self._log_nd_tiles(output_id, hashed[k], num_nd_outputs[output_id], ref, got[k], act)
+                        cores = self._log_nd_tiles(
+                            output_id, hashed[k], num_nd_outputs[output_id], ref, got[k], act, at_clock
+                        )
+                        if step is not None:
+                            step["nd"][output_id] += 1
+                            for core in cores:
+                                step["cores"][output_id][core] = step["cores"][output_id].get(core, 0) + 1
             for t in hashes if joined is None else [*hashes, joined]:
                 t.deallocate(True)
             checks += len(hashed)
+            if step is not None:
+                step["checks"] += len(hashed)
             i += n
             batch += 1
             logger.debug(f"Iteration = {i - 1}, done!")
         return checks
 
-    def _log_nd_tiles(self, output_id, iteration, failures, ref, got, act):
-        """Count one hash mismatch against the cores that own its tiles, for the end-of-run ND summary."""
+    def _log_nd_tiles(self, output_id, iteration, failures, ref, got, act, at_clock=""):
+        """Count one hash mismatch against the cores that own its tiles, for the end-of-run ND summary. Returns those
+        cores."""
         device_idx = self.device_ids[output_id]
         ref = ref.reshape(-1, ref.shape[-1])
         cores = {}
@@ -736,8 +748,9 @@ class OpTestBase:
             where = " ".join(f"({x},{y})x{n}" for (x, y), n in sorted(cores.items())) or "no core mapping"
             logger.warning(
                 f"Device {device_idx} tile hashes differ at iteration {iteration}: {int((ref != got).sum())} tiles; "
-                f"tiles per core: {where}"
+                f"tiles per core: {where}{at_clock}"
             )
+        return cores
 
     @staticmethod
     def _bitwise_equal(a, b):
@@ -880,7 +893,7 @@ class OpTestBase:
             logger.debug("Activations and inputs pushed to devices!")
 
             reference_out = None
-            queue = self._nd_queue(clock)
+            queue = self._nd_queue()
             reference_hash = [None] * num_activation_tensors
             if self.determinism_check_enabled:
                 num_nd_outputs = [0] * num_devices
@@ -927,7 +940,9 @@ class OpTestBase:
                         reference_out[act] = self.read_outputs(output, pool)
                     self.release_output(output)
                     if clock is not None and identical and num_devices > 2:
-                        for output_id in self._majority_reference(reference_out[act], act):
+                        for output_id in self._majority_reference(
+                            reference_hash[act] if queue else reference_out[act], act
+                        ):
                             logger.warning(
                                 f"VF sweep: device {self.device_ids[output_id]} reference output {act} differs from "
                                 f"the cross-device majority; checking it against the majority's"
@@ -958,7 +973,7 @@ class OpTestBase:
             i, checks = 0, 0
             more = not queue and (self.loop_count > 0 or min_loop_seconds > 0)
             if queue:
-                checks = self._run_queued(queue, a_t, reference_hash, num_nd_outputs, min_loop_seconds)
+                checks = self._run_queued(queue, a_t, reference_hash, num_nd_outputs, min_loop_seconds, clock)
             while more:
                 if clock is not None and i % self.sweep_iterations == 0:
                     step, base_vcore = self._start_sweep_step(clock, i, sweep_steps, base_vcore, num_devices)
