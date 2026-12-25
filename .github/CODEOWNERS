@@ -155,6 +155,8 @@ tt_metal/api/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation int
 tt_metal/api/internal/drisc_service/ @tenstorrent/metalium-runtime-performance
 tt_metal/api/internal/fabric/ @ubcheema @aliuTT @aagarwalTT @tt-aho @SeanNijjar @yugaoTT @Riddy21 @cfjchu @p1-0tr @nnyamagoudar-TT # fabric internal APIs
 tt_metal/api/internal/l1_ecc_halt.hpp @sidnadTT @tenstorrent/metalium-developers-triage
+tt_metal/api/internal/ethernet_cores.hpp @avelickovTT @pavlepopovic @mbezuljTT @tenstorrent/metalium-api-owners
+tt_metal/api/internal/noc_test_endpoints.hpp @avelickovTT @pavlepopovic @mbezuljTT @tenstorrent/metalium-api-owners
 tt_metal/common/ @abhullar-tt @tt-aho @tt-asaigal @cfjchu
 tt_metal/common/**/CMakeLists.txt @abhullar-tt @tt-aho @tt-asaigal @cfjchu @tenstorrent/metalium-developers-infra
 tt_metal/common/broadcast_ring.hpp @yusufbashiTT @mo-tenstorrent @abhullar-tt @tt-aho @tt-asaigal @cfjchu
@@ -229,6 +231,8 @@ tt_metal/impl/host_api/tt_metal.cpp @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho 
 tt_metal/impl/internal/ @tenstorrent/metalium-runtime-features @tenstorrent/metalium-runtime-performance
 tt_metal/impl/internal/disaggregation/ @SeanNijjar @ubcheema # disaggregation internal impl (moved from experimental in #48638)
 tt_metal/impl/internal/service/ @tt-asaigal @tenstorrent/metalium-runtime-performance
+tt_metal/impl/internal/ethernet_cores.cpp @avelickovTT @pavlepopovic @mbezuljTT @tenstorrent/metalium-runtime-features @tenstorrent/metalium-runtime-performance
+tt_metal/impl/internal/noc_test_endpoints.cpp @avelickovTT @pavlepopovic @mbezuljTT @tenstorrent/metalium-runtime-features @tenstorrent/metalium-runtime-performance
 tt_metal/impl/jit_server/ @ruizhangTT @tenstorrent/metalium-runtime
 tt_metal/impl/kernels/ @abhullar-tt @jbaumanTT @tt-asaigal @tt-aho @sagarwalTT
 tt_metal/impl/lightmetal/ @kmabeeTT @gsarabandoTT
@@ -815,6 +819,7 @@ tests/ttnn/unit_tests/base_functionality/test_graph_report_device_tensors_unit.p
 ttnn/cpp/ttnn-nanobind/pipeline_module_nanobind.* @nsextonTT @aliuTT @nkodkaniTT
 ttnn/cpp/ttnn-nanobind/mcast_host.* @nsextonTT @tenstorrent/metalium-developers-kernel-lib @tenstorrent/metalium-developers-mmfusedreduce
 tests/ttnn/unit_tests/base_functionality/test_mcast_host_bindings.py @razorback3 @dongjin-na @tenstorrent/metalium-developers-kernel-lib @tenstorrent/metalium-developers-mmfusedreduce
+ttnn/cpp/ttnn-nanobind/noc_test.* @nsextonTT @avelickovTT @pavlepopovic @mbezuljTT
 ttnn/cpp/ttnn-nanobind/profiler.* @nsextonTT @mo-tenstorrent @akerteszTT @yusufbashiTT
 # The TTNN profiler code itself, and its multi-host smoke test with that test's configs: owned by the profiler's owners.
 ttnn/cpp/tools/profiler/ @mo-tenstorrent @akerteszTT @yusufbashiTT

@@ -33,7 +33,6 @@ from .device_tests import (
     GDDR_ACT_C3,
     GDDR_FAST,
     GDDR_FULL,
-    NOC_INTEGRITY,
     PCIE_READ,
     PCIE_WRITE,
 )
@@ -354,13 +353,6 @@ ROWS: dict[str, Row] = {
         "check the AC feed and cord of the PSU the SEL names, then replace that PSU; re-run",
         why="a PSU lost its AC feed while the run was on",
     ),
-    "F29": Row(
-        "NOC data errors",
-        _tests(NOC_INTEGRITY),
-        "CHIP/BOARD",
-        _BOARD,
-        why="the NoC route dropped or corrupted data between chips",
-    ),
     "F30": Row(
         "Ethernet bandwidth low",
         _tests(ETH_BANDWIDTH),
@@ -411,6 +403,7 @@ ROWS: dict[str, Row] = {
 NOT_DETECTED = {
     "F17": "numeric errors at a marginal Vmin: graded as F19",
     "F23": "GDDR address alias: graded as F21",
+    "F29": "NOC data errors: found by the DIDT runner's NOC screens (nd:noc-from-*), graded as F19",
 }
 
 # A check no row names: what to do by its IP block.

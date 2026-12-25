@@ -112,7 +112,6 @@ CASES = {
     "F26": (check("busbar_quiet_clock", WARN, parts=[CHIP]), "same firmware bundle"),
     "F27": (check("asic_thermal_precheck", WARN, "hot", parts=[CHIP]), "UBB2's fans and airflow"),
     "F28": (check("psu_ac_lost", WARN, cause="POWER"), "AC feed and cord of the PSU"),
-    "F29": (check("noc_integrity_after_reset", parts=[CHIP]), "replace UBB2's board"),
     "F30": (check("eth_bandwidth", parts=[CHIP]), "cable on the slow link"),
     "F31": (check("eth_data_integrity", parts=[CHIP]), "cable on the corrupting link"),
     "F32": (check("busbar_hsc_poll", WARN, "3 poll gap(s)"), "BMC's load and its I2C bus"),

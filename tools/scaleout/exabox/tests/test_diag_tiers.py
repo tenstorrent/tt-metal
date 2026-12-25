@@ -190,7 +190,7 @@ class TestStageOrder(unittest.TestCase):
                 t = TIERS[name]
                 self.assertTrue(t.eth_after_reset)
                 self.assertTrue({"eth_link_up", "eth_bandwidth", "pcie_read", "pcie_write"} <= set(t.tests))
-        self.assertTrue({"eth_data_integrity", "noc_integrity"} <= set(TIERS["weekly"].tests))
+        self.assertIn("eth_data_integrity", TIERS["weekly"].tests)
         self.assertEqual(TIERS["full"].retest[1], "gddr_act_all")
         self.assertFalse(TIERS["flash"].eth_after_reset)
 

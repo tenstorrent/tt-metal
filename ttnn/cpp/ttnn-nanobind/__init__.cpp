@@ -36,6 +36,7 @@
 #include "ttnn-nanobind/program_spec.hpp"
 #include "ttnn-nanobind/tensor_accessor_args.hpp"
 #include "ttnn-nanobind/mcast_host.hpp"
+#include "ttnn-nanobind/noc_test.hpp"
 #include "ttnn-nanobind/reports.hpp"
 #include "ttnn-nanobind/tensor.hpp"
 #include "ttnn-nanobind/types.hpp"
@@ -282,6 +283,7 @@ NB_MODULE(_ttnn, mod) {
     auto m_tensor_accessor_args = mod.def_submodule("tensor_accessor_args", "Tensor accessor args types");
     auto m_mcast_host =
         mod.def_submodule("mcast_host", "Host-side mcast helper (counterpart of kernel_lib/mcast/kernel/mcast_pipe)");
+    auto m_noc_test = mod.def_submodule("noc_test", "NOC data integrity tests' hooks (internal, not ttnn API)");
 
     // TYPES
     ttnn::tensor::tensor_mem_config_module_types(m_tensor);
@@ -353,6 +355,7 @@ NB_MODULE(_ttnn, mod) {
     ttnn::reports::py_module(m_reports);
     ttnn::tensor_accessor_args::py_module(m_tensor_accessor_args);
     ttnn::mcast_host::py_module(m_mcast_host);
+    ttnn::noc_test::py_module(m_noc_test);
 
     // ttnn operations have to come before the deprecated ones,
     // because ttnn defines additional type bindings.
