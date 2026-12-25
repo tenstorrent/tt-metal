@@ -70,6 +70,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_IN0_OWN_SLOT,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -223,6 +224,7 @@ def test_matmul(
             DEST_SYNC(DestSync.Half),
             THROTTLE_LEVEL(),
             MATMUL_ROW_MOP(),
+            MATMUL_IN0_OWN_SLOT(formats.input_format != formats.input_format_B),
             LOOP_FACTOR(1),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
@@ -636,6 +638,7 @@ def run_math_matmul(
                 MATH_FIDELITY(math_fidelity),
                 THROTTLE_LEVEL(throttle),
                 MATMUL_ROW_MOP(mop_per_row),
+                MATMUL_IN0_OWN_SLOT(),  # in0 and in1 share one format
                 DEST_SYNC(matmul_config.dest_sync),
                 PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
                 LOOP_FACTOR(1),

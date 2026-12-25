@@ -39,6 +39,7 @@ from helpers.param_config import (
     max_dest_tiles,
     parametrize,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import ALL_PERF_RUN_TYPES, PerfConfig
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -48,6 +49,7 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_IN0_OWN_SLOT,
     MATMUL_ROW_MOP,
     NUM_BLOCKS,
     NUM_FACES,
@@ -179,6 +181,10 @@ def test_perf_matmul(
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
             MATMUL_ROW_MOP(),
+            # formats.input_A / input_B already name the slot case, so no report column.
+            compile_only(
+                MATMUL_IN0_OWN_SLOT(formats.input_format != formats.input_format_B)
+            ),
             LOOP_FACTOR(64),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
@@ -449,6 +455,7 @@ def test_perf_math_matmul(
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
             MATMUL_ROW_MOP(row_mop),
+            compile_only(MATMUL_IN0_OWN_SLOT()),  # in0 and in1 share one format
             # 128 is 8× faster than the original 1024 and within 0.2% of its
             # TILE_LOOP mean/median/max on a WH card (counters off).  Every
             # variant still exceeds MOP_LOOP_MAX (127) so the mop_loops()

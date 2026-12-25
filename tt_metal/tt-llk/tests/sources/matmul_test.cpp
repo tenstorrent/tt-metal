@@ -74,47 +74,35 @@ void run_kernel(RUNTIME_PARAMETERS params)
             LLK_ASSERT(is_valid_L1_address(L1_ADDRESS(buffer_B[KT_DIM * CT_DIM - 1])), "unpack B buffer top address is outside L1");
             const std::uint32_t addr_a = L1_ADDRESS(buffer_A[0]);
             const std::uint32_t addr_b = L1_ADDRESS(buffer_B[0]);
-            // in0 and in1 tiles sit in full-size L1 slots of their own formats. For a full-height in0 tile
-            // TILE_SIZE_UNPACK_A is that slot. TILE_SIZE_UNPACK_A is scaled for tiny in0 (r_dim <= FACE_R_DIM), and tiny
-            // in0 is only swept in in1's format, so its slot is TILE_SIZE_UNPACK_B (picked at compile time).
-            constexpr bool in0_full_height    = in0_tile_r_dim > FACE_R_DIM;
-            const std::uint32_t in0_slot_size = in0_full_height ? TILE_SIZE_UNPACK_A : TILE_SIZE_UNPACK_B;
+            // in0 and in1 tiles sit in full-size L1 slots of their own formats. Only mixed-format rows
+            // (MATMUL_IN0_OWN_SLOT, full-height in0) stride in0 by its own slot, TILE_SIZE_UNPACK_A. Every other row
+            // strides both by TILE_SIZE_UNPACK_B: TILE_SIZE_UNPACK_A is scaled for tiny in0, which is only swept in
+            // in1's format. The choice is compile time, so those rows build the same single-stride loop as before.
+            constexpr bool in0_own_stride     = MATMUL_IN0_OWN_SLOT && in0_tile_r_dim > FACE_R_DIM;
+            const std::uint32_t in0_slot_size = in0_own_stride ? TILE_SIZE_UNPACK_A : TILE_SIZE_UNPACK_B;
             LLK_ASSERT(L1_ADDRESS(buffer_A[1]) - addr_a == in0_slot_size, "in0 tiles are not one in0 slot apart");
-            const auto unpack_tiles = [&](const std::uint32_t in0_tile_size, const std::uint32_t in1_tile_size) __attribute__((always_inline))
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                for (int block = 0; block < NUM_BLOCKS; ++block)
                 {
-                    for (int block = 0; block < NUM_BLOCKS; ++block)
+                    // A and B are the whole matrices in L1 and every block restarts at their first tile, as a real matmul
+                    // does; the unpack MOP strides A by KT_DIM per output row and B by 1 per output column from there.
+                    for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
-                        // A and B are the whole matrices in L1 and every block restarts at their first tile, as a real
-                        // matmul does; the unpack MOP strides A by KT_DIM per output row and B by 1 per output column.
-                        for (std::uint32_t j = 0; j < KT_DIM; j++)
-                        {
-                            _llk_unpack_AB_matmul_<>(
-                                addr_a,
-                                addr_b,
-                                j /*tile_index_a*/,
-                                j * CT_DIM /*tile_index_b*/,
-                                in0_tile_size,
-                                in1_tile_size,
-                                in0_tensor_shape,
-                                in1_tensor_shape,
-                                CT_DIM,
-                                RT_DIM,
-                                KT_DIM);
-                        }
+                        _llk_unpack_AB_matmul_<>(
+                            addr_a,
+                            addr_b,
+                            j /*tile_index_a*/,
+                            j * CT_DIM /*tile_index_b*/,
+                            in0_slot_size,
+                            TILE_SIZE_UNPACK_B,
+                            in0_tensor_shape,
+                            in1_tensor_shape,
+                            CT_DIM,
+                            RT_DIM,
+                            KT_DIM);
                     }
                 }
-            };
-            // With equal slots one value strides both operands, so the TRISC loop is the same as with one shared tile
-            // size; two live strides cost about a cycle per call. Only mixed-format rows take the second copy.
-            if (in0_slot_size == TILE_SIZE_UNPACK_B)
-            {
-                unpack_tiles(TILE_SIZE_UNPACK_B, TILE_SIZE_UNPACK_B);
-            }
-            else
-            {
-                unpack_tiles(in0_slot_size, TILE_SIZE_UNPACK_B);
             }
         }
         PROFILER_SYNC();
