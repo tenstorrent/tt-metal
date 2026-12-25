@@ -53,8 +53,29 @@ class Bench:
 
     def read(self):
         out = [ttnn.to_torch(t).reshape(-1)[: self.rows].tolist() for t in ttnn.get_device_tensors(self.sampler.tokens)]
-        assert all(o == out[0] for o in out), f"the chips disagree: {out}"
+        if any(o != out[0] for o in out):
+            print("the chips disagree:", *out, sep="\n  ")
+            self.dump()
+            raise SystemExit(1)
         return out[0]
+
+    def dump(self):
+        """Where the candidates went astray: the hubs' packets, and the lists every owner got, at rest."""
+        s, W = self.sampler, 128
+        get = lambda t, n: [x.numpy().astype(np.uint32) for x in  # noqa: E731
+                            (ttnn.to_torch(d).reshape(n, -1) for d in ttnn.get_device_tensors(t))]  # fmt: skip
+        hub, own = get(s.hub_mem, 1), get(s.owner_mem, self.rows)
+        run, order = int(hub[0][0, 0]), s._shard_order(s.owners)
+        at = 128 + (run & 1) * 4 * self.rows * W
+        packets = [h[0, at : at + 4 * self.rows * W].reshape(4, self.rows, W) for h in hub]
+        start = (512 + len(s.cores) * 256 + 128 * 64 + 512) // 4
+        lists = [np.stack([o[order[r], start : start + 4 * W].reshape(4, W) for r in range(self.rows)], 1) for o in own]
+        print("run", [int(h[0, 0]) for h in hub], "counters", [h[0, 16:32:4].tolist() for h in hub])
+        for c in range(4):
+            print(f"  chip {c}: packets unlike their sender's (sender, row):",
+                  [(p, r) for p in range(4) for r in range(self.rows) if (packets[c][p, r] != packets[p][p, r]).any()],
+                  "lists unlike the packets (sender, row):",
+                  [(p, r) for p in range(4) for r in range(self.rows) if (packets[c][p, r] != lists[c][p, r]).any()])  # fmt: skip
 
 
 def check(b, rng, cases):
@@ -70,8 +91,9 @@ def check(b, rng, cases):
         b.sampler.set_positions(pos)
         for step in range(3):  # the positions advance on the device
             b.sampler.run(b.program)
-            got = b.read()
             want = [ref.sample(x[r], par[r], int(pos[r]) + step + 1) if pos[r] >= 0 else 0 for r in range(b.rows)]
+            print("want", want) if i == 0 else None
+            got = b.read()
             bad += sum(g != w for g, w in zip(got, want))
             if got != want:
                 print("DIFF", i, step, [(r, g, w, KINDS[(i + r) % 7]) for r, (g, w) in enumerate(zip(got, want)) if g != w])
