@@ -2096,7 +2096,11 @@ class TierStore:
                 res.failed = plan.fetch[len(leases)] if len(leases) < len(plan.fetch) else None
                 self._inc("restore_fail")
                 return res
-            nb = int(getattr(io, "batch", 0) or 0) if hasattr(io, "write_blocks") else 0
+            nb = (
+                int(getattr(io, "restore_batch", None) or getattr(io, "batch", 0) or 0)
+                if hasattr(io, "write_blocks")
+                else 0
+            )
             k = 0
             while (
                 nb > 1 and k < len(leases) and leases[k].key[0] == KIND_BLOCK

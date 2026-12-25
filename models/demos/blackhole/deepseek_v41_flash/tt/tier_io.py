@@ -15,17 +15,26 @@ Read: ``p_views.gather_raw`` kernel (row_gather_raw.cpp; 512 B pool rows / 1,088
 ``ttnn.from_device`` of the staging tensor of ONE chip (latents, halos) or of the 8 chips of the row (keys, queued reads, one sync). Write: ``copy_host_to_device_tensor`` of the bytes into the
 persistent staging tensor (replicated to the mesh / sharded over the columns), then the ``kx_raw_copy.row_copy_raw`` kernel (row_copy_raw_v2.cpp) into the pool rows / key-store tile pages / halo rows
 with the destination ids of the target mesh row (SKIP on every other row). Everything is eager on CQ0 between replays (single model thread, in queue order with the trace replays: no events needed), no
-CCL, no allocation after ``build`` (persistent staging and id tensors are allocated before the first trace capture; programs warmed with all-SKIP ids; the program descriptors are built once per call shape).
+CCL in the classic path, no allocation after ``build`` (persistent staging and id tensors are allocated before the first trace capture; programs warmed with all-SKIP ids; the program descriptors are built once per call shape).
 
 Batching (device measurements, tiercache/dev/io_timing.py: one block through the IO costs about 2 ms to write and 4 ms to read, all host enqueue; the fixed cost of a call dominates a 640 KB transfer):
 two staging sets, ``nb = 1`` for single calls and ``nb = DSV41_TIER_IO_BATCH`` (default 8) blocks per call. ``write_blocks`` (the tier restore) and ``prefetch`` (the write-through flush: one batched read of
 the blocks about to be demoted, then served by ``read_block`` from the host copy) move up to ``nb`` blocks per upload / gather. Staging of the batch set: nb x (640 KiB latents + 68 KiB keys) a chip.
+
+Sharded restore (lane T9, ``DSV41_TIER_IO_RESTORE=sharded``, default ``classic`` = everything above): the restore moved every latent byte over PCIe to each of the 8 chips of the row (0.45-0.6 GB/s a chip
+of latents, DEVICE-MEASURED: 1.0-1.25 ms a block). Here the host sends every column chip ONE EIGHTH of the batch's latent rows (``ShardTensor2dMesh``, dims (None, 2): chip c = rows [c R / 8, (c + 1) R / 8)),
+a column all-gather on device (``all_gather_async`` dim 2, cluster axis 1, ring, PERSISTENT output buffer, own semaphores) rebuilds the whole batch on every chip, then the same ``row_copy_raw`` into the
+pool pages. The keys are column-sharded anyway; their staging is COMPACT (no 16-page padding a block: 3x fewer bytes) and ONE launch (``row_copy_segs.cpp``) copies all four owners; the latent and key ids are
+one tensor (one upload). Two host buffer sets alternate (the fill of the next batch does not wait for the device; a reuse syncs first); ``DSV41_TIER_IO_ASYNC=1`` also drops the sync at the end of ``write_blocks``
+(the copies are in CQ0 order with the next trace replays). Batch: ``DSV41_TIER_IO_RESTORE_BATCH`` blocks a call (default 16, at most 25: CALL_ROWS), ``tier_store.restore`` groups its leases by it
+(``restore_batch``). Everything is allocated in ``build`` (before the first capture): lat_shard nb x 80 KiB, lat_gather nb x 640 KiB, keys, ids a chip (``staging_report``). Bit-identical to classic (same bytes, same copies).
 
 Pure index / layout maths (``TierLayout``) and the device primitives (``TtnnOps``) are separate so that CPU tests can run the whole class on a numpy device (tests/test_tier_io_cpu.py).
 """
 from __future__ import annotations
 
 import collections
+import concurrent.futures
 import os
 import threading
 import time
@@ -36,6 +45,9 @@ from models.demos.blackhole.deepseek_v41_flash.tt import apc_paged as AP
 from models.demos.blackhole.deepseek_v41_flash.tt import tier_store as TS
 
 SKIP = 0xFFFFFFFF
+AG_PAGE = int(
+    os.environ.get("DSV41_TIER_IO_AG_PAGE", "4096")
+)  # bytes of a page of the latent staging of the sharded restore (a multiple of 512): the row-major all-gather needs pages of a fabric packet (4,096 B; 512 B pages fail its scatter static assert)
 PAGES_PER_BLOCK = 4  # a 512-token block = 4 pool pages of 128 tokens
 ROW_B = 512  # a pool row (fp8)
 BFP8_TILE = 1088  # a bfp8 tile page
@@ -43,6 +55,9 @@ KEY_REGION = 16  # tile pages reserved for one (owner, block) in the key staging
 WINDOW = 128
 HALO_ROW_B = 1024  # a bf16 halo row of 512 values
 GATHER_CORES = 16
+RS_MIN_BLOCKS = int(
+    os.environ.get("DSV41_TIER_IO_RESTORE_MIN", "2")
+)  # sharded restore: a rest of fewer blocks goes through the single-block path
 KEY_COPY_CORES = int(os.environ.get("DSV41_TIER_IO_KEY_CORES", "8"))
 
 
@@ -93,13 +108,13 @@ class TierLayout:
         if len(blocks) > nb:
             raise ValueError(f"{len(blocks)} blocks for a staging of {nb}")
         ids = np.full(nb * self.lat_rows, SKIP, dtype=np.uint32)
-        for b, pg in enumerate(blocks):
-            pg = [int(p) for p in pg]
-            if len(pg) != PAGES_PER_BLOCK or min(pg) < 0:
-                raise ValueError(f"a block has {PAGES_PER_BLOCK} pages, got {pg}")
-            for j, p in enumerate(pg):
-                a = b * self.lat_rows + j * self.page_rows
-                ids[a : a + self.page_rows] = p * self.page_rows + np.arange(self.page_rows)
+        for pg in blocks:
+            if len(pg) != PAGES_PER_BLOCK or min(int(p) for p in pg) < 0:
+                raise ValueError(f"a block has {PAGES_PER_BLOCK} pages, got {[int(p) for p in pg]}")
+        if blocks:
+            pages = np.asarray([[int(p) for p in pg] for pg in blocks], dtype=np.int64).reshape(-1)
+            rows = pages[:, None] * self.page_rows + np.arange(self.page_rows, dtype=np.int64)
+            ids[: rows.size] = rows.reshape(-1).astype(np.uint32)
         return ids
 
     def key_ids(self, slots, nb=1):
@@ -115,6 +130,52 @@ class TierLayout:
                 r = (o * nb + b) * KEY_REGION
                 ids[r : r + np_] = slot * np_ + np.arange(np_)
         return ids
+
+    # ---- restore staging of the sharded path (DSV41_TIER_IO_RESTORE=sharded): compact key staging, ONE ids tensor [latent ids | key ids]
+    def rkey_period(self):
+        """([(layer, NP, first page)], P) of one block's key pages in the compact key staging of the sharded restore: block b's P = sum NP tile pages at rows [b P, (b + 1) P) of the column's staging, owner o's NP
+        pages at (first page) from there: exactly one column's section of the block payload (21,760 B), so the host copies it with one strided assignment a block
+        """
+        out, r = [], 0
+        for L, np_ in self.owners:
+            out.append((L, np_, r))
+            r += np_
+        return out, r
+
+    def rkey_rows(self, nb):
+        """rows of the key staging of ``nb`` blocks, rounded up to 16 (the ids of a copy call are read from a 64-byte aligned offset; the tail rows have SKIP ids)"""
+        return -(-nb * self.rkey_period()[1] // 16) * 16
+
+    def rids_len(self, nb):
+        return nb * self.lat_rows + self.rkey_rows(nb)
+
+    def restore_ids(self, blocks, nb):
+        """ids of one restore call: ``blocks`` = [(4 pages, key slot)]; [0, nb x 1280) the pool row of every gathered latent row, then (from nb x 1280) the key-page row of every key staging row"""
+        if len(blocks) > nb:
+            raise ValueError(f"{len(blocks)} blocks for a staging of {nb}")
+        ids = np.full(self.rids_len(nb), SKIP, dtype=np.uint32)
+        ids[: nb * self.lat_rows] = self.latent_ids([p for p, _ in blocks], nb)
+        k0 = nb * self.lat_rows
+        per, P = self.rkey_period()
+        for b, (_, slot) in enumerate(blocks):
+            if slot < 0:
+                raise ValueError("no key slot")
+            for L, np_, off in per:
+                ids[k0 + b * P + off : k0 + b * P + off + np_] = slot * np_ + np.arange(np_)
+        return ids
+
+    def pack_restore_key_block(self, src, b, out):
+        """one block's key section -> ``out`` [cols x rkey_rows, 1088] (column c's staging at rows [c rkey_rows, (c + 1) rkey_rows)): block b's P pages of every column at once"""
+        P = self.rkey_period()[1]
+        o3 = out.reshape(self.cols, -1, BFP8_TILE)
+        o3[:, b * P : (b + 1) * P] = np.frombuffer(src, dtype=np.uint8, count=self.key_bytes).reshape(
+            self.cols, P, BFP8_TILE
+        )
+
+    def pack_restore_keys(self, srcs, nb, out):
+        for b, src in enumerate(srcs):
+            self.pack_restore_key_block(src, b, out)
+        return out
 
     def halo_ids(self, part, slot):
         if slot < 0:
@@ -169,6 +230,7 @@ class TtnnOps:
         self._dev = {}
         self._progs = {}
         self._pin = []  # (keeps the tensors of the cached programs alive: the cache keys are their ids)
+        self._ccl = None
 
     def stage(self, rows, width):
         """persistent uint8 ROW_MAJOR [1, 1, rows, width] on every chip (DRAM)"""
@@ -188,7 +250,7 @@ class TtnnOps:
     def _ids_tensor(self, vals, device):
         t = self.ttnn
         return t.from_torch(
-            self._torch(vals.astype(np.int64).astype(np.int32)),
+            self._torch(vals.view(np.int32) if vals.dtype == np.uint32 else vals.astype(np.int64).astype(np.int32)),
             device=self.md if device else None,
             dtype=t.uint32,
             layout=t.ROW_MAJOR_LAYOUT,
@@ -312,6 +374,103 @@ class TtnnOps:
         )
         return ttnn.generic_op([src, ids, dst], prog)
 
+    def copy_multi(self, dsts, src, ids, n, ids_c0, starts, row_b, dst_page_b=None, max_cores=64, period=0):
+        """dsts[s][ids[ids_c0 + i]] = src row i for i < n, s = the segment of row i (segment s = rows [starts[s], starts[s + 1])), rows of ``row_b`` bytes (a row of ``src`` = a page of src.shape[-1] bytes holds
+        k rows): row_copy_segs.cpp, ONE launch for the key slots of every owner / for the latent pages. ``period`` P > 0: the segment of row i is that of row i % P (``starts`` within a block of P rows)
+        """
+        ttnn = self.ttnn
+
+        def build():
+            from models.demos.blackhole.deepseek_v41_flash.tt.kx_raw_copy import KDIR, _acc
+
+            src_b = int(src.shape[-1]) * (1 if src.dtype in (ttnn.fp8_e4m3, ttnn.uint8) else 2)
+            rb = int(row_b)
+            dpb = rb if dst_page_b is None else int(dst_page_b)
+            acc0 = _acc(dsts[0])
+            assert all(_acc(d) == acc0 for d in dsts), "the destination tensors must share one accessor layout"
+            assert len(starts) == len(dsts) and starts[0] == 0 and ids_c0 % 16 == 0
+            assert src_b % rb == 0 and dpb % rb == 0 and n % (src_b // rb) == 0, (src_b, rb, dpb, n)
+            NT = int(ids.shape[-1])
+            n_cores, g = max(1, min(int(max_cores), int(n))), 8
+            cores = [ttnn.CoreCoord(i % 8, i // 8) for i in range(n_cores)]
+            core_set = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+            total = ((n * 4 + 63) // 64) * 64 + g * rb
+            cb = ttnn.CBDescriptor(
+                total_size=total,
+                core_ranges=core_set,
+                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.int32, page_size=total)],
+            )
+            ct = [int(n), n_cores, 0, rb, g, NT, dpb, len(dsts), src_b, int(period)] + _acc(src) + _acc(ids) + acc0
+            rt = ttnn.RuntimeArgs()
+            for i, c in enumerate(cores):
+                rt[c.x][c.y] = [i]
+            k = ttnn.KernelDescriptor(
+                kernel_source=f"{KDIR}/row_copy_segs.cpp",
+                source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set,
+                compile_time_args=ct,
+                runtime_args=rt,
+                common_runtime_args=[src.buffer_address(), ids.buffer_address(), int(ids_c0)]
+                + [d.buffer_address() for d in dsts]
+                + [int(x) for x in starts],
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+            prog = ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[cb])
+            prog.custom_program_hash = (0x2C9 << 40) | (hash(tuple(ct)) & ((1 << 40) - 1))
+            return prog
+
+        prog = self._prog(
+            (
+                "m",
+                tuple(id(d) for d in dsts),
+                id(src),
+                id(ids),
+                int(n),
+                int(ids_c0),
+                tuple(starts),
+                int(row_b),
+                dst_page_b,
+                int(max_cores),
+                int(period),
+            ),
+            (tuple(dsts), src, ids),
+            build,
+        )
+        return ttnn.generic_op([src, ids] + list(dsts), prog)
+
+    def ccl_prealloc(self):
+        """the semaphores of ``gather_cols`` (2 ping-pong sets of 2 + 2 barrier semaphores, own: no sharing with the model's CCL sets), on the whole compute grid; BEFORE the first trace capture"""
+        if self._ccl is not None:
+            return
+        t = self.ttnn
+        g = self.md.compute_with_storage_grid_size()
+        allc = t.CoreRangeSet([t.CoreRange(t.CoreCoord(0, 0), t.CoreCoord(g.x - 1, g.y - 1))])
+        mk = lambda: t.create_global_semaphore(self.md, allc, 0)
+        self._ccl = dict(ag=[[mk(), mk()] for _ in range(2)], bar=[mk(), mk()], i=0)
+
+    def gather_cols(self, src, out, num_links=None):
+        """out = all_gather(src, dim=2) over the 8 chips of every mesh row (cluster axis 1, ring): src [1, 1, R, W] a chip -> out [1, 1, 8 R, W] a PERSISTENT output buffer (no allocation), column c's
+        rows at [c R, (c + 1) R). Eager on CQ0 (the queue order of the trace replays), on the semaphores of ``ccl_prealloc``
+        """
+        t = self.ttnn
+        self.ccl_prealloc()
+        c = self._ccl
+        i = c["i"]
+        c["i"] ^= 1
+        return t.experimental.all_gather_async(
+            src,
+            dim=2,
+            cluster_axis=1,
+            mesh_device=self.md,
+            topology=t.Topology.Ring,
+            multi_device_global_semaphore=c["ag"][i],
+            persistent_output_tensor=out,
+            num_links=int(num_links or int(os.environ.get("DSV41_TIER_IO_LINKS", "1"))),
+            memory_config=t.DRAM_MEMORY_CONFIG,
+            use_broadcast=True,  # (the ROW_MAJOR op: the default variant hands a row-major tensor to the composite all-gather, which ignores the persistent output buffer and allocates)
+            barrier_semaphore=c["bar"][i],
+        )
+
     def _dev_tensors(self, stage):
         key = id(stage)
         if key not in self._dev:
@@ -377,18 +536,91 @@ class _Set:
         return self.nb * lay.lat_bytes + lay.key_rows(self.nb) * BFP8_TILE
 
 
+class _RSet:
+    """persistent staging of the SHARDED restore of ``nb`` blocks (DSV41_TIER_IO_RESTORE=sharded). Device (every chip): ``lat_shard`` = 1/8 of the batch's latent rows (the host sends each column chip
+    its eighth: 8x fewer PCIe bytes than the replicated upload), ``lat_gath`` = the column all-gather of the 8 shards (the whole batch, the source of the pool copy), ``key_stage`` = this column's key pages
+    (compact regions), ``ids`` = [latent ids | key ids]. Host: two sets of host buffers (the fill of the next batch runs while the device may still read the last upload)
+    """
+
+    def __init__(self, ops, lay, nb):
+        if (nb * lay.lat_bytes // AG_PAGE) % lay.cols or (nb * lay.lat_bytes) % AG_PAGE:
+            raise ValueError(f"{nb} blocks do not shard over {lay.cols} columns")
+        self.nb = nb
+        self.period, self.P = lay.rkey_period()
+        self.starts = [off for _, _, off in self.period]
+        self.key_rows = lay.rkey_rows(nb)
+        self.lat_pages = (
+            nb * lay.lat_bytes // AG_PAGE
+        )  # (the latent staging as pages of AG_PAGE bytes: the row-major all-gather moves whole pages, see ``AG_PAGE``)
+        self.lat_shard = ops.stage(self.lat_pages // lay.cols, AG_PAGE)
+        self.lat_gath = ops.stage(self.lat_pages, AG_PAGE)
+        self.key_stage = ops.stage(self.key_rows, BFP8_TILE)
+        self.ids = ops.ids(lay.rids_len(nb))
+        self.host = []
+        for _ in range(2):
+            lat_np, lat_host = ops.host_buffer(self.lat_pages, AG_PAGE, shard_cols=True)
+            key_np, key_host = ops.host_buffer(lay.cols * self.key_rows, BFP8_TILE, shard_cols=True)
+            self.host.append((lat_np, lat_host, key_np, key_host))
+        self.busy = [False, False]
+        self.turn = 0
+        nth = int(os.environ.get("DSV41_TIER_IO_FILL_THREADS", "4"))
+        self.pool = concurrent.futures.ThreadPoolExecutor(nth, thread_name_prefix="tier_fill") if nth > 1 else None
+        self._bytes = dict(
+            lat_shard=nb * lay.lat_bytes // lay.cols,
+            lat_gather=nb * lay.lat_bytes,
+            key_stage=self.key_rows * BFP8_TILE,
+            ids=lay.rids_len(nb) * 4,
+        )
+
+    def map(self, fn, n):
+        """fn(0..n-1), on the fill threads when there are several blocks (the numpy copies release the GIL)"""
+        if self.pool is None or n < 4:
+            for b in range(n):
+                fn(b)
+        else:
+            for _ in self.pool.map(fn, range(n)):
+                pass
+
+    def take(self, ops):
+        """the host buffer set of the next call; waits for the device when its previous upload may still be read"""
+        h = self.turn
+        self.turn ^= 1
+        if self.busy[h]:
+            ops.sync()
+            self.busy = [False, False]
+        return h
+
+    def bytes_per_chip(self, lay=None):
+        return sum(self._bytes.values())
+
+
 class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
     """``DeviceTierIO`` of PoneApc (see the module docstring). ``apc``: the PoneApc (``model.md / rows / cols / pool``, ``ks`` the KStore, ``hs`` the HaloRecords, ``log``). Constructed when the tier is
     initialised (before the stores exist); ``build()`` (called from ``PoneApc.build``, before the first trace capture) allocates the staging and warms the programs. Until then every call
     raises (the tier counts a miss)."""
 
-    def __init__(self, apc, ops=None, log=None, batch=None):
+    def __init__(self, apc, ops=None, log=None, batch=None, restore=None, restore_batch=None):
         self.apc = apc
         self.log = log or getattr(apc, "log", print)
         self.ops = ops
         self.lay = None
         self.built = False
         self.batch = int(os.environ.get("DSV41_TIER_IO_BATCH", "8") if batch is None else batch)
+        self.restore_mode = str(
+            os.environ.get("DSV41_TIER_IO_RESTORE", "classic") if restore is None else restore
+        ).lower()
+        if self.restore_mode not in ("classic", "sharded"):
+            raise ValueError(f"DSV41_TIER_IO_RESTORE={self.restore_mode!r}: classic or sharded")
+        self.restore_batch = (
+            self.batch
+        )  # (blocks of one ``tier_store.restore`` group: the staging batch of the restore path)
+        self.rs = None
+        self._rs_nb = int(
+            os.environ.get("DSV41_TIER_IO_RESTORE_BATCH", "16") if restore_batch is None else restore_batch
+        )
+        self.async_writes = (
+            os.environ.get("DSV41_TIER_IO_ASYNC", "0") == "1"
+        )  # sharded restore: no device sync at the end of ``write_blocks``
         self._lock = threading.RLock()
         self._keep = collections.deque(
             maxlen=32
@@ -417,6 +649,13 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         )
         lay = self.lay
         t0 = time.perf_counter()
+        if self.restore_mode == "sharded":
+            from models.demos.blackhole.deepseek_v41_flash.tt.p_views import CALL_ROWS
+
+            nb = min(self._rs_nb, CALL_ROWS // lay.lat_rows)
+            ops.ccl_prealloc()  # (the CCL semaphores first: before any staging / transient buffer, as ag_push)
+            self.rs = _RSet(ops, lay, nb)
+            self.restore_batch = nb
         self.s1 = _Set(ops, lay, 1)
         self.sb = _Set(ops, lay, self.batch) if self.batch > 1 else None
         self.halo_stage = ops.stage(lay.halo_rows, HALO_ROW_B) if lay.halo_rows else None
@@ -426,14 +665,32 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         self.warm()
         self.log(
             f"pone APC tier IO: staging built ({self.bytes_per_chip() / 2**20:.2f} MiB a chip: single {self.s1.bytes_per_chip(lay) >> 10} KiB, batch of {self.batch} "
-            f"{(self.sb.bytes_per_chip(lay) if self.sb else 0) >> 10} KiB, halo {lay.halo_rows * HALO_ROW_B >> 10} KiB), block payload {lay.block_bytes} B, programs warmed in {time.perf_counter() - t0:.1f} s"
+            f"{(self.sb.bytes_per_chip(lay) if self.sb else 0) >> 10} KiB, halo {lay.halo_rows * HALO_ROW_B >> 10} KiB"
+            + (f", sharded restore of {self.rs.nb} blocks {self.rs.bytes_per_chip() >> 10} KiB" if self.rs else "")
+            + f"), restore {self.restore_mode}, block payload {lay.block_bytes} B, programs warmed in {time.perf_counter() - t0:.1f} s"
         )
 
     def bytes_per_chip(self):
         lay = self.lay
         return (
-            self.s1.bytes_per_chip(lay) + (self.sb.bytes_per_chip(lay) if self.sb else 0) + lay.halo_rows * HALO_ROW_B
+            self.s1.bytes_per_chip(lay)
+            + (self.sb.bytes_per_chip(lay) if self.sb else 0)
+            + lay.halo_rows * HALO_ROW_B
+            + (self.rs.bytes_per_chip() if self.rs else 0)
         )
+
+    def staging_report(self, banks=8):
+        """DRAM the IO holds on every chip, in bytes and per DRAM bank (the staging is interleaved over the ``banks`` of the chip)"""
+        lay = self.lay
+        parts = dict(
+            single=self.s1.bytes_per_chip(lay),
+            batch_read=self.sb.bytes_per_chip(lay) if self.sb else 0,
+            halo=lay.halo_rows * HALO_ROW_B,
+        )
+        if self.rs:
+            parts.update({f"restore_{k}": v for k, v in self.rs._bytes.items()})
+        tot = sum(parts.values())
+        return dict(parts=parts, total=tot, per_bank=tot / banks, banks=banks)
 
     def _sets(self):
         return [s for s in (self.s1, self.sb) if s is not None]
@@ -460,6 +717,21 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
                     row_b=BFP8_TILE,
                     max_cores=KEY_COPY_CORES,
                 )
+        rs = self.rs
+        if rs is not None:  # (all-SKIP ids: the copies write nothing; the all-gather moves the zeroed staging)
+            ops.gather_cols(rs.lat_shard, rs.lat_gath)
+            ops.copy_multi([self.pool], rs.lat_gath, rs.ids, rs.nb * lay.lat_rows, 0, [0], ROW_B)
+            ops.copy_multi(
+                [ks.store[L] for L, *_ in rs.period],
+                rs.key_stage,
+                rs.ids,
+                rs.key_rows,
+                rs.nb * lay.lat_rows,
+                rs.starts,
+                BFP8_TILE,
+                max_cores=KEY_COPY_CORES,
+                period=rs.P,
+            )
         for p, nl in lay.halo_nl.items():
             n = nl * WINDOW
             ops.gather(hs.store[p], self.halo_ids, self.halo_stage, n, 0, HALO_ROW_B)
@@ -471,6 +743,10 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
         ):  # (the first copy out of a host buffer is slow: pay it here, with all-SKIP ids nothing is written)
             ops.push(s_.lat_stage, s_.lat_host)
             ops.push(s_.key_stage, s_.key_host)
+        if rs is not None:
+            for lat_np, lat_host, key_np, key_host in rs.host:
+                ops.push(rs.lat_shard, lat_host)
+                ops.push(rs.key_stage, key_host)
         if self.halo_host is not None:
             ops.push(self.halo_stage, self.halo_host)
         ops.sync()
@@ -540,6 +816,42 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
                 max_cores=KEY_COPY_CORES,
             )
         self._fin(hosts)
+
+    def _write_rset(self, locs, srcs):
+        """the sharded restore of up to ``rs.nb`` blocks of one mesh row: fill a host set (latents: one memcpy a block; keys: compact pages), upload the eighth of the latents and the column's keys to
+        every chip, all-gather the latents over the row on device, raw copy into the pool pages and (one launch) into the key slots of the 4 owners
+        """
+        s, lay, ops = self.rs, self.lay, self.ops
+        row = int(locs[0].row)
+        h = s.take(ops)
+        lat_np, lat_host, key_np, key_host = s.host[h]
+        flat = lat_np.reshape(-1)
+        lb = lay.lat_bytes
+
+        def fill(b):
+            a = np.frombuffer(srcs[b], dtype=np.uint8)
+            flat[b * lb : (b + 1) * lb] = a[:lb]
+            lay.pack_restore_key_block(a[lb:], b, key_np)
+
+        s.map(fill, len(srcs))
+        ids_host = ops.set_ids(s.ids, row, lay.restore_ids([(l.pages, l.key_slot) for l in locs], s.nb))
+        ops.push(s.lat_shard, lat_host)
+        ops.push(s.key_stage, key_host)
+        ops.gather_cols(s.lat_shard, s.lat_gath)
+        ops.copy_multi([self.pool], s.lat_gath, s.ids, s.nb * lay.lat_rows, 0, [0], ROW_B)
+        ops.copy_multi(
+            [self.apc.ks.store[L] for L, *_ in s.period],
+            s.key_stage,
+            s.ids,
+            s.key_rows,
+            s.nb * lay.lat_rows,
+            s.starts,
+            BFP8_TILE,
+            max_cores=KEY_COPY_CORES,
+            period=s.P,
+        )
+        self._keep.append(ids_host)
+        s.busy[h] = True
 
     # ---- DeviceTierIO
     def read_block(self, digest, dst):
@@ -646,13 +958,20 @@ class PoneTierIO(AP.LocatedIO, TS.DeviceTierIO):
                 while j < len(locs) and int(locs[j].row) == row:
                     j += 1
                 while i < j:
-                    if self.sb is not None and j - i >= self.sb.nb:
-                        k, s = self.sb.nb, self.sb
+                    if self.rs is not None and j - i >= RS_MIN_BLOCKS:
+                        k = min(self.rs.nb, j - i)
+                        self._write_rset(locs[i : i + k], [items[x][1] for x in range(i, i + k)])
                     else:
-                        k, s = 1, self.s1
-                    self._write_set(s, locs[i : i + k], [items[x][1] for x in range(i, i + k)])
+                        if self.sb is not None and self.rs is None and j - i >= self.sb.nb:
+                            k, s = self.sb.nb, self.sb
+                        else:
+                            k, s = 1, self.s1
+                        self._write_set(s, locs[i : i + k], [items[x][1] for x in range(i, i + k)])
                     i += k
                     done += k
+            if self.rs is not None and self.sync_writes and not self.async_writes:
+                self.ops.sync()
+                self.rs.busy = [False, False]
         self.stats["write_block"] += done
         self.times["write_block"] += time.perf_counter() - t0
         return done

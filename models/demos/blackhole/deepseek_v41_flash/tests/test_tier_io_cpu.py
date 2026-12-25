@@ -36,11 +36,25 @@ class T:
 
 
 class FakeOps:
-    """the TtnnOps contract on numpy"""
+    """the TtnnOps contract on numpy. ``lazy``: every device op is QUEUED and runs at ``sync`` / a download (in order, like CQ0), host buffers are read at that time (not at the push): a host buffer
+    refilled before the device consumed it shows up as wrong bytes (the hazard of the async restore)"""
 
-    def __init__(self):
+    def __init__(self, lazy=False):
         self.rows, self.cols = ROWS, COLS
         self.calls = []
+        self.lazy = lazy
+        self.q = []
+
+    def _do(self, fn):
+        if self.lazy:
+            self.q.append(fn)
+        else:
+            fn()
+
+    def flush(self):
+        q, self.q = self.q, []
+        for fn in q:
+            fn()
 
     def stage(self, rows, width):
         return T([1, 1, rows, width], width)
@@ -52,32 +66,80 @@ class FakeOps:
         return t
 
     def set_ids(self, dev_ids, row, vals):
-        for (r, c), a in dev_ids.arr.items():
-            a[:] = SKIP
-            if r == row:
-                a[0, : len(vals)] = vals
+        vals = np.array(vals)
+
+        def run():
+            for (r, c), a in dev_ids.arr.items():
+                a[:] = SKIP
+                if r == row:
+                    a[0, : len(vals)] = vals
+
+        self._do(run)
         return object()
 
     def gather(self, pool, ids, out, n, c0, row_b):
         assert pool.arr[(0, 0)].shape[1] == row_b == out.shape[-1]
         assert c0 % 16 == 0 and c0 + n <= ids.shape[-1]
         self.calls.append(("gather", n, c0))
-        for k, a in pool.arr.items():
-            i_ = ids.arr[k][0]
-            for i in range(n):
-                if i_[c0 + i] != SKIP:
-                    out.arr[k][c0 + i] = a[i_[c0 + i]]
+
+        def run():
+            for k, a in pool.arr.items():
+                i_ = ids.arr[k][0]
+                for i in range(n):
+                    if i_[c0 + i] != SKIP:
+                        out.arr[k][c0 + i] = a[i_[c0 + i]]
+
+        self._do(run)
 
     def copy(self, dst, src, ids, n, c0, dst_page_b=None, row_b=None, max_cores=64):
         self.calls.append(("copy", n, c0))
         assert dst.arr[(0, 0)].shape[1] == src.shape[-1]
-        for k, a in dst.arr.items():
-            i_ = ids.arr[k][0]
-            for i in range(n):
-                if i_[c0 + i] != SKIP:
-                    a[i_[c0 + i]] = src.arr[k][c0 + i]
+
+        def run():
+            for k, a in dst.arr.items():
+                i_ = ids.arr[k][0]
+                for i in range(n):
+                    if i_[c0 + i] != SKIP:
+                        a[i_[c0 + i]] = src.arr[k][c0 + i]
+
+        self._do(run)
+
+    def copy_multi(self, dsts, src, ids, n, ids_c0, starts, row_b, dst_page_b=None, max_cores=64, period=0):
+        """one launch, several destination tensors: row i (``row_b`` bytes of a src page) of the staging -> dsts[segment of i][ids[ids_c0 + i]]"""
+        self.calls.append(("copy_multi", n, ids_c0))
+        assert ids_c0 % 16 == 0 and ids_c0 + n <= ids.shape[-1] and starts[0] == 0 and list(starts) == sorted(starts)
+        assert all(d.arr[(0, 0)].shape[1] == row_b for d in dsts) and src.shape[-1] % row_b == 0
+
+        def run():
+            for k in src.arr:
+                i_ = ids.arr[k][0]
+                rows = src.arr[k].reshape(-1, row_b)
+                for i in range(n):
+                    if i_[ids_c0 + i] != SKIP:
+                        m = i % period if period else i
+                        seg = max(j for j, st in enumerate(starts) if m >= st)
+                        dsts[seg].arr[k][i_[ids_c0 + i]] = rows[i]
+
+        self._do(run)
+
+    def ccl_prealloc(self):
+        self.calls.append(("ccl_prealloc",))
+
+    def gather_cols(self, src, out, num_links=None):
+        """all-gather of the 8 chips of every mesh row over dim 2 into the persistent ``out``"""
+        self.calls.append(("gather_cols", src.shape[-2], out.shape[-2]))
+        assert out.shape[-2] == COLS * src.shape[-2] and out.shape[-1] == src.shape[-1]
+
+        def run():
+            for r in range(ROWS):
+                full = np.concatenate([src.arr[(r, c)] for c in range(COLS)], axis=0)
+                for c in range(COLS):
+                    out.arr[(r, c)][:] = full
+
+        self._do(run)
 
     def download(self, stage, row, col, nrows=None):
+        self.flush()
         a = stage.arr[(row, col)].copy()
         return a if nrows is None else a[:nrows]
 
@@ -87,24 +149,31 @@ class FakeOps:
 
     def push(self, stage, host):
         arr, shard_cols = host
-        for (r, c), x in stage.arr.items():
-            if shard_cols:
-                n = x.shape[0]
-                x[:] = arr[c * n : (c + 1) * n]
-            else:
-                assert arr.shape == x.shape, (arr.shape, x.shape)
-                x[:] = arr
+
+        def run():
+            for (r, c), x in stage.arr.items():
+                if shard_cols:
+                    n = x.shape[0]
+                    assert arr.shape[0] == n * COLS, (arr.shape, n)
+                    x[:] = arr[c * n : (c + 1) * n]
+                else:
+                    assert arr.shape == x.shape, (arr.shape, x.shape)
+                    x[:] = arr
+
+        self._do(run)
 
     def download_row(self, stage, row):
+        self.flush()
         return [stage.arr[(row, c)].copy() for c in range(COLS)]
 
     def sync(self):
-        pass
+        self.calls.append(("sync",))
+        self.flush()
 
 
-def make_apc(seed=0):
+def make_apc(seed=0, lazy=False):
     rng = np.random.default_rng(seed)
-    ops = FakeOps()
+    ops = FakeOps(lazy=lazy)
     pool = T([1, 1, NPAGES * PAGE_ROWS, 512], 512)
     ks = types.SimpleNamespace(geom={L: types.SimpleNamespace(NP=n) for L, n in OWNERS.items()}, store={})
     for L, n in OWNERS.items():
@@ -449,3 +518,229 @@ def test_tier_store_restore_uses_write_blocks_in_batches_and_keeps_the_order_and
             assert np.array_equal(got, ref[d])
     finally:
         tier.close()
+
+
+# ---- sharded restore (DSV41_TIER_IO_RESTORE=sharded) ----------------------------------------------------------------------------------------------------------------------------------
+def test_restore_layout_compact_key_staging_and_ids():
+    lay = TIO.TierLayout(COLS, OWNERS, {"A": 20})
+    per, P = lay.rkey_period()
+    assert per == [(2, 4, 0), (8, 4, 4), (14, 4, 8), (20, 8, 12)] and P == 20 == lay.key_col_bytes // TIO.BFP8_TILE
+    nb = 3
+    assert lay.rkey_rows(nb) == 64 and lay.rids_len(nb) == 3 * 1280 + 64  # 3 x 20 pages rounded up to 16
+    # 25 blocks: 500 pages a column against 25 x 4 x 16 = 1600 with a 16-page region a block and owner
+    assert lay.rkey_rows(25) == 512 and lay.rkey_rows(25) < lay.key_rows(25) // 3
+    blocks = [((1, 2, 3, 4), 5), ((9, 8, 7, 6), 2)]
+    ids = lay.restore_ids(blocks, nb)
+    assert len(ids) == lay.rids_len(nb)
+    assert np.array_equal(ids[: nb * 1280], lay.latent_ids([p for p, _ in blocks], nb))
+    k0 = nb * 1280
+    assert k0 % 16 == 0
+    for b, (_, slot) in enumerate(blocks):
+        for L, n, off in per:
+            assert ids[k0 + b * P + off : k0 + b * P + off + n].tolist() == [slot * n + i for i in range(n)]
+    assert (ids[k0 + 2 * P :] == SKIP).all()  # the block not given + the rounding rows
+    _refused(lambda: lay.restore_ids(blocks * 2, nb))
+    _refused(lambda: lay.restore_ids([((1, 2, 3, 4), -1)], nb))
+
+
+def test_latent_ids_vectorised_equal_the_page_by_page_definition():
+    lay = TIO.TierLayout(COLS, OWNERS, {"A": 20})
+    pages = [(7, 3, 19, 11), (0, 1, 2, 30)]
+    ids = lay.latent_ids(pages, nb=3)
+    for b, pg in enumerate(pages):
+        for j, p in enumerate(pg):
+            a = b * 1280 + j * 320
+            assert ids[a : a + 320].tolist() == list(range(p * 320, (p + 1) * 320))
+    assert (ids[2 * 1280 :] == SKIP).all()
+    _refused(lambda: lay.latent_ids([(1, 2, 3)], nb=2))
+    _refused(lambda: lay.latent_ids([(1, 2, 3, -4)], nb=2))
+
+
+def test_pack_restore_keys_puts_every_column_owner_and_block_where_the_ids_point():
+    lay = TIO.TierLayout(COLS, OWNERS, {"A": 20})
+    nb = 3
+    rng = np.random.default_rng(5)
+    secs = [rng.integers(0, 256, lay.key_bytes, dtype=np.uint8) for _ in range(2)]
+    out = np.zeros((COLS * lay.rkey_rows(nb), TIO.BFP8_TILE), dtype=np.uint8)
+    lay.pack_restore_keys(secs, nb, out)
+    kr = lay.rkey_rows(nb)
+    per, P = lay.rkey_period()
+    for b, sec in enumerate(secs):
+        for c in range(COLS):
+            for L, n, off in per:
+                want = sec[c * lay.key_col_bytes + lay._off[L] :][: n * TIO.BFP8_TILE].reshape(n, TIO.BFP8_TILE)
+                assert np.array_equal(out[c * kr + b * P + off : c * kr + b * P + off + n], want), (b, c, L)
+    # the third block was never given: its rows stay as they were (zeros), the ids say SKIP for them
+
+
+def _refused(fn):
+    try:
+        fn()
+    except ValueError:
+        return
+    raise AssertionError("a ValueError was expected")
+
+
+def _payloads(n, seed):
+    rng = np.random.default_rng(seed)
+    return {f"d{i}": rng.integers(0, 256, 829440, dtype=np.uint8).tobytes() for i in range(n)}
+
+
+def _state(apc, pool):
+    return (
+        {k: v.copy() for k, v in pool.arr.items()},
+        {L: {k: v.copy() for k, v in t.arr.items()} for L, t in apc.ks.store.items()},
+    )
+
+
+def _same_state(a, b):
+    return all(np.array_equal(a[0][k], b[0][k]) for k in a[0]) and all(
+        np.array_equal(a[1][L][k], b[1][L][k]) for L in a[1] for k in a[1][L]
+    )
+
+
+@pytest.mark.parametrize("n", [1, 2, 5, 6])
+def test_sharded_restore_equals_the_classic_restore_byte_for_byte(n):
+    """the same blocks restored through the classic path and through the sharded one leave every chip of every row (pool, key stores) identical"""
+    payload = _payloads(n, 11)
+    dst = _blocks(n, row=2)
+    res = []
+    for mode in ("classic", "sharded"):
+        io, apc, ops, pool = make_apc(seed=3)
+        io = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, batch=2, restore=mode, restore_batch=4)
+        io.build()
+        assert io.restore_batch == (4 if mode == "sharded" else 2)
+        io.set_locs(dst)
+        assert io.write_blocks([(d, memoryview(payload[d]), None) for d in dst]) == n
+        res.append((_state(apc, pool), ops))
+    assert _same_state(res[0][0], res[1][0])
+    ops = res[1][1]
+    # sharded calls (the all-gather of the warm-up not counted): 4 blocks a call, a rest of one block goes through the single-block path
+    want = {1: 0, 2: 1, 5: 1, 6: 2}[n]
+    assert len([c for c in ops.calls if c[0] == "gather_cols"]) - 1 == want
+    # two launches a sharded call (the latent pages, ONE for the keys of all four owners; the warm-up has one of each)
+    assert len([c for c in ops.calls if c[0] == "copy_multi"]) - 2 == 2 * want
+
+
+def test_sharded_restore_is_bit_exact_on_the_destination_chips_and_leaves_the_rest():
+    io, apc, ops, pool = make_apc(seed=4)
+    io = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, restore="sharded", restore_batch=3)
+    io.build()
+    payload = _payloads(3, 21)
+    dst = _blocks(3, row=1)
+    io.set_locs(dst)
+    before = _state(apc, pool)
+    assert io.write_blocks([(d, memoryview(payload[d]), None) for d in dst]) == 3
+    for d, l in dst.items():
+        a = np.frombuffer(payload[d], np.uint8)
+        for c in range(COLS):
+            got = np.concatenate([pool.arr[(1, c)][p * 320 : (p + 1) * 320] for p in l.pages])
+            assert np.array_equal(got, a[: 4 * 163840].reshape(1280, 512)), (d, c)
+        o = 4 * 163840
+        for c in range(COLS):
+            for L, np_ in sorted(OWNERS.items()):
+                seg = apc.ks.store[L].arr[(1, c)][l.key_slot * np_ : (l.key_slot + 1) * np_].reshape(-1)
+                assert np.array_equal(a[o : o + len(seg)], seg), (d, c, L)
+                o += len(seg)
+    named = {(1, p) for l in dst.values() for p in l.pages}
+    for (r, c), a in pool.arr.items():
+        for p in range(NPAGES):
+            if (r, p) not in named:
+                assert np.array_equal(a[p * 320 : (p + 1) * 320], before[0][(r, c)][p * 320 : (p + 1) * 320])
+    slots = {(1, l.key_slot) for l in dst.values()}
+    for L, n in OWNERS.items():
+        for (r, c), a in apc.ks.store[L].arr.items():
+            for sl in range(K):
+                if (r, sl) not in slots:
+                    assert np.array_equal(a[sl * n : (sl + 1) * n], before[1][L][(r, c)][sl * n : (sl + 1) * n])
+
+
+def test_sharded_restore_uploads_an_eighth_of_the_latents_and_nothing_per_block_padding():
+    io, apc, ops, pool = make_apc()
+    io = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, restore="sharded", restore_batch=4)
+    io.build()
+    rs, lay = io.rs, io.lay
+    assert (
+        rs.lat_shard.shape[-2] * COLS == rs.lat_gath.shape[-2] == 4 * 655360 // TIO.AG_PAGE
+        and rs.lat_gath.shape[-1] == TIO.AG_PAGE
+    )
+    assert rs.key_stage.shape[-2] == lay.rkey_rows(4)
+    # per chip: eighth of the latents + the column's key pages + gathered batch + ids
+    rep = io.staging_report()
+    assert rep["parts"]["restore_lat_shard"] == 4 * 655360 // 8
+    assert (
+        rep["parts"]["restore_lat_gather"] == 4 * 655360
+        and rep["parts"]["restore_key_stage"] == lay.rkey_rows(4) * TIO.BFP8_TILE
+    )
+    assert rep["per_bank"] == rep["total"] / 8
+
+
+def test_async_restore_never_refills_a_host_buffer_the_device_has_not_consumed():
+    """lazy numpy device (queued ops read the host buffers at sync): batches written back to back without a sync between them still land byte-exact (the host set alternates, a reuse syncs first)"""
+    payload = _payloads(6, 31)
+    dst = _blocks(6, row=3)
+    for asyncw in (False, True):
+        io, apc, ops, pool = make_apc(seed=6, lazy=True)
+        io = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, restore="sharded", restore_batch=2)
+        io.async_writes = asyncw
+        io.build()
+        io.set_locs(dst)
+        for i in range(0, 6, 2):  # three calls of 2 blocks (the tier_store restore groups)
+            keys = [f"d{i}", f"d{i + 1}"]
+            assert io.write_blocks([(d, memoryview(payload[d]), None) for d in keys]) == 2
+        ops.sync()
+        for d, l in dst.items():
+            a = np.frombuffer(payload[d], np.uint8)
+            for c in (0, 7):
+                got = np.concatenate([pool.arr[(3, c)][p * 320 : (p + 1) * 320] for p in l.pages])
+                assert np.array_equal(got, a[: 4 * 163840].reshape(1280, 512)), (asyncw, d, c)
+        syncs = [c for c in ops.calls if c == ("sync",)]
+        # async: the 3rd call reuses host set 0 and waits for the device: builds' warm sync + 1 reuse sync + the final one of this test
+        assert len(syncs) == (3 if asyncw else 5), (asyncw, len(syncs))
+
+
+def test_tier_store_restore_with_the_sharded_io_in_groups_of_the_restore_batch():
+    io0, apc, ops, pool = make_apc()
+    io = TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, batch=2, restore="sharded", restore_batch=2)
+    io.build()
+    cfg = TS.TierConfig(
+        enabled=True, block_payload_bytes=829440, halo_payload_bytes=TS.HALO_PAYLOAD_BYTES, host_block_slots=8, host_halo_slots=4,
+        host_retention_h=1.0, ssd_retention_h=2.0, ssd_delay_s=0.0, ssd_min_free_gib=0.0, ssd_gib=0.0, fingerprint="fp-io3", io_threads=1,
+        tick_s=0.05, expire_every_s=0.0, pin_cap=8,
+    )  # fmt: skip
+    tier = TS.make_tier(cfg, mem_available=1 << 40)
+    calls = []
+    orig = io.write_blocks
+    io.write_blocks = lambda items: (calls.append(len(items)), orig(items))[1]
+    try:
+        src = {f"d{i}": AP.TierLoc(1, tuple(range(4 * i, 4 * i + 4)), i, -1, -1) for i in range(3)}
+        io.set_locs(src)
+        parent = None
+        for i in range(3):
+            assert tier.demote_block(io, f"d{i}", parent=parent, idx=i, tip=i == 2)
+            parent = f"d{i}"
+        ref = {d: np.concatenate([pool.arr[(1, 0)][p * 320 : (p + 1) * 320] for p in l.pages]) for d, l in src.items()}
+        dst = {f"d{i}": AP.TierLoc(3, tuple(range(8 + 4 * i, 12 + 4 * i)), 3 + i, -1, -1) for i in range(3)}
+        io.set_locs(dst)
+        fetch = [("k", "d0"), ("k", "d1"), ("k", "d2")]
+        plan = TS.RestorePlan(hit_tokens=1536, hit_blocks=3, fetch=fetch, tiers={k: "host" for k in fetch}, epoch=0)
+        res = tier.restore(io, plan, timeout=5.0)
+        assert res.ok and res.blocks == 3, res
+        assert calls == [2, 1], calls
+        for d, l in dst.items():
+            for c in range(COLS):
+                got = np.concatenate([pool.arr[(3, c)][p * 320 : (p + 1) * 320] for p in l.pages])
+                assert np.array_equal(got, ref[d])
+    finally:
+        tier.close()
+
+
+def test_classic_is_the_default_and_unknown_modes_are_refused(monkeypatch):
+    monkeypatch.delenv("DSV41_TIER_IO_RESTORE", raising=False)
+    io, apc, ops, pool = make_apc()
+    assert io.restore_mode == "classic" and io.restore_batch == io.batch
+    io.build()
+    assert io.rs is None and not any(c[0] in ("gather_cols", "copy_multi", "ccl_prealloc") for c in ops.calls)
+    monkeypatch.setenv("DSV41_TIER_IO_RESTORE", "sharded")
+    assert TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None).restore_mode == "sharded"
+    _refused(lambda: TIO.PoneTierIO(apc, ops=ops, log=lambda *_: None, restore="nope"))
