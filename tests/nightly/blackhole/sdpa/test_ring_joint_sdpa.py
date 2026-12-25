@@ -9194,7 +9194,6 @@ if MESH_CONFIG.is_galaxy:
     RING_MLA_CHUNKED_PERF_CHECK_CONFIGS = [
         # (model_name, q_chunk_size, k_chunk_size, ring_size, expected_util, margin)
         # 8-device ring (Galaxy, sp=8 tp=4)
-        # Mean Galaxy utilization from Blaze prefill runs 51514352559 and 51728941387.
         ("kimi50k", 32, 640, 8, 72.52, 0.015),
         ("kimi_k3", 32, 640, 8, 70.65, DEFAULT_PERF_MARGIN),
     ]
