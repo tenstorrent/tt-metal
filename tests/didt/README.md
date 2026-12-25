@@ -131,7 +131,7 @@ with ND at +0 get a margin pass at the lowest clock plus those clocks with `--en
 lowest clock keeps the reference clean). `"force": "all"` in the fallback forces every device instead.
 
 A chip is swept once per run: an ND chip already swept in an earlier step gets a SKIP entry with `swept_in`.
-`budget_s` (weekly: 2700 s) bounds all sweeping in a run: no pass starts with less than 600 s of it left (a reset and
+`budget_s` (weekly: 3600 s) bounds all sweeping in a run: no pass starts with less than 600 s of it left (a reset and
 a mesh open alone take minutes), and each pass's timeout is the fallback's `timeout` (3600 s) cut to what is left. Chips it leaves out get a SKIP entry with `budget`; a
 margin pass it stops leaves `margin_skipped` and an `INCOMPLETE` verdict. A pass that reaches its timeout without a
 triage CSV is a FAIL (`no_summary`), not a hang. When triage names the hung devices, only those get the `HANG`

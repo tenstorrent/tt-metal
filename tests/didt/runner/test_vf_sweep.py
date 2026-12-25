@@ -279,7 +279,7 @@ def test_sweep_hang_names_the_point_and_the_hung_device(tmp_path):
 
 def test_sweep_timeout_is_no_data_not_hang(tmp_path):
     out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": "timeout"}
-    _, steps, _ = _run(tmp_path, ["nd:minimal"], outcomes=out)
+    _, steps, _ = _run(tmp_path, ["nd:minimal"], cfg=_cfg(budget_s=2700), outcomes=out)
     for sw in steps["nd:minimal"]["fallbacks"]:
         assert (sw["status"], sw["verdict"]) == ("FAIL", "NO_DATA") and "hung_at" not in sw
         # the pass timeout is cut to the budget left (2700 s of sweeping), below the fallback's 3600 s
@@ -365,7 +365,7 @@ def test_nd_only_in_a_throttled_rerun_is_not_swept(tmp_path):
 
 def test_duty_sweep_keeps_the_galaxy_mgd(tmp_path):
     out = {"nd/duty-cycle-bursty-5": "fail", "nd/duty-cycle-bursty-5_vf_sweep/sweep": SWEEP_ND1350}
-    _, _, shell = _run(tmp_path, ["nd:duty-cycle-bursty-5"], outcomes=out)
+    _, _, shell = _run(tmp_path, ["nd:duty-cycle-bursty-5"], cfg=_cfg(budget_s=2700), outcomes=out)
     (sweep,) = shell.workload_calls("nd/duty-cycle-bursty-5_vf_sweep/sweep")
     assert "TT_MESH_GRAPH_DESC_PATH" in sweep["env"]
     # duty takes --timeout 1800 as two words: both are dropped; the wall timeout is the fallback's 3600 s, cut to the
