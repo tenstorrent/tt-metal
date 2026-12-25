@@ -18,7 +18,7 @@ from .pack import pack_mxint2, pack_mxint4, pack_mxint8
 from .tilize_untilize import tilize_block, untilize_block
 from .unpack import unpack_mxint2, unpack_mxint4, unpack_mxint8
 
-# Assignment entry of an all-zero weight tile: no data in the stream, metadata word 0.
+# Assignment entry of an all-zero weight tile: no data in the stream.
 ZERO_TILE = None
 
 _PACKERS = {
@@ -39,6 +39,8 @@ COMPRESSED_FORMATS = list(_PACKERS)
 _ENTRY_FORMAT_SHIFT = 20
 _ENTRY_ADDR_MASK = (1 << _ENTRY_FORMAT_SHIFT) - 1
 _L1_ALIGNMENT = 16
+# Metadata word of a zero tile.
+_ZERO_TILE_ENTRY = 0
 
 # The random weight mixes of the tests: the share of zero tiles, and a fixed seed, so that a failing
 # variant can be reproduced.
@@ -110,7 +112,7 @@ def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):
         for c in range(ct_dim):
             data_format = assignment[k * ct_dim + c]
             if data_format is ZERO_TILE:
-                entries.append(0)
+                entries.append(_ZERO_TILE_ENTRY)
                 continue
 
             rows = slice(k * TILE_DIM, (k + 1) * TILE_DIM)
