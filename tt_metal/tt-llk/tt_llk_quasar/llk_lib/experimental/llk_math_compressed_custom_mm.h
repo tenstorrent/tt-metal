@@ -32,7 +32,8 @@ inline void _llk_math_compressed_custom_mm_init_(const DataFormat src_a_format, 
     LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
 
     // The MOP multiplies one tile, releases SrcA and steps Dest to the next output tile, for any ct_dim.
-    _llk_math_matmul_init_<MATH_FIDELITY_TYPE>(src_a_format, src_b_format, 1 /*ct_dim*/, 1 /*rt_dim*/, src_b_shape, ckernel::DEFAULT_TENSOR_SHAPE);
+    _llk_math_matmul_init_<MATH_FIDELITY_TYPE>(
+        src_a_format, src_b_format, 1 /*ct_dim*/, 1 /*rt_dim*/, src_b_shape, ckernel::DEFAULT_TENSOR_SHAPE /*src_a_shape*/);
 }
 
 /**

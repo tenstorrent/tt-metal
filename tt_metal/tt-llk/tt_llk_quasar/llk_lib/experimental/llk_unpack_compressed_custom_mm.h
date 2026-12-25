@@ -69,8 +69,8 @@ inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
 {
     // The UNPACR0 instructions issued so far have to finish before the mode changes.
     _llk_stall_cfg_on_<ckernel::p_stall::UNPACK0>();
-    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO_RMW, ENABLE);
-    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ARG_FIFO_MODE_RMW, ENABLE ? COMPRESSED_MM_ARG_FIFO_MODE : 0);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO_RMW, ENABLE /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ARG_FIFO_MODE_RMW, ENABLE ? COMPRESSED_MM_ARG_FIFO_MODE : 0 /*val*/);
 }
 
 /**
@@ -93,10 +93,10 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
 
     _llk_unpack_compressed_custom_mm_arg_fifo_cfg_<true /*ENABLE*/>();
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
-    ckernel::cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
-    ckernel::cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
-    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0);
-    ckernel::cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0 /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0 /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, 0 /*val*/);
+    ckernel::cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0 /*val*/);
 
     ckernel::load_replay_buf<COMPRESSED_MM_UNPACK_SRC_A_REPLAY_IDX, COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN>(
         [buf_desc_id_1]
@@ -155,7 +155,7 @@ inline void _llk_unpack_compressed_custom_mm_(
     // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
     // so the index is scaled as in _llk_unpack_matmul_.
     TT_SET_SRC_TILE_FACE_ROW_IDX(
-        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape));
+        ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
     // Weight tiles always unpack to Dst tile 0, from the address the ARG FIFO gives. The unpacker still adds its face
     // and row counters on both sides, so every counter of UNPACR0 is cleared and none is left to the op before.
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
@@ -164,7 +164,7 @@ inline void _llk_unpack_compressed_custom_mm_(
     const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
     {
         // Zero tiles are the rare case, so the stored tile gets the fall-through path.
-        if (__builtin_expect(_llk_compressed_custom_mm_is_zero_tile_(entry), 0))
+        if (__builtin_expect(_llk_compressed_custom_mm_is_zero_tile_(entry), 0 /*c*/))
         {
             // Nothing to read from L1: give math a zeroed SrcA bank. Like an unpack, the clear waits for the bank it
             // writes, so it does not have to wait for math to finish the previous tile.
