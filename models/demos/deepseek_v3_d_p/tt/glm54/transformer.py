@@ -32,7 +32,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     stage_config,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
@@ -280,8 +280,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     kvpe_cache,
                     cache_layer_idx=i,
                     indexer_indices=self.loop_index_sets[index_set],
-                    attention=functools.partial(
-                        layer.mla.pass2_attention,
+                    attention=Pass2Attention(
+                        layer.mla,
                         index_set=index_set,
                         window_prepared=prepared,
                         prepare_next=prepare_next,
