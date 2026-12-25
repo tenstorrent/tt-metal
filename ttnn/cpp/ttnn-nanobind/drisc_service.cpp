@@ -21,7 +21,6 @@
 
 #include <internal/drisc_service/client.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
-#include <tt_stl/assert.hpp>
 
 namespace ttnn::drisc_service {
 
@@ -77,12 +76,6 @@ void py_module(nb::module_& mod) {
                     ds::MpfeWeights{},
                     [&](uint32_t bank, uint32_t noc) {
                         const auto [local_addr, noc_x, noc_y] = control_page(bank, noc);
-                        TT_FATAL(
-                            (noc_x | noc_y) >> ds::noc_coord_bits == 0,
-                            "control page of bank {}: ({}, {}) is not a NoC coordinate",
-                            bank,
-                            noc_x,
-                            noc_y);
                         ds::DeviceControlPage page{
                             .local_addr = local_addr, .noc_xy_addr = ds::pack_noc_xy(noc_x, noc_y), .paced = true};
                         if (noc == ds::free_tile_noc && noc0_write_vcs) {

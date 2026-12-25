@@ -82,7 +82,7 @@ def test_client_seats_and_commands(device, expect_error):
         ds.Client(device, other_chip, [BANK], lambda bank, noc: (pages, core.x, core.y))
     with expect_error(RuntimeError, "must be 16 B aligned"):
         ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages + 8, core.x, core.y))
-    with expect_error(RuntimeError, "is not a NoC coordinate"):
+    with expect_error(ValueError, "not a NoC coordinate"):
         ds.Client(device, device.get_device_ids()[0], [BANK], lambda bank, noc: (pages, 1 << 6, core.y))
 
     assert client.detach()

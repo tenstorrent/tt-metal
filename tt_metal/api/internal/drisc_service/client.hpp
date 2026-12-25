@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -130,9 +131,14 @@ struct DeviceControlPage {
     // Free-tile seats only: write copies on NoC0.
     std::optional<uint32_t> noc0_write_vc = std::nullopt;
 };
-// Packs a tile's virtual coordinates as noc_xy_addr.
+// Packs a tile's virtual coordinates as noc_xy_addr. Throws when one does not fit noc_coord_bits.
 inline constexpr uint32_t noc_coord_bits = 6;
-constexpr uint32_t pack_noc_xy(uint32_t x, uint32_t y) { return (y << noc_coord_bits) | x; }
+constexpr uint32_t pack_noc_xy(uint32_t x, uint32_t y) {
+    if ((x | y) >> noc_coord_bits != 0) {
+        throw std::invalid_argument("drisc_service: not a NoC coordinate");
+    }
+    return (y << noc_coord_bits) | x;
+}
 inline constexpr uint32_t device_page_bytes = 64;
 // Words of the page. done: commands completed or discarded. holds_acked: the last holds the kernel stopped for.
 // retired: bytes landed, wrapping; a lower bound that is exact once holds_acked reaches holds.
@@ -147,7 +153,8 @@ inline constexpr uint32_t device_page_retired_word = 3;
 // reaches holds, none of this client's copies or list reads is in flight or starts. Wait for that ack before starting
 // again. Other clients of the seat keep copying.
 //
-// To drop commands before a start, write discard and then raise run, in that order.
+// To drop commands before a start, write discard and raise run only once it has landed: after a barrier, or on the same
+// NoC and static VC.
 //
 // With several issuers, the slot stops only once every start has its stop: an ack may wait for another core's stop. A
 // core that stops the slot for all of them raises holds and waits until holds_acked reaches the value it raised it to.
@@ -173,7 +180,7 @@ struct DeviceSeat {
 
 // A command's words, for a device seat's queue.
 using DeviceCommand = std::array<uint32_t, 6>;
-// From `seat`'s bank to Tensix L1, virtual coordinates. Throws when size is 0, an address or the size is not 64 B
+// From `seat`'s bank to Tensix L1, virtual coordinates. Any size: throws when it is 0, an address is not 64 B
 // aligned, a coordinate does not fit noc_coord_bits, or the source runs past the bank.
 DeviceCommand bank_copy_command(
     const DeviceSeat& seat, uint64_t src_addr, uint32_t dst_x, uint32_t dst_y, uint64_t dst_addr, uint32_t size);
