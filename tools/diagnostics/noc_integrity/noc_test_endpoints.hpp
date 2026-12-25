@@ -15,9 +15,8 @@ namespace tt::tt_metal::distributed {
 class MeshDevice;
 }  // namespace tt::tt_metal::distributed
 
-// Destinations for the NOC integrity test (tests/didt/test_noc_integrity.py) beyond Tensix, Ethernet and each GDDR
-// channel's preferred NIU.
-namespace tt::tt_metal::internal::noc_test {
+// Destinations for the NOC integrity screens beyond Tensix, Ethernet and each GDDR channel's preferred NIU.
+namespace tt::tt_metal::noc_integrity::noc_test {
 
 enum class EndpointKind : uint8_t { DRAM, PCIE, ARC, L2CPU };
 
@@ -68,4 +67,4 @@ void host_multicast_write(
     const std::vector<uint32_t>& words,
     uint8_t noc);
 
-}  // namespace tt::tt_metal::internal::noc_test
+}  // namespace tt::tt_metal::noc_integrity::noc_test

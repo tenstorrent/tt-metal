@@ -16,7 +16,7 @@ class MeshDevice;
 
 // Ethernet-core queries: a chip's Ethernet cores and their free L1, for host code that tests the NOC paths to and from
 // them, e.g. the NOC integrity tests.
-namespace tt::tt_metal::internal::ethernet {
+namespace tt::tt_metal::noc_integrity::ethernet {
 
 struct EthernetCore {
     CoreCoord logical;       // logical Ethernet coordinate
@@ -36,4 +36,4 @@ struct EthernetL1Range {
 };
 EthernetL1Range get_common_unreserved_l1_range(const distributed::MeshDevice& mesh_device);
 
-}  // namespace tt::tt_metal::internal::ethernet
+}  // namespace tt::tt_metal::noc_integrity::ethernet

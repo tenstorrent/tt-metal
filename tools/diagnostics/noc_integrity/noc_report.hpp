@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -15,11 +16,14 @@
 
 #include "noc_plan.hpp"
 
-// What the NOC integrity test logs about its result records, in test_noc_integrity.py's words: the pair, failure and
-// hang lines, NOC FAILURE SUMMARY and the end-of-run NOC link report. The didt runner parses some of them
-// (tests/didt/runner/noc_hang.py, noc_report.py), so they must stay identical to the Python test's.
-namespace tt::tt_metal::noc_eth {
+// What the NOC integrity screen logs about its result records: the pair, failure and hang lines, NOC FAILURE SUMMARY
+// and the end-of-run NOC link report. The didt runner parses some of them (tests/didt/runner/noc_hang.py,
+// noc_report.py): change them together.
+namespace tt::tt_metal::noc_integrity {
 
+// from_host_multicast's records carry one transaction type, PCIE_TXN, which txn_str then names "host multicast through
+// the PCIe tile"; read_settings sets it for the case that runs (false: the kernel's types only)
+void set_host_txn_name(bool host);
 // A transaction type, e.g. "vc 3, linked, 64 B"
 std::string txn_str(uint32_t txn, int64_t packet_size);
 // Every transaction type in mask, e.g. "all 16" (all that ran) or "vc 0, 2048 B; vc 0, linked, 2048 B"
@@ -33,6 +37,14 @@ bool is_clean(const Record& record);
 // A record in words, e.g. "3 words in 6 transfers, first at +0x40, expected 0x..., got 0x... (PRBS, vc 2, 2048 B,
 // iteration 0)"
 std::string describe(const Plan& plan, const Record& record);
+
+// What tt-metal's L1 ECC halt record (L1_ECC_HALT_WORDS words) says, in tt-metal's words
+// (tt_metal/impl/debug/l1_ecc_halt.cpp), e.g. "halted on an L1 double-bit error at bank 31 row 2631 (L1 0x148ff0)
+// (program 6, L1 DBE count 1, L1 SBE count 9)", or none when the core has not halted. Like tt-metal, assumes the
+// default L1 bank interleave (16 B words, 32 banks).
+std::optional<std::string> l1_ecc_halt_str(const std::vector<uint32_t>& record);
+// The wedged-chips summary's note on sources halted on an L1 ECC error: "; L1 ECC halt on src <s>, <s>", or ""
+std::string l1_ecc_halt_note(const std::vector<std::string>& halted);
 
 // "NOC mismatch|failure: <chip> src <s> -> dst <d>[<via>] @<addr> <noc>: <record>"
 std::string pair_line(
@@ -88,4 +100,4 @@ private:
     std::map<PairKey, std::set<int64_t>> run_rounds_;  // and the rounds it failed in (cases that run more than one)
 };
 
-}  // namespace tt::tt_metal::noc_eth
+}  // namespace tt::tt_metal::noc_integrity

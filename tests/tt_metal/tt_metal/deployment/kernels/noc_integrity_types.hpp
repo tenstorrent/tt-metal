@@ -72,8 +72,8 @@ enum : uint32_t {
 };
 
 // A destination whose x is NOC_DEST_DRAM_BANK addresses DRAM bank y (address = offset inside the bank) through the
-// firmware's per-NOC bank table, which picks that bank's endpoint for the kernel's NOC. The host
-// (tests/didt/test_noc_integrity.py) cannot look up DRAM endpoints per NOC from Python.
+// firmware's per-NOC bank table, which picks that bank's endpoint for the kernel's NOC, so the host
+// (tools/diagnostics/noc_integrity) need not look DRAM endpoints up per NOC.
 enum : uint32_t { NOC_DEST_DRAM_BANK = 0xFFFF };
 
 // A destination whose x is NOC_DEST_PCIE is host memory through the PCIe tile (Blackhole): the address is an offset in

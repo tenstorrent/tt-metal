@@ -15,7 +15,9 @@
 #include <future>
 #include <iterator>
 #include <mutex>
+#include <numeric>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -27,12 +29,13 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "didt_report.hpp"
-#include "vf_sweep.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "noc_test_endpoints.hpp"
+#include "vf_sweep.hpp"
 
-namespace tt::tt_metal::noc_eth {
+namespace tt::tt_metal::noc_integrity {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -43,21 +46,20 @@ Clock::duration wait_duration(double seconds) {
     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
 }
 
-// As the Python test reads a core's L1 (ttnn.experimental.reload.read_core_l1, which is detail::ReadFromDeviceL1): an
-// L1 barrier on the chip, then the read
+// A core's L1 as detail::ReadFromDeviceL1 reads it: an L1 barrier on the chip, then the read
 std::vector<uint32_t> read_l1(ChipId chip, const CoreCoord& virtual_core, uint64_t addr, uint32_t bytes) {
     const auto& cluster = MetalContext::instance().get_cluster();
     cluster.l1_barrier(chip);
     return cluster.read_core<uint32_t>(chip, virtual_core, addr, bytes);
 }
 
-// Python's (str(e).splitlines() or [repr(e)])[0]
+// The first line of an exception's text
 std::string first_line(const std::exception& e) {
     const std::string_view what = e.what();
     return what.empty() ? std::string("exception") : std::string(what.substr(0, what.find_first_of("\r\n")));
 }
 
-// A launch's wait that ran out of time, as the Python test's TimeoutError
+// A launch's wait that ran out of time
 class WaitTimeout : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -76,9 +78,9 @@ void log_block(const std::vector<std::string>& lines) {
     }
 }
 
-// The Python test's _release_vf_forces: _exit skips the sweep's release, so first name the VF sweep point that wedged
-// and release the forced AICLK and VDD, so the chips are left at the firmware's clock and voltage. At most RELEASE_S:
-// a chip that no longer answers must not keep the process from exiting.
+// _exit skips the sweep's release, so first name the VF sweep point that wedged and release the forced AICLK and VDD,
+// so the chips are left at the firmware's clock and voltage. At most RELEASE_S: a chip that no longer answers must not
+// keep the process from exiting.
 void release_vf_forces(didt::VfSweep* sweep) {
     if (sweep == nullptr || sweep->released()) {
         return;
@@ -126,6 +128,30 @@ void release_vf_forces(didt::VfSweep* sweep) {
     std::fflush(stdout);
     std::fflush(stderr);
     std::_Exit(EXIT_WEDGED);
+}
+
+// A slice the host multicasts (from_host_multicast), in the kernel's six kinds: walking ones and zeroes, checkerboard
+// and its inverse, address, PRBS (std::mt19937, seeded per chip, group, pass, NOC and pattern)
+std::vector<uint32_t> host_pattern(uint32_t pattern, uint32_t iteration, uint64_t addr, uint32_t words, uint32_t seed) {
+    std::vector<uint32_t> v(words);
+    std::mt19937 prbs(seed);
+    for (uint32_t i = 0; i < words; i++) {
+        switch (pattern) {
+            case NOC_PATTERN_WALKING_ONES: v[i] = 1u << ((i + iteration) % 32); break;
+            case NOC_PATTERN_WALKING_ZEROES: v[i] = ~(1u << ((i + iteration) % 32)); break;
+            case NOC_PATTERN_CHECKERBOARD: v[i] = i % 2 == 0 ? 0xAAAAAAAAu : 0x55555555u; break;
+            case NOC_PATTERN_CHECKERBOARD_INV: v[i] = i % 2 == 0 ? 0x55555555u : 0xAAAAAAAAu; break;
+            case NOC_PATTERN_ADDRESS:
+                v[i] = static_cast<uint32_t>(addr / 4 + i + uint64_t{iteration} * 0x01010101u);
+                break;
+            default: v[i] = static_cast<uint32_t>(prbs()); break;
+        }
+    }
+    return v;
+}
+
+bool is_progress_state(uint32_t state) {
+    return state == NOC_STATE_RUNNING || state == NOC_STATE_DONE || state == NOC_STATE_ABORTED;
 }
 
 }  // namespace
@@ -179,21 +205,27 @@ NocRun::NocRun(std::shared_ptr<distributed::MeshDevice> mesh, Case test_case) :
             programs_[b][noc].resize(plan_.num_waves);
             for (uint32_t wave = 0; wave < plan_.num_waves; wave++) {
                 for (uint32_t batch = 0; batch < plan_.windows[noc].size(); batch++) {
+                    // The back-to-back round runs the sweeps and fan-outs again, not the hop chains
+                    const bool hops = plan_.windows[noc][batch].label.starts_with("hops");
+                    const Round& round = plan_.p.rounds[b];
                     programs_[b][noc][wave].push_back(
-                        starts ? make_workload(plan_.launch_nocs(noc), wave, batch, plan_.p.rounds[b]) : nullptr);
+                        starts && !(round.back_to_back && hops)
+                            ? make_workload(plan_.launch_nocs(noc), wave, batch, round)
+                            : nullptr);
                 }
             }
         }
     }
 }
 
-std::vector<uint32_t> NocRun::compile_args(uint32_t noc, uint32_t batch, ChipId chip, const Round& round) const {
+std::vector<uint32_t> NocRun::compile_args(
+    const CoreLayout& layout, uint32_t noc, uint32_t batch, ChipId chip, const Round& round) const {
     const Settings& p = plan_.p;
-    const CoreLayout& layout = plan_.eth_layout;
     const bool inject = p.inject_txn != NOC_INJECT_ANY && (p.inject_chip == -1 || p.inject_chip == chip);
     return {
         static_cast<uint32_t>(layout.progress[noc]),
-        static_cast<uint32_t>(plan_.results_addr(noc, batch)),
+        static_cast<uint32_t>(
+            layout.results + (uint64_t{noc} * plan_.max_dests + plan_.windows[noc][batch].offset) * RECORD_BYTES),
         static_cast<uint32_t>(layout.src[noc]),
         static_cast<uint32_t>(layout.readback[noc]),
         static_cast<uint32_t>(p.slice_size),
@@ -215,7 +247,7 @@ std::unique_ptr<distributed::MeshWorkload> NocRun::make_workload(
     auto workload = std::make_unique<distributed::MeshWorkload>();
     bool empty = true;
     for (const ChipPlan& chip : plan_.chips) {
-        // One kernel per NOC and Ethernet mode (active or idle), in the order the sources show them; both NOCs at
+        // One kernel per NOC (and Ethernet mode, active or idle), in the order the sources show them; both NOCs at
         // once: a kernel per NOC on each core, on that NOC's processor
         struct Group {
             uint32_t noc = 0;
@@ -247,17 +279,30 @@ std::unique_ptr<distributed::MeshWorkload> NocRun::make_workload(
             for (const size_t i : indices) {
                 cores.emplace_back(chip.sources[i].logical, chip.sources[i].logical);
             }
-            const auto [processor, kernel_noc] = plan_.eth_risc_noc(active, noc);
-            const KernelHandle kernel = CreateKernel(
-                program,
-                KERNEL,
-                CoreRangeSet(std::move(cores)),
-                EthernetConfig{
-                    .eth_mode = active ? Eth::SENDER : Eth::IDLE,
-                    .noc = kernel_noc != 0 ? NOC::NOC_1 : NOC::NOC_0,
-                    .processor = processor != 0 ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
-                    .compile_args = compile_args(noc, batch, chip.id, round),
-                });
+            KernelHandle kernel = 0;
+            if (chip.sources[indices.front()].kind == "eth") {
+                const auto [processor, kernel_noc] = plan_.eth_risc_noc(active, noc);
+                kernel = CreateKernel(
+                    program,
+                    KERNEL,
+                    CoreRangeSet(std::move(cores)),
+                    EthernetConfig{
+                        .eth_mode = active ? Eth::SENDER : Eth::IDLE,
+                        .noc = kernel_noc != 0 ? NOC::NOC_1 : NOC::NOC_0,
+                        .processor = processor != 0 ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
+                        .compile_args = compile_args(plan_.eth_layout, noc, batch, chip.id, round),
+                    });
+            } else {  // a Tensix core: NOC0's kernel on BRISC, NOC1's on NCRISC
+                kernel = CreateKernel(
+                    program,
+                    KERNEL,
+                    CoreRangeSet(std::move(cores)),
+                    DataMovementConfig{
+                        .processor = noc != 0 ? DataMovementProcessor::RISCV_1 : DataMovementProcessor::RISCV_0,
+                        .noc = noc != 0 ? NOC::RISCV_1_default : NOC::RISCV_0_default,
+                        .compile_args = compile_args(plan_.tensix_layout, noc, batch, chip.id, round),
+                    });
+            }
             for (const size_t i : indices) {
                 const Source& s = chip.sources[i];
                 const size_t end = std::min<size_t>(window.offset + window.size, s.targets[noc].size());
@@ -282,10 +327,14 @@ std::unique_ptr<distributed::MeshWorkload> NocRun::make_workload(
 
 void NocRun::clear_results() {
     distributed::Finish(mesh_->mesh_command_queue(0));
-    // Only the records each source uses, per NOC
+    // Only the records each source uses, per NOC: a source that writes only to the Ethernet cores and the next core in
+    // its row has a few of them. The host keeps its own records.
     const auto& cluster = MetalContext::instance().get_cluster();
     for (const ChipPlan& chip : plan_.chips) {
         for (const Source& s : chip.sources) {
+            if (s.kind == "pcie") {
+                continue;
+            }
             for (uint32_t noc = 0; noc < 2; noc++) {
                 const std::vector<uint32_t> stale(s.targets[noc].size() * RECORD_WORDS, STATUS_STALE);
                 if (!stale.empty()) {
@@ -293,7 +342,7 @@ void NocRun::clear_results() {
                         chip.id,
                         s.virtual_core,
                         stale,
-                        plan_.eth_layout.results + uint64_t{noc} * plan_.max_dests * RECORD_BYTES);
+                        plan_.layout(s).results + uint64_t{noc} * plan_.max_dests * RECORD_BYTES);
                 }
             }
         }
@@ -306,6 +355,10 @@ void NocRun::run_pass() {
         return;
     }
     passes_++;
+    if (plan_.host_mcast) {
+        run_host_pass();
+        return;
+    }
     for (size_t b = 0; b < programs_.size(); b++) {
         round_ = b;
         if (b > 0) {
@@ -313,6 +366,151 @@ void NocRun::run_pass() {
         }
         run_launches();
     }
+}
+
+void NocRun::run_host_pass() {
+    const Settings& p = plan_.p;
+    const auto slice = static_cast<uint32_t>(p.slice_size);
+    const uint32_t words = slice / 4;
+    const std::vector<uint32_t> poison(words + 4, NOC_MCAST_POISON);
+    const auto& cluster = MetalContext::instance().get_cluster();
+    for (const uint32_t noc : p.pcie_nocs) {
+        for (const ChipPlan& chip : plan_.chips) {
+            const std::vector<Target>& dests = chip.sources.front().targets[noc];
+            std::vector<Record> records(dests.size(), Record{NOC_STATUS_DONE});
+            const bool inject = p.inject_txn == PCIE_TXN && (p.inject_chip == -1 || p.inject_chip == chip.id);
+            for (size_t g = 0; g < dests.size();) {
+                size_t end = g + 1;
+                while (end < dests.size() && (dests[end].dest->flags & NOC_MCAST_FIRST) == 0) {
+                    end++;
+                }
+                const Target& first = dests[g];
+                const auto& r = first.dest->lrect;
+                const CoreCoord start(r[0], r[1]);
+                const CoreCoord stop(r[2], r[3]);
+                for (uint32_t it = 0; it < p.iterations; it++) {
+                    for (uint32_t pattern = 0; pattern < NOC_PATTERN_COUNT; pattern++) {
+                        const uint32_t seed = 0x9E3779B9u ^ (static_cast<uint32_t>(chip.id) << 24) ^
+                                              (static_cast<uint32_t>(g) << 12) ^ (it << 8) ^ (noc << 4) ^ pattern;
+                        const std::vector<uint32_t> data = host_pattern(pattern, it, first.addr, words, seed);
+                        flag_seq_++;
+                        for (size_t k = g; k < end; k++) {
+                            const Dest& d = *dests[k].dest;
+                            if ((d.flags & NOC_MCAST_LEAK) != 0) {
+                                cluster.write_core(chip.id, CoreCoord(d.x, d.y), poison, dests[k].addr);
+                            }
+                        }
+                        noc_test::host_multicast_write(
+                            *mesh_, chip.coord, start, stop, first.addr, data, static_cast<uint8_t>(noc));
+                        noc_test::host_multicast_write(
+                            *mesh_, chip.coord, start, stop, first.addr + slice, {flag_seq_}, static_cast<uint8_t>(noc));
+                        for (size_t k = g; k < end; k++) {
+                            const Dest& d = *dests[k].dest;
+                            std::vector<uint32_t> got =
+                                cluster.read_core<uint32_t>(chip.id, CoreCoord(d.x, d.y), dests[k].addr, slice + 16);
+                            if (inject && (p.inject_xy[0] == NOC_INJECT_ANY || p.inject_xy[0] == d.x) &&
+                                (p.inject_xy[1] == NOC_INJECT_ANY || p.inject_xy[1] == d.y)) {
+                                got.at(0) ^= 1;  // test-only fault, in the data and in the flag
+                                got.at(words) ^= 1;
+                            }
+                            const bool leak = (d.flags & NOC_MCAST_LEAK) != 0;
+                            Record& rec = records[k];
+                            uint32_t bad = 0;
+                            for (uint32_t j = 0; j <= words; j++) {
+                                const uint32_t want = leak ? NOC_MCAST_POISON : (j < words ? data[j] : flag_seq_);
+                                if (got.at(j) == want) {
+                                    continue;
+                                }
+                                if (bad == 0 && rec[NOC_RESULT_MISMATCHES] == 0) {
+                                    rec[NOC_RESULT_FIRST_OFFSET] = j * 4;
+                                    rec[NOC_RESULT_EXPECTED] = want;
+                                    rec[NOC_RESULT_ACTUAL] = got[j];
+                                    rec[NOC_RESULT_PATTERN] = pattern;
+                                    rec[NOC_RESULT_ITERATION] = it;
+                                    rec[NOC_RESULT_TXN] = PCIE_TXN;
+                                }
+                                bad++;
+                            }
+                            if (bad > 0) {
+                                rec[NOC_RESULT_MISMATCHES] += bad;
+                                rec[NOC_RESULT_TXN_MASK] |= 1u << PCIE_TXN;
+                            }
+                            rec[NOC_RESULT_TRANSFERS]++;
+                        }
+                    }
+                }
+                g = end;
+            }
+            for (size_t k = 0; k < records.size(); k++) {
+                const PairKey key{chip.id, 0, noc, k};
+                const auto kept = latched_.find(key);
+                if (kept == latched_.end() || is_clean(kept->second)) {
+                    latched_[key] = records[k];
+                }
+            }
+        }
+    }
+}
+
+template <typename Read>
+std::map<size_t, std::string> NocRun::l1_ecc_halts(
+    const ChipPlan& chip, const std::vector<size_t>& sources, Read read) const {
+    std::vector<size_t> tensix;
+    for (const size_t i : sources) {
+        if (chip.sources[i].kind == "tensix") {
+            tensix.push_back(i);
+        }
+    }
+    std::map<size_t, std::string> halts;
+    if (tensix.empty()) {
+        return halts;
+    }
+    std::optional<uint64_t> addr;
+    {
+        const std::lock_guard lock(halt_addr_mutex_);
+        addr = l1_ecc_halt_addr_;
+    }
+    if (!addr) {
+        // The progress word the kernel writes it to, read from a Tensix source of this chip that has run: those not
+        // among these first (they finished this launch), at most 4, stopping at the first read that fails
+        std::vector<size_t> candidates;
+        for (const bool among : {false, true}) {
+            for (size_t i = 0; i < chip.sources.size() && candidates.size() < 4; i++) {
+                const bool listed = std::find(tensix.begin(), tensix.end(), i) != tensix.end();
+                if (chip.sources[i].kind == "tensix" && listed == among) {
+                    candidates.push_back(i);
+                }
+            }
+        }
+        for (const size_t i : candidates) {
+            std::vector<uint32_t> progress;
+            try {
+                progress = read(i, plan_.layout(chip.sources[i]).progress[0], NOC_PROGRESS_WORDS * sizeof(uint32_t));
+            } catch (const std::exception&) {
+                break;
+            }
+            const uint32_t at = progress.at(NOC_PROGRESS_L1_ECC_HALT);
+            if (is_progress_state(progress.at(NOC_PROGRESS_STATE)) && 0 < at && at < plan_.tensix_layout.progress[0] &&
+                at % 4 == 0) {
+                addr = at;
+                const std::lock_guard lock(halt_addr_mutex_);
+                l1_ecc_halt_addr_ = at;
+                break;
+            }
+        }
+    }
+    for (const size_t i : addr ? tensix : std::vector<size_t>{}) {
+        std::vector<uint32_t> record;
+        try {
+            record = read(i, *addr, L1_ECC_HALT_WORDS * sizeof(uint32_t));
+        } catch (const std::exception&) {
+            break;
+        }
+        if (auto text = l1_ecc_halt_str(record)) {
+            halts.emplace(i, std::move(*text));
+        }
+    }
+    return halts;
 }
 
 std::string NocRun::where(const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const {
@@ -354,7 +552,7 @@ void NocRun::run_launches() {
                 if (plan_.p.exit_on_hang) {
                     exit_wedged(chips, vf_sweep_);
                 }
-                throw std::runtime_error(wedged_.at(chips.front()));  // as Python re-raises the wait's error
+                throw std::runtime_error(wedged_.at(chips.front()));  // the wait's error
             }
         }
     }
@@ -404,24 +602,28 @@ void NocRun::launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, ui
         }
     }
     // Else the first chip whose sources never started the launch
+    bool unreadable = false;
     for (size_t k = 0; !stuck && k < plan_.device_ids.size(); k++) {
         const ChipId d = plan_.device_ids[k];
         const ChipPlan& chip = plan_.chip(d);
         try {
             for (const uint32_t noc : nocs) {
                 const auto sources = plan_.batch_sources(chip, noc, wave, batch);
-                if (!sources.empty() &&
-                    read_l1(d, chip.sources[sources.front().first].virtual_core, plan_.results_addr(noc, batch), 4)
-                            .at(0) == STATUS_STALE) {
+                if (sources.empty()) {
+                    continue;
+                }
+                const Source& s = chip.sources[sources.front().first];
+                if (read_l1(d, s.virtual_core, plan_.results_addr(s, noc, batch), 4).at(0) == STATUS_STALE) {
                     stuck = d;
                 }
             }
         } catch (const std::exception&) {
             stuck = d;  // a read that fails names the chip as well
+            unreadable = true;
         }
     }
     if (!stuck) {
-        // Which chip blocks is not known: name the last one, as the Python test does
+        // Which chip blocks is not known: name the last one
         log_error(
             tt::LogTest, "NOC integrity: launch {} did not return after {:g} s; every chip started it", where, wait_s_);
         stuck = plan_.device_ids.back();
@@ -436,10 +638,33 @@ void NocRun::launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, ui
         aborted != aborted_.end()
             ? fmt::format("after src {} on this chip stopped on a barrier timeout", aborted->second)
             : std::string("and this chip's sources never started it"));
+    // A Tensix core halted on an L1 ECC error never finishes its kernel, and then blocks the next launch
+    const ChipPlan& chip = plan_.chip(*stuck);
+    std::map<size_t, std::string> halts;
+    if (!unreadable) {
+        std::vector<size_t> all(chip.sources.size());
+        std::iota(all.begin(), all.end(), size_t{0});
+        halts = l1_ecc_halts(chip, all, [&](size_t i, uint64_t addr, uint32_t bytes) {
+            return read_l1(*stuck, chip.sources[i].virtual_core, addr, bytes);
+        });
+    }
+    std::vector<std::string> halted;
+    for (const auto& [i, text] : halts) {
+        log_error(tt::LogTest, "NOC hang: {} src {}: its BRISC is {}", didt::chip_name(*stuck), chip.sources[i].name, text);
+        halted.push_back(chip.sources[i].name);
+    }
     log_error(
         tt::LogTest,
         "{}",
-        wedged_line(plan_, *stuck, nocs, wave, batch, passes_, round_label(), "the launch never reached it"));
+        wedged_line(
+            plan_,
+            *stuck,
+            nocs,
+            wave,
+            batch,
+            passes_,
+            round_label(),
+            "the launch never reached it" + l1_ecc_halt_note(halted)));
     exit_wedged({*stuck}, vf_sweep_);
 }
 
@@ -486,7 +711,7 @@ void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
                 failed_read = reported ? w->failed_read : w->reading;
                 lines.swap(w->lines);
             }
-            // A host read that has not returned after the wait limit: the Python test would wait on it forever
+            // A host read that has not returned after the wait limit
             const ChipPlan& chip = plan_.chip(w->chip);
             const Source& s = chip.sources[*stuck];
             const std::string head = hang_head(plan_, w->chip, s, noc, batch);
@@ -550,7 +775,6 @@ void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
 
 void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch) const {
     const ChipPlan& chip = plan_.chip(w.chip);
-    const uint64_t results = plan_.results_addr(noc, batch);
     const uint32_t first = plan_.windows[noc][batch].offset;
     // A host read the main thread can give up on: past the wait limit it names this chip, and the thread then ends
     // without a word
@@ -596,7 +820,8 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 std::vector<std::pair<size_t, uint32_t>> still;
                 for (const auto& [i, n] : pending) {
                     reading = i;
-                    const std::vector<uint32_t> words = read(i, results, n * RECORD_BYTES);
+                    const std::vector<uint32_t> words =
+                        read(i, plan_.results_addr(chip.sources[i], noc, batch), n * RECORD_BYTES);
                     reading.reset();
                     bool stale = false;
                     bool unfinished = false;
@@ -673,29 +898,45 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 w.failed_read = reading;
             }
             // One "NOC hang" line per source that did not finish: where it stopped, from its progress words, or that it
-            // never started. Stops at the first read that fails: a wedged NOC fails every read of the chip.
+            // never started, and for a Tensix source whose BRISC tt-metal's L1 ECC handler halted, what its halt record
+            // says. Stops at the first read that fails: a wedged NOC fails every read of the chip.
+            std::map<size_t, std::string> halts;
+            if (!reading) {
+                std::vector<size_t> stuck;
+                stuck.reserve(pending.size());
+                for (const auto& [i, n] : pending) {
+                    stuck.push_back(i);
+                }
+                halts = l1_ecc_halts(chip, stuck, read);
+            }
+            std::vector<std::string> halted;
+            for (const auto& [i, text] : halts) {
+                halted.push_back(chip.sources[i].name);
+            }
             for (const auto& [i, n] : pending) {
                 const Source& s = chip.sources[i];
                 const std::string head = hang_head(plan_, w.chip, s, noc, batch);
+                const auto halt = halts.find(i);
+                const std::string note = halt == halts.end() ? "" : fmt::format("; its BRISC is {}", halt->second);
                 if (reading == i) {
                     add(fmt::format("{}: its host read failed, progress unknown", head));
                     break;
                 }
                 if (const auto it = started.find(i); it == started.end() || !it->second) {
-                    add(fmt::format("{}: never started (its results of this launch were never written)", head));
+                    add(fmt::format("{}: never started (its results of this launch were never written){}", head, note));
                     continue;
                 }
                 std::vector<uint32_t> progress;
                 try {
                     progress = read(
                         i,
-                        plan_.eth_layout.progress[noc],
+                        plan_.layout(s).progress[noc],
                         static_cast<uint32_t>(NOC_PROGRESS_WORDS * sizeof(uint32_t)));
                 } catch (const std::exception& unreadable) {
                     add(fmt::format("{}: progress unreadable: {}", head, first_line(unreadable)));
                     break;
                 }
-                add(fmt::format("{}: {}", head, stuck_text(plan_, s, noc, batch, progress)));
+                add(fmt::format("{}: {}{}", head, stuck_text(plan_, s, noc, batch, progress), note));
             }
             add(wedged_line(
                 plan_,
@@ -706,10 +947,10 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 passes_,
                 round_label(),
                 fmt::format(
-                    "{} source(s) did not finish{}",
+                    "{} source(s) did not finish{}{}",
                     pending.size(),
-                    reading ? fmt::format("; host read of src {} failed", chip.sources[*reading].name)
-                            : std::string())));
+                    reading ? fmt::format("; host read of src {} failed", chip.sources[*reading].name) : std::string(),
+                    l1_ecc_halt_note(halted))));
             std::vector<std::string> lines;
             {
                 const std::lock_guard lock(w.mutex);
@@ -742,7 +983,7 @@ std::vector<std::vector<uint32_t>> NocRun::read_outputs() {
                     } else {
                         if (!fresh) {
                             fresh = read_l1(
-                                d, s.virtual_core, plan_.eth_layout.results, 2 * plan_.max_dests * RECORD_BYTES);
+                                d, s.virtual_core, plan_.layout(s).results, 2 * plan_.max_dests * RECORD_BYTES);
                         }
                         std::copy_n(
                             fresh->begin() + (uint64_t{noc} * plan_.max_dests + k) * RECORD_WORDS,
@@ -768,4 +1009,4 @@ std::vector<std::vector<uint32_t>> NocRun::read_outputs() {
     return outputs;
 }
 
-}  // namespace tt::tt_metal::noc_eth
+}  // namespace tt::tt_metal::noc_integrity

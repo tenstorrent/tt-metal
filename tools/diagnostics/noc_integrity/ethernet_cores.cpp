@@ -2,17 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <internal/ethernet_cores.hpp>
+#include "ethernet_cores.hpp"
 
 #include <algorithm>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt_stl/assert.hpp>
 
-#include "context/metal_context.hpp"
+#include "impl/context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "llrt/tt_cluster.hpp"
 
-namespace tt::tt_metal::internal::ethernet {
+namespace tt::tt_metal::noc_integrity::ethernet {
 
 namespace {
 IDevice* local_device(const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
@@ -57,4 +57,4 @@ EthernetL1Range get_common_unreserved_l1_range(const distributed::MeshDevice& me
     };
 }
 
-}  // namespace tt::tt_metal::internal::ethernet
+}  // namespace tt::tt_metal::noc_integrity::ethernet
