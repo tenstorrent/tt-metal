@@ -49,6 +49,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // start at tile 0 of its buffer descriptor.
     const std::uint32_t start_l1_tile_idx_0 = params.TILE_CNT - params.KT_DIM;
 
+    // Leave every counter of UNPACR0 at a value another op could have left there: the op must not depend on them.
+    constexpr std::uint32_t STALE_COUNTER_VALUE = 3;
+    for (const std::uint32_t counter : {ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_set_inc_sel::FACE_SEL, ckernel::p_set_inc_sel::ROW_SEL})
+    {
+        TT_SET_SRC_TILE_FACE_ROW_IDX(counter, ckernel::p_unpacr::UNP_A, STALE_COUNTER_VALUE);
+        TT_SET_DST_TILE_FACE_ROW_IDX(counter, ckernel::p_unpacr::UNP_A, STALE_COUNTER_VALUE);
+    }
+
     _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
     // The metadata address is a byte address, not L1_ADDRESS(): the RISC-V reads it.
     _llk_unpack_compressed_custom_mm_(L1_ADDRESS(params.buffer_B[0]), params.buffer_C[0], params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
