@@ -41,7 +41,7 @@ class TtV41Query(LightweightModule):
         kv = rope.forward(self.kv_norm(fused[..., self.rank :]))
         index_latent = None
         if self.index_owner:
-            index_latent = latent
+            index_latent = ttnn.typecast(latent, ttnn.bfloat8_b)
             latent = ttnn.multiply(latent, self.scale, dtype=ttnn.bfloat8_b)
         if self.banked:
             q = ttnn.experimental.deepseek_prefill.banked_projection(latent, self.wq_b)

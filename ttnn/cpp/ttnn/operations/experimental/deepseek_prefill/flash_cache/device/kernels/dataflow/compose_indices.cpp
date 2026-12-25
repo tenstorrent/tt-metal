@@ -8,9 +8,11 @@
 constexpr uint32_t capacity = get_compile_time_arg_val(0);
 constexpr uint32_t offset = get_compile_time_arg_val(1);
 constexpr uint32_t k = get_compile_time_arg_val(2);
+constexpr uint32_t ranks = k < flash_history::candidates ? k : flash_history::candidates;
 constexpr uint32_t stride = get_compile_time_arg_val(3);
 constexpr uint32_t output_width = get_compile_time_arg_val(4);
-constexpr auto meta_args = TensorAccessorArgs<5>();
+constexpr bool native_ties = get_compile_time_arg_val(5);
+constexpr auto meta_args = TensorAccessorArgs<6>();
 constexpr auto score_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto rank_args = TensorAccessorArgs<score_args.next_compile_time_args_offset()>();
 constexpr auto output_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
@@ -35,11 +37,8 @@ void kernel_main() {
         const uint32_t pos = start + chip * 160 + row;
         const uint32_t visible = pos < end && pos < capacity * 2 ? (pos + 1) / 2 : 0;
         if (visible > flash_history::limit) {
-            // Either sorted page supplies the same 1024-rank overfetch. A clipped tie is resolved from scores.
-            noc_async_read(
-                ranked.get_noc_addr(row),
-                reinterpret_cast<uint32_t>(candidates),
-                flash_history::candidates * sizeof(uint32_t));
+            // A narrow rank page needs the score prefix to resolve its boundary tie.
+            noc_async_read(ranked.get_noc_addr(row), reinterpret_cast<uint32_t>(candidates), ranks * sizeof(uint32_t));
             noc_async_read_barrier();
             invalidate_l1_cache();
         }
@@ -64,9 +63,9 @@ void kernel_main() {
         };
         if constexpr (output_width == flash_history::limit) {
             // Dispatch deduplicates absolute history rows before attaching the local window.
-            flash_history::compose_pairs(candidates, ids, scratch, bins, visible, 0, score);
+            flash_history::compose_pairs<0, ranks, native_ties>(candidates, ids, scratch, bins, visible, 0, score);
         } else {
-            flash_history::attention_indices<stride>(
+            flash_history::attention_indices<stride, ranks, native_ties>(
                 candidates, ids, scratch, bins, score, visible, offset, slot, start, pos, end);
         }
         noc_async_write(dest, output.get_noc_addr(row), output_width * 4);

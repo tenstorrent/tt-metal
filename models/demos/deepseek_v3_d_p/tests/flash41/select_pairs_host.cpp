@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -18,11 +19,12 @@ int main() {
     std::array<uint32_t, 512> got{};
     std::array<uint32_t, 1024> ranked{}, scratch{};
     constexpr uint32_t base = 10496;
-    for (uint32_t n : {0u, 1u, 511u, 512u, 513u, 768u, 2560u, 30720u, 65537u, 524800u}) {
+    for (uint32_t n : {0u, 1u, 511u, 512u, 513u, 768u, 2560u, 30720u, 65537u, 522240u, 524800u}) {
         std::vector<uint16_t> scores(n);
         for (int trial = 0; trial < 32; ++trial) {
+            const auto blocks_kept = trial % 4 < 2 ? 512u : 2048u;
             for (auto& value : scores) {
-                value = trial == 0 ? 0x3f80 : trial == 1 ? random() & 0x807f : random() & 0xffff;
+                value = trial < 4 ? 0x3f80 : trial < 8 ? random() & 0x807f : random() & 0xffff;
                 if ((value & 0x7f80) == 0x7f80) {
                     value = 0;
                 }
@@ -45,34 +47,42 @@ int main() {
                 const auto x = as_float(i + base), y = as_float(j + base);
                 return x != y ? x > y : i > j;
             };
-            // Model the two-level reduction for long rows. Keep only the 2048
+            // Model the two-level reduction for long rows. Keep only the selected
             // blocks with the largest live maxima, preferring late blocks on
             // ties. The final partial block may have as few as one key.
-            if (n > 2048 * 32) {
+            if (n > blocks_kept * 32) {
                 std::vector<uint32_t> blocks;
                 for (uint32_t i = 0; i < n; i += 32) {
                     const auto end = order.begin() + std::min(n, i + 32);
                     blocks.push_back(*std::min_element(order.begin() + i, end, by_rank));
                 }
-                std::partial_sort(blocks.begin(), blocks.begin() + 2048, blocks.end(), by_rank);
+                std::partial_sort(blocks.begin(), blocks.begin() + blocks_kept, blocks.end(), by_rank);
                 order.clear();
-                for (size_t j = 0; j < 2048; ++j) {
+                for (size_t j = 0; j < blocks_kept; ++j) {
                     const uint32_t start = blocks[j] / 32 * 32;
                     for (uint32_t i = start; i < std::min(n, start + 32); ++i) {
                         order.push_back(i);
                     }
                 }
             }
-            const auto size = std::min(order.size(), ranked.size());
+            const auto size = std::min(order.size(), blocks_kept == 512 ? size_t{512} : ranked.size());
             std::partial_sort(order.begin(), order.begin() + size, order.end(), by_rank);
             std::copy_n(order.begin(), size, ranked.begin());
             auto score = [&](uint32_t i) { return as_float(i + base); };
-            flash_history::compose_pairs(ranked.data(), got.data(), scratch.data(), counts.data(), n, base, score);
-            std::copy_n(order.begin(), size, ranked.begin());
             std::array<uint32_t, 512> striped{};
             constexpr uint32_t stride = 16416;
-            flash_history::compose_pairs<stride>(
-                ranked.data(), striped.data(), scratch.data(), counts.data(), n, base, score);
+            auto compose = [&]<uint32_t ranks>() {
+                flash_history::compose_pairs<0, ranks>(
+                    ranked.data(), got.data(), scratch.data(), counts.data(), n, base, score);
+                std::copy_n(order.begin(), size, ranked.begin());
+                flash_history::compose_pairs<stride, ranks>(
+                    ranked.data(), striped.data(), scratch.data(), counts.data(), n, base, score);
+            };
+            if (blocks_kept == 512) {
+                compose.template operator()<512>();
+            } else {
+                compose.template operator()<1024>();
+            }
             for (uint32_t i = 0; i < striped.size(); ++i) {
                 const uint32_t pair = got[i] - base;
                 const uint32_t address = base + pair / 32 % 32 * stride + pair / 1024 * 32 + pair % 32;
@@ -87,6 +97,36 @@ int main() {
                 std::cerr << "Mismatch at " << n << " rows, trial " << trial << "\n";
                 return 1;
             }
+        }
+    }
+    // Every ranked key ties, and the native sorter chose the last 512 in reverse order.
+    // Include an out-of-range key to verify the sentinel stays masked through address translation.
+    for (uint32_t i = 0; i < 512; ++i) {
+        ranked[i] = 1024 - i;
+    }
+    auto no_scores = [](uint32_t) -> uint32_t { std::abort(); };
+    flash_history::compose_pairs<0, 512, true>(
+        ranked.data(), got.data(), scratch.data(), counts.data(), 1024, base, no_scores);
+    for (uint32_t i = 0; i < 512; ++i) {
+        if (got[i] != (i == 511 ? flash_history::invalid : base + 513 + i)) {
+            return 1;
+        }
+    }
+    for (bool native : {false, true}) {
+        ranked.fill(flash_history::invalid);
+        ranked[0] = 901;
+        ranked[1] = 55;
+        if (native) {
+            flash_history::compose_pairs<16416, 512, true>(
+                ranked.data(), got.data(), scratch.data(), counts.data(), 1024, base, no_scores);
+        } else {
+            flash_history::compose_pairs<16416, 1024>(
+                ranked.data(), got.data(), scratch.data(), counts.data(), 1024, base, no_scores);
+        }
+        if (got[0] != base + flash_pairs::gathered_row(55, 16416) ||
+            got[1] != base + flash_pairs::gathered_row(901, 16416) ||
+            !std::all_of(got.begin() + 2, got.end(), [](auto id) { return id == flash_history::invalid; })) {
+            return 1;
         }
     }
     std::array<uint32_t, 640> merged{};
@@ -132,5 +172,5 @@ int main() {
         }
     }
     std::cout << "Window and pair merge passed across two slots and 60 ranges\n";
-    std::cout << "320 prefix and tie cases passed\n";
+    std::cout << "352 prefix and tie cases passed\n";
 }

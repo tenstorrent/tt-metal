@@ -107,12 +107,11 @@ def test_stage_order(monkeypatch):
 
     def history(layer, meta, kv, keys):
         assert layer == 20
-        assert kv == (("bfp4", 20), 160, 512)
+        assert kv == (20, 160, 512)
         assert keys == (20, 160, 128)
         events.append(("history", layer))
 
     stage.served = SimpleNamespace(window=lambda i, meta, ring: events.append(("snapshot", ring)), history=history)
-    monkeypatch.setattr(S, "bfp4_round_trip", lambda x: ("bfp4", x))
     monkeypatch.setattr(S, "gather_projection", lambda x, rows, width: (x, rows, width))
     stage(None, None, on_ready=lambda *ids: events.append(("ack", *ids)))
     assert events == [(op, i) for i in range(20) for op in ("attention", "experts", "snapshot", "ack")] + [
@@ -411,7 +410,8 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
         runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
         assert served is cache and rank == 0 and first
         assert runtime.checkpoint is checkpoint
-        assert runtime.dispatch_from == R.FlashConfig.sparse_kv_full_layers_from == 25 * 5120
+        assert runtime.dispatch_from == 517120
+        assert runtime._delivery_modes() == (False, True)
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
@@ -615,7 +615,7 @@ def test_private_slot_storage(monkeypatch, expect_error):
         private.update((history.kv, history.keys))
         assert history.scratch is workspace
         assert history.kv.shape == (2, 1, 160, 320) and history.kv.dtype == R.ttnn.uint8
-        assert history.keys.shape == (2, 1, 160, 128) and history.keys.dtype == R.ttnn.bfloat16
+        assert history.keys.shape == (2, 1, 160, 128) and history.keys.dtype == R.ttnn.bfloat8_b
     assert workspace.kv_shard.shape == (1, 1, 160, 320) and workspace.kv_shard.dtype == R.ttnn.uint8
     assert workspace.kv_gather.shape == (1, 1, 5120, 320) and workspace.kv_gather.dtype == R.ttnn.uint8
     scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix, workspace.rank_length))
@@ -635,7 +635,7 @@ def test_private_slot_storage(monkeypatch, expect_error):
     assert len(allocations) == len(set(exports) | private | scratch) == 45
     assert workspace.block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)
-    assert HistoryScratch(large).block_max is None
+    assert HistoryScratch(large).block_max is not None
 
 
 @pytest.mark.parametrize("links", [1, 2])
@@ -662,16 +662,18 @@ def test_history_links_and_maxima(monkeypatch, links):
     ccl.get_sparse_kv_dispatch_planner.assert_called_once_with(links)
     scratch.gather()
     assert gather.call_args.kwargs["num_links"] == links
-    assert scratch.block_max is None
+    assert scratch.block_max is not None
     scratch.dispatching = True
     assert tuple(scratch.block_max.shape) == (1, 1, 160, 16416)
     ring_score.RingScore(mesh, num_links=scratch.num_links)(
-        None, scratch.key_shard, None, None, block_max=scratch.block_max
+        SimpleNamespace(dtype=R.ttnn.bfloat4_b), scratch.key_shard, None, None, block_max=scratch.block_max
     )
     assert score.call_args.kwargs["num_links"] == links
-    assert score.call_args.kwargs["block_max_output"] is scratch.dispatch_max
+    assert score.call_args.kwargs["topology"] == R.ttnn.Topology.Linear
+    assert score.call_args.kwargs["block_max_from_length"] == 262144
+    assert score.call_args.kwargs["block_max_output"] is scratch.block_max
     scratch.dispatching = False
-    assert scratch.block_max is None
+    assert scratch.block_max is not None
     small = H.HistoryScratch(SimpleNamespace(mesh=mesh, max_seq_len=10240), dispatch_from=0, num_links=links)
     assert small.dispatching and small.block_max is None
 
@@ -739,6 +741,8 @@ def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
 @pytest.mark.parametrize(
     "cutoff,capacity,supported,override,modes,overlap",
     [
+        (517120, 522240, True, None, (False, True), "auto"),
+        (517120, 517120, True, None, (False,), "auto"),
         (128000, 133120, True, None, (False, True), "auto"),
         (128000, 128000, True, None, (False,), "auto"),
         (128000, 1049600, False, "off", (False,), None),
@@ -766,7 +770,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
     def stage(*args, dispatch_from, num_links):
         assert dispatch_from == (cutoff if True in modes else None)
         assert num_links == config.num_links
-        scratch.dispatch_max = maxima if dispatch_from is not None else None
+        scratch.block_max = maxima if capacity // 2 >= 262144 else None
         return SimpleNamespace(scratch=scratch)
 
     monkeypatch.setattr(R.ttnn.experimental, "is_sparse_kv_dispatch_supported", lambda *args: supported)
@@ -777,16 +781,16 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
     seen = []
     monkeypatch.setattr(runtime, "_run", lambda count: seen.append((scratch.dispatching, scratch.block_max)))
     runtime.compile(cache)
-    assert seen == [(mode, maxima if mode else None) for mode in modes for _ in range(2)]
+    assert seen == [(mode, scratch.block_max) for mode in modes for _ in range(2)]
     if overlap:
         scratch.enable_overlap.assert_called_once_with(overlap)
     else:
         scratch.enable_overlap.assert_not_called()
-    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [0]):
+    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [517119], [517120], [0]):
         dispatch = True in modes and max(starts) >= cutoff
         assert runtime._use_dispatch(starts) == dispatch
         runtime._set_delivery(dispatch)
-        assert scratch.block_max is (maxima if dispatch else None)
+        assert scratch.block_max is (maxima if capacity // 2 >= 262144 else None)
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -804,6 +808,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     runtime.stage = SimpleNamespace(served=cache, scratch=scratch)
     scratch.mesh = mesh
     scratch.rank_length = "rank length"
+    scratch.block_max = "1M maxima"
     scratch.num_links = 1
     scratch.prefix, scratch.kv_shard, scratch.kv_gather = "prefix", "shard", "gather"
     resources = SimpleNamespace(
@@ -823,13 +828,18 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     monkeypatch.setattr(H, "get_tt_ccl", lambda _: ccl)
     scratch.enable_overlap("auto")
 
-    def rank(scores, rank_length, **options):
-        assert rank_length == "rank length"
+    def rank(scores, **options):
+        assert options.pop("valid_length_tensor") == "rank length"
+        assert options.pop("two_level_cutover") == 262144
+        assert options.pop("k") == 512
         assert active == [41]
-        assert options == dict(subdevice_id=0, sub_core_grids="bottom", dram_read_noc=R.ttnn.NOC.NOC_0)
+        assert options == dict(
+            block_max_tensor="1M maxima", subdevice_id=0, sub_core_grids="bottom", dram_read_noc=R.ttnn.NOC.NOC_0
+        )
         return "ranked"
 
     def gather(shard, **options):
+        assert not scratch.dispatching
         assert active == [41] and shard == "shard"
         assert options["subdevice_id"] == 1 and options["sub_core_grids"] == "top"
         assert options["ready_semaphore"] == "ready" and options["data_valid_semaphore"] == "valid"
@@ -840,11 +850,9 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
             raise KeyboardInterrupt("second packed chunk")
 
     def run(count, *, service):
-        if scratch.dispatching:
-            assert not active
-            return
         for _ in range(count * 3):
-            assert scratch.rank_and_gather(None) == "ranked"
+            scores = SimpleNamespace(shape=(1, 1, 160, 522240))
+            assert scratch.rank_history(scores, gather=not scratch.dispatching) == "ranked"
             assert not active
 
     def begin(mesh, cq_id):
@@ -858,7 +866,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
 
     region = SimpleNamespace(total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=100, num_banks=8)
     monkeypatch.setattr(runtime, "_run", run)
-    monkeypatch.setattr(H, "rank_pairs", rank)
+    monkeypatch.setattr(R.ttnn.experimental, "topk_large_indices", rank)
     monkeypatch.setattr(R.ttnn.experimental, "high_bw_all_gather", gather)
     monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
     monkeypatch.setattr(R.ttnn, "begin_trace_capture", begin)
@@ -872,7 +880,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("reset", []), ("remove", [])]
     else:
         runtime.capture_trace(cache)
-        assert [program.num_segments for program in runtime.traces.values()] == [7, 13, 1, 1]
+        assert [program.num_segments for program in runtime.traces.values()] == [7, 13, 7, 13]
         for program in runtime.traces.values():
             program.replay(sync=False)
         assert replayed == list(owners)
