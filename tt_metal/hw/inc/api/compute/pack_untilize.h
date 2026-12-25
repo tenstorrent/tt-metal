@@ -146,6 +146,10 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
  * By default this init configures BH DEST remap. Pass `configure_remap = false` only when the caller has already
  * configured BH DEST remap and no intervening operation requires a different DEST remap state.
  *
+ * NOTE: On Blackhole this init programs the packer strides that `pack_untilize_dest` walks: the DEST tile stride
+ * and the L1 row stride. `pack_reconfig_data_format` rewrites both, so call it before this init, never between
+ * this init and `pack_untilize_dest`.
+ *
  * Return value: None
  *
  * | Param Type | Name            | Description                                         | Type      | Valid Range               | Required              |
@@ -204,6 +208,9 @@ ALWI void pack_untilize_dest_init(uint32_t ocb, uint32_t call_line = __builtin_L
  *
  * This default init configures BH DEST remap. Use `pack_untilize_init_skip_remap` only when the caller has already
  * configured BH DEST remap and no intervening operation requires a different DEST remap state.
+ *
+ * NOTE: This function calls `pack_untilize_dest_init`, so the same ordering holds: on Blackhole call
+ * `pack_reconfig_data_format` before this init, never between this init and `pack_untilize_block`.
  *
  * Return value: None
  *
