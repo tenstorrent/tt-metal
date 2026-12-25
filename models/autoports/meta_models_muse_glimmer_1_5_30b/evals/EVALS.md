@@ -44,7 +44,7 @@ evals/run_eval.py omniscience         --port 8000 --concurrency 16 --label ship
    without their reasoning, server errors, harness errors. A flag is a place to look, not a verdict.
 3. `audit.json`: solved agentic tasks whose commands reach for upstream code. Read the commands, set `verdict` to
    `clean` or `fetched`, run `score.py <folder>` again. **The gate counts the audited score**, and an open verdict
-   counts as not solved. DeepSWE and SWE-bench Pro agents have no network; this matters for Terminal-Bench.
+   counts as not solved; `score.md` says NOT DECIDED while open verdicts could still meet it. DeepSWE and SWE-bench Pro agents have no network; this matters for Terminal-Bench.
 4. Omniscience: read `disagreements.jsonl` (the grader against normalised match).
 
 Harness errors count as not solved, and are listed.
@@ -120,6 +120,11 @@ failed and were replaced by the next in the seeded order, before any model run:
 |---|---|---|
 | Terminal-Bench `mcmc-sampling-stan` | installs from CRAN, where RcppParallel now needs cmake, absent in the image | `fix-code-vulnerability` |
 | DeepSWE `eicrud-keyset-pagination-cursor` | MongoDB drops its connection in the verifier; 3 of 3 runs failed, 2 of them alone on the host | `arktype-json-schema-refs-dependencies` |
+
+The harness was checked against `mock_server.py`, which stands in for the model: with the reference patches as its
+answers, DeepSWE scores 20/20 and SWE-bench Pro 2/2 through the real agent, containers and scoring. Terminal-Bench,
+GPQA and Omniscience ran complete with dummy answers. Interruption, resume and `--rerun-errors` were tried too.
+No eval has run against the real server yet.
 
 ## Tokens and time
 

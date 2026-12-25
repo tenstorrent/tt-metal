@@ -114,8 +114,12 @@ def score_agentic(name: str, out: Path) -> tuple[dict, list[str]]:
     result = {"eval": name, "solved": k, "audited": audited, "tasks": n, "wilson95": wilson(k, n), "rows": rows}
     lines = [f"Solved {rate(k, n)}; after the fetch audit {rate(audited, n)}."]
     if name in GATE:
-        result["gate"] = {"needed": GATE[name], "met": audited >= GATE[name]}
-        lines.append(f"Gate: at least {GATE[name]} solved: {'met' if audited >= GATE[name] else 'MISSED'}.")
+        waiting = [t["id"] for t in tasks if t["id"] in audit and audit[t["id"]]["verdict"] is None]
+        result["gate"] = {"needed": GATE[name], "met": audited >= GATE[name], "waiting_for_audit": waiting}
+        verdict = "met" if audited >= GATE[name] else "MISSED"
+        if verdict == "MISSED" and audited + len(waiting) >= GATE[name]:
+            verdict = f"NOT DECIDED, {len(waiting)} solved tasks need a verdict in audit.json"
+        lines.append(f"Gate: at least {GATE[name]} solved: {verdict}.")
     if name in CARD:
         lines.append(f"Card: {CARD[name]}% (113 tasks, 4 attempts each).")
     errors = [r for r in rows if r["state"] not in ("finished", "AgentTimeoutError", "not run")]
