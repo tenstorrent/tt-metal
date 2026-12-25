@@ -113,12 +113,16 @@ def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
     if opt_type == "MuonWithAdamW":
         adamw_modules = optimizer.get("adamw_modules")
         if adamw_modules is not None:
-            identity["adamw_modules"] = (
-                sorted(set(adamw_modules))
-                if isinstance(adamw_modules, (list, tuple, set, frozenset))
-                and all(isinstance(m, str) for m in adamw_modules)
-                else adamw_modules
-            )
+            if isinstance(adamw_modules, (list, tuple, set, frozenset)) and all(
+                isinstance(m, str) for m in adamw_modules
+            ):
+                from ttml.common.muon_optimizer import DEFAULT_ADAMW_MODULES
+
+                normalized = sorted(set(adamw_modules))
+                if normalized != sorted(DEFAULT_ADAMW_MODULES):
+                    identity["adamw_modules"] = normalized
+            else:
+                identity["adamw_modules"] = adamw_modules
         # Match MuonWithAdamW's effective sub-optimizer defaults (ttml/common/muon_optimizer.py).
         for subkey, sub_defaults in (
             ("adamw", {"type": "AdamW"}),
@@ -423,6 +427,12 @@ class Checkpoints:
             raise ValueError(f"checkpoint target {str(directory)!r} exists and is a file or symlink")
         if settings.format == "hf" and built.model is not built.base:
             raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
+        # Invalidate any prior commit marker before overwriting weights/state so a partial failure is never complete.
+        state_marker = directory / TRAINER_STATE
+        if state_marker.is_dir() and not state_marker.is_symlink():
+            raise ValueError(f"checkpoint state marker target {str(state_marker)!r} exists and is a directory")
+        if state_marker.is_symlink() or state_marker.is_file():
+            state_marker.unlink()
         if settings.saves_state:
             self._state_io(trainer).save(trainer, directory / STATE_DIR)
         if settings.format == "peft":
