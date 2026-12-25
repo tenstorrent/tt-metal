@@ -676,7 +676,7 @@ class RAND_RANGE(TemplateParameter):
 
 @dataclass
 class RAND_SEED(TemplateParameter):
-    """rand PRNG seed; emitted as a macro over the dispatcher default."""
+    """rand seed; emitted as a macro over the dispatcher default."""
 
     rand_seed: int = 0x12345678
 

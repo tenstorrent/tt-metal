@@ -4711,7 +4711,7 @@ def test_typecast_uint16_to_fp32_quasar(dest_sync):
         )
 
 
-# Dropout seeding: the PRNG mask is unpredictable, so check 0-or-x*scale, the dropped fraction,
+# Dropout seeding: the mask has no element-wise golden, so check 0-or-x*scale, the dropped fraction,
 # varying row-pair masks, and same-seed repeatability. The deterministic endpoints (p = 0 with a
 # real scale, p = 1) are fuser YAMLs: sfpu_dropout_real_scale / sfpu_dropout_drop_all.
 DROPOUT_DETECTOR_FORMATS = input_output_formats(
@@ -4810,7 +4810,7 @@ def _check_row_pair_masks_vary(name, dropped):
     distinct = torch.unique(masks, dim=0).shape[0]
     assert distinct >= DROPOUT_MIN_DISTINCT_MASK_FRACTION * masks.shape[0], (
         f"{name}: only {distinct} distinct masks among {masks.shape[0]} row pairs; "
-        "the PRNG is not stepping per lane / per row pair"
+        "the hash index is not stepping per lane / per row pair"
     )
 
 
@@ -4881,5 +4881,5 @@ def test_dropout_reseed_quasar(dropout_variant):
     alt_seed_diff = int((masks[0] != masks[2]).sum())
     assert alt_seed_diff > 0, (
         f"seeds {DROPOUT_SEED:#x} and {DROPOUT_SEED_ALT:#x} gave identical masks; "
-        "dropout_init does not reach the PRNG"
+        "dropout_init does not reach the hash key"
     )

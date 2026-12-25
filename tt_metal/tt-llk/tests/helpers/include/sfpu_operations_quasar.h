@@ -326,7 +326,7 @@ constexpr std::uint32_t kSoftplusThresholdBits      = 0x41A00000u; // 20.0f
 #endif
 
 /**
- * @brief Seed the PRNG for dropout with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
+ * @brief Seed dropout's hash stream with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
  *
  * @tparam APPROX Whether to use the approximate path (dropout has none).
  * @param seed Seed handed to dropout_init.
