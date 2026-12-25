@@ -109,7 +109,7 @@ PYTESTS = {
 # tests/didt/didt_runner.py, keyed like TESTS: every DIDT ND/hang screen of one runner config, each with its
 # fallbacks (daily: throttle, pin_core; weekly: throttle on a hang, a full-mesh VF sweep of the ND chips), and a
 # status.json naming each failing chip by BDF, tray and ASIC. The runner resets the galaxy before each of its attempts.
-# Measured on BH galaxies: the daily config (minimal matmul, 1000 iterations) ~7 min when it passes; the weekly config
+# Measured on BH galaxies: the daily config (minimal matmul, 3000 iterations) ~7 min when it passes; the weekly config
 # (8 DIDT screens, then the 5 NOC integrity screens, ~23 min with their resets) ~49-50 min when everything passes, up
 # to 45 min more when chips need a VF sweep (budget_s bounds all sweeping in the run), and up to ~5 min more when a NOC
 # screen hangs (its launch wait, or at once when a chip stops answering MMIO; not swept). timeout_s bounds a wedged
