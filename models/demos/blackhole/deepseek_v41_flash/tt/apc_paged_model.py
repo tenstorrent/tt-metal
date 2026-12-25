@@ -1061,15 +1061,16 @@ class PagedApc:
             tick_max_s=0.0,
             tick_errors=0,
         )
-        self._tick_next, self._tick_log = 0.0, 0.0
+        self._tick_next, self._tick_log, self._tick_reload = 0.0, 0.0, 0.0
         self._tick_cfg = dict(
+            live_dir=g("DSV41_TIER_LIVE_DIR", ""),
             log_s=float(g("DSV41_TIER_FLUSH_LOG_S", "30")),
             blocks=int(g("DSV41_TIER_FLUSH_BLOCKS", "16")),
             idle_blocks=int(g("DSV41_TIER_FLUSH_IDLE_BLOCKS", "64")),
             budget_s=float(g("DSV41_TIER_FLUSH_BUDGET_MS", "30")) / 1e3,
-            duty=float(g("DSV41_TIER_FLUSH_DUTY", "0.03")),
-            duty_hi=float(g("DSV41_TIER_FLUSH_DUTY_HI", "0.10")),
-            hiwater=int(g("DSV41_TIER_FLUSH_HIWATER", "128")),
+            duty=float(g("DSV41_TIER_FLUSH_DUTY", "0.01")),
+            duty_hi=float(g("DSV41_TIER_FLUSH_DUTY_HI", "0.04")),
+            hiwater=int(g("DSV41_TIER_FLUSH_HIWATER", "96")),
         )
         self.idx.attach_tier(
             tier,
@@ -1092,8 +1093,8 @@ class PagedApc:
         """The call site of the write-through: MODEL THREAD, at the end of a decode step (``generator_vllm.decode_forward``), after the round's output was read back (the device is idle, no replay is
         in flight: a device-to-host read during a trace slows the round by 76-272 %, M3). Cheap when there is nothing to do (one attribute test and a length). A call reads at most
         ``DSV41_TIER_FLUSH_BLOCKS`` blocks (default 16) and stops at ``DSV41_TIER_FLUSH_BUDGET_MS`` (default 30, at least one block), so the stall of one step is bounded (about 1.5 ms a block [M]).
-        The pacing keeps the share of model-thread time spent here at ``DSV41_TIER_FLUSH_DUTY`` (default 0.03): the next call waits ``stall / duty``; above ``DSV41_TIER_FLUSH_HIWATER`` queued
-        blocks (default 128) the share is ``DSV41_TIER_FLUSH_DUTY_HI`` (0.10); ``idle`` (no row is decoding: the step was empty) lifts the limit and takes ``DSV41_TIER_FLUSH_IDLE_BLOCKS`` (64).
+        The pacing keeps the share of model-thread time spent here at ``DSV41_TIER_FLUSH_DUTY`` (default 0.01): the next call waits ``stall / duty``; above ``DSV41_TIER_FLUSH_HIWATER`` queued
+        blocks (default 96) the share is ``DSV41_TIER_FLUSH_DUTY_HI`` (0.04); ``idle`` (no row is decoding: the step was empty) lifts the limit and takes ``DSV41_TIER_FLUSH_IDLE_BLOCKS`` (64).
         -> blocks written. A step whose flush raised is counted (``tick_errors``) and never propagates: the write-through is best effort, the block stays a miss later.
         """
         if self.tier is None:
@@ -1102,6 +1103,9 @@ class PagedApc:
             return 0
         k = self._tick_cfg
         t = time.perf_counter() if now is None else now
+        if k["live_dir"] and t >= self._tick_reload:
+            self._tick_reload = t + 5.0
+            self._tick_live(k)
         if not idle and t < self._tick_next:
             return 0
         n_max = k["idle_blocks"] if idle else k["blocks"]
@@ -1129,6 +1133,22 @@ class PagedApc:
                 f"APC tier flush: {'drained' if left == 0 else 'queue ' + str(left)}; ticks {ts['ticks']} blocks {ts['tick_blocks']} stall {1e3 * ts['tick_s']:.0f} ms max {1e3 * ts['tick_max_s']:.1f} ms; {self.tier_line()[2:]}"
             )
         return n
+
+    def _tick_live(self, k):
+        """``DSV41_TIER_LIVE_DIR`` (tests of the slice size on a booted server): a file ``<dir>/DSV41_TIER_FLUSH_BLOCKS | _BUDGET_MS | _DUTY | _DUTY_HI | _HIWATER`` (first line) replaces that knob, read at most every
+        5 s; a missing or unreadable file keeps the value in force"""
+        for key, name, conv in (
+            ("blocks", "DSV41_TIER_FLUSH_BLOCKS", int),
+            ("budget_s", "DSV41_TIER_FLUSH_BUDGET_MS", lambda x: float(x) / 1e3),
+            ("duty", "DSV41_TIER_FLUSH_DUTY", float),
+            ("duty_hi", "DSV41_TIER_FLUSH_DUTY_HI", float),
+            ("hiwater", "DSV41_TIER_FLUSH_HIWATER", int),
+        ):
+            try:
+                with open(os.path.join(k["live_dir"], name)) as f:
+                    k[key] = conv(f.read(64).strip())
+            except (OSError, ValueError):
+                pass
 
     def set_pin(self, req_id, pin):
         """the request's pin hint in seconds (plugin ``mm_pin``, worker side; the scheduler's ``plan_hit(pin=)`` carries the same value when it asked the model): before the bind"""

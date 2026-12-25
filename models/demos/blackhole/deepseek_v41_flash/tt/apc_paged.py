@@ -867,7 +867,7 @@ class BlockIndex:
             self.counters["tier_queue_overflow"] += 1
 
     def tier_nonempty(self, salt=None):
-        """cheap gate of the plugin (``prefix_hooks.model_tier_nonempty``): may the tier hold any entry? False without a tier, with a disabled one, or while it is empty. The answer is cached for 0.5 s (the
+        """cheap gate of the plugin (``prefix_hooks.model_tier_nonempty``): may the model hold a prefix vLLM does not? False without a tier, with a disabled one, or while the tier is empty and nothing is pinned on the device. The answer is cached for 0.5 s (the
         scheduler asks per waiting request per pass). ``salt``: a digest embeds it, a per-salt answer would need the keys; the whole tier answers
         """
         if self.tier is None or self.tier.disabled:
@@ -875,7 +875,8 @@ class BlockIndex:
         now = time.monotonic()
         t, v = self._tne
         if now - t > 0.5:
-            v = self.tier.stats().get("entries", 0) > 0
+            # (entries in a tier, or a pinned block on the device: vLLM's own pool may have dropped its hash of a pinned prefix while the model still holds it, and that hit must be asked for)
+            v = self.tier.stats().get("entries", 0) > 0 or sum(self.pinned_blocks()) > 0
             self._tne = (now, v)
         return v
 

@@ -400,6 +400,19 @@ def test_tier_tick_is_bounded_paced_and_idle_lifts_the_limit(mk, monkeypatch):
     w.idx.check()
 
 
+def test_tier_tick_live_knobs_from_a_file(mk, monkeypatch, tmp_path):
+    monkeypatch.setenv("DSV41_TIER_LIVE_DIR", str(tmp_path))
+    monkeypatch.setenv("DSV41_TIER_FLUSH_DUTY", "1000")
+    w = mk()
+    w.prefill(0, "A", toks(23, 6200), flush=False)
+    (tmp_path / "DSV41_TIER_FLUSH_BLOCKS").write_text("2\n")
+    (tmp_path / "DSV41_TIER_FLUSH_BUDGET_MS").write_text("bad")  # (unreadable: the value in force stays)
+    assert w.pa.tier_tick(now=10.0) == 2
+    (tmp_path / "DSV41_TIER_FLUSH_BLOCKS").write_text("5")
+    assert w.pa.tier_tick(now=11.0) == 2  # (the file is read every 5 s)
+    assert w.pa.tier_tick(now=16.0) == 5
+
+
 def test_tier_tick_swallows_a_failing_read_and_the_block_stays_a_miss(mk, monkeypatch):
     w = mk()
     t = toks(22, 3100)
@@ -1282,6 +1295,96 @@ def test_generator_tier_tick_call_site(mk, monkeypatch):
     off = SimpleNamespace(m=SimpleNamespace(apc_paged=mk(tier=False).pa), _tail_pending=None)
     cls._tier_tick(off, torch.tensor([1]))  # no tier: a no-op
     cls._tier_tick(SimpleNamespace(m=SimpleNamespace(), _tail_pending=None))  # no apc at all
+
+
+def _verify_round_generator(w, cls, rounds_leave_tail=True):
+    """a generator whose rounds behave like the served ones (DSV41_SPLIT_TAIL=1): every ``_decode_forward_impl`` ends with a lazy tail pending (the drafter trace B2 still runs), and the next
+    ``decode_forward`` resolves it at its top. The REAL ``decode_forward`` runs; only the device work is a stub."""
+    from types import SimpleNamespace
+
+    gen = cls.__new__(cls)
+    gen.m = SimpleNamespace(apc_paged=w.pa)
+    gen.spec = None
+    gen.pp = None
+    gen._tail_pending = None
+    gen.resolved = 0
+    gen.rounds = 0
+
+    def resolve():
+        if gen._tail_pending is not None:
+            gen.resolved += 1
+        gen._tail_pending = None
+
+    def impl(tokens, start_pos, *a, **k):
+        gen.rounds += 1
+        if rounds_leave_tail:
+            gen._tail_pending = object()  # (the tail of this round is still on the device when the step returns)
+        return tokens
+
+    gen._resolve_tail = resolve
+    gen._flush_keys = lambda *a, **k: None
+    gen._decode_forward_impl = impl
+    return gen
+
+
+def test_write_through_runs_under_repeated_verify_rounds_with_a_pending_tail(mk, monkeypatch):
+    """t7a: flush ticks stayed 0 for 9 hours because the tick sat at the END of the step, where the lazy tail of every verify round is pending. The tick runs after the tail of the PREVIOUS round is
+    resolved, before this round is enqueued"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import generator_vllm as G
+
+    cls = next(c for c in vars(G).values() if isinstance(c, type) and hasattr(c, "_tier_tick"))
+    monkeypatch.setenv("DSV41_TIER_FLUSH_DUTY", "1000")  # (no pacing: every step may flush)
+    monkeypatch.setenv("DSV41_TIER_FLUSH_DUTY_HI", "1000")
+    monkeypatch.setenv("DSV41_TIER_FLUSH_BLOCKS", "3")
+    w = mk()
+    w.prefill(0, "A", toks(51, 6200), flush=False)
+    n0 = w.idx.tier_pending()
+    assert n0 == 12
+    gen = _verify_round_generator(w, cls)
+    tokens, start_pos = torch.zeros(2, 1, dtype=torch.int32), torch.tensor([5, -1])
+    for _ in range(12):
+        gen.decode_forward(tokens, start_pos)
+    assert gen.rounds == 12 and gen.resolved == 11  # (the tail is pending at every step end, as in the served loop)
+    assert w.pa.tstats["ticks"] > 0, "flush ticks stayed 0 under repeated verify rounds"
+    assert w.idx.tier_pending() == 0 and w.pa.tstats["tick_blocks"] == n0 and w.pa.tstats["tick_errors"] == 0
+    ds = w.digests(toks(51, 6200))
+    assert [w.tier.has("k", d) for d in ds] == [True] * len(ds)
+
+
+def test_a_tick_is_one_bounded_slice_and_never_in_a_round_with_a_started_prefeed(mk, monkeypatch):
+    from models.demos.blackhole.deepseek_v41_flash.tt import generator_vllm as G
+
+    cls = next(c for c in vars(G).values() if isinstance(c, type) and hasattr(c, "_tier_tick"))
+    monkeypatch.setenv("DSV41_TIER_FLUSH_DUTY", "1.0")
+    monkeypatch.setenv("DSV41_TIER_FLUSH_BLOCKS", "4")
+    w = mk()
+    w.prefill(0, "A", toks(52, 6200), flush=False)
+    gen = _verify_round_generator(w, cls, rounds_leave_tail=False)
+    tokens, start_pos = torch.zeros(2, 1, dtype=torch.int32), torch.tensor([5, -1])
+    gen.decode_forward(tokens, start_pos)
+    assert (
+        w.pa.tstats["ticks"] >= 1 and w.pa.tstats["tick_blocks"] <= 4 + 4
+    )  # (the top call and the end-of-step call: each at most one batch)
+    assert w.pa.tstats["tick_max_s"] < 5.0
+
+
+def test_tier_nonempty_is_true_for_a_pinned_device_prefix_with_an_empty_tier(mk):
+    w = mk()
+    assert w.idx.tier_nonempty() is False
+    t = toks(53, 3100)
+    w.idx.plan_hit("P", t.numpy(), t.numel(), pin=3600)
+    w.idx.bind("P", 0, user=0, prompt_len=t.numel())
+    w.idx.page_table("P", t.numel())
+    for s_ in range(0, 6 * C, C):
+        cp = w.idx.begin_chunk("P", s_, s_ + C, t.numpy(), t.numel())
+        if cp is not None:
+            w.dev.compute(cp._blk.row, cp._blk, halos=False)
+            w.idx.finish_chunk(cp)
+    assert (
+        sum(w.idx.pinned_blocks()) > 0 and w.tier.stats().get("entries", 0) == 0
+    )  # (pinned on the device, nothing flushed yet)
+    w.idx._tne = (-1e18, False)
+    assert w.idx.tier_nonempty() is True
 
 
 def test_tenant_salts_never_share_tier_entries(mk):

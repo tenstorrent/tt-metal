@@ -2010,6 +2010,7 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
             # (B2 still runs: the verify's page growth goes here instead of after the wait below)
             HLP.prewait_ensure(self, tokens, start_pos)
         plan = None
+        early = False  # (a KLAG part 0 was enqueued behind the drafter: the device is busy, no write-through read this step)
         if (
             getattr(self, "_tail_pending", None) is not None
             and not args
@@ -2042,7 +2043,12 @@ class DeepseekV41ForCausalLM(SupportsMultiModal):
                 # KLAG: k is known, so part 0 goes now, behind the drafter (no key hand-off pending that must precede it)
                 blk = plan[ks[0]]
                 blk["started"] = blk["runner"].pf_start(blk["base"], blk["cfg"] is not None, allow_tail=True)
+                early = bool(blk["started"])
         self._resolve_tail()
+        if not early:
+            # DSV41_TIER=1: the write-through slice. After the lazy tail of the last verify round (drafter trace B2, DSV41_SPLIT_TAIL=1) is resolved the device is idle and this round is not enqueued yet:
+            # the one point between two verify rounds with no replay in flight (the end of a step has the NEXT round's tail pending, which is why a tick there never ran: t7a, flush ticks 0)
+            self._tier_tick(start_pos)
         if getattr(self, "_lazy_kk", None) is not None:
             self._pf_last_k = self._lazy_kk
         if plan is not None:
