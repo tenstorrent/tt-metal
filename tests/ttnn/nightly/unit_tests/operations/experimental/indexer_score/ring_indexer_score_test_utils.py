@@ -458,7 +458,9 @@ def check_transposed_fp32_scores(shape, expect_error):
                 ),
                 block_max_output=maxima,
             )
-            return ttnn.experimental.ring_indexer_score_dsa(q, gathered, gates, local, semaphores, **(options | overrides))
+            return ttnn.experimental.ring_indexer_score_dsa(
+                q, gathered, gates, local, semaphores, **(options | overrides)
+            )
 
         with expect_error(RuntimeError, "requires fp32_dest_acc_en=false"):
             run(program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64))
