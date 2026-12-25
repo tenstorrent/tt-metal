@@ -247,6 +247,8 @@ void kernel_main() {
     me = get_arg_val<uint32_t>(1);
     n_ar = get_arg_val<uint32_t>(2);  // parity of the all-reduces of earlier launches
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::ACT_H, d::WM, d::G);
+    cb_reserve_back(d::X, d::HC);  // the residual is a tensor, already filled
+    cb_push_back(d::X, d::HC);
     mark(0);
     emit_x();
     for (uint32_t l = 0; l < LAYERS; ++l) {
