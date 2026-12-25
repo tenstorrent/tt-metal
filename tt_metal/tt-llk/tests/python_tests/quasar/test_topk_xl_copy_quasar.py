@@ -9,9 +9,9 @@ Covers both:
   * 16-bit SrcA path (Float16_b) into 16-bit and 32-bit Dest
   * 32-bit unpack-to-dest paths (Float32, Int32) into 32-bit Dest across SyncFull and SyncHalf
 
-All inactive L1 lanes are poisoned with finite positive sentinels so tests only pass when
-hardware -inf padding (0xFF800000 for 32-bit Dest / -inf for 16-bit Dest) covers every
-inactive lane and never leaks L1 data past active elements (including elements_this_tile == 0).
+All zero-element L1 tiles are poisoned with finite positive sentinels so tests verify that
+elements_this_tile == 0 fills Dest directly with -inf without reading L1, while active partial
+tiles (1..1023) model the producer-side L1 -inf tail fill used with Quasar's full-tile copy MOP.
 """
 
 import pytest
@@ -49,10 +49,12 @@ def _make_poisoned_input(
     K: int, num_chunks: int, tail_elements: int, input_format: DataFormat
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
-    Build flat input buffer where:
+    Build flat input buffer matching Quasar's L1-padded partial-tile contract:
       - active lanes hold distinct values in input_format (with full 23-bit mantissa for Float32)
-      - every inactive lane (past active elements up to tiles_per_seq * 1024) is poisoned with
-        a finite positive sentinel so leaked L1 reads immediately fail the -inf check.
+      - for active partial tiles (1..1023 elements in the tile), the producer pads the contiguous
+        tail [tile_active .. 1023] in L1 with -inf so unpack runs the full-tile copy MOP
+      - for zero-element tiles (0 elements in the tile), all 1024 L1 lanes remain poisoned with
+        a finite positive sentinel so tests verify elements_this_tile == 0 never reads L1.
     Returns (src_A_typed, golden_typed_flat).
     """
     tiles_per_seq = _tiles_per_sequence(K)
@@ -73,6 +75,13 @@ def _make_poisoned_input(
                 vals = (0x3F000000 + ((perm & 0x7FF) << 12) + perm).to(torch.int32)
                 src_chunks[c, :active] = vals
                 golden_chunks[c, :active] = vals
+                # Producer pads the partial tile's inactive tail [active .. tile_end) in L1;
+                # any trailing empty tile (e.g. tile 1 of K=2048 when active <= 1024) stays poisoned.
+                pad_end = (
+                    (active + ELEMENTS_PER_TILE - 1) // ELEMENTS_PER_TILE
+                ) * ELEMENTS_PER_TILE
+                if active < pad_end:
+                    src_chunks[c, active:pad_end] = neginf_i32
         return src_chunks.flatten(), golden_chunks.flatten()
 
     src_chunks = torch.full((num_chunks, region), 777.0, dtype=torch.float32)
@@ -87,6 +96,11 @@ def _make_poisoned_input(
             ).to(torch_dtype)
             src_chunks[c, :active] = vals.float()
             golden_chunks[c, :active] = vals.float()
+            pad_end = (
+                (active + ELEMENTS_PER_TILE - 1) // ELEMENTS_PER_TILE
+            ) * ELEMENTS_PER_TILE
+            if active < pad_end:
+                src_chunks[c, active:pad_end] = float("-inf")
 
     return src_chunks.flatten().to(torch_dtype), golden_chunks.flatten()
 

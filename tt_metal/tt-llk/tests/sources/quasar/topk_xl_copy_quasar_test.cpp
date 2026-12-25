@@ -14,7 +14,7 @@
 // Chunk active-element schedule:
 //   * TOPK_XL_NUM_CHUNKS == 2: chunk 0 = K, chunk 1 = TOPK_XL_TAIL_ELEMENTS
 //   * TOPK_XL_NUM_CHUNKS == 3: chunk 0 = TOPK_XL_TAIL_ELEMENTS, chunk 1 = K, chunk 2 = 0
-//     (exercises partial -> full -> zero transitions to verify zero stale stride-mask state).
+//     (exercises partial -> full -> zero transitions to verify zero stale state).
 
 #include <cstdint>
 

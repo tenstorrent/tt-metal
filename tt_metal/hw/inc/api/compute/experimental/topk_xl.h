@@ -258,8 +258,11 @@ ALWI void topk_xl_copy_tile_init_short(std::uint32_t cbid) {
  *   - K = 1024 : 1 input tile -> 1 DST tile
  *   - K = 2048 : 2 input tiles -> 2 DST tiles
  *
- * num_elements selects a partial unpack in the range 1..K. Lanes beyond the active element count
- * are cleared to negative infinity before unpack so inactive entries sort last.
+ * num_elements selects a partial unpack in the range 1..K (or 0 for an all -inf fill).
+ * On Blackhole, lanes beyond the active element count are cleared to negative infinity during unpack.
+ * On Quasar, tiles with 0 active elements are filled directly with -inf without reading L1, while for
+ * partial tiles (1..1023 active elements) the producer pads the contiguous L1 tail with -inf before
+ * pushing the page so unpack runs the ordinary full-tile copy MOP.
  *
  * Return value: None
  *

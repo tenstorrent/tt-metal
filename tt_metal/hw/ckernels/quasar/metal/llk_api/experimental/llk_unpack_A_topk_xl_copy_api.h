@@ -10,10 +10,10 @@
 #include "experimental/llk_unpack_topk_xl_copy.h"
 
 /**
- * @brief Initializes Unpacker 0 for TopK-XL partial-tile copy on Quasar.
+ * @brief Initializes Unpacker 0 for TopK-XL copy on Quasar.
  *
  * Programs BFD_ID_UNP0 for @p operand, aligns Unpacker 1 format for SrcB retagging on 32-bit Dest,
- * and configures the TopK-XL copy MOP and stride defaults.
+ * and configures the TopK-XL full-tile copy MOP.
  *
  * @param operand: Logical dataflow buffer / CB id for the input operand.
  */
@@ -28,9 +28,11 @@ inline void llk_unpack_topk_xl_copy_init(const std::uint32_t operand) {
 }
 
 /**
- * @brief Unpacks one tile (or partial tile with -inf padding) for TopK-XL on Quasar.
+ * @brief Unpacks one tile for TopK-XL on Quasar.
  *
- * When @p elements_this_tile == 0, no L1 source tile is read; SrcA is cleared directly to -inf.
+ * When @p elements_this_tile == 0, no L1 source tile is read and all 1024 lanes are filled with -inf.
+ * For partial tiles (1..1023), the producer pads [elements_this_tile .. 1023] with -inf in L1 and
+ * this function unpacks the full tile via the bank0 MOP.
  *
  * @param operand: Logical dataflow buffer / CB id for the input operand.
  * @param in_tile_index: Tile index relative to the current DFB read pointer.
