@@ -581,36 +581,9 @@ inline void _llk_unpack_AB_matmul_(
     // Under SyncFull without kernel broadcast, strength-reduce per-t L1 address calculation so the inner t-loop
     // executes no 32-bit multiplies and GCC can strength-reduce tile_index_a/tile_index_b across the caller's k-loop.
     constexpr bool strength_reduce_addrs = (Dst == DstSync::SyncFull) && (kernel_broadcast_a == 0) && (kernel_broadcast_b == 0);
-    std::uint32_t address_a              = 0;
-    std::uint32_t address_b              = 0;
-    std::uint32_t step_a                 = 0;
-    std::uint32_t step_b                 = 0;
-    if constexpr (strength_reduce_addrs)
-    {
-        address_a = base_address_a + tile_size_a * tile_index_a;
-        address_b = base_address_b + tile_size_b * tile_index_b;
-        step_a    = reuse_a ? (tile_size_a * kt_dim) : 0;
-        step_b    = reuse_a ? 0 : tile_size_b;
-    }
 
-    for (std::uint32_t t = 0; t < t_dim;)
+    auto run_t_step = [&](const std::uint32_t address_a, const std::uint32_t address_b) __attribute__((always_inline))
     {
-        if constexpr (!strength_reduce_addrs)
-        {
-            std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
-            std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
-            if constexpr (kernel_broadcast_a > 0)
-            {
-                offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
-            }
-            if constexpr (kernel_broadcast_b > 0)
-            {
-                offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
-            }
-            address_a = base_address_a + offset_address_a;
-            address_b = base_address_b + offset_address_b;
-        }
-
         // Wait for free context
         hal_lib::wait_for_next_context(2);
 
@@ -655,15 +628,41 @@ inline void _llk_unpack_AB_matmul_(
 
         // Switch unpacker config context
         hal_lib::switch_config_context(unp_cfg_context);
+    };
 
-        if (++t == t_dim)
+    if constexpr (strength_reduce_addrs)
+    {
+        std::uint32_t address_a    = base_address_a + tile_size_a * tile_index_a;
+        std::uint32_t address_b    = base_address_b + tile_size_b * tile_index_b;
+        const std::uint32_t step_a = reuse_a ? (tile_size_a * kt_dim) : 0;
+        const std::uint32_t step_b = reuse_a ? 0 : tile_size_b;
+
+        for (std::uint32_t t = 0; t < t_dim;)
         {
-            break;
-        }
-        if constexpr (strength_reduce_addrs)
-        {
+            run_t_step(address_a, address_b);
+            if (++t == t_dim)
+            {
+                break;
+            }
             address_a += step_a;
             address_b += step_b;
+        }
+    }
+    else
+    {
+        for (std::uint32_t t = 0; t < t_dim; t++)
+        {
+            std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
+            std::uint32_t offset_address_b = tile_size_b * (tile_index_b + (reuse_a ? (0) : (t)));
+            if constexpr (kernel_broadcast_a > 0)
+            {
+                offset_address_a = tile_size_a * ((tile_index_a + (reuse_a ? ((t * kt_dim)) : (0))) % kernel_broadcast_a);
+            }
+            if constexpr (kernel_broadcast_b > 0)
+            {
+                offset_address_b = tile_size_b * ((tile_index_b + (reuse_a ? (0) : (t))) % kernel_broadcast_b);
+            }
+            run_t_step(base_address_a + offset_address_a, base_address_b + offset_address_b);
         }
     }
 }
