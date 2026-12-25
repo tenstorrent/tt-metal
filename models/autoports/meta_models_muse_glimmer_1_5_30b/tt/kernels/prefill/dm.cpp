@@ -57,10 +57,10 @@ inline void kv_ack() {
 
 Popped* inpop;
 uint32_t in, rs, ag;
-// One sender per team at a time: overlapping multicasts of several senders into the same rectangles stop the NoC (a hang
-// with writes never acknowledged). The token sits in word 5 of the persistent tensor and moves on once the sender's
-// writes are acknowledged; the first block of every stage is core 0's. No token can come before this kernel has read
-// the start value: a sender needs this core's grant first.
+// One sender per team at a time. NOT sufficient: R = 4 full chunks still hang with it, on multicasts of different teams
+// that wait for each other (PREFILL.md, "Open: hang"). The token sits in word 5 of the persistent tensor and moves on
+// once the sender's writes are acknowledged; the first block of every stage is core 0's. No token can come before this
+// kernel has read the start value: a sender needs this core's grant first.
 uint32_t tokens;
 bool first_send = true;  // nobody sends before block 0 of the launch
 // One matmul's activations: block b comes from core own * b of the team (xn of that core), 8 R tiles per ring slot.
