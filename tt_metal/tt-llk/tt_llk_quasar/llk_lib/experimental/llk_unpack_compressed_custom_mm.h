@@ -135,24 +135,20 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
 }
 
 /**
- * @brief Unpacks operands for compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1 [kt_dim, ct_dim] -> SrcA.
- *
- * For every k, unpacks Input0 tile k once and then the ct_dim weight tiles of row k. A zero weight tile is not read
- * from L1, SrcA is cleared for it instead.
+ * @brief The start of the execute that the tile version and the face version of compressed matrix multiply share:
+ *        it checks the arguments and sets the counters of both unpackers.
  *
  * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
- * @param base_address_meta: Word-aligned byte address of the metadata, one word per weight tile. Not L1_ADDRESS():
- *        the RISC-V reads it.
+ * @param base_address_meta: Byte address of the metadata, which the RISC-V reads as 32-bit words.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
- * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1.
  * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. Scaled by the faces of an
  *        Input 0 tile it must stay below 2^18.
  * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32]: the one the init was called with.
- * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
- *       @ref _llk_unpack_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
- * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
+ * @note Not an execute to call from a kernel. Call @ref _llk_unpack_compressed_custom_mm_ or
+ *       @ref _llk_unpack_face_compressed_custom_mm_.
  */
-inline void _llk_unpack_compressed_custom_mm_(
+TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_execute_common_(
     const std::uint32_t base_address_in1,
     const std::uint32_t base_address_meta,
     const std::uint32_t kt_dim,
@@ -179,14 +175,9 @@ inline void _llk_unpack_compressed_custom_mm_(
             start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) < ckernel::trisc::TILE_SEL_IDX_LIMIT,
         "compressed_custom_mm: scaled start_l1_tile_idx_0 exceeds the 18-bit SET_SRC_TILE_FACE_ROW_IDX value field");
 
-    const std::uint32_t* const meta = reinterpret_cast<const std::uint32_t*>(base_address_meta);
-    const std::uint32_t num_tiles   = kt_dim * ct_dim;
-    // A store to this address pushes one entry into the UNPACR0 ARG FIFO.
-    volatile std::uint32_t* const arg_fifo_push =
-        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
-
-    // Weight tiles always unpack to Dst tile 0, from the address the ARG FIFO gives. The unpacker still adds its face
-    // and row counters on both sides, so every counter of UNPACR0 is cleared and none is left to the op before.
+    // A weight tile always unpacks to Dst tile 0, and in the face version its faces to Dst tiles 0 - 3, from the
+    // addresses the ARG FIFO gives. The unpacker still adds its face and row counters on both sides, so every counter
+    // of UNPACR0 is cleared and none is left to the op before.
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_A, 0 /*Value*/);
     // The same for UNPACR1: the Input0 replay only sets its Dst tile counter, and the unpacker adds its face and row
@@ -197,6 +188,41 @@ inline void _llk_unpack_compressed_custom_mm_(
     // so the index is scaled as in _llk_unpack_matmul_.
     TT_SET_SRC_TILE_FACE_ROW_IDX(
         ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
+}
+
+/**
+ * @brief Unpacks operands for compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1 [kt_dim, ct_dim] -> SrcA.
+ *
+ * For every k, unpacks Input0 tile k once and then the ct_dim weight tiles of row k. A zero weight tile is not read
+ * from L1, SrcA is cleared for it instead.
+ *
+ * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
+ * @param base_address_meta: Word-aligned byte address of the metadata, one word per weight tile. Not L1_ADDRESS():
+ *        the RISC-V reads it.
+ * @param kt_dim: Number of tiles in the common dimension, values >= 1.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. Scaled by the faces of an
+ *        Input 0 tile it must stay below 2^18.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32]: the one the init was called with.
+ * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
+ *       @ref _llk_unpack_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
+ * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
+ */
+inline void _llk_unpack_compressed_custom_mm_(
+    const std::uint32_t base_address_in1,
+    const std::uint32_t base_address_meta,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim,
+    const std::uint32_t start_l1_tile_idx_0,
+    const ckernel::TensorShape src_b_shape)
+{
+    _llk_unpack_compressed_custom_mm_execute_common_(base_address_in1, base_address_meta, kt_dim, ct_dim, start_l1_tile_idx_0, src_b_shape);
+
+    const std::uint32_t* const meta = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    const std::uint32_t num_tiles   = kt_dim * ct_dim;
+    // A store to this address pushes one entry into the UNPACR0 ARG FIFO.
+    volatile std::uint32_t* const arg_fifo_push =
+        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET);
 
     const auto unpack_src_a = [&](const std::uint32_t entry) __attribute__((always_inline))
     {
