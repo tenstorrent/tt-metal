@@ -115,7 +115,8 @@ class SeatClientImpl;
 
 // Attaches a seat for an issuer on the device, such as an X280, in place of the host. The issuer writes commands and
 // the doorbell at the addresses in the seat's DeviceSeat, and the kernel writes its counts to this page, in the
-// issuer's memory: device_page_bytes, 16 B aligned, or the Client throws.
+// issuer's memory. The page is device_page_bytes long; the Client throws unless it is 16 B aligned. Its counts are zero
+// by the time the Client is constructed, whatever the page held.
 //
 // Before the Client is destroyed, stop the issuer and wait until done_count reaches its doorbell, or on a paced seat
 // lower run, raise holds and wait for holds_acked. The kernel writes to the page until the detach. The destructor
@@ -254,8 +255,8 @@ public:
     // Only the bank's free-tile seat accesses MC registers; the NoC1-endpoint-tile seat always reports {0, 0, 0}.
     std::array<uint32_t, num_mpfe_ports> mpfe_status() const;
 
-    // The seat's state, L1 heartbeat, MPFE status and slot words, and the control page's done_count, for error
-    // messages.
+    // The seat's state, L1 heartbeat, MPFE status, slot, doorbell and pacing words, and the control page's done_count
+    // unless a device holds the page, for error messages.
     std::string describe_state() const;
 
     // For the issuer of a seat attached with a device control page.

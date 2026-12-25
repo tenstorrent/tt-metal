@@ -585,6 +585,9 @@ __attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     client.noc0_write_vc_plus_1 = slot.pacing.noc0_write_vc_plus_1;
     // Apply before acking ATTACH so the client's first command runs under the requested weight.
     recompute_mpfe_weights();
+    // A device's page may still hold its previous client's counts, so ours land before the ack.
+    publish_control_page(client);
+    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
     slot.ack = request;
     return true;
 }
