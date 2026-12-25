@@ -699,15 +699,6 @@ def test_dispatch_rejects(mesh_device, expect_error):
     start = max_rows - n * STRIPE
     plan = d.plan(idx, chunk_start=start)
     d(cache, plan)  # the valid call: cases that change only runtime arguments hit its cached program
-    for packed in (False, True):
-        sems = d.variant("packed") if packed else {}
-        d(cache, plan, pack_ports=packed, **sems)
-        entries = mesh_device.num_program_cache_entries()
-        with pytest.warns(FutureWarning, match="single_program.*pack_ports"):
-            d(cache, plan, single_program=packed, **sems)
-        assert mesh_device.num_program_cache_entries() == entries
-    with pytest.warns(FutureWarning), expect_error(TypeError, "only one"):
-        d(cache, plan, single_program=False, pack_ports=True)
     replicate = dict(
         layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device)
     )

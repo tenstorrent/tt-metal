@@ -219,20 +219,6 @@
       "owners": [
         "mdragulaTT"
       ]
-    },
-    {
-      "id": "ttnn-sparse-kv-dispatch-single-program",
-      "description": "Use pack_ports instead of single_program in ttnn.experimental.sparse_kv_dispatch. Remove the Python compatibility wrapper and its keyword tests.",
-      "files": [
-        "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/sparse_kv_dispatch_nanobind.cpp",
-        "tests/ttnn/integration_tests/deepseek_v3_d_p/test_sparse_kv_dispatch.py"
-      ],
-      "introduced_by_pr": 68006,
-      "deprecated_in": "0.86",
-      "grace": "4w",
-      "owners": [
-        "pavlejosipovic"
-      ]
     }
   ]
 }
