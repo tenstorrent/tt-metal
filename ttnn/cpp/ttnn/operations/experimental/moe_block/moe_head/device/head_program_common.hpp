@@ -89,11 +89,12 @@ static_assert(
         kRouterGoFlag < kLiveChunksFlag,
     "the ewords region ends at its last flag, kLiveChunksFlag");
 static_assert(kEngineWordsBytes == 256, "the ewords region: 64 words");
-// (a port's mailbox, the "mbox" persistent words - bytes from its base: the reduce-scatter hand-off words
+// A port mailbox holds the reduce-scatter hand-off words
 // (handoff_bytes a matmul core), the latent's fence word at their end and the latent hand-off words kLatentHandoffsGap
-// past it; then the logits words, the port words and the zone words, a flag each, kFlagBytes apart: zone free, zone
-// credit, router done, the logits' fence - head_model.cpp make_head_model's offsets)
-constexpr uint32_t kLatentHandoffsGap = 128;
+// past it, then four zone flags (zone free, zone credit, router done and logits fence) and the logits flags,
+// kFlagBytes apart. See make_head_model for offsets.
+// Only the latent fence occupies the gap. One flag slot leaves room for both logits banks in L1_SMALL.
+constexpr uint32_t kLatentHandoffsGap = kFlagBytes;
 constexpr uint32_t kZoneFreeWord = 0, kZoneCreditWord = 16, kRouterDoneWord = 32, kLogitsFenceWord = 48;
 constexpr uint32_t kZoneWordsBytes = kLogitsFenceWord + kFlagBytes;  // 64
 static_assert(kZoneWordsBytes == 64, "the zone words: 4 flags");

@@ -404,7 +404,10 @@ std::shared_ptr<const HeadModel> make_head_model(
     model.handoff_bytes = config.handoff_bytes;
     // (the logits words: past both hand-off arrays and the latent's gap, kFlagWords aligned - head_program_common.hpp)
     const uint32_t handoff_words = 2 * engine_columns * engine_rows * model.handoff_bytes / 4 + kLatentHandoffsGap / 4;
-    model.logits_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
+    // A grouped schedule can buffer a second bank of logits. Keep the variable-length flags
+    // last so the prefix and grouped programs use identical offsets for all shared counters.
+    model.zone_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
+    model.logits_words_offset = model.zone_words_offset + kZoneWordsBytes / 4;
     // the router cores
     model.router_k_tiles = sizing.hidden_tiles / tp_size;
     model.expert_tiles = shape.router_candidates / 32;
@@ -497,8 +500,7 @@ std::shared_ptr<const HeadModel> make_head_model(
             model.port_words = slots;
         }
     }
-    model.zone_words_offset = model.logits_words_offset + kFlagWords * model.port_words;
-    model.mailbox_words = model.zone_words_offset + kZoneWordsBytes / 4;
+    model.mailbox_words = model.logits_words_offset + kFlagWords * model.port_words;
     model.port_routing_offset = align_to_64(logits_partials_bytes);
     // (the arena grows to the ports' logits partials + routing buffers, and to the watcher's Y buffers, up to its cap -
     // head_plan's cores_check)
@@ -541,7 +543,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     return model_pointer;
 }
 
-std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
+std::vector<HeadWordsSpec> head_words(const HeadModel& model, uint32_t mailbox_words) {
     const auto ports = model.all_ports();
     auto union_of = [](const std::vector<CoreCoord>& first, const std::vector<CoreCoord>& second) {
         std::vector<CoreCoord> cores = first;
@@ -555,8 +557,8 @@ std::vector<HeadWordsSpec> head_words(const HeadModel& model) {
     const auto ports_and_watcher = union_of(ports, {model.watcher});
     // (sizes in uint32 words; kFlagWords x N: N flag words, 16 B apart - their offsets: head_chip_program.hpp)
     std::vector<HeadWordsSpec> out = {
-        // (the mailbox: hand-off, logits, port and zone words - make_head_model's offsets)
-        {"mbox", cells(ports), model.mailbox_words},
+        // (the mailbox: hand-off, zone and logits words - make_head_model's offsets)
+        {"mbox", cells(ports), std::max(mailbox_words, model.mailbox_words)},
         // (the engine's arrival words: 3, a 4th with row chunks)
         {"arr", model.engine_cores(), kFlagWords * 4},
         // (the x gather's: arrival, ready, a watch word a direction and link, X loaded)

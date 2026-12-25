@@ -150,7 +150,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     tt::tt_metal::distributed::MeshDevice& mesh, const HeadProgramConfig& config, const PortLuts& luts);
 
 // The persistent words the model's programs need (create them in the resources before building).
-std::vector<HeadWordsSpec> head_words(const HeadModel& model);
+std::vector<HeadWordsSpec> head_words(const HeadModel& model, uint32_t mailbox_words = 0);
 
 // Shapes of the head's DRAM tensors (rows of uint32 / elements; see moe_head.cpp for the specs).
 struct HeadTensorShapes {
