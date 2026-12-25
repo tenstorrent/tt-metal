@@ -11,7 +11,7 @@ from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt/kernels/")
 GRID = [(x, y) for y in range(10) for x in range(11)]
 WN = {c: n for bank in w_cores() for c, n in bank}
-WC, LANE = list(WN), [(5, 0), (6, 0)]
+WC, LANE = list(WN), [(4, 0), (5, 0)]
 assert not set(LANE) & set(WC)
 FREE = [c for c in GRID if c not in WC and c not in LANE]
 ROOT = min(FREE, key=lambda c: abs(c[0] - 5) + abs(c[1] - 4.6))
