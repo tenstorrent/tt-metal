@@ -1,6 +1,7 @@
 # Prefill
 
-Status: design written, kernels compile, no layer verified yet. Numbers are marked measured or computed.
+Status: single layers verified against the fp32 goldens (0, 1, 3, 7, 27, 51 on 256 tokens; 0 and 3 on 3008 tokens). Speed
+not worked on yet. Numbers are marked measured or computed.
 
 ## Floors (computed, `tt/prefill_floor.py`)
 
@@ -53,6 +54,44 @@ GB/s per direction and link, one worker core per direction.
 
 One worker driving both directions gets ~18 GB/s each. Multicasting whole partials costs 3 units of traffic per link
 against 1.75 for reduce-scatter + all-gather, hence the choice above.
+
+## Accuracy of one layer (measured, `tests/test_prefill_layer.py`)
+
+bfp8 weights and KV, HiFi2 matmuls, fp32 residual, bf16 activations, input = the reference's layer input. The four chips
+return identical bits. "Update" is output minus input. K and V are read back from DRAM, worst of chips 0 and 2.
+
+| layer | tokens | R | output rel. error | gain - 1 | update rel. error | K | V |
+|---|---|---|---|---|---|---|---|
+| 0 (sliding) | 256 | 2 | 5.6e-3 | -6e-4 | 5.4e-3 | 1.0e-2 | 9.9e-3 |
+| 1 (sliding) | 256 | 2 | 5.7e-3 | -7e-4 | 8.1e-3 | 8.2e-3 | 1.1e-2 |
+| 3 (global) | 256 | 2 | 4.9e-3 | -6e-4 | 8.4e-3 | 8.4e-3 | 1.1e-2 |
+| 7 (global) | 256 | 2 | 4.4e-3 | -4e-4 | 6.6e-3 | 9.9e-3 | 1.2e-2 |
+| 27 (global) | 256 | 2 | 5.7e-3 | +2e-4 | 1.5e-2 | 1.2e-2 | 1.1e-2 |
+| 51 (global) | 256 | 2 | 6.0e-3 | +5e-4 | 1.2e-2 | 1.1e-2 | 1.6e-2 |
+| 0 (sliding) | 3008 in 6 chunks | 4 | 5.3e-3 | -7e-4 | 5.7e-3 | 9.7e-3 | 9.7e-3 |
+| 3 (global) | 3008 in 6 chunks | 4 | 4.6e-3 | -4e-4 | 8.6e-3 | 8.9e-3 | 1.2e-2 |
+
+Not separated yet: how much of this comes from bfp8 weights and how much from HiFi2 and bf16.
+
+## Stage times, first version (measured, layer 0, median over the cores, us)
+
+R = 4: last chunk of 3008 tokens. R = 1: second chunk of 256 tokens. FPU = the stage's tile matmuls per core x 32 cycles.
+
+| stage | R = 4 | FPU, R = 4 | R = 1 | FPU, R = 1 |
+|---|---|---|---|---|
+| pre-attention norm | 16 | - | 8 | - |
+| q, k, v, gate columns | 457 | 59 | 109 | 15 |
+| scatter to the attention cores | 14 | - | 4 | - |
+| attention, KV write and read | 157 | | 114 | |
+| o_proj | 128 | 24 | 44 | 6 |
+| all-reduce | 116 | - | 72 | - |
+| post + pre norm | 45 | - | 11 | - |
+| gate | 491 | 118 | 162 | 30 |
+| up | 472 | 118 | 221 | 30 |
+| down | 451 | 118 | 187 | 30 |
+| all-reduce | 215 | - | 73 | - |
+| post norm + output write | 57 | - | 14 | - |
+| layer | about 2620 | | about 1019 | |
 
 ## Attempts
 
