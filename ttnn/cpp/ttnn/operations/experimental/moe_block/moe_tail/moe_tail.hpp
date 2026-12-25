@@ -47,6 +47,20 @@ Tensor moe_tail(
     const std::optional<Tensor>& metadata = std::nullopt,
     uint32_t split = 0);
 
+Tensor moe_tail_with_output_layout(
+    const Tensor& y_own,
+    const std::optional<Tensor>& shared_expert,
+    MoEBlockResources& resources,
+    uint32_t row_blocks,
+    const std::optional<Tensor>& w_up,
+    tt::tt_metal::MathFidelity math_fidelity,
+    const std::optional<Tensor>& output,
+    const std::optional<Tensor>& actual_start,
+    const std::optional<Tensor>& actual_end,
+    const std::optional<Tensor>& metadata,
+    uint32_t split,
+    bool owner_output);
+
 // A latent model's up projection in the engine's layout: latent_up [H, Hr] (host, float32 or bfloat16) column-split
 // over TP (chip (r, c) takes output columns [c H/TP, (c + 1) H/TP)), the rmsnorm weight latent_norm [Hr] folded in
 // (W' = diag(g) W_up^T), as K-range regions of each engine column spread over the DRAM banks. dtype: bfloat8_b (the

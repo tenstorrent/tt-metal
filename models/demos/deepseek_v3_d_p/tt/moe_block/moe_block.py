@@ -77,6 +77,7 @@ class MoEBlock:
         max_tokens_per_expert: Optional[int] = None,
         layout=None,
         combine=None,
+        owner_output=False,
     ):
         # (the ops' persistent words and semaphores live across calls: in L1_SMALL, where no other program's circular
         # buffers go - in plain L1 the model's programs between two MoE layers overwrote them. Open the mesh with an
@@ -101,6 +102,16 @@ class MoEBlock:
         self._plan_splits(ask, accumulator_count, fixed_b=int(resources.config.chunk_splits))
         self.splits = max(1, int(resources.config.chunk_splits))
         self.row_blocks = int(self.head_fit.row_blocks)
+        self.owner_output = owner_output and (
+            tuple(mesh_device.shape) == (8, 4)
+            and self.sp_axis == 0
+            and resources.config.chunk_tokens == 5120
+            and resources.dims.emb_dim == 5120
+            and resources.dims.latent_dim is None
+            and resources.dims.shared_expert_hidden_dim is not None
+            and not self.pad
+            and self.splits == self.row_blocks == resources.config.forward_chunks == 1
+        )
         logger.info(
             f"MoEBlock: accumulators {self.accumulators}, dispatch group {self.plan.l1.dispatch_group} ({self.plan.note})"
             + (f", the head in {self.row_blocks} row blocks" if self.row_blocks > 1 else "")
@@ -371,6 +382,7 @@ class MoEBlock:
                 resources=self.resources,
                 w_up=weights.w_up,
                 row_blocks=head.row_blocks,
+                **({"owner_output": True} if self.owner_output else {}),
                 **span,
                 **(on_split if span else {}),
             )
