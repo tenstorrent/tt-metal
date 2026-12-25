@@ -21,6 +21,7 @@ from vllm.reasoning.muse_glimmer_reasoning_parser import (
     _CHANNEL_HEADER_RE,
     _EOM,
     _EOT,
+    _STRIP_REASONING_RE,
     MuseGlimmerReasoningParser,
     _trim_open_body,
 )
@@ -140,8 +141,9 @@ class MuseServedReasoningParser(MuseGlimmerReasoningParser):
             # parse_delta rebuilds the tool parser's text from this message's content; what was said before the
             # call in this same delta goes along as a commentary message (the tool parser returns it as content).
             head = f"to=commentary<|message|>{content}<|eom|><|start|>assistant " if content else ""
-            tool = self._tool_channel_remainder("<|start|>assistant " + self._tool_text) or self._tool_text
-            return DeltaMessage(reasoning=reasoning or None, content=head + tool)
+            return DeltaMessage(
+                reasoning=reasoning or None, content=head + _STRIP_REASONING_RE.sub("", self._tool_text)
+            )
         if reasoning or content:
             return DeltaMessage(reasoning=reasoning or None, content=content or None)
         return None

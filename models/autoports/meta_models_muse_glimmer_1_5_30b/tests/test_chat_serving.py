@@ -17,6 +17,7 @@ import pytest
 
 ROOT = Path(__file__).parents[1]
 sys.path.insert(0, str(ROOT / "serve"))
+import hostonly  # noqa: E402, F401  no real ttnn in this process
 SNAP = sorted(glob.glob(os.environ["HF_HOME"] + "/hub/models--meta-models--Muse-Glimmer-1.5-30B/snapshots/*"))[0]
 
 TOOL = {

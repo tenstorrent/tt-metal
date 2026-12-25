@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Copy the drawn tasks into one folder per eval, fetch the datasets, pull the images and record their digests."""
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,13 @@ ROOTS = {
 }
 
 
+def raise_agent_timeout(toml: Path) -> None:
+    """Artificial Analysis' setup for Terminal-Bench 2.1: two hours, or the task's own limit where that is longer."""
+    head, agent, rest = re.split(r"^(\[agent\]\n)", toml.read_text(), maxsplit=1, flags=re.M)
+    own = float(re.search(r"^timeout_sec = (\S+)", rest, re.M).group(1))
+    toml.write_text(head + agent + re.sub(r"^timeout_sec = \S+", f"timeout_sec = {max(own, 7200.0)}", rest, count=1, flags=re.M))
+
+
 def main(work: Path) -> None:
     from huggingface_hub import hf_hub_download
 
@@ -26,6 +34,8 @@ def main(work: Path) -> None:
         shutil.rmtree(dest, ignore_errors=True)
         for t in tasks[name]["tasks"]:
             shutil.copytree(work / "src" / root / t["id"], dest / t["id"])
+            if name == "terminal-bench":
+                raise_agent_timeout(dest / t["id"] / "task.toml")
             image = tomllib.loads((dest / t["id"] / "task.toml").read_text())["environment"]["docker_image"]
             if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode:
                 subprocess.run(["docker", "pull", "-q", image], check=True)
