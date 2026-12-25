@@ -48,9 +48,9 @@ ZERO_FRACTION = 0.25
 _ASSIGNMENT_SEED = 0
 
 
-def assign_uniform(kt_dim, ct_dim, data_format):
-    """Every weight tile in ``data_format``."""
-    return [data_format] * (kt_dim * ct_dim)
+def assign_uniform(kt_dim, ct_dim, entry):
+    """Every weight tile gets ``entry``, an MX DataFormat or ZERO_TILE."""
+    return [entry] * (kt_dim * ct_dim)
 
 
 def assign_random(kt_dim, ct_dim):
