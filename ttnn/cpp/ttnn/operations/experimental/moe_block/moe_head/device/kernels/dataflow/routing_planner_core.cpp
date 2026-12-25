@@ -50,7 +50,7 @@ void kernel_main() {
         args.planner =
             routing_planner::read_planner_args(moe_block_args::arg_pointer(2), moe_block_args::common_pointer(2));
     }
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args);
         row_block::end(block);

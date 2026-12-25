@@ -384,6 +384,7 @@ std::shared_ptr<const HeadModel> make_head_model(
     sizing_args.w_dtype = shape.w_dtype;
     sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
     sizing_args.whole_k_families = layout.whole_k_families;
+    sizing_args.chunk_aligned = shape.chunk_aligned;
     model.sizing.emplace(sizing_args);
     const SharedExpertSizing& sizing = *model.sizing;
 

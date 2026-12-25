@@ -149,7 +149,7 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
 void kernel_main() {
     moe_block_args::load();  // (this core's args from the DRAM table; a compute kernel waits for its page)
     const XGatherWatcherArgs args = read_x_gather_watcher_args();
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(block, args);
         row_block::end(block);

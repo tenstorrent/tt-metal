@@ -149,3 +149,16 @@ def test_two_row_block_services_on_whole_meshes(mesh):
     ttnn.distributed_context_barrier()
     assert torch.equal(got, chunk), "whole-mesh destination differs from the whole-mesh payload"
     logger.info(f"rank 1: ROW_BLOCK_OK {tuple(got.shape)} bit-exact over {len(receivers)} row-block services")
+
+
+def test_reject_mismatched_packing(mesh, expect_error):
+    """Both peers must reject a different packing factor before launching the service."""
+    assert int(ttnn.distributed_context_get_size()) == 2, "needs the 2-rank intragalaxy 4x4 binding"
+    kwargs = _kwargs(mesh, BLOCKS[0])
+    with expect_error(RuntimeError, "peer chunk-plan mismatch"):
+        if int(ttnn.distributed_context_get_rank()) == 0:
+            ttnn.D2DStreamService.create_sender(
+                sender_mesh=mesh, sender_rank=0, receiver_rank=1, packed_chunks=2, **kwargs
+            )
+        else:
+            ttnn.D2DStreamService.create_receiver(receiver_mesh=mesh, sender_rank=0, receiver_rank=1, **kwargs)

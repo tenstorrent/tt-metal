@@ -3,9 +3,8 @@
 
 """GLM-5.4 prefill adapter: GLM-5.3 with layers 27-54 (0-indexed 26-53) run twice (``reference/glm_5_4_config.py``).
 
-* Weights: set GLM54_HF_MODEL to the released MXFP8 checkpoint (or point PREFILL_HF_MODEL at it) to load the
-  published loop gates and GLM-5.4 prefill cache. With the legacy GLM-5.3 checkpoint, performance runs still use
-  its TTNN cache and the seeded synthetic gates. Both caches are prepared offline.
+* GLM-5.4 defaults to BF16. Set GLM54_HF_MODEL to select MXFP8 and its matching cache, or PREFILL_TTNN_CACHE
+  to override the cache root. For the legacy benchmark with synthetic gates, point PREFILL_HF_MODEL at GLM-5.3.
 * Placement: the runner splits the 106 layer passes (``pipeline_schedule``), not the 78 layers. With four ranks the
   split is G0 = L1-26, G1 = L27-54 pass 1 + gate 1, G2 = L27-54 pass 2 + gate 2 (its own copy of the loop weights,
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
@@ -48,13 +47,17 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_mtp = False
 
     def __init__(self):
-        # GLM-5.3 remains the explicit synthetic-weight baseline for the existing benchmark.
         self._release_path = os.environ.get("GLM54_HF_MODEL")
-        generic_path = os.environ.get("PREFILL_HF_MODEL")
-        if not self._release_path and generic_path:
-            config = Path(generic_path) / "config.json"
-            if config.is_file() and json.loads(config.read_text()).get("model_type") == "glm_loop":
-                self._release_path = generic_path
+        override = self._release_path or os.environ.get("PREFILL_HF_MODEL")
+        config = {}
+        if override:
+            config_path = Path(override) / "config.json"
+            if config_path.is_file():
+                config = json.loads(config_path.read_text())
+            if config.get("model_type") == "glm_loop":
+                self._release_path = override
+        elif not os.environ.get("GLM53_HF_MODEL"):
+            self._release_path = "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16"
         if self._release_path:
             self.weight_cache_model = self.name
             self.hf_model_default = self._release_path
@@ -62,11 +65,11 @@ class GLM54Adapter(GLM53Adapter):
             # A release accuracy run supplies its own trace via PREFILL_TRACE_DIR.
             self.prefill_trace_default = ""
             self.test_prefill_trace_default = None
-            self.hf_repo_id = "zai-org/GLM-5.4"
             self.ttnn_cache_env = "TT_GLM54_PREFILL_TTNN_CACHE"
-            self.ttnn_cache_default = os.environ.get(
-                self.ttnn_cache_env, "/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/GLM-5.4-Cache-prefill"
-            )
+            model = "GLM-5.4-BF16" if config.get("quantization_config") is None else "GLM-5.4"
+            self.hf_repo_id = f"zai-org/{model}"
+            cache = f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
+            self.ttnn_cache_default = os.environ.get(self.ttnn_cache_env, cache)
 
     @property
     def hf_model_path(self) -> str:

@@ -11,6 +11,7 @@ Data Movement APIs
   noc_async_read_clear_pcie_state
   noc_async_read_one_packet
   noc_async_read_one_packet_set_state
+  noc_async_read_set_trid
   noc_async_read_one_packet_with_state
   noc_async_read_one_packet_with_state_with_trid
   noc_async_read_page
