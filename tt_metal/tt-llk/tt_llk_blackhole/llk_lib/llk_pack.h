@@ -107,8 +107,8 @@ inline void _llk_pack_mop_config_(
     if constexpr (pack_mode == PackMode::Untilize)
     {
         const hal::pack::ReadInterfaces PACK_INTF_SEL = (tile_c_dim < TILE_C_DIM) ? hal::pack::ReadInterfaces::Row0 : hal::pack::ReadInterfaces::Row0To1;
-        const std::uint32_t MOP_INNER_LOOP = face_r_dim;
-        const std::uint32_t MOP_OUTER_LOOP = (tile_c_dim < TILE_C_DIM) ? num_faces : (num_faces >> 1);
+        const std::uint32_t MOP_INNER_LOOP            = face_r_dim;
+        const std::uint32_t MOP_OUTER_LOOP            = (tile_c_dim < TILE_C_DIM) ? num_faces : (num_faces >> 1);
 
         hal::pack::Transfer transfer {
             .address_modifier = hal::AddressModifier::AddrMod0,
@@ -263,8 +263,10 @@ namespace llk_pack_internal_bh
 inline constexpr hal::cfg::Field L1DestAddrLo24 {hal::cfg::RegisterScope::State, 32, 64, 5, 0, 24, 2, 1536};
 inline constexpr hal::cfg::Field L1DestAddrHi8 {hal::cfg::RegisterScope::State, 32, 64, 5, 24, 8, 2, 1536};
 
-static_assert(L1DestAddrLo24.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrLo24 addr32 mismatch");
-static_assert(L1DestAddrHi8.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrHi8 addr32 mismatch");
+static_assert(
+    L1DestAddrLo24.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrLo24 addr32 mismatch");
+static_assert(
+    L1DestAddrHi8.addr32(hal::cfg::Sec::S0) == hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr.addr32(hal::cfg::Sec::S0), "L1DestAddrHi8 addr32 mismatch");
 static_assert(L1DestAddrLo24.shamt(hal::cfg::Sec::S0) == 0, "L1DestAddrLo24 shamt mismatch");
 static_assert(L1DestAddrHi8.shamt(hal::cfg::Sec::S0) == 24, "L1DestAddrHi8 shamt mismatch");
 

@@ -98,7 +98,7 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
 
     // datum_size_in_bytes() as a nibble lookup: with the ternary chain GCC specializes the SETDMAREGs below per datum
     // size and moves the Float32 case out of line, a cold-fetch detour in every hw-configure.
-    const std::uint32_t x_stride = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
+    const std::uint32_t x_stride    = (0x1124u >> ((pack_src_format & 0x3u) << 2)) & 0xfu;
     const std::uint32_t y_stride_lo = x_stride << 4;
 
     // Untilize mode has 2 packer interfaces active, so z counter needs to jump by 2
@@ -108,14 +108,10 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
 
     // Zero all four stride registers (ADDR32 = 12..15) with pure-Tensix WRCFG from GPR ZERO.
     // Eliminates SETDMAREG + STALLWAIT(Config, ScalarIdle) and leaves TMP0/TMP1 untouched.
-    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr::ZERO>());
-    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr::ZERO>());
-    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr::ZERO>());
-    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
-        hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
+    cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
 
     // Program non-zero stride bytes directly into words 12 and 13 via atomic RMWCIB.
     cfg::write<cfg::Access::TensixCfgUnit, Ch0YstrideLoByte, cfg::Sec::S0>(y_stride_lo);
