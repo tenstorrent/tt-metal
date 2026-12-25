@@ -735,10 +735,12 @@ std::array<uint32_t, num_mpfe_ports> SeatClientImpl::mpfe_status() const {
 
 std::string SeatClientImpl::describe_state() const {
     const auto status = mpfe_status();
+    abi::DevicePacing pacing{};
+    core_.read_l1(abi::L1CommandBlockLayout::pacing_addr(slot_), &pacing, sizeof(pacing));
     return fmt::format(
         "state {:#x} heartbeat {} free pull TRIDs {} mpfe_status [{:#x}] stream_refused {:#x} slot {} request {:#x} "
         "ack {:#x} "
-        "exit {:#x} done_count {}",
+        "exit {:#x} doorbell {} done_count {} paced {} run {} holds {} discard {}",
         state(),
         l1_heartbeat(),
         core_.read_l1_u32(abi::L1CommandBlockLayout::free_pull_trid_count_addr),
@@ -748,7 +750,12 @@ std::string SeatClientImpl::describe_state() const {
         core_.read_l1_u32(abi::L1CommandBlockLayout::request_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot_)),
         core_.read_l1_u32(abi::L1CommandBlockLayout::exit_mailbox_addr(slot_)),
-        done_count());
+        core_.read_l1_u32(abi::L1CommandBlockLayout::doorbell_addr(slot_)),
+        device_page_.has_value() ? "on its device page" : fmt::to_string(done_count()),
+        pacing.enabled,
+        pacing.run,
+        pacing.holds,
+        pacing.discard);
 }
 
 SeatClient::SeatClient(std::unique_ptr<SeatClientImpl> impl) : impl_(std::move(impl)) {}
