@@ -51,6 +51,7 @@ constexpr hal::unpack::Transfer unpack_tile()
         .handoff    = hal::unpack::SrcHandoff::FlipAndSetDataValid,
     };
 }
+
 inline constexpr hal::Operation unpack_srca_full = hal::unpack::Unpacker0.operation().transfer<unpack_tile()>();
 inline constexpr hal::Operation unpack_srcb_full = hal::unpack::Unpacker1.operation().transfer<unpack_tile()>();
 
@@ -220,19 +221,42 @@ inline void _llk_unpack_AB_mop_config_(
                 }
                 return;
             }
-            const bool partial_face            = face_r_dim_a < MAX_FPU_ROWS;
-            const std::uint8_t num_faces       = tensor_shape_a.total_num_faces();
-            const std::uint32_t replay_buf_len = (partial_face ? 2 : 0) + num_faces * 2 + 1;
+            const std::uint8_t num_faces = tensor_shape_a.total_num_faces();
+            if (face_r_dim_a < FACE_R_DIM)
+            {
+                // Partial faces (< 16 rows) use per-face handoff matching detail::program_eltwise_binary_mop.
+                const bool partial_face            = face_r_dim_a < MAX_FPU_ROWS;
+                const std::uint32_t replay_buf_len = num_faces * (partial_face ? 4 : 2) + 1;
+                load_replay_buf(
+                    0,
+                    replay_buf_len,
+                    [num_faces, partial_face]
+                    {
+                        for (std::uint32_t f = 0; f < num_faces; ++f)
+                        {
+                            if (partial_face)
+                            {
+                                TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
+                            }
+                            TTI_UNPACR(p_srcs::SrcA, 0b00000001, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                            if (partial_face)
+                            {
+                                TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
+                            }
+                            TTI_UNPACR(p_srcs::SrcB, 0b00000001, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
+                        }
+                        TTI_SETADCZW(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
+                    });
+                ckernel_template tmp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0));
+                tmp.program();
+                return;
+            }
+            const std::uint32_t replay_buf_len = num_faces * 2 + 1;
             load_replay_buf(
                 0,
                 replay_buf_len,
-                [num_faces, partial_face]
+                [num_faces]
                 {
-                    if (partial_face)
-                    {
-                        TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
-                        TTI_UNPACR_NOP(p_srcs::SrcB, 0, 0, 0, 0, p_unpacr_nop::WAIT_LIKE_UNPACR, 0, p_unpacr_nop::CLR_SRC_0, p_unpacr_nop::CLR_SRC);
-                    }
                     for (std::uint32_t f = 0; f + 1 < num_faces; ++f)
                     {
                         TTI_UNPACR(p_srcs::SrcA, 0b00010001, 0, 0, 0, 1, 0, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
@@ -515,7 +539,7 @@ inline void _llk_unpack_AB_(
             TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::CFGEXU);
         }
 
-        asm volatile("sw zero, %1(%0)" :: "r"(pc_buf_base), "i"((PC_BUF_SEMAPHORE_BASE + hal::to_underlying(hal_lib::UNPACK_SYNC_SEM)) * 4));
+        asm volatile("sw zero, %1(%0)" ::"r"(pc_buf_base), "i"((PC_BUF_SEMAPHORE_BASE + hal::to_underlying(hal_lib::UNPACK_SYNC_SEM)) * 4));
 
         hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
