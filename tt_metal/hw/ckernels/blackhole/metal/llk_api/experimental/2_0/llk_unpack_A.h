@@ -18,7 +18,49 @@
  * (folds -> DCE); the SrcA register format is derived HERE from DESC.format + the fp32-dest-acc flag
  * (data_format_derive.h) and never exposed above the LLK. Both overloads forward to the same unified
  * cores as the CB-id API. The runtime base pointer comes from the caller via cb_operand_helpers.h::cb_read_address.
+ *
+ * A Float32 buffer at a 32-bit Dest has two register formats: Float32 when it is unpacked straight to Dest, Tf32 when
+ * it goes into a Src register. compute_kernel_hw_startup and reconfig_data_format_srca/srcb program the Src one, as
+ * the legacy host does by default. Only the unpack-to-Dest init moves unpacker A to Float32, so every init that
+ * unpacks such an operand through unpacker A programs the format of its own path (llk_unpack_float32_format_srca).
  *************************************************************************/
+
+/**
+ * @brief Register format of operand DESC on unpacker A for the given path.
+ *
+ * @tparam DESC: The operand's L1 descriptor (format and tile shape).
+ * @tparam is_fp32_dest_acc_en: Whether Dest is 32-bit.
+ * @tparam unpack_to_dest: true for the unpack-to-Dest path, false for an unpack into a Src register.
+ */
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en, bool unpack_to_dest>
+constexpr std::uint8_t llk_unpack_A_reg_fmt = static_cast<std::uint8_t>(
+    unpack_to_dest ? ckernel::infer_unpack_dst_format(DESC.format, is_fp32_dest_acc_en)
+                   : ckernel::infer_unpack_src_format(DESC.format, is_fp32_dest_acc_en));
+
+/**
+ * @brief Program unpacker A with register format RegFmt for a Float32 operand at a 32-bit Dest.
+ *
+ * Called by the inits that unpack DESC through unpacker A. Compiles to nothing for any other format or Dest width:
+ * there the register format does not depend on the path, and startup / reconfig have already programmed it.
+ * Uses the SrcA format reconfig of the legacy API, so the operand's L1 format and tile size are programmed too.
+ *
+ * @tparam DESC: The operand unpacker A reads (format and tile shape).
+ * @tparam is_fp32_dest_acc_en: Whether Dest is 32-bit.
+ * @tparam RegFmt: The register format of the caller's path: Float32 for unpack-to-Dest, the Src format otherwise.
+ */
+template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en, std::uint8_t RegFmt>
+inline void llk_unpack_float32_format_srca() {
+    if constexpr (DESC.format == DataFormat::Float32 && is_fp32_dest_acc_en) {
+        _llk_unpack_reconfig_data_format_srca_impl_<
+            is_fp32_dest_acc_en,
+            p_dim_stride_target::IGNORE,
+            true /*skip_int8*/>(
+            static_cast<std::uint32_t>(DESC.format),
+            RegFmt,
+            ckernel::experimental::tile_stride_words(DESC.format, DESC.shape),
+            DESC.shape);
+    }
+}
 
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
@@ -31,7 +73,11 @@ inline void llk_unpack_A_init(
     const std::uint32_t transpose_of_faces = 0,
     const std::uint32_t within_face_16x16_transpose = 0,
     [[maybe_unused]] const std::uint32_t l1_base = 0) {  // Quasar's buffer-descriptor base; unused here
-    constexpr std::uint8_t RegFmt = ckernel::infer_unpack_reg_fmt(DESC.format, is_fp32_dest_acc_en);
+    constexpr std::uint8_t RegFmt = llk_unpack_A_reg_fmt<DESC, is_fp32_dest_acc_en, unpack_to_dest>;
+    // Dest reuse as SrcA and the broadcasts read the operand through unpacker B, which no init reprograms.
+    if constexpr (_llk_unpack_A_address_on_unpacker_A_<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>()) {
+        llk_unpack_float32_format_srca<DESC, is_fp32_dest_acc_en, RegFmt>();
+    }
     llk_unpack_A_init_impl<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
         transpose_of_faces, within_face_16x16_transpose, DESC.shape, static_cast<std::uint32_t>(DESC.format), RegFmt);
 }
@@ -47,7 +93,7 @@ inline void llk_unpack_A(
     std::uint32_t base_ptr, [[maybe_unused]] std::uint32_t dst_index = 0) {  // Quasar's to-Dest tile; unused here
 
     SAN_HOOK(unsupported());
-    constexpr std::uint8_t RegFmt = ckernel::infer_unpack_reg_fmt(DESC.format, is_fp32_dest_acc_en);
+    constexpr std::uint8_t RegFmt = llk_unpack_A_reg_fmt<DESC, is_fp32_dest_acc_en, unpack_to_dest>;
     llk_unpack_A_impl<BType, acc_to_dest, binary_reuse_dest, unpack_to_dest>(
         base_ptr, static_cast<std::uint32_t>(DESC.format), RegFmt);
 }

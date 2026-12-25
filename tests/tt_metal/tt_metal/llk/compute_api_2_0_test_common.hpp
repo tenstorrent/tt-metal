@@ -118,12 +118,8 @@ inline std::string fmt_suffix(tt::DataFormat f) {
     }
 }
 
-// Whether a Blackhole2_0 suite runs an FPU operand of L1 format f at this Dest width. No MX formats on Blackhole. Not
-// Float32 at a 32-bit Dest: there the 2.0 API programs the unpacker for Float32 into Src (the legacy API gives Src
-// Tf32), which the Src registers do not take.
-inline bool bh_fpu_operand(tt::DataFormat f, bool fp32_dest) {
-    return f == tt::DataFormat::Float16_b || (f == tt::DataFormat::Float32 && !fp32_dest);
-}
+// Whether a Blackhole2_0 suite runs an FPU operand of L1 format f: no MX formats on Blackhole.
+inline bool bh_fpu_operand(tt::DataFormat f) { return f == tt::DataFormat::Float16_b || f == tt::DataFormat::Float32; }
 
 // Element (row, col) of a 32x32 tile stored as four 16x16 row-major faces.
 inline std::uint32_t tile_elem(std::uint32_t r, std::uint32_t c) {

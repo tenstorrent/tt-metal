@@ -10,9 +10,12 @@
 // pack_tile per tile; on Blackhole after the one-operand add / sub / mul_init(a)).
 // Test names: <S>_<op>_<sync>_<dest>[_<format>][_f32out][_tile].
 // Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull (all three ops on S1 and S2, add
-// on the rest), minus what Blackhole does not take: a second output (S7: a third data movement kernel on the core), MX
-// operands, and a Float32 FPU operand at a 32-bit Dest (bh_fpu_operand). Blackhole only: add_reuse_dest (S1 with
-// Dest = copy of A, then add_reuse_dest_tiles<DEST_TO_SRCA>(B)).
+// on the rest), minus what Blackhole does not take: a second output (S7: a third data movement kernel on the core) and
+// MX operands (bh_fpu_operand). Blackhole only: add_reuse_dest (S1 with Dest = copy of A, then
+// add_reuse_dest_tiles<DEST_TO_SRCA>(B)), and four Float32 cases at a 32-bit Dest, where the buffer is Float32 on its
+// way straight to Dest and Tf32 on its way into Src: S6 (the copies unpack to Dest, the adds unpack the same buffer
+// into Src), add_reuse_dest with Dest as SrcA and as SrcB (B then comes through either unpacker), and _reconfig (S1 add
+// with reconfig_data_format_srca / srcb of both operands between the init and the tiles).
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -23,21 +26,23 @@ using namespace compute_api_2_0;
 
 struct BinaryCase {
     std::uint32_t s;   // sync case S1..S8
-    std::uint32_t op;  // 0 add, 1 sub, 2 mul, 3 add with Dest reuse (Blackhole)
+    std::uint32_t op;  // 0 add, 1 sub, 2 mul, 3 / 4 add with Dest reuse as SrcA / SrcB (Blackhole)
     bool full_sync;
     bool fp32;
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // A and B L1 format
     bool f32_out = false;                            // Float32 output (fp32 Dest only), tight tolerance
     bool tile = false;                               // the tile forms instead of the block forms
+    bool reconfig = false;                           // Blackhole: reconfig both Src formats after the init
 };
 
-constexpr const char* OP_NAMES[] = {"add", "sub", "mul", "add_reuse_dest"};
-constexpr std::uint32_t KERNEL_OPS[] = {0, 1, 2, 9};  // op in eltwise_binary_compute_api_2_0.cpp
+constexpr const char* OP_NAMES[] = {"add", "sub", "mul", "add_reuse_dest", "add_reuse_dest_srcb"};
+constexpr std::uint32_t KERNEL_OPS[] = {0, 1, 2, 9, 10};  // op in eltwise_binary_compute_api_2_0.cpp
 
 std::string binary_case_name(const ::testing::TestParamInfo<BinaryCase>& info) {
     const BinaryCase& c = info.param;
     return "S" + std::to_string(c.s) + "_" + (c.s == 6 ? "chain" : OP_NAMES[c.op]) + (c.full_sync ? "_full" : "_half") +
-           (c.fp32 ? "_fp32" : "_fp16b") + fmt_suffix(c.fmt) + (c.f32_out ? "_f32out" : "") + (c.tile ? "_tile" : "");
+           (c.fp32 ? "_fp32" : "_fp16b") + fmt_suffix(c.fmt) + (c.f32_out ? "_f32out" : "") + (c.tile ? "_tile" : "") +
+           (c.reconfig ? "_reconfig" : "");
 }
 
 std::vector<BinaryCase> binary_cases() {
@@ -73,11 +78,16 @@ std::vector<BinaryCase> binary_cases() {
 std::vector<BinaryCase> bh_binary_cases() {
     std::vector<BinaryCase> cases;
     for (const BinaryCase& c : binary_cases()) {
-        if (c.s != 7 && bh_fpu_operand(c.fmt, c.fp32) && (!c.full_sync || c.s == 2) && (c.op == 0 || c.s <= 2)) {
+        if (c.s != 7 && bh_fpu_operand(c.fmt) && (!c.full_sync || c.s == 2) && (c.op == 0 || c.s <= 2)) {
             cases.push_back(c);
         }
     }
     cases.push_back({1, 3, false, false});
+    constexpr tt::DataFormat F32 = tt::DataFormat::Float32;
+    cases.push_back({6, 0, false, true, F32});
+    cases.push_back({1, 3, false, true, F32});
+    cases.push_back({1, 4, false, true, F32});
+    cases.push_back({.s = 1, .op = 0, .full_sync = false, .fp32 = true, .fmt = F32, .reconfig = true});
     return cases;
 }
 
@@ -120,6 +130,9 @@ void run_binary_case(distributed::MeshDevice& device, const BinaryCase& c) {
             mode = 7;
             break;       // A op B -> out0, B op A -> out1
         default: break;  // S1, S8 (S1 twice)
+    }
+    if (c.reconfig) {
+        mode = 8;
     }
     const std::uint32_t b_tiles = mode == 6 ? 5 * tps : n;
     const std::uint32_t runs = c.s == 8 ? 2 : 1;
@@ -206,8 +219,7 @@ INSTANTIATE_TEST_SUITE_P(
 // sub COL, 4 mul COL, 5 mul ROW, 8 mul SCALAR (binary: A op B[r][0] / B[0][c] / B[0][0]); 6 unary ROW, 7 unary COL
 // (A[0][c] / A[r][0]; in1 is bound but gets no tiles; Float16_b is checked bit-exact). Formats: mul COL on MxFp8P,
 // unary ROW on Float32 (both inputs in that format). _tile: mul COL / ROW / SCALAR through any_tiles_bcast and
-// pack_tile (on Blackhole after the one-operand bcast_init(a)). Blackhole2_0 runs every case but the MX one and Float32
-// at a 32-bit Dest.
+// pack_tile (on Blackhole after the one-operand bcast_init(a)). Blackhole2_0 runs every case but the MX one.
 constexpr const char* BCAST_NAMES[] = {"sub_col", "mul_col", "mul_row", "unary_row", "unary_col", "mul_scalar"};
 
 struct BcastCase {
@@ -287,7 +299,7 @@ std::vector<BcastCase> bcast_cases() {
 std::vector<BcastCase> bh_bcast_cases() {
     std::vector<BcastCase> cases;
     for (const BcastCase& c : bcast_cases()) {
-        if (bh_fpu_operand(c.fmt, c.fp32)) {
+        if (bh_fpu_operand(c.fmt)) {
             cases.push_back(c);
         }
     }

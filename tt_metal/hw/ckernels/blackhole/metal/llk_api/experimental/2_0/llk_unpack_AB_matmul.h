@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include "llk_unpack_AB_matmul_api.h"  // legacy CB-id API + unified llk_unpack_AB_matmul_{init_,}impl
+#include "data_format_derive.h"
+#include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_float32_format_srca
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
 #include "sanitizer/api.h"
 
@@ -15,6 +17,8 @@
  * Same function names as the CB-id API, distinguished by two LLKMemDescriptor NTTPs: IN0_DESC (-> SrcB) and
  * IN1_DESC (-> SrcA). Matmul unpack is FORMAT-FREE at the op level (formats set at
  * compute_kernel_hw_startup<SrcOrder::Reverse>), so these forward only geometry + addresses + per-tile sizes.
+ * The one exception is a Float32 in1 at a 32-bit Dest: the init programs its Src format on unpacker A, which an
+ * unpack-to-Dest copy earlier in the kernel leaves at Float32 (see experimental/2_0/llk_unpack_A.h).
  *
  * ROLE SWAP (preserved from legacy): in0 -> SrcB, in1 -> SrcA.
  *   - init: "unpA"(SrcA) geometry comes from IN1, "unpB"(SrcB) from IN0.
@@ -43,6 +47,14 @@ inline void llk_unpack_AB_matmul_init(
     [[maybe_unused]] const std::uint32_t l1_base_in0 = 0,  // Quasar's buffer-descriptor bases; unused here
     [[maybe_unused]] const std::uint32_t l1_base_in1 = 0) {
     SAN_HOOK(unsupported());
+    if constexpr (IN1_DESC.format == DataFormat::Float32) {
+        constexpr DataFormat F0 = IN0_DESC.format;
+        constexpr DataFormat F1 = IN1_DESC.format;
+        llk_unpack_float32_format_srca<
+            IN1_DESC,
+            DST_ACCUM_MODE,
+            static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format_2op<F1, F0>(DST_ACCUM_MODE))>();
+    }
     // unpA(SrcA) <- IN1, unpB(SrcB) <- IN0.
     llk_unpack_AB_matmul_init_impl(
         transpose,
