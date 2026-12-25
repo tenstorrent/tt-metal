@@ -147,7 +147,7 @@ def apply_rope(x, cos, sin):
     return torch.cat((a * cos - b * sin, b * cos + a * sin), -1)
 
 
-def attention(q, k, v, q0, k0, window=None, qblk=128, kblk=2048):
+def attention(q, k, v, q0, k0, window=None, qblk=128, kblk=1024):
     """Masked softmax attention, one sequence.
 
     q: [32, T, 128] at absolute positions q0.., k/v: [2, N, 128] at positions k0... Returns [T, 32, 128].
@@ -198,7 +198,7 @@ def qkv(x_norm, w, layer, pos):
     return q.contiguous(), k.contiguous(), v
 
 
-def ffn(x, w, tap=None, blk=2048):
+def ffn(x, w, tap=None, blk=4096):
     """x + post_norm(mlp(pre_norm(x))), row-blocked: positions are independent."""
     out = torch.empty_like(x)
     parts = []
@@ -329,35 +329,59 @@ class Model:
                 outs.append(softcap(raw_logits(x if all_logits else x[-1:], self.norm, self.head)))
         return torch.cat(outs), cache
 
+    def join(self, caches, room):
+        """Batch cache for ``step`` from per-sequence caches, with room for that many more tokens."""
+        kv, B = [], len(caches)
+        for i in range(self.n):
+            n = max(c["kv"][i][0].shape[1] for c in caches) + room
+            K, V = torch.zeros(B, CFG.n_kv, n, 128), torch.zeros(B, CFG.n_kv, n, 128)
+            start = torch.zeros(B, dtype=torch.long)  # absolute position of slot 0
+            for b, c in enumerate(caches):
+                k, v, start[b] = c["kv"][i]
+                K[b, :, : k.shape[1]], V[b, :, : v.shape[1]] = k, v
+            kv.append((K, V, start))
+        return dict(pos=torch.tensor([c["pos"] for c in caches]), kv=kv)
+
+    @staticmethod
+    def leave(batch, b):
+        """The cache of sequence b as ``prefill`` takes it."""
+        p, kv = int(batch["pos"][b]), []
+        for i, (K, V, start) in enumerate(batch["kv"]):
+            k0 = int(start[b])
+            lo = k0 if CFG.is_full(i) else max(k0, p - CFG.window + 1)
+            kv.append((K[b, :, lo - k0 : p - k0].clone(), V[b, :, lo - k0 : p - k0].clone(), lo))
+        return dict(pos=p, kv=kv)
+
     @torch.no_grad()
-    def step(self, tokens, caches):
-        """One token for each of B sequences; linear layers run on the whole batch. Returns [B, vocab]."""
-        B = len(tokens)
+    def step(self, tokens, batch, rows=None):
+        """One token for the sequences ``rows`` (default all) of a joined cache. Returns [len(rows), vocab]."""
+        rows = torch.arange(len(tokens)) if rows is None else torch.as_tensor(rows)
+        B, pos = len(tokens), batch["pos"][rows]
         x = self.w.embed(torch.as_tensor(tokens))
+        cos, sin = (t[:, None, None] for t in rope_tables(pos))
         for i, w in enumerate(self.layers):
             xn = centered_norm(x, w["n_in"], CFG.eps)
-            q = rms(lin(xn, w["q"]).view(B, CFG.n_heads, 1, 128), CFG.eps) * CFG.q_scale
+            q = rms(lin(xn, w["q"]).view(B, CFG.n_kv, -1, 128), CFG.eps) * CFG.q_scale
             k = rms(lin(xn, w["k"]).view(B, CFG.n_kv, 1, 128), CFG.eps)
-            v = lin(xn, w["v"]).view(B, CFG.n_kv, 1, 128)
-            a_out = []
-            for b, c in enumerate(caches):
-                qb, kb = q[b], k[b]
-                if not CFG.is_full(i):
-                    cos, sin = rope_tables(torch.tensor([c["pos"]]))
-                    qb, kb = apply_rope(qb, cos, sin), apply_rope(kb, cos, sin)
-                pk, pv, k0 = c["kv"][i]
-                pk, pv = torch.cat((pk, kb), 1), torch.cat((pv, v[b]), 1)
-                if not CFG.is_full(i) and pk.shape[1] > CFG.window:
-                    cut = pk.shape[1] - CFG.window
-                    pk, pv, k0 = pk[:, cut:], pv[:, cut:], k0 + cut
-                c["kv"][i] = (pk, pv, k0)
-                s = torch.softmax(qb.view(CFG.n_kv, -1, 128) @ pk.transpose(1, 2) * 128**-0.5, -1)
-                a_out.append((s @ pv).reshape(-1))
-            g = torch.stack(a_out) * torch.sigmoid(lin(xn, w["attn_gate"]))
+            v = lin(xn, w["v"]).view(B, CFG.n_kv, 128)
+            if not CFG.is_full(i):
+                q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+            K, V, start = batch["kv"][i]
+            slot = pos - start[rows]
+            K[rows, :, slot], V[rows, :, slot] = k[:, :, 0], v
+            n = int(slot.max()) + 1
+            sel = slice(None) if B == K.shape[0] else rows
+            s = q @ K[sel, :, :n].transpose(-1, -2) * 128**-0.5
+            at = torch.arange(n)[None]
+            m = at <= slot[:, None]
+            if not CFG.is_full(i):
+                m &= at > slot[:, None] - CFG.window
+            s = torch.softmax(s.masked_fill_(~m[:, None, None], float("-inf")), -1)
+            a_out = (s @ V[sel, :, :n]).reshape(B, -1)
+            g = a_out * torch.sigmoid(lin(xn, w["attn_gate"]))
             x = x + centered_norm(lin(g, w["o"]), w["n_post_attn"], CFG.post_eps)
-            n = centered_norm(x, w["n_pre_ffn"], CFG.eps)
-            p = torch.nn.functional.silu(lin(n, w["gate"])) * lin(n, w["up"])
+            n_ = centered_norm(x, w["n_pre_ffn"], CFG.eps)
+            p = torch.nn.functional.silu(lin(n_, w["gate"])) * lin(n_, w["up"])
             x = x + centered_norm(lin(p, w["down"]), w["n_post_ffn"], CFG.post_eps)
-        for c in caches:
-            c["pos"] += 1
+        batch["pos"][rows] += 1
         return softcap(raw_logits(x, self.norm, self.head))

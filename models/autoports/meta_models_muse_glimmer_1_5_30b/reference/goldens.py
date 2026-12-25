@@ -5,6 +5,7 @@
 
 python goldens.py --out /home/ttuser/bringup-muse-opus56/work/ref/goldens [--layers 0,1,2,3,7,27,51]
 """
+
 import argparse
 import json
 from pathlib import Path
@@ -71,7 +72,9 @@ def main():
                 if name == "long":
                     tap.pop("ffn_gate"), tap.pop("ffn_up")
                 # attention output: [T, 32*128], heads concatenated; q [32, T, 128], k/v [2, T, 128]
-                save_file({k: v.contiguous().clone() for k, v in tap.items()}, str(out / name / f"layer_{i:02d}.safetensors"))
+                save_file(
+                    {k: v.contiguous().clone() for k, v in tap.items()}, str(out / name / f"layer_{i:02d}.safetensors")
+                )
         print("layer", i, flush=True)
     save_file({"layer_inputs": torch.stack(inputs)}, str(out / "short" / "all_layer_inputs.safetensors"))
     nw, head = W.final_norm(), W.lm_head()

@@ -6,6 +6,7 @@
 HF's own decoder layers, masks (create_causal_mask / create_sliding_window_causal_mask), rotary embedding and logits
 formula are used, one layer in RAM at a time. Also checks chunked prefill + single steps of ``Model`` on a few layers.
 """
+
 import argparse
 import sys
 import time
@@ -91,7 +92,8 @@ def main():
     m = ref.Model(layers=4)
     full, _ = m.prefill(ids[0], chunk=T, all_logits=True)
     c1, cache = m.prefill(ids[0, : T - 8], chunk=700, all_logits=True)
-    steps = torch.cat([m.step([int(ids[0, j])], [cache]) for j in range(T - 8, T)])
+    batch = m.join([cache, cache], 8)
+    steps = torch.cat([m.step([int(ids[0, j])] * 2, batch)[1:] for j in range(T - 8, T)])
     print(
         "KV cache path (4 layers): chunked prefill max diff",
         (c1 - full[: T - 8]).abs().max().item(),
