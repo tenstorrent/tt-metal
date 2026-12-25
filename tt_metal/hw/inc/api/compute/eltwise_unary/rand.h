@@ -66,9 +66,8 @@ ALWI void rand_tile_init(uint32_t seed = 0, uint32_t stream_id = 0) {
 
 #ifdef ARCH_QUASAR
 namespace detail {
-// The Quasar keyed fallback's per-tile seed. The PRNG seeds lane l with seed + l * 0x9E3779B9, so a seed linear in
-// the tile index (seed + tile_index * 0x9E3779B9) would give adjacent tiles 63 of their 64 lane states in common,
-// shifted by one lane. fmix32 makes neighbouring tiles' seeds unrelated.
+// The Quasar keyed fallback's per-tile seed: each tile restarts the hash stream from it. fmix32 makes neighbouring
+// tiles' seeds, and so their streams, unrelated.
 inline uint32_t keyed_fallback_fmix32(uint32_t h) {
     h ^= h >> 16;
     h *= 0x85EBCA6BU;
