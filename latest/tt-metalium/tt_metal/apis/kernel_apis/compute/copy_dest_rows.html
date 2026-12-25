@@ -313,7 +313,7 @@
 </dt>
 <dd>
 <p>Copies one 4-row band, all 32 columns, from the tile in idst_in to the tile in idst_out in the DST register buffer: rows 4 * in_band .. 4 * in_band + 3 of the source land in rows 4 * out_band .. 4 * out_band + 3 of the target. Every other row of the target keeps its bits, and the copy is bit-exact (NaN payloads, the sign of zero and denormals included: raw loads and stores). The source and target may be the same tile. Bands 0..3 are the tile’s upper half (faces 0 and 1), bands 4..7 the lower half (faces 2 and 3), so a 16x32 tile has bands 0..3.</p>
-<p>The DST register buffer must be in acquired state via <em>tile_regs_acquire</em> call, and <em>copy_dest_values_init</em> must have run before. This call is blocking and is only available on the compute engine. Not supported on Quasar: a kernel that calls it fails to build.</p>
+<p>The DST register buffer must be in acquired state via <em>tile_regs_acquire</em> call, and <em>copy_dest_values_init</em> must have run before. This call is blocking and is only available on the compute engine.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">
@@ -333,7 +333,7 @@
 </dt>
 <dd>
 <p>Copies one row, all 32 columns, from the tile in idst_in to the tile in idst_out in the DST register buffer: row from_row of the source lands in row to_row of the target. Every other row of the target keeps its bits, and the copy is bit-exact (NaN payloads, the sign of zero and denormals included: raw loads and stores). The source and target may be the same tile. Rows 0..15 are the tile’s upper half (faces 0 and 1), 16..31 the lower half, so a 16x32 tile has rows 0..15.</p>
-<p>The DST register buffer must be in acquired state via <em>tile_regs_acquire</em> call, and <em>copy_dest_values_init</em> must have run before. This call is blocking and is only available on the compute engine. Not supported on Quasar: a kernel that calls it fails to build.</p>
+<p>The DST register buffer must be in acquired state via <em>tile_regs_acquire</em> call, and <em>copy_dest_values_init</em> must have run before. This call is blocking and is only available on the compute engine.</p>
 <p>Return value: None</p>
 <p></p>
 <div class="tt-api-param-list colwidths-auto docutils container">

@@ -470,7 +470,9 @@
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>seed</strong> (<em>uint32_t</em>)</span><span class="tt-api-param-desc">seed used for RNG.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>seed</strong> (<em>uint32_t</em>)</span><span class="tt-api-param-desc">seed used for RNG. The mask is a function of the seed (offset by the device ID when
+<cite>use_per_device_seed</cite> is true) and each element’s position, so the same seed rebuilds the same mask
+whatever the core grid and whatever ran before.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>probability</strong> (<em>float</em>)</span><span class="tt-api-param-desc">Dropout probability. In average total_elems * probability elements will be zeroed out.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>scale</strong> (<em>float</em>)</span><span class="tt-api-param-desc">Scales output tensor. In general scale = 1.0/(1.0-probability).</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">memory configuration for the operation. Defaults to <cite>None</cite>.</span></p></li>

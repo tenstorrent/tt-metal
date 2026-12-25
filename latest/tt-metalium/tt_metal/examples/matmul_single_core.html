@@ -497,7 +497,7 @@
 </ul>
 <p>maps tiles in the row-major order of the matrices in DRAM to read into the circular buffers. This ensures that the compute kernel receives tiles in the correct order for multiplication.</p>
 <div class="highlight-cpp notranslate">
-<div class="highlight"><pre><span></span><span class="c1">// tt_metal/programming_examples/matmul_single_core/kernels/dataflow/reader_single_core_mm.cpp</span>
+<div class="highlight"><pre><span></span><span class="c1">// tt_metal/programming_examples/matmul/matmul_single_core/kernels/dataflow/reader_single_core_mm.cpp</span>
 <span class="kt">void</span><span class="w"> </span><span class="nf">kernel_main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="c1">// same arg indices as in reader_binary_diff_lenghts for compat</span>
 <span class="w">    </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">src0_addr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">get_arg_val</span><span class="o">&lt;</span><span class="kt">uint32_t</span><span class="o">&gt;</span><span class="p">(</span><span class="mi">0</span><span class="p">);</span>
@@ -563,7 +563,7 @@ Key operations include:</p>
 </ul>
 <p>The dimensions <code class="docutils literal notranslate"><span class="pre">Mt</span></code>, <code class="docutils literal notranslate"><span class="pre">Kt</span></code>, <code class="docutils literal notranslate"><span class="pre">Nt</span></code> are passed as compile-time arguments, enabling the compiler to optimize the kernel structure for these specific dimensions.</p>
 <div class="highlight-cpp notranslate">
-<div class="highlight"><pre><span></span><span class="c1">// tt_metal/programming_examples/matmul_single_core/kernels/compute/mm.cpp</span>
+<div class="highlight"><pre><span></span><span class="c1">// tt_metal/programming_examples/matmul/matmul_single_core/kernels/compute/mm.cpp</span>
 <span class="kt">void</span><span class="w"> </span><span class="nf">kernel_main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="k">const</span><span class="w"> </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">Mt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">get_compile_time_arg_val</span><span class="p">(</span><span class="mi">0</span><span class="p">);</span>
 <span class="w">    </span><span class="k">const</span><span class="w"> </span><span class="kt">uint32_t</span><span class="w"> </span><span class="n">Kt</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">get_compile_time_arg_val</span><span class="p">(</span><span class="mi">1</span><span class="p">);</span>
@@ -612,7 +612,7 @@ Key operations include:</p>
 </h3>
 <p>The writer kernel consumes tiles from the output circular buffer <code class="docutils literal notranslate"><span class="pre">cb_id_out0</span></code> (which is <code class="docutils literal notranslate"><span class="pre">cb_output</span></code>, index 16) and writes them to the designated DRAM buffer for matrix C. The nested loops iterate <code class="docutils literal notranslate"><span class="pre">Mt</span></code> and <code class="docutils literal notranslate"><span class="pre">Nt</span></code> times, and the tile index <code class="docutils literal notranslate"><span class="pre">m</span> <span class="pre">*</span> <span class="pre">Nt</span> <span class="pre">+</span> <span class="pre">n</span></code> ensures that the output tiles are written in row-major order, correctly forming the M×N output matrix in DRAM.</p>
 <div class="highlight-cpp notranslate">
-<div class="highlight"><pre><span></span><span class="c1">// tt_metal/programming_examples/matmul_single_core/kernels/dataflow/writer_single_core_mm.cpp</span>
+<div class="highlight"><pre><span></span><span class="c1">// tt_metal/programming_examples/matmul/matmul_single_core/kernels/dataflow/writer_single_core_mm.cpp</span>
 
 <span class="kt">void</span><span class="w"> </span><span class="nf">kernel_main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
 <span class="w">    </span><span class="c1">// Runtime arguments to write data back into the output buffer.</span>

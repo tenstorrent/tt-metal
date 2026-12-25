@@ -28,7 +28,7 @@
     <link rel="index" title="Index" href="../../../../genindex.html" />
     <link rel="search" title="Search" href="../../../../search.html" />
     <link rel="next" title="noc_inline_dw_write_set_state" href="noc_inline_dw_write_set_state.html" />
-    <link rel="prev" title="noc_async_write_shard" href="noc_async_write_shard.html" />
+    <link rel="prev" title="noc_async_write_pcie" href="noc_async_write_pcie.html" />
  <link rel="stylesheet" href="https://docs.tenstorrent.com/_static/tt_theme.css">
 
 <script>
@@ -321,13 +321,10 @@
 <p class="tt-api-param-row"><span class="tt-api-param-name">be  </span><span class="tt-api-param-desc">Byte-enable  </span></p>
 <p class="tt-api-param-row"><span class="tt-api-param-name">noc  </span><span class="tt-api-param-desc">NOC to use for the transaction  </span></p>
 <p class="tt-api-param-row"><span class="tt-api-param-name">vc  </span><span class="tt-api-param-desc">Virtual channel to use for the transaction  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">customized_src_addr  </span><span class="tt-api-param-desc">Custom source address for storing the value to be written  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name"></span><span class="tt-api-param-desc">(required when <code class="docutils literal notranslate"><span class="pre">flush</span></code> is false)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">customized_src_addr  </span><span class="tt-api-param-desc">Custom source address for storing the value to be written (required when <code class="docutils literal notranslate"><span class="pre">flush</span></code> is false)  </span></p>
 <p class="tt-api-param-row"><span class="tt-api-param-name">dst_type (template parameter)  </span><span class="tt-api-param-desc">Whether the write is targeting L1 or a Stream Register  </span></p>
 <p class="tt-api-param-row"><span class="tt-api-param-name">posted (template parameter)  </span><span class="tt-api-param-desc">Whether the call is posted (i.e. ack requirement)  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name">flush (template parameter)  </span><span class="tt-api-param-desc">Whether to flush the NOC transaction before issuing the  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name"></span><span class="tt-api-param-desc">write (<code class="docutils literal notranslate"><span class="pre">false</span></code> callers must prevent races on the caller  </span></p>
-<p class="tt-api-param-row"><span class="tt-api-param-name"></span><span class="tt-api-param-desc">side)  </span></p>
+<p class="tt-api-param-row"><span class="tt-api-param-name">flush (template parameter)  </span><span class="tt-api-param-desc">Whether to flush the NOC transaction before issuing the write (<code class="docutils literal notranslate"><span class="pre">false</span></code> callers must prevent races on the caller side)  </span></p>
 </div>
 
 <p>When <code class="docutils literal notranslate"><span class="pre">flush</span></code> is disabled the caller is responsible for providing a valid <code class="docutils literal notranslate"><span class="pre">customized_src_addr</span></code> scratch location and ensuring no outstanding inline write uses that address before issuing another write. </p>
@@ -341,7 +338,7 @@
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="noc_async_write_shard.html" class="btn btn-neutral float-left" title="noc_async_write_shard" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="noc_async_write_pcie.html" class="btn btn-neutral float-left" title="noc_async_write_pcie" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
         <a href="noc_inline_dw_write_set_state.html" class="btn btn-neutral float-right" title="noc_inline_dw_write_set_state" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
