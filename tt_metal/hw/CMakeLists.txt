@@ -631,6 +631,7 @@ file(GLOB_RECURSE quasar_kernels ckernels/quasar/*.h)
 # Kernels split into .inc fragments are globbed like the .h above, so a new kernel needs no sources.cmake line.
 file(GLOB_RECURSE blackhole_kernel_fragments ckernels/blackhole/*.inc)
 file(GLOB_RECURSE wormhole_kernel_fragments ckernels/wormhole_b0/*.inc)
+file(GLOB_RECURSE quasar_kernel_fragments ckernels/quasar/*.inc)
 
 include(sources.cmake)
 # A compute API header is installed without its own sources.cmake line; the listed ones stay listed.
@@ -665,6 +666,7 @@ target_sources(
             ${quasar_kernels}
             ${blackhole_kernel_fragments}
             ${wormhole_kernel_fragments}
+            ${quasar_kernel_fragments}
             ${HW_JIT_API_HEADERS}
         FILE_SET toolchain
         TYPE HEADERS
