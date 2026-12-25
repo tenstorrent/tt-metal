@@ -93,10 +93,10 @@ def _check_finite_values(value: Any, path: str) -> None:
 
 
 def _freeze(value: Any) -> Any:
-    """Recursively wrap mappings in ``MappingProxyType`` and lists in tuples so registered presets stay immutable."""
+    """Recursively wrap mappings in ``MappingProxyType`` and sequences in tuples so registered presets stay immutable."""
     if isinstance(value, Mapping):
         return MappingProxyType({k: _freeze(v) for k, v in value.items()})
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return tuple(_freeze(v) for v in value)
     return copy.deepcopy(value)
 
@@ -105,7 +105,7 @@ def _thaw(value: Any) -> Any:
     """Convert frozen ``MappingProxyType`` / ``tuple`` preset fragments back into plain mutable dicts / lists."""
     if isinstance(value, Mapping):
         return {k: _thaw(v) for k, v in value.items()}
-    if isinstance(value, tuple):
+    if isinstance(value, (list, tuple)):
         return [_thaw(v) for v in value]
     return copy.deepcopy(value)
 
@@ -190,7 +190,7 @@ class Preset:
         if not isinstance(config, dict):
             return ": its config.json is not a JSON object"
         wrong = [
-            f"{key} {config[key]!r}, not {value!r}" if key in config else f"no {key}"
+            f"{key} {config[key]!r}, not {_thaw(value)!r}" if key in config else f"no {key}"
             for key, value in self.hf_config.items()
             if key not in config or not _strict_equal(config[key], value)
         ]
@@ -435,7 +435,7 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
         preset = get_preset(preset)
     elif not isinstance(preset, Preset):
         raise TypeError(f"preset must be a Preset or str, got {type(preset).__name__}")
-    config = copy.deepcopy(dict(job))
+    config = _thaw(job)
     raw_training = config.get("training_config")
     if raw_training is not None and not isinstance(raw_training, Mapping):
         raise ValueError(f"training_config must be a mapping, got {raw_training!r}")

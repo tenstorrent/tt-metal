@@ -88,11 +88,30 @@ def test_a_job_is_laid_over_the_preset_without_mutating_inputs(registry, expect_
     assert get_preset(preset.name) is preset and preset.device_type == "p150"
     assert find_presets("org/model", "P150", "lora") == [preset] and not find_presets("org/model", "p150", "full")
 
-    # Registered preset mappings are deeply immutable so callers cannot poison _PRESETS.
+    # Registered preset mappings are deeply immutable (including inside tuples) so callers cannot poison _PRESETS,
+    # and _thaw / apply_preset safely handle frozen MappingProxyType values inside lists or job dicts.
+    from ttml.jobs.presets import _thaw
+
     with expect_error(TypeError, "does not support item assignment"):
         preset.config["device_config"] = {}  # type: ignore[index]
     with expect_error(TypeError, "does not support item assignment"):
         preset.config["device_config"]["mesh_shape"] = [1, 1]  # type: ignore[index]
+
+    tuple_preset = register_preset(
+        {
+            **PRESET,
+            "preset": {**PRESET["preset"], "name": "test/tuple-frozen"},
+            "training_config": {"sft_config": {"model": {"provider": "p", "options": {"items": ({"k": "v"},)}}}},
+        }
+    )
+    with expect_error(TypeError, "does not support item assignment"):
+        tuple_preset.model_options["items"][0]["k"] = "mutated"  # type: ignore[index]
+    assert _thaw({"items": [tuple_preset.model_options]}) == {"items": [{"items": [{"k": "v"}]}]}
+    job_with_frozen = _job()
+    job_with_frozen["training_config"]["sft_config"]["data"]["options"] = tuple_preset.model_options
+    assert apply_preset(preset.name, job_with_frozen)["training_config"]["sft_config"]["data"]["options"] == {
+        "items": [{"k": "v"}]
+    }
 
     job = _job()
     before = copy.deepcopy(job)
