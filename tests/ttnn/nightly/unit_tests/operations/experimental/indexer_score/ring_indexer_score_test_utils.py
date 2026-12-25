@@ -441,7 +441,7 @@ def check_transposed_fp32_scores(shape, expect_error):
 
         start, end = [ttnn.to_device(metadata(i), mesh) for i in (0, chunk)]
 
-        def run(**overrides):
+        def run(gates=w, **overrides):
             options = dict(
                 ag_sub_device_id=subdevice,
                 cluster_axis=None,
@@ -458,7 +458,7 @@ def check_transposed_fp32_scores(shape, expect_error):
                 ),
                 block_max_output=maxima,
             )
-            return ttnn.experimental.ring_indexer_score_dsa(q, gathered, w, local, semaphores, **(options | overrides))
+            return ttnn.experimental.ring_indexer_score_dsa(q, gathered, gates, local, semaphores, **(options | overrides))
 
         with expect_error(RuntimeError, "requires fp32_dest_acc_en=false"):
             run(program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=64))
@@ -468,6 +468,10 @@ def check_transposed_fp32_scores(shape, expect_error):
         warm = run()
         ttnn.synchronize_device(mesh, sub_device_ids=stall)
         ttnn.deallocate(warm)
+        for tile in (ttnn.Tile([32, 32], transpose_tile=True), ttnn.Tile([16, 32])):
+            bad_gates = ttnn.from_torch(weights, device=mesh, layout=ttnn.TILE_LAYOUT, tile=tile)
+            with expect_error(RuntimeError, "requires standard nontransposed 32x32 tiles"):
+                run(gates=bad_gates)
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
         cleanup.callback(ttnn.release_trace, mesh, trace)
         try:
