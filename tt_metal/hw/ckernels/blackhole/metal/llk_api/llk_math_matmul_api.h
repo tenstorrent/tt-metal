@@ -24,7 +24,7 @@ inline void llk_math_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim) {
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
+    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, ROW_MOP, DST_SYNC_MODE>(
         in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
 }
 

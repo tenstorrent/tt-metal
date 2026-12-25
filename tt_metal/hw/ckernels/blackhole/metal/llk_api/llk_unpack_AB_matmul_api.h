@@ -23,7 +23,8 @@ inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t kt_dim,
     const ckernel::TensorShape in0_tensor_shape,
     const ckernel::TensorShape in1_tensor_shape) {
-    _llk_unpack_AB_matmul_init_(transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
+    _llk_unpack_AB_matmul_init_<0, 0, DST_SYNC_MODE>(
+        transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
 }
 
 inline void llk_unpack_AB_matmul_impl(
@@ -39,7 +40,7 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim) {
     WAYPOINT("UPMW");
-    _llk_unpack_AB_matmul_(
+    _llk_unpack_AB_matmul_<0, 0, DST_SYNC_MODE>(
         base_address_a,
         base_address_b,
         tile_index_a,

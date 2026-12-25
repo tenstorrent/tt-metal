@@ -65,7 +65,7 @@ inline constexpr bool matmul_linear_dst_supports_tile(
     return !is_in1_32x16 || is_in0_16x32;
 }
 
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool ROW_MOP, DstSync Dst = DstSync::SyncHalf>
 inline constexpr bool matmul_use_linear_dst(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -75,7 +75,6 @@ inline constexpr bool matmul_use_linear_dst(
     const std::uint32_t in1_tile_c_dim,
     const bool partial_face,
     const std::uint32_t dest_tile_stride,
-    const bool dest_sync_is_full,
     const std::uint32_t srca_fmt)
 {
     if constexpr (ROW_MOP || THROTTLE_LEVEL != 0)
@@ -87,7 +86,7 @@ inline constexpr bool matmul_use_linear_dst(
     {
         return false;
     }
-    if (dest_sync_is_full)
+    if constexpr (Dst == DstSync::SyncFull)
     {
         return true;
     }
@@ -399,7 +398,7 @@ inline void matmul_configure_addrmod(
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
  */
-template <MathFidelity math_fidelity, bool ROW_MOP, int THROTTLE_LEVEL = 0>
+template <MathFidelity math_fidelity, bool ROW_MOP, int THROTTLE_LEVEL = 0, DstSync Dst = DstSync::SyncHalf>
 inline void matmul_configure_mop(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -427,17 +426,8 @@ inline void matmul_configure_mop(
     const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
     const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
-    const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
-        ct_dim,
-        rt_dim,
-        in0_tile_r_dim,
-        in0_tile_c_dim,
-        in1_tile_r_dim,
-        in1_tile_c_dim,
-        partial_face,
-        dest_tile_stride,
-        ckernel::math::dest_sync_is_full,
-        ckernel::math::src_zero_flag_srca_fmt);
+    const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP, Dst>(
+        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, dest_tile_stride, ckernel::math::src_zero_flag_srca_fmt);
     const bool omit_last_mvmul = ROW_MOP || (enable_linear_dst && high_fidelity);
 
     // With ROW_MOP or high-fidelity enable_linear_dst, the tile's last MVMUL is issued by the MOP itself, not replayed
@@ -933,7 +923,7 @@ inline void matmul_configure_mop_throttled(
  *       _llk_math_matmul_ asserts this precondition under LLK asserts, so a prior op that left PRESERVE
  *       must be followed by this init (or a format-changing reconfig) before the matmul.
  */
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false, DstSync Dst = DstSync::SyncHalf>
 inline void _llk_math_matmul_init_(
     const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
     const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
@@ -968,17 +958,8 @@ inline void _llk_math_matmul_init_(
 
     const bool reuse_a                   = ct_dim >= rt_dim;
     const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
-    const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
-        ct_dim,
-        rt_dim,
-        in0_tile_r_dim,
-        in0_tile_c_dim,
-        in1_tile_r_dim,
-        in1_tile_c_dim,
-        partial_face,
-        dest_tile_stride,
-        ckernel::math::dest_sync_is_full,
-        ckernel::math::src_zero_flag_srca_fmt);
+    const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP, Dst>(
+        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, dest_tile_stride, ckernel::math::src_zero_flag_srca_fmt);
 
     ckernel::math::matmul_linear_dst_stride  = enable_linear_dst;
     ckernel::math::matmul_linear_dst_reuse_a = reuse_a;
@@ -999,14 +980,14 @@ inline void _llk_math_matmul_init_(
         }
         else
         {
-            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/, THROTTLE_LEVEL>(
+            matmul_configure_mop<math_fidelity, false /*ROW_MOP*/, THROTTLE_LEVEL, Dst>(
                 ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             math::matmul_mop_throttle_level = 0;
         }
     }
     else
     {
-        matmul_configure_mop<math_fidelity, row_mop, THROTTLE_LEVEL>(
+        matmul_configure_mop<math_fidelity, row_mop, THROTTLE_LEVEL, Dst>(
             ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
         math::matmul_mop_throttle_level = 0;
     }

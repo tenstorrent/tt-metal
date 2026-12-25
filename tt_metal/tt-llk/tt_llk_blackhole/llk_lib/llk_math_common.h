@@ -186,7 +186,6 @@ inline void _llk_math_pack_sync_init_()
     while (sync::semaphore::read<hal_lib::MATH_PACK_SEM>() > 0)
     {
     } // Wait for previous packs to finish before claiming all dest
-    ckernel::math::dest_sync_is_full = (Dst == DstSync::SyncFull);
     if constexpr (Dst == DstSync::SyncFull)
     {
         sync::semaphore::init<0 /*Initial*/, 1 /*Maximum*/, hal_lib::MATH_PACK_SEM>();
