@@ -53,6 +53,8 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the flag; 0xff = unknown
 static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
 static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
+// Cached DstSync mode programmed by _llk_math_pack_sync_init_ (false = SyncHalf or not yet initialized).
+[[maybe_unused]] static bool dest_sync_is_full = false;
 
 // The one writer. Out-of-line so the write exists in a single copy (code size — a matmul kernel
 // otherwise overflows its slot).

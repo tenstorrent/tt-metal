@@ -74,7 +74,9 @@ inline constexpr bool matmul_use_linear_dst(
     const std::uint32_t in1_tile_r_dim,
     const std::uint32_t in1_tile_c_dim,
     const bool partial_face,
-    const std::uint32_t dest_tile_stride)
+    const std::uint32_t dest_tile_stride,
+    const bool dest_sync_is_full,
+    const std::uint32_t srca_fmt)
 {
     if constexpr (ROW_MOP || THROTTLE_LEVEL != 0)
     {
@@ -85,13 +87,17 @@ inline constexpr bool matmul_use_linear_dst(
     {
         return false;
     }
+    if (dest_sync_is_full)
+    {
+        return true;
+    }
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
     // On DestSync::SyncHalf with k=1 and Float32 output, eliminating per-tile set_dst_write_addr (SETC16)
     // removes the 1-cycle inter-tile FPU gap that eases MVMUL/Packer Dest-bank contention when Math runs at
     // <= 32 MVMUL cycles/tile (matching the 32-cycle Float32 Packer):
     // - HiFi4 (64 cyc/tile): always Math-bound; enable for all supported tiles.
     // - HiFi3 (48 cyc/tile full, 12 cyc/tile partial_face): skip only 2-face 16x32 (24 cyc/tile).
-    // - HiFi2 (32 cyc/tile full): enable for > 8 tiles (SyncFull-only) and <= 16x32 tiles (<= 16 cyc/tile).
+    // - HiFi2 (32 cyc/tile full): enable for > 8 tiles, <= 16x32 tiles, and ct_dim >= 3 on <=1-byte SrcA formats.
     // - LoFi (16 cyc/tile): enable for ct_dim >= 3 or > 8 tiles.
     if constexpr (math_fidelity == MathFidelity::HiFi4)
     {
@@ -103,7 +109,8 @@ inline constexpr bool matmul_use_linear_dst(
     }
     else if constexpr (math_fidelity == MathFidelity::HiFi2)
     {
-        return (num_tiles > 8) || is_in0_16x32;
+        const bool is_narrow_srca = (srca_fmt != 0xffu) && ((srca_fmt & 0x3u) >= 2u);
+        return (num_tiles > 8) || is_in0_16x32 || ((ct_dim >= 3) && is_narrow_srca);
     }
     else
     {
@@ -421,7 +428,16 @@ inline void matmul_configure_mop(
 
     const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
-        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, dest_tile_stride);
+        ct_dim,
+        rt_dim,
+        in0_tile_r_dim,
+        in0_tile_c_dim,
+        in1_tile_r_dim,
+        in1_tile_c_dim,
+        partial_face,
+        dest_tile_stride,
+        ckernel::math::dest_sync_is_full,
+        ckernel::math::src_zero_flag_srca_fmt);
     const bool omit_last_mvmul = ROW_MOP || (enable_linear_dst && high_fidelity);
 
     // With ROW_MOP or high-fidelity enable_linear_dst, the tile's last MVMUL is issued by the MOP itself, not replayed
@@ -953,7 +969,16 @@ inline void _llk_math_matmul_init_(
     const bool reuse_a                   = ct_dim >= rt_dim;
     const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
     const bool enable_linear_dst         = matmul_use_linear_dst<math_fidelity, THROTTLE_LEVEL, ROW_MOP>(
-        ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, dest_tile_stride);
+        ct_dim,
+        rt_dim,
+        in0_tile_r_dim,
+        in0_tile_c_dim,
+        in1_tile_r_dim,
+        in1_tile_c_dim,
+        partial_face,
+        dest_tile_stride,
+        ckernel::math::dest_sync_is_full,
+        ckernel::math::src_zero_flag_srca_fmt);
 
     ckernel::math::matmul_linear_dst_stride  = enable_linear_dst;
     ckernel::math::matmul_linear_dst_reuse_a = reuse_a;
