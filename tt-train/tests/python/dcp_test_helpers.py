@@ -55,7 +55,7 @@ def make_fake_dcp_entry(
     dtype: str = "F32",
     role: str = "param",
     live_keys: tuple[str, ...] | None = None,
-    chunks: list[dcp.Chunk] | None = None,
+    chunks: list[Any] | None = None,
 ) -> dcp.Entry:
     """Build a replicated ``dcp.Entry`` whose *key* is already full (e.g. ``"model/M/w"`` or ``"optimizer/..."``)."""
     label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=len(shape))

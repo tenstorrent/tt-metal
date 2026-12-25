@@ -236,17 +236,7 @@ def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[st
             return None
         per_prefix_roots.append(roots)
     shared = set.intersection(*per_prefix_roots)
-    if not shared:
-        return None
-    if len(shared) == 1:
-        return next(iter(shared))
-    ordered = sorted(shared, key=len)
-    for prefix in prefixes:
-        parts = f"{prefix}/weight".split("/")
-        resolved_keys = {by_top_rel["/".join(parts[len(root) :])][0][0] for root in ordered}
-        if len(resolved_keys) != 1:
-            return None
-    return ordered[0]
+    return next(iter(shared)) if len(shared) == 1 else None
 
 
 def _adapted_weight(

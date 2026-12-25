@@ -75,6 +75,7 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
 
         ref_logits = _forward_tokens(lora)
         assert np.all(np.isfinite(ref_logits)) and np.linalg.norm(ref_logits) > 1e-3
+        np.testing.assert_array_equal(ref_logits[0, 0], ref_logits[0, 1])
         for block in model.blocks:
             assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
             assert block._fsdp_state._cached_shards, "precondition"
@@ -99,7 +100,8 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
 
         # Mutate adapters, gather again via forward, and verify load_peft error-atomicity + reshard + bit-exact restore.
         mutated = randomize_adapters(lora, layers, seed=202)
-        _forward_tokens(lora)
+        mutated_logits = _forward_tokens(lora)
+        assert np.linalg.norm(mutated_logits - ref_logits) > 1e-3, "premise: mutated adapters must change logits"
         for block in model.blocks:
             assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
             assert block._fsdp_state._cached_shards, "precondition"
@@ -206,6 +208,8 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         assert_same_adapter_dir(rep_out, live_out)
         rep_logits = _forward_tokens(rep_lora)
         assert np.all(np.isfinite(rep_logits)) and np.linalg.norm(rep_logits) > 1e-3
+        for coord in ((0, 1), (1, 0), (1, 1)):
+            np.testing.assert_array_equal(rep_logits[coord], rep_logits[0, 0])
 
         fresh_model, fresh_lora, fresh_spec = _build()
         load_peft(fresh_lora, fresh_spec, live_out, base_model_name_or_path="base")
@@ -218,21 +222,24 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
             build_causal_mask(SEQ_LEN, device=True),
         )
         device = ttml.autograd.AutoContext.get_instance().get_device()
-        composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
-        fresh_logits = logits.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
-        assert np.all(np.isfinite(fresh_logits))
-        rel_err = float(np.linalg.norm(fresh_logits - rep_logits) / np.linalg.norm(rep_logits))
+        # ColumnParallelLinear(gather_output=False, axis_name="tp") shards vocab on dim 3 across mesh axis 1 ("tp").
+        logits_composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 3]))
+        fresh_logits = logits.to_numpy(ttnn.DataType.FLOAT32, composer=logits_composer)
+        assert fresh_logits.shape == (2, 1, SEQ_LEN, VOCAB) and np.all(np.isfinite(fresh_logits))
+        np.testing.assert_array_equal(fresh_logits[0, 0], fresh_logits[1, 0])
+        rel_err = float(np.linalg.norm(fresh_logits[0, 0] - rep_logits[0, 0]) / np.linalg.norm(rep_logits[0, 0]))
         assert rel_err < 2e-2, f"FSDP x TP restored logits drifted {rel_err:.2%} from replicated reference"
         loss = ttml.ops.unary.mean(logits)
         loss.backward(False)
         ttml.sync_gradients(fresh_lora.parameters())
         assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in fresh_model.blocks)
+        grad_composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
         params = fresh_lora.parameters()
         for layer in layers:
             for name in (layer.a, layer.b):
                 assert params[name].is_grad_initialized(), f"{name}: missing grad"
                 grad = ttml.autograd.Tensor(params[name].get_grad(), False).to_numpy(
-                    ttnn.DataType.FLOAT32, composer=composer
+                    ttnn.DataType.FLOAT32, composer=grad_composer
                 )
                 assert np.all(np.isfinite(grad)) and np.any(grad != 0.0), f"{name}: non-finite or zero grad"
         ttml.autograd.AutoContext.get_instance().reset_graph()

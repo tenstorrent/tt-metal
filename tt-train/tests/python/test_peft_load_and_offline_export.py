@@ -366,6 +366,8 @@ def test_load_peft_rejects_bad_paths_keys_shapes_and_config_before_reshard(tmp_p
     env = peft_load_env
     stub = env.wire_stub()
 
+    with expect_error(TypeError, "spec must be a FormatSpec"):
+        load_peft(env.fake_model, "not_a_spec", env.adapter_dir, base_model_name_or_path="base")  # type: ignore[arg-type]
     with expect_error(TypeError, "base_model_name_or_path must be a str"):
         load_peft(env.fake_model, env.spec, env.adapter_dir, base_model_name_or_path=True)  # type: ignore[arg-type]
     with expect_error(ValueError, "base_model_name_or_path must be a non-empty string"):
@@ -746,7 +748,15 @@ def test_export_peft_from_checkpoint_rejects_bad_args_and_malformed_checkpoints(
         export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["q_proj"], 8.0)
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
 
-    # Path-type validation on ckpt_dir, revision type, and spec.check_export().
+    # Argument validation: spec, per_projection, target_modules, ckpt_dir, revision, and spec.check_export().
+    with expect_error(TypeError, "spec must be a FormatSpec"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", "not_a_spec", tmp_path / "bad_sp", "base", ["o_proj"], 8.0)  # type: ignore[arg-type]
+    with expect_error(TypeError, "per_projection must be bool"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", spec, tmp_path / "bad_pp", "base", ["o_proj"], 8.0, per_projection=1  # type: ignore[arg-type]
+        )
+    with expect_error(ValueError, "target_modules must be non-empty"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "empty_tm", "base", [], 8.0)
     for bad_ckpt in (None, 123, b"/tmp/ckpt"):
         with expect_error(TypeError, "ckpt_dir|PathLike|expected"):
             export_peft_from_checkpoint(bad_ckpt, spec, tmp_path / "bad_ckpt", "base", ["o_proj"], 8.0)  # type: ignore[arg-type]
@@ -900,7 +910,9 @@ def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(
             "model/LoraModel/model/rope_freqs": make_fake_dcp_entry(
                 "model/LoraModel/model/rope_freqs", (1, 1, 1, 32), role="buffer"
             ),
-            f"optimizer/{l0_a}/exp_avg": make_fake_dcp_entry(f"optimizer/{l0_a}/exp_avg", (1, 1, RANK, 64), role="opt"),
+            f"optimizer/{l0_a}/exp_avg": make_fake_dcp_entry(
+                f"optimizer/{l0_a}/exp_avg", (1, 1, RANK, 64), role="optimizer_state"
+            ),
         },
     )
     rng = np.random.default_rng(9)
@@ -962,6 +974,10 @@ def test_export_peft_from_checkpoint_qualified_wrapped_shared_a_and_full_rslora(
     with expect_error(ValueError, "per_projection=False"):
         export_peft_from_checkpoint(
             tmp_path / "ckpt", spec, tmp_path / "shared_refused", "base", ["q_proj", "k_proj", "v_proj"], 8.0
+        )
+    with expect_error(ValueError, "do not match"):
+        export_peft_from_checkpoint(
+            tmp_path / "ckpt", spec, tmp_path / "shared_partial", "base", ["q_proj"], 8.0, per_projection=False
         )
     shared_out = export_peft_from_checkpoint(
         tmp_path / "ckpt",
