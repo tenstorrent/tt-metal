@@ -25,8 +25,8 @@ namespace {
 
 const std::vector<std::pair<int, int>> GRIDS = {
     {13, 10}, {14, 10}, {12, 10}, {13, 5}, {7, 10}, {13, 2}, {13, 1}, {1, 10}, {2, 2}};
-// Blackhole: Tensix in NOC0 columns 1-7 and 10-16 and rows 2-11 of a 17 x 12 torus; DRAM in columns 0 and 9, ARC and the
-// router column 8, Ethernet in row 1, PCIe and ARC in row 0. A Galaxy chip has one harvested column, a P150 two.
+// Blackhole: Tensix in NOC0 columns 1-7 and 10-16 and rows 2-11 of a 17 x 12 torus; DRAM in columns 0 and 9, ARC and
+// the router column 8, Ethernet in row 1, PCIe and ARC in row 0. A Galaxy chip has one harvested column, a P150 two.
 const std::vector<int> TENSIX_COLUMNS = {1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16};
 constexpr int NOC_COLUMNS = 17;
 constexpr int NOC_ROWS = 12;
@@ -65,8 +65,8 @@ std::set<Cell> physical_route(const Cell& a, const Cell& b, int noc, const std::
 }
 
 // The routers a multicast from logical core sender to the rectangle of cores passes, on Blackhole's torus: the route to
-// the corner its NOC enters by (NOC0 the top-left, routed east then south; NOC1 the bottom-right, north then west), then
-// every router of the rectangle, the non-worker columns between its cores included
+// the corner its NOC enters by (NOC0 the top-left, routed east then south; NOC1 the bottom-right, north then west),
+// then every router of the rectangle, the non-worker columns between its cores included
 std::set<Cell> mcast_routers(
     const Cell& sender, const std::set<Cell>& cores, int noc, const std::vector<int>& columns) {
     int min_x = NOC_COLUMNS, min_y = NOC_ROWS, max_x = -1, max_y = -1;
@@ -103,9 +103,9 @@ bool disjoint(const std::set<Cell>& a, const std::set<Cell>& b) {
     return std::none_of(a.begin(), a.end(), [&](const Cell& c) { return b.contains(c); });
 }
 
-// The unicast case's other Blackhole endpoints: Ethernet in row 1 above the Tensix columns, each GDDR channel's endpoint
-// per NOC from the bank table (blackhole_140_arch.yaml dram_views, worker_endpoint), and PCIe (a Galaxy chip's), ARC
-// and the four X280 tiles
+// The unicast case's other Blackhole endpoints: Ethernet in row 1 above the Tensix columns, each GDDR channel's
+// endpoint per NOC from the bank table (blackhole_140_arch.yaml dram_views, worker_endpoint), and PCIe (a Galaxy
+// chip's), ARC and the four X280 tiles
 const std::vector<std::vector<Cell>> GDDR = {
     {{0, 11}, {0, 2}, {0, 9}, {0, 5}, {9, 11}, {9, 3}, {9, 8}, {9, 6}},
     {{0, 1}, {0, 10}, {0, 4}, {0, 7}, {9, 1}, {9, 10}, {9, 4}, {9, 7}},
@@ -124,8 +124,8 @@ void add_route(std::unordered_set<uint32_t>& paths, int noc, Cell src, const Cel
     const std::vector<Leg> legs = noc == 0 ? std::vector<Leg>{{0, 1, EAST, WEST}, {1, 1, SOUTH, NORTH}}
                                            : std::vector<Leg>{{1, -1, NORTH, SOUTH}, {0, -1, WEST, EAST}};
     const auto key = [&](const Cell& at, Port in, Port out) {
-        return static_cast<uint32_t>(noc) | static_cast<uint32_t>(at.first) << 1 | static_cast<uint32_t>(at.second) << 6 |
-               in << 10 | out << 13 | response << 16;
+        return static_cast<uint32_t>(noc) | static_cast<uint32_t>(at.first) << 1 |
+               static_cast<uint32_t>(at.second) << 6 | in << 10 | out << 13 | response << 16;
     };
     Port came = LOCAL;
     for (const Leg& leg : legs) {
@@ -340,9 +340,8 @@ TEST(NocSchedule, TheUnicastSendersCoverEveryPathEveryTensixCoreWould) {
         const auto everything = [&](const Cell& src, int noc) {
             std::vector<Cell> dests;
             for (const auto* group : {&tensix, &ethernet}) {
-                std::copy_if(group->begin(), group->end(), std::back_inserter(dests), [&](const Cell& t) {
-                    return t != src;
-                });
+                std::copy_if(
+                    group->begin(), group->end(), std::back_inserter(dests), [&](const Cell& t) { return t != src; });
             }
             dests.insert(dests.end(), GDDR[noc].begin(), GDDR[noc].end());
             dests.insert(dests.end(), OTHER_ENDPOINTS.begin(), OTHER_ENDPOINTS.end());
@@ -354,12 +353,13 @@ TEST(NocSchedule, TheUnicastSendersCoverEveryPathEveryTensixCoreWould) {
             dests.emplace_back(columns[(at + 1) % columns.size()], src.second);
             return dests;
         };
-        const auto add_pairs = [](std::unordered_set<uint32_t>& paths, const Cell& src, int noc, const std::vector<Cell>& dests) {
-            for (const Cell& dst : dests) {
-                add_route(paths, noc, src, dst, 0);
-                add_route(paths, noc, dst, src, 1);
-            }
-        };
+        const auto add_pairs =
+            [](std::unordered_set<uint32_t>& paths, const Cell& src, int noc, const std::vector<Cell>& dests) {
+                for (const Cell& dst : dests) {
+                    add_route(paths, noc, src, dst, 0);
+                    add_route(paths, noc, dst, src, 1);
+                }
+            };
         std::unordered_set<uint32_t> wanted;
         std::unordered_set<uint32_t> got;
         for (const int noc : {0, 1}) {

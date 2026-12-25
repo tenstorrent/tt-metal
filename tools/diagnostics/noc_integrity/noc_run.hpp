@@ -69,8 +69,8 @@ private:
     // The round of the launches running now when the case runs more than one, else "" (wedged_line leaves it out)
     std::string round_label() const { return plan_.p.rounds.size() > 1 ? round_name(plan_.p, round_) : std::string(); }
     void clear_results();
-    // from_host_multicast's pass: per NOC, chip and group, the leak cores poisoned, each pattern multicast from the host
-    // through the PCIe tile as a slice and a 4-byte flag, every core read back over the host's unicast path and
+    // from_host_multicast's pass: per NOC, chip and group, the leak cores poisoned, each pattern multicast from the
+    // host through the PCIe tile as a slice and a 4-byte flag, every core read back over the host's unicast path and
     // compared, one record per core, latched as a kernel's would be
     void run_host_pass();
     // {source index: what its L1 ECC halt record says} for the Tensix sources among these whose BRISC tt-metal's L1
@@ -78,7 +78,8 @@ private:
     // any Tensix source of the chip has run. read(source index, address, bytes) may throw: the first read that fails
     // ends the search.
     template <typename Read>
-    std::map<size_t, std::string> l1_ecc_halts(const ChipPlan& chip, const std::vector<size_t>& sources, Read read) const;
+    std::map<size_t, std::string> l1_ecc_halts(
+        const ChipPlan& chip, const std::vector<size_t>& sources, Read read) const;
     // Enqueues the launch under a watchdog: past wait_s_ it names the chip the launch never reached and exits
     void launch(distributed::MeshWorkload& workload, const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch);
     [[noreturn]] void launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, uint32_t batch) const;

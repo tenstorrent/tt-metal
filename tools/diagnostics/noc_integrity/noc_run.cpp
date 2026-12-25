@@ -403,7 +403,13 @@ void NocRun::run_host_pass() {
                         noc_test::host_multicast_write(
                             *mesh_, chip.coord, start, stop, first.addr, data, static_cast<uint8_t>(noc));
                         noc_test::host_multicast_write(
-                            *mesh_, chip.coord, start, stop, first.addr + slice, {flag_seq_}, static_cast<uint8_t>(noc));
+                            *mesh_,
+                            chip.coord,
+                            start,
+                            stop,
+                            first.addr + slice,
+                            {flag_seq_},
+                            static_cast<uint8_t>(noc));
                         for (size_t k = g; k < end; k++) {
                             const Dest& d = *dests[k].dest;
                             std::vector<uint32_t> got =
@@ -650,7 +656,8 @@ void NocRun::launch_blocked(const std::vector<uint32_t>& nocs, uint32_t wave, ui
     }
     std::vector<std::string> halted;
     for (const auto& [i, text] : halts) {
-        log_error(tt::LogTest, "NOC hang: {} src {}: its BRISC is {}", didt::chip_name(*stuck), chip.sources[i].name, text);
+        log_error(
+            tt::LogTest, "NOC hang: {} src {}: its BRISC is {}", didt::chip_name(*stuck), chip.sources[i].name, text);
         halted.push_back(chip.sources[i].name);
     }
     log_error(
@@ -717,13 +724,12 @@ void NocRun::wait_launch(uint32_t noc, uint32_t wave, uint32_t batch) {
             const std::string head = hang_head(plan_, w->chip, s, noc, batch);
             const std::string what = fmt::format("host read did not return after {:g} s", wait_s_);
             if (!reported) {
-                lines.push_back(
-                    fmt::format(
-                        "NOC integrity: {} timed out {}: {} (reading src {})",
-                        didt::chip_name(w->chip),
-                        where,
-                        what,
-                        s.name));
+                lines.push_back(fmt::format(
+                    "NOC integrity: {} timed out {}: {} (reading src {})",
+                    didt::chip_name(w->chip),
+                    where,
+                    what,
+                    s.name));
                 lines.push_back(fmt::format("{}: its host read failed, progress unknown", head));
             } else {
                 lines.push_back(fmt::format("{}: progress unreadable: {}", head, what));
@@ -859,12 +865,11 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 }
                 pending = std::move(still);
                 if (!pending.empty() && Clock::now() > deadline) {
-                    throw WaitTimeout(
-                        fmt::format(
-                            "{} source(s) not finished after {:g} s, first {}",
-                            pending.size(),
-                            wait_s_,
-                            chip.sources[pending.front().first].name));
+                    throw WaitTimeout(fmt::format(
+                        "{} source(s) not finished after {:g} s, first {}",
+                        pending.size(),
+                        wait_s_,
+                        chip.sources[pending.front().first].name));
                 }
                 if (!pending.empty()) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -888,13 +893,12 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
             };
             {
                 const std::lock_guard lock(w.mutex);
-                w.lines.push_back(
-                    fmt::format(
-                        "NOC integrity: {} {} {}: {}",
-                        didt::chip_name(w.chip),
-                        timed_out ? "timed out" : "failed",
-                        where({noc}, wave, batch),
-                        text));
+                w.lines.push_back(fmt::format(
+                    "NOC integrity: {} {} {}: {}",
+                    didt::chip_name(w.chip),
+                    timed_out ? "timed out" : "failed",
+                    where({noc}, wave, batch),
+                    text));
                 w.reported = true;
                 w.num_pending = pending.size();
                 w.failed_read = reading;
@@ -931,9 +935,7 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 std::vector<uint32_t> progress;
                 try {
                     progress = read(
-                        i,
-                        plan_.layout(s).progress[noc],
-                        static_cast<uint32_t>(NOC_PROGRESS_WORDS * sizeof(uint32_t)));
+                        i, plan_.layout(s).progress[noc], static_cast<uint32_t>(NOC_PROGRESS_WORDS * sizeof(uint32_t)));
                 } catch (const std::exception& unreadable) {
                     add(fmt::format("{}: progress unreadable: {}", head, first_line(unreadable)));
                     break;
@@ -984,8 +986,8 @@ std::vector<std::vector<uint32_t>> NocRun::read_outputs() {
                         record = kept->second;
                     } else {
                         if (!fresh) {
-                            fresh = read_l1(
-                                d, s.virtual_core, plan_.layout(s).results, 2 * plan_.max_dests * RECORD_BYTES);
+                            fresh =
+                                read_l1(d, s.virtual_core, plan_.layout(s).results, 2 * plan_.max_dests * RECORD_BYTES);
                         }
                         std::copy_n(
                             fresh->begin() + (uint64_t{noc} * plan_.max_dests + k) * RECORD_WORDS,

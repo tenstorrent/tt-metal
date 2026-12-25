@@ -7,7 +7,8 @@
 // (tests/didt/runner_configs, nd:noc-from-*):
 //   NocIntegrity.FromEthUnicast       every Ethernet core to every Tensix core, Ethernet L1, DRAM bank and endpoint
 //   NocIntegrity.FromTensixUnicast    every Tensix core: 20 cover senders to every destination, the others to the
-//                                     Ethernet cores and the next core in their row (NOC_TEST_EVERY_TENSIX=1: all to all)
+//                                     Ethernet cores and the next core in their row (NOC_TEST_EVERY_TENSIX=1: all to
+//                                     all)
 //   NocIntegrity.FromTensixMulticast  hop chains, row, column and band sweeps, and the corners' fan-outs
 //   NocIntegrity.FromEthMulticast     every Ethernet core to the whole Tensix grid
 //   NocIntegrity.FromHostMulticast    the host through each chip's PCIe tile, as firmware load does

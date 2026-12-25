@@ -174,7 +174,6 @@ std::vector<std::shared_ptr<const Dest>> eth_mcast_entries(
     return entries;
 }
 
-
 // A Tensix core's key in a launch window: y << 16 | x of its logical coordinate
 int64_t tensix_key(int64_t x, int64_t y) { return y << 16 | x; }
 
@@ -257,7 +256,10 @@ std::vector<std::shared_ptr<const Dest>> tensix_mcast_entries(
             members.push_back({*leak, shape + " leak", NOC_MCAST_LEAK});
         }
         const std::array<uint32_t, 4> rect = {
-            static_cast<uint32_t>(lo.x), static_cast<uint32_t>(lo.y), static_cast<uint32_t>(hi.x), static_cast<uint32_t>(hi.y)};
+            static_cast<uint32_t>(lo.x),
+            static_cast<uint32_t>(lo.y),
+            static_cast<uint32_t>(hi.x),
+            static_cast<uint32_t>(hi.y)};
         const auto acks = static_cast<uint32_t>(cores.size() - (inside ? 1 : 0));
         const uint32_t flags = inside ? uint32_t{NOC_MCAST_INSIDE} : 0u;
         for (size_t k = 0; k < members.size(); k++) {
@@ -266,8 +268,8 @@ std::vector<std::shared_ptr<const Dest>> tensix_mcast_entries(
             entries.push_back(mcast_entry(m.core, virt.at(m.core), rect, acks, flags | m.role | first, m.name, slot));
         }
     };
-    // Slots by role, not by sender: a core receives one hop from each direction, each corner's fan-out and one multicast
-    // of each sweep launch (a sweep sender is no corner: its hops are followed by its one sweep group)
+    // Slots by role, not by sender: a core receives one hop from each direction, each corner's fan-out and one
+    // multicast of each sweep launch (a sweep sender is no corner: its hops are followed by its one sweep group)
     const std::vector<schedule::Cell> corners = schedule::corners(gx, rows);
     const auto hops = schedule::hop_targets(self.first, self.second, gx, rows, noc);
     for (size_t k = 0; k < hops.size(); k++) {
@@ -299,9 +301,15 @@ std::vector<std::shared_ptr<const Dest>> host_mcast_entries(int gx, int rows, co
     std::vector<Shape> groups = {{"grid", {0, 0, gx - 1, rows - 1}, std::nullopt}};
     const std::vector<Shape> edges = {
         {"first row", {0, 0, gx - 1, 0}, rows > 1 ? std::optional<schedule::Cell>(schedule::Cell{0, 1}) : std::nullopt},
-        {"last row", {0, rows - 1, gx - 1, rows - 1}, rows > 1 ? std::optional<schedule::Cell>(schedule::Cell{0, rows - 2}) : std::nullopt},
-        {"first column", {0, 0, 0, rows - 1}, gx > 1 ? std::optional<schedule::Cell>(schedule::Cell{1, 0}) : std::nullopt},
-        {"last column", {gx - 1, 0, gx - 1, rows - 1}, gx > 1 ? std::optional<schedule::Cell>(schedule::Cell{gx - 2, 0}) : std::nullopt},
+        {"last row",
+         {0, rows - 1, gx - 1, rows - 1},
+         rows > 1 ? std::optional<schedule::Cell>(schedule::Cell{0, rows - 2}) : std::nullopt},
+        {"first column",
+         {0, 0, 0, rows - 1},
+         gx > 1 ? std::optional<schedule::Cell>(schedule::Cell{1, 0}) : std::nullopt},
+        {"last column",
+         {gx - 1, 0, gx - 1, rows - 1},
+         gx > 1 ? std::optional<schedule::Cell>(schedule::Cell{gx - 2, 0}) : std::nullopt},
     };
     for (const Shape& e : edges) {
         if (std::none_of(groups.begin(), groups.end(), [&](const Shape& g) { return g.rect == e.rect; })) {
@@ -320,7 +328,10 @@ std::vector<std::shared_ptr<const Dest>> host_mcast_entries(int gx, int rows, co
         const CoreCoord lo = virt.at({x0, y0});
         const CoreCoord hi = virt.at({x1, y1});
         const std::array<uint32_t, 4> rect = {
-            static_cast<uint32_t>(lo.x), static_cast<uint32_t>(lo.y), static_cast<uint32_t>(hi.x), static_cast<uint32_t>(hi.y)};
+            static_cast<uint32_t>(lo.x),
+            static_cast<uint32_t>(lo.y),
+            static_cast<uint32_t>(hi.x),
+            static_cast<uint32_t>(hi.y)};
         std::vector<std::tuple<schedule::Cell, std::string, uint32_t>> members;
         for (const auto& c : cores) {
             members.emplace_back(c, g.name, 0);
@@ -333,7 +344,10 @@ std::vector<std::shared_ptr<const Dest>> host_mcast_entries(int gx, int rows, co
             const uint32_t flags = role | (k == 0 ? uint32_t{NOC_MCAST_FIRST} : 0u);
             Dest entry = *mcast_entry(c, virt.at(c), rect, static_cast<uint32_t>(cores.size()), flags, name, 0);
             entry.lrect = {
-                static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1), static_cast<uint32_t>(y1)};
+                static_cast<uint32_t>(x0),
+                static_cast<uint32_t>(y0),
+                static_cast<uint32_t>(x1),
+                static_cast<uint32_t>(y1)};
             entries.push_back(std::make_shared<const Dest>(std::move(entry)));
         }
     }
@@ -374,8 +388,9 @@ std::string rounds_str(const Settings& p) {
         return text;
     }
     if (p.test_case == Case::FROM_TENSIX_MULTICAST) {
-        return text + ", one at a time, then the sweeps and fan-outs again back to back (several in flight, one "
-                      "barrier per chain)";
+        return text +
+               ", one at a time, then the sweeps and fan-outs again back to back (several in flight, one "
+               "barrier per chain)";
     }
     return text + ", one at a time, then again back to back (several in flight, one barrier per chain)";
 }
@@ -479,8 +494,8 @@ Settings read_settings(Case test_case) {
     if (eth) {
         TT_FATAL(0 <= p.vc && p.vc < 4, "NOC_TEST_VC must be a unicast VC (0-3)");
     }
-    // The unicast cases run all 16 types at each burst; from_tensix_multicast the 16 multicast types, from_eth_multicast
-    // the 8 without loopback; from_host_multicast its one
+    // The unicast cases run all 16 types at each burst; from_tensix_multicast the 16 multicast types,
+    // from_eth_multicast the 8 without loopback; from_host_multicast its one
     int64_t default_mask = ALL_TXNS;
     int64_t case_txns = ALL_TXNS;
     if (mcast) {
@@ -656,8 +671,8 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         for (uint32_t x = 0; x < grid.x; x++) {
             const CoreCoord v = mesh.worker_core_from_logical_core(CoreCoord(x, y));
             virt[{static_cast<int>(x), static_cast<int>(y)}] = v;
-            tensix_dests.push_back(make_dest(
-                "tensix", static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), tensix_label(x, y, v)));
+            tensix_dests.push_back(
+                make_dest("tensix", static_cast<uint32_t>(v.x), static_cast<uint32_t>(v.y), tensix_label(x, y, v)));
             by_logical[{static_cast<int>(x), static_cast<int>(y)}] = tensix_dests.back();
         }
     }
@@ -687,16 +702,15 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
         for (const auto& e : ethernet::get_ethernet_cores(mesh, coord)) {
             const char* mode = e.active ? "active" : "idle";
             if (eth && (!p.eth_channels || p.eth_channels->contains(e.channel))) {
-                chip.sources.push_back(
-                    Source{
-                        .kind = "eth",
-                        .logical = e.logical,
-                        .virtual_core = e.virtual_core,
-                        .active = e.active,
-                        .channel = e.channel,
-                        .key = e.channel,
-                        .name = fmt::format("eth ch {} [{}, logical {}-{}]", e.channel, mode, e.logical.x, e.logical.y),
-                    });
+                chip.sources.push_back(Source{
+                    .kind = "eth",
+                    .logical = e.logical,
+                    .virtual_core = e.virtual_core,
+                    .active = e.active,
+                    .channel = e.channel,
+                    .key = e.channel,
+                    .name = fmt::format("eth ch {} [{}, logical {}-{}]", e.channel, mode, e.logical.x, e.logical.y),
+                });
             }
             if (!plan.mcast && !plan.host_mcast) {  // only Tensix cores receive a multicast
                 chip_eth.push_back(make_dest(
@@ -708,28 +722,26 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
             }
         }
         if (plan.host_mcast) {  // the host, writing through the chip's PCIe tile
-            chip.sources.push_back(
-                Source{
-                    .kind = "pcie",
-                    .logical = CoreCoord(0, 0),
-                    .virtual_core = mesh.worker_core_from_logical_core(CoreCoord(0, 0)),
-                    .name = "pcie [the host, through the PCIe tile]",
-                });
+            chip.sources.push_back(Source{
+                .kind = "pcie",
+                .logical = CoreCoord(0, 0),
+                .virtual_core = mesh.worker_core_from_logical_core(CoreCoord(0, 0)),
+                .name = "pcie [the host, through the PCIe tile]",
+            });
         } else if (!eth) {
             // Every Tensix core in the rows under test sends. from_tensix_unicast: the cover senders to every
             // destination, the others to every Ethernet core and the next core in their row
             for (int64_t y = 0; y < rows; y++) {
                 for (uint32_t x = 0; x < grid.x; x++) {
                     const CoreCoord& v = virt.at({static_cast<int>(x), static_cast<int>(y)});
-                    chip.sources.push_back(
-                        Source{
-                            .kind = "tensix",
-                            .logical = CoreCoord(x, y),
-                            .virtual_core = v,
-                            .to_all = !cover || cover->contains({static_cast<int>(x), static_cast<int>(y)}),
-                            .key = tensix_key(x, y),
-                            .name = tensix_label(x, static_cast<uint32_t>(y), v),
-                        });
+                    chip.sources.push_back(Source{
+                        .kind = "tensix",
+                        .logical = CoreCoord(x, y),
+                        .virtual_core = v,
+                        .to_all = !cover || cover->contains({static_cast<int>(x), static_cast<int>(y)}),
+                        .key = tensix_key(x, y),
+                        .name = tensix_label(x, static_cast<uint32_t>(y), v),
+                    });
                 }
             }
         }
@@ -875,8 +887,7 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
                     const Source& s = plan.chips[c].sources[i];
                     const auto& list = entries[c][i][noc];
                     for (size_t k = 0; k < list.size(); k++) {
-                        TT_FATAL(
-                            list[k]->shape.starts_with("hop ") == (k < hops), "{}: not its hops first", s.name);
+                        TT_FATAL(list[k]->shape.starts_with("hop ") == (k < hops), "{}: not its hops first", s.name);
                     }
                     if (list.size() > hops) {
                         const schedule::Cell cell{static_cast<int>(s.logical.x), static_cast<int>(s.logical.y)};
@@ -902,14 +913,13 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     // The kernel multicast cases run each launch's NOC0 and NOC1 kernels at once, as the 2D matmul multicasts on both:
     // the no-shared-router rule is per NOC. Each NOC then has its own progress block, buffers and slots. An Ethernet
     // core takes both NOCs at once only on two RISCs (single-ERISC mode: one, on NOC1).
-    plan.nocs_together = plan.mcast && env_int("NOC_TEST_NOCS_TOGETHER", 1) == 1 &&
-                         plan.windows[0].size() == plan.windows[1].size() &&
-                         std::all_of(plan.chips.begin(), plan.chips.end(), [&](const ChipPlan& chip) {
-                             return std::all_of(chip.sources.begin(), chip.sources.end(), [&](const Source& s) {
-                                 return s.kind != "eth" ||
-                                        plan.eth_risc_noc(s.active, 0).first != plan.eth_risc_noc(s.active, 1).first;
-                             });
-                         });
+    plan.nocs_together =
+        plan.mcast && env_int("NOC_TEST_NOCS_TOGETHER", 1) == 1 && plan.windows[0].size() == plan.windows[1].size() &&
+        std::all_of(plan.chips.begin(), plan.chips.end(), [&](const ChipPlan& chip) {
+            return std::all_of(chip.sources.begin(), chip.sources.end(), [&](const Source& s) {
+                return s.kind != "eth" || plan.eth_risc_noc(s.active, 0).first != plan.eth_risc_noc(s.active, 1).first;
+            });
+        });
     const uint32_t nocs = plan.nocs_together ? 2 : 1;
 
     if (plan.host_mcast) {  // one slot: the host multicasts on one NOC at a time
@@ -1041,7 +1051,8 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
     }
 
     const std::vector<Source>& first = plan.chips.front().sources;
-    const std::string types = fmt::format("transaction types: {}", txns_str(plan.txn_mask, plan.txn_mask, p.packet_size));
+    const std::string types =
+        fmt::format("transaction types: {}", txns_str(plan.txn_mask, plan.txn_mask, p.packet_size));
     switch (test_case) {
         case Case::FROM_ETH_MULTICAST:
             log_info(
@@ -1136,9 +1147,10 @@ Plan make_plan(distributed::MeshDevice& mesh, const Settings& settings) {
             }
             std::array<size_t, 2> hop_counts{};
             for (uint32_t noc = 0; noc < 2; noc++) {
-                hop_counts[noc] = std::count_if(plan.windows[noc].begin(), plan.windows[noc].end(), [](const Window& w) {
-                    return w.label.starts_with("hops");
-                });
+                hop_counts[noc] =
+                    std::count_if(plan.windows[noc].begin(), plan.windows[noc].end(), [](const Window& w) {
+                        return w.label.starts_with("hops");
+                    });
             }
             log_info(
                 tt::LogTest,
