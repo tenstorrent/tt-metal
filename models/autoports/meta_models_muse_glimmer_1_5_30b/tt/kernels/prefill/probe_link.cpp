@@ -14,6 +14,7 @@
 using Hdr = tt::tt_fabric::LowLatencyPacketHeader;
 constexpr uint32_t NDIR = get_compile_time_arg_val(0), NPKT = get_compile_time_arg_val(1);
 constexpr uint32_t BYTES = get_compile_time_arg_val(2), GRP = get_compile_time_arg_val(3);
+constexpr bool FLUSH = get_compile_time_arg_val(4);
 constexpr uint32_t WIN = 4, NHDR = 4;
 void kernel_main() {
     using namespace tt::tt_fabric;
@@ -45,7 +46,7 @@ void kernel_main() {
                 const uint64_t da = safe_get_noc_addr(x, y, dst, 0);
                 if ((p + 1) % GRP == 0)
                     q->to_noc_fused_unicast_write_atomic_inc(
-                        NocUnicastAtomicIncFusedCommandHeader{da, safe_get_noc_addr(x, y, base, 0), 1, true}, BYTES);
+                        NocUnicastAtomicIncFusedCommandHeader{da, safe_get_noc_addr(x, y, base, 0), 1, FLUSH}, BYTES);
                 else
                     q->to_noc_unicast_write(NocUnicastCommandHeader{da}, BYTES);
                 c[d].wait_for_empty_write_slot();
