@@ -12,6 +12,12 @@ pages), so vLLM prefix caching works without extra state.
   LoFi 16.4 / 16.4 / 17.6, HiFi2 22.4 / 24.4 / 34.6, HiFi4 46.4 / 48.4 / 66.6 (bfp8 and bfp4 alike; the unpacker's
   ~16 is the lower limit). Relative error against fp64 with bfp8 weights: 1.9e-2 / 4.0e-3 / 3e-4; LoFi with bfp4: 4e-3.
 
+- Ring exchange (each chip's data to the 3 others, 2 lane cores, one per link, range 2 + 1; tests/probe/ring.py, contents
+  checked), µs per exchange by packets × bytes per lane: 1 × 64 B 1.7, 1 × 6656 2.2, 2 × 6656 2.6, 13 × 512 4.9,
+  13 × 4096 5.4, 13 × 8192 8.7, 26 × 8192 15.9. A small packet costs ~0.25 µs, each further 8 KB packet 0.55 µs (~15 GB/s of own payload per lane).
+  Lane position (top / middle / bottom of the grid) changes < 0.2 µs. -> all-reduce through 2 hub cores with few large
+  packets, not packets addressed to the 26 stream cores. One user: 6.5 KB per lane in bf16, 13 KB in fp32.
+
 ## Weight streams (tt/layout.py) — shared by decode and prefill
 26 stream cores (6656 = 26 × 8 tiles; 156 = 26 × 6). Each owns a stream: the tiles it multiplies, in the order it
 consumes them. Per layer two DRAM tensors, WIDTH_SHARDED over the 8 banks, one tile wide per bank:
@@ -39,3 +45,19 @@ copies bytes.
 
 Determinism: a request's numbers may not depend on its slot, its physical blocks or the rest of the batch. Which core
 handles a KV block, and the order partial sums are added in, depend only on the block's logical index.
+
+## Decode program (tt/decode.py, one persistent program per chip, all 52 layers)
+Tiles are 16 rows high (rows = users; 8 rows as a build option). Stream cores (26) hold 8 hidden columns each; two 2 × 7
+rectangles beside the DRAM columns, the spare core of each is a fabric hub. The other cores do attention.
+Per layer, on the stream cores:
+  h (bf16) multicast to all 26 -> QKVG matmul (24 cores) -> rows to one prep core per user
+  -> attention output multicast -> O matmul -> all-reduce over 4 chips -> post norm + residual (fp32)
+  -> h multicast -> GATE, UP -> silu(gate) * up multicast -> DOWN -> all-reduce -> post norm + residual.
+- Weights: BRISC / NoC0, one endless stream into a deep L1 ring; it waits for ring space only. The ring counts 64-B units,
+  so bfp8 and bfp4 groups mix; a group never straddles the ring's end (both sides skip the rest).
+- 1/rms of the pre-norms is applied after the matmul. It cancels in q and k except for the eps of their own norms.
+- Attention: the prep core holds user u's 8 q heads and the k row in one 16-row tile row, so the RMS norm and RoPE of q
+  and k are one pass. KV block j of a user goes to core j % N; KV reads need no activations and run ahead. Partial sums
+  (exp sums and exp-weighted V) are reduced in a fixed order of j.
+- All-reduce: partials in bf16, added in chip order 0, 1, 2, 3 in fp32 on every chip: replicas stay bitwise identical.
+Estimate per layer (16 rows, HiFi2): matmul 83 µs, glue 30-40 µs, against 253 µs of DRAM time at bfp8, 134 at bfp4.
