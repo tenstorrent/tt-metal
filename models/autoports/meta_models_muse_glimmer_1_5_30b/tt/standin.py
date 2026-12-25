@@ -144,7 +144,7 @@ class Generator:
             TO_SELF: MESSAGE,
             TO_USER: MESSAGE,
             CLOSED: START,
-        }.get(mode, None if mode in (THINK, ANSWER) else EOT)
+        }.get(mode)  # raw text, thinking, an answer: words
         if mode == ANSWER and p < 2000:
             text = self.tok[blocks[: p // self.block + 1]].reshape(-1)[: p + 1]
             n = len(self.copy_after)

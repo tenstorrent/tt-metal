@@ -96,6 +96,11 @@ class RowParams:
         )
 
 
+    def words(self, softcap=SOFTCAP) -> list[int]:
+        """`Params` of tt/kernels/sampler/core.hpp."""
+        return [self.k, self.p, self.gain, self.seed & M32, self.seed >> 32, softcap_word(softcap), 0, 0]
+
+
 def softcap_word(softcap=SOFTCAP) -> int:
     return round(softcap[0] / softcap[1] * 2**32) if softcap else 0
 
