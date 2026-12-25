@@ -467,6 +467,11 @@ void kernel_main() {
                     xmm_input,
                     ckl::input(dfb_ex2pe_id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None)>{dfb_xmm, dfb_ex2pe},
                 ckl::Optional<activate_after_normalize, FusedActivation>{},
+#ifdef RMS_ROUND_BF16
+                ckl::Optional < do_gamma == 0 && do_beta == 0,
+                ckl::Typecast < static_cast<uint32_t>(DataFormat::Float32),
+                static_cast<uint32_t>(DataFormat::Float16_b) >> {},
+#endif
                 ckl::PackTile<ckl::output(
                     dfb_im_or_out_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_im_or_out});
 
@@ -478,6 +483,11 @@ void kernel_main() {
                     block_shape,
                     ckl::BinaryFpu<ckl::BinaryFpuOp::Mul, fusion_input, gamma_input>{dfb_fusion, dfb_gamma},
                     ckl::Optional<activate_after_gamma, FusedActivation>{},
+#ifdef RMS_ROUND_BF16
+                    ckl::Optional < do_beta == 0,
+                    ckl::Typecast < static_cast<uint32_t>(DataFormat::Float32),
+                    static_cast<uint32_t>(DataFormat::Float16_b) >> {},
+#endif
                     ckl::PackTile<ckl::output(
                         dfb_gamma_out_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{
                         dfb_gamma_out});
@@ -488,6 +498,13 @@ void kernel_main() {
                     block_shape,
                     ckl::BinaryFpu<ckl::BinaryFpuOp::Add, fusion_input, beta_input>{dfb_fusion, dfb_beta},
                     ckl::Optional<fused_activation_enabled, FusedActivation>{},
+#ifdef RMS_ROUND_BF16
+                    ckl::Optional<
+                        true,
+                        ckl::Typecast<
+                            static_cast<uint32_t>(DataFormat::Float32),
+                            static_cast<uint32_t>(DataFormat::Float16_b)>>{},
+#endif
                     ckl::PackTile<ckl::output(
                         dfb_out_id, ckl::ReservePolicy::PerBlockSize, ckl::PushPolicy::PerBlockSize)>{dfb_out});
             }

@@ -22,8 +22,8 @@ class TtLocalRmsNorm(LightweightModule):
         self.eps = norm_eps
         self.weight = ttnn.from_torch(weight[None, None, None, :].contiguous(), device=device, layout=ttnn.TILE_LAYOUT)
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, *, dtype=None) -> ttnn.Tensor:
         """Normalize each row independently over its last axis."""
         if x.shape[-1] != self.width:
             raise ValueError(f"Expected local RMSNorm width {self.width}, got {x.shape[-1]}")
-        return ttnn.rms_norm(x, weight=self.weight, epsilon=self.eps)
+        return ttnn.rms_norm(x, weight=self.weight, epsilon=self.eps, dtype=dtype)

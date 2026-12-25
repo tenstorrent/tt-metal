@@ -79,36 +79,56 @@ class TtV41RoPE:
         self._sin = trig[..., 64:]
         self._transform = transform
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """Rotate adjacent pairs in the last 64 channels of [1, heads, tokens, 128 or 512]."""
-        return self._rotate(x, inverse=False)
+    def forward(self, x: ttnn.Tensor, *, input_heads_per_group: int = 1, row_major_output: bool = False) -> ttnn.Tensor:
+        """Split packed heads and rotate adjacent pairs in each head's last 64 channels."""
+        return self._rotate(x, inverse=False, heads_per_group=input_heads_per_group, row_major_output=row_major_output)
 
-    def inverse(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """Undo the rotation before the output projection."""
-        return self._rotate(x, inverse=True)
+    def inverse(
+        self,
+        x: ttnn.Tensor,
+        *,
+        memory_config: ttnn.MemoryConfig | None = None,
+        output_heads_per_group: int = 1,
+        pack_bfp8: bool = False,
+    ) -> ttnn.Tensor:
+        """Undo rotation and optionally group heads for the output projection."""
+        return self._rotate(
+            x, inverse=True, heads_per_group=output_heads_per_group, memory_config=memory_config, pack_bfp8=pack_bfp8
+        )
 
-    def _rotate(self, x: ttnn.Tensor, *, inverse: bool) -> ttnn.Tensor:
-        batch, heads, rows, width = x.shape
+    def _rotate(
+        self,
+        x: ttnn.Tensor,
+        *,
+        inverse: bool,
+        heads_per_group: int,
+        memory_config: ttnn.MemoryConfig | None = None,
+        row_major_output: bool = False,
+        pack_bfp8: bool = False,
+    ) -> ttnn.Tensor:
+        batch, _, rows, width = x.shape
+        if heads_per_group < 1 or (not inverse and width % heads_per_group):
+            raise ValueError("Expected a positive packing factor and whole heads")
+        if not inverse:
+            width //= heads_per_group
         if batch != 1 or rows != self._rows or width not in (128, 512):
             raise ValueError(f"Expected [1, heads, {self._rows}, 128 or 512], got {x.shape}")
         split = width - _ROTARY_DIM
-        if inverse:
-            # Each chip already gathered its own angle rows by absolute position.
-            # A zero offset reads them from row zero on every chip while the
-            # indexed kernel copies the non-rotary prefix to the output.
-            return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
-                x,
-                self._cos,
-                ttnn.neg(self._sin),
-                self._transform,
-                kv_actual_global=0,
-                cluster_axis=0,
-                rotary_dim=_ROTARY_DIM,
-                rotary_offset=split,
-            )
-        prefix = ttnn.slice(x, [0, 0, 0, 0], [batch, heads, rows, split])
-        tail = ttnn.slice(x, [0, 0, 0, split], [batch, heads, rows, width])
-        rotated = ttnn.experimental.rotary_embedding_llama(
-            tail, self._cos, self._sin, self._transform, is_decode_mode=False
+        # Each chip already gathered its own angle rows by absolute position.
+        # A zero offset reads them from row zero on every chip while the
+        # indexed kernel copies the non-rotary prefix to the output.
+        return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            x,
+            self._cos,
+            ttnn.neg(self._sin) if inverse else self._sin,
+            self._transform,
+            kv_actual_global=0,
+            cluster_axis=0,
+            rotary_dim=_ROTARY_DIM,
+            rotary_offset=split,
+            input_heads_per_group=1 if inverse else heads_per_group,
+            output_heads_per_group=heads_per_group if inverse else 1,
+            memory_config=memory_config,
+            row_major_output=row_major_output,
+            pack_bfp8=pack_bfp8,
         )
-        return ttnn.concat([prefix, rotated], dim=-1)
