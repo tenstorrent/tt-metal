@@ -1,0 +1,262 @@
+{
+  "about": "Drawn by pick_tasks.py before any model run; do not edit by hand except `excluded`.",
+  "seed": 20261225,
+  "excluded": {},
+  "deepswe": {
+    "source": "github.com/datacurve-ai/deep-swe @ 0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea (v1.1)",
+    "stratified_by": "language (the benchmark publishes no difficulty)",
+    "tasks": [
+      {
+        "id": "textual-richlog-follow-state",
+        "level": "python"
+      },
+      {
+        "id": "scc-bounded-memory-spilling",
+        "level": "go"
+      },
+      {
+        "id": "koota-composite-trait-aspects",
+        "level": "typescript"
+      },
+      {
+        "id": "mnamer-daemon-watch-lifecycle",
+        "level": "python"
+      },
+      {
+        "id": "dasel-html-document-format",
+        "level": "go"
+      },
+      {
+        "id": "kea-atomic-signal-selectors",
+        "level": "typescript"
+      },
+      {
+        "id": "psd-tools-blend-range-api",
+        "level": "python"
+      },
+      {
+        "id": "kysely-window-grouping-helpers",
+        "level": "typescript"
+      },
+      {
+        "id": "textual-kitty-key-phases",
+        "level": "python"
+      },
+      {
+        "id": "pebble-durability-wait-apis",
+        "level": "go"
+      },
+      {
+        "id": "query-persist-restored-query-state",
+        "level": "typescript"
+      },
+      {
+        "id": "python-statemachine-state-data-scoping",
+        "level": "python"
+      },
+      {
+        "id": "eicrud-keyset-pagination-cursor",
+        "level": "typescript"
+      },
+      {
+        "id": "tengo-callable-instance-isolation",
+        "level": "go"
+      },
+      {
+        "id": "igel-persist-feature-schema",
+        "level": "python"
+      },
+      {
+        "id": "wazero-multi-module-snapshots",
+        "level": "go"
+      },
+      {
+        "id": "kgateway-consistent-hash-policy",
+        "level": "go"
+      },
+      {
+        "id": "ts-pattern-match-each",
+        "level": "typescript"
+      },
+      {
+        "id": "wasmi-trap-coredumps",
+        "level": "rust"
+      },
+      {
+        "id": "testem-per-launcher-reports",
+        "level": "javascript"
+      }
+    ],
+    "reserve": {
+      "go": [
+        "go-genai-streamed-function-args",
+        "abs-module-cache-flags",
+        "onedump-dump-encryption-pipeline",
+        "termenv-preserve-ansi-resets",
+        "arcane-drift-detection-baselines"
+      ],
+      "javascript": [
+        "katex-multicolumn-array-spans",
+        "yjs-map-conflict-detection",
+        "testem-bail-on-test-failure",
+        "csstree-shorthand-expansion-compression"
+      ],
+      "python": [
+        "numba-stencil-boundary-modes",
+        "returns-validated-error-accumulation",
+        "tomlkit-toml-table-converters",
+        "vulture-persistent-analysis-cache",
+        "narwhals-rolling-window-suite"
+      ],
+      "rust": [
+        "fd-deterministic-multi-key-sorting",
+        "boa-hierarchical-evaluation-cancellation",
+        "pest-character-class-coalescing",
+        "oxvg-structural-selector-preservation"
+      ],
+      "typescript": [
+        "arktype-json-schema-refs-dependencies",
+        "awilix-async-container-initialization",
+        "effect-sse-httpapi-streaming",
+        "superjson-error-stack-serialization",
+        "valibot-recursive-schema-composition"
+      ]
+    },
+    "population": {
+      "go": 34,
+      "javascript": 5,
+      "python": 34,
+      "rust": 5,
+      "typescript": 35
+    }
+  },
+  "terminal-bench": {
+    "source": "github.com/harbor-framework/terminal-bench-2-1 @ 12b7565679ce5006230b820666353673a133db93",
+    "stratified_by": "difficulty",
+    "tasks": [
+      {
+        "id": "pytorch-model-recovery",
+        "level": "medium"
+      },
+      {
+        "id": "vulnerable-secret",
+        "level": "medium"
+      },
+      {
+        "id": "model-extraction-relu-logits",
+        "level": "hard"
+      },
+      {
+        "id": "raman-fitting",
+        "level": "medium"
+      },
+      {
+        "id": "fix-git",
+        "level": "easy"
+      },
+      {
+        "id": "reshard-c4-data",
+        "level": "medium"
+      },
+      {
+        "id": "mteb-retrieve",
+        "level": "medium"
+      },
+      {
+        "id": "polyglot-c-py",
+        "level": "medium"
+      },
+      {
+        "id": "sam-cell-seg",
+        "level": "hard"
+      },
+      {
+        "id": "mcmc-sampling-stan",
+        "level": "hard"
+      }
+    ],
+    "reserve": {
+      "easy": [
+        "overfull-hbox",
+        "prove-plus-comm",
+        "cobol-modernization"
+      ],
+      "hard": [
+        "fix-code-vulnerability",
+        "circuit-fibsqrt",
+        "cancel-async-tasks",
+        "path-tracing-reverse",
+        "make-doom-for-mips"
+      ],
+      "medium": [
+        "schemelike-metacircular-eval",
+        "kv-store-grpc",
+        "hf-model-inference",
+        "custom-memory-heap-crash",
+        "dna-insert"
+      ]
+    },
+    "population": {
+      "easy": 4,
+      "hard": 30,
+      "medium": 55
+    }
+  },
+  "swe-bench-pro-short": {
+    "source": "github.com/scaleapi/SWE-bench_Pro-os @ 66f92766bba642462d4bbe5479e83f91f9211862 (V2)",
+    "stratified_by": "easy = not in HARD-51, reference patch in one file with at most 30 changed lines; hard = HARD-51",
+    "tasks": [
+      {
+        "id": "instance_gravitational__teleport-1b08e7d0dbe68fe530a0f08ad408ec198b7c53fc-vee9b09fb20c43af7e520f57e9239bbcf46b7113d",
+        "level": "easy"
+      },
+      {
+        "id": "instance_flipt-io__flipt-e2bd19dafa7166c96b082fb2a59eb54b4be0d778",
+        "level": "hard"
+      }
+    ],
+    "reserve": {
+      "easy": [
+        "instance_future-architect__vuls-e52fa8d6ed1d23e36f2a86e5d3efe9aa057a1b0d",
+        "instance_element-hq__element-web-18c03daa865d3c5b10e52b669cd50be34c67b2e5-vnan",
+        "instance_internetarchive__openlibrary-3c48b4bb782189e0858e6c3fc7956046cf3e1cfb-v2d9a6c849c60ed19fd0858ce9e40b7cc8e097e59",
+        "instance_flipt-io__flipt-518ec324b66a07fdd95464a5e9ca5fe7681ad8f9",
+        "instance_internetarchive__openlibrary-2abe28b472ffed563a87cfe83685b161b35263b0-v13642507b4fc1f8d234172bf8129942da2c2ca26"
+      ],
+      "hard": [
+        "instance_flipt-io__flipt-3d5a345f94c2adc8a0eaa102c189c08ad4c0f8e8",
+        "instance_ansible__ansible-b748edea457a4576847a10275678127895d2f02f-v1055803c3a812189a1133297f7f5468579283f86",
+        "instance_protonmail__webclients-e65cc5f33719e02e1c378146fb981d27bc24bdf4",
+        "instance_gravitational__teleport-eda668c30d9d3b56d9c69197b120b01013611186",
+        "instance_gravitational__teleport-f432a71a13e698b6e1c4672a2e9e9c1f32d35c12"
+      ]
+    },
+    "population": {
+      "easy": 11,
+      "hard": 51
+    }
+  },
+  "gpqa": {
+    "source": "Idavidrein/gpqa gpqa_diamond.csv @ 83022cefff930aea54f654c0b282e74b9eeda5c6",
+    "tasks": "all 198 rows"
+  },
+  "gpqa10": {
+    "source": "the kit's evals/tasks.json (seed 20261202), rows of gpqa_diamond.csv",
+    "rows": [
+      91,
+      173,
+      169,
+      56,
+      90,
+      93,
+      96,
+      148,
+      139,
+      73
+    ]
+  },
+  "omniscience": {
+    "source": "ArtificialAnalysis/AA-Omniscience-Public-v1.1 @ 1f9cbcec472000b28f9782205f1ef9498b45bd21",
+    "tasks": "all 300 public questions"
+  }
+}
