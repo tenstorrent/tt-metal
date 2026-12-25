@@ -1,0 +1,116 @@
+{
+  "target": {
+    "name": "qb2",
+    "chips": 4,
+    "mesh": [
+      1,
+      4
+    ],
+    "mesh_device": "P300x2"
+  },
+  "budget_hours": 60.0,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    131072,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    131072,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.5,
+    "batch": 1,
+    "context": 32768
+  },
+  "limits": {
+    "min_context_per_request": 131072,
+    "max_context": "up to 1048576 where accuracy holds",
+    "users": "16",
+    "min_shared_kv_tokens": 1048576,
+    "accuracy": "checked against the original weights at 32768 and at the longest context served",
+    "mixed_load": "16 users decoding while new 32768-token prompts arrive: report first token and tokens/s per user; target: no active user below 5 tokens/s"
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-bench-pro-short"
+  ],
+  "long_evals": [
+    "DeepSWE v1.1",
+    "Terminal-Bench 2.1",
+    "GPQA Diamond",
+    "AA-Omniscience v1.1"
+  ],
+  "gates": {
+    "api_tests": {
+      "suite": "tenstorrent/tt-inference-server main, llm_module/test_vllm_chat_completions.py",
+      "pass": "22/22, no waivers"
+    },
+    "speed": {
+      "dram_util": "50% at batch 1, context 32768",
+      "served_128_128_1_user": "at least 21.1 tokens/s, first token at most 94 ms (COMPLETE)"
+    },
+    "DeepSWE v1.1": {
+      "tasks": 20,
+      "pass": "at least 11"
+    },
+    "Terminal-Bench 2.1": {
+      "tasks": 10,
+      "pass": "at least 3"
+    }
+  },
+  "report_only": {
+    "GPQA Diamond": "all 198",
+    "AA-Omniscience v1.1": "300 of the public questions"
+  },
+  "reference_scores": {
+    "DeepSWE v1.1": {
+      "score": 74.1,
+      "source": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/README.md#benchmarks",
+      "setup": "mini_swe_agent_v2, reasoning xhigh"
+    },
+    "AA-Omniscience v1.1": {
+      "score": -5.9,
+      "source": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/README.md#benchmarks",
+      "setup": "Artificial Analysis, full private set, reasoning xhigh"
+    },
+    "GPQA Diamond": {
+      "score": null,
+      "source": "none",
+      "setup": "no score on the card"
+    },
+    "Terminal-Bench 2.1": {
+      "score": null,
+      "source": "none",
+      "setup": "no score on the card"
+    }
+  },
+  "card_sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 64,
+    "reasoning_effort": "xhigh"
+  },
+  "started_at": "2026-12-25T22:31:40Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@19d964d7ad6297e8356f4f896d5a29c1c308702d",
+    "tt_metal": "57d4ca8d9112119828b9c47dbc014116b570aa8c",
+    "tt_metal_patches": 36,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 17,
+    "vllm": "0.32.0",
+    "tt_metal_base": "863da32db8f03fac24125423367ecb7b12364586",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-muse-opus56/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "431a5cb621b157bab58d0852c9eb6636e6c276cd"
+  }
+}
