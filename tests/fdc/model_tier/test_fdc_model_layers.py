@@ -322,6 +322,7 @@ class KimiLayer:
             upload_tokens,
             use_synthetic_moe,
         )
+        from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
         from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
         from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 
@@ -371,6 +372,8 @@ class KimiLayer:
         self.ffn = self.model.layers[0].ffn
         assert isinstance(self.ffn, TtMoEBlockFfn), f"Kimi-K3.1 layer {layer_idx} did not build the MoE block"
         self.moe_state = layer_state
+        # Slot, start and end on device: a trace capture cannot upload the host ints.
+        self.metadata = tuple(device_scalar(mesh_device, v) for v in (0, 0, layout.chunk))
 
     def forward(self):
         return self.model.forward(
@@ -379,12 +382,15 @@ class KimiLayer:
             index_kv_cache=self.caches.index,
             actual_start=0,
             actual_end=STAGE.chunk,
+            metadata=self.metadata,
         )
 
     def close(self):
         from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import release
 
         release(self.model, self.caches)
+        for t in self.metadata:
+            ttnn.deallocate(t)
 
 
 class MoeTap:
