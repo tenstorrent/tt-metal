@@ -105,51 +105,63 @@ inline void _llk_pack_untilize_strided_mop_config_(
     };
 
     constexpr std::uint32_t MAX_PACR_STRIDE_L1_INC = 128;
+    // Widest block that uses the tile-major MOP; wider blocks keep row-major L1 writes to avoid strided bank contention.
+    constexpr std::uint32_t MAX_TILE_MAJOR_CT_DIM = 4;
     const std::uint32_t group_l1_step              = PACR_STRIDE_ROWS * l1_row_stride;
 
-    // Multi-row single-column strided MOP for 2-face-column single-group tiles (1x32, 2x32, 4x32):
-    // each tile row is two PACR_STRIDE instructions stepping Dest by +8 rows directly into the next tile.
-    if constexpr (BLOCK_CT_DIM == 1)
+    // Multi-row strided MOP for 2-face-column single-group tiles (1x32, 2x32, 4x32):
+    // every face steps Dest by +8 rows directly into the next face/tile/row.
+    if (block_rt_dim_mop > 1 && tensor_shape.num_faces_c_dim == 2 && num_outer_loops == 1 && (BLOCK_CT_DIM == 1 || FULL_CT_DIM == BLOCK_CT_DIM))
     {
-        if (block_rt_dim_mop > 1 && tensor_shape.num_faces_c_dim == 2 && num_outer_loops == 1)
+        const std::uint32_t tile_row_l1_step = tensor_shape.face_r_dim * l1_row_stride;
+        const std::uint32_t row_l1_gap       = tile_row_l1_step - block_face_columns;
+        if (row_l1_gap == 0)
         {
-            // The two PACR_STRIDE of a tile row each step L1 by +1; the end op adds the rest of the row step
-            // (nothing when the row step is 2, i.e. 1x32 with FULL_CT_DIM == 1).
-            const std::uint32_t tile_row_l1_step = tensor_shape.face_r_dim * l1_row_stride;
-            ckernel_template temp(block_rt_dim_mop, 1, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
-            temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/));
-            if (tile_row_l1_step != 2)
-            {
-                // tile_row_l1_step - 2: the two +1 L1 steps the PACRs already took.
-                temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, tile_row_l1_step - 2));
-            }
+            // Fully contiguous across both columns and rows (e.g. 1x32 with FULL_CT_DIM == BLOCK_CT_DIM): zero end ops.
+            ckernel_template temp(block_rt_dim_mop, BLOCK_CT_DIM, pack_face_rows(face_dest_rows, 0), pack_face_rows(next_tile_dest_rows, 0));
+            temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
             temp.program_bank0_sw_cntl(instrn_buffer);
             return;
         }
+        ckernel_template temp(block_rt_dim_mop, BLOCK_CT_DIM, pack_face_rows(face_dest_rows, 0), pack_face_rows(next_tile_dest_rows, 0));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+        temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, row_l1_gap));
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
     }
 
     // With one tile per block and one face column (16x16, 32x16), consecutive faces and consecutive tile rows in Dest
     // are both contiguous (+4 rows per group, +4 * FULL_CT_DIM in L1).
-    std::uint32_t total_single_col_groups = num_outer_loops;
-    bool fold_single_col_step             = false;
-    if constexpr (BLOCK_CT_DIM == 1)
-    {
-        if (tensor_shape.num_faces_c_dim == 1)
-        {
-            total_single_col_groups = block_rt_dim_mop * num_outer_loops;
-            fold_single_col_step =
-                (total_single_col_groups > 1) && (group_l1_step <= MAX_PACR_STRIDE_L1_INC) && ((group_l1_step & (group_l1_step - 1)) == 0);
-        }
-    }
-
-    // PACR_STRIDE with no Dest step (dest_rows_to_next_face = 0) resets the Src row counter.
-    const std::uint32_t reset_row_idx = pack_face_rows(0 /*dest_rows_to_next_face*/);
+    const std::uint32_t total_single_col_groups =
+        (BLOCK_CT_DIM == 1 && tensor_shape.num_faces_c_dim == 1) ? (block_rt_dim_mop * num_outer_loops) : num_outer_loops;
+    const bool group_l1_step_pow2 = (group_l1_step <= MAX_PACR_STRIDE_L1_INC) && ((group_l1_step & (group_l1_step - 1)) == 0);
+    const bool fold_single_col_step =
+        (BLOCK_CT_DIM == 1) && (tensor_shape.num_faces_c_dim == 1) && (total_single_col_groups > 1) && group_l1_step_pow2;
 
     if (fold_single_col_step)
     {
         const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
         ckernel_template temp(total_single_col_groups, 1, pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2));
         temp.set_last_outer_loop_instr(reset_row_idx);
+        temp.program_bank0_sw_cntl(instrn_buffer);
+        return;
+    }
+
+    // Tile-major strided MOP for 1-face-column multi-column blocks (16x16, 32x16 with 1 < BLOCK_CT_DIM <= MAX_TILE_MAJOR_CT_DIM):
+    // stepping +4 rows across all groups of a tile lands directly on the next tile in Dest (no INC_SRC), needing only
+    // 1 INC_DST rewind per tile instead of 2 end_ops per row group. Only taken when the block spans the full row
+    // (FULL_CT_DIM == BLOCK_CT_DIM), the geometry covered by tests; split column blocks keep the row-group-major MOP.
+    // Known cost: Int8 output 1x4 blocks are slower on this MOP; the init has no output format input to gate on.
+    if (tensor_shape.num_faces_c_dim == 1 && BLOCK_CT_DIM > 1 && BLOCK_CT_DIM <= MAX_TILE_MAJOR_CT_DIM && FULL_CT_DIM == BLOCK_CT_DIM &&
+        num_outer_loops > 1 && group_l1_step_pow2 && (BLOCK_CT_DIM <= num_outer_loops))
+    {
+        const std::uint32_t l1_inc_log2 = static_cast<std::uint32_t>(__builtin_ctz(group_l1_step));
+        const std::uint32_t l1_rewind   = (num_outer_loops - 1) * group_l1_step;
+        const std::uint32_t neg_rewind  = (ckernel::trisc::TILE_SEL_IDX_LIMIT - l1_rewind) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
+        ckernel_template temp(BLOCK_CT_DIM, num_outer_loops, pack_face_rows(PACR_STRIDE_ROWS, l1_inc_log2));
+        temp.set_last_inner_loop_instr(pack_face_rows(PACR_STRIDE_ROWS, 0 /*l1_inc_log2: +1 to next col*/));
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*reset Src row idx*/, 0));
+        temp.set_end_op(TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, neg_rewind));
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
@@ -188,24 +200,25 @@ constexpr std::uint32_t DST_Z_STRIDE_MAX = 0xFFFFu;
 /**
  * @brief Returns how many tile rows a single pack_untilize MOP invocation can pack for the given geometry.
  *
- * Returns rows_per_section (> 1) when BLOCK_CT_DIM == 1 and FULL_CT_DIM == 1 and the tile shape's Dest and L1 strides
- * admit a single multi-row MOP within MOP_LOOP_LEN_MAX; otherwise returns 1 (caller loops over rows inside the Dest
- * section). FULL_CT_DIM > 1 is kept on the single-row path until the multi-row MOP is covered by a block-column test.
- *
- * @tparam FULL_CT_DIM: Full c_dim of the tensor in tiles.
- * @tparam BLOCK_CT_DIM: c_dim of tiles in each block.
- * @param tensor_shape: Contains all the information of the tensor shape: num faces, face row/col dim, etc.
- * @param rows_per_section: Tile rows the caller would like to pack per Dest section.
+ * Returns rows_per_section (> 1) when the tile shape's Dest and L1 strides admit a single multi-row MOP within
+ * MOP_LOOP_LEN_MAX: either BLOCK_CT_DIM == 1, or strided 2-face-column single-group tiles (1x32, 2x32, 4x32) with
+ * FULL_CT_DIM == BLOCK_CT_DIM. Otherwise returns 1 (caller loops over rows inside the Dest section).
  */
 template <std::uint32_t FULL_CT_DIM, std::uint32_t BLOCK_CT_DIM>
 constexpr std::uint32_t _llk_pack_untilize_mop_rt_dim_(const TensorShape& tensor_shape, const std::uint32_t rows_per_section)
 {
-    if constexpr (BLOCK_CT_DIM != 1 || FULL_CT_DIM != 1)
+    if (rows_per_section <= 1)
     {
         return 1;
     }
-    if (rows_per_section <= 1)
+    const std::uint32_t num_row_groups = (tensor_shape.face_r_dim + ckernel::pack::PACR_STRIDE_ROWS - 1) / ckernel::pack::PACR_STRIDE_ROWS;
+    if constexpr (BLOCK_CT_DIM != 1)
     {
+        if (_llk_pack_untilize_is_strided_(tensor_shape) && FULL_CT_DIM == BLOCK_CT_DIM &&
+            tensor_shape.num_faces_c_dim == 2 && tensor_shape.num_faces_r_dim == 1 && num_row_groups == 1)
+        {
+            return (rows_per_section <= MOP_LOOP_LEN_MAX) ? rows_per_section : 1;
+        }
         return 1;
     }
     if (!_llk_pack_untilize_is_strided_(tensor_shape))
@@ -213,7 +226,6 @@ constexpr std::uint32_t _llk_pack_untilize_mop_rt_dim_(const TensorShape& tensor
         const std::uint32_t row_dst_z_stride = tensor_shape.total_num_faces() * tensor_shape.face_r_dim * FULL_CT_DIM;
         return (rows_per_section <= MOP_LOOP_LEN_MAX && row_dst_z_stride <= DST_Z_STRIDE_MAX) ? rows_per_section : 1;
     }
-    const std::uint32_t num_row_groups = (tensor_shape.face_r_dim + ckernel::pack::PACR_STRIDE_ROWS - 1) / ckernel::pack::PACR_STRIDE_ROWS;
     if (tensor_shape.num_faces_c_dim == 1)
     {
         const std::uint32_t total_groups = rows_per_section * tensor_shape.num_faces_r_dim * num_row_groups;
