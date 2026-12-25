@@ -33,8 +33,7 @@ def test_flash_moe_config(monkeypatch, tmp_path):
         routed_scaling_factor=1.5,
     )
     weights = SimpleNamespace()
-    monkeypatch.setattr(shared_experts, "expert_cache", lambda *args: tmp_path)
-    block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, None).ffn
+    block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, tmp_path).ffn
     adapter = get_adapter("deepseek_v41_flash_d_p")
     assert adapter.model_config is FlashConfig
     assert block.adapter is adapter
@@ -484,41 +483,12 @@ def test_native_cache_comparison(expect_error):
                     final_digest(raw.numpy().tobytes(), kind == "index_k", key)
 
 
-def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
+def test_frozen_expert_cache_requires_matching_revision(tmp_path, expect_error):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import expert_cache as experts
 
-    def build(weights, local, mesh, dtype, cache, prefix):
-        for i in range(local):
-            for proj in ("gate", "up", "down"):
-                (cache / f"{prefix}.local_{i}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin").write_bytes(b"data")
-
-        last = cache / f"{prefix}.local_{local - 1}_down_dtype_BFLOAT4_B_layout_TILE.tensorbin"
-        if missing == "partial":
-            last.unlink()
-        elif missing == "empty":
-            last.write_bytes(b"")
-        elif missing:
-            last.rename(cache / f"{prefix}.local_{local - 1}_down_dtype_{missing}.tensorbin")
-
-    monkeypatch.setattr(experts.TtRoutedExpert, "build_ttnn_cache", build)
-    a, b = (SimpleNamespace(identity={"revision": r}) for r in ("a", "b"))
-    mesh = SimpleNamespace(shape=(8, 4))
-    for missing in ("partial", "empty", "BFLOAT8_B_layout_TILE", "BFLOAT4_B_layout_ROW_MAJOR"):
-        with expect_error(ValueError, "Missing or empty routed expert file"):
-            experts.pack_experts(a, tmp_path, 0, mesh)
-        assert not list(tmp_path.iterdir())
-
-    missing = None
-    root = experts.pack_experts(a, tmp_path, 0, mesh)
-    assert experts.expert_cache(a, tmp_path, 0) == root
-    with expect_error(ValueError, "incompatible Flash"):
-        experts.pack_experts(b, tmp_path, 0, mesh)
-    target = next(root.glob("*.tensorbin"))
-    replacement = tmp_path / "replacement"
-    replacement.write_bytes(b"bad!")
-    replacement.replace(target)
-    with expect_error(ValueError, "incompatible Flash"):
-        experts.expert_cache(a, tmp_path, 0)
+    checkpoint = SimpleNamespace(identity={"revision": "wrong"})
+    with expect_error(ValueError, "Unexpected Flash checkpoint revision"):
+        experts.expert_cache(checkpoint, tmp_path, 0)
 
 
 @pytest.mark.parametrize("partial_slot,start,end", [(0, 1792, 1905), (1, 1280, 1801)])
@@ -919,3 +889,11 @@ def test_dispatch_warmup_acks(monkeypatch):
     assert runtime.warmup_ack_count() == 40
     assert calls == [(False, service), (True, None), "sync", (False, service), (True, service)]
     runtime.release_trace()
+
+
+@pytest.mark.parametrize("plan", [{}, {"weights_nk": False}])
+def test_frozen_expert_orientation(plan, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import check_expert_layout
+
+    with expect_error(ValueError, "weights_nk=True"):
+        check_expert_layout(plan, R.ttnn.bfloat4_b)

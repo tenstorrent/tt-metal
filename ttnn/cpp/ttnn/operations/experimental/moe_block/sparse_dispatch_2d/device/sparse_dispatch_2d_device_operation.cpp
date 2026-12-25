@@ -83,9 +83,10 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         t.xbuf.dtype() == DataType::BFLOAT16 && row_bytes == xs[-1] * sizeof(uint16_t),
         "sparse_dispatch_2d: expected one contiguous BF16 row per input page");
-    const uint32_t packed_bytes = packed_expert_rows::row_bytes(xs[-1]);
+    const bool bf16 = t.packed.dtype() == DataType::BFLOAT16;
+    const uint32_t packed_bytes = bf16 ? row_bytes : packed_expert_rows::row_bytes(xs[-1]);
     TT_FATAL(
-        t.packed.dtype() == DataType::UINT32 && t.packed.logical_shape()[-2] == N * S &&
+        (bf16 || t.packed.dtype() == DataType::UINT32) && t.packed.logical_shape()[-2] == N * S &&
             t.packed.buffer()->aligned_page_size() == packed_bytes,
         "sparse_dispatch_2d: expected {} packed pages of {} bytes",
         N * S,
@@ -98,7 +99,7 @@ void SparseDispatch2dDeviceOperation::validate_on_program_cache_miss(
 
     const size_t payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
     TT_FATAL(
-        lay::codec::packet_plan(row_bytes, payload).pieces,
+        lay::codec::packet_plan(row_bytes, payload, bf16).pieces,
         "Unsupported packed dispatch row of {} B for payload {} B",
         row_bytes,
         payload);

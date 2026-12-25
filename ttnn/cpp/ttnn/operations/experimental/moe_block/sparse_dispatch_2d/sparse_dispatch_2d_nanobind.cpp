@@ -16,8 +16,11 @@
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
 void bind_sparse_dispatch_2d(nb::module_& mod) {
-    nb::class_<PackedExpertRows>(mod, "PackedExpertRows", "BFP8 dispatch result for routed_experts_combine.")
-        .def_ro("storage", &PackedExpertRows::storage, "Packed uint32 pages, overwritten by the next dispatch.");
+    nb::class_<PackedExpertRows>(mod, "PackedExpertRows", "Dispatch result for routed_experts_combine.")
+        .def_ro(
+            "storage",
+            &PackedExpertRows::storage,
+            "Packed BFP8 UINT32 pages or BF16 rows, overwritten by the next dispatch.");
     ttnn::bind_function<"sparse_dispatch_2d", "ttnn.experimental.moe_block.">(
         mod,
         R"doc(

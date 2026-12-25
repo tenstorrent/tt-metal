@@ -198,7 +198,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     // (a piece is one NoC write into L1: its size a multiple of the L1 alignment)
     const auto props = tt::tt_metal::experimental::get_device_properties(mesh_device);
     const uint32_t l1_align = props.node_local_mem_alignment();
-    const auto aligned = [&](uint32_t n) { return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0; };
+    const auto aligned = [&](uint32_t n) {
+        return x_bytes % n == 0 && (x_bytes / n) % l1_align == 0 && x_bytes / n >= cfg.layout.x_min_piece_bytes;
+    };
     // Pieces a block: one a row tile when the x path is split by row pass (XR < MT: fewer, larger pieces than 4 a
     // block, so the pieces in flight carry more bytes: GLM-5.3 4x4 M 320 1055 vs 1192 us with 4 a 2-row block); else
     // kXPieces (set with the op), or 2 / 1 when 4 pieces would not be L1-aligned.
@@ -291,6 +293,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["local_experts"] = E;
     options["hidden_tiles"] = Ht;
     options["intermediate_tiles"] = It;
+    options["weights_nk"] = cfg.layout.weights_nk;
     options["x_tile_bytes"] = x_tile;
     options["h_tile_bytes"] = h_tile;
     options["super_block_tiles"] = p.super_block_tiles;

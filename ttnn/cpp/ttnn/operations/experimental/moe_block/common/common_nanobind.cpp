@@ -129,6 +129,7 @@ void bind_config(nb::module_& mod) {
         .def_prop_ro("plan_tokens", &MoEBlockConfig::plan_tokens)
         .def_prop_ro("split_tokens", &MoEBlockConfig::split_tokens)
         .def_rw("persist_l1_small", &MoEBlockConfig::persist_l1_small)
+        .def_rw("dispatch_bf16", &MoEBlockConfig::dispatch_bf16)
         .def_rw("words_slab_bytes", &MoEBlockConfig::words_slab_bytes)
         .def("check", &MoEBlockConfig::check);
 }
