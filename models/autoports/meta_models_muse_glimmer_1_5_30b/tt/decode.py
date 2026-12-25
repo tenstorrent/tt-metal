@@ -22,7 +22,7 @@ PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user
 SDPA, KVB = 64, 34816  # KV block j is handled by SDPA core j % 64
 RING_UNIT = 9792  # a multiple of 64 B, a bfp8 and a bfp4 tile
 FMT = {"bfp8": ttnn.bfloat8_b, "bfp4": ttnn.bfloat4_b}
-FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54)
+FP32_CBS = (1, 5, 6, 7, 8, 9, 10, 15, 17, 23, 28, 30, 31, 32, 33, 34, 37, 38, 39, 48, 49, 50, 53, 54)
 
 
 def crs(cores):
@@ -61,11 +61,22 @@ def rope_tables(theta=5e5):
     return [torch.cat([torch.cos(n * k * f), torch.sin(n * k * f)], 1).float() for k in (1024, 1)]
 
 
+def embed_tensors(mesh, ck, rows=None):
+    """(the raw bf16 rows, shared with prefill; 1 / rms of every row, 16 to a page)"""
+    kw = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    e = ck.get("embed_tokens.weight")
+    scale = torch.rsqrt(e.double().square().mean(-1) + 1e-5).float().reshape(1, 1, -1, 16)
+    rows = rows if rows is not None else ttnn.from_torch(e[None, None].to(torch.bfloat16), dtype=ttnn.bfloat16, **kw)
+    return rows, ttnn.from_torch(scale, dtype=ttnn.float32, **kw)
+
+
 class Decode:
-    def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, ids=None, max_blocks=8192, rows=16, valid=16,
-                 fidelity="HiFi4", dtypes=("bfp8", "bfp8"), ring_kb=700, kv_ring=10, window=4, dump=False):  # fmt: skip
+    def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None,
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi4", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=640, kv_ring=10, window=4, dump=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
-        execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user"""
+        execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
+        embed: (rows, scales) of embed_tensors() or None: start from set_x(); head: the LM head tensor or None; tokens: (core,
+        address) in L1 where the sampler leaves the 16 token ids, None: this class's own `tok`"""
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window, self.kv_ring = fidelity, dtypes, window, kv_ring
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0])
@@ -105,14 +116,20 @@ class Decode:
         if dump:  # LAND (32 bf16 tiles), INV 2, Y 8, G 12, W 8 fp32 tiles per stream core
             self.dump = l1_sharded(mesh, self.st, torch.zeros(1, 26, 1, (32 * rows * 64 + 30 * rows * 128) // 4, dtype=torch.int32), ttnn.uint32)
             self.io.append(self.dump)
-        self.launches = 0
+        self.embed, self.head = embed, head
+        self.io += [*(embed or ()), *([head] if head is not None else [])]
+        one = lambda fill: l1_sharded(mesh, [HUBS[1]], torch.full((1, 1, 1, 16), fill, dtype=torch.int32), ttnn.uint32)  # noqa: E731
+        self.state, self.tok = one(-1), one(0)  # positions: advanced by the program
+        self.token_src = tokens or (HUBS[1], self.tok.buffer_address())
+        self.base = None  # L1 address of the first CB, known after the first launch
+        self.launches, self.mpd = 0, None
 
     # ---------------------------------------------------------------- descriptors
     def _cbs(self):
         """(descriptors, {CB: offset from CB LAND}); a CB starts at the highest end of the earlier ones on any of its cores"""
         t16, t32, n = self.rows * 64, self.rows * 128, self.valid
         td, tq = ttnn.TileDescriptor(self.tile), ttnn.TileDescriptor(self.tile16)
-        a, m = (L.TILE_BYTES[d] for d in self.dtypes)
+        a, m, h = (L.TILE_BYTES[d] for d in self.dtypes)
         fd = lambda i, f, page, tile=None: ttnn.CBFormatDescriptor(buffer_index=i, data_format=f, page_size=page, **({"tile": tile} if tile else {}))  # noqa: E731,E501
         st, hub, h0, sc, pc, sd = self.st, HUBS, [HUBS[0]], self.strip_cores, PREP, self.sd
         end, off, out = {}, {}, []
@@ -133,12 +150,16 @@ class Decode:
         act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core
         if self.halves & 1:
             q16(24, 5 * n, self.cores)
-        act(4, 208, hub), act(21, 208, hub), act(2, 208, sc), act(3, 156, sc)
+        act(4, 208, hub), act(21, 208, hub), act(2, 208, sc)
+        # the gated FFN activations; after the last layer the logits
+        cb(156 * t16, sc, fd(3, ttnn.bfloat16, t16, td), fd(26, ttnn.float32, t32, td))
         act(22, 32, sc)
         f32(6, 8, st), f32(7, 12, st), f32(8, 8, st), f32(9, 2, st), f32(10, 1, st), f32(23, 3, st)
         for i in (11, 12, 13, 14):
             tok(i, st)
         tok(16, h0), f32(17, 1, h0)
+        if self.embed:
+            act(27, 8, st), f32(28, 1, st), cb(576 * n, st, fd(29, ttnn.uint8, 576))
         if self.halves & 1:
             for i, k in ((30, 12), (31, 4), (32, 8), (33, 1), (34, 1), (37, 4), (38, 1), (39, 40)):
                 q32(i, k, pc)
@@ -147,7 +168,7 @@ class Decode:
             q16(47, 32, sd), q32(48, 5, sd), q32(49, 5, sd), q32(50, 8, sd), q32(53, 5, sd), tok(51, sd), tok(52, sd)
             cb(n * self.pt_w * 4, sd, fd(55, ttnn.uint8, n * self.pt_w * 4))
             cb(self.kv_ring * KVB, sd, fd(45, ttnn.uint8, 64), fd(46, ttnn.bfloat8_b, 1088))
-        cb(self.ring, st, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m))
+        cb(self.ring, st, fd(18, ttnn.uint8, 64), fd(19, FMT[self.dtypes[0]], a), fd(20, FMT[self.dtypes[1]], m), fd(25, FMT[self.dtypes[2]], h))
         x = ttnn.cb_descriptor_from_sharded_tensor(5, self.x)
         s = ttnn.cb_descriptor_from_sharded_tensor(15, self.sums)
         s.format_descriptors = [fd(15, ttnn.float32, t32, td)]
@@ -160,8 +181,10 @@ class Decode:
         sync = self.sync.buffer_address()
         cbs, off = self._cbs()
         parts = [t for t in "AM" if t in self.weights[0]]
-        tb = dict(zip("AM", (L.TILE_BYTES[d] for d in self.dtypes)))
+        tb = dict(zip("AMH", (L.TILE_BYTES[d] for d in self.dtypes)))
         lens = {t: [L.stream_len(t, s) for s in range(L.STREAMS)] for t in parts}
+        if self.head is not None:
+            lens["H"] = [L.head_len(s) for s in range(L.STREAMS)]
         box = lambda lo, hi: xy([hi, lo])  # noqa: E731  NoC1 runs up and left: the far corner first
         rect = [q for lo, hi in self.strips for q in box(lo, hi)]
         root, col = v(HUBS[0]), v(HUBS[1])
@@ -170,7 +193,8 @@ class Decode:
         defs = [("ROWS", str(self.rows)), ("NV", str(self.valid)), ("LAYERS", str(self.layers)), ("CHIP", str(chip)),
                 ("HALVES", str(self.halves)), ("GLOBAL_LO", f"{glob & 0xFFFFFFFF}u"), ("GLOBAL_HI", f"{glob >> 32}u"),
                 ("SYNC", str(sync)), ("POS", str(self.pos.buffer_address())), ("UA", str(24 * tb["A"] // 64)),
-                ("UM", str(24 * tb["M"] // 64)), ("GRP", str(2 if self.rows > 4 else 13)),
+                ("UM", str(24 * tb["M"] // 64)), ("UH", str(24 * tb["H"] // 64)),
+                ("HEAD", str(int(self.head is not None))), ("EMBED", str(int(bool(self.embed)))), ("GRP", str(2 if self.rows > 4 else 13)),
                 ("Q_SCALE", f32(3.87 / math.sqrt(128)))]  # fmt: skip
         defs += [("O_" + n, str(off.get(i, 0))) for n, i in dict(
             INV=1, Q=24, ACT_H=2, ACT_F=3, ACT_O=22, HUBIN=4, COL=21, P_IN=30, P_R2=39, R1=54).items()]  # fmt: skip
@@ -181,16 +205,17 @@ class Decode:
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))
         for s, c in enumerate(st):
             bk = [b for b, _ in banks_of(s)]
-            ent = []
-            for w in self.weights:
-                for t in parts:
-                    if lens[t][s]:
-                        _, row = L.place(lens[t], s, torch.tensor([0]))
-                        ent += [w[t].buffer_address() + int(row[0]) * tb[t], lens[t][s] // 24, 24 * tb[t]]
-            rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + [len(ent) // 3] + ent
+            shape = []
+            for t in "AMH":
+                row = int(L.place(lens[t], s, torch.tensor([0]))[1][0]) if t in lens else 0
+                shape += [row * tb[t], lens[t][s] // 24, 24 * tb[t]] if t in lens else [0, 0, 0]
+            at = [w[t].buffer_address() for w in self.weights for t in parts]
+            at += [self.head.buffer_address()] if self.head is not None else []
+            rb[c[0]][c[1]] = [sync, s & 3, self.window, len(bk)] + (bk + [0] * 4)[:4] + shape + at
             h = v(HUBS[s // 13])
             rn[c[0]][c[1]] = [sync, s, col.x, col.y, h.x, h.y, s % 13, root.x, root.y, self.sums.buffer_address(),
-                              self.w.buffer_address()] + xy(PREP[: self.valid])  # fmt: skip
+                              self.w.buffer_address()] + xy((PREP * 2)[: self.valid]) + (
+                              [t.buffer_address() for t in self.embed] if self.embed else [0, 0])  # fmt: skip
             if self.dump is not None:
                 rn[c[0]][c[1]].append(self.dump.buffer_address())
             rc[c[0]][c[1]] = [sync, s, self.launches * self.norms & 1]
@@ -198,13 +223,15 @@ class Decode:
             me = v(c)
             hb[c[0]][c[1]] = [sync, *((2, 1) if h == 0 else (1, 2)), me.x, me.y, self.norms] + xy(st[13 * h : 13 * h + 13])
         c = HUBS[0]
-        hn[c[0]][c[1]] = [sync, 2 * self.norms, self.sums.buffer_address()] + rect + box(PREP[0], PREP[-1])
-        hc[c[0]][c[1]] = [2 * self.norms, 0]
-        cn[HUBS[1][0]][HUBS[1][1]] = [sync] + rect
+        nsum = 2 * self.norms + (self.head is not None)
+        hn[c[0]][c[1]] = [sync, nsum, self.sums.buffer_address()] + rect + box(PREP[0], PREP[-1])
+        hc[c[0]][c[1]] = [nsum]
+        full, (tc, ta) = box((0, 0), (GRID[0] - 1, GRID[1] - 1)), self.token_src
+        cn[HUBS[1][0]][HUBS[1][1]] = [sync] + rect + full + [self.state.buffer_address(), *xy([tc]), ta]
         if self.halves & 1:
             kv = [t.buffer_address() for t in self.kv]
             for u, c in enumerate(PREP[: self.valid]):
-                pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *box((0, 0), (GRID[0] - 1, GRID[1] - 1))]
+                pn[c[0]][c[1]] = [u, col.x, col.y, *(t.buffer_address() for t in self.rope), *full]
                 pc[c[0]][c[1]] = [u]
             for i, c in enumerate(self.sd):
                 sb[c[0]][c[1]] = [i, self.table.buffer_address()] + kv
@@ -240,18 +267,55 @@ class Decode:
         return prog
 
     def run(self):
-        mpd = ttnn.MeshProgramDescriptor()
-        for chip in range(L.CHIPS):
-            m = ttnn.MeshCoordinate(0, chip)
-            mpd[ttnn.MeshCoordinateRange(m, m)] = self._program(chip)
-        ttnn.generic_op([*self.io, self.sync], mpd)
+        """queue one step (traceable when the number of half layers is even: then no argument changes between launches)"""
+        if self.mpd is None or self.norms % 2:
+            self.mpd = ttnn.MeshProgramDescriptor()
+            for chip in range(L.CHIPS):
+                m = ttnn.MeshCoordinate(0, chip)
+                self.mpd[ttnn.MeshCoordinateRange(m, m)] = self._program(chip)
+        ttnn.generic_op([*self.io, self.state, self.tok, self.sync], self.mpd)
         self.launches += 1
+
+    # ---------------------------------------------------------------- logits
+    def logits_address(self) -> int:
+        """L1 address of the raw logits on the stream cores: valid from the end of a launch until another program runs there"""
+        if self.base is None:
+            b = self.words()[:, [self.cores.index(c) for c in self.st], 47].unique().tolist()
+            assert len(b) == 1 and b[0], "no launch yet"
+            self.base = b[0]
+        return self.base + self._cbs()[1][26]
+
+    def export_logits(self):
+        """queue the copy of the raw logits to `self.out` in DRAM"""
+        R = self.rows
+        if not hasattr(self, "out"):
+            self.out = ttnn.from_torch(torch.zeros(1, 1, R, L.VOCAB_CHIP), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, tile=self.tile,
+                                       device=self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                                       mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))  # fmt: skip
+        rt = ttnn.RuntimeArgs()
+        for s, c in enumerate(self.st):
+            rt[c[0]][c[1]] = [self.logits_address(), self.out.buffer_address(), L.head_first_col(s), L.head_cols(s), R * 128]
+        k = ttnn.KernelDescriptor(kernel_source=KD + "export.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                                  core_ranges=crs(self.st), compile_time_args=[], runtime_args=rt,
+                                  config=ttnn.WriterConfigDescriptor())  # fmt: skip
+        ttnn.generic_op([self.sync, self.out], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]))
+
+    def host_logits(self, out=None) -> torch.Tensor:
+        """[rows, vocab] final logits (softcap applied)"""
+        x = torch.cat([ttnn.to_torch(s)[0, 0] for s in ttnn.get_device_tensors(out or self.out)], dim=-1)[:, : L.VOCAB]
+        return 20 * torch.tanh(x.double() * (0.19611613513818404 / 20)).float()
 
     # ---------------------------------------------------------------- inputs
     def set_pos(self, pos: list):
-        p = torch.zeros(1, len(self.cores), 1, 16, dtype=torch.int32)
+        """the positions the next launch consumes (-1: idle row); every launch advances them"""
+        p = torch.full((1, 1, 1, 16), -1, dtype=torch.int32)
         p[..., : len(pos)] = torch.tensor(pos, dtype=torch.int32)
-        l1_sharded(self.mesh, self.cores, p, ttnn.uint32, into=self.pos)
+        l1_sharded(self.mesh, [HUBS[1]], p, ttnn.uint32, into=self.state)
+
+    def set_tokens(self, tokens: list):
+        p = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
+        p[..., : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+        l1_sharded(self.mesh, [HUBS[1]], p, ttnn.uint32, into=self.tok)
 
     def set_table(self, blocks: torch.Tensor):
         """blocks [users, n]: the physical block of every logical one"""

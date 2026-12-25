@@ -119,7 +119,7 @@ void attend(uint32_t u, uint32_t nb, bool mask_first, bool mask_last) {
 }
 }  // namespace
 void kernel_main() {
-    d::fresh();
+    d::await_inputs();
     const uint32_t C = get_arg_val<uint32_t>(0), me = C % 8, grp = C / 8;
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::Q, d::KV, d::E);
     for (uint32_t l = 0; l < LAYERS; ++l) {

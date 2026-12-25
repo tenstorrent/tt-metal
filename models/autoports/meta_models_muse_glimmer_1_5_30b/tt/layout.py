@@ -48,7 +48,7 @@ def head_first_col(s: int) -> int:
 
 
 def head_len(s: int) -> int:
-    return pad_group(HT * head_cols(s))
+    return pad_group(HT * 8) * (head_cols(s) // 8)
 
 
 def bank_rows(lens: list) -> int:
@@ -141,9 +141,10 @@ def head_tensor(ck: Checkpoint) -> torch.Tensor:
     out = []
     for c in range(CHIPS):
         t = tiles_of(w[:, c * VOCAB_CHIP : (c + 1) * VOCAB_CHIP])
-        # column-block major: 8 columns at a time, each block K-major
-        blk = lambda s: torch.cat([t[:, head_first_col(s) + j : head_first_col(s) + j + 8].reshape(-1, T, T)
-                                   for j in range(0, head_cols(s), 8)])  # fmt: skip
+        # column-block major: 8 columns at a time, each block K-major and padded to whole groups
+        pad = torch.zeros(pad_group(HT * 8) - HT * 8, T, T)
+        blk = lambda s: torch.cat([x for j in range(0, head_cols(s), 8) for x in (
+            t[:, head_first_col(s) + j : head_first_col(s) + j + 8].reshape(-1, T, T), pad)])  # fmt: skip
         rows = bank_rows(lens)
         o = torch.zeros(rows, BANKS, T, T)
         for s in range(STREAMS):

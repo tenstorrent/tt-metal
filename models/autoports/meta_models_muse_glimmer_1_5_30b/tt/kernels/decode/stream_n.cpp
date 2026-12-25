@@ -111,6 +111,32 @@ void send_qkvg() {
         cb_pop_front(d::QKV, 3);
     }
 }
+// this core's 256 values of every user's embedding row, as tile rows, and the row's 1 / rms (from the host)
+void embed(uint32_t rows_addr, uint32_t scale_addr) {
+    d::await_inputs();
+    const auto te = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), rows_addr, 13312);
+    const auto ts = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), scale_addr, 64);
+    cb_reserve_back(d::EMB, d::HC);
+    cb_reserve_back(d::SCL, 1);
+    const uint32_t tmp = get_write_ptr(d::EROW), out = get_write_ptr(d::EMB), scl = get_write_ptr(d::SCL);
+    for (uint32_t u = 0; u < NV; ++u) {
+        const uint32_t t = d::token_of(u);
+        noc_async_read(te.get_noc_addr(t) + me * 512, tmp + 576 * u, 512);
+        noc_async_read(ts.get_noc_addr(t >> 4), tmp + 576 * u + 512, 64);
+    }
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    for (uint32_t u = 0; u < NV; ++u) {
+        for (uint32_t i = 0; i < 2 * d::HC; ++i) {  // 16 values: a row of one face
+            noc_async_read(get_noc_addr(tmp + 576 * u + 32 * i), out + i / 2 * d::TB16 + i % 2 * ROWS * 32 + 32 * u, 32);
+        }
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scl)[16 * u] =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tmp + 576 * u + 512)[d::token_of(u) & 15];
+    }
+    noc_async_read_barrier();
+    cb_push_back(d::EMB, d::HC);
+    cb_push_back(d::SCL, 1);
+}
 }  // namespace
 
 void kernel_main() {
@@ -128,14 +154,19 @@ void kernel_main() {
     w_addr = get_arg_val<uint32_t>(a++);
     prep_xy = a;
     a += 2 * NV;
+    const uint32_t rows_addr = get_arg_val<uint32_t>(a++), scale_addr = get_arg_val<uint32_t>(a++);
+    *d::word(sync, d::F_BASE) = A_LAND;
     d::check(d::INV, A_INV);
     d::check(d::ACT_H, A_ACT_H);
     d::check(d::ACT_F, A_ACT_F);
     d::check(d::ACT_O, A_ACT_O);
     d::check(d::Q, A_Q);
     volatile tt_l1_ptr uint32_t* st = d::word(sync, d::STATE);
-    n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = st[12], n_att = st[16];
+    n_act = st[0], n_inv = st[4], n_ar = st[8], n_sum = 0, n_att = st[16];
     d::mark(sync, 0);
+    if constexpr (EMBED) {
+        embed(rows_addr, scale_addr);
+    }
     uint32_t half = 0;
     for (uint32_t l = 0; l < LAYERS; ++l) {
         if constexpr (HALVES & 1) {
@@ -172,6 +203,12 @@ void kernel_main() {
             d::mark(sync, 9);
         }
     }
+    if constexpr (HEAD) {
+        exchange(d::ACT_H, d::T_H, d::HC, 18);
+        send_sums();
+        collect(d::ACT_H, d::HC, 19);
+        recv_inv();
+    }
 #if defined(DUMP)  // tests: the last layer's buffers, still in place, copied to a tensor
     uint32_t to = get_arg_val<uint32_t>(a++);
     const uint32_t src[] = {get_write_ptr(d::LAND) + ((n_ar - 1) & 1) * 32 * d::TB16, get_local_cb_interface(d::INV).fifo_limit - 2 * d::TB32,
@@ -184,6 +221,6 @@ void kernel_main() {
     }
 #endif
     noc_async_full_barrier();
-    st[0] = n_act, st[4] = n_inv, st[8] = n_ar, st[12] = n_sum, st[16] = n_att;
+    st[0] = n_act, st[4] = n_inv, st[8] = n_ar, st[16] = n_att;
     d::mark(sync, 10);
 }

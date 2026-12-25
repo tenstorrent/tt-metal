@@ -27,9 +27,9 @@ if __name__ == "__main__":
             kv = KV.allocate(mesh, n, data)
             pw = [ck.layer(l, "post_attention_layernorm")] + ([ck.layer(l, "post_feedforward_layernorm")] if halves == 3 else [])
             dec = Decode(mesh, [t], torch.stack(pw), kv=[kv], ids=[l], rows=rows, valid=rows, max_blocks=1024)
-            dec.set_table(perm); dec.set_pos(P)
+            dec.set_table(perm)
             for rep in range(2):
-                dec.set_x(x[P]); dec.run(); ttnn.synchronize_device(mesh)
+                dec.set_pos(P); dec.set_x(x[P]); dec.run(); ttnn.synchronize_device(mesh)
                 g = dec.get_x()
                 bad = dec.words()[:, :, 46].unique().tolist()
                 same = all(torch.equal(g[0], g[c]) for c in range(1, 4))

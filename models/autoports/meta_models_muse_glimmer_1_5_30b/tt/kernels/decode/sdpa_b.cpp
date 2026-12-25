@@ -12,7 +12,7 @@ void kernel_main() {
     noc_async_read_barrier();
     cb_reserve_back(d::PT, 1);
     cb_push_back(d::PT, 1);
-    invalidate_l1_cache();
+    d::await_inputs();
     ws::Stream s;
     s.init(d::KRING, 4, C & 3);
     for (uint32_t b = 0; b < 8; ++b) {

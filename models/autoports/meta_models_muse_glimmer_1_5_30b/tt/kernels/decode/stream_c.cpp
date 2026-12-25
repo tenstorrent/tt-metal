@@ -89,14 +89,29 @@ FORCE_INLINE void pack_sum(bool last) {
     pack_tile(4, cb);
     cb_push_back(cb, 1);
 }
-// h = the residual X (first use in a program): multicast copy + sum of squares
+// h = the token embeddings / their rms, or the residual X left by the host (tests): X, multicast copy, sum of squares
 void emit_x() {
-    cb_wait_front(d::X, d::HC);
+    if constexpr (EMBED) {
+        cb_wait_front(d::EMB, d::HC);
+        cb_wait_front(d::SCL, 1);
+    } else {
+        cb_reserve_back(d::X, d::HC);  // the residual is a tensor, already filled
+        cb_push_back(d::X, d::HC);
+        cb_wait_front(d::X, d::HC);
+    }
     for (uint32_t b = 0; b < 2; ++b) {
         tile_regs_acquire();
-        copy_from(d::X);
+        copy_from(EMBED ? d::EMB : d::X);
         for (uint32_t i = 0; i < 4; ++i) {
-            copy_tile(d::X, 4 * b + i, i);
+            copy_tile(EMBED ? d::EMB : d::X, 4 * b + i, i);
+        }
+        if constexpr (EMBED) {
+            copy_from(d::SCL);
+            copy_tile(d::SCL, 0, 4);
+            sfpu_mul_bcast_col_init();
+            for (uint32_t i = 0; i < 4; ++i) {
+                sfpu_mul_bcast_col(i, 4, TOP);
+            }
         }
         squares();
         if (b) {
@@ -104,9 +119,21 @@ void emit_x() {
         }
         tile_regs_commit();
         tile_regs_wait();
+        if constexpr (EMBED) {
+            pack_reconfig_data_format(d::X);
+            cb_reserve_back(d::X, 4);
+            for (uint32_t i = 0; i < 4; ++i) {
+                pack_tile(i, d::X);
+            }
+            cb_push_back(d::X, 4);
+        }
         pack_at(d::ACT_H, d::HC * me + 4 * b, 4);
         pack_sum(b);
         tile_regs_release();
+    }
+    if constexpr (EMBED) {
+        cb_pop_front(d::EMB, d::HC);
+        cb_pop_front(d::SCL, 1);
     }
     token(d::T_H);
 }
@@ -268,6 +295,44 @@ void attention() {
     token(d::T_PART);
     mark(12);
 }
+// raw logits = h @ head / rms(h), 8 columns at a time; the division waits for nothing the next columns need
+template <uint32_t WCB, uint32_t U>
+void head() {
+    const uint32_t blocks = me < 24 ? 8 : 4;
+    for (uint32_t c = 0; c < blocks; ++c) {
+        matmul<WCB, U, d::HT, 8>(d::ACT_H);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(d::Y);
+        cb_reserve_back(d::Y, 8);
+        for (uint32_t i = 0; i < 8; ++i) {
+            pack_tile(i, d::Y);
+        }
+        cb_push_back(d::Y, 8);
+        tile_regs_release();
+        cb_wait_front(d::INV, 1);
+        cb_wait_front(d::Y, 8);
+        for (uint32_t b = 0; b < 2; ++b) {
+            tile_regs_acquire();
+            copy_from(d::Y);
+            copy_tile(d::INV, 0, 4);
+            for (uint32_t i = 0; i < 4; ++i) {
+                copy_tile(d::Y, 4 * b + i, i);
+            }
+            sfpu_mul_bcast_col_init();
+            for (uint32_t i = 0; i < 4; ++i) {
+                sfpu_mul_bcast_col(i, 4, TOP);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_at(d::LOGITS, 8 * c + 4 * b, 4);
+            tile_regs_release();
+        }
+        cb_pop_front(d::Y, 8);
+    }
+    cb_pop_front(d::INV, 1);
+    cb_pop_front(d::ACT_H, d::HT);
+}
 }  // namespace
 
 void kernel_main() {
@@ -275,8 +340,6 @@ void kernel_main() {
     me = get_arg_val<uint32_t>(1);
     n_ar = get_arg_val<uint32_t>(2);  // parity of the all-reduces of earlier launches
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::ACT_H, d::WM, d::G);
-    cb_reserve_back(d::X, d::HC);  // the residual is a tensor, already filled
-    cb_push_back(d::X, d::HC);
     mark(0);
     emit_x();
     for (uint32_t l = 0; l < LAYERS; ++l) {
@@ -284,16 +347,19 @@ void kernel_main() {
             attention<d::WA, UA>();
             reduce_chips();
             mark(13);
-            residual(HALVES & 2 || l + 1 < LAYERS);
+            residual(HALVES & 2 || HEAD || l + 1 < LAYERS);
             mark(14);
         }
         if constexpr (HALVES & 2) {
             ffn<d::WM, UM>();
             reduce_chips();
             mark(4);
-            residual(l + 1 < LAYERS);
+            residual(HEAD || l + 1 < LAYERS);
             mark(5);
         }
+    }
+    if constexpr (HEAD) {
+        head<d::WH, UH>();
     }
     PACK((tensix_sync()));
     mark(6);

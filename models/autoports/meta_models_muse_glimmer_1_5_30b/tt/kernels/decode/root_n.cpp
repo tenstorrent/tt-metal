@@ -19,7 +19,7 @@ void kernel_main() {
     const uint32_t inv = A_INV;
     d::check(d::INV, A_INV);
     for (uint32_t it = 0; it < n; ++it) {
-        const uint32_t tile = sum + (k & 1) * d::TB32;
+        const uint32_t tile = sum + (it & 1) * d::TB32;
         auto at = [&](uint32_t r, uint32_t c) {
             return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
                 tile + 64 * r + (c < 16 ? 4 * c : ROWS * 64 + 4 * (c - 16)));

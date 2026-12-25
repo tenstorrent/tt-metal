@@ -48,7 +48,7 @@ FORCE_INLINE void begin_pack() {
 FORCE_INLINE void put(uint32_t cb, uint32_t from, uint32_t at) { pack_tile<true>(from, cb, at); }
 }  // namespace
 void kernel_main() {
-    d::fresh();
+    d::await_inputs();
     compute_kernel_hw_startup(d::P_IN, d::P_IN, d::P_NRM);
     copy_init(d::P_IN);
     // the position's cos / sin: angle addition

@@ -33,7 +33,7 @@ void kernel_main() {
     d::check(d::P_R2, A_P_R2);
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
     uint32_t n = st[0], n_inv = st[4];
-    invalidate_l1_cache();
+    d::await_inputs();
     const uint32_t pos = d::position(U);
     // cos / sin of the position from its high and low 10 bits
     {

@@ -36,7 +36,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* st = d::word(SYNC, d::STATE);
     uint32_t n = st[0];
     cb_wait_front(d::PT, 1);
-    invalidate_l1_cache();
+    d::await_inputs();
     const uint32_t pt = get_read_ptr(d::PT);
     const LocalCBInterface& k = get_local_cb_interface(d::KRING);
     const uint32_t ring = k.fifo_limit - k.fifo_size, slots = k.fifo_size / d::KVB;
@@ -86,7 +86,9 @@ void kernel_main() {
                                         at(blk + off + 64 + face * 256 + row % 16 * 16)[w] = at(rec + 16 + 16 * (2 * i + f))[w];
                                     }
                                 }
-                                noc_async_write(blk + off, dram + off, 1088);
+                                if (!d::idle(q)) {
+                                    noc_async_write(blk + off, dram + off, 1088);
+                                }
                             }
                             noc_async_writes_flushed();  // the block's L1 is reused once the compute kernel frees it
                             if (t != d::BLOCK - 1) {

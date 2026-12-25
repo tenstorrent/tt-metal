@@ -26,12 +26,15 @@ constexpr uint32_t ACC = 10;   // half of S inside the compute kernel
 constexpr uint32_t T_H = 11, T_F = 12, T_PART = 13, T_LAND = 14;  // tokens
 constexpr uint32_t SUM = 15;                                      // root: 2 x fp32 tile, one column per stream
 constexpr uint32_t T_SUM = 16, INV_OUT = 17;                      // root
-constexpr uint32_t RING = 18, WA = 19, WM = 20;
+constexpr uint32_t RING = 18, WA = 19, WM = 20, WH = 25;
 constexpr uint32_t COL = 21;  // hubs: the collector's copy of the slices, 208 x bf16
 constexpr uint32_t ACT_O = 22;  // 32 x bf16: gated attention output (this chip's 8 heads)
 constexpr uint32_t QKV = 23;    // streams 0-23: 3 x fp32, columns of q | g | k | v
 // every core: per user 5 x 16-row bf16 tiles: q heads (rows 0-7) x 4, then the new K, V row (16 exponents, 16 x 16 B)
 constexpr uint32_t Q = 24;
+constexpr uint32_t LOGITS = 26;  // up to 64 x fp32 where ACT_F was: raw logits (before the softcap) of the step
+constexpr uint32_t EMB = 27, SCL = 28;  // embedding rows, 8 x bf16, and their 1 / rms, fp32 column 0
+constexpr uint32_t EROW = 29;           // one user's 256 embedding values, and one page of scales
 // prep cores (one per user), 16-row tiles
 constexpr uint32_t P_IN = 30;    // 12 x fp32: q heads (rows 0-7) + k (row 8) x 4, g x 4, v (row 0) x 4
 constexpr uint32_t P_ROPE = 31;  // cos, cos, sin, sin of the user's position
@@ -61,9 +64,28 @@ inline uint32_t n_blocks(Range r, uint32_t c) {
     const uint32_t j = first_block(r, c);
     return j > r.hi ? 0 : (r.hi - j) / SDPA + 1;
 }
-// the L1 data cache of the TRISCs outlives a launch: call before the first position()
-FORCE_INLINE void fresh() { asm volatile("fence"); }
-inline uint32_t position(uint32_t u) { return reinterpret_cast<volatile uint32_t*>(POS)[u]; }
+// Every RISC that uses positions or tokens calls this first: they land once per launch (collector_n.cpp).
+#if defined(COMPILE_FOR_BRISC)
+constexpr uint32_t RISC = 0;
+#elif defined(COMPILE_FOR_NCRISC)
+constexpr uint32_t RISC = 1;
+#else
+constexpr uint32_t RISC = 2 + COMPILE_FOR_TRISC;
+#endif
+inline void await_inputs() {
+    asm volatile("fence");  // the L1 data cache outlives a launch
+    volatile uint32_t* seen = reinterpret_cast<volatile uint32_t*>(SYNC + 16 * (154 + RISC));
+    const uint32_t n = *seen + 1;
+    *seen = n;
+    while (static_cast<int32_t>(*reinterpret_cast<volatile uint32_t*>(SYNC + 16 * 153) - n) < 0) {
+        asm volatile("fence");
+    }
+    asm volatile("fence");
+}
+// -1: an idle row; it computes at position 0 and writes no KV
+inline bool idle(uint32_t u) { return reinterpret_cast<volatile int32_t*>(POS)[u] < 0; }
+inline uint32_t position(uint32_t u) { return idle(u) ? 0 : reinterpret_cast<volatile uint32_t*>(POS)[u]; }
+inline uint32_t token_of(uint32_t u) { return reinterpret_cast<volatile uint32_t*>(POS)[16 + u]; }
 // sync words (16 B each) in a persistent L1 tensor at the same address on every core; all counters only grow
 constexpr uint32_t F_ACT = 0;     // + stream: slices handed to the collector
 constexpr uint32_t F_INV = 26;    // 1 / rms multicasts
@@ -72,12 +94,15 @@ constexpr uint32_t F_LAND = 28;   // + chip: partials landed from that chip
 constexpr uint32_t F_READY = 32;  // hubs: launches the peers have started
 constexpr uint32_t F_PROD = 33;   // + producer: partials handed to the hub
 constexpr uint32_t F_BAD = 46;    // an address of the host's differs from the CB's
+constexpr uint32_t F_BASE = 47;   // stream cores: address of CB LAND
 constexpr uint32_t F_QK = 64;     // prep: + stream: q, k, v, g columns delivered
 constexpr uint32_t F_Q = 96;      // + user: queries multicast
 constexpr uint32_t F_R1 = 112;    // reduce leaders: + 8 * (user / 8) + member
 constexpr uint32_t F_R2 = 128;    // prep: + group
 constexpr uint32_t F_OUT = 136;   // collector: + user: attention rows delivered
 constexpr uint32_t F_COLO = 152;  // attention rows multicast
+constexpr uint32_t F_POS = 153;   // launches whose positions and tokens have landed
+constexpr uint32_t F_SEEN = 154;  // + RISC: launches this RISC has started
 constexpr uint32_t P_STATE = 48;  // counters kept across launches, 8 words per RISC: BRISC 48.., NCRISC 56..
 constexpr uint32_t MARKS = 4096;  // byte offset of the timestamps: 3 RISC groups x 64 words
 constexpr uint32_t EMPTY = 0xFFFFFFFF;
