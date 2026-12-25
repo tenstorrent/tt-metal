@@ -5,7 +5,7 @@
 
 void kernel_main() {
     constexpr uint32_t BURST = 16384, SYNC = get_compile_time_arg_val(0), SLOTS = get_compile_time_arg_val(1), APRON = get_compile_time_arg_val(2);
-    constexpr uint32_t FLY = 3;  // bursts in flight, one transaction id each
+    constexpr uint32_t FLY = get_compile_time_arg_val(3);  // bursts in flight, one transaction id each
     const uint32_t bank = get_arg_val<uint32_t>(0), addr = get_arg_val<uint32_t>(1), bursts = get_arg_val<uint32_t>(2);
     const uint32_t ring = get_arg_val<uint32_t>(3), vc = get_arg_val<uint32_t>(4), out = get_arg_val<uint32_t>(5), id = get_arg_val<uint32_t>(6);
     volatile tt_l1_ptr uint32_t* res = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out);

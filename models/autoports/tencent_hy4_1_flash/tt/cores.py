@@ -1,17 +1,9 @@
-"""Core roles. W cores: 3 readers per DRAM bank on NoC0 and 1 on NoC1, the split that reads 510 GB/s (tools/probes)."""
-# the probe's place(3, 1, "same") as [bank][reader] = (x, y); reader 3 reads on NoC1
-def _place():
+"""Core roles. W cores: 4 readers per DRAM bank, placed near the bank for the NoC they read on (tools/probes)."""
+
+
+def w_cores(n0=3, n1=1):
+    """[bank][reader] = ((x, y), noc): n0 readers per bank on NoC0, then n1 on NoC1."""
     from models.autoports.tencent_hy4_1_flash.tools.probes.b_dram import place
-    out = [[None] * 4 for _ in range(8)]
-    n = [0] * 8
-    for core, bank, _, noc in place(3, 1, "same"):
-        if noc:
-            out[bank][3] = core
-        else:
-            out[bank][n[bank]] = core
-            n[bank] += 1
-    return out
 
-
-W = _place()
-W_LIST = [W[b][r] for b in range(8) for r in range(4)]
+    p = place(n0, n1, "same")
+    return [[(c, n) for noc in (0, 1) for c, b, _, n in p if b == bank and n == noc] for bank in range(8)]

@@ -4,12 +4,16 @@ import sys, time
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.tests.test_image import decode
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh
-from models.autoports.tencent_hy4_1_flash.tt.cores import W_LIST
+from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
 from models.autoports.tencent_hy4_1_flash.tt.weights import image as I, layout as L
 
 import os
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tt/kernels/")
 SLOTS, APRON, BURST = 24, 4352, 16384
+# readers per bank on NoC0 / NoC1, bursts in flight on NoC0 / NoC1: "n0,n1,f0,f1"
+N0, N1, F0, F1 = map(int, (sys.argv[3] if len(sys.argv) > 3 else "3,1,3,3").split(","))
+W = w_cores(N0, N1)
+W_LIST = [c for bank in W for c, _ in bank]
 
 
 def l1(m, a):
@@ -65,14 +69,14 @@ def main(layer, fid):
         total = sum(s.bytes for s in segs)
         ks = []
         for noc in (0, 1):
-            mine = [(k, b, r) for k, (b, r) in enumerate((b, r) for b in range(8) for r in range(4)) if (r == 3) == bool(noc)]
+            mine = [(k, b, r) for k, (b, r) in enumerate((b, r) for b in range(8) for r in range(4)) if W[b][r][1] == noc]
             ra = ttnn.RuntimeArgs()
             for k, b, r in mine:
                 cx, cy = W_LIST[k]
                 ra[cx][cy] = [b, w.buffer_address() + off["streams"][r][0], -(-total // BURST), ring.buffer_address(), r, res.buffer_address(), k]
             P, N = ttnn.DataMovementProcessor, ttnn.NOC
             ks.append(ttnn.KernelDescriptor(kernel_source=KD + "w_reader.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=crs([W_LIST[k] for k, _, _ in mine]),
-                compile_time_args=[SYNC, SLOTS, APRON], runtime_args=ra, config=ttnn.DataMovementConfigDescriptor(processor=P.RISCV_0 if noc else P.RISCV_1, noc=N.NOC_1 if noc else N.NOC_0)))  # fmt: skip
+                compile_time_args=[SYNC, SLOTS, APRON, F1 if noc else F0], runtime_args=ra, config=ttnn.DataMovementConfigDescriptor(processor=P.RISCV_0 if noc else P.RISCV_1, noc=N.NOC_1 if noc else N.NOC_0)))  # fmt: skip
         ks.append(ttnn.KernelDescriptor(kernel_source=KD + "w_compute.cpp", source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
             compile_time_args=[SYNC, SLOTS, len(segs)], runtime_args=ttnn.RuntimeArgs(),
             common_runtime_args=[ring.buffer_address(), ti.buffer_address(), to.buffer_address(), res.buffer_address()] + rows,
@@ -93,7 +97,7 @@ def main(layer, fid):
         ge = ((t[..., 3 + g] - start[:, None]) / 1350).reshape(4, 8, 4)
         ideal = sum(s.bytes for s in segs[: g + 1]) * 32 / 512e3
         print(f"RES end of gate by reader, mean over banks (even split: {ideal:.1f} us), chips x readers: {np.round(ge.mean(1), 1).tolist()}")
-        print(f"RES end of gate by bank and reader, chip 0: {np.round(ge[0], 1).tolist()}")
+        print(f"RES SUMMARY layer {layer} {N0}+{N1} in flight {F0}/{F1}: total {us.max():.1f} us, slowest core at end of gate {ge.max():.1f} us, even split {ideal:.1f}")
         prev = t[..., 0]
         for j, s in enumerate(segs):
             e = t[..., 3 + j]
