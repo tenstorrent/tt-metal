@@ -13,6 +13,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>  // q.device()->get_view().shape() for block-cyclic sp derivation
 
 #include "kernels/indexer_score_work_split.hpp"  // banded grid mapping (banded_core_count)
@@ -32,6 +33,30 @@ bool is_replicated_across_complete_mesh(const Tensor& tensor) {
            std::all_of(placements.begin(), placements.end(), [](const auto& placement) {
                return std::holds_alternative<tt::tt_metal::distributed::MeshMapperConfig::Replicate>(placement);
            });
+}
+
+// The transposed scorer reads standard tile faces directly. Tile equality omits the transpose flags.
+void validate_packed_score_tiles(const tensor_args_t& tensors) {
+    if (tensors.q.dtype() != DataType::BFLOAT4_B) {
+        return;
+    }
+    auto validate = [](const Tensor& tensor) {
+        const auto& tile = tensor.tensor_spec().tile();
+        const auto& logical = tensor.logical_shape();
+        const auto& padded = tensor.padded_shape();
+        TT_FATAL(
+            tensor.layout() == Layout::TILE && tile == tt::tt_metal::Tile{} && !tile.get_transpose_within_face() &&
+                !tile.get_transpose_of_faces() && logical.rank() == 4 && padded.rank() == 4 &&
+                padded[0] == logical[0] && padded[1] == logical[1] &&
+                padded[2] == tt::round_up(logical[2], 32u) && padded[3] == tt::round_up(logical[3], 32u),
+            "transposed FP32 index scoring requires standard nontransposed 32x32 tiles and standard padding");
+    };
+    validate(tensors.q);
+    validate(tensors.k);
+    validate(tensors.weights);
+    if (tensors.k_local.has_value()) {
+        validate(*tensors.k_local);
+    }
 }
 
 // Largest linearized index of q's devices along the given mesh axis (0 on a single device). Used by the
@@ -520,6 +545,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
 
 void IndexerScoreDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    validate_packed_score_tiles(tensor_args);
     // chunk_start, cache slot, and exact kv_len are runtime values -> re-checked on hits.
     validate_runtime_values(attrs, tensor_args);
     validate_chunk_start(attrs, tensor_args);
@@ -530,6 +556,7 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_hit(
 
 void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
+    validate_packed_score_tiles(tensor_args);
     const auto& q = tensor_args.q;
     const auto& k = tensor_args.k;
     const auto& w = tensor_args.weights;
