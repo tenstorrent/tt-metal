@@ -46,6 +46,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
     window_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_mla_weights
+from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import sp_tp_rows
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
@@ -308,9 +309,7 @@ class _Stage:
 
     def output_to_torch(self, t: ttnn.Tensor, start: int) -> torch.Tensor:
         """Device chunk rows (rotated layout) -> natural order [1, CHUNK, D]."""
-        dev = ttnn.to_torch(
-            t, mesh_composer=ttnn.ConcatMesh2dToTensor(self.mesh, dims=self.shard_dims, mesh_shape=self.shape)
-        ).to(torch.bfloat16)[0]
+        dev = sp_tp_rows(self.mesh, t, SP_AXIS, CHUNK).unsqueeze(0)
         out = torch.empty_like(dev)
         out[:, self.device_order(start)] = dev
         return out

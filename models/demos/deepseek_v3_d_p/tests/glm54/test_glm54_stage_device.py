@@ -55,6 +55,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_reduced_config,
     glm54_tier1_weights,
 )
+from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import sp_tp_rows
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ImageGrid, ImagePositions
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoffSender, write_kvpe_copy
@@ -124,10 +125,7 @@ def _slot_bits(bits: list[torch.Tensor], slot: int) -> list[torch.Tensor]:
 def _host(mesh_device, t: ttnn.Tensor) -> torch.Tensor:
     """[rows, hidden] fp32: rows concatenated over SP, hidden over TP (row order is the chips' order; the gate is
     row-wise, so it needs none)."""
-    h = ttnn.to_torch(
-        t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=tuple(mesh_device.shape))
-    )
-    return h.reshape(-1, h.shape[-1]).float()
+    return sp_tp_rows(mesh_device, t, SP_AXIS, CHUNK).float()
 
 
 def _token_rows(mesh_device, per_dev: list) -> torch.Tensor:
@@ -676,16 +674,14 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                 if out is not None:
                     segments = out if isinstance(out, list) else [out]
                     if rep == 0:
-                        nxt[tag] = [ttnn.from_device(t) for t in segments]
+                        nxt[tag] = segments = [ttnn.from_device(t) for t in segments]
                     rows = _host(mesh_device, segments[0])[: end - start].clone()
                     assert torch.isfinite(rows).all()
                     outputs[tag] = rows
                     if baseline:
                         expected[tag] = rows
                     else:
-                        assert_equal(
-                            expected[tag], rows, bitwise=True, name=f"{name} {tag} trace={rig.use_trace} rep={rep}"
-                        )
+                        assert _same([expected[tag]], [rows]), (name, tag, rig.use_trace, rep)
                 if tag in ("alone2", "b", "a2", "other1", "fresh"):
                     snapshot = _cache_bits(cache, rt.model)
                     if tag == "b":
@@ -703,13 +699,12 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                             assert _same(expected[key], snapshot), (name, tag, rig.use_trace, rep)
             if outputs:
                 for tag in ("b", "fresh"):
-                    assert_equal(outputs["text"], outputs[tag], bitwise=True, name=f"{name} {tag} vs text")
+                    assert _same([outputs["text"]], [outputs[tag]]), f"{name} {tag} differs from text"
                 for i in range(3):
-                    assert_equal(outputs[f"alone{i}"], outputs[f"a{i}"], bitwise=True, name=f"{name} chunk {i}")
+                    assert _same([outputs[f"alone{i}"]], [outputs[f"a{i}"]]), f"{name} interleaved chunk {i} differs"
                 for tag in ("a0", "other0"):
-                    assert_equal(
-                        outputs["text"][: a.start], outputs[tag][: a.start], bitwise=True, name=f"{name} {tag} prefix"
-                    )
+                    same = _same([outputs["text"][: a.start]], [outputs[tag][: a.start]])
+                    assert same, f"{name} {tag} changes the text before the image"
                 assert not torch.equal(outputs["a0"][a.start :], outputs["text"][a.start :])
                 assert not torch.equal(outputs["a1"][:320], outputs["other1"][:320])
             _stage(f"{name} image schedule trace={rig.use_trace} rep={rep}", t0, mesh_device)
