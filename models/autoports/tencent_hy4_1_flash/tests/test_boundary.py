@@ -34,6 +34,7 @@ def main(l, toks):
     post = g.stage(l, "attn_hc_post_w")[toks].numpy()
     hc = "hc_mlp_layer.hc_pre.hc_"
     fn, base, scale = w(hc + "fn").reshape(32, 3072), w(hc + "base"), w(hc + "scale")
+    fn = (np.ascontiguousarray(fn).view(np.uint32) + np.uint32(0x1000)).view(np.float32)  # rounds where the unpacker truncates
     n1, n2 = w("self_attn.post_proj_norm.weight"), w("post_attention_layernorm.weight")
     rng = np.random.default_rng(0)
     mem = np.zeros((4, 110, SIZE // 4), np.float32)

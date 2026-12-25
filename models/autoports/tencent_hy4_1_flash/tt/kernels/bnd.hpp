@@ -10,8 +10,8 @@ namespace bnd {
 constexpr uint32_t OWNERS = 48, T32 = 4096;
 // all cores
 constexpr uint32_t SEM_K = 0, SEM_X = 16, SEM_G = 32, SEM_XG = 48, RES = 256, K = 0xC000, XALL = 0x14000, SIZE = 0x16000;
-// owner
-constexpr uint32_t P = 0x1000, V = 0x3000, N = 0x5000, F = 0x7000, G = 0xA000, FO = 0xA800, X = 0xB000;
+// owner; VR (V rounded, the matmul operand) takes the place of P once P is used
+constexpr uint32_t P = 0x1000, VR = P, V = 0x3000, N = 0x5000, F = 0x7000, G = 0xA000, FO = 0xA800, X = 0xB000;
 // root
 constexpr uint32_t GI = 0x1000, FI = 0x4000, O = 0xB000, GS = 0xD000, FS = 0xE000, T = 0x10000;
 // CBs 0-5 carry a format and tile shape only, their addresses are set by hand; 8-11 are handshakes
@@ -57,6 +57,16 @@ sfpi_inline vFloat sigmoid32(vFloat z) {
     return y;
 }
 
+// The matmul unpackers TRUNCATE fp32 to 10 mantissa bits: every product is then low by the same ~7e-4, which 3072 terms do
+// not average out. Adding half a unit of the last kept bit first makes it round to nearest (unbiased).
+template <int from, int to>
+sfpi_inline void round_plane() { dst_reg[to] = as<vFloat>(as<vInt>(vFloat(dst_reg[from])) + 0x1000); }
+template <int... p>
+sfpi_inline void round_planes(std::integer_sequence<int, p...>) {
+    (round_plane<p, 32 + p>(), ...);          // rows 0-11, columns 0-15
+    (round_plane<8 + p, 40 + p>(), ...);      // rows 0-11, columns 16-31
+}
+
 // owner, step 1. tile 0 = V, 1 = P (rows 0-3: the chips' parts), 2 = N (rows 0-3 w, rows 4-7 the next input norm's weight)
 template <int f>
 sfpi_inline void owner_a_face() {
@@ -67,7 +77,8 @@ sfpi_inline void owner_a_face() {
     dst_reg[f + 2] = a * dst_reg[64 + f];
     dst_reg[f + 3] = e * dst_reg[65 + f];
 }
-inline void owner_a() { owner_a_face<0>(); owner_a_face<8>(); }
+// afterwards tile 1 = V rounded for the matmuls (rows 0-11)
+inline void owner_a() { owner_a_face<0>(); owner_a_face<8>(); round_planes(std::make_integer_sequence<int, 6>{}); }
 
 // owner, products V.F^T in tile 1: rows 0-3 s_i.F_c, rows 4-7 a.F_c, column c = 4k + i.
 // -> row 0: s_i.F_(4k+i) at column 4k + i (each stream only against its own part), rows 1-3: a.F_c

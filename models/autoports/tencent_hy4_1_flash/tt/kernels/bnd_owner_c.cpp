@@ -17,9 +17,11 @@ void kernel_main() {
         tile_regs_wait();
         wr_at(C_O32, B + V + j * T32);
         pack_tile<true>(0, C_O32, 0);
+        wr_at(C_O32, B + VR + j * T32);
+        pack_tile<true>(1, C_O32, 0);
         tile_regs_release();
     }
-    PACK((ckernel::tensix_sync()));  // V is read back by the unpacker below
+    PACK((ckernel::tensix_sync()));  // VR is read back by the unpacker below
     cb_reserve_back(H_X, 1);
     cb_push_back(H_X, 1);
     cb_wait_front(H_X, 1);
@@ -27,9 +29,9 @@ void kernel_main() {
     reconfig_full_operand<SrcOrder::Reverse>(C_16, C_32);
     pack_reconfig_data_format<true>(C_O16);
     matmul_block_init(C_16, C_32, 1, 1, 1, 2);
-    rd_at(C_16, B + V);
+    rd_at(C_16, B + VR);
     tile_regs_acquire();
-    rd_at(C_32, B + V);
+    rd_at(C_32, B + VR);
     for (uint32_t j = 0; j < 2; ++j) matmul_block(C_16, C_32, 2 * j, j, 0, 1, 1, 1, 2);
     rd_at(C_32, B + F);
     for (uint32_t j = 0; j < 2; ++j) matmul_block(C_16, C_32, 2 * j, j, 1, 1, 1, 1, 2);
