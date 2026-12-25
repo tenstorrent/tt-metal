@@ -2,8 +2,9 @@
 
   python tests/test_experts.py ref 2          host: the same math on the dequantised weights, cached under work/
   python tests/test_experts.py run 2 1 [slot] [text] [fly]     device: 8 rounds of 1 user (or 2 rounds of 16 users)
+  STAGES=1: compute alone, each expert starts when it is in L1. PHASE=1: plain HiFi2 phases.
 Errors: against that reference (what the kernels add) and against the golden moe_sum (bfp4 included)."""
-import os, sys, time
+import os, sys, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -16,6 +17,7 @@ KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
 WORK = "/home/ttuser/bringup-hy41-opus56/work/xref"
 SLOTS, APRON, BURST, EXPERT = 24, 4352, 16384, 124416
 ROUNDS = {1: 8, 16: 2}
+STAGES = int(os.environ.get("STAGES", 0))
 
 
 def inputs(layer, b, text):
@@ -125,7 +127,7 @@ def run(layer, b, slot, text, fly):
             at = crs([wl[k] for k in mine])
             ks.append(K(kernel_source=KD + "x_reader.cpp", source_type=F, core_ranges=at, compile_time_args=[8, SLOTS, APRON, fly, b], runtime_args=ra, config=cfg(1 - n, n)))
             ks.append(K(kernel_source=KD + "x_feed.cpp", source_type=F, core_ranges=at, compile_time_args=[], runtime_args=rf, common_runtime_args=[32] + [v for p in xy for v in p], config=cfg(n, 1 - n)))
-        ks.append(K(kernel_source=KD + "x_compute.cpp", source_type=F, core_ranges=cores, compile_time_args=[8, SLOTS, b], runtime_args=ttnn.RuntimeArgs(),
+        ks.append(K(kernel_source=KD + "x_compute.cpp", source_type=F, core_ranges=cores, compile_time_args=[8, SLOTS, b, STAGES], defines=[("X_PHASE", os.environ.get("PHASE", "2"))], runtime_args=ttnn.RuntimeArgs(),
                     common_runtime_args=[A(tr), nr, A(tx), x_step, A(to), out_step, A(tm), meta_step, A(tf), A(ts), slot],
                     config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=True)))  # fmt: skip
         ttnn.generic_op(bufs, ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs))
@@ -134,6 +136,11 @@ def run(layer, b, slot, text, fly):
         got = back(to).view(np.float32).reshape(4, 32, nr, 48, 2, b, 16)
         res = (back(ts).astype(np.int64) & 0xFFFFFFFF).reshape(4, 32, nr, 32)
     got = got.transpose(0, 1, 2, 5, 3, 4, 6).reshape(4, 32, nr, b, 1536).astype(np.float64)
+    print(f"RES crc of all partial sums {zlib.crc32(np.ascontiguousarray(got)):08x}")
+    if STAGES:  # the last expert of every round and core
+        s = np.stack([res[..., 10] - res[..., 9], res[..., 11] - res[..., 10], res[..., 7] - res[..., 11], res[..., 7] - res[..., 9]], -1)
+        print(f"RES STAGES users {b}, cycles per expert, median and max over cores: gate|up {np.median(s[..., 0]):.0f} {s[..., 0].max()}, activation and pack {np.median(s[..., 1]):.0f} {s[..., 1].max()},"
+              f" down {np.median(s[..., 2]):.0f} {s[..., 2].max()}, all {np.median(s[..., 3]):.0f} {s[..., 3].max()}; reads at a 32nd of 512 GB/s {EXPERT * 32 / 512 * 1.35:.0f}")  # fmt: skip
     fails = report(got, res, want, gold, ids, layer, b, slot)
     print("RES", "FAIL" if fails else "PASS", fails)
     sys.exit(bool(fails))

@@ -9,6 +9,10 @@
 #pragma once
 #include <cstdint>
 
+#ifndef X_PHASE
+#define X_PHASE 2  // the second fidelity phase; 1 is plain HiFi2, for comparison
+#endif
+
 #ifdef TRISC_MATH
 #include "ckernel_template.h"
 #include "cmath_common.h"
@@ -21,7 +25,7 @@ inline void phases_0_2() {
         .srca = {.incr = 0, .clr = 1, .cr = 1},
         .srcb = {.incr = 0, .clr = 1, .cr = 1},
         .dest = {.incr = 0, .clr = 1, .cr = 1},
-        .fidelity = {.incr = 2, .clr = 0},
+        .fidelity = {.incr = X_PHASE, .clr = 0},
     }
         .set(ADDR_MOD_5);
 }
@@ -36,7 +40,7 @@ inline void down_init() {
         addr_mod_t{.srca = {.incr = 16}, .srcb = {.incr = 0}, .dest = {.incr = 16}}.set(ADDR_MOD_1);
     }
     // end of phase 0
-    addr_mod_t{.srca = {.incr = 0, .clr = 1, .cr = 1}, .srcb = {.incr = 0, .clr = 0, .cr = 1}, .dest = {.incr = 0, .clr = 0, .cr = 1}, .fidelity = {.incr = 2, .clr = 0}}.set(ADDR_MOD_2);
+    addr_mod_t{.srca = {.incr = 0, .clr = 1, .cr = 1}, .srcb = {.incr = 0, .clr = 0, .cr = 1}, .dest = {.incr = 0, .clr = 0, .cr = 1}, .fidelity = {.incr = X_PHASE, .clr = 0}}.set(ADDR_MOD_2);
     // next output tile
     addr_mod_t{.srca = {.incr = 0, .clr = 1, .cr = 1}, .srcb = {.incr = 0, .clr = 0, .cr = 1}, .dest = {.incr = 64, .clr = 0, .cr = 1}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_3);
     // next activation tile, output tile 0

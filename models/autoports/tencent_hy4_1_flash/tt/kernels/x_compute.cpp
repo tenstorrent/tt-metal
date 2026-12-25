@@ -14,6 +14,7 @@
 #include "x_llk.h"
 
 constexpr uint32_t BURST = 16384, SYNC = get_compile_time_arg_val(0), SLOTS = get_compile_time_arg_val(1), B = get_compile_time_arg_val(2);
+constexpr bool STAGES = get_compile_time_arg_val(3);  // measure: start an expert only when all of it has landed, stamp its stages
 constexpr uint32_t RING = SLOTS * BURST, BURSTS = 8, GU = 144 * 576, ROW = 3 * 576, BLOCK = 12 * 288;
 // CBs shared with w_compute.cpp: bfp4 32x32 weights, bf16 [b x 32] input, fp32 [b x 32] output. Own: bfp4 half tiles, y
 constexpr uint32_t WGU = 2, X = 4, OUT = 6, WDN = 9, Y = 10;
@@ -62,9 +63,12 @@ void kernel_main() {
         [[maybe_unused]] const uint32_t x = (x_base + round * x_step) >> 4, out = (out_base + round * out_step) >> 4;
         uint32_t n = 1;  // experts of this core, known when the first gate|up is under way
         starved = 0;
-        [[maybe_unused]] uint32_t t_act = 0;
         for (uint32_t e = 0; e < n; ++e) {
             have = freed = 0;
+            if constexpr (STAGES) {
+                need(GU + 12 * BLOCK);
+                UNPACK((res[9] = now()));
+            }
             reconfig_full_operand<SrcOrder::Reverse>(X, WGU);
             matmul_block_init(X, WGU, 0, 3, 1, 48);
             MATH((xp::phases_0_2()));
@@ -77,6 +81,7 @@ void kernel_main() {
                 done((k + 1) * ROW);
             }
             tile_regs_commit();
+            if constexpr (STAGES) MATH((ckernel::tensix_sync(), res[10] = now()));
             if (e == 0) {
                 while (meta[0] < round + 1) invalidate_l1_cache();
                 invalidate_l1_cache();
@@ -96,6 +101,7 @@ void kernel_main() {
             }
             tile_regs_release();
             cb_push_back(Y, 1);
+            if constexpr (STAGES) PACK((ckernel::tensix_sync(), res[11] = now()));
             pack_reconfig_l1_acc(e > 0);
             PACK((get_local_cb_interface(OUT).fifo_wr_ptr = out));
 
