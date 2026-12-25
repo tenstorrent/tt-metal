@@ -716,9 +716,10 @@ BLOCK_US = {
     # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
     # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
     "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (730.2, 446.4, 1382.6, 154.2),
+    # GLM packed 4x4 head medians from five traced replays on a 14 kW Galaxy.
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (598.0, 446.4, 1382.6, 154.2),
     "glm53-xy4-2560": (160.4, 135.3, 871.6, 52.2),
-    "glm53-xy4-5120-packed-2560@0-2560@2560": (357.1, 241.7, 970.1, 84.4),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (301.0, 241.7, 970.1, 84.4),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
@@ -726,15 +727,13 @@ BLOCK_US = {
     "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
     "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
-    # (K3 / K3.1 carve rows: the CI-gated ones (K3.1 2.5k, K3 packed 5k / 10k) from a CI run; the rest local b07u08 runs
-    # of main, mean of 2; with the logits ahead of the x gather: K3 unpacked 5k / 10k local b07u08, mean of 2; K3
-    # 5k / 10k moe_head with mixed gate / up passes: local b06u08 (it matched b07u08 before them), mean of 2)
+    # K3 packed 4x4 head medians from five traced replays on a 14 kW Galaxy.
     "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
     # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1346.0, 278.0, 2957.4, 399.3),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (994.0, 278.0, 2957.4, 399.3),
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (648.8, 145.7, 2432.6, 219.0),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (486.0, 145.7, 2432.6, 219.0),
     # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
     # Mistral Large 4 head: median of 35 traced replays on Blackhole 4x4 line x ring, 2026-12-19.
     # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,

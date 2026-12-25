@@ -73,17 +73,18 @@ CASES = [
     MoEPerfCase("minimax_m4", "8x4", 5120),
     *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
-# Host time in ms per MoE layer on a 14 kW Galaxy. Each pair gives the fastest untraced run
-# and the mean traced time. Cases without targets only report measurements.
+# Host ms per MoE layer on a 14 kW Galaxy (fastest untraced, one traced replay).
+# Kimi 4x4 host targets use Blaze run 51728941387 adjusted by the measured head savings.
+# Cases without targets only report measurements.
 TARGETS_MS = {
     "kimi_k3-8x4-5120": (1.92, 1.86),
-    "kimi_k3_1-xy4-2560": (3.01, 2.94),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.64, 3.40),
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (5.16, 4.62),
+    "kimi_k3_1-xy4-2560": (2.93, 2.82),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.35, 3.25),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (4.63, 4.32),
     "glm53-8x4-5120": (1.11, 1.02),
     "glm53-xy4-2560": (1.25, 1.20),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.57, 1.50),
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.47, 2.44),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.35, 2.28),
     "mistral_large_4-8x4-5120": (1.44, 1.35),
     "minimax_m4-8x4-5120": (2.45, 2.38),
 }
