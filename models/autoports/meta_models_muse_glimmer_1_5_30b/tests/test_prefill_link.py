@@ -25,7 +25,7 @@ def run(mesh, split, nbytes, ranges, grp, npkt=256):
                 prog.kernels[0].runtime_args[l[0]][l[1]].extend(ttnn.setup_fabric_connection(mesh, node(c), node(c + (1 if d == 0 else 3)), h, prog, CC(*l)))
         m = ttnn.MeshCoordinate(0, c); mpd[ttnn.MeshCoordinateRange(m, m)] = prog
     ttnn.generic_op([t, t], mpd); ttnn.synchronize_device(mesh)
-    cyc = max(int(ttnn.to_torch(x).reshape(len(lanes), words)[:, 16].max()) for x in ttnn.get_device_tensors(t))
+    cyc = max(int(ttnn.to_torch(x).to(torch.int64).reshape(len(lanes), words)[:, 16].max()) for x in ttnn.get_device_tensors(t))
     ttnn.deallocate(t)
     us = cyc / 1350; per = npkt * nbytes / us / 1e3
     print(f"LINK split {int(split)} bytes {nbytes:5d} ranges {ranges} grp {grp:2d}: {us:7.1f} us; injected per worker-dir {per:5.1f} GB/s; busiest link direction {per * (3 if ranges == (2, 1) else 2 * ranges[0]) / 2:5.1f} GB/s", flush=True)
