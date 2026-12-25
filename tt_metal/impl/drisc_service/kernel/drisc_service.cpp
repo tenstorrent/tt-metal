@@ -62,6 +62,8 @@ void load_command(uint32_t slot) {
 __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) {
     const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
     Client& client = clients[slot];
+    // Read first: a start seen here comes with the discard written before it.
+    const bool running = command_slot.pacing.run > 0;
     const uint32_t doorbell = command_slot.doorbell;
     const uint32_t discard = command_slot.pacing.discard;
     // Compared only once it changes, as a word left alone falls 2^31 behind the counts of a long-lived client.
@@ -82,7 +84,7 @@ __attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) 
             client.discarded = discard;
         }
     }
-    if (command_slot.pacing.run > 0) {
+    if (running) {
         return true;
     }
     // A stopped slot takes no turns.

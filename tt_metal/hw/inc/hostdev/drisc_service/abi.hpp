@@ -275,6 +275,7 @@ static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 // those in flight finish, and publishes holds as ControlPage::holds_acked. From then until the next start it sends
 // nothing for this client but control pages; other clients of the seat keep copying.
 // Start again only once holds_acked has reached holds: a start before that puts the ack off to the next stop.
+// To drop commands before a start: write discard, then raise run. The start copies none of them.
 struct DevicePacing {
     uint32_t enabled;               // host: nonzero for a device-paced slot
     int32_t run;                    // device: copies while positive
