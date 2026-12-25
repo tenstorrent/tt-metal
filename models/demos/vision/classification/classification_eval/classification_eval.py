@@ -694,8 +694,7 @@ def test_efficientnetb0_image_classification_eval_dp(
 def run_swin_s_image_classification_eval(
     device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):
-    from models.demos.utils.common_demo_utils import get_batch
-    from models.experimental.swin_s.common import load_torch_model
+    from models.experimental.swin_s.common import get_batch, load_torch_model
     from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
 
     batch_size = device_batch_size * device.get_num_devices()
@@ -735,7 +734,7 @@ def run_swin_s_image_classification_eval(
         ("torch_model"),
     ],
 )
-@pytest.mark.parametrize("batch_size, res", [[1, 512]])
+@pytest.mark.parametrize("batch_size, res", [[1, 224]])
 def test_swin_s_image_classification_eval(device, model_type, batch_size, res, model_location_generator, reset_seeds):
     return run_swin_s_image_classification_eval(
         device, model_type, batch_size, res, model_location_generator, reset_seeds
@@ -754,7 +753,7 @@ def test_swin_s_image_classification_eval(device, model_type, batch_size, res, m
         ("torch_model"),
     ],
 )
-@pytest.mark.parametrize("device_batch_size, res", [[1, 512]])
+@pytest.mark.parametrize("device_batch_size, res", [[1, 224]])
 def test_swin_s_image_classification_eval_dp(
     mesh_device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):

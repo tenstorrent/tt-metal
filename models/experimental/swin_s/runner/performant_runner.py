@@ -15,7 +15,7 @@ class SwinSPerformantRunner:
         act_dtype=ttnn.bfloat16,
         weight_dtype=ttnn.bfloat16,
         model_location_generator=None,
-        resolution=(512, 512),
+        resolution=(224, 224),
         torch_input_tensor=None,
     ):
         self.device = device

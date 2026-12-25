@@ -4,12 +4,17 @@
 
 import os
 
+import ttnn
 from loguru import logger
-from transformers import SwinConfig, SwinForImageClassification
+from PIL import Image
+from transformers import SwinConfig, SwinForImageClassification, ViTImageProcessor
 
 SWIN_S_L1_SMALL_SIZE = 32768
 
 SWIN_S_HF_MODEL = "microsoft/swin-small-patch4-window7-224"
+# Math fidelity of the matmuls and the conv. HiFi2 multiplies with every mantissa bit of the first operand; with
+# LoFi the pretrained classifier's PCC drops below 0.98 at 224x224.
+SWIN_S_MATH_FIDELITY = ttnn.MathFidelity.HiFi2
 
 # Blocks in each of Swin-S's four stages.
 SWIN_S_DEPTHS = [2, 2, 18, 2]
@@ -57,3 +62,23 @@ def load_torch_model(model_location_generator=None, use_pretrained_weight=True, 
     else:
         model = SwinForImageClassification(SwinConfig.from_pretrained(model_name, depths=depths))
     return model.eval()
+
+
+def image_processor(resolution=224):
+    """The image processor of SWIN_S_HF_MODEL (its preprocessor_config.json), at resolution: it resizes the whole
+    image to resolution x resolution with bicubic interpolation, without cropping, and normalizes it with the
+    training set's mean and std."""
+    return ViTImageProcessor(
+        size={"height": resolution, "width": resolution},
+        resample=Image.BICUBIC,
+        image_mean=[0.485, 0.456, 0.406],
+        image_std=[0.229, 0.224, 0.225],
+    )
+
+
+def get_batch(data_loader, resolution=224):
+    """The next batch of data_loader as (images, labels), preprocessed as the Hugging Face model's inputs are."""
+    examples = next(data_loader)
+    images = [example.image.convert("RGB") for example in examples]
+    pixel_values = image_processor(resolution)(images=images, return_tensors="pt").pixel_values
+    return pixel_values, [example.label for example in examples]

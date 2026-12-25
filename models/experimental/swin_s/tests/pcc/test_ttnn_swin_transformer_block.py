@@ -18,7 +18,7 @@ from models.experimental.swin_s.tests.pcc.test_ttnn_mlp import (
 )
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
-    activation_memory_config,
+    model_memory_config,
     preprocess_layernorm_parameter,
 )
 from models.demos.utils.common_demo_utils import get_mesh_mappers
@@ -110,14 +110,14 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 @pytest.mark.parametrize(
     "dim,window_size,shift_size,num_heads,seq_len,stage,block",
     [
-        (96, [7, 7], [0, 0], 3, 128, 0, 0),
-        (96, [7, 7], [3, 3], 3, 128, 0, 1),
-        (192, [7, 7], [0, 0], 6, 64, 1, 0),
-        (192, [7, 7], [3, 3], 6, 64, 1, 1),
-        (384, [7, 7], [0, 0], 12, 32, 2, 0),
-        (384, [7, 7], [3, 3], 12, 32, 2, 1),  # Low pcc after precomputing attn_mask outside,  check it
-        (768, [7, 7], [0, 0], 24, 16, 3, 0),
-        (768, [7, 7], [3, 3], 24, 16, 3, 1),  # Low pcc after precomputing attn_mask outside, check it
+        (96, [7, 7], [0, 0], 3, 56, 0, 0),
+        (96, [7, 7], [3, 3], 3, 56, 0, 1),
+        (192, [7, 7], [0, 0], 6, 28, 1, 0),
+        (192, [7, 7], [3, 3], 6, 28, 1, 1),
+        (384, [7, 7], [0, 0], 12, 14, 2, 0),
+        (384, [7, 7], [3, 3], 12, 14, 2, 1),  # Low pcc after precomputing attn_mask outside,  check it
+        (768, [7, 7], [0, 0], 24, 7, 3, 0),
+        (768, [7, 7], [3, 3], 24, 7, 3, 1),  # Low pcc after precomputing attn_mask outside, check it
     ],
 )
 def test_swin_transformer_block(
@@ -135,17 +135,10 @@ def test_swin_transformer_block(
 ):
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     attn_mask_tuple = preprocess_attn_mask(
-        [1, 3, 512, 512], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
+        [1, 3, 224, 224], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
     )
 
-    if seq_len == 128:
-        attn_mask = attn_mask_tuple[0]
-    elif seq_len == 64:
-        attn_mask = attn_mask_tuple[1]
-    elif seq_len == 32:
-        attn_mask = attn_mask_tuple[2]
-    elif seq_len == 16:
-        attn_mask = attn_mask_tuple[3]
+    attn_mask = attn_mask_tuple[stage]
 
     # The block of the Hugging Face model, which takes (B, H * W, C) tokens; odd blocks shift their windows.
     hf_model = load_torch_model(model_location_generator=model_location_generator, depths=SWIN_S_DEPTHS)
@@ -160,8 +153,8 @@ def test_swin_transformer_block(
         device=device,
     )
 
-    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
-    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, dim)
+    # Activations in L1 or DRAM, as the whole model places them.
+    memory_config = model_memory_config(device)
     ttnn_model = TtSwinTransformerBlock(
         device, parameters, dim, num_heads, window_size, shift_size, attn_mask=attn_mask, memory_config=memory_config
     )

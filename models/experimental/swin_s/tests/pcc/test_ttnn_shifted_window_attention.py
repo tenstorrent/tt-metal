@@ -12,7 +12,7 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from ttnn.model_preprocessing import preprocess_model_parameters
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
-    activation_memory_config,
+    model_memory_config,
     preprocess_linear_bias,
     preprocess_linear_weight,
 )
@@ -98,6 +98,8 @@ def shifted_window_attention(layer, input_tensor):
     """The attention part of a Hugging Face SwinLayer on (B, H, W, C) input, as SwinLayer.forward runs it: pad to
     whole windows, shift, attend within each window, then undo the shift and the padding."""
     _, height, width, channels = input_tensor.shape
+    # As SwinLayer.forward does: no shift when one window covers the map (the last stage at 224x224).
+    layer.set_shift_and_window_size((height, width))
     window_size = layer.window_size
     hidden_states, _ = layer.maybe_pad(input_tensor, height, width)
     _, height_pad, width_pad, _ = hidden_states.shape
@@ -122,14 +124,14 @@ def shifted_window_attention(layer, input_tensor):
 @pytest.mark.parametrize(
     "dim,window_size,shift_size,num_heads,seq_len,stage,block",
     [
-        (96, [7, 7], [0, 0], 3, 128, 0, 0),
-        (96, [7, 7], [3, 3], 3, 128, 0, 1),
-        (192, [7, 7], [0, 0], 6, 64, 1, 0),
-        (192, [7, 7], [3, 3], 6, 64, 1, 1),
-        (384, [7, 7], [0, 0], 12, 32, 2, 0),
-        (384, [7, 7], [3, 3], 12, 32, 2, 1),
-        (768, [7, 7], [0, 0], 24, 16, 3, 0),
-        (768, [7, 7], [3, 3], 24, 16, 3, 1),
+        (96, [7, 7], [0, 0], 3, 56, 0, 0),
+        (96, [7, 7], [3, 3], 3, 56, 0, 1),
+        (192, [7, 7], [0, 0], 6, 28, 1, 0),
+        (192, [7, 7], [3, 3], 6, 28, 1, 1),
+        (384, [7, 7], [0, 0], 12, 14, 2, 0),
+        (384, [7, 7], [3, 3], 12, 14, 2, 1),
+        (768, [7, 7], [0, 0], 24, 7, 3, 0),
+        (768, [7, 7], [3, 3], 24, 7, 3, 1),
     ],
 )
 def test_shifted_window_attention(
@@ -150,16 +152,9 @@ def test_shifted_window_attention(
     layer = hf_model.swin.encoder.layers[stage].blocks[block]
     torch_model = layer.attention
 
-    attn_mask_tuple = preprocess_attn_mask([1, 3, 512, 512], [4, 4], [7, 7], [3, 3], device)
+    attn_mask_tuple = preprocess_attn_mask([1, 3, 224, 224], [4, 4], [7, 7], [3, 3], device)
 
-    if seq_len == 128:
-        attn_mask = attn_mask_tuple[0]
-    elif seq_len == 64:
-        attn_mask = attn_mask_tuple[1]
-    elif seq_len == 32:
-        attn_mask = attn_mask_tuple[2]
-    elif seq_len == 16:
-        attn_mask = attn_mask_tuple[3]
+    attn_mask = attn_mask_tuple[stage]
 
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     torch_input_tensor = torch.randn(batch_size, seq_len, seq_len, dim)
@@ -171,8 +166,8 @@ def test_shifted_window_attention(
         device=device,
     )
 
-    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
-    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, dim)
+    # Activations in L1 or DRAM, as the whole model places them.
+    memory_config = model_memory_config(device)
     ttnn_model = TtShiftedWindowAttention(
         parameters, device, dim, window_size, shift_size, num_heads, attn_mask=attn_mask, memory_config=memory_config
     )

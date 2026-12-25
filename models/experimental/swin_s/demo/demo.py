@@ -14,8 +14,8 @@ from loguru import logger
 from PIL import Image
 from tqdm import tqdm
 
-from models.demos.utils.common_demo_utils import InputExample, get_batch
-from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE
+from models.demos.utils.common_demo_utils import InputExample
+from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE, get_batch
 from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
 
 # A labelled image folder: one subfolder per class, named by the classifier's class index (0 to 999),
@@ -147,7 +147,7 @@ def run_swin_s_demo(
 @pytest.mark.parametrize(
     "resolution",
     [
-        (512, 512),
+        (224, 224),
     ],
 )
 def test_swin_s_demo(
@@ -181,7 +181,7 @@ def test_swin_s_demo(
 @pytest.mark.parametrize(
     "resolution",
     [
-        (512, 512),
+        (224, 224),
     ],
 )
 def test_swin_s_demo_dp(

@@ -50,7 +50,7 @@ def run_e2e_performant(
 @pytest.mark.parametrize(
     "resolution",
     [
-        (512, 512),
+        (224, 224),
     ],
 )
 @pytest.mark.models_performance_bare_metal
@@ -84,7 +84,7 @@ def test_e2e_performant(
 @pytest.mark.parametrize(
     "resolution",
     [
-        (512, 512),
+        (224, 224),
     ],
 )
 @pytest.mark.models_performance_bare_metal

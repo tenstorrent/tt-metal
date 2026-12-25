@@ -12,7 +12,7 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from models.experimental.swin_s.tt.tt_mlp import TtMLP
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
-    activation_memory_config,
+    model_memory_config,
     preprocess_linear_bias,
     preprocess_linear_weight,
 )
@@ -48,10 +48,10 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 @pytest.mark.parametrize(
     "in_channels,hidden_channels,seq_len,stage",
     [
-        (96, [384, 96], 128, 0),
-        (192, [768, 192], 64, 1),
-        (384, [1536, 384], 32, 2),
-        (768, [3072, 768], 16, 3),
+        (96, [384, 96], 56, 0),
+        (192, [768, 192], 28, 1),
+        (384, [1536, 384], 14, 2),
+        (768, [3072, 768], 7, 3),
     ],
 )
 def test_mlp(device, in_channels, hidden_channels, batch_size, seq_len, stage, reset_seeds, model_location_generator):
@@ -68,8 +68,8 @@ def test_mlp(device, in_channels, hidden_channels, batch_size, seq_len, stage, r
         device=device,
     )
 
-    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
-    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, in_channels)
+    # Activations in L1 or DRAM, as the whole model places them.
+    memory_config = model_memory_config(device)
     ttnn_model = TtMLP(hidden_channels, device, parameters, activation_layer="gelu", memory_config=memory_config)
 
     input_tensor = ttnn.from_torch(

@@ -6,7 +6,12 @@ from torch import nn
 from models.experimental.swin_s.tt.tt_swin_transformer_block import TtSwinTransformerBlock
 from models.experimental.swin_s.tt.tt_patchmerging import TtPatchMerging
 import ttnn
-from models.experimental.swin_s.tt.common import Conv, activation_memory_config, largest_divisor_at_most
+from models.experimental.swin_s.tt.common import (
+    Conv,
+    activation_memory_config,
+    largest_divisor_at_most,
+    matmul_compute_config,
+)
 import math
 
 
@@ -149,9 +154,7 @@ class TtSwinTransformer:
             output_tensor,
             self.parameters.head.weight,
             bias=self.parameters.head.bias,
-            compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-            ),
+            compute_kernel_config=matmul_compute_config(),
             memory_config=self.memory_config,
         )
         return output_tensor

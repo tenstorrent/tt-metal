@@ -12,7 +12,7 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 from models.experimental.swin_s.tt.tt_patchmerging import TtPatchMerging
 from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
-    activation_memory_config,
+    model_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_weight,
 )
@@ -53,9 +53,9 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 @pytest.mark.parametrize(
     "dim,seq_len,stage",
     [
-        (96, 128, 0),
-        (192, 64, 1),
-        (384, 32, 2),
+        (96, 56, 0),
+        (192, 28, 1),
+        (384, 14, 2),
     ],
 )
 def test_patchmerging(device, batch_size, dim, seq_len, stage, reset_seeds, model_location_generator):
@@ -73,8 +73,8 @@ def test_patchmerging(device, batch_size, dim, seq_len, stage, reset_seeds, mode
         device=device,
     )
 
-    # Activations in L1, or in DRAM when the grid's L1 cannot hold them.
-    memory_config = activation_memory_config(device, batch_size * seq_len * seq_len, dim)
+    # Activations in L1 or DRAM, as the whole model places them.
+    memory_config = model_memory_config(device)
     ttnn_model = TtPatchMerging(device, parameters, dim, memory_config=memory_config)
 
     input_tensor = ttnn.from_torch(

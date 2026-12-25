@@ -6,7 +6,7 @@ import ttnn
 import torch.nn as nn
 
 from models.common.tensor_utils import align_shape_to_tile
-from models.experimental.swin_s.tt.common import fits_in_l1, largest_divisor_at_most
+from models.experimental.swin_s.tt.common import fits_in_l1, largest_divisor_at_most, matmul_compute_config
 
 
 def roll(tensor, shifts, dims, memory_config=ttnn.L1_MEMORY_CONFIG):
@@ -184,24 +184,22 @@ class TtShiftedWindowAttention(nn.Module):
             input_tensor,
             qkv_weight,
             bias=qkv_bias,
-            compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-            ),
+            compute_kernel_config=matmul_compute_config(),
             memory_config=self.memory_config,
         )
-        input_tensor = ttnn.squeeze(input_tensor, dim=0)
+        # Shapes from the window counts, not from squeezes: with one window (a 7x7 map) the window axis has size 1
+        # and a squeeze would drop it too.
+        windows = B * num_windows
+        channel = self.window_size[0] * self.window_size[1]
+        head_dim = C // self.num_heads
         qkv = ttnn.to_layout(qkv, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=self.memory_config)
-        qkv = ttnn.reshape(qkv, (input_tensor.shape[0], input_tensor.shape[1], 3, self.num_heads, C // self.num_heads))
+        qkv = ttnn.reshape(qkv, (windows, channel, 3, self.num_heads, head_dim))
 
         qkv = ttnn.permute(qkv, (2, 0, 3, 1, 4), memory_config=self.memory_config)
-        channel = input_tensor.shape[1]
         ttnn.deallocate(input_tensor)
-        q = qkv[0]
-        k = qkv[1]
-        v = qkv[2]
-        q = ttnn.squeeze(q, 0)
-        k = ttnn.squeeze(k, 0)
-        v = ttnn.squeeze(v, 0)
+        q = ttnn.reshape(qkv[0], (windows, self.num_heads, channel, head_dim))
+        k = ttnn.reshape(qkv[1], (windows, self.num_heads, channel, head_dim))
+        v = ttnn.reshape(qkv[2], (windows, self.num_heads, channel, head_dim))
         q = q * (C // self.num_heads) ** -0.5
         k = ttnn.permute(k, (0, 1, 3, 2), memory_config=self.memory_config)
         q = ttnn.to_layout(q, ttnn.TILE_LAYOUT, memory_config=self.memory_config)
@@ -209,9 +207,7 @@ class TtShiftedWindowAttention(nn.Module):
         attn = ttnn.matmul(
             q,
             k,
-            compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-            ),
+            compute_kernel_config=matmul_compute_config(),
             memory_config=self.memory_config,
         )
         ttnn.deallocate(qkv)
@@ -232,9 +228,7 @@ class TtShiftedWindowAttention(nn.Module):
         input_tensor = ttnn.matmul(
             attn,
             v,
-            compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-            ),
+            compute_kernel_config=matmul_compute_config(),
             memory_config=self.memory_config,
         )
         ttnn.deallocate(v)
@@ -243,7 +237,7 @@ class TtShiftedWindowAttention(nn.Module):
 
         input_tensor = ttnn.to_layout(input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=self.memory_config)
 
-        input_tensor = ttnn.reshape(input_tensor, (input_tensor.shape[0], input_tensor.shape[1], C))
+        input_tensor = ttnn.reshape(input_tensor, (windows, channel, C))
 
         proj_weight = self.parameters.proj.weight
         proj_bias = self.parameters.proj.bias
@@ -257,9 +251,7 @@ class TtShiftedWindowAttention(nn.Module):
             input_tensor,
             proj_weight,
             bias=proj_bias,
-            compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                math_fidelity=ttnn.MathFidelity.LoFi,
-            ),
+            compute_kernel_config=matmul_compute_config(),
             memory_config=self.memory_config,
         )
         output_tensor = ttnn.squeeze(output_tensor, dim=0)

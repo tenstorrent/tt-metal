@@ -2,8 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
+
 import ttnn
 from tt_py_test_utils_common.ttnn_utility_functions import get_shard_grid_from_num_cores
+from models.experimental.swin_s.common import SWIN_S_MATH_FIDELITY
 
 
 class Conv:
@@ -56,7 +59,7 @@ class Conv:
 
         compute_config = ttnn.init_device_compute_kernel_config(
             device.arch(),
-            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_fidelity=SWIN_S_MATH_FIDELITY,
             fp32_dest_acc_en=False,
             packer_l1_acc=False,
             math_approx_mode=True,
@@ -106,6 +109,11 @@ class Conv:
         return output_tensor
 
 
+def matmul_compute_config():
+    """Compute config of the model's matmuls, at SWIN_S_MATH_FIDELITY."""
+    return ttnn.WormholeComputeKernelConfig(math_fidelity=SWIN_S_MATH_FIDELITY)
+
+
 def largest_divisor_at_most(n, limit):
     """Largest divisor of ``n`` that is at most ``limit``."""
     for d in range(min(n, limit), 0, -1):
@@ -131,6 +139,14 @@ def activation_memory_config(device, tokens, channels):
     if fits_in_l1(device, largest_activation_bytes // (grid.x * grid.y)):
         return ttnn.L1_MEMORY_CONFIG
     return ttnn.DRAM_MEMORY_CONFIG
+
+
+def model_memory_config(device, resolution=(224, 224), patch_size=4, window_size=7, embed_dim=96):
+    """The memory config TtSwinTransformer gives the activations of every stage at resolution: the first stage's
+    activation_memory_config, with its tokens counted over the padded windows. The defaults are Swin-S's."""
+    rows = math.ceil(resolution[0] / patch_size / window_size) * window_size
+    cols = math.ceil(resolution[1] / patch_size / window_size) * window_size
+    return activation_memory_config(device, rows * cols, embed_dim)
 
 
 def input_memory_config(device, shape):
@@ -177,7 +193,7 @@ def linear(
     """
     assert activation in (None, "gelu"), f"unsupported activation {activation}"
     grid = device.compute_with_storage_grid_size()
-    compute_kernel_config = ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.LoFi)
+    compute_kernel_config = matmul_compute_config()
 
     channels = input_tensor.shape[-1]
     rows = input_tensor.volume() // channels

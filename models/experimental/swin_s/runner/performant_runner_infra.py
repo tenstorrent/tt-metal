@@ -27,7 +27,7 @@ class SwinSPerformanceRunnerInfra:
         act_dtype,
         weight_dtype,
         model_location_generator=None,
-        resolution=(512, 512),
+        resolution=(224, 224),
         torch_input_tensor=None,
         channels=3,
     ):
@@ -61,7 +61,7 @@ class SwinSPerformanceRunnerInfra:
         )
 
         attn_mask_tuple = preprocess_attn_mask(
-            [1, 3, 512, 512], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=self.weights_mesh_mapper
+            [1, 3, *resolution], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=self.weights_mesh_mapper
         )
 
         self.ttnn_swin_model = TtSwinTransformer(

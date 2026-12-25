@@ -12,7 +12,7 @@ from models.perf.device_perf_utils import check_device_perf, prep_device_perf_re
     "batch_size, model_name, expected_perf",
     [
         # Blackhole P100 (11x10 grid) and Wormhole (8x8 grid).
-        (1, "Swin_s", 31.76 if is_blackhole() else 16.68),
+        (1, "Swin_s", 87.05 if is_blackhole() else 45.00),
     ],
 )
 @pytest.mark.models_device_performance_bare_metal

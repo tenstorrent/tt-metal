@@ -149,7 +149,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     depths = list(torch_model.config.depths)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     # Input tensor for testing
-    torch_input_tensor = torch.randn(1, 3, 512, 512)  # Sample input tensor
+    torch_input_tensor = torch.randn(1, 3, 224, 224)  # Sample input tensor
     torch_output_tensor = torch_model(torch_input_tensor).logits
 
     parameters = preprocess_model_parameters(
@@ -159,7 +159,7 @@ def test_swin_s_transformer(device, use_pretrained_weight, reset_seeds, model_lo
     )
 
     attn_mask_tuple = preprocess_attn_mask(
-        [1, 3, 512, 512], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
+        [1, 3, 224, 224], [4, 4], [7, 7], [3, 3], device, weights_mesh_mapper=weights_mesh_mapper
     )
 
     # Convert the model to TTNN
