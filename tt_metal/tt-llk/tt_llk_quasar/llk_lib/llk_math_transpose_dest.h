@@ -131,17 +131,28 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
 // The 16-bit transpose: read the four faces into SrcB, then write them back, F1 and F2 swapped when TRANSPOSE_OF_FACES. Every move reads
 // transpose_dest_zero_addrmod() (ADDR_MOD_2 on 8-row, ADDR_MOD_1 on 4-row), so no counter moves.
 template <bool TRANSPOSE_OF_FACES>
-inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_moves_()
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_reads_()
 {
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(16 /*srcb_row_base*/, 16 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 32 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_read_<false /*EN_32BIT_DEST*/>(48 /*srcb_row_base*/, 48 /*dest_row_base*/);
+}
 
+template <bool TRANSPOSE_OF_FACES>
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_writes_()
+{
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(16 /*srcb_row_base*/, TRANSPOSE_OF_FACES ? 32 : 16 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, TRANSPOSE_OF_FACES ? 16 : 32 /*dest_row_base*/);
     _llk_math_transpose_dest_emit_face_write_<false /*EN_32BIT_DEST*/>(48 /*srcb_row_base*/, 48 /*dest_row_base*/);
+}
+
+template <bool TRANSPOSE_OF_FACES>
+inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_16b_moves_()
+{
+    _llk_math_transpose_dest_emit_16b_reads_<TRANSPOSE_OF_FACES>();
+    _llk_math_transpose_dest_emit_16b_writes_<TRANSPOSE_OF_FACES>();
 }
 
 // Slots one REPLAY can address (one bank); the paired 32-bit face layout does not fit them on the 4-row arch, so the RISC issues F0 and F3 there.
@@ -295,7 +306,13 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     {
         _llk_math_transpose_dest_emit_16b_moves_<TRANSPOSE_OF_FACES>();
         TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
+                p_cleardvalid::CLR_SRCB_VLD,
+                0 /*cleardvalid_S*/,
+                0 /*dest_dvalid_reset*/,
+                0 /*dest_dvalid_client_bank_reset*/,
+                0 /*dest_pulse_last*/,
+                0 /*reset*/);
+
     }
     else if constexpr (transpose_dest_8row_from_risc_mode() && EN_32BIT_DEST && !TRANSPOSE_OF_FACES)
     {
@@ -309,7 +326,13 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
         TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
+                p_cleardvalid::CLR_SRCB_VLD,
+                0 /*cleardvalid_S*/,
+                0 /*dest_dvalid_reset*/,
+                0 /*dest_dvalid_client_bank_reset*/,
+                0 /*dest_pulse_last*/,
+                0 /*reset*/);
+
     }
     else if constexpr (transpose_dest_8row_from_risc_mode() && EN_32BIT_DEST && TRANSPOSE_OF_FACES)
     {
@@ -324,7 +347,13 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
         _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
         TTI_CLEARDVALID(
-            p_cleardvalid::CLR_SRCB_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/);
+                p_cleardvalid::CLR_SRCB_VLD,
+                0 /*cleardvalid_S*/,
+                0 /*dest_dvalid_reset*/,
+                0 /*dest_dvalid_client_bank_reset*/,
+                0 /*dest_pulse_last*/,
+                0 /*reset*/);
+
     }
     else
     {
