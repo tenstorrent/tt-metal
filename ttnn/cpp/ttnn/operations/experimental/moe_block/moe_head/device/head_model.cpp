@@ -6,6 +6,8 @@
 // words (head_words).
 #include "head_model.hpp"
 
+#include <tt-logger/tt-logger.hpp>
+
 namespace ttnn::operations::experimental::moe_block::moe_head {
 
 namespace head_program_detail {
@@ -529,6 +531,13 @@ std::shared_ptr<const HeadModel> make_head_model(
         "moe_head: the watcher core: no L1 for the Y buffers");
     // (the kernels' args blocks past every region: arena_cap_of kept kHeadArgsBytes free above the cap)
     model.args_offset = align_to_64(model.arena_bytes);
+    if (!sizing.can_retain_x_segment() && sizing.gate_up_passes > 1) {
+        log_debug(
+            tt::LogOp,
+            "moe_head: X segment ({} steps) does not fit in L1, streaming two slots for {} gate/up passes",
+            model.x_segment_steps,
+            sizing.gate_up_passes);
+    }
     return model_pointer;
 }
 

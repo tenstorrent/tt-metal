@@ -13,6 +13,40 @@ The MoE head runs routing and the shared expert in one mesh program. Each tensor
   input and ports exchange the latent slices. GLM 5.3 uses the original input. On the last
   live chunk of each row block the engine prepares dispatch rows for all live chunks.
 
+## Concepts
+
+Each kernel loops over **row blocks**. Within a block the matrix grid handles one **row chunk**
+at a time. A TP rank supplies one **shard** of the input columns (K). A **K step** is the
+width of X multicast to the matrix cores for one multiply.
+
+A **segment** determines compute order. The engine sweeps the same steps once per **pass**,
+where each pass covers a subset of output columns. A **gather group** determines readiness.
+Ports release a group of steps together, so compute can start before the whole segment arrives.
+
+```text
+for segment in K order:
+    for pass in output columns:
+        for step in segment:
+            sums[pass] += X[step] @ W[pass, step]
+        if last segment: activate gate/up and pack H for this pass
+```
+
+SiTU keeps a pass in DEST over a segment and stores FP32 partial sums in L1 between
+segments. Wider passes for other activations span multiple DEST windows. The packer
+accumulates their FP32 partial sums in L1 after each accumulation step.
+
+The planner ranks feasible grid and K-step choices with `head_cost`. The chosen step,
+pass count and X owners determine the segment length (`x_segment_steps`).
+`x_gather_steps()` then sets the release granularity within each segment.
+
+For a 2,560-token forward on the 4×4 Ring × Ring mesh, both plans use one block
+and one row chunk. These are the selected layouts.
+
+| Model | Shard (tiles) | K step (tiles) | Segment (steps) | Gather group (steps) | Gate/up passes |
+|---|---:|---:|---:|---:|---:|
+| Kimi K3.1 | 56 | 14 | 4 | 2 | 6 |
+| GLM 5.3 | 48 | 6 | 2 | 1 | 1 |
+
 ## Pieces
 
 | Piece | Where |
@@ -43,9 +77,10 @@ The same protocol handles one or more row chunks.
 `prepare_head_weights` stores gate/up, optional latent and down tiles in one bank-sharded tensor.
 Each bank stores its regions consecutively. Only the end of each bank needs padding
 to match the busiest bank. The router weights, bias and expert indices stay separate.
-Reuse the pack on the same mesh and layer when the engine grid, tiles per core, K step
-and weight dtype match. Changing only the row chunks or router iterations does not
-require another pack. Keep the tensors alive while any captured trace references them.
+Reuse the pack on the same mesh and layer when the engine grid, tiles per core, K step,
+weight dtype and fabric packet capacity match. Packet boundaries affect the down projection's
+column split. Changing only the row chunks or router iterations does not require another pack.
+Keep the tensors alive while any captured trace references them.
 
 On an eight-bank Blackhole 4×4 Ring × Ring mesh, both examples use an 11×10 matrix grid
 and two tile rows per core. The table gives the combined BF8 pack per chip per layer,
@@ -134,7 +169,7 @@ block b's first SP row = b S C), the router's owner page and route words (`row_b
 `row_block_route_words_stride`) - each kernel adds `block x delta` itself.
 Each intermediate block sends a 64-byte synchronization packet per destination. The same parity counters and
 arrival barrier protect the next block. Only the last active block builds the routing plan. It reads the active prefix of routing rows
-and reuses the router's dead buffers up to the bias (`router_layout(arr_first)`) when the planner fits.
+and reuses the router's dead buffers up to the bias (`router_layout(arrivals_first)`) when the planner fits.
 For packed or padded requests, `TokenRows::real` selects the live spans of each row block. Heads with blocks also take planner-only cores
 (`dataflow/routing_planner_core.cpp`, up to `kPlannerCores`) so the planner does not share a router core's L1 with the
 router's buffers. The host builds block 0's program; a cache miss also builds block 1's and the last block's and checks
@@ -319,9 +354,8 @@ Shared pieces are headers, one a component:
   `routing_planner_none`);
 - `head_named_args.hpp`: the kernels' named compile-time args - one name for each meaning, shared by the host and the
   kernels;
-- `shared_expert.hpp`: `global_row_tile`; the compute kernels' matmuls name their fidelity at the call site
-  (`matmul_block_init_at<fidelity>` / `matmul_block_at<fidelity>`, common/kernels/matmul_fidelity.hpp - the tail's
-  engine uses them too);
+- `shared_expert.hpp` defines `global_row_tile`. In shared expert compute, router logits use
+  `matmul_block_init_at` / `matmul_block_at`. Gate/up and down use `matmul_block_init` / `matmul_block_k`.
 - `padded_rows.hpp` (a padded forward's real rows) and `row_block.hpp` (every kernel's `kernel_main` runs
   `row_block::begin` / its work / `row_block::end` in a plain `for` loop).
 

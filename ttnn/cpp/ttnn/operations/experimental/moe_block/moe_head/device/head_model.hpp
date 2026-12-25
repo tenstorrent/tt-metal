@@ -233,8 +233,10 @@ public:
         return 0;
     }
     bool sends_logits(uint32_t link) const { return link < router_row_tiles_per_iteration; }
-    // Small meshes and latent rings favor the first activation shard unless
-    // a second router iteration needs the current iteration's slots.
+    // With multiple iterations, sending X first stalls the router behind the gather.
+    // Traced head before grouped X release, X first vs logits first (us):
+    // M3 2x4 5120 (4 iterations) 1179 vs 1050, 2560 (2) 623 vs 527, GLM 5.3 5120 (4) 1075 vs 1047.
+    // K3 on the ring carve 5120 (2) 862 vs 778, 10240 1790 vs 1562. K3.1 2560 (1) favored X first, 395 vs 404.
     bool logits_first() const { return router_iterations > 1 || (num_chips > 8 && !(config.shape.latent && ring)); }
     XDirection direction_toward(uint32_t from, uint32_t to) const {
         return ring ? ring_direction(from, to) : (to > from ? XDirection::Forward : XDirection::Backward);

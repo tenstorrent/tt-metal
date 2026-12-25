@@ -439,7 +439,9 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
 
 // The cost model's rates, us. Measured on a Blackhole LoudBox (bh-lb-09) with its Ethernet firmware modified for 200G
 // links; the code version is not recorded and there is no calibration script. Production firmware may give other link
-// rates (link_gbs, round_us). TODO: a calibration script to re-measure these
+// rates (link_gbs, round_us). TODO: recalibrate on a production Galaxy with a reproducible sweep.
+// The estimate still charges every gate/up pass for X multicast. Measure retained vs streamed X and
+// time to first gather group before retuning logits_first or the row-chunk preference in plan_moe_head.
 struct HeadCost {
     double clock_mhz = 1.35e3;
     double tile_cycles = 20;
