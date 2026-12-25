@@ -477,30 +477,32 @@ def _masked_source(value):
 
 def _save_call(name, args, kwargs, failed=False):
     """Adds the call to RECORD_DIR/index.json unless a call with the same op and specs is in it, and
-    returns its entry. index.json is rewritten with each new call, so a run that hangs leaves the
-    calls before the hang. ``failed``: the device op raised, so the call is recorded past
-    _MAX_INT_VARIANTS too."""
+    returns its entry. index.json is rewritten before a new call runs, so a run that hangs or
+    aborts in the call leaves it there with its site. ``failed``: the device op raised, so the call
+    is recorded past _MAX_INT_VARIANTS too."""
     try:
         key = name + _source((args, kwargs), False)
+        site = _call_site()
         entry = _saved_calls.get(key)
+        changed = entry is None or site not in entry["sites"]
         if entry is None:
-            coarse = (name, _call_site(), _masked_source((args, kwargs)))
+            coarse = (name, site, _masked_source((args, kwargs)))
             if _int_variants[coarse] >= _MAX_INT_VARIANTS and not failed:
-                _int_dropped[(name, _call_site())] += 1
+                _int_dropped[(name, site)] += 1
                 return None
             _int_variants[coarse] += 1
             os.makedirs(RECORD_DIR, exist_ok=True)
             entry = {"op": name, "args": _source(args, True), "kwargs": _source(kwargs, True), "sites": {}}
             entry["device_error"] = None
             _saved_calls[key] = entry
-            _write_index()
         elif _ONE_VALUE.search(entry["args"] + entry["kwargs"]):
             values = _source(args, True), _source(kwargs, True)
             if len(_ONE_VALUE.findall("".join(values))) < len(_ONE_VALUE.findall(entry["args"] + entry["kwargs"])):
                 entry["args"], entry["kwargs"] = values
-                _write_index()
-        site = _call_site()
+                changed = True
         entry["sites"][site] = entry["sites"].get(site, 0) + 1
+        if changed:
+            _write_index()
         return entry
     except Exception as error:  # A call the recorder cannot describe must not stop the model.
         if name not in _save_failed:
