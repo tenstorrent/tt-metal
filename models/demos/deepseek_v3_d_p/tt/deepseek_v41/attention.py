@@ -5,7 +5,6 @@
 
 import ttnn
 
-from .norm import TtLocalRmsNorm
 from .output import TtV41Output
 from .projection import projection_compute_config
 from .query import TtV41Query
@@ -46,14 +45,12 @@ class FlashAttention:
             raise ValueError("Subsequent Flash blocks require compressed attention")
         prefix = f"layers.{layer}."
         names = [
-            "attn_norm.weight",
             "attn.attn_sink",
             *(f"attn.{key}.weight" for key in ("wq_a", "q_norm", "wq_b", "wkv", "kv_norm", "wo_a", "wo_b")),
         ]
         state = checkpoint.load(*(prefix + k for k in names))
-        norm, sink, a, q_norm, b, wkv, kv_norm, wo_a, wo_b = [state[prefix + k] for k in names]
+        sink, a, q_norm, b, wkv, kv_norm, wo_a, wo_b = [state[prefix + k] for k in names]
         eps = 1e-20
-        self.norm = TtLocalRmsNorm(mesh, weight=norm.bfloat16(), norm_eps=eps)
         self.query = TtV41Query(
             mesh, wq_a=a, q_norm=q_norm, wq_b=b, wkv=wkv, kv_norm=kv_norm, norm_eps=eps, index_owner=owner
         )
@@ -68,8 +65,7 @@ class FlashAttention:
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    def __call__(self, x, rope, metadata, *, angles=None, positions=None):
-        norm = self.norm(ttnn.typecast(x, ttnn.bfloat16))
+    def __call__(self, norm, rope, metadata, *, angles=None, positions=None):
         latent, q, kv = self.query(norm, rope, row_major_output=True)
         table, indices = self.window(kv, metadata)
         if self.owner:

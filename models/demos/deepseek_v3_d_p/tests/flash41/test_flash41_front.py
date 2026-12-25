@@ -65,6 +65,7 @@ def test_flash_front(mesh_device):
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
 
         def verify():
+            assert streams.dtype == ttnn.bfloat16 and pre.dtype == ttnn.float32
             assert torch.equal(read_shards(positions).flatten(), torch.arange(10 * CHUNK, len(tokens)))
             with safe_open(chunk / "layer_00.safetensors", framework="pt") as f:
                 x = f.get_tensor("in")
