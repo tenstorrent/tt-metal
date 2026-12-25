@@ -9,7 +9,7 @@
   split is G0 = L1-26, G1 = L27-54 pass 1 + gate 1, G2 = L27-54 pass 2 + gate 2 (its own copy of the loop weights,
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
-* Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
+* Loop pass 2 uses separate 256-row histories (attending the last 128) and one shared two-chunk workspace.
 * The SC1 and SC4 shared-window trunks can export MLA, index and window caches in pass order.
   Keep the runtime with its cache. Rebuilding it loses window history unless a snapshot
   is restored. A rewind past overwritten rows also requires a snapshot at the new start.
@@ -146,7 +146,7 @@ class GLM54Adapter(GLM53Adapter):
         config = self.load_hf_config()
         passes = pass_schedule(config).passes
         is_window = layer_idx < len(passes) and passes[layer_idx][1] == 2
-        return 0, config.loop_window_size if is_window else real_len
+        return 0, self.model_config.LOOP_WINDOW_ROWS if is_window else real_len
 
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""

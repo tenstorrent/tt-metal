@@ -30,12 +30,19 @@ class GLM54Config(GLM53Config):
 
     # Loop pass >= 2 attention: bank B is that pass's own KVPE over positions p-WINDOW+1..p (A3).
     LOOP_WINDOW_SIZE = 128
+    # Rows stored per window: position p is kept in row p % LOOP_WINDOW_ROWS. Attention reads only LOOP_WINDOW_SIZE.
+    LOOP_WINDOW_ROWS = 256
     # Storage encoding of the bank-B window, an MlaKvCacheFormat value (A2). Default as the GLM-5.3 KVPE cache.
     LOOP_WINDOW_FORMAT = "scaled_fp8"
 
     # Damp gate after each loop pass (A1): one gate per pass, each with its own RMSNorm gain, Linear weight and bias,
     # bf16. Its width (1 = scalar per token, EMB_SIZE = per channel) is read from the Linear weight, its bias and
     # dtype are the weights' own, so the gates have no config fields.
+
+    @classmethod
+    def max_loop_rewind(cls) -> int:
+        """Tokens a sequence can rewind while the LOOP_WINDOW_SIZE - 1 rows before the new start are still stored."""
+        return cls.LOOP_WINDOW_ROWS - cls.LOOP_WINDOW_SIZE + 1
 
     @classmethod
     def loop_layers(cls) -> range:

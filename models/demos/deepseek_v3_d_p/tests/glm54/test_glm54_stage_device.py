@@ -250,7 +250,11 @@ def _check_sliding_window_ownership(rig):
 
 def _check_g2_completion(rig):
     """Inspect the live slot at the actual eager ack and enforce ack before FFN."""
-    from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import active_kv_rows, cache_bytes
+    from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
+        ROWS,
+        active_kv_rows,
+        cache_bytes,
+    )
 
     model = rig.rt["G2"].model
     window = model.sliding_window_cache
@@ -264,17 +268,17 @@ def _check_g2_completion(rig):
         owner, base = window.layout.entry(slot, layer)
         saved = cache_bytes(window.saved_kv)
         active = cache_bytes(window.active_kv)
-        current = torch.arange(end - 128, end)
+        current = torch.arange(max(start, end - ROWS), end)
         assert_equal(
             active[active_kv_rows(start, current)],
-            saved[owner, base + current % 128],
+            saved[owner, base + current % ROWS],
             name=f"saved KV slot {slot} layer {layer} end {end}",
         )
         if layer == 0 and start:
             owner, base = window.layout.entry(slot, 1)
             carry = torch.arange(start - 127, start)
             assert_equal(
-                saved[owner, base + carry % 128],
+                saved[owner, base + carry % ROWS],
                 active[active_kv_rows(start, carry)],
                 name=f"restored KV slot {slot} layer 1 start {start}",
             )

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact in-place KV transfers on a 128-row sliding window, independent of the GLM layer wrapper."""
+"""Exact in-place KV transfers between the workspace and a sliding window ring, independent of the GLM layer wrapper."""
 
 from itertools import count
 
@@ -12,6 +12,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
+    ROWS,
     STRIPE,
     active_kv_rows,
     allocate_kv,
@@ -48,12 +49,12 @@ transfer = ttnn.experimental.transfer_sliding_window_kv_cache
 def _entry(saved, slot, layer):
     """Each slot reserves 32 entries striped across 16 or 32 chips."""
     local, chip = divmod(slot * 32 + layer, len(saved))
-    return saved[chip, local * 128 : (local + 1) * 128]
+    return saved[chip, local * ROWS : (local + 1) * ROWS]
 
 
 def _save(entry, active, start, end):
-    tail = torch.arange(max(start, end - 128), end)
-    entry[tail % 128] = active[active_kv_rows(start, tail, len(active) * STRIPE)]
+    tail = torch.arange(max(start, end - ROWS), end)
+    entry[tail % ROWS] = active[active_kv_rows(start, tail, len(active) * STRIPE)]
 
 
 def _restore(entry, active, start):
@@ -61,7 +62,7 @@ def _restore(entry, active, start):
         entry.zero_()
     else:
         prefix = torch.arange(max(0, start - 127), start)
-        active[active_kv_rows(start, prefix, len(active) * STRIPE)] = entry[prefix % 128]
+        active[active_kv_rows(start, prefix, len(active) * STRIPE)] = entry[prefix % ROWS]
 
 
 def _check(inputs, saved, active, case):
@@ -94,6 +95,7 @@ def test_transfer_sliding_window_kv_cache_saves_and_restores(mesh_device):
         (0, 0, 3 * chunk - 32, 3 * chunk - 1),
         (1, 27, chunk + 64, chunk + 224),  # two remote senders to the last layer
         (1, 0, chunk + 224, chunk + 352),
+        (1, 0, chunk + 224, 2 * chunk),  # rewind by the largest tile-aligned distance the ring allows
     ]:
         args = inputs | transfer_metadata(mesh, slot, start, end)
         entry = _entry(saved, slot, layer)
@@ -242,9 +244,12 @@ def test_transfer_sliding_window_kv_cache_rejects_invalid_inputs(mesh_device, ex
         ("Invalid packed history", dict(slots=0)),
         ("Invalid packed history", dict(slots=2)),
         ("Invalid packed history", dict(slots=2**31)),
+        ("Expected history_rows", dict(history_rows=96)),
+        ("Expected history_rows", dict(history_rows=ROWS + 16)),
+        ("Invalid packed history", dict(history_rows=ROWS // 2)),
         ("Invalid packed history", dict(workspace=allocate_kv(mesh, chips * 192))),  # Less than two windows
         ("Invalid packed history", dict(workspace=allocate_kv(mesh, chips * 288))),  # Half is not 32-row aligned
-        ("matching history and workspace rows", dict(history=allocate_kv(mesh, 32 * 128, "bf16"))),
+        ("matching history and workspace rows", dict(history=allocate_kv(mesh, 32 * ROWS, "bf16"))),
     ]:
         with expect_error(RuntimeError, message):
             transfer(**(args | change))

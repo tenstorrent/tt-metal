@@ -10,10 +10,13 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
     CHUNK,
     LIMIT,
+    ROWS,
     STRIPE,
+    active_kv_rows,
     allocate_kv,
     cache_bytes,
     make_sliding_window_cache,
@@ -24,23 +27,25 @@ from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils im
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import two_bank_mesh_params
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache, SlidingWindowLayout
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex
+from models.demos.deepseek_v3_d_p.tt.runners.output_check import _window_rows
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import TT_CCL, get_tt_ccl
+from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from tt_py_test_utils_common.measure.accuracy import assert_equal
 from tt_py_test_utils_common.measure.trace import TracedStep
 
 
 def test_sliding_window_cache_layout(expect_error):
     half = SlidingWindowLayout(33, 28, 2560, chips=16)
-    assert half.saved_rows == 8448
+    assert half.saved_rows == 16896
     assert half.entry(0, 15) == (15, 0)
-    assert half.entry(0, 16) == (0, 128)
-    assert half.entry(1, 27) == (11, 384)
+    assert half.entry(0, 16) == (0, 256)
+    assert half.entry(1, 27) == (11, 768)
 
     layout = SlidingWindowLayout(33, 28, CHUNK)
-    assert layout.saved_rows == 4224
+    assert layout.saved_rows == 8448
     for slot in range(layout.slots):
         for layer in range(layout.layers):
-            assert layout.entry(slot, layer) == (layer, slot * 128)
+            assert layout.entry(slot, layer) == (layer, slot * 256)
     for slot, layer in [(-1, 0), (33, 0), (0, -1), (0, 28)]:
         with expect_error(IndexError, str(layer)):
             layout.entry(slot, layer)
@@ -50,6 +55,9 @@ def test_sliding_window_cache_layout(expect_error):
     for chunk in (1024, CHUNK - 32):
         with expect_error(ValueError, "whole 32-row stripes"):
             SlidingWindowLayout(1, 28, chunk)
+    for rows in (96, 144):
+        with expect_error(ValueError, "storage covering the window"):
+            SlidingWindowLayout(1, 28, CHUNK, rows=rows)
 
     for dims in ((2, 8), (8, 2), (32,), (2, 4, 4)):
         shape = ttnn.MeshShape(list(dims))
@@ -57,6 +65,55 @@ def test_sliding_window_cache_layout(expect_error):
         mla = SimpleNamespace(config=window_config("scaled_fp8"), mesh_device=mesh, slot_num=1, active_seq_len=CHUNK)
         with expect_error(ValueError, "requires a 4x4 or 2D 32-chip mesh"):
             SlidingWindowCache(mla)
+
+
+def test_window_read_does_not_depend_on_storage_rows(monkeypatch, expect_error):
+    """The 127 rows before a chunk match for 128- and 256-row rings, and a rewind keeps them up to rows - 127 tokens."""
+    span, width = GLM54Config.LOOP_WINDOW_SIZE, 4
+    monkeypatch.setattr(kv_cache_utils, "striped_cache_to_host", lambda storage, *_: storage)
+
+    def ring(rows):
+        layout = SlidingWindowLayout(2, 28, CHUNK, rows=rows)
+        saved = torch.full((layout.chips, layout.saved_rows, width), -1)
+        return SimpleNamespace(layout=layout, saved_kv=_HostStorage(saved), sp_axis=0)
+
+    def save(cache, start, end):
+        owner, base = cache.layout.entry(1, 27)
+        tail = torch.arange(max(start, end - cache.layout.rows), end)
+        cache.saved_kv.rows[owner, base + tail % cache.layout.rows] = tail[:, None].expand(-1, width)
+
+    def read(cache, start):
+        lo = max(0, start - span + 1)
+        return torch.arange(lo, start), _window_rows(cache, 27, 1, lo, start)[:, 0]
+
+    caches = [ring(span), ring(ROWS)]
+    start = 0
+    for end in (96, 100, 227, 230, CHUNK + 230, CHUNK + 485, 2 * CHUNK + 485):
+        for cache in caches:
+            if start:
+                expected, actual = read(cache, start)
+                assert_equal(expected, actual, name=f"{cache.layout.rows}-row window before {start}")
+            save(cache, start, end)
+        start = end
+    for cache, limit in zip(caches, (1, GLM54Config.max_loop_rewind())):
+        for rewind, kept in ((limit, True), (limit + 1, False)):
+            expected, actual = read(cache, end - rewind)
+            assert torch.equal(expected, actual) == kept, (cache.layout.rows, rewind)
+    with expect_error(ValueError, "keeps 256 positions"):
+        _window_rows(caches[1], 27, 1, 0, ROWS + 1)
+
+
+class _HostStorage:
+    """Saved rows on the host, [chip, row, width]."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def device(self):
+        return None
+
+    def reshape(self, *shape):
+        return self.rows.reshape(*shape)
 
 
 @pytest.mark.parametrize("cache_first", [False, True])
@@ -141,8 +198,11 @@ def test_sliding_window_cache_traced_write_matches_scalar_write(mesh_device, exp
                 # The last layer of slot 1 exercises the padded 32-entry stride on 4x4.
                 cache.save([*meta, None], 27)  # Production metadata also carries a RoPE field.
                 chip, row = cache.layout.entry(1, 27)
-                saved = cache_bytes(cache.saved_kv)[chip, row : row + 128]
-                assert_equal(expected[-1, STRIPE - 128 : STRIPE], saved, name="saved KV slot 1 layer 27")
+                saved = cache_bytes(cache.saved_kv)[chip, row : row + ROWS]
+                tail = torch.arange(chunk - ROWS, chunk)
+                assert_equal(
+                    expected[active_kv_rows(0, tail, chunk)], saved[tail % ROWS], name="saved KV slot 1 layer 27"
+                )
 
 
 def _usage(mesh):

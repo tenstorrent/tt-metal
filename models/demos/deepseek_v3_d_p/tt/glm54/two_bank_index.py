@@ -10,7 +10,7 @@ the same row format, scaled FP8 or BF16.
 
 A chunk starting at s writes once at s modulo chunk size. Its preceding history
 is restored immediately before that offset, wrapping at the workspace boundary.
-Each layer saves its last 128 rows before the workspace is reused.
+Each layer saves its last LOOP_WINDOW_ROWS rows before the workspace is reused.
 
 Each query lists the window first and the injected top-k second. Sparse SDPA
 stops at the first sentinel. For early queries, compact away window positions

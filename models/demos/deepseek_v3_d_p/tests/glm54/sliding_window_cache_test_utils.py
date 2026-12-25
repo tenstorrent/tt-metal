@@ -9,6 +9,7 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
@@ -20,6 +21,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache
 STRIPE = 160
 CHUNK = 32 * STRIPE
 LIMIT = 1064960
+ROWS = GLM54Config.LOOP_WINDOW_ROWS
 MAX_POSITIONS = 3 * CHUNK
 
 
@@ -97,11 +99,13 @@ def transfer_inputs(mesh, fmt: str = "scaled_fp8", *, slots: int = 33) -> dict:
     """Allocate fresh op inputs, including a dedicated gather counter on core (0, 0)."""
     chips = mesh.get_num_devices()
     active = allocate_kv(mesh, 2 * STRIPE * chips, fmt)
-    saved = allocate_kv(mesh, slots * 32 * 128, fmt)  # 28 layers padded to 32 per slot
+    saved = allocate_kv(mesh, slots * 32 * ROWS, fmt)  # 28 layers padded to 32 per slot
     core = ttnn.CoreCoord(0, 0)
     semaphore = ttnn.create_global_semaphore(mesh, ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]), 0)
     ttnn.synchronize_device(mesh)
-    return dict(workspace=active, history=saved, layers=32, slots=slots, sp_axis=0, semaphore=semaphore)
+    return dict(
+        workspace=active, history=saved, layers=32, slots=slots, history_rows=ROWS, sp_axis=0, semaphore=semaphore
+    )
 
 
 def cache_bytes(storage: ttnn.Tensor) -> torch.Tensor:

@@ -1338,7 +1338,7 @@ def test_dense_attention_and_sliding_window_cache_reuse_distinct_semaphores(
     def save_and_check(seed):
         active = seed_cache(cache.active_kv, seed)
         cache.save(meta, 0, prepare_next=True)
-        expected[0, tail % 128] = active[active_kv_rows(32, tail)]
+        expected[0, tail % cache.layout.rows] = active[active_kv_rows(32, tail)]
         assert_equal(expected, cache_bytes(cache.saved_kv), name=f"saved KV seed {seed}")
 
     save_and_check(47)

@@ -112,7 +112,7 @@ def _seed(ref, config, mesh, caches, window_cache, prefix: int) -> None:
     for layer in range(config.loop_first_layer, config.loop_last_layer + 1):
         owner, base = layout.entry(0, layer - config.loop_first_layer)
         carry = ref.field(f"L{layer}.window", start, prefix).bfloat16()
-        host[owner, base + torch.arange(start, prefix) % layout.window] = carry
+        host[owner, base + torch.arange(start, prefix) % layout.rows] = carry
     saved = replace(caches.kvpe, storage=window_cache.saved_kv)
     write_scaled_fp8_cache_from_host(saved, tp_stripe_major_cache(host.flatten(0, 1), 8, 4)[None], mesh, mapper)
 

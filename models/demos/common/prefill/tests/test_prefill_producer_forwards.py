@@ -525,6 +525,7 @@ def test_packed_shutdown_payload_has_every_mtp_block(env, monkeypatch):
 
 
 def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
     env()
@@ -533,8 +534,11 @@ def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkey
     def turns(length):
         return run(make_cfg(num_users=1, max_requests=2, slot_lengths={0: length}, multi_turn_prob=1.0))[0]
 
-    # At 159 the ring starts at 31. Resuming from 128 would read positions 1..30 from the wrong turn.
+    for length, resume in [(96, 96), (127, 96), (129, 128), (159, 128), (160, 160), (287, 256), (319, 288)]:
+        assert turns(length)[1][0].actual_start == resume
+
+    # A 128-row ring starts at 31 after 159 tokens. Resuming from 128 would read positions 1..30 from the wrong turn.
+    monkeypatch.setattr(GLM54Config, "LOOP_WINDOW_ROWS", 128)
     with expect_error(ValueError, "cannot resume at 128 after 159 tokens"):
         turns(159)
-    for length, resume in [(96, 96), (127, 96), (129, 128), (160, 160)]:
-        assert turns(length)[1][0].actual_start == resume
+    assert turns(129)[1][0].actual_start == 128

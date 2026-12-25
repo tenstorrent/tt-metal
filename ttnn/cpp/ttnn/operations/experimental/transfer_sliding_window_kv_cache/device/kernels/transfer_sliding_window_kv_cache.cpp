@@ -15,9 +15,11 @@ using dataflow_kernel_lib::addr_to_l1_ptr;
 
 void kernel_main() {
     constexpr uint32_t chips = get_named_compile_time_arg_val("chips");
-    constexpr uint32_t window = 128;
+    constexpr uint32_t window = 128;  // positions a query attends
+    constexpr uint32_t history_rows = get_named_compile_time_arg_val("history_rows");
     constexpr bool paired = get_named_compile_time_arg_val("paired");
     constexpr bool first_save = get_named_compile_time_arg_val("save");
+    constexpr uint32_t first_rows = first_save ? history_rows : window;
     constexpr uint32_t stripe = get_named_compile_time_arg_val("stripe");
     constexpr uint32_t chunk = chips * stripe;
     constexpr uint32_t stride = get_named_compile_time_arg_val("stride");
@@ -31,7 +33,7 @@ void kernel_main() {
     const auto hist = TensorAccessor(hist_args, get_common_arg_val<uint32_t>(1), stride);
     const uint32_t scalars = (get_write_ptr(0) + 63u) & ~63u;
     const uint32_t outgoing = scalars + 192;
-    const uint32_t landing = outgoing + window * stride;
+    const uint32_t landing = outgoing + first_rows * stride;
     for (uint32_t i = 0; i < 3; ++i) {
         const auto meta = TensorAccessor(meta_args, get_common_arg_val<uint32_t>(2 + i));
         noc_async_read(meta.get_noc_addr(0), scalars + i * 64, 4);
@@ -104,8 +106,8 @@ void kernel_main() {
     barrier();
     const auto transfer = [&](bool save, uint32_t index, uint32_t incoming, uint32_t arrived) {
         const uint32_t owner = index % chips;
-        const uint32_t base = index / chips * window;
-        const uint32_t n = save ? std::min(window, end - start) : std::min(window - 1, start);
+        const uint32_t base = index / chips * history_rows;
+        const uint32_t n = save ? std::min(history_rows, end - start) : std::min(window - 1, start);
         const uint32_t first = (save ? end : start) - n;
         // Chunk, stripe, ring and history boundaries are multiples of 32, so
         // both physical spans share the low five bits of the absolute position.
@@ -115,14 +117,14 @@ void kernel_main() {
         const auto row = [&](uint32_t i) { return (offset + i) % (2 * chunk); };
         const auto chip = [&](uint32_t i) { return row(i) / stripe % chips; };
         const auto page = [&](uint32_t i) { return row(i) / chunk * stripe + row(i) % stripe; };
-        const auto history = [&](uint32_t i) { return base + (first + i) % window; };
+        const auto history = [&](uint32_t i) { return base + (first + i) % history_rows; };
         const auto src = [&](uint32_t i) { return save ? chip(i) : owner; };
         const auto dst = [&](uint32_t i) { return save ? owner : chip(i); };
         if (!save && !start && me == owner) {
             for (uint32_t i = 0; i < stride / 4; ++i) {
                 addr_to_l1_ptr(outgoing)[i] = 0;
             }
-            for (uint32_t i = 0; i < window; ++i) {
+            for (uint32_t i = 0; i < history_rows; ++i) {
                 noc_async_write(outgoing, hist.get_noc_addr(base + i), stride);
             }
         }
@@ -185,7 +187,7 @@ void kernel_main() {
         // The local write barrier drains reads of outgoing before reuse. History
         // entries differ, and the preceding rows restored to the two-chunk
         // workspace cannot alias any current row a slower peer is still saving.
-        transfer(false, entry + 1, landing + window * stride, second_arrived);
+        transfer(false, entry + 1, landing + first_rows * stride, second_arrived);
     }
     barrier();  // No layer may publish readiness or reuse workspace before the DRAM writes land.
     close_connections(connections);

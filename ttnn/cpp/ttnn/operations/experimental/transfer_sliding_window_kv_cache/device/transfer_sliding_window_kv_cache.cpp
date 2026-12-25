@@ -16,12 +16,12 @@
 namespace ttnn::operations::experimental::transfer_sliding_window_kv_cache {
 namespace history {
 using namespace tt::tt_metal;
-constexpr uint32_t window = 128;
+constexpr uint32_t window = 128;  // positions a query attends
 const CoreCoord core{0, 0};
 
 struct Params {
     WindowTransfer mode;
-    uint32_t layer, layers, slots, sp_axis;
+    uint32_t layer, layers, slots, history_rows, sp_axis;
     // Reflection needs a default-constructible attribute. The binding requires this value.
     std::optional<GlobalSemaphore> semaphore;
 };
@@ -65,11 +65,13 @@ struct Factory {
             {"rows_per_packet", std::min<uint32_t>(32, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stride)},
             {"payload", t.workspace.logical_shape()[3] * t.workspace.element_size()},
             {"layers", p.layers},
-            {"slots", p.slots}};
+            {"slots", p.slots},
+            {"history_rows", p.history_rows}};
         // One outgoing area and one independent landing area per direction.
-        const uint32_t buffers = p.mode == WindowTransfer::SAVE_RESTORE ? 3 : 2;
+        const uint32_t first_rows = p.mode == WindowTransfer::RESTORE ? window : p.history_rows;
+        const uint32_t staged_rows = 2 * first_rows + (p.mode == WindowTransfer::SAVE_RESTORE ? window : 0);
         desc.cbs.push_back(CBDescriptor{
-            .total_size = buffers * window * stride + 256,
+            .total_size = staged_rows * stride + 256,
             .core_ranges = k.core_ranges,
             .format_descriptors = {
                 {CBFormatDescriptor{.buffer_index = 0, .data_format = tt::DataFormat::RawUInt8, .page_size = 64}}}});
@@ -171,6 +173,7 @@ struct Operation {
             p.mode,
             p.layers,
             p.slots,
+            p.history_rows,
             p.sp_axis,
             mesh.id(),
             mesh.shape(),
@@ -252,8 +255,11 @@ struct Operation {
                 (w.dtype() == DataType::BFLOAT16 && w.logical_shape()[3] == 576),
             "Expected GLM scaled FP8 or BF16 rows");
         TT_FATAL(
-            p.slots > 0 && uint64_t{p.layers} * p.slots <= UINT32_MAX / window &&
-                h.logical_shape()[2] == window * ((p.slots * p.layers + chips - 1) / chips) &&
+            p.history_rows >= window && p.history_rows % 32 == 0,
+            "Expected history_rows in whole 32-row stripes covering the window");
+        TT_FATAL(
+            p.slots > 0 && uint64_t{p.layers} * p.slots <= UINT32_MAX / p.history_rows &&
+                h.logical_shape()[2] == p.history_rows * ((p.slots * p.layers + chips - 1) / chips) &&
                 w.logical_shape()[2] >= 2 * window && w.logical_shape()[2] % 64 == 0,
             "Invalid packed history or workspace capacity");
         TT_FATAL(
@@ -280,10 +286,11 @@ Tensor transfer_sliding_window_kv_cache(
     uint32_t layer,
     uint32_t layers,
     uint32_t slots,
+    uint32_t history_rows,
     uint32_t sp_axis,
     const GlobalSemaphore& semaphore) {
     return ttnn::device_operation::launch<history::Operation>(
-        history::Params{mode, layer, layers, slots, sp_axis, semaphore},
+        history::Params{mode, layer, layers, slots, history_rows, sp_axis, semaphore},
         history::Inputs{workspace, history, slot, start, end});
 }
 }  // namespace ttnn::operations::experimental::transfer_sliding_window_kv_cache
