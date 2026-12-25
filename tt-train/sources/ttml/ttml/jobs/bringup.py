@@ -166,14 +166,14 @@ def _resolve_provider_defaults(
 
     if model_options is not None:
         resolved_options = _thaw(model_options)
-    elif (
-        selected_preset is not None
-        and selected_preset.model_options
-        and (selected_preset.model_provider or "hf") == resolved_provider
-    ):
-        resolved_options = _thaw(selected_preset.model_options)
+    elif selected_preset is not None:
+        resolved_options = (
+            _thaw(selected_preset.model_options)
+            if selected_preset.model_options and (selected_preset.model_provider or "hf") == resolved_provider
+            else {}
+        )
     else:
-        matching_opts = [_thaw(p.model_options) for p in covering if (p.model_provider or "hf") == resolved_provider]
+        matching_opts = [_thaw(p.model_options) for p in covering if p.model_provider == resolved_provider]
         resolved_options = (
             matching_opts[0] if matching_opts and all(o == matching_opts[0] for o in matching_opts) else {}
         )
@@ -349,7 +349,10 @@ def check_bringup(
         for p in covering:
             sft: dict[str, Any] = {"data": {"provider": "sst2"}}
             if p.model_provider is None and provider_name != "hf":
-                sft["model"] = {"provider": provider_name, "options": _thaw(provider_options)}
+                model_block: dict[str, Any] = {"provider": provider_name}
+                if not p.model_options and provider_options:
+                    model_block["options"] = _thaw(provider_options)
+                sft["model"] = model_block
             if p.method == "lora":
                 sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets)}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.

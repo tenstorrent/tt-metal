@@ -351,6 +351,65 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
         "its HF export gives back the checkpoint"
     ]
 
+    # 2b. Non-FSDP host-only peft_round_trip exercises dcp.inspect_model (never calling canonical_parameters) and
+    #     zeroes unadapted rows of fused lora_B.
+    from ttml.formats import TensorRef
+    from ttml.formats import peft as peft_mod
+
+    fused_rule = WeightRule.fuse(
+        "M/qkv/weight",
+        (TensorRef("model.q_proj.weight", (4, 4)), TensorRef("model.k_proj.weight", (4, 4))),
+    )
+    fake_layer = peft_mod.LoraLayer("M/qkv/lora_A", "M/qkv/lora_B", fused_rule, (True, False), False, 2, 2.0)
+    assigned_peft: dict[str, np.ndarray] = {}
+    non_fsdp_mesh = SimpleNamespace(
+        fsdp=False,
+        dp_size=1,
+        mesh=SimpleNamespace(shape=(1, 1)),
+        open=lambda: None,
+        close=lambda: None,
+    )
+
+    def _fake_export_peft(_m, _spec, out_dir, **_kw):
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        safetensors_numpy.save_file(
+            {
+                "base_model.model.model.q_proj.lora_A.weight": assigned_peft["M/qkv/lora_A"],
+                "base_model.model.model.q_proj.lora_B.weight": assigned_peft["M/qkv/lora_B"][:4],
+            },
+            str(Path(out_dir) / "adapter_model.safetensors"),
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(hf_mod, "export", _fake_hf_export)
+        mp.setattr(
+            dcp_mod,
+            "canonical_parameters",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call canonical_parameters")),
+        )
+        mp.setattr(
+            dcp_mod,
+            "inspect_model",
+            lambda _m, roles=("param",): {
+                "M/qkv/lora_A": SimpleNamespace(canonical_shape=(1, 1, 2, 4)),
+                "M/qkv/lora_B": SimpleNamespace(canonical_shape=(1, 1, 8, 2)),
+            },
+        )
+        mp.setattr(dcp_mod, "assign_canonical", lambda _m, vals: assigned_peft.update(vals))
+        mp.setattr(peft_mod, "lora_layers", lambda _m, _spec: [fake_layer])
+        mp.setattr(peft_mod, "export_peft", _fake_export_peft)
+        mp.setattr(peft_mod, "load_peft", lambda *_a, **_kw: None)
+        import ttml
+
+        mp.setattr(ttml.autograd.AutoContext, "get_instance", lambda: SimpleNamespace(reset_graph=lambda: None))
+        peft_checks = _by_name(
+            _device_checks(str(alias_dir), str(alias_dir), settings, non_fsdp_mesh, ("q_proj",), 0.03)
+        )
+    assert peft_checks["a PEFT adapter exported from it loads back"].ok is True, peft_checks[
+        "a PEFT adapter exported from it loads back"
+    ]
+    assert np.all(assigned_peft["M/qkv/lora_B"][..., 4:8, :] == 0.0), "unadapted fused lora_B rows must be zeroed"
+
     # 3. Failing mesh.open() is recorded as FAIL rather than crashing check_bringup.
     bad_mesh = SimpleNamespace(
         fsdp=False,
@@ -412,6 +471,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
                 "limits": {"max_sequence_length": 64, "max_tokens_per_device": 64},
             },
             "device_config": {"mesh_shape": [1, 1]},
+            "training_config": {"sft_config": {"model": {"options": {"preset_only": "ok"}}}},
         }
     )
     nested_checks = _by_name(check_bringup(hf_dir, preset="nested/p150-lora", max_sequence_length=32))
