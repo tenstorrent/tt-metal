@@ -100,11 +100,11 @@ def test_builds_the_cache_of_the_chosen_moe(monkeypatch, tmp_path, model_cfg, mo
         assert (kwargs["gate_weights"], kwargs["shared_expert_weights"]) == ("gate", "shared")
 
 
-def test_refuses_what_it_cannot_write(tmp_path):
+def test_refuses_what_it_cannot_write(tmp_path, expect_error):
     mesh = SimpleNamespace(shape=(ROWS, COLS))
-    with pytest.raises(AssertionError, match="no routed experts"):
+    with expect_error(AssertionError, "no routed experts"):
         TtMoEBlockFfn.build_ttnn_cache(None, mesh, _Config, LAYER, tmp_path)
-    with pytest.raises(AssertionError, match="bfp4 or bfp8"):
+    with expect_error(AssertionError, "bfp4 or bfp8"):
         TtMoEBlockFfn.build_ttnn_cache([{}], mesh, _Config, LAYER, tmp_path, routed_expert_weights_dtype=ttnn.bfloat16)
     assert not list(tmp_path.iterdir())
 
