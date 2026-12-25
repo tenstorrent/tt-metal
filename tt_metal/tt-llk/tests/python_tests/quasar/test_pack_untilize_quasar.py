@@ -28,7 +28,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import StimuliMode, TestConfig
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -433,12 +433,15 @@ def _one_row_pack_config(kernel, output_format, tiles):
 
 @pytest.mark.quasar
 @pytest.mark.parametrize("following", list(PackAfterMxUntilize))
-def test_pack_after_odd_mx_untilize_quasar(following):
+def test_pack_after_odd_mx_untilize_quasar(following, monkeypatch):
     """An MX untilize of an odd number of tiles must not affect the pack that runs after it.
 
     The packer state it could leave behind lasts across kernels and flips with every odd MX
     untilize, so the pair runs twice to cover both states an earlier test could have left.
     """
+    if TestConfig.STIMULI_MODE != StimuliMode.INLINE:
+        # The stimuli cache keys on the pytest node id, one slot per test
+        pytest.skip("this test cannot use the stimuli cache")
     mx_untilize, _ = _one_row_pack_config(
         "pack_untilize_quasar_test", DataFormat.MxInt8, 1
     )
@@ -449,7 +452,10 @@ def test_pack_after_odd_mx_untilize_quasar(following):
 
     output_format = following_pack.variant_stimuli.stimuli_res_format
     for _ in range(2):
-        mx_untilize.run()
+        with monkeypatch.context() as patch:
+            # Each bit-exactness rerun untilizes the odd tile again, and an even count hides the bug
+            patch.setattr(TestConfig, "BIT_EXACT_RUNS", 1)
+            mx_untilize.run()
         following_pack.variant_stimuli.clear_result_buffer(TestConfig.TENSIX_LOCATION)
         result = following_pack.run().result
         assert passed_test(

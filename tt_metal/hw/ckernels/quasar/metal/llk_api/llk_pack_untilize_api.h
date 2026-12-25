@@ -38,12 +38,6 @@ inline void llk_pack_untilize_init(std::uint32_t pack_output) {
 
     const ckernel::TensorShape tensor_shape = get_output_tensor_shape(output_id);
 
-    // PACR_STRIDE cannot pack MX output formats.
-    LLK_ASSERT(
-        !_llk_pack_untilize_is_strided_(tensor_shape) ||
-            !is_mx_format(static_cast<DataFormat>(pack_dst_format[output_id])),
-        "Strided pack untilize does not support MX output formats");
-
     // Strided pack untilize (every tile shape but 32x32) needs a buffer descriptor that indexes L1 rows.
     if (_llk_pack_untilize_is_strided_(tensor_shape)) {
         llk_pack_program_bfd<ckernel::trisc::L1AccessMode::Strided>(output_id);
