@@ -6,9 +6,10 @@
 // batched-HS DRAM-sharded and optimized matmul factories.
 //
 // Per output block, K is split into num_blocks_inner_dim chunks:
-//   - Chunks before the last pack each subblock into the partials DFB. Chunk 0 overwrites, later chunks
-//     L1-accumulate onto the same reserved tiles (no ring rewind, no drain). This is done with or without
-//     PACKER_L1_ACC: the result is the same sum.
+//   - Chunks before the last pack each subblock into the partials scratchpad. Chunk 0 overwrites, later chunks
+//     L1-accumulate onto the same tiles. This is done with or without PACKER_L1_ACC: the result is the same sum.
+//     Only this kernel's PACK and UNPACK threads touch the partials, so the compute semaphore `packed` orders them
+//     (no DFB): PACK ups after the last partials pack, UNPACK takes it for the reload.
 //   - The last chunk seeds Dest with partials + bias (add_tiles_bcast<ROW> or add_tiles; a plain copy without bias),
 //     adds its matmul on top and packs to out. With one chunk the seed is the bias alone. There is no separate bias
 //     pass. Packer ReLU (PACK_RELU) applies to the final pack only, so it sees the full sum.
@@ -37,6 +38,8 @@
 #include "api/compute/experimental/2_0/transpose.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "api/semaphore.h"
 #include "experimental/kernel_args.h"
 
 namespace ex = ckernel::experimental;
@@ -152,10 +155,11 @@ void kernel_main() {
 #endif
     using In1 = LLKOperandFrom<dfb::cb_in1>;
     using Out = LLKOperandFrom<dfb::cb_out>;
-    using Part = LLKOperandFrom<dfb::cb_intermed0>;
+    using Part = LLKOperandFrom<scratch::cb_intermed0>;
     DataflowBuffer in1(dfb::cb_in1);
     DataflowBuffer out(dfb::cb_out);
-    DataflowBuffer part(dfb::cb_intermed0);
+    const Part part = Scratchpad<std::uint16_t>(scratch::cb_intermed0).operand<Part>();
+    Semaphore packed(sem::packed);
 
 #ifdef FUSE_BIAS
     using Bias = LLKOperandFrom<dfb::cb_bias>;
@@ -168,7 +172,7 @@ void kernel_main() {
 #endif
 
     // matmul: in0 -> SrcB, in1 -> SrcA.
-    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.front<In0>(), in1.front<In1>(), part.back<Part>());
+    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.front<In0>(), in1.front<In1>(), part);
     ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
     // The activation on the final subblock in Dest (no other SFPU init runs, so one init serves every call).
     const auto activate = [] {
@@ -189,9 +193,6 @@ void kernel_main() {
     for (std::uint32_t b = 0; b < batch; ++b) {
         for (std::uint32_t bh = 0; bh < num_blocks_h_dim; ++bh) {
             for (std::uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
-                if constexpr (NUM_K > 1) {
-                    part.reserve_back(OUT_BLK);  // chunks pack (and L1-accumulate) onto these tiles
-                }
                 for (std::uint32_t k = 0; k < NUM_K; ++k) {
                     const bool last = k == NUM_K - 1;
                     const bool reload = last && NUM_K > 1;
@@ -223,8 +224,7 @@ void kernel_main() {
                     }
 #endif
                     if (reload) {
-                        part.push_back(OUT_BLK);
-                        part.wait_front(OUT_BLK);
+                        UNPACK((packed.wait_min(1)));  // the partials are packed
                     }
                     if (last) {
                         if constexpr (UNTILIZE) {
@@ -234,7 +234,7 @@ void kernel_main() {
                             ex::pack_init<RELU>(out.back<Out>());  // also clears L1 acc
                         }
                     } else {
-                        ex::pack_init(part.back<Part>());
+                        ex::pack_init(part);  // every chunk packs (and L1-accumulates) onto the same tiles
                         ex::pack_reconfig_l1_acc(k > 0);
                     }
 
@@ -253,7 +253,7 @@ void kernel_main() {
                                 return (padded && i % SW >= VALID_W) ? 0u : in1_off + i % SW;
                             };
                             if (reload) {  // partials + bias of output column in1_off + c
-                                const Part pf = part.front<Part>();
+                                const Part pf = part;
                                 const Bias bf = bias.front<Bias>();
                                 if constexpr (ROW_BIAS) {
                                     ex::bcast_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW>(pf, bf);
@@ -283,7 +283,7 @@ void kernel_main() {
                             }
 #else
                             if (reload) {  // partials
-                                copy_to_dest<SW, SH>(part.front<Part>(), s * SUB);
+                                copy_to_dest<SW, SH>(part, s * SUB);
                             }
 #endif
                             if (last && (FUSE || reload)) {
@@ -303,7 +303,7 @@ void kernel_main() {
                             ckernel::tile_regs_commit();
                             if (!last) {
                                 ckernel::tile_regs_wait();
-                                ex::pack_block<SW, SH>(part.back<Part>(), 0, s * SUB);
+                                ex::pack_block<SW, SH>(part, 0, s * SUB);
                                 ckernel::tile_regs_release();
                             } else if constexpr (UNTILIZE) {
                                 // Row r of the subblock goes to output tile row sh * SH + r, column block sw.
@@ -332,11 +332,16 @@ void kernel_main() {
                             out.push_back(OUT_BLK);
                         }
                     }
+                    if constexpr (NUM_K > 1) {
+                        if (k == NUM_K - 2) {
+                            PACK((packed.up(1)));  // the partials are complete: the last chunk reloads them
+                        }
+                        if (reload) {
+                            UNPACK((packed.down(1)));  // after the reload's unpacks
+                        }
+                    }
                     in0.pop_front(in0_block_num_tiles);
                     in1.pop_front(in1_block_num_tiles);
-                }
-                if constexpr (NUM_K > 1) {
-                    part.pop_front(OUT_BLK);  // the reload unpacks are the TDMA ops between wait and pop
                 }
 #ifdef FUSE_BIAS
                 if constexpr (num_blocks_w_dim > 1) {

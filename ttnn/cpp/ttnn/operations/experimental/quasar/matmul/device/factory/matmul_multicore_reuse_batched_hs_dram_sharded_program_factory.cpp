@@ -44,6 +44,12 @@ using tt::tt_metal::KernelSpec;
 using tt::tt_metal::KernelSpecName;
 using tt::tt_metal::ProgramRunArgs;
 using tt::tt_metal::ProgramSpec;
+using tt::tt_metal::ScratchpadBinding;
+using tt::tt_metal::ScratchpadSpec;
+using tt::tt_metal::ScratchpadSpecName;
+using tt::tt_metal::SemaphoreBinding;
+using tt::tt_metal::SemaphoreSpec;
+using tt::tt_metal::SemaphoreSpecName;
 using tt::tt_metal::TensorBinding;
 using tt::tt_metal::TensorParameter;
 using tt::tt_metal::TensorParamName;
@@ -175,13 +181,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     tt::DataFormat interm0_data_format = operations::experimental::quasar::matmul::utilities::get_interm_data_format(
         packer_l1_acc_en, fp32_dest_acc_en, output_data_format);
 
-    // Fp32 partials reload into DEST between K blocks through UnpackToDest (the compute kernel wraps the copy in
-    // tile_regs_borrow/return). A fused bias add reads the partials as an FPU SrcA operand, which UnpackToDest
-    // cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the bias path reads an alias DFB
-    // like the WH/BH factories (#67010).
-    const bool reload_partials_to_dest =
-        fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32 && !bias_tensor.has_value();
-
     // Tile sizes
     uint32_t in0_single_tile_size = in0_tile.get_tile_size(in0_data_format);
     uint32_t in1_single_tile_size = in1_tile.get_tile_size(in1_data_format);
@@ -235,7 +234,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     const DFBSpecName IN1_DFB{"in1"};
     const DFBSpecName BIAS_DFB{"bias"};
     const DFBSpecName OUT_DFB{"out"};
-    const DFBSpecName INTERMED0_DFB{"intermed0"};
+    // The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by
+    // the compute semaphore PACKED_SEM (not a self-loop DFB).
+    const ScratchpadSpecName INTERMED0_SCRATCH{"intermed0"};
+    const SemaphoreSpecName PACKED_SEM{"packed"};  // partials packed -> reload, capacity 1
 
     const TensorParamName IN0{"in0"};
     const TensorParamName IN1{"in1"};
@@ -268,26 +270,22 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         .data_format_metadata = output_data_format,
         .tile_format_metadata = output_tile,
     };
-    const bool share_out_interm_buffer =
-        interm0_data_format == output_data_format && (!packer_l1_acc_en || out_num_entries == interm0_num_entries);
-    DataflowBufferSpec intermed0_dfb_spec{
-        .unique_id = INTERMED0_DFB,
-        .entry_size = interm0_single_tile_size,
-        .num_entries = share_out_interm_buffer ? out_num_entries : interm0_num_entries,
+    // One tile when K is not split: the kernel names the scratchpad either way.
+    ScratchpadSpec intermed0_scratch_spec{
+        .unique_id = INTERMED0_SCRATCH,
+        .size_per_node = (num_blocks > 1 ? interm0_num_entries : 1) * interm0_single_tile_size,
         .data_format_metadata = interm0_data_format,
         .tile_format_metadata = output_tile,
     };
-    if (share_out_interm_buffer) {
-        out_dfb_spec.advanced_options.alias_with = {INTERMED0_DFB};
-        intermed0_dfb_spec.advanced_options.alias_with = {OUT_DFB};
-    }
+    // Orders the partials' PACK writes before the UNPACK reload.
+    SemaphoreSpec packed_sem{.unique_id = PACKED_SEM, .target_nodes = all_cores_in_rect_grid};
+    packed_sem.advanced_options.max_value = 1;
 
     Group<DataflowBufferSpec> dataflow_buffers;
-    dataflow_buffers.reserve(bias_tensor.has_value() ? 6 : 5);
+    dataflow_buffers.reserve(bias_tensor.has_value() ? 5 : 4);
     dataflow_buffers.push_back(std::move(in0_dfb_spec));
     dataflow_buffers.push_back(std::move(in1_dfb_spec));
     dataflow_buffers.push_back(std::move(out_dfb_spec));
-    dataflow_buffers.push_back(std::move(intermed0_dfb_spec));
     if (bias_tensor.has_value()) {
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = BIAS_DFB,
@@ -539,7 +537,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     compute_hw.unpack_modes = {
         {IN0_DFB, UnpackMode::UnpackToSrc},
         {IN1_DFB, UnpackMode::UnpackToSrc},
-        {INTERMED0_DFB, reload_partials_to_dest ? UnpackMode::UnpackToDest : UnpackMode::UnpackToSrc},
     };
     if (bias_tensor.has_value()) {
         compute_hw.unpack_modes.insert({BIAS_DFB, UnpackMode::UnpackToSrc});
@@ -572,17 +569,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
                     .accessor_name = "cb_out",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
-                DFBBinding{
-                    .dfb_spec_name = INTERMED0_DFB,
-                    .accessor_name = "cb_intermed0",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
-                DFBBinding{
-                    .dfb_spec_name = INTERMED0_DFB,
-                    .accessor_name = "cb_intermed0",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
             },
+        .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = PACKED_SEM, .accessor_name = "packed"}},
+        .scratchpad_bindings = {ScratchpadBinding{
+            .scratchpad_spec_name = INTERMED0_SCRATCH, .accessor_name = "cb_intermed0"}},
         .compile_time_args =
             {
                 {"in0_block_w", in0_block_w},
@@ -656,6 +646,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         .name = "matmul_multi_core_reuse_batched_hs_dram_sharded",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = {std::move(packed_sem)},
+        .scratchpads = {std::move(intermed0_scratch_spec)},
         .tensor_parameters = std::move(tensor_parameters),
         .work_units =
             {

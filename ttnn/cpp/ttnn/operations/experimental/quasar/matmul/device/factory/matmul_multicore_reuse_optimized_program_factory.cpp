@@ -36,7 +36,10 @@ namespace {
 const DFBSpecName RO_IN0_DFB{"in0"};
 const DFBSpecName RO_IN1_DFB{"in1"};
 const DFBSpecName RO_OUT_DFB{"out"};
-const DFBSpecName RO_INTERM0_DFB{"intermed0"};
+// The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by the
+// compute semaphore RO_PACKED_SEM (not a self-loop DFB).
+const ScratchpadSpecName RO_INTERM0_SCRATCH{"intermed0"};
+const SemaphoreSpecName RO_PACKED_SEM{"packed"};  // partials packed -> reload, capacity 1
 const DFBSpecName RO_IN0_TRANSPOSE_DFB{"in0_transposed"};
 
 const TensorParamName RO_IN0_TENSOR{"in0"};
@@ -297,11 +300,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
         dataflow_buffers.push_back(std::move(in1_dfb));
     }
 
-    // out / intermed0: separate buffers, or aliased (shared memory) when the legacy factory shared
-    // one CB across c_4 and c_5. Total sizes of aliased DFBs must be equal; in the shared legacy
-    // case the formats match so the out and interm0 entry sizes are equal by construction.
-    const bool separate_out_interm =
-        (interm0_data_format != output_data_format) || (untilize_out && (in1_num_subblocks > 1));
+    // out. The partials (intermed0) are a compute scratchpad, declared with the ProgramSpec below.
     {
         DataflowBufferSpec out_dfb{
             .unique_id = RO_OUT_DFB,
@@ -313,26 +312,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
         if (output_is_sharded) {
             out_dfb.borrowed_from = RO_OUT_TENSOR;
         }
-        DataflowBufferSpec interm0_dfb{
-            .unique_id = RO_INTERM0_DFB,
-            .entry_size = interm0_single_tile_size,
-            .num_entries = out_CB_tiles,
-            .data_format_metadata = interm0_data_format,
-            .tile_format_metadata = output_tile,
-        };
-        if (!separate_out_interm) {
-            // Aliased DFBs: each must name every other member (strict clique of 2). The legacy
-            // shared CB backed its single L1 region with the output tensor when output was sharded;
-            // the aliased-DFB validator requires borrowed_from to be consistent across the group, so
-            // both members borrow from RO_OUT_TENSOR (same backing memory) when output is sharded.
-            out_dfb.advanced_options.alias_with = {RO_INTERM0_DFB};
-            interm0_dfb.advanced_options.alias_with = {RO_OUT_DFB};
-            if (output_is_sharded) {
-                interm0_dfb.borrowed_from = RO_OUT_TENSOR;
-            }
-        }
         dataflow_buffers.push_back(std::move(out_dfb));
-        dataflow_buffers.push_back(std::move(interm0_dfb));
     }
 
     if (in0_transpose_tile) {
@@ -471,12 +451,6 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
 
     ComputeHardwareConfig compute_hw_config =
         ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config.value());
-    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
-    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without loss; going through SrcA
-    // would round them to TF32. The compute kernel wraps the reload in tile_regs_borrow/return (#62102).
-    if (fp32_dest_acc_en && interm0_data_format == tt::DataFormat::Float32) {
-        compute_hw_config.unpack_modes.emplace(RO_INTERM0_DFB, UnpackMode::UnpackToDest);
-    }
 
     // ---- Compute kernel(s) — one KernelSpec per core group, preserving the per-group block-count CTA ----
     auto make_compute = [&](const KernelSpecName& unique_id, uint32_t num_blocks_per_core_group) {
@@ -487,14 +461,6 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                 .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = DFBEndpointType::CONSUMER},
             DFBBinding{
                 .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = DFBEndpointType::PRODUCER},
-            DFBBinding{
-                .dfb_spec_name = RO_INTERM0_DFB,
-                .accessor_name = "cb_intermed0",
-                .endpoint_type = DFBEndpointType::PRODUCER},
-            DFBBinding{
-                .dfb_spec_name = RO_INTERM0_DFB,
-                .accessor_name = "cb_intermed0",
-                .endpoint_type = DFBEndpointType::CONSUMER},
         };
         if (in0_transpose_tile) {
             // The compute kernel both produces (transposes into) and consumes the transposed in0 DFB.
@@ -509,7 +475,7 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
         }
         // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
         // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
-        // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+        // (the TT-1.x default) for all of them.
         auto hw_config = compute_hw_config;
         for (const auto& binding : dfb_bindings) {
             if (binding.endpoint_type == DFBEndpointType::CONSUMER) {
@@ -524,6 +490,9 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
                                       "bmm_large_block_zm_fused_bias_activation_metal2.cpp"),
             .compiler_options = {.defines = compute_defines},
             .dfb_bindings = std::move(dfb_bindings),
+            .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = RO_PACKED_SEM, .accessor_name = "packed"}},
+            .scratchpad_bindings = {ScratchpadBinding{
+                .scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"}},
             .compile_time_args =
                 {
                     {"in0_block_w", in0_block_w},
@@ -628,10 +597,21 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     }
 
     // ---- Assemble spec + run args ----
+    // Orders the partials' PACK writes before the UNPACK reload.
+    SemaphoreSpec packed_sem{.unique_id = RO_PACKED_SEM, .target_nodes = all_cores};
+    packed_sem.advanced_options.max_value = 1;
+
     ProgramSpec spec{
         .name = "matmul_multicore_reuse_optimized",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = {std::move(packed_sem)},
+        // One tile when K is not split: the kernel names the scratchpad either way.
+        .scratchpads = {ScratchpadSpec{
+            .unique_id = RO_INTERM0_SCRATCH,
+            .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
+            .data_format_metadata = interm0_data_format,
+            .tile_format_metadata = output_tile}},
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };
