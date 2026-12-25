@@ -57,6 +57,12 @@ inline void kv_ack() {
 
 Popped* inpop;
 uint32_t in, rs, ag;
+// One sender per team at a time: overlapping multicasts of several senders into the same rectangles stop the NoC (a hang
+// with writes never acknowledged). The token sits in word 5 of the persistent tensor and moves on once the sender's
+// writes are acknowledged; the first block of every stage is core 0's. No token can come before this kernel has read
+// the start value: a sender needs this core's grant first.
+uint32_t tokens;
+bool first_send = true;  // nobody sends before block 0 of the launch
 // One matmul's activations: block b comes from core own * b of the team (xn of that core), 8 R tiles per ring slot.
 void summa(uint32_t nb, uint32_t own, uint32_t tiles) {
     Popped& pop = *inpop;
@@ -70,12 +76,17 @@ void summa(uint32_t nb, uint32_t own, uint32_t tiles) {
             ga++;
         }
         invalidate_l1_cache();
-        if (!sent && ga > mine && *sem_ptr(SEM_IACK) >= 25 * (turns + 1)) {
+        const bool my_turn = (first_send && s == 0) || rd_word(sync + 16 * 5) != tokens;
+        if (!sent && my_turn && ga > mine && *sem_ptr(SEM_IACK) >= 25 * (turns + 1)) {
             const uint32_t q = seq0 + mine, slot = q % IN_SLOTS;
             mcast(ar + O_XN, in + slot * 8 * R * T16, tiles * T16, true);
             vu32* w = sem_ptr(SEM_WORD);
             *w = q + 1;
             mcast_word(get_semaphore(SEM_WORD), get_semaphore(SEM_IFLAG0 + slot), true);
+            noc_async_write_barrier();
+            if (first_send && s == 0) first_send = false;
+            else tokens++;
+            inc_xy(xy[mine + 1 < nb ? (mine + 1) * own : 0], sync + 16 * 5);
             turns++;
             sent = true;
         }
@@ -182,6 +193,7 @@ void kernel_main() {
     in = get_write_ptr(CB_IN);
     rs = rd_word(sync + 16 * 2);  // monotonic over launches: packets landed for this core
     ag = rd_word(sync + 16 * 3);
+    tokens = rd_word(sync + 16 * 5);
     ts(0);
     {  // the call's control page and the constant tiles
         const InterleavedAddrGen<true> gc = {.bank_base_address = get_common_arg_val<uint32_t>(NL + 1), .page_size = CTRL_BYTES};

@@ -72,6 +72,15 @@ def main():
                 b = 128
                 same = [torch.equal(y[:100], x[:100]), torch.equal(y[b : b + n - a0], x[a0:n])]
                 print(f"R {R}: rows (100 tokens at 0, {n - a0} at {a0}) in one call == solo {same}; last rows {last}", flush=True)
+            if int(os.environ.get("PF_STRESS", 0)):  # repeat full chunks at a late start: same bits, no hang
+                N, a, t0 = int(os.environ["PF_STRESS"]), (n // C - 1) * C, time.time()
+                bad = 0
+                for i in range(N):
+                    pf.run(prog, [(ids[a : a + C].tolist(), a, table)])
+                    y = ttnn.to_torch(ttnn.get_device_tensors(xo)[0])[0, 0]
+                    bad += not torch.equal(y, x[a : a + C])
+                    if i % 20 == 19:
+                        print(f"STRESS R {R}: {i + 1} chunks at {a}, {bad} differ, {time.time() - t0:.1f} s", flush=True)
             if time_n and R == max(Rs):
                 tt, tab = (ids.tolist() * (time_n // n + 1))[:time_n], torch.arange(blocks)
                 ttnn.synchronize_device(mesh)
