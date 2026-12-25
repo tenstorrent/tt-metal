@@ -226,7 +226,7 @@ inline void _llk_unpack_AB_mop_config_(
             {
                 // Partial faces (< 16 rows) use per-face handoff matching detail::program_eltwise_binary_mop.
                 const bool partial_face            = face_r_dim_a < MAX_FPU_ROWS;
-                const std::uint32_t replay_buf_len = num_faces * (partial_face ? 4 : 2) + 1;
+                const std::uint32_t replay_buf_len = num_faces * (partial_face ? 4 : 2) + 2;
                 load_replay_buf(
                     0,
                     replay_buf_len,
@@ -245,6 +245,7 @@ inline void _llk_unpack_AB_mop_config_(
                             }
                             TTI_UNPACR(p_srcs::SrcB, 0b00000001, 0, 0, 0, 1, 1, p_unpacr::RAREFYB_DISABLE, 0, 0, 0, 0, 1);
                         }
+                        TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_TDMA | p_stall::STALL_SYNC, p_stall::UNPACK);
                         TTI_SETADCZW(p_setadc::UNP_AB, 0, 0, 0, 0, 0b1111);
                     });
                 ckernel_template tmp(1, 1, TT_OP_REPLAY(0, replay_buf_len, 0, 0));
@@ -271,6 +272,14 @@ inline void _llk_unpack_AB_mop_config_(
         }
     }
 }
+
+namespace llk_unpack_ab_internal_bh
+{
+// True when the active _llk_unpack_AB_init_ configured a multi-face partial-face REPLAY MOP (face_r_dim < 16),
+// which must throttle TRISC0 via UNPACK_SYNC_SEM so a subsequent _llk_unpack_A_init_ cannot overwrite the
+// active REPLAY/MOP state while the last partial-face tile is still draining on T6.
+inline bool sync_partial_face_replay = false;
+} // namespace llk_unpack_ab_internal_bh
 
 /**
  * @brief Initialize unpacker to unpack two source operands A and B into SrcA and SrcB registers
@@ -324,6 +333,8 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, cons
         const std::uint32_t face_r_dim_a = tensor_shape_a.face_r_dim;
         const std::uint32_t face_r_dim_b = tensor_shape_b.face_r_dim;
         const std::uint32_t num_faces    = tensor_shape_a.total_num_faces();
+
+        llk_unpack_ab_internal_bh::sync_partial_face_replay = (face_r_dim_a < FACE_R_DIM);
 
         hal_lib::wait_for_idle();
         hal_lib::reset_config_context();
@@ -516,6 +527,11 @@ inline void _llk_unpack_AB_(
     else
     {
         LLK_ASSERT(is_valid_L1_address(address_a) && is_valid_L1_address(address_b), "L1 addresses must be in valid L1 memory region");
+
+        if (__builtin_expect(llk_unpack_ab_internal_bh::sync_partial_face_replay, 0))
+        {
+            hal_lib::wait_for_next_context(2);
+        }
 
         TT_SETDMAREG(0, LOWER_HALFWORD(address_a), 0, LO_16(p_gpr_unpack::TMP_LO));
         TT_SETDMAREG(0, LOWER_HALFWORD(address_b), 0, LO_16(p_gpr_unpack::TMP_HI));
