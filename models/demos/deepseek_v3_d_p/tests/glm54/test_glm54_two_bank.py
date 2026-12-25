@@ -323,8 +323,8 @@ class _Stage:
         for slot in range(NUM_SLOTS):
             for layer in range(len(LOOP_LAYERS)):
                 owner, base = state.layout.entry(slot, layer)
-                slices.append(raw[owner, base : base + 128])
-        return torch.stack(slices).view(NUM_SLOTS, len(LOOP_LAYERS), 128, -1)
+                slices.append(raw[owner, base : base + state.layout.rows])
+        return torch.stack(slices).view(NUM_SLOTS, len(LOOP_LAYERS), state.layout.rows, -1)
 
     def persistent_cache(self):
         return torch.cat([self.cache_natural(), self.saved_rows()], dim=2)
@@ -437,8 +437,9 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         assert not changed[1 - slot].any(), f"slot {slot} chunk {start}: pass 2 changed the other slot's saved KV"
         for L in LOOP_LAYERS:
             cache = after[slot, LOOP_LAYERS.index(L)]
-            q = torch.arange(max(0, end - 128), end)
-            saved = stage.logical(cache[MAX_POSITIONS + q % 128])
+            rows = stage.window.layout.rows
+            q = torch.arange(max(0, end - rows), end)
+            saved = stage.logical(cache[MAX_POSITIONS + q % rows])
             assert_equal(
                 torch.cat(active_kv_rows[(slot, L)])[-len(q) :], saved, name=f"saved KV slot {slot} layer {L} end {end}"
             )

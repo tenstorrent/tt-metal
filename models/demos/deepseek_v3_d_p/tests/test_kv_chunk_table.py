@@ -655,7 +655,7 @@ def glm54_table(tmp_path, monkeypatch, request):
         if 2 in part.loop_passes:
             window = SlidingWindowCache.__new__(SlidingWindowCache)
             window.layout = SlidingWindowLayout(slots, 28, 4096)
-            window.saved_kv = storage(0x3000_0000 + offset, (1, 1, slots * 128, 656))
+            window.saved_kv = storage(0x3000_0000 + offset, (1, 1, window.layout.saved_rows, 656))
         runtime = object.__new__(TtGlm54Runtime)
         runtime.mesh_device = mesh
         runtime.hf_config = config
@@ -725,14 +725,14 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_e
         assert adapter.cache_layer_rows(idx, 106) == {i: i for i in ids}
     assert [adapter.layer_position_range(i, 5216) for i in (53, 54, 81, 82)] == [
         (0, 5216),
-        (0, 128),
-        (0, 128),
+        (0, 256),
+        (0, 256),
         (0, 5216),
     ]
 
     assert _layer_runs(range(106), 5216, adapter.layer_position_range) == [
         (0, 54, 0, 5216),
-        (54, 82, 0, 128),
+        (54, 82, 0, 256),
         (82, 106, 0, 5216),
     ]
     plan = _cache_plan(table, None)
@@ -745,10 +745,10 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_e
         assert table.config_name(i) == f"{i:02d}" and table.config(i).num_layers == 106
         assert tuple(p for p in range(106) if table.lookup(p, 0, 0, i).size_bytes) == ids
     assert table.config(2).tensor_type == d.KvChunkTensorType.Snapshot
-    assert table.config(2).max_sequence_length == 128
+    assert table.config(2).max_sequence_length == 256
     assert [table.config(i).chunk_n_tokens for i in range(3)] == [32, 32, 1]
     assert table.config(2).chunk_size_bytes == 704
-    assert table.num_position_chunks(2) == 128
+    assert table.num_position_chunks(2) == 256
     assert len(layers.index) == 21
     slots = table.config(0).num_slots
     assert table.num_configs() == 3
@@ -792,12 +792,10 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_e
     rank = 0 if slots == 6 else 2
     for layer in layers.window:
         for slot in (0, slots - 1):
-            for pos in range(128):
+            for pos in range(256):
                 loc = table.lookup(layer, pos, slot, 2)
-                bank = (slot % 2) * 4 + pos // 32
-                assert loc.noc_addr == (bank << 32) | (
-                    0x3000_0000 + rank * 0x0100_0000 + (slot // 2 * 32 + pos % 32) * 704
-                )
+                bank = pos // 32
+                assert loc.noc_addr == (bank << 32) | (0x3000_0000 + rank * 0x0100_0000 + (slot * 32 + pos % 32) * 704)
                 assert loc.size_bytes == 704
                 fid = table.get_device_group(loc.device_group_index).fabric_node_ids[0]
                 assert (int(fid.mesh_id), int(fid.chip_id)) == (rank, layer - 54)
@@ -850,7 +848,7 @@ def test_glm54_mtp_migration(glm54_table, monkeypatch):
     driver._issue([(0, slot, 5216)], kv_table=table)
     assert [(c["layer_start"], c["layer_end_exclusive"], c["pos_end_exclusive"]) for c in calls] == [
         (0, 54, 5216),
-        (54, 82, 128),
+        (54, 82, 256),
         (82, end, 5216),
     ]
 
@@ -874,8 +872,8 @@ def test_glm54_verify_migrated_window_and_token_caches(glm54_table, monkeypatch)
         return _verify_dst_vs_src_bytes(table, devices, [(0, 1, 32)], [layer, 54])
 
     assert verify()
-    assert len(reads) == 2 * (2 + 128)
-    for cfg, row, pos in [(0, layer, 0), (1, layer, 0), (2, 54, 127)]:
+    assert len(reads) == 2 * (2 + 256)
+    for cfg, row, pos in [(0, layer, 0), (1, layer, 0), (2, 54, 255)]:
         corrupt = table.lookup(row, pos, 1, cfg).noc_addr
         assert not verify()
 
@@ -963,10 +961,10 @@ def test_glm54_window_snapshot_sources(chips, banks):
     for slot in range(layout.slots):
         for layer in range(layout.layers):
             rows = layout.snapshot_rows(slot, layer, banks=banks, address=4096, stride=704)
-            for expected, (pos, chip, bank, addr) in zip(range(128), rows, strict=True):
+            for expected, (pos, chip, bank, addr) in zip(range(256), rows, strict=True):
                 assert pos == expected and chip == layer % chips
                 offset, row = divmod((addr - 4096) // 704, 32)
                 local_layer = slot if chips == 32 else slot * 2 + layer // 16
-                assert (offset * banks + bank) * 32 + row == local_layer * 128 + pos
+                assert (offset * banks + bank) * 32 + row == local_layer * 256 + pos
                 assert (chip, bank, addr) not in seen
                 seen.add((chip, bank, addr))

@@ -252,10 +252,10 @@ sub-tile write offset is rejected outright (`update_padded_kv_cache` asserts `kv
 and the kernel's staircase disagrees with the host mirror off-tile). The replay is PCC-idempotent because
 the rope table is keyed on absolute position, though it is not bit-idempotent.
 
-For GLM-5.4, use turns aligned to 32 tokens. After the 128-row history wraps, the next
-query requires the 127 preceding rows. Rewinding more than one token would require a
-saved snapshot, so the producer rejects that continuation. Starting a new request at
-position zero is always safe.
+For GLM-5.4, the pass-2 history keeps 256 rows and the next query requires the 127 preceding
+rows. After the history wraps, a rewind of up to 129 tokens keeps those rows, which covers the
+≤31 replayed tokens of a continued turn. The producer rejects a longer rewind, which would
+require a saved snapshot. Starting a new request at position zero is always safe.
 
 Every length the producer reports stays **absolute** — measured from cache position 0, never relative to
 the turn — because `actual_end` is a cache position. When a conversation no longer has room for another

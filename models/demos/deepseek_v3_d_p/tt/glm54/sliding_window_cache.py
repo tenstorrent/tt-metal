@@ -3,8 +3,9 @@
 
 """GLM-5.4 pass-2 storage. One serial writer per stage. The transformer owns
 the saved KV for each layer and slot for the lifetime of that runtime. A nonzero
-start requires saved KV ending at that exact position. To rewind after the
-window has wrapped, restore the corresponding prefix snapshot first.
+start requires saved KV for the 127 positions before it. To rewind further than
+GLM54Config.max_loop_rewind() once the ring has wrapped, restore the
+corresponding prefix snapshot first.
 No migration consumer may read an entry concurrently with an update.
 
 Consecutive pass-2 layers share one SAVE_RESTORE transfer. On a 12x10 grid
@@ -17,22 +18,28 @@ from dataclasses import dataclass
 import ttnn
 from models.demos.common.prefill.runners.kv_bank_alignment import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 from models.demos.common.prefill.runners.stage_layout import chip_host_tag, host_name_of_tag
+from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache
 
 
 @dataclass(frozen=True)
 class SlidingWindowLayout:
+    """``window``: positions a query attends. ``rows``: ring rows stored per slot and layer."""
+
     slots: int
     layers: int
     chunk: int
     chips: int = 32
     window: int = 128
+    rows: int = GLM54Config.LOOP_WINDOW_ROWS
 
     def __post_init__(self):
         if self.slots < 1 or self.layers < 1 or self.chips not in (16, 32) or self.window != 128:
             raise ValueError(f"Unsupported sliding window cache geometry {self}")
         if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
             raise ValueError("Expected whole 32-row stripes at least as long as the window")
+        if self.rows < self.window or self.rows % NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK:
+            raise ValueError("Expected whole 32-row stripes of storage covering the window")
 
     @classmethod
     def from_config(cls, config, slots: int, chunk: int, chips: int) -> "SlidingWindowLayout":
@@ -46,13 +53,13 @@ class SlidingWindowLayout:
 
     @property
     def saved_rows(self) -> int:
-        return self.slots * (self.slot_stride // self.chips) * self.window
+        return self.slots * (self.slot_stride // self.chips) * self.rows
 
     def entry(self, slot, layer):
         if not (0 <= slot < self.slots and 0 <= layer < self.layers):
             raise IndexError((slot, layer))
         local, owner = divmod(slot * self.slot_stride + layer, self.chips)
-        return owner, local * self.window
+        return owner, local * self.rows
 
     def snapshot_rows(
         self, slot: int, layer: int, *, banks: int, address: int, stride: int
@@ -60,7 +67,7 @@ class SlidingWindowLayout:
         """One migration row per ring position. DRAM banks rotate every 32 rows."""
         owner, base = self.entry(slot, layer)
         size = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-        for pos in range(self.window):
+        for pos in range(self.rows):
             stripe, row = divmod(base + pos, size)
             offset, bank = divmod(stripe, banks)
             yield pos, owner, bank, address + (offset * size + row) * stride
@@ -147,6 +154,7 @@ class SlidingWindowCache:
             layer=layer,
             layers=self.layout.slot_stride,
             slots=self.layout.slots,
+            history_rows=self.layout.rows,
             sp_axis=self.sp_axis,
             semaphore=self.semaphore,
         )

@@ -803,10 +803,11 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
                 ):
                     _new_request(slot, next_req_id, cfg, rng, prefix_len=prefix, turn_idx=slot.turn_idx + 1)
                     # A partial final KV stripe is replayed on the next turn. The GLM-5.4
-                    # history only retains the last W rows, of which the next query needs W-1.
+                    # history must still hold the rows the next query attends.
                     if slot.prefix_len and ADAPTER is not None and ADAPTER.name == "glm_5_4":
-                        window = ADAPTER.model_config.LOOP_WINDOW_SIZE
-                        if push.actual_end > window and push.actual_end - slot.prefix_len > 1:
+                        config = ADAPTER.model_config
+                        rewind = push.actual_end - slot.prefix_len
+                        if push.actual_end > config.LOOP_WINDOW_ROWS and rewind > config.max_loop_rewind():
                             raise ValueError(
                                 f"GLM-5.4 cannot resume at {slot.prefix_len} after {push.actual_end} tokens "
                                 "without a window snapshot. Use 32-token aligned turns."

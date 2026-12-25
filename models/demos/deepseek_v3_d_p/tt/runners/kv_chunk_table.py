@@ -639,7 +639,7 @@ def _build_and_serialize_merged_kv_chunk_table(
         cfg = disagg.KvChunkAddressTableConfig()
         cfg.num_layers = configs[kvpe_config_name].num_layers
         cfg.num_slots = num_users
-        cfg.max_sequence_length = window.window
+        cfg.max_sequence_length = window.rows
         # Each saved token is one snapshot entry, including the DRAM page alignment.
         cfg.chunk_n_tokens = 1
         # Saved rows use the same scaled FP8 allocation as MLA, checked on the window owner.

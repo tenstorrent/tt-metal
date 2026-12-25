@@ -177,12 +177,12 @@ def _window_rows(cache, layer: int, slot: int, start: int, end: int) -> torch.Te
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
 
     layout = cache.layout
-    if not 0 <= start < end or end - start > layout.window:
-        raise ValueError(f"the window keeps {layout.window} positions, not [{start},{end})")
+    if not 0 <= start < end or end - start > layout.rows:
+        raise ValueError(f"the window keeps {layout.rows} positions, not [{start},{end})")
     owner, base = layout.entry(slot, layer)
     rows = striped_cache_to_host(cache.saved_kv, cache.saved_kv.device(), cache.sp_axis)
     rows = rows.reshape(layout.chips, layout.saved_rows, -1)
-    return rows[owner, base + torch.arange(start, end) % layout.window]
+    return rows[owner, base + torch.arange(start, end) % layout.rows]
 
 
 def read_glm54_cache(
