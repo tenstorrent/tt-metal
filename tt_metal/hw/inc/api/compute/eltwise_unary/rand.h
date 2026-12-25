@@ -22,7 +22,7 @@ namespace ckernel {
  * The DST register buffer must be in acquired state via *acquire_dst* call.
  * This call is blocking and is only available on the compute engine.
  * This operation records replay slots 0-15 when scale is finite and at least
- * 2^-95, and slots 0-16 otherwise (slots 0-26 on Quasar). Callers sharing the
+ * 2^-95, and slots 0-16 otherwise (none on Quasar). Callers sharing the
  * replay buffer with other SFPU operations must reinitialize it as needed.
  * On Wormhole, this operation also programs LREG12 and LREG13. Callers must
  * restore those programmable constants before another SFPU operation relies on them.

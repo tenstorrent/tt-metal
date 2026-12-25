@@ -62,21 +62,6 @@ constexpr std::uint32_t NORMALIZATION_EXPONENT = 31;
 constexpr std::uint32_t FP32_HALF_BITS = 16;
 constexpr std::uint32_t FP32_HALF_MASK = 0xFFFF;
 
-// Body = head (x ^= index, mix, SFPCAST, SFPSETSGN) + tail (SFPIADD, SFPMAD, SFPSHFT, SFPSTORE); the
-// per-row-normalize path issues SFPMULI between the two replays.
-constexpr std::uint32_t RAND_MUL_ROUND_LEN = 5;  // instructions in _rand_mul_round_
-constexpr std::uint32_t RAND_SHIFT_XOR_LEN = 2;  // the SFPSHFT + SFPXOR pair between rounds
-constexpr std::uint32_t RAND_KEY_XOR_LEN = 1;    // the key XOR after round 1
-constexpr std::uint32_t RAND_MIX_LEN = 3 * RAND_MUL_ROUND_LEN + 2 * RAND_SHIFT_XOR_LEN + RAND_KEY_XOR_LEN;  // = 20
-constexpr std::uint32_t RAND_TO_UNIT_LEN = 2;
-constexpr std::uint32_t RAND_HEAD_LEN = 1 + RAND_MIX_LEN + RAND_TO_UNIT_LEN;
-constexpr std::uint32_t RAND_TAIL_LEN = 4;
-constexpr std::uint32_t RAND_REPLAY_SLOT = 0;
-constexpr std::uint32_t RAND_TAIL_SLOT = RAND_REPLAY_SLOT + RAND_HEAD_LEN;
-constexpr std::uint32_t RAND_BODY_LEN = RAND_HEAD_LEN + RAND_TAIL_LEN;
-constexpr std::uint32_t RAND_REPLAY_DEPTH = 32;
-static_assert(RAND_REPLAY_SLOT + RAND_BODY_LEN <= RAND_REPLAY_DEPTH, "the recorded body must fit the replay buffer");
-
 // One generator's state. In .bss, so zero (ready == false) at the start of every kernel launch.
 struct RandStream {
     bool ready;
@@ -236,9 +221,9 @@ inline void rand_stream_init(const std::uint32_t seed) {
 
 /**
  * @brief Overwrite one face of Dest with uniform draws from [from, from + scale] (FP32 bit patterns).
- * @note Without init_rand in this launch, continues the persistent stream. Programs ADDR_MOD_6 and
- *       re-records replay slots 0-26 every call (record-only, TEN-4690), so other ops may use either
- *       in between. Clobbers LREG0-LREG7.
+ * @note Without init_rand in this launch, continues the persistent stream. Programs ADDR_MOD_6 every
+ *       call, so other ops may use it in between. Inline body, no replay, so other ops' recorded
+ *       replays stay valid. Clobbers LREG0-LREG7.
  */
 template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_rand(const std::uint32_t from, std::uint32_t scale) {
@@ -263,26 +248,23 @@ inline void calculate_rand(const std::uint32_t from, std::uint32_t scale) {
 
     _rand_begin_face_<p_sfpu::LREG3, ITERATIONS>(stream);
 
-    load_replay_buf<RAND_REPLAY_SLOT, RAND_BODY_LEN, false /* exec_while_loading */>([] {
-        _rand_row_head_();
-        _rand_row_tail_();
-    });
-
     // Prime pass 0.
     TTI_SFPSHFT(MIX_SHIFT_R16, p_sfpu::LREG3, p_sfpu::LREG0, SFPSHFT_MOD1_IMM_SRC_C);
 
-    // Unrolled so loop control does not open a gap between replays.
+    // Issued inline: the replay buffer is shared, and a 27-slot body would overlap the HiFi broadcast
+    // schedule at the top of bank 0. Unrolled so loop control does not open a gap between passes.
     if (normalize_per_row) {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            TTI_REPLAY(RAND_REPLAY_SLOT, RAND_HEAD_LEN, 0 /* last */, 0 /* set_mutex */, 0 /* exec */, 0 /* load */);
+            _rand_row_head_();
             TTI_SFPMULI(FP16B_TWO_POW_NEG_31, p_sfpu::LREG4, 0 /* instr_mod1 */);
-            TTI_REPLAY(RAND_TAIL_SLOT, RAND_TAIL_LEN, 0 /* last */, 0 /* set_mutex */, 0 /* exec */, 0 /* load */);
+            _rand_row_tail_();
         }
     } else {
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
-            TTI_REPLAY(RAND_REPLAY_SLOT, RAND_BODY_LEN, 0 /* last */, 0 /* set_mutex */, 0 /* exec */, 0 /* load */);
+            _rand_row_head_();
+            _rand_row_tail_();
         }
     }
 }
