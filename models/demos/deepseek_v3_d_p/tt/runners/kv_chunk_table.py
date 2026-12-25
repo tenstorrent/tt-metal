@@ -186,15 +186,14 @@ def build_and_serialize_kv_chunk_table(
     layer_rows=None,
     index_layer_ids=None,
     kda=None,
-    kvpe_alias_rows=None,
+    mtp_alias_count: int = 0,
     window_snapshot=None,
     kvpe_restore_stage=None,
 ) -> str:
     """Build the MLA block-cyclic KV chunk address table and serialize it to ``path`` for the
     inference server's SET_TABLE. Returns the path on success.
 
-    ``kvpe_alias_rows`` (``{alias row: source row}``): config-0 rows published at another row's
-    addresses, for decode MTP levels that share one KV cache. Merged (DSA) table only.
+    mtp_alias_count: extra decode levels sharing the final computed MTP row in config 0 (DSA only).
 
     ``kda`` (Kimi-K3/K3.1): a :class:`KdaTableSpec` describing the KDA state slabs. It adds the recurrent and
     convolution configs after the block-cyclic ones -- "01"/"02" after kvpe alone (K3), "02"/"03" after kvpe
@@ -261,7 +260,6 @@ def build_and_serialize_kv_chunk_table(
         index_kv_cache is None
         or layer_rows is None
         or index_layer_ids is None
-        or kvpe_alias_rows is not None
         or kda is not None
         or dflash_caches is not None
         or dflash_spec is not None
@@ -298,11 +296,11 @@ def build_and_serialize_kv_chunk_table(
             index_layer_ids=index_layer_ids,
             dflash_first_layer=dflash_first_layer,
             kvpe_layer_rows=layer_rows,
-            kvpe_alias_rows=kvpe_alias_rows,
+            mtp_alias_count=mtp_alias_count,
             window_snapshot=window_snapshot,
             kvpe_restore_stage=kvpe_restore_stage,
         )
-    assert kvpe_alias_rows is None, "kvpe_alias_rows is wired into the merged (DSA) table only"
+    assert not mtp_alias_count, "MTP sharing requires the merged (DSA) table"
 
     # Single config: the KVPE cache is the only one described, so its layout is the only one gathered.
     stage_layout = stage_layouts[0] if stage_layouts else None
@@ -355,7 +353,7 @@ def _build_and_serialize_merged_kv_chunk_table(
     index_layer_ids=None,
     dflash_first_layer=0,
     kvpe_layer_rows=None,
-    kvpe_alias_rows=None,
+    mtp_alias_count: int = 0,
     window_snapshot=None,
     kvpe_restore_stage=None,
 ) -> str:
@@ -373,8 +371,7 @@ def _build_and_serialize_merged_kv_chunk_table(
     numbered in compacted MLA-slot space (Kimi-K3). Without it a merged table would publish kvpe rows
     at slot numbers while the single-config path publishes them at layers.
 
-    ``kvpe_alias_rows``: ``{alias row: source row}`` past config 0's rows, each published at its source's
-    addresses. Config 0 widens to cover them; config 1 widens with it (one layer axis) but gets no aliases.
+    mtp_alias_count widens the shared layer axis. Only config 0 publishes the extra MTP entries.
 
     ``("kda_recurrent", spec)`` / ``("kda_convolution", spec)`` (Kimi-K3/K3.1): a :class:`KdaTableSpec`; these
     take the decimal names after the block-cyclic caches (00 kvpe / 01 index / 02 recurrent / 03 convolution
@@ -545,13 +542,16 @@ def _build_and_serialize_merged_kv_chunk_table(
         ), f"kvpe_layer_rows has {len(kvpe_layer_rows)} entries but config 0 spans {dense_rows} compacted slabs"
         configs[kvpe_config_name].num_layers = max(configs[kvpe_config_name].num_layers, max(kvpe_layer_rows) + 1)
 
-    if kvpe_alias_rows:
-        written_rows = configs[kvpe_config_name].num_layers
-        assert min(kvpe_alias_rows) >= written_rows > max(kvpe_alias_rows.values()), (
-            f"kvpe_alias_rows {kvpe_alias_rows} must add rows past config 0's {written_rows} written rows "
-            "and point back into them"
-        )
-        configs[kvpe_config_name].num_layers = max(kvpe_alias_rows) + 1
+    # The last computed row is the predictor. Use its published position after remapping:
+    # GLM-5.4 stores it at physical layer 78 but acknowledges it at pass 106.
+    kvpe_alias_rows = None
+    if mtp_alias_count:
+        if mtp_alias_count < 0 or index_config_name is None:
+            raise ValueError("MTP sharing requires a positive alias count and an index cache")
+        mla = configs[kvpe_config_name]
+        first = mla.num_layers
+        kvpe_alias_rows = {row: first - 1 for row in range(first, first + mtp_alias_count)}
+        mla.num_layers += mtp_alias_count
 
     for name, (kind, spec) in kda_configs.items():
         cfg = disagg.KvChunkAddressTableConfig()

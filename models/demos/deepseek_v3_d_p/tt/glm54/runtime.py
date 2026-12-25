@@ -76,12 +76,14 @@ class TtGlm54Runtime(TtPrefillRuntime):
         count = len(schedule) if num_my_layers is None else num_my_layers
         part = schedule.rank_slice(first, count)
         if (
-            c.mtp_levels
+            c.mtp_levels not in (0, 1)
             or c.dflash_enabled
             or count != self.model.num_layer_passes
             or (part.first_layer, part.num_layers) != (c.first_layer_idx, c.num_layers)
         ):
-            raise ValueError("GLM-5.4 migration requires the complete trunk without MTP or a drafter")
+            raise ValueError(
+                "GLM-5.4 migration requires the complete trunk, at most one computed MTP level and no DFlash"
+            )
 
         storage = kv_caches.kvpe.storage
         window = self.model.sliding_window_cache
@@ -136,7 +138,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             stages = self.kv_migration_stages(kv_caches, first_layer_idx, num_my_layers)
             stage_layouts = allgather_kv_stage_layouts(self.mesh_device, stages, self.config.mesh_shape)
         mla, index, windows = stage_layouts
-        layers = migration_layers(self.hf_config)
+        layers = migration_layers(self.hf_config, mtp_levels=self.config.mtp_levels)
         owners = [s for s in windows if s["count"]]
         if len(owners) != 1 or owners[0]["first_layer"] != 0 or owners[0]["count"] != len(layers.window):
             raise ValueError("Expected exactly one owner of all GLM-5.4 window snapshots")
@@ -163,6 +165,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             stage_layouts=[mla, index],
             layer_rows=layers.mla,
             index_layer_ids=layers.index,
+            mtp_alias_count=self.config.mtp_ack_levels - self.config.mtp_levels,
             window_snapshot=(self._window_layout(), layers.window, owners[0]),
             kvpe_restore_stage=replica,
         )

@@ -608,26 +608,33 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
             assert locs[0][0] == (bank << 32) | (layout["base_addr"] + offset * chunk_bytes), (config_id, layer)
 
 
-@pytest.fixture(params=[1, 4], ids=["sc1", "sc4"])
+@pytest.fixture(params=[(1, 0), (4, 0)], ids=["sc1", "sc4"])
 def glm54_table(tmp_path, monkeypatch, request):
     from models.demos.common.prefill.runners import prefill_producer
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
     from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
     from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache, SlidingWindowLayout
+    from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import enable_mtp_indexer_slot
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
+    ranks, depth = request.param
+    computed = int(depth > 0)
     adapter = GLM54Adapter()
     config = adapter.load_hf_config()
+    if computed:
+        enable_mtp_indexer_slot(config)
+    monkeypatch.setattr(prefill_producer, "MTP_LEVELS", computed)
+    monkeypatch.setattr(prefill_producer, "MTP_DECODE_LEVELS", depth)
     layers = migration_layers(config)
     monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
     monkeypatch.setattr(prefill_producer, "NUM_LAYERS", 106)
     monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
     layout = SimpleNamespace(mesh=(8, 4))
-    split = [(0, 106)] if request.param == 1 else [(0, 26), (26, 28), (54, 28), (82, 24)]
+    split = [(0, 106)] if ranks == 1 else [(0, 26), (26, 28), (54, 28), (82, 24)]
     adapter.validate_migration_placement(split, SimpleNamespace(is_single_host=True), layout.mesh)
-    slots = 6 if request.param == 1 else 36
+    slots = 6 if ranks == 1 else 36
     mesh = SimpleNamespace(shape=layout.mesh, dram_grid_size=lambda: SimpleNamespace(x=8))
 
     def storage(base, shape):
@@ -657,7 +664,8 @@ def glm54_table(tmp_path, monkeypatch, request):
             first_layer_idx=part.first_layer,
             num_layers=part.num_layers,
             is_last_rank=rank == len(split) - 1,
-            mtp_levels=0,
+            mtp_levels=computed,
+            mtp_ack_levels=depth,
             dflash_enabled=False,
             max_seq_len=8192,
             mesh_shape=layout.mesh,
@@ -667,7 +675,8 @@ def glm54_table(tmp_path, monkeypatch, request):
             cache_num_users=slots,
             chunk_size=4096,
         )
-        nindex = sum(first <= p < first + count for p in layers.index)
+        tail = computed if runtime.config.is_last_rank else 0
+        nindex = sum(first <= p < first + count for p in layers.index) + tail
         index = (
             SimpleNamespace(
                 shape=(slots * nindex, 1, 256, 128),
@@ -680,13 +689,15 @@ def glm54_table(tmp_path, monkeypatch, request):
         caches = SimpleNamespace(
             kvpe=SimpleNamespace(
                 format=MlaKvCacheFormat.SCALED_FP8,
-                storage=storage(0x1000_0000 + offset, (slots * part.num_layers, 1, 256, 656)),
+                storage=storage(0x1000_0000 + offset, (slots * (part.num_layers + tail), 1, 256, 656)),
             ),
             index=index,
         )
         stages = runtime.kv_migration_stages(caches, first, count)
         assert [s.count for s in stages] == [
-            sum(first <= p < first + count for p in ids) for ids in (layers.mla, layers.index, layers.window)
+            sum(first <= p < first + count for p in layers.mla) + tail,
+            nindex,
+            sum(first <= p < first + count for p in layers.window),
         ]
         for cache, stage in zip(gathered, stages):
             cache.append(_k31_stage(layout, rank, stage.first_layer, stage.count, stage.base_addr))
@@ -793,6 +804,57 @@ def test_glm54_106_positions_and_window_snapshot(glm54_table, tmp_path, expect_e
                 assert table.get_host(fid) == f"host-{0xABC0000+rank:08x}"
 
 
+@pytest.mark.parametrize(
+    "glm54_table", [(1, 1), (1, 4), (4, 7)], indirect=True, ids=["sc1-one", "sc1-four", "sc4-seven"]
+)
+def test_glm54_mtp_migration(glm54_table, monkeypatch):
+    from models.demos.common.prefill.runners import migration_driver, prefill_producer
+
+    table, _, layers, _ = glm54_table
+    end = 106 + prefill_producer.MTP_DECODE_LEVELS
+    assert [table.config(i).num_layers for i in range(3)] == [end] * 3
+    assert [tuple(c["rows"]) for c in migration_driver._cache_plan(table, None)] == [
+        (*layers.mla, *range(106, end)),
+        (*layers.index, 106),
+        layers.window,
+    ]
+    slot = table.config(0).num_slots - 1
+    # The last stage holds 24 coda layers (six full indexers) on SC4, the whole trunk on SC1.
+    rank, mla_count, index_count = (3, 25, 7) if slot == 35 else (0, 79, 22)
+    for cfg, base, count in [(0, 0x1000_0000, mla_count), (1, 0x2000_0000, index_count)]:
+        loc = table.lookup(106, 0, slot, cfg)
+        fid = table.get_device_group(loc.device_group_index).fabric_node_ids[0]
+        assert int(fid.mesh_id) == rank
+        assert loc.noc_addr == base + rank * 0x0100_0000 + ((slot + 1) * count - 1) * table.config(cfg).chunk_size_bytes
+    for row in range(106, end):
+        assert table.lookup(row, 0, slot, 2).size_bytes == 0
+        if row > 106:
+            assert table.lookup(row, 0, slot, 1).size_bytes == 0
+        for pos in (0, 32, 4096, 8160):
+            src = table.lookup(106, pos, slot, 0)
+            alias = table.lookup(row, pos, slot, 0)
+            assert src.size_bytes > 0
+            assert (alias.device_group_index, alias.noc_addr, alias.size_bytes) == (
+                src.device_group_index,
+                src.noc_addr,
+                src.size_bytes,
+            )
+    assert [(cfg, first, replica.config().num_layers) for cfg, first, replica in table.restore_replicas()] == (
+        [(0, 26, 28)] if rank else []
+    )
+
+    calls = []
+    monkeypatch.delenv("PREFILL_MIGRATION_LAYERS", raising=False)
+    driver = migration_driver.MigrationDriver(chunk_size=4096, num_layers=106, default_dst_slot_offset=1)
+    driver.client = SimpleNamespace(migrate=lambda **kw: calls.append(kw), wait_complete=lambda *_: None)
+    driver._issue([(0, slot, 5216)], kv_table=table)
+    assert [(c["layer_start"], c["layer_end_exclusive"], c["pos_end_exclusive"]) for c in calls] == [
+        (0, 54, 5216),
+        (54, 82, 128),
+        (82, end, 5216),
+    ]
+
+
 def test_glm54_verify_migrated_window_and_token_caches(glm54_table, monkeypatch):
     from models.demos.common.prefill.runners.migration_driver import _verify_dst_vs_src_bytes
 
@@ -855,8 +917,8 @@ def test_glm54_migration_contract(expect_error, monkeypatch):
     storage = SimpleNamespace(dtype=ttnn.fp8_e4m3, shape=(78, 1, 256, 656), buffer_aligned_page_size=lambda: 704)
     caches = SimpleNamespace(kvpe=SimpleNamespace(storage=storage, format=MlaKvCacheFormat.SCALED_FP8), index=object())
     for obj, key, value, message in [
-        (runtime.config, "mtp_levels", 1, "without MTP"),
-        (runtime.config, "dflash_enabled", True, "without MTP"),
+        (runtime.config, "mtp_levels", 2, "one computed MTP"),
+        (runtime.config, "dflash_enabled", True, "no DFlash"),
         (runtime.model, "sliding_window_cache", None, "saved windows"),
         (history, "dtype", ttnn.bfloat16, "scaled FP8"),
         (caches.kvpe, "format", MlaKvCacheFormat.BF16_RM, "scaled FP8"),

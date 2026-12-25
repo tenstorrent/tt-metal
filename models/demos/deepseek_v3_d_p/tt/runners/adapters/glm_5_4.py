@@ -144,7 +144,9 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 
         config = self.load_hf_config()
-        return 0, config.loop_window_size if pass_schedule(config).passes[layer_idx][1] == 2 else real_len
+        passes = pass_schedule(config).passes
+        is_window = layer_idx < len(passes) and passes[layer_idx][1] == 2
+        return 0, config.loop_window_size if is_window else real_len
 
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""

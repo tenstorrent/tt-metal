@@ -645,6 +645,7 @@
     TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml pytest \
         $T/test_prefill_placeholder_distribution.py \
         $T/test_kv_chunk_table.py::test_glm54_106_positions_and_window_snapshot \
+        $T/test_kv_chunk_table.py::test_glm54_mtp_migration \
         $T/test_kv_chunk_table.py::test_glm54_verify_migrated_window_and_token_caches \
         $T/test_kv_chunk_table.py::test_glm54_migration_contract \
         $T/test_kv_chunk_table.py::test_glm54_window_snapshot_sources \

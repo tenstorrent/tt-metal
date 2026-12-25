@@ -60,13 +60,15 @@ class MigrationLayers:
     window: tuple[int, ...]
 
 
-def migration_layers(config) -> MigrationLayers:
+def migration_layers(config, *, mtp_levels: int = 0) -> MigrationLayers:
     if loop_count(config) != 2:
         raise ValueError("GLM-5.4 window migration requires exactly two passes")
     steps = pass_schedule(config).passes
+    # The shared predictor adds one physical MLA and index row after all trunk passes.
+    mtp = tuple(range(len(steps), len(steps) + mtp_levels))
     return MigrationLayers(
-        mla=tuple(p for p, (_, k) in enumerate(steps) if k != 2),
-        index=tuple(p for p, (layer, k) in enumerate(steps) if k != 2 and config.indexer_types[layer] == "full"),
+        mla=tuple(p for p, (_, k) in enumerate(steps) if k != 2) + mtp,
+        index=tuple(p for p, (layer, k) in enumerate(steps) if k != 2 and config.indexer_types[layer] == "full") + mtp,
         window=tuple(p for p, (_, k) in enumerate(steps) if k == 2),
     )
 

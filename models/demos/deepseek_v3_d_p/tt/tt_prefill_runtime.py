@@ -2960,19 +2960,6 @@ class TtPrefillRuntime:
                 layer for layer in range(total_layers) if not indexer_layer_is_reused(self.hf_config, layer)
             ]
 
-        # Decode's MTP levels past level 1 read level 1's cache rows, so the table publishes them there too.
-        kvpe_alias_rows = None
-        computed_levels, decode_levels = self.config.mtp_levels, self.config.mtp_ack_levels
-        if decode_levels > computed_levels:
-            from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import merged_num_layers
-
-            # From the gathered stages, not this rank's config: rank 0 builds the table and holds no MTP row.
-            physical_rows = (
-                merged_num_layers(stage_layouts[0]) if stage_layouts else self.config.num_layers + computed_levels
-            )
-            level1_row = physical_rows - computed_levels
-            kvpe_alias_rows = {level1_row + level: level1_row for level in range(computed_levels, decode_levels)}
-
         # The table must describe the SAME layout the caches were allocated with and the write op produced.
         return build_and_serialize_kv_chunk_table(
             mesh_device=self.mesh_device,
@@ -2996,7 +2983,7 @@ class TtPrefillRuntime:
             stage_layouts=stage_layouts,
             layer_rows=self.kv_table_layer_rows(stage_layouts),
             index_layer_ids=index_layer_ids,
-            kvpe_alias_rows=kvpe_alias_rows,
+            mtp_alias_count=self.config.mtp_ack_levels - self.config.mtp_levels,
         )
 
     def _dflash_table_args(self, stage_layouts, n_block_cyclic: int):
