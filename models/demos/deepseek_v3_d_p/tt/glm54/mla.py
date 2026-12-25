@@ -4,7 +4,7 @@
 """GLM-5.4 loop layer attention: ttMLA plus loop pass 2's two-bank attention (A2-A6, ``tt.glm54.two_bank_index``).
 
 A loop layer runs pass 1 as a GLM-5.3 layer (``forward``) and pass 2 with the same weights
-(``forward(..., indexer_indices=<set>, attention=partial(pass2_attention, index_set=<its number>))``):
+(``forward(..., indexer_indices=<set>, attention=Pass2Attention(mla, index_set=<its number>))``):
 attention over the pass-1 KVPE in its cache slot at the injected pass-1 top-k plus this pass's own KVPE in a
 ``config.loop_window_size`` window. The planner addresses the shared workspace immediately
 after the physical pass-1 cache.
@@ -14,8 +14,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-
-import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
@@ -35,6 +33,34 @@ class _HistoryPrefetch:
         self.save_and_restore()
         if self.prefix is not None:
             self.prefix()
+
+
+@dataclass(frozen=True)
+class Pass2Attention:
+    """Pass-2 call with the schedule information needed before the Q and KV stems split."""
+
+    mla: TtGlm54LoopMLA
+    index_set: int
+    window_prepared: bool = False
+    prepare_next: bool = False
+
+    def __call__(self, **kwargs):
+        return self.mla.pass2_attention(
+            index_set=self.index_set, window_prepared=self.window_prepared, prepare_next=self.prepare_next, **kwargs
+        )
+
+    def prepare_overlap(self, indices, metadata, next_step, cache_layer_idx):
+        if not self.mla._pass2_presends(next_step, cache_layer_idx):
+            return None
+        # Window restore and index/plan construction need the unsplit mesh. The plan addresses
+        # KV rows but does not read them, so the workspace write can run later on dispatch cores.
+        chunk = self.mla._prepare_window(indices, metadata, self.window_prepared)
+        plan = self.mla._joint_dispatch_plan(self.index_set, indices)
+        # Both parities are used on a pre-send. Allocate them on first use before loading
+        # the split grid, without consuming the previous layer's pre-send record here.
+        self.mla._pass2_buffer(None)
+        self.mla._pass2_buffer(0)
+        return (chunk, plan), lambda fields: self.mla._write_pass2(fields, chunk, self.mla._dispatch_cores)
 
 
 class TtGlm54LoopMLA(ttMLA):
@@ -125,6 +151,28 @@ class TtGlm54LoopMLA(ttMLA):
                 return out
         return super()._beside_prefetch(prefetch, attention)
 
+    def _prepare_window(self, indices, metadata, window_prepared, *, host_bounds=None):
+        expected_shape = self.indexer_indices_shape()
+        if tuple(indices.shape) != expected_shape:
+            raise ValueError(f"pass-2 attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}")
+        local_layer = self.layer_idx - self.config.loop_first_layer
+        chunk = self._two_bank.chunk_for(metadata, first=local_layer == 0, host_bounds=host_bounds)
+        if not window_prepared:
+            self._sliding_window_cache.restore(chunk.metadata, local_layer)
+        return chunk
+
+    def _joint_dispatch_plan(self, index_set, indices):
+        # Rebuilding overwrites the same buffer. Invalidate the address-keyed plan and pre-send record.
+        joint, built = self._two_bank.joint_for(index_set, indices)
+        if built:
+            self._dispatch.invalidate()
+        return self._pass2_plan(joint)
+
+    def _write_pass2(self, tt_kvpe, chunk, cores=None):
+        self._sliding_window_cache.write(tt_kvpe, chunk.writer, self.tp_shard_kv_axis, sub_core_grids=cores)
+        for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
+            ttnn.deallocate(value)
+
     def pass2_attention(
         self,
         *,
@@ -141,7 +189,7 @@ class TtGlm54LoopMLA(ttMLA):
         metadata=None,
         injected=False,
         next_step=None,
-        writer_metadata=None,
+        dispatch=None,
         window_prepared: bool = False,
         prepare_next: bool = False,
         **_,
@@ -157,49 +205,23 @@ class TtGlm54LoopMLA(ttMLA):
         (pass1_index_set), which keys the chunk's held index list. The slot's pass-1 rows are read, never written. One
         path, trace-safe: the workspace write, the index list, the dispatch slot and the plan's chunk start read the chunk's metadata on device
         (an eager call uploads it)."""
-        if not injected:
-            raise ValueError("loop pass 2 runs no indexer: inject the pass-1 group's top-k (indexer_indices)")
-        expected_shape = self.indexer_indices_shape()
-        if tuple(indices.shape) != expected_shape:
-            raise ValueError(f"pass-2 attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}")
-        index = self._two_bank
-        # One path: an eager call builds the chunk's metadata triple and takes the trace-safe branch too.
-        host_metadata = metadata is None
-        if host_metadata:
-            start = kv_actual_isl or 0
-            end = start + seq_len_local * self.sp_factor if actual_end is None else actual_end
-            metadata = [
-                ttnn.from_torch(
-                    torch.tensor([[[[value]]]], dtype=torch.int32),
-                    device=self.mesh_device,
-                    dtype=ttnn.uint32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                )
-                for value in (cache_user_id, start, end)
-            ]
         local_layer = self.layer_idx - self.config.loop_first_layer
-        if not window_prepared:
-            self._sliding_window_cache.restore(metadata, local_layer)
-        if writer_metadata is None:
-            writer_metadata = index.active_kv_metadata(metadata)
-        self._sliding_window_cache.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
-        for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
-            ttnn.deallocate(value)
-
-        # The window part of the index list depends only on the chunk, the joint list and its dispatch plan only on the
-        # chunk and the pass-1 top-k set. The loop's first layer starts the chunk (dropping the held joint list); a
-        # layer whose top-k set has no held joint list builds it (and drops the planner's cached plan and any pass-1
-        # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
-        if self.layer_idx == self.config.loop_first_layer:
-            index.start_chunk(metadata[1], metadata[2])
-        joint, built = index.joint_for(index_set, indices)
-        if built:
-            self._dispatch.invalidate()
-        # The split is a constant row, so one plan serves every chunk's replay; the joint list's contents change per
-        # chunk but start_chunk rebuilds it, and a rebuild invalidates the plan.
-        plan = self._pass2_plan(joint)
+        if dispatch is None:
+            if not injected:
+                raise ValueError("loop pass 2 runs no indexer: inject the pass-1 group's top-k (indexer_indices)")
+            host_bounds = None
+            if metadata is None:
+                start = kv_actual_isl or 0
+                end = start + seq_len_local * self.sp_factor if actual_end is None else actual_end
+                if not 0 <= start < end <= start + self._two_bank.chunk_global:
+                    raise ValueError(f"invalid pass-2 chunk [{start}, {end})")
+                host_bounds = (cache_user_id, start, end)
+            chunk = self._prepare_window(indices, metadata, window_prepared, host_bounds=host_bounds)
+            self._write_pass2(tt_kvpe, chunk)
+            plan = self._joint_dispatch_plan(index_set, indices)
+        else:
+            chunk, plan = dispatch
+        metadata = chunk.metadata
         # The previous layer pre-sent this layer's bank-A rows into a buffer iff it recorded this very plan (same set).
         entry = self._dispatch.prefetched.pop(self.layer_idx, None)
         prefetched = entry is not None and entry[0] is plan
@@ -241,9 +263,6 @@ class TtGlm54LoopMLA(ttMLA):
         )
         if not overlap:
             self._sliding_window_cache.save(metadata, local_layer, prepare_next=prepare_next)
-        if host_metadata:
-            for t in metadata:
-                ttnn.deallocate(t)
         return out
 
     def _pass2_buffer(self, parity):
@@ -263,18 +282,26 @@ class TtGlm54LoopMLA(ttMLA):
             return dense
         return self._dispatch.compact_buffer(parity, dense, **self._pass2_dispatch_geometry)
 
+    def _pass2_presends(self, next_step, cache_layer_idx):
+        # Pass 2 follows the injected top-k sets, which can differ from the stage's indexer map.
+        return (
+            isinstance(next_step, PresendStep)
+            and next_step.layer_offset == 1
+            and next_step.indices is None
+            and self._dispatch.presend
+            and self.layer_num is not None
+            and cache_layer_idx + 1 < self.layer_num
+        )
+
     def _pass2_presend(self, next_step, plan, parity, *, kvpe_cache, cache_user_id, cache_layer_idx, metadata):
         """The pre-send for the next pass-2 layer when the caller says it runs on this chunk with this layer's top-k set
         (next_step == PresendStep(layer_offset=1), indices None): a send of its bank-A rows (``plan``'s prefix, so the
         same plan it builds) from its own cache slot into the buffer this layer does not read, on the dispatch
         sub-device beside this attention, recorded in the planner's ``prefetched``. None when there is nothing to
         pre-send for."""
-        explicit = isinstance(next_step, PresendStep) and next_step.layer_offset == 1 and next_step.indices is None
-        if not explicit or not self._dispatch.presend:
+        if not self._pass2_presends(next_step, cache_layer_idx):
             return None
         target_layer_idx = cache_layer_idx + 1
-        if self.layer_num is None or target_layer_idx >= self.layer_num:
-            return None
         other = self._other_dispatch_parity(parity)
         self._dispatch.prefetched[self.layer_idx + 1] = (plan, other)
         storage = kvpe_cache.storage

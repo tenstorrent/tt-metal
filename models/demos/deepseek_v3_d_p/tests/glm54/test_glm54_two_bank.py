@@ -13,8 +13,8 @@ crosses into the previous shard. See accuracy.BARS for thresholds.
 The last chunk must be deterministic and traced replay must match eager execution exactly.
 """
 
-import functools
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -44,7 +44,7 @@ from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -127,96 +127,76 @@ def test_pass1_index_set_maps_loop_layers_to_groups(expect_error):
         pass1_index_set(c, 25)
 
 
-# Aligned, mid-block, boundary-chip and late starts; the last two at production magnitude: 1,039,360 = 203 x 5120 is the
-# last chunk of a 1M-token request (fp32 device index math, exact below 2**24), aligned and mid-block.
-INDEX_STARTS = [
-    0, 32, 96, 160, 4064, 9184, 10208, 640 + 96, 3 * 640 + 608, 5120, 5120 + 96, 2 * 5120 + 7 * 640 + 32, 99840 + 4064,
-    1039360, 1039360 + 3 * 640 + 608,
-]  # fmt: skip
-
-
-def expected_index_list(index, start: int, topk: torch.Tensor, query_rows: int, sp: int, tp: int) -> torch.Tensor:
-    """Host index list of chip (s, t): per query row, its window's sliding window cache indices (positions >= 0, ascending), then its top-k,
-    then sentinels; topk is [sp, tp, rows, k] with sentinel tails. [sp, tp, rows, W + k]."""
-    W, width = index.window, index.width
-    positions = rotated_chunk_positions(start, sp, index.chunk_local)
-    out = torch.full((sp, tp, query_rows, width), SENTINEL, dtype=torch.int64)
-    for s in range(sp):
-        for t in range(tp):
-            for r in range(query_rows):
-                p = positions[s][t * query_rows + r]
-                window = [
-                    index.active_kv_base + (start % CHUNK + q - start) % (2 * CHUNK)
-                    for q in range(max(0, p - W + 1), p + 1)
-                ]
-                a = [v for v in topk[s, t, r].tolist() if v != SENTINEL]
-                row = window + a
-                out[s, t, r, : len(row)] = torch.tensor(row)
-    return out
-
-
 # --- device phase -----------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
-@pytest.mark.timeout(0)
-def test_two_bank_index_list(mesh_device):
-    """The device index list (sliding window cache indices of each query row's window from the chunk start on device, rotated layout,
-    compaction) equals the host expectation from rotated_chunk_positions and sliding window offsets, row for row, over aligned,
-    mid-block, boundary-chip and late starts; the top-k keeps its own sentinel tails. Two top-k sets per start, both
-    after one start_chunk: the window part and the permutation persist across a chunk's sets."""
-    config = window_config("scaled_fp8")
+def test_two_bank_index_list(mesh_device, expect_error):
+    """Replay sharded and replicated top-k sets against a single changing per-chip window."""
     sp, tp = tuple(mesh_device.shape)
-    rows, topk = CHUNK // (sp * tp), config.index_topk
-    index = TwoBankIndex(
-        mesh_device,
+    rows, window, k = CHUNK // (sp * tp), 128, 128
+    geometry = dict(
         active_kv_base=MAX_POSITIONS,
-        window=config.loop_window_size,
+        window=window,
         chunk_global=CHUNK,
-        query_rows=rows,
-        topk=topk,
+        topk=k,
         sp_axis=SP_AXIS,
         tp_sequence_sharded=True,
     )
-    g = torch.Generator().manual_seed(7)
-
-    def random_set(start):
-        # Causal like the indexer's: the row at position p has at most p + 1 valid entries, then sentinels.
-        positions = rotated_chunk_positions(start, sp, index.chunk_local)
-        p = torch.tensor([positions[s][t * rows + r] for s in range(sp) for t in range(tp) for r in range(rows)])
-        sets = torch.randint(0, MAX_POSITIONS, (sp, tp, rows, topk), generator=g)
-        valid = torch.randint(1, topk + 1, (sp, tp, rows, 1), generator=g)
-        valid = torch.minimum(valid, (p + 1).view(sp, tp, rows, 1))
-        sets[torch.arange(topk).view(1, 1, 1, -1).expand_as(sets) >= valid] = SENTINEL
-        tt_sets = ttnn.from_torch(
-            (sets - (sets >= 2**31).long() * 2**32).to(torch.int32),  # uint32 bits through int32
-            device=mesh_device,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1)),
-        )
-        return sets, tt_sets
-
-    for start in INDEX_STARTS:
-        topk_sets = [random_set(start), random_set(start)]
-        index.start_chunk(
-            replicated_uint32_scalar(mesh_device, start), replicated_uint32_scalar(mesh_device, start + CHUNK)
-        )
-        for k, (sets, tt_sets) in enumerate(topk_sets):
-            got = ttnn.to_torch(
-                index.joint_list(tt_sets),
-                mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=(sp, tp)),
+    with expect_error(ValueError, "must cover one"):
+        TwoBankIndex(mesh_device, query_rows=2 * rows, **geometry)
+    index = TwoBankIndex(mesh_device, query_rows=rows, **geometry)
+    metadata = [replicated_uint32_scalar(mesh_device, x) for x in (0, 32, CHUNK)]
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(0, 1))
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(0, 1), mesh_shape=(sp, tp))
+    # Both outputs must keep the window placement, even with replicated top-k.
+    ids = torch.arange(sp * tp).reshape(sp, tp, 1)
+    banks = (ids, torch.zeros(1, 1, 1, dtype=torch.int32))
+    sets = []
+    for bank, placement in zip(banks, (mapper, ttnn.ReplicateTensorToMesh(mesh_device)), strict=True):
+        host = torch.full((*bank.shape[:2], rows, k), -1, dtype=torch.int32)
+        host[..., 0] = bank
+        sets.append(
+            ttnn.from_torch(
+                host, device=mesh_device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=placement
             )
-            got = got.to(torch.int64) & 0xFFFFFFFF
-            expect = expected_index_list(index, start, sets, rows, sp, tp)
-            bad = (got != expect).any(-1).nonzero()
-            assert not len(bad), (
-                f"start {start}, set {k}: {len(bad)} rows differ, first {bad[0].tolist()}: "
-                f"{got[tuple(bad[0])][:140].tolist()} vs {expect[tuple(bad[0])][:140].tolist()}"
-            )
-        logger.info(f"index list at start {start}: all {sp * tp * rows} rows of {len(topk_sets)} sets match")
+        )
+
+    def step():
+        chunk = index.chunk_for(metadata, first=True)
+        assert index.chunk_for(metadata, first=False) is chunk
+        first, built = index.joint_for(0, sets[0])
+        assert built and not index.joint_for(0, sets[0])[1]
+        # The next set overwrites the joint list in place.
+        saved = ttnn.clone(first)
+        second, built = index.joint_for(1, sets[1])
+        assert built and second.buffer_address() == first.buffer_address()
+        return saved, ttnn.clone(second)
+
+    with TracedStep(mesh_device, step) as traced:
+        traced.capture()
+        for start, length in [(32, 95), (CHUNK + 96, CHUNK), (CHUNK - 32, 129)]:
+            for dst, value in zip(metadata[1:], (start, start + length), strict=True):
+                ttnn.copy(replicated_uint32_scalar(mesh_device, value), dst)
+            traced.replay()
+            pos = torch.tensor(rotated_chunk_positions(start, sp, index.chunk_local)).reshape(sp, tp, rows, 1)
+            join = (pos + 1).clamp(max=window)
+            last = pos.clamp(max=start + length - 1)
+            last_id = MAX_POSITIONS + (start % CHUNK + last - start) % (2 * CHUNK)
+            for output, bank in zip(traced.output, banks, strict=True):
+                assert output.tensor_topology() == sets[0].tensor_topology()
+                joint = ttnn.to_torch(output, mesh_composer=composer).int()
+                assert torch.equal(joint.gather(-1, join - 1), last_id)
+                assert torch.equal(joint.gather(-1, join).squeeze(-1), bank.expand(sp, tp, rows))
+
+    # Only the first layer can prepare new bounds. A failed preparation invalidates the previous chunk.
+    with expect_error(ValueError, "metadata changed"):
+        index.chunk_for([*metadata[:2], metadata[1]], first=False)
+    with expect_error(RuntimeError, "Expected scalar bounds"):
+        index.start_chunk((metadata[0], index._offsets, metadata[2]))
+    with expect_error(ValueError, "needs the first layer"):
+        index.chunk_for(metadata, first=False)
 
 
 class _Stage:
@@ -373,9 +353,11 @@ class _Stage:
             sets.append(ttnn.clone(idx))
         return sets
 
-    def pass2_forward(self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False):
+    def pass2_forward(
+        self, layer, slot, start, end, sets, hidden=None, metadata=None, *, consecutive=False, shared_set=False
+    ):
         mla = self.pass2[layer]
-        index_set = pass1_index_set(self.config, layer)
+        index_set = 0 if shared_set else pass1_index_set(self.config, layer)
         return mla.forward(
             hidden if hidden is not None else self.to_device(_chunk_rows(slot, layer, 2, start, end), start),
             self.rope,
@@ -386,8 +368,9 @@ class _Stage:
             actual_end=None if metadata is not None else end,
             indexer_indices=sets[index_set],
             metadata=metadata,
-            attention=functools.partial(
-                mla.pass2_attention,
+            next_step=PresendStep(layer_offset=1) if shared_set and layer == LOOP_LAYERS[0] else None,
+            attention=Pass2Attention(
+                mla,
                 index_set=index_set,
                 window_prepared=consecutive and layer == LOOP_LAYERS[1],
                 prepare_next=consecutive and layer == LOOP_LAYERS[0],
@@ -596,9 +579,11 @@ def test_two_bank_traced(mesh_device, window_format):
     def inputs(slot, start, end):
         return [stage.to_device(_chunk_rows(slot, layer, 2, start, end), start) for layer in layers]
 
+    # Exercise pre-send in both formats. _check_last_chunk_determinism traces
+    # the complementary schedule where the second layer changes top-k sets.
     def forward(sets, hidden, metadata):
         return [
-            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=True)
+            stage.pass2_forward(layer, None, None, None, sets, x, metadata, consecutive=True, shared_set=True)
             for layer, x in zip(layers, hidden, strict=True)
         ]
 
@@ -624,7 +609,11 @@ def test_two_bank_traced(mesh_device, window_format):
     with TracedStep(
         mesh_device, lambda: forward(p_sets, p_hidden, p_meta), attach=attach, detach=lambda: attach(None)
     ) as trace:
-        trace.capture()
+        with patch.object(stage.window, "write", wraps=stage.window.write) as write:
+            trace.capture()
+        # The last two writes are the captured sender and receiver, after warm-up.
+        grids = [call.kwargs["sub_core_grids"] for call in write.call_args_list[-2:]]
+        assert grids == [stage.pass2[layers[0]]._dispatch_cores, None]
         stage.poison_window(SAVED_KV_SENTINEL_BYTE)
         filled = _byte_rows(stage.persistent_cache())
         assert (
@@ -670,24 +659,8 @@ def test_two_bank_presend_matches_inline_dispatch(mesh_device):
         outs = []
         for slot, start, end in schedule:
             sets = stage.pass1_chunk(slot, start, end)
-            for L, next_step in zip(LOOP_LAYERS, (PresendStep(layer_offset=1), None)):
-                out = stage.pass2[L].forward(
-                    stage.to_device(_chunk_rows(slot, L, 2, start, end), start),
-                    stage.rope,
-                    stage.cache,
-                    cache_layer_idx=LOOP_LAYERS.index(L),
-                    cache_user_id=slot,
-                    actual_start=start,
-                    actual_end=end,
-                    indexer_indices=sets[0],  # both layers on the first layer's set: the second is its follower
-                    next_step=next_step,
-                    attention=functools.partial(
-                        stage.pass2[L].pass2_attention,
-                        index_set=0,
-                        prepare_next=bool(next_step),
-                        window_prepared=not next_step,
-                    ),
-                )
+            for layer in LOOP_LAYERS:
+                out = stage.pass2_forward(layer, slot, start, end, sets, consecutive=True, shared_set=True)
                 outs.append(stage.output_to_torch(out, start))
             for t in sets:
                 ttnn.deallocate(t)

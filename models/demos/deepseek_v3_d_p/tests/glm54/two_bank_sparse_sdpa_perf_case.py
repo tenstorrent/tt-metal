@@ -41,7 +41,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     fill_prefix,
     prefix_chunk_input,
 )
-from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.mla import Pass2Attention, TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -50,6 +50,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, 
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
 
 SENTINEL = 0xFFFFFFFF
@@ -535,9 +536,7 @@ class TwoBankSparseSdpaPerfCase:
             cache_user_id=0,
             indexer_indices=self.topks[group],
             metadata=self.metadata,
-            attention=functools.partial(
-                self.mla_by_layer[layer].pass2_attention, index_set=self.index_sets[group], **window
-            ),
+            attention=Pass2Attention(self.mla_by_layer[layer], index_set=self.index_sets[group], **window),
             next_step=PresendStep(layer_offset=1) if presend else None,
         )
 
@@ -576,12 +575,10 @@ class TwoBankSparseSdpaPerfCase:
         index = mla._two_bank
         initial = role == "first_full"
         self.reset_saved_kv()
-        extent = None
         if not initial:
-            extent = index.active_kv_metadata(self.metadata)
             # The benchmark may omit layers between groups. Only a shared receiver
             # inherits the first layer's prefix and prepared window directly.
-            free(self.forward(first, writer_metadata=extent, prepare_next=True))
+            free(self.forward(first, prepare_next=True))
         entry = mla._dispatch.prefetched[shared] if role in SHARED_ROLES else None
 
         def prepare():
@@ -594,16 +591,13 @@ class TwoBankSparseSdpaPerfCase:
                 mla._dispatch.prefetched[shared] = entry
             elif not initial:
                 # A new group builds its own list even on a repeated sample.
-                if index._joint is not None:
-                    ttnn.deallocate(index._joint[1])
-                    index._joint = None
+                index.drop_joint()
                 mla._dispatch.prefetched.pop(layer, None)
             return run(
                 layer,
                 presend=role not in ("boundary", "shared_last"),
                 prepare_next=role != "shared_last",
                 window_prepared=not initial,
-                writer_metadata=index.active_kv_metadata(self.metadata) if initial else extent,
             )
 
         if role == "full":
@@ -625,7 +619,7 @@ class TwoBankSparseSdpaPerfCase:
                 self._check_production_path(
                     "shared_last",
                     receiver,
-                    lambda: self.forward(receiver, presend=False, window_prepared=True, writer_metadata=extent),
+                    lambda: self.forward(receiver, presend=False, window_prepared=True),
                 )
             )
         return prepare, step
@@ -655,10 +649,12 @@ class TwoBankSparseSdpaPerfCase:
             return joint, was_built
 
         with (
+            # Compile the trace-only grid placement during this existing untimed call.
+            patch.object(mla, "_trace_controller", SubDeviceTraceController(self.mesh)),
+            patch.object(self.window, "write", wraps=self.window.write) as write,
             patch.object(mla, "_kv_send", recording_send),
             patch.object(index, "joint_for", recording_joint_for),
             patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk,
-            patch.object(index, "active_kv_metadata", wraps=index.active_kv_metadata) as writer,
             patch.object(
                 ttnn.experimental,
                 "transfer_sliding_window_kv_cache",
@@ -667,12 +663,14 @@ class TwoBankSparseSdpaPerfCase:
         ):
             result = step()
         ttnn.synchronize_device(self.mesh)
+        write.assert_called_once()
+        expected_cores = mla._dispatch_cores if part.PREFIX in want[0] else None
+        assert write.call_args.kwargs["sub_core_grids"] == expected_cores, role
         mode = ttnn.experimental.WindowTransfer
         local = layer - self.config.loop_first_layer
         expected = [(local, mode.RESTORE)] if role == "first_full" else []
         expected.append((local, mode.SAVE if role == "shared_last" else mode.SAVE_RESTORE))
         assert [(call.kwargs["layer"], call.kwargs["mode"]) for call in transfer.call_args_list] == expected, role
-        assert writer.call_count == int(role == "first_full"), role
         assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
         print(f"production path {role} (layer {layer}): sends {parts}, joint list built {built}")
         assert (parts, built) == want, f"{role}: got {(parts, built)}, expected {want}"
