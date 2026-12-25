@@ -397,6 +397,7 @@ void topk_group_scores(
     cb_sorted_group_order.push_back(1);
 }
 
+// UInt16 tiles only (the expert indices).
 void transpose_and_pack(const uint32_t input_cb_index, const uint32_t output_cb_index, const uint32_t tiles) {
     CircularBuffer input_cb(input_cb_index);
     CircularBuffer output_cb(output_cb_index);
@@ -407,6 +408,10 @@ void transpose_and_pack(const uint32_t input_cb_index, const uint32_t output_cb_
         tile_regs_acquire();
         input_cb.wait_front(1);
         transpose_tile(input_cb_index, 0, 0);
+#ifdef ARCH_WORMHOLE
+        // A transposed UInt16 tile lands in the low half of 32-bit DEST; the packer reads the high half.
+        ckernel::topk_uint16_move_dest_tile_to_pack_half(0);
+#endif
         tile_regs_commit();
         tile_regs_wait();
         output_cb.reserve_back(1);

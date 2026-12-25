@@ -539,10 +539,17 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const auto& k_shape = k.logical_shape();
     const auto& w_shape = w.logical_shape();
 
-    // Blackhole-only: the compute kernel relies on BH fast-untilize + custom BH LLK paths. Enforce in C++
-    // so a Wormhole caller fails cleanly instead of hanging at launch.
+    // Blackhole and Wormhole only: the packer gate (pack_row_select.hpp) is written for these two. The pooled block
+    // maxima (block_maxima_pool.hpp) exist for Blackhole only.
     const tt::ARCH arch = q.device()->arch();
-    TT_FATAL(arch == tt::ARCH::BLACKHOLE, "indexer_score is only supported on Blackhole, got {}", arch);
+    TT_FATAL(
+        arch == tt::ARCH::BLACKHOLE || arch == tt::ARCH::WORMHOLE_B0,
+        "indexer_score is only supported on Blackhole and Wormhole, got {}",
+        arch);
+    TT_FATAL(
+        arch == tt::ARCH::BLACKHOLE || !tensor_args.has_block_max_output(),
+        "indexer_score block_max_output is only supported on Blackhole, got {}",
+        arch);
 
     // The kernel is built for bf16 DEST in half-sync (8-tile passes, bf16 L1-accumulated sums); reject the
     // unvalidated knobs loudly (a silent path could drop the -inf mask).

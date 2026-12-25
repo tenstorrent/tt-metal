@@ -27,8 +27,18 @@
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
+#ifdef ARCH_BLACKHOLE
 #include "block_maxima_pool.hpp"
+#endif
 #include "pack_row_select.hpp"
+
+// The matmul row MOP exists for Blackhole only; elsewhere the per-tile MOP gives the same result.
+#ifdef ARCH_BLACKHOLE
+constexpr bool matmul_row_mop = true;
+#else
+constexpr bool matmul_row_mop = false;
+static_assert(!block_max_out, "indexer_score: the pooled block maxima are implemented for Blackhole only");
+#endif
 
 // Shard-major physical -> logical causal mapping (fused ring only).
 constexpr bool shard_block_cyclic = fused_ring_enabled && get_named_compile_time_arg_val("block_cyclic") != 0;
@@ -98,13 +108,13 @@ inline void gated_matmul_init(uint32_t pack_cb) {
     reconfig_data_format(cb_k, cb_q_gated);  // matmul: srcA <- k (in1), srcB <- q (in0)
     pack_reconfig_data_format(pack_cb);
     pack_reconfig_l1_acc(0);
-    matmul_block_init<true /*row_mop*/>(
+    matmul_block_init<matmul_row_mop>(
         cb_q_gated, cb_k, 1 /*transpose k*/, k_cols_per_pass /*ct_dim*/, 1 /*rt_dim*/, head_dim_tiles /*kt_dim*/);
 }
 
 /** DEST += gated q (row r, head) . k columns [c0, + k_cols_per_pass)^T. */
 inline void gated_matmul_pass(uint32_t r, uint32_t head, uint32_t c0) {
-    matmul_block_k<true /*row_mop*/>(
+    matmul_block_k<matmul_row_mop>(
         cb_q_gated,
         cb_k,
         (r * num_heads + head) * head_dim_tiles,
@@ -270,6 +280,7 @@ inline void row_block_maxima() {
     reduce_block_max_row_uninit(acc_cb);
 }
 
+#ifdef ARCH_BLACKHOLE
 /** Block maxima of each q-row of a masked unit: k-tile c's 32 row maxima at block_max_datum(c, r) of that row's
  *  block_max_pooled_tiles push to out_cb. acc stays at the front. */
 template <uint32_t acc_cb, uint32_t scaler_cb, uint32_t out_cb>
@@ -294,6 +305,7 @@ inline void pooled_block_maxima() {
     }
     indexer_block_maxima::uninit();
 }
+#endif
 
 /** Stamp the causal -inf mask onto q row `q_row`'s masked columns of the unit in place. Contiguous units mask
  *  the suffix past the valid prefix. Shard-major (fused ring) units map each physical column to its logical
@@ -457,6 +469,7 @@ void kernel_main() {
                     row_block_maxima<cb_acc_strip, cb_scaler, cb_out_strip, block_tiles>();
                     acc.pop_front(unit_strip);
                 } else {
+#ifdef ARCH_BLACKHOLE
                     if constexpr (block_max_out) {
                         if (bounds.kv_len_tiles >= block_max_from_tiles) {
                             reconfig_data_format(cb_acc_strip, cb_scaler);
@@ -464,6 +477,7 @@ void kernel_main() {
                             pooled_block_maxima<cb_acc_strip, cb_scaler, cb_block_max>();
                         }
                     }
+#endif
                     compute_kernel_lib::untilize<k_tiles_per_unit, cb_acc_strip, cb_out_strip>(q_tiles_per_unit);
                 }
             }

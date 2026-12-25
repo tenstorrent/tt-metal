@@ -2,10 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Blackhole row-select packing for the indexer packer gate: tile packs write only selected rows and zero
-// the others. Face-set table 0 maps faces 0/1 (rows 0-15) and 2/3 (rows 16-31) to row-set mappings 0
-// and 1. Each row selects one of two edge masks. Swapping those masks complements the selection without
-// changing the row mappings. This uses the same packer registers as the LLK reduce masks.
+// Row-select packing for the indexer packer gate: tile packs write only selected rows and zero the others.
+// Faces 0/1 (rows 0-15) and 2/3 (rows 16-31) use row-set mappings 0 and 1: through face-set table 0 on
+// Blackhole, and on Wormhole, where each packer packs one face, through the per-packer selectors in the
+// upper half of PCK_EDGE_OFFSET_SEC0. Each row selects one of two edge masks. Swapping those masks
+// complements the selection without changing the row mappings. This uses the same packer registers as the
+// LLK reduce masks.
 //
 // Wait for THCON to finish the GPR writes before WRCFG reads them. Wait for PACK to go idle as well,
 // since a mask write straight after a PACR could change its output. Pair pack_row_select_init with
@@ -35,12 +37,28 @@ inline std::uint32_t row_set_mapping(std::uint32_t zero_rows) {
     return x;
 }
 
+#ifndef ARCH_BLACKHOLE
+// PCK_EDGE_OFFSET_SEC0 above its mask: packers 2 and 3 (faces 2 and 3) use row-set mapping 1.
+constexpr std::uint32_t packer_row_set_select = [] {
+    ckernel::packer::pck_edge_offset_u offset = {.val = 0};
+    offset.f.tile_row_set_select_pack2 = 1;
+    offset.f.tile_row_set_select_pack3 = 1;
+    return offset.val;
+}();
+#endif
+
 // TMP_LO has a zero upper halfword. Reload it because other pack operations use it as scratch.
 inline void use(bool invert) {
     SAN_HOOK(unsupported());  // the LLK sanitizer does not model these packer config writes
     using namespace ckernel;
     TTI_SETDMAREG(0, 0xffff, 0, LO_16(p_gpr_pack::TMP_LO));
+#ifndef ARCH_BLACKHOLE
+    // SEC0 also holds the packer selectors, so it takes a full word of its own.
+    TT_SETDMAREG(0, invert ? 0 : 0xffff, 0, LO_16(p_gpr_pack::TMP0));
+    TTI_SETDMAREG(0, UPPER_HALFWORD(packer_row_set_select), 0, HI_16(p_gpr_pack::TMP0));
+#endif
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::PACK | p_stall::THCON);
+#ifdef ARCH_BLACKHOLE
     if (invert) {
         TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
         TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
@@ -48,6 +66,14 @@ inline void use(bool invert) {
         TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
         TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
     }
+#else
+    TTI_WRCFG(p_gpr_pack::TMP0, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC0_mask_ADDR32);
+    if (invert) {
+        TTI_WRCFG(p_gpr_pack::TMP_LO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
+    } else {
+        TTI_WRCFG(p_gpr::ZERO, p_cfg::WRCFG_32b, PCK_EDGE_OFFSET_SEC1_mask_ADDR32);
+    }
+#endif
     TTI_NOP;
     TTI_NOP;
 }
@@ -55,12 +81,19 @@ inline void use(bool invert) {
 inline void init() {
     using namespace ckernel;
     use(false);
+#ifdef ARCH_BLACKHOLE
     // Two bits per face. Faces 2 and 3 use row-set mapping 1.
     constexpr std::uint32_t face_set_mapping = (1u << 4) | (1u << 6);
     constexpr std::uint32_t face_set_select_enable = 0x100;
     cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(FACE_R_DIM);
     cfg_reg_rmw_tensix<TILE_FACE_SET_MAPPING_0_face_set_mapping_0_ADDR32, 0, 0xffffffff>(face_set_mapping);
     cfg_reg_rmw_tensix<PCK_EDGE_TILE_FACE_SET_SELECT_select_ADDR32, 0, 0x1ff>(face_set_select_enable);
+#else
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC0_pack_reads_per_xy_plane_RMW>(FACE_R_DIM);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC1_pack_reads_per_xy_plane_RMW>(FACE_R_DIM);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC2_pack_reads_per_xy_plane_RMW>(FACE_R_DIM);
+    cfg_reg_rmw_tensix<PACK_COUNTERS_SEC3_pack_reads_per_xy_plane_RMW>(FACE_R_DIM);
+#endif
 }
 
 inline void load(std::uint32_t zero_rows) {

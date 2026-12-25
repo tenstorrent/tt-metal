@@ -21,6 +21,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc_semaphore.h"
+#include "ckernel.h"
 
 #include "moe_fused_swiglu_bank_runs.hpp"
 #include "moe_fused_swiglu_common.hpp"
@@ -74,6 +75,14 @@ FORCE_INLINE void sem_wait_min(uint32_t id, uint32_t target) {
 //: An intra-core publish: producer and consumer are two RISC-Vs on the same core sharing one L1,
 //: and the word has exactly one writer, so a plain volatile store is the whole handshake.
 FORCE_INLINE void sem_publish(uint32_t id, uint32_t value) { *sem_ptr(id) = value; }
+
+//: Set a flag that this core multicasts next. set_multicast sends the word from L1, and a NoC command can
+//: overtake the store: every receiver then gets the old INVALID and the grid hangs. The blocking load
+//: drains the store first.
+FORCE_INLINE void sem_set_before_multicast(Semaphore<>& sem, uint32_t id, uint32_t value) {
+    sem.set(value);
+    (void)ckernel::load_blocking(sem_ptr(id));
+}
 
 // Peers. The grid COLUMN in virtual coordinates, KGROUPS (vx, vy) pairs in ROW order at `RT_PEERS`.
 // Row r sits at index r on every core in the column, which is what lets "worker r owns tiles

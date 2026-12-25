@@ -18,6 +18,8 @@
 // bf16 anyway, so the Newton step buys almost nothing for this op's PCC.
 //   MOE_SILU_FAST == 1: exp_21f(-x), raw reciprocal.
 //   MOE_SILU_FAST == 2: Schraudolph exp (exponent-field linear 2^f, bias-tuned), raw reciprocal.
+// Blackhole only: Wormhole has no SFPARECIP. Only the MOE_SILU_FUSED == 0 path uses it.
+#ifdef ARCH_BLACKHOLE
 #ifndef MOE_SILU_FAST
 #define MOE_SILU_FAST 2
 #endif
@@ -67,6 +69,7 @@ ALWI void moe_silu_fast_tile_pack(uint32_t idst) {
         VectorMode::RC));
 }
 }  // namespace ckernel
+#endif  // ARCH_BLACKHOLE
 
 namespace moe_fused_swiglu::compute {
 
@@ -236,6 +239,7 @@ ALWI void matmul_row_major(
     }
 }
 
+#ifdef ARCH_BLACKHOLE
 ALWI void add_silu_elementwise(
     CircularBuffer& partials, CircularBuffer& bias, CircularBuffer& out, uint32_t tiles, uint32_t bias_offset) {
     const uint32_t partials_cb = partials.get_cb_id();
@@ -266,6 +270,7 @@ ALWI void add_silu_elementwise(
     partials.pop_front(tiles);
     out.push_back(tiles);
 }
+#endif  // ARCH_BLACKHOLE
 
 template <uint32_t width_tiles, uint32_t input_cb, uint32_t output_cb>
 ALWI void tilize_row(uint32_t input_pages, uint32_t output_tile_offset) {
@@ -273,9 +278,16 @@ ALWI void tilize_row(uint32_t input_pages, uint32_t output_tile_offset) {
     input.wait_front(input_pages);
     reconfig_data_format_srca(input_cb);
     PACK((pack_reconfig_data_format(output_cb)));
+#ifdef ARCH_BLACKHOLE
     fast_tilize_init(input_cb, width_tiles, output_cb);
     fast_tilize_block(input_cb, width_tiles, output_cb, 0, output_tile_offset);
     fast_tilize_uninit(input_cb, output_cb, width_tiles);
+#else
+    // Wormhole: fast_tilize corrupts rows 16-31 of every tile here.
+    tilize_init(input_cb, width_tiles, output_cb);
+    tilize_block(input_cb, width_tiles, output_cb, 0, output_tile_offset);
+    tilize_uninit(input_cb, output_cb);
+#endif
     input.pop_front(input_pages);
 }
 

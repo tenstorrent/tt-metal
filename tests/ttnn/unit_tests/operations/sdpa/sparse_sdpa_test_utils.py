@@ -14,6 +14,11 @@ import ttnn
 from ttnn.operations.transformer_golden import MASKED_INDEX, sparse_mla
 
 
+def skip_fp8_off_blackhole(*dtypes):
+    if ttnn.fp8_e4m3 in dtypes and not ttnn.device.is_blackhole():
+        pytest.skip("fp8_e4m3 is a Blackhole format")
+
+
 def make_inputs(H, S, T, TOPK, k_dim, n_valid_fn, seed=0):
     """Build (q, kv, indices) torch tensors matching the producer contract (tail-shaped sentinels)."""
     gen = torch.Generator().manual_seed(seed)

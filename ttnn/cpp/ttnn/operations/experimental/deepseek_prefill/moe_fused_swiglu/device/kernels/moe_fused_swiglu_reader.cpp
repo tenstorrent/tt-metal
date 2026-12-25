@@ -257,7 +257,7 @@ inline void h_slot_send_posted(uint32_t slot, uint32_t l1, uint32_t size, bool g
     }
     // 2. re-assert VALID locally: `set_multicast` broadcasts THIS core's own cell as the source, and
     //    a core that also receives on this cell left it INVALID after its last receive.
-    hf.set(VALID);
+    moe_fused_swiglu::sem_set_before_multicast(hf, SEM_H_RDY_BASE + slot, VALID);
     // 3. the flag — NON-POSTED, on the same VC, terminating the link. This is the arrival proof.
     hf.set_multicast(noc, rb.sx, rb.sy, rb.ex, rb.ey, ndest, /*linked=*/false);
     // 4. SENT, so the flag cell is safe to rewrite; 5. rotating-sender reset.
@@ -479,7 +479,7 @@ void kernel_main() {
                     bcast(l1_start, START_PAGE);
                 }
                 noc.async_writes_flushed();
-                counts_valid_sem.set(1);
+                moe_fused_swiglu::sem_set_before_multicast(counts_valid_sem, SEM_XSTAGED, 1);
                 counts_valid_sem.set_multicast<NocOptions::DEFAULT>(noc, mx0, my0, mx1, my1, ndest);
                 // The multicast sources its value from this word, so clear it only once sent.
                 noc.async_writes_flushed();
@@ -830,7 +830,7 @@ void kernel_main() {
                                 // reusing x_ready for the payload-ready signal below.
                                 constexpr uint32_t X_STAGED = 2;
                                 issue_wg_chunk(0);
-                                x_ready.set(X_STAGED);
+                                moe_fused_swiglu::sem_set_before_multicast(x_ready, XMCAST_READY_SEM, X_STAGED);
                                 x_ready.set_multicast(
                                     noc,
                                     xbounds.sx,
@@ -857,7 +857,7 @@ void kernel_main() {
                                  .noc_y_end = xbounds.ey,
                                  .addr = src},
                                 /*linked=*/true);
-                            x_ready.set(VALID);
+                            moe_fused_swiglu::sem_set_before_multicast(x_ready, XMCAST_READY_SEM, VALID);
                             x_ready.set_multicast(
                                 noc, xbounds.sx, xbounds.sy, xbounds.ex, xbounds.ey, x_mcast_dests, /*linked=*/false);
                             noc.async_writes_flushed();

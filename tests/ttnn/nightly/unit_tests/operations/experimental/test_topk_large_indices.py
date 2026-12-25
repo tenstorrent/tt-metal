@@ -22,7 +22,10 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.topk_tw
 
 pytestmark = [
     pytest.mark.use_module_device,
-    pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="topk_large_indices is Blackhole-only"),
+    pytest.mark.skipif(
+        not (ttnn.device.is_blackhole() or ttnn.device.is_wormhole_b0()),
+        reason="topk_large_indices supports Blackhole and Wormhole",
+    ),
 ]
 
 
@@ -288,6 +291,7 @@ TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS = [
     TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS,
     ids=[config[0] for config in TOPK_LARGE_INDICES_PRODUCTION_PERF_CONFIGS],
 )
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="the baselines are Blackhole measurements")
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
@@ -336,6 +340,7 @@ def test_topk_large_indices_production_perf_check(
     )
 
 
+@pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="the baselines are Blackhole measurements")
 @pytest.mark.requires_host_iommu
 @skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
 @skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
