@@ -1,0 +1,7 @@
+# Hours per attempt (agent time; UTC)
+| Item | Estimated h | Actual h | Expected gain | Measured |
+|---|---|---|---|---|
+| Decode design, roofline, matmul bench | 0.5 | 0.4 | floors known | b1 32K floor 4.77 ms |
+| Weight packer, layout, layer image | 0.5 | 0.15 | - | byte-equal to ttnn, every element placed once |
+| W stream (DRAM to matmul in place) | 1.0 | 0.15 | within 1.1x of the read floor | 1.02-1.04x on layers 0, 2, 5 |
+| Reader split 2+2 against 3+1 | 0.1 | 0.05 | even stage ends | slowest core at end of gate 26 us, was 35 (layer 5) |

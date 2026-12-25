@@ -37,11 +37,12 @@ One expert on one core: ~9.1k cycles of matmul against ~10.6k of reads. DRAM-bou
 ## W stream (m, tests/test_w_stream.py): real weights, DRAM to ring to matmul in place, all chips, no other traffic
 | Layer | Static bytes per chip | Reads at 512 GB/s | Measured, HiFi4 | Matmul error |
 |---|---|---|---|---|
-| 2 (SWA + MoE) | 47.0 MB | 91.8 us | 93.8 us (HiFi2 93.2) | <= 6e-4 (HiFi2 ~5e-3) |
+| 2 (SWA + MoE) | 47.0 MB | 91.8 us | 93.6 us | <= 6e-4 (HiFi2 ~5e-3) |
 | 5 (DSA + MoE) | 30.5 MB | 59.6 us | 61.7 us | <= 6e-4 |
 | 0 (DSA + dense) | 58.9 MB | 115.1 us | 118.1 us | <= 6e-4 |
 
-Dense weights use HiFi4: it costs under 1% here. Layers 2 and 0 were measured with 3+1 readers, layer 5 with both.
+Dense weights use HiFi4: it costs under 1% here. (HiFi2 against HiFi4 on layer 2 with 3+1 readers: 93.2 and
+93.8 us.) Layers 2 and 5 are 2+2 readers, layer 0 was measured with 3+1.
 Readers per bank: 2+2. With 3+1 the total is the same, but a bank splits its rate evenly between the NoCs, so the lone
 NoC1 reader runs at twice the others' rate: the slowest core ends the gate stage at ~35 us against 26 us with 2+2 (even
 split 24.3). Stages end with their slowest core, so that lag would be on the critical path.
@@ -78,3 +79,22 @@ Tile height is the batch bucket (1 or 16), one row per user: a 1-row tile costs 
 ## Open until measured
 The read rate while other cores use the NoC (the probe had it to itself); time of one
 reduce/broadcast round; precision table from the fp32 reference (bfp4 experts are an assumption until then).
+
+## Checked on the CPU against the goldens (tests/sim_boundary.py; layers 0, 1, 2, 5, 11, two texts)
+- One reduce and one broadcast per layer boundary suffice: from 38 summed scalars (<o,o>, <a,a>, <s_i,a>, F_ki.a) and the
+  carried Gram matrix and mix sums, the root gets the norm, the stream update, the next mix weights and the next input
+  norm. Error of the next layer input: ~1e-6, max 1.7e-5.
+- Attention needs no max-subtraction before exp: largest log-denominator 15.4, fp32 overflows at 88.
+
+## Blocks and interfaces of the fused layer (first version; b = users in the bucket, 1 or 16)
+All activations: one user per row, tiles of b rows; fp32 between SFPU stages, bf16 as matmul input (SrcB).
+Cores: 32 W (tt/cores.py), 48 owners (64 consecutive hidden values each), 24 K, 1 root, 2-4 fabric lanes.
+Every block is a set of kernels that runs inside the ONE resident program: no program-level setup inside a layer, CB and
+L1 needs stated, inputs announced by a semaphore count, buffers reused by stage lifetime.
+
+| Block | In | Out |
+|---|---|---|
+| W stream | layer input x [b, 3072] bf16 on every W core, then the segments' own inputs | segment products, per core |
+| K (SWA attention) | per head: qv [b, 512] = q_plain . K^T and roped q_rot [b, 64], from the head's two W cores; the user's latent ring in DRAM | o [b, 512] per head = softmax(S / 16 with sink) . latents, on the head's two W cores |
+| Experts (on W cores) | latent x [b, 1536] on every W core; per user 16 expert ids and weights | partial sums [b, 1536] fp32 per W core; the sum over cores and chips is moe_sum |
+| Boundary (owners, root) | partial sums of o_proj or of the MoE outputs from the W cores | updated streams on the owners; next layer input x on every W core |
