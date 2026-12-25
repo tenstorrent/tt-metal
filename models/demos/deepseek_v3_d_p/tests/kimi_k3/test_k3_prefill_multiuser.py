@@ -758,6 +758,8 @@ def test_k3_packed_traced_matches_eager(variant, config_only, mesh_device, devic
     try:
         runtime.compile(caches)
         runtime.capture_trace(caches)
+        # Full and partial captures must share the same RMSNorm semaphore pair to leave room for ring_mla.
+        assert len(model.layers[0].attn_norm.tt_ccl.fused_rmsnorm_resources) == 1
         ids = _token_ids(config, num_users, max(lengths))
 
         def forward_input(chunks, user_of):

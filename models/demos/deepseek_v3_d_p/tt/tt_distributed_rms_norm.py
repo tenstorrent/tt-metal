@@ -163,6 +163,7 @@ class TtDistributedRmsNorm(LightweightModule):
         cache_name_prefix: Optional[str] = None,
         output_memcfg: ttnn.MemoryConfig = None,
         use_fused: bool = False,
+        row_capacity: Optional[int] = None,
     ):
         """
         Initialize TtDistributedRmsNorm module.
@@ -179,7 +180,8 @@ class TtDistributedRmsNorm(LightweightModule):
             sharded_progcfg: Optional sharded program config for layernorm
             stats_memcfg: Optional memory config for gathered stats (e.g., L1 sharded)
             output_memcfg: Optional memory config for the normalized output
-            use_fused: Use the fused distributed op; unsupported tensor shapes raise in the op.
+            use_fused: Use the fused distributed op. Unsupported tensor shapes raise in the op.
+            row_capacity: Maximum rows per device shared by packed variants of the fused op.
         """
         super().__init__()
         self.mesh_device = mesh_device
@@ -205,6 +207,7 @@ class TtDistributedRmsNorm(LightweightModule):
         self.weight_cache_path = weight_cache_path
         self.cache_name_prefix = cache_name_prefix
         self._gathered_stats_by_shape = {}
+        self.row_capacity = row_capacity
         self._use_fused = False
         self.fused_weight = None
         self.tt_ccl = None
@@ -307,7 +310,12 @@ class TtDistributedRmsNorm(LightweightModule):
 
         if self.use_fused:
             semaphores, stats = self.tt_ccl.get_fused_rmsnorm_resources(
-                x, self.fused_weight, self.cluster_axis, self.num_links, memo=self._fused_resources_memo
+                x,
+                self.fused_weight,
+                self.cluster_axis,
+                self.num_links,
+                memo=self._fused_resources_memo,
+                row_capacity=self.row_capacity,
             )
             return ttnn.experimental.dit_fused_distributed_rmsnorm(
                 x,
@@ -318,6 +326,7 @@ class TtDistributedRmsNorm(LightweightModule):
                 epsilon=self.epsilon,
                 weight=self.fused_weight,
                 persistent_output_buffer=stats,
+                row_capacity=self.row_capacity,
                 num_preferred_links=self.num_links,
                 dtype=x.dtype,
                 memory_config=self.output_memcfg or ttnn.DRAM_MEMORY_CONFIG,

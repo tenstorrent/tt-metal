@@ -23,6 +23,7 @@ from typing import Optional
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.demos.common.prefill.packed_activations import tile_aligned_chunks
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import K3AttnContext
 from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack, zero_pad_and_ack
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -92,6 +93,11 @@ class TtKimiK3Block(LightweightModule):
         self.topology = tp_topology
         self.tp_axis = tp_axis
 
+        # Share one pair of L1 semaphores across all packed trace heights. Separate pairs crowd out ring_mla.
+        sp = mesh_device.shape[sp_axis]
+        packed_rows = (
+            seq_len * forward_chunks // sp if forward_chunks > 1 and tile_aligned_chunks(seq_len, sp) else None
+        )
         self.attn_norm = TtDistributedRmsNorm(
             mesh_device=mesh_device,
             emb_dim=emb_dim,
@@ -103,6 +109,7 @@ class TtKimiK3Block(LightweightModule):
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.attn_norm",
             use_fused=True,
+            row_capacity=packed_rows,
         )
 
         if kv_only:
@@ -123,6 +130,7 @@ class TtKimiK3Block(LightweightModule):
             weight_cache_path=weight_cache_path,
             cache_name_prefix=f"layer_{layer_idx}.ffn_norm",
             use_fused=True,
+            row_capacity=packed_rows,
         )
 
         self.moe_block = self.is_moe and moe_block_enabled(model_cfg, moe_impl)
