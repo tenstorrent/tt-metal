@@ -10,26 +10,32 @@ bits (7: bfp8, 3: bfp4) below it and clamped at 2^bits - 1 (no carry into the ex
 import torch
 
 
-def bfp(w, bits, axis=-1, drop=0, mse=False):
-    """axis: the dimension the blocks of 16 run along. drop: lower the shared exponent by this much (clips).
-    mse: per block, the better of drop 0 and 1 by squared error."""
-    x = w.float().movedim(axis, -1)
-    shape = x.shape
-    x = x.reshape(*shape[:-1], -1, 16)
-    top = x.abs().amax(-1, keepdim=True)
-    _, e = torch.frexp(top)  # top = m * 2^e, m in [0.5, 1): shared exponent e - 1, mantissa step 2^(e - bits)
+def bfp(w, bits, axis=-1, mse=False, blk=512):
+    """axis: the dimension (0 or -1) the blocks of 16 run along. mse: per block, the better by squared error of the
+    packer's exponent and one lower (which clips the largest elements)."""
+    if w.dim() == 2 and w.shape[0] > blk:  # by rows, to stay in cache
+        out = w.new_empty(w.shape)
+        for a in range(0, w.shape[0], blk):
+            out[a : a + blk] = bfp(w[a : a + blk], bits, axis, mse)
+        return out
+    if axis == 0 and w.dim() > 1:
+        x, d = w.reshape(w.shape[0] // 16, 16, -1), 1
+    else:
+        x, d = w.reshape(*w.shape[:-1], -1, 16), -1
+    top = x.abs().amax(d, keepdim=True)
+    step = (top.view(torch.int32) & 0x7F800000).view(torch.float32) * 2.0 ** (1 - bits)  # 2^(shared exp + 1 - bits)
     lim = 2**bits - 1
 
-    def rnd(d):
-        step = torch.ldexp(torch.ones_like(top), e - bits - d)
-        return (x / step).round_().clamp_(-lim, lim).mul_(step)
+    def rnd(step):
+        inv = torch.where(step > 0, 1 / step, torch.zeros(()))
+        return (x * inv).round_().clamp_(-lim, lim).mul_(step)
 
-    y = rnd(drop)
+    y = rnd(step)
     if mse:
-        z = rnd(1)
-        better = (z - x).pow(2).sum(-1, keepdim=True) < (y - x).pow(2).sum(-1, keepdim=True)
+        z = rnd(step / 2)
+        better = (z - x).pow(2).sum(d, keepdim=True) < (y - x).pow(2).sum(d, keepdim=True)
         y = torch.where(better, z, y)
-    return y.reshape(shape).movedim(-1, axis)
+    return y.reshape(w.shape)
 
 
 def rel_err(w, q):
