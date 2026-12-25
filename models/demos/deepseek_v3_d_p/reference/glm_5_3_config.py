@@ -96,6 +96,12 @@ class GLM53Config:
         return ["full" if (max(i - off + 1, 0) % freq) == 0 else "shared" for i in range(n)]
 
 
+class GLM53WormholeConfig(GLM53Config):
+    """GLM 5.3 on Wormhole Galaxies: the same model without the ops that only Blackhole runs."""
+
+    FUSE_DENSE_FFN_TP_COLLECTIVES = False
+
+
 def glm_5_3_hf_config(max_seq: int = 8192):
     """HF-attribute-style config the unified ttMLA reads (GLM-5.3 dims, no YaRN).
 

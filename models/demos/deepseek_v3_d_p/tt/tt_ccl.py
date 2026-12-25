@@ -663,7 +663,7 @@ class TT_CCL:
             )
         return self.indexer_ring_k_buffers[key]
 
-    def get_shared_rs_intermediate(self, input_tensor, topology):
+    def get_shared_rs_intermediate(self, input_tensor, topology, cluster_axis=None):
         """Lazily allocate (once per mesh and input shape) and return the shared reduce_scatter intermediate
         accumulator. The Ring tiled path requires the persistent intermediate to have the same
         shape, dtype, and layout as its input. The Linear path retains its double-sized leading
@@ -675,7 +675,8 @@ class TT_CCL:
         import torch
 
         intermediate_shape = list(input_tensor.shape)
-        if topology == ttnn.Topology.Linear:
+        # The op runs Ring as Linear on an axis that is not wired to wrap, so size for what it will use.
+        if ttnn.get_usable_topology(input_tensor, topology, cluster_axis) == ttnn.Topology.Linear:
             intermediate_shape = [2] + intermediate_shape
         key = (tuple(intermediate_shape), input_tensor.dtype, input_tensor.layout)
         if key not in self.shared_rs_intermediates:
@@ -724,6 +725,112 @@ class TT_CCL:
 # =============================================================================
 # Topology auto-detection
 # =============================================================================
+
+
+def matmul_reduce_scatter(
+    tt_ccl: "TT_CCL",
+    x: ttnn.Tensor,
+    weight: ttnn.Tensor,
+    *,
+    cluster_axis: int,
+    scatter_dim: int,
+    topology: ttnn.Topology,
+    num_links: int,
+    memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+    use_column_major_ccl: bool = False,
+    math_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi2,
+) -> ttnn.Tensor:
+    """x @ weight, then a reduce-scatter of the partial products over `cluster_axis`. One fused op on Blackhole; that op
+    hangs on Wormhole, so there it is a matmul and a reduce-scatter, at `math_fidelity`."""
+    if x.device().arch() == ttnn.Arch.BLACKHOLE:
+        return ttnn.experimental.matmul_reduce_scatter_prefill(
+            x,
+            weight,
+            cluster_axis=cluster_axis,
+            scatter_dim=scatter_dim,
+            topology=topology,
+            num_links=num_links,
+            memory_config=memory_config,
+            use_column_major_ccl=use_column_major_ccl,
+        )
+    grid = x.device().compute_with_storage_grid_size()
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        x.device().arch(),
+        math_fidelity=math_fidelity,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
+    )
+    partial = ttnn.linear(
+        x,
+        weight,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        compute_kernel_config=compute_kernel_config,
+        core_grid=ttnn.CoreGrid(y=grid.y, x=grid.x),
+    )
+    out = ttnn.experimental.reduce_scatter_minimal_async(
+        partial,
+        persistent_output_buffers=None,
+        dim=scatter_dim % len(partial.shape),
+        multi_device_global_semaphore=tt_ccl.get_and_cycle_rs_semaphore_handles(cluster_axis=cluster_axis),
+        barrier_semaphore=tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=cluster_axis),
+        num_links=num_links,
+        memory_config=memory_config,
+        topology=topology,
+        cluster_axis=cluster_axis,
+        compute_kernel_config=compute_kernel_config,
+    )
+    ttnn.deallocate(partial)
+    return out
+
+
+def matmul_reduce_scatter_split(
+    tt_ccl: "TT_CCL",
+    x: ttnn.Tensor,
+    weight: ttnn.Tensor,
+    split_width: int,
+    *,
+    cluster_axis: int,
+    scatter_dim: int,
+    topology: ttnn.Topology,
+    num_links: int,
+    compute_kernel_config: ttnn.ComputeConfigDescriptor,
+    memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+    split_memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """matmul_reduce_scatter with each chip's output split by columns: [0, split_width) in `memory_config`, the rest in
+    `split_memory_config`. The fused op writes them apart; on Wormhole they are sliced from the reduce-scatter's output."""
+    if x.device().arch() == ttnn.Arch.BLACKHOLE:
+        first, rest = ttnn.experimental.matmul_reduce_scatter_prefill_split(
+            x,
+            weight,
+            split_width,
+            cluster_axis=cluster_axis,
+            scatter_dim=scatter_dim,
+            topology=topology,
+            num_links=num_links,
+            compute_kernel_config=compute_kernel_config,
+            memory_config=memory_config,
+            split_memory_config=split_memory_config,
+        )
+        return first, rest
+    out = matmul_reduce_scatter(
+        tt_ccl,
+        x,
+        weight,
+        cluster_axis=cluster_axis,
+        scatter_dim=scatter_dim,
+        topology=topology,
+        num_links=num_links,
+        math_fidelity=compute_kernel_config.math_fidelity,
+    )
+    *outer, rows, width = out.shape
+    zeros = [0] * len(outer)
+    first = ttnn.slice(out, [*zeros, 0, 0], [*outer, rows, split_width], memory_config=memory_config)
+    rest = ttnn.slice(out, [*zeros, 0, split_width], [*outer, rows, width], memory_config=split_memory_config)
+    ttnn.deallocate(out)
+    return first, rest
 
 
 # todo)) work with the CCL team to find opportunity to simplify this --> e.g., build into TTNN APIs?

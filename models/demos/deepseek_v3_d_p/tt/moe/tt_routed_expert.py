@@ -67,6 +67,9 @@ _FUSED_OP_ACTIVATIONS = (
     ttnn.RoutedExpertActivation.SwiGluOai,
 )
 
+# moe_fused_swiglu's grid on Wormhole: it needs at least eight columns and no more rows than columns.
+WORMHOLE_FUSED_CORE_GRID = ttnn.CoreCoord(8, 8)
+
 COMPUTE_KERNEL_CONFIG_LOFI = ttnn.WormholeComputeKernelConfig(
     math_fidelity=ttnn.MathFidelity.LoFi,
     math_approx_mode=False,
@@ -670,7 +673,8 @@ class TtRoutedExpert(LightweightModule):
         expert_region_offsets: ttnn.Tensor,
     ) -> ttnn.Tensor:
         """
-        Execute the Blackhole routed experts without synchronizing counts to the host.
+        Execute the routed experts without synchronizing counts to the host. On Wormhole `moe_fused_swiglu` runs all of
+        them, from a ROW_MAJOR buffer only.
 
         Args:
             dispatched_buffer: Dispatched tokens
@@ -688,7 +692,34 @@ class TtRoutedExpert(LightweightModule):
             logger.debug(f"Forward pass: dispatched_buffer shape={dispatched_buffer.shape}")
 
         if not self._is_blackhole:
-            raise NotImplementedError("TtRoutedExpert.forward requires Blackhole")
+            if self.gate_biases is not None:
+                raise NotImplementedError("Expert bias is only supported on Blackhole")
+            if dispatched_buffer.layout != ttnn.ROW_MAJOR_LAYOUT:
+                raise NotImplementedError("TtRoutedExpert.forward takes a ROW_MAJOR buffer on Wormhole")
+            # Only the rows of each expert's own region are written; combine reads no others.
+            expert_outputs = ttnn.empty(
+                dispatched_buffer.shape,
+                dtype=ttnn.bfloat8_b,
+                layout=ttnn.TILE_LAYOUT,
+                device=self.mesh_device,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            ttnn.experimental.deepseek_prefill.moe_fused_swiglu(
+                dispatched_buffer,
+                self.gate_projs,
+                self.up_projs,
+                self.down_projs,
+                expert_token_counts,
+                self.global_expert_idx_table,
+                input_m_tiles=self.max_tokens // ttnn.TILE_SIZE,
+                core_grid=WORMHOLE_FUSED_CORE_GRID,
+                compute_kernel_config=_fused_compute_config(self.compute_kernel_config),
+                activation=self.activation,
+                output=expert_outputs,
+                expert_region_offsets=expert_region_offsets,
+                read_x_at_offset=True,
+            )
+            return expert_outputs
 
         # Fused path. The composite op selects its strategy from the input
         # layout: a ROW_MAJOR bf16 buffer is consumed directly (x tilized and

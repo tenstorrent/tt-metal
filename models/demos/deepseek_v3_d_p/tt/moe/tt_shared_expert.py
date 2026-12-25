@@ -649,7 +649,7 @@ class TtSharedExpert(LightweightModule):
             # its slot) AND fixes its DRAM address every iteration, so the op's fabric reduction order
             # is identical each iteration — giving bit-exact determinism. The op overwrites the
             # intermediate before reading it, so no per-iteration re-zeroing is needed.
-            rs_intermediate = self.tt_ccl.get_shared_rs_intermediate(output_full, self.topology)
+            rs_intermediate = self.tt_ccl.get_shared_rs_intermediate(output_full, self.topology, self.tp_axis)
             output = ttnn.experimental.reduce_scatter_minimal_async(
                 output_full,
                 persistent_output_buffers=[rs_intermediate],

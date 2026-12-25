@@ -22,6 +22,7 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
+from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.packed_activations import (
     PackedLayout,
     activation_prefix,
@@ -354,7 +355,7 @@ class TtPrefillTransformer(LightweightModule):
                 topology=tp_topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix="norm",
-                use_fused=True,
+                use_fused=is_blackhole(),
             )
             if build_tail
             else None

@@ -85,7 +85,7 @@ class TtFusedMTP(LightweightModule):
             num_links=num_links,
             topology=self.topology,
             weight_cache_path=weight_cache_path,
-            use_fused=True,
+            use_fused=is_blackhole(),
         )
         sd = state_dict or {}
         self.enorm = TtDistributedRmsNorm(
@@ -233,8 +233,9 @@ class TtFusedMTP(LightweightModule):
         x = ttnn.concat([e, h], dim=-1, memory_config=mem)
         ttnn.deallocate(e)
         ttnn.deallocate(h)
-        if self.tp > 1 and rows % ttnn.TILE_SIZE != 0:
-            # The fused op needs whole tiles of rows; keep the separate matmul and reduce-scatter for the rest.
+        if self.tp > 1 and (rows % ttnn.TILE_SIZE != 0 or not self._is_blackhole):
+            # The fused op needs whole tiles of rows, and hangs on Wormhole; keep the separate matmul and reduce-scatter
+            # for the rest.
             out_full = ttnn.matmul(
                 x, self.eh_proj, compute_kernel_config=self.compute_kernel_config, memory_config=ttnn.DRAM_MEMORY_CONFIG
             )
@@ -347,7 +348,7 @@ class TtMTPModule(LightweightModule):
                 topology=self.fused.topology,
                 weight_cache_path=weight_cache_path,
                 cache_name_prefix=f"{cache_name_prefix}.shared_head_norm",
-                use_fused=True,
+                use_fused=is_blackhole(),
             )
         )
 

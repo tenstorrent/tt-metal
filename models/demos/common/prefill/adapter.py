@@ -406,6 +406,8 @@ class PrefillModelAdapter(ABC):
 ADAPTER_PATHS = {
     "llama_3p1_8b": "models.demos.llama_3p1_8b_d_p.tt.runners.adapters.llama_3p1_8b:Llama31PrefillAdapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
+    # GLM-5.3 on Wormhole Galaxies (adapters/glm_5_3_wh.py).
+    "glm_5_3_wh": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3_wh:GLM53WormholeAdapter",
     # GLM-5.4 runs layers 27-54 twice (damp gates, two-bank attention on pass 2).
     # It defaults to GLM-5.4 BF16. An explicit GLM-5.3 checkpoint selects the legacy benchmark.
     "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",

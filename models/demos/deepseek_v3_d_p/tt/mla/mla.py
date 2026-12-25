@@ -37,7 +37,13 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 )
 from models.demos.deepseek_v3_d_p.tt.mla.utils import block_norm_program_config, l1_if_fits
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import get_sp_mesh_composer
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl, per_axis_topology, resolve_per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import (
+    get_tt_ccl,
+    matmul_reduce_scatter,
+    matmul_reduce_scatter_split,
+    per_axis_topology,
+    resolve_per_axis_topology,
+)
 from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
@@ -742,9 +748,23 @@ class ttMLA:
         self._ssmax = has_ssmax(config)
         assert not (self._ssmax and is_balanced), "SSMax positions are not derived for the balanced row order"
 
+        # On Wormhole, HiFi2 makes the query, KV rows and scores all slightly too small. That takes softmax weight off the
+        # attention sink and scales the output up (9% at GLM-5.3 layer 9); HiFi4 cuts the error by a quarter for no time.
+        hifi4_attention = mesh_device.arch() == ttnn.Arch.WORMHOLE_B0
+        self.sparse_sdpa_compute_kernel_config = (
+            ttnn.init_device_compute_kernel_config(
+                mesh_device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+            if hifi4_attention
+            else None  # the op's default
+        )
         self.default_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_fidelity=ttnn.MathFidelity.HiFi4 if hifi4_attention else ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=False,
             packer_l1_acc=True,
@@ -1058,6 +1078,8 @@ class ttMLA:
         overlap_from_model_default = requested_overlap_profile is None
         if requested_overlap_profile is None:
             requested_overlap_profile = getattr(config, "sparse_mla_overlap_profile", None)
+            if not self._is_blackhole:  # the profiles are Blackhole core layouts; select and gather run in turn
+                requested_overlap_profile = None
         if requested_overlap_profile is not None and requested_overlap_profile.lower() in ("", "0", "off", "none"):
             requested_overlap_profile = None
 
@@ -1616,7 +1638,8 @@ class ttMLA:
         it for the indexer queries — so the sparse path no longer recomputes the q_a stem."""
         # NOTE: input is ideally L1 for chunked, but hidden states memory config is set outside the module
         if self.tp_factor > 1:
-            qr = ttnn.experimental.matmul_reduce_scatter_prefill(
+            qr = matmul_reduce_scatter(
+                self.tt_ccl,
                 hidden_states,
                 self.q_a_proj_weight,
                 cluster_axis=self.tp_axis,
@@ -1655,7 +1678,8 @@ class ttMLA:
         assert (
             hidden_states.shape[2] == self.active_seq_len_local
         ), f"qkv_a row path needs {self.active_seq_len_local} local rows, got {hidden_states.shape[2]}"
-        q_rows, kv_rows = ttnn.experimental.matmul_reduce_scatter_prefill_split(
+        q_rows, kv_rows = matmul_reduce_scatter_split(
+            self.tt_ccl,
             hidden_states,
             self.qkv_a_proj_weight,
             self.q_lora_rank,
@@ -2559,7 +2583,8 @@ class ttMLA:
         if self.tp_factor > 1:
             # CCL ports in the last grid column: the matmul keeps every row (GLM-5.3: 10x10 = 100 cores instead of
             # 10x8 = 80, 12 -> 10 output tiles per core).
-            return ttnn.experimental.matmul_reduce_scatter_prefill(
+            return matmul_reduce_scatter(
+                self.tt_ccl,
                 v_out,
                 self.o_proj_weight,
                 cluster_axis=self.tp_axis,
@@ -3889,6 +3914,7 @@ class ttMLA:
             scale=self.scale,
             k_chunk_size=k_chunk,
             cache_batch_idx=cache_batch_idx,
+            compute_kernel_config=self.sparse_sdpa_compute_kernel_config,
             memory_config=out_mem,
             **block_cyclic,
         )
