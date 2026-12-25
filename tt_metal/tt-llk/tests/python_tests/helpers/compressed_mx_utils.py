@@ -40,27 +40,29 @@ _ENTRY_FORMAT_SHIFT = 20
 _ENTRY_ADDR_MASK = (1 << _ENTRY_FORMAT_SHIFT) - 1
 _L1_ALIGNMENT = 16
 
+# The random weight mixes of the tests: the share of zero tiles, and a fixed seed, so that a failing
+# variant can be reproduced.
+ZERO_FRACTION = 0.25
+_ASSIGNMENT_SEED = 0
+
 
 def assign_uniform(kt_dim, ct_dim, data_format):
     """Every weight tile in ``data_format``."""
     return [data_format] * (kt_dim * ct_dim)
 
 
-def assign_random(kt_dim, ct_dim, zero_fraction, seed=0):
-    """Each weight tile is a zero tile with probability ``zero_fraction``, else a random MX format.
-
-    The seed is fixed, so a failing variant can be reproduced.
-    """
-    rng = random.Random(seed)
+def assign_random(kt_dim, ct_dim):
+    """Each weight tile is a zero tile with probability ZERO_FRACTION, else a random MX format."""
+    rng = random.Random(_ASSIGNMENT_SEED)
     return [
-        ZERO_TILE if rng.random() < zero_fraction else rng.choice(COMPRESSED_FORMATS)
+        ZERO_TILE if rng.random() < ZERO_FRACTION else rng.choice(COMPRESSED_FORMATS)
         for _ in range(kt_dim * ct_dim)
     ]
 
 
-def assign_with_zero_rows(kt_dim, ct_dim, seed=0):
+def assign_with_zero_rows(kt_dim, ct_dim):
     """Like assign_random, but every odd k-row has zero tiles only."""
-    assignment = assign_random(kt_dim, ct_dim, zero_fraction=0.25, seed=seed)
+    assignment = assign_random(kt_dim, ct_dim)
     for k in range(1, kt_dim, 2):
         assignment[k * ct_dim : (k + 1) * ct_dim] = [ZERO_TILE] * ct_dim
     return assignment
