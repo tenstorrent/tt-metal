@@ -72,8 +72,8 @@ Read by the tests the runner launches, never imported by `runner/`:
   - `chip`: `target trigger iterations`.
   - `vf_sweep`: `target trigger force forced freqs sweep_iterations points[] margin margin_clocks verdict`, plus
     `hung_at` (`pass mhz offset devices chips this_chip`) after a hang, `no_summary` (pass -> why) when a pass logged
-    no summary and `margin_skipped` when the budget, or a failed reset, stopped the margin pass. `trigger`: `nd` (first attempt) or the
-    fallback whose ND it is; `forced`: the devs passed to `--vf-sweep-devices` after that pass's reset.
+    no summary and `margin_skipped` when the budget, or a failed reset, stopped the margin pass. `trigger`: always `nd`
+    (the first attempt's ND); `forced`: the devs passed to `--vf-sweep-devices` after that pass's reset.
     `points[]`: `pass mhz offset k n result`, with `vcore vcore_min` when the device has its own summary line.
   - A skipped `vf_sweep` entry: `target trigger` and `swept_in` (already swept in that step) or `budget`.
 - `status`: `PENDING RUN PASS WARN FAIL HANG SKIP`. `details`: one line per failing device, then GDDR lines.
@@ -166,8 +166,8 @@ Read by the tests the runner launches, never imported by `runner/`:
     still runs on every chip), then a VDD-margin pass (`--enable-vdd-offsets`) on the clocks that failed. Never a chip
     alone: one chip often does not reproduce the mesh's ND (c07u08 dev 21). `force: "all"` forces every device. A
     chip is swept once per run (`Runner.swept`). `budget_s` bounds the run's sweeping (`Runner.sweep_spent`): no pass
-    starts with less than `MIN_SWEEP_PASS_S` (600 s) left, each pass's timeout is cut to what is left. One sweep per
-    load (first attempt, or an `env`/`chip` fallback's env and opts; pin_core adds no load). Only one pytest id per
+    starts with less than `MIN_SWEEP_PASS_S` (600 s) left, each pass's timeout is cut to what is left. Only
+    ND of a first attempt that did not hang is swept, never a throttled rerun's. Only one pytest id per
     step with a `vf_sweep` (one sweep summary per run). Targets are found by BDF after each reset (`SweepRun.dev_now`).
 - `chip` kind: each hung device alone via `chip_id`, all at once, with the fallback's env. No shipped tier uses it.
 - One galaxy reset before each parallel batch; no single-chip reset while other chips run.

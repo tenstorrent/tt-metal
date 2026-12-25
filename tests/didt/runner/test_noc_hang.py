@@ -49,7 +49,7 @@ def test_noc_hang_line_is_hang_on_its_chip(tmp_path):
     assert s["details"] == ["device 25 bdf=0000:c2:00.0 tray=3 asic=2: hung"]
     # the step's only fallback sweeps ND, never a hung chip
     ((name, status, reason),) = [(f["name"], f["status"], f["reason"]) for f in s["fallbacks"]]
-    assert (name, status, reason) == ("vf_sweep", "SKIP", "no device with ND to sweep")
+    assert (name, status, reason) == ("vf_sweep", "SKIP", "the first attempt hung; only ND without a hang is swept")
 
 
 MCAST_STEP = "nd:noc-from-tensix-multicast"
@@ -78,7 +78,7 @@ def test_an_l1_ecc_halt_in_the_hang_lines_is_still_a_hang_on_its_chip(tmp_path):
     assert rc == 1 and (s["status"], s["reason"]) == ("HANG", "NOC hang on chip 9 (0000:42:00.0)")
     assert s["devices"] == [{**CHIPS[9].as_dict(), "hung": True}]
     ((name, status, reason),) = [(f["name"], f["status"], f["reason"]) for f in s["fallbacks"]]
-    assert (name, status, reason) == ("vf_sweep", "SKIP", "no device with ND to sweep")
+    assert (name, status, reason) == ("vf_sweep", "SKIP", "the first attempt hung; only ND without a hang is swept")
 
 
 def test_noc_hang_joins_on_the_bdf_not_the_metal_id():
