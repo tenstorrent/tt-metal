@@ -17,10 +17,15 @@ aggressive a_res=1.0, isolating the projection-matmul variable from the mHC math
 Sinkhorn's own robustness to large logits is covered by the op's nightly test.
 """
 
+import json
+import os
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
 from loguru import logger
+from tokenizers import Tokenizer
 
 import ttnn
 from models.common.utility_functions import comp_pcc
@@ -29,13 +34,17 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
     MHCHead,
     MHCWrap,
     mhc_expand,
+    parametrize,
     sinkhorn_knopp,
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
-from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap
+from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap, mhc_collapse
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand as tt_mhc_expand
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
 
 PCC = 0.999
 PCC_PROJ = 0.998  # TT fp32-matmul ceiling at reduction depth n*C=28672 (see module docstring)
@@ -364,3 +373,136 @@ def test_mhc_wrap_real_sublayer(device, T, f_kind):
     ref_out = _ref_wrap(cfg, fn, base, scale)(x, ref_f)
     d_out = ttnn.to_torch(TtMHCWrap(device, cfg, fn, base, scale)(_up_x(device, x), dev_f))
     _check(f"wrap-real[{f_kind}] T={T}", ref_out, d_out)
+
+
+def _v41_check(name, expected, actual):
+    # Blackhole, 2026-12-17: pytest models/demos/deepseek_v3_d_p/tests/pcc/test_mhc.py -k v41
+    # One run, 24 checks on 32 synthetic and 160 Flash-1017 rows: min PCC 0.999998, max NRMSE 0.002298.
+    # Bypassing the synthetic callback failed attn.streams (PCC 0.994534, NRMSE 0.432).
+    # Transposing comb in the synthetic FFN oracle gives PCC 0.999654 but NRMSE 0.026456.
+    assert_accurate(
+        expected.reshape(1, 1, expected.shape[0], -1),
+        ttnn.to_torch(actual),
+        name=name,
+        pcc_threshold=PCC,
+        nrmse_threshold=0.02,
+    )
+
+
+def _check_v41_handoff(device, cfg, x, pre, parameters, *, double_sublayer=False):
+    """V4.1 collapses with the preceding pre, then carries the new one into the next sublayer."""
+    streams, carry = _up_x(device, x[None]), _up(device, pre[None, None])
+    for step, (fn, base, scale) in parameters.items():
+        wrap = TtMHCWrap(device, cfg, fn, base, scale)
+        if double_sublayer:
+            # Warm both programs with distinct buffers. Keep the outputs alive to expose stale writes.
+            warm = wrap.forward_with_pre(_up_x(device, -x[None]), _up(device, 1 - pre[None, None]), lambda h: h)
+            snapshots = [ttnn.to_torch(value) for value in warm]
+        flat = x.flatten(1)
+        logits = F.linear(flat, fn) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + cfg.norm_eps)
+        next_pre, post, comb = parametrize(logits, scale, base, cfg)
+        collapsed = torch.einsum("ti,tih->th", pre, x)
+        _v41_check(f"{step}.terminal", collapsed, mhc_collapse(streams, carry, cfg.n))
+        output = 2 * collapsed if double_sublayer else collapsed
+        x = torch.einsum("tij,tih->tjh", comb, x) + post.unsqueeze(-1) * output.unsqueeze(1)
+        pre = next_pre
+        for name, ref, got in zip(("pre", "post", "comb"), (pre, post, comb), wrap.hc_mixes(streams)):
+            _v41_check(f"{step}.{name}", ref, got)
+
+        def sublayer(h):
+            _v41_check(f"{step}.collapse", collapsed, h)
+            return ttnn.add(h, h) if double_sublayer else h
+
+        streams, carry = wrap.forward_with_pre(streams, carry, sublayer)
+        _v41_check(f"{step}.streams", x, streams)
+        _v41_check(f"{step}.carry", pre, carry)
+        if double_sublayer:
+            for name, saved, value in zip(("streams", "carry"), snapshots, warm, strict=True):
+                assert_equal(saved, ttnn.to_torch(value), name=f"{step}.previous_{name}")
+
+
+def test_v41_pre_handoff(device, expect_error):
+    """Distinct streams expose reversed comb orientation. Small inputs exercise Flash RMS epsilon."""
+    cfg = MHCConfig(dim=5120, norm_eps=1e-20)
+    g = torch.Generator().manual_seed(41)
+    x = torch.randn(32, cfg.n, cfg.dim, generator=g) * 1e-4
+    pre = torch.rand(32, cfg.n, generator=g)
+    params = {"attn": _params(cfg, 0.1, 10), "ffn": _params(cfg, 0.1, 20)}
+    # Doubling the collapsed stream makes a bypassed callback observable.
+    _check_v41_handoff(device, cfg, x, pre, params, double_sublayer=True)
+    wrap = TtMHCWrap(device, cfg, *params["attn"])
+    with expect_error(ValueError, "one pre coefficient"):
+        wrap.forward_with_pre(_up_x(device, x[None]), _up(device, pre[None, None, :, :-1]), lambda h: h)
+
+
+def test_v41_trace_handoff(device):
+    """Rebind every operand on a cache hit, then replay against two different payloads."""
+    cfg = MHCConfig(dim=5120, norm_eps=1e-20)
+    rng = torch.Generator().manual_seed(41)
+
+    def make(seed):
+        wrap = TtMHCWrap(device, cfg, *_params(cfg, 0.1, seed))
+        x = _up(device, torch.randn(1, 1, 160, cfg.n * cfg.dim, generator=rng))
+        pre = _up(device, torch.rand(1, 1, 160, cfg.n, generator=rng))
+        return wrap, x, pre
+
+    first = make(10)
+    second = make(20)
+
+    def step(args):
+        wrap, x, pre = args
+        return wrap.forward_with_pre(x, pre, ttnn.neg)
+
+    def host(output):
+        return [ttnn.to_torch(t) for t in output]
+
+    a, b = host(step(first)), host(step(second))
+    rebound = host(step((first[0], *second[1:])))
+    # Hold one side constant in each comparison to catch stale weights and inputs independently.
+    for reference in (a, b):
+        for x, y in zip(reference, rebound, strict=True):
+            assert not torch.equal(x, y)
+    # Keep both input sets alive. Warm both copy programs before capture so
+    # their persistent cache buffers cannot overlap trace scratch.
+    inputs = [ttnn.empty_like(t) for t in first[1:]]
+
+    def load(payload):
+        for src, dst in zip(payload[1:], inputs, strict=True):
+            ttnn.copy(src, dst)
+
+    load(first)
+    with TracedStep(device, lambda: step((first[0], *inputs))) as trace:
+        trace.capture()
+        for payload in (first, second):
+            if payload is second:
+                load(second)
+            expected = a if payload is first else rebound
+            for _ in range(3):
+                trace.replay()
+                for name, ref, got in zip(("streams", "carry"), expected, host(trace.output), strict=True):
+                    assert_equal(ref, got, name=name, bitwise=True)
+
+
+def test_v41_checkpoint_handoff(device):
+    """Real layer-0 mHC and text embeddings with identity sublayers, starting from one-hot pre."""
+    if not os.getenv("DSV41_HF"):
+        pytest.skip("Set DSV41_HF to the Flash-1017 checkpoint")
+    root = Path(os.environ["DSV41_HF"])
+    text = json.loads((root / "config.json").read_text())["text_config"]
+    cfg = MHCConfig(
+        dim=text["hidden_size"],
+        n=text["hc_mult"],
+        sinkhorn_iters=text["hc_sinkhorn_iters"],
+        eps=text["hc_eps"],
+        norm_eps=text["rms_norm_eps"],
+    )
+    names = {step: [f"layers.0.hc_{step}_{key}" for key in ("fn", "base", "scale")] for step in ("attn", "ffn")}
+    weights = load_tensors(root, {key: key for key in ("embed.weight", *names["attn"], *names["ffn"])})
+    params = {step: tuple(weights[key] for key in keys) for step, keys in names.items()}
+    tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+    prompt = "In 1843, Ada Lovelace described how to compute Bernoulli numbers on the Analytical Engine. "
+    ids = tokenizer.encode(prompt * 12, add_special_tokens=False).ids[:160]
+    x = mhc_expand(weights["embed.weight"][ids].float()[None], cfg.n)[0]
+    pre = torch.zeros(len(ids), cfg.n)
+    pre[:, 0] = 1
+    _check_v41_handoff(device, cfg, x, pre, params)

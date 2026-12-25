@@ -45,6 +45,20 @@ void bind_experimental_mhc_split_sinkhorn_operation(nb::module_& mod) {
         nb::arg("n"),
         nb::arg("sinkhorn_iters"),
         nb::arg("eps"));
+    ttnn::bind_function<"mhc_pre_mix", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Collapse [1,1,T,4*C] streams using carried [1,1,T,4] weights. Blackhole FP32 interleaved DRAM tiles.",
+        &mhc_pre_mix,
+        nb::arg("streams").noconvert(),
+        nb::arg("pre").noconvert());
+    ttnn::bind_function<"mhc_post_mix", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Update four streams with comb[input,output] and post * sublayer. Blackhole FP32 interleaved DRAM tiles.",
+        &mhc_post_mix,
+        nb::arg("streams").noconvert(),
+        nb::arg("sublayer").noconvert(),
+        nb::arg("post").noconvert(),
+        nb::arg("comb").noconvert());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::mhc_split_sinkhorn::detail

@@ -13,7 +13,7 @@ The implementation splits along the design boundary:
   - Parametrization (X -> the H matrices, including the Sinkhorn projection of H_res onto the
     doubly-stochastic manifold) is the fused kernel
     ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn, fed by `project`.
-  - Computation (apply the H matrices around the sublayer F) stays composite ttnn.
+  - Computation (apply the H matrices around the sublayer F) uses fused FP32 mixing for V4.1 carried pre.
 
 Tensor convention: the n residual streams are packed along the last dim, x [1, 1, T, n*C] with
 stream i at columns [i*C, (i+1)*C) and the T = B*S tokens down the tile rows. Both tiled dims
@@ -26,6 +26,9 @@ ttnn sublayer takes, so F needs no reshape to contract over the sequence.
 """
 
 from __future__ import annotations
+
+from collections.abc import Callable
+from math import gcd
 
 import torch
 
@@ -145,6 +148,13 @@ def _mix(streams, coeffs):
     return y
 
 
+def mhc_collapse(x: ttnn.Tensor, pre: ttnn.Tensor, n: int) -> ttnn.Tensor:
+    """Collapse the four Flash streams using the preceding sublayer's coefficients."""
+    if n != 4 or tuple(pre.shape) != (1, 1, x.shape[-2], n):
+        raise ValueError(f"Expected one pre coefficient per token and stream for four streams, got {pre.shape}")
+    return ttnn.experimental.deepseek_prefill.mhc_pre_mix(x, pre)
+
+
 def _project(x, fn_T, norm_eps, ckc, tp_sum=None, tp_factor=1):
     """[1,1,T,n*C] -> [1,1,T,K] = RMSNorm(x) @ fn_T.
 
@@ -252,20 +262,83 @@ class TtMHCWrap(LightweightModule):
         tp_sum = self._tp_sum if self.tp_factor > 1 else None
         return _project(x, self.fn_T, self.norm_eps, self.ckc, tp_sum, self.tp_factor)
 
+    def hc_mixes(self, x: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
+        """V4.1 prefill projection and coefficients for packed, tile-aligned streams."""
+        tokens, width = x.shape[-2], x.shape[-1]
+        padded = x.padded_shape[-2]
+        rows, k_tiles = padded // W, width // W
+        # One column of output tiles. Multicast blocks of up to 16 tiles of weights down
+        # the active grid column, with one output tile per block even for long chunks.
+        height = x.device().compute_with_storage_grid_size().y
+        per_core = (rows + height - 1) // height
+        program = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(1, (rows + per_core - 1) // per_core),
+            in0_block_w=gcd(k_tiles, 16),
+            out_subblock_h=1,
+            out_subblock_w=1,
+            out_block_h=1,
+            out_block_w=1,
+            per_core_M=per_core,
+            per_core_N=1,
+            transpose_mcast=False,
+            fused_activation=None,
+            fuse_batch=True,
+        )
+        raw = ttnn.matmul(x, self.fn_T, compute_kernel_config=self.ckc, program_config=program)
+
+        # Split each row of tiles into independent groups of at most 32 tiles so
+        # x^2 stays in L1. A group spans exactly one tile row, preserving tile order.
+        groups = k_tiles // gcd(k_tiles, 32)
+        shape = [rows, groups, W, width // groups]
+        full = ttnn.reshape(x, x.padded_shape, x.padded_shape)
+        grouped = ttnn.experimental.view(full, shape)
+        parts = ttnn.rms_norm_pre_all_gather(
+            grouped, compute_kernel_config=self.ckc, dtype=ttnn.float32, use_2d_core_grid=False
+        )
+        sums = ttnn.sum(parts, dim=1, keepdim=True, compute_kernel_config=self.ckc)
+        # Only column zero holds the sum of squares. Exclude padding before broadcasting.
+        ss = ttnn.reshape(sums, ttnn.Shape([1, 1, tokens, 1]), ttnn.Shape([1, 1, padded, W]))
+        if self.tp_factor > 1:
+            raw, ss = self._tp_sum(raw), self._tp_sum(ss)
+        # Compute rsqrt(mean(x^2) + eps) on the broadcast operand in the final multiply.
+        inv_rms = [
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.MUL_UNARY_SFPU, 1.0 / (width * self.tp_factor)),
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.ADD_UNARY_SFPU, self.norm_eps),
+            ttnn.UnaryWithParam(ttnn.UnaryOpType.RSQRT),
+        ]
+        mixes = ttnn.multiply(raw, ss, input_tensor_b_activations=inv_rms)
+        return self._split_sinkhorn(mixes)
+
+    def _split_sinkhorn(self, mixes):
+        T = mixes.shape[-2]
+        pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
+            mixes, self.consts, self.n, self.iters, self.eps
+        )
+        # the kernel emits rank 2, [T,k]; prepending unit dims is a view, not data movement
+        r4 = lambda t: ttnn.reshape(t, [1, 1, T, t.shape[-1]])
+        return r4(pre), r4(post), r4(comb)
+
     def hc_pre(self, x):
         """[1,1,T,n*C] -> (y [1,1,T,C], post [1,1,T,n], comb [1,1,T,n*n]).
 
         y = sum_i pre_i * x_i is the single stream handed to F. The reduction uses the raw
         stream values; only the projection input is normalised.
         """
-        T = x.shape[-2]
-        mixes = self.project(x)
-        pre, post, comb = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(
-            mixes, self.consts, self.n, self.iters, self.eps
-        )
-        # the kernel emits rank 2, [T,k]; prepending unit dims is a view, not data movement
-        r4 = lambda t: ttnn.reshape(t, [1, 1, T, t.shape[-1]])
-        return _mix(_streams(x, self.n), _cols(r4(pre), self.n)), r4(post), r4(comb)
+        pre, post, comb = self._split_sinkhorn(self.project(x))
+        return _mix(_streams(x, self.n), _cols(pre, self.n)), post, comb
+
+    def forward_with_pre(
+        self, x: ttnn.Tensor, pre: ttnn.Tensor, sublayer: Callable[[ttnn.Tensor], ttnn.Tensor]
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """DeepSeek V4.1 uses the preceding sublayer's pre [1,1,T,n] for this collapse.
+
+        Return the updated packed streams and the pre coefficients for the next
+        sublayer (attention to FFN, FFN to the next layer). All tensors are fp32.
+        """
+        collapsed = mhc_collapse(x, pre, self.n)
+        next_pre, post, comb = self.hc_mixes(x)
+        h = sublayer(collapsed)
+        return ttnn.experimental.deepseek_prefill.mhc_post_mix(x, h, post, comb), next_pre
 
     def hc_post(self, x, residual, post, comb):
         """x: F's output [1,1,T,C]; residual: [1,1,T,n*C] -> [1,1,T,n*C].
