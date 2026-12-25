@@ -50,8 +50,10 @@ CASES = {  # test key -> (model family, layer index)
 }
 
 
+# Galaxies without X wrap cabling realize TorusY only; a TorusXY config there hangs or fails the CCLs.
 def _glm_device_params() -> dict:
-    return torus_xy_device_params(
+    maker = torus_y_device_params if STAGE.name == "8x4" else torus_xy_device_params
+    return maker(
         fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
         worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
         l1_small_size=GLM53Config.L1_SMALL_SIZE,
@@ -60,7 +62,6 @@ def _glm_device_params() -> dict:
 
 
 def _kimi_device_params() -> dict:
-    # Galaxies without X wrap cabling realize TorusY only; the K3 MoE block reads its wraps from the fabric config.
     maker = torus_y_device_params if STAGE.name == "8x4" else torus_xy_device_params
     params = maker(
         fabric_payload_size=KimiK31Config.FABRIC_PAYLOAD_SIZE,
@@ -504,6 +505,8 @@ def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
     bias = hot_bias_vector(key, requested, env.hot_bias)
     mesh_device.enable_program_cache()
 
+    # The sparse-MLA overlap swaps sub-device managers inside the forward, which a single trace cannot hold.
+    monkeypatch.setenv("TT_SPARSE_MLA_OVERLAP_PROFILE", "off")
     want_pcc = key == "kimi-k3.1-l1"
     tap = MoeTap(monkeypatch, KimiK31Config.EMB_SIZE) if want_pcc else None
     if family == "glm":
