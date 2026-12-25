@@ -410,7 +410,8 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
         runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
         assert served is cache and rank == 0 and first
         assert runtime.checkpoint is checkpoint
-        assert runtime.dispatch_from == R.FlashConfig.sparse_kv_full_layers_from == 25 * 5120
+        assert runtime.dispatch_from == 517120
+        assert runtime._delivery_modes() == (False, True)
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
@@ -740,6 +741,8 @@ def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
 @pytest.mark.parametrize(
     "cutoff,capacity,supported,override,modes,overlap",
     [
+        (517120, 522240, True, None, (False, True), "auto"),
+        (517120, 517120, True, None, (False,), "auto"),
         (128000, 133120, True, None, (False, True), "auto"),
         (128000, 128000, True, None, (False,), "auto"),
         (128000, 1049600, False, "off", (False,), None),
@@ -783,7 +786,7 @@ def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, mod
         scratch.enable_overlap.assert_called_once_with(overlap)
     else:
         scratch.enable_overlap.assert_not_called()
-    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [0]):
+    for starts in ([122880], [127968], [128000], [133120], [128000, 0], [0, 128000], [517119], [517120], [0]):
         dispatch = True in modes and max(starts) >= cutoff
         assert runtime._use_dispatch(starts) == dispatch
         runtime._set_delivery(dispatch)
