@@ -36,6 +36,7 @@ def test_flash_moe_config(monkeypatch, tmp_path):
     block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, tmp_path).ffn
     adapter = get_adapter("deepseek_v41_flash_d_p")
     assert adapter.model_config is FlashConfig
+    assert block.options.owner_output
     assert block.adapter is adapter
     assert block.host_sd is None and block.cache == tmp_path and block.hf_config is weights
 
@@ -48,6 +49,32 @@ def test_flash_moe_config(monkeypatch, tmp_path):
     assert activation == block.act == "clamped_silu"
     for field in ("emb_dim", "num_experts", "top_k", "routed_expert_hidden_dim", "shared_expert_hidden_dim"):
         assert getattr(dims, field) == getattr(block.dims, field)
+
+
+@pytest.mark.parametrize("owner_output", [True, False])
+def test_flash_expert_owner_placement(monkeypatch, owner_output):
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import shared_experts
+
+    norm = SimpleNamespace(shape=(1, 1, 160, 5120), dtype=ttnn.bfloat16)
+    split = SimpleNamespace(shape=(1, 1, 640, 1280))
+    span = object()
+    calls = []
+
+    def exchange(x, source, target):
+        calls.append((source, target))
+        assert x is (norm if source == 2 else split)
+        return split if source == 2 else norm
+
+    def ffn(x, *, forward_metadata):
+        assert x is split and forward_metadata is span
+        return norm if owner_output else split
+
+    op = shared_experts.SharedFlashExperts.__new__(shared_experts.SharedFlashExperts)
+    op.ffn = ffn
+    monkeypatch.setattr(shared_experts, "_exchange", exchange)
+    assert op(norm, span) is norm
+    assert calls == ([(2, 3)] if owner_output else [(2, 3), (3, 2)])
 
 
 @pytest.mark.parametrize("failure", ["record", "end", "replay"])
