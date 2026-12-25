@@ -30,6 +30,7 @@ namespace moe_tail_named_args {
 
 // ---- row blocks (every kernel; each kernel loops over them itself) ----
 inline constexpr const char* kRowBlocks = "row_blocks";
+inline constexpr const char* kBlockCapacity = "block_capacity";
 inline constexpr const char* kRowsBlockStrideBytes = "rows_block_stride_bytes";  // y_own's rows a block further, bytes
 inline constexpr const char* kSharedExpertBlockStrideBytes = "shared_expert_block_stride_bytes";
 inline constexpr const char* kOutputBlockStrideBytes = "output_block_stride_bytes";

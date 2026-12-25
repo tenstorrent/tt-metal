@@ -285,6 +285,11 @@ Tensor to_memory_config(
     TT_FATAL(
         !is_dram_block_sharded(original_memory_config) && !is_dram_block_sharded(memory_config),
         "We don't support DRAM block sharding");
+    // Sharding lays tiles out on the default tile grid, so a tensor with whole padding tiles is rebuilt on it first.
+    if (memory_config.is_sharded() && operations::data_movement::has_non_default_tile_padding(tensor)) {
+        return to_memory_config(
+            operations::data_movement::with_default_tile_padding(tensor), memory_config, dtype, output_tensor);
+    }
     std::vector<std::optional<Tensor>> optional_output_tensors;
     if (output_tensor.has_value()) {
         optional_output_tensors.push_back(output_tensor);

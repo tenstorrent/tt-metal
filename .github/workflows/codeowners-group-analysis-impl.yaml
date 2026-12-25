@@ -137,7 +137,8 @@ jobs:
             if [ "$PR_COUNT" -eq 1 ]; then
               post_error "$(echo "$PRS" | jq -r '.[0].number')" "the checkbox request did not match this PR."
             else
-              echo "::notice::Request names PR '$REQUESTED_PR', which is not an open PR from $HEAD_REPO:$HEAD_BRANCH"
+              # The raw request value is untrusted; it never goes to the log.
+              echo "::notice::The request does not name an open PR from $HEAD_REPO:$HEAD_BRANCH"
             fi
             exit 0
           fi
@@ -232,7 +233,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Checkbox request on PR #$REQUESTED_PR by $REQUESTER accepted"
 
-  codeowners:
+  # Decision N10 (OSPO-1379): a code owner command by an account that is not an
+  # org member must not run. This gate passes only an account with write,
+  # maintain or admin on this repository. It fails closed and posts nothing.
+  # The org member check below stays the authoritative check.
+  writer-gate:
     needs: [checkbox-gate]
     if: >-
       !cancelled() && (
@@ -242,6 +247,64 @@ jobs:
          github.event.comment.user.type != 'Bot' &&
          (contains(github.event.comment.body, '/codeowner') || contains(github.event.comment.body, '/ping'))) ||
         (github.event_name == 'workflow_run' && needs.checkbox-gate.outputs.should-run == 'true'))
+    runs-on: ubuntu-slim
+    timeout-minutes: 3
+    permissions: {}
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - name: Requester must have write on this repository
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          REQUESTER: >-
+            ${{ github.event_name == 'issue_comment' && github.event.comment.user.login
+            || github.event_name == 'workflow_run' && needs.checkbox-gate.outputs.requester
+            || github.actor }}
+        run: |
+          allowed=false
+          command=true
+          # The command pattern check comes before any call.
+          if [ "$GITHUB_EVENT_NAME" = "issue_comment" ] && \
+             ! printf '%s\n' "$COMMENT_BODY" | grep -E "^/(codeowners?|ping)(\s|$)" > /dev/null; then
+            command=false
+          fi
+          if [ "$command" = "true" ] && [[ "$REQUESTER" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            perm=$(curl -sS --fail --max-time 30 \
+                     -H "Authorization: Bearer $GH_TOKEN" \
+                     -H "Accept: application/vnd.github+json" \
+                     "https://api.github.com/repos/$GITHUB_REPOSITORY/collaborators/$REQUESTER/permission" 2>/dev/null \
+                   | jq -r '.permission // ""' 2>/dev/null || true)
+            case "$perm" in admin|maintain|write) allowed=true ;; esac
+          fi
+          # The script prints no login and no answer. The step header still shows
+          # the env: values, the requester login included. Logs are public.
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+          echo "Gate checked."
+
+  # The only job of this file that can sign in for the org member check. It runs
+  # only the shared workflow at a full commit.
+  member-check:
+    needs: [writer-gate]
+    if: ${{ !cancelled() && needs.writer-gate.result == 'success' && needs.writer-gate.outputs.allowed == 'true' }}
+    permissions:
+      id-token: write
+    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@67d43b17311f35e9580c4d3425db119f1544a669 # org-member-check-v1.1.1
+    with:
+      role: org-member-check-codeowners
+    secrets:
+      # Same account as the writer gate: comment author, the account that ticked
+      # the box (checkbox-gate checks it is the workflow_run actor), or the actor.
+      user-id: >-
+        ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.user.id
+        || github.event_name == 'workflow_run' && github.event.workflow_run.actor.id
+        || github.actor_id) }}
+
+  # Parses the request, reads the PR and finds the code owner teams. No id-token.
+  find-teams:
+    needs: [checkbox-gate, member-check]
+    if: ${{ !cancelled() && needs.member-check.result == 'success' && needs.member-check.outputs.member == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
@@ -252,21 +315,34 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      issues: write # reactions, summary and reply comments
+      issues: write # reactions
       pull-requests: read
-      id-token: write # OSPO Vault login
+    outputs:
+      should-run: ${{ steps.req.outputs.should-run }}
+      is-bypass-command: ${{ steps.req.outputs.is-bypass-command }}
+      create-new-comment: ${{ steps.req.outputs.create-new-comment }}
+      ping-pending-owners: ${{ steps.req.outputs.ping-pending-owners }}
+      send-slack-notification: ${{ steps.req.outputs.send-slack-notification }}
+      is-direct-ping: ${{ steps.req.outputs.is-direct-ping }}
+      direct-ping-users: ${{ steps.req.outputs.direct-ping-users }}
+      comment-author: ${{ steps.req.outputs.comment-author }}
+      author-notes: ${{ steps.req.outputs.author-notes }}
+      pr-number: ${{ steps.find-pr.outputs.pr-number }}
+      pr-exists: ${{ steps.find-pr.outputs.pr-exists }}
+      ai-review-blocked: ${{ steps.ai-review.outputs.blocked }}
+      approved-reviewers: ${{ steps.get-reviews.outputs.approved-reviewers }}
+      get-reviews-outcome: ${{ steps.get-reviews.outcome }}
+      total-additions: ${{ steps.get-files.outputs.total-additions }}
+      total-deletions: ${{ steps.get-files.outputs.total-deletions }}
+      changed-files-count: ${{ steps.get-files.outputs.changed-files-count }}
+      get-files-outcome: ${{ steps.get-files.outcome }}
+      analyze-outcome: ${{ steps.analyze.outcome }}
+      teams: ${{ steps.team-slugs.outputs.teams }}
+      has-teams: ${{ steps.team-slugs.outputs.has-teams }}
     steps:
-      - name: Get org token
-        id: vault
-        uses: tenstorrent/.github/actions/vault-secrets@fe8df371bc63659c93009dfbde88e570ab501465 # main
-        with:
-          role: tenstorrent--tt-metal--codeowners
-          github-token: github/token/org-bot-token
-
       - name: Parse request
         id: req
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           COMMENT_BODY: ${{ github.event.comment.body }}
           COMMENT_ID: ${{ github.event.comment.id }}
@@ -305,13 +381,7 @@ jobs:
               "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/$pr/comments"
             rm -f "$body_file"
           }
-          # 204 = member, 404 = not; anything else is an error.
-          membership_code() {
-            curl -s -o /dev/null -w "%{http_code}" \
-              -H "Authorization: Bearer ${ORG_TOKEN}" \
-              -H "Accept: application/vnd.github.v3+json" \
-              "https://api.github.com/orgs/tenstorrent/members/$1" || true
-          }
+          # The org member check ran in job member-check; this job runs only for a member.
 
           case "$GITHUB_EVENT_NAME" in
           workflow_dispatch)
@@ -343,28 +413,11 @@ jobs:
             # Add reaction to acknowledge we saw the command
             react eyes
 
-            MEMBERSHIP_HTTP_CODE=$(membership_code "$COMMENT_AUTHOR")
-            echo "Membership check for $COMMENT_AUTHOR: HTTP $MEMBERSHIP_HTTP_CODE"
-
-            if [ "$MEMBERSHIP_HTTP_CODE" = "404" ]; then
-              echo "❌ User $COMMENT_AUTHOR is not a member of tenstorrent organization (HTTP $MEMBERSHIP_HTTP_CODE)"
-              echo "should-run=false" >> "$GITHUB_OUTPUT"
-              react -1
-              post_pr_comment "$PR_NUMBER" "$(printf '❌ **Access Denied**: Only members of the `tenstorrent` organization can use CodeOwners commands.\n\nIf you believe this is an error, please contact a repository maintainer.')" > /dev/null
-              exit 0
-            elif [ "$MEMBERSHIP_HTTP_CODE" != "204" ]; then
-              echo "::error::Membership check for $COMMENT_AUTHOR failed (HTTP $MEMBERSHIP_HTTP_CODE); try the command again."
-              echo "should-run=false" >> "$GITHUB_OUTPUT"
-              react confused
-              exit 1
-            fi
-
-            echo "✅ User $COMMENT_AUTHOR is a member of tenstorrent organization"
             echo "should-run=true" >> "$GITHUB_OUTPUT"
             echo "pr-number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
 
             # Get PR branch information
-            PR_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
+            PR_DATA=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
                            -H "Accept: application/vnd.github.v3+json" \
                            "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER")
             BRANCH=$(echo "$PR_DATA" | jq -r '.head.ref')
@@ -468,23 +521,6 @@ jobs:
             echo "PR number: $PR_NUMBER"
             echo "Checkbox ticked by: $SENDER"
 
-            # Same access rule as the comment commands: tenstorrent org members only.
-            MEMBERSHIP_HTTP_CODE=$(membership_code "$SENDER")
-            echo "Membership check for $SENDER: HTTP $MEMBERSHIP_HTTP_CODE"
-
-            if [ "$MEMBERSHIP_HTTP_CODE" = "404" ]; then
-              echo "❌ User $SENDER is not a member of tenstorrent organization (HTTP $MEMBERSHIP_HTTP_CODE)"
-              echo "should-run=false" >> "$GITHUB_OUTPUT"
-              post_pr_comment "$PR_NUMBER" "$(printf '❌ **Access Denied**: Only members of the `tenstorrent` organization can ping code owners from the PR description.\n\nIf you believe this is an error, please contact a repository maintainer.')" > /dev/null
-              exit 0
-            elif [ "$MEMBERSHIP_HTTP_CODE" != "204" ]; then
-              echo "::error::Membership check for $SENDER failed (HTTP $MEMBERSHIP_HTTP_CODE); re-tick the box or use /codeowners ping."
-              echo "should-run=false" >> "$GITHUB_OUTPUT"
-              post_pr_comment "$PR_NUMBER" "$(printf '❌ **CodeOwners ping not sent:** the membership check failed (HTTP %s).\n\nUntick and tick the box again, or comment `/codeowners ping`.' "$MEMBERSHIP_HTTP_CODE")" > /dev/null
-              exit 1
-            fi
-            echo "✅ User $SENDER is a member of tenstorrent organization"
-
             # Cooldown: the 🚀 reaction on the description marks the last ping (POST returns 200 if it exists).
             REACTIONS_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/$PR_NUMBER/reactions"
             stamp() {
@@ -540,7 +576,7 @@ jobs:
         # Branch names are user-controlled (fork PRs included), so they reach the
         # shell only through env, never through expression interpolation.
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           DISPATCH_BRANCH: ${{ github.event.inputs.branch }}
           PARSED_BRANCH: ${{ steps.req.outputs.branch }}
           PARSED_PR_NUMBER: ${{ steps.req.outputs.pr-number }}
@@ -556,7 +592,7 @@ jobs:
             echo "API URL: $API_URL"
 
             # Get PR data
-            PR_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
+            PR_DATA=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
                            -H "Accept: application/vnd.github.v3+json" \
                            "$API_URL")
 
@@ -586,7 +622,7 @@ jobs:
         continue-on-error: true
         id: get-reviews
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.find-pr.outputs.pr-number }}
         run: |
           # Get ALL PR reviews using GitHub API with pagination
@@ -595,12 +631,12 @@ jobs:
 
           while true; do
             REVIEWS_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER/reviews?per_page=100&page=$PAGE"
-            REVIEWS_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
+            REVIEWS_DATA=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
                              -H "Accept: application/vnd.github.v3+json" \
                              "$REVIEWS_API" 2>/dev/null)
 
             # Check if API call was successful
-            REVIEWS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${ORG_TOKEN}" \
+            REVIEWS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${GH_TOKEN}" \
                              -H "Accept: application/vnd.github.v3+json" \
                              "$REVIEWS_API")
 
@@ -682,7 +718,7 @@ jobs:
         if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true'
         id: ai-review
         env:
-          GITHUB_TOKEN: ${{ steps.vault.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.find-pr.outputs.pr-number }}
         run: |
           if REASON=$(python3 .github/scripts/check_ai_review.py); then
@@ -706,7 +742,7 @@ jobs:
         continue-on-error: true
         id: get-files
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.find-pr.outputs.pr-number }}
         run: |
           # Get all changed files using GitHub API (handle pagination)
@@ -718,7 +754,7 @@ jobs:
           TOTAL_DELETIONS=0
           while true; do
             FILES_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER/files?per_page=100&page=$PAGE"
-            FILES_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
+            FILES_DATA=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
                              -H "Accept: application/vnd.github.v3+json" \
                              "$FILES_API")
 
@@ -984,6 +1020,9 @@ jobs:
                   "individuals": individuals_list,
                   "changed_files": "\n".join(changed_files),
                   "files_without_owners": "\n".join(files_without_owners) if files_without_owners else "",
+                  # Team owners only, one per line. These come only from CODEOWNERS, never
+                  # from file names, so a file name cannot add a team here.
+                  "team_names": "\n".join(sorted(team_groups)),
               }
 
 
@@ -1010,7 +1049,7 @@ jobs:
               # Files, not env: the lists can exceed the 128 KB env var limit.
               runner_temp = os.environ.get("RUNNER_TEMP")
               if runner_temp:
-                  for name, key in [("teams", "teams"), ("individuals", "individuals"), ("files_without_owners", "files_without_owners")]:
+                  for name, key in [("teams", "teams"), ("individuals", "individuals"), ("files_without_owners", "files_without_owners"), ("team_names", "team_names")]:
                       with open(os.path.join(runner_temp, f"codeowners_{name}.txt"), "w") as f:
                           f.write(result[key])
 
@@ -1054,24 +1093,144 @@ jobs:
               main()
           EOF
         env:
-          GITHUB_TOKEN: ${{ steps.vault.outputs.token }}
-          ORG_READ_GITHUB_TOKEN: ${{ steps.vault.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # Bare lowercase slugs of the tenstorrent teams in the CODEOWNERS result, for
+      # the input of the shared team member list. The names come only from
+      # codeowners_team_names.txt: team owners of CODEOWNERS, one per line. The
+      # other result files hold changed file names, which a PR author chooses, so
+      # they are never parsed for teams here. A team of another org, or a name
+      # that is not a valid slug, is not sent.
+      - name: List code owner teams
+        if: steps.find-pr.outputs.pr-exists == 'true'
+        id: team-slugs
+        run: |
+          NAMES_FILE="$RUNNER_TEMP/codeowners_team_names.txt"
+          SLUGS_FILE="$RUNNER_TEMP/codeowners_team_slugs.tsv"
+          : > "$SLUGS_FILE"
+          if [ -f "$NAMES_FILE" ]; then
+            while IFS= read -r team || [ -n "$team" ]; do
+              [ -z "$team" ] && continue
+              lower=$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')
+              slug=""
+              case "$lower" in
+                @tenstorrent/*) slug="${lower#@tenstorrent/}" ;;
+              esac
+              [[ "$slug" =~ ^[a-z0-9][a-z0-9_.-]{0,99}$ ]] || slug=""
+              printf '%s\t%s\n' "$team" "$slug" >> "$SLUGS_FILE"
+            done < "$NAMES_FILE"
+          fi
+          SLUGS=$(cut -f2 "$SLUGS_FILE" | sed '/^$/d' | jq -R . | jq -s -c 'reduce .[] as $s ([]; if index([$s]) then . else . + [$s] end)')
+          # Same slug pattern as the shared workflow, checked again on the output.
+          if ! echo "$SLUGS" | jq -e 'all(.[]; test("\\A[a-z0-9][a-z0-9_.-]{0,99}\\z"))' > /dev/null; then
+            echo "::error::A team slug is not valid."
+            exit 1
+          fi
+          COUNT=$(echo "$SLUGS" | jq 'length')
+          echo "Code owner teams to read: $COUNT"
+          {
+            echo "teams=$SLUGS"
+            if [ "$COUNT" -gt 0 ]; then echo "has-teams=true"; else echo "has-teams=false"; fi
+          } >> "$GITHUB_OUTPUT"
+
+      # Files, not job outputs: the lists can be larger than the job output limit.
+      - name: Upload analysis for the next job
+        if: steps.find-pr.outputs.pr-exists == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: codeowners-analysis
+          path: |
+            ${{ runner.temp }}/codeowners_teams.txt
+            ${{ runner.temp }}/codeowners_individuals.txt
+            ${{ runner.temp }}/codeowners_files_without_owners.txt
+            ${{ runner.temp }}/codeowners_team_names.txt
+            ${{ runner.temp }}/codeowners_team_slugs.tsv
+          retention-days: 1
+
+  # The only job of this file that can sign in for the team member list. It
+  # runs only the shared workflow at a full commit. The input holds only team
+  # owners written in CODEOWNERS. The changed files only select which CODEOWNERS
+  # lines match; a file name cannot add a team. Never comment text.
+  team-members:
+    needs: [find-teams]
+    if: ${{ !cancelled() && needs.find-teams.result == 'success' && needs.find-teams.outputs.has-teams == 'true' }}
+    permissions:
+      id-token: write
+    uses: tenstorrent/.github/.github/workflows/team-member-list.yml@a6624d1f0704f349a63b913c1ae0f3718e6d980b # team-member-list-v1.0.0
+    with:
+      teams: ${{ needs.find-teams.outputs.teams }}
+
+  # Builds and posts the summary, selects owners and pings them. No id-token.
+  use-members:
+    needs: [checkbox-gate, find-teams, team-members]
+    if: >-
+      !cancelled() &&
+      needs.find-teams.result == 'success' &&
+      needs.find-teams.outputs.pr-exists == 'true' &&
+      (needs.team-members.result == 'success' ||
+       (needs.team-members.result == 'skipped' && needs.find-teams.outputs.has-teams != 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Serial per PR on the checkbox path, as the old single job was: two runs
+    # never edit the summary or ping at the same time. Own group name, so a
+    # pending find-teams of another run cannot replace a pending write job.
+    concurrency:
+      group: >-
+        codeowners-post-${{ github.event_name == 'workflow_run'
+        && format('checkbox-{0}', needs.checkbox-gate.outputs.pr-number)
+        || github.run_id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write # summary and reply comments
+      pull-requests: read
+    steps:
+      # An empty answer of the shared workflow is an error, never "no members".
+      - name: Check the team member list
+        if: needs.team-members.result == 'success' && needs.team-members.outputs.teams == ''
+        run: |
+          echo "::error::No answer from the team member list."
+          exit 1
+
+      - name: Download analysis
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: codeowners-analysis
+          path: ${{ runner.temp }}
+
+      - name: Set up Python
+        if: needs.find-teams.outputs.pr-exists == 'true'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12"
+
+      - name: Checkout scripts
+        if: needs.find-teams.outputs.pr-exists == 'true'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+          sparse-checkout-cone-mode: false
 
       - name: Generate comment data
-        if: steps.find-pr.outputs.pr-exists == 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true'
         id: generate-comment
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          TEAM_LISTS: ${{ needs.team-members.outputs.teams }}
           CODEOWNERS_PING_CHANNEL: ${{ vars.CODEOWNERS_PING_CHANNEL }}
-          PR_NUMBER: ${{ steps.find-pr.outputs.pr-number }}
-          APPROVED_REVIEWERS: ${{ steps.get-reviews.outputs.approved-reviewers }}
-          TOTAL_ADDITIONS: ${{ steps.get-files.outputs.total-additions || 0 }}
-          TOTAL_DELETIONS: ${{ steps.get-files.outputs.total-deletions || 0 }}
-          CHANGED_FILES_COUNT: ${{ steps.get-files.outputs.changed-files-count || 0 }}
-          CREATE_NEW: ${{ steps.req.outputs.create-new-comment }}
-          PING_OWNERS: ${{ steps.req.outputs.ping-pending-owners }}
-          SEND_SLACK: ${{ steps.req.outputs.send-slack-notification }}
-          AUTHOR_NOTES: ${{ steps.req.outputs.author-notes }}
+          PR_NUMBER: ${{ needs.find-teams.outputs.pr-number }}
+          APPROVED_REVIEWERS: ${{ needs.find-teams.outputs.approved-reviewers }}
+          TOTAL_ADDITIONS: ${{ needs.find-teams.outputs.total-additions || 0 }}
+          TOTAL_DELETIONS: ${{ needs.find-teams.outputs.total-deletions || 0 }}
+          CHANGED_FILES_COUNT: ${{ needs.find-teams.outputs.changed-files-count || 0 }}
+          CREATE_NEW: ${{ needs.find-teams.outputs.create-new-comment }}
+          PING_OWNERS: ${{ needs.find-teams.outputs.ping-pending-owners }}
+          SEND_SLACK: ${{ needs.find-teams.outputs.send-slack-notification }}
+          AUTHOR_NOTES: ${{ needs.find-teams.outputs.author-notes }}
         run: |
           TEAMS=$(cat "$RUNNER_TEMP/codeowners_teams.txt" 2>/dev/null || true)
           INDIVIDUALS=$(cat "$RUNNER_TEMP/codeowners_individuals.txt" 2>/dev/null || true)
@@ -1085,31 +1244,77 @@ jobs:
             echo "⚠️  WARNING: Large PR detected ($CHANGED_FILES_COUNT files). Comment generation may be slow."
           fi
 
+          # Display names are optional: they must not use the quota that the posts
+          # and the ping need. One request per login in the shell steps of this job:
+          # each answer, also a failed one, is a line "login, HTTP code, requests
+          # left, name" in the names file. No request after NAME_LOOKUPS_MAX lines, or when the last
+          # answer left fewer than NAME_LOOKUPS_KEEP requests. Sets USER_NAME (empty:
+          # show the login) and USER_NAME_REFUSED (rate limit). Never fails.
+          NAME_LOOKUPS_MAX=100
+          NAME_LOOKUPS_KEEP=200
+          # shellcheck disable=SC2034 # USER_NAME_REFUSED is read in the Slack step
+          get_user_name() {
+            local names="$RUNNER_TEMP/user_names.tsv" answer code left name
+            USER_NAME="" USER_NAME_REFUSED=false
+            [ -n "$1" ] || return 0
+            [ -f "$names" ] || : > "$names"
+            if ! awk -F'\t' -v l="$1" 'tolower($1) == tolower(l) { f = 1; exit } END { exit !f }' "$names"; then
+              left=$(awk -F'\t' '$3 != "" { n = $3 } END { print n }' "$names")
+              if [ -n "$left" ] && [ "$left" -lt "$NAME_LOOKUPS_KEEP" ]; then
+                USER_NAME_REFUSED=true
+                return 0
+              fi
+              [ "$(wc -l < "$names")" -lt "$NAME_LOOKUPS_MAX" ] || return 0
+              answer=$(curl -s -g --max-time 5 -w '\n%{http_code} %header{x-ratelimit-remaining}' \
+                -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.v3+json" \
+                "https://api.github.com/users/$1" 2>/dev/null) || true
+              read -r code left <<< "$(tail -n 1 <<< "$answer")" || true
+              [[ "$left" =~ ^[0-9]+$ ]] || left=""
+              case "$code" in 403 | 429) left=0 ;; esac
+              name=$(sed '$d' <<< "$answer" | jq -r '.name // empty | gsub("[\\t\\r\\n]"; " ")' 2>/dev/null) || true
+              printf '%s\t%s\t%s\t%s\n' "$1" "$code" "$left" "$name" >> "$names"
+            fi
+            answer=$(awk -F'\t' -v l="$1" 'tolower($1) == tolower(l) { print; exit }' "$names")
+            USER_NAME=$(cut -f4- <<< "$answer")
+            case "$(cut -f2 <<< "$answer")" in 403 | 429) USER_NAME_REFUSED=true ;; esac
+            return 0
+          }
+          # The ping steps use the same function and names file. They need the names
+          # to find people in Slack, so they may go further than the summary.
+          {
+            declare -f get_user_name
+            echo "NAME_LOOKUPS_MAX=150 NAME_LOOKUPS_KEEP=20"
+          } > "$RUNNER_TEMP/user_names.sh"
+
+          # Team members come from the shared team member list (job team-members).
+          # Same "team:logins|" form and the same markers as before. A team that
+          # was not sent (another org, not a valid slug) reads as not found. A team
+          # that the list refuses (secret, unknown or not readable) reads as
+          # insufficient permissions.
           TEAM_MEMBERS=""
+          SLUGS_FILE="$RUNNER_TEMP/codeowners_team_slugs.tsv"
           if [ -n "$TEAMS" ]; then
             IFS='§' read -ra TEAM_ARRAY <<< "$TEAMS"
             for team_entry in "${TEAM_ARRAY[@]}"; do
               team=$(echo "$team_entry" | cut -d':' -f1)
-              clean_team=$(echo "$team" | sed 's/^@[^\/]*\///')
-              MEMBERS_API="https://api.github.com/orgs/tenstorrent/teams/$clean_team/members"
-              MEMBERS_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "$MEMBERS_API")
-              if [ "$MEMBERS_HTTP_CODE" = "200" ]; then
-                MEMBERS_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "$MEMBERS_API" 2>/dev/null)
-                TEAM_MEMBER_LOGINS=$(echo "$MEMBERS_DATA" | jq -r '.[].login' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
-                [ -n "$TEAM_MEMBER_LOGINS" ] && TEAM_MEMBERS="$TEAM_MEMBERS$team:$TEAM_MEMBER_LOGINS|" || TEAM_MEMBERS="$TEAM_MEMBERS$team:no-members|"
-              elif [ "$MEMBERS_HTTP_CODE" = "404" ]; then
-                TEAM_MEMBERS="$TEAM_MEMBERS$team:team-not-found|"
-              elif [ "$MEMBERS_HTTP_CODE" = "403" ]; then
-                TEAM_MEMBERS="$TEAM_MEMBERS$team:insufficient-permissions|"
-              elif [ "$MEMBERS_HTTP_CODE" = "401" ]; then
-                TEAM_MEMBERS="$TEAM_MEMBERS$team:unauthorized|"
+              [ -z "$team" ] && continue
+              slug=$(awk -F'\t' -v t="$team" '$1 == t { print $2; exit }' "$SLUGS_FILE" 2>/dev/null || true)
+              if [ -z "$slug" ]; then
+                team_owners="team-not-found"
               else
-                TEAM_MEMBERS="$TEAM_MEMBERS$team:api-error|"
+                team_owners=$(jq -r --arg t "$slug" '
+                  first(.[] | select(.team == $t)) // {} |
+                  if has("members") | not then "team-not-found"
+                  elif .members == null then "insufficient-permissions"
+                  elif (.members | length) == 0 then "no-members"
+                  else .members | join(",") end' <<< "${TEAM_LISTS:-[]}")
               fi
+              TEAM_MEMBERS="$TEAM_MEMBERS$team:$team_owners|"
             done
           fi
           echo "$TEAM_MEMBERS" > "${RUNNER_TEMP}/team_members.txt"
 
+          MEMBERS_SHOWN_MAX=30 # names in one "Members:" line
           declare -A GROUP_TYPE GROUP_NAME GROUP_MEMBERS_INFO GROUP_MEMBERS_LIST GROUP_FILES GROUP_FILES_HTML
           declare -A GROUP_APPROVED_BY GROUP_IS_APPROVED
           GROUP_KEYS=()
@@ -1145,17 +1350,16 @@ jobs:
                   elif [ "$team_owners" = "no-members" ]; then
                     team_members_info="Members: (no members)"
                   else
+                    # Only the text is cut. team_members_list keeps every member.
                     all_members=""
                     IFS=',' read -ra MEMBERS_ARRAY <<< "$team_owners"
-                    for member in "${MEMBERS_ARRAY[@]}"; do
-                      member_name="$member"
-                      if [ -n "$member" ] && [ "$member" != " " ]; then
-                        USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/users/$member" 2>/dev/null)
-                        USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
-                        [ -n "$USER_NAME" ] && [ "$USER_NAME" != "null" ] && member_name="$USER_NAME"
-                      fi
-                      all_members="$all_members$member_name, "
+                    for member in "${MEMBERS_ARRAY[@]:0:$MEMBERS_SHOWN_MAX}"; do
+                      get_user_name "$member"
+                      all_members="$all_members${USER_NAME:-$member}, "
                     done
+                    if [ "${#MEMBERS_ARRAY[@]}" -gt "$MEMBERS_SHOWN_MAX" ]; then
+                      all_members="$all_members... and $((${#MEMBERS_ARRAY[@]} - MEMBERS_SHOWN_MAX)) more"
+                    fi
                     team_members_info="Members: $(echo "$all_members" | sed 's/, $//')"
                     team_members_list="$team_owners"
                   fi
@@ -1295,10 +1499,8 @@ jobs:
                 IFS=',' read -ra DIRECT_ARRAY <<< "$direct_approvers_set"
                 for member in "${DIRECT_ARRAY[@]}"; do
                   [ -z "$member" ] && continue
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/users/$member" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
-                  [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ] && USER_NAME="$member"
-                  direct_approved="$direct_approved$USER_NAME, "
+                  get_user_name "$member"
+                  direct_approved="$direct_approved${USER_NAME:-$member}, "
                 done
                 direct_approved=$(echo "$direct_approved" | sed 's/, $//')
               fi
@@ -1307,10 +1509,8 @@ jobs:
                 IFS=',' read -ra SHARED_ARRAY <<< "$shared_approvers_set"
                 for member in "${SHARED_ARRAY[@]}"; do
                   [ -z "$member" ] && continue
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" -H "Accept: application/vnd.github.v3+json" "https://api.github.com/users/$member" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
-                  [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ] && USER_NAME="$member"
-                  shared_approved="$shared_approved$USER_NAME, "
+                  get_user_name "$member"
+                  shared_approved="$shared_approved${USER_NAME:-$member}, "
                 done
                 shared_approved=$(echo "$shared_approved" | sed 's/, $//')
               fi
@@ -1394,7 +1594,33 @@ jobs:
 
             # Output comment for next step (use temp file for large comments)
             DELIM="EOF_$(openssl rand -hex 8)"
-            printf '%b\n' "$COMMENT" > "$RUNNER_TEMP/codeowners_comment.md"
+            COMMENT_FILE="$RUNNER_TEMP/codeowners_comment.md"
+            printf '%b\n' "$COMMENT" > "$COMMENT_FILE"
+
+            # GitHub refuses a comment above 65536 characters. Count bytes (never
+            # fewer than the characters) and shorten in a fixed order until it fits:
+            # the file lists, then the member names, then the end of the text.
+            COMMENT_BYTES_MAX=60000
+            LEFT_OUT=""
+            if [ "$(wc -c < "$COMMENT_FILE")" -gt "$COMMENT_BYTES_MAX" ]; then
+              LEFT_OUT="file lists"
+              LC_ALL=C sed '/^  <details><summary>&#128193; Files owned by this /,/^  <\/details>$/d' "$COMMENT_FILE" > "$COMMENT_FILE.cut"
+              mv "$COMMENT_FILE.cut" "$COMMENT_FILE"
+            fi
+            if [ "$(wc -c < "$COMMENT_FILE")" -gt "$COMMENT_BYTES_MAX" ]; then
+              LEFT_OUT="$LEFT_OUT, member names"
+              LC_ALL=C sed -E 's/^(- .* \((Team|Group)\) - Members: )[^(].*( \| \*\*(Pending approval|Approved by:)\*\*)/\1(not shown)\3/' "$COMMENT_FILE" > "$COMMENT_FILE.cut"
+              mv "$COMMENT_FILE.cut" "$COMMENT_FILE"
+            fi
+            if [ "$(wc -c < "$COMMENT_FILE")" -gt "$COMMENT_BYTES_MAX" ]; then
+              LEFT_OUT="$LEFT_OUT, end of the text"
+              head -c "$COMMENT_BYTES_MAX" "$COMMENT_FILE" | LC_ALL=C sed '$d' > "$COMMENT_FILE.cut"
+              mv "$COMMENT_FILE.cut" "$COMMENT_FILE"
+            fi
+            if [ -n "$LEFT_OUT" ]; then
+              echo "::notice::The summary was too long for one comment. Left out: $LEFT_OUT."
+              printf '\n**Note:** This summary was too long for one comment and was shortened. Left out: %s.\n' "$LEFT_OUT" >> "$COMMENT_FILE"
+            fi
 
             # Output other data for next steps
             {
@@ -1416,9 +1642,8 @@ jobs:
             } >> $GITHUB_OUTPUT
 
       - name: Post comment to PR
-        if: steps.find-pr.outputs.pr-exists == 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true'
         env:
-          ORG_TOKEN: ${{ steps.vault.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.generate-comment.outputs.pr-number }}
           CREATE_NEW: ${{ steps.generate-comment.outputs.create-new }}
@@ -1430,7 +1655,7 @@ jobs:
 
           echo "Fetching existing comments..."
           while true; do
-            COMMENTS_PAGE=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
+            COMMENTS_PAGE=$(curl -s -H "Authorization: Bearer ${GH_TOKEN}" \
                                   -H "Accept: application/vnd.github.v3+json" \
                                   "$COMMENTS_API?per_page=100&page=$PAGE")
 
@@ -1532,31 +1757,8 @@ jobs:
             echo "Acknowledgment comment posted for updated summary"
           fi
 
-      # Vault tokens last at most 15 minutes.
-      - name: Get org token for notifications
-        id: vault2
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true'
-        uses: tenstorrent/.github/actions/vault-secrets@fe8df371bc63659c93009dfbde88e570ab501465 # main
-        with:
-          role: tenstorrent--tt-metal--codeowners
-          github-token: github/token/org-bot-token
-
-      - name: Revoke first org token
-        id: revoke-first
-        if: steps.vault2.outcome == 'success' && steps.vault.outputs.token != ''
-        env:
-          VAULT_GH_TOKEN: ${{ steps.vault.outputs.token }}
-        run: |
-          echo "revoked=true" >> "$GITHUB_OUTPUT"
-          if ! curl -sS --fail --connect-timeout 10 --max-time 20 -X DELETE \
-            https://api.github.com/installation/token \
-            -H "Authorization: Bearer ${VAULT_GH_TOKEN}" \
-            -H "Accept: application/vnd.github+json"; then
-            echo "::warning::Could not revoke the first Vault token; it expires on its own"
-          fi
-
       - name: Fetch Slack users for direct ping
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping == 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true' && needs.find-teams.outputs.send-slack-notification == 'true' && needs.find-teams.outputs.is-direct-ping == 'true'
         env:
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
         run: |
@@ -1608,18 +1810,20 @@ jobs:
           echo "Saved Slack users to ${RUNNER_TEMP}/slack_users_direct.json"
 
       - name: Send direct ping notification
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping == 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true' && needs.find-teams.outputs.send-slack-notification == 'true' && needs.find-teams.outputs.is-direct-ping == 'true'
         env:
-          ORG_TOKEN: ${{ steps.vault2.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
           CODEOWNERS_PING_CHANNEL: ${{ vars.CODEOWNERS_PING_CHANNEL }}
-          PR_NUMBER: ${{ steps.find-pr.outputs.pr-number }}
-          DIRECT_PING_USERS: ${{ steps.req.outputs.direct-ping-users }}
-          AUTHOR_NOTES: ${{ steps.req.outputs.author-notes }}
-          TOTAL_ADDITIONS: ${{ steps.get-files.outputs.total-additions || 0 }}
-          TOTAL_DELETIONS: ${{ steps.get-files.outputs.total-deletions || 0 }}
-          REQUESTER_LOGIN: ${{ steps.req.outputs.comment-author }}
+          PR_NUMBER: ${{ needs.find-teams.outputs.pr-number }}
+          DIRECT_PING_USERS: ${{ needs.find-teams.outputs.direct-ping-users }}
+          AUTHOR_NOTES: ${{ needs.find-teams.outputs.author-notes }}
+          TOTAL_ADDITIONS: ${{ needs.find-teams.outputs.total-additions || 0 }}
+          TOTAL_DELETIONS: ${{ needs.find-teams.outputs.total-deletions || 0 }}
+          REQUESTER_LOGIN: ${{ needs.find-teams.outputs.comment-author }}
         run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/user_names.sh" # get_user_name
           REQUESTER_NAME="$REQUESTER_LOGIN"
 
           # Load Slack users from file (set in previous step)
@@ -1631,11 +1835,8 @@ jobs:
           echo "DEBUG: REQUESTER_LOGIN='$REQUESTER_LOGIN', PR_AUTHOR_LOGIN='$PR_AUTHOR_LOGIN'"
           if [ -n "$REQUESTER_LOGIN" ] && [ "$REQUESTER_LOGIN" != "$PR_AUTHOR_LOGIN" ]; then
             echo "DEBUG: Requester and PR author are different users"
-            REQUESTER_USER_API="https://api.github.com/users/$REQUESTER_LOGIN"
-            REQUESTER_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$REQUESTER_USER_API" 2>/dev/null)
-            REQUESTER_FULL_NAME=$(echo "$REQUESTER_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+            get_user_name "$REQUESTER_LOGIN"
+            REQUESTER_FULL_NAME="$USER_NAME"
             if [ -n "$REQUESTER_FULL_NAME" ] && [ "$REQUESTER_FULL_NAME" != "null" ]; then
               REQUESTER_NAME="$REQUESTER_FULL_NAME"
             else
@@ -1682,7 +1883,7 @@ jobs:
           PR_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER"
 
           # Check API response status
-          PR_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${ORG_TOKEN}" \
+          PR_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${GH_TOKEN}" \
                          -H "Accept: application/vnd.github.v3+json" \
                          "$PR_API")
 
@@ -1692,7 +1893,7 @@ jobs:
             exit 1
           fi
 
-          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${ORG_TOKEN}" \
+          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${GH_TOKEN}" \
                          -H "Accept: application/vnd.github.v3+json" \
                          "$PR_API")
 
@@ -1719,11 +1920,8 @@ jobs:
           # Get full name for PR author
           PR_AUTHOR_FULL_NAME="$PR_AUTHOR_NAME"
           if [ "$PR_AUTHOR_FULL_NAME" = "$PR_AUTHOR_LOGIN" ] || [ -z "$PR_AUTHOR_FULL_NAME" ] || [ "$PR_AUTHOR_FULL_NAME" = "null" ]; then
-            AUTHOR_USER_API="https://api.github.com/users/$PR_AUTHOR_LOGIN"
-            AUTHOR_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$AUTHOR_USER_API" 2>/dev/null)
-            AUTHOR_FULL_NAME=$(echo "$AUTHOR_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+            get_user_name "$PR_AUTHOR_LOGIN"
+            AUTHOR_FULL_NAME="$USER_NAME"
             if [ -n "$AUTHOR_FULL_NAME" ] && [ "$AUTHOR_FULL_NAME" != "null" ]; then
               PR_AUTHOR_FULL_NAME="$AUTHOR_FULL_NAME"
             fi
@@ -1869,11 +2067,7 @@ jobs:
                 else
                   # This is an individual user
                   # Get full name from GitHub API
-                  USER_API="https://api.github.com/users/$clean_item"
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                 -H "Accept: application/vnd.github.v3+json" \
-                                 "$USER_API" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                  get_user_name "$clean_item"
                   if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                     USER_NAME="$clean_item"
                   fi
@@ -1941,11 +2135,7 @@ jobs:
                     continue
                   fi
 
-                  USER_API="https://api.github.com/users/$clean_username"
-                  USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                 -H "Accept: application/vnd.github.v3+json" \
-                                 "$USER_API" 2>/dev/null)
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                  get_user_name "$clean_username"
                   if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                     USER_NAME="$clean_username"
                   fi
@@ -2021,13 +2211,13 @@ jobs:
           fi
 
       - name: Setup for notifications
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true' && needs.find-teams.outputs.send-slack-notification == 'true' && needs.find-teams.outputs.is-direct-ping != 'true' && needs.find-teams.outputs.ai-review-blocked != 'true'
         id: setup-notifications
         env:
-          ORG_TOKEN: ${{ steps.vault2.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
           PR_NUMBER: ${{ steps.generate-comment.outputs.pr-number }}
-          CHANGED_FILES_COUNT: ${{ steps.get-files.outputs.changed-files-count || 0 }}
+          CHANGED_FILES_COUNT: ${{ needs.find-teams.outputs.changed-files-count || 0 }}
         run: |
           # Validate PR_NUMBER
           if [ -z "$PR_NUMBER" ] || [ "$PR_NUMBER" = "null" ]; then
@@ -2042,27 +2232,9 @@ jobs:
 
           echo "Generating ping message for pending owners..."
 
-          # Get members of thirdparty-moreh team to exclude from selection (they're not in Slack)
-          MOREH_TEAM_MEMBERS=""
-          MOREH_MEMBERS_API="https://api.github.com/orgs/tenstorrent/teams/thirdparty-moreh/members"
-          MOREH_MEMBERS_DATA=$(curl -s -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$MOREH_MEMBERS_API" 2>/dev/null)
-
-          MOREH_HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$MOREH_MEMBERS_API")
-
-          if [ "$MOREH_HTTP_CODE" = "200" ] && [ -n "$MOREH_MEMBERS_DATA" ] && [ "$MOREH_MEMBERS_DATA" != "null" ]; then
-            MOREH_TEAM_MEMBERS=$(echo "$MOREH_MEMBERS_DATA" | jq -r '.[].login' 2>/dev/null | tr '\n' ',' | sed 's/,$//')
-            echo "Found thirdparty-moreh team members to exclude: $MOREH_TEAM_MEMBERS"
-          else
-            echo "Warning: Could not fetch thirdparty-moreh team members (HTTP $MOREH_HTTP_CODE)"
-          fi
-
           # Get PR information
           PR_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER"
-          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${ORG_TOKEN}" \
+          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${GH_TOKEN}" \
                          -H "Accept: application/vnd.github.v3+json" \
                          "$PR_API")
           PR_TITLE=$(echo "$PR_DATA" | jq -r '.title')
@@ -2125,34 +2297,31 @@ jobs:
             echo "pr-author-name<<$DELIM"
             echo "$PR_AUTHOR_NAME"
             echo "$DELIM"
-            echo "moreh-team-members<<$DELIM"
-            echo "$MOREH_TEAM_MEMBERS"
-            echo "$DELIM"
           } >> $GITHUB_OUTPUT
 
       - name: Select owners for notification
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true' && needs.find-teams.outputs.send-slack-notification == 'true' && needs.find-teams.outputs.is-direct-ping != 'true' && needs.find-teams.outputs.ai-review-blocked != 'true'
         id: select-owners
         env:
           TEAM_MEMBERS_FILE: ${{ runner.temp }}/team_members.txt
-          TEAMS: ${{ steps.analyze.outputs.codeowners-teams || '' }}
-          INDIVIDUALS: ${{ steps.analyze.outputs.codeowners-individuals || '' }}
-          APPROVED_REVIEWERS: ${{ steps.get-reviews.outputs.approved-reviewers }}
-          MOREH_TEAM_MEMBERS: ${{ steps.setup-notifications.outputs.moreh-team-members }}
+          APPROVED_REVIEWERS: ${{ needs.find-teams.outputs.approved-reviewers }}
           PR_AUTHOR_LOGIN: ${{ steps.setup-notifications.outputs.pr-author-login }}
           # Availability inputs. The Slack user list is the one the previous step
           # already fetched, so ranking owners by working hours and out-of-office
           # status costs no extra users.list calls.
           SLACK_USERS_FILE: ${{ runner.temp }}/slack_users.json
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
-          GITHUB_TOKEN: ${{ steps.vault2.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          python3 .github/scripts/select_owners_to_ping.py
+          # TEAMS and INDIVIDUALS: the CODEOWNERS result of job find-teams (artifact).
+          TEAMS="$(cat "$RUNNER_TEMP/codeowners_teams.txt" 2>/dev/null || true)" \
+          INDIVIDUALS="$(cat "$RUNNER_TEMP/codeowners_individuals.txt" 2>/dev/null || true)" \
+            python3 .github/scripts/select_owners_to_ping.py
 
       - name: Send notifications
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true' && needs.find-teams.outputs.send-slack-notification == 'true' && needs.find-teams.outputs.is-direct-ping != 'true' && needs.find-teams.outputs.ai-review-blocked != 'true'
         env:
-          ORG_TOKEN: ${{ steps.vault2.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
           CODEOWNERS_PING_CHANNEL: ${{ vars.CODEOWNERS_PING_CHANNEL }}
           PING_OWNERS: ${{ steps.generate-comment.outputs.ping-owners }}
           SEND_SLACK: ${{ steps.generate-comment.outputs.send-slack }}
@@ -2162,9 +2331,11 @@ jobs:
           AUTHOR_NOTES: ${{ steps.generate-comment.outputs.author-notes }}
           PR_NUMBER: ${{ steps.generate-comment.outputs.pr-number }}
         run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/user_names.sh" # get_user_name
           # Fetch PR title safely to avoid shell injection
           PR_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER"
-          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${ORG_TOKEN}" \
+          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${GH_TOKEN}" \
                          -H "Accept: application/vnd.github.v3+json" \
                          "$PR_API")
           PR_TITLE=$(echo "$PR_DATA" | jq -r '.title')
@@ -2187,11 +2358,7 @@ jobs:
               owner="${SELECTED_ARRAY[$i]}"
               if [ -n "$owner" ]; then
                 # Get user info
-                USER_API="https://api.github.com/users/$owner"
-                USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                               -H "Accept: application/vnd.github.v3+json" \
-                               "$USER_API" 2>/dev/null)
-                USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                get_user_name "$owner"
                 if [ -n "$USER_NAME" ] && [ "$USER_NAME" != "null" ]; then
                   PING_MESSAGE="$PING_MESSAGE $USER_NAME (@$owner)"
                 else
@@ -2209,11 +2376,8 @@ jobs:
             PR_AUTHOR_FULL_NAME="$PR_AUTHOR_NAME"  # Default to what we got from PR API
             if [ "$PR_AUTHOR_FULL_NAME" = "$PR_AUTHOR_LOGIN" ] || [ -z "$PR_AUTHOR_FULL_NAME" ] || [ "$PR_AUTHOR_FULL_NAME" = "null" ]; then
               # Try to fetch full name from GitHub API
-              AUTHOR_USER_API="https://api.github.com/users/$PR_AUTHOR_LOGIN"
-              AUTHOR_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                     -H "Accept: application/vnd.github.v3+json" \
-                                     "$AUTHOR_USER_API" 2>/dev/null)
-              AUTHOR_FULL_NAME=$(echo "$AUTHOR_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+              get_user_name "$PR_AUTHOR_LOGIN"
+              AUTHOR_FULL_NAME="$USER_NAME"
               if [ -n "$AUTHOR_FULL_NAME" ] && [ "$AUTHOR_FULL_NAME" != "null" ]; then
                 PR_AUTHOR_FULL_NAME="$AUTHOR_FULL_NAME"
               fi
@@ -2233,9 +2397,8 @@ jobs:
           fi
 
       - name: Send Slack notifications
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true' && needs.find-teams.outputs.send-slack-notification == 'true' && needs.find-teams.outputs.is-direct-ping != 'true' && needs.find-teams.outputs.ai-review-blocked != 'true'
         env:
-          ORG_TOKEN: ${{ steps.vault2.outputs.token }}
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
           GH_TOKEN: ${{ github.token }}
           CODEOWNERS_PING_CHANNEL: ${{ vars.CODEOWNERS_PING_CHANNEL }}
@@ -2247,11 +2410,13 @@ jobs:
           PR_AUTHOR_NAME: ${{ steps.setup-notifications.outputs.pr-author-name }}
           AUTHOR_NOTES: ${{ steps.generate-comment.outputs.author-notes }}
           PR_NUMBER: ${{ steps.generate-comment.outputs.pr-number }}
-          TOTAL_ADDITIONS: ${{ steps.get-files.outputs.total-additions || 0 }}
-          TOTAL_DELETIONS: ${{ steps.get-files.outputs.total-deletions || 0 }}
-          CHANGED_FILES_COUNT: ${{ steps.get-files.outputs.changed-files-count || 0 }}
-          REQUESTER_LOGIN: ${{ steps.req.outputs.comment-author || '' }}
+          TOTAL_ADDITIONS: ${{ needs.find-teams.outputs.total-additions || 0 }}
+          TOTAL_DELETIONS: ${{ needs.find-teams.outputs.total-deletions || 0 }}
+          CHANGED_FILES_COUNT: ${{ needs.find-teams.outputs.changed-files-count || 0 }}
+          REQUESTER_LOGIN: ${{ needs.find-teams.outputs.comment-author || '' }}
         run: |
+          # shellcheck source=/dev/null
+          . "$RUNNER_TEMP/user_names.sh" # get_user_name
           REQUESTER_NAME="$REQUESTER_LOGIN"
 
           # Load Slack users from file (set in Setup for notifications step)
@@ -2266,7 +2431,7 @@ jobs:
 
           # Fetch PR title safely to avoid shell injection
           PR_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/$PR_NUMBER"
-          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${ORG_TOKEN}" \
+          PR_DATA=$(curl -s --max-time 30 -H "Authorization: Bearer ${GH_TOKEN}" \
                          -H "Accept: application/vnd.github.v3+json" \
                          "$PR_API")
           PR_TITLE=$(echo "$PR_DATA" | jq -r '.title')
@@ -2426,14 +2591,8 @@ jobs:
               for owner in "${SELECTED_ARRAY[@]}"; do
                 if [ -n "$owner" ]; then
                   # Get full name for this owner
-                  USER_API="https://api.github.com/users/$owner"
-                  USER_RESPONSE=$(curl -s -g -w '\n%{http_code}' -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                 -H "Accept: application/vnd.github.v3+json" \
-                                 "$USER_API" 2>/dev/null)
-                  USER_HTTP_CODE=$(echo "$USER_RESPONSE" | tail -n1)
-                  USER_DATA=$(echo "$USER_RESPONSE" | sed '$d')
-                  [ "$USER_HTTP_CODE" = "403" ] && PING_RATE_LIMITED=true
-                  USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                  get_user_name "$owner"
+                  [ "$USER_NAME_REFUSED" = "true" ] && PING_RATE_LIMITED=true
                   if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                     USER_NAME="$owner"
                   fi
@@ -2457,11 +2616,8 @@ jobs:
             # Get PR author Slack ID
             PR_AUTHOR_FULL_NAME="$PR_AUTHOR_NAME"
             if [ "$PR_AUTHOR_FULL_NAME" = "$PR_AUTHOR_LOGIN" ] || [ -z "$PR_AUTHOR_FULL_NAME" ] || [ "$PR_AUTHOR_FULL_NAME" = "null" ]; then
-              AUTHOR_USER_API="https://api.github.com/users/$PR_AUTHOR_LOGIN"
-              AUTHOR_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                     -H "Accept: application/vnd.github.v3+json" \
-                                     "$AUTHOR_USER_API" 2>/dev/null)
-              AUTHOR_FULL_NAME=$(echo "$AUTHOR_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+              get_user_name "$PR_AUTHOR_LOGIN"
+              AUTHOR_FULL_NAME="$USER_NAME"
               if [ -n "$AUTHOR_FULL_NAME" ] && [ "$AUTHOR_FULL_NAME" != "null" ]; then
                 PR_AUTHOR_FULL_NAME="$AUTHOR_FULL_NAME"
               fi
@@ -2479,11 +2635,8 @@ jobs:
             # Add author and requested by information (combine on same line if different)
             if [ -n "$REQUESTER_LOGIN" ] && [ "$REQUESTER_LOGIN" != "$PR_AUTHOR_LOGIN" ]; then
               # Get full name for requester if available
-              REQUESTER_USER_API="https://api.github.com/users/$REQUESTER_LOGIN"
-              REQUESTER_USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                     -H "Accept: application/vnd.github.v3+json" \
-                                     "$REQUESTER_USER_API" 2>/dev/null)
-              REQUESTER_FULL_NAME=$(echo "$REQUESTER_USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+              get_user_name "$REQUESTER_LOGIN"
+              REQUESTER_FULL_NAME="$USER_NAME"
               if [ -n "$REQUESTER_FULL_NAME" ] && [ "$REQUESTER_FULL_NAME" != "null" ]; then
                 REQUESTER_NAME="$REQUESTER_FULL_NAME"
               fi
@@ -2548,11 +2701,7 @@ jobs:
                     fi
 
                     # Get full name from GitHub API
-                    USER_API="https://api.github.com/users/$clean_username"
-                    USER_DATA=$(curl -s -g -H "Authorization: Bearer ${ORG_TOKEN}" \
-                                   -H "Accept: application/vnd.github.v3+json" \
-                                   "$USER_API" 2>/dev/null)
-                    USER_NAME=$(echo "$USER_DATA" | jq -r '.name // empty' 2>/dev/null)
+                    get_user_name "$clean_username"
                     if [ -z "$USER_NAME" ] || [ "$USER_NAME" = "null" ]; then
                       USER_NAME="$clean_username"
                     fi
@@ -2680,11 +2829,11 @@ jobs:
           fi
 
       - name: Check analysis steps
-        if: steps.find-pr.outputs.pr-exists == 'true'
+        if: needs.find-teams.outputs.pr-exists == 'true'
         env:
-          REVIEWS_OUTCOME: ${{ steps.get-reviews.outcome }}
-          FILES_OUTCOME: ${{ steps.get-files.outcome }}
-          ANALYZE_OUTCOME: ${{ steps.analyze.outcome }}
+          REVIEWS_OUTCOME: ${{ needs.find-teams.outputs.get-reviews-outcome }}
+          FILES_OUTCOME: ${{ needs.find-teams.outputs.get-files-outcome }}
+          ANALYZE_OUTCOME: ${{ needs.find-teams.outputs.analyze-outcome }}
         run: |
           FAILED=0
           for pair in "get-reviews:$REVIEWS_OUTCOME" "get-files:$FILES_OUTCOME" "analyze:$ANALYZE_OUTCOME"; do
@@ -2695,56 +2844,94 @@ jobs:
           done
           exit $FAILED
 
-      - name: Report Vault failure
-        if: failure() && (steps.vault.outcome == 'failure' || steps.vault2.outcome == 'failure')
+  # Replies on the PR when the run stops after the writer gate: the org member
+  # check says no or fails, or the team member list fails. The replies are the
+  # ones the old single job gave. No id-token.
+  stop-reply:
+    needs: [checkbox-gate, writer-gate, member-check, team-members]
+    if: >-
+      !cancelled() &&
+      needs.writer-gate.outputs.allowed == 'true' &&
+      (needs.member-check.result == 'failure' ||
+       needs.member-check.result == 'cancelled' ||
+       (needs.member-check.result == 'success' && needs.member-check.outputs.member != 'true') ||
+       needs.team-members.result == 'failure' ||
+       needs.team-members.result == 'cancelled' ||
+       (needs.team-members.result == 'success' && needs.team-members.outputs.teams == ''))
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write # reactions and reply comments
+    steps:
+      - name: Reply on the PR
         env:
           GH_TOKEN: ${{ github.token }}
+          MEMBER_RESULT: ${{ needs.member-check.result }}
+          MEMBER: ${{ needs.member-check.outputs.member }}
           COMMENT_ID: ${{ github.event.comment.id }}
           PR_NUMBER: ${{ github.event.issue.number || needs.checkbox-gate.outputs.pr-number }}
-          COMMENT_BODY: ${{ github.event.comment.body }}
-          FAILED_STEP: ${{ steps.vault.outcome == 'failure' && 'first' || 'second' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          if [ "$FAILED_STEP" = "first" ]; then
-            MSG="❌ **CodeOwners:** could not get the org token from Vault, so nothing was done. ([run]($RUN_URL))"
-          else
-            MSG="❌ **CodeOwners:** the summary was posted, but the Slack ping failed: could not get the org token from Vault. ([run]($RUN_URL))"
-          fi
-          echo "::error::$MSG"
-          if [ "$GITHUB_EVENT_NAME" = "issue_comment" ] && \
-             ! printf '%s\n' "$COMMENT_BODY" | grep -qE '^/(codeowners?|ping)(\s|$)'; then
+          react() {
+            [ -n "$COMMENT_ID" ] || return 0
+            curl -s -o /dev/null -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.v3+json" \
+              -H "Content-Type: application/json" \
+              -d "{\"content\": \"$1\"}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions"
+          }
+          post_pr_comment() {
+            local body_file
+            [ -n "$PR_NUMBER" ] || return 0
+            body_file=$(mktemp)
+            jq -n --arg body "$1" '{"body": $body}' > "$body_file"
+            curl -s -o /dev/null -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github.v3+json" \
+              -H "Content-Type: application/json" \
+              --data-binary @"$body_file" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/$PR_NUMBER/comments"
+            rm -f "$body_file"
+          }
+
+          # The answer is "false": not an org member. No login in the log.
+          if [ "$MEMBER_RESULT" = "success" ] && [ "$MEMBER" = "false" ]; then
+            echo "The requester is not a member of the tenstorrent organization; nothing was done."
+            case "$GITHUB_EVENT_NAME" in
+              issue_comment)
+                react eyes
+                react -1
+                post_pr_comment "$(printf '❌ **Access Denied**: Only members of the `tenstorrent` organization can use CodeOwners commands.\n\nIf you believe this is an error, please contact a repository maintainer.')"
+                ;;
+              workflow_run)
+                post_pr_comment "$(printf '❌ **Access Denied**: Only members of the `tenstorrent` organization can ping code owners from the PR description.\n\nIf you believe this is an error, please contact a repository maintainer.')"
+                ;;
+            esac
             exit 0
           fi
-          if [ -n "$COMMENT_ID" ] && [ "$FAILED_STEP" = "first" ]; then
-            curl -s -o /dev/null -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github.v3+json" \
-              -d '{"content": "confused"}' \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions"
-          fi
-          if [ -n "$PR_NUMBER" ]; then
-            BODY_FILE=$(mktemp)
-            jq -n --arg body "$MSG" '{body: $body}' > "$BODY_FILE"
-            curl -s -o /dev/null -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github.v3+json" \
-              --data-binary @"$BODY_FILE" \
-              "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/$PR_NUMBER/comments"
-            rm -f "$BODY_FILE"
+
+          # The member check failed or gave no valid answer.
+          if [ "$MEMBER_RESULT" != "success" ] || [ "$MEMBER" != "true" ]; then
+            echo "::error::The org membership check failed; nothing was done."
+            case "$GITHUB_EVENT_NAME" in
+              issue_comment)
+                react eyes
+                react confused
+                post_pr_comment "❌ **CodeOwners:** the org membership check failed, so nothing was done. Try the command again. ([run]($RUN_URL))"
+                ;;
+              workflow_run)
+                post_pr_comment "$(printf '❌ **CodeOwners ping not sent:** the membership check failed.\n\nUntick and tick the box again, or comment `/codeowners ping`.')"
+                ;;
+            esac
+            exit 1
           fi
 
-      - name: Revoke org tokens
-        if: always() && (steps.vault.outputs.token != '' || steps.vault2.outputs.token != '')
-        env:
-          FIRST_TOKEN: ${{ steps.revoke-first.outputs.revoked != 'true' && steps.vault.outputs.token || '' }}
-          SECOND_TOKEN: ${{ steps.vault2.outputs.token }}
-        run: |
-          for VAULT_GH_TOKEN in "$FIRST_TOKEN" "$SECOND_TOKEN"; do
-            [ -z "$VAULT_GH_TOKEN" ] && continue
-            if ! curl -sS --fail --connect-timeout 10 --max-time 20 -X DELETE \
-              https://api.github.com/installation/token \
-              -H "Authorization: Bearer ${VAULT_GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json"; then
-              echo "::warning::Could not revoke a Vault token; it expires on its own"
-            fi
-          done
+          # The member check passed; the team member list failed (sign-in, a limit,
+          # a GitHub error, a timeout or an empty answer). No summary was posted.
+          echo "::error::The team member list failed; nothing was posted."
+          if [ "$GITHUB_EVENT_NAME" = "issue_comment" ]; then
+            react confused
+          fi
+          post_pr_comment "❌ **CodeOwners:** could not read the members of the code owner teams, so nothing was done. ([run]($RUN_URL))"
+          exit 1

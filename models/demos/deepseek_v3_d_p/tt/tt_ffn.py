@@ -191,20 +191,29 @@ class TtFfn(TtSharedExpert):
                 packer_l1_acc=True,
             )
             self._fused_grid = fused_grid
-            self._fused_gate_up_kwargs = {}  # per row count; see prepare_fused
+            self._fused_gate_up_kwargs = {}
+            self._packed_rows = 0
             self._fused_down_compute_config = ttnn.ComputeConfigDescriptor(
                 math_fidelity=self.compute_kernel_config.math_fidelity
             )
 
     def prepare_fused(self, rows: int) -> dict:
+        """Reserve the full forward's gather and fix the down projection's reduction shape."""
+        self._packed_rows = rows
+        return self._gate_up_kwargs(rows)
+
+    def _gate_up_kwargs(self, rows: int) -> dict:
         """The fused gather's arguments for `rows` rows per chip. The first call allocates its buffer and semaphores
         (shared with KDA's fused gather), so callers make it at construction."""
         kwargs = self._fused_gate_up_kwargs.get(rows)
         if kwargs is None:
             grid = self._fused_grid
             links = max(1, min(self.num_links, grid.y // 2))
+            # The gather accepts a buffer with at least M rows. Reuse the full pack's buffer and
+            # semaphores across serial trace variants, while tuning the matmul for the actual height.
+            capacity = max(rows, self._packed_rows)
             kwargs = dict(
-                tp_gather_resources(self.mesh_device, rows, self.emb_dim),
+                tp_gather_resources(self.mesh_device, capacity, self.emb_dim),
                 config=ttnn.MinimalMatmulConfig(
                     M_block_size=min(FUSED_GATE_UP_M_BLOCK, -(-rows // ttnn.TILE_SIZE // grid.y)),
                     K_block_size=self._fused_k_block,
@@ -229,7 +238,7 @@ class TtFfn(TtSharedExpert):
             self._fused_gate_up_kwargs[rows] = kwargs
         return kwargs
 
-    def _forward_fused(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def _forward_fused(self, x: ttnn.Tensor, *, packed: bool) -> ttnn.Tensor:
         """TP-sharded input [..., rows, emb_dim / TP] to the TP-sharded output of the same shape."""
         out_shape = list(x.shape)
         tp = self.mesh_device.shape[self.tp_axis]
@@ -242,13 +251,20 @@ class TtFfn(TtSharedExpert):
             weight_tensor=self.gate_up_proj,
             compute_kernel_config=self._fused_gate_up_compute_config,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            **self.prepare_fused(rows),
+            **self._gate_up_kwargs(rows),
         )
         if self.fuses_glu:
             (activated,) = outputs
         else:
             gate_out, up_out = outputs
             activated = self._activate(gate_out, up_out)
+        # Changing M can change the down matmul's reduction order. Small BF16 differences
+        # can change later top-k routes. Keep this projection on the full pack's schedule.
+        compact = packed and rows < self._packed_rows
+        if compact:
+            padded = ttnn.pad(activated, [(0, 0), (0, self._packed_rows - rows), (0, 0)], 0.0)
+            ttnn.deallocate(activated)
+            activated = padded
         output = ttnn.experimental.matmul_reduce_scatter_prefill(
             activated,
             self.down_proj,
@@ -260,6 +276,10 @@ class TtFfn(TtSharedExpert):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(activated)
+        if compact:
+            prefix = ttnn.slice(output, (0, 0, 0), (1, rows, out_shape[-1]))
+            ttnn.deallocate(output)
+            output = prefix
         return ttnn.reshape(output, out_shape)
 
     @staticmethod
@@ -298,14 +318,14 @@ class TtFfn(TtSharedExpert):
         ttnn.deallocate(up_out)
         return activated
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, *, packed: bool = False) -> ttnn.Tensor:
         """
         Original simple forward pass — plain matmuls, fused SiLU via ttnn.mul, and
         reduce_scatter over the TP axis. Independent of the sub-device-aware path
         in TtSharedExpert.forward().
         """
         if self.fuses_tp_collectives:
-            return self._forward_fused(x)
+            return self._forward_fused(x, packed=packed)
         batch_size = x.shape[0]
         logger.debug(f"Forward pass: input shape={x.shape}, batch_size={batch_size}")
 

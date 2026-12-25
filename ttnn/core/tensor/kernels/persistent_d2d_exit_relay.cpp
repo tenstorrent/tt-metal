@@ -169,7 +169,17 @@ void kernel_main() {
                 noc.async_write_barrier();
                 z_conn.close();
             },
-            [&](uint32_t k) { copy_slot_half(noc, z_conn, slot_at(k), k, cb_l1_addr, 0, 0, data_header); });
+            [&](uint32_t k) {
+                copy_slot_half(
+                    noc,
+                    z_conn,
+                    slot_at(k),
+                    k,
+                    cb_l1_addr,
+                    k == own_slot ? own_md_addr : md_base + k * metadata_span,
+                    0,
+                    data_header);
+            });
         return;
     }
 

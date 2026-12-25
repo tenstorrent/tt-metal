@@ -10,6 +10,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
 
 // split REDUCE across cores
 void kernel_main() {
@@ -38,30 +39,46 @@ void kernel_main() {
 
     const auto& global_semaphore_set = [&]() __attribute__((always_inline)) {
         reduce_sender_sem.set(VALID);
-        reduce_sender_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
-            noc,
-            mcast_dest_noc_start_x,
-            mcast_dest_noc_start_y,
-            mcast_dest_noc_end_x,
-            mcast_dest_noc_end_y,
-            num_blocks,
-            false);
+        // The multicast is issued only when other blocks exist to receive the value.
+        if constexpr (num_blocks > 1) {
+            reduce_sender_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
+                noc,
+                mcast_dest_noc_start_x,
+                mcast_dest_noc_start_y,
+                mcast_dest_noc_end_x,
+                mcast_dest_noc_end_y,
+                num_blocks,
+                false);
+        }
         noc.async_write_barrier();
     };
 
     const auto& global_reduce_sender = [&](auto& dfb_ex_obj,  //
                                            auto& dfb_ex_global_obj_inner) __attribute__((always_inline)) {
-        noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
-            dfb_ex_obj,
-            read_ptr_view(dfb_ex_global_obj_inner),
-            stats_tiles * num_tiles_per_worker_bytes,
-            num_blocks,
-            {},
-            {.noc_x_start = mcast_dest_noc_start_x,
-             .noc_y_start = mcast_dest_noc_start_y,
-             .noc_x_end = mcast_dest_noc_end_x,
-             .noc_y_end = mcast_dest_noc_end_y},
-            false);
+        if constexpr (num_blocks == 1) {
+            // With one block, no other core takes the statistics, and a multicast to a rectangle
+            // that holds only the sender is not supported (see
+            // https://github.com/tenstorrent/tt-metal/issues/69018). The statistics move between
+            // two buffers of this core, as a NoC write from this core to itself.
+            noc.async_write(
+                dfb_ex_obj,
+                CoreLocalMem<uint32_t>(dfb_ex_global_obj_inner.get_read_ptr()),
+                stats_tiles * num_tiles_per_worker_bytes,
+                {},
+                {});
+        } else {
+            noc.async_write_multicast<NocOptions::MCAST_INCL_SRC>(
+                dfb_ex_obj,
+                read_ptr_view(dfb_ex_global_obj_inner),
+                stats_tiles * num_tiles_per_worker_bytes,
+                num_blocks,
+                {},
+                {.noc_x_start = mcast_dest_noc_start_x,
+                 .noc_y_start = mcast_dest_noc_start_y,
+                 .noc_x_end = mcast_dest_noc_end_x,
+                 .noc_y_end = mcast_dest_noc_end_y},
+                false);
+        }
         noc.async_write_barrier();
     };
 

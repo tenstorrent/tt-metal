@@ -3272,7 +3272,9 @@ class TestExportTensorParallelModel:
         q_rows, kv_rows = N_HEADS * MODEL_HEAD_DIM, N_KV_HEADS * MODEL_HEAD_DIM
         # The fused rows declared as [k; q; v]: dcp would reorder them that way, and the export would then cut q, k
         # and v out of the wrong rows.
-        model.blocks[0].attention.qkv_linear.weight.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
+        model.blocks[0].attention.qkv_linear.weight.checkpoint_layout = {
+            "fused": (2, (("k", kv_rows), ("q", q_rows), ("v", kv_rows)))
+        }
         with expect_error(ValueError, "disagree"):
             hf_format.export(model, tmp_path / "export")
         assert not (tmp_path / "export").exists()

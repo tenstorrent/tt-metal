@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 
 from models.common.utility_functions import is_blackhole, skip_with_llk_assert, skip_with_watcher
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_roles import measure_roles, report_roles
@@ -106,7 +107,8 @@ def _transformer_block(case, layer, kind):
     return TtPrefillBlock(
         mesh_device=case.mesh,
         config=case.p2,
-        model_cfg=GLM54Config,
+        # The pretrained router and shared experts must match the GLM-5.3 expert cache.
+        model_cfg=GLM53Config if kind == "pretrained" else GLM54Config,
         state_dict=state_dict,
         layer_idx=layer,
         seq_len=CHUNK_TOKENS,
