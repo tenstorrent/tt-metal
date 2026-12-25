@@ -3,6 +3,7 @@
 # One device job at a time (flock), a timeout, an output watchdog, tt-smi reset only after an unclean exit.
 # Log line per job in $WORK/jobs/jobs.tsv: start, end, seconds, rc, commit, name, command.
 CK=/home/ttuser/bringup-hy41-opus56/tt-metal; WORK=/home/ttuser/bringup-hy41-opus56/work
+SMI=/home/ttuser/.tenstorrent-venv/bin/tt-smi  # not on PATH on this host
 T=600; W=240; N=job
 while [ $# -gt 0 ]; do case $1 in -t) T=$2; shift 2;; -w) W=$2; shift 2;; -n) N=$2; shift 2;; --) shift; break;; *) break;; esac; done
 cd $CK; source python_env/bin/activate
@@ -29,8 +30,8 @@ done
 wait $P; RC=$?; [ -n "$WHY" ] && RC=124
 E=$(date +%s)
 if [ $RC -ne 0 ] && { [ $RC -ge 124 ] || grep -qE "TT_THROW|TT_FATAL|critical" "$LOG"; }; then
-  echo "djob: unclean exit rc=$RC, reset"; sleep 1; tt-smi -r >>"$LOG.reset" 2>&1 || python -m tt_smi -r >>"$LOG.reset" 2>&1; sleep 60
+  echo "djob: unclean exit rc=$RC, reset"; sleep 1; "$SMI" -r >>"$LOG.reset" 2>&1 && echo "djob: reset ok" || { echo "djob: RESET FAILED, see $LOG.reset"; tail -5 "$LOG.reset"; }; sleep 60
 fi
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d @$S +%FT%TZ)" "$(date -u -d @$E +%FT%TZ)" $((E-S)) $RC "$(git rev-parse --short HEAD)" "$N" "$*" >> $WORK/jobs/jobs.tsv
-echo "djob[$N] rc=$RC $((E-S))s"; tail -n ${DJOB_TAIL:-40} "$LOG"
+echo "djob[$N] rc=$RC $((E-S))s"; grep -vE "\| info |riscv-tt-elf|^In file included|^ +from " "$LOG" | tail -n ${DJOB_TAIL:-40} | cut -c1-400
 exit $RC
