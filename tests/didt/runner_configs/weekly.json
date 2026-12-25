@@ -46,7 +46,7 @@
       "margin": true,
       "timeout": 3600,
       "force": "failing",
-      "budget_s": 2700
+      "budget_s": 3600
     },
     "util_throttle": {
       "env": {

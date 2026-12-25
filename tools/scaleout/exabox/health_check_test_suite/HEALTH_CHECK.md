@@ -186,7 +186,7 @@ then SIGKILL.
 **Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~49-50 min when
 every screen passes, 22.6-23.3 min of it the 5 NOC screens with their resets (a Prefill galaxy, 18 Dec: `nd:noc-from-eth-unicast` ~2 min, `nd:noc-from-tensix-unicast` ~8.5 min, `nd:noc-from-tensix-multicast` ~6 min, `nd:noc-from-eth-multicast` ~1.8 min, `nd:noc-from-host-multicast` ~4.9 min). A NOC
 hang adds up to ~5 min (the test's launch wait, or less when the chip stops answering MMIO), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
-sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
+sweeping in the run stops at 60 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 weekly and deploy 180 min, full 210 min) cover the weekly step's whole 120-min timeout. `daily` gets 60 min, needed
 only when its screen finds a bad node and the fallbacks run (a throttled rerun, then each failing chip alone). The
 fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's report is

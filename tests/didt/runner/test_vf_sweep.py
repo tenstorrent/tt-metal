@@ -279,7 +279,7 @@ def test_sweep_hang_names_the_point_and_the_hung_device(tmp_path):
 
 def test_sweep_timeout_is_no_data_not_hang(tmp_path):
     out = {"nd/minimal": "fail", "nd/minimal_vf_sweep/sweep": "timeout"}
-    _, steps, _ = _run(tmp_path, ["nd:minimal"], outcomes=out)
+    _, steps, _ = _run(tmp_path, ["nd:minimal"], cfg=_cfg(budget_s=2700), outcomes=out)
     for sw in steps["nd:minimal"]["fallbacks"]:
         assert (sw["status"], sw["verdict"]) == ("FAIL", "NO_DATA") and "hung_at" not in sw
         # the pass timeout is cut to the budget left (2700 s of sweeping), below the fallback's 3600 s
@@ -364,7 +364,7 @@ def test_nd_only_in_a_throttled_rerun_is_not_swept(tmp_path):
 
 
 def test_sweep_keeps_the_mgd_and_drops_the_steps_timeout(tmp_path):
-    cfg = copy.deepcopy(WEEKLY)
+    cfg = _cfg(budget_s=2700)
     step = next(s for s in cfg.steps if s.key == "nd:minimal")
     step.env = {**step.env, "TT_MESH_GRAPH_DESC_PATH": "galaxy.textproto"}
     step.opts = [o for o in step.opts if not o.startswith("--timeout")] + ["--timeout", "1800"]
