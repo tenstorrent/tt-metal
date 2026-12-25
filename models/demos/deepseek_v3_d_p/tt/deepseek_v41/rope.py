@@ -79,9 +79,22 @@ class TtV41RoPE:
         self._sin = trig[..., 64:]
         self._transform = transform
 
-    def forward(self, x: ttnn.Tensor, *, input_heads_per_group: int = 1, row_major_output: bool = False) -> ttnn.Tensor:
+    def forward(
+        self,
+        x: ttnn.Tensor,
+        *,
+        input_heads_per_group: int = 1,
+        row_major_output: bool = False,
+        round_bfp4: bool = False,
+    ) -> ttnn.Tensor:
         """Split packed heads and rotate adjacent pairs in each head's last 64 channels."""
-        return self._rotate(x, inverse=False, heads_per_group=input_heads_per_group, row_major_output=row_major_output)
+        return self._rotate(
+            x,
+            inverse=False,
+            heads_per_group=input_heads_per_group,
+            row_major_output=row_major_output,
+            round_bfp4=round_bfp4,
+        )
 
     def inverse(
         self,
@@ -105,6 +118,7 @@ class TtV41RoPE:
         memory_config: ttnn.MemoryConfig | None = None,
         row_major_output: bool = False,
         pack_bfp8: bool = False,
+        round_bfp4: bool = False,
     ) -> ttnn.Tensor:
         batch, _, rows, width = x.shape
         if heads_per_group < 1 or (not inverse and width % heads_per_group):
@@ -131,4 +145,5 @@ class TtV41RoPE:
             memory_config=memory_config,
             row_major_output=row_major_output,
             pack_bfp8=pack_bfp8,
+            round_bfp4=round_bfp4,
         )

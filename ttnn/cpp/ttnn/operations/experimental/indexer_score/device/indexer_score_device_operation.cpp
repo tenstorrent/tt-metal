@@ -548,8 +548,13 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(arch, attrs.compute_kernel_config);
     TT_FATAL(
-        !fp32_dest_acc_en,
-        "indexer_score requires fp32_dest_acc_en=false (bf16 DEST; the kernel is not validated for fp32 DEST)");
+        !fp32_dest_acc_en ||
+            (attrs.has_fused_ring() && attrs.key_compression_ratio == 2 && q.dtype() == DataType::BFLOAT4_B &&
+             k.dtype() == DataType::BFLOAT8_B && q_shape.rank() == 4 && q_shape[1] == 32 && q_shape[3] == 128 &&
+             attrs.program_config.q_chunk_size == 32 && attrs.program_config.k_chunk_size == 32 &&
+             math_fidelity == tt::tt_metal::MathFidelity::HiFi2),
+        "indexer_score requires fp32_dest_acc_en=false outside the HiFi2 ratio-two fused ring with "
+        "32 BFP4 query heads, BFP8 keys, width 128, and 32 x 32 chunks");
     TT_FATAL(!dst_full_sync_en, "indexer_score requires dst_full_sync_en=false (the kernel is built half-sync)");
 
     // Placement/layout/same-device and the non-indexed k batch shape are hash-pinned (miss only); the
@@ -681,8 +686,8 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     }
 
     TT_FATAL(
-        q.dtype() == DataType::BFLOAT16 || q.dtype() == DataType::BFLOAT8_B,
-        "q must be bfloat16 or bfloat8_b (got {})",
+        q.dtype() == DataType::BFLOAT16 || q.dtype() == DataType::BFLOAT8_B || fp32_dest_acc_en,
+        "q must be bfloat16 or bfloat8_b, or bfloat4_b for transposed FP32 scoring (got {})",
         q.dtype());
     TT_FATAL(
         k.dtype() == DataType::BFLOAT16 || k.dtype() == DataType::BFLOAT8_B || k.dtype() == DataType::BFLOAT4_B,
@@ -803,7 +808,8 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
          program::matmul_input_format(k),
          attrs.apply_relu,
          bs / tt::constants::TILE_WIDTH,
-         attrs.key_compression_ratio});
+         attrs.key_compression_ratio,
+         fp32_dest_acc_en});
     const uint64_t l1_bytes = program::l1_bytes_for_cbs(q);
     TT_FATAL(
         cb_bytes < l1_bytes,
@@ -1433,10 +1439,11 @@ ttnn::Tensor ring_indexer_score_dsa(
             ttnn::operations::experimental::indexer_score::kMaxRingSize,
             mesh_shape);
         fused_ring.full_mesh = true;
-        // The route is proved on a program-cache miss (resolve_full_mesh_route in the program factory), not here,
-        // where it would walk the fabric control plane on every call. It decides closure (Ring or Linear); the
-        // caller's topology only asked for a full-mesh gather, so it is not kept and Ring and Linear share a program.
-        fused_ring.topology = ttnn::ccl::Topology::Ring;
+        // Transposed Flash scoring can request an open gather on a physically closed snake.
+        // Existing query formats continue to use the best available route and share a cache entry.
+        if (q.dtype() != DataType::BFLOAT4_B) {
+            fused_ring.topology = ttnn::ccl::Topology::Ring;
+        }
         fused_ring.mesh_rows = mesh_shape[0];
         fused_ring.mesh_cols = mesh_shape[1];
     } else {

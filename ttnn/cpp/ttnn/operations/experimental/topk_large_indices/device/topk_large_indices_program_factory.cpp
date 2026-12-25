@@ -12,7 +12,9 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/utils/math.hpp>
 
+#include <map>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -187,9 +189,12 @@ void set_two_level_args(
 }  // namespace
 
 bool two_level_supported(uint32_t k, uint32_t input_last_dim) {
-    // The selection runs at the LLK's K of 2048 and returns the first k ranks of its exact top 2048.
-    return snap_to_llk_target_k(k) == LlkTargetK::K2048 && input_last_dim % two_level_block_keys == 0 &&
-           input_last_dim >= two_level_min_width && input_last_dim <= two_level_max_width;
+    // The selection runs at the LLK's K of 2048 (512 for k <= 512) and returns the first k ranks of its exact top K'
+    // (bring-up fork: any k up to 2048, selection_k).
+    const uint32_t sel_k = selection_k(k, true);
+    return (k == 512 || (k > 1024 && k <= 2048)) && input_last_dim % two_level_block_keys == 0 &&
+           input_last_dim >= topk_two_level::min_width_for(sel_k) &&
+           input_last_dim <= topk_two_level::max_width_for(sel_k);
 }
 
 ComputeBodyMode compute_body_mode(uint32_t k, uint32_t input_last_dim) {
@@ -225,10 +230,10 @@ bool split_whole_rows(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, ui
     if (compute_body_mode(k, input_last_dim) == ComputeBodyMode::Classic) {
         return false;
     }
-    // Only K' 2048 has a split body for a row past one fused segment. Below that the split needs the whole row
-    // to fit a segment, so a longer row could never take it, and compiling reduce_split_row for such a program
+    // Only K' 512 and 2048 have a split body for a row past one fused segment. Otherwise the split needs the whole
+    // row to fit a segment, so a longer row could never take it, and compiling reduce_split_row for such a program
     // just spends kernel config buffer on a path it cannot reach.
-    if (long_rows(k, input_last_dim) && to_uint32(snap_to_llk_target_k(k)) != to_uint32(LlkTargetK::K2048)) {
+    if (long_rows(k, input_last_dim) && to_uint32(snap_to_llk_target_k(k)) == to_uint32(LlkTargetK::K1024)) {
         return false;
     }
     return multi_chunk_rows(k, input_last_dim) && (!row_split_possible(num_rows, num_cores) || num_rows >= num_cores);
@@ -320,7 +325,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const uint32_t input_width = input.logical_shape()[-1];
     const uint32_t num_rows = flattened_rows_excluding_last_dim(input.logical_shape());
     const bool two_level = tensor_args.block_max_tensor.has_value();
-    const auto llk_target_k = snap_to_llk_target_k(k);
+    const uint32_t sel_k = selection_k(k, two_level);  // bring-up fork: K' 2048 (512 for k <= 512) for two-level
+    const auto llk_target_k = snap_to_llk_target_k(sel_k);
     const uint32_t llk_k = to_uint32(llk_target_k);
     const uint32_t tiles_per_sequence = (llk_k + tt::constants::TILE_HW - 1) / tt::constants::TILE_HW;
 
@@ -369,7 +375,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     }
     tt::tt_metal::CreateCircularBuffer(program, all_cores, indices_cb_config);
 
-    if (llk_target_k != LlkTargetK::K512) {
+    // A two-level program maps its rows through the scratch CB at every K'.
+    if (llk_target_k != LlkTargetK::K512 || two_level) {
         const auto indices_scratch_cb_config =
             tt::tt_metal::CircularBufferConfig(indices_row_bytes, {{cb_indices_scratch, tt::DataFormat::Float32}})
                 .set_page_size(cb_indices_scratch, indices_row_bytes);
@@ -388,7 +395,8 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     // A row of one chunk cannot be halved, so its program carries no transfer code (multi_chunk_rows and
     // row_split_possible are both in the program hash).
     const uint32_t row_split =
-        row_split_enabled(k, num_rows, input_width, static_cast<uint32_t>(cores.size())) ? 1u : 0u;
+        two_level ? row_split_possible(num_rows, cores.size())
+                  : row_split_enabled(sel_k, num_rows, input_width, static_cast<uint32_t>(cores.size()));
     uint32_t credit_semaphore_id = 0;
     uint32_t data_semaphore_id = 0;
     if (row_split) {
@@ -428,14 +436,18 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
                 tt::tt_metal::CircularBufferConfig(pages * page_bytes, {{cb, format}}).set_page_size(cb, page_bytes);
             tt::tt_metal::CreateCircularBuffer(program, all_cores, config);
         };
-        const uint32_t table_bytes = topk_two_level::selected_blocks * sizeof(uint32_t);
+        const uint32_t table_bytes = llk_k * sizeof(uint32_t);  // K' selected blocks
         // The reader's item headers to the compute (see topk_two_level::item_maxima).
         create_cb(cb_header, 2, 64, tt::DataFormat::UInt32);
         // The reader's own staging for the gather.
-        create_cb(cb_staging, 1, topk_two_level::staging_bytes, tt::DataFormat::Float16_b);
+        create_cb(cb_staging, 1, topk_two_level::staging_bytes_for(llk_k), tt::DataFormat::Float16_b);
         // The block tables, a candidate chunk's page at a time, from the writer to the reader: two, as a row's table is
         // built during the previous row's stage 3.
-        create_cb(cb_table, 2 * topk_two_level::table_pages, topk_two_level::table_page_bytes, tt::DataFormat::UInt32);
+        create_cb(
+            cb_table,
+            2 * topk_two_level::table_pages,
+            topk_two_level::table_page_bytes_for(llk_k),
+            tt::DataFormat::UInt32);
         // The writer's per-block flags, from which it builds the table.
         const uint32_t flag_bytes = tt::round_up(topk_two_level::flag_words(input_width) * sizeof(uint32_t), 64);
         create_cb(cb_block_flags, 1, flag_bytes, tt::DataFormat::UInt32);
@@ -465,6 +477,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const auto append_two_level_args = [&](std::vector<uint32_t>& compile_args) {
         compile_args.insert(compile_args.end(), two_level_args.begin(), two_level_args.end());
     };
+    // The kernels' two-level geometry (topk_two_level::chunk_keys) is the program's K'.
+    std::map<std::string, std::string> two_level_defines;
+    if (two_level) {
+        two_level_defines["TOPK_TWO_LEVEL_CHUNK_KEYS"] = std::to_string(llk_k);
+    }
 
     std::vector<uint32_t> reader_compile_args = {cb_in, input_chunk_bytes, input_tile_bytes, tiles_per_sequence};
     append_accessor_args(reader_compile_args, input);
@@ -496,18 +513,19 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .noc = reader_noc,
             .compile_args = reader_compile_args,
+            .defines = two_level_defines,
             .named_compile_args = {{"row_split", row_split}}});
 
-    const auto body_mode = compute_body_mode(k, input_width);
-    const bool rows_are_multi_chunk = multi_chunk_rows(k, input_width);
+    const auto body_mode = two_level ? ComputeBodyMode::FusedSegmented : compute_body_mode(sel_k, input_width);
+    const bool rows_are_multi_chunk = multi_chunk_rows(sel_k, input_width);
     // A two-level program runs its stages on the whole-row split body, so it always carries it.
     const bool whole_rows_split =
-        two_level || split_whole_rows(k, num_rows, input_width, static_cast<uint32_t>(cores.size()));
-    // The K' 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
+        two_level || split_whole_rows(sel_k, num_rows, input_width, static_cast<uint32_t>(cores.size()));
+    // The K' 512 / 2048 segmented body holds its unfused accumulator in L1 while a later segment is split across the
     // threads: two sequences of raw 32-bit words, packed out of Dst and unpacked back. Whole rows and
     // block-aligned halves both take it, but only past one segment -- a shorter row never touches the CB. A two-level
     // program, whose stages are one segment, parks a split row's fused halves in it instead.
-    const bool has_acc = llk_k == to_uint32(LlkTargetK::K2048) && whole_rows_split && long_rows(k, input_width);
+    const bool has_acc = llk_k != to_uint32(LlkTargetK::K1024) && whole_rows_split && long_rows(sel_k, input_width);
     if (has_acc) {
         // Same shape as a survivor: two sequences of raw 32-bit words.
         const auto acc_cb_config =
@@ -536,10 +554,11 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             // K=2048 multi-chunk merge uses DEST slots 0..7; FP32 half-sync mode exposes only 4 tiles.
             .dst_full_sync_en = true,
             .compile_args = compute_compile_args,
+            .defines = two_level_defines,
             .named_compile_args = {
                 {"row_split", row_split},
                 {"split_whole_rows", whole_rows_split ? 1u : 0u},
-                {"long_rows", long_rows(k, input_width) ? 1u : 0u}}});
+                {"long_rows", long_rows(sel_k, input_width) ? 1u : 0u}}});
 
     std::vector<uint32_t> writer_compile_args = {
         cb_indices,
@@ -565,6 +584,7 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
             .noc = writer_noc,
             .compile_args = writer_compile_args,
+            .defines = two_level_defines,
             .named_compile_args = {{"row_split", row_split}}});
 
     TopkLargeIndicesSharedVariables shared{

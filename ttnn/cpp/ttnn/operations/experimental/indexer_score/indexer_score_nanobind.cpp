@@ -240,7 +240,7 @@ void bind_indexer_score(nb::module_& mod) {
         real keys, the reverse ranks a stale tail.
 
         Args:
-            q: [B, Hi, Sq, D] bf16/bfp8_b tiled (post non-interleaved RoPE); see indexer_score_dsa
+            q: [B, Hi, Sq, D] bf16/bfp8_b tiled, or bfp4_b for the FP32 transposed score described below
             k: [B, 1, T, D] bf16/bfp8_b/bfp4_b tiled PERSISTENT all-gather OUTPUT buffer, T = sp*sll. B must be 1
                 when cache_batch_idx is set; the gather fills remote SP shards in place
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale pre-folded)
@@ -265,8 +265,10 @@ void bind_indexer_score(nb::module_& mod) {
                 Query/chunk geometry is in token units; k, k_local, output width, and
                 kv_len are compressed-key rows.
             program_config: IndexerScoreProgramConfig work-unit knobs; see indexer_score_dsa.
-            compute_kernel_config: optional DeviceComputeKernelConfig. Only math_fidelity is honored.
-                Defaults to LoFi when q and k are both block float, otherwise HiFi2.
+            compute_kernel_config: optional DeviceComputeKernelConfig. Default fidelity is LoFi for two
+                block-float operands and HiFi2 otherwise. For ratio-two Flash scoring, 32 BFP4 query
+                heads of width 128, BFP8 keys and 32 x 32 chunks support HiFi2 with FP32 DEST:
+                the transposed QK matmul uses LoFi and the signed gate reduction uses HiFi2.
             cache_batch_idx: optional int selecting one k_local cache slot; only that slot is gathered into
                 k slot 0. See indexer_score_dsa.
             kv_len: optional int, valid tile-aligned key prefix in (0, T]. With block-cyclic K, transport is

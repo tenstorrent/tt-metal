@@ -54,10 +54,24 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("capacity"),
         nb::kw_only(),
         nb::arg("rank_bound") = false);
+    ttnn::bind_function<"stage_flash_index_keys", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Decode served E4M3 key rows and their FP32 scales into striped persistent and active BFP8_B tiles. "
+        "The device record selects the slot and live interval on every replay.",
+        &stage_flash_index_keys,
+        nb::arg("record").noconvert(),
+        nb::arg("values").noconvert(),
+        nb::arg("scales").noconvert(),
+        nb::arg("storage").noconvert(),
+        nb::arg("shard").noconvert(),
+        nb::arg("rank_length").noconvert(),
+        nb::arg("capacity"));
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Compose the window and 512 pairs from 1024 or 2048 ranked indices returned by topk_large_indices over finite "
-        "scores. With striped=True, translate absolute winners to chip-major KV addresses at the score width. "
+        "Compose the window and 512 pairs from 512, 1024 or 2048 ranked indices returned by topk_large_indices over "
+        "finite "
+        "scores. native_ties=True retains the native 512 winners on cutoff ties. With striped=True, translate absolute "
+        "winners to chip-major KV addresses at the score width. "
         "An unstriped 512-column output instead receives just the absolute pair IDs for sparse_kv_plan. "
         "Before dispatch or replay, validate the device record [slot, start, end] against score capacity and "
         "the allocated window count slots (0 <= slot < slots). The slot is used directly as an offset.",
@@ -67,7 +81,8 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("ranked").noconvert(),
         nb::arg("indices").noconvert(),
         nb::arg("slots"),
-        nb::arg("striped") = false);
+        nb::arg("striped") = false,
+        nb::arg("native_ties") = false);
     ttnn::bind_function<"attach_flash_window", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Prepend the current slot's local window to sparse_kv_plan compact IDs, retaining masked entries. "
