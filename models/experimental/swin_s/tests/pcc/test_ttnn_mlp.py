@@ -52,6 +52,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
         (192, [768, 192], 28, 1),
         (384, [1536, 384], 14, 2),
         (768, [3072, 768], 7, 3),
+        (96, [384, 96], 32, 0),
     ],
 )
 def test_mlp(device, in_channels, hidden_channels, batch_size, seq_len, stage, reset_seeds, model_location_generator):
