@@ -172,7 +172,8 @@ class Prefill:
     list_words = 16 * 1200
 
     # ---- the program
-    def build(self, plan: Plan, *, x_in=None, x_out=None, prof=False):
+    def build(self, plan: Plan, *, x_in=None, x_out=None, prof=False, opt="O2"):
+        """opt: compute kernel build level (at O3 the kernels overflow the 69 KB kernel-config ring)"""
         R, mesh = plan.R, self.mesh
         nl, l0 = len(self.layers), self.layers[0]
         assert self.layers == list(range(l0, l0 + nl))
@@ -227,7 +228,7 @@ class Prefill:
             rs[KVCAST[0]][KVCAST[1]] = [a & 0xFF, a >> 8, b & 0xFF, b >> 8]
             mk = lambda f, cs, rt, cfg, common=(): ttnn.KernelDescriptor(  # noqa: E731
                 kernel_source=self.source(f), source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=crs(cs),
-                compile_time_args=[], defines=defs, runtime_args=rt, common_runtime_args=list(common), config=cfg)  # fmt: skip
+                opt_level=getattr(ttnn.KernelBuildOptLevel, opt) if cfg is cc else None, compile_time_args=[], defines=defs, runtime_args=rt, common_runtime_args=list(common), config=cfg)  # fmt: skip
             prog = ttnn.ProgramDescriptor(kernels=[
                 mk("fabric.cpp", FABRIC, rf, NOC1), mk("weights.cpp", cores, rw, NOC0, wb + tb), mk("dm.cpp", cores, rd, NOC1, dm_common),
                 mk("compute.cpp", cores, rc, cc), mk("kv_read.cpp", [KVCAST], rk, NOC0, kvb + [lst.buffer_address()]),

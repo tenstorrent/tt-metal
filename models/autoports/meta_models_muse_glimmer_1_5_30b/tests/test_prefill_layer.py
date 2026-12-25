@@ -54,7 +54,7 @@ def main():
             mk = lambda: ttnn.from_torch(torch.zeros(1, 1, C, L.H), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=mesh,
                                          memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=pf.rep)  # fmt: skip
             xi, xo = mk(), mk()
-            prog = pf.build(plan, x_in=xi, x_out=xo, prof=prof)
+            prog = pf.build(plan, x_in=xi, x_out=xo, prof=prof, opt=os.environ.get("PF_OPT", "O2"))
             for a in range(0, n, C):
                 c = x[a : a + C]
                 h = ttnn.from_torch(torch.nn.functional.pad(c, (0, 0, 0, C - len(c)))[None, None], dtype=ttnn.float32,
