@@ -51,7 +51,7 @@ inline void p_rsqrt_consts() {  // = sqrt_init<false> without its counter reset
 #endif
 #ifdef TRISC_PACK
 namespace ckernel::sfpu {
-// GRAM norm (gdn-pre): dest tile 0 holds G = sum_i y_i y_i^T (its diagonal = the row sums of y^2), tile 1 the
+// GRAM norm: dest tile 0 holds G = sum_i y_i y_i^T (its diagonal = the row sums of y^2), tile 1 the
 // identity. D = I o rsqrt(|G| * cs + eps): the diagonal scaling matrix (out_i = D @ y_i). |G| keeps the off-diagonal
 // lanes finite (they are zeroed by I; rsqrt of a negative would be NaN and NaN * 0 = NaN).
 inline void gram_inv(uint32_t cs_bits, uint32_t eps_bits) {
@@ -101,7 +101,7 @@ inline void silu_pair() {
 }
 // SILUT (define CONV2_SILUT): calculate_silu<false> (bf16-grade) as hand-issued instructions, TWO rows
 // interleaved. The per-row ops are the exact instruction words the SFPI compiler emits for silu_tile_pack<false>
-// (objdump of the shipped kernel,: 26 per row incl. a 2-cycle-latency MAD chain = 35 cycles/row
+// (objdump of the compiled kernel: 26 per row incl. a 2-cycle-latency MAD chain = 35 cycles/row
 // measured), with registers renamed so rows A (dest +0) and B (dest +2) are independent: each dependent op then has the
 // other row's op in its latency slot. x is re-loaded from dest before the final multiply (frees its LReg).
 // Regs A: P=L0 E=L5 T=L6, B: P=L1 E=L3 T=L7; c0 = L2, c1 = L4, c2 = Prgm2 (L14); L9 = 0, L10 = 1, L12 = 2 (Prgm0),
@@ -236,11 +236,11 @@ void kernel_main() {
     constexpr uint32_t QNORM = get_compile_time_arg_val(6);
     constexpr uint32_t PSFPU = get_compile_time_arg_val(7);  // SFPU on the pack thread (excludes FUSED_SQ)
     constexpr bool SILU32 = get_compile_time_arg_val(8);     // pack-thread SiLU: fp32-grade (1) or bf16-grade (0)
-    // GRAM (gdn-pre): q/k norm via the Gram diagonal: B = 4 matmuls y_i y_i^T from cb_y (no y^2 packs) + the
+    // GRAM: q/k norm via the Gram diagonal: B = 4 matmuls y_i y_i^T from cb_y (no y^2 packs) + the
     // pack thread's rsqrt into a diagonal tile D; C = out_i = D @ y_i (matmul). 9 packs per q/k unit instead of 13.
     constexpr uint32_t GRAM = get_compile_time_arg_val(9);
     constexpr uint32_t CS_Q = get_compile_time_arg_val(10);  // 1/scale^2 (fp32 bits), q only; k uses 1.0
-    // GATES (gdn-pre): beta / g of gate row tiles [gs, gs + gn), interleaved: gate gi before conv unit
+    // GATES: beta / g of gate row tiles [gs, gs + gn), interleaved: gate gi before conv unit
     // gi * u_count / gn (the reader / writer use the same schedule). x @ [W_a | W_b] on the math thread, sigmoid /
     // softplus / the g products on the pack thread (the SFPU belongs to the pack thread here)
     constexpr uint32_t GT = get_compile_time_arg_val(11);
@@ -314,7 +314,7 @@ void kernel_main() {
             } else if constexpr (!(MODE & 16)) {
                 PACK((p_silu_consts()));
 #if defined(CONV2_SILUP)
-                // (PPLX_CONV2_SILUP=1): polynomial SiLU, 16 instr/row (conv2_silup.hpp), not bit-identical
+                // PPLX_CONV2_SILUP=1: polynomial SiLU, 16 instr/row (conv2_silup.hpp), not bit-identical
                 PACK((ckernel::sfpu::silu_poly_init()));
                 for (uint32_t i = 0; i < Dt; i++) {
                     PACK((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_poly_face2, i, VectorMode::RC)));

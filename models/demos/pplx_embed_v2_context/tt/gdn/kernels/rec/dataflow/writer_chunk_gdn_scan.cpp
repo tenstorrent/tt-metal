@@ -13,6 +13,11 @@
 
 constexpr uint32_t cb_out = 16, cb_final = 27;
 
+#if defined(GDN_NO_ZONES)
+#undef DeviceZoneScopedN
+#define DeviceZoneScopedN(name)
+#endif
+
 void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Reader of gate_mul (attn role, -PPLX): tiles [start, start + count) of attn and gate (same page layout),
+// Reader of gate_mul: tiles [start, start + count) of attn and gate (same page layout),
 // in blocks of up to BLK tiles (all reads of a block in flight, one barrier per block).
 // Compile-time args: BLK, TensorAccessorArgs(attn), (gate)
 // Runtime args: attn_addr, gate_addr, count, start

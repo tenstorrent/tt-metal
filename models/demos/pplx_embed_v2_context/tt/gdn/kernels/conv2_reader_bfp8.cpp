@@ -13,6 +13,8 @@
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/core_local_mem.h"
 #include "conv2_prof.hpp"
 
 #ifndef CONV2_CREP
@@ -32,7 +34,7 @@ void kernel_main() {
     constexpr auto x_args = TensorAccessorArgs<5>();
     constexpr auto w_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto c_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
-    // GATES (gdn-pre): also the gates' inputs: x row tiles (GKt each, interleaved with the conv units on the
+    // GATES: also the gates' inputs: x row tiles (GKt each, interleaved with the conv units on the
     // compute's schedule: gate gi before conv unit gi * u_count / gn), W_ab (GKt), dt, -exp(A), reset tiles
     constexpr uint32_t GT = get_compile_time_arg_val(c_args.next_compile_time_args_offset());
     constexpr uint32_t GKt = get_compile_time_arg_val(c_args.next_compile_time_args_offset() + 1);
@@ -54,13 +56,18 @@ void kernel_main() {
     auto range_start = [&](uint32_t j) { return j == 0 || j == n0 || j == n0 + n1; };
     constexpr uint32_t cb_act = 0, cb_w = 1, cb_c = 2, cb_scr = 3;
     const auto x_acc = TensorAccessor(x_args, x_addr, XB);
-    const auto w_acc = TensorAccessor(w_args, w_addr, TB);
+#ifdef CONV2_TAPC
+    constexpr uint32_t WPB = T * Dt * 32 * 2;  // compact taps: one page per head block
+#else
+    constexpr uint32_t WPB = TB;
+#endif
+    const auto w_acc = TensorAccessor(w_args, w_addr, WPB);
     const auto c_acc = TensorAccessor(c_args, c_addr, TB);
     DataflowBuffer act(cb_act), wbuf(cb_w), cbuf(cb_c), scr(cb_scr);
     const uint8_t noc = noc_index;
     constexpr uint32_t TRID_D = 1, TRID_L = 2;
 #ifdef CONV2_SPLIT
-    // (PPLX_CONV2_SPLIT): the writer (BRISC, idle otherwise) fills column tiles 2..3 of every unit (strips,
+    // CONV2_SPLIT: the writer (BRISC, idle otherwise) fills column tiles 2..3 of every unit (strips,
     // history, exponent words, tap copies; conv2_writer.cpp). Handshake through program semaphores (zeroed per launch):
     // 0 = units posted (act reserved + xin landed; 2 = that unit's act write pointer), 1 = units the writer finished.
     constexpr uint32_t DtR = 2;
@@ -179,6 +186,27 @@ void kernel_main() {
     if (u_count > 0) {
         prefetch(unit_of(0), 0, true);
     }
+#ifdef CONV2_TAPC
+    // the taps of every head block this core meets, one page of T x Dt x 32 bf16 values each, behind the scratch above; the
+    // two tap slots are zeroed once, a load overwrites the same diagonal positions every time
+    constexpr uint32_t TRID_W = 3;
+    const uint32_t wcomp = zeros + 64;
+    noc_async_read_set_trid(TRID_W);
+    for (uint32_t j = 0, n = 0, last = 0xFFFFFFFF; j < u_count; j++) {
+        const uint32_t hb = unit_of(j) / R;
+        if (hb != last) {
+            noc_async_read(w_acc.get_noc_addr(hb, 0, noc), wcomp + n * WPB, WPB, noc);
+            last = hb;
+            n++;
+        }
+    }
+    {
+        Noc zn(noc);
+        zn.async_write_zeros(CoreLocalMem<uint32_t>(wbuf.get_write_ptr()), 2 * T * Dt * TB);
+        zn.write_zeros_l1_barrier();
+    }
+    uint32_t loads = 0;
+#endif
     for (uint32_t j = 0; j < u_count; j++) {
         if constexpr (GT) {
             while (gi < gn && gate_due(gi) == j) {
@@ -191,14 +219,37 @@ void kernel_main() {
         // MODE bit 1024 (TIMING PROBE ONLY, wrong numerics): load the tap weights once and keep them
         if (hb != loaded_hb && !((MODE & 1024) && loaded_hb != 0xFFFFFFFF)) {
             wbuf.reserve_back(T * Dt);
-            noc_async_read_set_trid(TRID_L);
             const uint32_t dst = wbuf.get_write_ptr();
+#ifdef CONV2_TAPC
+            if (loads == 0) {
+                noc_async_read_barrier_with_trid(TRID_W);
+                invalidate_l1_cache();
+            }
+            const uint32_t* v = reinterpret_cast<const uint32_t*>(wcomp + loads * WPB);
+            loads++;
+            for (uint32_t t = 0; t < T * Dt; t++) {
+                volatile tt_l1_ptr uint16_t* e = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(dst + t * TB);
+                for (uint32_t f = 0; f < 2; f++) {  // faces 0 and 3 hold the diagonal
+#pragma GCC unroll 8
+                    for (uint32_t q = 0; q < 8; q++) {
+                        const uint32_t two = v[q];
+                        e[2 * q * 17] = two;
+                        e[(2 * q + 1) * 17] = two >> 16;
+                    }
+                    v += 8;
+                    e += 3 * 256;
+                }
+            }
+            asm volatile("fence");
+#else
+            noc_async_read_set_trid(TRID_L);
             for (uint32_t i = 0; i < Dt; i++) {
                 for (uint32_t d = 0; d < T; d++) {
                     noc_async_read(w_acc.get_noc_addr((hb * Dt + i) * T + d), dst + (d * Dt + i) * TB, TB, noc);
                 }
             }
             noc_async_read_barrier_with_trid(TRID_L);
+#endif
             wbuf.push_back(T * Dt);
             loaded_hb = hb;
         }

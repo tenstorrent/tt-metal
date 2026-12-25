@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// qkv projection + qk_norm_rope fused (attn role, -PPLX), compute.
-// Matmul part follows the matmul role's row-owning matmul (tt/kernels/mm_row/compute.cpp): per full-K weight panel
+// qkv projection + qk_norm_rope fused, compute.
+// Matmul part follows the row-owning matmul (tt/kernels/mm_row/compute.cpp): per full-K weight panel
 // (Kt x pw tiles) and owned row, one K-loop accumulation in DST; here at the explicit fidelity MMF (LLK calls with a
 // template fidelity, so the epilogue's eltwise ops keep the kernel's MATH_FIDELITY).
 // Head h = two consecutive panels (pw = Dt / 2). q/k heads: the matmul tiles of all owned rows are packed into the
@@ -26,6 +26,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/dataflow/circular_buffer.h"
+#include "../qk_norm_rope/norm_rope.h"
 
 constexpr ckernel::MathFidelity MMF = static_cast<ckernel::MathFidelity>(get_compile_time_arg_val(7));
 
@@ -43,6 +44,11 @@ ALWI void mm_k(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t ct, uint32_t kt
     MATH((llk_math_matmul<MMF, MM_THROTTLE, true>(0, ct, 1, kt)));
 }
 
+#ifndef HEADS
+#define HEADS 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+#endif
+constexpr uint8_t kHead[] = {HEADS};  // place in the order of work -> head (the q heads, then the k, then the v heads)
+
 void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(0);
     constexpr uint32_t pw = get_compile_time_arg_val(1);
@@ -54,7 +60,11 @@ void kernel_main() {
     constexpr uint32_t RMAX = get_compile_time_arg_val(8);  // head buffer = RMAX * Dt tiles on every core
     constexpr uint32_t DBG = get_compile_time_arg_val(9);   // probe only: 1 = no epilogue math (raw copy), 2 = no matmul
     constexpr bool FMA = get_compile_time_arg_val(10) != 0;  // RoPE as two accumulating ELWMULs (else SFPU add)
-    constexpr uint32_t HPR = NQ + 2 * NKV;
+    constexpr uint32_t H0 = get_compile_time_arg_val(11);  // places of this group of cores: kHead[H0 .. H1)
+    constexpr uint32_t H1 = get_compile_time_arg_val(12);
+    constexpr bool TABLES = get_compile_time_arg_val(13) != 0;  // norm + RoPE as in ../qk_norm_rope/norm_rope.h
+    constexpr uint32_t t_cb = tt::CBIndex::c_28;                // its tables [RMAX][2 Dt], of the q or of the k heads
+    uint32_t table_of = 0;                                      // the gamma buffer they were built from
     constexpr uint32_t PT = Kt * pw;
     constexpr uint32_t blk = 4;  // fp32 DST half
     constexpr uint32_t half = Dt / 2;
@@ -93,10 +103,11 @@ void kernel_main() {
     cb_scaler.wait_front(1);
     bool epi_ready = false;  // gammas / cos / sin arrive after weight panel 0 (reader); waited before the 1st epilogue
 
-    for (uint32_t h = 0; h < HPR; ++h) {
+    for (uint32_t at = H0; at < H1; ++at) {
+        const uint32_t h = kHead[at];
         const bool qk = h < NQ + NKV;
-        const uint32_t rb = (nrows == 0 || h >= h_first) ? 0 : 1;
-        const uint32_t re = (nrows == 0 || h <= h_last) ? nrows : nrows - 1;
+        const uint32_t rb = (nrows == 0 || at >= h_first) ? 0 : 1;
+        const uint32_t re = (nrows == 0 || at <= h_last) ? nrows : nrows - 1;
         // the head buffer cycles its whole capacity per head (cores own nrows <= RMAX rows: pushing nrows * Dt
         // would leave the next reservation wrapping past the CB end)
         if (qk && nrows > 0) {
@@ -150,6 +161,26 @@ void kernel_main() {
             epi_ready = true;
         }
         const uint32_t g_cb = h < NQ ? gq_cb : gk_cb;
+        if constexpr (TABLES) {
+            CircularBuffer cb_t(t_cb);
+            if (table_of != g_cb) {
+                if (table_of != 0) {
+                    cb_t.pop_front(RMAX * 2 * Dt);
+                }
+                cb_t.reserve_back(RMAX * 2 * Dt);
+                for (uint32_t r = 0; r < nrows; ++r) {
+                    norm_rope::tables<Dt>(cos_cb, sin_cb, g_cb, r * Dt, t_cb, r * 2 * Dt);
+                }
+                cb_t.push_back(RMAX * 2 * Dt);
+                cb_t.wait_front(RMAX * 2 * Dt);
+                table_of = g_cb;
+            }
+            for (uint32_t r = rb; r < re; ++r) {
+                norm_rope::apply<Dt>(x_cb, r * Dt, t_cb, r * 2 * Dt, scaler_cb, sq_cb, rstd_cb, y_cb, o_cb, inv_w, eps);
+            }
+            cb_x.pop_front(RMAX * Dt);
+            continue;
+        }
         if constexpr (DBG == 1) {
             reconfig_data_format_srca(x_cb);
             pack_reconfig_data_format(o_cb);

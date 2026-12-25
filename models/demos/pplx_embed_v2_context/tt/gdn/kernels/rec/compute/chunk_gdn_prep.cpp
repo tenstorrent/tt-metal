@@ -21,6 +21,10 @@
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/debug/kernel_profiler.hpp"
+#if defined(GDN_NO_ZONES)
+#undef DeviceZoneScopedN
+#define DeviceZoneScopedN(name)
+#endif
 #include "chunk_gdn_math.hpp"
 #include "../dataflow/chunk_gdn_handoff.hpp"
 
@@ -88,7 +92,7 @@ void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
     constexpr uint32_t Vt = get_compile_time_arg_val(2);
-    // OPT-B: QK_NORM=1 => L2-normalize q/k over K in-kernel (host skipped it), folding q's `scale`
+    // QK_NORM=1 => L2-normalize q/k over K in-kernel (host skipped it), folding q's `scale`
     // into the norm. scale/eps arrive as fp32 bits. Only valid for Ct==1 (uses cb_supd/cb_stmp, which
     // are free outside the Ct==2 inverse branch) — the op host gates QK_NORM on chunk_size==32.
     constexpr uint32_t QK_NORM = get_compile_time_arg_val(3);

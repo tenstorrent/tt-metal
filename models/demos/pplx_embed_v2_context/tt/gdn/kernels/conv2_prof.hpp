@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // RISC-side cycle accumulators for conv2 (define CONV2_PROF, conv2.py PPLX_CONV2_PROF=1, profiler builds
 // only). C2T(i, stmt) adds the wall-clock cycles of stmt to slot i; C2DUMP() emits every slot once at kernel end as
-// DeviceTimestampedData ("c2_<i>"), parsed by a probe script Off: plain statements, no cost.
+// DeviceTimestampedData ("c2_<i>").
+// Off: plain statements, no cost.
 #pragma once
 #include <cstdint>
 #ifdef CONV2_PROF

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// pplx GDN fused gated norm, PIPELINED reader (, PPLX_GNORM_PIPE=1): same work items / CB contract as
+// pplx GDN fused gated norm, PIPELINED reader (PPLX_GNORM_PIPE=1): same work items / CB contract as
 // gnorm_reader.cpp, but up to LA work items of o and z in flight (one NoC transaction id per CB slot) instead of one
 // item per read barrier: the op was latency-bound on its data movement (no-math passthru 0.103 ms at 8x512, o in
-// bfp8 gave nothing, /). The o / z CBs hold NB items (NB >= LA + 1).
+// bfp8 gave nothing). The o / z CBs hold NB items (NB >= LA + 1).
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"

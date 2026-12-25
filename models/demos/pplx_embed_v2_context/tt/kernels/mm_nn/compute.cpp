@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Narrow-N matmul (, tt/mm_nn.py), compute. Per owned tile row: one DST accumulation of 1 x nc tiles over all
+// Narrow-N matmul (tt/mm_nn.py), compute. Per owned tile row: one DST accumulation of 1 x nc tiles over all
 // of K: for each K-block j, the x chunk (1 x kb tiles, c_0 ring) times the resident weight block j (kb x nc tiles,
 // row-major, c_1), then pack the nc tiles. CTAs: kb, nk.  RTAs: nr, nc
 #include <cstdint>

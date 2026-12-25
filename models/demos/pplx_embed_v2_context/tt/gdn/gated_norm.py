@@ -18,24 +18,25 @@ import struct
 import torch
 
 import ttnn
+from models.demos.pplx_embed_v2_context.tt import placement
+from models.demos.pplx_embed_v2_context.tt.gdn.cores import first_cores
 
 KDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels")
 TILE = 32
 TB = {ttnn.bfloat16: 2048, ttnn.float32: 4096, ttnn.bfloat8_b: 1088}
 # compute v2 (kernels/gnorm2_compute.cpp): one dest acquire per pass, (o*inv)*w*s by dest-reuse multiplies
 DF = os.environ.get("PPLX_GNORM_DF", "0") == "1"  # A/B: 3-deep o/z/out CBs + flush-only writer
-# v2 compute: no gain while the op was bandwidth-bound on fp32 o; with the rec port's
-# bf16 o it is COMPUTE-bound and v2 is
-# 0.581 -> default v2 (PPLX_GNORM_V=1 reverts). PPLX_GNORM_SILU32=1: fp32-grade SiLU (the path)
+# v2 compute: no gain while the op was bandwidth-bound on fp32 o; with bf16 o from the recurrence it is
+# compute-bound -> default v2 (PPLX_GNORM_V=1 reverts). PPLX_GNORM_SILU32=1: fp32-grade SiLU
 GNORM_V = os.environ.get("PPLX_GNORM_V", "2")  # 3 = gnorm3_compute.cpp: v2 with every SFPU op on the pack thread
 V2_COMPUTE = GNORM_V in ("2", "3", "4", "5")  # 4 = gnorm4_compute.cpp: v2 software-pipelined B(i), A(i+1), C(i)
 SILU32 = os.environ.get("PPLX_GNORM_SILU32", "0") == "1"
 # A/B: dtype of the compute's intermediate CBs (sq, inv, silu(z)); bf16 halves their unpack / pack bytes
 MID = {"f32": ttnn.float32, "bf16": ttnn.bfloat16}[os.environ.get("PPLX_GNORM_MID", "f32")]
 FID = {"4": ttnn.MathFidelity.HiFi4, "3": ttnn.MathFidelity.HiFi3, "2": ttnn.MathFidelity.HiFi2}[
-    # integrator HiFi3 default. HiFi2 + v2 + bf16 SiLU broke integrator_robust 32x16;
-    # HiFi3 0.99420 for 0.426 -> 0.447 ms/GDN layer. 2 = the HiFi2 path
-    os.environ.get("PPLX_GNORM_FID", "2")  #: 3 -> 2, see gated_deltanet.gdn_flags
+    # HiFi3: HiFi2 + v2 + bf16 SiLU failed the accuracy check at 32x16; HiFi3 gave cos 0.99420 for
+    # 0.426 -> 0.447 ms/GDN layer. 2 = the HiFi2 path
+    os.environ.get("PPLX_GNORM_FID", "2")  # default 2, see gated_deltanet.gdn_flags
 ]
 # DRAM hot spot (as GATES_STAGGER in gates.py): every core read the same Vt weight tiles and the same 1/V
 # tile at kernel start. With STAGGER the weight / 1/V tensors hold REP identical copies and core i reads copy i % REP.
@@ -51,11 +52,17 @@ class GatedNorm:
         self.device, self.eps, self.H, self.V, self.Vt = device, float(eps), num_heads, v, v // TILE
         dram = ttnn.DRAM_MEMORY_CONFIG
         self.w_full = ttnn.from_torch(
-            weight.float().reshape(1, v).expand(TILE * REP, v).contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
-            device=device, memory_config=dram,
+            weight.float().reshape(1, v).expand(TILE * REP, v).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=dram,
         )  # every row = the norm weight; REP tile rows (copy r = pages r*Vt .. r*Vt + Vt-1)
         self.inv_v = ttnn.from_torch(
-            torch.full((TILE * REP, TILE), 1.0 / v), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+            torch.full((TILE * REP, TILE), 1.0 / v),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
             memory_config=dram,
         )
         g = device.compute_with_storage_grid_size()
@@ -70,7 +77,13 @@ class GatedNorm:
         assert s % TILE == 0 and goff % TILE == 0
         mt = s // TILE
         wt = z.padded_shape[-1] // TILE
-        out = ttnn.empty((1, 1, b * s, H * V), out_dtype, ttnn.TILE_LAYOUT, self.device, ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.empty(
+            (1, 1, b * s, H * V),
+            out_dtype,
+            ttnn.TILE_LAYOUT,
+            self.device,
+            placement.mem(self.device, (b * s, H * V), out_dtype, "gnorm"),
+        )
         total = b * H * mt
         ncores = self.gx * self.gy
         per, rem = divmod(total, ncores)
@@ -87,9 +100,9 @@ class GatedNorm:
             cp_rt[x][y] = [cnt]
             ranges.append(ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)))
             start += cnt
-        cores = ttnn.CoreRangeSet(ranges)
+        cores = first_cores(self.gx, len(ranges))
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())
-        # (PPLX_GNORM_PIPE=N, read per call, default 0 = off): pipelined reader (kernels/gnorm_reader2.cpp,
+        # PPLX_GNORM_PIPE=N (read per call, default 0 = off): pipelined reader (kernels/gnorm_reader2.cpp,
         # N - 1 work items of o / z in flight on NoC transaction ids, N-deep o / z / out CBs) + flush-only writer
         pipe = int(os.environ.get("PPLX_GNORM_PIPE", "0"))
         pipe = pipe if (pipe >= 2 and GNORM_V != "5") else 0
@@ -98,7 +111,11 @@ class GatedNorm:
             kernel_source=os.path.join(KDIR, "gnorm_reader2.cpp" if pipe else "gnorm_reader.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[Vt, H, mt, wt, goff // TILE, fold] + acc(o) + acc(z) + acc(self.w_full) + acc(self.inv_v)
+            compile_time_args=[Vt, H, mt, wt, goff // TILE, fold]
+            + acc(o)
+            + acc(z)
+            + acc(self.w_full)
+            + acc(self.inv_v)
             + ([pipe] if pipe else []),
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
@@ -114,8 +131,11 @@ class GatedNorm:
         cc = ttnn.ComputeConfigDescriptor(math_fidelity=FID, math_approx_mode=False, fp32_dest_acc_en=True)
         compute = ttnn.KernelDescriptor(
             kernel_source=os.path.join(
-                KDIR, (f"gnorm{GNORM_V}_compute.cpp" if GNORM_V in ("3", "4", "5") else "gnorm2_compute.cpp") if V2_COMPUTE and Vt <= 4
-                else "gnorm_compute.cpp"),  # fmt: skip
+                KDIR,
+                (f"gnorm{GNORM_V}_compute.cpp" if GNORM_V in ("3", "4", "5") else "gnorm2_compute.cpp")
+                if V2_COMPUTE and Vt <= 4
+                else "gnorm_compute.cpp",
+            ),  # fmt: skip
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
             compile_time_args=[Vt, eps_bits],
@@ -123,11 +143,13 @@ class GatedNorm:
             config=cc,
             defines=[("GNORM_SILU32", "1" if SILU32 else "0")]
             + ([("GNORM_DBG_PASSTHRU", "1")] if os.environ.get("PPLX_GNORM_DBG") == "passthru" else [])
-            + ([("GNORM_DBG_NOSILU", "1")] if os.environ.get("PPLX_GNORM_DBG") == "nosilu" else [])  # pricing
-            + ([("CONV2_PROF", "1")] if os.environ.get("PPLX_GNORM_PROF", "0") == "1" else [])  # zones
+            + (
+                [("GNORM_DBG_NOSILU", "1")] if os.environ.get("PPLX_GNORM_DBG") == "nosilu" else []
+            )  # timing probe: no SiLU (wrong numerics)
+            + ([("CONV2_PROF", "1")] if os.environ.get("PPLX_GNORM_PROF", "0") == "1" else [])  # profiler zones
             # default ON: bit-identical, 8x512 0.1125 -> 0.1008, 16x512 0.2038 -> 0.1811 ms
             + ([("GNORM_SILUT", "1")] if os.environ.get("PPLX_GNORM_SILUT", "1") == "1" else [])  # =0 reverts
-            # polynomial SiLU (kernels/conv2_silup.hpp), NOT bit-identical (gate-checked), default ON; =0 reverts
+            # polynomial SiLU (kernels/conv2_silup.hpp), NOT bit-identical (accuracy-checked), default ON; =0 reverts
             + ([("GNORM_SILUP", "1")] if os.environ.get("PPLX_GNORM_SILUP", "1") == "1" else []),
         )
 
@@ -152,6 +174,7 @@ class GatedNorm:
             cb(16, out_dtype, (4 if GNORM_V == "5" else pipe if pipe else 3 if DF else 2) * Vt),
         ]
         ttnn.generic_op(
-            [o, z, self.w_full, self.inv_v, out], ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs)
+            [o, z, self.w_full, self.inv_v, out],
+            ttnn.ProgramDescriptor(kernels=[reader, writer, compute], semaphores=[], cbs=cbs),
         )
         return out

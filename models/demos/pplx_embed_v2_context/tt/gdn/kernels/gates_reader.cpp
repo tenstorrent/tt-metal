@@ -48,7 +48,7 @@ void kernel_main() {
     const uint32_t xb = x.get_entry_size(), wbb = wb.get_entry_size(), wab = wa.get_entry_size();
 
 #if defined(GATES_MCAST)
-    // (PPLX_GATES_MCAST): the 64 KB [W_a|W_b] column is read from DRAM ONCE, by the sender core (logical 0,0),
+    // PPLX_GATES_MCAST: the 64 KB [W_a|W_b] column is read from DRAM ONCE, by the sender core (logical 0,0),
     // and multicast into the same CB slot of every other core of the op (up to 3 rectangles: the rest of grid row 0,
     // the full rows below it, the partial last row); then semaphore 0 := 1 on them. Before: every core read it.
     static_assert(AB, "GATES_MCAST needs the AB weight layout");

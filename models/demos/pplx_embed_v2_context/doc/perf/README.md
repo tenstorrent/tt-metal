@@ -133,6 +133,13 @@ Rows are split over the grid with the cores that get one more row last in row or
 first rows of the other cores are still finishing their DRAM-bound first read. Each core loads its own row-major gamma
 replica (one page per core) in the writer kernel, which is idle until the first y tiles, and replicates it in L1.
 
+When the rows are also split over cores (`tt/fused_norm.py` `SPLIT_SUM`, kernels `*_halves.cpp`), every tile is packed once
+per result: the core-local operand and sum are unpacked and packed in place, the squares of a row are summed in one
+register tile and reduced once, gamma is one bf16 row that the unpacker broadcasts, and the two data-movement kernels
+each read half of the other operand over their own NoC. Only two blocks of four tiles are in flight per NoC, because more
+congest it at four images. `tests/perf/add_norm_probe.py` measures the op, `tests/perf/text_core_map.py` shows when each
+core of every text op finishes, and `tests/perf/call_clock.py` gives time and clock of whole calls.
+
 At small row counts (at most 8192 rows) the residual between the add + norm programs is core-local: each core's
 rows, in the row assignment of the op, live in the core's own L1 slice of an L1-interleaved buffer (`local_tensor`),
 so the op reads and writes them without crossing the NoC mesh. Only the fused add + norm chain touches such a tensor;
@@ -201,7 +208,7 @@ SDPA over `[B, heads, S_pad, D]` with key padding handled by a mask:
   cores finish sooner than uneven rounds on all of them.
 - The SDPA chunks are shrunk (k chunk first, q256 to q128 before that) until its static CBs fit below the lowest live
   L1 buffer, which matters on grids smaller than 12x10, where the core-local residual holds more rows per core.
-- Longer rows (above 8192) use the windowed SDPA or the exact matmul-softmax core from the functional bring-up.
+- Longer rows (above 8192) use the windowed SDPA or the exact matmul-softmax core from the functional implementation.
 
 ## L1 placement
 

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// 2D column-group row-owning matmul (, tt/mm_col.py), reader / weight multicast (RISCV_0, NOC_0).
+// 2D column-group row-owning matmul (tt/mm_col.py), reader / weight multicast (RISCV_0, NOC_0).
 // Core (cx, cy) owns the `nrows` tile rows of grid row cy (all of K, resident in the in0 CB) and the weight panels
 // [p0, p0 + np) of grid column cx (a panel = Kt x pw tiles of w, row-major in the CB). The column's sender (cx, 0)
 // reads each panel from DRAM and multicasts it to the same CB slot of the other gy - 1 cores of its column
@@ -12,7 +12,7 @@
 // offset of the other gx - 1 cores of the grid row. Per pass the receivers first free their x CB (their compute popped
 // the previous pass) and count themselves on the x sender (semaphore 2); then each row needs only a count (semaphore 3
 // = rows valid so far, multicast after each row, monotonic over passes). XMC = 0: every core reads its own rows (12x
-// replicated reads: slow,). negative: every core of the row sending its share of the rows with
+// replicated reads: slow). XMC negative: every core of the row sending its share of the rows with
 // per-row flags was slower.
 // CTAs: Kt, Nt, Nt2, P1, pw, ncol, SLOTS, nrowc, XMC, DBG, R, XS, TensorAccessorArgs(x), (w), (w2)
 // RTAs: x_addr, w_addr, w2_addr, row0, nrows, is_sender, mc_x0, mc_y0, mc_x1, mc_y1, snd_x, snd_y, p0, np,

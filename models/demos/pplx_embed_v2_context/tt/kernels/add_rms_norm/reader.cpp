@@ -5,11 +5,11 @@
 // Reader for [y = a + b,] n = rms_norm(y): each tile row of a (and b) in blocks of blk tiles, plus the
 // reduce scaler tile (1.0 in row 0 of each face; the 1/W scale is applied in DST).
 //
-// Adapted from models/experimental/chronos_forecast/ops/add_rms_norm (dense role, -PPLX): also reads the
+// Adapted from models/experimental/chronos_forecast/ops/add_rms_norm: also reads the
 // gamma row (Wt tiles, rows replicated) once.
 // Compile-time args: Wt, blk, fuse_add, rblk, TensorAccessorArgs(a), TensorAccessorArgs(b), TensorAccessorArgs(gamma),
 //                    gamma_row0 (fp32 gamma with equal rows: read row 0 only, replicate in L1),
-//                    a_local (dense-5: a is a CORE-LOCAL residual: this core's rows live in its own L1 slice of the
+//                    a_local (a is a CORE-LOCAL residual: this core's rows live in its own L1 slice of the
 //                    L1-interleaved buffer, tile (local row i, col j) at a_addr + (i * Wt + j) * tile bytes)
 // Runtime args: a_addr, b_addr, num_rows, start_row, gamma_addr
 
@@ -37,7 +37,7 @@ void kernel_main() {
     constexpr auto g_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
     constexpr bool gamma_row0 = get_compile_time_arg_val(g_args.next_compile_time_args_offset()) != 0;
     constexpr bool a_local = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 1) != 0;
-    // dense-5: gamma = row-major fp32 replicas [copies, W] (one 4*W-byte page per copy); this core reads page
+    // gamma = row-major fp32 replicas [copies, W] (one 4*W-byte page per copy); this core reads page
     // gamma_page (RTA 5) into the staging CB c_5 in ONE read, then scatters it into row 0 of faces 0 / 1 of each tile
     // and replicates as in gamma_row0. (gamma_row0 had all cores read the same 64 B pieces of one [32, W] tensor:
     // 11-39 us of a ~50 us op at 1 row/core, device profile.)
@@ -152,7 +152,7 @@ void kernel_main() {
             for (uint32_t d = 0; d < rblk; ++d) {
                 const uint32_t page = row * Wt + j0 + d;
                 if constexpr (a_local) {
-                    // dense-5: own L1 (a NOC self-read: no mesh links), slot (row - start_row) * Wt + j
+                    // own L1 (a NOC self-read: no mesh links), slot (row - start_row) * Wt + j
                     const uint32_t slot = (row - start_row) * Wt + j0 + d;
                     noc_async_read(
                         get_noc_addr(a_addr + slot * a_tile_bytes), cb_a.get_write_ptr() + d * a_tile_bytes, a_tile_bytes);

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// gate_mul compute (attn role, -PPLX): out = attn * sigmoid(gate), per block of up to BLK tiles:
+// gate_mul compute: out = attn * sigmoid(gate), per block of up to BLK tiles:
 // gate -> DST (copy), sigmoid on the SFPU, then DST (-> SrcA) * attn (SrcB) on the FPU, pack.
 // Compile-time args: BLK, APPROX (sigmoid fast_and_approx)
 // Runtime args: count

@@ -14,7 +14,7 @@ use_cache=False)`), capturing with forward hooks:
   cos, sin                         rotary_emb output                          [B, L, 64]
   final_norm_in, last_hidden       final norm input / last_hidden_state       [B, L, H]
 
-Reusable by later stages (vision, full model): `load_reference_model`, `run_reference`, `make_text_batch`.
+Also used by the vision and full-model references: `load_reference_model`, `run_reference`, `make_text_batch`.
 """
 
 from __future__ import annotations

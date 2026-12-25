@@ -75,11 +75,11 @@ void kernel_main() {
     constexpr bool XS2 = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 3) != 0;
     constexpr uint32_t NH = NXR + 1;  // cores of a grid row
     // XW: on the x sender the WRITER (NOC1) does the x / cos / sin DRAM reads into the slots this reader grants
-    // (local sem 4 = rows granted, sem 5 = rows landed), so the reads overlap this reader's NOC0 multicasts (
-    //: data movement only, reads ~3 us + multicast ~3 us per row, serial on one NoC).
+    // (local sem 4 = rows granted, sem 5 = rows landed), so the reads overlap this reader's NOC0 multicasts
+    // (data movement only: reads ~3 us + multicast ~3 us per row, serial on one NoC).
     constexpr bool XW = get_compile_time_arg_val(g_args.next_compile_time_args_offset() + 4) != 0;
     // XO > 1: the grid row's x / cos / sin rows are owned round-robin by its first XO cores (row r -> core
-    // r % XO, as dense's mm_col XS): each owner prefetches its next own row into its local slot (r % XD, XD >= XO + 1)
+    // r % XO, as mm_col's XS): each owner prefetches its next own row into its local slot (r % XD, XD >= XO + 1)
     // while the other owners multicast theirs. Every core reserves row r's slot, then counts itself on the row's owner
     // (run-ahead, per-slot ready counters 6 .. 6 + XD - 1 on the owner); data valid = owner o's row count (semaphore
     // 6 + XD + o, multicast after the row's data). RTAs (after XS2's 7): xme (owner index or XO), XO x (x, y).

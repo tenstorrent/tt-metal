@@ -215,7 +215,16 @@ _SKIP_PREFIX = ("register_", "get_", "set_", "is_", "open_", "close_", "Read", "
 _SKIP = {"deallocate", "synchronize_device", "device", "to_torch", "from_torch", "Tensor", "tracer", "CONFIG"}
 
 
-_DT_BYTES = {"BFLOAT16": 2, "FLOAT32": 4, "BFLOAT8_B": 1.0625, "BFLOAT4_B": 0.5625, "UINT32": 4, "INT32": 4, "UINT16": 2, "UINT8": 1}
+_DT_BYTES = {
+    "BFLOAT16": 2,
+    "FLOAT32": 4,
+    "BFLOAT8_B": 1.0625,
+    "BFLOAT4_B": 0.5625,
+    "UINT32": 4,
+    "INT32": 4,
+    "UINT16": 2,
+    "UINT8": 1,
+}
 
 
 def _tensors(x):
@@ -426,21 +435,39 @@ def ledger(records, calls):
         wr = sum(b for b, loc, *_ in outs if loc != "L1")
         l1_w = sum(b for b, loc, *_ in outs if loc == "L1")
         lay = layer_of(ctx)
-        rows.append({"op": name.replace("ttnn.", ""), "sub": subsystem(name, ctx), "layer": lay, "us": us,
-                     "rd_w": rd_w, "rd_a": rd_a, "wr": wr, "l1_r": l1_r, "l1_w": l1_w, "flops": fl, "fid": fid})
+        rows.append(
+            {
+                "op": name.replace("ttnn.", ""),
+                "sub": subsystem(name, ctx),
+                "layer": lay,
+                "us": us,
+                "rd_w": rd_w,
+                "rd_a": rd_a,
+                "wr": wr,
+                "l1_r": l1_r,
+                "l1_w": l1_w,
+                "flops": fl,
+                "fid": fid,
+            }
+        )
     # group per layer type, by ordinal within the layer
     per_layer = defaultdict(list)
     for r in rows:
         per_layer[r["layer"]].append(r)
     out = {"rows": rows, "types": {}}
-    for tname, layers in (("gdn", [l for l in per_layer if l >= 0 and l % 2 == 0]),
-                          ("attn", [l for l in per_layer if l >= 0 and l % 2 == 1])):
+    for tname, layers in (
+        ("gdn", [l for l in per_layer if l >= 0 and l % 2 == 0]),
+        ("attn", [l for l in per_layer if l >= 0 and l % 2 == 1]),
+    ):
         if not layers:
             continue
         seqs = [per_layer[l] for l in sorted(layers)]
         n = len(seqs[0])
         if any(len(q) != n or [x["op"] for x in q] != [x["op"] for x in seqs[0]] for q in seqs):
-            print(f"[ledger] {tname}: op sequences differ across layers; using layer {sorted(layers)[-1]} only", flush=True)
+            print(
+                f"[ledger] {tname}: op sequences differ across layers; using layer {sorted(layers)[-1]} only",
+                flush=True,
+            )
             seqs = [per_layer[sorted(layers)[-1]]]
             n = len(seqs[0])
         agg = []
@@ -450,18 +477,30 @@ def ledger(records, calls):
             a.update(op=col[0]["op"], sub=col[0]["sub"], fid="/".join(sorted({c["fid"] for c in col if c["fid"]})))
             agg.append(a)
         out["types"][tname] = {"layers": sorted(layers), "ops": agg}
-        print(f"[ledger] {tname} layer (avg of {len(seqs)}): i op sub µs | DRAM MB rd_w rd_act wr | L1 MB r w | GFLOP fid")
+        print(
+            f"[ledger] {tname} layer (avg of {len(seqs)}): i op sub µs | DRAM MB rd_w rd_act wr | L1 MB r w | GFLOP fid"
+        )
         for i, a in enumerate(agg):
-            print(f"[ledger] {tname} {i:2d} {a['op'][:34]:34s} {a['sub']:14s} {a['us']:7.1f} | {a['rd_w'] / 1e6:6.2f} "
-                  f"{a['rd_a'] / 1e6:7.2f} {a['wr'] / 1e6:7.2f} | {a['l1_r'] / 1e6:6.2f} {a['l1_w'] / 1e6:6.2f} | "
-                  f"{a['flops'] / 1e9:7.1f} {a['fid']}")
+            print(
+                f"[ledger] {tname} {i:2d} {a['op'][:34]:34s} {a['sub']:14s} {a['us']:7.1f} | {a['rd_w'] / 1e6:6.2f} "
+                f"{a['rd_a'] / 1e6:7.2f} {a['wr'] / 1e6:7.2f} | {a['l1_r'] / 1e6:6.2f} {a['l1_w'] / 1e6:6.2f} | "
+                f"{a['flops'] / 1e9:7.1f} {a['fid']}"
+            )
     top = [r for r in rows if r["layer"] < 0]
-    print("[ledger] outside layers: " + " ; ".join(
-        f"{r['op'][:28]}({r['sub']}) {r['us']:.0f}µs rdw{r['rd_w'] / 1e6:.1f} rda{r['rd_a'] / 1e6:.1f} wr{r['wr'] / 1e6:.1f}MB"
-        for r in top), flush=True)
+    print(
+        "[ledger] outside layers: "
+        + " ; ".join(
+            f"{r['op'][:28]}({r['sub']}) {r['us']:.0f}µs rdw{r['rd_w'] / 1e6:.1f} rda{r['rd_a'] / 1e6:.1f} wr{r['wr'] / 1e6:.1f}MB"
+            for r in top
+        ),
+        flush=True,
+    )
     tot = {k: sum(r[k] for r in rows) for k in ("us", "rd_w", "rd_a", "wr", "flops")}
-    print(f"[ledger] TOTAL {tot['us'] / 1e3:.2f} ms | DRAM rd weights/const {tot['rd_w'] / 1e9:.3f} GB, rd act "
-          f"{tot['rd_a'] / 1e9:.3f} GB, wr {tot['wr'] / 1e9:.3f} GB | {tot['flops'] / 1e12:.2f} TFLOP", flush=True)
+    print(
+        f"[ledger] TOTAL {tot['us'] / 1e3:.2f} ms | DRAM rd weights/const {tot['rd_w'] / 1e9:.3f} GB, rd act "
+        f"{tot['rd_a'] / 1e9:.3f} GB, wr {tot['wr'] / 1e9:.3f} GB | {tot['flops'] / 1e12:.2f} TFLOP",
+        flush=True,
+    )
     return out
 
 
@@ -565,7 +604,7 @@ def main():
             state = {"busy": False}
             skip = {"ttnn.deallocate"}
             records = []  # (op, ctx tuple, programs)
-            calls = []  # ledger: (op, ctx, ins, outs, fidelity, flops), parallel to the non-gap records
+            calls = []  # per call: (op, ctx, ins, outs, fidelity, flops), parallel to the non-gap records
             LEDGER["persist"] = collect_persistent(m)
             print(f"[prof] ledger: {len(LEDGER['persist'])} persistent device buffers", flush=True)
 
@@ -667,7 +706,10 @@ def main():
             result.update(
                 {
                     "attrib_total_ms": total / 1e3,
-                    "by_op": {k: {"calls": v[0], "programs": v[1], "us": v[2], "io_bytes": v[3], "flops": v[4]} for k, v in by_op.items()},
+                    "by_op": {
+                        k: {"calls": v[0], "programs": v[1], "us": v[2], "io_bytes": v[3], "flops": v[4]}
+                        for k, v in by_op.items()
+                    },
                     "by_subsystem": {k: {"programs": v[0], "us": v[1]} for k, v in by_sub.items()},
                     "by_subsystem_op": {f"{s}|{o}": v for (s, o), v in by_sub_op.items()},
                     "by_layer_us": {str(k): v for k, v in by_layer.items()},

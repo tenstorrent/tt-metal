@@ -42,6 +42,11 @@ __attribute__((noinline)) static void copy_face(
 }
 static_assert(cb_mask == gdn_handoff::kCbU, "mask CB index drifted from chunk_gdn_handoff.hpp");
 
+#if defined(GDN_NO_ZONES)
+#undef DeviceZoneScopedN
+#define DeviceZoneScopedN(name)
+#endif
+
 void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(0);
     constexpr uint32_t Kt = get_compile_time_arg_val(1);
@@ -52,7 +57,7 @@ void kernel_main() {
     constexpr auto v_a = TensorAccessorArgs<k_a.next_compile_time_args_offset()>();
     constexpr auto g_a = TensorAccessorArgs<v_a.next_compile_time_args_offset()>();
     constexpr auto b_a = TensorAccessorArgs<g_a.next_compile_time_args_offset()>();
-    // OPT-A: trailing compile args (after all TensorAccessorArgs). 1 => read that tensor FLAT token-major.
+    // Trailing compile args (after all TensorAccessorArgs). 1 => read that tensor FLAT token-major.
     constexpr uint32_t V_FLAT = get_compile_time_arg_val(b_a.next_compile_time_args_offset());
     constexpr uint32_t QK_FLAT = get_compile_time_arg_val(b_a.next_compile_time_args_offset() + 1);
 
@@ -363,10 +368,23 @@ void kernel_main() {
         const uint32_t hc = item_wi(i);
         {
             DeviceZoneScopedN("rd_item");
+#if defined(GDN_DBG_NOREAD)  // TIMING PROBE ONLY: stale inputs
+            for (const uint32_t cb : {uint32_t(cb_q), uint32_t(cb_k)}) {
+                CircularBuffer(cb).reserve_back(ck);
+            }
+            CircularBuffer(cb_v).reserve_back(cv);
+#if defined(GDN_DECAY_PRE)
+            CircularBuffer(cb_dfac).reserve_back(2);
+#endif
+            CircularBuffer(cb_beta).reserve_back(1);
+#else
             issue_item(phys(hc));
             noc.async_read_barrier();
+#endif
         }
+#if !defined(GDN_DBG_NOSETTLE)  // TIMING PROBE ONLY when set
         settle_item(phys(hc));
+#endif
         publish_item();
     }
 }

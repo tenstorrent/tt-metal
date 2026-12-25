@@ -30,22 +30,23 @@ from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextCo
 from models.demos.pplx_embed_v2_context.tt.gated_deltanet import GatedDeltaNet
 from models.demos.pplx_embed_v2_context.tt.mlp import MLP
 from models.demos.pplx_embed_v2_context.tt import mlp as _mlp_mod
+from models.demos.pplx_embed_v2_context.tt import placement
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import require, substate
 
 
 # 280 (was 300): at 16k rows the largest static CB region ends ~1.30 MB into L1 (1301760 B; matmul CBs capped by PPLX_MM_CB_BUDGET_KB),
 # so the residual (allocated top-down from 1.5 MB) must stay below ~280 KB/core. 16k rows x 1024 bf16 is 273 KB/core on a
-# 12x10 grid (, L1) but 298 KB/core on an 11x10 grid: with 300 every 16k-row bench config crashed there
-#; with 280 keeps that stream in DRAM.
+# 12x10 grid but 298 KB/core on an 11x10 grid: with 300 every 16k-row batch crashed there;
+# 280 keeps that stream in DRAM.
 RESID_L1_KB = int(os.environ.get("PPLX_RESID_L1_KB", "280"))
 # ... and only for rows up to this padded length: longer rows run attention configs (k_chunk 256 windowed SDPA) whose
 # CBs clash with an L1 residual. Bench lengths are <= 2048.
 RESID_L1_MAX_SPAD = int(os.environ.get("PPLX_RESID_L1_MAX_SPAD", "2048"))
 # normed activations (input to the MLP / the token mixer) in L1 too when the residual is (experiments)
 NORM_L1_FFN = os.environ.get("PPLX_NORM_L1_FFN", "0") == "1"
-# GDN out projection output (residual delta) in bfp8 -- ledger 00:55Z
-# "gdnout" SAFE (docs dmin -0.0004, quick PASS); at B16 the bfp8 delta also fits PPLX_GDN_OUT_L1_KB (74 vs 140 KB/core)
+# GDN out projection output (residual delta) in bfp8 (lowest document cosine changes by -0.0004);
+# at B16 the bfp8 delta also fits PPLX_GDN_OUT_L1_KB (74 vs 140 KB/core)
 GDN_OUT_BF8 = os.environ.get("PPLX_GDN_OUT_BF8", "1") == "1"  # default ON: B8 -0.03, B16 -0.08 ms
 # above it (B32: no core-local residual) the bf16 delta takes mm_row's add+norm prologue; a bfp8 one would not
 GDN_OUT_BF8_MAX_ROWS = int(os.environ.get("PPLX_GDN_OUT_BF8_MAX_ROWS", "8192"))
@@ -55,48 +56,51 @@ def _bf8_delta(delta) -> bool:
     """A bfp8 mixer delta (GDN_OUT_BF8) may enter the fused add+norm (tt/fused_norm.py reads b with its own tile size
     and CB format); every other path still requires the residual dtype."""
     return GDN_OUT_BF8 and delta.dtype == ttnn.bfloat8_b
+
+
 NORM_L1_MIX = os.environ.get("PPLX_NORM_L1_MIX", "0") == "1"
 NORM_L1_FFN_FUSED = os.environ.get("PPLX_NORM_L1_FFN_FUSED", "0") == "1"  # fused add+norm path (MLP input bfp8)
-# dense: residual add + the following RMSNorm fused into one generic_op (tt/fused_norm.py) at both points of a
+# Residual add + the following RMSNorm fused into one generic_op (tt/fused_norm.py) at both points of a
 # layer (h + mix -> post_norm, h2 + mlp -> next layer's input_norm / final norm); PPLX_FUSED_ADD_NORM=0 disables.
 FUSED_ADD_NORM = os.environ.get("PPLX_FUSED_ADD_NORM", "1") == "1"
-# precision policy: GDN input projections (names in PPLX_GDN_PROJ_HIFI2_NAMES) at HiFi2 instead of the LoFi
-# projection policy in these layers (comma list / ranges; "" = none). Tiny chunks (1-2 tokens, e.g. 32 docs of ~18
-# tokens) are the most precision-sensitive inputs; GDN qkv/z LoFi is what moves them (lead_long 32x2 proj min: all LoFi
-# 0.98967 < the 0.99 gate; GDN qkv+z HiFi2 in layers 0,2 0.99213, all GDN layers 0.99237, layer 0 only
-# 0.99036). Default "0,2": cost +0.22..0.28 ms per 16k-row call, bench means +0.0001.
+# precision: GDN input projections (names in PPLX_GDN_PROJ_HIFI2_NAMES) at HiFi2 instead of the LoFi
+# projection setting in these layers (comma list / ranges; "" = none). Tiny chunks (1-2 tokens, e.g. 32 docs of ~18
+# tokens) are the most precision-sensitive inputs; GDN qkv/z LoFi is what moves them (lowest cosine of a batch of 32: all LoFi
+# 0.98967, below the 0.99 limit; GDN qkv+z HiFi2 in layers 0,2 0.99213, all GDN layers 0.99237, layer 0 only
+# 0.99036). With "0,2": cost +0.22..0.28 ms per 16k-row call.
 GDN_PROJ_HIFI2_NAMES = tuple(n for n in os.environ.get("PPLX_GDN_PROJ_HIFI2_NAMES", "qkv,z").split(",") if n)
 GDN_PROJ_HIFI2_LAYERS = {
     i
-    #: default "" (was "0,2"): tiny chunks now run on the precise twin (tt/precise.py);
-    # same die perf512 -0.05 / -0.17 / -0.86 ms, fast-path long mean 0.99615 -> 0.99591
-    for part in os.environ.get("PPLX_GDN_PROJ_HIFI2_LAYERS", "").split(",") if part
+    # Default "": tiny chunks run on the precise twin (tt/precise.py), so the fast path does not need it (its mean cosine
+    # on long inputs 0.99615 -> 0.99591)
+    for part in os.environ.get("PPLX_GDN_PROJ_HIFI2_LAYERS", "").split(",")
+    if part
     for i in (range(int(part.split("-")[0]), int(part.split("-")[1]) + 1) if "-" in part else [int(part)])
 }
 
 
-# M2: the end-of-layer residual add + the next GDN layer's input RMSNorm run in the prologue of that layer's
+# The end-of-layer residual add + the next GDN layer's input RMSNorm run in the prologue of that layer's
 # DUAL qkv+z row_matmul (tt/mm_row.py, norm=...): the previous layer hands over (h, PendingAddNorm) instead of
 # (h + f, norm(h + f)); 0 reverts (also mm_row.GDN_NORM / PPLX_MM_ROW_GDN_NORM).
 GDN_DEFER = os.environ.get("PPLX_GDN_ADDNORM_DEFER", "1") == "1"
 
 
-# dense-5: CORE-LOCAL residual (tt/fused_norm.py local_tensor): at small row counts the residual between the fused
+# CORE-LOCAL residual (tt/fused_norm.py local_tensor): at small row counts the residual between the fused
 # add+norm programs lives in each core's own L1 slice (in the row assignment of the add+norm op), so the add+norm reads
 # h and writes y without crossing the NOC mesh. Only the fused add+norm chain touches it: text_model.forward turns it
 # on per forward (local_begin) only when every layer takes that chain; any other consumer raises. PPLX_RESID_LOCAL=0 = off.
 RESID_LOCAL = os.environ.get("PPLX_RESID_LOCAL", "1") == "1"
 RESID_LOCAL_MAX_M = int(os.environ.get("PPLX_RESID_LOCAL_MAX_M", "8192"))
-# dense-5: the normed output n of the core-local add+norm (the next projection's input) in L1 when its per-core share fits
-# PPLX_NORM_N_L1_KB (the add+norm is DRAM-bound at B8 / B16 since the gamma fix: n is its only DRAM write left).
-# (bit-exact): B8 14.614 -> 14.482 ms (40 KB); 80 KB also B16 24.944 -> 24.514 BUT attn_stress
-# 16x512 CB clash -> 40 KB (B8 only).
+# the normed output n of the core-local add+norm (the next projection's input) in L1 when its per-core share fits
+# PPLX_NORM_N_L1_KB (the add+norm is DRAM-bound at B8 / B16 now that each core reads gamma in one request: n is its only DRAM write left).
+# Bit-exact: B8 14.614 -> 14.482 ms (40 KB); 80 KB also gains at B16 (24.944 -> 24.514) BUT clashes
+# in the CBs at 16x512 -> 40 KB (B8 only).
 NORM_N_L1 = os.environ.get("PPLX_NORM_N_L1", "1") == "1"
 NORM_N_L1_KB = int(os.environ.get("PPLX_NORM_N_L1_KB", "40"))
-# the post-mixer norm (n -> the MLP's SwiGLU): 80 KB (B8 + B16): attn_stress PASS (the 16x512 clash above
+# the post-mixer norm (n -> the MLP's SwiGLU): 80 KB (B8 + B16) (the 16x512 clash above
 # was on the input-norm side), B16 24.785 -> 24.638 ms, B8 flat.
 NORM_N_L1_FFN_KB = int(os.environ.get("PPLX_NORM_N_L1_FFN_KB", "80"))
-# input norm of a GDN layer (n -> GDN projections): 80 KB (B16 too): attn_stress PASS, 
+# input norm of a GDN layer (n -> GDN projections): 80 KB (B16 too),
 # B16 24.421 -> 24.269 ms, B8 flat. (The attention layers' input norm stays at NORM_N_L1_KB: its 16x512 clash.)
 NORM_N_L1_GDN_KB = int(os.environ.get("PPLX_NORM_N_L1_GDN_KB", "80"))
 
@@ -105,10 +109,14 @@ def _n_memory_config(device, delta, out_dtype, ffn=False, gdn=False):
     if not NORM_N_L1:
         return None
     kb = max(NORM_N_L1_KB, NORM_N_L1_FFN_KB) if ffn else max(NORM_N_L1_KB, NORM_N_L1_GDN_KB) if gdn else NORM_N_L1_KB
+    if placement.active():
+        kb = max(kb, placement.NORM_N_KB)
     g = device.compute_with_storage_grid_size()
     bpe = {ttnn.bfloat16: 2, ttnn.float32: 4}.get(out_dtype, 1.0625)
     M, W = delta.padded_shape[-2], delta.padded_shape[-1]
     return ttnn.L1_MEMORY_CONFIG if M * W * bpe / (g.x * g.y) <= kb * 1024 else None
+
+
 _LOCAL = {"on": False, "t": None}
 
 
@@ -126,7 +134,7 @@ def _no_local(t, where: str) -> None:
 
 
 class PendingAddNorm:
-    """ residual delta not yet added + the norm to apply (consumed by the next GDN layer's DUAL prologue)."""
+    """A residual delta not yet added + the norm to apply (consumed by the next GDN layer's DUAL prologue)."""
 
     def __init__(self, delta, norm, x_dtype):
         self.delta, self.norm, self.x_dtype = delta, norm, x_dtype
@@ -137,7 +145,7 @@ class DecoderLayer(LightweightModule):
         super().__init__()
         self.layer_type = layer_type
         self.input_norm = input_norm
-        input_norm._feeds_gdn = layer_type == "linear_attention"  # dense-5: n-in-L1 budget by consumer (NORM_N_L1_GDN_KB)
+        input_norm._feeds_gdn = layer_type == "linear_attention"  # n-in-L1 budget by consumer (NORM_N_L1_GDN_KB)
         self.mixer = mixer
         self.post_norm = post_norm
         self.mlp = mlp
@@ -184,11 +192,11 @@ class DecoderLayer(LightweightModule):
             layer_type, norm("input_layernorm"), mixer, norm("post_attention_layernorm"), mlp, precision, layer_idx
         )
         if layer_type == "linear_attention":
-            layer.input_norm._gdn_layer = layer  # lets the previous layer defer its add+norm (M2)
+            layer.input_norm._gdn_layer = layer  # lets the previous layer defer its add+norm
         return layer
 
     def can_take_addnorm(self, h: ttnn.Tensor, d: ttnn.Tensor, x_dtype, inputs) -> bool:
-        """ M2: this GDN layer can run the residual add + its input norm in its DUAL prologue."""
+        """This GDN layer can run the residual add + its input norm in its DUAL prologue."""
         if not GDN_DEFER or self.layer_type != "linear_attention" or not hasattr(self.mixer, "dual_spec"):
             return False
         from models.demos.pplx_embed_v2_context.tt import mm_row
@@ -197,11 +205,22 @@ class DecoderLayer(LightweightModule):
         spec = self.mixer.dual_spec(x_dtype, b, n // b, inputs.token_chunk)
         if spec is None or n % b:
             return False
-        return mm_row.use_dual_norm(h.device(), n, h.shape[-1], spec["w"].shape[-1], spec["w2"].shape[-1], x_dtype,
-                                    spec["w"].dtype, True, h, d, fidelity=spec["fidelity"])
+        return mm_row.use_dual_norm(
+            h.device(),
+            n,
+            h.shape[-1],
+            spec["w"].shape[-1],
+            spec["w2"].shape[-1],
+            x_dtype,
+            spec["w"].dtype,
+            True,
+            h,
+            d,
+            fidelity=spec["fidelity"],
+        )
 
     def _gdn_addnorm(self, h: ttnn.Tensor, pend: PendingAddNorm, inputs, free_input: bool):
-        """ M2: h + delta (in place into the residual when ours) and DUAL(norm(h + delta)) in one op; returns
+        """h + delta (in place into the residual when ours) and DUAL(norm(h + delta)) in one op; returns
         (h2, n, (qkv, z)); n (normed, pad-masked, x_dtype) feeds the gates kernel."""
         from models.demos.pplx_embed_v2_context.tt import mm_row
 
@@ -213,10 +232,22 @@ class DecoderLayer(LightweightModule):
         n = ttnn.allocate_tensor_on_device(h.shape, pend.x_dtype, ttnn.TILE_LAYOUT, h.device(), ttnn.DRAM_MEMORY_CONFIG)
         gamma = pend.norm.gamma_for_prologue(mm_row.NORM_GAMMA_DTYPE)
         qkv, z = mm_row.row_matmul(
-            None, spec["w"], w2=spec["w2"], out_dtype=spec["out_dtype"], fidelity=spec["fidelity"],
-            norm=dict(h=h, d=pend.delta, gamma=gamma, eps=pend.norm.config.eps, x_dtype=pend.x_dtype, yres=h2,
-                      n_out=n, mask=inputs.gdn_token_mask,
-                      gamma_rows=pend.norm.gamma_rows_for_prologue() if mm_row.NORM_GAMMA_ROWS else None),
+            None,
+            spec["w"],
+            w2=spec["w2"],
+            out_dtype=spec["out_dtype"],
+            fidelity=spec["fidelity"],
+            norm=dict(
+                h=h,
+                d=pend.delta,
+                gamma=gamma,
+                eps=pend.norm.config.eps,
+                x_dtype=pend.x_dtype,
+                yres=h2,
+                n_out=n,
+                mask=inputs.gdn_token_mask,
+                gamma_rows=pend.norm.gamma_rows_for_prologue() if mm_row.NORM_GAMMA_ROWS else None,
+            ),
         )
         ttnn.deallocate(pend.delta)
         if free_input and h2 is not h:
@@ -234,9 +265,13 @@ class DecoderLayer(LightweightModule):
         if self.layer_type == "linear_attention":
             # gdn: seq_lens lets the GDN v2 path run the causal conv over all packed rows in one call
             kw = dict(pre=pre) if pre is not None else {}
-            if (GDN_OUT_BF8 and self.precision.residual_dtype == ttnn.bfloat16 and not _mlp_mod.DOWN_HP[0]
-                    and x.shape[-2] <= GDN_OUT_BF8_MAX_ROWS):
-                # long-span batches only (span-keyed like precision's HP down; the precise twin keeps its dtypes)
+            if (
+                GDN_OUT_BF8
+                and self.precision.residual_dtype == ttnn.bfloat16
+                and not _mlp_mod.DOWN_HP[0]
+                and x.shape[-2] <= GDN_OUT_BF8_MAX_ROWS
+            ):
+                # long-span batches only (span-keyed like the HP down projection; the precise twin keeps its dtypes)
                 kw["out_dtype"] = ttnn.bfloat8_b
             return self.mixer(
                 x,
@@ -249,7 +284,7 @@ class DecoderLayer(LightweightModule):
         return self.mixer(x, inputs.cos, inputs.sin, inputs.cu_window_seqlens, inputs=inputs)
 
     def residual_memory_config(self, h: ttnn.Tensor) -> ttnn.MemoryConfig:
-        """: the residual stream lives in L1 (interleaved) when one copy fits in PPLX_RESID_L1_KB per core
+        """The residual stream lives in L1 (interleaved) when one copy fits in PPLX_RESID_L1_KB per core
         (default 280 KB; 0 = always DRAM) and the rows are <= RESID_L1_MAX_SPAD long (set per call in forward).
         Every add / norm then reads and writes it from L1 instead of DRAM."""
         budget = RESID_L1_KB * 1024
@@ -265,12 +300,18 @@ class DecoderLayer(LightweightModule):
         if budget <= 0 or s_pad > RESID_L1_MAX_SPAD:
             return ttnn.DRAM_MEMORY_CONFIG
         g = device.compute_with_storage_grid_size()
-        per_core = rows * self.mlp.config.hidden_size * (4 if self.precision.residual_dtype == ttnn.float32 else 2) / (g.x * g.y)
+        per_core = (
+            rows
+            * self.mlp.config.hidden_size
+            * (4 if self.precision.residual_dtype == ttnn.float32 else 2)
+            / (g.x * g.y)
+        )
         return ttnn.L1_MEMORY_CONFIG if per_core <= budget else ttnn.DRAM_MEMORY_CONFIG
 
     def _residual_add(self, h: ttnn.Tensor, delta: ttnn.Tensor, own_h: bool) -> ttnn.Tensor:
         """h + delta in the residual dtype. When h is ours and already in L1 (see residual_memory_config) the add
-        runs in place (ttnn.add_), so only one L1 copy of the stream is ever live. Returns the sum (h itself when in place)."""
+        runs in place (ttnn.add_), so only one L1 copy of the stream is ever live. Returns the sum (h itself when in place).
+        """
         p = self.precision
         _no_local(h, "_residual_add")
         # Only an owned stream may move to / stay in L1: a non-owned add (the per-row-block FFN of the token_chunk
@@ -301,7 +342,7 @@ class DecoderLayer(LightweightModule):
         return out
 
     def _fused_add_norm(self, h: ttnn.Tensor, delta: ttnn.Tensor, norm, out_dtype, own_h: bool, n_l1: bool = False):
-        """dense: (h + delta, norm(h + delta)) in one generic_op (RMSNorm.add_forward / tt/fused_norm.py), with
+        """(h + delta, norm(h + delta)) in one generic_op (RMSNorm.add_forward / tt/fused_norm.py), with
         _residual_add's placement: the sum goes in place into h when h is ours and in L1, else to
         residual_memory_config (L1 or DRAM). The normed output goes to DRAM."""
         if _LOCAL["on"] and own_h and (h.dtype == delta.dtype or _bf8_delta(delta)):
@@ -311,24 +352,35 @@ class DecoderLayer(LightweightModule):
             if a_loc or fused_norm.local_tensor_bytes_per_core(h.device(), tuple(delta.padded_shape), h.dtype) <= (
                 RESID_L1_KB * 1024
             ):
-                y, n = norm.add_forward(h, delta, out_dtype=out_dtype, y_inplace=a_loc, a_local=a_loc, y_local=True,
-                                        n_memory_config=_n_memory_config(h.device(), delta, out_dtype or h.dtype,
-                                                                         ffn=norm is self.post_norm,
-                                                                         gdn=getattr(norm, "_feeds_gdn", False)))
+                y, n = norm.add_forward(
+                    h,
+                    delta,
+                    out_dtype=out_dtype,
+                    y_inplace=a_loc,
+                    a_local=a_loc,
+                    y_local=True,
+                    n_memory_config=_n_memory_config(
+                        h.device(),
+                        delta,
+                        out_dtype or h.dtype,
+                        ffn=norm is self.post_norm,
+                        gdn=getattr(norm, "_feeds_gdn", False),
+                    ),
+                )
                 _LOCAL["t"] = y
                 return y, n
         _no_local(h, "a non-local add+norm")
         mc = self.residual_memory_config(h) if own_h else ttnn.DRAM_MEMORY_CONFIG
-        inplace = (
-            own_h and mc.buffer_type == ttnn.BufferType.L1 and h.memory_config().buffer_type == ttnn.BufferType.L1
-        )
-        # n_l1 ( iter 2, PPLX_NORM_L1_FFN_FUSED): the normed output (the MLP input) in L1 next to the L1 residual
+        inplace = own_h and mc.buffer_type == ttnn.BufferType.L1 and h.memory_config().buffer_type == ttnn.BufferType.L1
+        # n_l1 (PPLX_NORM_L1_FFN_FUSED): the normed output (the MLP input) in L1 next to the L1 residual
         n_mc = ttnn.L1_MEMORY_CONFIG if n_l1 and inplace else None
-        return norm.add_forward(h, delta, out_dtype=out_dtype, y_inplace=inplace, y_memory_config=mc, n_memory_config=n_mc)
+        return norm.add_forward(
+            h, delta, out_dtype=out_dtype, y_inplace=inplace, y_memory_config=mc, n_memory_config=n_mc
+        )
 
     def _fusable(self, h: ttnn.Tensor, delta: ttnn.Tensor, inputs) -> bool:
         p = self.precision
-        hs = tuple(delta.shape) if is_local(h) else tuple(h.shape)  # dense-5: a local h has its slab shape
+        hs = tuple(delta.shape) if is_local(h) else tuple(h.shape)  # a local h has its slab shape
         return (
             FUSED_ADD_NORM
             and h.dtype == p.residual_dtype
@@ -338,10 +390,15 @@ class DecoderLayer(LightweightModule):
         )
 
     def forward(
-        self, h: ttnn.Tensor, inputs, free_input: bool = False, x: ttnn.Tensor | None = None, next_norm=None,
+        self,
+        h: ttnn.Tensor,
+        inputs,
+        free_input: bool = False,
+        x: ttnn.Tensor | None = None,
+        next_norm=None,
         next_dtype=None,
     ):
-        """dense: x = this layer's input_norm(h) when the previous layer already produced it (fused add+norm);
+        """x = this layer's input_norm(h) when the previous layer already produced it (fused add+norm);
         next_norm = the RMSNorm applied to this layer's output next (next layer's input_norm / the final norm):
         when the fused path runs, returns (out, next_norm(out) in next_dtype) instead of out."""
         p = self.precision
@@ -349,7 +406,7 @@ class DecoderLayer(LightweightModule):
         pre = None
         if isinstance(x, PendingAddNorm):
             _no_local(h, "the GDN DUAL prologue")
-            # M2: the previous layer's residual add + this layer's input norm inside DUAL's prologue
+            # the previous layer's residual add + this layer's input norm inside DUAL's prologue
             h, x, pre = self._gdn_addnorm(h, x, inputs, free_input)
             free_input = True
         if x is None:
@@ -359,14 +416,18 @@ class DecoderLayer(LightweightModule):
         m = self.mix(x, inputs, pre=pre)
         ttnn.deallocate(x)
         if self._fusable(h, m, inputs):
-            # dense: MLP input (post_attention_layernorm output) in bfp8 by default; env PPLX_MLP_X_DTYPE=bf16 reverts
-            x_dt = ttnn.bfloat8_b if os.environ.get("PPLX_MLP_X_DTYPE", "bf8") == "bf8" else p.activation_dtype  # bf8: +1.3 %
+            # MLP input (post_attention_layernorm output) in bfp8 by default; env PPLX_MLP_X_DTYPE=bf16 reverts
+            x_dt = (
+                ttnn.bfloat8_b if os.environ.get("PPLX_MLP_X_DTYPE", "bf8") == "bf8" else p.activation_dtype
+            )  # bf8: +1.3 % faster
             if not is_local(h) and m.dtype == h.dtype and self.mlp.can_addnorm(h, m, x_dt):
                 # post_attention add+RMSNorm inside the SwiGLU row_matmul's prologue (no normed-x round
                 # trip, no separate add+norm program); the sum goes where _fused_add_norm would put it
                 mc = self.residual_memory_config(h) if free_input else ttnn.DRAM_MEMORY_CONFIG
                 inplace = free_input and mc.buffer_type == h.memory_config().buffer_type
-                h2 = h if inplace else ttnn.allocate_tensor_on_device(h.shape, h.dtype, ttnn.TILE_LAYOUT, h.device(), mc)
+                h2 = (
+                    h if inplace else ttnn.allocate_tensor_on_device(h.shape, h.dtype, ttnn.TILE_LAYOUT, h.device(), mc)
+                )
                 f = self.mlp.forward_addnorm(h, m, self.post_norm, x_dt, h2)
                 ttnn.deallocate(m)
                 if free_input and h2 is not h:
@@ -379,9 +440,13 @@ class DecoderLayer(LightweightModule):
                 f = self.mlp(xn)
                 ttnn.deallocate(xn)
             nxt = getattr(next_norm, "_gdn_layer", None) if next_norm is not None else None
-            if (nxt is not None and not is_local(h2) and self._fusable(h2, f, inputs)
-                    and nxt.can_take_addnorm(h2, f, next_dtype, inputs)):
-                # M2: hand the add + norm to the next GDN layer's DUAL prologue
+            if (
+                nxt is not None
+                and not is_local(h2)
+                and self._fusable(h2, f, inputs)
+                and nxt.can_take_addnorm(h2, f, next_dtype, inputs)
+            ):
+                # hand the add + norm to the next GDN layer's DUAL prologue
                 return (h2, PendingAddNorm(f, next_norm, next_dtype))
             if next_norm is not None and self._fusable(h2, f, inputs):
                 out, xn_next = self._fused_add_norm(h2, f, next_norm, next_dtype, own_h=True)

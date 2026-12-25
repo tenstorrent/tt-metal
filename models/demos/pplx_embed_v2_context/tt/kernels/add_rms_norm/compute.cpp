@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // [y = a + b,] n = y * rsqrt(mean(y^2) + eps) * gamma, one tile row (32 tokens x W) at a time.
-// Adapted from models/experimental/chronos_forecast/ops/add_rms_norm (dense role, -PPLX):
+// Adapted from models/experimental/chronos_forecast/ops/add_rms_norm:
 //  - the residual add runs on the SFPU from operands unpacked straight to DST (exact fp32 when a/b are fp32),
 //  - y^2 is kept in fp32, gamma (Wt full tiles, rows replicated) multiplies the normalized tile in DST.
 //
@@ -63,7 +63,7 @@ void kernel_main() {
         compute_kernel_hw_startup(a_cb, a_cb, sq_cb);
     }
     cb_scaler.wait_front(1);
-    // dense-5: gamma is first needed in phase 3 of row 0 (waited there): the add / y^2 of row 0 overlap its load
+    // gamma is first needed in phase 3 of row 0 (waited there): the add / y^2 of row 0 overlap its load
 
     for (uint32_t row = 0; row < num_rows; ++row) {
         if constexpr (fuse_add) {
@@ -159,7 +159,7 @@ void kernel_main() {
 
         // rstd = rsqrt(sum(y^2) / W + eps), in column 0.
         cb_sq.wait_front(Wt);
-        reconfig_data_format(scaler_cb, sq_cb);  // REDUCE_ROW: scaler -> SrcA (fix, 
+        reconfig_data_format(scaler_cb, sq_cb);  // REDUCE_ROW: scaler -> SrcA
         reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(sq_cb, scaler_cb, rstd_cb);
         tile_regs_acquire();
         for (uint32_t j = 0; j < Wt; ++j) {

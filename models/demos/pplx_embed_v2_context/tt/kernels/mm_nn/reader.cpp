@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Narrow-N matmul (, tt/mm_nn.py), reader (RISCV_0, NOC_0). Core (cx, cy) owns output tile columns
+// Narrow-N matmul (tt/mm_nn.py), reader (RISCV_0, NOC_0). Core (cx, cy) owns output tile columns
 // [n0, n0 + nc) (grid column cx) and tile rows [r0, r0 + nr) (grid row cy). One tile-sized-read RISC tops out at
 // ~13 GB/s, so both operands are read by several owners that multicast what they read:
 //
@@ -14,7 +14,7 @@
 // it along the grid row. Credits: each other row core adds 1 to the owner's semaphore 1 once the chunk's slot is free
 // (reserved); the owner waits for (nrowc - 1) * (k + 1), k = c / S (exact: a core can only credit the owner's next
 // chunk c + S after it received c). Data valid: owner s's chunk count (semaphore 2 + SW + s).
-// No row passes and no slot ring for the weights ( mm_col with pw = 1 and > 1 row pass hung).
+// No row passes and no slot ring for the weights (mm_col with pw = 1 and > 1 row pass hung).
 // CTAs: Kt, Nt, kb, ncol (gy), nrowc (gx), DBG (probe: bit0 skip x DRAM reads, bit1 skip x multicast data), S, SW,
 //       TensorAccessorArgs(x), (w)
 // RTAs: x_addr, w_addr, r0, nr, n0, nc, wme (weight-owner index or SW), wmc_x0, wmc_y0, wmc_x1, wmc_y1, -, -,

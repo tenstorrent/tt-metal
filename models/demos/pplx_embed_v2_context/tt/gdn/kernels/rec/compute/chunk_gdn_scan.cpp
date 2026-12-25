@@ -18,6 +18,10 @@
 // Scan-only: batch four fp32 output tiles per DST acquire in the shared math helpers.
 // The prep kernel stays per-tile (its Ct=2 binary is at the kernel-config-buffer limit).
 #define GDN_DST_TILES 4
+#if defined(GDN_NO_ZONES)
+#undef DeviceZoneScopedN
+#define DeviceZoneScopedN(name)
+#endif
 #include "chunk_gdn_math.hpp"
 #include "../dataflow/chunk_gdn_handoff.hpp"
 
@@ -79,17 +83,17 @@ void kernel_main() {
 
     WAIT(cb_eye, 1);  // the reader's identity tile (never popped)
 #if defined(GDN_HO16)
-    // (PPLX_REC_HO16): every srcB operand of the step (nkd, eye, T_inv, q_decay, intra, dl, k_dec_t) is bf16 and
+    // PPLX_REC_HO16: every srcB operand of the step (nkd, eye, T_inv, q_decay, intra, dl, k_dec_t) is bf16 and
     // every srcA operand (S, v_beta, diff, v_new) fp32: one unpacker format config serves the whole kernel (the step
     // skips per-call reconfigs).
     reconfig_data_format(cb_vbeta, cb_nkd);  // srcA <- fp32, srcB <- bf16
 #endif
 
 #if defined(GDN_ILV)
-    // (PPLX_REC_ILV): GDN_ILV independent chains interleaved. Logical step t is physical chunk
+    // PPLX_REC_ILV: GDN_ILV independent chains interleaved. Logical step t is physical chunk
     // (t % IL) * (NC / IL) + t / IL; the chains start at original-row boundaries, so with the exact row reset (RC) they
     // share nothing. Consecutive steps belong to different chains, so no block waits on the pack of the block just
-    // before it (the receiver step is latency-bound:. States live in ONE FIFO cb_s2 of IL + 1 states:
+    // before it (the receiver step is latency-bound). States live in ONE FIFO cb_s2 of IL + 1 states:
     // its front is always the state of the chain whose turn it is (round robin). A zero-state step (a chain's first
     // chunk, or a row start) skips the S terms (scan_step zs) and drops the chain's carried state first. Needs Z0.
     {

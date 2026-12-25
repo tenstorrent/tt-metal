@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writer of gate_mul (attn role, -PPLX): tiles [start, start + count) of out, blocks of up to BLK.
+// Writer of gate_mul: tiles [start, start + count) of out, blocks of up to BLK.
 // Compile-time args: BLK, TensorAccessorArgs(out)
 // Runtime args: out_addr, count, start
 

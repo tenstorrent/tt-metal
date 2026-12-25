@@ -33,18 +33,22 @@ import ttnn
 from models.demos.pplx_embed_v2_context.tt.config import HF_MODEL_ID, HF_REVISION
 from models.demos.pplx_embed_v2_context.tt.model import PplxContextualModelTT
 
-# ttnn.open_device kwargs the bench (/bench.py) and the tools open the device with. The text forward runs as a
-# metal trace (tt/model.py); its command buffers live in the trace region.
+# ttnn.open_device kwargs that the bench (tests/perf/bench.py) and the other tools open the device with. The text
+# forward runs as a metal trace (tt/model.py); its command buffers live in the trace region.
 DEVICE_PARAMS = {"trace_region_size": 256 * 1024 * 1024}
-# outside gdn's files): kernel-config ring. Every program's binaries / rt args / CB configs
-# are staged in a per-core ring between the KERNEL_CONFIG base and the allocator's L1 base (69 KB default on BH). The
-# GDN rec program's config does not fit next to conv2's, so dispatch waited ~12 us before each rec (
-#). worker_l1_size = (L1 end - KERNEL_CONFIG base) - ring: 1530944 = ttnn.device.
-# get_max_worker_l1_unreserved_size() on the BH base build. Ring 101 KB (32 KB less allocatable L1 per core):
-# B8 -50 us, B16 -0.08 ms. PPLX_RING_KB=69 reverts.
+# Kernel-config ring. Every program's binaries / runtime args / CB configs are staged in a per-core ring between
+# the KERNEL_CONFIG base and the allocator's L1 base (69 KB default on Blackhole). With that default the GDN
+# recurrence program's config does not fit next to the conv program's, so dispatch waited ~12 us before each
+# recurrence. worker_l1_size = (L1 end - KERNEL_CONFIG base) - ring, where 1530944 is
+# ttnn.device.get_max_worker_l1_unreserved_size() on Blackhole. A 101 KB ring (32 KB less allocatable L1 per core)
+# gives B8 -50 us, B16 -0.08 ms. PPLX_RING_KB=69 restores the default.
 _RING_KB = int(os.environ.get("PPLX_RING_KB", "101"))
 if _RING_KB > 69:
     DEVICE_PARAMS["worker_l1_size"] = (1530944 - _RING_KB * 1024) // 64 * 64
+
+
+if os.environ.get("PPLX_CQS", "2") == "2":
+    DEVICE_PARAMS["num_command_queues"] = 2
 
 
 class HFInputPrep:
@@ -75,7 +79,7 @@ class TtPplxContextualEmbedder:
         self.device = device
         self.model = model or PplxContextualModelTT.from_pretrained(device, with_vision=with_vision, **model_kwargs)
         self.inputs = HFInputPrep()
-        self.last_device_seconds = 0.0  # device forward time of the last call (sum over batches)
+        self.last_device_seconds = 0.0  # forward + readback time of the last call (sum over batches)
 
     # ---- shared runner -------------------------------------------------------------------------
     def run_features(
@@ -84,16 +88,15 @@ class TtPplxContextualEmbedder:
         """One device forward on HF-prepared features -> per-row vectors (and projected floats)."""
         inputs = self.model.prepare(features, "image" if task == "image" else task)
         t0 = time.perf_counter()
-        out = self.model(inputs, normalize=normalize, return_projected=return_projected)
+        out = self.model(inputs, normalize=normalize, return_projected=return_projected, borrow=True)
         vec_t, proj_t = out if return_projected else (out, None)
-        ttnn.synchronize_device(self.device)
+        vectors = self.model.to_torch(vec_t, inputs)  # waits for the device
         self.last_device_seconds += time.perf_counter() - t0
-        vectors = self.model.to_torch(vec_t, inputs)
-        ttnn.deallocate(vec_t)
+        self.model.free_output(vec_t)
         projected = None
         if proj_t is not None:
             projected = self.model.to_torch(proj_t, inputs)
-            ttnn.deallocate(proj_t)
+            self.model.free_output(proj_t)
         inputs.deallocate()
         return (vectors, projected) if return_projected else vectors
 

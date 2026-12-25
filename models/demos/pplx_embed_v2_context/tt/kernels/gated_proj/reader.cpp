@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// gated = attn * sigmoid(x @ w_gate) (attn role, -PPLX), reader. The weight side is the matmul role's
+// gated = attn * sigmoid(x @ w_gate), reader. The weight side is the
 // row-owning reader (tt/kernels/mm_row/reader.cpp, one sender): x rows resident in L1 (read once, after panel 0's
 // handshake), full-K w panels (Kt x pw) read by sender core 0 and multicast to every core (ready / valid semaphores).
 // Added: per panel, the owned rows' pw attn tiles (cb 2, nrows * pw pages, double-buffered).
@@ -55,7 +55,7 @@ void kernel_main() {
     constexpr uint32_t Kt2 = get_compile_time_arg_val(a_args.next_compile_time_args_offset() + 5);
     constexpr auto o_args = TensorAccessorArgs<a_args.next_compile_time_args_offset() + 6>();
     constexpr uint32_t n_panels2 = FO ? Nt2 / pw2 : 0;
-    // CREDIT (> 0, = S): credit protocol with monotonic counters (, as tt/kernels/qkv_nr/reader.cpp): every
+    // CREDIT (> 0, = S): credit protocol with monotonic counters (as tt/kernels/qkv_nr/reader.cpp): every
     // core credits panel P + 1 to its sender before it waits for panel P; sender s reads its next panel P + S from DRAM
     // right after multicasting P (weight CB WD >= S + 1 panels). 0 = handshake.
     constexpr uint32_t CREDIT = get_compile_time_arg_val(o_args.next_compile_time_args_offset());

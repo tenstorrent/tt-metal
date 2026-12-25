@@ -25,7 +25,7 @@ from models.demos.pplx_embed_v2_context.tt.weights import norm_weight
 
 
 def _fused_dtypes(a, b) -> bool:
-    """The fused add+norm takes b in a's dtype, or (, decoder_layer.GDN_OUT_BF8) a bfp8 b on a bf16 a: the reader
+    """The fused add+norm takes b in a's dtype, or (decoder_layer.GDN_OUT_BF8) a bfp8 b on a bf16 a: the reader
     and the add read b with its own tile size and CB format."""
     return a.dtype == b.dtype or (a.dtype == ttnn.bfloat16 and b.dtype == ttnn.bfloat8_b)
 
@@ -39,8 +39,8 @@ class RMSNormConfig:
     gamma_src: torch.Tensor | None = None  # fp32 [dim] gamma (zero-centering folded) for the fused add+norm
 
 
-# dense: fused residual add + RMSNorm generic_op (tt/fused_norm.py) for add_forward. Traced, M=16384 bf16
-#: ttnn.add + ttnn.rms_norm 0.442 ms -> 0.367 ms.
+# Fused residual add + RMSNorm generic_op (tt/fused_norm.py) for add_forward. Traced, M=16384 bf16:
+# ttnn.add + ttnn.rms_norm 0.442 ms -> 0.367 ms.
 FUSED_ADD_NORM = os.environ.get("PPLX_FUSED_ADD_NORM", "1") == "1"  # 0: ttnn.add + ttnn.rms_norm (A/B)
 
 
@@ -95,7 +95,7 @@ class RMSNorm(LightweightModule):
         return y
 
     def _gamma_rows(self):
-        """dense-5: per-core row-major gamma replicas for the fused add+norm reader (fused_norm.GAMMA_ROWS), cached."""
+        """per-core row-major gamma replicas for the fused add+norm reader (fused_norm.GAMMA_ROWS), cached."""
         from models.demos.pplx_embed_v2_context.tt import fused_norm
 
         if not fused_norm.GAMMA_ROWS or self.config.gamma_src is None:
@@ -105,31 +105,31 @@ class RMSNorm(LightweightModule):
         return self._grows
 
     def gamma_rows_for_prologue(self):
-        """dense-5: bf16 row-major per-core replicas [cores, dim] of the host-rounded prologue gamma (mm_row GROW0 8)."""
+        """bf16 row-major per-core replicas [cores, dim] of the host-rounded prologue gamma (mm_row GROW0 8)."""
         self.load_device_weights()
         if getattr(self, "_grows_pro", None) is None:
-            dev = self.weight.device()
-            g = dev.compute_with_storage_grid_size()
-            src = self.config.gamma_src.float().bfloat16()
-            self._grows_pro = ttnn.from_torch(src.reshape(1, -1).expand(g.x * g.y, -1).contiguous(),
-                                              dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev,
-                                              memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            from models.demos.pplx_embed_v2_context.tt import fused_norm
+
+            self._grows_pro = fused_norm.make_gamma_rows16(self.config.gamma_src, self.weight.device())
         return self._grows_pro
 
     def gamma_for_prologue(self, dtype=ttnn.float32):
-        """ gamma [1, 1, 32, dim] (fp32 or bf16) for row_matmul's add+norm prologue (cached)."""
+        """gamma [1, 1, 32, dim] (fp32 or bf16) for row_matmul's add+norm prologue (cached)."""
         self.load_device_weights()
         cache = self.__dict__.setdefault("_gamma_pro", {})
         if dtype not in cache:
             from models.demos.pplx_embed_v2_context.tt import fused_norm
 
             if dtype == ttnn.bfloat16:
-                # host round-to-nearest (a device typecast of the fp32 gamma biased the prologue's rows by ~+0.3 %,
-                # a probe script)
+                # host round-to-nearest (a device typecast of the fp32 gamma biased the prologue's rows by ~+0.3 %)
                 src = self.config.gamma_src.float()
-                g = ttnn.from_torch(src.reshape(1, 1, 1, -1).expand(1, 1, 32, src.shape[-1]).contiguous().bfloat16(),
-                                    dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.weight.device(),
-                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                g = ttnn.from_torch(
+                    src.reshape(1, 1, 1, -1).expand(1, 1, 32, src.shape[-1]).contiguous().bfloat16(),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.weight.device(),
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
             else:
                 g = fused_norm.make_gamma(self.config.gamma_src, self.weight.device(), zero_centered=False)
                 if dtype != ttnn.float32:
@@ -140,9 +140,15 @@ class RMSNorm(LightweightModule):
         return cache[dtype]
 
     def add_forward(
-        self, a: ttnn.Tensor, b: ttnn.Tensor, out_dtype: ttnn.DataType | None = None, y_inplace: bool = False,
-        y_memory_config=None, n_memory_config=None,  # iter 2 (minimal edit): where n goes (default DRAM)
-        a_local: bool = False, y_local: bool = False,  # dense-5: core-local residual (tt/fused_norm.py local_tensor)
+        self,
+        a: ttnn.Tensor,
+        b: ttnn.Tensor,
+        out_dtype: ttnn.DataType | None = None,
+        y_inplace: bool = False,
+        y_memory_config=None,
+        n_memory_config=None,  # where n goes (default DRAM)
+        a_local: bool = False,
+        y_local: bool = False,  # core-local residual (tt/fused_norm.py local_tensor)
     ):
         """(y, n) = (a + b, rms_norm(a + b)); y in a's dtype (into a's buffer when y_inplace, else in
         y_memory_config, default a's), n in out_dtype in DRAM. Fused generic_op when possible."""
@@ -157,9 +163,17 @@ class RMSNorm(LightweightModule):
             if self.gamma_fused is None or not _fused_dtypes(a, b):
                 raise RuntimeError("core-local residual needs the fused add+norm")
             return fused_norm.add_rms_norm(
-                a, b, self.gamma_fused, eps=self.config.eps, norm_dtype=out_dtype or a.dtype,
-                memory_config=n_memory_config or ttnn.DRAM_MEMORY_CONFIG, y_inplace=y_inplace,
-                a_local=a_local, y_local=y_local, gamma_rows=self._gamma_rows(),
+                a,
+                b,
+                self.gamma_fused,
+                eps=self.config.eps,
+                norm_dtype=out_dtype or a.dtype,
+                memory_config=n_memory_config or ttnn.DRAM_MEMORY_CONFIG,
+                y_inplace=y_inplace,
+                a_local=a_local,
+                y_local=y_local,
+                gamma_rows=self._gamma_rows(),
+                gamma_rows16=self.gamma_rows_for_prologue(),
             )
         if (
             self.gamma_fused is not None
@@ -172,8 +186,14 @@ class RMSNorm(LightweightModule):
             from models.demos.pplx_embed_v2_context.tt import fused_norm
 
             return fused_norm.add_rms_norm(
-                a, b, self.gamma_fused, eps=self.config.eps, norm_dtype=out_dtype or a.dtype,
-                memory_config=n_memory_config or ttnn.DRAM_MEMORY_CONFIG, y_inplace=y_inplace, y_memory_config=y_memory_config,
+                a,
+                b,
+                self.gamma_fused,
+                eps=self.config.eps,
+                norm_dtype=out_dtype or a.dtype,
+                memory_config=n_memory_config or ttnn.DRAM_MEMORY_CONFIG,
+                y_inplace=y_inplace,
+                y_memory_config=y_memory_config,
                 gamma_rows=self._gamma_rows(),
             )
         if y_inplace:

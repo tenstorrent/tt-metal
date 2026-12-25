@@ -81,14 +81,16 @@ void kernel_main() {
     for (uint32_t r = 0; r < nrows; ++r) {
         cb_x.wait_front(Kt);
         cb_a.wait_front(St);
-        // G2D_10: St need not be a multiple of pw (uneven slices on all grid rows): passes of w = min(pw, St - c0)
+        // St need not be a multiple of pw (uneven slices on all grid rows): passes of w = min(pw, St - c0)
         for (uint32_t c0 = 0; c0 < St; c0 += pw) {
             const uint32_t w = (St - c0 < pw) ? (St - c0) : pw;
             reconfig_data_format(in1, in0);
             UNPACK((llk_unpack_AB_matmul_init(in0, in1, 0, w, 1, Kt)));
             MATH((llk_math_matmul_init<MMF, MM_THROTTLE, true>(in0, in1, 0, w, 1)));
             tile_regs_acquire();
+#ifndef G2D_DBG_NOMM  // TIMING PROBE ONLY when set
             mm_k(in0, in1, c0, w, Kt, St);
+#endif
             reconfig_data_format_srca(a_cb);
             copy_init(a_cb);
             for (uint32_t c = 0; c < w; ++c) {
@@ -100,7 +102,9 @@ void kernel_main() {
                 p_stall::STALL_TDMA | p_stall::STALL_CFG, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO));
             PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
             for (uint32_t c = 0; c < w; ++c) {
+#ifndef G2D_DBG_NOSIG  // TIMING PROBE ONLY when set
                 PACK((gate_mul_tile<ACCURATE>(c, pw + c, c)));
+#endif
             }
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
             for (uint32_t c = 0; c < w; ++c) {

@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// qkv projection + qk_norm_rope fused (attn role, -PPLX), reader / weight multicast (RISCV_0, NOC_0).
-// Weight streaming copied from the matmul role's row-owning matmul (tt/kernels/mm_row/reader.cpp, e74fb1fe65a):
+// qkv projection + qk_norm_rope fused, reader / weight multicast (RISCV_0, NOC_0).
+// Weight streaming copied from the row-owning matmul (tt/kernels/mm_row/reader.cpp):
 // every core owns `nrows` whole tile rows of x ([M, K], all K resident in L1); w [K, N] is streamed as full-K column
-// panels (Kt x pw tiles) that the sender core reads once and multicasts to all cores.
+// panels (Kt x pw tiles) that the sender core reads once and multicasts to all cores (of its group, see qkv_nr.py GROUPS).
 // Added: the reduce scaler tile, the q/k norm gammas (Dt fp32 tiles each) and the owned rows' cos / signed sin tiles
 // (resident, Dt per row) for the norm + RoPE epilogue.
 // CTAs: Kt, Nt, pw, n_panels, num_cores, Dt, TensorAccessorArgs x, w, cos, sin, gq, gk
@@ -18,6 +18,11 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+
+#ifndef HEADS
+#define HEADS 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+#endif
+constexpr uint8_t kHead[] = {HEADS};  // place in the order of work -> head (the q heads, then the k, then the v heads)
 
 void kernel_main() {
     uint32_t a = 0;
@@ -60,8 +65,12 @@ void kernel_main() {
     constexpr bool WREAD = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 2) != 0;
     // QC (with WREAD only): single-sender CREDIT handshake -- every receiver credits panel p + 1 (slot free,
     // sem 4 on the sender, monotonic) BEFORE it waits for panel p (sem 5 = panels multicast, monotonic), so the sender
-    // never waits a full round trip between panels ( ready for p + 1 only after valid p arrived)
+    // never waits a full round trip between panels (ready for p + 1 only after valid p arrived)
     constexpr bool QC = WREAD && get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 3) != 0;
+    constexpr uint32_t P0 = get_compile_time_arg_val(gk_args.next_compile_time_args_offset() + 4);  // first panel of this group
+    // weight panel p of this group: HP panels per head
+    constexpr uint32_t HP = Dt / pw;
+    auto panel = [](uint32_t p) { return kHead[(P0 + p) / HP] * HP + (P0 + p) % HP; };
     constexpr uint32_t PT = Kt * pw;
 
     Noc noc;
@@ -118,7 +127,7 @@ void kernel_main() {
     auto read_panel = [&](uint32_t p, uint32_t dst) {
         for (uint32_t k = 0; k < Kt; ++k) {
             for (uint32_t c = 0; c < pw; ++c) {
-                noc_async_read(wa.get_noc_addr(k * Nt + p * pw + c), dst + (k * pw + c) * wb, wb);
+                noc_async_read(wa.get_noc_addr(k * Nt + panel(p) * pw + c), dst + (k * pw + c) * wb, wb);
             }
         }
     };
@@ -127,8 +136,8 @@ void kernel_main() {
         read_panel(0, slot0);
     }
     // credits counted per panel parity (sems 4 even / 6 odd): a receiver credits p + 1 before it has received p, so
-    // ONE summed counter could reach (N - 1)(p + 1) with a fast receiver one ahead and a slow one still holding slot p
-    //; per parity no receiver can be ahead of the panel the sender waits for
+    // ONE summed counter could reach (N - 1)(p + 1) with a fast receiver one ahead and a slow one still holding slot p;
+    // per parity no receiver can be ahead of the panel the sender waits for
     auto qc_cred = [&](uint32_t q) {
         return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(QC ? 4 + 2 * (q & 1) : 0));
     };
@@ -190,7 +199,7 @@ void kernel_main() {
         } else if (is_sender) {
             for (uint32_t k = 0; k < Kt; ++k) {
                 for (uint32_t c = 0; c < pw; ++c) {
-                    noc.async_read(wa, cb_w, wb, {.page_id = k * Nt + p * pw + c}, {.offset_bytes = (k * pw + c) * wb});
+                    noc.async_read(wa, cb_w, wb, {.page_id = k * Nt + panel(p) * pw + c}, {.offset_bytes = (k * pw + c) * wb});
                 }
             }
             noc.async_read_barrier();

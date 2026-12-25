@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Row-owning matmul (-PPLX matmul role), output writer (RISCV_1, NOC_1): for each weight panel and each owned
+// Row-owning matmul, output writer (RISCV_1, NOC_1): for each weight panel and each owned
 // row, pwo output tiles (pwo = pw, or pw / 2 with the SwiGLU epilogue) at columns p * pwo ...
 // Then the partial rows: in every panel, extra row j covers output columns [c0_j, c1_j) of the panel.
 // DUAL: panels p >= P1 go to y2 (Nto2 tiles wide) at column (p - P1) * pwo; P1 = n_panels and y2 = y otherwise.
 // CTAs: Nto (output width in tiles), pwo, n_panels, WB, P1, Nto2, TensorAccessorArgs(y), (y2). RTA [10]: y2_addr
 // RTAs: y_addr, row0, nrows, n_ex, ex_row0, c0_0, c1_0, ex_row1, c0_1, c1_1
-// NORM (, add+RMSNorm prologue; CTAs 6..8 = NORM, Kt, rblk; accessors y, y2, h, d, g, yres; RTA [14] yres address):
+// NORM (add+RMSNorm prologue; CTAs 6..8 = NORM, Kt, rblk; accessors y, y2, h, d, g, yres; RTA [14] yres address):
 // before the outputs, the sums y (c_17, chunks of rblk tiles) of every owned row are written to yres (= h for the
 // in-place residual update: every core reads its own rows (reader) before the compute produces their sums).
 #include <stdint.h>

@@ -3,7 +3,7 @@
 // POLYNOMIAL SiLU (NOT bit-identical to silu_tile; gated by the accuracy gate, not by bit equality).
 //   silu(x) = x * (0.5 + sign(x) * g(min(|x|, 7))),  g(u) = u*(c1 + c2 u + ... + c6 u^5) ~ sigmoid(u) - 0.5
 // g is a near-minimax fit on [0, 7]: |sigmoid error| <= 5.7e-4 everywhere (incl. the |x| > 7 tail); bf16-rounded
-// output rel-L2 error 1.68e-3 vs 1.57e-3 for exact-then-bf16 (numpy sim of this exact sequence, notes).
+// output rel-L2 error 1.68e-3 vs 1.57e-3 for exact-then-bf16 (numpy simulation of this exact sequence).
 // 16 SFPU instructions per row (+1 SFPSWAP stall) vs 23 (+2 stalls) for silu_tti_face2: two rows interleaved.
 // Registers: L0/L1 x, L2/L3 u, L4/L5 acc; coefficients c6 = L7, c5 = L6 (reloaded per face), c4 = L11, c3 = L14,
 // c2 = L13, c1 = L12 (SFPCONFIG, silu_poly_init). L11 is the SFPI -1.0 constant: call silu_poly_done() after the

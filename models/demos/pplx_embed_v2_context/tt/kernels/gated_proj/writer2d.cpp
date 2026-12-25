@@ -20,7 +20,7 @@ void kernel_main() {
     constexpr uint32_t Nt = get_compile_time_arg_val(0);
     constexpr uint32_t St = get_compile_time_arg_val(1);
     constexpr auto y_args = TensorAccessorArgs<2>();
-    constexpr uint32_t COL0 = get_compile_time_arg_val(y_args.next_compile_time_args_offset());  // G2D_10
+    constexpr uint32_t COL0 = get_compile_time_arg_val(y_args.next_compile_time_args_offset());  // first output column
 
     Noc noc;
     CircularBuffer cb_y(tt::CBIndex::c_16);

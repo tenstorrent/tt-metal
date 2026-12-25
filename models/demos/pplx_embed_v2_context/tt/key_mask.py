@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Key-padding mask [B, 1, S, S] (bfp4) from TextInputs.key_bias [B, 1, 1, S] fp32, one ttnn.generic_op
-(attn role, -PPLX). Replaces ttnn.add(zeros [1, 1, S, S] bf16, key_bias) (reads a bf16 zero tile per
+"""Key-padding mask [B, 1, S, S] (bfp4) from TextInputs.key_bias [B, 1, 1, S] fp32, as one ttnn.generic_op.
+Replaces ttnn.add(zeros [1, 1, S, S] bf16, key_bias) (reads a bf16 zero tile per
 output tile). Unit u = b * St + j: the reader row-broadcasts key_bias tile (b, j) into a bf16 tile, compute packs
 it once to bfp4, the writer stores it to all St query tile rows. Trace-safe (no host writes).
 Kernels: tt/kernels/key_mask/.
@@ -24,7 +24,9 @@ def key_mask(key_bias, s_pad: int, dtype=ttnn.bfloat4_b):
         raise ValueError(f"key_mask: key_bias {tuple(key_bias.shape)} {key_bias.dtype} vs s_pad {s_pad}")
     device = key_bias.device()
     st = s_pad // 32
-    out = ttnn.allocate_tensor_on_device(ttnn.Shape([b, 1, s_pad, s_pad]), dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([b, 1, s_pad, s_pad]), dtype, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
     cores, work = _split_rows(device, b * st)
     cbs = [_cb(0, 2, ttnn.bfloat16, cores), _cb(1, 1, ttnn.float32, cores), _cb(16, 2, dtype, cores)]
     reader = ttnn.KernelDescriptor(

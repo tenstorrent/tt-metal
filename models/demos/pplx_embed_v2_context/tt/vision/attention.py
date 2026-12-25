@@ -8,7 +8,7 @@
   o_i = softmax(q_i k_i^T / 8) v_i             full attention within image i, none across images
   out = proj(o) (with bias)
 
-Exact-softmax attention from matmuls (the scheme of the text stack's `_attention_matmul`, P1b): per
+Exact-softmax attention from matmuls (the scheme of the text stack's `_attention_matmul`): per
 image and query block, fp32 scores q k^T, a -1e9 bias on the image's padded key rows, exp(s - rowmax),
 then one fp32-accumulating matmul against [v | 1] gives the softmax numerator and denominator.
 No [N, N] cross-image mask is materialized; each image only reads its own rows.

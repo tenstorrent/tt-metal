@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// gated projection writer (attn role, -PPLX; as tt/kernels/mm_row/writer.cpp): per panel and owned row, pw
+// gated projection writer (as tt/kernels/mm_row/writer.cpp): per panel and owned row, pw
 // output tiles at columns p * pw.
 // CTAs: Nt, pw, n_panels, DBG, TensorAccessorArgs(y), NA, AHD, RMAX, TensorAccessorArgs(attn). RTAs: y_addr, row0,
 // nrows, attn_addr.

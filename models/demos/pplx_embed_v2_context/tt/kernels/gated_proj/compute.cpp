@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// gated = attn * sigmoid(x @ w_gate) in one program (attn role, -PPLX), compute. The matmul is the matmul role's
+// gated = attn * sigmoid(x @ w_gate) in one program, compute. The matmul is the
 // row-owning design (tt/kernels/mm_row/compute.cpp): per full-K weight panel (Kt x pw) and owned row one K-loop in
 // DST (fp32). Then the panel's pw attn tiles are copied into DST slots pw..2pw-1 and the PACK thread runs
 // gate_mul_tile (SFPU, overlapping the math thread's next row, as mm_row's SwiGLU) and packs the pw gated tiles.

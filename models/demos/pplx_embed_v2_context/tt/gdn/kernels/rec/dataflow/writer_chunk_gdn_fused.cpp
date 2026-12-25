@@ -48,7 +48,7 @@
 #include "api/debug/waypoint.h"
 #include "chunk_gdn_handoff.hpp"
 
-// Runtime checks of the protocol's invariants (chunk_gdn_handoff_protocol.md, "Runtime checks"): compiled only
+// Runtime checks of the protocol's invariants (ttnn chunk_gated_delta_rule, chunk_gdn_handoff_protocol.md, "Runtime checks"): compiled only
 // where the watcher's ASSERT is, so release kernels are unchanged.
 #if defined(WATCHER_ENABLED) && !defined(WATCHER_DISABLE_ASSERT) && !defined(FORCE_WATCHER_OFF)
 #define GDN_HANDOFF_WATCHER_CHECKS 1
@@ -64,6 +64,11 @@ static_assert(
         cb_qdecay == gdn_handoff::kCbQdecay && cb_intra == gdn_handoff::kCbIntra &&
         cb_kdec_t == gdn_handoff::kCbKdecT && cb_dl == gdn_handoff::kCbDl,
     "hand-off CB indices drifted from chunk_gdn_handoff.hpp");
+
+#if defined(GDN_NO_ZONES)
+#undef DeviceZoneScopedN
+#define DeviceZoneScopedN(name)
+#endif
 
 void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(0);
@@ -88,7 +93,7 @@ void kernel_main() {
     constexpr uint32_t Vtl = Vt / NV;  // per-receiver V-slice width (tiles)
     // The slot addressing assumes one tile size across the seven hand-off CBs (all fp32).
 #if defined(GDN_HO16)
-    // (PPLX_REC_HO16): v_beta stays fp32 (the srcA operand); the six srcB operands (T_inv, nkd, q_decay, intra,
+    // PPLX_REC_HO16: v_beta stays fp32 (the srcA operand); the six srcB operands (T_inv, nkd, q_decay, intra,
     // k_dec_t, dl) are bf16 -- every slot address uses the CB's own tile size.
     static_assert(
         get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float16_b &&

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// 2D column-group row-owning matmul (, tt/mm_col.py), writer (RISCV_1, NOC_1). Output tiles arrive one at a
+// 2D column-group row-owning matmul (tt/mm_col.py), writer (RISCV_1, NOC_1). Output tiles arrive one at a
 // time in pass, panel, row, column order (compute.cpp); tile (row r, panel g, col c) goes to
 // y[(row0 + r), g * pwo + c] (g < P1) or y2[(row0 + r), (g - P1) * pwo + c] (DUAL).
 // CTAs: Nto, Nto2, P1, pwo, DBG, R, TensorAccessorArgs(y), (y2).  RTAs: y_addr, y2_addr, row0, nrows, p0, np

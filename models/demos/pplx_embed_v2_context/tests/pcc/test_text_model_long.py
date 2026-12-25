@@ -8,11 +8,11 @@ cosine(mean-pooled TT, mean-pooled HF) >= 0.99. Per-token cosine p50/p1/min and 
 at every ttnn.deallocate are logged (informational).
 
 Default run: 16384 and 32768. Set PPLX_LONG_CONTEXT=1 to add 65536, 100003 (not tile-aligned), 131072,
-262144 and the 65536 determinism check. Cost on one P150a (measured 2026-12-02, see
+262144 and the 65536 determinism check. Cost on one P150a (measured, see
 doc/functional_text/README.md): TT forward 6 s / 6 s / 22 s / 62 s / 94 s / 372 s for 16384 ... 262144
 (about 10.5 min for the opt-in set plus model load); the HF fp32 CPU references are cached after the
 first run (first run: 27 s, 68 s, 3.5 min, 7 min, 13 min, 46 min; host max RSS 32.7 GB at 262144).
-262144 currently fails the window gate (0.987 < 0.99, kernel-limited; README "What limits precision").
+262144 currently fails the window gate (0.987 < 0.99, kernel-limited; see that README on what limits precision).
 """
 
 import os

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // RISC-side cycle accumulators for the 2D qkv_nr kernels (define Q2_PROF: qkv_nr.py PPLX_QKVNR_PROF=1,
-// profiler builds only; the gdnconv conv2_prof.hpp pattern). Q2S(v) starts a stopwatch, Q2A(i, v) adds its cycles to
-// slot i; Q2DUMP() emits every slot once at kernel end as DeviceTimestampedData ("q2_<i>"), parsed by
-// a probe script Off: nothing.
+// profiler builds only; as tt/gdn/kernels/conv2_prof.hpp). Q2S(v) starts a stopwatch, Q2A(i, v) adds its cycles to
+// slot i; Q2DUMP() emits every slot once at kernel end as DeviceTimestampedData ("q2_<i>").
+// Off: nothing.
 #pragma once
 #include <cstdint>
 #ifdef Q2_PROF

@@ -193,7 +193,7 @@ template <VectorMode Mode = VectorMode::RC>
     exp_tile(d, Mode);
 }
 
-// ---- fused single-DST-pass prep blocks (C3). Each replaces a chain of one-op helper blocks whose
+// ---- fused single-DST-pass prep blocks. Each replaces a chain of one-op helper blocks whose
 // intermediates were packed to scratch and re-unpacked; here the FPU op lands in DST and the rest of
 // the chain runs on the SFPU (DST <-> DST) before one pack. fp32 CBs only.
 
@@ -423,7 +423,7 @@ inline void intra_fused(uint32_t q, uint32_t k, uint32_t lmask, uint32_t o, uint
     CircularBuffer(o).push_back(Ct * Ct);
 }
 
-// ---- fused qk-norm (C5). rowsum(x^2) is the diagonal of x @ x^T, so the per-row inverse rms comes out of one
+// ---- fused qk-norm. rowsum(x^2) is the diagonal of x @ x^T, so the per-row inverse rms comes out of one
 // matmul window as a diagonal tile, and the normalization itself is one block-diagonal matmul: 2 blocks per
 // operand instead of 4 (x^2, rowsum, rsqrt, broadcast), and no packed intermediates.
 
@@ -497,6 +497,25 @@ inline void bcast_cols_mul(uint32_t a, uint32_t col, uint32_t o, uint32_t Mt, ui
     pack_reconfig_data_format(o);
     reconfig_data_format(a, col);  // bcast(a,col): a->srcA, col->srcB
     mul_bcast_cols_init(a, col);
+    if constexpr (kDstTiles > 1) {
+        for (uint32_t mi = 0; mi < Mt; mi++) {
+            for (uint32_t n0 = 0; n0 < Nt; n0 += kDstTiles) {
+                const uint32_t nb = (Nt - n0 < kDstTiles) ? (Nt - n0) : kDstTiles;
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < nb; j++) {
+                    mul_tiles_bcast_cols(a, col, mi * Nt + n0 + j, mi, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < nb; j++) {
+                    pack_tile(j, o, mi * Nt + n0 + j);
+                }
+                tile_regs_release();
+            }
+        }
+        CircularBuffer(o).push_back(Mt * Nt);
+        return;
+    }
     for (uint32_t mi = 0; mi < Mt; mi++) {
         for (uint32_t ni = 0; ni < Nt; ni++) {
             tile_regs_acquire();
@@ -726,7 +745,7 @@ inline void sfpu_tinv(uint32_t negN, uint32_t cb_eye, uint32_t out) {
 #else
     triangle_solve_tile_init();
 #if defined(GDN_TINV_BF16)
-    // (PPLX_REC_TINV_BF16): negN packed in bf16 -> one SFPLOADI (FLOATB) per L element
+    // PPLX_REC_TINV_BF16: negN packed in bf16 -> one SFPLOADI (FLOATB) per L element
     triangle_solve_tile<DataFormat::Float16_b, true /*L_NEGATED*/>(negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
 #else
     triangle_solve_tile<DataFormat::Float32, true /*L_NEGATED*/>(negN, 0 /*l_tile_idx*/, DST_RHS, DST_X);
@@ -790,6 +809,23 @@ struct GdnScanCbs {
 // 70 KB kernel-config buffer (found at chunk_size=64: 73344 > 70656 bytes).
 template <uint32_t Ct, uint32_t Kt, uint32_t Vt, bool qk_norm>
 inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_bits) {
+#if defined(GDN_DBG_PREPNOP)  // TIMING PROBE ONLY: the CB protocol of an item without its math
+    {
+        const uint32_t in_cb[8] = {cb.q, cb.k, cb.v, cb.beta, cb.decay, cb.scr1, cb.decay_exp, cb.decayfac};
+        const uint32_t in_n[8] = {Kt, Kt, Vt, 1, 1, 1, 1, 2};
+        for (uint32_t i = 0; i < 8; i++) {
+            WAIT(in_cb[i], in_n[i]);
+            POP(in_cb[i], in_n[i]);
+        }
+        const uint32_t out_cb[7] = {cb.vbeta, cb.w, cb.Tinv, cb.intra, cb.qdecay, cb.kdec_t, cb.dl};
+        const uint32_t out_n[7] = {Vt, Kt, 1, 1, Kt, Kt, 1};
+        for (uint32_t i = 0; i < 7; i++) {
+            CircularBuffer(out_cb[i]).reserve_back(out_n[i]);
+            CircularBuffer(out_cb[i]).push_back(out_n[i]);
+        }
+        return;
+    }
+#endif
     constexpr uint32_t cc = Ct * Ct;
     constexpr uint32_t ck = Ct * Kt;
     constexpr uint32_t cv = Ct * Vt;
@@ -1021,7 +1057,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
 #if defined(GDN_WY)
             bcast_cols_mul(cb.kbeta, cb.scr2, cb.stmp, ct, Kt);  // nkd -> scratch
             POP(cb.scr2, 1);
-            // (PPLX_REC_WY): u = T_inv @ v_beta -> v_beta slot, w = T_inv @ nkd -> nkd slot, then T_inv -> its slot
+            // PPLX_REC_WY: u = T_inv @ v_beta -> v_beta slot, w = T_inv @ nkd -> nkd slot, then T_inv -> its slot
             WAIT(cb.S, 1);
             WAIT(cb.supd, ct * Vt);
             mm(cb.S, cb.supd, cb.vbeta, 1, 1, Vt, false);
@@ -1069,6 +1105,21 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
         pack_reconfig_data_format(cb.kdec_t);
         reconfig_data_format_srca(cb.kdec);  // unary: in->srcA
         transpose_init(cb.kdec);
+        if constexpr (kDstTiles > 1 && Ct == 1) {
+            for (uint32_t k0 = 0; k0 < Kt; k0 += kDstTiles) {
+                const uint32_t nb = (Kt - k0 < kDstTiles) ? (Kt - k0) : kDstTiles;
+                tile_regs_acquire();
+                for (uint32_t j = 0; j < nb; j++) {
+                    transpose_tile(cb.kdec, k0 + j, j);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                for (uint32_t j = 0; j < nb; j++) {
+                    pack_tile(j, cb.kdec_t, k0 + j);
+                }
+                tile_regs_release();
+            }
+        } else {
         for (uint32_t ki = 0; ki < Kt; ki++) {
             for (uint32_t ci = 0; ci < Ct; ci++) {
                 tile_regs_acquire();
@@ -1078,6 +1129,7 @@ inline void prep_chunk(const GdnPrepCbs& cb, uint32_t scale_bits, uint32_t eps_b
                 pack_tile(0, cb.kdec_t, ki * Ct + ci);
                 tile_regs_release();
             }
+        }
         }
         CircularBuffer(cb.kdec_t).push_back(Kt * Ct);
         POP(cb.kdec, ck);
@@ -1117,7 +1169,7 @@ ALWI void st_o_mm(uint32_t in0, uint32_t in1, uint32_t i0, uint32_t i1, uint32_t
 #endif
 
 #if defined(GDN_SCAN_BLOCK)
-// (PPLX_REC_SCAN_BLOCK, default off): scan_step with operand reuse. The receiver step is fp32-unpack-bound
+// PPLX_REC_SCAN_BLOCK (default off): scan_step with operand reuse. The receiver step is fp32-unpack-bound
 // (~76 matmul_tiles per chunk, each unpacking two fp32 tiles; LoFi..HiFi3 measured the same time). matmul_block with
 // ct_dim = Vt output tiles unpacks the shared in0 tile (nkd / eye / T_inv / q_decay / intra / dl / k_dec_t) ONCE per
 // inner step instead of once per output tile: ~95 instead of 152 tile unpacks per chunk. Every output tile still
@@ -1228,10 +1280,10 @@ inline void scan_step_block(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst) 
 // zs = true -> the state entering this chunk is exact zero (a chain's first chunk or an exact row reset under
 // GDN_ILV): every product with cur_S is skipped (each would add exact zeros) and cur_S is neither waited for nor popped.
 #if defined(GDN_ILV_FUSE)
-// (PPLX_REC_ILV_FUSE, with ILV = 2): the steps of two independent chains fused phase by phase. Item A is the
+// PPLX_REC_ILV_FUSE (with ILV = 2): the steps of two independent chains fused phase by phase. Item A is the
 // front item of every hand-off CB and its state the front state of cur_S; item B is the next item / state (the CBs
 // hold whole pairs: capacities are multiples of two items, every pop is a pair, so B never wraps). The receiver step
-// is latency-bound / 23:3xZ): fusing puts one pack->unpack drain per phase on TWO items. Each output
+// is latency-bound: fusing puts one pack->unpack drain per phase on TWO items. Each output
 // tile accumulates exactly scan_step's products in scan_step's order (bit-identical). A's new state -> dstA, B's ->
 // dstB. zs: both chains start a row here (ILV 2 chains reset together).
 template <uint32_t Ct, uint32_t Kt, uint32_t Vt>
@@ -1372,6 +1424,21 @@ inline void scan_step2(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dstA, uint
 
 template <uint32_t Ct, uint32_t Kt, uint32_t Vt>
 inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst, bool zs = false) {
+#if defined(GDN_DBG_SCANNOP)  // TIMING PROBE ONLY: the CB protocol of a step without its math
+    {
+        const uint32_t in_cb[8] = {cb.nkd, cb.vbeta, cb.Tinv, cb.kdec_t, cb.dl, cb.qdecay, cb.intra, cur_S};
+        const uint32_t in_n[8] = {Kt, Vt, 1, Kt, 1, Kt, 1, Kt * Vt};
+        for (uint32_t i = 0; i < 8; i++) {
+            WAIT(in_cb[i], in_n[i]);
+            POP(in_cb[i], in_n[i]);
+        }
+        CircularBuffer(cb.out).reserve_back(Vt);
+        CircularBuffer(cb.out).push_back(Vt);
+        CircularBuffer(dst).reserve_back(Kt * Vt);
+        CircularBuffer(dst).push_back(Kt * Vt);
+        return;
+    }
+#endif
 #if defined(GDN_SCAN_BLOCK)
     if constexpr (Ct == 1 && Vt <= kDstTiles) {
         scan_step_block<Ct, Kt, Vt>(cb, cur_S, dst);
@@ -1390,7 +1457,7 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst, bool z
     constexpr bool H = true;
 
 #if defined(GDN_WY)
-    // (PPLX_REC_WY): the producers hand off u = T_inv @ v_beta (in the v_beta slot) and w = T_inv @ nkd (in the
+    // PPLX_REC_WY: the producers hand off u = T_inv @ v_beta (in the v_beta slot) and w = T_inv @ nkd (in the
     // nkd slot), so v_new = u + w @ S is ONE DST accumulation (w @ S, then I @ u) packed straight to vnew: no diff
     // block, no diff->vnew pack/unpack drain, no T_inv matmuls. The T_inv slot still arrives (protocol) and is dropped.
     {
@@ -1489,7 +1556,7 @@ inline void scan_step(const GdnScanCbs& cb, uint32_t cur_S, uint32_t dst, bool z
     // operand CBs per call, so one matmul_init serves both products of a block.
     // o = q_decay @ S + intra @ v_new -> cb_out (drained by the writer)
 #if defined(GDN_ORD)
-    // (PPLX_REC_ORD): snew before o. The next step's diff waits for this step's packed state; with o after
+    // PPLX_REC_ORD: snew before o. The next step's diff waits for this step's packed state; with o after
     // snew that pack->unpack drain runs under o's 20 matmuls, and snew's first dl@S products run under v_new's pack.
     // Every output tile accumulates the same products in the same order (bit-identical).
     {

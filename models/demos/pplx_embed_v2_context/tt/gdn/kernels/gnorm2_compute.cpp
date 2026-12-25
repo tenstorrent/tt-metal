@@ -22,7 +22,7 @@
 #include "conv2_silut.hpp"  // bit-identical 2-row TTI SiLU (math thread here)
 #endif
 #ifdef GNORM_SILUP
-#include "conv2_silup.hpp"  // polynomial SiLU (16 instr/row, gate-checked, not bit-identical)
+#include "conv2_silup.hpp"  // polynomial SiLU (16 instr/row, accuracy-checked, not bit-identical)
 #endif  // zones under CONV2_PROF (PPLX_GNORM_PROF=1)
 
 #ifndef GNORM_SILU32
@@ -102,15 +102,15 @@ void kernel_main() {
 #ifndef GNORM_DBG_NOSILU  // pricing (debug, wrong numerics): s = z
         silu_tile_init();
 #if defined(GNORM_SILUP) && !GNORM_SILU32
-        // (PPLX_GNORM_SILUP=1): polynomial sigmoid on the math thread (conv2_silup.hpp)
+        // PPLX_GNORM_SILUP=1: polynomial sigmoid on the math thread (conv2_silup.hpp)
         MATH((ckernel::sfpu::silu_poly_init()));
         for (uint32_t vt = 0; vt < Vt; vt++) {
             MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_poly_face2, vt, VectorMode::RC)));
         }
         MATH((ckernel::sfpu::silu_poly_done()));
 #elif defined(GNORM_SILUT) && !GNORM_SILU32
-        // (PPLX_GNORM_SILUT=1): the SiLU pass bound the op (math thread 65 of ~100 us at 8x512, zones 
-        //); same instructions as silu_tile<false>, two rows interleaved
+        // PPLX_GNORM_SILUT=1: the SiLU pass bound the op (math thread 65 of ~100 us at 8x512, device
+        // zones); same instructions as silu_tile<false>, two rows interleaved
         MATH((sfpi::vConstFloatPrgm2 = ckernel::sfpu::EXP_21F_C2));
         for (uint32_t vt = 0; vt < Vt; vt++) {
             MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, true, silu_tti_face2, vt, VectorMode::RC)));

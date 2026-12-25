@@ -78,7 +78,7 @@ class RotaryEmbeddingConfig:
     axis_masks: LazyWeight
     rotary_dim: int
     max_positions: int
-    # attn: when set, forward returns head_dim-wide cos / signed sin in the permuted channel order
+    # when set, forward returns head_dim-wide cos / signed sin in the permuted channel order
     # (widen_cos_sin(..., signed_sin=True)), built once per forward for all FastGatedAttention layers.
     wide_head_dim: int | None = None
 
@@ -213,7 +213,7 @@ def widen_cos_sin(
     n, rd = cos.shape[-2], cos.shape[-1]
     half, mid = rd // 2, head_dim // 2
     gap = mid - half
-    # (minimal edit,: the pass-through fill comes from ttnn.pad (device op) instead of
+    # the pass-through fill comes from ttnn.pad (device op) instead of
     # ttnn.full ones / zeros tensors: ttnn.full wrote from host for small N, which broke the metal trace capture for
     # those shapes.
     pad = [(0, 0), (0, 0), (0, 0), (0, gap)]

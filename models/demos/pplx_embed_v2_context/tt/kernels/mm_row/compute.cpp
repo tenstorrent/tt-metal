@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Row-owning matmul (-PPLX matmul role), compute: for each full-K weight panel (Kt x pw) and each owned row,
+// Row-owning matmul, compute: for each full-K weight panel (Kt x pw) and each owned row,
 // one matmul_block_k<row_mop> over all of K into DST (no partial sums, no L1 accumulation, no copy pass), then the
 // epilogue and one pack straight into the output CB.
 // SWIGLU: the panel's columns are gate/up tile pairs (minimal_matmul's fuse_swiglu weight layout); silu(gate) * up runs
@@ -13,7 +13,7 @@
 // CTAs: Kt, pw, n_panels, swiglu, block_float_out, rt, NORM, inv_w (fp32 bits), eps (fp32 bits), norm fidelity,
 // NDBG, SQF, MASK, RTREE.
 // RTAs: nrows, n_ex, c0_0, c1_0, c0_1, c1_1
-// NORM (-PPLX matmul: residual add + RMSNorm in the prologue): x is not read from DRAM. For each owned row the
+// NORM (residual add + RMSNorm in the prologue): x is not read from DRAM. For each owned row the
 // writer streams h (the residual) and d (the delta) in; here y = h + d (FPU, rounded once to bf16 = the residual
 // dtype) goes to the writer (y is written back into the residual) and to a one-row y CB; y^2 (SFPU) -> sq CB; rstd =
 // rsqrt(sum(y^2) / K + eps) (reduce + SFPU); x = y * rstd * gamma is packed straight into the resident x CB. The
@@ -99,15 +99,15 @@ void kernel_main() {
     // NDBG (probe): bit0 hoist the phase-1 inits out of the block loop, bit1 skip the gamma multiply (timing only),
     // bit2 skip the reduce (timing only), bit4 skip all of phase 3's math (pack DST garbage; timing only), bit6 skip phase 1's add + square, bit7 skip the square
     constexpr uint32_t NDBG = get_compile_time_arg_val(10);
-    // SQF: 1 = y^2 on the FPU from the y row CB (phase 2), 0 = v1: y^2 on the SFPU from DST in phase 1
+    // SQF: 1 = y^2 on the FPU from the y row CB (phase 2), 0 = y^2 on the SFPU from DST in phase 1
     constexpr bool SQF = get_compile_time_arg_val(11) != 0;
     // MASK: rstd *= token mask (per row 0/1, column 0 of c_6, one tile per owned row): padded rows of x become exact
     // zeros (the GDN conv relies on zero qkv rows between packed sequences)
     constexpr bool MASK = get_compile_time_arg_val(12) != 0;
-    // RTREE (, bf16 DEST only): sum(y^2) accumulated in RS separate DST tiles (tile j -> slot j % RS) + an SFPU add
+    // RTREE (bf16 DEST only): sum(y^2) accumulated in RS separate DST tiles (tile j -> slot j % RS) + an SFPU add
     // tree, instead of one Kt-long accumulation chain in bf16 DST (rstd row gain error std 2.5 %, bias +1.7 % ->
-    // e2e 8x2048 mean cos -7e-4, /)
-    // RTREE = 2 (RL1): each tile's row sum in its own DST slot, accumulated in fp32 in L1 by the packer (c_28, packer
+    // end-to-end 8x2048 mean cos -7e-4)
+    // RTREE = 2 (RL1 below): each tile's row sum in its own DST slot, accumulated in fp32 in L1 by the packer (c_28, packer
     // L1 accumulation), then copied back to DST for eps + rsqrt: no bf16 accumulation chain at all
     constexpr bool RTREE = get_compile_time_arg_val(13) == 1 && !DST_ACCUM_MODE;
     constexpr bool RL1 = get_compile_time_arg_val(13) == 2 && !DST_ACCUM_MODE;

@@ -3,7 +3,7 @@
 
 """Host-side input preparation for the vision tower: grid-derived index tables, packing, upload.
 
-Everything here runs before the device forward (like text positions in P1); the forward only reads
+Everything here runs before the device forward (like the text positions); the forward only reads
 the uploaded tensors.
 
 Packed patch layout (every vision module): images are stacked along rows, image i occupying rows
@@ -124,8 +124,10 @@ def build_vision_inputs(
     max_patches: int,
     max_side: int,
     pixel_dtype=ttnn.float32,
+    always_bias: bool = False,
 ) -> VisionInputs:
-    """pixel_values [sum n_i, patch_dim] (processor output), grid_thw [n_images, 3] -> device inputs."""
+    """pixel_values [sum n_i, patch_dim] (processor output), grid_thw [n_images, 3] -> device inputs.
+    always_bias: a (zero) key bias for unpadded images too, so that every per-image field holds tensors."""
     grid_thw = grid_thw.long()
     segs = plan_segments(grid_thw, cfg, max_patches)
     total = sum(s.n for s in segs)
@@ -159,7 +161,7 @@ def build_vision_inputs(
 
     key_bias = []
     for s in segs:
-        if s.n < s.s_pad:
+        if s.n < s.s_pad or always_bias:
             b = torch.zeros(1, 1, 1, s.s_pad)
             b[..., s.n :] = KEY_PAD_BIAS
             key_bias.append(up_tile(b))

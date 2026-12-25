@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// qkv projection + qk_norm_rope fused (attn role, -PPLX), writer (RISCV_1, NOC_1), in the compute order:
+// qkv projection + qk_norm_rope fused, writer (RISCV_1, NOC_1), in the compute order:
 // per head h (q heads, k heads, v heads): q/k heads -> per owned row Dt tiles; v heads -> per half panel (pw tiles)
 // per owned row. Output pages as tt/kernels/qk_norm_rope/writer.cpp: Rs > 0 batched [B, H, S, D] (S = Rs tiles),
 // Rs = 0 packed [1, H, N, D] (Rt rows).
@@ -18,6 +18,11 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
+
+#ifndef HEADS
+#define HEADS 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+#endif
+constexpr uint8_t kHead[] = {HEADS};  // place in the order of work -> head (the q heads, then the k, then the v heads)
 
 void kernel_main() {
     const uint32_t q_addr = get_arg_val<uint32_t>(0);
@@ -49,7 +54,13 @@ void kernel_main() {
     constexpr uint32_t NPAN = get_compile_time_arg_val(WOFF + 3);
     constexpr uint32_t WD = get_compile_time_arg_val(WOFF + 4);
     constexpr auto w_args = TensorAccessorArgs<WOFF + 5>();
-    constexpr uint32_t HPR = NQ + 2 * NKV;
+    constexpr uint32_t GOFF = w_args.next_compile_time_args_offset();
+    constexpr uint32_t P0 = get_compile_time_arg_val(GOFF);  // first weight panel and places [H0, H1) of this group of cores
+    constexpr uint32_t H0 = get_compile_time_arg_val(GOFF + 1);
+    constexpr uint32_t H1 = get_compile_time_arg_val(GOFF + 2);
+    // weight panel p of this group: HP panels per head
+    constexpr uint32_t HP = Dt / pw;
+    auto panel = [](uint32_t p) { return kHead[(P0 + p) / HP] * HP + (P0 + p) % HP; };
     constexpr uint32_t Do = Dt + PADT;  // output tiles per head row
 
     Noc noc;
@@ -90,10 +101,11 @@ void kernel_main() {
             if (*wgo <= wnext) {
                 return;
             }
+            const uint32_t pan = panel(wnext);
             const uint32_t dst = wslot0 + (wnext % WD) * (Kt * pw) * wb;
             for (uint32_t k = 0; k < Kt; ++k) {
                 for (uint32_t c = 0; c < pw; ++c) {
-                    noc_async_read(wa.get_noc_addr(k * Nt + wnext * pw + c), dst + (k * pw + c) * wb, wb);
+                    noc_async_read(wa.get_noc_addr(k * Nt + pan * pw + c), dst + (k * pw + c) * wb, wb);
                 }
             }
             noc_async_read_barrier();
@@ -103,12 +115,13 @@ void kernel_main() {
     };
     pump();
 
-    for (uint32_t h = 0; h < HPR; ++h) {
+    for (uint32_t at = H0; at < H1; ++at) {
+        const uint32_t h = kHead[at];
         const uint32_t nhalf = h < NQ + NKV ? 1 : Dt / pw;
         const uint32_t ntiles = h < NQ + NKV ? Dt : pw;
         for (uint32_t half = 0; half < nhalf; ++half) {
-            const uint32_t rb = (nrows == 0 || h >= h_first) ? 0 : 1;
-            const uint32_t re = (nrows == 0 || h <= h_last) ? nrows : nrows - 1;
+            const uint32_t rb = (nrows == 0 || at >= h_first) ? 0 : 1;
+            const uint32_t re = (nrows == 0 || at <= h_last) ? nrows : nrows - 1;
             for (uint32_t r = rb; r < re; ++r) {
                 const uint32_t row = row0 + r;
                 uint32_t b = 0, rr = row, rows = Rt;

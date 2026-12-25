@@ -32,6 +32,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.pplx_embed_v2_context.tt.config import TILE, PrecisionConfig, TextConfig, round_up
 from models.demos.pplx_embed_v2_context.tt import decoder_layer as _dl
+from models.demos.pplx_embed_v2_context.tt import placement
 from models.demos.pplx_embed_v2_context.tt.decoder_layer import DecoderLayer
 from models.demos.pplx_embed_v2_context.tt.embedding import Embedding
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
@@ -59,12 +60,15 @@ class TextInputs:
     # [B, 1, 1, S_pad] fp32 TILE: 0 on valid keys, -1e9 on each row's key padding (matmul attention);
     # None when no row is padded.
     key_bias: ttnn.Tensor | None = None
-    # attn: [B, 1, S, S] key-padding mask for the batched attention core, built once per forward by
+    # [B, 1, S, S] key-padding mask for the batched attention core, built once per forward by
     # TextModel.forward (from key_bias, on device) and shared by the attention layers; None = layers build it.
     attn_key_mask: ttnn.Tensor | None = None
-    # (iter 2): k > 0 when every row's valid table rows are k * arange(len) (one mRoPE axis): cos/sin are then
+    # k > 0 when every row's valid table rows are k * arange(len) (one mRoPE axis): cos/sin are then
     # a slice of a per-model wide table repeated per row (TextModel.with_rope) instead of gather + widen per forward.
     pos_step: int = 0
+    # few rows of up to 2048 tokens (image calls): batched attention core with one Q chunk per core
+    # (tt/attention.py _few_rows_chunk) instead of the windowed one.
+    few_rows: bool = False
 
     def deallocate(self) -> None:
         for t in (
@@ -75,6 +79,7 @@ class TextInputs:
             self.cos,
             self.sin,
             self.key_bias,
+            self.attn_key_mask,
         ):
             if t is not None:
                 ttnn.deallocate(t)
@@ -103,13 +108,13 @@ def window_boundaries(seq_lens, s_pad: int) -> list[int]:
     return cu
 
 
-# (iter 2): S_pad alignment for the batched (key-mask) SDPA core, which needs S_pad % 128 (<= 512) or
+# S_pad alignment for the batched (key-mask) SDPA core, which needs S_pad % 128 (<= 512) or
 # % 256 (<= 2048) and B * S_pad <= 16384 (attention.py _auto_chunks); other S_pad take the windowed core
 # (+~1.2 ms/layer at 8x2048). PPLX_SPAD_ALIGN: "0" = round_up(L, 32) only; "force" = align whenever the batched
 # core then fits; "auto" = align when the extra rows cost less than the windowed core does (see spad_for).
 SPAD_ALIGN = os.environ.get("PPLX_SPAD_ALIGN", "auto")
-# auto: max extra-row fraction per S_pad range. Measured aligned/unaligned forward time (lead_spad.py,,
-# /): 2016->2048 0.910, 1984->2048 (+3.2 % rows) 0.895, 1888->2048 (+8.5 %) 0.993,
+# auto: max extra-row fraction per S_pad range. Measured aligned/unaligned forward time:
+# 2016->2048 0.910, 1984->2048 (+3.2 % rows) 0.895, 1888->2048 (+8.5 %) 0.993,
 # 1824->2048 (+12.3 %) 1.011 | 992->1024 0.950, 960->1024 (+6.7 %) 0.831, 928->1024 (+10 %) 1.064 | 480->512 (+6.7 %) 1.019
 SPAD_ALIGN_MAX_GROW = tuple(
     float(x) for x in os.environ.get("PPLX_SPAD_ALIGN_MAX_GROW", "0.04,0.07,0.09").split(",")
@@ -117,7 +122,9 @@ SPAD_ALIGN_MAX_GROW = tuple(
 
 
 ATTN_X_BF8 = os.environ.get("PPLX_ATTN_X_DTYPE", "bf8") == "bf8"
-GDN_X_BF8 = os.environ.get("PPLX_GDN_X_DTYPE", "bf8")  # gdn-pre bf8 (default) | bf8l4 | bf16 (revert); same-die 32x512 55.004 -> 54.690 ms
+GDN_X_BF8 = os.environ.get(
+    "PPLX_GDN_X_DTYPE", "bf8"
+)  # bf8 (default) | bf8l4 (layers >= 4) | bf16; bf8 at 32x512: 55.004 -> 54.690 ms
 # rows up to this many positions take the precomputed-table rope (PPLX_ROPE_ARANGE=0 disables; 0 positions = off)
 ROPE_ARANGE_MAX = int(os.environ.get("PPLX_ROPE_ARANGE", "8192"))
 EMBED_L1 = os.environ.get("PPLX_EMBED_L1", "1") == "1"
@@ -189,9 +196,9 @@ def build_text_inputs(
 
     mask_dev = None
     # HF apply_mask_to_padding_states masks when some row is shorter than seq_len; our packed layout also pads every
-    # row from seq_len up to s_pad, so the mask is needed whenever any row is shorter than s_pad ( fix:
+    # row from seq_len up to s_pad, so the mask is needed whenever any row is shorter than s_pad (without it
     # equal-length rows, e.g. 4x128 at 121 tokens, left rows [121, 128) unmasked and the packed GDN conv carried them
-    # into the next row's history: gate FAIL proj min 0.917, lead_long.py).
+    # into the next row's history: projected-vector min cosine 0.917).
     if batch > 1 and any(ln < s_pad for ln in lens):
         m = torch.zeros(batch, s_pad)
         for b, ln in enumerate(lens):
@@ -314,7 +321,7 @@ class TextModel(LightweightModule):
     def with_rope(self, inputs: TextInputs, rope=None) -> TextInputs:
         """Return inputs with cos/sin gathered on device from position_ids (needed by attention layers); rope = the
         RotaryEmbedding to use (default self.rope; the full model passes its half-step rope).
-         (iter 2): when inputs.pos_step = k > 0 (every row's valid positions index table rows k * arange),
+        When inputs.pos_step = k > 0 (every row's valid positions index table rows k * arange),
         cos/sin are the first S_pad rows of a per-rope table (rope applied once to k * arange(M)) repeated per row:
         same values on every valid row (padded rows differ; they are masked everywhere)."""
         if inputs.cos is not None:
@@ -327,7 +334,7 @@ class TextModel(LightweightModule):
             out = []
             for t in tab:
                 # the table is persistent: never hand it out or free it (a full-length slice can return t itself:
-                # 1x8192 crashed with 'Input Tensor is not allocated' on the next call,)
+                # 1x8192 crashed with 'Input Tensor is not allocated' on the next call)
                 full = inputs.s_pad == t.shape[-2]
                 head = t if full else ttnn.slice(t, (0, 0, 0, 0), (1, 1, inputs.s_pad, d))
                 if inputs.batch_size > 1:
@@ -359,27 +366,52 @@ class TextModel(LightweightModule):
             ttnn.deallocate(idx_dev)
 
     def _mixer_x_dtype(self, layer_idx: int):
-        """dtype of the fused add+norm output that feeds layer layer_idx's token mixer. (iter 2): attention
+        """dtype of the fused add+norm output that feeds layer layer_idx's token mixer. Attention
         layers take it in bfp8 (PPLX_ATTN_X_DTYPE=bf8, default; their q/k/v + gate projections read it twice); GDN
-        layers keep bf16 (their ba+gates generic_op reads bf16)."""
+        layers too by default (PPLX_GDN_X_DTYPE, see below)."""
         if ATTN_X_BF8 and self.layers[layer_idx].layer_type != "linear_attention":
             return ttnn.bfloat8_b
-        # gdn-pre (minimal edit,: GDN layers' mixer input in bfp8 (the gates kernel reads
-        # bfp8 now): PPLX_GDN_X_DTYPE=bf8 (all fused-norm GDN layers) | bf8l4 (layers >= 4) | bf16
+        # GDN layers' mixer input in bfp8 (the gates kernel reads
+        # bfp8): PPLX_GDN_X_DTYPE=bf8 (all fused-norm GDN layers) | bf8l4 (layers >= 4) | bf16
         if self.layers[layer_idx].layer_type == "linear_attention" and (
             GDN_X_BF8 == "bf8" or (GDN_X_BF8 == "bf8l4" and layer_idx >= 4)
         ):
             return ttnn.bfloat8_b
         return self.precision.activation_dtype
 
-    def forward(self, inputs: TextInputs, hidden_states: ttnn.Tensor | None = None) -> ttnn.Tensor:
+    def hidden_memory_config(self, inputs: TextInputs):
+        """Where the token embeddings (or hidden_states) of these inputs should live: L1 when layer 0 keeps the
+        residual stream there."""
+        mc = None
+        if EMBED_L1:
+            mc = self.layers[0].residual_memory_config_for(inputs.batch_size * inputs.s_pad, inputs.s_pad, self.device)
+        return mc or ttnn.DRAM_MEMORY_CONFIG
+
+    def forward(
+        self, inputs: TextInputs, hidden_states: ttnn.Tensor | None = None, own_hidden: bool = False
+    ) -> ttnn.Tensor:
+        with placement.few_rows(inputs.batch_size * inputs.s_pad, inputs.few_rows):
+            return self._forward(inputs, hidden_states, own_hidden)
+
+    def _forward(
+        self, inputs: TextInputs, hidden_states: ttnn.Tensor | None = None, own_hidden: bool = False
+    ) -> ttnn.Tensor:
         """inputs from prepare_inputs. hidden_states: optional [1, 1, N, hidden] input embeddings
-        (residual dtype) replacing the token embedding (for the later multimodal merge)."""
+        (residual dtype) replacing the token embedding (the multimodal merge). own_hidden: they are ours to free, like token embeddings made here.
+        """
         self.load_device_weights()
         p = self.precision
         self.build_arange_rope()
         call = self.with_rope(inputs)
-        # attn (minimal edit): one key-padding mask per forward for all attention layers (built on device
+        # every core of the q / k norm reads cos and sin: from L1 in calls of a few rows
+        rope_mem = placement.mem(self.device, (2, *tuple(call.cos.shape)), call.cos.dtype, "rope")
+        if rope_mem.buffer_type == ttnn.BufferType.L1:
+            tabs = [ttnn.to_memory_config(t, rope_mem) for t in (call.cos, call.sin)]
+            if call.cos is not inputs.cos:
+                ttnn.deallocate(call.cos)
+                ttnn.deallocate(call.sin)
+            call = replace(call, cos=tabs[0], sin=tabs[1])
+        # one key-padding mask per forward for all attention layers (built on device
         # from key_bias inside the forward; freed below)
         own_mask = None
         if call.attn_key_mask is None:
@@ -390,7 +422,7 @@ class TextModel(LightweightModule):
         if hidden_states is not None:
             h = hidden_states
         else:
-            # (iter 2): the token embedding writes straight into the L1 residual stream when layer 0 would
+            # the token embedding writes straight into the L1 residual stream when layer 0 would
             # keep it there (saves its DRAM write and the reads of layer 0's input norm and first residual add)
             mc = (
                 self.layers[0].residual_memory_config_for(call.batch_size * call.s_pad, call.s_pad, self.device)
@@ -398,15 +430,15 @@ class TextModel(LightweightModule):
                 else None
             )
             h = self.embedding(call.input_ids, out_dtype=p.residual_dtype, memory_config=mc)
-        # dense: each layer's last residual add is fused with the next layer's input_norm (or the final norm)
+        # each layer's last residual add is fused with the next layer's input_norm (or the final norm)
         # when the layer runs its fused add+norm path (decoder_layer next_norm / x; tt/fused_norm.py).
-        # dense-5: core-local residual between the fused add+norm programs (decoder_layer RESID_LOCAL) when the whole
+        # core-local residual between the fused add+norm programs (decoder_layer RESID_LOCAL) when the whole
         # forward runs that chain: no external embeddings, residual in L1, one row block, rows <= RESID_LOCAL_MAX_M
         # (below every row_matmul prologue threshold: those read the residual in its interleaved layout).
         rows = h.shape[-2] if len(h.shape) >= 2 else 0
         _dl.local_begin(
             _dl.RESID_LOCAL
-            and hidden_states is None
+            and (hidden_states is None or own_hidden)
             and rows <= _dl.RESID_LOCAL_MAX_M
             and h.memory_config().buffer_type == ttnn.BufferType.L1
             and h.dtype == p.residual_dtype == ttnn.bfloat16
@@ -419,7 +451,7 @@ class TextModel(LightweightModule):
             res = layer(
                 h,
                 call,
-                free_input=(i > 0 or hidden_states is None),
+                free_input=(i > 0 or hidden_states is None or own_hidden),
                 x=x,
                 next_norm=self.norm if last else self.layers[i + 1].input_norm,
                 next_dtype=None if last else self._mixer_x_dtype(i + 1),
@@ -430,7 +462,7 @@ class TextModel(LightweightModule):
         out = x if x is not None else self.norm(h)
         ttnn.deallocate(h)
         _dl.local_begin(False)
-        if own_mask is not None:  # attn
+        if own_mask is not None:
             ttnn.deallocate(own_mask)
         if call.cos is not inputs.cos:
             ttnn.deallocate(call.cos)

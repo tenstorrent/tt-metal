@@ -7,7 +7,7 @@ Per image set (min_pixels, dog_512, page_800x1100, max_pixels, batch2 = 2 images
   test_vision_blocks: every block fed the HF block input; PCC of the block output >= 0.995 per image
       (also logs the PCC of the block's contribution, output - input, which the residual cannot hide).
   test_vision_tower: pixels -> merged 1024-d tokens on device; PCC >= 0.995 per image. Logs per-token
-      cosine (min / p1 / p50), cosine of the mean-pooled tokens (P3 gates pooled embeddings), the
+      cosine (min / p1 / p50), cosine of the mean-pooled tokens (the full-model tests gate pooled embeddings), the
       forward time and the peak DRAM sampled at every ttnn.deallocate in the forward.
 Plus determinism (bit-identical repeat), the runtime fallback audit (no torch call and no
 host<->device conversion inside VisionModel.forward) and a static AST scan of tt/vision.

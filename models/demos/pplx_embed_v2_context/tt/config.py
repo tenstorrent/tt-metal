@@ -156,33 +156,38 @@ class PrecisionConfig:
 
     attention_impl: "matmul" (default) = exact-softmax attention from fp32-accumulating matmuls per
     query block (GatedAttention._attention_matmul); "sdpa" = the SDPA kernel. On random inputs vs exact
-    attention (probe_attn): SDPA q32/k512 rel 1.5e-2 at 32768 keys and 1.26e-1 at 262144; the matmul
-    path 1.7e-3 at 32768. Stack at 65536 (gdn_chunk 32): PCC 0.985064 -> 0.994856 (P1b work_log).
+    attention: SDPA q32/k512 rel 1.5e-2 at 32768 keys and 1.26e-1 at 262144; the matmul
+    path 1.7e-3 at 32768. Full text stack at 65536 tokens (gdn_chunk 32): PCC 0.985064 -> 0.994856.
     attn_score_budget_bytes: DRAM cap of one fp32 score block (sets the query block size).
 
     gdn_chunk: chunk_gated_delta_rule chunk size. 64 (default) halves the kernel's position-growing
-    error on slowly decaying heads (P1a probe); it runs the rank-4 path with q/k L2-normalized by
+    error on slowly decaying heads; it runs the rank-4 path with q/k L2-normalized by
     ttnn.rms_norm. 32 runs the flat path with the in-kernel norm. Stack at 65536: 0.985064 -> 0.987207;
     with matmul attention 0.997854.
     """
 
-    residual_dtype: ttnn.DataType = field(  # (lead): bf16 residual stream (was float32); env PPLX_RESID_DTYPE for A/B
+    residual_dtype: ttnn.DataType = field(  # bf16 residual stream (was float32); env PPLX_RESID_DTYPE for A/B
         default_factory=lambda: ttnn.float32 if os.environ.get("PPLX_RESID_DTYPE", "bf16") == "fp32" else ttnn.bfloat16
     )
     activation_dtype: ttnn.DataType = ttnn.bfloat16
-    # (lead): BFP8 projection weights + HiFi2 (LoFi measured: gate mean cos 0.9975, too much of the budget); packer_l1_acc on for the
+    # BFP8 projection weights; packer_l1_acc on for the
     # projection matmuls (fp32 partials accumulate in L1 across K blocks instead of reloading through dest).
-    # integrator: env PPLX_WEIGHT_DTYPE=bf16 (accuracy experiment only; default bf8 unchanged)
+    # env PPLX_WEIGHT_DTYPE=bf16 (accuracy experiment only; default bf8)
     weight_dtype: ttnn.DataType = field(
-        default_factory=lambda: ttnn.bfloat16 if os.environ.get("PPLX_WEIGHT_DTYPE", "bf8") == "bf16" else ttnn.bfloat8_b
+        default_factory=lambda: ttnn.bfloat16
+        if os.environ.get("PPLX_WEIGHT_DTYPE", "bf8") == "bf16"
+        else ttnn.bfloat8_b
     )
     norm_weight_dtype: ttnn.DataType = ttnn.float32
-    #: projection fidelity LoFi (GDN + attention projections; MLP keeps HiFi2 via MLP_FIDELITY): vs
-    # +1.0 % score_if_full, worst mean cos 0.99816 -> 0.99798. env PPLX_MM_FID for A/B probes
+    # Projection fidelity LoFi (GDN + attention projections; MLP keeps HiFi2 via MLP_FIDELITY): faster, worst mean
+    # cosine 0.99816 -> 0.99798. env PPLX_MM_FID for A/B probes
     matmul_fidelity: ttnn.MathFidelity = field(
-        default_factory=lambda: {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2,
-                                 "hifi3": ttnn.MathFidelity.HiFi3, "hifi4": ttnn.MathFidelity.HiFi4}[
-            os.environ.get("PPLX_MM_FID", "lofi")]
+        default_factory=lambda: {
+            "lofi": ttnn.MathFidelity.LoFi,
+            "hifi2": ttnn.MathFidelity.HiFi2,
+            "hifi3": ttnn.MathFidelity.HiFi3,
+            "hifi4": ttnn.MathFidelity.HiFi4,
+        }[os.environ.get("PPLX_MM_FID", "lofi")]
     )
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     elementwise_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
@@ -192,8 +197,9 @@ class PrecisionConfig:
     # tokens (state + conv history carried) and MLP blocks of this many rows. Exact (see README).
     token_chunk: int | None = 16384
     gdn_chunk: int = 64
-    attention_impl: str = field(  # attn: tt/attention.py FastGatedAttention (rows > 8192 -> matmul core); env A/B 
-        default_factory=lambda: os.environ.get("PPLX_ATTN_IMPL", "fast"))
+    attention_impl: str = field(  # tt/attention.py FastGatedAttention (rows > 8192 -> matmul core); env A/B
+        default_factory=lambda: os.environ.get("PPLX_ATTN_IMPL", "fast")
+    )
     attn_score_budget_bytes: int = 2 * 1024**3
     matmul_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)
     sdpa_ckc: ttnn.WormholeComputeKernelConfig = field(init=False)

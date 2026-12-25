@@ -42,7 +42,7 @@ void kernel_main() {
     cb_wait_front(cb_na, 1);
     cb_wait_front(cb_rs, 1);
 #if defined(GATES_DECAY)
-    // (PPLX_GDN_DECAY_PRE): per row tile also [decay, exp(decay), exp(gsum - decay), dl] for every head column
+    // PPLX_GDN_DECAY_PRE: per row tile also [decay, exp(decay), exp(gsum - decay), dl] for every head column
     // -> cb_dec, the recurrence producers' decay_all (chunk_gdn_math.hpp) moved here: the same matmuls (tril / ones in
     // srcB, g in srcA) and the same SFPU ops in the same order, so the values are bit-identical, but one tile pass
     // serves all 16 heads instead of one pass per (head, chunk) item.
@@ -54,7 +54,7 @@ void kernel_main() {
         cb_wait_front(cb_x, Kt);
 
 #if defined(GATES_ONE)
-        // (AB only): ONE pass x @ [W_a | W_b] -> DST0 (a logits in columns 0..15, b logits in 16..31); DST1 =
+        // AB only: ONE pass x @ [W_a | W_b] -> DST0 (a logits in columns 0..15, b logits in 16..31); DST1 =
         // a copy; beta = sigmoid(DST0) (the writer keeps the b faces); g = -exp(A) * softplus(DST1 + dt) [+ G_RESET]
         // with the add on the SFPU in fp32 (the two-pass form packed a to fp32 and re-read it through the FPU's
         // 19-bit source registers for the add).

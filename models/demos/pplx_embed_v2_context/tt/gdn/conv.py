@@ -43,7 +43,10 @@ class GdnConv:
             for d in range(4):
                 diag[c, d, idx, idx] = w[c * TILE : (c + 1) * TILE, 3 - d]
         self.w_diag = ttnn.from_torch(
-            diag.reshape(self.Ct * 4 * TILE, TILE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+            diag.reshape(self.Ct * 4 * TILE, TILE),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
             memory_config=dram,
         )
         mats = torch.zeros(6, TILE, TILE)  # [S1, S2, S3, P1, P2, P3]
@@ -54,7 +57,10 @@ class GdnConv:
                 else:
                     mats[2 + d, t, TILE + t - d] = 1.0  # P_d: row t <- prev row 32 + t - d
         self.shifts = ttnn.from_torch(
-            mats.reshape(6 * TILE, TILE), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device,
+            mats.reshape(6 * TILE, TILE),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
             memory_config=dram,
         )
         g = device.compute_with_storage_grid_size()
@@ -88,7 +94,10 @@ class GdnConv:
             kernel_source=os.path.join(KDIR, "conv_reader.cpp"),
             source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
             core_ranges=cores,
-            compile_time_args=[R, Wt, col0 // TILE, mt, G, int(os.environ.get("PPLX_CONV_MODE", "0"))] + acc(x) + acc(self.w_diag) + acc(self.shifts),
+            compile_time_args=[R, Wt, col0 // TILE, mt, G, int(os.environ.get("PPLX_CONV_MODE", "0"))]
+            + acc(x)
+            + acc(self.w_diag)
+            + acc(self.shifts),
             runtime_args=rd_rt,
             config=ttnn.ReaderConfigDescriptor(),
         )
@@ -115,7 +124,9 @@ class GdnConv:
             return ttnn.CBDescriptor(
                 total_size=2048 * n_tiles,
                 core_ranges=cores,
-                format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)],
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=idx, data_format=ttnn.bfloat16, page_size=2048)
+                ],
             )
 
         cbs = [cb(0, 2 * G), cb(1, 6), cb(3, 8), cb(4, 3 * G), cb(6, 2), cb(16, OD)]

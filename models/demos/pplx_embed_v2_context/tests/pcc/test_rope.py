@@ -4,7 +4,7 @@
 """Partial interleaved MRoPE: device cos/sin vs HF `Qwen3_5TextRotaryEmbedding`, and the rotation.
 
 * text positions (all three axes equal) vs the cos/sin HF produced inside the real forward;
-* general 3-axis positions (distinct T/H/W, as the vision stage will feed) vs HF rotary_emb called
+* general 3-axis positions (distinct T/H/W, as image inputs use) vs HF rotary_emb called
   directly with [3, B, S] positions;
 * apply_rotary on random q vs HF `apply_rotary_pos_emb` (partial 64 of 256 channels).
 """

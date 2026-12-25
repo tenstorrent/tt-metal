@@ -45,7 +45,7 @@
 #include "chunk_gdn_fused_rt_args.hpp"
 #include "chunk_gdn_handoff.hpp"
 
-// Runtime checks of the hand-off protocol's invariants (chunk_gdn_handoff_protocol.md, "Runtime checks"): compiled
+// Runtime checks of the hand-off protocol's invariants (ttnn chunk_gated_delta_rule, chunk_gdn_handoff_protocol.md, "Runtime checks"): compiled
 // only where the watcher's ASSERT is, so release kernels are unchanged.
 #if defined(WATCHER_ENABLED) && !defined(WATCHER_DISABLE_ASSERT) && !defined(FORCE_WATCHER_OFF)
 #define GDN_HANDOFF_WATCHER_CHECKS 1
@@ -76,6 +76,11 @@ static_assert(
         cb_qdecay == gdn_handoff::kCbQdecay && cb_intra == gdn_handoff::kCbIntra &&
         cb_kdec_t == gdn_handoff::kCbKdecT && cb_dl == gdn_handoff::kCbDl,
     "hand-off CB indices drifted from chunk_gdn_handoff.hpp");
+
+#if defined(GDN_NO_ZONES)
+#undef DeviceZoneScopedN
+#define DeviceZoneScopedN(name)
+#endif
 
 void kernel_main() {
     constexpr uint32_t Ct = get_compile_time_arg_val(0);
@@ -128,7 +133,7 @@ void kernel_main() {
         "chunk_gdn_fused_program_factory.cpp");
     // The producer's slot addressing assumes one tile size across the seven hand-off CBs (all fp32).
 #if defined(GDN_HO16)
-    // (PPLX_REC_HO16): v_beta stays fp32 (the srcA operand); the six srcB operands (T_inv, nkd, q_decay, intra,
+    // PPLX_REC_HO16: v_beta stays fp32 (the srcA operand); the six srcB operands (T_inv, nkd, q_decay, intra,
     // k_dec_t, dl) are bf16 -- every slot address uses the CB's own tile size.
     static_assert(
         get_dataformat(cb_vbeta) == DataFormat::Float32 && get_dataformat(cb_Tinv) == DataFormat::Float16_b &&
@@ -536,7 +541,7 @@ void kernel_main() {
     }
     // Initial state, after the first credits are out and, if asked, after a hold that keeps this read out of the
     // kickoff burst of chunk 0's input reads (the state is needed one prep item from now).
-    // (pplx port): runtime arg 12 = 1 -> zero initial state, formed by the scan compute itself (no s0 read)
+    // Runtime arg 12 = 1 -> zero initial state, formed by the scan compute itself (no s0 read)
     const bool zero_s0 = get_arg_val<uint32_t>(fused_rt::kReceiverHeadOffsetArg + 1) != 0;
     if (kickoff_wait_cycles != 0 && !zero_s0) {
         riscv_wait(kickoff_wait_cycles);

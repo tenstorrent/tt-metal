@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Row-owning matmul, one ttnn.generic_op (owner: matmul role, -PPLX). Kernels: tt/kernels/mm_row/.
+"""Row-owning matmul, one ttnn.generic_op. Kernels: tt/kernels/mm_row/.
 
     y = row_matmul(x, w, out_dtype=ttnn.bfloat8_b, fidelity="lofi", fp32_acc=False, swiglu=True)
 
@@ -24,15 +24,23 @@ import ttnn
 TILE = 32
 KDIR = Path(__file__).resolve().parent / "kernels" / "mm_row"
 _TB = {"BFLOAT16": 2048, "FLOAT32": 4096, "BFLOAT8_B": 1088, "BFLOAT4_B": 576}
-_FID = {"lofi": ttnn.MathFidelity.LoFi, "hifi2": ttnn.MathFidelity.HiFi2, "hifi3": ttnn.MathFidelity.HiFi3,
-        "hifi4": ttnn.MathFidelity.HiFi4}
+_FID = {
+    "lofi": ttnn.MathFidelity.LoFi,
+    "hifi2": ttnn.MathFidelity.HiFi2,
+    "hifi3": ttnn.MathFidelity.HiFi3,
+    "hifi4": ttnn.MathFidelity.HiFi4,
+}
 _FID_INT = {"lofi": 0, "hifi2": 2, "hifi3": 3, "hifi4": 4}  # ckernel::MathFidelity values (compute CTA)
-_FID_ENUM = {ttnn.MathFidelity.LoFi: "lofi", ttnn.MathFidelity.HiFi2: "hifi2", ttnn.MathFidelity.HiFi3: "hifi3",
-             ttnn.MathFidelity.HiFi4: "hifi4"}
-CB_BUDGET = 1100 * 1024  # same cap as mm_config.MM_CB_BUDGET (lead's L1 residual stream shares L1)
+_FID_ENUM = {
+    ttnn.MathFidelity.LoFi: "lofi",
+    ttnn.MathFidelity.HiFi2: "hifi2",
+    ttnn.MathFidelity.HiFi3: "hifi3",
+    ttnn.MathFidelity.HiFi4: "hifi4",
+}
+CB_BUDGET = 1100 * 1024  # same cap as mm_config.MM_CB_BUDGET (the L1 residual stream shares L1)
 
 
-GRID = None  # (gx, gy) override: stress probes run the op on a sub-grid of the device grid
+GRID = None  # (gx, gy) override: tests run the op on a sub-grid of the device grid
 
 
 def _grid(device):
@@ -46,9 +54,11 @@ def _tb(dtype) -> int:
 
 
 def _cb(index, pages, dtype, cores):
-    return ttnn.CBDescriptor(total_size=pages * _tb(dtype), core_ranges=cores,
-                             format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype,
-                                                                         page_size=_tb(dtype))])
+    return ttnn.CBDescriptor(
+        total_size=pages * _tb(dtype),
+        core_ranges=cores,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=_tb(dtype))],
+    )
 
 
 def _f32_bits(v: float) -> int:
@@ -73,6 +83,8 @@ SLOTS_WIDE_NT = int(os.environ.get("PPLX_MM_ROW_SLOTS_WIDE_NT", "192"))
 
 def _slots(Nt, swiglu):
     return 3 if SLOTS == 2 and SLOTS_WIDE_NT and not swiglu and Nt >= SLOTS_WIDE_NT else SLOTS
+
+
 BALANCE = os.environ.get("PPLX_MM_ROW_BALANCE", "0") == "1"  # partial-row balance: neutral
 
 
@@ -83,7 +95,7 @@ BALANCE = os.environ.get("PPLX_MM_ROW_BALANCE", "0") == "1"  # partial-row balan
 # 0.999467 / 0.999469; rblk 8 0.678-0.688 (no gain); norm fidelity hifi4 / hifi2 / lofi 0.672 / 0.667 / 0.662 (lofi cos
 # 0.99900). h in DRAM: 0.860 -> 0.782. Split: SFPU square 38 us, phase-3 math 14, h/d reads ~85 (the d
 # DRAM floor), packs/reduce/inits ~44 -> compute and IO only half overlap (a/b CBs hold half a row).
-# v2: y^2 on the FPU from the y row CB instead of the SFPU (SQF) 0.670 -> 0.636 ms (HiFi4;
+# y^2 on the FPU from the y row CB instead of the SFPU (SQF): 0.670 -> 0.636 ms (HiFi4;
 # HiFi2 0.629), bit-identical; h/d CB depth 4 / 6 chunks 0.641 / 0.647 (no gain) -> depth 2. DRAM h: 0.858 -> 0.747.
 NORM_GAMMA_DTYPE = {"fp32": ttnn.float32, "bf16": ttnn.bfloat16}[os.environ.get("PPLX_MM_ROW_NORM_GAMMA", "bf16")]
 NORM_RBLK = int(os.environ.get("PPLX_MM_ROW_NORM_RBLK", "4"))
@@ -92,8 +104,15 @@ NORM_RBLK = int(os.environ.get("PPLX_MM_ROW_NORM_RBLK", "4"))
 def norm_cb_bytes(Kt, h_dtype=ttnn.bfloat16, d_dtype=ttnn.bfloat16, g_dtype=None):
     g_dtype = g_dtype or NORM_GAMMA_DTYPE
     rb = min(NORM_RBLK, Kt)
-    return (NORM_AB_DEPTH * rb * (_tb(h_dtype) + _tb(d_dtype)) + 2 * rb * _tb(h_dtype) + Kt * (_tb(h_dtype) + 2048)
-            + Kt * _tb(g_dtype) + 2048 + 2048 + 3 * 2048)  # + token mask (2) + masked rstd
+    return (
+        NORM_AB_DEPTH * rb * (_tb(h_dtype) + _tb(d_dtype))
+        + 2 * rb * _tb(h_dtype)
+        + Kt * (_tb(h_dtype) + 2048)
+        + Kt * _tb(g_dtype)
+        + 2048
+        + 2048
+        + 3 * 2048
+    )  # + token mask (2) + masked rstd
 
 
 def plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, pw=None, norm=False):
@@ -110,14 +129,16 @@ def plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, pw=None, norm=Fals
         if Nt % p or (swiglu and p % 2):
             continue
         rt = max(1, min(max_pw // p, rmax))
-        cb = (rmax * Kt * _tb(x_dtype) + _slots(Nt, swiglu) * Kt * p * _tb(w_dtype)
-              + _out_depth(swiglu, norm) * rt * p * 2048)
+        cb = (
+            rmax * Kt * _tb(x_dtype)
+            + _slots(Nt, swiglu) * Kt * p * _tb(w_dtype)
+            + _out_depth(swiglu, norm) * rt * p * 2048
+        )
         if norm:
             cb += norm_cb_bytes(Kt) + (4096 if NORM_RTREE == 2 and not fp32_acc else 0)
         if cb <= CB_BUDGET:
             return p, rmax, cb, rt
     return None
-
 
 
 # Routing (tt/mm_config.py, tt/mlp.py, tt/attention.py): the row-owning matmul for K <= ROW_MAX_K at >= ROW_MIN_RPC
@@ -127,25 +148,27 @@ def plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, pw=None, norm=Fals
 # env PPLX_MM_ROW=0 disables everywhere.
 ROW_ENABLED = os.environ.get("PPLX_MM_ROW", "1") == "1"
 ROW_MAX_K = 1024
-# K = 2048 with a block-float x (= attention o: bfp8 gated input, LoFi) once the output CB is deep: 
+# K = 2048 with a block-float x (= attention o: bfp8 gated input, LoFi) once the output CB is deep:
 # attn_o M=16384 row 0.267 ms (depth 16) vs minimal 0.296 (gdn out, bf16 x HiFi2: 0.477 vs 0.339 -> stays minimal)
 # in-model it was noise -> default off
 ROW_MAX_K_BFP = int(os.environ.get("PPLX_MM_ROW_MAX_K_BFP", "1024"))
-# sender: read panel p+1 while panel p multicasts;: no gain (swiglu s3 0.541 -> 0.536, s2 0.536 -> 0.701)
+# sender: read panel p+1 while panel p multicasts: no gain (swiglu s3 0.541 -> 0.536, s2 0.536 -> 0.701)
 PIPE = os.environ.get("PPLX_MM_ROW_PIPE", "0") == "1"
 WB = os.environ.get("PPLX_MM_ROW_WB", "0") == "1"  # writer: one wait / flush per full row (pwo tiles), not per tile
-# output CB = depth * rt * pwo tiles; deeper lets the matmul run ahead of the (write-bound) writer. /
-# (M=16384): gdn_qkv depth 2/4/8/12/16/24 = 0.933/0.904/0.865/0.839/0.837/0.838 ms, gdn_z 0.270 ->
+# output CB = depth * rt * pwo tiles; deeper lets the matmul run ahead of the (write-bound) writer.
+# At M=16384: gdn_qkv depth 2/4/8/12/16/24 = 0.933/0.904/0.865/0.839/0.837/0.838 ms, gdn_z 0.270 ->
 # 0.254 at 16, swiglu flat (0.535-0.536) -> 16 for non-SwiGLU, 2 for SwiGLU. PPLX_MM_ROW_OUT_DEPTH=<n> forces n.
 OUT_DEPTH = int(os.environ.get("PPLX_MM_ROW_OUT_DEPTH", "0"))
 
 
 def _out_depth(swiglu, norm=False):
     # 12 with the add+norm prologue (DUAL with bf16 x: 16 leaves no room for the prologue CBs; 12 vs 16 was
-    # 0.839 vs 0.837 ms for gdn_qkv in)
+    # 0.839 vs 0.837 ms for gdn_qkv)
     return OUT_DEPTH or (2 if swiglu else (12 if norm else 16))
+
+
 ROW_GATE = os.environ.get("PPLX_MM_ROW_GATE", "1") == "1"  # attention 'minmul' gate on row_matmul (tt/attention.py)
-# small-M (perf512 B=8 / 16) block configs / routes; PPLX_DENSE_SMALLM=0 reverts
+# block configs / routes for few rows (512-token rows, B=8 / 16); PPLX_DENSE_SMALLM=0 reverts
 SMALLM = os.environ.get("PPLX_DENSE_SMALLM", "1") == "1"
 ROW_MIN_RPC = int(os.environ.get("PPLX_MM_ROW_MIN_RPC", "4"))  # env knob for the small-batch A/B
 
@@ -154,8 +177,10 @@ ROW_MIN_RPC = int(os.environ.get("PPLX_MM_ROW_MIN_RPC", "4"))  # env knob for th
 # the separate fused add+norm program (tt/fused_norm.py). PPLX_MM_ROW_NORM_FID: the norm's multiply fidelity.
 NORM_PRO = os.environ.get("PPLX_MM_ROW_NORM", "1") == "1"
 NORM_MAX_M = int(os.environ.get("PPLX_MM_ROW_NORM_MAX_M", "16384"))  # see use_norm (hang at 32768 rows)
-NORM_MAX_RPC = int(os.environ.get("PPLX_MM_ROW_NORM_MAX_RPC", "5"))  # tile rows per core: stressed max (integrator)
-NORM_SWIGLU_F32 =os.environ.get("PPLX_MM_ROW_NORM_SWIGLU_F32", "0") == "1"  # hung once (see use_norm); probes only
+NORM_MAX_RPC = int(os.environ.get("PPLX_MM_ROW_NORM_MAX_RPC", "5"))  # tile rows per core: largest tested
+NORM_SWIGLU_F32 = (
+    os.environ.get("PPLX_MM_ROW_NORM_SWIGLU_F32", "0") == "1"
+)  # can hang (see use_norm); for experiments only
 # hifi2 default: faster and, with the bf16-DEST prologue, MORE accurate than hifi4
 NORM_FID = os.environ.get("PPLX_MM_ROW_NORM_FID", "hifi2")
 NORM_DBG = 0  # probe only (compute.cpp NDBG bits)
@@ -168,10 +193,9 @@ NORM_SQF = os.environ.get("PPLX_MM_ROW_NORM_SQF", "1") == "1"  # y^2 on the FPU 
 NORM_GAMMA_ROW0 = os.environ.get("PPLX_MM_ROW_NORM_GAMMA_ROW0", "1") == "1"
 
 
-# dense-5: per-core row-major bf16 gamma replicas (norm["gamma_rows"], [cores, K] DRAM): each core reads its own page
+# per-core row-major bf16 gamma replicas (norm["gamma_rows"], [cores, K] DRAM): each core reads its own page
 # (reader GROW0 mode 8). PPLX_MM_ROW_NORM_GAMMA_ROWS=0 reverts to the row-0 reads of the shared [32, K] gamma.
-# dense-5: stressed and bit-exact, but A/B shows no gain (B8 15.010 vs
-# 14.999 ms, B16/B32 within drift) -> default off (CARRY)
+# Bit-exact, but no gain (B8 15.010 vs 14.999 ms, B16 / B32 within noise) -> default off
 NORM_GAMMA_ROWS = os.environ.get("PPLX_MM_ROW_NORM_GAMMA_ROWS", "0") == "1"
 
 
@@ -179,8 +203,13 @@ def _use_grows(norm) -> bool:
     if norm is None or not NORM_GAMMA_ROWS or norm.get("gamma_rows") is None:
         return False
     gr, gm = norm["gamma_rows"], norm["gamma"]
-    return (gm.dtype == ttnn.bfloat16 and gr.dtype == ttnn.bfloat16 and gr.layout == ttnn.ROW_MAJOR_LAYOUT
-            and tuple(gr.padded_shape)[-1] == tuple(gm.padded_shape)[-1] and gm.padded_shape[-1] <= 1024)
+    return (
+        gm.dtype == ttnn.bfloat16
+        and gr.dtype == ttnn.bfloat16
+        and gr.layout == ttnn.ROW_MAJOR_LAYOUT
+        and tuple(gr.padded_shape)[-1] == tuple(gm.padded_shape)[-1]
+        and gm.padded_shape[-1] <= 1024
+    )
 
 
 def _grow0(norm) -> int:
@@ -202,13 +231,18 @@ def use_norm(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, h, d) -> bool:
     if not (NORM_PRO and ROW_ENABLED and not BALANCE and GROUP == "grid" and not PIPE):
         return False
     if M > NORM_MAX_M:
-        # two benches hung at 1024x32 with the GDN DUAL prologue, which
-        # a probe script had not run above 16384 rows -> only the stressed row counts take the prologues
+        # the GDN DUAL prologue can hang at 32768 rows (32 x 1024 tokens); the prologues are tested up to 16384 rows,
+        # so only those row counts take them
         return False
     if swiglu and fp32_acc and not NORM_SWIGLU_F32:
-        # SwiGLU + prologue with fp32 DEST: a bench hung once at 1024x32 -> refused
+        # SwiGLU + prologue with fp32 DEST can hang at 32768 rows (32 x 1024 tokens) -> not used
         return False
-    if h.dtype != ttnn.bfloat16 or d.dtype != ttnn.bfloat16 or h.layout != ttnn.TILE_LAYOUT or d.layout != ttnn.TILE_LAYOUT:
+    if (
+        h.dtype != ttnn.bfloat16
+        or d.dtype != ttnn.bfloat16
+        or h.layout != ttnn.TILE_LAYOUT
+        or d.layout != ttnn.TILE_LAYOUT
+    ):
         return False
     if tuple(h.padded_shape) != tuple(d.padded_shape) or h.shape[-1] != K or M % TILE or K % TILE or K > ROW_MAX_K:
         return False
@@ -216,8 +250,8 @@ def use_norm(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, h, d) -> bool:
     if math.ceil(M / TILE) < ROW_MIN_RPC * g.x * g.y or N % TILE:
         return False
     if math.ceil(math.ceil(M / TILE) / (g.x * g.y)) > NORM_MAX_RPC:
-        # integrator the stray write at 32768 rows appeared at 10 tile rows per core (11x10);
-        # the stressed row counts give <= 5 per core on 11x10 / 12x10 -> keep the guard grid-relative too
+        # the failure at 32768 rows was at 10 tile rows per core (11x10); the tested row counts give <= 5 per core
+        # on 11x10 / 12x10 -> limit the rows per core too
         return False
     pn = plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, norm=True)
     p0 = plan(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu)
@@ -225,7 +259,7 @@ def use_norm(device, M, K, N, x_dtype, w_dtype, fp32_acc, swiglu, h, d) -> bool:
     return pn is not None and p0 is not None and pn[0] == p0[0]
 
 
-# M2: GDN input add+RMSNorm in the DUAL (qkv + z) prologue, normed x also written out for the gates kernel
+# GDN input add+RMSNorm in the DUAL (qkv + z) prologue, normed x also written out for the gates kernel
 # (tt/decoder_layer.py defers the end-of-layer add+norm into the next GDN layer). PPLX_MM_ROW_GDN_NORM=0 reverts.
 GDN_NORM = os.environ.get("PPLX_MM_ROW_GDN_NORM", "1") == "1"
 
@@ -261,8 +295,11 @@ def use_dual(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc, fidelity=None) ->
     # (M <= ~4.5k rows); row_matmul(w2=...) dispatches to it, so the call site (tt/gated_deltanet.py) is unchanged
     if DUAL and _col_dual(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc):
         return True
-    return (DUAL and use_row(device, M, K, N1 + N2, x_dtype, w_dtype, fp32_acc, fidelity=fidelity)
-            and dual_plan(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc) is not None)
+    return (
+        DUAL
+        and use_row(device, M, K, N1 + N2, x_dtype, w_dtype, fp32_acc, fidelity=fidelity)
+        and dual_plan(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc) is not None
+    )
 
 
 def _col_dual(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc) -> bool:
@@ -281,19 +318,35 @@ def dual_plan(device, M, K, N1, N2, x_dtype, w_dtype, fp32_acc, norm=False):
     return None
 
 
-def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True, swiglu=False, pw=None,
-               memory_config=None, w2=None, norm=None):
+def row_matmul(
+    x,
+    w,
+    *,
+    out_dtype=ttnn.bfloat16,
+    fidelity="lofi",
+    fp32_acc=True,
+    swiglu=False,
+    pw=None,
+    memory_config=None,
+    w2=None,
+    norm=None,
+):
     """y = x @ w (SwiGLU: silu(gate) * up of it). w2 (DUAL): (x @ w, x @ w2) from one op -- x read once, one weight
     stream over w's panels then w2's (GDN qkv + z).
     norm = dict(h, d, gamma, eps, x_dtype, yres): x is not an input (pass None); the op computes
     yres = h + d (bf16; yres may be h itself: in-place residual update) and x = rms_norm(yres) * gamma (x_dtype, in L1
     only) in its prologue (gamma: fused_norm.make_gamma, fp32 [1, 1, 32, K])."""
-    if norm is None and w2 is not None and not swiglu and _col_dual(
-            x.device(), x.shape[-2], x.shape[-1], w.shape[-1], w2.shape[-1], x.dtype, w.dtype, fp32_acc):
+    if (
+        norm is None
+        and w2 is not None
+        and not swiglu
+        and _col_dual(x.device(), x.shape[-2], x.shape[-1], w.shape[-1], w2.shape[-1], x.dtype, w.dtype, fp32_acc)
+    ):
         from models.demos.pplx_embed_v2_context.tt import mm_col
 
-        return mm_col.col_matmul(x, w, w2=w2, out_dtype=out_dtype, fidelity=fidelity, fp32_acc=fp32_acc,
-                                 memory_config=memory_config)
+        return mm_col.col_matmul(
+            x, w, w2=w2, out_dtype=out_dtype, fidelity=fidelity, fp32_acc=fp32_acc, memory_config=memory_config
+        )
     if norm is not None:
         assert not BALANCE and GROUP == "grid" and not PIPE
         h = norm["h"]
@@ -332,14 +385,16 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))])
     out_shape = list(x.shape)
     out_shape[-1] = Nto * TILE
-    y = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape), out_dtype, ttnn.TILE_LAYOUT, device,
-                                       memory_config or ttnn.DRAM_MEMORY_CONFIG)
+    y = ttnn.allocate_tensor_on_device(
+        ttnn.Shape(out_shape), out_dtype, ttnn.TILE_LAYOUT, device, memory_config or ttnn.DRAM_MEMORY_CONFIG
+    )
     y2 = None
     if dual:
         out_shape2 = list(x.shape)
         out_shape2[-1] = N2
-        y2 = ttnn.allocate_tensor_on_device(ttnn.Shape(out_shape2), out_dtype, ttnn.TILE_LAYOUT, device,
-                                            memory_config or ttnn.DRAM_MEMORY_CONFIG)
+        y2 = ttnn.allocate_tensor_on_device(
+            ttnn.Shape(out_shape2), out_dtype, ttnn.TILE_LAYOUT, device, memory_config or ttnn.DRAM_MEMORY_CONFIG
+        )
     # balance (BALANCE): every core gets `base` full rows plus, in every panel, a fixed column slice of <= 2 of the E
     # leftover rows (the multicast runs in lockstep, so per-panel work must be equal; panel-range slices were neutral)
     base, E = divmod(Mt, G) if BALANCE else (Mt // G, 0)
@@ -395,59 +450,143 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
         else:
             me = i if i < S else S
             rect, snd_c = [lo.x, lo.y, hi.x, hi.y], snd_rt
-        rd_rt.append(((c.x, c.y), [x.buffer_address(), w.buffer_address(), row, n, me, *rect,
-                                   len(ex), ex2[0][0], ex2[1][0], (w2 if dual else w).buffer_address(), *snd_c,
-                                   *norm_rt[:3], *([mask.buffer_address()] if mask is not None else []),
-                                   *([i % norm["gamma_rows"].padded_shape[0]] if _use_grows(norm) else [])]))
+        rd_rt.append(
+            (
+                (c.x, c.y),
+                [
+                    x.buffer_address(),
+                    w.buffer_address(),
+                    row,
+                    n,
+                    me,
+                    *rect,
+                    len(ex),
+                    ex2[0][0],
+                    ex2[1][0],
+                    (w2 if dual else w).buffer_address(),
+                    *snd_c,
+                    *norm_rt[:3],
+                    *([mask.buffer_address()] if mask is not None else []),
+                    *([i % norm["gamma_rows"].padded_shape[0]] if _use_grows(norm) else []),
+                ],
+            )
+        )
         ut = 2 if swiglu else 1
         uo = 1  # output tiles per unit
-        wr_rt.append(((c.x, c.y), [y.buffer_address(), row, n, len(ex),
-                                   *(v for r_, a_, b_ in ex2 for v in (r_, a_ * uo, b_ * uo)),
-                                   (y2 if dual else y).buffer_address(), *norm_rt,
-                                   *([n_out.buffer_address()] if n_out is not None else [])]))
+        wr_rt.append(
+            (
+                (c.x, c.y),
+                [
+                    y.buffer_address(),
+                    row,
+                    n,
+                    len(ex),
+                    *(v for r_, a_, b_ in ex2 for v in (r_, a_ * uo, b_ * uo)),
+                    (y2 if dual else y).buffer_address(),
+                    *norm_rt,
+                    *([n_out.buffer_address()] if n_out is not None else []),
+                ],
+            )
+        )
         cp_rt.append(((c.x, c.y), [n, len(ex), *(v for _, a_, b_ in ex2 for v in (a_ * ut, b_ * ut))]))
         row += n
     rmax = base + 2 if BALANCE else base + (1 if extra else 0)
     kernels = [
-        ttnn.KernelDescriptor(kernel_source=str(KDIR / "reader.cpp"),
-                              source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
-                              compile_time_args=[Kt, Nt, pw, n_panels, g.x if GROUP == "row" else G, S, DBG, slots,
-                                                 int(PIPE), P1 if dual else n_panels, Nt2, int(norm is not None),
-                                                 *_acc(x), *_acc(w),
-                                                 *_acc(w2 if dual else w), min(NORM_RBLK, Kt), *norm_acc[:rd_acc_n],
-                                                 *_acc(mask if mask is not None else y), int(mask is not None),
-                                                 _grow0(norm)],
-                              runtime_args=rd_rt,
-                              config=ttnn.ReaderConfigDescriptor()),
-        ttnn.KernelDescriptor(kernel_source=str(KDIR / "writer.cpp"),
-                              source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
-                              compile_time_args=[Nto, pwo, n_panels, int(WB and not BALANCE), P1 if dual else n_panels, Nt2,
-                                                 int(norm is not None) | (2 if norm is not None and NORM_DBG & 32 else 0)
-                                                 | (4 if norm is not None and norm.get("n_out") is not None else 0),
-                                                 Kt, min(NORM_RBLK, Kt),
-                                                 *_acc(y), *_acc(y2 if dual else y), *norm_acc, *_acc(n_out or y)],
-                              runtime_args=wr_rt,
-                              config=ttnn.WriterConfigDescriptor()),
-        ttnn.KernelDescriptor(kernel_source=str(KDIR / "compute.cpp"),
-                              source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH, core_ranges=cores,
-                              compile_time_args=[Kt, pw, n_panels, int(swiglu),
-                                                 int(out_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)), rt,
-                                                 int(norm is not None), _f32_bits(1.0 / K),
-                                                 _f32_bits(norm["eps"] if norm is not None else 0.0),
-                                                 _FID_INT[norm.get("fid", NORM_FID) if norm is not None else "lofi"], NORM_DBG,
-                                                 int(NORM_SQF), int(mask is not None), int(NORM_RTREE)],
-                              runtime_args=cp_rt,
-                              config=ttnn.ComputeConfigDescriptor(math_fidelity=_FID[fidelity],
-                                                                  fp32_dest_acc_en=fp32_acc)),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "reader.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[
+                Kt,
+                Nt,
+                pw,
+                n_panels,
+                g.x if GROUP == "row" else G,
+                S,
+                DBG,
+                slots,
+                int(PIPE),
+                P1 if dual else n_panels,
+                Nt2,
+                int(norm is not None),
+                *_acc(x),
+                *_acc(w),
+                *_acc(w2 if dual else w),
+                min(NORM_RBLK, Kt),
+                *norm_acc[:rd_acc_n],
+                *_acc(mask if mask is not None else y),
+                int(mask is not None),
+                _grow0(norm),
+            ],
+            runtime_args=rd_rt,
+            config=ttnn.ReaderConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "writer.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[
+                Nto,
+                pwo,
+                n_panels,
+                int(WB and not BALANCE),
+                P1 if dual else n_panels,
+                Nt2,
+                int(norm is not None)
+                | (2 if norm is not None and NORM_DBG & 32 else 0)
+                | (4 if norm is not None and norm.get("n_out") is not None else 0),
+                Kt,
+                min(NORM_RBLK, Kt),
+                *_acc(y),
+                *_acc(y2 if dual else y),
+                *norm_acc,
+                *_acc(n_out or y),
+            ],
+            runtime_args=wr_rt,
+            config=ttnn.WriterConfigDescriptor(),
+        ),
+        ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "compute.cpp"),
+            source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=cores,
+            compile_time_args=[
+                Kt,
+                pw,
+                n_panels,
+                int(swiglu),
+                int(out_dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b)),
+                rt,
+                int(norm is not None),
+                _f32_bits(1.0 / K),
+                _f32_bits(norm["eps"] if norm is not None else 0.0),
+                _FID_INT[norm.get("fid", NORM_FID) if norm is not None else "lofi"],
+                NORM_DBG,
+                int(NORM_SQF),
+                int(mask is not None),
+                int(NORM_RTREE),
+            ],
+            runtime_args=cp_rt,
+            config=ttnn.ComputeConfigDescriptor(math_fidelity=_FID[fidelity], fp32_dest_acc_en=fp32_acc),
+        ),
     ]
-    cbs = [_cb(0, max(1, rmax) * Kt, x_dtype, cores), _cb(1, slots * Kt * pw, w.dtype, cores),
-           _cb(16, _out_depth(swiglu, norm is not None) * rt * pwo, out_dtype, cores)]
+    cbs = [
+        _cb(0, max(1, rmax) * Kt, x_dtype, cores),
+        _cb(1, slots * Kt * pw, w.dtype, cores),
+        _cb(16, _out_depth(swiglu, norm is not None) * rt * pwo, out_dtype, cores),
+    ]
     if norm is not None:
         rb = min(NORM_RBLK, Kt)
         hd, dd, gd = norm["h"].dtype, norm["d"].dtype, norm["gamma"].dtype
-        cbs += [_cb(2, NORM_AB_DEPTH * rb, hd, cores), _cb(3, NORM_AB_DEPTH * rb, dd, cores), _cb(4, 1, ttnn.bfloat16, cores),
-                _cb(5, Kt, gd, cores), _cb(17, 2 * rb, hd, cores), _cb(24, Kt, hd, cores),
-                _cb(25, Kt, ttnn.bfloat16, cores), _cb(26, 1, ttnn.bfloat16, cores)]
+        cbs += [
+            _cb(2, NORM_AB_DEPTH * rb, hd, cores),
+            _cb(3, NORM_AB_DEPTH * rb, dd, cores),
+            _cb(4, 1, ttnn.bfloat16, cores),
+            _cb(5, Kt, gd, cores),
+            _cb(17, 2 * rb, hd, cores),
+            _cb(24, Kt, hd, cores),
+            _cb(25, Kt, ttnn.bfloat16, cores),
+            _cb(26, 1, ttnn.bfloat16, cores),
+        ]
         if mask is not None:
             cbs += [_cb(6, 2, mask.dtype, cores), _cb(27, 1, ttnn.bfloat16, cores)]
         if NORM_RTREE == 2 and not fp32_acc:
@@ -457,10 +596,15 @@ def row_matmul(x, w, *, out_dtype=ttnn.bfloat16, fidelity="lofi", fp32_acc=True,
         ttnn.generic_op([x, w, w2, y2, y], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
         return y, y2
     if norm is not None:
-        io = [norm["h"], norm["d"], g_used, w] + ([w2] if dual else []) + (
-            [] if norm["yres"] is norm["h"] else [norm["yres"]]) + ([n_out] if n_out is not None else []) + (
-            [mask] if mask is not None else []) + (
-            [y2] if dual else []) + [y]
+        io = (
+            [norm["h"], norm["d"], g_used, w]
+            + ([w2] if dual else [])
+            + ([] if norm["yres"] is norm["h"] else [norm["yres"]])
+            + ([n_out] if n_out is not None else [])
+            + ([mask] if mask is not None else [])
+            + ([y2] if dual else [])
+            + [y]
+        )
         ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))
         return (y, y2) if dual else y
     ttnn.generic_op([x, w, y], ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sems))

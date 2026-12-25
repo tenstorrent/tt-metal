@@ -1,9 +1,9 @@
-# P2: functional vision tower
+# Functional vision tower
 
 Functional TTNN implementation of the vision tower of `perplexity-ai/pplx-embed-v2-context-0.6b`
 (revision `6d1fddab0a18478acc0a51edd1e81333fe441095`; HF `Qwen3_5VisionModel`), validated against the
-HF fp32 CPU model on real weights and real images. One Blackhole P150a, eager (no trace), functional
-precision first (optimization deferred by the person).
+HF fp32 CPU model on real weights and real images. One Blackhole P150a. This report describes the eager
+(no trace) functional implementation, with precision first.
 
 Architecture (checkpoint `vision_config`, verified): patch embed (Conv3d 3 -> 768, kernel = stride =
 (2, 16, 16), a linear map of the 1536-value patch), learned 48x48 position table bilinearly
@@ -39,8 +39,7 @@ so the merger is a device reshape and image i's merged tokens are rows
 
 Host vs device boundary: image preprocessing (the model's own `PplxContextualModel.prepare_images`,
 Qwen3VLProcessor, min_pixels 16384, max_pixels 1800000) and the grid-derived index tables
-(bilinear corners / weights, rotary positions, segments) are host input prep, like text positions in
-P1; `test_vision_index_tables_match_hf` checks them against `transformers.vision_utils`. The forward
+(bilinear corners / weights, rotary positions, segments) are host input prep, like text positions; `test_vision_index_tables_match_hf` checks them against `transformers.vision_utils`. The forward
 (patch embed -> pos embed -> rotary gather -> 12 blocks -> merger) is device-only (audit below).
 
 Images only: `t == 1` is required (the model's image path asserts frames == 1); video is not covered.
@@ -70,7 +69,7 @@ embed: 2-part fp32 pixels); composite LayerNorm; RoPE, softmax and the gelu in f
 exact-softmax matmul attention (the text stack's `_attention_matmul` scheme, fp32 scores,
 [v | 1] denominator).
 
-Tower PCC by precision variant (measured, `probe_precision.py`):
+Tower PCC by precision variant (measured):
 
 | variant | max_pixels | cat_640x480 | ocr_248x76 | dog_512 |
 |---|---|---|---|---|
@@ -81,11 +80,9 @@ Tower PCC by precision variant (measured, `probe_precision.py`):
 
 ## PCC vs HF fp32 (real weights, bar 0.995)
 
-Measured 2026-12-02, `pytest tests/pcc/test_vision_*.py -s` (log the run log,
-41 passed in 21.94 s). Per-block: every block fed the HF block input, PCC of its output per image;
+Measured 2026-12-02, `pytest tests/pcc/test_vision_*.py -s` (41 passed in 21.94 s). Per-block: every block fed the HF block input, PCC of its output per image;
 "contribution" = PCC of (output - input), which the residual cannot hide. Tower: pixels -> merged
-1024-d tokens on device, per image. Token cos and pooled cos are informational (P3 gates pooled
-embeddings).
+1024-d tokens on device, per image. Token cos and pooled cos are informational (the full-model tests gate pooled embeddings).
 
 | image set | grid (patches) | merged tokens | blocks 0-11 PCC (min) | contribution PCC (min) | tower PCC | token cos min / p1 / p50 | pooled cos |
 |---|---|---|---|---|---|---|---|
@@ -96,19 +93,17 @@ embeddings).
 | batch2: cat_640x480 | 30x40 (1200) | 300 | 0.999999 | 0.999998 | 0.999936 | 0.9941 / 0.9981 / 0.999991 | 0.9999997 |
 | batch2: ocr_248x76 | 4x16 (64) | 16 | 0.999999 | 0.999997 | 0.999961 | 0.9999 / 0.9999 / 0.999962 | 0.9999865 |
 
-(*) page_800x1100 shows two values across processes: 0.999989 in two runs and 0.999971 in two others
-(one under the watcher, one plain run, t_vision_r3.log). Within a process, repeat runs are bit-identical.
-Every other set matches to 6 digits. Cause not investigated (guess: a per-process difference in
-program config or core assignment that changes accumulation order). Until P3 the page was rendered
-from this folder's README, so README edits between runs changed the image itself (inferred: a more
-likely cause of the two values). Since P3 it renders frozen text (`reference/page_800x1100.txt`);
-tower PCC on that page: 0.999993, token cos min 0.9998 (measured 2026-12-02, current main).
+(*) page_800x1100 showed two values across processes: 0.999989 in two runs and 0.999971 in two others
+(one under the watcher). Within a process, repeat runs are bit-identical. Every other set matches to 6 digits.
+In these runs the page was rendered from this folder's README, so README edits changed the image itself (inferred:
+the likely cause of the two values). The page is now rendered from frozen text (`reference/page_800x1100.txt`):
+tower PCC on that page: 0.999993, token cos min 0.9998 (measured 2026-12-02).
 
 Sub-modules in isolation (`test_vision_modules.py`, dog_512 and batch2): patch embed, interpolated
 position embedding and block-0 input PCC 1.000000 (pos-embed max abs 1.2e-5); rotary cos / sin max abs
 3.8e-6; norm1 max abs 1.9e-6; attention blocks 0 / 11 >= 0.999996; MLP >= 0.999999; merger 0.999999.
 The HF fp32 reference itself agrees with an fp64 run of the same tower to PCC 1.0000000 on
-max_pixels and batch2 (`probe_hf64.py`), so the remaining tower error is the device's.
+max_pixels and batch2, so the remaining tower error is the device's.
 
 What is left: the worst max_pixels merged token (cos 0.8855) sits after 12 blocks of drift that
 starts in block 0's attention (above) and grows where the massive activations appear (block 5,
@@ -132,7 +127,7 @@ starts in block 0's attention (above) and grows where the massive activations ap
    `bilinear_indices_and_weights`, `rotary_positions`, `plan_segments`, `up_idx`, `up_tile`,
    `prepare_inputs`, `to_torch`, `pack_patches`, `unpack_patches`, `unpack_merged`). No forward.
    Shared text helpers used inside the forward (`tt/rope.apply_rotary`, `tt/chunking.concat_many`)
-   are device-only (P1 scan).
+   are device-only (text stack audit).
 
 ## DRAM and time
 
@@ -171,5 +166,5 @@ opt-in.
 - Tested batch: 2 images in one call. The attention is a host loop over images (device ops only),
   so many small images cost one dispatch group each.
 - Precision costs speed: the split-operand matmuls run 2 to 6 matmuls per projection and 6 score
-  matmuls per attention block; performance work is deferred.
+  matmuls per attention block; this functional path is not tuned for speed.
 - Not run: watcher, trace, perf report.

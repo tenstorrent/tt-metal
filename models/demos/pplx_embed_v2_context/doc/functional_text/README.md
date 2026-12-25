@@ -1,13 +1,13 @@
-# P1a: functional text layers
+# Functional text layers
 
 Functional TTNN implementation of every text-encoder layer kind of
 `perplexity-ai/pplx-embed-v2-context-0.6b` (revision `6d1fddab0a18478acc0a51edd1e81333fe441095`),
-validated against the HF fp32 CPU model on real weights. One Blackhole P150a (13x10 grid), batch 1
+validated against the HF fp32 CPU model on real weights. One Blackhole P150a, batch 1
 plus a padded batch-2 case, eager (no trace), bfloat16 weights.
 
-Encoder adaptation of the functional-decoder procedure: no KV cache, no paged attention, no decode,
-no trace and no perf report in this slice (optimization deferred by the person). One forward covers
-the whole sequence; since P1b the GDN recurrence and the MLP run in token chunks inside it (exact),
+This is an encoder: no KV cache, no paged attention, no decode. This report describes the eager
+functional implementation; the traced, optimized path is in [doc/perf](../perf/README.md). One forward covers
+the whole sequence; with the long-context changes the GDN recurrence and the MLP run in token chunks inside it (exact),
 and attention runs per query block, so sequences up to the advertised 262144 tokens fit.
 
 ## What runs on device
@@ -17,8 +17,8 @@ and attention runs per query block, so sequences up to the advertised 262144 tok
 | Embedding | `tt/embedding.py` | ids uint32 [B, S_pad] -> [1, 1, B*S_pad, 1024] |
 | RMSNorm (zero-centered, `1 + w` folded in fp32) | `tt/rms_norm.py` | [..., d] -> [..., d], fp32 accumulate |
 | Partial interleaved MRoPE | `tt/rope.py` | positions uint32 [3, N] -> cos, sin [1, 1, N, 64]; device gather from bf16 tables, per-channel axis select |
-| Gated full attention | `tt/attention.py` | x bf16 [1, 1, N, 1024] -> fp32; non-causal; matmul attention with fp32 scores and fp32 normalization per query block (P1b default) or windowed SDPA |
-| Gated DeltaNet | `tt/gated_deltanet.py` | x bf16 [1, 1, N, 1024] -> fp32; fp32 causal conv FIR, `ttnn.transformer.chunk_gated_delta_rule` (chunk 64 since P1b), token chunks with state + conv-history carry |
+| Gated full attention | `tt/attention.py` | x bf16 [1, 1, N, 1024] -> fp32; non-causal; matmul attention with fp32 scores and fp32 normalization per query block (default, see "Long context") or windowed SDPA |
+| Gated DeltaNet | `tt/gated_deltanet.py` | x bf16 [1, 1, N, 1024] -> fp32; fp32 causal conv FIR, `ttnn.transformer.chunk_gated_delta_rule` (chunk 64, see "Long context"), token chunks with state + conv-history carry |
 | Long-context helpers | `tt/chunking.py` | `map_row_blocks` (MLP row blocks), `concat_many` |
 | MLP | `tt/mlp.py` | bf16 -> fp32 |
 | Decoder layer (both kinds) | `tt/decoder_layer.py` | residual fp32 -> fp32 |
@@ -49,12 +49,10 @@ HF references are cached under `PPLX_REF_CACHE_DIR`, default `<checkout>/../tt-c
 (outside the repository), keyed by the HF revision, the transformers / torch versions and a hash of the
 reference-generation code (`reference_code_hash()`).
 
-The P1a sections below describe the P1a state (SDPA attention, GDN chunk 32); P1b ("Long context",
-at the end) changed the defaults and re-measured the stack table.
+The sections before "Long context" describe the first functional version (SDPA attention, GDN chunk 32);
+"Long context" (at the end) changed the defaults and re-measured the stack table.
 
-Measured 2026-12-02 with `-s` so the PCC lines are kept: `101 passed, 2 warnings in 31.52s`
-(log the run log; an earlier run without `-s` gave `101 passed in 49.62s`,
-`t_all_r1.log`). Every number in the table below is copied from the `PCC ...` lines of `t_all_r2.log`.
+Measured 2026-12-02 (`-s` keeps the `PCC ...` lines, from which the table below is copied).
 
 ## PCC vs HF fp32 (real weights, bar 0.995)
 
@@ -104,15 +102,14 @@ diff 0.0) at 2048 and at B2 333/128. Also bit-identical at 16384 and 32768 (diag
 
 ## Watcher
 
-`TT_METAL_WATCHER=10` run of the stack tests at 77, 511 and B2 333/128
-(log the run log, watcher log under the run log):
+`TT_METAL_WATCHER=10` run of the stack tests at 77, 511 and B2 333/128:
 `4 passed, 8 deselected in 38.61s`, same PCC values as without the watcher (77: 0.998308, 511: 0.999692,
 B2: 0.999681, determinism max_diff 0), and 0 lines matching `error|assert|exception` in `watcher.log`.
 
 ## Precision
 
 Each layer alone is at 0.99999+, but the stack's error grows with sequence length. Measured
-attribution (diagnostics under the run log):
+attribution:
 
 1. **SDPA accumulates in bf16 across K chunks.** `sdpa_program_factory.cpp` keeps the running output
    and softmax statistics in Float16_b. Kernel-only error on layer 1 at 8192 (vs exact attention on the
@@ -125,13 +122,13 @@ attribution (diagnostics under the run log):
    g = 0 it grows like the real input (4.1e-2 at the end). Head 8 of layer 0 (mean per-token decay 1.0)
    carries most of it (6.1e-2 vs <= 9.4e-3 for the other heads at 32768). The op runs fp32 CBs at HiFi4 already; all variants
    (fused, phased, HORNER, FORWARD_SUBSTITUTION) give the same error, chunk 64 (rank-4 path) halves it.
-   A device matmul ([16,64,128] x [16,128,128], HiFi4, fp32 accumulate; `probe_mm32.py`, log
-   `probe_mm32.log`) measured 1.17e-3 relative vs fp64 with fp32 inputs, 2.37e-3 with bf16 inputs,
+   A device matmul ([16,64,128] x [16,128,128], HiFi4, fp32 accumulate)
+   measured 1.17e-3 relative vs fp64 with fp32 inputs, 2.37e-3 with bf16 inputs,
    3.1e-4 with a bf16 x3 hi/lo split, against 2.0e-7 for torch fp32. So the floor is the matrix engine's
    precision, not a bug in the model code.
 3. Matmul activations/weights in fp32 instead of bf16 barely move the stack (8192: 0.998174 base,
    0.998545 fp32 activations, 0.998297 fp32 weights), so they stay bf16.
-4. HF-side sensitivity (CPU only, `hf_sensitivity.py 8192`, log `hf_sensitivity_8192.log`): rounding
+4. HF-side sensitivity (CPU only): rounding
    the HF fp32 model's weights to bf16 and nothing else gives, at 8192, stack PCC 0.999996 / worst-token
    cosine 0.9977 (embedding only), 0.999949 / 0.929 (all linear weights), 0.999768 / 0.867 (all
    parameters). The model amplifies small perturbations on a few tokens, so the worst-token cosine is a
@@ -141,8 +138,7 @@ Replacing one TT mixer inside the otherwise-fp32 HF model (8192, after the SDPA 
 PCC 0.999715 (GDN layer 0), 0.999710 (attention layer 1), 0.999926 (GDN 2), 0.999941 (attention 3),
 >= 0.999956 for the rest: early layers dominate, the two error sources are about equal at 8192.
 
-Longer than the brief's range (diagnostic `diag_long_stack.py`, HF references without per-layer
-captures):
+Longer sequences (HF references without per-layer captures):
 
 | L | stack PCC | worst-token cos | p01 token cos | mean-pooled cos | warm eager forward |
 |---|---|---|---|---|---|
@@ -154,44 +150,12 @@ captures):
 
 - Weights bf16, activations into matmuls/SDPA/GDN bf16, residual stream fp32. Embedding table bf16
   (ttnn.embedding requires bf16).
-- Stack PCC decreases with length (table above). Extrapolating, it drops below 0.995 somewhere above
-  32768 (guess: around 50k-65k) unless the two error sources above are addressed.
+- Stack PCC decreases with length (table above; longer lengths under "Long context").
 - `cu_window_seqlens` holds at most 1024 entries (one uint32 tile): batch <= 511 padded rows per call.
-- The conv FIR and the qkvz projection run in fp32 over the whole sequence; DRAM use grows linearly
-  (numbers in the forecast below).
+- The conv FIR and the qkvz projection run in fp32; DRAM use grows linearly with the length run in one step.
 - The RoPE table defaults to `max_position_embeddings` (262144) rows; tests use 16384.
 
-## Forecast for the 262144 slice
-
-Expected to break or need change above 8192 (sizes for B = 1, S = 262144):
-
-- DRAM per tensor (P150a has 32 GB): residual fp32 [S, 1024] = 1 GiB; GDN `qkvz` fp32 [S, 8192] = 8 GiB,
-  conv FIR fp32 tensors [S, 6144] = 6 GiB each with up to 4 alive (row-major copy, padded copy,
-  shifted slice, accumulator) -> about 30 GiB in one GDN call: will not fit. MLP gate/up fp32
-  [S, 3584] = 3.5 GiB each. Needs token chunking of GDN (carry `initial_state` / final_state of
-  `chunk_gated_delta_rule`, fp32 [16, 128, 128], and the 3-row conv history between chunks) and of the
-  MLP / projections (token-wise, any chunk).
-- SDPA: one windowed SDPA with S = 262144 and k_chunk 512 means 512 K chunks per query chunk (16 at
-  8192), all rescaled through the bf16 accumulator: precision will degrade further (5.4e-3 kernel error
-  at 16 chunks); runtime is O(S^2) (32768 already 5.3 s per eager forward for the whole stack).
-  Options: an explicit attention with fp32 scores per query chunk (bf16 q/k products, fp32 softmax;
-  memory 8 x Qc x S x 4 B = 268 MB for Qc = 32), or an SDPA with fp32 intermediates (tt-metal change).
-- GDN: 262144 / 32 = 8192 kernel chunks per call (256 at 8192). Layer-0 head-8 output error measured
-  2.1e-3 at position 0, 2.4e-2 at 4096, 4.1e-2 at 8192, 5.0e-2 at 16384 (sub-linear growth). Expect
-  head-level error beyond 5e-2 at 262144; chunk 64 halves it (rank-4 path needs device L2 norm first).
-- cos/sin tables: 2 x 262144 x 64 x 2 B = 64 MiB, fine. Input upload of position ids [3, S] uint32 =
-  3 MiB, fine.
-- HF reference (CPU fp32, last_hidden only, `prefill_refs_long.log`): 16384 took 32 s / peak RSS 3.7 GB,
-  32768 took 72 s / 5.75 GB. 262144 is 8x longer: between about 10 min (linear part) and about 77 min
-  (if the O(S^2) attention dominates); guess, not measured. Per-layer captures are 1 GiB per fp32
-  tensor there, so capture only the stack output.
-- Stack PCC trend (measured): 0.999105 at 8192, 0.998449 at 16384, 0.996581 at 32768, losing about
-  0.0007, then 0.0019 per doubling. Guess: below 0.995 between 50k and 65k tokens and well below it
-  at 262144, while the mean-pooled embedding cosine (0.99989 at 32768) degrades much more slowly.
-  Fixing it needs the SDPA accumulator and the GDN no-decay-head error addressed, not wider dtypes in
-  the model code (item 3 above).
-
-## P1b: long context (to 262144)
+## Long context (to 262144)
 
 ### What changed
 
@@ -199,7 +163,7 @@ Expected to break or need change above 8192 (sizes for B = 1, S = 262144):
   the GDN runs the sequence in steps carrying the recurrent state (fp32 [B, 16, 128, 128]) and the
   last 3 conv inputs; the post-attention norm + MLP + residual add runs in row blocks. Chunked output is
   bit-identical to unchunked (`test_text_model_chunked_equals_unchunked`: 8192 with chunk 2048 and B2
-  333/128 with chunk 128, max diff 0.0; also 8192 with 4096 and 6144 in `diag_chunk_8192.log`).
+  333/128 with chunk 128, max diff 0.0; also 8192 with 4096 and 6144).
 - **GDN kernel chunk 64** (`gdn_chunk`): rank-4 q/k/v with q/k L2-normalized by `ttnn.rms_norm`
   (`rms_norm(x, eps/d) / sqrt(d)` = HF `l2norm`). Halves the kernel error that grows with position on
   heads with decay ~1 (layer 4 at 8192, vs fp32 torch on the same bf16 inputs: rel 1.88e-2 at chunk
@@ -210,14 +174,13 @@ Expected to break or need change above 8192 (sizes for B = 1, S = 262144):
   rel 1.26e-1 vs exact at 262144 keys) and avoids `ttnn.softmax` (row sums off by up to 3e-2 at
   262144-wide rows). Query block sized so one fp32 score block is <= 2 GiB.
 - The GDN kernel's constant tiles are built once at setup (before: uploaded from the host by the op
-  on every call). HF reference cache moved out of the records repo, key includes a code hash.
+  on every call). The HF reference cache is outside the repository; its key includes a code hash.
 
 ### Results (real weights, batch 1, HF fp32 last_hidden_state, measured 2026-12-02)
 
 Gates: stack PCC >= 0.995 and min over 64-token windows of cosine(mean-pooled TT, mean-pooled HF)
 >= 0.99. Per-token cosine is informational. TT time = one eager forward incl. first-run compile for
-that length (`test_text_model_long`, log the run log; P1a lengths from
-`t_all_p1b_r1.log`). Peak DRAM = allocated DRAM sampled at every `ttnn.deallocate` during the forward
+that length (`test_text_model_long`; the lengths up to 8192 are from the default test run). Peak DRAM = allocated DRAM sampled at every `ttnn.deallocate` during the forward
 (measured; a lower bound, op-internal temporaries are not sampled), of 31.83 GiB; 1.19 GiB of it is
 weights.
 
@@ -239,8 +202,7 @@ weights.
 | 131072 | 0.996881 | 0.993952 | 0.99977 / 0.9834 / 0.1171 | 94.3 s | 787.4 s | 8.01 GiB |
 | 262144 | 0.996447 | **0.987368 (FAIL)** | 0.99976 / 0.9735 / 0.1162 | 374.0 s | 2740.5 s | 10.69 GiB |
 
-262144 row: `PPLX_LONG_CONTEXT=1 pytest -q -s -p no:cacheprovider tests/pcc/test_text_model_long.py -k
-262144` (log `t_long_262k_final2.log`): fails only the window gate, on 1 of 4096 windows (tokens
+262144 row: `PPLX_LONG_CONTEXT=1 pytest -q -s -p no:cacheprovider tests/pcc/test_text_model_long.py -k 262144`: fails only the window gate, on 1 of 4096 windows (tokens
 246912-246975; 3 windows are below 0.995). Supported to the window gate: 131072. See "What limits
 precision now".
 
@@ -265,13 +227,13 @@ repo's 300 s pytest timeout to 4 h. 262144 currently fails (window gate, see bel
 
 ### What limits precision now
 
-`diag_layers.py 32768` with the P1b defaults (log `diag_layers_32768_gdn64_matmul.log`): isolated
+Per-layer check at 32768 with the defaults above: isolated
 attention layers' contribution error is 2e-3 to 6e-3 and flat in position; isolated GDN layer 4 still
 grows from 8.0e-3 (positions 0-4k) to 2.9e-2 (28-32k), the other GDN layers from 5e-3 to 1.2e-2 at
 most. The GDN growth is inside `chunk_gated_delta_rule` (vs fp32 torch on the same bf16 inputs, layer 4
 at 8192: 3.2e-3 at the start, 1.7e-2 at the end with chunk 64; the six heads of layer 4 with mean decay
 >= 0.999 dominate). Chunk 64 is the largest the op accepts, and the per-token recurrent kernel is 10x
-worse, so further gains need a kernel change (out of P1b scope). fp32 activations into all matmuls
+worse, so further gains need a kernel change. fp32 activations into all matmuls
 moved 131072 only from 0.996881 / 0.993952 to 0.997175 / 0.994007 (rejected). At 262144, fp32
 projection weights (0.996346 / 0.987873) and fp32 attention q/k/v with fp32 RoPE (0.996595 / 0.985095)
 leave the same worst window within +-0.003 (rejected). The op accepts only bf16 q/k/v, so the 262144

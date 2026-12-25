@@ -5,7 +5,7 @@
 // qkv_nr 2D, writer (NOC_1): the core's head (h < NQ: q, < NQ + NKV: k, else v) for every owned row,
 // Dt tiles per row, head-major as tt/kernels/qkv_nr/writer.cpp (no bias-channel pad tiles: the pad route keeps the 1D
 // kernel).
-// PADT = 1 ( bias channel, PPLX_QKVNR_PAD2D): every head row gets a (Dt+1)-th tile as the 1D writer: q heads cst[0],
+// PADT = 1 (bias channel, PPLX_QKVNR_PAD2D): every head row gets a (Dt+1)-th tile as the 1D writer: q heads cst[0],
 // k heads kb[row], v heads cst[1]; cb 27 is a 3-page scratch (0 cst[0], 1 cst[1], 2 the current row's kb tile).
 // CTAs: Dt, NQ, NKV, Rt, Rs, TensorAccessorArgs q, k, v, PADT, TensorAccessorArgs cst, kb.
 // RTAs: q, k, v addrs, row0, nrows, head, cst addr, kb addr

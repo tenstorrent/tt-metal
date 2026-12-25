@@ -2,14 +2,14 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Fused QKV post-processing (attn role, -PPLX), per tile row (32 tokens):
+// Fused QKV post-processing, per tile row (32 tokens):
 //   q/k head h:  n = x * rsqrt(mean(x^2) + eps) * gamma        (zero-centered gamma = 1 + w, fp32, rows replicated)
 //                out[t] = n[t] * cos[t] + n[(t + Dt/2) % Dt] * sin_signed[t]     (t = tile of the head, 0..Dt-1)
 //   v head:      copy (re-packed in the v output format, e.g. bfp8)
 // The tile-swap rotation is the full-width rotate-half of the permuted head channels (tt/rope.py
 // wide_rope_permutation); sin_signed carries the -1 of the first half. The norm part follows
 // tt/kernels/add_rms_norm/compute.cpp (x^2 fp32, row sum in DST, *1/W, +eps, rsqrt).
-// Compile-time args: Dt, NQ, NKV, inv_w (fp32 bits), eps (fp32 bits)
+// Compile-time args: Dt, NQ, NKV, inv_w (fp32 bits), eps (fp32 bits), dbg, FMA
 // Runtime args: num_units, start_unit (unit = row * (NQ + 2 NKV) + head; cos/sin once per row visit)
 
 #include <cstdint>
@@ -24,6 +24,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/dataflow/circular_buffer.h"
+#include "norm_rope.h"
 
 void kernel_main() {
     constexpr uint32_t Dt = get_compile_time_arg_val(0);
@@ -32,6 +33,10 @@ void kernel_main() {
     constexpr uint32_t inv_w = get_compile_time_arg_val(3);
     constexpr uint32_t eps = get_compile_time_arg_val(4);
     constexpr uint32_t dbg = get_compile_time_arg_val(5);  // 0 normal; 1 out = y; 2 out = x * rstd; 3 out = x
+    constexpr bool FMA = get_compile_time_arg_val(6) != 0;  // rope by accumulating multiplies
+    constexpr bool TABLES = get_compile_time_arg_val(7) != 0;  // norm + RoPE as in norm_rope.h
+    constexpr uint32_t t_cb = tt::CBIndex::c_28;              // its tables of the current row
+    uint32_t table_of = 0;                                    // the gamma buffer they were built from, 0: none yet for this row
     constexpr uint32_t blk = 4;  // fp32 DST half
     constexpr uint32_t half = Dt / 2;
     const uint32_t num_units = get_arg_val<uint32_t>(0);
@@ -84,6 +89,23 @@ void kernel_main() {
             const uint32_t o_cb = is_q ? qo_cb : ko_cb;
             CircularBuffer& cb_o = is_q ? cb_qo : cb_ko;
 
+            if constexpr (TABLES) {
+                if (table_of != g_cb) {
+                    CircularBuffer cb_t(t_cb);
+                    cb_t.reserve_back(2 * Dt);
+                    norm_rope::tables<Dt>(cos_cb, sin_cb, g_cb, 0, t_cb, 0);
+                    cb_t.push_back(2 * Dt);
+                    cb_t.wait_front(2 * Dt);
+                    table_of = g_cb;
+                }
+                cb_x.wait_front(Dt);
+                norm_rope::apply<Dt>(x_cb, 0, t_cb, 0, scaler_cb, sq_cb, rstd_cb, y_cb, o_cb, inv_w, eps);
+                cb_x.pop_front(Dt);
+                if (u + 1 == end_unit || h + 1 == NQ || h + 1 == NQ + NKV) {  // the next unit needs others
+                    CircularBuffer(t_cb).pop_front(2 * Dt);
+                    table_of = 0;
+                }
+            } else {
             // x^2 (fp32)
             cb_x.wait_front(Dt);
             reconfig_data_format(x_cb, x_cb);
@@ -106,7 +128,7 @@ void kernel_main() {
 
             // rstd = rsqrt(sum(x^2) / W + eps) in column 0
             cb_sq.wait_front(Dt);
-            reconfig_data_format(scaler_cb, sq_cb);  // REDUCE_ROW swaps operands: scaler -> SrcA (as chronos add_rms_norm)
+            reconfig_data_format(scaler_cb, sq_cb);  // REDUCE_ROW swaps operands: scaler -> SrcA (as tt/kernels/add_rms_norm)
             reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(sq_cb, scaler_cb, rstd_cb);
             tile_regs_acquire();
             for (uint32_t j = 0; j < Dt; ++j) {
@@ -167,6 +189,30 @@ void kernel_main() {
             // out[t] = y[t] * cos[t] + y[(t + half) % Dt] * sin_signed[t]
             cb_y.wait_front(Dt);
             pack_reconfig_data_format(o_cb);
+            if constexpr (FMA) {
+                // accumulating ELWMULs into the same DST tile (tt/kernels/qkv_nr/compute2d.cpp): no SFPU add, half the inits
+                for (uint32_t t0 = 0; t0 < Dt; t0 += blk) {
+                    cb_o.reserve_back(blk);
+                    tile_regs_acquire();
+                    reconfig_data_format(y_cb, cos_cb);
+                    mul_init(y_cb, cos_cb);
+                    for (uint32_t d = 0; d < blk; ++d) {
+                        mul_tiles(y_cb, cos_cb, t0 + d, t0 + d, d);
+                    }
+                    reconfig_data_format(y_cb, sin_cb);
+                    mul_init(y_cb, sin_cb);
+                    for (uint32_t d = 0; d < blk; ++d) {
+                        mul_tiles(y_cb, sin_cb, (t0 + d + half) % Dt, t0 + d, d);
+                    }
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    for (uint32_t d = 0; d < blk; ++d) {
+                        pack_tile(d, o_cb);
+                    }
+                    tile_regs_release();
+                    cb_o.push_back(blk);
+                }
+            } else {
             for (uint32_t t0 = 0; t0 < Dt; t0 += 2) {
                 cb_o.reserve_back(2);
                 tile_regs_acquire();
@@ -200,7 +246,9 @@ void kernel_main() {
                 tile_regs_release();
                 cb_o.push_back(2);
             }
+            }
             cb_y.pop_front(Dt);
+            }
         } else {  // v head: copy, re-packed in the v output format
             cb_v.wait_front(Dt);
             reconfig_data_format_srca(v_cb);

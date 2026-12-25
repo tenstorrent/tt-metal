@@ -52,12 +52,18 @@ class Embedding(LightweightModule):
         if self.weight is None:
             self.weight = self.config.weight.get_device_weight()
 
-    def forward(self, input_ids: ttnn.Tensor, out_dtype: ttnn.DataType = ttnn.bfloat16, memory_config=None) -> ttnn.Tensor:
-        """memory_config ( iter 2): where the gathered rows go (the decoder's L1 residual stream when it fits)."""
+    def forward(
+        self,
+        input_ids: ttnn.Tensor,
+        out_dtype: ttnn.DataType = ttnn.bfloat16,
+        memory_config=None,
+        layout=ttnn.TILE_LAYOUT,
+    ) -> ttnn.Tensor:
+        """memory_config: where the gathered rows go (the decoder's L1 residual stream when it fits)."""
         self.load_device_weights()
         B, S = input_ids.shape[0], input_ids.shape[1]
         mc = memory_config if memory_config is not None and out_dtype == ttnn.bfloat16 else ttnn.DRAM_MEMORY_CONFIG
-        x = ttnn.embedding(input_ids, self.weight, layout=ttnn.TILE_LAYOUT, memory_config=mc)
+        x = ttnn.embedding(input_ids, self.weight, layout=layout, memory_config=mc)
         x = ttnn.reshape(x, (1, 1, B * S, self.config.hidden_size))
         if out_dtype != x.dtype:
             x16 = x

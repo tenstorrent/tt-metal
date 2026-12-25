@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-""" text batches above MAX_ROWS packed rows (batch x padded length) run as sub-batches of <= MAX_ROWS rows.
+"""Text batches above MAX_ROWS packed rows (batch x padded length) run as sub-batches of <= MAX_ROWS rows.
 
 Every fast path of the text stack is sized for <= 16,384 rows (residual stream in L1, fused add+RMSNorm prologues,
-L1 buffers and matmul blocks); past that the forward falls back to slower DRAM paths (: 1024x16 44.8 ms but
+L1 buffers and matmul blocks); past that the forward falls back to slower DRAM paths (1024x16 44.8 ms but
 1024x32 129.5 ms). Documents are independent, so a batch of B rows padded to S is split into the fewest equal-ish
 groups of CONTIGUOUS rows with g * S_pad <= MAX_ROWS; each group runs the unchanged forward, and the outputs are
 concatenated on device along the batch axis in the original row order (one forward, one trace).
 
 Host side (prepare, untimed): only the features are sliced per group (rows; the sequence and chunk dimensions are
-kept as they are, so both alternating bench sets of a shape get identical group shapes and share one trace shape
+kept as they are, so the two document sets that tests/perf/bench.py alternates get identical group shapes and share one trace shape
 key); each group goes through the model's plain prepare. The hook sits AFTER the per-row precise routing: only the
 fast rows of a batch are split. Rows longer
 than max_seq tokens are never split. No model math on host.
@@ -18,7 +18,7 @@ than max_seq tokens are never split. No model math on host.
 The split inputs are a linked pair (head group, rest) so the model's trace helpers (_walk_inputs / _rebuild, which
 recurse into dataclass fields) pin and replay every group's tensors unchanged.
 
-PPLX_BSPLIT=0 disables it; PPLX_BSPLIT_ROWS overrides the row budget (read per call, for same-process A/B).
+PPLX_BSPLIT=0 disables it; PPLX_BSPLIT_ROWS overrides the row budget (read per call, so one process can compare settings).
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ def max_rows() -> int:
     return int(os.environ.get("PPLX_BSPLIT_ROWS", str(DEFAULT_ROWS)))
 
 
-# Longest padded row that is split. Rows above 2048 tokens stay unsplit: 3x8000 (robust,) unsplit 547.7 ms
+# Longest padded row that is split. Rows above 2048 tokens stay unsplit: 3x8000 unsplit 547.7 ms
 # vs split [2, 1] 892.0 ms; the 16k-row fast path is measured only up to 2048.
 def max_seq() -> int:
     return int(os.environ.get("PPLX_BSPLIT_MAX_S", "2048"))

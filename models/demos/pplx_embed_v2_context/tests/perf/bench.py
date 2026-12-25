@@ -18,8 +18,9 @@ of about 16 tokens, and 8 documents of 1-64 tokens) gate the precision of short 
 The HF reference is built on CPU on the first run (a few minutes) and cached under PPLX_REF_CACHE_DIR
 (default ~/.cache/pplx_embed_v2_context/reference/bench_ref_v1.pt).
 
-Score: geometric mean over the three ISLs of (best gated tok/s) / (target tok/s), where the target is 80 % of
-the pure math / DRAM roofline.
+`fraction_of_target` in the result: geometric mean over the three ISLs of (best gated tok/s) / (target tok/s), where the target is 80 % of
+the pure math / DRAM roofline (0 if a gate fails or if a config or the ragged set was not run).
+`fraction_of_target_configs_run`: the same value for a partial run with at least one config of every ISL.
 """
 
 import argparse
@@ -91,7 +92,7 @@ TINY_LENGTHS = (1, 2, 4, 8, 16, 32, 48, 64)  # words, one single-chunk document 
 
 
 def tiny_docs(prep):
-    """Precision canaries: 32 documents of about 16 tokens in 3-8 chunks (padded length 32), and 8 single-chunk
+    """Short-document precision checks: 32 documents of about 16 tokens in 3-8 chunks (padded length 32), and 8 single-chunk
     documents of 1-64 words."""
     from models.demos.pplx_embed_v2_context.tests.perf.profile_forward import WORDS, make_docs
 
@@ -278,7 +279,9 @@ def main():
                         drop(ttnn, v, p, x)
                 med = statistics.median(times)
                 g = [gate(last[k][0], last[k][1], ref["hf"][s], sets[k]) for k in (0, 1)]
-                gm = {f: min(x[f] for x in g) for f in ("min_cos_proj", "mean_cos_proj", "min_cos_int8", "mean_cos_int8")}
+                gm = {
+                    f: min(x[f] for x in g) for f in ("min_cos_proj", "mean_cos_proj", "min_cos_int8", "mean_cos_int8")
+                }
                 r.update(
                     ms=round(med * 1e3, 3),
                     ms_all=[round(t * 1e3, 3) for t in times],
@@ -306,7 +309,7 @@ def main():
                 res["ragged"] = {"error": f"{type(e).__name__}: {e}", "gate_ok": False}
                 res["errors"].append(f"ragged: {traceback.format_exc()[-1500:]}")
             print("ragged: " + json.dumps(res["ragged"]), flush=True)
-            for name, docs in ref["tiny"].items():  # precision canaries, eager capture then trace replay
+            for name, docs in ref["tiny"].items():  # short-document precision checks, eager capture then trace replay
                 try:
                     f = prep(docs)
                     gs = []
@@ -336,13 +339,16 @@ def main():
     res["best"] = best
     res["frac_of_target"] = {s: round(v, 5) for s, v in frac.items()}
     res["gate_all_ok"] = bool(all_ok)
-    score = math.exp(sum(math.log(v) for v in frac.values()) / len(frac)) if frac and len(frac) == 3 else 0.0
-    res["score"] = round(score, 6) if (all_ok and full) else 0.0
-    res["score_if_full"] = round(score, 6) if all_ok else 0.0
+    fraction = math.exp(sum(math.log(v) for v in frac.values()) / len(frac)) if frac and len(frac) == 3 else 0.0
+    res["fraction_of_target"] = round(fraction, 6) if (all_ok and full) else 0.0
+    res["fraction_of_target_configs_run"] = round(fraction, 6) if all_ok else 0.0
     with open(a.out, "w") as fh:
         json.dump(res, fh, indent=1)
-    print(f"SCORE: {res['score']}  (fraction of the 80 % roofline target, geomean over ISL 512/1024/2048 at the best batch;"
-          f" gate {'PASS' if all_ok else 'FAIL'}; full={full})", flush=True)
+    print(
+        f"Throughput against target: {res['fraction_of_target']}  (fraction of the 80 % roofline target, geomean over ISL 512/1024/2048 at the best batch;"
+        f" gate {'PASS' if all_ok else 'FAIL'}; full={full})",
+        flush=True,
+    )
     return 0
 
 

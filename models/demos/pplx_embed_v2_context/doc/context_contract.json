@@ -41,9 +41,9 @@
     "precision_drift": "chunk_gated_delta_rule error grows with position on heads with decay ~1 (layer 4: 8e-3 at 0-4k to 2.9e-2 at 28-32k, isolated layer contribution at 32768); chunk 64 is the largest the op accepts; further reduction needs a kernel change",
     "watcher": "chunk-64 GDN kernels exceed the kernel config buffer once watcher-instrumented (70976-73904 B > 70656 B); the chunked path is watcher-clean with gdn_chunk 32"
   },
-  "source": "doc/functional_text/README.md (P1b section)",
+  "source": "doc/functional_text/README.md (\"Long context\" section)",
   "full_model": {
-    "stage": "P3 full model (tt/model.py, tt/pooling.py, demo/embedding_model.py)",
+    "scope": "full model (tt/model.py, tt/pooling.py, demo/embedding_model.py)",
     "api": "encode (contextual / non-contextual documents), encode_queries, encode_images; HF signatures and return shapes",
     "hf_document_length": 262144,
     "hf_query_length": 262144,
@@ -63,8 +63,8 @@
     "max_texts_per_forward_tested": 5,
     "cos_bar": 0.99,
     "cos_metric": "min over returned vectors (chunks / queries / bands) of cosine(TT, HF fp32) for the projected float vectors and for the int8 vectors",
-    "waiver_262144": "person, 2026-12-02: at 262144 the text stack's worst 64-token window cosine is 0.987 (tokens 246912-246975, 1 of 4096 windows), kernel-limited by ttnn.transformer.chunk_gated_delta_rule; accepted as known limit",
-    "full_model_262144": "passes the 0.99 bar end to end (404 chunks, min cos 0.992868 float / 0.992716 int8); the waiver above concerns the stack's 64-token window metric, not this gate",
+    "known_limit_262144": "at 262144 the text stack's worst 64-token window cosine is 0.987 (tokens 246912-246975, 1 of 4096 windows), kernel-limited by ttnn.transformer.chunk_gated_delta_rule",
+    "full_model_262144": "passes the 0.99 bar end to end (404 chunks, min cos 0.992868 float / 0.992716 int8); the limit above concerns the stack's 64-token window metric, not this gate",
     "peak_dram_gib_sampled": {"8192": 5.41, "32768": 6.07, "131072": 8.14, "262144": 10.99, "max_pixels_image": "see vision.tested_image_sets (7.67 tower)"},
     "measured": "2026-12-02, real weights, TT vs HF fp32 CPU encode*; doc/full_model/README.md"
   },

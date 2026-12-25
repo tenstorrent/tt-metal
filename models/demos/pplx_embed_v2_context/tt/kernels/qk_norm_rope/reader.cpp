@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Reader of the fused QKV post-processing (attn role, -PPLX): per tile row r (32 tokens) of the packed
+// Reader of the fused QKV post-processing: per tile row r (32 tokens) of the packed
 // qkv [1, 1, N, (NQ + 2 NKV) * Dt * 32] it pushes cos (Dt tiles), signed sin (Dt), then the Dt tiles of every
 // q and k head (cb_x, in head order) and of every v head (cb_v). Once at start: the reduce scaler tile and
 // the replicated gamma rows of q_norm / k_norm (Dt fp32 tiles each). Scaler/gamma handling as in
@@ -75,26 +75,36 @@ void kernel_main() {
     }
     cb_scaler.push_back(1);
 
+    // only what this core's heads use: with few rows these tables are most of the op's reads
+    constexpr uint32_t HPR = NQ + 2 * NKV;
+    const uint32_t end_unit = start_unit + num_units;
+    bool any_q = false, any_k = false;
+    for (uint32_t u = start_unit; u < end_unit; ++u) {
+        any_q |= u % HPR < NQ;
+        any_k |= u % HPR >= NQ && u % HPR < NQ + NKV;
+    }
     cb_gq.reserve_back(Dt);
     cb_gk.reserve_back(Dt);
     for (uint32_t j = 0; j < Dt; ++j) {
-        noc.async_read(gq, cb_gq, g_bytes, {.page_id = j}, {.offset_bytes = j * g_bytes});
-        noc.async_read(gk, cb_gk, g_bytes, {.page_id = j}, {.offset_bytes = j * g_bytes});
+        if (any_q) {
+            noc.async_read(gq, cb_gq, g_bytes, {.page_id = j}, {.offset_bytes = j * g_bytes});
+        }
+        if (any_k) {
+            noc.async_read(gk, cb_gk, g_bytes, {.page_id = j}, {.offset_bytes = j * g_bytes});
+        }
     }
     noc.async_read_barrier();
     cb_gq.push_back(Dt);
     cb_gk.push_back(Dt);
 
     // flat work units u = row * HPR + h (h: q heads, k heads, v heads); cos/sin pushed once per row visit
-    constexpr uint32_t HPR = NQ + 2 * NKV;
-    const uint32_t end_unit = start_unit + num_units;
     for (uint32_t u = start_unit; u < end_unit; ++u) {
         const uint32_t row = u / HPR;
         const uint32_t h = u % HPR;
         if (u == start_unit || h == 0) {
             cb_cos.reserve_back(Dt);
             cb_sin.reserve_back(Dt);
-            for (uint32_t j = 0; j < Dt; ++j) {
+            for (uint32_t j = 0; j < Dt && h < NQ + NKV; ++j) {  // the v heads take no RoPE
                 noc.async_read(cs, cb_cos, c_bytes, {.page_id = row * Dt + j}, {.offset_bytes = j * c_bytes});
                 noc.async_read(sn, cb_sin, c_bytes, {.page_id = row * Dt + j}, {.offset_bytes = j * c_bytes});
             }

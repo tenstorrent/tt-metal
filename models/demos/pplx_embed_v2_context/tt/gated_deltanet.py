@@ -19,7 +19,7 @@ causal conv is a 4-tap FIR in fp32 over the sequence extended in front by K-1 ro
 Token chunking (long context): `token_chunk` tokens per sequence per step; the recurrent state
 (fp32 [B, nv, dk, dv], `initial_state` / `output_final_state`) and the last K-1 conv inputs carry
 from one step to the next, so DRAM scales with the step and the output is bit-identical to the
-one-step run (measured at 8192, P1b work_log).
+one-step run (measured at 8192 tokens).
 
 Padding: the recurrence and conv are causal, so right padding (tokenizer pads right; the stack pads
 each row to S_pad) never reaches a valid token. Padded rows produce don't-care outputs.
@@ -47,6 +47,7 @@ from models.demos.pplx_embed_v2_context.tt.gdn.rec import GdnRec
 from models.demos.pplx_embed_v2_context.tt.gdn.gated_norm import GatedNorm
 from models.demos.pplx_embed_v2_context.tt.gdn.gates import GdnGates
 from models.demos.pplx_embed_v2_context.tt import mm_config as mc
+from models.demos.pplx_embed_v2_context.tt import placement
 from models.demos.pplx_embed_v2_context.tt.config import PrecisionConfig, TextConfig
 from models.demos.pplx_embed_v2_context.tt.rms_norm import RMSNorm
 from models.demos.pplx_embed_v2_context.tt.weights import linear_weight, require, row_vector
@@ -55,7 +56,7 @@ GDN_CHUNK = 32  # S_pad granularity; the flat-q/k/v (in-kernel L2 norm) path run
 
 
 def _mark(label: str) -> None:
-    """Sub-op boundary for a probe script (device-time attribution); a no-op otherwise."""
+    """Sub-op boundary: calls _MARK_HOOK if one is set (device-time attribution); a no-op otherwise."""
     if _MARK_HOOK is not None:
         _MARK_HOOK(label)
 
@@ -72,18 +73,17 @@ V2_WAVE_HEADS = int(os.environ.get("PPLX_GDN_WAVE", "32"))
 # without its in-kernel q/k norm (flags conv2 / noconv2 override)
 V2_CONV2 = os.environ.get("PPLX_GDN_CONV2", "1") == "1"
 V2_QKV_BFP8 = os.environ.get("PPLX_GDN_QKV_BFP8", "1")  # 0 = bf16 qkv
-# gdn-pre the gates' math inside conv2 (tt/gdn/conv2.py GATES: x read on conv2's reader thread, matmuls on its
+# the gates' math inside conv2 (tt/gdn/conv2.py GATES: x read on conv2's reader thread, matmuls on its
 # idle math thread, SFPU on its pack thread; no separate gates op, no x masking). PPLX_GDN_CONV2_GATES=0 reverts
 V2_CONV2_GATES = os.environ.get("PPLX_GDN_CONV2_GATES", "0") == "1"
 # the conv2 path's recurrence through tt/gdn/rec.py (generic_op port of the fused prim, bit-exact with fp32
-# o, gdn) writing o in bf16 (halves the gated norm's o read). Single-program (one wave) shapes only;
-# PPLX_GDN_REC_PORT=0 -> the prim, PPLX_GDN_O_BF16=0 -> port with fp32 o. default ON again -- the  
-# hang was at 2048x16, a config where the port does not run (fold 4 -> bh 64 -> 2-wave prim, the same
-# recurrence call as 1024x32); port stress on 12x10 / 11x10 / sub-grids passes
+# o) writing o in bf16 (halves the gated norm's o read). Single-program (one wave) shapes only;
+# PPLX_GDN_REC_PORT=0 -> the prim, PPLX_GDN_O_BF16=0 -> port with fp32 o.
+# Other shapes run the prim, e.g. 16 rows of 2048 tokens (fold 4 -> bh 64 -> 2 waves): a hang was seen at that shape.
 V2_REC_PORT = os.environ.get("PPLX_GDN_REC_PORT", "1") == "1"
 V2_O_BF16 = os.environ.get("PPLX_GDN_O_BF16", "1") == "1"  # 0 = fp32 o
-# of gdn's file,; accuracy SAFE per precision 00:58Z): default ON once the gated
-# norm stopped being compute-bound (its SiLU ship): same-die model A/B B8 11.427 -> 11.373, B16
+# o in bfp8, accuracy-safe: default ON once the gated norm stopped being compute-bound (its SiLU change):
+# full model, B8 11.427 -> 11.373, B16
 # 20.887 -> 20.722 ms. PPLX_GDN_O_BFP8=0 reverts.
 V2_O_BFP8 = os.environ.get("PPLX_GDN_O_BFP8", "1") == "1"  # A/B: port writes o in bfp8 (gnorm reads half)
 _PRIM = ttnn._ttnn.operations.transformer
@@ -108,28 +108,27 @@ V2_FOLD_LEN = int(os.environ.get("PPLX_GDN_FOLD_LEN", "8192"))
 # 2x as many heads, half the chain.
 # Default bh; PPLX_GDN_FOLD_MODE=len reverts.
 V2_FOLD_MODE = os.environ.get("PPLX_GDN_FOLD_MODE", "bh")
-# persistent zero s0 for the port (PPLX_GDN_S0_CONST=0 reverts to a ttnn.zeros per layer)
-V2_S0_CONST = os.environ.get("PPLX_GDN_S0_CONST", "0") == "1"  # OFF after failure (unproven)
+# 1 = one persistent zero s0 for the port instead of a ttnn.zeros per layer (only used with PPLX_GDN_S0_ZERO=0)
+V2_S0_CONST = os.environ.get("PPLX_GDN_S0_CONST", "0") == "1"  # default off: a run with it failed, not validated
 _S0_ZERO = {}
 V2_FOLD_BH = int(os.environ.get("PPLX_GDN_FOLD_BH", "32"))
 # exact state reset at folded-in row starts in the recurrence port's receivers (rec.py reset_chunks), replacing
-# the gates kernel's g reset (G_RESET = -20 scaled the previous row's state, padding included, by only ~2e-9: user
-# finding 18:19Z, padding ids changed the next row's valid outputs). With it the port path computes each folded row
+# the gates kernel's g reset (G_RESET = -20 scaled the previous row's state, padding included, by only ~2e-9, so
+# padding ids changed the next row's valid outputs). With it the port path computes each folded row
 # exactly as an unfolded row (zero initial state, no g offset). PPLX_GDN_HARD_RESET=0 reverts.
 V2_HARD_RESET = os.environ.get("PPLX_GDN_HARD_RESET", "1") == "1"
 # conv2 writes q / k / v in bfp8_b for the recurrence port (halves conv2's 2/3-of-traffic write and the port's
-# q/k/v read). Port path only (the prim reads bf16). Default ON after precision's sign-off /20:48Z:
-# bench gate sets / and robust --quick PASS at the ship margins, although the
-# per-layer GDN token error is 2-5x, gdn_layer_acc). PPLX_GDN_QKV_OUT_BFP8=0 / flag "noqkvo8" reverts.
+# q/k/v read). Port path only (the prim reads bf16). Default ON: the end-to-end accuracy checks pass, although
+# the per-layer GDN token error is 2-5x. PPLX_GDN_QKV_OUT_BFP8=0 / flag "noqkvo8" reverts.
 V2_QKV_OUT_BFP8 = os.environ.get("PPLX_GDN_QKV_OUT_BFP8", "1") == "1"
-#: recurrence prep + scan fidelity for rows of S_pad <= REC_FID_SHORT_MAX tokens (the
-# fold keeps each row's state separate, so a row's recurrence length is its S_pad). HiFi2 everywhere failed 1x8192
-#; rows <= 2048 at HiFi2: same-die perf512 +0.6 % SCORE-like (:
-# 0.8381/0.8372 -> 0.8429/0.8424). Longer rows keep PPLX_REC_PREP_FID / PPLX_REC_SCAN_FID (HiFi3). "" = off.
+# recurrence prep + scan fidelity for rows of S_pad <= REC_FID_SHORT_MAX tokens (the
+# fold keeps each row's state separate, so a row's recurrence length is its S_pad). HiFi2 at every length
+# did not pass at 1x8192; for rows <= 2048 only it gives +0.6 % throughput at 512 tokens per row.
+# Longer rows keep PPLX_REC_PREP_FID / PPLX_REC_SCAN_FID (HiFi3). "" = off.
 REC_FID_SHORT = os.environ.get("PPLX_REC_FID_SHORT", "2")
 REC_FID_SHORT_MAX = int(os.environ.get("PPLX_REC_FID_SHORT_MAX", "2048"))
-# the port forms its zero initial state in the scan compute (no ttnn.zeros program per layer, ~15 us at B=8 on
-#, and no s0 read). PPLX_GDN_S0_ZERO=0 reverts.
+# the port forms its zero initial state in the scan compute (no ttnn.zeros program per layer, ~15 us at B=8,
+# and no s0 read). PPLX_GDN_S0_ZERO=0 reverts.
 V2_S0_ZERO = os.environ.get("PPLX_GDN_S0_ZERO", "1") == "1"
 # the gates op also computes the recurrence's per-token decay columns for all heads (tt/gdn/gates.py decay=True,
 # kernels GATES_DECAY / GDN_DECAY_PRE): the port's producers skip decay_all. Bit-identical. Port shapes only.
@@ -149,11 +148,11 @@ def gdn_fold(b: int, s: int, hv: int = 16) -> int:
 
 def _proj_fid(name, p, hifi2_names=()):
     """Projection fidelity: the policy's (p.matmul_fidelity), except the out projection is at least HiFi2 -- it writes
-    straight into the residual stream: full bench on 0.530423 SCORE 0.530332 ->
-    0.531136 (no speed cost), worst gate mean 0.99762 -> 0.99801. A/B flags (PPLX_GDN_FLAGS=a:b): <name>hifi2 for
+    straight into the residual stream: HiFi2 there raised the worst gate mean cosine 0.99762 -> 0.99801 at no speed
+    cost. A/B flags (PPLX_GDN_FLAGS=a:b): <name>hifi2 for
     name in qkv / z / out, outlofi = the policy's fidelity for out too."""
     flags = gdn_flags()
-    if f"{name}hifi2" in flags or name in hifi2_names:  # hifi2_names: per-layer policy (lead, DecoderLayer)
+    if f"{name}hifi2" in flags or name in hifi2_names:  # hifi2_names: per-layer setting (from DecoderLayer)
         return ttnn.MathFidelity.HiFi2
     if name == "out" and p.matmul_fidelity == ttnn.MathFidelity.LoFi and "outlofi" not in flags:
         return ttnn.MathFidelity.HiFi2
@@ -163,10 +162,9 @@ def _proj_fid(name, p, hifi2_names=()):
 def gdn_flags() -> set[str]:
     """Experiment flags after the impl name, e.g. PPLX_GDN_IMPL=v2+mm+rows7, plus PPLX_GDN_FLAGS=a:b."""
     extra = [f for f in os.environ.get("PPLX_GDN_FLAGS", "").split(":") if f]
-    # gdn's defaults): outlofi (out projection at the policy's LoFi) + gatedbf8 (gated
-    # norm output bfp8) ON by default with GNORM_FID 2 and GATES_FID hifi2: same-die perf512 on qkvo8 +0.9 % SCORE-like
-    #, quick 0.99550/0.99594, bench gate sets pass the
-    # margins. PPLX_GDN_DEFAULT_FLAGS="" = off (the precise twin sets it empty).
+    # Default flags: outlofi (out projection at the LoFi setting) + gatedbf8 (gated
+    # norm output bfp8), ON with GNORM_FID 2 and GATES_FID hifi2: +0.9 % throughput at 512 tokens per row (bfp8
+    # q / k / v); the accuracy checks pass. PPLX_GDN_DEFAULT_FLAGS="" = off (the precise twin sets it empty).
     extra += [f for f in os.environ.get("PPLX_GDN_DEFAULT_FLAGS", "outlofi:gatedbf8").split(":") if f]
     return set(os.environ.get("PPLX_GDN_IMPL", "v2").split("+")[1:] + extra)
 
@@ -215,7 +213,9 @@ class GatedDeltaNetConfig:
     norm_w_torch: torch.Tensor | None = None  # raw gated-norm weight (host), for the fused generic_op norm
     # host (w_ba [2*nv, hidden], dt_bias [nv], -exp(A_log) [nv]) for the fused gates generic_op (tt/gdn/gates.py)
     gates_torch: tuple | None = None
-    conv_w_torch: torch.Tensor | None = None  # depthwise conv weight [conv_dim, 1, K] (host), for conv2 (tt/gdn/conv2.py)
+    conv_w_torch: torch.Tensor | None = (
+        None  # depthwise conv weight [conv_dim, 1, K] (host), for conv2 (tt/gdn/conv2.py)
+    )
 
     @property
     def key_dim(self) -> int:
@@ -262,7 +262,10 @@ class GatedDeltaNet(LightweightModule):
         ]
         neg_exp_a = -require(state, "A_log", prefix).float().exp()
         bf16_tile = lambda t: LazyWeight(
-            source=t.contiguous(), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT,
+            source=t.contiguous(),
+            dtype=ttnn.bfloat16,
+            device=device,
+            layout=ttnn.TILE_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         taps_bf16 = [bf16_tile(conv_w[:, 0, j].float().reshape(1, 1, -1)) for j in range(cfg.linear_conv_kernel_dim)]
@@ -298,8 +301,11 @@ class GatedDeltaNet(LightweightModule):
                 norm_eps=cfg.rms_norm_eps,
                 norm_w_torch=require(state, "norm.weight", prefix).float().reshape(-1).clone(),
                 conv_w_torch=conv_w.float().clone(),
-                gates_torch=(ba.float().clone(), require(state, "dt_bias", prefix).float().reshape(-1).clone(),
-                             neg_exp_a.reshape(-1).clone()),
+                gates_torch=(
+                    ba.float().clone(),
+                    require(state, "dt_bias", prefix).float().reshape(-1).clone(),
+                    neg_exp_a.reshape(-1).clone(),
+                ),
             )
         )
 
@@ -310,7 +316,9 @@ class GatedDeltaNet(LightweightModule):
             # v2 "splitz": separate qkv [hidden, conv_dim] and z [hidden, value_dim] projection weights (device
             # slices of w_qkvz, once at setup) so z is its own tensor (no slice copy for the gate / multiply)
             self.w_qkv_only = ttnn.slice(self.w_qkvz, (0, 0, 0, 0), (1, 1, c.hidden_size, c.conv_dim))
-            self.w_z_only = ttnn.slice(self.w_qkvz, (0, 0, 0, c.conv_dim), (1, 1, c.hidden_size, c.conv_dim + c.value_dim))
+            self.w_z_only = ttnn.slice(
+                self.w_qkvz, (0, 0, 0, c.conv_dim), (1, 1, c.hidden_size, c.conv_dim + c.value_dim)
+            )
             self.w_ba = c.w_ba.get_device_weight()
             self.w_out = c.w_out.get_device_weight()
             self.conv_taps = [t.get_device_weight() for t in c.conv_taps]
@@ -329,7 +337,9 @@ class GatedDeltaNet(LightweightModule):
             self.gates = GdnGates(dev, *c.gates_torch, c.num_v_heads) if c.gates_torch is not None else None
             self.conv2 = (
                 GdnConv2(dev, c.conv_w_torch, c.num_k_heads, c.head_k_dim, c.head_k_dim**-0.5)
-                if c.conv_w_torch is not None and c.num_k_heads == c.num_v_heads and c.head_k_dim == c.head_v_dim == 128
+                if c.conv_w_torch is not None
+                and c.num_k_heads == c.num_v_heads
+                and c.head_k_dim == c.head_v_dim == 128
                 and c.conv_kernel == 4
                 else None
             )
@@ -340,12 +350,20 @@ class GatedDeltaNet(LightweightModule):
             if self.rec is not None and V2_S0_CONST:
                 key = id(dev)
                 if key not in _S0_ZERO:
-                    _S0_ZERO[key] = ttnn.zeros((32, c.head_k_dim, c.head_v_dim), dtype=ttnn.float32,
-                                               layout=ttnn.TILE_LAYOUT, device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                    _S0_ZERO[key] = ttnn.zeros(
+                        (32, c.head_k_dim, c.head_v_dim),
+                        dtype=ttnn.float32,
+                        layout=ttnn.TILE_LAYOUT,
+                        device=dev,
+                        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    )
                 self.s0_zero = _S0_ZERO[key]
             self.conv_hist = ttnn.from_torch(
-                torch.zeros(1, c.conv_kernel - 1, c.conv_dim), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=dev, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                torch.zeros(1, c.conv_kernel - 1, c.conv_dim),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=dev,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )
             self.conv_start = ttnn.from_torch(
                 torch.zeros(1, dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=dev
@@ -392,7 +410,7 @@ class GatedDeltaNet(LightweightModule):
         return out, new_history
 
     def dual_spec(self, x_dtype, b: int, s: int, token_chunk: int | None):
-        """ (minimal edit,: the DUAL qkv + z row_matmul arguments (w, w2, out_dtype,
+        """The DUAL qkv + z row_matmul arguments (w, w2, out_dtype,
         fidelity) that forward would run for this call, or None when it would not (other path / dtypes). Used by
         tt/decoder_layer.py to run DUAL with the residual add + input RMSNorm in its prologue (forward(pre=...))."""
         self.load_device_weights()
@@ -441,7 +459,7 @@ class GatedDeltaNet(LightweightModule):
         if len(starts) == 1 and gdn_impl() == "v2" and s <= V2_MAX_S and self.config.conv_taps_bf16:
             return self._forward_v2(x, b, token_mask, seq_lens, out_dtype, pre=pre)
         assert pre is None, "pre (DUAL qkv/z from decoder_layer) needs the v2 path (dual_spec)"
-        if x.dtype == ttnn.bfloat8_b:  # gdn-pre bfp8 mixer input (PPLX_GDN_X_DTYPE); the chunked paths read bf16
+        if x.dtype == ttnn.bfloat8_b:  # bfp8 mixer input (PPLX_GDN_X_DTYPE); the chunked paths read bf16
             x = ttnn.typecast(x, ttnn.bfloat16)
         if len(starts) == 1:
             return self._forward_chunk(x, b, token_mask, None, None, True, out_dtype)[0]
@@ -485,14 +503,25 @@ class GatedDeltaNet(LightweightModule):
         splitz = "nosplitz" not in flags
         # fused gates generic_op (tt/gdn/gates.py): beta, g and the masked x in one pass over x
         fused_gates = (
-            self.gates is not None and "nogates" not in flags and x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b) and s % 32 == 0
+            self.gates is not None
+            and "nogates" not in flags
+            and x.dtype in (ttnn.bfloat16, ttnn.bfloat8_b)
+            and s % 32 == 0
         )
-        # conv2 GATES (gdn-pre): beta / g come out of conv2; x is read unmasked (conv2 resets its history at every
+        # conv2 GATES: beta / g come out of conv2; x is read unmasked (conv2 resets its history at every
         # sequence start, g's fold reset cuts the state at folded-in sequence starts: padded rows reach no valid token)
         cg = (
-            fused_gates and V2_CONV2_GATES and getattr(self.gates, "ab", False) and self.conv2 is not None
-            and splitz and "kdanorm" not in flags and self.gnorm is not None and ("conv2" in flags or V2_CONV2)
-            and "noconv2" not in flags and V2_QKV_BFP8 == "1" and "nocg" not in flags
+            fused_gates
+            and V2_CONV2_GATES
+            and getattr(self.gates, "ab", False)
+            and self.conv2 is not None
+            and splitz
+            and "kdanorm" not in flags
+            and self.gnorm is not None
+            and ("conv2" in flags or V2_CONV2)
+            and "noconv2" not in flags
+            and V2_QKV_BFP8 == "1"
+            and "nocg" not in flags
         )
         dec = None  # the gates' decay columns (V2_DECAY_PRE), consumed by the port
         if cg:
@@ -521,28 +550,48 @@ class GatedDeltaNet(LightweightModule):
             # PPLX_GDN_QKV_BFP8: qkv written in bfp8 (halves the write-bound projection's bytes and conv2's read).
             # "sim" = bfp8 write + typecast back to bf16 (accuracy check only), "1" = conv2 reads bfp8 directly
             qkv_dt = ttnn.bfloat8_b if V2_QKV_BFP8 in ("sim", "1") and self.conv2 is not None else ttnn.bfloat16
-            # (minimal edit,: qkv + z in ONE row-owning matmul (tt/mm_row.py DUAL: x read
+            # qkv + z in ONE row-owning matmul (tt/mm_row.py DUAL: x read
             # once, one weight stream) when both outputs share dtype + fidelity; PPLX_MM_ROW_DUAL=0 reverts
-            fq, fz = _proj_fid("qkv", p, getattr(self, "proj_hifi2", ())), _proj_fid("z", p, getattr(self, "proj_hifi2", ()))
+            fq, fz = _proj_fid("qkv", p, getattr(self, "proj_hifi2", ())), _proj_fid(
+                "z", p, getattr(self, "proj_hifi2", ())
+            )
             z_dt = ttnn.bfloat16 if "zbf16" in flags else ttnn.bfloat8_b
             if pre is not None:
                 # qkv, z already computed by DUAL with the add+norm prologue (tt/decoder_layer.py); x here is
                 # that op's normed (and pad-masked) output, read only by the gates kernel
                 qkvz, zt = pre
-            elif qkv_dt == z_dt and V2_QKV_BFP8 != "sim" and fq == fz and mc.mm_row.use_dual(
-                    x.device(), x.shape[-2], x.shape[-1], self.w_qkv_only.shape[-1], self.w_z_only.shape[-1], x.dtype,
-                    self.w_qkv_only.dtype, True, fidelity=fq) and self.w_z_only.dtype == self.w_qkv_only.dtype:
-                qkvz, zt = mc.mm_row.row_matmul(x, self.w_qkv_only, w2=self.w_z_only, out_dtype=qkv_dt, fidelity=fq)
+            elif (
+                qkv_dt == z_dt
+                and V2_QKV_BFP8 != "sim"
+                and fq == fz
+                and mc.mm_row.use_dual(
+                    x.device(),
+                    x.shape[-2],
+                    x.shape[-1],
+                    self.w_qkv_only.shape[-1],
+                    self.w_z_only.shape[-1],
+                    x.dtype,
+                    self.w_qkv_only.dtype,
+                    True,
+                    fidelity=fq,
+                )
+                and self.w_z_only.dtype == self.w_qkv_only.dtype
+            ):
+                qkvz, zt = mc.mm_row.row_matmul(
+                    x, self.w_qkv_only, w2=self.w_z_only, out_dtype=qkv_dt, fidelity=fq, **self._proj_mem(x, cd, qkv_dt)
+                )
             else:
-                qkvz = mc.prefill_matmul(x, self.w_qkv_only, out_dtype=qkv_dt, fidelity=fq)
+                qkvz = mc.prefill_matmul(
+                    x, self.w_qkv_only, out_dtype=qkv_dt, fidelity=fq, **self._proj_mem(x, cd, qkv_dt)
+                )
                 if qkv_dt == ttnn.bfloat8_b and V2_QKV_BFP8 == "sim":
                     qkvz = ttnn.typecast(qkvz, ttnn.bfloat16)
-                # z only feeds the gated norm's silu gate: bfp8 halves its write + read (gdn, layer
+                # z only feeds the gated norm's silu gate: bfp8 halves its write + read (layer time
                 # 32x512 7.00 -> 6.65 ms, 8x2048 6.21 -> 5.86, layer cos mean 0.999966 -> 0.999962); flag zbf16 reverts
-                zt = mc.prefill_matmul(x, self.w_z_only, out_dtype=z_dt, fidelity=fz)
+                zt = mc.prefill_matmul(x, self.w_z_only, out_dtype=z_dt, fidelity=fz, **self._proj_mem(x, vd, z_dt))
             if not fused_gates:
                 ba = mc.prefill_matmul(x, self.w_ba, out_dtype=ttnn.float32, fidelity=p.matmul_fidelity)
-        elif use_mm:  # dense's measured-best matmul config per shape (tt/mm_config.py), same dtypes / fidelity
+        elif use_mm:  # measured-best matmul config per shape (tt/mm_config.py), same dtypes / fidelity
             qkvz = mc.prefill_matmul(x, self.w_qkvz, out_dtype=ttnn.bfloat16, fidelity=p.matmul_fidelity)
             if not fused_gates:
                 ba = mc.prefill_matmul(x, self.w_ba, out_dtype=ttnn.float32, fidelity=p.matmul_fidelity)
@@ -559,15 +608,23 @@ class GatedDeltaNet(LightweightModule):
         _mark("in_proj")
 
         use_conv2 = (
-            self.conv2 is not None and fused_gates and splitz and "kdanorm" not in flags and self.gnorm is not None
-            and ("conv2" in flags or V2_CONV2) and "noconv2" not in flags
+            self.conv2 is not None
+            and fused_gates
+            and splitz
+            and "kdanorm" not in flags
+            and self.gnorm is not None
+            and ("conv2" in flags or V2_CONV2)
+            and "noconv2" not in flags
         )
         if use_conv2:
             if cg:
                 q, k, v, beta, g = self.conv2(qkvz, b, s, fold, gates=self.gates, xg=x)
             else:
-                o8 = ((V2_QKV_OUT_BFP8 or "qkvo8" in flags) and "noqkvo8" not in flags
-                      and self._port_ok(b, s, fold, flags))
+                o8 = (
+                    (V2_QKV_OUT_BFP8 or "qkvo8" in flags)
+                    and "noqkvo8" not in flags
+                    and self._port_ok(b, s, fold, flags)
+                )
                 q, k, v = self.conv2(qkvz, b, s, fold, out_dtype=ttnn.bfloat8_b if o8 else ttnn.bfloat16)
                 # q/k head-major [b/f*nv, f*s/32, 32, dk] (normed), v [b/f, f*s, vd]
             return self._v2_tail_conv2(q, k, v, beta, g, qkvz, zt, b, s, fold, use_mm, out_dtype, flags, dec=dec)
@@ -578,11 +635,17 @@ class GatedDeltaNet(LightweightModule):
             qkvz = ttnn.typecast(qkvz, ttnn.bfloat16)
         cfg = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=V2_CONV_CHANNELS)
         conv_kw = dict(program_config=cfg, actual_start=self.conv_start, predecessor_carry=self.conv_hist)
-        conv_fid = {"convhifi2": ttnn.MathFidelity.HiFi2, "convlofi": ttnn.MathFidelity.LoFi, "convfp32": ttnn.MathFidelity.HiFi4}
+        conv_fid = {
+            "convhifi2": ttnn.MathFidelity.HiFi2,
+            "convlofi": ttnn.MathFidelity.LoFi,
+            "convfp32": ttnn.MathFidelity.HiFi4,
+        }
         for f in flags:
             if f in conv_fid:  # A/B only: the op's default is HiFi4, bf16 dest
                 conv_kw["compute_kernel_config"] = ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=conv_fid[f], math_approx_mode=False, fp32_dest_acc_en=f == "convfp32",
+                    math_fidelity=conv_fid[f],
+                    math_approx_mode=False,
+                    fp32_dest_acc_en=f == "convfp32",
                     packer_l1_acc=False,
                 )
         km1 = c.conv_kernel - 1
@@ -647,9 +710,19 @@ class GatedDeltaNet(LightweightModule):
                 {"program_config": ttnn.ChunkGdnFusedProgramConfig(wave_heads=wave, producer_pool=pool)} if wave else {}
             )
             o_part, _ = ttnn.transformer.chunk_gated_delta_rule(
-                sl(q), sl(k), sl(v), sl(g), sl(beta),
-                scale=c.head_k_dim**-0.5, output_final_state=False, output_head_major=True, chunk_size=32,
-                eye=eye, tril=tril, ones=ones, masks=masks,
+                sl(q),
+                sl(k),
+                sl(v),
+                sl(g),
+                sl(beta),
+                scale=c.head_k_dim**-0.5,
+                output_final_state=False,
+                output_head_major=True,
+                chunk_size=32,
+                eye=eye,
+                tril=tril,
+                ones=ones,
+                masks=masks,
                 **({"num_key_heads": c.num_k_heads} if c.head_k_dim != c.head_v_dim else {}),
                 **rec_kw,
             )  # [rows*nv, S, dv] fp32 TILE
@@ -662,9 +735,7 @@ class GatedDeltaNet(LightweightModule):
         if "kdanorm" not in flags and self.gnorm is not None:
             # fused generic_op: rmsnorm(o) * w * silu(z), z read in place (tt/gdn/gated_norm.py)
             zsrc, goff = (zt, 0) if splitz else (qkvz, cd)
-            gated = self.gnorm(
-                o, zsrc, b, s, goff, ttnn.bfloat8_b if "gatedbf8" in flags else ttnn.bfloat16, fold=fold
-            )
+            gated = self.gnorm(o, zsrc, b, s, goff, ttnn.bfloat8_b if "gatedbf8" in flags else ttnn.bfloat16, fold=fold)
             ttnn.deallocate(o)
             ttnn.deallocate(qkvz)
             if splitz:
@@ -679,7 +750,13 @@ class GatedDeltaNet(LightweightModule):
         else:
             gate3, goff = ttnn.reshape(qkvz, (b, s, width)), cd
         normed = ttnn.experimental.kda.sigmoid_gated_rms_norm(
-            o, gate3, self.norm_w_raw, nv, epsilon=c.norm_eps, output_dtype=ttnn.bfloat16, gate_column_offset=goff,
+            o,
+            gate3,
+            self.norm_w_raw,
+            nv,
+            epsilon=c.norm_eps,
+            output_dtype=ttnn.bfloat16,
+            gate_column_offset=goff,
             memory_config=dram,
         )  # [B, S, vd] = rmsnorm(o) * w * sigmoid(z)
         ttnn.deallocate(o)
@@ -691,6 +768,12 @@ class GatedDeltaNet(LightweightModule):
         ttnn.deallocate(z)
         _mark("gated_norm")
         return self._out_proj(gated, use_mm, out_dtype)
+
+    @staticmethod
+    def _proj_mem(x, width, dtype) -> dict:
+        """memory_config argument of an input projection: L1 for a few rows (tt/placement.py), else not given."""
+        m = placement.mem(x.device(), (x.shape[-2], width), dtype, "proj")
+        return dict(memory_config=m) if m.buffer_type == ttnn.BufferType.L1 else {}
 
     def _rec_waves(self, bh, sr, flags):
         wave = next((int(f[4:]) for f in flags if f.startswith("wave")), V2_WAVE_HEADS)
@@ -705,16 +788,27 @@ class GatedDeltaNet(LightweightModule):
         nv = self.config.num_v_heads
         bh, sr = (b // fold) * nv, s * fold
         _, _, waves = self._rec_waves(bh, sr, flags)
-        return (len(waves) == 1 and bh <= 32 and self.rec is not None and V2_REC_PORT and "noport" not in flags
-                and self.rec.fits(bh, sr // 32))
+        return (
+            len(waves) == 1
+            and bh <= 32
+            and self.rec is not None
+            and V2_REC_PORT
+            and "noport" not in flags
+            and self.rec.fits(bh, sr // 32)
+        )
 
     def _hard_reset(self, b, s, fold, flags, splitz=True):
-        """ the conv2 path's port zeroes the state at folded-in row starts (see V2_HARD_RESET)."""
+        """The conv2 path's port zeroes the state at folded-in row starts (see V2_HARD_RESET)."""
         if fold <= 1 or not V2_HARD_RESET or "nohardreset" in flags:
             return False
         use_conv2 = (
-            self.conv2 is not None and self.gates is not None and splitz and "kdanorm" not in flags
-            and self.gnorm is not None and ("conv2" in flags or V2_CONV2) and "noconv2" not in flags
+            self.conv2 is not None
+            and self.gates is not None
+            and splitz
+            and "kdanorm" not in flags
+            and self.gnorm is not None
+            and ("conv2" in flags or V2_CONV2)
+            and "noconv2" not in flags
         )
         return use_conv2 and self._port_ok(b, s, fold, flags)
 
@@ -740,14 +834,33 @@ class GatedDeltaNet(LightweightModule):
         elif s0_const:
             s0 = self.s0_zero  # [32, dk, dv] zeros, heads 0..bh-1 read
         else:
-            s0 = ttnn.zeros((bh, dk, dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=q.device(), memory_config=dram)
+            s0 = ttnn.zeros(
+                (bh, dk, dv), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=q.device(), memory_config=dram
+            )
         kw = dict(
-            chunk_size=32, output_final_state=False, program_config=cfg, v_flat=True, HV=nv, qk_norm=False, scale=1.0,
-            qk_flat=False, Hk=0,
+            chunk_size=32,
+            output_final_state=False,
+            program_config=cfg,
+            v_flat=True,
+            HV=nv,
+            qk_norm=False,
+            scale=1.0,
+            qk_flat=False,
+            Hk=0,
         )
         if port:
             o, fs = self.rec(
-                q, k, v, g, beta, eye, tril, ones, masks, s0, nv,
+                q,
+                k,
+                v,
+                g,
+                beta,
+                eye,
+                tril,
+                ones,
+                masks,
+                s0,
+                nv,
                 o_dtype=ttnn.bfloat8_b if V2_O_BFP8 else ttnn.bfloat16 if V2_O_BF16 else ttnn.float32,
                 reset_chunks=(s // 32) if self._hard_reset(b, s, fold, flags) else 0,
                 fid=REC_FID_SHORT if (REC_FID_SHORT and s <= REC_FID_SHORT_MAX) else "",
@@ -761,8 +874,21 @@ class GatedDeltaNet(LightweightModule):
             off = 0
             for w in waves:
                 _PRIM.chunk_gdn_fused(
-                    q, k, v, g, beta, eye, tril, ones, masks, s0, num_heads=w, head_offset=off, o_out=o,
-                    final_state_out=fs, **kw,
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    eye,
+                    tril,
+                    ones,
+                    masks,
+                    s0,
+                    num_heads=w,
+                    head_offset=off,
+                    o_out=o,
+                    final_state_out=fs,
+                    **kw,
                 )
                 off += w
         ttnn.deallocate(fs)
@@ -785,16 +911,22 @@ class GatedDeltaNet(LightweightModule):
     def _out_proj(self, gated, use_mm, out_dtype):
         p = self.config.precision
         if use_mm:
-            from models.demos.pplx_embed_v2_context.tt import mlp as _mlp  # dense-5: PPLX_GDN_OUT_L1 (delta in L1)
+            from models.demos.pplx_embed_v2_context.tt import mlp as _mlp  # PPLX_GDN_OUT_L1 (delta in L1)
 
             odt = out_dtype or p.residual_dtype
             out = mc.prefill_matmul(
-                gated, self.w_out, out_dtype=odt, fidelity=_proj_fid("out", p),
+                gated,
+                self.w_out,
+                out_dtype=odt,
+                fidelity=_proj_fid("out", p),
                 memory_config=_mlp.delta_l1_config(gated.device(), gated.shape[-2], self.w_out.shape[-1], odt),
             )
         else:
             out = ttnn.linear(
-                gated, self.w_out, compute_kernel_config=p.matmul_ckc, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                gated,
+                self.w_out,
+                compute_kernel_config=p.matmul_ckc,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 dtype=out_dtype or p.residual_dtype,
             )
         ttnn.deallocate(gated)

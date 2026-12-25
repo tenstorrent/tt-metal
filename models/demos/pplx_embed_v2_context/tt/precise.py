@@ -1,24 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""Span-length-dependent precision (precision role, -PPLX iteration 4).
+"""Span-length-dependent precision.
 
 Why: pooling over a 1-5-token span exposes the per-token error that long spans average away. Some tokens are
 ill-conditioned (a small error anywhere flips their final state), and on them every precision cut of the fast
-policy adds up: integrator_robust tinyc:32 (bench-like tiny32c) int8 min cos head 0.721, all env precision knobs at
-max 0.987, + base matmul attention 0.997; every knob group is needed. Spans of >= 17 tokens hold >= 0.9956 on the fast policy.
+setting adds up: on a short-chunk test set (32-token rows) the int8 min cosine of the head was 0.721, all env precision
+knobs at max 0.987, + base matmul attention 0.997; every knob group is needed. Spans of >= 17 tokens hold >= 0.9956 on the fast path.
 
 What: a batch with ANY valid chunk span shorter than PRECISE_SPAN tokens (documents: chunk_token_spans; queries: the
 whole row) runs on a precise twin of the model: the same code, imported a second time with the precise env below
 (fp32 residual, bf16 weights and activations, HiFi4 everywhere, exact-softmax matmul attention, bring-up GDN and
 unfused norms), so every module
 constant read at import takes its precise value without touching the fast model's modules. Every other batch,
-e.g. the perf512 query rows (one 512-token span each) and documents of >= PRECISE_SPAN-token chunks, runs the fast
-model unchanged. The decision depends only on span lengths (allowed by the user, 18:14Z brief).
+e.g. query rows of one 512-token span each and documents of >= PRECISE_SPAN-token chunks, runs the fast
+model unchanged. The decision depends only on span lengths.
 
-Env: PPLX_PRECISE_SPAN (default 32; 0 disables the twin), PPLX_PRECISE_ROW (, default 64).
+Env: PPLX_PRECISE_SPAN (default 32; 0 disables the twin), PPLX_PRECISE_ROW (default 64).
 
- (per row, not per batch): the per-batch switch sent every real document batch with one short last chunk to the
-twin (bench 1024x8 31 -> 344 ms; user 19:54Z DOC SHAPE REGRESSION). Now only rows with a short span AND fewer than
+The choice is per row, not per batch: a per-batch switch sent every real document batch with one short last chunk
+to the twin (8 documents of 1024 tokens: 31 -> 344 ms). Only rows with a short span AND fewer than
 PRECISE_ROW valid tokens take the twin; a mixed batch is split into a fast sub-batch and a twin sub-batch (each trimmed to
 its own longest row) whose outputs are concatenated on device (SplitInputs in tt/model.py).
 """
@@ -30,24 +30,25 @@ import importlib
 import os
 import sys
 
-# 32 (NOT 16): at 16 an ill-conditioned 17-token chunk (HF ref norm 2.36) of shortin:8x2048:16:18 fails on the fast path,
-# int8 min 0.98368 (0.98680 with GDN L0/2 HiFi2 too; 0.99845 on the twin with 32),.
+# 32 (NOT 16): at 16 an ill-conditioned 17-token chunk (HF ref norm 2.36) of an 8x2048 short-chunk set fails on the
+# fast path, int8 min cosine 0.98368 (0.98680 with GDN L0/2 HiFi2 too; 0.99845 on the twin with 32).
 PRECISE_SPAN = int(os.environ.get("PPLX_PRECISE_SPAN", "32"))
 # only rows SHORTER than this many valid tokens take the twin (per row, see precise_rows); 0 = any row.
 PRECISE_ROW = int(os.environ.get("PPLX_PRECISE_ROW", "64"))
-# twin rows of >= this many valid tokens run the twin with the v2 GDN instead of the bring-up GDN
-# (chunk_gated_delta_rule):, twin + v2 GDN: tinyl:8x512:4:8 int8 min 0.99488 (bring-up 0.99544) at
-# 65.6 vs 180.7 ms, shortin:32x512 0.99922 (0.99939) at 231.7 vs 866.1 ms; but tinyc:32 (~16-token rows) 0.97926 FAIL
+# twin rows of >= this many valid tokens run the twin with the v2 GDN (_forward_v2 in tt/gated_deltanet.py) instead of the bring-up GDN
+# (chunk_gated_delta_rule): twin + v2 GDN: 8x512 rows with 4-8-token chunks int8 min cosine 0.99488 (bring-up 0.99544)
+# at 65.6 vs 180.7 ms, short chunks 32x512 0.99922 (0.99939) at 231.7 vs 866.1 ms; but ~16-token rows only 0.97926
 # (bring-up 0.99304). 0 = always the bring-up GDN.
-# Same seeds: shortin:32x512 0.98932 vs 0.99778,
-# tinyl:16x1024:5:9 0.99166 vs 0.99826, tinyl:32x512:4:8 0.98141 vs 0.98974 -> v2 twin is consistently worse: default OFF.
-PRECISE_V2_ROW = int(os.environ.get("PPLX_PRECISE_V2_ROW", "0"))  # OFF: same-seed A/B below
+# On the same inputs, v2 vs bring-up: short chunks 32x512 0.98932 vs 0.99778,
+# 16x1024 with 5-9-token chunks 0.99166 vs 0.99826, 32x512 with 4-8 0.98141 vs 0.98974
+# -> v2 twin is consistently worse: default OFF.
+PRECISE_V2_ROW = int(os.environ.get("PPLX_PRECISE_V2_ROW", "0"))
 # rows with a span shorter than this many tokens take the twin at ANY row length (1-5-token spans fail
 # on the fast path everywhere: see precise_rows).
-# 9: spans of 1-8 tokens fail often and badly on the fast path in long rows (: 6-8-token spans down to
-# 0.62 in tinyl:8x512:4:8, 4-5 down to 0.64); 9-16 fail rarely (min 0.948 over 371 chunks of tinyl:16x1024:5:9, 0.987 in
-# shortin:8x2048:5:10); 17-32 held >= 0.9968. Raising it to 16+ would send the bench's 1024-token rows (15-token chunks)
-# to the twin. Residual fast-path risk for 9-16-token spans in rows >= PRECISE_ROW: precision Track 2.
+# 9: spans of 1-8 tokens fail often and badly on the fast path in long rows (6-8-token spans down to
+# 0.62 cosine at 8x512, 4-5 down to 0.64); 9-16 fail rarely (min 0.948 over 371 chunks at 16x1024, 0.987 at
+# 8x2048); 17-32 held >= 0.9968. Raising it to 16+ would send ordinary 1024-token document rows (15-token chunks)
+# to the twin. A residual fast-path risk remains for 9-16-token spans in rows >= PRECISE_ROW.
 PRECISE_SPAN_ANY = int(os.environ.get("PPLX_PRECISE_SPAN_ANY", "9"))
 PKG = "models.demos.pplx_embed_v2_context.tt"
 
@@ -76,15 +77,16 @@ PRECISE_ENV = {
     "PPLX_MLP_SWIGLU_FP32ACC": "1",
     "PPLX_GDN_O_BF16": "0",
     "PPLX_GDN_PROJ_HIFI2_LAYERS": "",
-    "PPLX_GDN_DEFAULT_FLAGS": "",  # no fast-path GDN default flags (outlofi / gatedbf8) in the twin
-    "PPLX_GDN_QKV_OUT_BFP8": "0",  # gdn's qkvo8 (port shapes) never in the twin
+    "PPLX_GDN_DEFAULT_FLAGS": "",  # none of the fast path's default GDN flags in the twin
+    "PPLX_GDN_QKV_OUT_BFP8": "0",  # no bfp8 GDN q / k / v in the twin
     "PPLX_REC_FID_SHORT": "",  # no short-row recurrence fidelity cut in the twin
     "PPLX_ATTN_IMPL": "matmul",
-    # batched matmul attention (no per-row host loop): bit-identical, tinyc:32 replay 71.5 -> 62.6 ms, shortin:32x512
+    # batched matmul attention (no per-row host loop): bit-identical, 32-token rows 71.5 -> 62.6 ms, short chunks 32x512
     # 863.6 -> 854.0
     "PPLX_ATTN_MM_BATCHED": "1",
-    # bring-up structure: GDN through chunk_gated_delta_rule (no conv2 / port / fold), unfused add + RMSNorm, ttnn matmuls.
-    # Bench tiny32c min proj/int8 (, bench --configs 512x8): twin without these 0.97901/0.97809,
+    # bring-up structure: GDN through chunk_gated_delta_rule (no generic_op
+    # convolution or recurrence, no row folding), unfused add + RMSNorm, ttnn matmuls.
+    # Short-chunk set at 512x8, min proj/int8 cosine: twin without these 0.97901/0.97809,
     # + GDN base only 0.98986/0.98819, + all four 0.99824/0.99763
     "PPLX_GDN_IMPL": "base",
     "PPLX_FUSED_ADD_NORM": "0",
@@ -114,9 +116,9 @@ def precise_env(extra: dict | None = None):
 
 # a batch with a valid chunk span < HP_DOWN_SPAN tokens runs the bf16 copy of the down projection in
 # tt/mlp.py MLP_DOWN_BF16_LAYERS (layer 11: its massive-activation output column 0 shares bfp8 exponents with columns 1-15).
-# Short spans pool few tokens, so per-token error shows: 9-16-word spans (tinyl:16x1024:9:16) int8 min 0.970 -> 0.985,
-# mean 0.99544 -> 0.99587; bench docs worst mean 0.99614 -> 0.99678.
-# Long-span rows (spans >= 64 tokens: e.g. single-chunk 512-token rows) keep bfp8 (bf16 down costs +0.4 % perf512).
+# Short spans pool few tokens, so per-token error shows: 9-16-word spans int8 min cosine 0.970 -> 0.985,
+# mean 0.99544 -> 0.99587; documents: lowest mean cosine 0.99614 -> 0.99678.
+# Long-span rows (spans >= 64 tokens: e.g. single-chunk 512-token rows) keep bfp8 (bf16 down costs +0.4 % time at 512-token rows).
 # 0 = never, a huge value = always.
 HP_DOWN_SPAN = int(os.environ.get("PPLX_HP_DOWN_SPAN", "64"))
 
@@ -139,12 +141,13 @@ def needs_precise(spans, chunk_mask) -> bool:
 
 
 def precise_rows(spans, chunk_mask, attention_mask) -> list[int]:
-    """ PER-ROW routing. Row b takes the precise twin iff it has a valid chunk span shorter than
+    """PER-ROW routing. Row b takes the precise twin iff it has a valid chunk span shorter than
     PRECISE_SPAN tokens AND its valid length (attention_mask sum) is below PRECISE_ROW tokens, OR it has a valid span
     shorter than PRECISE_SPAN_ANY tokens (any row length). Depends only on span and row lengths.
     Evidence: 1-5-token spans fail at ANY row length (1-token spans cos 0.13-0.40 in
-    64..512-token rows, 4-5-token spans down to 0.48), spans >= 6 tokens in long rows hold >= 0.995 (shortin 8x1024:6:24
-    min 0.99513, 8x2048:16:18 0.99592) but 6-8 fail too with more samples (see PRECISE_SPAN_ANY). Bench document rows never take the twin."""
+    64..512-token rows, 4-5-token spans down to 0.48), spans >= 6 tokens in long rows hold >= 0.995 (8x1024 with
+    6-24-token chunks min 0.99513, 8x2048 with 16-18 0.99592) but 6-8 fail too with more samples (see PRECISE_SPAN_ANY).
+    """
     if PRECISE_SPAN <= 0:
         return []
     lengths = (spans[..., 1] - spans[..., 0]).long()

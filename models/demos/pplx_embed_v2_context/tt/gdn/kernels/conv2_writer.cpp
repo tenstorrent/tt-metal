@@ -22,7 +22,7 @@ void kernel_main() {
     constexpr auto q_args = TensorAccessorArgs<5>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
-    // GATES (gdn-pre): beta / g row tiles ([B, S, HV] fp32, page r) on the compute's schedule (gate gi before
+    // GATES: beta / g row tiles ([B, S, HV] fp32, page r) on the compute's schedule (gate gi before
     // conv unit gi * u_count / gn); beta's tile has b in columns 16..31: written face-swapped (0<->1, 2<->3)
     constexpr uint32_t GT = get_compile_time_arg_val(v_args.next_compile_time_args_offset());
     constexpr auto be_args = TensorAccessorArgs<v_args.next_compile_time_args_offset() + 1>();
@@ -62,7 +62,7 @@ void kernel_main() {
         cb_pop_front(cb_g, 1);
     };
 #ifdef CONV2_SPLIT
-    // (PPLX_CONV2_SPLIT): this RISC fills column tiles 2..3 of every unit for the bfp8 reader (same code as
+    // CONV2_SPLIT: this RISC fills column tiles 2..3 of every unit for the bfp8 reader (same code as
     // conv2_reader_bfp8.cpp for i = 0..1; scratch layout identical). The reader posts unit j (semaphore 0 = j + 1, 2 =
     // act write pointer) once its x tiles landed and act is reserved, and pushes act only after semaphore 1 = j + 1.
     // DEADLOCK RULE: never block on out(j) while the reader waits for help: compute produces out(j) only after

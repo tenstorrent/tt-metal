@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Row-owning matmul (-PPLX matmul role), reader / weight multicast (RISCV_0, NOC_0).
+// Row-owning matmul, reader / weight multicast (RISCV_0, NOC_0).
 // Every core owns `nrows` whole tile rows of x ([M, K], all K) and reads them once into the resident in0 CB. The
 // weight w [K, N] is streamed as full-K column panels (Kt x pw tiles, row-major in the CB): the sender core reads a
 // panel from DRAM and multicasts it to the same CB slot of every core (non-loopback multicast over the full grid
@@ -127,11 +127,11 @@ void kernel_main() {
             cb_scaler.push_back(1);
             cb_gamma.reserve_back(Kt);
             if constexpr (GROW0 == 8) {
-                // dense-5: bf16 gamma from this core's own row-major replica page ([cores, K] DRAM, RTA after the
+                // bf16 gamma from this core's own row-major replica page ([cores, K] DRAM, RTA after the
                 // mask): one 2*K-byte read staged in the LAST gamma tile (2 KB at K = 1024), scattered into row 0 of
                 // faces 0 / 1 of every tile (the last tile last: its sources live in its own faces 2 / 3), then the
                 // usual doubling. All cores reading the same 64 B of one [32, K] tensor was a DRAM hot spot (the
-                // add+norm op's twin of this read took 11-39 us,). Same CB bytes (bit-identical).
+                // add+norm op's twin of this read took 11-39 us). Same CB bytes (bit-identical).
                 static_assert(2 * Kt * 32 <= 2048, "replica row must fit in one bf16 tile");
                 constexpr uint32_t ROW = 32, FACE = 512;
                 const uint32_t gbase = cb_gamma.get_write_ptr();
