@@ -2267,7 +2267,8 @@ TEST_P(DriscServiceDeviceDriven, StartsStopsDiscardsAndRunsLongLists) {
         post(bank_list_command(slot, bank_base + resumed_list_addr, resumed_entries));
         uint32_t partial_stops = 0;
         bool stopped = true;
-        while (stopped && page(device_page_done_word) != posted) {
+        const auto deadline = std::chrono::steady_clock::now() + long_list_timeout;
+        while (stopped && page(device_page_done_word) != posted && std::chrono::steady_clock::now() < deadline) {
             start();
             stopped = stop();
             const uint32_t copied = landed() - landed_at_list;
