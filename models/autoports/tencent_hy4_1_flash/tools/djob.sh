@@ -1,0 +1,36 @@
+#!/bin/bash
+# djob.sh [-t timeout_s] [-w no_output_watchdog_s] [-n name] -- cmd...
+# One device job at a time (flock), a timeout, an output watchdog, tt-smi reset only after an unclean exit.
+# Log line per job in $WORK/jobs/jobs.tsv: start, end, seconds, rc, commit, name, command.
+CK=/home/ttuser/bringup-hy41-opus56/tt-metal; WORK=/home/ttuser/bringup-hy41-opus56/work
+T=600; W=240; N=job
+while [ $# -gt 0 ]; do case $1 in -t) T=$2; shift 2;; -w) W=$2; shift 2;; -n) N=$2; shift 2;; --) shift; break;; *) break;; esac; done
+cd $CK; source python_env/bin/activate
+export TT_METAL_HOME=$CK PYTHONPATH=$CK${PYTHONPATH:+:$PYTHONPATH} ARCH_NAME=blackhole
+export TT_METAL_CACHE=${TT_METAL_CACHE:-/home/ttuser/bringup-hy41-opus56/.cache/tt-metal-cache}
+LOG=$WORK/logs/$(date -u +%m%d_%H%M%S)_$N.log
+exec 9>$WORK/jobs/device.lock
+flock 9
+if lsof /dev/tenstorrent/* >/dev/null 2>&1; then echo "djob: boards busy with a process outside the queue:"; lsof /dev/tenstorrent/* | head -5; exit 97; fi
+S=$(date +%s); echo "djob[$N] start $(date -u +%FT%TZ) log $LOG"
+setsid "$@" >"$LOG" 2>&1 9>&- &
+P=$!; RC=; WHY=
+trap 'kill -TERM -- -$P 2>/dev/null; WHY=signal' TERM INT
+while kill -0 $P 2>/dev/null; do
+  sleep 1; NOW=$(date +%s)
+  if [ $((NOW-S)) -gt $T ]; then WHY=timeout; fi
+  if [ $((NOW-$(stat -c %Y "$LOG"))) -gt $W ]; then WHY=watchdog; fi
+  if [ -n "$WHY" ]; then
+    echo "djob: $WHY, killing" | tee -a "$LOG"
+    [ $WHY = watchdog ] && [ -n "$DJOB_TRIAGE" ] && timeout 90 python tools/triage/triage.py >"$LOG.triage" 2>&1
+    kill -TERM -- -$P 2>/dev/null; sleep 4; kill -KILL -- -$P 2>/dev/null; break
+  fi
+done
+wait $P; RC=$?; [ -n "$WHY" ] && RC=124
+E=$(date +%s)
+if [ $RC -ne 0 ] && { [ $RC -ge 124 ] || grep -qE "TT_THROW|TT_FATAL|critical" "$LOG"; }; then
+  echo "djob: unclean exit rc=$RC, reset"; sleep 1; tt-smi -r >>"$LOG.reset" 2>&1 || python -m tt_smi -r >>"$LOG.reset" 2>&1; sleep 60
+fi
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u -d @$S +%FT%TZ)" "$(date -u -d @$E +%FT%TZ)" $((E-S)) $RC "$(git rev-parse --short HEAD)" "$N" "$*" >> $WORK/jobs/jobs.tsv
+echo "djob[$N] rc=$RC $((E-S))s"; tail -n ${DJOB_TAIL:-40} "$LOG"
+exit $RC

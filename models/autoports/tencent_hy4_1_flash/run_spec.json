@@ -1,0 +1,114 @@
+{
+  "target": {
+    "name": "qb2",
+    "chips": 4,
+    "mesh": [
+      1,
+      4
+    ],
+    "mesh_device": "P300x2"
+  },
+  "budget_hours": 60.0,
+  "batch_sizes": [
+    1,
+    16
+  ],
+  "decode_contexts": [
+    4096,
+    32768,
+    131072,
+    1048576
+  ],
+  "prefill_lengths": [
+    128,
+    4096,
+    32768,
+    131072,
+    1048576
+  ],
+  "accuracy_long": 32768,
+  "dram_util_target": {
+    "util": 0.5,
+    "batch": 1,
+    "context": 32768
+  },
+  "limits": {
+    "min_context_per_request": 131072,
+    "max_context": "up to 1048576 where accuracy holds",
+    "users": "16; 8 only if the report shows with memory numbers that 16 cannot fit",
+    "min_shared_kv_tokens": 1048576,
+    "accuracy": "checked against the original weights at 32768 and at the longest context served",
+    "mixed_load": "16 users decoding while new 32768-token prompts arrive: report first token and tokens/s per user; target: no active user below 5 tokens/s"
+  },
+  "short_evals": [
+    "gpqa10",
+    "swe-bench-pro-short"
+  ],
+  "long_evals": [
+    "SWE-bench Pro V1",
+    "Terminal-Bench 2.1",
+    "GPQA Diamond",
+    "MMLU-Pro"
+  ],
+  "gates": {
+    "api_tests": {
+      "suite": "tenstorrent/tt-inference-server main, llm_module/test_vllm_chat_completions.py",
+      "pass": "22/22, no waivers"
+    },
+    "speed": {
+      "served_128_128_1_user": "FUNCTIONAL (served-speed skill); 50% DRAM utilization at batch 1, context 32768 is a target, not a gate"
+    },
+    "SWE-bench Pro V1": {
+      "tasks": 10,
+      "pass": "at least 3"
+    },
+    "Terminal-Bench 2.1": {
+      "tasks": 10,
+      "pass": "at least 3"
+    }
+  },
+  "report_only": {
+    "GPQA Diamond": "all 198",
+    "MMLU-Pro": "500 questions, seeded, spread over the categories"
+  },
+  "reference_scores": {
+    "SWE-bench Pro V1": {
+      "score": null,
+      "source": "none",
+      "setup": "no score for the served (instruct) model on the card"
+    },
+    "Terminal-Bench 2.1": {
+      "score": null,
+      "source": "none",
+      "setup": "no score for the served (instruct) model on the card"
+    },
+    "GPQA Diamond": {
+      "score": null,
+      "source": "none",
+      "setup": "no score for the served (instruct) model on the card"
+    },
+    "MMLU-Pro": {
+      "score": null,
+      "source": "none",
+      "setup": "card gives 71.1 for the BASE model, 5-shot; not comparable"
+    }
+  },
+  "card_sampling": {
+    "temperature": 0.9,
+    "top_p": 1.0,
+    "reasoning_effort": "high"
+  },
+  "started_at": "2026-12-25T23:14:25Z",
+  "stack": {
+    "name": "agentic-models",
+    "source": "tenstorrent/agentic-models@19d964d7ad6297e8356f4f896d5a29c1c308702d",
+    "tt_metal": "57d4ca8d9112119828b9c47dbc014116b570aa8c",
+    "tt_metal_patches": 36,
+    "vllm_tt_plugin": "f6fe76b63366053b648a7152e087daa3a507d033",
+    "vllm_tt_plugin_patches": 17,
+    "vllm": "0.32.0",
+    "tt_metal_base": "b5ad16ba147500c1f593dc55bc75fbfd39542dbe",
+    "vllm_tt_plugin_checkout": "/home/ttuser/bringup-hy41-opus56/vllm-tt-plugin",
+    "vllm_tt_plugin_base": "5731313efe3cefcf5931db016e0c53e793670bce"
+  }
+}
