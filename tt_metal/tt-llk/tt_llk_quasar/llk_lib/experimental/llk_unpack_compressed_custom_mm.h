@@ -63,6 +63,9 @@ inline void _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_()
  * @note The RISC-V does not have to wait for the enable to land before it pushes entries. The FIFO takes a store
  *       whether it is on or off, and the UNPACR0_TILEs that take the entries are behind the enable in the instruction
  *       stream.
+ * @note Turning the FIFO off and on again keeps the entries that are queued in it. The op can therefore be called
+ *       again right after its uninit, even when the new call pushes entries before the disable of the old one has
+ *       landed.
  */
 template <bool ENABLE>
 inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
