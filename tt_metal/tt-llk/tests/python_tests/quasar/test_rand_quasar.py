@@ -215,7 +215,7 @@ def _check_rand_properties(values: torch.Tensor, case: RandCase, output_format):
             repeating <= 1
         ), f"{repeating} of {len(passes)} SFPU passes repeat a value: two lanes share an index"
 
-    # One PRNG step covers a row pair (32 lanes = 2 face rows x FACE_C_DIM).
+    # One SFPU pass covers a row pair (32 lanes = 2 face rows x FACE_C_DIM); the index steps by 64 per pass.
     face_rows = values.reshape(-1, FACE_C_DIM)
     row_distinct = torch.tensor([torch.unique(r).numel() for r in face_rows])
     row_min = FACE_C_DIM // _RAND_ROW_MIN_DISTINCT_DIVISOR
@@ -226,7 +226,7 @@ def _check_rand_properties(values: torch.Tensor, case: RandCase, output_format):
     col_distinct = torch.tensor([torch.unique(c).numel() for c in face_rows.T])
     col_min = face_rows.shape[0] // _RAND_COL_MIN_DISTINCT_DIVISOR
     assert torch.all(col_distinct >= col_min), (
-        f"the PRNG does not advance per row pair: a face column holds only "
+        f"the index does not advance per pass: a face column holds only "
         f"{int(col_distinct.min())} distinct values over {face_rows.shape[0]} rows"
     )
     distinct_rows = torch.unique(face_rows, dim=0).shape[0]
@@ -338,7 +338,7 @@ _RAND_MIN_DIFFERENT_FRACTION = 0.9
 
 
 def _rand_seed_variant() -> QuasarSfpuVariant:
-    """Float32 end to end, so every PRNG bit the kernel keeps reaches L1."""
+    """Float32 end to end, so every hash bit the kernel keeps reaches L1."""
     return next(
         v
         for v in generate_quasar_sfpu_format_variants(
@@ -365,7 +365,7 @@ def test_rand_seed_quasar():
     for configuration in configs.values():
         configuration.prepare()
 
-    # Another seed runs in between, so an unseeded PRNG would not repeat run one.
+    # Another seed runs in between, so state left over from the previous run would not repeat run one.
     first = _run_rand(configs[_RAND_DEFAULT_SEED], format_variant, element_count)
     other = _run_rand(configs[_RAND_OTHER_SEED], format_variant, element_count)
     again = _run_rand(configs[_RAND_DEFAULT_SEED], format_variant, element_count)

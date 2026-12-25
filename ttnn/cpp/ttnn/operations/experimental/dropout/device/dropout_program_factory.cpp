@@ -64,10 +64,9 @@ uint32_t fmix32(uint32_t h) {
     return h;
 }
 
-// Every core's SFPU PRNG starts from its own seed, so cores sharing a seed would emit identical masks.
-// Hashed rather than strided: Quasar's init_prng_seed seeds lane i with seed + i * 0x9E3779B9, so a linear
-// per-core stride would make one core's lanes shifted copies of another's. All-ones is the XNOR-LFSR lock-up
-// state and dropout_init passes the seed to init_prng_seed unfiltered.
+// Every core gets its own seed, so cores sharing a seed would emit identical masks. Hashed rather than strided,
+// so nearby cores' seeds are unrelated. Wormhole and Blackhole seed the SFPU PRNG with it, and all-ones is the
+// XNOR-LFSR lock-up state there; Quasar hashes the seed into its key, where all-ones is harmless.
 // Shared by the cache-miss build and override_runtime_arguments, which must agree bit-for-bit.
 uint32_t per_core_seed(uint32_t seed, uint32_t tile_offset) {
     const uint32_t core_seed = fmix32(seed ^ fmix32(tile_offset + 0x632BE5ABu));

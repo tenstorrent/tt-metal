@@ -35,6 +35,13 @@ constexpr std::uint32_t RAND_KEY_LREG = p_sfpu::LREG6;  // the stream key, for t
 constexpr std::uint32_t RAND_CORE_STEP = 0x85EBCA77;    // separates the unseeded streams of different compute cores
 constexpr std::uint32_t RAND_COMPUTE_CORES = 4;         // compute cores per NEO
 
+// murmur3 fmix32 constants (seed -> key on the RISC).
+constexpr std::uint32_t FMIX32_SHIFT_1 = 16;
+constexpr std::uint32_t FMIX32_MUL_1 = 0x85EBCA6B;
+constexpr std::uint32_t FMIX32_SHIFT_2 = 13;
+constexpr std::uint32_t FMIX32_MUL_2 = 0xC2B2AE35;
+constexpr std::uint32_t FMIX32_SHIFT_3 = 16;
+
 // sfpi's SFPSHFT_MOD1_SHIFT_IMM (0) decodes as "shift by lreg_c", so spell out shift-by-imm12.
 constexpr std::uint32_t SFPSHFT_MOD1_IMM_SRC_C = 0b101;
 constexpr std::uint32_t SFPIADD_MOD1_IMM_NO_CC = sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE;
@@ -105,11 +112,11 @@ inline RandStream& _rand_stream_() { return rand_streams[_current_compute_core_(
 
 // murmur3 fmix32: related seeds give unrelated keys.
 inline std::uint32_t _rand_fmix32_(std::uint32_t h) {
-    h ^= h >> 16;
-    h *= 0x85EBCA6B;
-    h ^= h >> 13;
-    h *= 0xC2B2AE35;
-    h ^= h >> 16;
+    h ^= h >> FMIX32_SHIFT_1;
+    h *= FMIX32_MUL_1;
+    h ^= h >> FMIX32_SHIFT_2;
+    h *= FMIX32_MUL_2;
+    h ^= h >> FMIX32_SHIFT_3;
     return h;
 }
 
@@ -142,6 +149,13 @@ inline void _rand_load_fp32_(const std::uint32_t bits) {
     TT_SFPLOADI(LREG, sfpi::SFPLOADI_MOD0_UPPER, bits >> FP32_HALF_BITS /* imm16 */);
 }
 
+// Moves the counter past one face. Every face advances it the same way, drawn or not (dropout's p = 0), so later
+// faces' indices do not depend on what earlier faces did.
+template <int ITERATIONS>
+inline void _rand_advance_counter_(RandStream& stream) {
+    stream.counter += ITERATIONS * RAND_INDEX_STRIDE;
+}
+
 // Start of a face: INDEX_LREG = key + counter + lane id, the key in LREG6, the multiplier in LREG7, counter moved past
 // this face.
 template <std::uint32_t INDEX_LREG, int ITERATIONS>
@@ -150,7 +164,7 @@ inline void _rand_begin_face_(RandStream& stream) {
     _rand_load_fp32_<RAND_KEY_LREG>(stream.key);
     _rand_load_fp32_<INDEX_LREG>(stream.key + stream.counter);
     TTI_SFPIADD(0 /* imm12_math */, LANE_ID_LREG, INDEX_LREG, SFPIADD_MOD1_REG_NO_CC);
-    stream.counter += ITERATIONS * RAND_INDEX_STRIDE;
+    _rand_advance_counter_<ITERATIONS>(stream);
 }
 
 // One round: x ^= hi23(x * M) ^ (lo23(x * M) << 9). Both MUL24s read x before it changes, and each
@@ -195,14 +209,26 @@ inline void _rand_row_tail_() {
     TTI_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_6, 0 /* done */, 0 /* dest_reg_addr */);
 }
 
-// Starts a stream from `seed` and makes it the one later unseeded launches continue. Calling it again restarts it.
+/**
+ * @brief Start this launch's rand stream from @p seed and store @p seed in the math-thread GPRs.
+ * @tparam APPROXIMATION_MODE Unused.
+ * @param seed Seed of the stream; any value.
+ * @note Later launches that call calculate_rand without init_rand continue from this seed (e.g. ttnn.manual_seed
+ *       before sampling). Calling it again restarts both. Writes no Tensix state, so no sync is needed.
+ */
 template <bool APPROXIMATION_MODE /*unused*/>
 inline void init_rand(const std::uint32_t seed) {
     _rand_stream_seed_(_rand_stream_(), seed);
     _rand_set_persistent_seed_(seed);
 }
 
-// Seeds only this launch's stream and leaves the persistent GPR seed alone (rand_keyed_tile's per-tile key).
+/**
+ * @brief Start this launch's rand stream from @p seed without touching the persistent GPR seed.
+ * @tparam APPROXIMATION_MODE Unused.
+ * @param seed Seed of the stream; any value.
+ * @note Used by rand_keyed_tile for its per-tile key, so a keyed tile does not change what later unseeded launches
+ *       draw. Writes no Tensix state, so no sync is needed.
+ */
 template <bool APPROXIMATION_MODE /*unused*/>
 inline void rand_stream_init(const std::uint32_t seed) {
     _rand_stream_seed_(_rand_stream_(), seed);
