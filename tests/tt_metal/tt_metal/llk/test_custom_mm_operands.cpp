@@ -36,9 +36,10 @@ void run_custom_mm_operands(
     const Tile full;
     const auto activation_format = tt::DataFormat::Float16_b;
     // f32_weights: Float32 weights at a 32-bit Dest (plain mode only).
-    const auto weight_format = f32_weights ? tt::DataFormat::Float32
-                               : mode == 1 ? tt::DataFormat::Bfp8_b
-                                           : tt::DataFormat::Float16_b;
+    auto weight_format = mode == 1 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+    if (f32_weights) {
+        weight_format = tt::DataFormat::Float32;
+    }
     const auto a_bytes = tiny.get_tile_size(activation_format);
     const auto b_bytes = full.get_tile_size(weight_format);
     const CoreCoord core{0, 0};
