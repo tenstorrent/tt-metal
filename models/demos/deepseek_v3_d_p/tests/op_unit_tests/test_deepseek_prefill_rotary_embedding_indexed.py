@@ -19,6 +19,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3.reference.modeling_deepseek import rotate_half
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
@@ -1062,3 +1063,91 @@ def test_rotary_embedding_indexed_row_major_output_wide_prefix_one_core(device):
     one_core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
     row_major = rope(x, cos, sin, trans, 0, 0, concat_prefix=prefix, row_major_output=True, sub_core_grids=one_core)
     assert torch.equal(ttnn.to_torch(row_major), ttnn.to_torch(tiled))
+
+
+def test_rotary_embedding_indexed_grouped_heads(device, expect_error):
+    """Split and merge heads while rotating the tail. Every tile row crosses the grouping boundary."""
+    torch.manual_seed(123)
+    device.enable_program_cache()
+
+    def upload(x):
+        return ttnn.from_torch(x.contiguous(), device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    def pack(x, size):
+        batch, heads, rows, width = x.shape
+        return x.view(batch, heads // size, size, rows, width).transpose(2, 3).flatten(3)
+
+    cos = upload(torch.randn(1, 1, 64, 64))
+    sin = upload(torch.randn(1, 1, 64, 64))
+    transform = upload(get_rot_transformation_mat())
+
+    def rotate(x, **kwargs):
+        return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            x, cos, sin, transform, 0, 0, rotary_offset=32, rotary_dim=64, **kwargs
+        )
+
+    for iteration in range(2):
+        x = torch.randn(1, 6, 64, 96)
+        expected = ttnn.to_torch(rotate(upload(x)))
+        for src, dst in ((6, 1), (1, 3), (2, 3), (2, 1)):
+            output = rotate(upload(pack(x, src)), input_heads_per_group=src, output_heads_per_group=dst)
+            assert torch.equal(ttnn.to_torch(output), pack(expected, dst))
+        entries = device.num_program_cache_entries()
+        if iteration == 0:
+            warmed = entries
+        else:
+            assert entries == warmed
+
+    plain = upload(x)
+    with expect_error(RuntimeError, "heads per group must be positive"):
+        rotate(plain, input_heads_per_group=0)
+    with expect_error(RuntimeError, "tile-aligned head width"):
+        rotate(plain, input_heads_per_group=2)
+    with expect_error(RuntimeError, "output groups must contain whole heads"):
+        rotate(plain, output_heads_per_group=4)
+    with expect_error(RuntimeError, "rotary region must fit"):
+        rotate(plain, input_heads_per_group=3)
+    with expect_error(RuntimeError, "head grouping requires no external prefix"):
+        rotate(plain, output_heads_per_group=2, concat_prefix=plain)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole grouped row-major conversion")
+def test_rotary_embedding_indexed_grouped_rows(device, expect_error):
+    """Use ordinary rotation and explicit layout changes as the reference on both sides of SDPA."""
+    torch.manual_seed(23)
+
+    def upload(x, layout=ttnn.TILE_LAYOUT):
+        return ttnn.from_torch(x.contiguous(), device=device, dtype=ttnn.bfloat16, layout=layout)
+
+    cos = upload(torch.randn(1, 1, 64, 64))
+    sin = upload(torch.randn(1, 1, 64, 64))
+    transform = upload(get_rot_transformation_mat())
+
+    def rotate(tensor, **kwargs):
+        return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            tensor, cos, sin, transform, 0, 0, rotary_dim=64, rotary_offset=448, **kwargs
+        )
+
+    for _ in range(2):
+        x = torch.randn(1, 4, 64, 512)
+        expected = rotate(upload(x))
+        window_rows = rotate(upload(x), row_major_output=True)
+        assert window_rows.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert torch.equal(ttnn.to_torch(window_rows), ttnn.to_torch(expected))
+        packed = upload(x.transpose(1, 2).reshape(1, 1, 64, -1))
+        q = rotate(packed, input_heads_per_group=4, row_major_output=True)
+        assert q.layout == ttnn.ROW_MAJOR_LAYOUT
+        assert torch.equal(ttnn.to_torch(q), ttnn.to_torch(expected))
+
+        rows = upload(x, ttnn.ROW_MAJOR_LAYOUT)
+        grouped = ttnn.to_torch(expected).view(1, 2, 2, 64, 512).transpose(2, 3).flatten(3)
+        for pack in (False, True):
+            y = rotate(rows, output_heads_per_group=2, pack_bfp8=pack)
+            assert y.layout == ttnn.TILE_LAYOUT
+            ref = ttnn.typecast(upload(grouped), ttnn.bfloat8_b) if pack else upload(grouped)
+            assert y.dtype == ref.dtype and torch.equal(ttnn.to_torch(y), ttnn.to_torch(ref))
+
+    with expect_error(RuntimeError, "requires Blackhole BF16 head grouping"):
+        rotate(rows)
+    with expect_error(RuntimeError, "Only TILE layout is supported for BFLOAT8_B dtype"):
+        rotate(packed, input_heads_per_group=4, row_major_output=True, pack_bfp8=True)

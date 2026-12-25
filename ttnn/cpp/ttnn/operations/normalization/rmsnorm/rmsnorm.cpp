@@ -26,7 +26,8 @@ Tensor rms_norm(
     const std::optional<const Tensor>& residual_input_tensor,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<const prim::LayerNormProgramConfig>& program_config,
-    const std::optional<const DeviceComputeKernelConfig> compute_kernel_config) {
+    const std::optional<const DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<DataType>& dtype) {
     auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
     auto rank = input_tensor.logical_shape().size();
 
@@ -36,7 +37,7 @@ Tensor rms_norm(
 
     // For 0V tensors
     if (input_tensor.logical_volume() == 0) [[unlikely]] {
-        return ttnn::clone(input_tensor, /*dtype=*/std::nullopt, output_memory_config, compute_kernel_config);
+        return ttnn::clone(input_tensor, dtype, output_memory_config, compute_kernel_config);
     }
 
     // For 0D tensors
@@ -59,6 +60,9 @@ Tensor rms_norm(
         }
         if (bias.has_value()) {
             result = ttnn::add(result, bias.value(), /*output_dtype=*/std::nullopt, output_memory_config);
+        }
+        if (dtype && result.dtype() != *dtype) {
+            return ttnn::clone(result, dtype, output_memory_config, compute_kernel_config);
         }
         return result;
     }
@@ -92,7 +96,7 @@ Tensor rms_norm(
             input_tensor.tensor_spec().tile().get_height(),
             input_tensor.tensor_spec().tile().get_width())),
         kernel_config_val,
-        std::nullopt,  // dtype
+        dtype,
         prim::LayerNormType::RMSNORM);
 }
 
