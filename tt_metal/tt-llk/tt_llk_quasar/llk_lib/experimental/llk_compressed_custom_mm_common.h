@@ -38,8 +38,8 @@ constexpr std::uint32_t COMPRESSED_MM_L1_ADDRESS_UNIT_BYTES = 16;
 /**
  * @brief Returns true when an address is an L1 address in 16 B units, which the address of the weight stream must be.
  *
- * The stream address is added to every metadata word to make an ARG FIFO entry. An address inside L1 leaves the format
- * field of the entry alone. A byte address passed by mistake may not.
+ * The stream address is added to the metadata word of every stored tile to make its ARG FIFO entry. An address inside
+ * L1 leaves the format field of the entry alone. A byte address passed by mistake may not.
  *
  * @param l1_address: Address to check.
  */
