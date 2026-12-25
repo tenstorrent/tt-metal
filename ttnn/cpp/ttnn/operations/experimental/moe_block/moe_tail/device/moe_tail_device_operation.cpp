@@ -95,7 +95,7 @@ void MoETailDeviceOperation::validate_on_program_cache_miss(
         }
         TT_FATAL(!args.w_up.has_value(), "moe_tail: a model without a latent takes no w_up");
         TT_FATAL(
-            args.arrival.has_value() && args.staging.has_value(),
+            attributes.kind == TailKind::Owner || (args.arrival && args.staging && args.ready),
             "moe_tail: the all-to-all's persistent words are missing");
     }
     if (args.output.has_value()) {
@@ -117,6 +117,9 @@ MoETailDeviceOperation::spec_return_value_t MoETailDeviceOperation::compute_outp
     if (attributes.kind == TailKind::Engine) {
         rows = attributes.engine_plan->geometry.rows;
         columns = attributes.engine_plan->geometry.output_dim;
+    } else if (attributes.kind == TailKind::Owner) {
+        rows = attributes.all_to_all_plan->geometry.owned_rows;
+        columns = attributes.all_to_all_plan->geometry.hidden_dim;
     } else {
         rows = attributes.all_to_all_plan->geometry.rows;
         columns = attributes.all_to_all_plan->geometry.hidden_dim / attributes.all_to_all_plan->geometry.tp_size;

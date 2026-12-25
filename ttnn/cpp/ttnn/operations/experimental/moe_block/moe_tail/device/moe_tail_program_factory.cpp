@@ -195,7 +195,7 @@ std::array<Buffer*, 9> sources_of(const MoETailInputs& inputs, const Tensor& out
         buffer_of(inputs.shared_expert),
         buffer_of(inputs.w_up),
         output.buffer(),
-        inputs.ready.buffer(),
+        buffer_of(inputs.ready),
         buffer_of(inputs.arrival),
         buffer_of(inputs.staging),
         inputs.metadata.has_value() ? inputs.metadata->buffer() : buffer_of(inputs.actual_start),
@@ -398,13 +398,18 @@ TailAllToAllFactory::cached_mesh_workload_t TailAllToAllFactory::create_mesh_wor
     // (row blocks: the all-to-all kernels block themselves - no merged per-block programs)
     const auto& plan = *attributes.all_to_all_plan;
     // (kernels: 0 reader, 1 compute, 2 writer on the workers; 3 port reader, 4 port writer on the ports' union)
+    const bool owner_output = attributes.kind == TailKind::Owner;
+    std::vector<DataMovementPair> pairs = {{0, 2, core_ranges_of(plan.workers)}};
+    if (!owner_output) {
+        pairs.push_back({3, 4, plan.port_union});
+    }
     auto [workload, addresses] = one_program(
         all_to_all_workload(attributes, tensor_args, output, tensor_coordinates),
         *tensor_args.y_own.device(),
         all_to_all_cb::CB_ARGS,
-        {{0, 2, core_ranges_of(plan.workers)}, {3, 4, plan.port_union}},
+        pairs,
         sources_of(tensor_args, output),
-        "all-to-all");
+        owner_output ? "owner" : "all-to-all");
     return to_cached(*tensor_args.y_own.device(), workload, std::move(addresses));
 }
 
@@ -440,7 +445,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
     Buffer* w_up_buffer = args.w_up->buffer();
     Buffer* shared_expert_buffer = args.shared_expert->buffer();
     Buffer* output_buffer = output.buffer();
-    Buffer* ready_buffer = args.ready.buffer();
+    Buffer* ready_buffer = args.ready->buffer();
     // row blocks: every kernel loop over them itself (block b's rows of y_own / the shared expert / the output b x
     // stride further)
     const uint32_t row_blocks = std::max<uint32_t>(1, attributes.row_blocks);
@@ -887,9 +892,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
     Buffer* y_own_buffer = args.y_own.buffer();
     Buffer* shared_expert_buffer = args.shared_expert.has_value() ? args.shared_expert->buffer() : nullptr;
     Buffer* output_buffer = output.buffer();
-    Buffer* staging_buffer = args.staging->buffer();
-    Buffer* arrival_buffer = args.arrival->buffer();
-    Buffer* ready_buffer = args.ready.buffer();
+    const bool owner_output = attributes.kind == TailKind::Owner;
 
     auto virtual_core = [&](const CoreCoord& core) { return mesh->worker_core_from_logical_core(core); };
     auto node = [&](uint32_t mesh_row, uint32_t position) {
@@ -983,18 +986,24 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         ProgramDescriptor program_descriptor;
         // (the z-ready words, a row tile's 16 B apart: this call's, zeroed by each carrying port - the first CB on the
         // workers and the ports, so one address on all of them: a worker's get_write_ptr is the ports')
-        program_descriptor.cbs.push_back(
-            cb(CB_Z_READY,
-               workers.merge(port_cores),
-               16 * geometry.owned_row_tiles,
-               tt::DataFormat::UInt32,
-               16 * geometry.owned_row_tiles));
+        if (!owner_output) {
+            program_descriptor.cbs.push_back(
+                cb(CB_Z_READY,
+                   workers.merge(port_cores),
+                   16 * geometry.owned_row_tiles,
+                   tt::DataFormat::UInt32,
+                   16 * geometry.owned_row_tiles));
+        }
         if (skip_padding) {
             // (128 B pages: the readers' metadata words, the writers' 256 B on, the workers' zero tile 512 B on -
             // padded_row_tiles.hpp). Right after the z-ready words, ahead of the workers' and the ports' own CBs: a CB
             // on both core sets placed after them would sit above only one set's CBs and overlap the other's
             program_descriptor.cbs.push_back(
-                cb(CB_PADDING_SCRATCH, workers.merge(port_cores), 512 + kBf16TileBytes, tt::DataFormat::UInt32, 128));
+                cb(CB_PADDING_SCRATCH,
+                   owner_output ? workers : workers.merge(port_cores),
+                   512 + kBf16TileBytes,
+                   tt::DataFormat::UInt32,
+                   128));
         }
         // (every block worker_columns pages - the port's pages_per_run x runs_per_group: no block straddles a ring's
         // end)
@@ -1022,15 +1031,17 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
                ring_pages(2 * worker_columns, {worker_columns}) * kBf16TileBytes,
                bfloat16_format,
                kBf16TileBytes));
-        program_descriptor.cbs.push_back(
-            cb(CB_PORT_STAGING,
-               port_cores,
-               ring_pages(
-                   2 * geometry.runs_per_group * geometry.pages_per_run,
-                   {geometry.runs_per_group * geometry.pages_per_run}) *
-                   kBf16TileBytes,
-               bfloat16_format,
-               kBf16TileBytes));
+        if (!owner_output) {
+            program_descriptor.cbs.push_back(
+                cb(CB_PORT_STAGING,
+                   port_cores,
+                   ring_pages(
+                       2 * geometry.runs_per_group * geometry.pages_per_run,
+                       {geometry.runs_per_group * geometry.pages_per_run}) *
+                       kBf16TileBytes,
+                   bfloat16_format,
+                   kBf16TileBytes));
+        }
         if (skip_padding) {
             program_descriptor.cbs.push_back(cb(CB_LIVE_ROW_TILES, workers, 128, tt::DataFormat::UInt32, 128));
         }
@@ -1058,6 +1069,56 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
             {{names::kWorkerColumns, worker_columns},
              {names::kHasSharedExpert, has_shared_expert},
              {names::kRowBlocks, row_blocks}});
+        for (uint32_t worker_index = 0; worker_index < plan.workers.size(); ++worker_index) {
+            const CoreCoord& core = plan.workers[worker_index];
+            const uint32_t first_column = worker_index * worker_columns;
+            KernelDescriptor::RTArgList reader_args;
+            reader_args.push_back(y_own_buffer);
+            if (shared_expert_buffer != nullptr) {
+                reader_args.push_back(shared_expert_buffer);
+            } else {
+                reader_args.push_back(0u);
+            }
+            for (uint32_t value : {first_column, geometry.owned_row_tiles, geometry.hidden_tiles}) {
+                reader_args.push_back(value);
+            }
+            if (skip_padding) {
+                padding_args(reader_args, mesh_row, position);
+            }
+            worker_reader.emplace_runtime_args(core, reader_args);
+            worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
+        }
+        padding_config(worker_reader, true);
+        padding_config(worker_compute, false);
+        if (owner_output) {
+            auto writer = kernel(
+                "all_to_all/worker_owner_writer.cpp",
+                workers,
+                data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_0));
+            append_accessor(writer, output_buffer);
+            set_named_args(writer, {{names::kWorkerColumns, worker_columns}});
+            padding_config(writer, true);
+            for (uint32_t index = 0; index < plan.workers.size(); ++index) {
+                KernelDescriptor::RTArgList writer_args;
+                writer_args.push_back(output_buffer);
+                writer_args.push_back(index * worker_columns);
+                writer_args.push_back(geometry.owned_row_tiles);
+                writer_args.push_back(geometry.hidden_tiles);
+                if (skip_padding) {
+                    padding_args(writer_args, mesh_row, position);
+                }
+                writer.emplace_runtime_args(plan.workers[index], writer_args);
+            }
+            program_descriptor.kernels.push_back(std::move(worker_reader));
+            program_descriptor.kernels.push_back(std::move(worker_compute));
+            program_descriptor.kernels.push_back(std::move(writer));
+            workload.programs.push_back(
+                {ttnn::MeshCoordinateRange(mesh_coordinate, mesh_coordinate), std::move(program_descriptor)});
+            continue;
+        }
+        Buffer* staging_buffer = args.staging->buffer();
+        Buffer* arrival_buffer = args.arrival->buffer();
+        Buffer* ready_buffer = args.ready->buffer();
         // (NOC0: the staging buffer lands in DRAM through the NOC0 endpoint the port reader reads it through - a read
         // through the other NoC endpoint can return a page's previous contents after the write's ack, the BH DRAM
         // cross-port stale read; the worker reader, NOC1, reads only an earlier program's y and shared expert)
@@ -1090,8 +1151,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         append_accessor(port_sender, output_buffer);
         set_named_args(port_sender, port_named_args);
         set_named_args(port_sender, {{names::kOutputBlockStrideBytes, output_block_stride_bytes}});
-        padding_config(worker_compute, false);
-        for (auto* kernel_descriptor : {&worker_reader, &worker_writer, &port_reader, &port_sender}) {
+        for (auto* kernel_descriptor : {&worker_writer, &port_reader, &port_sender}) {
             padding_config(*kernel_descriptor, true);
         }
 
@@ -1226,21 +1286,6 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::all_to_all_workload(
         for (uint32_t worker_index = 0; worker_index < plan.workers.size(); ++worker_index) {
             const CoreCoord& core = plan.workers[worker_index];
             const uint32_t first_column = worker_index * worker_columns;
-            KernelDescriptor::RTArgList reader_args;
-            reader_args.push_back(y_own_buffer);
-            if (shared_expert_buffer != nullptr) {
-                reader_args.push_back(shared_expert_buffer);
-            } else {
-                reader_args.push_back(0u);
-            }
-            for (uint32_t value : {first_column, geometry.owned_row_tiles, geometry.hidden_tiles}) {
-                reader_args.push_back(value);
-            }
-            if (skip_padding) {
-                padding_args(reader_args, mesh_row, position);
-            }
-            worker_reader.emplace_runtime_args(core, reader_args);
-            worker_compute.runtime_args.emplace_back(core, std::vector<uint32_t>{geometry.owned_row_tiles});
             KernelDescriptor::RTArgList writer_args;
             writer_args.push_back(output_buffer);
             writer_args.push_back(staging_buffer);

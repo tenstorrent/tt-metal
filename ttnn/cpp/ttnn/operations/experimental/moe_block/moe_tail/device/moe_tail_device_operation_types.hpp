@@ -21,7 +21,7 @@ namespace ttnn::operations::experimental::moe_block::moe_tail {
 
 // Which program: TailEngine (a latent model: gather the latent over TP, rmsnorm, up projection, + the shared expert) or
 // the all-to-all (no latent: tilize the owner rows, + the shared expert, TP all-to-all).
-enum class TailKind : uint8_t { Engine = 0, AllToAll = 1 };
+enum class TailKind : uint8_t { Engine = 0, AllToAll = 1, Owner = 2 };
 
 struct MoETailParams {
     TailKind kind = TailKind::AllToAll;
@@ -73,8 +73,7 @@ struct MoETailInputs {
     std::optional<Tensor> shared_expert;  // engine: [1, 1, S/SP, H/TP]; all-to-all: [1, 1, S/N, H] or none; TILE, DRAM
     std::optional<Tensor> w_up;           // engine: prepare_moe_tail_weights' W' (DRAM, bank-sharded regions)
     // The resources' persistent words (tensor args, so a cache hit rebinds their addresses)
-    Tensor ready{};  // NOLINT(readability-redundant-member-init): an explicit default constructor; the fence's ready
-                     // word on every port core (the per-row-tile words are per-call CBs)
+    std::optional<Tensor> ready;    // engine and all-to-all port fence
     std::optional<Tensor> arrival;  // all-to-all: the ports' arrival counters
     std::optional<Tensor> staging;  // all-to-all: z [1, 1, S/N, H] TILE, DRAM (the blocks for other chips)
     std::optional<Tensor> output;   // preallocated output
