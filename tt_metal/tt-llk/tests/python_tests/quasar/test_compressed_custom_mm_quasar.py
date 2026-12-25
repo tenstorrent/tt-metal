@@ -73,7 +73,7 @@ WEIGHT_ASSIGNMENTS = {
 }
 
 # (ct_dim, kt_dim, M): a single tile, the widest output that fits the Dest section with 8 and with 1
-# in0 rows, and odd sizes.
+# in0 rows, and two small grids for M = 4 and M = 2, the first of them with odd sizes.
 CT_KT_ROWS = [
     (1, 1, 1),
     (32, 2, 8),
