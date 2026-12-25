@@ -118,8 +118,27 @@ def fused_handoff(fused_native):
     return step, payload
 
 
-def test_mhc_post_norm_is_deterministic(device, fused_native):
-    native, _, _ = fused_native
+@pytest.fixture(params=["mix", "engram"])
+def post_norm_case(request, device, fused_native):
+    native, wrap, _ = fused_native
+    if request.param == "mix":
+        yield native, False
+        return
+
+    rng = torch.Generator().manual_seed(19)
+
+    def put(rows, width, dtype):
+        tensor = torch.randn(1, 1, rows, width, generator=rng)
+        return ttnn.from_torch(tensor, layout=ttnn.TILE_LAYOUT, device=device, dtype=dtype)
+
+    fp32, bf16 = ttnn.float32, ttnn.bfloat16
+    args = put(160, 20480, fp32), put(160, 25600, bf16), put(160, 4, fp32), put(160, 4, fp32), put(1, 5120, bf16)
+    yield lambda: wrap.engram_norm(*args), True
+    free(args)
+
+
+def test_mhc_post_norm_is_deterministic(device, post_norm_case):
+    native, _ = post_norm_case
     for tensor in native():
         ttnn.copy(tensor, ttnn.empty_like(tensor))
     failure = check_determinism(device, native, lambda: TracedStep(device, native))
@@ -180,7 +199,7 @@ def test_mhc_performance(device, path, request, capsys):
         gate(f"mHC {path} 160", results)
 
 
-def post_norm_resource_floors(tokens, width, grid):
+def post_norm_resource_floors(tokens, width, grid, engram):
     # Each worker processes a 32x256 block. Full row tiles read the FP32 projection weights
     # through multicast. Count on-device DRAM traffic (including all padded coefficient and logit tiles).
     rows, blocks = tokens // 32, (width + 255) // 256
@@ -189,24 +208,24 @@ def post_norm_resource_floors(tokens, width, grid):
     # On the calibrated Galaxy the five vertically adjacent workers share each FP32
     # weight page. A harvested topology with a discontinuity uses rows independent reads.
     weight_reads = 4 * width * 32 * 4
-    traffic += weight_reads + rows * (width * 2 + blocks * 3 * 4096 + 4096)
+    traffic += weight_reads + rows * (width * 2 + blocks * (2 if engram else 3) * 4096 + 4096)
     # Optimistic 1.35-GHz Blackhole floors. Matrix projection pads its 24 outputs to 32,
     # HiFi4 issues 1,024 FLOPs/core/cycle. A 32-lane SFPU needs at least 5 terms per
     # updated stream and 4 for collapse. Omit loads/stores, RMS, peer reduction and stalls.
     return {
         "DRAM": traffic / 512,
         "matrix": (2 * tokens * 4 * width * 32) / (workers * 1024 * 1.35),
-        "SFPU": tokens * width * (4 * 5 + 4) / (workers * 32 * 1.35),
+        "SFPU": tokens * width * (4 * (2 if engram else 5) + 4) / (workers * 32 * 1.35),
     }
 
 
 @pytest.mark.requires_host_iommu
 @skip_with_watcher("Watcher changes device timing")
 @skip_with_llk_assert("LLK asserts change device timing")
-def test_mhc_post_norm_performance(device, fused_native):
+def test_mhc_post_norm_performance(device, post_norm_case):
     require_realtime_profiler("Flash post-normalization")
     tokens, width = 160, 5120
-    native, _, _ = fused_native
+    native, engram = post_norm_case
 
     def run():
         for _ in range(11):
@@ -220,14 +239,14 @@ def test_mhc_post_norm_performance(device, fused_native):
     ]
     assert len(samples) == 11, samples
     measured = median(samples[1:])
-    bounds = post_norm_resource_floors(tokens, width, device.compute_with_storage_grid_size())
+    bounds = post_norm_resource_floors(tokens, width, device.compute_with_storage_grid_size(), engram)
     limit = max(bounds, key=bounds.get)
     print(
         f"post_norm {measured:.0f} ns, samples {samples[1:]}, model floors ns {bounds}, "
         f"full-overlap limit {limit}, utilization { {k: round(v/measured, 3) for k,v in bounds.items()} }"
     )
     # BH Galaxy Rev B at 1.35 GHz, median of ten launches after warmup.
-    target_ns = 132_031
+    target_ns = 130_424 if engram else 132_031
     assert 0.90 * target_ns <= measured <= 1.10 * target_ns, (measured, target_ns)
 
 

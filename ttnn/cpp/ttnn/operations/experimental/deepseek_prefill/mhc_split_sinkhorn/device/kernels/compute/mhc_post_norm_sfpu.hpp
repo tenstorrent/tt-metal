@@ -63,6 +63,27 @@ template <int H>
 void mix_half() {
     mix_vectors<16 * H>(std::make_integer_sequence<int, 16>{});
 }
+// With identity mixing, apply each stream's own gate to the same value.
+// Tile 0 holds the broadcast gates, in the same lane order as the incoming pre.
+template <int V>
+sfpi_inline void gated_vector() {
+    constexpr int block = 4 * (V >> 4) + ((V >> 1) & 3);
+    const vFloat value = dst_reg[T * CF + V];
+    vFloat acc[N];
+#pragma GCC unroll 4
+    for (int k = 0; k < N; ++k) {
+        acc[k] = value * vFloat(dst_reg[8 * k + block]) + vFloat(dst_reg[T * (CF + 1 + k) + V]);
+    }
+    store_update<V>(acc);
+}
+
+template <int... Vs>
+sfpi_inline void gated_vectors(std::integer_sequence<int, Vs...>) {
+    (gated_vector<Vs>(), ...);
+}
+
+void gated_update() { gated_vectors(std::make_integer_sequence<int, T>{}); }
+
 // DEST tile A += DEST tile B, lane-wise (fp32).
 template <int A, int B>
 void add_tiles() {

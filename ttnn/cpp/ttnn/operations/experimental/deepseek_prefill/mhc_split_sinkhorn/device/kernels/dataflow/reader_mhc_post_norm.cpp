@@ -22,9 +22,10 @@ void kernel_main() {
     const uint32_t row = get_arg_val<uint32_t>(6);
     const uint32_t start = get_arg_val<uint32_t>(7) * block_width;
     const uint32_t count = get_arg_val<uint32_t>(8);
-    constexpr uint32_t raw_tiles = 3;
-    // Read [post, comb, pre]. The comb address is the last tensor argument.
-    constexpr uint32_t args[] = {2, 9, 3};
+    constexpr bool engram = get_named_compile_time_arg_val("engram");
+    constexpr uint32_t raw_tiles = engram ? 2 : 3;
+    // Read [post, comb, pre] or just [gate, pre]. The optional comb is the last argument.
+    constexpr uint32_t args[] = {2, engram ? 3u : 9u, 3};
     cb_reserve_back(raw, raw_tiles);
     for (uint32_t i = 0; i < raw_tiles; ++i) {
         const auto tensor = TensorAccessor(fp, get_arg_val<uint32_t>(args[i]));
@@ -34,6 +35,8 @@ void kernel_main() {
     cb_push_back(raw, raw_tiles);
 
     // One block fits in each FIFO. Issue independent reads for every stream.
+    // Engram stores the shared value after four keys in each projected row.
+    const uint32_t value_row = engram ? row * (n + 1) + n : row;
     cb_reserve_back(streams, n * count);
     cb_reserve_back(sublayer, count);
     const uint32_t x_base = get_write_ptr(streams);
@@ -42,7 +45,7 @@ void kernel_main() {
     // soon as its four streams and sublayer tile are resident.
     auto issue = [&](uint32_t c) {
         noc_async_read_set_trid(1 + c);
-        noc_async_read(h.get_noc_addr(row * cols + start + c), h_base + 2048 * c, 2048);
+        noc_async_read(h.get_noc_addr(value_row * cols + start + c), h_base + 2048 * c, 2048);
         for (uint32_t i = 0; i < n; ++i) {
             noc_async_read(
                 x.get_noc_addr((row * n + i) * cols + start + c), x_base + stream_bytes * (n * c + i), stream_bytes);
@@ -74,7 +77,7 @@ void kernel_main() {
     if constexpr (weight_rows > 1) {
         // All workers reserve the full weight FIFO once at the same L1
         // address. Each page has exactly one writer, including locally.
-        const uint32_t first = get_arg_val<uint32_t>(10);
+        const uint32_t first = get_arg_val<uint32_t>(engram ? 9 : 10);
         const uint32_t x0 = first >> 16, y0 = first & 0xffff;
         for (uint32_t tile = row; tile < n * block_width; tile += weight_rows) {
             const uint32_t offset = n * (tile % block_width) + tile / block_width;
