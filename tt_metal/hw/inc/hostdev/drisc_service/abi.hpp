@@ -275,12 +275,13 @@ static_assert(sizeof(ServiceHeader) <= NOC_ALIGNMENT);
 // those in flight finish, and publishes holds as ControlPage::holds_acked. From then until the next start it sends
 // nothing for this client but control pages; other clients of the seat keep copying.
 // Start again only once holds_acked has reached holds: a start before that puts the ack off to the next stop.
-// To drop commands before a start: write discard, then raise run. The start copies none of them.
+// To drop commands before a start: write discard, and raise run once it has landed. The start copies none of them.
 struct DevicePacing {
     uint32_t enabled;               // host: nonzero for a device-paced slot
     int32_t run;                    // device: copies while positive
     uint32_t holds;                 // device: stops so far
-    uint32_t discard;               // device: commands below this index are dropped, and count as completed
+    uint32_t discard;               // device: commands below this index are dropped, and count as completed.
+                                    // A refused stream may instead stay until the detach.
     uint32_t noc0_write_vc_plus_1;  // host: 0 writes on the seat's NoC
 };
 
