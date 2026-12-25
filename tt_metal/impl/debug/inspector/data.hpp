@@ -30,8 +30,8 @@ class Data {
 public:
     ~Data();
 
-    // Fills in one page of getPrograms: the programs from first_program_id on, until they take page_words or more. The
-    // message can be larger than that: by its last program, and by about ten words per program, which are not counted.
+    // Fills in one page of getPrograms: the programs from first_program_id on that fit in page_words. A program that is
+    // larger than that gets a page of its own. Pointers between the segments of the message are not counted.
     static void populate_programs_page(
         rpc::Inspector::GetProgramsResults::Builder results,
         const std::map<uint64_t, ProgramData>& programs_data,

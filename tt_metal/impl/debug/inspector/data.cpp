@@ -34,8 +34,8 @@
 
 namespace tt::tt_metal::inspector {
 
-// 8 MiB, far below the 64 MiB that Cap'n Proto allows in a message: a page can be over this size by its last program,
-// and a reader with the default limit counts data again each time it reads it.
+// 8 MiB, far below the 64 MiB that Cap'n Proto allows in a message: pointers between its segments come on top, and a
+// reader with the default limit counts data again each time it reads it.
 static constexpr uint64_t PROGRAMS_PAGE_WORDS = 8 * 1024 * 1024 / sizeof(::capnp::word);
 
 std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
@@ -131,20 +131,25 @@ void Data::populate_programs_page(
     const std::map<uint64_t, ProgramData>& programs_data,
     uint64_t first_program_id,
     uint64_t page_words) {
-    // A list needs its length up front, and how many programs fit shows only as they are filled in.
-    const auto orphanage = ::capnp::Orphanage::getForMessageContaining(results);
+    // A list needs its length up front, and only a finished program shows if it still fits. Programs are built in a
+    // message of their own, because one that doesn't fit would leave a hole of its size in the results.
+    ::capnp::MallocMessageBuilder scratch;
     std::vector<::capnp::Orphan<rpc::ProgramData>> page;
     uint64_t words = 0;
     auto it = programs_data.lower_bound(first_program_id);
-    for (; it != programs_data.end() && words < page_words; ++it) {
-        auto& program = page.emplace_back(orphanage.newOrphan<rpc::ProgramData>());
+    for (; it != programs_data.end(); ++it) {
+        auto program = scratch.getOrphanage().newOrphan<rpc::ProgramData>();
         populate_program(program.get(), it->second, it->first);
         words += program.getReader().totalSize().wordCount;
+        if (words > page_words && !page.empty()) {
+            break;  // it starts the next page
+        }
+        page.push_back(std::move(program));
     }
 
     auto programs = results.initPrograms(page.size());
     for (size_t i = 0; i < page.size(); ++i) {
-        programs.adoptWithCaveats(i, std::move(page[i]));
+        programs.setWithCaveats(i, page[i].getReader());
     }
     // Program ids start at 0, so 0 never comes after another one.
     results.setNextProgramId(it == programs_data.end() ? 0 : it->first);
