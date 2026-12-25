@@ -140,18 +140,21 @@ std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
     if (!dm::has_non_default_tile_padding(input)) {
         return std::nullopt;
     }
-    if (output == nullptr || !spans_padded_hw(*output, input)) {
+    // An output that has the padding tiles as padding too takes the result through a temporary instead.
+    if (output == nullptr || dm::has_non_default_tile_padding(*output) || !spans_padded_hw(*output, input)) {
         return dm::with_default_tile_padding(input, sub_core_grids);
     }
-    // The output is shaped like the padded H and W, so those stay; padding in an outer dim would be reduced as data.
+    // The output's own data covers the padded H and W, so the input's does too: view the padding as data, or a fill of
+    // the last tile's padding would use the logical shape's tile grid. Padding in an outer dim is still not data.
     const auto& padded = input.padded_shape();
     ttnn::Shape target = input.logical_shape();
     target[-1] = padded[-1];
     target[-2] = padded[-2];
-    if (target == padded) {
-        return std::nullopt;
-    }
-    return with_whole_padding_tiles(dm::with_default_tile_padding(input, sub_core_grids), target, sub_core_grids);
+    const auto planes =
+        target == padded
+            ? input
+            : with_whole_padding_tiles(dm::with_default_tile_padding(input, sub_core_grids), target, sub_core_grids);
+    return ttnn::experimental::view(planes, target, target);
 }
 
 ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
@@ -162,11 +165,8 @@ ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
         output.device());
 }
 
-void copy_into_padded_output(
-    const ttnn::Tensor& result,
-    const ttnn::Tensor& output,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
-    ttnn::copy(with_whole_padding_tiles(result, output.padded_shape(), sub_core_grids), output);
+void copy_into_padded_output(const ttnn::Tensor& result, const ttnn::Tensor& output) {
+    ttnn::copy(with_whole_padding_tiles(result, output.padded_shape(), std::nullopt), output);
 }
 
 }  // namespace reduction_common

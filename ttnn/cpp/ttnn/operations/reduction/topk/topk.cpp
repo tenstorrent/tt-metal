@@ -471,6 +471,10 @@ std::vector<Tensor> topk(
         "shape {}): the indices would be copied into it after the signal",
         std::get<1>(*preallocated_output_tensors).logical_shape(),
         std::get<1>(*preallocated_output_tensors).padded_shape());
+    TT_FATAL(
+        !sub_core_grids.has_value() || !(copy_values || copy_indices),
+        "TopK: sub_core_grids is not supported with an output tensor that has whole padding tiles: the copy into it "
+        "uses the whole grid");
     if (copy_values || copy_indices || dm::has_non_default_tile_padding(input_tensor) ||
         (indices_tensor.has_value() && dm::has_non_default_tile_padding(*indices_tensor))) {
         Tensor new_values;
@@ -502,12 +506,12 @@ std::vector<Tensor> topk(
             prefetcher_signal_id);
         if (copy_values) {
             auto& values = std::get<0>(*preallocated_output_tensors);
-            reduction_common::copy_into_padded_output(results[0], values, sub_core_grids);
+            reduction_common::copy_into_padded_output(results[0], values);
             results[0] = values;
         }
         if (copy_indices) {
             auto& indices = std::get<1>(*preallocated_output_tensors);
-            reduction_common::copy_into_padded_output(results[1], indices, sub_core_grids);
+            reduction_common::copy_into_padded_output(results[1], indices);
             results[1] = indices;
         }
         return results;

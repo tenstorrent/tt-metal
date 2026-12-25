@@ -216,6 +216,48 @@ def test_accumulation_into_output_with_whole_padding_tiles(device, op):
     assert_equal(ttnn.to_torch(getattr(ttnn, op)(_plain(device, x), dim=-1)), ttnn.to_torch(output))
 
 
+@pytest.mark.parametrize("op", ["fast_reduce_nc", "prod"])
+@pytest.mark.parametrize("output_width", [70, 128], ids=["padding_tiles", "covers_padding"])
+def test_nc_reduction_with_a_partial_last_tile(device, op, output_width):
+    """The input's last data tile is partly padding and a whole padding tile follows it. The output has the padding
+    tile either as padding or as data. The input must not change."""
+    torch.manual_seed(0)
+    x = (torch.rand([1, 2, 64, 70]) + 0.5).bfloat16()
+    padded = _padded(device, x, [1, 2, 64, 128])
+    output = ttnn.reshape(
+        _plain(device, torch.zeros([1, 1, 64, 128]), ttnn.bfloat16),
+        ttnn.Shape([1, 1, 64, output_width]),
+        ttnn.Shape([1, 1, 64, 128]),
+    )
+    expected = _plain(device, torch.zeros([1, 1, 64, 70]), ttnn.bfloat16)
+    if op == "prod":
+        ttnn.prod(padded, output, dims=[1])
+        ttnn.prod(_plain(device, x), expected, dims=[1])
+        padding = PAD_VALUE**2
+    else:
+        ttnn.experimental.fast_reduce_nc(padded, dims=[1], output=output)
+        ttnn.experimental.fast_reduce_nc(_plain(device, x), dims=[1], output=expected)
+        padding = PAD_VALUE * 2
+    result = ttnn.to_torch(output)
+    assert_equal(ttnn.to_torch(expected), result[..., :70])
+    assert (result[..., 70:] == padding).all()
+    assert_equal(x, ttnn.to_torch(padded))
+
+
+@pytest.mark.parametrize("op", ["fast_reduce_nc", "topk"])
+def test_padded_output_rejects_sub_core_grids(device, op, expect_error):
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+    values = _padded_output(device, [1, 1, 64, 64], [1, 1, 64, 96], ttnn.bfloat16)
+    with expect_error(RuntimeError, "sub_core_grids is not supported with an output"):
+        if op == "topk":
+            indices = _plain(device, torch.zeros([1, 1, 64, 64], dtype=torch.int32), ttnn.uint16)
+            x = _plain(device, torch.randn([1, 1, 64, 128]).bfloat16())
+            ttnn.topk(x, 64, dim=-1, output_tensor=(values, indices), sub_core_grids=cores)
+        else:
+            x = _plain(device, torch.randn([1, 2, 64, 64]).bfloat16())
+            ttnn.experimental.fast_reduce_nc(x, dims=[1], output=values, sub_core_grids=cores)
+
+
 def test_topk_rejects_a_signal_before_the_copy_into_padded_indices(device, expect_error):
     x = _plain(device, torch.randn([1, 1, 32, 64]).bfloat16())
     outputs = (

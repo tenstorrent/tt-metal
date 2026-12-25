@@ -50,7 +50,13 @@ ttnn::Tensor fast_reduce_nc(
     // The device op writes its pages in the order of the input's tile grid, so an output with whole padding tiles that
     // the input doesn't have takes a copy.
     namespace dm = operations::data_movement;
-    if (output.has_value() && dm::has_non_default_tile_padding(*output) && !dm::has_non_default_tile_padding(input)) {
+    if (output.has_value() && dm::has_non_default_tile_padding(*output)) {
+        TT_FATAL(
+            !sub_core_grids.has_value(),
+            "fast_reduce_nc: sub_core_grids is not supported with an output that has whole padding tiles (shape {}, "
+            "padded shape {}): the copy into it uses the whole grid",
+            output->logical_shape(),
+            output->padded_shape());
         const auto result = fast_reduce_nc(
             input,
             dims,
@@ -62,7 +68,7 @@ ttnn::Tensor fast_reduce_nc(
             fp32_intermediate_stages,
             fast_and_approximate_mode,
             post_mul_scaler);
-        reduction_common::copy_into_padded_output(result, *output, sub_core_grids);
+        reduction_common::copy_into_padded_output(result, *output);
         return *output;
     }
 
