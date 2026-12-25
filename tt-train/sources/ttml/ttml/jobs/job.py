@@ -9,14 +9,12 @@ GRPO, or a fused specialized trainer) implements :class:`~ttml.jobs.strategies.J
 :func:`~ttml.jobs.strategies.register_strategy`:
 
 - ``setup(config)`` loads plug-ins, reads the config (``ttml.jobs.config``), delegates all pre-device validation and
-  preparation to ``strategy.prepare(...)``, then opens the device mesh (when ``prepared.mesh`` is set), seeds RNGs,
-  builds the model (when ``prepared.model_provider`` is set) and trainer, and loads any resume state. Any failure goes
-  to ``on_setup_error`` and is re-raised.
+  preparation to ``strategy.prepare(...)``, then opens ``prepared.mesh``, seeds RNGs, builds ``prepared.model_provider``
+  and the trainer, and loads any resume state. Any failure goes to ``on_setup_error`` and is re-raised.
 - ``train()`` runs the trainer once per ``setup``. Any exception goes to ``on_train_error`` and is re-raised; the
   trainer's ``on_train_end`` fires only when its run finishes.
-- ``cleanup()`` runs any optional ``strategy.cleanup(trainer)``, frees the run and closes the device; it can run
-  twice, and after any failure. The callbacks stay, so one ``TrainingJob`` runs one config after another, as a service
-  does.
+- ``cleanup()`` frees the run and closes the device; it can run twice, and after any failure. The callbacks stay, so one
+  ``TrainingJob`` runs one config after another, as a service does.
 """
 
 from __future__ import annotations
