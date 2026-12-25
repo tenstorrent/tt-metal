@@ -367,7 +367,8 @@ jobs:
 
       - name: ${{ matrix.test-group.name }} tests
         if: ${{ !startsWith(matrix.test-group.sku, 'sim_') }}
-        timeout-minutes: ${{ inputs.timeout-minutes-override > 0 && inputs.timeout-minutes-override || matrix.test-group.timeout }}
+        # TEMP: a leg with mock_warm runs its tests twice (see below).
+        timeout-minutes: ${{ matrix.test-group.mock_warm == true && 150 || matrix.test-group.timeout }}
         uses: ./docker-job/.github/actions/run-with-log
         with:
           log-file: generated/test_logs/${{ matrix.test-group.name }}.log
@@ -384,11 +385,6 @@ jobs:
             export OMP_NUM_THREADS=2
             export MKL_NUM_THREADS=2
             export OMP_WAIT_POLICY=passive
-            # A leg that sets mock_warm: true warms the kernel cache on a mock of this board before its tests run
-            # (tests/plugins/mock_warm_driver.py).
-            if [ "${{ matrix.test-group.mock_warm == true }}" = "true" ]; then
-              export PYTEST_ADDOPTS="${PYTEST_ADDOPTS:+$PYTEST_ADDOPTS }-p tests.plugins.mock_warm_driver --mock-warm-job-timeout=${{ inputs.timeout-minutes-override > 0 && inputs.timeout-minutes-override || matrix.test-group.timeout }}"
-            fi
             # Whether THIS matrix leg should be profiled: experiment on + this is the chosen HW group.
             # (Never true on sim legs — this step's `if` already excludes sim_* SKUs.)
             PERF_PROFILE_THIS="${{ inputs.enable-perf-host-profiling && matrix.test-group.name == format('{0} [{1}]', inputs.perf-target-group, matrix.test-group.sku) }}"
@@ -437,6 +433,36 @@ jobs:
               export CCACHE_DISABLE=1
               export CCACHE_REMOTE_STORAGE=
               unset CCACHE_REMOTE_ONLY
+            fi
+
+            # TEMP: on one runner, the real run without precompile, then precompile (with the torch skip) + real run.
+            # Each has its own empty kernel cache; the remote ccache is read-only, so neither feeds the other.
+            if [ "${{ matrix.test-group.mock_warm == true }}" = "true" ]; then
+              echo "PAIRED host $(hostname) cpus $(nproc --all) ccache_remote $(echo "${CCACHE_REMOTE_STORAGE:-none}" | grep -o 'read-only=true' || echo 'NOT read-only')"
+              # Read the compiler, the kernel sources and the Python packages once, so the first run does not pay for it.
+              for d in /opt/tenstorrent/sfpi runtime/sfpi tt_metal ttnn/cpp; do
+                if [ -d "$d" ]; then find -L "$d" -type f -size -200M -print0 2>/dev/null | xargs -0 -r cat > /dev/null 2>&1 || true; fi
+              done
+              python3 -c "import torch, ttnn" > /dev/null 2>&1 || true
+              result=0
+              for run in plain precompile; do
+                cache=$(mktemp -d "/tmp/paired_${run}_XXXXXX")
+                addopts="${PYTEST_ADDOPTS:-}"
+                if [ "$run" = precompile ]; then
+                  addopts="${addopts:+$addopts }-p tests.plugins.mock_warm_driver --mock-warm-job-timeout=${{ matrix.test-group.timeout }}"
+                fi
+                ccache -z > /dev/null 2>&1 || true
+                echo "PAIRED $run starts, load $(cut -d' ' -f1-3 /proc/loadavg)"
+                t0=$(date +%s); rc=0
+                TT_METAL_CACHE="$cache" PYTEST_ADDOPTS="$addopts" python3 tools/tt-power-sidecar/tt_power_sidecar.py \
+                  --backend sysfs --out /work/power_report.json -- "${RUNNER[@]}" || rc=$?
+                t1=$(date +%s)
+                echo "PAIRED $run ended rc $rc seconds $((t1 - t0)) elfs $(find "$cache" -name '*.elf' | wc -l) load $(cut -d' ' -f1-3 /proc/loadavg)"
+                ccache -s 2>&1 | sed "s/^/PAIRED $run ccache: /" || true
+                rm -rf "$cache"
+                if [ "$rc" -ne 0 ]; then result=$rc; fi
+              done
+              exit "$result"
             fi
 
             python3 tools/tt-power-sidecar/tt_power_sidecar.py \
