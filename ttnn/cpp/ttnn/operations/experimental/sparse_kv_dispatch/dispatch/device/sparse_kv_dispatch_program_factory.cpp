@@ -4,6 +4,7 @@
 
 #include "ttnn/per_device_program_merge.hpp"
 #include "sparse_kv_dispatch_program_factory.hpp"
+#include "ttnn/operations/experimental/sparse_kv_dispatch/dispatch/sparse_kv_dispatch.hpp"
 #include "sparse_kv_dispatch_device_operation.hpp"
 #include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_chip_exchange.hpp"
@@ -286,6 +287,10 @@ std::vector<std::vector<int64_t>> decode_hop_table(
     return hop_table;
 }
 
+bool use_packed_ports(const SparseKvDispatchParams& p) {
+    return p.part == static_cast<uint32_t>(SparseKvDispatchPart::kRest);
+}
+
 MeshPlacement build_placement(
     ttnn::MeshDevice* mesh_device, const FabricRoutes& routes, const SparseKvDispatchParams& p) {
     const auto& view = mesh_device->get_view();
@@ -449,7 +454,7 @@ MeshPlacement build_placement(
     // (of every block on either edge, the one with the lowest summed port assignment cost) and its worker roles the
     // rows past it. That keeps the workers, the largest binaries, in one range when they fill those rows, and the ports
     // in one. When port counts differ, each group minimizes hops without the row constraint.
-    if (p.pack_ports && cores.size() == p.core_grid.bounding_box().size()) {
+    if (use_packed_ports(p) && cores.size() == p.core_grid.bounding_box().size()) {
         const auto role_counts = [&](uint32_t role) {
             return std::ranges::minmax(
                 chips | std::views::transform([&](const ChipPlacement& ch) { return chip_roles(ch, role).size(); }));
@@ -632,7 +637,7 @@ const MeshPlacement& cached_placement(
     using Key = std::tuple<const FabricRoutes*, std::string, bool>;
     static std::map<Key, MeshPlacement> cache;
     static std::mutex mutex;
-    const Key key{&routes, p.core_grid.str(), p.pack_ports};
+    const Key key{&routes, p.core_grid.str(), use_packed_ports(p)};
     std::unique_lock lock(mutex);
     if (auto it = cache.find(key); it != cache.end()) {
         return it->second;

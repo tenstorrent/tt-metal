@@ -211,8 +211,8 @@ class SparseKvDispatchPlanner:
             raise ValueError(f"a plan exchanged for sp_axis {plan.sp_axis} cannot be dispatched with sp_axis {sp_axis}")
         _, grid = self.grids(query_rows)
         # The two placements can use different TX cores and need independent fences.
-        pack_ports = part == SparseKvDispatchPart.REST
-        sems = self.dispatch_semaphores(grid_key=(pack_ports, query_rows))
+        is_rest = part == SparseKvDispatchPart.REST
+        sems = self.dispatch_semaphores(grid_key=(is_rest, query_rows))
         out = ttnn.experimental.sparse_kv_dispatch(
             storage,
             output_tensor=output,
@@ -230,7 +230,6 @@ class SparseKvDispatchPlanner:
             part=part,
             skip_exchange=reuse_plan,
             sp_axis=sp_axis,
-            pack_ports=pack_ports,
             replay=2 if reuse_plan else 1,
             replay_buffer=plan.replay_buffer,
             replay_generation=plan.generation & 0xFFFFFFFF,

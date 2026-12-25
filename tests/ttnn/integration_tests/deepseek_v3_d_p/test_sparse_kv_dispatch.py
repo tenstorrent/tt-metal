@@ -369,9 +369,10 @@ def _case_parts(mesh_device, fabric, split_slabs, replay, slabs, sp_axis):
             stale = replay == "replay_stale" and exchanged and li < 2
             if stale:
                 kw["replay_generation"] = 8
-            if replay == "replay_model":  # (as GLM: the model's grid; REST packs TX cores, its own persistent words)
-                rest = name == "REST"
-                kw.update(core_grid=_top_rows(mesh_device), pack_ports=rest, **(d.variant("packed") if rest else {}))
+            if replay == "replay_model":
+                kw["core_grid"] = _top_rows(mesh_device)
+            if name == "REST":
+                kw.update(d.variant("packed"))
             if replay == "replay_fallback" and exchanged:
                 kw.update(replay=2, replay_buffer=blank)
             d(cache, plan, part={"ALL": 0, "PREFIX": 1, "REST": 2}[name], skip_exchange=exchanged, **kw)
@@ -412,7 +413,7 @@ def _case_traced(mesh_device, fabric):
     idx, start_t, slot_t = _indices(mesh_device, natural), scalar(start), scalar(slot)
     rec = dict(replay_buffer=d.replay_buffer(), replay_generation=3, batch_index_tensor=slot_t)
     grid = dict(core_grid=_top_rows(mesh_device))
-    rest = dict(pack_ports=True, **d.variant("packed"))
+    rest = d.variant("packed")
 
     def step():
         plan = Plan(idx, max_rows, chunk_start_tensor=start_t)
@@ -534,7 +535,7 @@ def _case_determinism(mesh_device, fabric, source):
     rec = dict(replay_buffer=d.replay_buffer(), replay_generation=5, core_grid=_top_rows(mesh_device))
     if source == "workspace":
         rec["workspace"] = workspace
-    rest = dict(pack_ports=True, **d.variant("packed"))
+    rest = d.variant("packed")
     poison = _poison(mesh_device, d.output)
 
     def bits():  # the buffer's bits (an exact typecast to bf16, as uint16: the compare is bitwise)
@@ -838,7 +839,7 @@ def test_dispatch_ring_ring_4x4_perf(mesh_device, source):
     d(cache, plan, part=0, replay=1, **rec, **grid)  # (exchange and record once; every timed call replays)
     ttnn.synchronize_device(mesh_device)
     replayed = dict(replay=2, skip_exchange=True, **rec, **grid)
-    rest = dict(replayed, pack_ports=True, **d.variant("packed"))
+    rest = dict(replayed, **d.variant("packed"))
 
     def plan_step():
         p = d.plan(idx, chunk_start=_STAGE_CHUNK_START)

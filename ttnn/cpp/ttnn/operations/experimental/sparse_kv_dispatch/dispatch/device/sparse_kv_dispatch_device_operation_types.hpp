@@ -55,8 +55,6 @@ struct SparseKvDispatchParams {
     // The plan build's generation (replay != 0; not hashed, a common runtime arg): the record holds it and a replay
     // of another generation routes instead (the caller's skip_exchange / replay flags belong to one plan build).
     uint32_t replay_generation = 0;
-    // Pack the TX cores into an edge row for short transfers. Otherwise minimize NoC hops for bandwidth.
-    bool pack_ports = false;
 };
 
 // Reserve space for the largest set of recorder streams the factory can place.

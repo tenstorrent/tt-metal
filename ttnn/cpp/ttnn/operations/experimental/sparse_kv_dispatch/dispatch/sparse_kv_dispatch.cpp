@@ -34,7 +34,6 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool pack_ports,
     const std::optional<Tensor>& workspace) {
     return ttnn::prim::sparse_kv_dispatch(
         input_tensor,
@@ -60,7 +59,6 @@ Tensor sparse_kv_dispatch(
         replay,
         replay_buffer,
         replay_generation,
-        pack_ports,
         workspace);
 }
 

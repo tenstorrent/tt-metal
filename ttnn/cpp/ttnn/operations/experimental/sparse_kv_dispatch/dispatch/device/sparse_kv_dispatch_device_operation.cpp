@@ -285,7 +285,6 @@ ttsl::hash::hash_t SparseKvDispatchDeviceOperation::compute_program_hash(
             p.stripe_chunk,
             p.max_rows,
             p.num_links,
-            p.pack_ports,
             // Light Metal capture cannot reuse a merged workload from a normal dispatch.
             tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*mesh_device, mesh_range),
             p.core_grid,
@@ -361,7 +360,6 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    bool pack_ports,
     const std::optional<Tensor>& workspace) {
     using namespace ttnn::operations::experimental::sparse_kv_dispatch;
     auto* mesh_device = input_tensor.device();
@@ -386,8 +384,7 @@ Tensor sparse_kv_dispatch(
             .skip_exchange = skip_exchange,
             .sp_axis = sp_axis,
             .replay = replay,
-            .replay_generation = replay_generation,
-            .pack_ports = pack_ports},
+            .replay_generation = replay_generation},
         SparseKvDispatchInputs{
             .input_tensor = input_tensor,
             .output_tensor = output_tensor,
