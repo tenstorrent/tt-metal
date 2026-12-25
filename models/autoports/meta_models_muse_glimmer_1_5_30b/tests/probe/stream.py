@@ -84,14 +84,15 @@ if __name__ == "__main__":
     act = torch.randn(1, 1, ROWS, 6656).to(torch.bfloat16).float()
     mesh = open_mesh()
     try:
-        for da, dm in (("bfp8", "bfp8"), ("bfp8", "bfp4"), ("bfp4", "bfp4")):
+        quick = "quick" in sys.argv  # bfp8 with matmuls only
+        for da, dm in (("bfp8", "bfp8"), ("bfp8", "bfp4"), ("bfp4", "bfp4"))[: 1 if quick else 3]:
             w = []
             for l in range(REAL):
                 host = {}
                 mk = lambda t: (host or host.update(L.layer_tensors(ck, l))) or host[t]
                 w.append({t: L.upload(mesh, lambda t=t: (host.update(L.layer_tensors(ck, l)) if not host else None, host[t])[1], d, f"{CACHE}/l{l:02d}.{t}") for t, d in (("A", da), ("M", dm))})
             w[(LAYERS - 1) % REAL]["ref"] = refs(ck, (LAYERS - 1) % REAL)
-            for fid, win, ring, math in (("LoFi", 4, 112, 0), ("LoFi", 8, 112, 0), ("LoFi", 4, 112, 1), ("HiFi2", 4, 112, 1), ("HiFi2", 4, 40, 1), ("HiFi4", 4, 112, 1)):
+            for fid, win, ring, math in (("HiFi2", 4, 112, 1), ("HiFi4", 4, 112, 1), ("HiFi4", 4, 40, 1)) if quick else (("LoFi", 4, 112, 0), ("LoFi", 8, 112, 0), ("LoFi", 4, 112, 1), ("HiFi2", 4, 112, 1), ("HiFi2", 4, 40, 1), ("HiFi4", 4, 112, 1)):
                 run(mesh, w, da, dm, fid, win, ring * 9792, math, act, ck)
             for x in w:
                 for t in "AM": ttnn.deallocate(x[t])
