@@ -65,6 +65,19 @@ def test_chunks_and_prefix_equal_one_prefill(model):
     assert m.stats.c["realigned_tokens"] == 300 % 32 + 777 % 32
 
 
+def test_a_row_reads_the_prefix_that_another_row_of_the_call_writes(model):
+    """The plugin puts new requests before running ones. One that shares the prefix of a running prompt gets a hit on blocks which that prompt,
+    a later row of the same call, has yet to write: the rows must run by their starts, and the tokens come back in the order given."""
+    m, common, sp = model, words(1500, 2), params(2, [5, 6])
+    a, c = common + words(50, 3), common + words(70, 4)
+    ab, cb = list(range(1, 14)), list(range(1, 12)) + [20, 21]
+    alone = [int(prefill(m, [t], [list(range(30, 43))], sp=params(1, [x]))[0, 0]) for t, x in ((c, 5), (a, 6))]
+    prefill(m, [words(1650, 9)], [list(range(1, 14))], mask=[False])  # what the blocks held before
+    prefill(m, [a[:1024]], [ab], mask=[False])
+    got = prefill(m, [c, a], [cb, ab], slots=[1, 0], start=[11 * BLOCK, 1024], sp=sp)
+    assert got.reshape(-1).tolist() == alone and alone[0] != alone[1]
+
+
 def test_unseeded_requests_differ_and_follow_the_slots(model):
     m, t = model, words(100, 3)
     seeds = set()

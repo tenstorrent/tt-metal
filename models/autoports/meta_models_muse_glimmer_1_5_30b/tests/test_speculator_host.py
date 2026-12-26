@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Speculation through the adapter as the plugin drives it, over the checking stand-in: every request's text equals its plain text while
 requests join, leave, are cut short, are sampled on the host, cross blocks and reach the end of the context."""
+import random
+
 import hostonly  # noqa: F401
 import numpy as np
 import pytest
@@ -160,3 +162,52 @@ def test_twins_keep_their_own_limits(spec, model):  # noqa: F811
         while p.live:
             p.step()
         assert [len(q["text"]) for q in qs] == [100 + n for n in limits] and all(q["text"] == plain(model, q) for q in qs)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3])
+def test_a_new_request_does_not_go_on_in_a_dead_ones_stream(spec, model, limit):
+    """the same seed, blocks, length and first token, one word of the prompt changed: vLLM hands a freed block without a hash out first"""
+    same = 0
+    for i in range(40):
+        p = Plugin(model, 350)
+        text = words(100, i)
+        a = p.add(text, 5, 0.0, limit=limit)
+        while p.live:
+            p.step()
+        first, block = a["text"][100], a["blocks"][0]
+        p.free.remove(block)
+        p.free.append(block)
+        text[50] = 1000 + (text[50] + 7) % 8000
+        b = p.add(text, 5, 0.0, limit=30)
+        assert b["blocks"] == [block]
+        same += b["text"][100] == first
+        while p.live:
+            p.step()
+        assert b["text"] == plain(model, b)
+    assert same > 3
+
+
+def test_a_dead_requests_cycle_does_not_change_what_a_new_prompt_covers(spec, model):
+    tried = 0
+    for i in range(30):
+        p = Plugin(model, 350)
+        p.add(words(300, 1000 + i), 1, 0.0, limit=10**6)
+        a = p.add(words(200, i), 2, 0.0, limit=random.randrange(5, 60))
+        while a in p.live:
+            p.step()
+        flight = model.spec.flight
+        if flight is None or not any(s.blocks[0] == model.placed[a["blocks"][0]] for s in flight[1]):
+            continue
+        for b in a["blocks"]:
+            p.free.remove(b)
+        p.free += a["blocks"][::-1]
+        tried += 1
+        c = p.add(words(random.choice([130, 150, 180, 200, 250]), 5000 + i), 3, 0.0, limit=40)
+        assert c["blocks"][:2] == a["blocks"][:2]
+        blocks = model.placed[np.array(c["blocks"][:2])]
+        p.step()
+        assert model.spec.cover.start(blocks, c["n"]) == 0, "the drafter does not see the whole prompt"
+        while c in p.live:
+            p.step()
+        assert c["text"] == plain(model, c)
+    assert tried > 5

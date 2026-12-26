@@ -111,6 +111,7 @@ class Stream:
         self.mean = {2: 1.9, 4: 2.9, 8: 3.9, 16: 4.5}  # tokens a cycle of so many rows commits, lately
         self.blocks, self.last = None, None  # last: the position of the last token the request may have, once the host has said so
         self.given: dict = {}  # position of the last token an answer gave -> the batch row it was for
+        self.over = False  # a prefill has written into its blocks: its request is gone, or starts anew
 
     @property
     def end(self) -> int:
@@ -163,6 +164,18 @@ class Speculator:
         """another program used the device: finish the running cycle's bookkeeping later, start no cycle on the old state"""
         self.resident, self.told = False, False
 
+    def prefilled(self, rows):
+        """prompts have been written, all of the call's: note where the drafter's K, V are, and end the streams that had those blocks. A new
+        request may have the blocks, seed, length and first token of a dead one, and another text."""
+        if self.flight is not None:
+            self._resolve(False)  # it ran before the prompts, so what it notes about its blocks comes before what they note
+        written = set()
+        for r in rows:
+            self.cover.fill(r.blocks, r.start, r.end)
+            written.update(int(b) for b in r.blocks[r.start // self.block :])
+        for s in self.streams:
+            s.over |= not written.isdisjoint(s.blocks[: s.end // self.block + 1].tolist())
+
     def _size(self) -> int:
         return self.widths.size(self.rows, len(self.streams))
 
@@ -176,6 +189,7 @@ class Speculator:
         return True
 
     def _cycle(self):
+        assert not any(s.over for s in self.streams), "a cycle for a request whose blocks another one has"
         rows = self.widths.best(self.rows, self.streams)
         if rows != self.rows and self._room(rows=rows):
             self.stats.add(spec_switches=1)
@@ -244,7 +258,7 @@ class Speculator:
             for i in range(len(tokens)):
                 pos, tok, blocks = int(positions[i]), int(tokens[i]), tables[i]
                 n = [min(pos, s.end) // self.block + 1 for s in old]
-                s = next((s for s, n in zip(old, n) if s not in new and s.params == params[i] and (s.holds(pos, tok) or s.past(pos))
+                s = next((s for s, n in zip(old, n) if s not in new and not s.over and s.params == params[i] and (s.holds(pos, tok) or s.past(pos))
                           and np.array_equal(s.blocks[:n], blocks[:n])), None)  # fmt: skip
                 if s is None:
                     s = Stream(pos, tok, params[i])
