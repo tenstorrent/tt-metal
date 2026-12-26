@@ -1,0 +1,181 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Where a run's examples come from.
+
+A dataset provider turns the data settings into tokenized examples: dicts with ``input_ids`` and ``labels``
+(``-100`` where the loss is not taken), the format ``ttml.datasets.sft_collate_fn`` batches.
+``training_config.sft_config.data.provider`` names one that ``register_dataset_provider`` registered; ``TrainingJob``
+can also be handed a provider object (a test, or a service with its own data).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+
+import numpy as np
+
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_int_arg
+
+from ._registry import Registry
+
+Example = dict  # {"input_ids": [...], "labels": [...]}
+DATA_OPTIONS = "training_config.sft_config.data.options"
+
+
+@dataclass(frozen=True)
+class DataSettings:
+    """Where the examples come from (``sft_config.data``: the dataset provider registered as ``provider``, given
+    ``options``, shuffled or not) and how they are batched (``training_config.batch_size``, global: data parallel
+    splits it over the devices, and ``validation_batch_size``)."""
+
+    provider: str
+    batch_size: int
+    validation_batch_size: int
+    options: Mapping[str, Any] = field(default_factory=dict)
+    shuffle: bool = True
+
+
+class DatasetProvider(Protocol):
+    """Tokenized training and validation examples for a run."""
+
+    def train_examples(self) -> Sequence[Example]:
+        ...
+
+    def validation_examples(self) -> Optional[Sequence[Example]]:
+        ...
+
+
+_DATASET_PROVIDERS: Registry = Registry("dataset provider", "data.provider")
+
+
+def register_dataset_provider(name: str, factory: Callable[..., DatasetProvider]) -> None:
+    """Make ``sft_config.data.provider: <name>`` take its examples from ``factory(options, tokenizer,
+    max_sequence_length)``."""
+    _DATASET_PROVIDERS.register(name, factory)
+
+
+def dataset_provider_names() -> list[str]:
+    return _DATASET_PROVIDERS.names()
+
+
+def check_dataset_options(settings: DataSettings, where: str = DATA_OPTIONS) -> None:
+    """Before anything is downloaded: verify ``settings.provider`` is registered and check ``settings.options``
+    against its ``Options`` Pydantic schema when declared."""
+    _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, where)
+
+
+def build_dataset_provider(settings: DataSettings, tokenizer: Any, max_sequence_length: int) -> DatasetProvider:
+    """The provider ``settings.provider`` names, given its options."""
+    return _DATASET_PROVIDERS.get(settings.provider)(dict(settings.options), tokenizer, max_sequence_length)
+
+
+class InMemoryProvider:
+    """Examples already tokenized, in memory."""
+
+    def __init__(self, train: Sequence[Example], validation: Optional[Sequence[Example]] = None) -> None:
+        if isinstance(train, NON_SEQ_ITERABLES):
+            raise TypeError(f"InMemoryProvider train must be a sequence of examples, not {type(train).__name__}")
+        if validation is not None and isinstance(validation, NON_SEQ_ITERABLES):
+            raise TypeError(
+                f"InMemoryProvider validation must be a sequence of examples or None, not {type(validation).__name__}"
+            )
+        train_list = list(train)
+        if not train_list:
+            raise ValueError("InMemoryProvider needs at least one training example")
+        self._train = train_list
+        val_list = list(validation) if validation is not None else []
+        self._validation = val_list or None
+
+    def train_examples(self) -> Sequence[Example]:
+        return self._train
+
+    def validation_examples(self) -> Optional[Sequence[Example]]:
+        return self._validation
+
+
+@dataclass
+class Examples:
+    """A run's examples, and how many whole batches of training examples an epoch has."""
+
+    train: Sequence[Example]
+    validation: Optional[Sequence[Example]]
+    batches_per_epoch: int
+
+
+_UINT32_MAX = 2**32 - 1
+
+
+def _is_indexable(obj: Any) -> bool:
+    return not isinstance(obj, NON_SEQ_ITERABLES) and hasattr(obj, "__len__") and hasattr(obj, "__getitem__")
+
+
+def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
+    if isinstance(seq, np.ndarray):
+        if seq.ndim != 1 or not np.issubdtype(seq.dtype, np.integer):
+            raise TypeError(
+                f"{label} must be a 1-D integer sequence or array, got ndarray(ndim={seq.ndim}, dtype={seq.dtype})"
+            )
+        if seq.size == 0:
+            raise ValueError(f"{label} must be non-empty")
+        if allow_ignore and np.issubdtype(seq.dtype, np.signedinteger):
+            valid = (seq <= _UINT32_MAX) & ((seq >= 0) | (seq == -100))
+        else:
+            valid = (seq >= 0) & (seq <= _UINT32_MAX)
+        if not bool(valid.all()):
+            bad = seq[~valid][0].item()
+            if allow_ignore:
+                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {bad!r}")
+            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {bad!r}")
+        return int(seq.size)
+    if isinstance(seq, NON_SEQ_ITERABLES) or not isinstance(seq, Sequence):
+        raise TypeError(f"{label} must be a sequence of ints, got {type(seq).__name__}")
+    if len(seq) == 0:
+        raise ValueError(f"{label} must be non-empty")
+    for tok in seq:
+        if type(tok) is int:
+            num = tok
+        else:
+            try:
+                num = validate_int_arg(tok, label)
+            except TypeError:
+                if allow_ignore:
+                    raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}") from None
+                raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}") from None
+        if num > _UINT32_MAX or (num < 0 and not (allow_ignore and num == -100)):
+            if allow_ignore:
+                raise ValueError(f"{label} must contain -100 or ints in [0, {_UINT32_MAX}], got {tok!r}")
+            raise ValueError(f"{label} must contain ints in [0, {_UINT32_MAX}], got {tok!r}")
+    return len(seq)
+
+
+def _validate_example_split(examples: Any, split: str) -> Sequence[Example]:
+    if not _is_indexable(examples):
+        raise TypeError(f"{split} examples must be a sequence of mappings, got {type(examples).__name__}")
+    for i in range(len(examples)):
+        ex = examples[i]
+        if not isinstance(ex, Mapping):
+            raise TypeError(f"{split} example[{i}] must be a mapping, got {type(ex).__name__}")
+        for key in ("input_ids", "labels"):
+            if key not in ex:
+                raise ValueError(f"{split} example[{i}] is missing required key {key!r}")
+        n_ids = _validate_token_seq(ex["input_ids"], f"{split} example[{i}].input_ids", allow_ignore=False)
+        n_lbs = _validate_token_seq(ex["labels"], f"{split} example[{i}].labels", allow_ignore=True)
+        if n_ids != n_lbs:
+            raise ValueError(f"{split} example[{i}] has {n_ids} input_ids and {n_lbs} labels")
+    return examples
+
+
+def load_examples(provider: DatasetProvider, settings: DataSettings) -> Examples:
+    """The provider's examples; validates structure and refuses training examples that don't fill one batch."""
+    train = _validate_example_split(provider.train_examples(), "training")
+    raw_val = provider.validation_examples()
+    validation = _validate_example_split(raw_val, "validation") if raw_val is not None else None
+    batches = len(train) // settings.batch_size
+    if batches == 0:
+        raise ValueError(
+            f"{len(train)} training examples do not fill one batch of {settings.batch_size} (training_config.batch_size)"
+        )
+    return Examples(train, validation or None, batches)
