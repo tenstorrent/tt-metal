@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# The FP32 kernel with unpack_to_dest_mode Default: the host then sets the unpackers' output format to Tf32, not
+# Float32 (register reads on silicon, 13 December), and 32-bit copies go through SrcA with MOVA2D or ELWADD.
+kernel: {fp32_dest_acc: true, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: false}
+operands:
+  srcA: {format: {l1: Float32, unpacked: Tf32}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: Float32, unpacked: Tf32}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Float32, l1: Float32},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+params:                       # values for parameters the contract does not list, and fewer for matmul, to keep the search small
+  matmul: {fidelity: [HiFi4], throttle: [0, 1]}
+  tilize: {ct_dim: [4], narrow_tile: [false]}
+  fp32_dest_acc: {enable: [true]}           # the kernel's own setting: switching it is finding 16, not searched here
+  pack_l1_acc: {enable: [false, true]}
+  pack_relu: {relu: [0, 1]}

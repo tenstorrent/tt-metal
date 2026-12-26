@@ -1,0 +1,245 @@
+  UNKNOWN  register THCON_SEC0_REG1_Unp_LF8_4b_exp is not in cfg_defines.h
+  UNKNOWN  register THCON_SEC1_REG1_Unp_LF8_4b_exp is not in cfg_defines.h
+  UNKNOWN  register SCRATCH_SEC0_val is not in cfg_defines.h
+  UNKNOWN  register DEST_ACCESS_CFG_zeroacc_absolute_tile_mode is not in cfg_defines.h
+  UNKNOWN  register DEST_ACCESS_CFG_remap_addrs is not in cfg_defines.h
+  UNKNOWN  register DEST_ACCESS_CFG_swizzle_32b is not in cfg_defines.h
+  UNKNOWN  register DISABLE_IMPLIED_SRCA_FMT_Base is not in cfg_defines.h
+  UNKNOWN  register DISABLE_IMPLIED_SRCB_FMT_Base is not in cfg_defines.h
+  UNKNOWN  register SFPU_DEST_FMT_Enable is not in cfg_defines.h
+  UNKNOWN  register SFPU_DEST_FMT_Base is not in cfg_defines.h
+  UNKNOWN  register THCON_SEC0_REG1_Pac_LF8_4b_exp is not in cfg_defines.h
+  UNKNOWN  register PACK_GLOBAL_CFG_CTL_pack_disable_fast_tile_end_drain is not in cfg_defines.h
+  UNKNOWN  register SCRATCH_SEC2_val is not in cfg_defines.h
+  MISSING  configure.hw_configure.ensures:unpack.Fp8_exponent[in0]: _llk_unpack_hw_configure_ + _llk_math_hw_configure_ + _llk_pack_hw_configure_ does not set it
+  MISSING  configure.hw_configure.ensures:unpack.Fp8_exponent[in1]: _llk_unpack_hw_configure_ + _llk_math_hw_configure_ + _llk_pack_hw_configure_ does not set it
+  MISSING  configure.hw_configure.ensures:math.Zeroacc_mode: _llk_unpack_hw_configure_ + _llk_math_hw_configure_ + _llk_pack_hw_configure_ does not set it
+  MISSING  configure.hw_configure.ensures:pack.Fp8_exponent: _llk_unpack_hw_configure_ + _llk_math_hw_configure_ + _llk_pack_hw_configure_ does not set it
+  MISSING  configure.hw_configure.ensures:pack.Out_strides: _llk_unpack_hw_configure_ + _llk_math_hw_configure_ + _llk_pack_hw_configure_ does not set it
+  EXTRA    configure.hw_configure: _llk_pack_hw_configure_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    configure.hw_configure: _llk_pack_hw_configure_ writes THCON_SEC0_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    configure.hw_configure: _llk_pack_hw_configure_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    configure.hw_configure: _llk_pack_hw_configure_ writes THCON_SEC1_REG1_Row_start_section_size, which the entry point does not mention
+  EXTRA    configure.hw_configure: _llk_pack_hw_configure_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    configure.hw_configure: _llk_pack_hw_configure_ writes THCON_SEC1_REG8_Row_start_section_size, which the entry point does not mention
+  MISSING  tilize.init.ensures:unpack.Zstride[in0]: _llk_unpack_tilize_init_ does not set it
+  MISSING  tilize.init.ensures:unpack.Face_x_dim[in0]: _llk_unpack_tilize_init_ does not set it
+  MISSING  tilize.init.ensures:unpack.Num_faces[in0]: _llk_unpack_tilize_init_ does not set it
+  MISSING  tilize.init.ensures:unpack.Tilize_increment: _llk_unpack_tilize_init_ does not set it
+  MISSING  tilize.init.ensures:pack.Replay: _llk_pack_init_ does not set it
+  MISSING  tilize.init.ensures:pack.Ystride: _llk_pack_init_ does not set it
+  MISSING  tilize.init.ensures:pack.Zstride: _llk_pack_init_ does not set it
+  MISSING  tilize.init.ensures:pack.Out_strides: _llk_pack_init_ does not set it
+  EXTRA    tilize.init: _llk_pack_init_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    tilize.init: _llk_pack_init_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    tilize.init: _llk_pack_init_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    tilize.execute: _llk_unpack_tilize_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    tilize.execute: _llk_unpack_tilize_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    tilize.execute: _llk_unpack_tilize_ sets unpack.X_end, which the entry point does not mention
+  EXTRA    tilize.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_ACC_CTRL_Zero_Flag_disabled_src, which the entry point does not mention
+  EXTRA    tilize.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    tilize.execute: _llk_math_eltwise_unary_datacopy_ sets math.Zero_flag_sw, which the entry point does not mention
+  MISSING  tilize.uninit.ensures:unpack.Face_x_dim[in0]: _llk_unpack_tilize_uninit_ does not set it
+  MISSING  tilize.uninit.ensures:unpack.Num_faces[in0]: _llk_unpack_tilize_uninit_ does not set it
+  MISSING  tilize.uninit.ensures:pack.Ystride: _llk_pack_init_ does not set it
+  MISSING  tilize.uninit.ensures:pack.Zstride: _llk_pack_init_ does not set it
+  MISSING  tilize.uninit.ensures:pack.Out_strides: _llk_pack_init_ does not set it
+  EXTRA    tilize.uninit: _llk_pack_init_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    tilize.uninit: _llk_pack_init_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    tilize.uninit: _llk_pack_init_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  MISSING  fast_tilize.init.ensures:unpack.Out_data_format[in0]: _llk_unpack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:unpack.X_end: _llk_unpack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:math.Dest_remap: _llk_math_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.In_data_format: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Exp_section_size: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Fp8_exponent: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Exp_threshold: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Exp_threshold_en: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Out_strides: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Ystride: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Zstride: _llk_pack_fast_tilize_init_ does not set it
+  MISSING  fast_tilize.init.ensures:pack.Replay: _llk_pack_fast_tilize_init_ does not set it
+  EXTRA    fast_tilize.init: _llk_unpack_fast_tilize_init_ writes THCON_SEC1_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    fast_tilize.init: _llk_unpack_fast_tilize_init_ writes UNP1_ADDR_CTRL_ZW_REG_1_Zstride, which the entry point does not mention
+  EXTRA    fast_tilize.init: _llk_math_fast_tilize_init_ writes CFG_STATE_ID_StateID, which the entry point does not mention
+  EXTRA    fast_tilize.init: _llk_math_fast_tilize_init_ sets math.Addr_mod[s0], which the entry point does not mention
+  EXTRA    fast_tilize.init: _llk_math_fast_tilize_init_ sets math.Addr_mod[s1], which the entry point does not mention
+  EXTRA    fast_tilize.init: _llk_math_fast_tilize_init_ sets math.Addr_mod[s3], which the entry point does not mention
+  EXTRA    fast_tilize.execute: _llk_unpack_fast_tilize_reinit_xdim_ + _llk_unpack_fast_tilize_block_ writes THCON_SEC1_REG3_Base_address, which the entry point does not mention
+  EXTRA    fast_tilize.execute: _llk_unpack_fast_tilize_reinit_xdim_ + _llk_unpack_fast_tilize_block_ writes THCON_SEC1_REG3_Base_cntx1_address, which the entry point does not mention
+  MISSING  fast_tilize.uninit.ensures:unpack.Out_data_format[in0]: _llk_unpack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.In_data_format: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Exp_section_size: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Fp8_exponent: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Exp_threshold: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Exp_threshold_en: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Ystride: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Zstride: _llk_pack_fast_tilize_uninit_ does not set it
+  MISSING  fast_tilize.uninit.ensures:pack.Out_strides: _llk_pack_fast_tilize_uninit_ does not set it
+  EXTRA    fast_tilize.uninit: _llk_unpack_fast_tilize_uninit_ writes THCON_SEC1_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    fast_tilize.uninit: _llk_unpack_fast_tilize_uninit_ writes UNP1_ADDR_CTRL_ZW_REG_1_Zstride, which the entry point does not mention
+  EXTRA    fast_tilize.uninit: _llk_math_fast_tilize_uninit_ writes CFG_STATE_ID_StateID, which the entry point does not mention
+  EXTRA    fast_tilize.uninit: _llk_pack_fast_tilize_uninit_ writes DEST_TARGET_REG_CFG_PACK_SEC0_Offset, which the entry point does not mention
+  EXTRA    fast_tilize.uninit: _llk_pack_fast_tilize_uninit_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    fast_tilize.uninit: _llk_pack_fast_tilize_uninit_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    fast_tilize.uninit: _llk_pack_fast_tilize_uninit_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  MISSING  reconfig_srca.reconfigure.ensures:unpack.Fp8_exponent[in0]: _llk_unpack_reconfig_data_format_srca_impl_ does not set it
+  MISSING  matmul.init.ensures:unpack.Replay: _llk_unpack_AB_matmul_init_ does not set it
+  MISSING  matmul.init.ensures:math.Replay: _llk_math_matmul_init_ does not set it
+  EXTRA    matmul.init: _llk_math_matmul_init_ writes CLR_DVALID_SrcA_Disable, which the entry point does not mention
+  EXTRA    matmul.init: _llk_math_matmul_init_ writes CLR_DVALID_SrcB_Disable, which the entry point does not mention
+  EXTRA    matmul.uninit: _llk_math_matmul_uninit_ writes CLR_DVALID_SrcA_Disable, which the entry point does not mention
+  EXTRA    matmul.uninit: _llk_math_matmul_uninit_ writes CLR_DVALID_SrcB_Disable, which the entry point does not mention
+  MISSING  copy.init.ensures:unpack.Replay: _llk_unpack_A_init_ does not set it
+  EXTRA    copy.execute: _llk_unpack_A_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    copy.execute: _llk_unpack_A_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    copy.execute: _llk_unpack_A_ sets unpack.X_end, which the entry point does not mention
+  EXTRA    copy.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_ACC_CTRL_Zero_Flag_disabled_src, which the entry point does not mention
+  EXTRA    copy.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    copy.execute: _llk_math_eltwise_unary_datacopy_ sets math.Zero_flag_sw, which the entry point does not mention
+  MISSING  unary_bcast.init.ensures:unpack.Replay: _llk_unpack_A_init_ does not set it
+  EXTRA    unary_bcast.execute: _llk_unpack_A_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    unary_bcast.execute: _llk_unpack_A_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    unary_bcast.execute: _llk_unpack_A_ sets unpack.X_end, which the entry point does not mention
+  EXTRA    unary_bcast.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    unary_bcast.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_FORMAT_SPEC_REG_SrcA_val, which the entry point does not mention
+  MISSING  eltwise_binary.init.ensures:unpack.Replay: _llk_unpack_AB_init_ does not set it
+  MISSING  bcast_binary.init.ensures:unpack.Replay: _llk_unpack_AB_init_ does not set it
+  MISSING  binary_reuse_dest.init.ensures:unpack.Replay: _llk_unpack_A_init_ does not set it
+  EXTRA    binary_reuse_dest.execute: _llk_unpack_A_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    binary_reuse_dest.execute: _llk_unpack_A_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    binary_reuse_dest.execute: _llk_unpack_A_ sets unpack.X_end, which the entry point does not mention
+  MISSING  reduce.init.ensures:unpack.Replay: _llk_unpack_AB_reduce_init_ does not set it
+  MISSING  reduce.init.ensures:math.Replay: _llk_math_reduce_init_ does not set it
+  MISSING  reduce.init.ensures:math.Addr_mod[s4]: _llk_math_reduce_init_ does not set it
+  MISSING  reduce.init.ensures:math.Addr_mod[s5]: _llk_math_reduce_init_ does not set it
+  EXTRA    reduce.init: _llk_pack_reduce_mask_config_ writes PACK_COUNTERS_SEC1_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce.init: _llk_pack_reduce_mask_config_ writes PACK_COUNTERS_SEC2_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce.init: _llk_pack_reduce_mask_config_ writes PACK_COUNTERS_SEC3_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce.init: _llk_pack_reduce_mask_config_ sets pack.MOP, which the entry point does not mention
+  EXTRA    reduce.execute: _llk_math_reduce_ writes FP16A_FORCE_Enable, which the entry point does not mention
+  MISSING  reduce.uninit.ensures:math.Zero_flag: _llk_math_reduce_uninit_ does not set it
+  MISSING  reduce.uninit.ensures:math.Zero_flag_sw: _llk_math_reduce_uninit_ does not set it
+  EXTRA    reduce.uninit: _llk_pack_reduce_mask_clear_ writes PACK_COUNTERS_SEC1_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce.uninit: _llk_pack_reduce_mask_clear_ writes PACK_COUNTERS_SEC2_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce.uninit: _llk_pack_reduce_mask_clear_ writes PACK_COUNTERS_SEC3_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce.uninit: _llk_pack_reduce_mask_clear_ sets pack.MOP, which the entry point does not mention
+  MISSING  reduce_row_sum.init.ensures:unpack.Replay: _llk_unpack_AB_reduce_init_ does not set it
+  MISSING  reduce_row_sum.init.ensures:math.Replay: _llk_math_reduce_init_ does not set it
+  EXTRA    reduce_row_sum.init: _llk_pack_reduce_mask_config_ writes PACK_COUNTERS_SEC1_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce_row_sum.init: _llk_pack_reduce_mask_config_ writes PACK_COUNTERS_SEC2_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce_row_sum.init: _llk_pack_reduce_mask_config_ writes PACK_COUNTERS_SEC3_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce_row_sum.init: _llk_pack_reduce_mask_config_ sets pack.MOP, which the entry point does not mention
+  MISSING  reduce_row_sum.uninit.ensures:math.Zero_flag: _llk_math_reduce_uninit_ does not set it
+  MISSING  reduce_row_sum.uninit.ensures:math.Zero_flag_sw: _llk_math_reduce_uninit_ does not set it
+  EXTRA    reduce_row_sum.uninit: _llk_pack_reduce_mask_clear_ writes PACK_COUNTERS_SEC1_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce_row_sum.uninit: _llk_pack_reduce_mask_clear_ writes PACK_COUNTERS_SEC2_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce_row_sum.uninit: _llk_pack_reduce_mask_clear_ writes PACK_COUNTERS_SEC3_pack_reads_per_xy_plane, which the entry point does not mention
+  EXTRA    reduce_row_sum.uninit: _llk_pack_reduce_mask_clear_ sets pack.MOP, which the entry point does not mention
+  MISSING  transpose.init.ensures:unpack.Replay: _llk_unpack_A_init_ does not set it
+  EXTRA    transpose.execute: _llk_unpack_A_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    transpose.execute: _llk_unpack_A_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    transpose.execute: _llk_unpack_A_ sets unpack.X_end, which the entry point does not mention
+  EXTRA    transpose.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_ACC_CTRL_Zero_Flag_disabled_src, which the entry point does not mention
+  EXTRA    transpose.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    transpose.execute: _llk_math_eltwise_unary_datacopy_ sets math.Zero_flag_sw, which the entry point does not mention
+  MISSING  transpose_32b.init.ensures:unpack.Replay: _llk_unpack_A_init_ does not set it
+  MISSING  transpose_32b.init.ensures:math.Replay: _llk_math_eltwise_unary_datacopy_init_ + _llk_math_transpose_dest_init_ does not set it
+  MISSING  transpose_32b.execute.ensures:math.SrcA_format_explicit: _llk_math_eltwise_unary_datacopy_ + _llk_math_transpose_dest_ does not set it
+  EXTRA    transpose_32b.execute: _llk_unpack_A_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    transpose_32b.execute: _llk_unpack_A_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    transpose_32b.execute: _llk_unpack_A_ sets unpack.X_end, which the entry point does not mention
+  EXTRA    transpose_32b.execute: _llk_math_eltwise_unary_datacopy_ + _llk_math_transpose_dest_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    transpose_32b.execute: _llk_math_eltwise_unary_datacopy_ + _llk_math_transpose_dest_ writes ALU_FORMAT_SPEC_REG_SrcA_val, which the entry point does not mention
+  MISSING  transpose_dest.init.ensures:math.Replay: _llk_math_transpose_dest_init_ does not set it
+  MISSING  transpose_dest.execute.ensures:math.SrcA_format_explicit: _llk_math_transpose_dest_ does not set it
+  EXTRA    transpose_dest.execute: _llk_math_transpose_dest_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    transpose_dest.execute: _llk_math_transpose_dest_ writes ALU_FORMAT_SPEC_REG_SrcA_val, which the entry point does not mention
+  MISSING  pack.init.ensures:pack.Ystride: _llk_pack_init_ does not set it
+  MISSING  pack.init.ensures:pack.Zstride: _llk_pack_init_ does not set it
+  MISSING  pack.init.ensures:pack.Out_strides: _llk_pack_init_ does not set it
+  EXTRA    pack.init: _llk_pack_init_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack.init: _llk_pack_init_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack.init: _llk_pack_init_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  MISSING  pack_untilize.init.ensures:unpack.Replay: _llk_unpack_A_init_ does not set it
+  MISSING  pack_untilize.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize.init.ensures:pack.Fp8_exponent: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  MISSING  pack_untilize.init.ensures:pack.Replay: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  MISSING  pack_untilize.init.ensures:pack.Out_strides: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  MISSING  pack_untilize.init.ensures:pack.Untilize_row_offset: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG1_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG1_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ sets pack.Addr_mod[s2], which the entry point does not mention
+  EXTRA    pack_untilize.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ sets pack.Addr_mod[s3], which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_unpack_A_ writes THCON_SEC0_REG0_TileDescriptor, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_unpack_A_ writes THCON_SEC0_REG2_Out_data_format, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_unpack_A_ sets unpack.X_end, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_ACC_CTRL_Zero_Flag_disabled_src, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_math_eltwise_unary_datacopy_ writes ALU_FORMAT_SPEC_REG_SrcA_override, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_math_eltwise_unary_datacopy_ sets math.Zero_flag_sw, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_pack_untilize_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_pack_untilize_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.execute: _llk_pack_untilize_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  MISSING  pack_untilize.uninit.ensures:pack.Fp8_exponent: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ does not set it
+  MISSING  pack_untilize.uninit.ensures:pack.Out_strides: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ does not set it
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC0_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC0_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC1_REG1_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC1_REG1_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC1_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize.uninit: _llk_pack_untilize_uninit_ + _llk_init_packer_dest_offset_registers_ + _llk_pack_reconfig_data_format_ + _llk_pack_init_ writes THCON_SEC1_REG8_Row_start_section_size, which the entry point does not mention
+  MISSING  pack_untilize_dest.init: _llk_math_reconfig_remap_ not found in the LLK source
+  MISSING  pack_untilize_dest.init.ensures:pack.Fp8_exponent: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  MISSING  pack_untilize_dest.init.ensures:pack.Replay: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  MISSING  pack_untilize_dest.init.ensures:pack.Out_strides: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  MISSING  pack_untilize_dest.init.ensures:pack.Untilize_row_offset: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ does not set it
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC0_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG1_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG1_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ writes THCON_SEC1_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ sets pack.Addr_mod[s2], which the entry point does not mention
+  EXTRA    pack_untilize_dest.init: _llk_pack_reconfig_data_format_ + _llk_pack_untilize_init_ + _llk_init_packer_dest_offset_registers_ sets pack.Addr_mod[s3], which the entry point does not mention
+  EXTRA    pack_untilize_dest.execute: _llk_pack_untilize_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize_dest.execute: _llk_pack_untilize_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    pack_untilize_dest.execute: _llk_pack_untilize_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  MISSING  reconfig_srcb.reconfigure.ensures:unpack.Fp8_exponent[in1]: _llk_unpack_reconfig_data_format_srcb_impl_ does not set it
+  MISSING  reconfig_both.reconfigure.ensures:unpack.Fp8_exponent[in0]: _llk_unpack_reconfig_data_format_srca_impl_ + _llk_unpack_reconfig_data_format_srcb_impl_ does not set it
+  MISSING  reconfig_both.reconfigure.ensures:unpack.Fp8_exponent[in1]: _llk_unpack_reconfig_data_format_srca_impl_ + _llk_unpack_reconfig_data_format_srcb_impl_ does not set it
+  MISSING  reconfig_pack.reconfigure.ensures:pack.Fp8_exponent: _llk_pack_reconfig_data_format_ does not set it
+  MISSING  reconfig_pack.reconfigure.ensures:pack.Out_strides: _llk_pack_reconfig_data_format_ does not set it
+  MISSING  reconfig_pack.reconfigure.ensures:pack.X_end: _llk_pack_reconfig_data_format_ does not set it
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC0_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC0_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC0_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC1_REG1_Exp_threshold, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC1_REG1_L1_Dest_addr, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC1_REG1_Row_start_section_size, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC1_REG8_Exp_threshold, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC1_REG8_L1_Dest_addr, which the entry point does not mention
+  EXTRA    reconfig_pack.reconfigure: _llk_pack_reconfig_data_format_ writes THCON_SEC1_REG8_Row_start_section_size, which the entry point does not mention
+  EXTRA    pack_l1_acc.reconfigure: _llk_pack_reconfig_l1_acc_ writes THCON_SEC0_REG8_Pack_L1_Acc, which the entry point does not mention
+  EXTRA    pack_l1_acc.reconfigure: _llk_pack_reconfig_l1_acc_ writes THCON_SEC1_REG1_Pack_L1_Acc, which the entry point does not mention
+  EXTRA    pack_l1_acc.reconfigure: _llk_pack_reconfig_l1_acc_ writes THCON_SEC1_REG8_Pack_L1_Acc, which the entry point does not mention
+check-code: 363 of 453 fields the entry points ensure are set by the LLK functions named for them; 141 writes not mentioned
