@@ -12,7 +12,7 @@ harness=${CASCADE_HARNESS_REV:-$server_rev}
 [[ $server_rev =~ ^[a-f0-9]{40}$ && $harness =~ ^[a-f0-9]{40}$ ]]
 cmp "$here/tasks.json" "$model/evals/tasks.json"
 (( $# > 0 )) || { echo "Expected at least one suite" >&2; exit 2; }
-declare -A users=([swe2]=1 [swe30]=6 [terminal]=4 [tau]=6)
+declare -A users=([swe2]=1 [swe30]=6 [terminal]=1 [tau]=6)
 for suite in "$@"; do
     case "$suite" in
         swe2|swe30|terminal|tau) ;;
@@ -48,6 +48,7 @@ cleanup() {
     for suite in "${suites[@]}"; do
         if [[ -s "$suite/score.json" ]]; then
             "$python" "$here/accounting.py" "$suite" > "$suite/accounting.json" || rc=1
+            "$python" "$here/traffic.py" "$suite" > "$suite/traffic.json" || rc=1
         fi
     done
     exit "$rc"

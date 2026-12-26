@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Loopback-only response log, before any benchmark-side parsing or truncation."""
 
+import asyncio
 import json
 import re
+import socket
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
@@ -33,8 +35,32 @@ def read_replay(path):
             yield row, prompt, emitted
 
 
+async def terminal_post(port, payload, client):
+    """Close a pending upstream request when the timed agent's socket closes."""
+    loop = asyncio.get_running_loop()
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7200) as http:
+        pending = asyncio.create_task(http.post("/v1/chat/completions", json=payload))
+
+        def readable():
+            try:
+                data = client.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                return
+            except ConnectionError:
+                data = b""
+            loop.remove_reader(client)
+            if not data:
+                pending.cancel()
+
+        loop.add_reader(client, readable)
+        try:
+            return await pending
+        finally:
+            loop.remove_reader(client)
+
+
 @contextmanager
-def relay(port, model, out, *, capture_ids=False):
+def relay(port, model, out, *, capture_ids=False, cancel_disconnected=False):
     previous = {}
     lock = threading.Lock()
     with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=7200) as upstream:
@@ -62,12 +88,20 @@ def relay(port, model, out, *, capture_ids=False):
                 start = time.monotonic()
                 item = {"task": task, "request": payload, "timestamp": time.time()}
                 try:
-                    with upstream.stream("POST", "/v1/chat/completions", json=payload) as response:
-                        self.send_response(response.status_code)
-                        self.send_header("Content-Type", response.headers["content-type"])
-                        self.end_headers()
+                    if cancel_disconnected and not payload.get("stream"):
+                        try:
+                            manager = nullcontext(asyncio.run(terminal_post(port, payload, self.connection)))
+                        except asyncio.CancelledError:
+                            item["client_disconnected"] = True
+                            return
+                    else:
+                        manager = upstream.stream("POST", "/v1/chat/completions", json=payload)
+                    with manager as response:
                         item["status"] = response.status_code
                         if payload.get("stream") and response.is_success:
+                            self.send_response(response.status_code)
+                            self.send_header("Content-Type", response.headers["content-type"])
+                            self.end_headers()
                             content = []
                             reasoning = []
                             for line in response.iter_lines():
@@ -111,7 +145,6 @@ def relay(port, model, out, *, capture_ids=False):
                                         token_ids=emitted,
                                     )
                                 data = json.dumps(result, ensure_ascii=False).encode()
-                            self.wfile.write(data)
                             if response.is_success:
                                 choice = result["choices"][0]
                                 item.update(
@@ -122,6 +155,12 @@ def relay(port, model, out, *, capture_ids=False):
                                 )
                             else:
                                 item["error"] = result
+                            self.send_response(response.status_code)
+                            self.send_header("Content-Type", response.headers["content-type"])
+                            self.end_headers()
+                            self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    item["client_disconnected"] = True
                 finally:
                     item["elapsed"] = time.monotonic() - start
                     with lock, (out / "replies.jsonl").open("a") as f:

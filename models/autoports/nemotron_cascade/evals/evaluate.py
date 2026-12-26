@@ -143,7 +143,9 @@ def run(args):
         tasks=[t["id"] for t in tasks],
     )
     (args.out / "run.json").write_text(json.dumps(config, indent=2, default=str))
-    with relay(args.port, args.model, args.out, capture_ids=args.suite == "swe2") as url:
+    with relay(
+        args.port, args.model, args.out, capture_ids=args.suite == "swe2", cancel_disconnected=args.suite == "terminal"
+    ) as url:
         ask(url + "/probe/v1", args.model, "Say hello.", 8)
         probe = json.loads((args.out / "replies.jsonl").read_text())
         if not (
@@ -215,6 +217,9 @@ if __name__ == "__main__":
     parser.add_argument("--harness-git", help="Pinned evaluator revision inside a job.py snapshot")
     parser.add_argument("--counts", type=Path, required=True)
     parser.add_argument("--csv", type=Path)
-    parser.add_argument("--users", type=int, choices=range(1, 17), default=4)
+    parser.add_argument("--users", type=int, choices=range(1, 17))
     parser.add_argument("--out", type=lambda s: Path(s).resolve(), required=True)
-    run(parser.parse_args())
+    options = parser.parse_args()
+    if options.users is None:
+        options.users = 1 if options.suite == "terminal" else 4
+    run(options)
