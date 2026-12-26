@@ -334,6 +334,16 @@ enum class BroadcastDim : uint8_t {
     Scalar = 3,
 };
 
+/// DestReuseBinary: format of the source register that DEST is moved into.
+/// The DEST → src move converts using that register's configured ALU format, which nothing in the
+/// element programs by default, so it inherits whatever the last element to load that side left
+/// behind (e.g. a bf16 input truncating an fp32 DEST value).
+enum class DestOperandFormat : uint8_t {
+    Inherit,    // leave the DEST-fed side's format as previously programmed (legacy behaviour)
+    FromInput,  // program the DEST-fed side with the input buffer's format too (e.g. an fp32 buffer
+                // under fp32_dest_acc_en gives Tf32, keeping DEST's precision through the move)
+};
+
 // =============================================================================
 // 1d. Grouped operand configuration
 // =============================================================================
@@ -363,6 +373,21 @@ struct BroadcastInputSpec {
 
     /// Implicit: a plain input participates as srcB without broadcasting.
     constexpr BroadcastInputSpec(InputSpec spec) noexcept : input_spec(spec), broadcast(BroadcastDim::None) {}
+};
+
+/// The buffer input of a `DestReuseBinary`. Its other operand comes from DEST, and `dest_format`
+/// selects the format DEST is converted to on its way into that source register. It is kept out of
+/// `InputSpec` because only a DEST-reuse element has a DEST-fed operand, and it sits beside
+/// `input_spec.reconfig` because `FromInput` requires data-format reconfig to be enabled.
+struct DestReuseInputSpec {
+    InputSpec input_spec;
+    DestOperandFormat dest_format;
+
+    constexpr DestReuseInputSpec(InputSpec spec, DestOperandFormat format) noexcept :
+        input_spec(spec), dest_format(format) {}
+
+    /// Implicit: a plain input leaves the DEST-fed side's format as previously programmed.
+    constexpr DestReuseInputSpec(InputSpec spec) noexcept : input_spec(spec), dest_format(DestOperandFormat::Inherit) {}
 };
 
 struct OutputSpec {
@@ -434,6 +459,10 @@ constexpr BroadcastInputSpec input(
     WaitPolicy wait,
     PopPolicy pop,
     DataFormatReconfig reconfig) noexcept;
+
+/// Bind the buffer input of a DestReuseBinary and select the format DEST is converted to on its way
+/// into the other source register. Takes an existing InputSpec, so every `input(...)` form composes.
+constexpr DestReuseInputSpec input(InputSpec input_spec, DestOperandFormat dest_format) noexcept;
 
 /// Bind one output buffer id to its configuration.
 /// Defaults: reserve/push per tile, reconfig enabled, Direct addressing, no accumulation,
@@ -535,7 +564,7 @@ constexpr uint32_t binary_fpu_config_bits(
     BinaryFpuOp op, InputSpec a, BroadcastInputSpec b, Dst dst, DestAccumulation accumulation) noexcept;
 
 constexpr uint32_t dest_reuse_binary_config_bits(
-    BinaryFpuOp op, DestReuseType reuse, InputSpec input_spec, Dst dst) noexcept;
+    BinaryFpuOp op, DestReuseType reuse, DestReuseInputSpec input, Dst dst) noexcept;
 
 template <uint32_t Cb, uint32_t ConfigBits, class DataflowBufferType>
 struct CopyTileImpl;
@@ -576,11 +605,14 @@ using BinaryFpu = detail::BinaryFpuImpl<
 /// The LLK operation is in-place in DEST: it reads and overwrites the same slot.
 /// `Op` is the first template argument, matching `BinaryFpu`.
 /// Constructor: `{in}`, `{in, base}` or `{in, range}`, where `in` is the DataflowBuffer named by `Input`.
-template <BinaryFpuOp Op, InputSpec Input, DestReuseType ReuseType, Dst DstSlot = Dst::D0>
+/// `Input` is a plain `input(...)`, or `input(input(...), DestOperandFormat::FromInput)` to also
+/// select the format DEST is converted to on its way into the source register; see
+/// `DestOperandFormat`. `FromInput` requires the input to have data-format reconfig enabled.
+template <BinaryFpuOp Op, DestReuseInputSpec Input, DestReuseType ReuseType, Dst DstSlot = Dst::D0>
 using DestReuseBinary = detail::DestReuseBinaryImpl<
-    Input.cb_id,
+    Input.input_spec.cb_id,
     detail::dest_reuse_binary_config_bits(Op, ReuseType, Input, DstSlot),
-    DataflowBufferFor<Input.producer_access_pattern, Input.consumer_access_pattern>>;
+    DataflowBufferFor<Input.input_spec.producer_access_pattern, Input.input_spec.consumer_access_pattern>>;
 
 /// Pack `DstSlot` to an output tile. Constructor: `{out}`, `{out, base}` or `{out, range}`, where `out` is the
 /// DataflowBuffer named by `Output`.
