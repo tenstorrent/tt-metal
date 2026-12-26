@@ -195,7 +195,9 @@ Bounds from here on, over the four texts together: KL mean at most 0.020, top-1 
 1 point of top-1. They hold for every program (one user, 16 users, prefill) and every change of precision.
 
 Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives. Of this the weight formats explain 0.015 (device
-logits), the sampler's arithmetic nothing (-0.0003 +- 0.0005, host copy, 2.9 million draws; the same test on the boards is queued). Unassigned:
+logits), the sampler nothing: -0.0003 +- 0.0005 with its arithmetic on the host (2.9 million draws), +0.003 +- 0.003 on the boards (tests/test_sampler.py,
+148,480 draws, both decode programs, temperatures 0.6 to 1.2: every draw is the token the host computes; draws made 3 % too warm on purpose are
+rejected). By reading, a request's temperature reaches both programs unchanged. Unassigned:
 0.017 +- 0.008 (2.1 standard errors): retokenised ids, the 16-user program that served most of these tokens, or chance. To be repeated on replies
 logged with their ids.
 
