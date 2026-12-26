@@ -2,7 +2,7 @@
 """clocks.py SECONDS: samples AICLK and board power of every chip while something else runs; prints per chip the mean and the
 lowest clock and the mean and highest power over the samples above IDLE_W (a busy chip)."""
 import glob, sys, time
-IDLE_W = 45
+IDLE_W = 85
 dev = sorted(glob.glob("/sys/class/tenstorrent/*/tt_aiclk")); rd = lambda p: float(open(p).read().split()[0])  # noqa: E731
 pw = [sorted(glob.glob(d.replace("tt_aiclk", "device/hwmon/hwmon*/power1_input"))) for d in dev]
 S = [[] for _ in dev]; end = time.time() + float(sys.argv[1]); log = len(sys.argv) > 2
