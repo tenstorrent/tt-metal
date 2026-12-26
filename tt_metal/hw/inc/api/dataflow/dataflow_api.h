@@ -91,7 +91,7 @@ inline uint8_t get_relative_logical_y() {
  * L1 addresses must be below NOC_REG_SPACE_START_ADDR.
  */
 // clang-format on
-bool is_l1_address(uint64_t addr) { return ((addr & 0xFFFFFFFF) < NOC_REG_SPACE_START_ADDR); }
+bool is_l1_address(uint64_t addr) { return ((addr & 0xFFFFFFFFU) < NOC_REG_SPACE_START_ADDR); }
 
 // clang-format off
 /**
@@ -2562,7 +2562,7 @@ inline void RISC_POST_HEARTBEAT(uint32_t& heartbeat) {
     invalidate_l1_cache();
     volatile uint32_t* ptr = (volatile uint32_t*)(uintptr_t)(0x1C);
     heartbeat++;
-    ptr[0] = 0xAABB0000 | (heartbeat & 0xFFFF);
+    ptr[0] = 0xAABB0000U | (heartbeat & 0xFFFF);
 #endif
 }
 
