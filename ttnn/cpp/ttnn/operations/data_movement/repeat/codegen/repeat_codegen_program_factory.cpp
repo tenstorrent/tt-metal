@@ -127,7 +127,9 @@ uint32_t spec_aligned_page_bytes(const Tensor& device_tensor, const TensorSpec& 
 std::optional<RepeatRmCbPlan> rm_cb_plan_for_call(
     const Tensor& input, const TensorSpec& output_spec, const RepeatCodegenParams& params) {
     const uint32_t slot = rm_slot_bytes(
-        static_cast<uint32_t>(input.mesh_buffer().aligned_page_size()), spec_aligned_page_bytes(input, output_spec));
+        static_cast<uint32_t>(input.mesh_buffer().aligned_page_size()),
+        spec_aligned_page_bytes(input, output_spec),
+        input.device()->allocator()->get_alignment(input.memory_config().buffer_type()));
     const uint64_t l1_budget = ttnn::operations::data_movement::get_max_l1_space(input);
     const uint32_t stick_bytes = static_cast<uint32_t>(input.logical_shape()[-1] * input.element_size());
     const bool doubling =
@@ -307,7 +309,7 @@ ttnn::device_operation::ProgramArtifacts RepeatCodegenProgramFactory::create_pro
     } else {
         const uint32_t in_aligned = static_cast<uint32_t>(src_buffer->aligned_page_size());
         const uint32_t out_aligned = static_cast<uint32_t>(dst_buffer->aligned_page_size());
-        const uint32_t slot_size = rm_slot_bytes(in_aligned, out_aligned);
+        const uint32_t slot_size = rm_slot_bytes(in_aligned, out_aligned, src_buffer->alignment());
         // The program-cache key sized the DFB plan from the output spec.
         TT_FATAL(
             out_aligned == spec_aligned_page_bytes(input, output.tensor_spec()),

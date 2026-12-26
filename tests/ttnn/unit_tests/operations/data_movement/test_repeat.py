@@ -369,3 +369,24 @@ def test_repeat_nd_sharded_memory_config_matches_preallocated_output(device):
 
     assert output.buffer_address() == prealloc.buffer_address()
     assert_equal(x.repeat(1, 1, 2, 1), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("layout", layouts)
+@pytest.mark.parametrize("width, repeats", [(8, 3), (8, 5), (1, 24), (1, 40)])
+def test_repeat_last_dim_dram_to_l1(device, width, repeats, layout):
+    """Rows whose repeated size is a multiple of the L1 alignment but not of the DRAM alignment."""
+    x = (torch.arange(300 * width) % 251).reshape(300, width).to(torch.bfloat16)
+    t = ttnn.from_torch(x, layout=layout, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    output = ttnn.repeat(t, [1, repeats], memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    assert_equal(x.repeat(1, repeats), ttnn.to_torch(output))
+
+
+def test_expand_last_dim_dram_to_l1(device):
+    x = (torch.arange(300) % 251).reshape(300, 1).to(torch.bfloat16)
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+
+    output = ttnn.expand(t, [300, 40], memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    assert_equal(x.expand(300, 40), ttnn.to_torch(output))
