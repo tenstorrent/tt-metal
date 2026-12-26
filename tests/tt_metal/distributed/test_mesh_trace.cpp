@@ -108,6 +108,28 @@ protected:
         MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{4, 8}, .trace_region_size = (64 << 20)}) {}
 };
 
+TEST_F(MeshTraceTestSuite, HostCommandStreamFreedAfterCapture) {
+    MeshCoordinateRange all_devices(mesh_device_->shape());
+    auto workload = std::make_shared<MeshWorkload>();
+    auto programs = tt::tt_metal::distributed::test::utils::create_random_programs(
+        *this->mesh_device_, 1, mesh_device_->compute_with_storage_grid_size(), 0);
+    workload->add_program(all_devices, std::move(*programs[0]));
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    EnqueueMeshWorkload(cq, *workload, false);
+
+    auto trace_id = mesh_device_->begin_mesh_trace(cq);
+    EnqueueMeshWorkload(cq, *workload, false);
+    mesh_device_->end_mesh_trace(cq, trace_id);
+
+    EXPECT_TRUE(mesh_device_->get_mesh_trace(trace_id)->desc->ordered_trace_data.empty());
+
+    // Replay reads the trace from device memory.
+    mesh_device_->replay_mesh_trace(cq, trace_id, false);
+    mesh_device_->replay_mesh_trace(cq, trace_id, false);
+    Finish(cq);
+    mesh_device_->release_mesh_trace(trace_id);
+}
+
 TEST_F(MeshTraceTestSuite, Sanity) {
     auto random_seed = 10;
     uint32_t seed = tt::parse_env("TT_METAL_SEED", random_seed);
