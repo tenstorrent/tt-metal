@@ -109,7 +109,7 @@ def test_gated_attention_ttnn():
                 ttnn_params[key] = val
 
         ttnn_params["device"] = device
-        ttnn_out = gated_attention_forward_ttnn(**ttnn_params)
+        ttnn_out, _, _ = gated_attention_forward_ttnn(**ttnn_params)
 
         pcc = assert_with_pcc(torch_out, ttnn_out, pcc_threshold=0.98)
         print(f"PASS: test_gated_attention_ttnn (PCC={pcc:.6f})")
