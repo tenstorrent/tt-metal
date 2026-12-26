@@ -159,7 +159,8 @@ below are about 6 % too large (another text, and the profiler runs beside it).
 
 Again about half of the floor of all three limits, and again the DRAM's: 34.8 ms for the whole model, the FPU's is 3.0. The matmuls'
 floors in the table are the FPU's. Reading their weights takes longer at 128 tokens: 1.0 ms (attention matmul), 0.9 (o_proj), 0.5 (1 to 3).
-Against those the matmuls are 9.8 ms too slow together, still the largest gap. An attention matmul takes 99 to 126 us and reads for 16 to 29.
+Against those the matmuls are 9.8 ms too slow together, still the largest gap. An attention matmul takes 99 to 126 us and reads for 16 to 29. The FPU's
+floor is for work spread over all 110 cores; at 128 tokens the layout gives it to 4 of the 11 grid columns only (61 us on the slowest core).
 
 ### What a half layer adds, as bfp8 on its way to the tokens' owners (branch pf-next, e0b6c027fbe; written before any run)
 
