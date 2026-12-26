@@ -31,11 +31,11 @@ void kernel_main() {
     B = get_common_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(C_B16, C_O32);
     await(H_PAR);
-    for (uint32_t m = 0; m < 5; ++m) {
+    for (uint32_t m = E_M0; m < E_M1; ++m) {  // all projections, or one per run of this program (2048 tokens: L1)
         for (uint32_t h = 0; h < BN; ++h) {
             begin(C_B16);
             tile_regs_acquire();
-            for (uint32_t c = 0; c < 4; ++c) load(C_B16, E_PART + ((m * 4 + c) * BN + h) * T16, c);
+            for (uint32_t c = 0; c < 4; ++c) load(C_B16, E_PART + (((m - E_M0) * 4 + c) * BN + h) * T16, c);
             begin(C_F32);
             load(C_F32, E_C + 3 * h * T32, 4);
             if (m < 4) {
@@ -61,6 +61,7 @@ void kernel_main() {
         }
     }
     pack_reconfig_l1_acc(0);
+#if E_M1 == 5
     packed();
     tile_regs_acquire();
     SFPU(sums_zero);
@@ -109,4 +110,5 @@ void kernel_main() {
         for (uint32_t i = 0; i < 4; ++i) store(B_RES + (i * BN + h) * T32, 1 + i);
         tile_regs_release();
     }
+#endif
 }

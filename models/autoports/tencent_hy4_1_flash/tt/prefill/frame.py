@@ -120,7 +120,6 @@ class Frame:
         if not self.parked:
             self.region("residual", self.res, 4 * n * 4096, 0, 99)
             self.region("post weights", self.pp, 8192, 0, 99)
-        self.region("shared y", self.yh, p * 6 * 2048, 3, 8)
 
     def region(self, name, at, size, first, last):
         """L1 use between two steps of the chain; overlaps in place and time are errors"""
@@ -129,6 +128,18 @@ class Frame:
             assert at + size <= a or a + s <= at or last < f or l < first, (name, hex(at), hex(at + size), first, last, "overlaps", n, hex(a), hex(a + s), f, l)
         self.regions.append((name, at, size, first, last))
         return at + size
+
+    def fit(self, name, size, first, last, end=None):
+        """the lowest free place"""
+        busy = sorted((a, a + s) for _, a, s, f, l in self.regions if not (last < f or l < first))
+        at = IMG
+        for a, b in busy:
+            if at + size <= a:
+                break
+            at = max(at, -(-b // 4096) * 4096)
+        assert at + size <= (end or self.top), (name, hex(at), hex(size))
+        self.region(name, at, size, first, last)
+        return at
 
     def cb(self, i, off, total, fmt, page=None, tile=(32, 32), cores=FULL):
         """circular buffer inside the block; off None: only its format is used"""
@@ -181,15 +192,15 @@ class Park:
 
     def __init__(self, f):
         g, n = S.groups(f.R)
-        at, end = f.pp // PAGE * PAGE, f.res + 4 * n * 4096
-        self.f, self.pages = f, -(-(end - at) // PAGE)
-        assert at + self.pages * PAGE <= f.st.size and f.parked is False
+        at, self.bytes = f.pp, f.res + 4 * n * 4096 - f.pp
+        self.f, self.pages = f, -(-self.bytes // PAGE)
+        assert not f.parked and at % 64 == 0
         self.at, self.cores = at, [GRID[i] for q in g for i in q]
         self.t = dram(f.m, np.zeros((4, len(self.cores) * self.pages, PAGE), np.uint8), PAGE)
 
     def program(self, park):
         c = crs(self.cores)
-        k = kernel("p_park.cpp", c, dm(0, 1) if park else dm(1, 0), {x: [i] for i, x in enumerate(self.cores)}, [self.f.B(), self.t.buffer_address()], [("PK_PAGES", self.pages), ("PK_AT", self.at)] + [("PARK", 1)] * park)
+        k = kernel("p_park.cpp", c, dm(0, 1) if park else dm(1, 0), {x: [i] for i, x in enumerate(self.cores)}, [self.f.B(), self.t.buffer_address()], [("PK_PAGES", self.pages), ("PK_AT", self.at), ("PK_BYTES", self.bytes)] + [("PARK", 1)] * park)
         return ("park" if park else "unpark", ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=[]), [self.t, self.f.st.l1])
 
 
@@ -212,31 +223,28 @@ class Edge:
     def __init__(self, f, out_at, end, home, t, loads=()):
         self.f, R = f, f.R
         g, n = S.groups(R)
-        d = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_PART=end, B_OUT=end + 4 * n * 2048)
-        keep = f.region(f"B_PART {t}", end, 4 * n * 2048, t, t + 1), f.region(f"B_OUT {t}", d["B_OUT"], n * 2048, t + 1, t + 2)
-        rest = dict(B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=2 * n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
-        # behind those two if there is room, else from the bottom: the outputs are dead once they are sent
-        at = keep[1] if keep[1] + sum(rest.values()) <= f.top else IMG
-        for k, v in rest.items():
-            if at < keep[1] and at + v > end:
-                at = keep[1]
-            d[k], at = at, f.region(f"{k} {t}", at, v, t + 1, t + 1)
+        d = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_PART=end)
+        self.d, self.tab1, self.tab2 = d, None, None
+        f.region(f"B_PART {t}", end, 4 * n * 2048, t, t + 1)
         for i, (o, b) in enumerate(loads):
             f.region(f"image {i} {t}", o, b, t + 2, t + 2)
-        self.d, self.tab1, self.tab2 = d, None, None
-
-        def table(runs, step):
-            t, pages = f.table(runs)
-            at = f.top - pages * PAGE - 16 * 4096
-            f.region(f"scratch {step}", at, pages * PAGE + 16 * 4096, step, step)
-            return t, pages, at
-
-        if out_at:
-            self.tab1, pages, at = table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)), t)
-            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at)
         if home:
             f.region(f"next home {t}", home, -(-16 // S.ROWS) * S.per(R) * 6 * 2048, t + 2, t + 3)
-            self.tab2, self.pages2, self.scratch = table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)), t + 2)
+            # the table's size does not depend on the places: a first one is made for its length
+            pages = S.tables(S.to_all(R, 96, S.boundary(R, 0), S.mm_home(R, 6, home)), f.xyl).shape[2] * 4 // PAGE
+            self.scratch = f.top - pages * PAGE - 16 * 4096
+            f.region(f"scratch {t + 2}", self.scratch, pages * PAGE + 16 * 4096, t + 2, t + 2)
+        rest = dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=2 * n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
+        for k, v in rest.items():
+            d[k] = f.fit(f"{k} {t}", v, t + 1, t + 2 if k == "B_OUT" else t + 1)
+        if out_at:
+            self.tab1, pages = f.table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)))
+            at = f.top - pages * PAGE - 16 * 4096
+            f.region(f"scratch {t}", at, pages * PAGE + 16 * 4096, t, t)
+            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at)
+        if home:
+            self.tab2, self.pages2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
+            assert self.scratch + self.pages2 * PAGE + 16 * 4096 <= f.top
 
     def programs(self, consts, index, images=()):
         """images: tables and constants of what follows, [(DRAM tensor, pages, L1 offset)]"""
@@ -320,50 +328,71 @@ def engram_input(f, rows, ids, pad=120002):
 
 
 class Engram:
-    """in front of the attention of layers 1, 11, 21, 31: added to the residual; an Edge without output shuffle follows"""
+    """in front of the attention of layers 1, 11, 21, 31: added to the residual; an Edge without output shuffle follows. All five
+    projections at once, at 2048 tokens one after the other (E, its sums and the value stay in L1)"""
 
     def __init__(self, f, layer0, offs, t):
         self.f, R = f, f.R
         p, g, n = S.per(R), *S.groups(R)
-        P, steps = plan(layer0, ["engram"], 6, offs)
-        h, o, c = Matmul.sizes(R, P, steps, 6)
-        home = IMG + MIMG
-        out = home + h
-        f.region(f"tables e", IMG, MIMG, t, t + 1); f.region("home e", home, h, t, t + 1); f.region("out e", out, o, t + 1, t + 2); f.region("buffers e", out + o, c, t + 1, t + 1)  # fmt: skip
-        self.m = Matmul(R, P, steps, 6, IMG, home, out, out + o, f.xy)
-        self.img, cols = f.image(self.m.image), self.m.cols
-        b16 = out + o
-        end = f.region("out e bf16", b16, o // 2, t + 2, t + 3)
-        self.glue = f.glue({i: [(0, self.m.rows[x] * cols, out, 4096, b16, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if self.m.rows[x]})
-        self.d, at = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_CTL=CTL), end
-        for k, v in dict(E_PART=20 * n * 2048, E_VAL=n * 4096, E_C=3 * n * 4096, E_SUM=13 * 4096, E_MSG=4096, E_SLOTS=(len(g[0]) + 1) // 2 * 4096, E_RES=8192, E_RET=8192, E_MASK=4096).items():
-            self.d[k], at = at, f.region(k, at, v, t + 3 if k == "E_PART" else t + 4, t + 4)
+        self.home, self.g, self.n, self.passes = IMG + MIMG, g, n, []
+        sets = [(0, 5)] if R <= 16 else [(m, m + 1) for m in range(5)]
+        plans = [plan(layer0, ["engram"], 6, offs, only=(3072 * a, 3072 * b)) for a, b in sets]
+        size = [Matmul.sizes(R, P, s, 6) for P, s in plans]
+        h, o, c = (max(x) for x in zip(*size))
+        self.steps = plans[0][1]
+        out = self.home + h
+        b16, last = out + o, t + 4 * len(sets)
+        f.region("tables e", IMG, MIMG, t, last); f.region("home e", self.home, h, t, last); f.region("out e", out, o, t, last)  # fmt: skip
+        f.region("buffers e", b16, c, t, t + 1) if len(sets) == 1 else f.region("buffers e, out e bf16", b16, max(c, o // 2), t, last)
+        if len(sets) == 1:
+            f.region("out e bf16", b16, o // 2, t + 2, t + 3)
+        self.d, at = dict(BN=n, BM=len(g[0]), B_RES=f.res, B_PP=f.pp, B_CTL=CTL), b16 + o // 2
+        one = len(sets) == 1
+        if not one:  # what stays from pass to pass lies behind all of the matmul
+            at = b16 + max(c, o // 2)
+        kept = dict(E_VAL=n * 4096, E_SUM=13 * 4096)
+        rest = dict(E_C=3 * n * 4096, E_MSG=4096, E_SLOTS=(len(g[0]) + 1) // 2 * 4096, E_RES=8192, E_RET=8192, E_MASK=4096)
+        for k, v in ({"E_PART": 4 * (sets[0][1] - sets[0][0]) * n * 2048} | kept).items():
+            self.d[k], at = at, f.region(k, at, v, t + 3 if one else t, last)
+        self.end = at
+        at = at if one else IMG + MIMG  # the matmul's places are free while the gates run
+        for k, v in rest.items():
+            self.d[k], at = at, at + v
+        assert at <= (f.top if one else b16 + max(c, o // 2)) and max(self.end, at) <= f.top, (hex(at), hex(self.end), hex(f.top))
         # names p_b.hpp wants; nothing of the boundary's own code runs here
         self.d.update(B_S=0, B_PART=0, B_WN=0, B_F=0, B_V=0, B_OS=0, B_X=0, B_K=0, B_OUT=0)
-        self.end, self.home, self.steps, self.g, self.n = at, home, steps, g, n
-        src, scratch = S.mm_out(R, P, cols, "engram", b16), f.top - 2 * PAGE - 65536
-        f.region(f"scratch e", scratch, 2 * PAGE + 65536, t + 3, t + 3)
-        dst = lambda r, k, c: (g[r % (R // 4)][k % 96 // n], self.d["E_PART"] + ((k // 96 * 4 + c) * n + k % n) * 2048)
-        self.shuffle, self.tab, a = f.shuffle(S.to_owner(R, 480, src, dst), scratch)
-        assert a <= 2 * PAGE + 65536
+        self.end = max(self.end, at)
+        for (a, b), (P, steps) in zip(sets, plans):
+            m = Matmul(R, P, steps, 6, IMG, self.home, out, out + o, f.xy)
+            glue = f.glue({i: [(0, m.rows[x] * m.cols, out, 4096, b16, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if m.rows[x]})
+            at0 = S.mm_out(R, P, m.cols, "engram", b16)
+            dst = lambda r, k, c: (g[r % (R // 4)][k % 96 // n], self.d["E_PART"] + ((k // 96 * 4 + c) * n + k % n) * 2048)
+            tab, pages = f.table(S.to_owner(R, 96 * (b - a), lambda r, k: at0(r, k + 96 * a), dst))
+            scratch = f.top - pages * PAGE - 65536
+            assert scratch >= (self.d["E_MASK"] + 4096 if one else self.end), (hex(scratch), hex(self.end))
+            self.passes.append((a, b, m, f.image(m.image), glue, shuffle_program(f.st, tab, pages, CTL, scratch), tab))
 
     def programs(self, weights, v, consts, index, zero):
         """v: DRAM tensor of engram_input; consts: of engram_constants, index: which of its layers; zero: B_PART of the edge that follows"""
-        f, l1, R, p = self.f, self.f.st.l1, self.f.R, self.m.per
-        rt = {(x, y): [i, x * p, self.m.rows[x] if y < self.steps else 0, y] for i, (x, y) in enumerate(GRID)}
-        load = kernel("p_e_load.cpp", FULL, dm(1, 0), rt, [f.B(), v.buffer_address(), 1, self.img[0].buffer_address(), self.img[1], IMG], [("E_KB", 6), ("E_HOME", self.home)])
+        f, l1, R, out = self.f, self.f.st.l1, self.f.R, []
         mask = -(-R * 12 * 2048 // PAGE)
         members = {GRID[i]: (j, r, q) for r, q in enumerate(self.g) for j, i in enumerate(q)}
-        common, ks, d = [f.B(), consts.buffer_address(), index, v.buffer_address(), mask], [], [*self.d.items(), ("E_ZERO", zero)]
-        for root in (True, False):
-            mine = [c for c, (j, *_) in members.items() if (j == 0) == root]
-            at, e = crs(mine), d + [("ROOT", 1)] * root
-            ks += [kernel("p_e_dm.cpp", at, dm(0, 1), {c: [members[c][0]] + [f.xyl[i][0] | f.xyl[i][1] << 8 for i in members[c][2]] for c in mine}, common, e),
-                   kernel("p_e_rd.cpp", at, dm(1, 0), {c: [members[c][0] * self.n, members[c][1]] for c in mine}, common, e),
-                   kernel("p_e_c.cpp", at, compute("HiFi4", True, (0,)), {}, common, e)]  # fmt: skip
-        gate = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members))))
-        return [("engram load", ttnn.ProgramDescriptor(kernels=[load], semaphores=[], cbs=[]), [v, self.img[0], l1]), ("engram matmul", f.matmul(self.m, weights), [weights, l1]), ("engram to bf16", self.glue, [l1, l1]),
-                ("engram shuffle", self.shuffle, [self.tab, l1]), ("engram gates", gate, [consts, v, l1])]  # fmt: skip
+        common = [f.B(), consts.buffer_address(), index, v.buffer_address(), mask]
+        for a, b, m, img, glue, shuffle, tab in self.passes:
+            rt = {(x, y): [i, x * m.per, m.rows[x] if y < self.steps else 0, y] for i, (x, y) in enumerate(GRID)}
+            load = kernel("p_e_load.cpp", FULL, dm(1, 0), rt, [f.B(), v.buffer_address(), 1, img[0].buffer_address(), img[1], IMG], [("E_KB", 6), ("E_HOME", self.home)])
+            ks, d = [], [*self.d.items(), ("E_ZERO", zero), ("E_M0", a), ("E_M1", b)]
+            for root in (True, False):
+                mine = [c for c, (j, *_) in members.items() if (j == 0) == root]
+                at, e = crs(mine), d + [("ROOT", 1)] * root
+                if b == 5:
+                    ks.append(kernel("p_e_dm.cpp", at, dm(0, 1), {c: [members[c][0]] + [f.xyl[i][0] | f.xyl[i][1] << 8 for i in members[c][2]] for c in mine}, common, e))
+                ks += [kernel("p_e_rd.cpp", at, dm(1, 0), {c: [members[c][0] * self.n, members[c][1]] for c in mine}, common, e),
+                       kernel("p_e_c.cpp", at, compute("HiFi4", True, (0,)), {}, common, e)]  # fmt: skip
+            gate = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=bcbs(crs(list(members))))
+            out += [("engram load", ttnn.ProgramDescriptor(kernels=[load], semaphores=[], cbs=[]), [v, img[0], l1]), ("engram matmul", f.matmul(m, weights), [weights, l1]), ("engram to bf16", glue, [l1, l1]),
+                    ("engram shuffle", shuffle, [tab, l1]), ("engram gates" if b == 5 else "engram key", gate, [consts, v, l1])]  # fmt: skip
+        return out
 
 
 class Dense:
@@ -448,6 +477,7 @@ class Mlp:
         self.f, T, R = f, f.T, f.R
         p = S.per(R)
         X = self.X = IMG
+        f.region("shared y", f.yh, p * 6 * 2048, 3, 8)
         W = w_cores()
         self.readers = [c for b in W for c, _ in b]
         self.read_noc = [n for b in W for _, n in b]

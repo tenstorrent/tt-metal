@@ -43,7 +43,7 @@ for T in [int(a) for a in sys.argv[1:]] or [128, 512, 2048]:
             O, _ = stage(f"o_proj of the {n} attention", lambda f: F.Oproj(f, l, I.offsets(l), 5))
             stage(f"edge from the {n} attention to the experts", lambda f: F.Edge(f, O.out_at, O.end, M.m1.home, 60, [(F.IMG, F.MIMG), (M.bias, F.PAGE)]))
     d, _ = stage("dense MLP", lambda f: F.Dense(f, I.offsets(0), 50), True)
-    stage("engram", lambda f: F.Engram(f, 1, o1, 11), True)
+    stage("engram", lambda f: F.Engram(f, 1, o1, 11))
 
 # the whole chain, with the sliding attention's own map for both kinds
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint

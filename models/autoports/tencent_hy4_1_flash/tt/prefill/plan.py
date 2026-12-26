@@ -32,8 +32,8 @@ class Chunk:
         return self.stride * self.kn * L.TILE[self.fmt, 32]
 
 
-def plan(layer, names, kb, offs, in_of=None):
-    """names: segments whose outputs are laid side by side. in_of(chip 0 input index) -> index among the matmul's inputs.
+def plan(layer, names, kb, offs, in_of=None, only=None):
+    """names: segments whose outputs are laid side by side; only: the range of HF outputs wanted. in_of(chip 0 input index) -> index among the matmul's inputs.
     -> per grid row: chunks, output tile ids [(segment, first HF output of the tile)] in column order; steps; buffer bytes"""
     groups = {}  # (segment, outputs) -> {input tile: (bank, offset, fmt, ct)}
     for b in range(L.BANKS):
@@ -58,11 +58,14 @@ def plan(layer, names, kb, offs, in_of=None):
     assert kin % kb == 0
     # widest groups first, each onto the emptiest grid row; what does not fit under the even share is split (both rows then
     # read the whole group)
-    share = -(-sum(len(k[1]) for k in groups) // ROWS)
+    lo, hi = only or (0, 1 << 30)
+    part = {k: [c for c, o in enumerate(k[1]) if lo <= o < hi] for k in groups}  # a run of columns of the group
+    groups = {k: g for k, g in groups.items() if part[k]}
+    share = -(-sum(len(part[k]) for k in groups) // ROWS)
     rows = [[] for _ in range(ROWS)]
     width = lambda r: sum(n for _, _, n in r)
-    for key in sorted(groups, key=lambda k: (-len(k[1]), names.index(k[0]), k[1])):
-        c, left = 0, len(key[1])
+    for key in sorted(groups, key=lambda k: (-len(part[k]), names.index(k[0]), k[1])):
+        c, left = part[key][0], len(part[key])
         while left:
             r = min(rows, key=width)
             n = min(left, max(1, share - width(r)))

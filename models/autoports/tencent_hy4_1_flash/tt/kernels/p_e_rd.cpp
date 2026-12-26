@@ -11,13 +11,15 @@ void kernel_main() {
         const uint32_t p = first + k0 + h;
         noc_async_read(get_noc_addr_from_bank_id<true>(p & 7, base + (p >> 3) * PAGE), B + E_C + 3 * h * T32, 3 * T32);
     }
-#ifdef ROOT
+#if defined(ROOT) && E_M1 == 5
     const uint32_t p = mask + row / 4;
     noc_async_read(get_noc_addr_from_bank_id<true>(p & 7, v + (p >> 3) * PAGE + row % 4 * T32), B + E_MASK, T32);
 #endif
     noc_async_read_barrier();
     cb_reserve_back(H_PAR, 1);
     cb_push_back(H_PAR, 1);
+#if E_M1 == 5
     for (uint32_t i = 0; i < 4 * BN * T16 / 4; ++i) W32(B + E_ZERO)[i] = 0;
     for (uint32_t i = 0; i < 2 * T32 / 4; ++i) W32(B + B_PP)[i] = 0;
+#endif
 }

@@ -14,7 +14,7 @@ from .device import dram
 
 class Chain:
     """one chunk size. attention: {"swa": a, "dsa": a}, a.names: segments of the first matmul, a.control(plan): its control block,
-    a.home: where it leaves gate x values (offset in the block), a.programs(layer) -> [(name, program, tensors)]"""
+    a.home: where it leaves gate x values (offset in the block), a.end: end of its place, a.programs(layer) -> [(name, program, tensors)]"""
 
     def __init__(self, m, ck, W, T, l1, size, attention, layers=range(42), stop=None):
         """l1: the shared block, `size` bytes per core. stop: the layer whose attention only leaves state behind"""
@@ -35,15 +35,18 @@ class Chain:
             a = attention[k]
             f = frame()
             A = self.A[k] = F.AttnIn(f, l, W.off[l], a.control, 2)
-            O = self.O[k] = F.Oproj(f, l, W.off[l], 5, home=a.home, tables=f.top - 4 * F.PAGE - 65536 - F.MIMG, t0=1)
+            top = f.pp // 4096 * 4096  # above the shuffles' scratch where the shared experts' y leaves room, else below it
+            tables = top - F.MIMG if top - F.MIMG >= f.top else f.top - 4 * F.PAGE - 65536 - F.MIMG
+            assert a.end <= tables, hex(a.end)
+            O = self.O[k] = F.Oproj(f, l, W.off[l], 5, home=a.home, tables=tables, t0=1)
             for d in ([False] if self.dense and k == "dsa" else []) + [True] * bool(self.mlp):
                 h = (self.mlp if d else self.dense).m1.home
                 loads = [(F.IMG, F.MIMG)] + ([(self.mlp.bias, F.PAGE)] if d else [])
                 self.after_att[k, d] = F.Edge(f, O.out_at, O.end, h, 10 if d else 20, loads)
-        self.eng = F.Engram(frame(True), 1, W.off[1], 11) if 1 in self.layers else None
+        self.eng = F.Engram(frame(), 1, W.off[1], 11) if 1 in self.layers else None
         if self.eng is None and set(self.layers) & set(L.ENGRAM):
             l = min(set(self.layers) & set(L.ENGRAM))
-            self.eng = F.Engram(frame(True), l, W.off[l], 11)
+            self.eng = F.Engram(frame(), l, W.off[l], 11)
         for k in first:
             h, A = self.A[k].home, self.A[k]
             loads = [(A.BASE, F.PAGE), (A.tables, F.MIMG), (self.O[k].m.base, F.MIMG)]
