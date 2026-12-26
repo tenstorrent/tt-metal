@@ -637,3 +637,53 @@ probability 0.999999309. The frozen correct option C receives
 mass of at least 0.95. This evidence concerns the reconstructed
 prefixes only. It cannot establish the path an independently
 sampled FP32 model would have taken earlier in either response.
+
+#### Device check on the same GPQA precision
+
+`20261226-215356-65950df9335` used the frozen model that generated
+the original HTTP replies. The original job set the evaluation
+harness revision and enabled decode/prefill profiling. The served
+adapter used prefix caching and device prefill. No override of
+the model's default BF16 experts and mixed vocabulary precision
+was present. Set those choices explicitly for the teacher.
+For each window the adapter prefilled the reconstructed prefix
+in chunks of at most 4096 tokens, produced the first set of
+scores, then decoded the remaining 127 tokens with fixed IDs.
+Each comparison was repeated from the aligned saved prefix.
+All cold and restored logits were bitwise equal on each window.
+The prefixes restored at 16384, 65664, 54016 and 54144 tokens.
+Estimate 0.08 h. Actual 123.02 s on device, 0.32 h queued and
+0.03 h active preparation and analysis.
+
+```sh
+M=models/autoports/nemotron_cascade
+python "$M/job.py" --idle 180 --timeout 1200 --rev 65950df9335 -- env \
+  MESH_DEVICE=P300x2 TT_METAL_TRACE_ALLOC_TRACKING=1 \
+  CASCADE_PROFILE_DECODE=1 CASCADE_PROFILE_PREFILL=1 CASCADE_PROFILE_PREFILL_EVENTS=1 \
+  CASCADE_DEVICE_PREFILL=1 CASCADE_EXPERT_PRECISION=bf16 CASCADE_BFP8_HEAD=mixed \
+  python -m models.autoports.nemotron_cascade.reference.compare --cached \
+  --logits-dir "$Q/65950df9335" "$Q"/gpqa-{95-onset,95-tail,31-closing,31-tail}.pt
+for task in 95 31; do
+  nice -n19 python "$R/gpqa_diagnostic.py" "$W" "$G" "$Q" --task "$task" --logits-dir "$Q/65950df9335"
+done
+```
+
+| Window | TT vs FP32 top matches | KL mean | KL p95 | Max KL | TT vs observed top matches |
+|---|---:|---:|---:|---:|---:|
+| 95 onset | 128/128 | 0.00010684 | 0.00061053 | 0.00305349 | 126/128 |
+| 95 ending | 128/128 | 4.463e-7 | 1.133e-6 | 1.507e-6 | 128/128 |
+| 31 closing | 124/128 | 0.00435145 | 0.02071784 | 0.04308392 | 100/128 |
+| 31 ending | 125/128 | 0.00189156 | 0.01217745 | 0.03964249 | 109/128 |
+
+The device assigns average probability 0.973251 to the first
+16 repeated IDs and 0.99998549 to the final 128. In task 31 it
+assigns 0.99984004 to the closing delimiter and 0.999999278 to
+the observed D, with 3.059e-7 on C. The two overlapping windows
+each exposed the same next-token target at absolute position
+54203 just beyond the device's 0.95 nucleus. Higher-ranked mass
+was 0.956307 and 0.955450 respectively, compared with FP32
+0.937734. The two prefilled histories transition into serial
+decoding at different positions. Both differ from the original
+HTTP run, whose prefill contained only the initial question.
+Neither the exact original sampled IDs nor the initial sampler
+draws were captured.
