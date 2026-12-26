@@ -3,6 +3,7 @@
 
 set(UNIT_TESTS_LEGACY_SRC
     test_add_two_ints.cpp
+    test_arc_timer_heartbeat.cpp
     test_bcast.cpp
     test_bfp8_conversion.cpp
     test_bmm.cpp
