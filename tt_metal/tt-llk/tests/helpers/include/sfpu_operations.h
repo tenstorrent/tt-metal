@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -72,6 +74,9 @@
 #include "llk_sfpu/ckernel_sfpu_lcm.h"
 #include "llk_sfpu/ckernel_sfpu_lerp.h"
 #include "llk_sfpu/ckernel_sfpu_lgamma.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/lgamma.h"
+#endif
 #include "llk_sfpu/ckernel_sfpu_log.h"
 #include "llk_sfpu/ckernel_sfpu_log1p.h"
 #include "llk_sfpu/ckernel_sfpu_logaddexp.h"
@@ -273,6 +278,26 @@ namespace test_utils
 {
 using namespace ckernel;
 using namespace ckernel::sfpu;
+
+#ifdef ARCH_BLACKHOLE
+/**
+ * Calls @p functor with the Dest region a harness call of (vector_mode, ITERATIONS) covers, for operations that run
+ * through an llk::sfpu operation class: 32 iterations are one whole tile, fewer are one face and @p vector_mode
+ * picks the faces.
+ */
+template <int ITERATIONS, typename Functor>
+__attribute__((always_inline)) inline void with_harness_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    if constexpr (ITERATIONS == 32)
+    {
+        functor(std::integral_constant<ckernel::TensorShape, ckernel::DEFAULT_TENSOR_SHAPE> {});
+    }
+    else
+    {
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS>(vector_mode, std::forward<Functor>(functor));
+    }
+}
+#endif
 
 // lerp kernel selector, set by the LERP_FAST_INTERPOLATE test parameter.
 #ifdef LERP_FAST_INTERPOLATE
@@ -1618,7 +1643,15 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::lgamma)
     {
+#ifdef ARCH_BLACKHOLE
+        constexpr DataFormat DEST_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        with_harness_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Lgamma::execute_stirling<APPROX_MODE, DEST_FORMAT, DST_SYNC_MODE, decltype(shape)::value>(dst_index); });
+#else
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_lgamma_stirling, (APPROX_MODE, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+#endif
     }
     else if constexpr (OPERATION == SfpuType::digamma)
     {
@@ -3111,6 +3144,17 @@ void call_ternary_sfpu_operation(
     }
     else if constexpr (OPERATION == SfpuType::lgamma)
     {
+#ifdef ARCH_BLACKHOLE
+        // lgamma_adjusted_tile: in0 = Stirling lgamma, in1 = log|sin(pi * x)|, in2 = x.
+        constexpr DataFormat DEST_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        with_harness_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                llk::sfpu::Lgamma::execute_adjusted<APPROX_MODE, DEST_FORMAT, DST_SYNC_MODE, decltype(shape)::value>(
+                    dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out);
+            });
+#else
         // lgamma_adjusted_tile: in0 = Stirling lgamma, in1 = log|sin(pi * x)|, in2 = x.
         SFPU_TERNARY_CALL(
             DST_SYNC_MODE,
@@ -3122,6 +3166,7 @@ void call_ternary_sfpu_operation(
             dst_index_in2,
             dst_index_out,
             vector_mode);
+#endif
     }
     else
     {

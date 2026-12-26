@@ -10,6 +10,9 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
 #include "llk_math_eltwise_ternary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/lgamma.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -31,15 +34,27 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void lgamma_stirling_tile(uint32_t idst) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Lgamma::execute_stirling<
+          APPROX,
+          is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst)));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, is_fp32_dest_acc_en, calculate_lgamma_stirling, (APPROX, is_fp32_dest_acc_en), idst, VectorMode::RC));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void lgamma_stirling_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Lgamma::init<APPROX>()));
+#else
     MATH(SFPU_UNARY_INIT_FN(lgamma, sfpu::lgamma_stirling_init, (APPROX)));
+#endif
 }
 
 // clang-format off
@@ -64,6 +79,9 @@ ALWI void lgamma_stirling_tile_init() {
 
 // clang-format on
 ALWI void lgamma_stirling_float_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Lgamma::execute_stirling_float<APPROX, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst0, idst1, idst2)));
+#else
     MATH(SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -73,13 +91,18 @@ ALWI void lgamma_stirling_float_tile(uint32_t idst0, uint32_t idst1, uint32_t id
         idst1,
         idst2,
         VectorMode::RC));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void lgamma_stirling_float_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Lgamma::init<APPROX>()));
+#else
     MATH(SFPU_BINARY_INIT_FN(lgamma, sfpu::lgamma_stirling_init, (APPROX)));
+#endif
 }
 
 // clang-format off
@@ -106,6 +129,13 @@ ALWI void lgamma_stirling_float_tile_init() {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void lgamma_adjusted_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, uint32_t idst3) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Lgamma::execute_adjusted<
+          APPROX,
+          is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst0, idst1, idst2, idst3)));
+#else
     MATH(SFPU_TERNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -116,6 +146,7 @@ ALWI void lgamma_adjusted_tile(uint32_t idst0, uint32_t idst1, uint32_t idst2, u
         idst2,
         idst3,
         VectorMode::RC));
+#endif
 }
 
 /**
