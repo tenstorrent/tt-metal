@@ -278,7 +278,7 @@ right in 36 cases, seven prompts behind a cached prefix with the same KL as befo
 each: 128 0.075 s, 512 0.118, 2048 0.282, 4096 0.586, 8192 1.231, 32768 5.601. API parameter tests 22 of 22. The 131,072-token prompt with 640 tokens of
 the model's own was answered; 82 of the calibration requests too.
 **Defect, open: at 11:16:50Z, about 30,000 16-user steps into the session, a step gave no tokens** (feed 61909, 10 s; two rows in use at about 38,162 and
-27,278, plain decode) and the server ended. The process left no dump, so it is not known whether the chips or the host's loop stopped. The qualification had
+27,278; the younger request had 86 tokens out, so about 85 steady steps after the last forced one, and before those a short prefill chunk behind a cached prefix) and the server ended. The process left no dump, so it is not known whether the chips or the host's loop stopped. The qualification had
 run 7,200 steps of 16 users: too few for a fault this rare. SWE-bench short was cut off by it and has no result. From now on: the backend prints the host
 loop's state and its last 48 operations before it ends (HY41_TRIAGE: also a triage dump), and tests/test_soak.py mixes all served programs for as long as asked.
 
