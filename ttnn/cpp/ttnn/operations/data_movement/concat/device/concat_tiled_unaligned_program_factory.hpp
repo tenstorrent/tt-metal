@@ -10,6 +10,10 @@
 
 namespace ttnn::prim {
 
+// Grouping retains the previous single-program target of 32 inputs to bound the number of
+// input tile rows a program stages. The allocator's free L1 window is checked separately.
+constexpr size_t kMaxTiledUnalignedConcatInputs = 32;
+
 // Native width-concat for TILE-layout interleaved tensors whose last dim is not tile-aligned.
 //
 // Each core owns a range of 32-row bands (tile-rows). Per band it: reads every input's tile-row,
@@ -24,16 +28,30 @@ struct ConcatTiledUnalignedProgramFactory {
 
 // True when ConcatTiledUnalignedProgramFactory can run this concat: last-dim concat of TILE
 // interleaved tensors with tile padding on the concat dim, interleaved output, groups == 1,
-// supported dtype, and per-core DFBs that fit in the L1 window the allocator reports as free
-// right now (accounting for every live L1 buffer). Set output_already_allocated to false at
-// routing time (before the output buffer exists) so its worst-case per-bank footprint is
-// reserved on top, and to true inside the device op, where the launch infra has already
-// allocated the output and the free window accounts for it.
+// supported dtype, per-core DFBs that fit in the L1 window the allocator reports as free
+// right now (accounting for every live L1 buffer), and no more inputs than
+// kMaxTiledUnalignedConcatInputs. Set output_already_allocated to false at routing time (before the
+// output buffer exists) so its worst-case per-bank footprint is reserved on top, and to true inside
+// the device op, where the launch infra has already allocated the output and the free window accounts
+// for it.
 bool can_use_tiled_unaligned_concat(
     const std::vector<Tensor>& input_tensors,
     uint32_t normalized_dim,
     unsigned int groups,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     bool output_already_allocated);
+
+// Sizes of the groups that ttnn::concat splits a list longer than kMaxTiledUnalignedConcatInputs into: as even as
+// possible and none above the limit.
+std::vector<size_t> tiled_unaligned_concat_group_sizes(size_t num_inputs);
+
+// True when a list longer than kMaxTiledUnalignedConcatInputs can be served by that factory one group at a time:
+// the static conditions hold, and every group, at every stage up to the final concat of group outputs, is either
+// tile-aligned or fits in the free L1 window. Otherwise grouping would add work without avoiding the composite path.
+bool can_group_tiled_unaligned_concat(
+    const std::vector<Tensor>& input_tensors,
+    uint32_t normalized_dim,
+    unsigned int groups,
+    const tt::tt_metal::MemoryConfig& output_mem_config);
 
 }  // namespace ttnn::prim
