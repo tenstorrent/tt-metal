@@ -303,7 +303,7 @@ class Decode16:
 
     def _cbs(self):
         b8, b4, b16, f32 = ttnn.bfloat8_b, ttnn.bfloat4_b, ttnn.bfloat16, ttnn.float32
-        W, V = crs(self.r.W), crs(self.r.own + self.r.user + [self.r.hub])
+        W, OUH = crs(self.r.W), crs(self.r.own + self.r.user + [self.r.hub])
 
         def cb(cores, i, dt, shape):
             t = ttnn.Tile(shape)
@@ -329,9 +329,9 @@ class Decode16:
                 c += [sync(D, S.KR, S.RINGP), sync(D, S.SA, 64), sync(D, S.SB, 64), sync(D, S.SC, 4)]
         c += [sync(W, 8, self.slots[0]), sync(W, 12, self.slots[1]), sync(W, 16, 8), sync(W, 17, 2), sync(W, 7, 2)]
         O = crs(self.r.own + self.r.user)
-        c += [cb(V, *a) for a in ((0, f32, (32, 32)), (4, f32, (32, 32)))]
+        c += [cb(OUH, *a) for a in ((0, f32, (32, 32)), (4, f32, (32, 32)))]
         c += [cb(O, *a) for a in ((1, f32, (16, 32)), (2, b16, (16, 32)), (3, f32, (16, 32)), (5, b16, (16, 32)), (6, b16, (32, 32)), (7, f32, (32, 32)), (12, b16, (32, 32)), (13, f32, (32, 32)))]
-        return c + [sync(V, i, 2) for i in (8, 9, 10, 11)]
+        return c + [sync(OUH, i, 2) for i in (8, 9, 10, 11)]
 
     def program(self, chip, items):
         r, m, P, N = self.r, self.m, ttnn.DataMovementProcessor, ttnn.NOC
