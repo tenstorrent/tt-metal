@@ -35,6 +35,26 @@ inline void product(bool continuing = false) {
     }
 }
 
+inline void router_score() {
+    product<2, 3, 84, 4>();
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, 0xbf800000);
+    exp_tile_init();
+    exp_tile(0);
+    binop_with_scalar_tile_init();
+    add_unary_tile(0, 0x3f800000);
+    recip_tile_init();
+    recip_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_reserve_back(10, 1);
+    pack_reconfig_data_format(10);
+    pack_tile(0, 10);
+    cb_push_back(10, 1);
+    tile_regs_release();
+    pack_reconfig_data_format(6);
+}
+
 inline void expert_math(uint32_t core) {
     cb_wait_front(2, 84);
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
@@ -53,23 +73,7 @@ inline void expert_math(uint32_t core) {
     constexpr uint32_t up_width = 120;
     if (core < 4) {
 #endif
-        product<2, 3, 84, 4>();
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, 0xbf800000);
-        exp_tile_init();
-        exp_tile(0);
-        binop_with_scalar_tile_init();
-        add_unary_tile(0, 0x3f800000);
-        recip_tile_init();
-        recip_tile(0);
-        tile_regs_commit();
-        tile_regs_wait();
-        cb_reserve_back(10, 1);
-        pack_reconfig_data_format(10);
-        pack_tile(0, 10);
-        cb_push_back(10, 1);
-        tile_regs_release();
-        pack_reconfig_data_format(6);
+        router_score();
     }
 #ifdef ROUTE_UNION
     cb_wait_front(18, 1);

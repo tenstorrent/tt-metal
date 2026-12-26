@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "moe_prompt_plan.hpp"
+
+namespace prompt_moe {
+// Turn 128 top-six decisions into ascending expert lists. Within one
+// wave a token occupies exactly one row, even if it uses multiple experts.
+inline void schedule(uint32_t addr) {
+    auto plan = words(addr);
+    auto decisions = words(get_write_ptr(17));
+    auto counts = words(get_write_ptr(23));
+    auto seen = counts + 144;
+    auto entries = seen + 128;
+    clear(addr, 18 * 2048);
+    clear(get_write_ptr(23), 272 * 4);
+    for (uint32_t t = 0; t < 128; ++t) {
+        auto row = decisions + t * 16;
+        for (uint32_t j = 0; j < 8; ++j) {
+            uint32_t expert = row[j], n = counts[expert];
+            entries[expert * 128 + n] = (t << 16) | row[8 + j];
+            counts[expert] = n + 1;
+        }
+    }
+    uint32_t group = 0, used = 0, n = 0;
+    auto w = plan + header;
+    for (uint32_t e = 0; e < 130; ++e) {
+        uint32_t l = 0;
+        while (l < counts[e]) {
+            uint32_t first = l;
+            while (l < counts[e]) {
+                auto pair = entries[128 * e + l];
+                uint32_t token = pair >> 16;
+                uint32_t mark = seen[token];
+                uint32_t row = mark & 255;
+                if ((mark >> 8) != group + 1) {
+                    if (n == 32) {
+                        break;
+                    }
+                    row = n++;
+                    w[8 + row] = token;
+                    seen[token] = ((group + 1) << 8) | row;
+                }
+                reinterpret_cast<Halves>(w + 40)[32 * used + row] = static_cast<uint16_t>(pair);
+                ++l;
+            }
+            if (l != first) {
+                w[2 + used] = e;
+                used++;
+            }
+            if (l < counts[e] || used == 6 || e == 129) {
+                w[0] = used;
+                w[1] = n;
+                ++group;
+                w += stride;
+                used = n = 0;
+            }
+        }
+    }
+    // Every wave except the last finishes six slices or covers 32
+    // distinct assignments. At most 32 spills plus ceil(162/6) waves.
+    plan[0] = group;
+    exchange(0, addr, addr, (header + stride * group) * 4);
+    noc_async_write_barrier();
+}
+
+inline void pull_columns(uint32_t core, uint32_t base, uint32_t width, uint32_t dest) {
+    for (uint32_t i = 0; i < width; ++i) {
+        const uint32_t peer = (i + core) % width;
+        noc_async_read(peer_addr(peer, base), dest + 2048 * peer, 2048);
+    }
+    noc_async_read_barrier();
+}
+inline void norm_router(uint32_t core) {
+    if (core < 32) {
+        const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
+        for (uint32_t i = 0; i < 4; i++) {
+            noc_async_read_page(i, bias, get_write_ptr(11) + i * 4096);
+        }
+        noc_async_read_barrier();
+    }
+    for (uint32_t b = 0; b < 4; ++b) {
+        if (core < 12) {
+            cb_wait_front(33, 1);
+        }
+        barrier(core);
+        if (core < 84) {
+            cb_reserve_back(7, 12);
+            for (uint32_t j = 0; j < 12; j++) {
+                noc_async_read(peer_addr(j, get_read_ptr(33)), get_write_ptr(7) + j * 4096, 4096);
+            }
+            noc_async_read_barrier();
+            cb_push_back(7, 12);
+            cb_wait_front(50, b + 1);
+        }
+        barrier(core);
+        if (core < 12) {
+            cb_pop_front(33, 1);
+        }
+        if (core < 4) {
+            cb_reserve_back(2, 84);
+            pull_columns(core, get_read_ptr(50) + 2048 * b, 84, get_write_ptr(2));
+            cb_push_back(2, 84);
+            cb_wait_front(10, 1);
+        }
+        barrier(core);
+        if (core < 32) {
+            for (uint32_t i = 0; i < 4; i++) {
+                noc_async_read(peer_addr(i, get_read_ptr(10)), get_write_ptr(12) + 4096 * i, 4096);
+            }
+            noc_async_read_barrier();
+            select_experts(core, get_write_ptr(12), get_write_ptr(11), get_write_ptr(9));
+            noc_async_write(get_write_ptr(9), peer_addr(0, get_write_ptr(17) + (b * 32 + core) * 64), 64);
+            noc_async_write_barrier();
+        }
+        barrier(core);
+        if (core < 4) {
+            cb_pop_front(10, 1);
+        }
+    }
+}
+
+inline void rearrange(Words wave, uint32_t from, uint32_t to, uint32_t bytes, bool scatter) {
+    for (uint32_t r = 0; r < wave[1]; ++r) {
+        uint32_t t = wave[8 + r];
+        uint32_t src = from + offset(scatter ? r : t) * bytes;
+        uint32_t dst = to + offset(scatter ? t : r) * bytes;
+        noc_async_read(get_noc_addr(src), dst, 16 * bytes);
+        noc_async_read(get_noc_addr(src + 256 * bytes), dst + 256 * bytes, 16 * bytes);
+    }
+    noc_async_read_barrier();
+}
+}  // namespace prompt_moe
+
+inline void prompt_writer(uint32_t core) {
+    using namespace prompt_moe;
+    stamp(0);
+    norm_router(core);
+    stamp(1);
+    cb_reserve_back(14, 18);
+    const auto addr = get_write_ptr(14);
+    if (core == 0) {
+        schedule(addr);
+    }
+    if (core < 84) {
+        cb_reserve_back(16, 4);
+        clear(get_write_ptr(16), 4 * 4096);
+    }
+    barrier(core);
+    stamp(2);
+    auto plan = words(addr);
+    cb_push_back(14, 18);
+    cb_reserve_back(18, 1);
+    auto list = words(get_write_ptr(18));
+    list[0] = plan[0];
+    for (uint32_t g = 0; g < plan[0]; ++g) {
+        list[g + 1] = plan[header + g * stride];
+    }
+    cb_push_back(18, 1);
+    for (uint32_t g = 0; g < plan[0]; ++g) {
+        auto wave = plan + header + stride * g;
+        const uint32_t width = wave[0] * 15;
+        if (core < 84) {
+            rearrange(wave, get_read_ptr(50), get_write_ptr(22), 2, false);
+            cb_reserve_back(19, 1);
+            rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
+            cb_push_back(19, 1);
+        }
+        barrier(core);
+        if (core < width) {
+            cb_reserve_back(2, 84);
+            pull_columns(core, get_write_ptr(22), 84, get_write_ptr(2));
+            cb_push_back(2, 84);
+            cb_reserve_back(13, 1);
+            auto gate = halves(get_write_ptr(13));
+            auto values = reinterpret_cast<Halves>(wave + 40) + 32 * (core / 15);
+            for (uint32_t r = 0; r < 32; ++r) {
+                gate[offset(r)] = values[r];
+            }
+            cb_push_back(13, 1);
+            cb_wait_front(21, 1);
+        }
+        barrier(core);
+        if (core < 84) {
+            cb_reserve_back(5, 90);
+            pull_columns(core, get_read_ptr(21), width, get_write_ptr(5));
+            cb_push_back(5, 90);
+            cb_wait_front(20, 1);
+            rearrange(wave, get_read_ptr(20), get_write_ptr(16), 4, true);
+            cb_pop_front(20, 1);
+        }
+        barrier(core);
+        if (core < width) {
+            cb_pop_front(21, 1);
+        }
+        if (g == 0) {
+            stamp(3);
+        }
+    }
+    stamp(4);
+    if (core < 84) {
+        cb_push_back(16, 4);
+        const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
+        for (uint32_t i = 0; i < 4; ++i) {
+            cb_wait_front(6, 1);
+            noc_async_write_page(i * 84 + core, dst, get_read_ptr(6));
+            noc_async_write_barrier();
+            cb_pop_front(6, 1);
+        }
+    }
+    stamp(5);
+    flush_stamps(core);
+}

@@ -55,8 +55,15 @@ inline void embeddings(uint32_t cb, uint32_t start, uint32_t n) {
 }
 #endif
 
+#ifdef GROUP_PROMPT
+#include "moe_prompt_reader.hpp"
+#endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef GROUP_PROMPT
+    prompt_reader(core);
+    return;
+#endif
 #ifdef EMBED
     if (core < 84) {
         const InterleavedAddrGen<true> tokens = {

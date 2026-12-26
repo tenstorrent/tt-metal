@@ -63,6 +63,7 @@ def run(
     timing=None,
     embeddings=None,
     route_union=False,
+    prompt_groups=False,
     full_cache=False,
     routes=None,
 ):
@@ -87,6 +88,12 @@ def run(
         specs[51] = (30, ttnn.bfloat16)
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
+    if prompt_groups:
+        assert mode == "MOE" and batch == 32 and not route_union and collective is None
+        bf = {5: 90, 14: 18, 17: 4, 18: 1, 21: 1, 22: 1, 23: 34, 50: 4}
+        fp = {16: 4, 19: 1, 20: 1}
+        specs.update({i: (n, ttnn.bfloat16) for i, n in bf.items()})
+        specs.update({i: (n, ttnn.float32) for i, n in fp.items()})
     cbs = []
     for i, (n, dtype) in specs.items():
         size = 2048 if dtype == ttnn.bfloat16 else 4096
@@ -115,6 +122,8 @@ def run(
         defines.append(("ROUTE_UNION", "1"))
     if early_shared:
         defines.append(("EARLY_SHARED", "1"))
+    if prompt_groups:
+        defines.append(("GROUP_PROMPT", "1"))
     if full_cache:
         assert mode == "ATTENTION"
         defines.append(("BENCHMARK_FULL_CACHE", "1"))
@@ -135,7 +144,9 @@ def run(
     }
     modes = list(modes) if modes else [ttnn.UnpackToDestMode.Default] * 64
     modes[7] = modes[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
-    if route_union:
+    if prompt_groups:
+        modes[16] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if route_union or prompt_groups:
         modes[19] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
     kernels = [

@@ -123,9 +123,16 @@ inline void project(uint32_t input, uint32_t kt) {
 #ifdef TP_REDUCE
 #include "collective_compute.hpp"
 #endif
+#ifdef GROUP_PROMPT
+#include "moe_prompt_compute.hpp"
+#endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(0, 1, 6);
+#ifdef GROUP_PROMPT
+    prompt_compute(core);
+    return;
+#endif
 #ifdef POST_ONLY
     if (core < 84) {
         project(5, 32);

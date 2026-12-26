@@ -73,8 +73,15 @@ inline void pull_experts(uint32_t core, uint32_t base, uint32_t group, bool sepa
 #ifdef TP_REDUCE
 #include "collective_writer.hpp"
 #endif
+#ifdef GROUP_PROMPT
+#include "moe_prompt_writer.hpp"
+#endif
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
+#ifdef GROUP_PROMPT
+    prompt_writer(core);
+    return;
+#endif
     stamp(0);
 #ifdef POST_ONLY
     constexpr uint32_t width = 84;

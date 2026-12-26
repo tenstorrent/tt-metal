@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include "moe_prompt_plan.hpp"
+
+inline void prompt_reader(uint32_t core) {
+    using namespace prompt_moe;
+    for (uint32_t b = 0; b < 4; ++b) {
+        if (core < 12) {
+            fetch(0, get_arg_val<uint32_t>(1), 84 * b + core * 7, 7);
+        }
+        if (core < 84) {
+            fetch(49, get_arg_val<uint32_t>(1), 84 * b + core, 1);
+            fetch(1, get_arg_val<uint32_t>(2), core, 1);
+        }
+        if (core < 4) {
+            for (uint32_t k = 0; k < 84; k += 12) {
+                fetch(3, get_arg_val<uint32_t>(3), 4 * k + core, 12, 4);
+            }
+        }
+    }
+    cb_wait_front(14, 18);
+    auto plan = words(get_read_ptr(14));
+    for (uint32_t g = 0; g < plan[0]; ++g) {
+        auto wave = plan + header + g * stride;
+        if (core < wave[0] * 15) {
+            const uint32_t first = wave[2 + core / 15] * 1260 + core % 15;
+            for (uint32_t k = 0; k < 84; k += 12) {
+                fetch(3, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
+            }
+        }
+        if (core < 84) {
+            for (uint32_t i = 0; i < wave[0]; ++i) {
+                fetch(15, get_arg_val<uint32_t>(17), wave[2 + i] * 1260 + core, 15, 84);
+            }
+        }
+    }
+    cb_pop_front(14, 18);
+}

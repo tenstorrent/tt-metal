@@ -1,4 +1,4 @@
-Current item — RMS row invariance | 2026-12-26T02:33:20Z | Next — grouped prefill | B1 32768 DRAM 28.54% synthetic
+Current item — grouped prefill MoE | 2026-12-26T02:39:04Z | Next — joined batch invariance | B1 32768 DRAM 28.54% synthetic
 
 
 
@@ -85,3 +85,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * DRAM layout probe estimate 0.15 h. Compare K-major, output-column-major and expert-major reads, 1 to 4 tiles per packet on the exact per-worker projection shapes. 90 routed columns and 84 K tiles at 2 KiB take 30.24 µs minimum. The 84 × 90 down weights take the same. At 300 vs 400 GB/s these two differ by 25.8 µs per MoE, a 0.59 ms opportunity per step. Check if larger bursts or a checkpoint repack pay.
 * f4182fbdcfd early shared expert with deterministic ordering B1 227.92 µs vs 246.02 µs, 0.416 ms saved across 23 layers. The critical up interval fell 164751→129543 cycles and down 76473→52793. Normalization and routing increased from 49562 to 91501 cycles under parallel DRAM traffic. Mamba 134.52 and GQA 138.73 µs.
 * RMS invariance estimate 0.2 h. Same hidden vectors in different tile rows gave 1304 distinct Mamba branch values over four ranks, 392 positions and 2688 output channels. Verify each layer-zero input replicated to all 32 rows, then compare after replacing row-dependent reductions.
+* e983c0f48f7 longer weight bursts 261.81 µs E, 156.05 M, 152.07 GQA, 769.95 head. Against 261d172ecd6 this recovered 0.27 ms including head, below the 1.70 ms estimate. Other Mamba changes included. 2969c9ae5ad B1 early shared expert 227.46 µs before sorting.
+* 36e17092431 B16-only diagnostic with 128-token prefix reuse. 4224/4225 hits and all 24 greedy tokens equal a cold prefill. First token 9196.34 ms cold and 55.34 ms warm. Sixteen concurrent copies diverged at the second generated token. This predates fixed expert accumulation and fixed RMS ordering.
+* Grouped prefill estimate 1.5 h. Golden trajectory with 6-slice packed waves, 30.96 waves and 128.70 active slices per layer, vs 4 × (64.54+2) separate expert reads. Expected 29.84 ms weight floor for all 23 layers vs ~62 ms, excluding routers. Process each set of up to 32 distinct tokens on 90 up and 84 down workers, restoring FP32 sums before the next FMAs. Align expert order with the small-block path. Use one program for normalization, gate, packing, both matmuls, and accumulation. Stage the final residual separately until multi-block TP is available.

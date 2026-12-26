@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+inline void prompt_compute(uint32_t core) {
+    for (uint32_t b = 0; b < 4; b++) {
+        normalize(core);
+        if (core < 4) {
+            cb_wait_front(2, 84);
+            reconfig_data_format<SrcOrder::Reverse>(2, 3);
+            router_score();
+            cb_pop_front(2, 84);
+        }
+    }
+    cb_wait_front(18, 1);
+    const auto groups = read_tile_value(18, 0, 0);
+    for (uint32_t g = 0; g < groups; g++) {
+        const auto width = read_tile_value(18, 0, g + 1) * 15;
+        if (core < width) {
+            cb_wait_front(2, 84);
+            reconfig_data_format<SrcOrder::Reverse>(2, 3);
+            product<2, 3, 84, 4>();
+            relu_tile_init();
+            relu_tile(0);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 0);
+            cb_wait_front(13, 1);
+            copy_init(13);
+            copy_tile(13, 0, 1);
+            sfpu_bcast_col_init();
+            sfpu_mul_bcast_col(0, 1);
+            cb_pop_front(13, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(21, 1);
+            pack_reconfig_data_format(21);
+            pack_tile(0, 21);
+            cb_push_back(21, 1);
+            tile_regs_release();
+            cb_pop_front(2, 84);
+        }
+        if (core < 84) {
+            cb_wait_front(19, 1);
+            tile_regs_acquire();
+            reconfig_data_format_srca(19);
+            copy_init(19);
+            copy_tile(19, 0, 0);
+            cb_pop_front(19, 1);
+            cb_wait_front(5, 90);
+            reconfig_data_format<SrcOrder::Reverse>(5, 15);
+            matmul_init(5, 15);
+            for (uint32_t k = 0; k < width; k += 5) {
+                cb_wait_front(15, 5);
+                for (uint32_t j = 0; j < 5; ++j) {
+                    matmul_tiles(5, 15, k + j, j, 0);
+                }
+                cb_pop_front(15, 5);
+            }
+            cb_pop_front(5, 90);
+            tile_regs_commit();
+            tile_regs_wait();
+            cb_reserve_back(20, 1);
+            pack_reconfig_data_format(20);
+            pack_tile(0, 20);
+            cb_push_back(20, 1);
+            tile_regs_release();
+        }
+    }
+    cb_pop_front(18, 1);
+    if (core < 84) {
+        cb_wait_front(16, 4);
+        reconfig_data_format_srca(16);
+        pack_reconfig_data_format(6);
+        copy_init(16);
+        for (uint32_t i = 0; i < 4; i++) {
+            tile_regs_acquire();
+            copy_tile(16, i, 0);
+            emit();
+        }
+        cb_pop_front(16, 4);
+    }
+}
