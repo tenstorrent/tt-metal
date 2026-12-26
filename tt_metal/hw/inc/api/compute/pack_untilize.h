@@ -29,7 +29,8 @@ template <
     std::uint32_t row_num_datums,
     bool dense,
     bool configure_remap,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool quasar_clr_dvalid = false>
 ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::PACK>(ocb, call_line);
 #ifndef ARCH_QUASAR
@@ -48,12 +49,19 @@ ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __buil
     static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
     static_assert(row_num_datums == TILE_C_DIM, "non-default row_num_datums not supported on Quasar");
     static_assert(dense == false, "non-default dense not supported on Quasar");
-    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim>(ocb)));
+    PACK((llk_pack_untilize_init<block_ct_dim, full_ct_dim>(ocb, 1 /*block_rt_dim_mop*/, quasar_clr_dvalid)));
 #endif
 }
 
 template <uint32_t block_ct_dim, uint32_t full_ct_dim, bool configure_remap, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
+#ifdef ARCH_QUASAR
+    if constexpr (DST_SYNC_MODE == DstSync::SyncHalf) {
+        PACK((llk_pack_untilize_pack_dvalid_exit<is_fp32_dest_acc_en>()));
+        MATH((llk_pack_untilize_math_dvalid_exit()));
+        UNPACK((llk_pack_untilize_unpack_dvalid_exit()));
+    }
+#endif
     state_configure<Operand::SRCA, Operand::PACK>(icb, ocb, call_line);
 #ifndef ARCH_QUASAR
     UNPACK((
@@ -66,14 +74,26 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
     // UnpackToDestEn is kernel-wide on Quasar (set once any DFB unpacks to DEST) and llk_unpack_A routes on it alone,
     // so icb goes straight into DEST whatever its format. 32-bit inputs require it: a 32-bit unpack into SrcA is
     // illegal on Quasar (tt-metal #62275). Math then only forwards each section.
-    UNPACK((
-        llk_unpack_A_init<BroadcastType::NONE, false /*acc_to_dest*/, EltwiseBinaryReuseDestType::NONE, UnpackToDestEn>(
-            false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
+    constexpr bool quasar_hold_zero_src =
+        (DST_SYNC_MODE == DstSync::SyncHalf) && is_fp32_dest_acc_en && DST_ACCUM_MODE;
+    UNPACK((llk_unpack_A_init<
+            BroadcastType::NONE,
+            false /*acc_to_dest*/,
+            EltwiseBinaryReuseDestType::NONE,
+            UnpackToDestEn,
+            quasar_hold_zero_src>(false /*transpose_of_faces*/, false /*within_face_16x16_transpose*/, icb)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
           is_fp32_dest_acc_en,
           BroadcastType::NONE,
-          UnpackToDestEn>(icb, block_ct_dim)));
+          UnpackToDestEn,
+          false /*is_int_fpu_en*/,
+          false /*tilize*/,
+          false /*acc_to_dest*/,
+          quasar_hold_zero_src>(icb, block_ct_dim)));
+    if constexpr (quasar_hold_zero_src) {
+        MATH((llk_pack_untilize_math_note_hold_zero_srcb<UnpackToDestEn>(icb)));
+    }
 #endif
     pack_untilize_dest_init_impl<
         block_ct_dim,
@@ -82,7 +102,13 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
         TILE_C_DIM,
         false /*dense*/,
         configure_remap,
-        is_fp32_dest_acc_en>(ocb, call_line);
+        is_fp32_dest_acc_en,
+#ifdef ARCH_QUASAR
+        (DST_SYNC_MODE == DstSync::SyncHalf)
+#else
+        false
+#endif
+        >(ocb, call_line);
 }
 
 }  // namespace pack_untilize_detail
@@ -255,6 +281,34 @@ ALWI void pack_untilize_init_skip_remap(uint32_t icb, uint32_t ocb, uint32_t cal
 template <uint32_t block_ct_dim = 8, uint32_t full_ct_dim = block_ct_dim, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index = 0) {
     LLK_SAN_FUNCTION();
+#ifdef ARCH_QUASAR
+    if constexpr (DST_SYNC_MODE == DstSync::SyncHalf) {
+        if (block_rt_dim == 0) {
+            return;
+        }
+        UNPACK((llk_pack_untilize_unpack_dvalid_enter(icb)));
+        MATH((llk_pack_untilize_math_dvalid_enter<UnpackToDestEn>(icb)));
+        PACK((llk_pack_untilize_pack_dvalid_enter()));
+        MATH((ckernel::math::_set_dst_write_addr_by_rows_(0)));
+        for (uint32_t r = 0; r < block_rt_dim; ++r) {
+            UNPACK((llk_unpack_A_block<
+                    BroadcastType::NONE,
+                    false /*acc_to_dest*/,
+                    EltwiseBinaryReuseDestType::NONE,
+                    UnpackToDestEn,
+                    true /*SET_DVALID*/>(icb, 0, block_ct_dim, 0 /*start_dst_tile_index*/)));
+            MATH((llk_math_eltwise_unary_datacopy_block_mop<
+                  DataCopyType::A2D,
+                  is_fp32_dest_acc_en,
+                  BroadcastType::NONE,
+                  UnpackToDestEn,
+                  true /*skip_dst_addr*/>(0 /*start_dst_index*/, icb)));
+            MATH((llk_pack_untilize_math_dvalid_set<UnpackToDestEn>(icb)));
+            PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
+        }
+        return;
+    }
+#endif
     for (uint32_t r = 0; r < block_rt_dim; ++r) {
         MATH((llk_math_wait_for_dest_available()));
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
@@ -394,8 +448,11 @@ ALWI void pack_untilize_uninit(uint32_t ocb) {
     }
 
 #else
-    // No-op: Quasar uses dedicated instructions (PACR_UNTILIZE, PACR_STRIDE) that
-    // don't conflict with standard PACR paths, so no reconfiguration is needed.
+    if constexpr (DST_SYNC_MODE == DstSync::SyncHalf) {
+        PACK((llk_pack_untilize_pack_dvalid_exit<is_fp32_dest_acc_en>()));
+        MATH((llk_pack_untilize_math_dvalid_exit()));
+        UNPACK((llk_pack_untilize_unpack_dvalid_exit()));
+    }
 #endif
 }
 

@@ -47,7 +47,8 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool hold_zero_src = false>
 inline void llk_unpack_A_init_route(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
@@ -93,7 +94,7 @@ inline void llk_unpack_A_init_route(
                     _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true, DST_ACCUM_MODE, binary_reuse_dest>(
                         bfd_id, tensor_shape, 1);
                 } else {
-                    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false, DST_ACCUM_MODE, binary_reuse_dest>(
+                    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false, DST_ACCUM_MODE, binary_reuse_dest, hold_zero_src>(
                         bfd_id, tensor_shape, 1);
                 }
             }
@@ -145,19 +146,20 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool hold_zero_src = false>
 inline void llk_unpack_A_init(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
     const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
         if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
-            llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true>(
+            llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true, false>(
                 transpose_of_faces, within_face_16x16_transpose, operand);
             return;
         }
     }
-    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false>(
+    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false, hold_zero_src>(
         transpose_of_faces, within_face_16x16_transpose, operand);
 }
 
@@ -264,7 +266,8 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest /*maybe_unused*/ = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool SET_DVALID = false>
 inline void llk_unpack_A_block_route(
     const std::uint32_t operand,
     const std::uint32_t start_tile_index,
@@ -299,13 +302,35 @@ inline void llk_unpack_A_block_route(
         if (dfb_block_is_permuted(local_dfb_interface)) {
             // A permuted block's entries are not one stride apart, so unpack them one tile at a time.
             for (std::uint32_t i = 0; i < ntiles; i++) {
-                _llk_unpack_unary_operand_to_dest_tile_(
-                    dfb_ring_entry(local_dfb_interface, rd_entry_idx + (start_tile_index + i) * stride_size_tiles),
-                    start_dst_tile_index + i,
-                    tensor_shape);
+                const std::uint32_t l1_idx =
+                    dfb_ring_entry(local_dfb_interface, rd_entry_idx + (start_tile_index + i) * stride_size_tiles);
+                if constexpr (SET_DVALID) {
+                    if (i + 1 == ntiles && tensor_shape.total_num_faces() == NUM_FACES) {
+                        TT_SET_SRC_TILE_FACE_ROW_IDX(
+                            p_set_inc_sel::TILE_SEL,
+                            p_unpacr::UNP_A,
+                            _llk_unpack_to_dest_src_tile_counter_(tensor_shape, l1_idx));
+                        TT_SET_DST_TILE_FACE_ROW_IDX(
+                            p_set_inc_sel::TILE_SEL,
+                            p_unpacr::UNP_A,
+                            _llk_unpack_to_dest_dst_tile_counter_(tensor_shape, start_dst_tile_index + i));
+                        TTI_UNPACR_DEST_TILE_INC(
+                            1 /*Dst_Tile_Idx_Inc*/,
+                            1 /*Src_Tile_Idx_Inc*/,
+                            ckernel::trisc::BFD_ID_UNP0,
+                            1 /*SetDatValid*/);
+                        continue;
+                    }
+                }
+                _llk_unpack_unary_operand_to_dest_tile_(l1_idx, start_dst_tile_index + i, tensor_shape);
+            }
+            if constexpr (SET_DVALID) {
+                if (tensor_shape.total_num_faces() != NUM_FACES) {
+                    _llk_unpack_dest_dvalid_section_done_<DstSync::SyncHalf>();
+                }
             }
         } else {
-            _llk_unpack_unary_operand_to_dest_block_(
+            _llk_unpack_unary_operand_to_dest_block_<SET_DVALID>(
                 rd_entry_idx + start_tile_index * stride_size_tiles,
                 start_dst_tile_index,
                 ntiles,
@@ -321,7 +346,7 @@ inline void llk_unpack_A_block_route(
             const std::uint32_t l1_tile_idx =
                 dfb_ring_entry(local_dfb_interface, rd_entry_idx + tile_index * stride_size_tiles);
             if constexpr (BType == BroadcastType::NONE) {
-                _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest>(l1_tile_idx, tensor_shape);
+                _llk_unpack_unary_operand_<p_unpacr::UNP_A, binary_reuse_dest, SET_DVALID /*SKIP_DST_ZERO*/>(l1_tile_idx, tensor_shape);
             } else if constexpr (unpack_to_dest) {
                 constexpr std::uint32_t dest_section_rows =
                     ckernel::trisc::
@@ -364,7 +389,8 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest /*maybe_unused*/ = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool SET_DVALID = false>
 inline void llk_unpack_A_block(
     const std::uint32_t operand,
     const std::uint32_t start_tile_index,
@@ -372,12 +398,12 @@ inline void llk_unpack_A_block(
     const std::uint32_t start_dst_tile_index = 0) {
     if constexpr (unpack_to_dest) {
         if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
-            llk_unpack_A_block_route<BType, acc_to_dest, binary_reuse_dest, true>(
+            llk_unpack_A_block_route<BType, acc_to_dest, binary_reuse_dest, true, SET_DVALID>(
                 operand, start_tile_index, ntiles, start_dst_tile_index);
             return;
         }
     }
-    llk_unpack_A_block_route<BType, acc_to_dest, binary_reuse_dest, false>(
+    llk_unpack_A_block_route<BType, acc_to_dest, binary_reuse_dest, false, SET_DVALID>(
         operand, start_tile_index, ntiles, start_dst_tile_index);
 }
 

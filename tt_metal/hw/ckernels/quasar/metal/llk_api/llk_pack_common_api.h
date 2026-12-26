@@ -155,6 +155,7 @@ inline void llk_pack_dest_section_done() {
 inline void llk_pack_dest_init() {
     // Zeroes the bank offset and writes it to the packer in both sync modes, so a SyncFull program never inherits a
     // SyncHalf predecessor's bank.
+    reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE)[PACK_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
     _llk_pack_dest_init_<p_pacr::PACK0, DST_SYNC_MODE>();
 }
 

@@ -119,7 +119,62 @@ inline void llk_math_dest_section_done() {
  * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
  * compute APIs.
  */
-inline void llk_math_pack_sync_init() { _llk_math_pack_sync_init_<DST_SYNC_MODE>(); }
+inline void llk_math_pack_sync_init() {
+    reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE)[MATH_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
+    _llk_math_pack_sync_init_<DST_SYNC_MODE>();
+}
+
+namespace llk_pack_untilize_dvalid_detail {
+inline bool math_dvalid_active = false;
+inline bool math_hold_zero_srcb = false;
+}
+
+template <bool unpack_to_dest>
+inline void llk_pack_untilize_math_note_hold_zero_srcb(const std::uint32_t operand) {
+    const bool use_u2d = unpack_to_dest && operand_fits_unpack_to_dest<false>(get_operand_id(operand));
+    if (!use_u2d) {
+        llk_pack_untilize_dvalid_detail::math_hold_zero_srcb = true;
+    }
+}
+
+template <bool unpack_to_dest>
+inline void llk_pack_untilize_math_dvalid_enter(const std::uint32_t operand) {
+    if (!llk_pack_untilize_dvalid_detail::math_dvalid_active) {
+        const bool use_u2d = unpack_to_dest && operand_fits_unpack_to_dest<false>(get_operand_id(operand));
+        if (!use_u2d) {
+            _llk_math_pack_sync_init_<DST_SYNC_MODE>();
+            TTI_CLEARDVALID(0, 0, 0xF, 0xF, 0, 0);
+            ckernel::tensix_sync();
+            ckernel::set_up_dest_dvalid_per_thread<ckernel::dest_dvalid_client::FPU>(
+                {ckernel::dest_dvalid_client::FPU, ckernel::dest_dvalid_client::PACK});
+        }
+        llk_pack_untilize_dvalid_detail::math_dvalid_active = true;
+    }
+}
+
+template <bool unpack_to_dest>
+inline void llk_pack_untilize_math_dvalid_set(const std::uint32_t operand) {
+    const bool use_u2d = unpack_to_dest && operand_fits_unpack_to_dest<false>(get_operand_id(operand));
+    if (!use_u2d) {
+        _llk_math_set_dvalid_<ckernel::p_cleardvalid::FPU, DST_SYNC_MODE>();
+    }
+}
+
+inline void llk_pack_untilize_math_dvalid_exit() {
+    if (llk_pack_untilize_dvalid_detail::math_hold_zero_srcb) {
+        TTI_CLEARDVALID(ckernel::p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+        llk_pack_untilize_dvalid_detail::math_hold_zero_srcb = false;
+    }
+    if (llk_pack_untilize_dvalid_detail::math_dvalid_active) {
+        while (ckernel::semaphore_read(ckernel::trisc::semaphore::MATH_PACK) == 0) {
+        }
+        ckernel::trisc::t6_semaphore_get<>(ckernel::trisc::semaphore::MATH_PACK);
+        ckernel::tensix_sync();
+        reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE)[MATH_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
+        _llk_math_pack_sync_init_<DST_SYNC_MODE>();
+        llk_pack_untilize_dvalid_detail::math_dvalid_active = false;
+    }
+}
 
 // Math has no per-tile data-format state on Quasar; format reconfig is unpack-only.
 // The wrappers below are intentionally empty no-ops, kept so reconfig_data_format.h

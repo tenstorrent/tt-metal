@@ -24,7 +24,7 @@ using namespace ckernel::math;
  * @param num_dvalids_outer_loop: Number of times required to reset datavalids for the unpacker & counters for math srca/srcb. If unpacker is unpacking 1 32x32
  * tile, with 1 dvalid -> set this value to 1. If unpacker is unpacking 4 faces (16x16 each), with 4 dvalids -> set this value to 4
  */
-template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN>
+template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN, bool HOLD_ZERO_SRC = false>
 inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num_rows_inner_loop, const std::uint32_t num_dvalids_outer_loop)
 {
     // Divide number of rows by how many rows are output per fpu instruction.
@@ -36,11 +36,11 @@ inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num
 
     const std::uint32_t MOP_OUTER_LOOP = num_dvalids_outer_loop;
 
-    const auto datacopy_func = [mov_rows_instn](std::uint8_t addr_mod)
+    const auto datacopy_func = [mov_rows_instn](std::uint8_t addr_mod, std::uint8_t clear_dvalid = 0)
     {
         if constexpr (IS_32b_DEST_EN)
         {
-            return TT_OP_ELWADD(0 /*clear_dvalid*/, 0 /*dest_accum_en*/, p_elwise::SRCB_NO_BCAST, addr_mod, 0 /*dst*/);
+            return TT_OP_ELWADD(clear_dvalid, 0 /*dest_accum_en*/, p_elwise::SRCB_NO_BCAST, addr_mod, 0 /*dst*/);
         }
         else if constexpr (DATA_COPY_TYPE == DataCopyType::A2D)
         {
@@ -54,15 +54,24 @@ inline void _llk_math_eltwise_unary_datacopy_mop_config_(const std::uint32_t num
 
     ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, datacopy_func(ADDR_MOD_0));
 
-    constexpr std::uint32_t CLR_SRC_VLD = IS_32b_DEST_EN                        ? p_cleardvalid::CLR_SRCAB_VLD
-                                          : DATA_COPY_TYPE == DataCopyType::A2D ? p_cleardvalid::CLR_SRCA_VLD
-                                                                                : p_cleardvalid::CLR_SRCB_VLD;
-
-    // clear srcA and srcB dvalid
-    temp.set_end_op(
-        TT_OP_CLEARDVALID(CLR_SRC_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/));
-
-    temp.set_last_inner_loop_instr(datacopy_func(ADDR_MOD_1));
+    if constexpr (IS_32b_DEST_EN)
+    {
+        // ELWADD clears SrcA/SrcB dvalid inline on the final row of each tile.
+        // When HOLD_ZERO_SRC is true, the zeroed companion source register stays valid across calls
+        // and the caller releases it once at teardown.
+        constexpr std::uint8_t CLR_ACTIVE_VLD = (DATA_COPY_TYPE == DataCopyType::A2D) ? p_elwise::CLR_SRCA_VLD : p_elwise::CLR_SRCB_VLD;
+        constexpr std::uint8_t CLR_TILE_VLD   = HOLD_ZERO_SRC ? CLR_ACTIVE_VLD : p_elwise::CLR_SRCAB_VLD;
+        temp.set_last_inner_loop_instr(datacopy_func(ADDR_MOD_1, CLR_TILE_VLD));
+        temp.set_last_outer_loop_instr(datacopy_func(ADDR_MOD_3, CLR_TILE_VLD));
+    }
+    else
+    {
+        constexpr std::uint32_t CLR_SRC_VLD = (DATA_COPY_TYPE == DataCopyType::A2D) ? p_cleardvalid::CLR_SRCA_VLD : p_cleardvalid::CLR_SRCB_VLD;
+        temp.set_end_op(TT_OP_CLEARDVALID(
+            CLR_SRC_VLD, 0 /*cleardvalid_S*/, 0 /*dest_dvalid_reset*/, 0 /*dest_dvalid_client_bank_reset*/, 0 /*dest_pulse_last*/, 0 /*reset*/));
+        temp.set_last_inner_loop_instr(datacopy_func(ADDR_MOD_1));
+        temp.set_last_outer_loop_instr(datacopy_func(ADDR_MOD_3));
+    }
 
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
@@ -96,6 +105,14 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
         .dest = {.incr = ELTWISE_MATH_ROWS},
     }
         .set(ADDR_MOD_1);
+
+    // Reset src and dest counters on the final instruction of the MOP (leaves ADDR_MOD_2 free for transpose_dest)
+    addr_mod_t {
+        .srca = {.clr = use_srca},
+        .srcb = {.clr = use_srcb},
+        .dest = {.clr = 1},
+    }
+        .set(ADDR_MOD_3);
 }
 
 /**
@@ -111,12 +128,12 @@ inline void _llk_math_eltwise_unary_datacopy_addrmod_()
  * pack thread, pair with @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_eltwise_unary_datacopy_ runs the configured op with matching template args.
  */
-template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN>
+template <DataCopyType DATA_COPY_TYPE, bool IS_32b_DEST_EN, bool HOLD_ZERO_SRC = false>
 inline void _llk_math_eltwise_unary_datacopy_init_(const TensorShape& tensor_shape, const std::uint32_t num_tiles = 1)
 {
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_unary_datacopy_init_", tensor_shape);
     _llk_math_eltwise_unary_datacopy_addrmod_<DATA_COPY_TYPE>();
-    _llk_math_eltwise_unary_datacopy_mop_config_<DATA_COPY_TYPE, IS_32b_DEST_EN>(padded_tile_rows(tensor_shape), num_tiles);
+    _llk_math_eltwise_unary_datacopy_mop_config_<DATA_COPY_TYPE, IS_32b_DEST_EN, HOLD_ZERO_SRC>(padded_tile_rows(tensor_shape), num_tiles);
 
     _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
@@ -131,13 +148,14 @@ inline void _llk_math_eltwise_unary_datacopy_init_(const TensorShape& tensor_sha
  * @note Call @ref _llk_math_eltwise_unary_datacopy_init_ with matching template args before this function.
  * @note Per-tile Dest stride was recorded by the init (_set_tile_shape_idx_gpr_).
  */
+template <bool SKIP_DST_ADDR = false>
 inline void _llk_math_eltwise_unary_datacopy_(const std::uint32_t tile_idx)
 {
     // For face_r_dim => 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
-    _set_dst_write_addr_by_rows_(tile_idx);
-    // Run MOP
+    if constexpr (!SKIP_DST_ADDR)
+    {
+        _set_dst_write_addr_by_rows_(tile_idx);
+    }
+    // Run MOP (ADDR_MOD_3 resets src and dest counters on the final instruction)
     ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-
-    // Reset all counters
-    _reset_counters_<p_setrwc::SET_ABD_F>();
 }
