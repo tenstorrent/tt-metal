@@ -47,8 +47,8 @@ _L1_ALIGNMENT = 16
 # Metadata word of a zero tile.
 _ZERO_TILE_ENTRY = 0
 
-# The random weight mixes of the tests: the share of zero tiles, and a fixed seed, so that a failing
-# variant can be reproduced.
+# The random weight mixes of the tests: the share of zero tiles or zero faces, and a fixed seed, so
+# that a failing variant can be reproduced.
 ZERO_FRACTION = 0.25
 _ASSIGNMENT_SEED = 0
 
@@ -56,25 +56,29 @@ _ASSIGNMENT_SEED = 0
 _ZERO_FACE_FORMAT = DataFormat.MxInt2
 
 
-def assign_uniform(kt_dim, ct_dim, entry):
-    """Every weight tile gets ``entry``, an MX DataFormat or ZERO_TILE."""
-    return [entry] * (kt_dim * ct_dim)
+# The three generators below fill a row-major rows x cols grid of units. The tile test passes the
+# grid of weight tiles, kt_dim x ct_dim, and the face test the grid of weight faces, face_grid().
 
 
-def assign_random(kt_dim, ct_dim):
-    """Each weight tile is a zero tile with probability ZERO_FRACTION, else a random MX format."""
+def assign_uniform(rows, cols, entry):
+    """Every unit gets ``entry``, an MX DataFormat or ZERO_TILE."""
+    return [entry] * (rows * cols)
+
+
+def assign_random(rows, cols):
+    """Each unit is a zero unit with probability ZERO_FRACTION, else in a random MX format."""
     rng = random.Random(_ASSIGNMENT_SEED)
     return [
         ZERO_TILE if rng.random() < ZERO_FRACTION else rng.choice(COMPRESSED_FORMATS)
-        for _ in range(kt_dim * ct_dim)
+        for _ in range(rows * cols)
     ]
 
 
-def assign_with_zero_rows(kt_dim, ct_dim):
-    """Like assign_random, but every odd k-row has zero tiles only."""
-    assignment = assign_random(kt_dim, ct_dim)
-    for k in range(1, kt_dim, 2):
-        assignment[k * ct_dim : (k + 1) * ct_dim] = [ZERO_TILE] * ct_dim
+def assign_with_zero_rows(rows, cols):
+    """Like assign_random, but every odd row of the grid has zero units only."""
+    assignment = assign_random(rows, cols)
+    for row in range(1, rows, 2):
+        assignment[row * cols : (row + 1) * cols] = [ZERO_TILE] * cols
     return assignment
 
 
