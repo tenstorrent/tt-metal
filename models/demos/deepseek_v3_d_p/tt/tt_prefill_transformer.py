@@ -110,6 +110,7 @@ class TtPrefillTransformer(LightweightModule):
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         mtp_levels: int = 0,
         hf_config=None,
+        moe_impl: str | None = None,
     ) -> bool:
         """
         Top-level cache completeness check for the full transformer.
@@ -171,6 +172,7 @@ class TtPrefillTransformer(LightweightModule):
                 model_cfg=model_cfg,
                 routed_expert_weights_dtype=routed_expert_weights_dtype,
                 hf_config=hf_config,
+                moe_impl=moe_impl,
             ):
                 return False
 

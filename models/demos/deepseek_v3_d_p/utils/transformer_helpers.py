@@ -659,6 +659,7 @@ def load_and_compute_layer_by_layer(
     shared_expert_activations_dtype=ttnn.bfloat16,
     shared_expert_weights_dtype=ttnn.bfloat8_b,
     causal_only=True,
+    moe_impl: str | None = None,
 ) -> LayerByLayerResult:
     """
     Process layers one-at-a-time: load → compute reference → build cache → clear → next.
@@ -674,6 +675,7 @@ def load_and_compute_layer_by_layer(
         build_ttnn_cache: If True, build .ttnn cache files using device=None
         weight_cache_path: Cache directory (required if build_ttnn_cache=True)
         mesh_device: Mesh device reference (required if build_ttnn_cache=True)
+        moe_impl: Which MoE the cache is for (TtPrefillBlock.build_ttnn_cache)
         attention_mask: Attention mask [shape TBD] (required if compute_reference=True)
 
     Returns:
@@ -899,6 +901,7 @@ def load_and_compute_layer_by_layer(
                 routed_expert_weights_dtype=routed_expert_weights_dtype,
                 shared_expert_activations_dtype=shared_expert_activations_dtype,
                 shared_expert_weights_dtype=shared_expert_weights_dtype,
+                moe_impl=moe_impl,
             )
 
             # Free layer_dict immediately!
