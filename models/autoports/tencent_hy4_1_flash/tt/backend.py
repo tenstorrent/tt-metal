@@ -125,7 +125,7 @@ class DeviceBackend(Backend):
 
             self.verify = Verify(self.u, bail=self.bail, drafter=True)
             log = lambda feed, anchor, way: self.last_ops.append(("round", feed, "behind anchor", anchor, "with", way, "under way"))
-            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=int(os.environ["HY41_SPEC"]), log=log)
+            self.spec = Stream(self.verify, self.plan_.slots, self.plan_.max_len // self.plan_.kv_block + 1, drafts=int(os.environ["HY41_SPEC"]), log=log, users=int(os.environ.get("HY41_SPEC_USERS", 1)))  # users: so many rows at most by rounds in turns
         sizes = os.environ.get("HY41_PREFILL", "128,512,2048")  # chunk sizes; empty: prompts through decode
         if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
@@ -163,6 +163,7 @@ class DeviceBackend(Backend):
         """tokens: ids of positions start - 2 .. end - 1. The prompt's last token goes through decode, which gives the first new one"""
         if self.spec:
             self.spec.stop()
+            (self.spec.reading.add if want == "none" else self.spec.reading.discard)(slot)
         t, at, last, chunks = np.asarray(tokens), start, end if want == "none" else end - 1, 0
         while at < end:
             if self.pre and at < last and at % self.plan_.kv_block == 0:  # the only places where a chunk may start
@@ -195,7 +196,7 @@ class DeviceBackend(Backend):
         ticket = self.spec.decode(step) if self.spec else None  # None: the ordinary way, and rounds that ran have been stopped
         if ticket:
             self.rows = None  # no ordinary step can go on from here without a reload
-            return dict(ticket=ticket, out=np.zeros(1, np.int32), want=step.want)
+            return dict(ticket=ticket, out=np.zeros(step.bucket, np.int32), want=step.want)
         if r is not None:
             self.rows = [None if r.position[i] < 0 else dict(slot=int(r.slot_index[i]), pos=int(r.position[i]), last3=[int(x) for x in r.last3[i]], sampling=r.sampling[i]) for i in range(step.bucket)]
         elif self.rows is None or len(self.rows) != step.bucket:
@@ -251,7 +252,8 @@ class DeviceBackend(Backend):
     def read_end(self, h):
         if h["want"] == "token":
             if "ticket" in h:
-                h["out"][0] = self._wait(lambda: self.spec.token(h["ticket"]))
+                t = self._wait(lambda: self.spec.token(h["ticket"]))
+                h["out"][: np.size(t)] = t
                 return h["out"]
             if "feed16" in h:
                 return self._wait(lambda: self.sixteen.tokens(h["feed16"])).astype(np.int32)

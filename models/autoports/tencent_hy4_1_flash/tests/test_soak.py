@@ -12,6 +12,9 @@ temperature 0.9 with a seed of its own there. Their tokens are compared with a p
 one-user program is only counted (near ties may fall the other way, SPECULATIVE.md). After half of these stretches the last token is read only when the
 next stretch has been submitted, as when a request ends under vLLM.
 
+With HY41_SPEC_USERS=2 (or 3) so many users at once go through rounds in turns as well (tt/spec/turns.py), a third of all stretches: each one's tokens must be those of
+the same single rows.
+
 Now and then the whole of a long prompt is read again in calls of 2048 tokens, as the server's: a call returns while its chunk still runs, and one or
 two steps of 16 users go between two calls, read when the next call has been submitted. The logits behind the prompt must be, bit for bit, those of
 the same calls with a wait after each and nothing between them, and the steps' tokens those of the other stretches.
@@ -74,6 +77,7 @@ def main(minutes, seed, most):
         b.allocate(plan.pool_tokens // plan.kv_block)
         b.warmup(False), b.warmup(True)
         spec = getattr(b, "spec", None) is not None
+        turns = b.spec.users if spec else 1
         how = [Sampling(0.9, 1000 + s) if spec and s % 2 else GREEDY for s in range(16)]  # of a slot in the stretches of one user
         parted, late = {}, None  # parted: slot -> first token that the one-user program chooses otherwise
 
@@ -160,12 +164,14 @@ def main(minutes, seed, most):
             """the token that the last stretch of one user left unread"""
             nonlocal late, wrong
             if late:
-                (h, s, i), late = late, None
-                x = int(b.read_end(b.read_begin(h)[0])[0])
-                if x != ref[1, s][i]:
-                    wrong += 1
-                    print(f"RES WRONG slot {s} (position {LENGTHS[s]}): token {i}, read late, after {steps} steps", flush=True)
+                (h, ss, i), late = late, None
+                x = b.read_end(b.read_begin(h)[0])
+                for j, s in enumerate(ss):
+                    if int(x[j]) != ref[1, s][i]:
+                        wrong += 1
+                        print(f"RES WRONG slot {s} (position {LENGTHS[s]}): token {i}, read late, after {steps} steps", flush=True)
 
+        duo = 0  # steps of several users by rounds, also counted among those of 16
         far, wholes, between = {}, 0, 0  # slot -> logits behind its whole prompt; prompts read whole; steps between their calls
         while time.time() < end:
             if rng.random() < 0.12:
@@ -178,7 +184,10 @@ def main(minutes, seed, most):
                     print(f"RES WRONG logits behind the whole prompt {s} ({LENGTHS[s]} tokens): {int((x != far[s]).sum())} differ, top {x.argmax()} was {far[s].argmax()}", flush=True)
                 again(s)
             k = 1 if spec and rng.random() < 0.5 else min(most, int(rng.choice([1, 2, 2, 2, 3, 3, 4, 5, 8, 12, 16])))
+            if turns > 1 and k > 1 and rng.random() < 0.6:
+                k = int(rng.integers(2, turns + 1))
             rows = [int(v) for v in rng.permutation(16)[:k]]
+            by_rounds = spec and k <= turns
             for s in rows:
                 if LENGTHS[s] % 4 and s in moved:
                     again(s)
@@ -188,14 +197,15 @@ def main(minutes, seed, most):
             pos, last3, slot = np.full(B, -1, np.int32), np.full((B, 3), PAD_ID, np.int32), np.full(B, -1, np.int32)
             for i, s in enumerate(rows):  # the first new token, already known, is consumed first
                 slot[i], pos[i], last3[i] = s, LENGTHS[s], hist[s][-2:] + [first[s]]
-            samp = [how[rows[0]]] if B == 1 else [GREEDY] * B
-            if spec and B == 1 and (1, rows[0]) not in ref:  # both plain runs once, from the same state
+            samp = [how[s] for s in rows] + [GREEDY] * (B - k) if by_rounds else [GREEDY] * B
+            for j, s in enumerate(rows if by_rounds else ()):  # both plain runs once, from the same state
+                if (1, s) in ref:
+                    continue
                 read_late()  # the host's loop keeps the lines of its last rounds only
-                s = rows[0]
-                x = one_user(b, last3[0], int(pos[0]), s, samp[0], MOST)
+                x = one_user(b, last3[j], int(pos[j]), s, samp[j], MOST)
                 if LENGTHS[s] % 4:
                     again(s)
-                ref[1, s] = single_rows(b, last3[0], int(pos[0]), s, samp[0], MOST)
+                ref[1, s] = single_rows(b, last3[j], int(pos[j]), s, samp[j], MOST)
                 if LENGTHS[s] % 4:
                     again(s)
                     moved.add(s)
@@ -203,12 +213,12 @@ def main(minutes, seed, most):
                     parted[s] = int((x != ref[1, s]).argmax())
             out, ahead = [], [b.decode(DecodeStep(B, "token", Reload(slot, pos, last3, samp)))]
             read_late()
-            keep = spec and B == 1 and n > 2 and rng.random() < 0.5
+            keep = by_rounds and n > 2 and rng.random() < 0.5
             for i in range(n):
                 if i + 1 < n:
                     ahead.append(b.decode(DecodeStep(B, "token", None)))
                 if keep and i == n - 1:
-                    late = ahead.pop(0), rows[0], i
+                    late = ahead.pop(0), rows, i
                     break
                 t = time.time()
                 out.append(b.read_end(b.read_begin(ahead.pop(0))[0]).copy())
@@ -220,15 +230,17 @@ def main(minutes, seed, most):
                     if look("slow step"):
                         sys.exit("RES FAIL stopped")
             steps[B] += n
+            duo += n * (by_rounds and k > 1)
+            R = 1 if by_rounds else B  # whose tokens they must be
             stretches += 1
             for i, s in enumerate(rows):
-                x, r = np.array([o[i] for o in out]), ref.get((B, s), np.zeros(0, np.int32))
+                x, r = np.array([o[i] for o in out]), ref.get((R, s), np.zeros(0, np.int32))
                 c = min(len(x), len(r))
                 if (x[:c] != r[:c]).any():
                     wrong += 1
-                    print(f"RES WRONG slot {s} (position {LENGTHS[s]}) in the {B}-user program: token {int((x[:c] != r[:c]).argmax())} of the stretch differs, rows {rows}, after {steps} steps", flush=True)
+                    print(f"RES WRONG slot {s} (position {LENGTHS[s]}) in the {B}-user program{' (rounds in turns)' if by_rounds and k > 1 else ''}: token {int((x[:c] != r[:c]).argmax())} of the stretch differs, rows {rows}, after {steps} steps", flush=True)
                 elif len(x) > len(r):
-                    ref[B, s] = x
+                    ref[R, s] = x
             if rng.random() < 0.6 and not late:
                 for s in rng.permutation(16)[: int(rng.integers(1, 3))]:
                     again(int(s))
@@ -239,7 +251,7 @@ def main(minutes, seed, most):
         look("at the end")
         if spec:
             c = b.stats()
-            print("RES rounds:", {k: v for k, v in c.items() if k.startswith("spec_")}, f"; {c['spec_tokens_read'] / max(1, c['spec_rounds_read']):.2f} tokens a round", flush=True)
+            print("RES rounds:", {k: v for k, v in c.items() if k.startswith("spec_")}, f"; {c['spec_tokens_read'] / max(1, c['spec_rounds_read']):.2f} tokens a round; {duo} steps of 2 to {turns} users in turns", flush=True)
             print(f"RES the one-user program chooses another token within {MOST} in {len(parted)} of {sum(k[0] == 1 for k in ref)} slots, first at (slot: token) {parted}", flush=True)
         print(f"RES {'PASS' if not wrong else 'FAIL'} {steps[16]} steps of 16 users, {steps[1]} of one, {stretches} stretches, {prompts} prompts, {wholes} whole ones with {between} steps between their calls, {wrong} wrong, longest wait {1000 * slow:.0f} ms", flush=True)
         b.close()

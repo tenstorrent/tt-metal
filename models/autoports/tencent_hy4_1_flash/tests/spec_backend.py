@@ -2,7 +2,7 @@
 tt/spec/loop.py that tt/backend.py uses.
 
   HY41_BACKEND=models.autoports.tencent_hy4_1_flash.tests.spec_backend:SpecFake   (serve/launch_server.sh --fake sets the plain one: tests/spec_serve.sh)
-  HY41_SPEC drafts per round, HY41_FAKE_ROUND_MS, HY41_FAKE_DRAFTS chance that a draft is right
+  HY41_SPEC drafts per round, HY41_SPEC_USERS so many running users by rounds in turns, HY41_FAKE_ROUND_MS, HY41_FAKE_DRAFTS chance that a draft is right
 
 Rejected rows are really written to the pool and the ring, rows beyond the slot's blocks would be, and the raw keys of the unfinished group have four places: an
 ordinary step that finds one of them overwritten stops the server, like every other broken rule of the stand-in."""
@@ -19,16 +19,17 @@ from models.autoports.tencent_hy4_1_flash.tt.spec import loop as L
 class SpecFake(FakeBackend):
     def __init__(self, *a):
         super().__init__(*a)
-        self.spec = L.Stream(self, self.plan_.slots, self.max_blocks + 1, drafts=int(os.environ.get("HY41_SPEC", 4)))
+        self.spec = L.Stream(self, self.plan_.slots, self.max_blocks + 1, drafts=int(os.environ.get("HY41_SPEC", 4)), users=int(os.environ.get("HY41_SPEC_USERS", 1)))
         self.keys = np.full((self.plan_.slots, 4, 4), -1, np.int64)
         self.feed, self.lines, self.rng = 0, {}, random.Random(1)
         self.t_round, self.good = float(os.environ.get("HY41_FAKE_ROUND_MS", 12.9)), float(os.environ.get("HY41_FAKE_DRAFTS", 0.75))
         self.tickets = []
 
     # ---- what loop.py calls. Rounds are carried out at once, their lines are seen when the simulated queue has got there
-    def block(self, last3, pos, slot, sampling, drafts, limit):
-        self.rows, self.prev, self.slot, self.sampling, self.k, self.limit = [(pos, last3[2])], last3[1], slot, sampling, drafts, limit
-        check(self.next[slot] == pos, f"slot {slot}: rounds from {pos}, slot holds {self.next[slot]}")
+    def block(self, tokens, pos, slot, sampling, drafts, limit, flow=False):
+        self.rows, self.prev, self.slot, self.sampling, self.k, self.limit = [(pos + i, t) for i, t in enumerate(tokens[2:])], tokens[1], slot, sampling, drafts, limit
+        # in turns: the slot's last round has written its rejected rows, too
+        check(self.next[slot] == pos or flow and pos < self.next[slot] <= pos + drafts, f"slot {slot}: rounds from {pos}, slot holds {self.next[slot]}")
 
     def raise_limit(self, limit):
         self.limit = limit
@@ -80,9 +81,13 @@ class SpecFake(FakeBackend):
         """after rounds the plugin's position counts, not the rows that ran ahead"""
         r = self.spec.run
         self.spec.stop()
-        if r:
-            self.next[r.slot], self.resident = r.v, None
-            self.sampled.pop(r.slot, None)
+        for x in self._lanes(r):
+            self.next[x.slot], self.resident = x.v, None
+            self.sampled.pop(x.slot, None)
+
+    @staticmethod
+    def _lanes(r):
+        return r.lanes if isinstance(r, L.Turns) else [r] if r else []
 
     def write_pages(self, slot, first_col, blocks):
         super().write_pages(slot, first_col, blocks)
@@ -91,16 +96,18 @@ class SpecFake(FakeBackend):
     def prefill(self, slot, *a):
         self._ordinary()
         self.keys[slot] = -1 if a[1] == 0 else self.keys[slot]
+        (self.spec.reading.add if a[3] == "none" else self.spec.reading.discard)(slot)
         return super().prefill(slot, *a)
 
     def decode(self, step):
         r = self.spec.run
-        if r and (step.reload is not None or step.bucket != 1 or step.want != "token"):
+        if r and (step.reload is not None or (step.bucket != 1) != isinstance(r, L.Turns) or step.want != "token"):
             self._ordinary()
         ticket = self.spec.decode(step)
         if ticket:
             self.counts["spec_steps"] += 1
-            return dict(ticket=ticket)
+            self.counts["spec_steps_turns"] += step.bucket != 1
+            return dict(ticket=ticket, bucket=step.bucket)
         if step.reload is not None:
             for s, p in zip(step.reload.slot_index, step.reload.position):
                 for q in range(p // 4 * 4, p) if p >= 0 else ():
@@ -111,12 +118,15 @@ class SpecFake(FakeBackend):
         return (handle, []) if "ticket" in handle else super().read_begin(handle)
 
     def read_end(self, handle):
-        return np.array([self.spec.token(handle["ticket"])], np.int32) if "ticket" in handle else super().read_end(handle)
+        if "ticket" not in handle:
+            return super().read_end(handle)
+        out, t = np.zeros(handle["bucket"], np.int32), self.spec.token(handle["ticket"])
+        out[: np.size(t)] = t
+        return out
 
     def snapshot_save(self, slot, pos, snap):
-        r = self.spec.run
-        if r and r.slot == slot:
-            check(pos <= r.v, f"snapshot at {pos}, handed out up to {r.v}")
+        for x in self._lanes(self.spec.run):
+            check(x.slot != slot or pos <= x.v, f"snapshot at {pos}, handed out up to {x.v}")
         super().snapshot_save(slot, pos, snap)
 
     def snapshot_load(self, *a):
@@ -124,9 +134,9 @@ class SpecFake(FakeBackend):
         super().snapshot_load(*a)
 
     def release(self, slot):
-        r = self.spec.run
-        if r and r.slot == slot:
+        if any(x.slot == slot for x in self._lanes(self.spec.run)):
             self._ordinary()
+        self.spec.reading.discard(slot)
         super().release(slot)
 
     def stats(self):

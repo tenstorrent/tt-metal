@@ -119,11 +119,12 @@ class Run:
 class Stream:
     """what a backend calls (tt/backend.py; tests/spec_backend.py for the stand-in)"""
 
-    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None, end=END):
-        """columns: width of a slot's page table"""
-        self.dev, self.k, self.run, self.log, self.end = dev, drafts, None, log, end
+    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None, end=END, users=1):
+        """columns: width of a slot's page table. users: up to so many rows by rounds in turns (turns.py)"""
+        self.dev, self.k, self.run, self.log, self.end, self.users = dev, drafts, None, log, end, users
+        self.reading = set()  # slots whose prompt has been read in part: more of it comes between a few steps, too few for turns to pay
         self.table = np.zeros((slots, columns), np.int32)
-        self.stats = dict.fromkeys(("spec_starts", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
+        self.stats = dict.fromkeys(("spec_starts", "spec_starts_turns", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread", "spec_rounds_timed", "spec_rounds_s"), 0)
         self.longest = 0.0
 
     def pages(self, slot, first_col, blocks):
@@ -131,7 +132,10 @@ class Stream:
         row, zeros (the null block) behind its blocks included, wherever it differs from the row before (generator_vllm.py _write_pages)"""
         self.table[slot, first_col : first_col + len(blocks)] = blocks
         r = self.run
-        if r and r.slot == slot:
+        if isinstance(r, Turns):
+            if x := r.lane(slot):
+                r.limit(x, min(BLOCK * self.columns(slot), self.end))
+        elif r and r.slot == slot:
             limit = min(BLOCK * self.columns(slot), self.end)
             if limit != r.limit:
                 r.limit = limit
@@ -144,11 +148,28 @@ class Stream:
     def decode(self, step):
         """-> a ticket, or None if the step is to go the ordinary way; then no stream runs any more"""
         r = step.reload
+        if self.users > 1 and step.bucket > 1:
+            return self.several(step)
         if step.bucket != 1 or step.want != "token" or (r is None and self.run is None) or (r is not None and r.position[0] < 0):
             self.stop()
             return None
         if r is not None:
             self.start([int(t) for t in r.last3[0]], int(r.position[0]), int(r.slot_index[0]), r.sampling[0])
+        return self.step()
+
+    def several(self, step):
+        r, rows = step.reload, 0
+        if step.want == "token" and r is None and isinstance(self.run, Turns):
+            return self.step()
+        if step.want == "token" and r is not None and not self.reading:
+            rows = int((np.asarray(r.position) >= 0).sum())
+        if not 1 < rows <= self.users:
+            self.stop()
+            return None
+        self.stop()
+        self.stats["spec_starts"] += 1
+        self.stats["spec_starts_turns"] += 1
+        self.run = Turns(self.dev, self.k, [([int(t) for t in r.last3[i]], int(r.position[i]), int(r.slot_index[i]), r.sampling[i], self.columns(int(r.slot_index[i]))) for i in range(rows)], self.log, self.end)
         return self.step()
 
     def start(self, last3, pos, slot, sampling=GREEDY):
@@ -159,11 +180,13 @@ class Stream:
 
     def step(self):
         """one token more is wanted: -> its ticket"""
-        self.stats["spec_tokens_given"] += 1
+        self.stats["spec_tokens_given"] += len(self.run.lanes) if isinstance(self.run, Turns) else 1
         return self.run, self.run.step()
 
     def token(self, ticket, timeout_s=10.0):
-        """tickets of a run are asked for in order"""
+        """tickets of a run are asked for in order. Of a run in turns: the rows' tokens"""
+        if isinstance(ticket[0], Turns):
+            return [ticket[0].token(i, n, timeout_s) for i, n in enumerate(ticket[1])]
         return ticket[0].token(ticket[1], timeout_s)
 
     def stop(self):
@@ -175,11 +198,13 @@ class Stream:
                 for k, n in self._read(r).items():
                     self.stats[k] += n
                 self.longest = max(self.longest, r.longest)
-                self.stats["spec_tokens_dropped"] += max(0, r.anchor - r.v)
+                self.stats["spec_tokens_dropped"] += sum(max(0, x.anchor - x.v) for x in (r.lanes if isinstance(r, Turns) else [r]))
                 self.stats["spec_rounds_unread"] += len(r.way)
 
     def release(self, slot):
-        if self.run and self.run.slot == slot:
+        self.reading.discard(slot)
+        r = self.run
+        if r and (r.lane(slot) if isinstance(r, Turns) else r.slot == slot):
             self.stop()
 
     @staticmethod
@@ -193,4 +218,9 @@ class Stream:
         now = self._read(run) if run else {}
         out = {k: n + now.get(k, 0) for k, n in self.stats.items()}
         s = out.pop("spec_rounds_s")
+        if self.users == 1:
+            out.pop("spec_starts_turns")
         return dict(out, spec_round_ms_mean=round(1e3 * s / max(1, out["spec_rounds_timed"]), 3), spec_round_ms_longest=round(1e3 * max(self.longest, run.longest if run else 0.0), 3))
+
+
+from models.autoports.tencent_hy4_1_flash.tt.spec.turns import Turns  # noqa: E402  (it uses this module's constants)

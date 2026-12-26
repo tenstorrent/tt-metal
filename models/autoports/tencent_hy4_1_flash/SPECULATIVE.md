@@ -653,6 +653,29 @@ Of the 0.76 ms of one row: K cores 0.32, way back 0.30, gate and o_proj 0.08, no
 | Way back on 4 rows instead of 8 (guess) | 0.5 | 212 (+4 %) |
 | The 19 us, if they can be had at all | at most 0.58 | at most 214 (+5 %) |
 
+## Two users in turns (tt/spec/turns.py), built, not run on the boards yet
+
+`HY41_SPEC_USERS=2` (or 3; default 1: as before) serves so many running users by whole rounds in turns; no kernel differs. Reason: the 16-user program gives two users about 82 tokens/s each,
+a round of one user 2.65 to 3.19 tokens in 12.96 ms.
+
+- **A round can start from the host.** From one round to the next only the hub's header carries over, and all of it is in the published line. So the next round of a slot starts with its
+  anchor and its drafts as rows (`Verify.block(.., flow=True)`), whatever rounds of other slots ran in between. It is submitted once the slot's last line has been read, or right behind that round.
+- **Order.** A step of the plugin takes one token of every row, so the next round goes to the slot with the fewest tokens in hand; two rounds under way at most.
+- **Per slot:** position, anchor, limit (pages), the rule about raw keys, the end of the page table. The mailbox holds one limit: a slot's new one goes there at once only if the
+  device's header is that slot's, else with its next rows.
+- **A single row at the end of the page table** replaces the header. Another slot whose round is under way then starts from the host's rows as well. The stand-in found this in 1 of
+  60 runs with three slots; it cannot happen with two.
+- **Ordinary steps instead:** more running users than the switch says, a step sampled on the host, and any step while a slot's prompt has been read only in part (few steps between two calls).
+- **Expected** (calculation, equal acceptance): 105 to 122 tokens/s each for two users, 68 to 82 for three.
+
+| Check, no boards | Result |
+|---|---|
+| `tests/test_spec_turns.py`: pool, rings, raw keys, mailbox and header as the boards keep them; changing sets of 1 to 4 rows in changing order, new and ended requests, prompts in parts, early and late pages, snapshots, late reads, texts to the table's end | 1, 2 and 3 in turns: 200 runs each, 0 with mistakes; every planted fault seen (6 with two slots, 7 with three) |
+| `tests/test_spec_feed.py`: the real lookup loop, reload before, while and after the line of the round before | 6000 rounds with 2 and with 3 texts, 0 with wrong rows; both planted faults seen |
+
+Bar on the boards, fixed before the first run: two users on real text at 4K at 0.9 get at least 95 tokens/s each and at least 15 % more than from the 16-user program, no wrong token
+(`tests/test_spec_duo.py`, `tests/test_soak.py` with the switch), one user within 1 % of before.
+
 ## Hours left (agent time)
 | Item | h |
 |---|---|

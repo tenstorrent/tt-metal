@@ -469,8 +469,9 @@ class Verify:
             self.d.host_page = one.loop.host_addr(0)
         self.d.upload()
 
-    def block(self, tokens, pos, slot=0, sampling=GREEDY, drafts=0, limit=0):
+    def block(self, tokens, pos, slot=0, sampling=GREEDY, drafts=0, limit=0, flow=False):
         """the next pass reads tokens[2:] at pos, pos + 1, ..; tokens[0:2] are the two before them. Row i's result is the token for pos + i + 1.
+        flow: rounds are under way and stay so (turns.py: two at most, so the loop has room for the reload).
         drafts: draft() follows this pass and every later one; its line is what tokens() gives (s.hpp L_ACC), and the host's rows follow from it"""
         n, o = len(tokens) - 2, self.one
         assert 1 <= n <= (drafts + 1 if drafts else U)
@@ -478,7 +479,7 @@ class Verify:
             ttnn.synchronize_device(self.m)  # the host's rows must not come before the image that clears their flags
         o.feed += 1
         o.forced += 1
-        if o.forced % 8 == 0:  # the host's loop holds a limited number of reloads
+        if o.forced % 8 == 0 and not (flow and o.loop and o.feed - o.loop.served < 32):  # the host's loop holds a limited number of reloads
             ttnn.synchronize_device(self.m)
         t = [int(x) for x in tokens]
         if o.loop:
