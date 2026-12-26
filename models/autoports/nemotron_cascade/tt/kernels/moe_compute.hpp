@@ -101,7 +101,10 @@ inline void expert_math(uint32_t core) {
     constexpr uint32_t up_width = union_width;
 #ifdef UNION_SHARED
     if (core >= shared_worker && core < shared_worker + 30) {
-        product<2, 3, 84, 4>();
+#ifdef BFP8_UP
+        reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
+#endif
+        product<2, expert_up, 84, 4>();
         relu_tile_init();
         relu_tile(0);
         mul_binary_tile_init();

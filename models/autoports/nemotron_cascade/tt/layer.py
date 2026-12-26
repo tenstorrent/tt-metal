@@ -154,8 +154,13 @@ def run(
         specs[15] = (90, ttnn.bfloat16)
     if union_shared:
         assert union_shared in (1, 2, 3) and union_wave == 2 and trim_union and batch in (2, 4, 6, 8, 16)
-        assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
-        specs[51] = (30, ttnn.bfloat16)
+        if aux[0].dtype == ttnn.bfloat8_b:
+            # CB55 holds the up matrix and CB3 is dedicated to the BF16 router.
+            # CB51 shares CB15's down format during the final accumulation.
+            assert aux[1].dtype == ttnn.bfloat8_b and not prompt_groups
+        else:
+            assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
+        specs[51] = (30, aux[1].dtype)
         specs[59] = (30, ttnn.bfloat16)
         # The down projection consumes five tiles per block and the
         # reader posts fifteen. Keep four such bursts outstanding while

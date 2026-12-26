@@ -119,6 +119,7 @@ class Model:
         # The sampler and embedding read/write only page zero. In a
         # bandwidth study, one additional page per MoE travels with the
         # same output copy, with no new host synchronization.
+        self.shared_bfp8 = os.getenv("CASCADE_SHARED_BFP8") == "1"
         self.id_pages = 24 if os.getenv("CASCADE_PROFILE_UNIONS") == "1" else 1
         self.ids = ttnn.to_device(host_tensor(self.mesh, torch.zeros(self.id_pages, 16, dtype=torch.int32)), self.mesh)
         self.meta = ttnn.to_device(host_tensor(self.mesh, torch.full((1, 32), -1, dtype=torch.int32)), self.mesh)
@@ -143,6 +144,8 @@ class Model:
             if batched_experts:
                 page += 1
             shared = batched_experts and args["aux"][0].dtype == args["aux"][1].dtype == ttnn.bfloat16
+            if batched_experts and self.shared_bfp8:
+                shared |= args["aux"][0].dtype == args["aux"][1].dtype == ttnn.bfloat8_b
             run(
                 self.mesh,
                 batch,

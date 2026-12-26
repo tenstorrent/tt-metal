@@ -1,4 +1,4 @@
-Current item — check precision changes after the last attention against the fp32 bounds | 2026-12-26T16:20:57Z | Next — exact HTTP logit replay across mixed and BF16 heads | B1 32768 DRAM 61.34%
+Current item — overlap BFP8 expert reads while validating HTTP replay | 2026-12-26T16:25:28Z | Next — mixed-head replay and recurrent placement | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1302,3 +1302,6 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * d8af9ab2355, 126.021 s. At 4096 with real state, B1 4.70469 ms vs 3.14738 floor, 66.90%. B16 20.50353 vs 15.48783 ms or 75.54%. Every union count from the asynchronous layout matched full route traces on all four ranks on four passes with 16 active rows. Estimate .28 h for an instrumented server sweep through 131072 and both mixed waves. The extra readback is diagnostic. Validate the live-row and total KV counts and report submission overhead against the same prompt seed.
 * dc8a1160b03 started at 16:20:42. Test BFP8_B on expert projections only beyond the last KV-producing layer. Require every full-sequence and bucket limit.
+
+* dc8a1160b03, .0595 h device. Short 124/128 KL mean/p95 .0074504/.0169680, agent 470/479 .0154208/.0195590, 32768 354/358 .0024776/.0007621. Worst position bucket p95 .0772614 vs .085 limit. Top-1 changes 0, −1, +1. Cropped/full Pro 473/488 and 481/488, .0035450/.0128009 and .0007795/.0038069. Cold and cache exact, 104 layers passed along with batch checks. The tail change is provisionally eligible for further tests. A precision change needs a new same-precision greedy control, plus a cross-precision teacher comparison and independent fp32 checks. Retain the BF16 expert control until maximum-context accuracy and the actual served gain are known.
+* Overlap last five expert pairs on B2–16, estimate .22 h. Those five pairs are ready before routing but their smaller block format still takes a separate path. At BFP8_B, 5 × 2 × 1260 × 2 × 1088 bytes or 53.55 µs in total could be overlapped. Expect 30 µs. Reuse the active-row shared schedule with separate BF16 router weights, BFP8_B up and down buffers, explicit format changes and exactly the existing multiply-add order. Test all 23 expert sites, including full, partial, shuffled and completely empty batches. Recheck the original shared path. In parallel, 65950df9335 issued the archived HTTP trajectory at 16:24:17.
