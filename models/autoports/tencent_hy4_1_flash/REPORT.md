@@ -69,7 +69,8 @@ the gap. The table by prompt length (128, 4096, 32768, 131072, 1048576) without 
 | Prompt | 128 | 512 | 2048 | 4096 | 8192 | 32768 | 131072 | 1048576 |
 |---|---|---|---|---|---|---|---|---|
 | First token, s, 9ce1b20a885 | 0.082 | 0.121 | 0.302 | 0.615 | 1.275 | 5.701 | to measure | to measure |
-| First token, s, 0c4763cf7d0 | 0.084 | 0.131 | 0.289 | 0.580 | 1.198 | 5.325 | to measure | to measure |
+| First token, s, 0c4763cf7d0, random tokens | 0.084 | 0.131 | 0.289 | 0.580 | 1.198 | 5.325 | - | - |
+| First token, s, 0c4763cf7d0, real text | 0.102 | - | - | 0.572 | - | 5.140 | 23.893 | to measure |
 | FPU floor of the prefill, s | 0.003 | 0.012 | 0.049 | 0.099 | 0.204 | 0.837 | 3.42 | 31.9 |
 
 ## 3. Served speed
