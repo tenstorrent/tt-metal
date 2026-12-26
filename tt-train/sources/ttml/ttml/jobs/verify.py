@@ -5,16 +5,18 @@
 """Model verification checks run on a model package before a training server offers it.
 
 A model package (built-in or from a plug-in outside ttml) delivers: the model on ttml modules, its declarative HF
-translation (``@classmethod def hf_spec(...) -> HfSpec`` on the model class), presets for the hardware and methods it
-trains on (``ttml.jobs.register_preset``), and any components of its own (a model or dataset provider, a loss, an
-optimizer), all registered from its plug-in. ``verify_model`` runs the verification checks on a checkpoint of the
-model, and reports each check:
+translation (``@classmethod def hf_spec(...) -> HfSpec`` on the model class), its registered trainable model
+(``ttml.jobs.register_trainable_model``, with optional ``hf_config`` covering local copies), presets for the hardware
+and methods it trains on (``ttml.jobs.register_preset``), and any components of its own (a model or dataset provider, a
+loss, an optimizer), all registered from its plug-in. ``verify_model`` runs the verification checks on a checkpoint of
+the model, and reports each check:
 
 - with no device: the plug-ins load; the model provider (``hf`` by default, or one registered via
   ``ttml.jobs.register_model_provider``) takes the checkpoint (its config, every tensor the ``hf_spec`` names with the
   shape the config implies, the LoRA targets); every tensor of the checkpoint is read by the spec (one that isn't would
   be dropped from every export); the tensor-parallel split of each preset that uses one; and each preset that covers
-  the model applies to a job, and covers the checkpoint itself when it has an ``hf_config``;
+  the model applies to a job, validates its ``limits.model.lora.target_modules`` against the model provider, and covers
+  the checkpoint itself when its trainable model has an ``hf_config``;
 - on a device (``on_device=True``): the model builds on its mesh (one chip by default, or the mesh of ``preset``) with
   every parameter loaded (when the provider returns ``BuiltModel.loaded``); its logits match ``transformers``' (when
   ``transformers`` has the architecture); its HF export gives back the checkpoint, bit for bit (rounded to the dtype
@@ -184,6 +186,22 @@ def _resolve_provider_defaults(
     return resolved_provider, resolved_options, resolved_type, runner_type, embedding_placement
 
 
+_DEFAULT_LORA_TARGETS: tuple[str, ...] = ("q_proj", "v_proj")
+
+
+def _preset_lora_params(preset: Any, requested_targets: Sequence[str], *, default_rank: int) -> tuple[int, list[str]]:
+    """Resolve ``(rank, target_modules)`` honoring *preset*'s ``limits.model.lora`` bounds when set."""
+    max_rank = preset.max_lora_rank if preset is not None else None
+    rank = min(default_rank, max_rank) if max_rank is not None else default_rank
+    allowed_targets = preset.allowed_lora_targets if preset is not None else None
+    if allowed_targets is not None:
+        allowed = set(allowed_targets)
+        targets = [t for t in requested_targets if t in allowed] or list(allowed_targets)
+    else:
+        targets = list(requested_targets) or ["q_proj"]
+    return rank, targets
+
+
 def verify_model(
     hf_dir: str | os.PathLike,
     *,
@@ -194,7 +212,7 @@ def verify_model(
     preset: Optional[str] = None,
     plugins: Iterable[str] = (),
     max_sequence_length: int = 128,
-    lora_targets: Sequence[str] = ("q_proj", "v_proj"),
+    lora_targets: Optional[Sequence[str]] = None,
     on_device: bool = False,
     check_reuse: bool = False,
     logits_tolerance: float = 3e-2,
@@ -207,6 +225,7 @@ def verify_model(
     None for one that didn't apply. ``on_device`` adds the checks that build the model on its mesh; ``check_reuse``
     adds a back-to-back ``TrainingJob`` lifecycle check with ``release_metal_env()`` between jobs."""
     from ttml.common.utils import NON_SEQ_ITERABLES, validate_finite_float, validate_names
+    from ttml.formats.peft import lora_targets as validate_peft_targets
     from ttml.modules import LoraConfig
 
     from .config import _whole, read_device
@@ -224,11 +243,13 @@ def verify_model(
         raise ValueError(f"logits_tolerance must be positive, got {tol}")
     logits_tolerance = tol
 
-    if isinstance(lora_targets, NON_SEQ_ITERABLES) or not isinstance(lora_targets, Sequence):
-        raise TypeError(f"lora_targets must be a sequence of projection names, got {type(lora_targets).__name__}")
-    resolved_lora_targets = validate_names(
-        lora_targets, source="lora_targets", item_desc="HF projection names", reject_non_seq=True
-    )
+    explicit_lora_targets: Optional[tuple[str, ...]] = None
+    if lora_targets is not None:
+        if isinstance(lora_targets, NON_SEQ_ITERABLES) or not isinstance(lora_targets, Sequence):
+            raise TypeError(f"lora_targets must be a sequence of projection names, got {type(lora_targets).__name__}")
+        explicit_lora_targets = validate_names(
+            lora_targets, source="lora_targets", item_desc="HF projection names", reject_non_seq=True
+        )
 
     hf_dir = str(hf_dir)
     model_name = model_name or hf_dir
@@ -242,6 +263,18 @@ def verify_model(
         if not _run(checks, "the preset exists", lambda: (selected_holder.setdefault("p", get_preset(preset))).name):
             return checks
         selected_preset = selected_holder["p"]
+
+    if explicit_lora_targets is not None:
+        resolved_lora_targets = explicit_lora_targets
+    elif selected_preset is not None and selected_preset.method == "full":
+        resolved_lora_targets = ()
+    elif selected_preset is not None and selected_preset.allowed_lora_targets is not None:
+        allowed = set(selected_preset.allowed_lora_targets)
+        resolved_lora_targets = (
+            tuple(t for t in _DEFAULT_LORA_TARGETS if t in allowed) or selected_preset.allowed_lora_targets
+        )
+    else:
+        resolved_lora_targets = _DEFAULT_LORA_TARGETS
 
     covering = [p for p in presets() if p.covers(model_name)]
     if selected_preset is not None and selected_preset not in covering:
@@ -261,9 +294,16 @@ def verify_model(
     def checkpoint() -> str:
         device_cfg = read_device({"training_config": {}, "device_config": raw_device_config})
         mesh = plan_mesh(device_cfg)
-        lora = (
-            None if (mesh.fsdp or not resolved_lora_targets) else LoraConfig(target_modules=list(resolved_lora_targets))
+        use_lora = (
+            not mesh.fsdp
+            and bool(resolved_lora_targets)
+            and (selected_preset is None or selected_preset.method == "lora")
         )
+        if use_lora:
+            rank, targets = _preset_lora_params(selected_preset, resolved_lora_targets, default_rank=8)
+            lora = LoraConfig(rank=rank, alpha=2 * rank, target_modules=targets)
+        else:
+            lora = None
         settings = ModelSettings(
             provider=provider_name,
             name=hf_dir,
@@ -292,7 +332,7 @@ def verify_model(
             if hasattr(provider, "spec") and hasattr(provider.spec, "model_type")
             else f"provider {provider_name!r}"
         )
-        lora_desc = f", LoRA on {list(resolved_lora_targets)}" if lora is not None else ", full fine-tune"
+        lora_desc = f", LoRA on {list(lora.target_modules)}" if lora is not None else ", full fine-tune"
         return f"{who}, {n_params}{lora_desc}"
 
     if not _run(checks, "check_hf takes the checkpoint", checkpoint):
@@ -363,12 +403,7 @@ def verify_model(
             if model_block:
                 sft["model"] = model_block
             if p.method == "lora":
-                rank = min(8, p.max_lora_rank) if p.max_lora_rank is not None else 8
-                if p.allowed_lora_targets is not None:
-                    allowed = set(p.allowed_lora_targets)
-                    targets = [t for t in resolved_lora_targets if t in allowed] or list(p.allowed_lora_targets)
-                else:
-                    targets = list(resolved_lora_targets) or ["q_proj"]
+                rank, targets = _preset_lora_params(p, resolved_lora_targets, default_rank=8)
                 sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
             optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in p.optimizer_config}
             # A preset with an hf_config covers the checkpoint itself: its config.json has those values.
@@ -388,21 +423,31 @@ def verify_model(
                 check_sft(settings)
                 check_model_options(settings.model)
             if p.allowed_lora_targets is not None:
-                p_mesh = plan_mesh(read_device({"training_config": {}, "device_config": _thaw(p.device_config)}))
-                build_model_provider(
+                p_mesh = plan_mesh(settings.device)
+                p_lora = (
+                    replace(settings.model.lora, target_modules=list(p.allowed_lora_targets))
+                    if settings.model.lora is not None
+                    else LoraConfig(target_modules=list(p.allowed_lora_targets))
+                )
+                p_provider = build_model_provider(
                     replace(
                         settings.model,
                         name=hf_dir,
+                        model_type=p.model_type if p.model_type is not None else model_type,
                         max_sequence_length=max_sequence_length,
-                        lora=LoraConfig(target_modules=list(p.allowed_lora_targets)),
+                        lora=p_lora,
                     ),
                     p_mesh,
                 )
+                if (p_hf_spec := _provider_hf_spec(p_provider)) is not None:
+                    validate_peft_targets(p_hf_spec, p.allowed_lora_targets)
         return ", ".join(p.name for p in covering)
 
     _run(checks, "its presets apply to a job", presets_apply)
     if on_device:
-        checks += _device_checks(hf_dir, source_dir, base_settings, mesh, resolved_lora_targets, logits_tolerance)
+        checks += _device_checks(
+            hf_dir, source_dir, base_settings, mesh, resolved_lora_targets, logits_tolerance, selected_preset
+        )
     if check_reuse:
         checks += _reuse_checks(
             hf_dir, source_dir, base_settings, raw_device_config, mesh, resolved_lora_targets, selected_preset
@@ -442,6 +487,7 @@ def _device_checks(
     mesh: Any,
     lora_targets: Sequence[str],
     tolerance: float,
+    selected_preset: Any = None,
 ) -> list[Check]:
     import ttml
     from ttml.distributed_checkpointing import assign_canonical, inspect_model
@@ -476,6 +522,7 @@ def _device_checks(
     if not _run(checks, "the device mesh opens", lambda: (mesh.open(), f"mesh {list(mesh.mesh.shape)}")[1]):
         return checks
 
+    built: Any = None
     built_holder: dict[str, Any] = {}
     adapted_holder: dict[str, Any] = {}
     try:
@@ -562,11 +609,14 @@ def _device_checks(
 
                 if mesh.fsdp:
                     raise _NotApplicable("LoRA under FSDP isn't supported yet")
+                if selected_preset is not None and selected_preset.method == "full":
+                    raise _NotApplicable("selected preset is for full fine-tuning")
                 if not has_hf_spec:
                     raise _NotApplicable("the model provider exports no HF spec")
                 if not lora_targets:
                     raise _NotApplicable("no lora_targets specified")
-                lora = LoraConfig(rank=4, alpha=8, target_modules=list(lora_targets))
+                rank, targets = _preset_lora_params(selected_preset, lora_targets, default_rank=4)
+                lora = LoraConfig(rank=rank, alpha=2 * rank, target_modules=targets)
                 lora_provider = build_model_provider(replace(base_settings, lora=lora), mesh)
                 adapted = lora_provider.build()
                 # Adapters that move the logits clearly, so that peft's logits tell a wrong mapping: A ~ N(0, 1/in) and
@@ -622,7 +672,7 @@ def _device_checks(
                     raise AssertionError(f"the adapter differs after a PEFT round trip at {differ[:8]}")
                 if not any(np.any(tensor) for name, tensor in before.items() if "lora_B" in name):
                     raise AssertionError("the exported lora_B tensors are all zero")
-                return f"{len(before)} adapter tensors on {list(lora_targets)}, bit for bit"
+                return f"{len(before)} adapter tensors on {targets}, bit for bit"
 
             _run(checks, "a PEFT adapter exported from it loads back", peft_round_trip)
 
@@ -655,6 +705,7 @@ def _device_checks(
 
             _run(checks, "its logits with a PEFT adapter match peft's", peft_logits)
     finally:
+        built = None
         built_holder.clear()
         adapted_holder.clear()
         reference.clear()
@@ -679,7 +730,8 @@ def _synthetic_dataset(source_dir: str, max_sequence_length: int, count: int) ->
     config_path = Path(source_dir) / "config.json"
     if config_path.is_file():
         try:
-            raw_vocab = json.loads(config_path.read_text(encoding="utf-8")).get("vocab_size")
+            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            raw_vocab = raw_cfg.get("vocab_size") if isinstance(raw_cfg, Mapping) else None
             if isinstance(raw_vocab, int) and not isinstance(raw_vocab, bool) and raw_vocab >= 8:
                 vocab_size = raw_vocab
         except (OSError, ValueError):
@@ -726,7 +778,7 @@ def _reuse_checks(
             def on_step_end(self, trainer: Any, step: int, *args: Any, **kwargs: Any) -> None:
                 if self.abort_on_forward:
                     raise _AbortStep("simulated mid-step cancellation")
-                loss = args[0] if args else kwargs.get("loss")
+                loss = args[0] if args else kwargs.get("loss", kwargs.get("metrics"))
                 if isinstance(loss, Mapping):
                     loss = loss.get("train_loss", loss.get("loss"))
                 self.losses.append(float(loss))
@@ -741,21 +793,11 @@ def _reuse_checks(
             "eval_on_start": False,
             "eval_on_end": False,
         }
-        use_lora = (
-            not mesh.fsdp and bool(lora_targets) and (selected_preset is None or selected_preset.method == "lora")
+        use_lora = not mesh.fsdp and (
+            selected_preset.method == "lora" if selected_preset is not None else bool(lora_targets)
         )
         if use_lora:
-            lora_limits = (
-                selected_preset.limits.model.lora
-                if selected_preset is not None and selected_preset.limits.model is not None
-                else None
-            )
-            rank = min(4, lora_limits.max_rank) if lora_limits and lora_limits.max_rank is not None else 4
-            if lora_limits and lora_limits.target_modules is not None:
-                allowed = set(lora_limits.target_modules)
-                targets = [t for t in lora_targets if t in allowed] or list(lora_limits.target_modules)
-            else:
-                targets = list(lora_targets)
+            rank, targets = _preset_lora_params(selected_preset, lora_targets, default_rank=4)
             sft["lora"] = {"r": rank, "alpha": 2 * rank, "target_modules": targets}
         if selected_preset is not None and selected_preset.loss_type is not None:
             sft["loss"] = {"type": selected_preset.loss_type, "options": _thaw(selected_preset.loss_options)}
@@ -854,11 +896,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--preset",
         default=None,
-        help="a registered preset whose device_config and model settings the device and reuse checks run on",
+        help="a registered preset whose device and components settings the device and reuse checks run on",
     )
     parser.add_argument("--plugin", action="append", default=[], metavar="MODULE", help="a plug-in to load first")
     parser.add_argument("--max-sequence-length", type=int, default=128)
-    parser.add_argument("--lora-targets", default="q_proj,v_proj", help="comma-separated HF projection names")
+    parser.add_argument(
+        "--lora-targets",
+        default=None,
+        help="comma-separated HF projection names (by default the preset's allowed targets or q_proj,v_proj)",
+    )
     parser.add_argument(
         "--device",
         action="store_true",
@@ -896,7 +942,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         preset=args.preset,
         plugins=args.plugin,
         max_sequence_length=args.max_sequence_length,
-        lora_targets=[t.strip() for t in args.lora_targets.split(",") if t.strip()],
+        lora_targets=(
+            [t.strip() for t in args.lora_targets.split(",") if t.strip()] if args.lora_targets is not None else None
+        ),
         on_device=args.device,
         check_reuse=args.check_reuse,
         logits_tolerance=args.logits_tolerance,
