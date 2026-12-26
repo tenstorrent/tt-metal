@@ -80,6 +80,10 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(49);
         copy_init(49);
         copy_tile(49, i, 1);
+#ifdef FP32_INPUT
+        reconfig_data_format_srca(1);
+        copy_init(1);
+#endif
         copy_tile(1, 0, 2);
         sfpu_bcast_col_init();
         sfpu_mul_bcast_col(1, 0);

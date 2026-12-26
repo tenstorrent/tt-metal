@@ -51,6 +51,15 @@ def exercise(mesh, args):
         f"Helper and sampler allocation {collective.pool.buf.buffer_address()} {sampler.recv.buffer_address()}",
         flush=True,
     )
+
+    def hidden(t, shard=False):
+        if not args.fp32:
+            return upload(mesh, t, shard)
+        mapper = ttnn.ShardTensorToMesh(mesh, dim=0) if shard else ttnn.ReplicateTensorToMesh(mesh)
+        return ttnn.to_device(
+            ttnn.from_torch(t.contiguous(), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), mesh
+        )
+
     embeddings = []
 
     def profile(fn, stages, workers):
@@ -67,8 +76,8 @@ def exercise(mesh, args):
             ttnn.synchronize_device(mesh)
     for idx, kind in [(0, "M"), (5, "*")]:
         layer = load_layer(mesh, weights, idx, kind, 1)
-        x_host = gold["hidden"][idx].bfloat16()
-        x = upload(mesh, x_host)
+        x_host = gold["hidden"][idx] if args.fp32 else gold["hidden"][idx].bfloat16()
+        x = hidden(x_host)
         embed = {}
         if idx == 0 and embeddings:
             ids = ttnn.to_device(host_tensor(mesh, gold["tokens"].reshape(4, 32).int()), mesh)
@@ -76,7 +85,7 @@ def exercise(mesh, args):
             x = embeddings[0]
         width = layer["width"]
         projected = upload(mesh, torch.zeros(4, 128, width * 32), True)
-        residual = upload(mesh, torch.zeros(4, 128, 2688), True)
+        residual = hidden(torch.zeros(4, 128, 2688), True)
         if "project" in args.cases:
 
             def first(timing=None):
@@ -100,7 +109,7 @@ def exercise(mesh, args):
             check(actual, norm @ matrix)
             for block, part in enumerate(x_host.split(32)):
                 short = upload(mesh, torch.zeros(4, 32, width * 32), True)
-                run(mesh, 32, "PROJECTION_ONLY", width, upload(mesh, part), layer["gamma"], layer["up"], None, short)
+                run(mesh, 32, "PROJECTION_ONLY", width, hidden(part), layer["gamma"], layer["up"], None, short)
                 ref = torch.stack([ttnn.to_torch(t).reshape(32, -1) for t in ttnn.get_device_tensors(short)])
                 torch.testing.assert_close(actual[:, block * 32 : (block + 1) * 32], ref.float(), atol=0, rtol=0)
             if args.benchmark:
@@ -118,7 +127,9 @@ def exercise(mesh, args):
             want = partial[0].clone()
             for i in (1, 2, 3):
                 want += partial[i]
-            want = (want + x_host.float()).bfloat16().float()
+            want += x_host.float()
+            if not args.fp32:
+                want = want.bfloat16().float()
 
             def last(timing=None):
                 post(
@@ -164,6 +175,7 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--multicast", action="store_true")
     parser.add_argument("--read-noc0", action="store_true")
+    parser.add_argument("--fp32", action="store_true")
     args = parser.parse_args()
     torch.set_num_threads(3)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

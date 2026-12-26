@@ -6,6 +6,11 @@
 
 #ifndef POST
 inline void normalize(uint32_t core) {
+#ifdef FP32_INPUT
+    constexpr uint32_t bytes = 4096;
+#else
+    constexpr uint32_t bytes = 2048;
+#endif
     if (core < 84) {
         cb_wait_front(49, 4);
     }
@@ -16,9 +21,9 @@ inline void normalize(uint32_t core) {
         cb_reserve_back(0, 7);
         for (uint32_t k = 0; k < 7; ++k) {
             noc_async_read(
-                peer_addr((core % 12) * 7 + k, get_read_ptr(49) + (core / 12) * 2048),
-                get_write_ptr(0) + k * 2048,
-                2048);
+                peer_addr((core % 12) * 7 + k, get_read_ptr(49) + (core / 12) * bytes),
+                get_write_ptr(0) + k * bytes,
+                bytes);
         }
         noc_async_read_barrier();
         cb_push_back(0, 7);
@@ -154,14 +159,19 @@ void kernel_main() {
         return;
     }
 #endif
-    const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
-    cb_wait_front(6, 4);
+#ifdef FP32_OUTPUT
+    constexpr uint32_t dst = 52, bytes = 4096;
+#else
+    constexpr uint32_t dst = 6, bytes = 2048;
+#endif
+    const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes};
+    cb_wait_front(dst, 4);
     stamp(11);
     for (uint32_t r = 0; r < 4; ++r) {
-        noc_async_write_page(r * WIDTH + core, out, get_read_ptr(6) + r * 2048);
+        noc_async_write_page(r * WIDTH + core, out, get_read_ptr(dst) + r * bytes);
     }
     noc_async_write_barrier();
-    cb_pop_front(6, 4);
+    cb_pop_front(dst, 4);
 #ifdef STAGE_TIMES
     stamp(12);
     const InterleavedAddrGen<true> timing = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};

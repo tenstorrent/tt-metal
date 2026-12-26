@@ -92,14 +92,29 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
         raise ValueError("Expected TP4 Mamba, attention, or output projection")
     if (ids is None) != (embeddings is None):
         raise ValueError("Token ids and the embedding shards must be supplied together")
-    cbs = [_cb(2, 128 if post else 168), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4)]
+    fp_input = embeddings is None and x.dtype == ttnn.float32
+    fp_output = post and output.dtype == ttnn.float32
+    cbs = [_cb(2, 128 if post else 168), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
     if post:
-        cbs.extend([_cb(34, 4), _cb(35, 4)])
+        cbs.extend([_cb(34, 4), _cb(35, 4, fp_input)])
     else:
         cbs.extend(
-            [_cb(0, 7), _cb(1, 1), _cb(7, 12, True), _cb(8, 1, True), _cb(9, 4, True), _cb(33, 1, True), _cb(50, 4)]
+            [
+                _cb(0, 7, fp_input),
+                _cb(1, 1),
+                _cb(7, 12, True),
+                _cb(8, 1, True),
+                _cb(9, 4, True),
+                _cb(33, 1, True),
+                _cb(50, 4),
+            ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32")]
+    if fp_input:
+        flags.append(("FP32_INPUT", "1"))
+    if fp_output:
+        flags.append(("FP32_OUTPUT", "1"))
+        cbs.append(_cb(52, 4, True))
     if post:
         flags.append(("POST", "1"))
         if weight is None:
@@ -128,6 +143,9 @@ def _run(mesh, x, weight, extra, output, width, collective, ids, embeddings, tim
     modes = [ttnn.UnpackToDestMode.Default] * 64
     if not post:
         for i in (7, 8, 9, 33):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if fp_input:
+        for i in (35,) if post else (0, 49):
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute.unpack_to_dest_mode = modes
     cfg = {

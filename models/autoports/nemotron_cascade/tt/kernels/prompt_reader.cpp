@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 
+template <uint32_t bytes = 2048>
 inline void column(uint32_t cb, uint32_t addr, uint32_t col, uint32_t stride, uint32_t rows = 4) {
-    const InterleavedAddrGen<true> tensor = {.bank_base_address = addr, .page_size = 2048};
+    const InterleavedAddrGen<true> tensor = {.bank_base_address = addr, .page_size = bytes};
     cb_reserve_back(cb, rows);
     const uint32_t base = get_write_ptr(cb);
     for (uint32_t i = 0; i < rows; ++i) {
-        noc_async_read_page(i * stride + col, tensor, base + i * 2048);
+        noc_async_read_page(i * stride + col, tensor, base + i * bytes);
     }
     noc_async_read_barrier();
     cb_push_back(cb, rows);
@@ -40,7 +41,11 @@ inline void input(uint32_t cb, uint32_t core) {
     }
     cb_push_back(cb, 4);
 #else
+#ifdef FP32_INPUT
+    column<4096>(cb, get_arg_val<uint32_t>(1), core, 84);
+#else
     column(cb, get_arg_val<uint32_t>(1), core, 84);
+#endif
 #endif
 }
 
