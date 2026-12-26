@@ -232,6 +232,8 @@ class KolibriForCausalLM:
             raise TypeError(f"Unsupported prefill options: {kwargs.keys()}")
         g = self._prepare(kv_cache)
         slots = list(range(len(prompt_lens))) if empty_slots is None else empty_slots
+        if start_pos is None:
+            start_pos = torch.zeros(len(slots), dtype=torch.int64)
         self._ensure_sampling_state()
         for row, slot in enumerate(slots):
             if int(start_pos[row]) == 0:

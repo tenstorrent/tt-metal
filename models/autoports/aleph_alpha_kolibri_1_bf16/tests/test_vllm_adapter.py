@@ -6,6 +6,7 @@ logits exactly, and a real input change must move the logits. Needs the checkpoi
 the HF cache)."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
@@ -105,3 +106,39 @@ def test_adapter_resident_decode_matches_reload():
         if adapter is not None and adapter.generator is not None:
             adapter.generator.close()
         ttnn.close_mesh_device(mesh)
+
+
+def test_adapter_prefill_without_start_pos(monkeypatch):
+    monkeypatch.delenv("KOLIBRI_VLLM_EVENTS", raising=False)
+    adapter = KolibriForCausalLM()
+    adapter.host_compat = True
+    adapter.model = SimpleNamespace(layer_indices=[0])
+    adapter._sampling_seeds = [10, 20, 30, 40]
+    cache = []
+    output = torch.tensor([[1.0], [2.0], [3.0], [4.0]])
+    adapter.generator = SimpleNamespace(
+        batch_size=4,
+        prepared=True,
+        state=SimpleNamespace(layers=cache, host_page_tables={0: torch.zeros((4, 1), dtype=torch.int32)}),
+        traces={},
+        counters={},
+        prefill_forward=Mock(return_value=output),
+    )
+    tokens = torch.tensor([[11, 12, 13], [21, 22, 0]])
+    prompt_lens = torch.tensor([3, 2])
+
+    result = adapter.prefill_forward(
+        tokens,
+        page_table=torch.tensor([[1], [2]], dtype=torch.int32),
+        kv_cache=cache,
+        prompt_lens=prompt_lens,
+        empty_slots=[1, 3],
+    )
+
+    args, kwargs = adapter.generator.prefill_forward.call_args
+    torch.testing.assert_close(args[0], tokens)
+    torch.testing.assert_close(kwargs["prompt_lens"], prompt_lens)
+    assert kwargs["start_pos"].tolist() == [0, 0]
+    assert kwargs["slots"] == [1, 3]
+    assert adapter._sampling_seeds == [10, None, 30, None]
+    assert result is output
