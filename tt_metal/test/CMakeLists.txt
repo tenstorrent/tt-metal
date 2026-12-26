@@ -69,6 +69,7 @@ install(
     FILES
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/blackhole_simulation_1x2_arch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_1x3_arch.yaml
+        ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_2x4_arch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_8x4_arch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/quasar_simulation_8x4_arch_tensix_dispatch.yaml
         ${PROJECT_SOURCE_DIR}/tt_metal/core_descriptors/wormhole_b0_versim_1x1_arch.yaml
