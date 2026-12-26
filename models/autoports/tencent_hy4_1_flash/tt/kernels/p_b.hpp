@@ -1,6 +1,6 @@
 // Prefill, layer boundary: one tile row of tokens (32), BN hidden tiles and the four streams of them on this core; BM cores per
 // tile row, the first is the root of the three reductions. Offsets from the arena's address come as defines:
-// B_PART bf16 [4 chips][BN]  B_RES fp32 [4 streams][BN] (the residual, stays)  B_WN fp32 [BN][output norm, next input norm]  B_F bf16 [BN][4 streams]  B_OS, B_X fp32 [BN]  B_V bf16 [BN][4]  B_OUT bf16 [BN]
+// B_PART bf16 [4 chips][BN]  B_RES fp32 [4 streams][BN] (the residual, stays)  B_WN fp32 [BN]: vectors output norm, next input norm  B_F bf16 [BN][4 streams]  B_OS, B_X fp32 [BN]  B_V bf16 [BN][4]  B_OUT bf16 [BN]
 // B_K constants of the root, one tile; B_S small tiles and message slots.
 //
 // Scalars per token travel in SFPU planes (4 rows x 8 columns): plane r = tokens 4 r .. 4 r + 3, the value repeated in all columns.
@@ -55,7 +55,7 @@ sfpi_inline vFloat add_one(vFloat a, vFloat q) {
     return s * s + q;
 }
 template <int p> struct update_ { static sfpi_inline void run() {
-    vFloat a = vFloat(dst_reg[p]) * dst_reg[160 + p];
+    vFloat a = vFloat(dst_reg[p]) * dst_reg[160 + vec(0, p)];
     a = a * dst_reg[224 + row_of(p)];
     vFloat q = 0.0f;
     q = add_one<p, 0>(a, q);
@@ -131,7 +131,7 @@ template <int p> struct collapse_ { static sfpi_inline void run() {
     x = vFloat(dst_reg[64 + p]) * dst_reg[144 + r] + x;
     x = vFloat(dst_reg[96 + p]) * dst_reg[152 + r] + x;
     dst_reg[32 + p] = x * x;
-    dst_reg[p] = x * dst_reg[160 + p];
+    dst_reg[p] = x * dst_reg[160 + vec(1, p)];
 } };
 PLANES(collapse, 32)
 // 0 = x w, 1 = scale -> bf16

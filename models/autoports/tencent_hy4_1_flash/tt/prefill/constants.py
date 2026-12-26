@@ -1,4 +1,4 @@
-"""Weights of the layer boundaries as prefill's boundary program reads them: 97 pages of 16 KB per boundary."""
+"""Weights of the layer boundaries as prefill's boundary program reads them: 32 pages of 16 KB per boundary."""
 import numpy as np
 
 from ..decode.program import bf16
@@ -18,17 +18,24 @@ def planes(v):
     return t.reshape(-1)
 
 
+PAGES, PER, SIZE = 32, 3, 5120  # per boundary; hidden tiles per page; bytes of one
+
+
 def boundary_constants(out_norm, fn, base, scale, in_norm):
-    """as decode's Hc.boundary gives them -> uint8 [97, 16384]"""
-    a = np.zeros((97, 16384), np.uint8)
-    rows = lambda w: tiles(np.repeat(w[None], 32, 0)).view(np.uint8)
-    a[:96, :4096], a[:96, 4096:8192] = rows(out_norm), rows(in_norm)
-    for i in range(4):  # [32 hidden, 8 weights] per hidden tile, stream i
-        f = np.zeros((96, 32, 32), np.float32)
-        f[:, :, :8] = fn[i::4].reshape(8, 96, 32).transpose(1, 2, 0)
-        a[:96, 8192 + 2048 * i :][:, :2048] = bf16(tiles(f.transpose(1, 0, 2).reshape(32, -1))).view(np.uint8)
-    k = np.zeros((4, 16, 16), np.float32)
-    k[0, :4, :8] = np.repeat(scale, 4)
-    k[0, 4:8, :8] = base
-    a[96, :4096] = k.reshape(-1).view(np.uint8)
+    """as decode's Hc.boundary gives them -> uint8 [PAGES, 16384]. Per hidden tile only what is looked at of five tiles: of an fp32 tile
+    the first 8 rows of faces 0 and 1 (four rows output norm, four rows next input norm), of the four streams' F (bf16, [32 hidden, 8
+    weights]) faces 0 and 2. The root's constants: 8 rows of a face, behind the first page's hidden tiles"""
+    a = np.zeros((PAGES, 16384), np.uint8)
+    f = fn.reshape(8, 4, 96, 32).transpose(2, 1, 3, 0)  # [hidden tile, stream, 32, 8]
+    for h in range(96):
+        at = a[h // PER, h % PER * SIZE :]
+        n = np.stack([v[32 * h : 32 * h + 32] for v in (out_norm, in_norm)]).reshape(2, 1, 2, 16).repeat(4, 1).transpose(2, 0, 1, 3)  # [half, norm, 4 rows, 16]
+        at[:1024] = np.ascontiguousarray(n, np.float32).reshape(-1).view(np.uint8)
+        x = np.zeros((4, 2, 16, 16), np.float32)
+        x[..., :8] = f[h].reshape(4, 2, 16, 8)
+        at[1024:SIZE] = bf16(x).reshape(-1).view(np.uint8)
+    k = np.zeros((8, 16), np.float32)
+    k[:4, :8] = np.repeat(scale, 4)
+    k[4:, :8] = base
+    a[0, PER * SIZE : PER * SIZE + 512] = k.reshape(-1).view(np.uint8)
     return a

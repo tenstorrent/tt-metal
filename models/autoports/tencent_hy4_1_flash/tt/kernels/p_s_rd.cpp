@@ -8,18 +8,16 @@ void kernel_main() {
     constexpr uint32_t PAGE = 16384;
     const uint32_t ring = S + pages * PAGE;
     W32(C + S_STAMP)[0] = get_timestamp_32b();
-    auto page = [&](uint32_t p) {
-        const uint32_t i = core * pages + p;
-        noc_async_read(get_noc_addr_from_bank_id<true>(i & 7, table + (i >> 3) * PAGE), S + p * PAGE, PAGE);
-    };
-    page(0);
+    // where its table lies: first page, offset there (then all of it is in that page), bytes
+    const uint32_t first = get_arg_val<uint32_t>(1), off = get_arg_val<uint32_t>(2), bytes = get_arg_val<uint32_t>(3);
+    for (uint32_t p = 0; p * PAGE < bytes; ++p) {
+        const uint32_t i = first + p, n = bytes - p * PAGE;
+        noc_async_read(get_noc_addr_from_bank_id<true>(i & 7, table + (i >> 3) * PAGE + off), S + p * PAGE, n < PAGE ? n : PAGE);
+    }
     noc_async_read_barrier();
     invalidate_l1_cache();
     volatile uint32_t* h = W32(S);
     const uint32_t nl = h[0], nh = h[1], arrivals = h[2];
-    for (uint32_t p = 1; p * PAGE < 16 * (1 + nl + nh); ++p) page(p);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
     volatile uint32_t* e = h + 4;
 #ifdef LANE
     W32(C + S_TABLE)[0] = S;

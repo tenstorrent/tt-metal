@@ -68,15 +68,17 @@ def connect(m, prog, core, c, link, ki):
         prog.kernels[ki].runtime_args[core[0]][core[1]].extend(ttnn.setup_fabric_connection(m, nid(c), nid(c + d), link, prog, ttnn.CoreCoord(*core)))
 
 
-def shuffle_program(st, table, pages, ctl, scratch, images=()):
-    """images: (DRAM tensor, pages per core, L1 offset) of the stages that follow"""
+def shuffle_program(st, table, pages, ctl, scratch, images=(), where=None):
+    """pages: the most a core has of the table (its place in L1); where: of shuffle.packed, None if every core has `pages` pages of it.
+    images: (DRAM tensor, pages per core or what p_load.hpp says, L1 offset) of the stages that follow"""
+    where = where or {i: (i * pages, 0, pages * S.PAGE) for i in range(110)}
     common = [st.l1.buffer_address(), ctl, scratch, table.buffer_address(), pages, len(images)] + [v for t, n, o in images for v in (t.buffer_address(), n, o)]
     lanes, rest = list(S.LANES), [c for c in GRID if c not in S.LANES]
 
     def build(c):
         ks = [kernel("p_s_tx.cpp", crs(lanes), dm(0, 1), {x: [i] for i, x in enumerate(lanes)}, common),
-              kernel("p_s_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x)] for x in lanes}, common, [("LANE", 1)]),
-              kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x)] for x in rest}, common)]  # fmt: skip
+              kernel("p_s_rd.cpp", crs(lanes), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in lanes}, common, [("LANE", 1)]),
+              kernel("p_s_rd.cpp", crs(rest), dm(1, 0), {x: [GRID.index(x), *where[GRID.index(x)]] for x in rest}, common)]  # fmt: skip
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=[])
         for i, x in enumerate(lanes):
             connect(st.m, p, x, c, i, 0)
@@ -99,7 +101,7 @@ def boundary_map(R, res, scratch):
     """offsets of the boundary's regions: the residual at `res`, everything else from `scratch` on; -> (defines, end)"""
     g, n = S.groups(R)
     d, at = dict(BN=n, BM=len(g[0]), B_RES=res), scratch
-    for name, size in (("B_PP", 2 * 4096), ("B_S", 5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048), ("B_PART", 4 * n * 2048), ("B_WN", 2 * n * 4096), ("B_F", 4 * n * 2048), ("B_V", 4 * n * 2048), ("B_OS", n * 4096), ("B_X", n * 4096), ("B_K", 4096), ("B_OUT", n * 2048)):
+    for name, size in (("B_PP", 2 * 4096), ("B_S", 5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048), ("B_PART", 4 * n * 2048), ("B_WN", n * 4096), ("B_F", 4 * n * 2048), ("B_V", 4 * n * 2048), ("B_OS", n * 4096), ("B_X", n * 4096), ("B_K", 4096), ("B_OUT", n * 2048)):
         d[name], at = at, at + size
     return d, at
 

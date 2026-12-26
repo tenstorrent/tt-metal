@@ -38,6 +38,8 @@ sfpi_inline vFloat nearest16(vFloat x) {
     return y;
 }
 constexpr int row_of(int p) { return p % 8 / 2 + p / 16 * 4; }  // token group of plane p of a tile
+// vector v (4 equal rows of 32 values) of a constants tile, at the columns of plane p of a data tile
+constexpr int vec(int v, int p) { return v / 4 * 16 + p % 16 / 8 * 8 + v % 4 * 2 + p % 2; }
 template <template <int> class F, int... p>
 sfpi_inline void each(std::integer_sequence<int, p...>) { (F<p>::run(), ...); }
 #define PLANES(name, n) inline void name() { each<name##_>(std::make_integer_sequence<int, n>{}); }

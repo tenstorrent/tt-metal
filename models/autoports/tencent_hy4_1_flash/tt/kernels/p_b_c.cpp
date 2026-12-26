@@ -84,7 +84,7 @@ void kernel_main() {
         tile_regs_acquire();
         load(C_F32, B_OS + h * T32, 0);
         for (uint32_t i = 0; i < 4; ++i) load(C_F32, B_RES + (i * BN + h) * T32, 1 + i);
-        load(C_F32, B_WN + 2 * h * T32, 5);
+        load(C_F32, B_WN + h * T32, 5);
         load(C_F32, B_POST, 6);
         load(C_F32, S_SCALE, 7);
         SFPU(update);
@@ -152,7 +152,7 @@ void kernel_main() {
         tile_regs_acquire();
         for (uint32_t i = 0; i < 4; ++i) load(C_F32, B_RES + (i * BN + h) * T32, i);
         load(C_F32, S_PRE, 4);
-        load(C_F32, B_WN + (2 * h + 1) * T32, 5);
+        load(C_F32, B_WN + h * T32, 5);
         SFPU(collapse);
         tile_regs_commit();
         tile_regs_wait();

@@ -10,8 +10,6 @@ enum : uint32_t { NSUM = 13, EMSG = 2048, ERET = 2 * T32 };
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
 constexpr float EPS_E = 1.1920929e-07f;
-// vector v of a constants tile, at the columns of plane p of a data tile
-constexpr int vec(int v, int p) { return v / 4 * 16 + p % 16 / 8 * 8 + v % 4 * 2 + p % 2; }
 // tiles 0-3 parts, 4 biases, 5 = s_m, 6 = nk, nq -> 0 = E, 1 = E^2, 2 = E s nk nq, 3 = s^2
 template <int p, int m> sfpi_inline void key_plane() {
     vFloat e = vFloat(dst_reg[p]) + dst_reg[32 + p];

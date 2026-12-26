@@ -112,6 +112,11 @@ class Matmul:
         return -(-steps // S.ROWS) * p * kb * 2048, p * max(len(c) for _, c, _ in P) * 4096, 2 * (p * kb * 2048 + max(b for _, _, b in P))
 
 
+def image_bytes(w):
+    """L1 bytes of an image, from the word that describes it to p_load.hpp"""
+    return w >> 16 or (w & 0xFF) * PAGE
+
+
 class Frame:
     def __init__(self, m, T, size=0x15A000, cap=None, slots=3, l1=None, parked=False):
         """parked: the residual is in DRAM while this frame's stages run (only where they need its place: 2048 tokens)"""
@@ -164,10 +169,17 @@ class Frame:
     def B(self):
         return self.st.l1.buffer_address()
 
-    def image(self, im):
-        """[110, bytes] or [4, 110, bytes] -> (DRAM tensor, pages per core)"""
+    def image(self, im, least=64):
+        """[110, bytes] or [4, 110, bytes] -> (DRAM tensor, pages or bytes per core as p_load.hpp wants them); only zeros are cut
+        off, and not from the first `least` bytes: counters there have to be cleared"""
         im = im if im.ndim == 3 else np.repeat(im[None], 4, 0)
-        return dram(self.m, im, PAGE), im.shape[2] // PAGE
+        used = max([least, *(np.flatnonzero(im.any((0, 1)))[-1:] + 1)])
+        slot = 1 << int(used - 1).bit_length()
+        if slot >= PAGE:
+            return dram(self.m, im, PAGE), im.shape[2] // PAGE
+        x = np.zeros((4, -(-110 * slot // PAGE), PAGE), np.uint8)
+        x.reshape(4, -1)[:, : 110 * slot] = im[:, :, :slot].reshape(4, -1)
+        return dram(self.m, x, PAGE), slot << 16
 
     # ---- programs
     def matmul(self, mm, weights, fid="HiFi3"):
@@ -191,12 +203,14 @@ class Frame:
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=cbs)
 
     def table(self, runs):
+        """-> (DRAM tensor, pages in L1, places in DRAM)"""
         t = S.tables(runs, self.xyl)
-        return dram(self.m, t, PAGE), t.shape[2] * 4 // PAGE
+        x, where = S.packed(t)
+        return dram(self.m, x, PAGE), t.shape[2] * 4 // PAGE, where
 
     def shuffle(self, runs, scratch, images=()):
-        tab, pages = self.table(runs)
-        return shuffle_program(self.st, tab, pages, CTL, scratch, images), tab, pages * PAGE + 16 * 4096
+        tab, pages, where = self.table(runs)
+        return shuffle_program(self.st, tab, pages, CTL, scratch, images, where), tab, pages * PAGE + 16 * 4096
 
 
 class Park:
@@ -220,7 +234,7 @@ START = 84  # boundary_table's entry in front of layer 0; 85 + i: behind the i-t
 
 
 def constants(hc, m):
-    """all boundaries in DRAM, 97 pages each: 2 l = after the attention of layer l, 2 l + 1 = after its MLP"""
+    """all boundaries in DRAM, constants.PAGES each: 2 l = after the attention of layer l, 2 l + 1 = after its MLP"""
     b = [boundary_constants(*hc.after(l, attn)) for l in range(42) for attn in (True, False)]
     b += [boundary_constants(np.zeros(3072, np.float32), *hc.start(l, True)) for l in (0, *L.ENGRAM)]
     return dram(m, np.repeat(np.stack(b)[None], 4, 0), PAGE)
@@ -246,16 +260,16 @@ class Edge:
             pages = S.tables(S.to_all(R, 96, S.boundary(R, 0), S.mm_home(R, 6, home)), f.xyl).shape[2] * 4 // PAGE
             self.scratch = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t + 2}", self.scratch, pages * PAGE + 16 * 4096, t + 2, t + 2)
-        rest = dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=2 * n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
+        rest = dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
         for k, v in rest.items():
             d[k] = f.fit(f"{k} {t}", v, t + 1, t + 2 if k == "B_OUT" else t + 1)
         if out_at:
-            self.tab1, pages = f.table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)))
+            self.tab1, pages, where = f.table(S.to_owner(R, 96, out_at, S.boundary(R, d["B_PART"], part=True)))
             at = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t}", at, pages * PAGE + 16 * 4096, t, t)
-            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at)
+            self.out = shuffle_program(f.st, self.tab1, pages, CTL, at, where=where)
         if home:
-            self.tab2, self.pages2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
+            self.tab2, self.pages2, self.where2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
             assert self.scratch + self.pages2 * PAGE + 16 * 4096 <= f.top
 
     def programs(self, consts, index, images=()):
@@ -263,7 +277,7 @@ class Edge:
         f, l1 = self.f, self.f.st.l1
         out = ([("shuffle out", self.out, [self.tab1, l1])] if self.tab1 is not None else []) + [("boundary", boundary_program(f.st, f.R, self.d, CTL, consts, index), [consts, l1])]
         if self.tab2 is not None:
-            out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images), [self.tab2, *(i[0] for i in images), l1]))
+            out.append(("shuffle in", shuffle_program(f.st, self.tab2, self.pages2, CTL, self.scratch, images, self.where2), [self.tab2, *(i[0] for i in images), l1]))
         return out
 
 
@@ -379,10 +393,10 @@ class Engram:
             glue = f.glue({i: [(0, m.rows[x] * m.cols, out, 4096, b16, 2048, 0, 0)] for i, (x, y) in enumerate(GRID) if m.rows[x]})
             at0 = S.mm_out(R, P, m.cols, "engram", b16)
             dst = lambda r, k, c: (g[r % (R // 4)][k % 96 // n], self.d["E_PART"] + ((k // 96 * 4 + c) * n + k % n) * 2048)
-            tab, pages = f.table(S.to_owner(R, 96 * (b - a), lambda r, k: at0(r, k + 96 * a), dst))
+            tab, pages, where = f.table(S.to_owner(R, 96 * (b - a), lambda r, k: at0(r, k + 96 * a), dst))
             scratch = f.top - pages * PAGE - 65536
             assert scratch >= (self.d["E_MASK"] + 4096 if one else self.end), (hex(scratch), hex(self.end))
-            self.passes.append((a, b, m, f.image(m.image), glue, shuffle_program(f.st, tab, pages, CTL, scratch), tab))
+            self.passes.append((a, b, m, f.image(m.image), glue, shuffle_program(f.st, tab, pages, CTL, scratch, where=where), tab))
 
     def programs(self, weights, v, consts, index, zero):
         """v: DRAM tensor of engram_input; consts: of engram_constants, index: which of its layers; zero: B_PART of the edge that follows"""
@@ -473,7 +487,7 @@ class AttnIn:
         self.m = Matmul(R, P, steps, 6, at, self.home, out, self.home + h, f.xy)
         im = np.zeros((110, PAGE), np.uint8)  # reaches into the outputs: loaded before they are made
         im[:, :4096] = np.ascontiguousarray(control(P) if callable(control) else control).view(np.uint8).reshape(110, 4096)
-        self.img, self.ctl, self.tables = f.image(self.m.image), f.image(im), at
+        self.img, self.ctl, self.tables = f.image(self.m.image), f.image(im, 4096), at
 
     def images(self):
         return [(*self.ctl, self.BASE), (*self.img, self.tables)]

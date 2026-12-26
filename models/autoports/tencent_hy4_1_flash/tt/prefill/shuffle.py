@@ -120,3 +120,19 @@ def tables(runs, xy, lanes=LANES):
             v = np.array([[len(a), len(b), n, 0]] + a + b, np.uint32).reshape(-1)
             t[c, i, : v.size] = v
     return t
+
+
+def packed(t):
+    """tables() -> ([4 chips, pages, PAGE] uint8, {core index: (page, byte offset in it, bytes)}): each core's words only, small ones share pages"""
+    b = t.view(np.uint32).reshape(4, 110, -1)
+    size = [int(max(-(-(4 + 4 * (b[c, i, 0] + b[c, i, 1])) * 4 // 64) * 64 for c in range(4))) for i in range(110)]
+    where, page, at = {}, 0, 0
+    for i in sorted(range(110), key=lambda i: -size[i]):
+        if at and at + size[i] > PAGE:
+            page, at = page + 1, 0
+        where[i] = (page, at, size[i])
+        page, at = page + (at + size[i]) // PAGE, (at + size[i]) % PAGE
+    out = np.zeros((4, page + (at > 0), PAGE), np.uint8)
+    for i, (p, o, n) in where.items():
+        out.reshape(4, -1)[:, p * PAGE + o : p * PAGE + o + n] = np.ascontiguousarray(b[:, i, : n // 4]).view(np.uint8)
+    return out, where

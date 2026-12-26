@@ -46,7 +46,7 @@ def main(layer, T, text, repeats):
         M = F.Mlp(fm, layer, off) if layer else F.Dense(fm, off, 1)
         O = F.Oproj(f, layer, off, 21)
         images = M.images(F.dram(m, F.bias_image(M.P1, layer, w), 16384)) if layer else M.images()
-        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, 23, [(i[2], i[1] % 256 * 16384) for i in images])
+        e1 = F.Edge(f, O.out_at, O.end, M.m1.home, 23, [(i[2], F.image_bytes(i[1])) for i in images])
         e2 = F.Edge(f, M.out_at, M.end, F.IMG + F.MIMG, 11)
         mem = np.zeros((4, 110, f.st.size // 4), np.uint32)
         by = mem.view(np.uint8)
