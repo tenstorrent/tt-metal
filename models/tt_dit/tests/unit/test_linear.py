@@ -10,6 +10,7 @@ import ttnn
 
 from ...layers.linear import ColParallelLinear, Linear, RowParallelLinear
 from ...parallel.manager import CCLManager
+from ...utils import tensor
 from ...utils.check import assert_quality
 from ...utils.matmul import get_matmul_config, get_matmul_core_grid
 from ...utils.tensor import bf16_tensor, to_torch
@@ -345,3 +346,34 @@ def test_pinned_projection(mesh_device: ttnn.MeshDevice, layer, in_features: int
         with torch.no_grad():
             assert_quality(torch_model(x), actual, pcc=0.9999)
     assert added == 1, f"{added} projection programs"
+
+
+# FLUX 3 Klein's proj_out at 1024 px (512 rows per device, K 3072 + 9216, no bias) on the 4-chip Ring TP axis.
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "l1_small_size": 32768}], indirect=True
+)
+def test_row_parallel_forward_fused_addcmul(monkeypatch, mesh_device: ttnn.MeshDevice) -> None:
+    M, K, N, scalar = 512, 12288, 3072, 0.5
+    torch.manual_seed(0)
+    torch_model = torch.nn.Linear(K, N, bias=False).to(torch.bfloat16).eval()
+    x, a, b = torch.randn(1, 1, M, K), torch.randn(1, 1, M, N), torch.randn(1, 1, M, N)
+
+    tt_model = RowParallelLinear(
+        K, N, bias=False, mesh_device=mesh_device, mesh_axis=0, ccl_manager=CCLManager(mesh_device, num_links=2)
+    )
+    tt_model.load_torch_state_dict(torch_model.state_dict())
+    sharded = [None, None, None, 0]
+    tt_x, tt_a, tt_b = (tensor.from_torch(t, device=mesh_device, mesh_axes=sharded) for t in (x, a, b))
+
+    calls, fused = [], ttnn.experimental.minimal_matmul_strided_reduce_scatter_async
+    monkeypatch.setattr(
+        ttnn.experimental,
+        "minimal_matmul_strided_reduce_scatter_async",
+        lambda *args, **kwargs: calls.append(1) or fused(*args, **kwargs),
+    )
+    actual = tensor.to_torch(tt_model.forward_fused_addcmul(tt_x, tt_a, tt_b, scalar), mesh_axes=sharded)
+    assert len(calls) == 1
+    with torch.no_grad():
+        expected = a + scalar * torch_model(x.to(torch.bfloat16)).float() * b
+    assert_quality(expected, actual, pcc=0.999)

@@ -7,10 +7,11 @@ import math
 import torch
 
 import ttnn
-from models.common.utility_functions import is_blackhole
 
 from ..parallel.manager import CCLOp
+from ..utils.device_constants import agmm_num_buffers_per_channel
 from ..utils.matmul import (
+    agmm_shape_buffers,
     get_1d_matmul_config,
     get_agmm_config,
     get_fabric_agmm_config,
@@ -452,6 +453,9 @@ class ColParallelLinear(Module):
             # get_agmm_config resolves grid, blocking and workers together: an explicit core_grid /
             # default_block_size and swept (M, K, N) table entries keep the legacy derivation,
             # unswept shapes go through the v3 rule engine (see utils/agmm_rules.py).
+            # An exact-shape row has no orientation: it applies only where the op orients the grid by
+            # force_transpose or M > N (no pinned transpose_core_grid, not a 2-D fabric).
+            use_shape_rows = transpose_core_grid is None and not self.ccl_manager.fabric_is_2d
             if matmul_config is None:
                 core_grid, matmul_config, num_workers_per_link = get_agmm_config(
                     M,
@@ -466,6 +470,7 @@ class ColParallelLinear(Module):
                     fuse_swiglu=self.fuse_swiglu,
                     use_addcmul=addcmul_a is not None,
                     force_transpose=force_transpose,
+                    use_shape_rows=use_shape_rows,
                 )
 
             tp_mesh_axis = parallel_config.tensor_parallel.mesh_axis
@@ -497,7 +502,13 @@ class ColParallelLinear(Module):
                 force_transpose=force_transpose,
                 transpose_core_grid=transpose_core_grid,
                 num_workers_per_link=num_workers_per_link,
-                num_buffers_per_channel=48 if not is_blackhole() else 24,
+                num_buffers_per_channel=(
+                    use_shape_rows
+                    and agmm_shape_buffers(
+                        M, K, N, parallel_config.tensor_parallel.factor, matmul_config.compute_with_storage_grid_size
+                    )
+                )
+                or agmm_num_buffers_per_channel(),
                 chunks=self.chunks if self.chunks is not None else 1,
                 # Op's N is per-device, so pass per-device widths (each global width is % TP == 0).
                 chunk_sizes=(
