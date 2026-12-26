@@ -63,7 +63,7 @@ void item(const Job& J) {
                 base = true;
                 if (((*get_cb_tiles_received_ptr(VSB) - y[1]) & 0xFFFF) <= c) continue;
                 const Mine m = mine(B, cs, c - ci);
-                if (!ci) before[cs] = c, q[cs] = Short{used, 0, m.nb > SMALL && m.two, WANT2};
+                if (!ci) before[cs] = c, q[cs] = Short{used, 0, m.two, WANT2};
                 if (m.two && m.odd(ci)) count(m, ci, B + ADR + a_out * 256, q[cs]);
                 a_out = (a_out + 1) % ADRP;
                 y[3] = ++c;
@@ -84,7 +84,7 @@ void item(const Job& J) {
             const Mine m = mine(B, s, before[s]);
             if (!(todo >> s & 1) || !cut_here(B, m.u, tag(J.seq, 1), c, st[1])) continue;
             todo &= ~(1u << s);
-            if (c.fin && !c.tie) lists(m, c, q[s], reaches(q[s], c), 1, B + LO2, m.rel * 2 + 1, tag(J.seq, m.rel * 2 + 1));
+            if (c.fin && !c.tie) lists(m, c, q[s], reaches(q[s], c), 1, B + LO2, B + NTMP2, m.rel * 2 + 1, tag(J.seq, m.rel * 2 + 1));
         }
         noc_async_writes_flushed();
         st[2] = clock();

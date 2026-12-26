@@ -29,7 +29,7 @@ struct Job { uint32_t seq, sub; const volatile uint32_t *pos, *slot; };     // s
 constexpr uint32_t CUT = 0, SEGH = 0x200, SEG = 0x210, BUSY = 0x420, STAMPS = 0x440, PT = 0x840, HS = 0x1440, LO = 0x1C40, ADR = 0x2880,
                    KRING = 0x3080, Q = KRING + RINGP * KEYPAGE, QS = 0x1440, QTAG = 0x140C, SCORES = Q + U * QS, VB_SIZE = SCORES + CHUNK * 256,
                    // in the ring of key pages, when the pass's scores are through: lists of A, B's work
-                   LO2 = KRING, NTMP = LO2 + 3136;
+                   LO2 = KRING, NTMP = LO2 + 3136, NTMP2 = NTMP + 512;
 constexpr uint32_t NPICK = 576;
 enum Seg : uint32_t { S_U, S_B0, S_NB, S_PT, S_N, S_REL, S_TWO };                  // user, first batch, batches, its page table entries, groups on this chip, which of the user's cores, shared by both RISCs
 constexpr uint32_t WQ = 4096;                                               // in Q: 4 tiles, then the weight tile

@@ -3,30 +3,6 @@
 #pragma once
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_count.hpp"
 namespace vs {
-// f(score, batch * 64 + word, group in the pool) for a batch's scores from lim on. Reads come in lines of 16 B, so everything here goes in order
-template <class F>
-inline void scan_batch(const Mine& m, uint32_t i, uint32_t lim, F&& f) {
-    volatile tt_l1_ptr uint32_t* y = W(m.scores + i * 256);
-    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt) + i * 4;
-    const bool all = ((m.b0 + i) << 6) + 64 <= m.n;  // else the user's last batch, not full
-    const uint32_t g[4] = {pt[0] * 16u, pt[1] * 16u, pt[2] * 16u, pt[3] * 16u};
-    for (uint32_t r = 0, w = i * 64; r < 4; ++r) {
-        const uint32_t ga = g[r >> 1] + (r & 1), gb = g[2 + (r >> 1)] + (r & 1);
-        for (uint32_t c = 0; c < 16; c += 4, w += 4, y += 4) {
-            const uint32_t y0 = y[0], y1 = y[1], y2 = y[2], y3 = y[3];
-            if (y0 >= lim && (all || m.local(w) < m.n)) f(y0, w, ga + c);
-            if (y1 >= lim && (all || m.local(w + 1) < m.n)) f(y1, w + 1, gb + c);
-            if (y2 >= lim && (all || m.local(w + 2) < m.n)) f(y2, w + 2, ga + c + 2);
-            if (y3 >= lim && (all || m.local(w + 3) < m.n)) f(y3, w + 3, gb + c + 2);
-        }
-    }
-}
-// the same as entries (score, batch * 64 + word << 19 | group) at o: their number
-V_ONCE uint32_t entries(const Mine& m, uint32_t i, uint32_t lim, uint32_t to) {
-    volatile tt_l1_ptr uint32_t *const o0 = W(to), *o = o0;
-    scan_batch(m, i, lim, [&](uint32_t y, uint32_t w, uint32_t G) { o[0] = y, o[1] = w << 19 | G, o += 2; });
-    return (o - o0) >> 1;
-}
 // f(score, batch * 64 + word, group in the pool) for the scores from lim on, even batches first
 template <class F>
 V_ONCE void each_entry(const Mine& m, uint32_t lim, F f) {
@@ -82,7 +58,7 @@ void item(const Job& J) {
             const Mine m = mine(B, s, n);
             before[s] = n;
             round[s] = 0;
-            q[s] = Short{used, 0, m.nb > SMALL, m.two ? WANT2 : WANT};
+            q[s] = Short{used, 0, 1, m.two ? WANT2 : WANT};
             for (uint32_t i = 0; i < m.nb; ++i) {
                 cb_wait_front(VSB, 1);
                 if (m.two && m.odd(i)) {
@@ -119,9 +95,9 @@ void item(const Job& J) {
                 continue;
             }
             todo &= ~(1u << s);
-            if (m.nb > SMALL && !c.tie) st[7] += notes ? 0 : q[s].late ? 0x100 : 1;
+            if (!c.tie) st[7] += notes ? 0 : q[s].late ? 0x100 : 1;
             if (c.tie) tie_lists(m, c, B, tag(J.seq, m.rel));
-            else lists(m, c, q[s], notes, both ? 0 : 2, B + LO, both ? m.rel * 2 : m.rel % SELN, tag(J.seq, both ? m.rel * 2 : m.rel));
+            else lists(m, c, q[s], notes, both ? 0 : 2, B + LO, B + NTMP, both ? m.rel * 2 : m.rel % SELN, tag(J.seq, both ? m.rel * 2 : m.rel));
         }
         st[4] = clock();
         noc_async_writes_flushed();

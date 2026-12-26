@@ -18,10 +18,22 @@ inline Mine mine(uint32_t B, uint32_t s, uint32_t before) {
     volatile tt_l1_ptr uint32_t* g = W(B + SEG + s * 32);
     return Mine{g[S_U], g[S_B0], g[S_NB], g[S_PT], g[S_N], g[S_REL], g[S_TWO], B + SCORES + before * 256, arg(A_UXY + g[S_U])};
 }
-// While the scores of a user with more than SMALL batches come in, those from a rising threshold on are noted: the lowest bucket with at least
+// a batch's scores from lim on as entries (score, batch * 64 + word << 19 | group in the pool) at `to`: their number
+V_ONCE uint32_t entries(const Mine& m, uint32_t i, uint32_t lim, uint32_t to) {
+    volatile tt_l1_ptr uint32_t *const y = W(m.scores + i * 256), *const o0 = W(to), *o = o0;
+    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt) + i * 4;
+    for (uint32_t w = 0; w < 64; ++w) {
+        const uint32_t v = y[w];
+        if (v < lim || m.local(i * 64 + w) >= m.n) continue;
+        o[0] = v, o[1] = (i * 64 + w) << 19 | (pt[((w & 1) << 1) + (w >> 5)] * 16 + (w & 14) + (w >> 4 & 1));
+        o += 2;
+    }
+    return (o - o0) >> 1;
+}
+// While a user's scores come in, those from a rising threshold on are noted: the lowest bucket with at least
 // `want` scores from there on (a chip's share of the 511 best is 128 or so). After the cut only the noted ones are looked at, and if it lies
 // lower, or there was no room, all scores
-constexpr uint32_t WANT = 170, WANT2 = 100, SMALL = 5;  // WANT2: of half the batches
+constexpr uint32_t WANT = 170, WANT2 = 100;  // WANT2: of half the batches
 struct Short {
     uint32_t from, n, late, want;       // pick[from .. from + n - 1]; late: there are notes
     uint32_t lim = 0, above = 0;        // that bucket; scores from there on
@@ -43,13 +55,12 @@ struct Short {
         n = o - pick - from;
     }
 };
-template <bool NOTE>
-V_ONCE uint32_t* count_batch(uint32_t i, uint32_t a, uint32_t lim, uint32_t* o) {  // bucket tile at a; lim: OFFB + 2 x threshold
+V_ONCE uint32_t* count_batch(uint32_t i, uint32_t a, uint32_t lim, uint32_t* o) {  // bucket tile at a; lim: OFFB + 2 x threshold, or above all for no notes
     volatile tt_l1_ptr uint32_t *p = W(a), *const e = p + 64;
     const uint32_t base = reinterpret_cast<uint32_t>(hist) - OFFB;
     auto up = [&](uint32_t x, uint32_t w) __attribute__((always_inline)) {
         ++*reinterpret_cast<uint16_t*>(base + x);
-        if (NOTE && x >= lim) *o++ = x << 16 | w;
+        if (x >= lim) *o++ = x << 16 | w;
     };
     for (uint32_t w = i * 64; p < e; p += 8, w += 8) {  // a load's result takes long
         const uint32_t x0 = p[0], x1 = p[1], x2 = p[2], x3 = p[3], x4 = p[4], x5 = p[5], x6 = p[6], x7 = p[7];
@@ -72,7 +83,7 @@ inline void count(const Mine& m, uint32_t i, uint32_t a, Short& q) {
             if (q.late && x >= q.lim * 2) *o++ = x << 16 | w;
         }
     } else {
-        o = q.late ? count_batch<true>(i, a, OFFB + q.lim * 2, o) : count_batch<false>(i, a, 0, o);
+        o = count_batch(i, a, q.late ? OFFB + q.lim * 2 : ~0u, o);
     }
     if (!q.late) return;
     q.n += o - o0;
@@ -97,28 +108,7 @@ V_ONCE inline void send_hist(const Mine& m, uint32_t from, uint32_t place, uint3
 }
 // from hi on: the group to o (with other bits above it, the user core takes them off); from lim on: score and the same word to k
 struct Out { volatile tt_l1_ptr uint32_t* o; uint32_t* k; };
-V_ONCE Out split_batch(const Mine& m, uint32_t i, uint32_t lim, uint32_t hi, Out x) {
-    volatile tt_l1_ptr uint32_t *y = W(m.scores + i * 256), *const e = y + 64, *o = x.o;
-    volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt) + i * 4;
-    const bool all = ((m.b0 + i) << 6) + 64 <= m.n;  // else the user's last batch, not full
-    const uint32_t g[4] = {pt[0] * 16u, pt[1] * 16u, pt[2] * 16u, pt[3] * 16u};
-    uint32_t w = i << 25, r = 0, *k = x.k;
-    auto take = [&](uint32_t y, uint32_t G) __attribute__((always_inline)) {
-        if (y < lim || (!all && m.local(G >> 19) >= m.n)) return;
-        if (y >= hi) *o++ = G; else k[0] = y, k[1] = G, k += 2;
-    };
-    for (; y < e; ++r) {
-        uint32_t a = w | (g[r >> 1] + (r & 1)), b = (w + (1 << 19)) | (g[2 + (r >> 1)] + (r & 1));
-        for (volatile tt_l1_ptr uint32_t* const f = y + 16; y < f; y += 8, a += (8 << 19) + 8, b += (8 << 19) + 8) {
-            const uint32_t y0 = y[0], y1 = y[1], y2 = y[2], y3 = y[3], y4 = y[4], y5 = y[5], y6 = y[6], y7 = y[7];
-            take(y0, a), take(y1, b), take(y2, a + (2 << 19) + 2), take(y3, b + (2 << 19) + 2);
-            take(y4, a + (4 << 19) + 4), take(y5, b + (4 << 19) + 4), take(y6, a + (6 << 19) + 6), take(y7, b + (6 << 19) + 6);
-        }
-        w += 16 << 19;
-    }
-    return {o, k};
-}
-// the same from notes: lim and hi are borders of buckets, so only what is between them is looked up. mask: only words with these bits equal to val
+// From notes: lim and hi are borders of buckets, so only what is between them is looked up. mask: only words with these bits equal to val
 V_ONCE Out split_notes(const Mine& m, const Short& q, uint32_t lim, uint32_t hi, uint32_t mask, uint32_t val, Out x) {
     volatile tt_l1_ptr uint32_t *o = x.o, *y = W(m.scores);
     volatile tt_l1_ptr uint16_t* pt = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(m.pt);
@@ -150,8 +140,8 @@ V_ONCE inline void send_list(const Mine& m, uint32_t from, uint32_t place, uint3
     (void)o[3];
     noc_async_write_one_packet(from, at(m.to, arg(A_VU) + SEL + (place + 1) * SELS - len - 16), len + 16);
 }
-// the list for a cut between different scores: of one half of a shared user (half 0, 1), or of all batches (half 2). notes: they can be used
-V_ONCE inline void lists(const Mine& m, const Cut& c, const Short& q, bool notes, uint32_t half, uint32_t from, uint32_t place, uint32_t t) {
+// the list for a cut between different scores: of one half of a shared user (half 0, 1), or of all batches (half 2). notes: they can be used; else tmp: 512 B
+V_ONCE inline void lists(const Mine& m, const Cut& c, const Short& q, bool notes, uint32_t half, uint32_t from, uint32_t tmp, uint32_t place, uint32_t t) {
     uint32_t cand[2 * CAP], ns = 0;
     const uint32_t chip = arg(A_CHIP), lim = c.lo;
     noc_async_writes_flushed();
@@ -161,7 +151,13 @@ V_ONCE inline void lists(const Mine& m, const Cut& c, const Short& q, bool notes
         if (notes) {
             x = split_notes(m, q, lim, c.hi, half == 2 ? 64 : 0, half == 2 ? m.odd(h) * 64 : 0, x);
         } else {
-            for (uint32_t i = m.odd(h); i < m.nb; i += 2) x = split_batch(m, i, lim, c.hi, x);
+            for (uint32_t i = m.odd(h); i < m.nb; i += 2) {
+                uint32_t a = tmp;
+                for (uint32_t n = entries(m, i, lim, tmp); n; --n, a += 8) {
+                    const uint32_t y = W(a)[0], G = W(a)[1];
+                    if (y >= c.hi) *x.o++ = G; else x.k[0] = y, x.k[1] = G, x.k += 2;
+                }
+            }
         }
         ns = h ? ns | (uint32_t)(x.o - o0 - ns) << 16 : x.o - o0;
     }
