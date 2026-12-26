@@ -150,5 +150,11 @@ void kernel_main() {
     // on this NOC lands in the same hardware counters, so wait until it has none in flight.
     sync.wait_front(1);
     sync.pop_front(1);
+#if !defined(ARCH_QUASAR)
+    // Restore the firmware read VC for the next kernel on this core.
+    const uint32_t noc_rd_cmd_field =
+        NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1);
+    NOC_CMD_BUF_WRITE_REG(noc.get_noc_id(), read_cmd_buf, NOC_CTRL, noc_rd_cmd_field);
+#endif
     ncrisc_noc_counters_init();
 }

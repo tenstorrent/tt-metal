@@ -192,6 +192,41 @@ def _prefetcher_sub_devices(device, layout):
         device.remove_sub_device_manager(sub_device_manager)
 
 
+_READ_CMD_BUF_VC_PROBE = """
+#include "api/dataflow/dataflow_api.h"
+
+void kernel_main() {
+    const uint32_t out_addr = get_arg_val<uint32_t>(0);
+    const uint32_t ctrl = NOC_CMD_BUF_READ_REG(noc_index, read_cmd_buf, NOC_CTRL);
+    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_addr) = (ctrl >> 13) & 0x3;
+}
+"""
+
+
+def _assert_reader_vcs_restored(device, layout):
+    shard_spec = ttnn.ShardSpec(layout.sender_cores, (ttnn.TILE_SIZE, ttnn.TILE_SIZE), ttnn.ShardOrientation.ROW_MAJOR)
+    out = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([layout.num_banks * ttnn.TILE_SIZE, ttnn.TILE_SIZE]),
+        ttnn.uint32,
+        ttnn.TILE_LAYOUT,
+        device,
+        ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
+    )
+    runtime_args = ttnn.RuntimeArgs()
+    for core, _ in layout.sender_receiver_mapping():
+        runtime_args[core.x][core.y] = [out.buffer_address()]
+    probe = ttnn.KernelDescriptor(
+        kernel_source=_READ_CMD_BUF_VC_PROBE,
+        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+        core_ranges=layout.sender_cores,
+        runtime_args=runtime_args,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    ttnn.generic_op([out, out], ttnn.ProgramDescriptor(kernels=[probe], cbs=[], semaphores=[]))
+    vcs = ttnn.to_torch(out).to(torch.int64)[:: ttnn.TILE_SIZE, 0].tolist()
+    assert vcs == [1] * layout.num_banks, f"Expected firmware read VC 1 on every sender, got {vcs}"
+
+
 @skip_for_slow_dispatch("sub-device managers need fast dispatch")
 @pytest.mark.parametrize("num_layers", [1, 2], ids=["1layer", "2layers"])
 @pytest.mark.parametrize("num_tensors", [1, 2], ids=["1tensor", "2tensors"])
@@ -215,7 +250,11 @@ def test_worker_pipes_completion(device, num_tensors, num_layers):
                 ttnn.experimental.test_tensor_prefetcher_pipe_consumer(
                     device, num_iters=layout.num_blocks, page_size_bytes=entry_size, prefetcher_pipes=pipes
                 )
+        device.reset_sub_device_stall_group()
         ttnn.synchronize_device(device)
+
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        _assert_reader_vcs_restored(device, layout)
 
 
 def _matmul_program_config(layout, per_core_n):
