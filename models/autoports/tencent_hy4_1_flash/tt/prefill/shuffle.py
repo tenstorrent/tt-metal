@@ -16,13 +16,13 @@ def per(R):
     return -(-R // COLS)
 
 
-def mm_home(R, kb, off):
-    """a matmul's inputs, bf16: step k // kb on grid row (k // kb) % 10"""
+def mm_home(R, kb, off, tile=2048):
+    """a matmul's inputs: step k // kb on grid row (k // kb) % 10"""
     p = per(R)
 
     def at(r, k):
         x, s = r // p, k // kb
-        return s % ROWS * COLS + x, off + (s // ROWS * min(p, R - x * p) * kb + r % p * kb + k % kb) * 2048
+        return s % ROWS * COLS + x, off + (s // ROWS * min(p, R - x * p) * kb + r % p * kb + k % kb) * tile
 
     return at
 
@@ -81,18 +81,18 @@ def merge(tiles, tile):
 ALL = -1
 
 
-def to_owner(R, K, src, dst):
+def to_owner(R, K, src, dst, tile=2048):
     """partial sums of every chip to the chip that owns the rows: runs per source chip, hops 0..3 to the right"""
     q = lambda r: r // (R // 4)
-    return [merge([(*src(r, k), *dst(r, k, c), (q(r) - c) % 4) for r in range(R) for k in range(K)], 2048) for c in range(4)]
+    return [merge([(*src(r, k), *dst(r, k, c), (q(r) - c) % 4) for r in range(R) for k in range(K)], tile) for c in range(4)]
 
 
-def to_all(R, K, src, dst):
+def to_all(R, K, src, dst, tile=2048):
     """the owner's rows to every chip"""
     out = []
     for c in range(4):
         t = [(*src(r, k), *dst(r, k)) for r in range(c * R // 4, (c + 1) * R // 4) for k in range(K)]
-        out.append(merge([(*a, 0) for a in t], 2048) + merge([(*a, ALL) for a in t], 2048))
+        out.append(merge([(*a, 0) for a in t], tile) + merge([(*a, ALL) for a in t], tile))
     return out
 
 
