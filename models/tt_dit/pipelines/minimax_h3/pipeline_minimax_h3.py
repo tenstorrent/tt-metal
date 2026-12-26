@@ -3563,7 +3563,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             why = "no low-res first stage with a refine pass"
         elif os.environ.get(SAMPLER_ENV) == "lcm":
             why = "the LCM sampler"
-        elif layout.num_condition_audio_rows:
+        elif asked == "last" and layout.num_condition_audio_rows:
             why = "with a reference soundtrack the refine pass gives the sound already"
         else:
             why = None

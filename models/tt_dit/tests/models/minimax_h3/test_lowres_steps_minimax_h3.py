@@ -1393,6 +1393,18 @@ def test_fast_sound_changes_the_sound_of_a_lightx2v_fast_request_and_not_its_pic
     assert [seen.sound_levels for seen in split.passes] == [grid4.passes[i].sound_levels for i in (first_pass, refine)]
 
 
+def test_grid4_steps_the_sound_of_a_request_with_a_voice_and_leaves_the_voice_clean(monkeypatch):
+    references = [*_pictures("first", "last"), MiniMaxH3Reference(audio=VOICE)]
+    today, grid4 = _fast_sound_requests(monkeypatch, (None, "grid4"), _asks(3, 1, "euler"), references=references)
+    assert _same_passes(grid4, today, "video", "picture_levels")
+    first_pass, refine = grid4.passes[0], grid4.passes[-1]
+    assert first_pass.sound_levels == pytest.approx([1.0, 0.9, 0.75, 0.5])
+    assert refine.sound_levels == pytest.approx([0.5, 0.0])
+    assert torch.equal(refine.audio[: len(VOICE_ROWS)], VOICE_ROWS)
+    assert torch.equal(refine.audio, first_pass.left)  # as it was left: no fresh noise
+    assert grid4.sound is refine.left and grid4.log == ["MINIMAX_H3_FAST_SOUND=grid4"]
+
+
 @pytest.mark.parametrize(
     ("sounds", "env", "forwards", "references", "why"),
     [
@@ -1406,7 +1418,7 @@ def test_fast_sound_changes_the_sound_of_a_lightx2v_fast_request_and_not_its_pic
         ],
         (("last",), _asks(3, 1, "lcm"), 3, None, "the LCM sampler"),
         (
-            ("last", "grid4"),
+            ("last",),
             _asks(3, 1, "euler"),
             3,
             [*_pictures("first", "last"), MiniMaxH3Reference(audio=VOICE)],
