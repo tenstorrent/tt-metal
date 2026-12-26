@@ -88,6 +88,8 @@ class Decode16:
         """rings: slots of latents per sliding-window layer. ring: the one-user program's rings (Decode.ring, same layout), to share them.
         share: the one-user program (Decode), whose rings, pool and page tables are used; else pool_blocks blocks of 256 tokens of its own.
         sparse: 1 = the users of a sparse layer one after the other on the one-user kernels, 2 = all at once (u_dsa.hpp), the default"""
+        if "HY41_SLOTS" in os.environ:  # the readers' ring of a core, e.g. 30,24: 16 KB bursts for resident weights, for experts (8 an expert)
+            slots = tuple(int(v) for v in os.environ["HY41_SLOTS"].split(","))
         self.sparse = int(sparse or os.environ.get("HY41_SPARSE", 2))
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.big = lambda l: big or 6.0  # 1.5 x 2^m, see OEX in u.hpp
