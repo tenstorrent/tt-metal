@@ -17,9 +17,9 @@ By reading, 2026-12-26 (trees computed for the 11 x 10 grid; the matmuls are P4'
 
 | Where, NoC | Which multicasts can meet | Fix | Expected cost |
 |---|---|---|---|
-| p_m_w, 0 | 11 cores of a row, in every step | one sender per row at a time, token; room by unicast counts (P4, 23d9719781a) | to be measured |
-| p_m_h, 1 | the owner of the next step with the count of the last | the same along the column | to be measured |
-| p_k_a, 0 | each sender with its own next one; the groups with each other, as their leader sits in row 7 and goes round the grid (22 pairs). A head's weights along a row and a group's inputs down a column cross too, but cannot meet: the core at the crossing takes part in both, one after the other | the leader moves to row 0; acknowledgements awaited (P4, c59839a436a) | about 0.6 us per multicast of weights, 5 us a pass |
+| p_m_w, 0 | 11 cores of a row, in every step | one sender per row at a time, token; room by unicast counts (P4, 23d9719781a) | none, faster: p_rule1, table "Matmuls with one sender at a time" |
+| p_m_h, 1 | the owner of the next step with the count of the last | the same along the column | measured together with p_m_w |
+| p_k_a, 0 | the groups with each other, as their leader sat in row 7 and went round the edge (22 pairs); each sender with its own next one. A head's weights along the rows also cross a group's inputs down the columns, but in order: the core at the crossing takes part in both and is ready for the second only when it has the first | the leader moved to row 0, all acknowledgements awaited, data and count in one linked train (P4, c59839a436a) | none: p_swarule, same bits, 128: 92 -> 94 and 132 -> 131 us, 512: 194 -> 193 and 177 -> 177, 2048: 559 -> 555 and 564 -> 554 (medians of three) |
 | p_k_b, 1 | none: a core counts for a barrier only when the one before has reached it | - | - |
 | p_d3_s, 0 | senders of a set two halves apart; row flag, block and half flag of one sender; set 2's two boxes; and the three sets, as a sender below its box's first row goes round the edge through all rows of column 0 | (a): one casting core per set in the first row of its box (their trees share no router), three cores make the blocks and hand them over by unicast | none: making takes 44 of 274 us before 2048, 218 of 921 behind it |
 | p_x_work, 0 | none: one sender, both multicasts acknowledged | - | - |
@@ -354,6 +354,28 @@ core did not come up (07:38), to be repeated.
 What holds the matmuls back (P4, p_fmm1, 128 tokens, layer 2, one run each): attention matmul 330 us, without DRAM reads 322, without
 sending the weights 154, without both 155 (FPU floor 22). Matmul 1: 126, 128, 107, 104 (floor 5). So DRAM is not the limit, but the
 multicasts along the rows and the handshake of every step. o_proj and matmuls 2 and 3 are not measured this way.
+
+### Matmuls with one sender at a time (p_rule1, 26.12. 09:36, layer 2, mixed4k, old and new kernels on one opening, one run each)
+
+Slowest core and chip, us. FPU: computed, on the slowest core, 3 phases. All outputs within the bound against the dequantised weights, and
+the same bits on L1 filled with other values.
+
+| Matmul | 128: old | new | FPU | 512: old | new | FPU | 2048: old | new | FPU |
+|---|---|---|---|---|---|---|---|---|---|
+| attention | 323 | 120 | 61 | 317 | 142 | 123 | 419 | 394 | 369 |
+| o_proj | 277 | 170 | 46 | 280 | 191 | 91 | 376 | 306 | 273 |
+| matmul 1 | 144 | 45 | 14 | 131 | 50 | 27 | 137 | 93 | 82 |
+| matmul 2 | 35 | 12 | 4 | 38 | 15 | 9 | 48 | 33 | 26 |
+| matmul 3 | 60 | 23 | 4 | 84 | 26 | 9 | 81 | 40 | 26 |
+| together | 839 | 370 | 129 | 850 | 424 | 259 | 1061 | 866 | 776 |
+
+So what cost the time was senders in each other's way, not the number of multicasts as such. o_proj keeps the largest gap at 128 and 512:
+each of its steps lies in one DRAM bank (the variant that asks for all weights at once is in prefill-fast). The floors in the tables above
+are averages over all cores; these are the slowest core's, as only 4 of 11 columns have tokens at 128.
+
+Two stops and fails on the way that were faults of the probes: p_fmm2's variant M_FLAG sent 4-byte counts to addresses that differ from
+their source modulo 16, which the NoC does not allow (Alignment.md), and stopped; p_swarule's case at 2048 tokens from position 256
+failed for old and new alike, as the probe repeated it without restoring the ring that the run before had overwritten.
 
 ### Same bits every time? Fill and decode asked apart (tests/test_p_repeat.py, p_fillrep, ee330d86fab, 26.12. 08:27-08:33)
 
