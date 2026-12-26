@@ -18,7 +18,6 @@
 #include "llk_assert.h"
 #include "llk_math_common.h"
 #include "llk_math_matmul.h" // tiny-tile addrmods: tile-shape-aware matmul_configure_addrmod reused for 16x32 tiny tiles
-#include "llk_matmul_config.h"
 
 using namespace ckernel;
 
@@ -58,28 +57,6 @@ constexpr int get_math_num_fidelity_phases(const MathFidelity math_fidelity)
     return ckernel::to_underlying(math_fidelity);
 }
 
-// Compute the linear-dest row stride for no-MOP matmul (0 = disabled).
-// Every tile slot in DEST is 64 rows (DstTileShape::Tile32x32) regardless of tiny-tile face count.
-template <bool In1Alt = false>
-inline constexpr std::uint32_t matmul_no_mop_linear_dst_stride(
-    const std::uint32_t ct_dim,
-    const std::uint32_t rt_dim,
-    const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
-    const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
-    const std::uint32_t in1_tile_r_dim = TILE_R_DIM,
-    const std::uint32_t in1_tile_c_dim = TILE_C_DIM)
-{
-    const std::uint32_t num_tiles = ct_dim * rt_dim;
-    const bool reuse_a            = ct_dim >= rt_dim;
-    const std::uint32_t stride    = (reuse_a ? 1u : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
-    const bool tile_supported     = In1Alt || matmul_linear_dst_supports_tile(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim);
-    if (num_tiles <= 1 || !tile_supported || stride > DEST_INCR_MASK)
-    {
-        return 0;
-    }
-    return stride;
-}
-
 inline void matmul_validate_no_mop_contract(
     const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
     const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
@@ -92,44 +69,33 @@ inline void matmul_validate_no_mop_contract(
         "Blackhole custom no-mop matmul currently supports only full 32x32 tiles with partial_face disabled");
 }
 
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool In1Alt = false, bool WriteBias = false>
+template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
 inline void matmul_configure_addrmod_no_mop(
     const bool transpose,
-    const std::uint32_t in0_tile_r_dim    = TILE_R_DIM,
-    const std::uint32_t in0_tile_c_dim    = TILE_C_DIM,
-    const std::uint32_t in1_tile_r_dim    = TILE_R_DIM,
-    const std::uint32_t in1_tile_c_dim    = TILE_C_DIM,
-    const bool partial_face               = false,
-    const std::uint32_t linear_dst_stride = 0)
+    const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
+    const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
+    const std::uint32_t in1_tile_r_dim = TILE_R_DIM,
+    const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
+    const bool partial_face            = false)
 {
     static_assert(THROTTLE_LEVEL >= 0 && THROTTLE_LEVEL <= 5, "THROTTLE_LEVEL must be in range [0, 5]");
 
-    constexpr bool high_fidelity     = math_fidelity != MathFidelity::LoFi;
-    constexpr int fidelity_increment = high_fidelity ? 1 : 0;
-
     // For 16x32 tiny tiles (or any non-full-tile geometry) delegate to the tile-shape-aware regular
     // matmul address-modifier programming. That path programs the SrcB cr-reset / reduced increments
-    // so the fixed no-mop replay stays confined to the tile's actual face-rows.
-    // Note: no-MOP matmul intentionally NEVER touches ADDR_MOD_3 so SDPA's
-    // reduce_max_row_configure_addrmod_reinit_minimal() retains its +20 DEST jump across transitions.
+    // so the fixed no-mop replay stays confined to the tile's actual face-rows (mirrors the WH no-mop
+    // path, which likewise delegates to matmul_configure_addrmod). The hardcoded full-32x32 addrmods
+    // below are retained unchanged for the common full-tile case.
     const bool is_full_tile =
         (in0_tile_r_dim == TILE_R_DIM) && (in0_tile_c_dim == TILE_C_DIM) && (in1_tile_r_dim == TILE_R_DIM) && (in1_tile_c_dim == TILE_C_DIM) && !partial_face;
     if (!is_full_tile)
     {
-        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*ROW_MOP*/, In1Alt, WriteBias>(
-            transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, 0u /*linear_dst_stride*/);
-        if constexpr (THROTTLE_LEVEL == 0 && high_fidelity)
-        {
-            if (linear_dst_stride != 0)
-            {
-                // Preserve dest_cr across fidelity phases of the same tile.
-                constexpr hal_lib::addr_mod::Math rewind_src_dest_cr_next_fidelity {
-                    .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = 1}};
-                hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity, WriteBias>();
-            }
-        }
+        matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*ROW_MOP*/>(
+            transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
         return;
     }
+
+    constexpr bool high_fidelity     = math_fidelity != MathFidelity::LoFi;
+    constexpr int fidelity_increment = high_fidelity ? 1 : 0;
 
     // MVMUL does D = B*A
 
@@ -139,79 +105,59 @@ inline void matmul_configure_addrmod_no_mop(
     // SRCA -- full 16x16 gets used -- hardware will pair cols of A with rows of B
     // D[8,16] = B[8,16] * A[16,16]
     constexpr hal_lib::addr_mod::Math step_srcb_dest_rows {.srcb = {.incr = 8}, .dest = {.incr = 8}};
-    hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod0, step_srcb_dest_rows, WriteBias>();
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, step_srcb_dest_rows>();
 
-    if constexpr (THROTTLE_LEVEL == 0 && high_fidelity)
-    {
-        if (linear_dst_stride != 0)
-        {
-            // Preserve dest_cr across fidelity phases of the same tile (execute steps dest via ADDR_MOD_6).
-            constexpr hal_lib::addr_mod::Math rewind_src_dest_cr_next_fidelity {
-                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = 1}};
-            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity, WriteBias>();
-        }
-        else
-        {
-            constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
-                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = 1}};
-            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity, WriteBias>();
-        }
-    }
-    else
-    {
-        // reset all, increment fidelity if we have more fidelity phases
-        constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
-            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = fidelity_increment}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity, WriteBias>();
-    }
+    // reset all, increment fidelity if we have more fidelity phases
+    constexpr hal_lib::addr_mod::Math rewind_all_next_fidelity {
+        .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.incr = fidelity_increment}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();
 
     if (transpose)
     {
         constexpr hal_lib::addr_mod::Math next_srca_face_transposed_rewind_srcb {.srca = {.incr = 32}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb, WriteBias>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_transposed_rewind_srcb>();
     }
     else
     {
         constexpr hal_lib::addr_mod::Math next_srca_face_rewind_srcb {.srca = {.incr = 16}, .srcb = {.cr = 1}, .dest = {.incr = 8}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb, WriteBias>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_rewind_srcb>();
     }
 
     constexpr hal_lib::addr_mod::Math rewind_srca_next_srcb_half {.srca = {.cr = 1}, .srcb = {.incr = 32, .cr = 1}, .dest = {.incr = 8}};
-    hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half, WriteBias>();
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, rewind_srca_next_srcb_half>();
 
     if (transpose)
     {
         constexpr hal_lib::addr_mod::Math wrap_srcb_transposed {.srca = {.incr = 16, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb_transposed, WriteBias>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb_transposed>();
     }
     else
     {
         constexpr hal_lib::addr_mod::Math wrap_srcb {.srca = {.incr = 32, .cr = 1}, .srcb = {.incr = 48, .cr = 1}, .dest = {.cr = 1}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod4, wrap_srcb, WriteBias>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, wrap_srcb>();
     }
 }
 
-template <MathFidelity math_fidelity = MathFidelity::LoFi, int THROTTLE_LEVEL = 0, bool In1Alt = false>
+template <MathFidelity math_fidelity = MathFidelity::LoFi, int THROTTLE_LEVEL = 0>
 inline void matmul_configure_addrmod_reinit(
-    const bool transpose                        = false,
-    const std::uint32_t in0_tile_r_dim          = TILE_R_DIM,
-    const std::uint32_t in0_tile_c_dim          = TILE_C_DIM,
-    const std::uint32_t in1_tile_r_dim          = TILE_R_DIM,
-    const std::uint32_t in1_tile_c_dim          = TILE_C_DIM,
-    const bool partial_face                     = false,
-    [[maybe_unused]] const std::uint32_t ct_dim = 1,
-    [[maybe_unused]] const std::uint32_t rt_dim = 1)
+    const bool transpose               = false,
+    const std::uint32_t in0_tile_r_dim = TILE_R_DIM,
+    const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
+    const std::uint32_t in1_tile_r_dim = TILE_R_DIM,
+    const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
+    const bool partial_face            = false)
 {
-    // Reinit must restore the address-modifier contract used by replay.
-    // Dynamic no-MOP never touches ADDR_MOD_6 in execute (keeps zero per-call FPU stalls); ADDR_MOD_5 rewinds dest.
-    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL, In1Alt, false /*WriteBias*/>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, 0u /*linear_dst_stride*/);
+    // Reinit must restore the address-modifier contract used by replay. For tiny tiles this
+    // re-establishes the shape-aware addrmods (see matmul_configure_addrmod_no_mop); for full tiles
+    // it restores the hardcoded 32x32 addrmods. transpose affects ADDR_MOD_1/4, fidelity uses ADDR_MOD_5
+    // (slot 6 is the throttled-execute counter reset, programmed in the execute itself).
+    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
 // Number of MVMULs (including the trailing fidelity/clear op) in the no-mop replay image for the given
 // operand geometry. Mirrors the replay_buf_len formula in the regular matmul_configure_mop so the tiny
 // (16x32 / 32x16) face-row-confined sequences record and replay the correct length.
-constexpr std::uint32_t matmul_no_mop_replay_len(
+inline std::uint32_t matmul_no_mop_replay_len(
     const std::uint32_t in0_tile_r_dim,
     const std::uint32_t in0_tile_c_dim,
     const std::uint32_t in1_tile_r_dim,
@@ -225,7 +171,7 @@ constexpr std::uint32_t matmul_no_mop_replay_len(
     return (is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16);
 }
 
-template <MathFidelity math_fidelity, bool In1Alt = false, bool OmitFinalLoFi = false>
+template <MathFidelity math_fidelity>
 inline void matmul_configure_mop_custom(
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
@@ -235,12 +181,21 @@ inline void matmul_configure_mop_custom(
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
     const bool partial_face            = false)
 {
-    // Dynamic no-MOP (OmitFinalLoFi == false) records all replay_buf_len MVMULs including the final
-    // AddrMod5 (+ SrcA/SrcB release in LoFi) so LoFi executes in a single TT_REPLAY per tile with zero
-    // replay-to-direct MVMUL transition bubble. Static no-MOP (OmitFinalLoFi == true) omits the final
-    // LoFi op so execute emits the releasing/linear-dest-stepping MVMUL directly.
+    // in0 - loaded to SrcB
+    // in1 - loaded to SrcA
+    // Unpacker will always load faces in f0,f1,f2,f3 order
+    // if in1 is transposed then faces 1&2 need to be swapped during read
+    // by changing address increment amount via addr_mods
+    // Col major layout in dest only impacts destination address increment
+    // if col major layout faces are ordered as f0,f2,f1,f3
+    //
+    // 16x32 / 32x16 tiny tiles record a shorter, face-row-confined MVMUL sequence (identical to the proven
+    // regular matmul_configure_mop) so the replay never marches SrcB into non-existent faces; full 32x32
+    // tiles keep the original 16-MVMUL 4-face walk. The no-mop path drives this via direct TT_REPLAY.
+
     constexpr bool high_fidelity = math_fidelity != MathFidelity::LoFi;
-    const bool reuse_a           = ct_dim >= rt_dim;
+
+    const bool reuse_a = ct_dim >= rt_dim;
 
     const bool is_in1_32x16 = (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim <= FACE_C_DIM);
     const bool is_in0_16x32 = (in0_tile_r_dim <= FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM);
@@ -248,29 +203,96 @@ inline void matmul_configure_mop_custom(
     const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
     const std::uint32_t replay_buf_len = matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
-    const std::uint32_t record_len     = (high_fidelity || !OmitFinalLoFi) ? replay_buf_len : (replay_buf_len - 1u);
 
     hal::replay::record(
-        hal::replay::BufferRange {ckernel::math::replay_buf_offset, record_len},
-        [reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32]
+        hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len},
+        // Lambda function to load reply buffer
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32]
         {
-            hal_lib::matmul_record_tile_mvmul_prefix<In1Alt>(is_in0_16x32, is_in0_32x16, is_in1_32x16, is_in1_16x32, partial_face);
-            if constexpr (high_fidelity)
+            if (is_in1_32x16)
             {
-                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // non-final phase: rewind srca/srcb/dest_cr, fidelity++
-            }
-            else if constexpr (!OmitFinalLoFi)
-            {
-                if (reuse_a)
+                if (is_in0_16x32)
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>();
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8, bias=1
                 }
                 else
                 {
-                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>();
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16,  srcb+=8,  dest=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A1 // srca=srca, srcb+=8,  dest=+8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B1A1 // srca=0,    srcb+=8,  dest=16 (addr_mod_4), bias=0
+
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B2A0 // srca+=16,  srcb+=8,  dest=16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A1 // srca=srca, srcb+=8,  dest+=8
+                }
+            }
+            else if (is_in0_16x32 || is_in0_32x16)
+            {
+                if (partial_face)
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest=+16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16,  srcb+=16, dest=0 (addr_mod_4), bias=0
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A2 // srca+=16,  srcb=0,   dest=+16
+                }
+                else
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A0 // srca+=16,  srcb=0,   dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B0A1 // srca+=16/=0, srcb=16, dest=0/+=8 (addr_mod_4) // srca=0 dest+=8 if
+                                                                             // in0_32x16
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8/24 // dest+=24 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
+                }
+            }
+            else
+            {
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A0 // srca=srca, srcb+=8,  dest+=8
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B0A0 // srca+=16/32, srcb=0, dest+=8  // srca+=32 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B0A1 // srca=srca, srcb+=8,  dest+=8  // A1 -> A2 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B0A1 // srca=0,    srcb=32,  dest+=8  // A1 -> A2 if transposed
+
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A0 // srca=srca, srcb+=8,  dest+=8
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B2A0 // srca+=16/32, srcb=0, dest+=8 // srca+=32 if transposed
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B2A1 // srca=srca, srcb+=8,  dest+=8 // A1 -> A2 if transposed
+                if (!is_in1_16x32)
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // B2A1 // srca=32/16,srcb=16,  dest=0 (addr_mod_4) // A1 -> A2 && srca=16 if
+                                                                             // transposed
+
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B1A2 // srca+=16,  srcb=16,  dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B1A3 // srca=srca, srcb+=8,  dest+=8
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // B1A3 // srca=32,   srcb=48,  dest+=8
+
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A2 // srca=srca, srcb+=8,  dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>(); // B3A2 // srca+=16,  srcb=0,   dest+=8 // A2 -> A1 if transposed
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>(); // B3A3 // srca=srca, srcb+=8,  dest+=8
+                }
+            }
+
+            if constexpr (high_fidelity)
+            {
+                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // reset srca/srcb/dest, increment phase (addr_mod_5)
+            }
+            else
+            {
+                if (reuse_a)
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>(); // reset + increment phase (addr_mod_5), clear src A
+                }
+                else
+                {
+                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>(); // reset + increment phase (addr_mod_5), clear src B
                 }
             }
         });
+
+    // MOP template programming removed - will use direct replay calls
 }
 
 template <int Level>
@@ -402,17 +424,14 @@ inline void _llk_math_matmul_init_no_mop_(
     const std::uint32_t ct_dim         = 1,
     const std::uint32_t rt_dim         = 1)
 {
-    // Dynamic no-MOP never touches ADDR_MOD_6 in execute (keeps zero per-call FPU stalls); ADDR_MOD_5 rewinds dest.
-    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL, false /*In1Alt*/, false /*WriteBias*/>(
-        transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, 0u /*linear_dst_stride*/);
+    matmul_configure_addrmod_no_mop<math_fidelity, THROTTLE_LEVEL>(transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     if constexpr (THROTTLE_LEVEL > 0)
     {
         matmul_configure_mop_throttled_no_mop<THROTTLE_LEVEL>();
     }
     else
     {
-        matmul_configure_mop_custom<math_fidelity, false /*In1Alt*/>(
-            ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        matmul_configure_mop_custom<math_fidelity>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
     }
     hal_lib::reset_counters_abd_f();
 
@@ -425,42 +444,6 @@ inline void _llk_math_matmul_uninit_no_mop_()
 {
     // No state to restore - all states are transient or default
 }
-
-namespace hal_lib
-{
-
-template <MathFidelity math_fidelity, hal::AddressModifier FinalAddrMod, hal::fpu::SourceRelease Release>
-inline __attribute__((always_inline)) void no_mop_run_tile_dynamic(const std::uint32_t replay_buf_len)
-{
-    constexpr bool high_fidelity = math_fidelity != MathFidelity::LoFi;
-    if constexpr (high_fidelity)
-    {
-        constexpr int num_fidelity_phases = get_math_num_fidelity_phases(math_fidelity);
-        for (int phase = 0; phase < num_fidelity_phases - 1; ++phase)
-        {
-            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
-        }
-    }
-    hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len - 1u});
-    hal_lib::matmul_mvmul<FinalAddrMod, Release>();
-}
-
-template <std::uint32_t EffectivePhases, std::uint32_t ReplayLen, hal::AddressModifier FinalAddrMod, hal::fpu::SourceRelease Release>
-inline __attribute__((always_inline)) void no_mop_run_tile_static()
-{
-    if constexpr (EffectivePhases > 1u)
-    {
-#pragma GCC unroll 4
-        for (std::uint32_t phase = 0; phase + 1u < EffectivePhases; ++phase)
-        {
-            hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, ReplayLen}>();
-        }
-    }
-    hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, ReplayLen - 1u}>();
-    hal_lib::matmul_mvmul<FinalAddrMod, Release>();
-}
-
-} // namespace hal_lib
 
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0>
 inline void _llk_math_matmul_no_mop_(
@@ -482,44 +465,63 @@ inline void _llk_math_matmul_no_mop_(
         // The throttled sequence's last MVMUL resets all counters, including fidelity, through ADDR_MOD_6.
         constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
             .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod6, rewind_all_reset_fidelity, false /*WriteBias*/>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod6, rewind_all_reset_fidelity>();
+    }
 
-        const bool reuse_a                     = ct_dim >= rt_dim;
-        const std::uint32_t t_dim              = reuse_a ? rt_dim : ct_dim;
-        const std::uint32_t rut_dim            = reuse_a ? ct_dim : rt_dim; // reuse-dim
-        constexpr int num_fidelity_phases      = get_math_num_fidelity_phases(math_fidelity);
-        constexpr bool high_fidelity           = math_fidelity != MathFidelity::LoFi;
-        constexpr std::uint32_t replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+    const bool reuse_a                = ct_dim >= rt_dim;
+    const std::uint32_t t_dim         = reuse_a ? rt_dim : ct_dim;
+    const std::uint32_t rut_dim       = reuse_a ? ct_dim : rt_dim; // reuse-dim
+    constexpr int num_fidelity_phases = get_math_num_fidelity_phases(math_fidelity);
+    constexpr bool high_fidelity      = math_fidelity != MathFidelity::LoFi;
 
-        for (std::uint32_t t = 0; t < t_dim; t++)
+    // Compute replay buffer length based on tile dimensions (same logic as in matmul_configure_mop_custom).
+    // For 16x32 tiny tiles this is the shorter face-row-confined length (must match what was recorded at init).
+    std::uint32_t replay_buf_len;
+    if constexpr (THROTTLE_LEVEL > 0)
+    {
+        replay_buf_len = (THROTTLE_LEVEL > 3) ? (1 + THROTTLE_LEVEL * 2) : ((THROTTLE_LEVEL > 1) ? (3 + THROTTLE_LEVEL * 4) : 10);
+    }
+    else
+    {
+        replay_buf_len = matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+    }
+
+    for (std::uint32_t t = 0; t < t_dim; t++)
+    {
+        for (std::uint32_t rut = 0; rut < rut_dim; rut++)
         {
-            for (std::uint32_t rut = 0; rut < rut_dim; rut++)
-            {
-                hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
+            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
 
+            if constexpr (THROTTLE_LEVEL > 0)
+            {
+                // Throttled execution
                 if constexpr (THROTTLE_LEVEL > 3)
                 {
+                    // THROTTLE_LEVEL 4 or 5: outer_loops = 2
                     if constexpr (high_fidelity)
                     {
-                        for (int phase = 0; phase < num_fidelity_phases; phase++)
+                        // outer loop for fidelity phases
+                        for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                         {
+                            // inner loop (2 iterations for standard tiles)
                             for (std::uint32_t inner = 0; inner < 2; inner++)
                             {
-                                hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len}>();
+                                hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>();
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, last outer
                                 }
                             }
                         }
+                        // Final clear
                         if (reuse_a)
                         {
                             hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
@@ -531,9 +533,10 @@ inline void _llk_math_matmul_no_mop_(
                     }
                     else
                     {
+                        // Not high fidelity, outer_loops = 2
                         for (std::uint32_t inner = 0; inner < 2; inner++)
                         {
-                            hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len}>();
+                            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
                                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
@@ -545,7 +548,7 @@ inline void _llk_math_matmul_no_mop_(
                         }
                         for (std::uint32_t inner = 0; inner < 2; inner++)
                         {
-                            hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len}>();
+                            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
                                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
@@ -559,33 +562,36 @@ inline void _llk_math_matmul_no_mop_(
                 }
                 else
                 {
+                    // THROTTLE_LEVEL 1, 2, or 3
                     if constexpr (high_fidelity)
                     {
-                        for (int phase = 0; phase < num_fidelity_phases; phase++)
+                        // outer loop is num_fidelity_phases
+                        for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                         {
                             for (std::uint32_t inner = 0; inner < 2; inner++)
                             {
-                                hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len}>();
+                                hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>();
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod6>(reuse_a);
+                                    hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod6>(reuse_a); // last inner, last outer
                                 }
                             }
                         }
                     }
                     else
                     {
+                        // Not high fidelity, outer_loops = 1
                         for (std::uint32_t inner = 0; inner < 2; inner++)
                         {
-                            hal::replay::run<hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len}>();
+                            hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
                                 hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
@@ -597,321 +603,52 @@ inline void _llk_math_matmul_no_mop_(
                         }
                     }
                 }
-
-                if (rut == (rut_dim - 1))
+            }
+            else
+            {
+                // Non-throttled execution - use replay
+                if constexpr (high_fidelity)
                 {
-                    if (reuse_a)
+                    // Replay num_fidelity_phases times
+                    for (std::uint32_t phase = 0; phase < num_fidelity_phases; phase++)
                     {
-                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
+                        hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                     }
-                    else
+                    // Final clear after all fidelity phases
+                    if (reuse_a)
                     {
                         hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
                     }
+                    else
+                    {
+                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
+                    }
                 }
-            }
-        }
-
-        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-        hal_lib::addr_mod::restore_addr_mod6();
-        return;
-    }
-
-    // Non-throttled path (THROTTLE_LEVEL == 0): never touches ADDR_MOD_3 (SDPA reduce_max invariant) or
-    // ADDR_MOD_6 (avoids 2x per-call FPU pipeline stalls when called inside a k-loop).
-    // LoFi folds SrcA/SrcB/Both release directly onto the final MVMUL (zero SETRWC); HiFi replays
-    // num_fidelity_phases times (ADDR_MOD_5 rewinds + increments fidelity) and issues a single
-    // SourceRelease::SrcA/SrcB/Both SETRWC per tile (eliminating the extra end-of-row SETRWC).
-    constexpr bool high_fidelity       = math_fidelity != MathFidelity::LoFi;
-    constexpr int num_fidelity_phases  = get_math_num_fidelity_phases(math_fidelity);
-    const std::uint32_t replay_buf_len = matmul_no_mop_replay_len(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
-
-    const bool reuse_a          = ct_dim >= rt_dim;
-    const std::uint32_t t_dim   = reuse_a ? rt_dim : ct_dim;
-    const std::uint32_t rut_dim = reuse_a ? ct_dim : rt_dim;
-
-    for (std::uint32_t t = 0; t < t_dim; ++t)
-    {
-        for (std::uint32_t rut = 0; rut < rut_dim; ++rut)
-        {
-            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + (reuse_a ? ct_dim * t + rut : t + rut * ct_dim));
-            if constexpr (high_fidelity)
-            {
-                for (int phase = 0; phase < num_fidelity_phases; ++phase)
+                else
                 {
+                    // Just replay once
                     hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                 }
-                if (rut + 1u < rut_dim)
+            }
+
+            // Clear srcB or srcA at end of reuse (once per u block row)
+            if (rut == (rut_dim - 1))
+            {
+                if (reuse_a)
                 {
-                    if (reuse_a)
-                    {
-                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
-                    }
-                    else
-                    {
-                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
-                    }
+                    hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
                 }
                 else
                 {
-                    hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A | hal::counters::rwc::Src::B>();
-                }
-            }
-            else
-            {
-                hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
-                if (rut == (rut_dim - 1u))
-                {
-                    if (reuse_a)
-                    {
-                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::B>();
-                    }
-                    else
-                    {
-                        hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
-                    }
+                    hal_lib::no_mop_reset_abd_f_release<hal::counters::rwc::Src::A>();
                 }
             }
         }
     }
-}
 
-/**
- * @brief Compile-time specialized Blackhole no-MOP matmul init driven by @ref ckernel::MatmulConfig.
- *
- * Resolves tile geometry, replay buffer length, effective fidelity phases (HiFi3/4 elision floored at HiFi2),
- * in1 32x16 4-group DEST alternation, and ADDR_MOD_3 linear-dest stride at compile time.
- */
-template <ckernel::MatmulConfig Cfg>
-inline void _llk_math_matmul_init_no_mop_static_(const std::uint32_t runtime_transpose = 0)
-{
-    static_assert(Cfg.throttle == 0, "Static no-MOP matmul specializes THROTTLE_LEVEL == 0");
-    static_assert(Cfg.ct_dim > 0 && Cfg.rt_dim > 0, "Static no-MOP matmul requires static ct_dim > 0 and rt_dim > 0");
-    constexpr auto S = ckernel::select_bh_matmul_strategy<Cfg>();
-
-    const bool transpose                  = Cfg.runtime_transpose ? (runtime_transpose != 0) : Cfg.transpose;
-    constexpr std::uint32_t in0_r         = Cfg.in0_shape.total_row_dim();
-    constexpr std::uint32_t in0_c         = Cfg.in0_shape.total_col_dim();
-    constexpr std::uint32_t in1_r         = Cfg.in1_shape.total_row_dim();
-    constexpr std::uint32_t in1_c         = Cfg.in1_shape.total_col_dim();
-    constexpr bool partial_face           = Cfg.in0_shape.face_r_dim < FACE_R_DIM;
-    constexpr std::uint32_t linear_stride = matmul_no_mop_linear_dst_stride<S.use_in1_alt>(Cfg.ct_dim, Cfg.rt_dim, in0_r, in0_c, in1_r, in1_c);
-
-    matmul_configure_addrmod_no_mop<Cfg.fidelity, 0 /*THROTTLE_LEVEL*/, S.use_in1_alt, false /*WriteBias*/>(
-        transpose, in0_r, in0_c, in1_r, in1_c, partial_face, linear_stride);
-    matmul_configure_mop_custom<Cfg.fidelity, S.use_in1_alt, true /*OmitFinalLoFi*/>(Cfg.ct_dim, Cfg.rt_dim, in0_r, in0_c, in1_r, in1_c, partial_face);
-    hal_lib::reset_counters_abd_f();
-    math::_configure_default_zero_flag_state_();
-}
-
-/**
- * @brief Compile-time specialized Blackhole no-MOP matmul reinit (restores addrmods + counters without re-recording replay).
- */
-template <ckernel::MatmulConfig Cfg>
-inline void _llk_math_matmul_reinit_no_mop_static_(const std::uint32_t runtime_transpose = 0)
-{
-    static_assert(Cfg.throttle == 0, "Static no-MOP matmul specializes THROTTLE_LEVEL == 0");
-    static_assert(Cfg.ct_dim > 0 && Cfg.rt_dim > 0, "Static no-MOP matmul requires static ct_dim > 0 and rt_dim > 0");
-    constexpr auto S = ckernel::select_bh_matmul_strategy<Cfg>();
-
-    const bool transpose                  = Cfg.runtime_transpose ? (runtime_transpose != 0) : Cfg.transpose;
-    constexpr std::uint32_t in0_r         = Cfg.in0_shape.total_row_dim();
-    constexpr std::uint32_t in0_c         = Cfg.in0_shape.total_col_dim();
-    constexpr std::uint32_t in1_r         = Cfg.in1_shape.total_row_dim();
-    constexpr std::uint32_t in1_c         = Cfg.in1_shape.total_col_dim();
-    constexpr bool partial_face           = Cfg.in0_shape.face_r_dim < FACE_R_DIM;
-    constexpr std::uint32_t linear_stride = matmul_no_mop_linear_dst_stride<S.use_in1_alt>(Cfg.ct_dim, Cfg.rt_dim, in0_r, in0_c, in1_r, in1_c);
-
-    matmul_configure_addrmod_no_mop<Cfg.fidelity, 0 /*THROTTLE_LEVEL*/, S.use_in1_alt, false /*WriteBias*/>(
-        transpose, in0_r, in0_c, in1_r, in1_c, partial_face, linear_stride);
-    hal_lib::reset_counters_abd_f();
-}
-
-/**
- * @brief Compile-time specialized Blackhole no-MOP matmul execute with built-in @p k_steps accumulation.
- *
- * Uses compile-time immediate @c TT_OP_REPLAY lengths, compile-time HiFi3/4 phase elision, ADDR_MOD_3 linear-dest
- * stepping, and hoists @c set_dst_write_addr outside the entire @p k_steps loop for 1x1, reuse_a, and ct==1 shapes.
- */
-template <ckernel::MatmulConfig Cfg>
-inline void _llk_math_matmul_no_mop_static_(const std::uint32_t dst_index, const std::uint32_t k_steps = 1)
-{
-    static_assert(Cfg.throttle == 0, "Static no-MOP matmul specializes THROTTLE_LEVEL == 0");
-    static_assert(Cfg.ct_dim > 0 && Cfg.rt_dim > 0, "Static no-MOP matmul requires static ct_dim > 0 and rt_dim > 0");
-    LLK_ASSERT(
-        math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
-        "no-MOP matmul static: Src zero flag does not hold the operand-driven value; denormal Src results will differ");
-
-    constexpr auto S                      = ckernel::select_bh_matmul_strategy<Cfg>();
-    constexpr std::uint32_t in0_r         = Cfg.in0_shape.total_row_dim();
-    constexpr std::uint32_t in0_c         = Cfg.in0_shape.total_col_dim();
-    constexpr std::uint32_t in1_r         = Cfg.in1_shape.total_row_dim();
-    constexpr std::uint32_t in1_c         = Cfg.in1_shape.total_col_dim();
-    constexpr bool partial_face           = Cfg.in0_shape.face_r_dim < FACE_R_DIM;
-    constexpr std::uint32_t replay_len    = matmul_no_mop_replay_len(in0_r, in0_c, in1_r, in1_c, partial_face);
-    constexpr std::uint32_t linear_stride = matmul_no_mop_linear_dst_stride<S.use_in1_alt>(Cfg.ct_dim, Cfg.rt_dim, in0_r, in0_c, in1_r, in1_c);
-    constexpr bool high_fidelity          = (S.effective_phases > 1u);
-
-    if constexpr (S.is_1x1)
+    if constexpr (THROTTLE_LEVEL > 0)
     {
-        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-        if constexpr (high_fidelity)
-        {
-            constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
-                .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
-            hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod6, rewind_all_reset_fidelity, false /*WriteBias*/>();
-        }
-        for (std::uint32_t k = 0; k < k_steps; ++k)
-        {
-            constexpr hal::AddressModifier final_mod = high_fidelity ? hal::AddressModifier::AddrMod6 : hal::AddressModifier::AddrMod5;
-            hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, final_mod, hal::fpu::SourceRelease::Both>();
-        }
-        if constexpr (high_fidelity)
-        {
-            hal_lib::addr_mod::restore_addr_mod6();
-        }
-        return;
-    }
-
-    if constexpr (linear_stride != 0u)
-    {
-        constexpr std::uint32_t fidelity_clr = high_fidelity ? 1u : 0u;
-        constexpr hal_lib::addr_mod::Math rewind_src_dest_step_reset_fidelity {
-            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.incr = linear_stride, .cr = 1}, .fidelity = {.clr = fidelity_clr}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod6, rewind_src_dest_step_reset_fidelity, false /*WriteBias*/>();
-
-        if constexpr (S.reuse_a)
-        {
-            // Entire block is contiguous and ends with dest_cr == 0, so set_dst_write_addr hoists outside k_steps!
-            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-            for (std::uint32_t k = 0; k < k_steps; ++k)
-            {
-                if constexpr (S.t_dim == 1u)
-                {
-                    for (std::uint32_t rut = 0; rut + 1u < S.rut_dim; ++rut)
-                    {
-                        hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA>();
-                    }
-                    if constexpr (high_fidelity)
-                    {
-                        hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both>();
-                        hal_lib::clear_dst_reg_addr();
-                    }
-                    else
-                    {
-                        hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::Both>();
-                    }
-                }
-                else
-                {
-                    for (std::uint32_t t = 0; t < S.t_dim; ++t)
-                    {
-                        for (std::uint32_t rut = 0; rut + 1u < S.rut_dim; ++rut)
-                        {
-                            hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA>();
-                        }
-                        if (t + 1u < S.t_dim)
-                        {
-                            hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both>();
-                        }
-                        else
-                        {
-                            if constexpr (high_fidelity)
-                            {
-                                hal_lib::
-                                    no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both>();
-                                hal_lib::clear_dst_reg_addr();
-                            }
-                            else
-                            {
-                                hal_lib::
-                                    no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::Both>();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        else
-        {
-            if constexpr (S.t_dim == 1u)
-            {
-                hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-                for (std::uint32_t k = 0; k < k_steps; ++k)
-                {
-                    for (std::uint32_t rut = 0; rut + 1u < S.rut_dim; ++rut)
-                    {
-                        hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB>();
-                    }
-                    if constexpr (high_fidelity)
-                    {
-                        hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both>();
-                        hal_lib::clear_dst_reg_addr();
-                    }
-                    else
-                    {
-                        hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::Both>();
-                    }
-                }
-            }
-            else
-            {
-                for (std::uint32_t k = 0; k < k_steps; ++k)
-                {
-                    for (std::uint32_t t = 0; t < S.t_dim; ++t)
-                    {
-                        hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + t);
-                        for (std::uint32_t rut = 0; rut + 1u < S.rut_dim; ++rut)
-                        {
-                            hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB>();
-                        }
-                        if constexpr (high_fidelity)
-                        {
-                            hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::Both>();
-                            hal_lib::clear_dst_reg_addr();
-                        }
-                        else
-                        {
-                            hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::Both>();
-                        }
-                    }
-                }
-            }
-        }
-        hal_lib::addr_mod::restore_addr_mod6();
-        return;
-    }
-
-    // Non-linear static fallback
-    constexpr hal::fpu::SourceRelease per_tile_rel = S.reuse_a ? hal::fpu::SourceRelease::SrcA : hal::fpu::SourceRelease::SrcB;
-    constexpr hal::AddressModifier fallback_mod    = high_fidelity ? hal::AddressModifier::AddrMod6 : hal::AddressModifier::AddrMod5;
-    if constexpr (high_fidelity)
-    {
-        constexpr hal_lib::addr_mod::Math rewind_all_reset_fidelity {
-            .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.clr = 1, .cr = 1}, .fidelity = {.clr = 1}};
-        hal_lib::addr_mod::set_with_bias<hal::AddressModifier::AddrMod6, rewind_all_reset_fidelity, false /*WriteBias*/>();
-    }
-    for (std::uint32_t k = 0; k < k_steps; ++k)
-    {
-        for (std::uint32_t t = 0; t < S.t_dim; ++t)
-        {
-            for (std::uint32_t rut = 0; rut < S.rut_dim; ++rut)
-            {
-                hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(
-                    dst_index + (S.reuse_a ? Cfg.ct_dim * t + rut : t + rut * Cfg.ct_dim));
-                if (rut + 1u < S.rut_dim)
-                {
-                    hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, fallback_mod, per_tile_rel>();
-                }
-                else
-                {
-                    hal_lib::no_mop_run_tile_static<S.effective_phases, replay_len, fallback_mod, hal::fpu::SourceRelease::Both>();
-                }
-            }
-        }
-    }
-    if constexpr (high_fidelity)
-    {
+        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
         hal_lib::addr_mod::restore_addr_mod6();
     }
 }

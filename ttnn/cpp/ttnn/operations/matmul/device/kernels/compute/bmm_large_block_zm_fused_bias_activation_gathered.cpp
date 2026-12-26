@@ -5,6 +5,9 @@
 #include <cstdint>
 
 #include "api/compute/matmul.h"
+#ifdef ARCH_BLACKHOLE
+#include "api/compute/experimental/matmul_specialized.h"
+#endif
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
@@ -17,16 +20,14 @@
 
 enum class CORE_TYPE : uint8_t { IDLE_CORE = 0, WORKER_CORE = 1, HOP_CORE = 2 };
 
-template <typename MmPartialsDFB>
-FORCE_INLINE void reload_from_cb_to_dst(
-    MmPartialsDFB& mm_partials_dfb,
-    uint32_t in0_dfb_id,
-    uint32_t in1_dfb_id,
-    bool in1_transpose_tile,
-    uint32_t out_subblock_num_tiles,
+template <
     uint32_t out_subblock_w,
     uint32_t out_subblock_h,
-    uint32_t in0_block_w) {
+    uint32_t in0_block_w,
+    bool in1_transpose_tile,
+    typename MmPartialsDFB>
+FORCE_INLINE void reload_from_cb_to_dst(
+    MmPartialsDFB& mm_partials_dfb, uint32_t in0_dfb_id, uint32_t in1_dfb_id, uint32_t out_subblock_num_tiles) {
     const uint32_t mm_partials_dfb_id = mm_partials_dfb.get_id();
     // Reconfigure input
     reconfig_data_format_srca(in1_dfb_id, mm_partials_dfb_id);
@@ -40,8 +41,13 @@ FORCE_INLINE void reload_from_cb_to_dst(
     mm_partials_dfb.pop_front(static_cast<uint16_t>(out_subblock_num_tiles));
     // Reconfigure srcA back
     reconfig_data_format_srca(mm_partials_dfb_id, in1_dfb_id);
+#ifdef ARCH_BLACKHOLE
+    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
+        in0_dfb_id, in1_dfb_id);
+#else
     matmul_block_init(
         in0_dfb_id, in1_dfb_id, static_cast<uint32_t>(in1_transpose_tile), out_subblock_w, out_subblock_h, in0_block_w);
+#endif
 }
 
 FORCE_INLINE uint32_t get_local_cb_rd_ptr(uint32_t dfb_id) {
@@ -284,8 +290,13 @@ void kernel_main() {
     constexpr bool spill = num_blocks > 1 && (out_block_num_tiles / out_subblock_num_tiles) > 1;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(in0_dfb_id, in1_dfb_id, mm_partials_dfb_ids[0]);
+#ifdef ARCH_BLACKHOLE
+    experimental::matmul_block_init<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
+        in0_dfb_id, in1_dfb_id);
+#else
     matmul_block_init(
         in0_dfb_id, in1_dfb_id, static_cast<uint32_t>(in1_transpose_tile), out_subblock_w, out_subblock_h, in0_block_w);
+#endif
     for (uint32_t b = 0; b < batch; b++) {
 #if defined(ENABLE_GLOBAL_CB) && !defined(STREAMING_IN1)
         uint32_t in1_dfb_start_addr = 0;
@@ -378,19 +389,23 @@ void kernel_main() {
                 for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
                     tile_regs_acquire();
                     if (enable_reload) {
-                        reload_from_cb_to_dst(
-                            mm_partials_dfb,
-                            input0_dfb_id,
-                            in1_dfb_id,
-                            in1_transpose_tile,
-                            out_subblock_num_tiles,
-                            out_subblock_w,
-                            out_subblock_h,
-                            in0_block_w);
+                        reload_from_cb_to_dst<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile>(
+                            mm_partials_dfb, input0_dfb_id, in1_dfb_id, out_subblock_num_tiles);
                     }
 
 #ifndef SKIP_COMPUTE
                     // Compute output sub-block
+#ifdef ARCH_BLACKHOLE
+                    experimental::
+                        matmul_block_k<out_subblock_w, out_subblock_h, in0_block_w, in1_transpose_tile, false, false>(
+                            input0_dfb_id,
+                            in1_dfb_id,
+                            in0_index_subblock_offset,
+                            in1_index_subblock_offset,
+                            0,
+                            unpadded_in0_block_w,
+                            in1_per_core_w);
+#else
                     const uint32_t dst_index =
                         0;  // start at 0, each call to matmul_block internally increments dst_index
                     uint32_t in0_index = in0_index_subblock_offset;  // offset into in0 block
@@ -414,6 +429,7 @@ void kernel_main() {
                         in1_index += in1_per_core_w;  // to stride down by 1 need to stride by in_per_core_w (should be
                                                       // called in1_block_w)
                     }
+#endif
 
 #endif  // SKIP_COMPUTE
 

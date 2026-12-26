@@ -172,9 +172,39 @@ void kernel_main() {
                 // Phase 1: Q@K^T -> scores and running row max.
                 {
                     // Use pack width 1 because Q tilize changes packer addrmods; wider packs need extra reinit.
+#ifdef ARCH_BLACKHOLE
+                    experimental::mm_no_mop_init_static<
+                        1,
+                        qsb,
+                        DHt,
+                        true,
+                        (DHt > 1),
+                        sdpa_matmul_fidelity_set,
+                        sdpa_matmul_fidelity>(cb_q_in, cb_k_src);
+#else
                     mm_no_mop_init_short(cb_q_in, cb_k_src, /*transpose=*/true, 1, qsb, DHt);
+#endif
                     configure_row_pack_width(cb_qk_im, 1);
                     for (uint32_t kt = 0; kt < Skt; ++kt) {
+#ifdef ARCH_BLACKHOLE
+                        blocked_matmul_and_pack_static<
+                            true,
+                            /*in1_stride=*/1,
+                            /*out_num_cols=*/KT_stride,
+                            1,
+                            qsb,
+                            DHt,
+                            (DHt > 1)>(
+                            cb_q_in,
+                            cb_k_src,
+                            cb_qk_im,
+                            /*in0_index_start=*/row_base * DHt,
+                            /*in1_index_start=*/k_slot_off + kt * DHt,
+                            /*row_subblock_idx=*/qg,
+                            /*out_col_offset=*/kt,
+                            /*inner_dim=*/DHt,
+                            /*skip_pack_configure=*/true);
+#else
                         blocked_matmul_and_pack<true, /*in1_stride=*/1, /*out_num_cols=*/KT_stride>(
                             cb_q_in,
                             cb_k_src,
@@ -188,6 +218,7 @@ void kernel_main() {
                             /*inner_dim=*/DHt,
                             /*matmul_stride=*/DHt,
                             /*skip_pack_configure=*/true);
+#endif
                     }
                     // Publish the band to UNPACK while holding wr_ptr for in-place sub_exp.
                     cb_push_back_hold_wr_ptr(cb_qk_im, qsb * KT_stride);
@@ -249,9 +280,39 @@ void kernel_main() {
                     qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                     // PV reads V as srcA and probabilities as srcB.
                     reconfig_data_format(cb_v_src, cb_qk_im);
+#ifdef ARCH_BLACKHOLE
+                    experimental::mm_no_mop_init_static<
+                        1,
+                        qsb,
+                        KT_stride,
+                        false,
+                        (Skt > 1),
+                        sdpa_matmul_fidelity_set,
+                        sdpa_matmul_fidelity>(cb_qk_im, cb_v_src);
+#else
                     mm_no_mop_init_short(cb_qk_im, cb_v_src, /*transpose=*/false, 1, qsb, Skt);
+#endif
                     configure_row_pack_width(out_cur.get_cb_id(), 1);
                     for (uint32_t vd = 0; vd < vDHt; ++vd) {
+#ifdef ARCH_BLACKHOLE
+                        blocked_matmul_and_pack_static<
+                            false,
+                            /*in1_stride=*/vDHt,
+                            /*out_num_cols=*/vDHt,
+                            1,
+                            qsb,
+                            KT_stride,
+                            (Skt > 1)>(
+                            cb_qk_im,
+                            cb_v_src,
+                            out_cur.get_cb_id(),
+                            /*in0_index_start=*/row_base * Skt,
+                            /*in1_index_start=*/v_slot_off + vd,
+                            /*row_subblock_idx=*/qg,
+                            /*out_col_offset=*/vd,
+                            /*inner_dim=*/Skt,
+                            /*skip_pack_configure=*/true);
+#else
                         blocked_matmul_and_pack<false, /*in1_stride=*/vDHt, /*out_num_cols=*/vDHt>(
                             cb_qk_im,
                             cb_v_src,
@@ -265,6 +326,7 @@ void kernel_main() {
                             /*inner_dim=*/Skt,
                             /*matmul_stride=*/KT_stride,
                             /*skip_pack_configure=*/true);
+#endif
                     }
                     pack_to_unpack_sync();                // publish held out_cur packs before flash combine
                     reconfig_data_format_srca(cb_qk_im);  // PV left srcA in cb_v_in's format; restore bf16

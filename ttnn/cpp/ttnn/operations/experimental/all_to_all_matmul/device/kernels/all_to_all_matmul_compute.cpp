@@ -14,6 +14,9 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/matmul.h"
+#ifdef ARCH_BLACKHOLE
+#include "api/compute/experimental/matmul_specialized.h"
+#endif
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/reg_api.h"
@@ -36,7 +39,11 @@ ALWI void matmul_slot_block(uint32_t cb_a, uint32_t cb_w, uint32_t cb_out, uint3
 
     reconfig_data_format(cb_w, cb_a);  // matmul: srcA = in1 (W), srcB = in0 (A)
     PACK((pack_reconfig_data_format(cb_out)));
+#ifdef ARCH_BLACKHOLE
+    experimental::matmul_block_init<sub_w, sub_h, Kt, false, false, (Kt > 1)>(cb_a, cb_w);
+#else
     matmul_block_init(cb_a, cb_w, /*transpose=*/false, sub_w, sub_h, Kt);
+#endif
 
     cb_wait_front(cb_a, n_msub * sub_h * Kt);
     cb_wait_front(cb_w, w_block_tiles);
@@ -45,9 +52,13 @@ ALWI void matmul_slot_block(uint32_t cb_a, uint32_t cb_w, uint32_t cb_out, uint3
         for (uint32_t n0 = 0; n0 < block_n; n0 += sub_w) {
             tile_regs_acquire();
             const uint32_t a0 = m * sub_h * Kt;
+#ifdef ARCH_BLACKHOLE
+            experimental::matmul_block_k<sub_w, sub_h, Kt, false, false, (Kt > 1)>(cb_a, cb_w, a0, n0, 0, Kt, block_n);
+#else
             for (uint32_t k = 0; k < Kt; ++k) {
                 matmul_block(cb_a, cb_w, a0 + k, (k * block_n) + n0, 0, /*transpose=*/false, sub_w, sub_h, Kt);
             }
+#endif
             tile_regs_commit();
             tile_regs_wait();
             if constexpr (compute_kernel_lib::get_fp32_dest_acc_enabled()) {

@@ -114,11 +114,7 @@ ALWI void mm_no_mop_reinit_short(
     uint32_t ct_dim = 1,
     uint32_t rt_dim = 1,
     uint32_t kt_dim = 1) {
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_reinit(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
-#else
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
-#endif
     // Both arches now re-derive operand tile geometry in reinit so 16x32 tiny-tile addrmods are
     // restored (previously the Blackhole branch dropped the cb ids and reset to full-32x32 addrmods).
     MATH((llk_math_matmul_reinit_no_mop<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
@@ -161,121 +157,8 @@ ALWI void mm_no_mop_reinit_short_fidelity(
     uint32_t ct_dim = 1,
     uint32_t rt_dim = 1,
     uint32_t kt_dim = 1) {
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_reinit(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
-#else
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
-#endif
     MATH((llk_math_matmul_reinit_no_mop<math_fidelity, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim)));
-}
-
-/**
- * Fused multi-k-step no-MOP matmul accumulation: accumulates @p k_steps consecutive contraction tiles
- * into the same output block in DST. On Blackhole, hoists unpack CB/bank/TMP_LO setup and advances
- * L1 tile addresses incrementally across @p k_steps.
- */
-template <MathFidelity math_fidelity = MATH_FIDELITY>
-ALWI void matmul_block_no_mop_k(
-    uint32_t in0_cb_id,
-    uint32_t in1_cb_id,
-    uint32_t in0_tile_index,
-    uint32_t in1_tile_index,
-    uint32_t idst,
-    const bool transpose,
-    uint32_t ct_dim,
-    uint32_t rt_dim,
-    uint32_t kt_dim,
-    uint32_t k_steps,
-    uint32_t in1_k_stride,
-    uint32_t in0_k_stride = 1) {
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_k(
-        in0_cb_id,
-        in1_cb_id,
-        in0_tile_index,
-        in1_tile_index,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        k_steps,
-        in1_k_stride,
-        in0_k_stride)));
-#else
-    UNPACK(({
-        for (uint32_t k = 0; k < k_steps; ++k) {
-            llk_unpack_AB_matmul(
-                in0_cb_id,
-                in1_cb_id,
-                in0_tile_index + k * in0_k_stride,
-                in1_tile_index + k * in1_k_stride,
-                ct_dim,
-                rt_dim,
-                kt_dim);
-        }
-    }));
-#endif
-    MATH(({
-        for (uint32_t k = 0; k < k_steps; ++k) {
-            llk_math_matmul_no_mop<math_fidelity, MM_THROTTLE>(in0_cb_id, in1_cb_id, idst, ct_dim, rt_dim);
-        }
-    }));
-}
-
-/**
- * Opt-in compile-time specialized Blackhole no-MOP matmul API for kernels with constexpr block dims.
- * Eliminates per-execute CB TensorShape derivation, folds TT_OP_REPLAY lengths to immediates, and
- * hoists DST write address setup across k_steps. Falls back to dynamic no-MOP on non-Blackhole arches.
- */
-template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, MathFidelity math_fidelity = MATH_FIDELITY>
-ALWI void mm_no_mop_init_short_static(uint32_t in0_cb_id, uint32_t in1_cb_id, const bool transpose = false) {
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_block_init<ct_dim, rt_dim, kt_dim>(in0_cb_id, in1_cb_id, transpose ? 1u : 0u)));
-    MATH((llk_math_matmul_init_no_mop_static<ct_dim, rt_dim, kt_dim, math_fidelity, MM_THROTTLE>(transpose)));
-#else
-    mm_no_mop_init_short_fidelity<math_fidelity>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim);
-#endif
-}
-
-template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, MathFidelity math_fidelity = MATH_FIDELITY>
-ALWI void mm_no_mop_reinit_short_static(uint32_t in0_cb_id, uint32_t in1_cb_id, const bool transpose = false) {
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_reinit<true /*FullFaceOnly*/>(
-        in0_cb_id, in1_cb_id, transpose ? 1u : 0u, ct_dim, rt_dim, kt_dim)));
-    MATH((llk_math_matmul_reinit_no_mop_static<ct_dim, rt_dim, kt_dim, math_fidelity, MM_THROTTLE>(transpose)));
-#else
-    mm_no_mop_reinit_short_fidelity<math_fidelity>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim);
-#endif
-}
-
-template <uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim, MathFidelity math_fidelity = MATH_FIDELITY>
-ALWI void matmul_block_no_mop_k_static(
-    uint32_t in0_cb_id,
-    uint32_t in1_cb_id,
-    uint32_t in0_tile_index,
-    uint32_t in1_tile_index,
-    uint32_t idst,
-    uint32_t k_steps,
-    uint32_t in1_k_stride,
-    uint32_t in0_k_stride = 1) {
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_block_k<ct_dim, rt_dim, kt_dim>(
-        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, k_steps, in1_k_stride, in0_k_stride)));
-    MATH((llk_math_matmul_no_mop_static<ct_dim, rt_dim, kt_dim, math_fidelity, MM_THROTTLE>(idst, k_steps)));
-#else
-    matmul_block_no_mop_k<math_fidelity>(
-        in0_cb_id,
-        in1_cb_id,
-        in0_tile_index,
-        in1_tile_index,
-        idst,
-        false,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        k_steps,
-        in1_k_stride,
-        in0_k_stride);
-#endif
 }
 
 }  // namespace ckernel

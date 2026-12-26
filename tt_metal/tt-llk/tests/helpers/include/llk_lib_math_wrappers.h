@@ -151,10 +151,10 @@ inline void _llk_math_reduce_block_max_row_reinit_wrapper_([[maybe_unused]] cons
 
 // Blackhole's LLK has no matmul_reinit_no_mop; this is the body of the Blackhole llk_api llk_math_matmul_reinit_no_mop.
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL>
-inline void _llk_math_matmul_reinit_no_mop_wrapper_(const bool transpose, const std::uint32_t ct_dim, const std::uint32_t rt_dim)
+inline void _llk_math_matmul_reinit_no_mop_wrapper_(
+    const bool transpose, [[maybe_unused]] const std::uint32_t ct_dim, [[maybe_unused]] const std::uint32_t rt_dim)
 {
-    matmul_configure_addrmod_reinit<math_fidelity, THROTTLE_LEVEL>(
-        transpose, TILE_R_DIM, TILE_C_DIM, TILE_R_DIM, TILE_C_DIM, false /*partial_face*/, ct_dim, rt_dim);
+    matmul_configure_addrmod_reinit<math_fidelity, THROTTLE_LEVEL>(transpose);
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
 

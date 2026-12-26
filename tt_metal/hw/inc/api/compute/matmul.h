@@ -117,10 +117,7 @@ ALWI void matmul_init(
     std::uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
-#ifdef ARCH_BLACKHOLE
-    MATH((llk_math_matmul_1x1_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose)));
-    UNPACK((llk_unpack_AB_matmul_1x1_init(in0_cb_id, in1_cb_id, transpose)));
-#elif !defined(ARCH_QUASAR)
+#ifndef ARCH_QUASAR
     MATH((llk_math_matmul_init<MATH_FIDELITY, MM_THROTTLE>(in0_cb_id, in1_cb_id, transpose)));
     UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose)));
 #else
@@ -187,16 +184,11 @@ ALWI void matmul_tiles(
     std::uint32_t in1_tile_index,
     std::uint32_t idst) {
     LLK_SAN_FUNCTION();
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_1x1(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index)));
-    MATH((llk_math_matmul_1x1<MATH_FIDELITY, MM_THROTTLE>(idst)));
-#else
     UNPACK((llk_unpack_AB_matmul(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index)));
 #ifndef ARCH_QUASAR
     MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE>(idst)));
 #else
     MATH((llk_math_matmul_tile(idst)));
-#endif
 #endif
 }
 
@@ -370,21 +362,6 @@ ALWI void matmul_block_k(
 #ifndef ARCH_QUASAR
     LLK_SAN_FUNCTION();
     state_configure(in1_cb_id, in0_cb_id, call_line);
-#ifdef ARCH_BLACKHOLE
-    UNPACK((llk_unpack_AB_matmul_k(
-        in0_cb_id,
-        in1_cb_id,
-        in0_tile_index,
-        in1_tile_index,
-        ct_dim,
-        rt_dim,
-        kt_dim,
-        k_steps,
-        in1_k_stride,
-        in0_k_stride)));
-    // Dynamic throttling is only available on Blackhole architecture
-    MATH((matmul_block_math_dynamic_throttle<row_mop>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, k_steps)));
-#else
     UNPACK(({
         for (std::uint32_t k = 0; k < k_steps; k++) {
             llk_unpack_AB_matmul(
@@ -397,6 +374,10 @@ ALWI void matmul_block_k(
                 kt_dim);
         }
     }));
+#ifdef ARCH_BLACKHOLE
+    // Dynamic throttling is only available on Blackhole architecture
+    MATH((matmul_block_math_dynamic_throttle<row_mop>(in0_cb_id, in1_cb_id, idst, transpose, ct_dim, rt_dim, k_steps)));
+#else
     MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim, k_steps)));
 #endif
 #else
@@ -414,215 +395,6 @@ ALWI void matmul_block_k(
             kt_dim,
             call_line);
     }
-#endif
-}
-
-#if defined(ARCH_BLACKHOLE) && defined(TRISC_MATH)
-template <std::uint32_t ct_dim, std::uint32_t rt_dim, std::uint32_t kt_dim, bool row_mop = false, bool k_gt_1 = true>
-ALWI void matmul_block_math_dynamic_throttle_static(
-    std::uint32_t in0_cb_id,
-    std::uint32_t in1_cb_id,
-    std::uint32_t idst,
-    const std::uint32_t transpose,
-    std::uint32_t k_steps = 1) {
-    LLK_SAN_FUNCTION();
-    constexpr ckernel::MatmulConfig unthrottled_cfg{
-        .ct_dim = ct_dim,
-        .rt_dim = rt_dim,
-        .kt_dim = kt_dim,
-        .fidelity = MATH_FIDELITY,
-        .dst_sync = DST_SYNC_MODE,
-        .throttle = MM_THROTTLE,
-        .row_mop = row_mop,
-        .k_gt_1 = k_gt_1,
-        .runtime_transpose = true,
-        .runtime_shapes = true,
-    };
-    constexpr ckernel::MatmulConfig throttled_cfg{
-        .ct_dim = ct_dim,
-        .rt_dim = rt_dim,
-        .kt_dim = kt_dim,
-        .fidelity = MATH_FIDELITY,
-        .dst_sync = DST_SYNC_MODE,
-        .throttle = MM_THROTTLE_MAX,
-        .row_mop = false,
-        .k_gt_1 = k_gt_1,
-        .runtime_transpose = true,
-        .runtime_shapes = true,
-    };
-    volatile std::uint32_t mm_throttle_en = *(throttle_ptr) % 2;
-    if (mm_throttle_en) {
-        if (throttled_mop_status != 1) {
-            MATH((llk_math_matmul_block_init<throttled_cfg>(in0_cb_id, in1_cb_id, transpose)));
-            throttled_mop_status = 1;
-        }
-        MATH((llk_math_matmul_block<throttled_cfg>(idst, k_steps)));
-    } else {
-        if (throttled_mop_status != 0) {
-            MATH((llk_math_matmul_block_init<unthrottled_cfg>(in0_cb_id, in1_cb_id, transpose)));
-            throttled_mop_status = 0;
-        }
-        MATH((llk_math_matmul_block<unthrottled_cfg>(idst, k_steps)));
-    }
-}
-#endif
-
-/**
- * Compile-time-geometry overload of matmul_block_init.
- * On Blackhole, resolves reuse_a, linear-Dest stepping, CFGSHIFTMASK, and 1x1 delegation at compile time.
- * On non-Blackhole architectures, forwards directly to the dynamic matmul_block_init.
- */
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    std::uint32_t kt_dim = 0,
-    bool row_mop = false,
-    bool k_gt_1 = true>
-ALWI void matmul_block_init(
-    std::uint32_t in0_cb_id,
-    std::uint32_t in1_cb_id,
-    const std::uint32_t transpose = 0,
-    std::uint32_t runtime_kt_dim = kt_dim,
-    std::uint32_t call_line = __builtin_LINE()) {
-#ifdef ARCH_BLACKHOLE
-    LLK_SAN_FUNCTION();
-    state_configure(in1_cb_id, in0_cb_id, call_line);
-#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    constexpr ckernel::MatmulConfig cfg{
-        .ct_dim = ct_dim,
-        .rt_dim = rt_dim,
-        .kt_dim = kt_dim,
-        .fidelity = MATH_FIDELITY,
-        .dst_sync = DST_SYNC_MODE,
-        .throttle = MM_THROTTLE,
-        .row_mop = row_mop,
-        .k_gt_1 = k_gt_1,
-        .runtime_transpose = true,
-        .runtime_shapes = true,
-    };
-    UNPACK((llk_unpack_AB_matmul_block_init<cfg>(in0_cb_id, in1_cb_id, transpose, runtime_kt_dim)));
-    MATH((llk_math_matmul_block_init<cfg>(in0_cb_id, in1_cb_id, transpose)));
-    MATH((throttled_mop_status = 0));
-#endif
-#else
-    matmul_block_init<row_mop>(
-        in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, (kt_dim != 0) ? kt_dim : runtime_kt_dim, call_line);
-#endif
-}
-
-/**
- * Compile-time-geometry overload of matmul_block.
- * On Blackhole, uses the specialized MatmulConfig block primitives; on other architectures, forwards to matmul_block.
- */
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    std::uint32_t kt_dim = 0,
-    bool row_mop = false,
-    bool k_gt_1 = true>
-ALWI void matmul_block(
-    std::uint32_t in0_cb_id,
-    std::uint32_t in1_cb_id,
-    std::uint32_t in0_tile_index,
-    std::uint32_t in1_tile_index,
-    std::uint32_t idst,
-    const std::uint32_t transpose = 0,
-    std::uint32_t runtime_kt_dim = kt_dim,
-    std::uint32_t call_line = __builtin_LINE()) {
-#ifdef ARCH_BLACKHOLE
-    LLK_SAN_FUNCTION();
-    state_configure(in1_cb_id, in0_cb_id, call_line);
-#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    constexpr ckernel::MatmulConfig cfg{
-        .ct_dim = ct_dim,
-        .rt_dim = rt_dim,
-        .kt_dim = kt_dim,
-        .fidelity = MATH_FIDELITY,
-        .dst_sync = DST_SYNC_MODE,
-        .throttle = MM_THROTTLE,
-        .row_mop = row_mop,
-        .k_gt_1 = k_gt_1,
-        .runtime_transpose = true,
-        .runtime_shapes = true,
-    };
-    UNPACK((llk_unpack_AB_matmul_block<cfg>(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, runtime_kt_dim)));
-    MATH((matmul_block_math_dynamic_throttle_static<ct_dim, rt_dim, kt_dim, row_mop, k_gt_1>(
-        in0_cb_id, in1_cb_id, idst, transpose, 1u)));
-#endif
-#else
-    matmul_block<row_mop>(
-        in0_cb_id,
-        in1_cb_id,
-        in0_tile_index,
-        in1_tile_index,
-        idst,
-        transpose,
-        ct_dim,
-        rt_dim,
-        (kt_dim != 0) ? kt_dim : runtime_kt_dim,
-        call_line);
-#endif
-}
-
-/**
- * Compile-time-geometry overload of matmul_block_k.
- * On Blackhole, fuses unpack across k_steps with hoisted CB/bank/TMP_LO setup and compile-time MatmulConfig math.
- * On other architectures, forwards directly to the dynamic matmul_block_k.
- */
-template <
-    std::uint32_t ct_dim,
-    std::uint32_t rt_dim,
-    std::uint32_t kt_dim = 0,
-    bool row_mop = false,
-    bool k_gt_1 = true>
-ALWI void matmul_block_k(
-    std::uint32_t in0_cb_id,
-    std::uint32_t in1_cb_id,
-    std::uint32_t in0_tile_index,
-    std::uint32_t in1_tile_index,
-    std::uint32_t idst,
-    const std::uint32_t transpose,
-    std::uint32_t k_steps,
-    std::uint32_t in1_k_stride,
-    std::uint32_t in0_k_stride = 1,
-    std::uint32_t runtime_kt_dim = kt_dim,
-    std::uint32_t call_line = __builtin_LINE()) {
-#ifdef ARCH_BLACKHOLE
-    LLK_SAN_FUNCTION();
-    state_configure(in1_cb_id, in0_cb_id, call_line);
-#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
-    constexpr ckernel::MatmulConfig cfg{
-        .ct_dim = ct_dim,
-        .rt_dim = rt_dim,
-        .kt_dim = kt_dim,
-        .fidelity = MATH_FIDELITY,
-        .dst_sync = DST_SYNC_MODE,
-        .throttle = MM_THROTTLE,
-        .row_mop = row_mop,
-        .k_gt_1 = k_gt_1,
-        .runtime_transpose = true,
-        .runtime_shapes = true,
-    };
-    UNPACK((llk_unpack_AB_matmul_block_k<cfg>(
-        in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, k_steps, in1_k_stride, in0_k_stride, runtime_kt_dim)));
-    MATH((matmul_block_math_dynamic_throttle_static<ct_dim, rt_dim, kt_dim, row_mop, k_gt_1>(
-        in0_cb_id, in1_cb_id, idst, transpose, k_steps)));
-#endif
-#else
-    matmul_block_k<row_mop>(
-        in0_cb_id,
-        in1_cb_id,
-        in0_tile_index,
-        in1_tile_index,
-        idst,
-        transpose,
-        ct_dim,
-        rt_dim,
-        (kt_dim != 0) ? kt_dim : runtime_kt_dim,
-        k_steps,
-        in1_k_stride,
-        in0_k_stride,
-        call_line);
 #endif
 }
 
