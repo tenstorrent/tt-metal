@@ -1,6 +1,6 @@
 """Prefill's sliding-window attention alone, on all chips, from raw q_a, kv_a and gate of golden inputs.
 
-  python -m models.autoports.tencent_hy4_1_flash.tests.test_p_swa layer T start end text [repeats]          (tools/djob.sh)
+  python -m models.autoports.tencent_hy4_1_flash.tests.test_p_swa layer T start end text [layer T start end text ...]   (tools/djob.sh; one mesh opening)
 Everything the kernels must not use is filled with large garbage: rows from `end` on, the ring outside the 1024 positions before
 `start`. Checks: values x gate per head and token against the same math in fp64 on the dequantised weights and against the golden,
 place and count of the output tiles, and the ring in DRAM bit by bit where the kernels must not write."""
@@ -67,11 +67,41 @@ def reference(layer, T, start, end, text):
     return d
 
 
-def main(layer, T, start, end, text, reps):
-    ref = reference(layer, T, start, end, text)
+def l1_size(T):
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import swa
+
+    return (swa.l1_map(T // 32, swa.Swa.COLS, 0)[1] + 4095) // 4096 * 4096
+
+
+def main(cases):
+    refs = [reference(*c) for c in cases]
+    from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import device as D
+
+    size, fixed, bad = max(l1_size(c[1]) for c in cases), {}, []
+    with mesh() as m:
+        # the stage's block starts 4096 bytes into the shared one, as in the chain
+        st = D.Stage(m, size + 4096)
+        st.write(np.zeros((4, 110, size // 4 + 1024), np.uint32))  # makes the tensor
+        for c, ref in zip(cases, refs):
+            t = threading.Timer(60, stalled)
+            t.daemon = True
+            t.start()
+            print("RES ==== layer", *c, flush=True)
+            try:
+                ok = case(m, st, size, fixed, ref, *c)
+            finally:
+                t.cancel()
+            print("RES", "FAIL " + str(ok) if ok else "PASS", *c, flush=True)
+            bad += [c] * bool(ok)
+    print("RES ALL", f"FAIL {bad}" if bad else "PASS", f"{len(cases)} cases")
+    sys.exit(bool(bad))
+
+
+def case(m, st, size, fixed, ref, layer, T, start, end, text):
+    """fixed: weights in DRAM by layer, kept from case to case. Returns the failed checks."""
     import torch, ttnn
     from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
-    from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
     from models.autoports.tencent_hy4_1_flash.tt.decode.program import hi_lo, bf16, ring_pages
     from models.autoports.tencent_hy4_1_flash.tt.prefill import device as D, plan as PL, swa
     from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
@@ -79,9 +109,8 @@ def main(layer, T, start, end, text, reps):
     R, n, rng = T // 32, end - start, np.random.default_rng(0)
     P, _ = PL.plan(layer, ["gate", "q_a", "kv_a"], 6, I.offsets(layer))
     cols = swa.Swa.COLS
-    defs, size = swa.l1_map(R, cols, 0)
-    size = (size + 4095) // 4096 * 4096
-    print(f"RES L1 {size} bytes per core; {swa.shape(R)}")
+    defs, used = swa.l1_map(R, cols, 0)
+    print(f"RES L1 {used} bytes per core; {swa.shape(R)}")
     junk = lambda *s: (rng.standard_normal(s) * 1e3).astype(np.float32)
     ins = {k: np.concatenate([ref[k], junk(T - n, ref[k].shape[1])]) for k in ("q_a", "kv_a", "gate")}
     # the ring: slot 1 of 3 of layer index 1; what is older than 1024 positions or not there yet is garbage
@@ -91,37 +120,34 @@ def main(layer, T, start, end, text, reps):
     ring[4, np.arange(first, start) % 1024] = rows[: start - first]
     mem = np.zeros((4, 110, size // 4), np.uint32)
     per = defs["PK_PER"]
-    with mesh() as m:
-        # the stage's block starts 4096 bytes into the shared one, as in the chain
-        st = D.Stage(m, size + 4096)
-        ringt = D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
-        page = D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64)
-        st.write(np.zeros((4, 110, size // 4 + 1024), np.uint32))  # makes the tensor
-        stage = swa.Swa(m, Checkpoint(), T, st.l1, 4096, [layer], (ringt, 3, [-1, layer]), page)
-        stage.inputs(start)
-        stage.defs["ROUND_V"] = int(os.environ.get("ROUND_V", "1"))
-        mem[:, :, :1024] = stage.control(P)
-        tl = {k: swa.tiles(np.concatenate([v, np.zeros((T, -v.shape[1] % 32), np.float32)], 1)) for k, v in ins.items()}
-        for i, (x, y) in enumerate(D.GRID):
-            for r in range(x * per, min(R, x * per + per)):
-                for j, (seg, hf) in enumerate(P[y][1]):
-                    at = (defs["P_IN"] + ((r - x * per) * cols + j) * 4096) // 4
-                    for c in range(4):
-                        mem[c, i, at : at + 1024] = tl[seg][r, hf // 32 + (c * 128 if seg == "gate" else 0)].view(np.uint32)
-        (_, program, tensors), = stage.programs(layer)
-        times = []
-        for k in range(reps):
-            st.fill(np.pad(mem, ((0, 0), (0, 0), (1024, 0))))
-            ttnn.generic_op(tensors, program)
-            ttnn.synchronize_device(m)
-            got = st.read()[:, :, 1024:]
-            sa, sb, sc = (got[:, :, a // 4 :][:, :, :16].astype(np.int64) for a in (0x140, 0x180, 0x1C0))
-            t0 = np.minimum(sa[..., 0], sb[..., 0]).min(1)[:, None, None]
-            times.append(((sb[..., 6].max(1) - t0[:, 0, 0]) / 1350).max())
-        after = np.stack([ttnn.to_torch(a).numpy().reshape(6 * 32, -1) for a in ttnn.get_device_tensors(ringt)]).astype(np.int64).astype(np.uint32)
-        if os.environ.get("DUMP"):  # chip 0's L1 and parked rows, for tests/p_swa_parts.py
-            park = {k: ttnn.to_torch(ttnn.get_device_tensors(stage.t[k])[0]).numpy().reshape(stage.t[k].shape[-2], -1) for k in ("qa", "lat", "kr", "gate")}
-            np.savez(f"{WORK}/dump_{layer}_{T}_{start}_{end}_{text}.npz", l1=got[0], defs=np.array(str(defs)), args=np.array([layer, T, start, end]), text=np.array(text), **park)
+    ringt = D.dram(m, np.repeat(np.stack([ring_pages(r) for r in ring]).reshape(1, -1, swa.LPAGE // 4), 4, 0), swa.LPAGE)
+    page = D.dram(m, np.tile(np.array([start, end, 7, 1] + [0] * 12, np.uint32), (4, 1)), 64)
+    fixed[layer] = fixed.get(layer) or swa.Fixed(m, Checkpoint(), [layer])
+    stage = swa.Swa(m, Checkpoint(), T, st.l1, 4096, [layer], (ringt, 3, [-1, layer]), page, fixed[layer])
+    stage.inputs(start)
+    stage.defs["ROUND_V"] = int(os.environ.get("ROUND_V", "1"))
+    mem[:, :, :1024] = stage.control(P)
+    tl = {k: swa.tiles(np.concatenate([v, np.zeros((T, -v.shape[1] % 32), np.float32)], 1)) for k, v in ins.items()}
+    for i, (x, y) in enumerate(D.GRID):
+        for r in range(x * per, min(R, x * per + per)):
+            for j, (seg, hf) in enumerate(P[y][1]):
+                at = (defs["P_IN"] + ((r - x * per) * cols + j) * 4096) // 4
+                for c in range(4):
+                    mem[c, i, at : at + 1024] = tl[seg][r, hf // 32 + (c * 128 if seg == "gate" else 0)].view(np.uint32)
+    (_, program, tensors), = stage.programs(layer)
+    times = []
+    for k in range(int(os.environ.get("REPS", "1"))):
+        st.fill(np.pad(mem, ((0, 0), (0, 0), (1024, 0))))
+        ttnn.generic_op(tensors, program)
+        ttnn.synchronize_device(m)
+        got = st.read()[:, :, 1024:]
+        sa, sb, sc = (got[:, :, a // 4 :][:, :, :16].astype(np.int64) for a in (0x140, 0x180, 0x1C0))
+        t0 = np.minimum(sa[..., 0], sb[..., 0]).min(1)[:, None, None]
+        times.append(((sb[..., 6].max(1) - t0[:, 0, 0]) / 1350).max())
+    after = np.stack([ttnn.to_torch(a).numpy().reshape(6 * 32, -1) for a in ttnn.get_device_tensors(ringt)]).astype(np.int64).astype(np.uint32)
+    if os.environ.get("DUMP"):  # chip 0's L1 and parked rows, for tests/p_swa_parts.py
+        park = {k: ttnn.to_torch(ttnn.get_device_tensors(stage.t[k])[0]).numpy().reshape(stage.t[k].shape[-2], -1) for k in ("qa", "lat", "kr", "gate")}
+        np.savez(f"{WORK}/dump_{layer}_{T}_{start}_{end}_{text}.npz", l1=got[0], defs=np.array(str(defs)), args=np.array([layer, T, start, end]), text=np.array(text), **park)
     ok = []
     # output
     home, out = defs["P_HOME"] // 4, np.zeros((4, T, 16, 256), np.float32)
@@ -167,8 +193,7 @@ def main(layer, T, start, end, text, reps):
         v = sc[..., i][sc[..., 7] > 0] / 1350
         print(f"RES   waits for {name:16s} first {v.min():7.1f}  median {np.median(v):7.1f}  last {v.max():7.1f}")
     print(f"RES SUMMARY layer {layer} T {T} start {start} end {end} {text}: {', '.join(f'{v:.1f}' for v in times)} us")
-    print("RES", "FAIL " + str(ok) if ok else "PASS")
-    sys.exit(bool(ok))
+    return ok
 
 
 if __name__ == "__main__":
@@ -176,7 +201,5 @@ if __name__ == "__main__":
     if a[0] == "ref":
         reference(int(a[1]), int(a[2]), int(a[3]), int(a[4]), a[5])
         sys.exit()
-    _t = threading.Timer(100, stalled)
-    _t.daemon = True
-    _t.start()
-    main(int(a[0]), int(a[1]), int(a[2]), int(a[3]), a[4], int(a[5]) if len(a) > 5 else 1)
+    assert len(a) % 5 == 0
+    main([(*map(int, a[i : i + 4]), a[i + 4]) for i in range(0, len(a), 5)])

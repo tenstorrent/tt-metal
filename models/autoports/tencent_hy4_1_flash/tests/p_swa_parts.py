@@ -1,13 +1,13 @@
-"""Checks the parts of a sliding-window run that test_p_swa left in work/pk/dump.npz (DUMP=1; host only): parked rows, and per core
-queries, K, V, exponentials of the last pass against fp64. For finding which stage is wrong."""
-import ast
+"""Checks the parts of a sliding-window run that test_p_swa left in work/pk/dump_<case>.npz (DUMP=1; the file is the argument; host only):
+parked rows, and per core queries, K, V, exponentials of the last pass against fp64. For finding which stage is wrong."""
+import ast, sys
 import numpy as np
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.tests.test_image import decode
 from models.autoports.tencent_hy4_1_flash.tt.prefill import swa
 from models.autoports.tencent_hy4_1_flash.tt.weights.image import Source
 
-z = np.load("/home/ttuser/bringup-hy41-opus56/work/pk/dump.npz")
+z = np.load(sys.argv[1])
 D, (layer, T, start, end), g = ast.literal_eval(str(z["defs"])), z["args"], Golden(str(z["text"]))
 l1, R, P, n = z["l1"], T // 32, min(16, start // 32), end - start
 rel = lambda a, b: np.linalg.norm(a - b) / np.linalg.norm(b)
