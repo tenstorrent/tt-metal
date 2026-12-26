@@ -1,12 +1,9 @@
 // Prefill, glue, every core: scores and keys of its tokens from the cores of their tile rows (16 fp32 tiles each), results to the
-// index cores. On the bank-side cores also the zeros behind the inbox (128 words at the second common argument).
+// index cores. On the bank-side cores also the zeros behind the inbox (128 words at the second common argument). G_SHARED: they lie
+// among the scores and keys that this core may hold for others, and wait until the row's 32 tokens have been fetched.
 #include "p_g_top.hpp"
 void kernel_main() {
     const uint32_t X = get_common_arg_val<uint32_t>(0), key = get_common_arg_val<uint32_t>(2), score = get_common_arg_val<uint32_t>(3), me = get_arg_val<uint32_t>(0);
-    if (get_arg_val<uint32_t>(1)) {
-        volatile uint32_t* z = W32(X + get_common_arg_val<uint32_t>(1));
-        for (uint32_t i = 0; i < 128; ++i) z[i] = 0;
-    }
     constexpr uint32_t N = PT / PNI;
     const uint32_t n = top_tokens(me);
     for (uint32_t j = 0; j < n; ++j) {
@@ -23,6 +20,9 @@ void kernel_main() {
         if (j % 3 == 2 || j + 1 == n) {
             noc_async_read_barrier();
             W32(X + TOP_READY)[0] = j + 1;
+#ifdef G_SHARED
+            for (uint32_t k = j / 3 * 3; k <= j; ++k) noc_semaphore_inc(at(X, (me + k * NHOME) / 32, X + TOP_READ), 1);
+#endif
         }
     }
     for (uint32_t j = 0; j < n; ++j) {
@@ -33,4 +33,13 @@ void kernel_main() {
         noc_async_write(from + TOP_WTS, at(X, WK + t / N, X + WTS + t % N * TOPK * 4), TOPK * 4);
     }
     noc_async_write_barrier();
+    if (get_arg_val<uint32_t>(1)) {
+#ifdef G_SHARED
+        while (me < PT / 32 && *W32(X + TOP_READ) < 32) invalidate_l1_cache();
+#endif
+        volatile uint32_t* z = W32(X + get_common_arg_val<uint32_t>(1));
+        for (uint32_t i = 0; i < 128; ++i) z[i] = 0;
+        (void)z[127];
+    }
+    noc_async_atomic_barrier();
 }

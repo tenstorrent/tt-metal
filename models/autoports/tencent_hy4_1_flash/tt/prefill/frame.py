@@ -297,6 +297,10 @@ class Edge:
             pages = S.tables(S.to_all(R, 96, S.boundary(R, 0), S.mm_home(R, 6, home)), f.xyl).shape[2] * 4 // PAGE
             self.scratch = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t + 2}", self.scratch, pages * PAGE + 16 * 4096, t + 2, t + 2)
+        # what the first shuffle sends may belong to another Frame's regions: seen here only by what is placed at step t
+        source = ("source", min(out_at(r, k)[1] for r in range(R) for k in range(96)) if out_at else end, 0, t, t)
+        source = (source[0], source[1], end - source[1], t, t)
+        f.regions.append(source)
         rest = dict(B_OUT=n * 2048, B_S=5 * 4096 + (len(g[0]) + 3) // 4 * 4 * 2048, B_WN=n * 4096, B_F=4 * n * 2048, B_V=4 * n * 2048, B_OS=n * 4096, B_X=n * 4096, B_K=4096)
         for k, v in rest.items():
             early = out_at and k in ("B_WN", "B_F", "B_K")  # constants: the shuffle before the boundary brings them
@@ -306,6 +310,7 @@ class Edge:
             at = f.top - pages * PAGE - 16 * 4096
             f.region(f"scratch {t}", at, pages * PAGE + 16 * 4096, t, t)
             self.out = self.tab1, pages, CTL, at, (), where
+        f.regions.remove(source)
         if home:
             self.tab2, self.pages2, self.where2 = f.table(S.to_all(R, 96, S.boundary(R, d["B_OUT"]), S.mm_home(R, 6, home)))
             assert self.scratch + self.pages2 * PAGE + 16 * 4096 <= f.top
@@ -708,8 +713,13 @@ class Mlp:
         """untilized expert inputs to their tokens' home cores; the 16 experts of every token to the index cores"""
         f, X, on = self.f, self.X, GRID[: self.f.R]
         top = f.fit("top 16", -(-f.T // NHOME) * 4096, 4, 4) - X
-        p, d = self._rows("G_PUSH", rows, self.u), [*self.xdefs.items(), ("G_TOP", top)]
-        ks = [p.kernels[0], kernel("p_g_top.cpp", FULL, dm(1, 0), {c: [i, c in self.readers] for i, c in enumerate(GRID)}, [f.B() + X, self.xdefs["PINB"] + 32 * 3072, key - X, score - X], d)]
+        # the inbox trailers that have to be zero lie in the tile rows of small chunks: cleared there when all have read them
+        tr = X + self.xdefs["PINB"] + 32 * 3072
+        assert all(a + s <= tr or tr + 512 <= a for n, a, s, *_ in f.regions if n in ("top 16", "untilized", "experts' ids, weights, rows"))
+        assert tr >= self.u + 48 * 2048  # nor in what the untilize reads
+        shared = tr < self.u + 48 * 2048 + 131072
+        p, d = self._rows("G_PUSH", rows, self.u), [*self.xdefs.items(), ("G_TOP", top)] + [("G_SHARED", 1)] * shared
+        ks = [p.kernels[0], kernel("p_g_top.cpp", FULL, dm(1, 0), {c: [i, c in self.readers] for i, c in enumerate(GRID)}, [f.B() + X, tr - X, key - X, score - X], d)]
         for rows, cores in ((True, on), (False, GRID[self.f.R :])):
             ks.append(kernel("p_g_top_c.cpp", crs(cores), compute("HiFi4"), {c: [GRID.index(c)] for c in cores}, [f.B() + X], d + [("G_ROWS", 1)] * rows))
         return ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=list(p.cbs))

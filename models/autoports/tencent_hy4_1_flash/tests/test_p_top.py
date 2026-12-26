@@ -34,13 +34,17 @@ def case(m, wt, ck, layer, T, text):
             c, o = at(r, k)
             by[:, c, o : o + 2048] = h[r, k].view(np.uint8)
     f.st.fill(mem)
-    for name, p, io in M.programs(w, w, off["expert_base"])[:4]:
+    for k, (name, p, io) in enumerate(M.programs(w, w, off["expert_base"])[:4]):
+        if k == 3:  # the keys as the choice finds them: it may clear or overwrite them
+            x0 = f.st.read().view(np.uint8).reshape(4, 110, -1)
         ttnn.generic_op(io, p)
         ttnn.synchronize_device(m)
     x = f.st.read().view(np.uint8).reshape(4, 110, -1)
+    tr = M.X + M.xdefs["PINB"] + 32 * 3072
+    zero = not any(x[:, F.GRID.index(c), tr : tr + 512].any() for c in M.readers)
     f.st.free()
     word = lambda a, t: np.ascontiguousarray(a).view(t)
-    pick = lambda c, o: untile(np.stack([word(x[c, r, o : o + 65536], np.float32).reshape(16, 1024) for r in range(R)]))
+    pick = lambda c, o: untile(np.stack([word(x0[c, r, o : o + 65536], np.float32).reshape(16, 1024) for r in range(R)]))
     n, cores, bad = T // 32, [y * 11 + a for a, y in M.workers[:32]], []
     for c in range(4):
         ids = np.concatenate([word(x[c, i, M.X + 0xC000 :][: n * 32], np.uint16).reshape(n, 16) for i in cores])
@@ -56,8 +60,8 @@ def case(m, wt, ck, layer, T, text):
             bad.append((c, int(d.sum()), int(e.sum())))
     top, gold = ids, g.stage(layer, "top_ids")[:T].numpy()
     same = np.mean([set(a) == set(b) for a, b in zip(top.tolist(), gold.tolist())])
-    print(f"RES SUMMARY top 16, layer {layer} T {T} {text}: tokens with other ids or weights than the definition (chip, ids, weights): {bad or 'none'}; with the golden set {same:.3f}", flush=True)
-    return bool(bad) or not same > 0.8
+    print(f"RES SUMMARY top 16, layer {layer} T {T} {text}: tokens with other ids or weights than the definition (chip, ids, weights): {bad or 'none'}; the experts' inbox trailers are zero {zero}; with the golden set {same:.3f}", flush=True)
+    return bool(bad) or not zero or not same > 0.8
 
 
 def main(cases):
