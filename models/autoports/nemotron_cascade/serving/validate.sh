@@ -11,7 +11,7 @@ fi
 mode=--prefix
 for test_name in "$@"; do
     case "$test_name" in
-        chat|point|cache|mixed|quick-sweep|sweep|probe) ;;
+        chat|point|cache|mixed|quick-sweep|sweep|probe|packed) ;;
         replay)
             [[ $# == 1 && ! -e teacher-plan.jsonl ]] || {
                 echo "Run replay alone in a fresh job" >&2

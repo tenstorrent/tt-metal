@@ -1585,3 +1585,15 @@ generator, actual 0.376 h device shared with the main run ledger.
   `tt.test_packed` checks seeded IDs, every logit at prefill and
   four permuted followups after poisoning prior states. At eight
   clients it also compares every recurrent and KV cache byte.
+* 15:07:25–15:09:10 UTC, estimate 0.05 h, actual 0.029 h.
+  In the two db4ecd5fea7 mixed rounds the first 16 requests
+  arrived in prefill groups of 1, 8 and 7. Adapter times were
+  42.844/343.820/310.070 and 46.440/372.645/307.223 ms. Thus
+  the two larger groups can benefit without waiting for a batch.
+  `validate.sh packed` adds a separate optional HTTP exercise with
+  16 distinct one-page clients, seeds above 2^58 and 32–62 new
+  tokens. Compare 752 response IDs concurrently, independently
+  and in reverse launch order, with fresh cache namespaces. The
+  loopback server passed the complete suite including these cases.
+  On shutdown the adapter prints actual packed calls by width.
+  The earlier prefix cache, cancellation and reload probes passed.

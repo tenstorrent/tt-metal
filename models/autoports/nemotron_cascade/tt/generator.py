@@ -107,6 +107,8 @@ class Generator:
             self.model.decode(tokens, tokens[:, 0], list(range(batch)), table)
 
     def close(self):
+        if self.packed:
+            print("Cascade packed prompt calls", {k: p.calls for k, p in self.packed.items()}, flush=True)
         if self.prefix is not None:
             import vllm_tt_plugin
 

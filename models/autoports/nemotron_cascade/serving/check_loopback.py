@@ -152,6 +152,9 @@ def check(directory, server):
     assert rows[-2]["rows"][0]["cached"] == 29952
     assert rows[-1]["rows"][0]["cached"] == 0
     case("probe", "repeat", "--baseline", str(directory / "first.jsonl"))
+    packed = case("packed", "packed")
+    assert packed[0]["sampling_seed"] == packed[-1]["sampling_seed"][::-1]
+    assert len(set(packed[0]["sampling_seed"])) == 16 and len(packed) == 18
     rows = case("cache", "cache")
     assert rows[1]["rows"][0]["cached"] == 4224
     assert len(rows[-1]["rows"]) == 8 and rows[-1]["sampling_seed"] == (1 << 58) + 125

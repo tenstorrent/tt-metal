@@ -156,7 +156,7 @@ def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None, dr
                 n,
                 greedy=greedy,
                 first=event,
-                draw_seed=draw_seed,
+                draw_seed=draw_seed[i] if isinstance(draw_seed, list) else draw_seed,
                 barrier=gate,
                 salt=salt,
                 delay=i * 0.045 if stagger else 0,
@@ -179,7 +179,9 @@ def submit(model, cases, greedy=False, stagger=False, mixed=False, salt=None, dr
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["sweep", "quick-sweep", "point", "mixed", "probe", "standin", "cache"])
+    parser.add_argument(
+        "mode", choices=["sweep", "quick-sweep", "point", "mixed", "probe", "standin", "cache", "packed"]
+    )
     parser.add_argument("directory", type=Path, help="job directory containing sampling_counts.bin")
     parser.add_argument("out", type=Path, help="new JSONL results file")
     parser.add_argument("--baseline", type=Path)
@@ -318,6 +320,21 @@ def main():
             if cold[0]["cached"] not in (None, 0) or any(r["cached"] != 2048 for r in warm):
                 raise AssertionError("Expected eight 2,048-token hits after one cold prompt")
             compare(cold * 8, warm)
+        elif args.mode == "packed":
+            # Seed each request separately. Reverse client submission order
+            # in the final wave while retaining the same prompt/seed pairs.
+            cases = [(prompt(128, 99651 + i), 32 + 2 * i) for i in range(16)]
+            seeds = [(1 << 58) + 773 * i for i in range(16)]
+            concurrent = record("packed", cases, draw_seed=seeds, salt=f"cold-{seed}")
+            solo = [
+                record(f"serial-{i}", [case], draw_seed=seeds[i], salt=f"solo-{seed}-{i}")[0]
+                for i, case in enumerate(cases)
+            ]
+            reverse = record("reverse", cases[::-1], draw_seed=seeds[::-1], salt=f"again-{seed}")
+            if any(row["cached"] not in (0, None) for row in concurrent + solo + reverse):
+                raise AssertionError("Independent prompts require three cold runs")
+            compare(solo, concurrent)
+            compare(solo, reverse[::-1])
         elif args.mode == "probe":
             cases = probe_cases()
             concurrent = record("staggered", cases, greedy=True, stagger=True)
