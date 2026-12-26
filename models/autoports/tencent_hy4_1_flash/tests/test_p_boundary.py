@@ -90,6 +90,11 @@ def main(l, Ts):
                 V, F = b16(defs["B_V"], 4 * n), b16(defs["B_F"], 4 * n)
                 sv = np.stack([tiles(want[0][:32, i, k])[0] for i in range(4)], 1).reshape(-1, 1024)
                 print("RES V per tile", np.round([d(V[t], sv[t]) for t in range(4 * n)], 4))
+                cand = np.concatenate([sv, np.zeros((1, 1024))])
+                for t in (0, 1, 2):
+                    ds = [np.linalg.norm(V[t] - q) / np.linalg.norm(sv[t]) for q in cand]
+                    print("RES V tile", t, "is closest to", int(np.argmin(ds)), "distance", round(min(ds), 4), "by face", [int(np.argmin([np.linalg.norm(V[t, 256 * f : 256 * f + 256] - q[256 * f2 : 256 * f2 + 256]) for q in cand for f2 in range(4)])) for f in range(4)],
+                          "first values", V[t, :4], "want", sv[t, :4], "bits", hex(int(b[defs["B_V"] // 4 + t * 512])), "ratio", np.round(V[t, :4] / sv[t, :4], 3))
                 page = pages[j * n : (j + 1) * n]
                 print("RES F equal", (b[defs["B_F"] // 4 :][: 4 * n * 512] == page[:, 8192:].copy().view(np.uint32).reshape(-1)).all(), "norms equal", (b[defs["B_WN"] // 4 :][: 2 * n * 1024] == page[:, :8192].copy().view(np.uint32).reshape(-1)).all())
                 m = np.einsum("tih,kih->tk", want[0], fn, optimize=True) / np.sqrt((want[0] ** 2).mean((1, 2))[:, None] + 1e-5)
