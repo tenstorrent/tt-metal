@@ -305,11 +305,11 @@ class Program:
         at = [("DSA_ARG0", str(len(common)))]
         ks, K = [], ttnn.KernelDescriptor
 
-        def add(src, cores, args, config, ct=(), common=common, defs=()):
+        def add(src, cores, args, config, ct=(), common=common, defs=(), opt=None):
             ra = ttnn.RuntimeArgs()
             for x, y in cores:
                 ra[x][y] = args((x, y))
-            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=self.defs + list(defs), runtime_args=ra, common_runtime_args=common, config=config))
+            ks.append(K(kernel_source=KD + src, source_type=K.SourceType.FILE_PATH, core_ranges=crs(cores), compile_time_args=list(ct), defines=self.defs + list(defs), runtime_args=ra, common_runtime_args=common, config=config, **({"opt_level": opt} if opt else {})))
 
         def dm(noc, risc):
             return ttnn.DataMovementConfigDescriptor(processor=[P.RISCV_0, P.RISCV_1][risc], noc=[N.NOC_0, N.NOC_1][noc])
@@ -343,11 +343,16 @@ class Program:
         add("s_hub_dm.cpp", [r.hub], lambda c: [a & 0xFF, a >> 8, b & 0xFF, b >> 8, 110, self.xy(r.lanes[0])], dm(1, 0))
         add("s_hub_c.cpp", [r.hub], lambda c: [], cc([0]))
         at = [("DSA_ARG0", str(len(kw)))]
+        # window and sparse kernels of a K core must fit the kernel buffer together (68.8 KB of text): the compute kernel for size. O2 (tests): that one
+        # at O2, the data movement for size
+        level = ttnn._ttnn.operations.experimental.fabric_mux.KernelBuildOptLevel
+        alt = os.environ.get("HY41_SPEC_OPT") == "O2"
+        opt = {"s_k_c.cpp": level.O2 if alt else level.Os} | ({"s_k_a.cpp": level.Os, "s_k_b.cpp": level.Os} if alt else {})
         for src, cfg in (("s_k_a.cpp", dm(0, 1)), ("s_k_b.cpp", dm(1, 0)), ("s_k_c.cpp", cc([5] + ([S.C_F32, S.C_INT] if self.dsa else []), False, ttnn.MathFidelity.HiFi3))):
             if self.swa or self.dsa:
-                add(src, r.k, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at)
+                add(src, r.k, lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at, opt=opt.get(src))
             if self.dsa:
-                add(src, r.d[U:], lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at + [("K_SPARSE_ONLY", "1")])
+                add(src, r.d[U:], lambda c: [r.d.index(c)], cfg, common=kw + sparse, defs=at + [("K_SPARSE_ONLY", "1")], opt=opt.get(src))
         p = ttnn.ProgramDescriptor(kernels=ks, semaphores=[], cbs=self._cbs())
         nid = lambda i: m.get_fabric_node_id(ttnn.MeshCoordinate(0, i % 4))
         for h, c in enumerate(r.lanes):

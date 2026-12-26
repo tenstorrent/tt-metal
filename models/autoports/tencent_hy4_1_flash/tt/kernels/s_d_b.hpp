@@ -106,7 +106,7 @@ void hub_cut(uint32_t row) {
         command(1, 0);
         take(SB);
         const uint32_t gen = rounds & 1, l0 = arg(A_LXY), LB = arg(A_L) + row * L_SIZE;
-        noc_async_write(B + YSUM, at(l0, LB + LX2), 1024);
+        noc_async_write(B + YSUM, at(l0, LB + lx2(gen)), 1024);
         noc_async_writes_flushed();
         noc_semaphore_inc(at(l0, LB + L_OWN + 32), 1);
         noc_async_write(B + YSUM, get_noc_addr(B + YXIN + (gen * 4 + chip) * 1024), 1024);
