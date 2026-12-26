@@ -1,4 +1,4 @@
-Current item — validate targeted gate sends on full decode and padded batches | 2026-12-26T22:06:07Z | Next — check combined server and grouped RMS bound | B1 32768 DRAM 67.00%
+Current item — compact FP32 prompt RMS traffic for grouped experts | 2026-12-26T22:08:59Z | Next — compare exact full traces and check combined accuracy | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1561,3 +1561,7 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 592596d4c46 measured .0306 h including JIT. The 24-layer control includes one repeated first layer to close the TP ping-pong. B16 baseline 15.4943 ms, score rows only 15.3762, with only score readiness 15.2886, only merge readiness 15.2952, both 15.2439. B6 equivalent 8.5483/8.4307/8.3847/8.4213/8.3311. Active-row multicast without/with targeted merge B16 15.4905/15.4358, B6 8.6265/8.5600. All outputs matched on four chips. Keep testing point-to-point plus both signals. Savings at full B16/6 .2504/.2172 ms vs ~.04 ms expected. Median at all nonzero occupancies .2140/.2259, wins at all 22 tested. The two intervals between the initial gather and schedule completion dropped from 35382 to 23561 median E1 clocks at B16, including the shared activation exchange. Payload arithmetic understated the effect of skew and competition for the network.
 * Full comparison estimate .17 h CPU and .18 h device. Preserve the serving sampler and the weight formats including the five BFP8_B layers. Require exact logits, sampled IDs and union counts after 13 matched inputs and an additional 96 recurrent steps, contexts 4096 and 32768. Check independent padded occupancies for B2/4/8 as well. Target .15–.21 ms on live traffic. If both formats do not benefit, retain only the verified improvements.
+
+### Grouped expert RMS
+
+* Estimate .23 h implementation and verification, .07 h device. Prompt projection reported a 4026-cycle saving per inverse with contiguous FP32 sums. In the expert program, each group of 128 tokens writes 48 × 4096 bytes of independent partial norms and broadcasts another 4 × 4096 bytes to each worker. The consumers only need 32 entries per tile. Reuse the projection kernel's packed reduction on all 12 contributions and multicast the first 128 bytes of each inverse. The 48 KiB gathered by each of four workers has a 1.14 µs transfer floor vs .036 packed, before packing and expansion. With 184 groups per T1024, expect .3–.55 ms overall or .04–.07 ms per page. Test across both formats of paired expert weights and shortened last blocks. No new allocations, no changes in inverse precision, digit order or accumulation order.
