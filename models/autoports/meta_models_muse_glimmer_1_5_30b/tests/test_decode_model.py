@@ -62,6 +62,25 @@ def accuracy(mesh, m, steps, blocks, kw):
     free(dec)
 
 
+def timeline(dec):
+    """stage times of the last layer of the last step, us after its attention input left the stream cores: earliest-latest core"""
+    raw = D.read_sharded(dec.sync, dec.cores).to(torch.int64)[0, :, 0, 1024 : 1024 + 192] & 0xFFFFFFFF
+    at = lambda cs: raw[[dec.cores.index(c) for c in cs]]  # noqa: E731
+    t0 = at(dec.st)[:, 64 + 11].min()
+    kinds = [("stream n", dec.st, 64, {11: "h out", 12: "h in", 20: "partials in", 13: "qkvg out", 14: "o in", 15: "o part out", 16: "landed", 17: "inv", 1: "h2 out", 2: "h2 in",
+                                       3: "inv2", 4: "f out", 5: "f in", 6: "down out", 7: "landed", 8: "sums", 9: "inv"}),
+             ("prep n", D.PREP[: dec.valid], 64, {1: "qkvg in", 5: "Q ready", 2: "Q sent", 3: "sums in", 4: "row out"}),
+             ("sdpa n", dec.sd, 64, {0: "first Q", 1: "last Q", 2: "last sum out", 3: "leader in", 4: "leader out"})]
+    if dec.help:
+        for h in range(2):
+            kinds += [(f"help{h} b", dec.helpers[h][:24], 0, {0: "go", 1: "QKVG read", 2: "KV read", 3: "GU read"}),
+                      (f"help{h} n", dec.helpers[h][:24], 64, {5: "h in", 6: "qkvg part out", 8: "h2 in", 9: "gu part out"})]
+    for nm, cs, o, names in kinds:
+        q = (at(cs) - t0).double() / 1350
+        q = torch.where(q.abs() > 3000, torch.nan, q)
+        print(f"MARK {nm}: " + ", ".join(f"{t} {q[:, o + i].nanmean():.1f} <{torch.nan_to_num(q[:, o + i], nan=-9999).max():.1f}" for i, t in names.items()), flush=True)
+
+
 def timing(mesh, m, rows_list, blocks, ctxs, kw):
     for rows in rows_list:
         dec = D.Decode(mesh, **m, rows=rows, valid=rows, max_blocks=8192, **kw)
@@ -86,6 +105,8 @@ def timing(mesh, m, rows_list, blocks, ctxs, kw):
             if os.environ.get("MUSE_STALL"):  # by the group being read; the consumer is a ring behind
                 b = (bins() - was) / n; k = len(m["weights"])
                 print("TIME DRAM idle us per layer: A " + " ".join(f"{v/k:.1f}" for v in b[:4]) + " | M " + " ".join(f"{v/k:.1f}" for v in b[4:17]) + f" | sum {b[:17].sum()/k:.1f}, head {b[17]:.1f}", flush=True)
+        if os.environ.get("MUSE_MARKS"):
+            timeline(dec)
         print(f"TIME ring {dec.ring // 1024} KB", flush=True)
         ttnn.release_trace(mesh, tid)
         free(dec)

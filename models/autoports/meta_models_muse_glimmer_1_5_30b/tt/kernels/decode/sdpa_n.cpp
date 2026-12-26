@@ -51,6 +51,7 @@ void kernel_main() {
     auto assist = [&](uint32_t g, uint32_t tiles, uint32_t count) {
         if (part < 2) {
             d::wait_ge(d::word(SYNC, d::F_COL), (gathers + g) * d::STREAMS);
+            d::mark(SYNC, tiles == 3 ? 5 : 8);
             token(d::T_AH);
             cb_wait_front(d::HP, 12);
             noc_async_write(get_read_ptr(d::HP), get_noc_addr(sx, sy, A_GH + part * 12 * d::TB32), tiles * d::TB32);
@@ -60,6 +61,7 @@ void kernel_main() {
             noc_async_write(reinterpret_cast<uint32_t>(f), get_noc_addr(sx, sy, SYNC + 16 * (d::F_GH + part)), 4);
             noc_async_writes_flushed();
             cb_pop_front(d::HP, 12);
+            d::mark(SYNC, tiles == 3 ? 6 : 9);
         }
     };
     for (uint32_t l = 0; l < LAYERS; ++l) {

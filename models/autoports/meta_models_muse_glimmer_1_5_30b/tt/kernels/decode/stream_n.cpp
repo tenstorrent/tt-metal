@@ -197,6 +197,7 @@ void kernel_main() {
             if (me < 24) {
                 partials(2 * n_att - 1);
             }
+            d::mark(sync, 20);
             read_w(half++);
             send_qkvg();
             d::mark(sync, 13);

@@ -45,10 +45,12 @@ void kernel_main() {
                 invalidate_l1_cache();
                 s.retire();
             } while (static_cast<int32_t>(*f - layer) < 0);
+            d::mark(SYNC, 0);
             if (a_lines) {
                 s.drain();
                 w.run(get_arg_val<uint32_t>(h + l) + (d::AOWN + (part ? d::AA : 0)) * UA * 64, part ? d::AB : d::AA, UA * 64);
                 w.drain();
+                d::mark(SYNC, 1);
             }
         }
         for (uint32_t u = 0; u < NV; ++u) {
@@ -70,12 +72,14 @@ void kernel_main() {
         }
         if (n) {
             s.drain();
+            d::mark(SYNC, 2);
             const uint32_t a = get_arg_val<uint32_t>(h + LAYERS + l), gb = UM * 64;
             for (uint32_t m = 0; m < 2; ++m) {
                 const uint32_t g = m * d::KGRP + g0;
                 ne == 1 ? w.run(a + g * gb, n, gb) : w.run4(a, g, n, gb);
             }
             w.drain();
+            d::mark(SYNC, 3);
         }
     }
     st[0] = layer;
