@@ -57,7 +57,7 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
 // in a general LReg costs an SFPMOV copy per row, while a write to a constant register is dropped.
 // One SFPCONFIG (+2 SFPLOADI) per call buys one instruction per row: 5 instead of 6, 9 before.
 //
-// Prgm1 is call-scoped here. relu_max_init programs nothing, and every production caller runs its
+// Prgm1 is call-scoped here. relu_max_init does not program it, and every production caller runs its
 // init next to its call (ttnn unary chains emit `<op>_init(); <op>(idst);` per op per tile), so no
 // kernel relies on Prgm1 surviving across a relu_max call. A fused kernel that programs Prgm1 in
 // its own init and calls relu_max_tile before its own compute would have to re-init.
@@ -65,14 +65,62 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
 // sfpi 7.83.0 compiles exactly this shape -- max(min(v, Prgm), literal) -- to SFPSWAP against
 // LREG13 and LREG9; the bare min/max/clamp(v, vFloat(vConstFloatPrgmN)) forms hit an internal
 // compiler error (lra-constraints), so do not "simplify" this into _relu_max_body_.
+//
+// With SFPLOADMACRO the two SFPSWAP are scheduled, one per pass over the rows of the call:
+//
+// Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+//
+// t | Load | Simple                           | MAD | Round | Store |
+// - | ---- | -------------------------------- | --- | ----- | ----- |
+// 0 | [a]  |                                  |     |       |       |
+// 1 | nop  | [a] = min([a], threshold) pass 1 |     |       |       |
+//   |      | [a] = max([a], 0)         pass 2 |     |       |       |
+// 0 | ...  |                                  |     |       |       |
+// 1 | ...  |                                  |     |       | [a]   |
+//
+// Pass 1 stores min(x, threshold) to every row, pass 2 reloads the rows and stores max(., 0): each pass is the
+// unary_max_min row (one SFPLOADMACRO and one SFPNOP, an SFPSWAP can start every second cycle), 4 instructions per
+// row in place of SFPLOAD, two SFPSWAP (each holds the next instruction one cycle), SFPSTORE and INCRWC. Pass 1
+// addresses its rows by offset and leaves the Dest counter alone; pass 2 advances it with ADDR_MOD_6. The value
+// between the passes goes through the Dest format once more than in the single-pass form. That does not change the
+// result: a float store keeps the sign, a stored value reloads as a value that stores to the same bits, and
+// max(., 0) returns either +0.0 or its operand unchanged.
+//
+// relu_max_init programs the two macros; it must run on this thread before this function, and any other
+// SFPLOADMACRO kernel initialised in between replaces the program.
 template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _relu_max_float_impl_(const int iterations, const float threshold) {
+inline void _relu_max_float_impl_([[maybe_unused]] const int iterations, const float threshold) {
     sfpi::vConstFloatPrgm1 = threshold;
+#ifndef DISABLE_SFPLOADMACRO
+    // The first row is reloaded by pass 2 four instructions after pass 1 loaded it; its store has executed by then
+    // only if another row lies in between.
+    static_assert(ITERATIONS >= 2, "the two-pass relu_max needs at least two rows per call");
+
+    sfpi::l_reg[sfpi::LRegs::LReg0].in_use();
+    sfpi::l_reg[sfpi::LRegs::LReg1].in_use();
+#pragma GCC unroll 32
+    for (int d = 0; d < ITERATIONS; d++) {
+        const int a = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
+        TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_7, (d << 1) | (a >> 2));
+        TTI_SFPNOP;
+    }
+#pragma GCC unroll 32
+    for (int d = 0; d < ITERATIONS; d++) {
+        const int a = d & 1;
+        TT_SFPLOADMACRO((1 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, a >> 2);
+        TTI_SFPNOP;
+    }
+    // Keep the two slots behind the last row free of simple-unit and store instructions: its SFPSWAP still holds
+    // the simple sub-unit in the first and its store executes in the second.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+#else
     for (int d = 0; d < iterations; d++) {
         sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::dst_reg[0] = sfpi::max(sfpi::min(v, sfpi::vFloat(sfpi::vConstFloatPrgm1)), 0.0f);
         sfpi::dst_reg++;
     }
+#endif
 }
 
 // Integer relu_max. No production caller on Blackhole (relu_max_tile_int32 uses the metal
@@ -355,7 +403,52 @@ inline void relu_min(uint uint_threshold) {
     }
 }
 
-inline void relu_max_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
+// The float _relu_max_ (relu_max_tile, relu_max_tile_pack) runs the SFPLOADMACRO program below.
+inline void relu_max_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+#ifndef DISABLE_SFPLOADMACRO
+    // Macro 0 (pass 1) and macro 1 (pass 2): the simple sub-unit runs template 0 / template 1 on the loaded register
+    // one slot after the load, the store sub-unit stores the loaded register two slots later.
+    {
+        constexpr uint simple_bits = 0x80 | 0x00 | (0 << 3) | 4;
+        constexpr uint mad_bits = 0;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x00 | 0x00 | (2 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+    }
+    {
+        constexpr uint simple_bits = 0x80 | 0x00 | (0 << 3) | 5;
+        constexpr uint mad_bits = 0;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x00 | 0x00 | (2 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 1, 0);
+    }
+
+    // Misc: {
+    //   StoreMod0: DEFAULT,
+    //   UsesLoadMod0ForStore: {1,1},
+    //   UnitDelayKind: {1}, (WaitForElapsedInstructions=1), as unary_max_min
+    // }
+    TTI_SFPCONFIG(0x130, 8, 1);
+
+    // InstructionTemplate[0]: [a] = min([a], LREG13); LREG13 (vConstFloatPrgm1) holds the threshold.
+    TTI_SFPSWAP(0, p_sfpu::LREG13, 12, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+
+    // InstructionTemplate[1]: [a] = max([a], 0.0); mod1=9 means set VD=max and VC=min.
+    TTI_SFPSWAP(0, p_sfpu::LCONST_0, 13, 9);
+
+    // Four SFPU instructions (the two template writes and these two) follow the sequence and Misc writes before
+    // the first SFPLOADMACRO can be issued, whatever the caller issues next.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+#endif
+}
 
 template <bool APPROXIMATION_MODE>
 inline void relu_max(uint uint_threshold) {

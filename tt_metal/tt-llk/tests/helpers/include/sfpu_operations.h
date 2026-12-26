@@ -832,6 +832,14 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
         // Typecast selects its concrete init from the (IN, OUT) format pair.
         call_unary_typecast_operation_init<TYPECAST_IN, TYPECAST_OUT, APPROX_MODE, is_fp32_dest_acc_en>();
     }
+#ifdef ARCH_BLACKHOLE
+    else if constexpr (OPERATION == SfpuType::relu_max)
+    {
+        // Blackhole's float _relu_max_ runs an SFPLOADMACRO program that relu_max_init writes, so it takes the
+        // OPERATION-keyed init, which is what production's relu_max_tile_init runs.
+        llk_math_eltwise_unary_sfpu_init<OPERATION, is_fp32_dest_acc_en>();
+    }
+#endif
     else if constexpr (
         OPERATION == SfpuType::floor || OPERATION == SfpuType::ceil || OPERATION == SfpuType::trunc || OPERATION == SfpuType::frac ||
         OPERATION == SfpuType::round || OPERATION == SfpuType::add1 || OPERATION == SfpuType::relu_max || OPERATION == SfpuType::relu_min ||
