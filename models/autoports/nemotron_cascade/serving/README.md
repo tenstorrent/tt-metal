@@ -332,3 +332,43 @@ retained even when later checks succeed.
   interrupted schedules inserted exactly 124 decode steps on 1:4. HTTP
   loopback now also checks client-observed peak and average decoding users.
   Delivered tokens per submitted decode step exclude the prefill outputs.
+* 03:38:45–03:49:44, 4a44cfa2e4e, estimate 0.20 h, elapsed 0.183 h.
+  Server at 16 users and 1,048,576 context with BULK=1, FP32_RESIDUAL=0
+  and ordinary BF16 head, default thinking on. Native get_weather(city=Paris),
+  2+2 final answer 4 and nonempty reasoning passed. One warmup then five
+  distinct prompts gave 173.5267 tokens/s/user and total (5.7628 ms per
+  token), TTFT 100.129 ms, host sampling 0/635 steps, no preemptions.
+  The convention's ceiling ratios are 50.01% and 28.15%, FUNCTIONAL.
+  The explicit 174 tokens/s and 56 ms gates both missed on this run.
+  For 4,225 tokens, cold TTFT 1,795.68 ms vs 42.59 ms on a 4,224-token
+  prefix hit. All 16 simultaneous warm requests and the single warm
+  request matched every one of the 24 cold IDs. 71,808 prompt tokens
+  reused, no preemptions, host 0/81. All 22 parameter tests passed in
+  497.18 s, including mixed seeds, top_k=1 and nine penalty cases.
+  Total host 7,447/15,083 across chat, warmup, speed, cache and API.
+  Snapshot directory 20261226-033845-4a44cfa2e4e.
+* 03:42–03:48, prefill sampler estimate 0.20 h, 0.10 h through ec73ab913bb.
+  In a four-thread CPU replay of 60 post-warmup BF16-cast short goldens,
+  the TT plugin's native unbounded top-p draw at T=1 and p=.95 took
+  10.318 ms median, including a separate sort probe at 7.885 ms.
+  Argmax alone took 0.110 ms. This suggests at least 9 ms off TTFT with
+  one B1 device draw, plus the cost of copying and untilizing 8 MiB of
+  prompt logits. CASCADE_DEVICE_PREFILL=1 opts into this path on --prefix.
+  The existing TP4 sampler accepts any row in the final 32-row tile.
+  Prompt draws carry their own params in unused metadata while preserving
+  the decode table. Incomplete chunks skip projection without advancing
+  RNG. CPU mocks passed mask, host fallback, seed ownership and slot moves.
+* 03:49:44–03:50:54, shutdown investigation, estimate 0.05 h, actual
+  0.019 h. Although the prior server's shell exited 0, the API log recorded
+  a forced kill of EngineCore pid 234745 at 03:49:39 before model close.
+  The next job 3687fad2eb7 reported an Ethernet timeout. vLLM's default
+  --shutdown-timeout 0 leaves no interval between sending SIGTERM and
+  killing the process. Commit 390da5d3e22 sets 60 seconds so worker.shutdown
+  can release traces and then close the mesh.
+* 03:51:06–03:51:44, CPU timing instrumentation, estimate 0.05 h,
+  actual 0.011 h. Each client trial now differences the vLLM Prometheus
+  sums and counts for TTFT, queue, prefill and decode. CASCADE_PROFILE_PREFILL=1
+  adds a binary counter for adapter calls and submitted nanoseconds. On a
+  one-chunk prompt the final draw or logits transfer is synchronous.
+  For longer requests earlier chunks may overlap host processing. Loopback
+  and the counter-enabled reload fixture passed.

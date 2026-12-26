@@ -5,6 +5,7 @@
 import json
 import os
 import struct
+import time
 from pathlib import Path
 
 from .generator import build_cached_generator, build_generator
@@ -47,6 +48,10 @@ class CascadeForCausalLM:
         self.total_steps = 0
         path = os.environ.get("CASCADE_SAMPLING_COUNTS")
         self.counts = Path(path).open("wb", buffering=0) if path else None
+        self.timing = None
+        if path and os.getenv("CASCADE_PROFILE_PREFILL") == "1":
+            self.timing = Path(path).with_name("prefill_timing.bin").open("wb", buffering=0)
+            self.prompt_calls = self.prompt_ns = 0
 
     # Methods inspected by the vLLM registry. The TT runner invokes the separate
     # prefill/decode calls below, which include embedding and output projection.
@@ -81,6 +86,8 @@ class CascadeForCausalLM:
         enable_trace=False,
         **kwargs,
     ):
+        if self.timing:
+            begin = time.perf_counter_ns()
         self._check_cache(kv_cache)
         if enable_trace or (
             sampling_params is not None and not self.model_capabilities.get("supports_prefill_sampling_mask")
@@ -107,7 +114,7 @@ class CascadeForCausalLM:
                 self._prompt_readout(i, slot, int(end), final, sampling_params)
                 for i, (slot, end, final) in enumerate(zip(slots, prompt_lens, mask, strict=True))
             ]
-        return self.generator.prefill(
+        output = self.generator.prefill(
             chunks,
             positions,
             slots,
@@ -116,6 +123,12 @@ class CascadeForCausalLM:
             histories=tokens,
             original_lens=kwargs.get("original_prompt_lens"),
         )
+        if self.timing:
+            self.prompt_ns += time.perf_counter_ns() - begin
+            self.prompt_calls += 1
+            self.timing.seek(0)
+            self.timing.write(struct.pack("<QQ", self.prompt_calls, self.prompt_ns))
+        return output
 
     def decode_forward(
         self,
@@ -172,6 +185,8 @@ class CascadeForCausalLM:
         self.generator.close()
         if self.counts:
             self.counts.close()
+        if self.timing:
+            self.timing.close()
         print("Cascade decode counts", json.dumps({"host": self.host_steps, "total": self.total_steps}), flush=True)
 
 

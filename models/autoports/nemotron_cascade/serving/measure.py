@@ -28,7 +28,18 @@ def counters(directory):
     preemptions = re.findall(r"^vllm:num_preemptions_total(?:\{.*?\})? ([0-9.e+]+)", response.text, re.M)
     if not preemptions:
         raise ValueError("Server does not expose preemption counter")
-    return dict(host=host, steps=total, preemptions=sum(map(float, preemptions)))
+    result = dict(host=host, steps=total, preemptions=sum(map(float, preemptions)))
+    for metric in ("time_to_first_token", "request_prefill_time", "request_queue_time", "request_decode_time"):
+        for unit in ("sum", "count"):
+            name = f"{metric}_seconds_{unit}"
+            entries = re.findall(rf"^vllm:{name}(?:\{{.*?\}})? ([0-9.eE+-]+)", response.text, re.M)
+            result[name] = sum(map(float, entries))
+    timing = directory / "prefill_timing.bin"
+    if timing.exists():
+        data = timing.read_bytes()
+        calls, ns = struct.unpack("<QQ", data) if data else (0, 0)
+        result.update(adapter_calls=calls, adapter_ns=ns)
+    return result
 
 
 def stream(model, prompt, count, *, greedy=False, barrier=None, delay=0, first=None, salt=None):

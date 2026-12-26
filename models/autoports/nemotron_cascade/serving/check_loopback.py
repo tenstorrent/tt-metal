@@ -58,6 +58,8 @@ class Completion(BaseHTTPRequestHandler):
             body = json.dumps({"data": [{"id": measure.SERVED, "max_model_len": 1048576}]}).encode()
         elif self.path == "/metrics":
             body = b"vllm:num_preemptions_total 0.0\n"
+            body += b'vllm:request_queue_time_seconds_sum{engine="0"} 3.4e-6\n'
+            body += b'vllm:request_queue_time_seconds_count{engine="0"} 2.0\n'
         else:
             return self.send_error(404)
         self.send_response(200)
@@ -103,6 +105,10 @@ class Completion(BaseHTTPRequestHandler):
 
 def check(directory, server):
     (directory / "sampling_counts.bin").write_bytes(bytes(16))
+
+    metrics = measure.counters(directory)
+    assert metrics["request_queue_time_seconds_sum"] == 3.4e-6
+    assert metrics["request_queue_time_seconds_count"] == 2
 
     def case(mode, name, *extra):
         path = directory / (name + ".jsonl")
