@@ -95,6 +95,7 @@ def speed(layers, ram):
             if ctx > 4096:
                 for u in range(16):
                     one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
+                    one.d.table[u, ctx // 256 - 1] = own[u][-1]  # the block the steps write stands there once: else a step reads groups it writes, and timing decides the bits
                 one.d._to_all(one.d.table, one.d.pool[3])
             six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, greedy)
             for _ in range(20):

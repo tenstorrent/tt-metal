@@ -188,7 +188,12 @@ texts, every figure of the table above in all printed digits, 32K not run again 
 | 1048576 | 32.85 | 487 / 30.4 | 33.68 | 136.5 (108-166) | 21.41 | 63.6 % |
 
 The fixed step (same tokens and positions 96 times) is the one whose experts are counted: floor and utilization belong to it. Its checksums, free tokens /
-logits: 707a15a8 / 99c753c2, 30412235 / a2160565, a6ce4880 / 48a3a709, 406f5434 / a206532b. Contexts beyond 4096 repeat each row's own 3840 tokens.
+logits: 707a15a8 / 99c753c2, 30412235 / a2160565, a6ce4880 / 48a3a709, 406f5434 / a206532b. Contexts beyond 4096 repeat each row's own 3840 tokens. Only the first pair can be compared between builds:
+beyond 4096 the block a step wrote stood at older places of its own context too (corrected in the test after this run).
+
+**With the selection's fixes** (37c1df92390, kernels of 9ce1b20a885): texts, every figure in all printed digits as above (log 1226_120927_step16); free run 23.33 / 21.64 / 22.39 /
+32.89 ms, one fixed step 23.58 / 21.66 / 22.36 / 33.76 ms (log 1226_120931_step16): no difference beyond the runs' own. Checksums at 4096 equal, beyond not
+comparable (see above).
 
 ## The gap to the floor, part by part (32K, ms per step; items timed on the hub, output sent to output sent)
 | Items | Measured | Floor | Gap | us per item |
@@ -244,7 +249,7 @@ When the K cores read the next layer's window (9.4 MB per chip, 18.4 us of the b
 
 The window item gains 20 us either way, the experts lose 18 or 73: reads by others while the readers are busy cost their own time and up to four times
 that. Behind the last
-expert it costs the experts' item 8 of the 20 us, so 0.02 ms are left at 32K (0.035 at 4K, none at 128K, 0.10 at 1M, one run each; checksums equal).
+expert it costs the experts' item 8 of the 20 us, so 0.02 ms are left at 32K (0.035 at 4K, none at 128K, 0.10 at 1M, one run each).
 Not the default: it would take the same bank time as the guesses, and they are worth more.
 
 **The latency chain: where its time goes, and what is built for it** (times: log 1226_023239_dec16; HY41_SUM is off by default).
