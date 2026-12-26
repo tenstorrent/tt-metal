@@ -46,6 +46,10 @@
 // One core runs reader_unary -> eltwise_sfpu (exp_tile_init(); exp_tile(0);) -> writer_unary with Float32 CBs; the
 // input takes the unpack-to-dest path so every input bit pattern reaches DST unchanged.
 //
+// TensixSfpuExpFp32ReplayBitExactShapes* repeat the comparison for the other call shapes (ExpShape): 1, 2, 3 and 5
+// vectors per face with VectorMode::R, where the replay form computes a last vector alone or a single pair, and one
+// 32-vector call over the tile. The elements a shape does not compute hold a marker that must come back unchanged.
+//
 // TensixSfpuExp*MatmulAfterExp run matmul -> exp -> matmul under one matmul_init: the replayed exp must leave
 // the FPU's replay slots, where matmul keeps its recorded MVMUL sequence, intact.
 
@@ -61,6 +65,43 @@ constexpr uint32_t kCbTiles = 2;
 constexpr uint32_t kDramBankId = 0;  // single-bank DRAM buffers, as reader_unary and writer_unary address them
 constexpr size_t kMaxReportedMismatches = 8;
 constexpr uint32_t kPerCoreBlockDim = 1;  // eltwise_sfpu compile arg 1: tiles per block
+constexpr uint32_t kDestRowElements = 16;  // elements of a tile per DEST row: element i is in row i / 16, column i % 16
+constexpr uint32_t kVectorRows = 4;        // DEST rows an SFPU vector spans, taking every other column
+constexpr uint32_t kFaceVectors = 8;       // SFPU vectors per face: two per band of kVectorRows rows
+// What the elements a call shape does not compute hold. A normal fp32 value (-7.997...), so an exp over it by
+// mistake changes it.
+constexpr uint32_t kUntouchedMarker = 0xC0FFEE00u;
+
+// A call shape of exp_tile: its vector mode and its `iterations` template argument, the SFPU vectors per kernel call.
+// The dispatcher calls the kernel once per face the mode walks, call c starting at face c (RC: all four faces, R:
+// faces 0 and 1), or once from the start of the tile (None).
+struct ExpShape {
+    const char* vector_mode;  // the VectorMode enumerator, as the SFPU_OP_CHAIN_0 define spells it
+    uint32_t calls;           // kernel calls per tile
+    uint32_t iterations;      // SFPU vectors per call
+
+    // Whether exp_tile computes element i of a tile. Vector v of a tile holds 32 elements of DEST rows
+    // 4 * (v / 2) .. 4 * (v / 2) + 3: their even columns when v is even, their odd columns when v is odd.
+    bool computes(uint32_t i) const {
+        const uint32_t row = i / kDestRowElements;
+        const uint32_t vector = 2 * (row / kVectorRows) + (i % 2);
+        for (uint32_t call = 0; call < calls; ++call) {
+            const uint32_t first = call * kFaceVectors;
+            if (vector >= first && vector < first + iterations) {
+                return true;
+            }
+        }
+        return false;
+    }
+    std::string name() const { return fmt::format("VectorMode::{} x {}", vector_mode, iterations); }
+};
+
+// exp_tile's defaults, the shape of an eltwise op: every face, all 8 vectors of it.
+constexpr ExpShape kShapePerFace{"RC", 4, 8};
+// kda_decode's shape (VectorMode::R with an odd `iterations`) and its neighbours: one vector alone, one pair alone,
+// one pair and a vector, two pairs and a vector. Faces 2 and 3 and the vectors behind the count are not computed.
+// Then sdpa's shape: one call over the whole tile.
+constexpr ExpShape kOtherShapes[] = {{"R", 2, 1}, {"R", 2, 2}, {"R", 2, 3}, {"R", 2, 5}, {"None", 1, 32}};
 
 // A runtime input scale (scale_en): an fp16b one (ScaleDType::Bf16) or an fp32 one (ScaleDType::Fp32).
 struct ExpScale {
@@ -69,13 +110,20 @@ struct ExpScale {
 
     float value() const { return std::bit_cast<float>(fp32 ? bits : bits << 16); }
     std::string name() const { return fp32 ? fmt::format("fp32 0x{:08x}", bits) : fmt::format("fp16b 0x{:04x}", bits); }
-    // The init and the call, as an SFPU_OP_CHAIN_0 define.
-    std::string chain() const {
+    // The init and the call over `shape`, as an SFPU_OP_CHAIN_0 define.
+    std::string chain(const ExpShape& shape) const {
         return fp32 ? fmt::format(
-                          "exp_tile_init(); exp_tile<false, true, InputClamping::ClampToNegative, 8, DST_ACCUM_MODE, "
-                          "ScaleDType::Fp32>(0, VectorMode::RC, 0x{:08x}u);",
+                          "exp_tile_init(); exp_tile<false, true, InputClamping::ClampToNegative, {}, DST_ACCUM_MODE, "
+                          "ScaleDType::Fp32>(0, VectorMode::{}, 0x{:08x}u);",
+                          shape.iterations,
+                          shape.vector_mode,
                           bits)
-                    : fmt::format("exp_tile_init(); exp_tile<false, true>(0, VectorMode::RC, 0x{:04x});", bits);
+                    : fmt::format(
+                          "exp_tile_init(); exp_tile<false, true, InputClamping::ClampToNegative, {}>(0, "
+                          "VectorMode::{}, 0x{:04x});",
+                          shape.iterations,
+                          shape.vector_mode,
+                          bits);
     }
 };
 
@@ -171,13 +219,43 @@ std::vector<uint32_t> make_stimulus(uint32_t seed) {
     return v;
 }
 
-// exp_tile over the input on one core, unscaled or with scale_en and the given scale; plain_path builds the
-// kernel with DISABLE_SFPLOADMACRO.
+// The values make_stimulus pushes before it starts drawing from its generator: the special bit patterns, the
+// breakpoints with their neighbours and the multiples and half-multiples of ln2.
+constexpr size_t kDirectedValues = 18 + 17 * 5 + 281 * 6;
+
+// The stimulus laid out for `shape`: the elements the shape computes take the directed values in order and then an
+// even sample of the rest of the stimulus; the elements it does not compute take kUntouchedMarker. For a shape that
+// computes every element this is the stimulus itself.
+std::vector<uint32_t> place_stimulus(const std::vector<uint32_t>& stimulus, const ExpShape& shape) {
+    size_t computed = 0;
+    for (uint32_t i = 0; i < kTileHW; ++i) {
+        computed += shape.computes(i) ? 1 : 0;
+    }
+    computed *= stimulus.size() / kTileHW;
+    const size_t stride =
+        computed > kDirectedValues ? (stimulus.size() - kDirectedValues) / (computed - kDirectedValues) : 1;
+
+    std::vector<uint32_t> placed(stimulus.size());
+    size_t next = 0;
+    for (size_t i = 0; i < placed.size(); ++i) {
+        if (shape.computes(i % kTileHW)) {
+            placed[i] = stimulus[next < kDirectedValues ? next : kDirectedValues + (next - kDirectedValues) * stride];
+            ++next;
+        } else {
+            placed[i] = kUntouchedMarker;
+        }
+    }
+    return placed;
+}
+
+// exp_tile over the input on one core, unscaled or with scale_en and the given scale, in the given call shape;
+// plain_path builds the kernel with DISABLE_SFPLOADMACRO.
 std::vector<uint32_t> run_exp(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const std::vector<uint32_t>& input,
     bool plain_path,
-    std::optional<ExpScale> scale = std::nullopt) {
+    std::optional<ExpScale> scale = std::nullopt,
+    const ExpShape& shape = kShapePerFace) {
     auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -219,7 +297,12 @@ std::vector<uint32_t> run_exp(
         core,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
-    const std::string chain = scale ? scale->chain() : std::string("exp_tile_init(); exp_tile(0);");
+    const std::string chain = scale ? scale->chain(shape)
+                                    : fmt::format(
+                                          "exp_tile_init(); exp_tile<false, false, InputClamping::ClampToNegative, "
+                                          "{}>(0, VectorMode::{});",
+                                          shape.iterations,
+                                          shape.vector_mode);
     std::map<std::string, std::string> defines = {{"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", chain}};
     if (plain_path) {
         defines["DISABLE_SFPLOADMACRO"] = "1";
@@ -251,15 +334,19 @@ std::vector<uint32_t> run_exp(
     return output;
 }
 
-// The sfpi form against the host, per the kernel's documented contract; with a scale the kernel's input is the
-// fp32 product of the value and the scale.
+// The sfpi form against the host, per the kernel's documented contract, over the elements `shape` computes; with a
+// scale the kernel's input is the fp32 product of the value and the scale.
 size_t count_host_mismatches(
     const std::vector<uint32_t>& input,
     const std::vector<uint32_t>& output,
-    std::optional<ExpScale> scale = std::nullopt) {
+    std::optional<ExpScale> scale = std::nullopt,
+    const ExpShape& shape = kShapePerFace) {
     const float s = scale ? scale->value() : 1.0f;
     size_t mismatches = 0;
     for (size_t i = 0; i < input.size(); ++i) {
+        if (!shape.computes(i % kTileHW)) {
+            continue;
+        }
         const float x = std::bit_cast<float>(input[i]) * s;
         const float y = std::bit_cast<float>(output[i]);
         bool ok = true;
@@ -283,16 +370,43 @@ size_t count_host_mismatches(
     return mismatches;
 }
 
+// The elements `shape` does not compute, which must come back with the bits they went in with: the input is unpacked
+// straight into an fp32 DEST and packed as Float32.
+size_t count_changed_untouched(
+    const std::vector<uint32_t>& input, const std::vector<uint32_t>& output, const ExpShape& shape, const char* form) {
+    size_t changed = 0;
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (shape.computes(i % kTileHW) || output[i] == input[i]) {
+            continue;
+        }
+        if (changed < kMaxReportedMismatches) {
+            log_error(
+                tt::LogTest,
+                "exp {} form changed element {} outside {}: 0x{:08x} became 0x{:08x}",
+                form,
+                i,
+                shape.name(),
+                input[i],
+                output[i]);
+        }
+        ++changed;
+    }
+    return changed;
+}
+
 }  // namespace unit_tests::compute::sfpu::exp_fp32_replay
 
 namespace unit_tests::compute::sfpu::exp_fp32_replay {
 
-// Replay against sfpi, bit for bit, and sfpi against the host.
+// Replay against sfpi, bit for bit, and sfpi against the host, in the given call shape; the elements the shape does
+// not compute against the input.
 void check_replay_against_sfpi(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, std::optional<ExpScale> scale) {
-    const auto input = make_stimulus(/*seed=*/20261001);
-    const auto plain = run_exp(mesh_device, input, /*plain_path=*/true, scale);
-    const auto replay = run_exp(mesh_device, input, /*plain_path=*/false, scale);
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    std::optional<ExpScale> scale,
+    const ExpShape& shape = kShapePerFace) {
+    const auto input = place_stimulus(make_stimulus(/*seed=*/20261001), shape);
+    const auto plain = run_exp(mesh_device, input, /*plain_path=*/true, scale, shape);
+    const auto replay = run_exp(mesh_device, input, /*plain_path=*/false, scale, shape);
     ASSERT_EQ(plain.size(), input.size());
     ASSERT_EQ(replay.size(), input.size());
 
@@ -314,12 +428,15 @@ void check_replay_against_sfpi(
     }
     log_info(
         tt::LogTest,
-        "exp fp32 A/B over {} values, scale {}: {} mismatches",
+        "exp fp32 A/B over {} values, {}, scale {}: {} mismatches",
         input.size(),
+        shape.name(),
         scale ? scale->name() : std::string("none"),
         ab_mismatches);
     EXPECT_EQ(ab_mismatches, 0u);
-    EXPECT_EQ(count_host_mismatches(input, plain, scale), 0u);
+    EXPECT_EQ(count_host_mismatches(input, plain, scale, shape), 0u);
+    EXPECT_EQ(count_changed_untouched(input, plain, shape, "sfpi"), 0u);
+    EXPECT_EQ(count_changed_untouched(input, replay, shape, "replay"), 0u);
 }
 
 // matmul_exp_matmul.cpp on one core; returns its two output tiles. With a scale, the exp between the products is
@@ -438,6 +555,41 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactScaledFp32)
     }
     check_replay_against_sfpi(this->devices_.at(0), kScaleFp32Pos);
     check_replay_against_sfpi(this->devices_.at(0), kScaleFp32Neg);
+}
+
+// The other call shapes: with an odd `iterations` the last vector of a call runs alone, with 2 one pair is recorded
+// and never replayed, with 32 the replay loop runs 15 times. Unscaled, then with an fp16b and with an fp32 scale.
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactShapes) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    if (MetalContext::instance().rtoptions().get_disable_sfploadmacro()) {
+        GTEST_SKIP() << "TT_METAL_DISABLE_SFPLOADMACRO builds both forms as sfpi; the A/B comparison would be vacuous";
+    }
+    for (const ExpShape& shape : kOtherShapes) {
+        SCOPED_TRACE(shape.name());
+        check_replay_against_sfpi(this->devices_.at(0), /*scale=*/std::nullopt, shape);
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactShapesScaled) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    if (MetalContext::instance().rtoptions().get_disable_sfploadmacro()) {
+        GTEST_SKIP() << "TT_METAL_DISABLE_SFPLOADMACRO builds both forms as sfpi; the A/B comparison would be vacuous";
+    }
+    for (const ExpShape& shape : kOtherShapes) {
+        SCOPED_TRACE(shape.name());
+        check_replay_against_sfpi(this->devices_.at(0), kScalePos, shape);
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactShapesScaledFp32) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    if (MetalContext::instance().rtoptions().get_disable_sfploadmacro()) {
+        GTEST_SKIP() << "TT_METAL_DISABLE_SFPLOADMACRO builds both forms as sfpi; the A/B comparison would be vacuous";
+    }
+    for (const ExpShape& shape : kOtherShapes) {
+        SCOPED_TRACE(shape.name());
+        check_replay_against_sfpi(this->devices_.at(0), kScaleFp32Pos, shape);
+    }
 }
 
 namespace unit_tests::compute::sfpu::exp_fp32_replay {
