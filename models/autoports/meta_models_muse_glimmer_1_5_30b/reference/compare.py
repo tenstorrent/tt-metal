@@ -55,6 +55,7 @@ def summary(m):
         n=len(m["kl"]),
         kl_mean=m["kl"].mean().item(),
         kl_p95=m["kl"].quantile(0.95).item(),
+        kl_p50=m["kl"].median().item(),
         kl_max=m["kl"].max().item(),
         top1=m["top1"].mean().item(),
         gain=m["gain"].mean().item(),

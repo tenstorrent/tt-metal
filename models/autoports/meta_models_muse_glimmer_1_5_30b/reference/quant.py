@@ -8,7 +8,7 @@ spec: comma list of tensor:format, applied left to right. tensor: q k v attn_gat
   all (everything), layers (all but lm_head), attn, mlp, qkvg. A tensor may carry layers: down@0-9+51.
 format: bf8 | bf4 | fp, optional suffixes: /in = blocks of 16 along input features (HF row), default along output
   features (what ttnn stores for x @ W with W = HF weight transposed); /mse = per-block exponent by squared error;
-  bf4/gptq = error-feedback rounding, see gptq.py.
+  bf8/gptq, bf4/gptq = error-feedback rounding, see gptq.py.
 kv:bf8 | kv:bf4 (or kcache:, vcache:) quantizes the KV cache (blocks along the head dimension).
 Results are appended to work/ref/quant_results.jsonl.
 """
@@ -67,9 +67,9 @@ def parse(spec):
 def quantize(w, fmt, layer=None, tensor=None):
     if fmt is None or fmt == "fp":
         return w
-    if fmt == "bf4/gptq":  # written by gptq.py
+    if fmt.endswith("/gptq"):  # written by gptq.py
         name = "lm_head" if tensor == "lm_head" else f"layer_{layer:02d}"
-        with safe_open(str(WORK / f"gptq_bf4/{name}.safetensors"), "pt") as f:
+        with safe_open(str(WORK / f"gptq_{fmt[:3]}/{name}.safetensors"), "pt") as f:
             return f.get_tensor(tensor).float()
     base, *opts = fmt.split("/")
     return bfp(w, {"bf8": 7, "bf4": 3}[base], axis=-1 if "in" in opts else 0, mse="mse" in opts)
@@ -92,12 +92,12 @@ def evaluate(spec, texts, refs, W, dtype):
     return out
 
 
-def load_set(tokens=None, names=None):
-    texts = json.loads((WORK / "short/texts.json").read_text())
+def load_set(tokens=None, names=None, folder="short"):
+    texts = json.loads((WORK / folder / "texts.json").read_text())
     texts = [t for t in texts if names is None or t["name"] in names]
     refs = []
     for t in texts:
-        r = load_file(str(WORK / "short" / f"{t['name']}.safetensors"))
+        r = load_file(str(WORK / folder / f"{t['name']}.safetensors"))
         if tokens:
             t["ids"] = t["ids"][:tokens]
             n = int((r["pos"] < len(t["ids"])).sum())
@@ -111,14 +111,17 @@ def main():
     p.add_argument("--mats", default="bf16", choices=("bf16", "fp32"), help="activation precision into the matmuls")
     p.add_argument("--tokens", type=int, help="only the first N tokens of each text")
     p.add_argument("--texts", help="comma list of text names")
+    p.add_argument("--set", default="short", help="folder in work/ref: short, mid")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("configs", nargs="+")
     a = p.parse_args()
     torch.set_num_threads(8)
-    texts, refs = load_set(a.tokens, a.texts.split(",") if a.texts else None)
+    texts, refs = load_set(a.tokens, a.texts.split(",") if a.texts else None, a.set)
     W = ref.Weights()
     print(f"{sum(len(t['ids']) for t in texts)} tokens, {sum(len(r['pos']) for r in refs)} scored, matmuls {a.mats}")
-    print(f"{'config':24s} {'KL mean':>9s} {'KL p95':>9s} {'top-1 %':>7s} {'gain':>7s}  spec", flush=True)
+    print(
+        f"{'config':24s} {'KL mean':>9s} {'KL p95':>9s} {'median':>9s} {'top-1 %':>7s} {'gain':>7s}  spec", flush=True
+    )
     for c in a.configs:
         name, _, spec = c.partition("=")
         t = time.time()
@@ -126,11 +129,16 @@ def main():
         if a.verbose:
             report(res)
         s = summary({k: torch.cat([m[k] for m in res.values()]) for k in ("kl", "top1", "gain")})
-        s |= dict(name=name, spec=spec, mats=a.mats, tokens=a.tokens, texts=a.texts, secs=round(time.time() - t))
+        s |= dict(
+            name=name, spec=spec, mats=a.mats, tokens=a.tokens, set=a.set, texts=a.texts, secs=round(time.time() - t)
+        )
+        s["per_text"] = {n: summary(m) for n, m in res.items()}
+        (WORK / "quant_kl").mkdir(exist_ok=True)
+        torch.save({n: m["kl"] for n, m in res.items()}, WORK / "quant_kl" / f"{a.set}_{name}.pt")
         with open(WORK / "quant_results.jsonl", "a") as f:
             f.write(json.dumps(s) + "\n")
         print(
-            f"{name:24s} {s['kl_mean']:9.5f} {s['kl_p95']:9.5f} {100 * s['top1']:7.2f} {s['gain']:7.4f}  "
+            f"{name:24s} {s['kl_mean']:9.5f} {s['kl_p95']:9.5f} {s['kl_p50']:9.5f} {100 * s['top1']:7.2f} {s['gain']:7.4f}  "
             f"{spec} ({s['secs']} s)",
             flush=True,
         )

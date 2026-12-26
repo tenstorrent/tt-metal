@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Error-feedback rounding (GPTQ) for bfp4 weights in the ttnn block orientation.
+"""Error-feedback rounding (GPTQ) for bfp8 / bfp4 weights in the ttnn block orientation.
 
 W [out, in] (HF). Input features are quantized one after the other; the rounding error of feature j is moved to the
 not yet quantized features with the calibration inputs' second moment H = X^T X. Each step rounds W[:, j] with ordinary
-bfp blocks of 16 along out, so the result is a plain bfp4 tensor: packing it again changes nothing, and the device
+bfp blocks of 16 along out, so the result is a plain bfp tensor: packing it again changes nothing, and the device
 runs it at the same speed.
 """
 
@@ -16,6 +16,7 @@ from pathlib import Path
 
 import model as ref
 import torch
+from scipy.linalg import lapack
 from bfp import bfp
 from safetensors.torch import save_file
 from transformers import AutoTokenizer
@@ -23,35 +24,42 @@ from transformers import AutoTokenizer
 WORK = Path("/home/ttuser/bringup-muse-opus56/work/ref")
 
 
-def inv_chol(H, damp=0.01):
-    """Upper Cholesky factor of H^-1, with damping relative to the mean diagonal."""
+def inv_chol(H, damp=0.1):
+    """Upper triangular U with U^T U = H^-1, damping relative to the mean diagonal. LAPACK of scipy's OpenBLAS."""
     H = H.clone()
     d = H.diagonal()
     d += damp * d.mean()
-    L = torch.linalg.cholesky(H)
-    Hi = torch.cholesky_inverse(L)
-    return torch.linalg.cholesky(Hi, upper=True)
+    P, info = lapack.spotrf(H.flip(0, 1).numpy().T, lower=1, overwrite_a=1)  # H = R R^T, R upper = flipped P
+    assert info == 0, info
+    P, info = lapack.strtri(P, lower=1, overwrite_c=1)
+    assert info == 0, info
+    return torch.from_numpy(P).flip(0, 1).triu().contiguous()
 
 
-def gptq(w, U, bits=3, blk=128, mse=False):
+def gptq(w, U, bits=3, blk=256, sub=16, mse=False):
     """w: [out, in]; U: inv_chol(H). Returns the quantized weight."""
     W = w.T.contiguous().float()  # [in, out]: one row per input feature, the block runs along the row
-    Q = torch.empty_like(W)
     n = W.shape[0]
     R = U / U.diagonal()[:, None]  # row j: how the error of feature j spreads over features > j
     for a in range(0, n, blk):
         b = min(a + blk, n)
         X = W[a:b].clone()
         E = torch.empty_like(X)
-        for j in range(b - a):
-            q = bfp(X[j], bits, mse=mse)
-            Q[a + j] = q
-            E[j] = X[j] - q
-            if j + 1 < b - a:
-                X[j + 1 :].sub_(torch.outer(R[a + j, a + j + 1 : b], E[j]))
+        r = R[a:b, a:b]
+        for c in range(0, b - a, sub):
+            e = min(c + sub, b - a)
+            for j in range(c, e):
+                q = bfp(X[j], bits, mse=mse)
+                E[j] = X[j] - q
+                X[j] = q
+                if j + 1 < e:
+                    X[j + 1 : e].addr_(r[j, j + 1 : e], E[j], alpha=-1)
+            if e < b - a:
+                X[e:] -= ref.matmul_t(r[c:e, e:].T, E[c:e].T)
+        W[a:b] = X
         if b < n:
             W[b:] -= ref.matmul_t(R[a:b, b:].T, E.T)
-    return Q.T.contiguous()
+    return W.T.contiguous()
 
 
 INPUT_OF = {
@@ -85,14 +93,16 @@ def calib_texts(tok):
 
 @torch.no_grad()
 def main():
-    p = argparse.ArgumentParser(description="Write bfp4 GPTQ weights for every layer and lm_head (bf16 files)")
-    p.add_argument("--out", default=str(WORK / "gptq_bf4"))
+    p = argparse.ArgumentParser(
+        description="Write GPTQ-rounded weights for every layer and lm_head (bf16 files, exact in bfp)"
+    )
+    p.add_argument("--bits", type=int, default=7, help="7: bfp8, 3: bfp4")
     p.add_argument("--damp", type=float, default=0.1)
     p.add_argument("--tensors", default=",".join(INPUT_OF) + ",lm_head")
     a = p.parse_args()
     want = a.tensors.split(",")
     torch.set_num_threads(8)
-    out = Path(a.out)
+    out = WORK / {7: "gptq_bf8", 3: "gptq_bf4"}[a.bits]
     out.mkdir(parents=True, exist_ok=True)
     W = ref.Weights()
     texts = calib_texts(AutoTokenizer.from_pretrained(W.path))
@@ -105,7 +115,7 @@ def main():
                 break
             nw = W.final_norm()
             X = torch.cat([ref.rms(x, ref.CFG.eps) * nw for x in xs])
-            q = gptq(W.lm_head(), inv_chol(X.T @ X, a.damp), mse=True)
+            q = gptq(W.lm_head(), inv_chol(X.T @ X, a.damp), a.bits, mse=a.bits == 3)
             save_file({"lm_head": q.bfloat16()}, str(out / "lm_head.safetensors"))
             break
         w = W.layer(i)
@@ -122,7 +132,7 @@ def main():
                 continue
             if key not in U:
                 U = {key: inv_chol(H.pop(key), a.damp)}
-            res[s] = gptq(w[s], U[key], mse=True).bfloat16()
+            res[s] = gptq(w[s], U[key], a.bits, mse=a.bits == 3).bfloat16()
         save_file(res, str(out / f"layer_{i:02d}.safetensors"))
         print(f"layer {i}: forward {t1 - t0:.0f} s, gptq {time.time() - t1:.0f} s", flush=True)
 
