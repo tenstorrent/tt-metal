@@ -216,7 +216,11 @@ def test_mpwi_general(device, ttnn_dtype, sharding_scheme, input_spec):
         ceil_mode,
     ) = input_spec
 
-    if sharding_scheme == ttnn.TensorMemoryLayout.WIDTH_SHARDED and ttnn_dtype == ttnn.bfloat8_b:
+    if (
+        sharding_scheme == ttnn.TensorMemoryLayout.WIDTH_SHARDED
+        and ttnn_dtype == ttnn.bfloat8_b
+        and input_spec != [2, 48, 60, 60, 6, 6, 2, 2, 2, 0, 2, 2, False]
+    ):
         pytest.skip("this case runs OOM")
 
     run_max_pool2d_with_indices(

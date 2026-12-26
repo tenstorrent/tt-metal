@@ -270,7 +270,6 @@ def test_gelu_accurate_fp32_bounds(device):
     assert torch.all(actual[x < -5.5426] == 0), "gelu(x) != 0 below -5.5426"
 
 
-@_SKIP_BLACKHOLE_FP32_GELU
 def test_gelu_accurate_fp32_then_reciprocal(device):
     """gelu then reciprocal in one kernel: a sanity check of the chain. recip's own init programs every vConstFloatPrgm
     it reads, so this does not catch an op that reads what gelu_init left in vConstFloatPrgm1..3."""

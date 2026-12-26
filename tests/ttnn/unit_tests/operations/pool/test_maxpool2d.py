@@ -43,7 +43,7 @@ parameters = {
             [1, 256, 32, 1024, 32, 1, 1, 1, 0, 0, 1, 1, False, 8, BS, SliceWidth, False],
             [1, 256, 64, 2048, 64, 1, 1, 1, 0, 0, 1, 1, False, 8, BS, SliceWidth, False],
             # Non-tile multiples
-            [1, 90, 120, 120, 2, 2, 2, 2, 0, 0, 1, 1, False, 4, WS, SliceHeight, True],
+            [1, 90, 120, 120, 2, 2, 2, 2, 0, 0, 1, 1, False, 4, WS, SliceHeight, False],
             [1, 90, 900, 900, 2, 2, 2, 2, 0, 0, 1, 1, False, 0, HS, SliceHeight, False],
             [1, 90, 120, 120, 2, 2, 2, 2, 0, 0, 1, 1, False, 4, WS, SliceWidth, True],
             [1, 90, 900, 900, 2, 2, 2, 2, 0, 0, 1, 1, False, 0, HS, SliceWidth, False],

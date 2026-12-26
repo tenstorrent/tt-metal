@@ -501,7 +501,6 @@ def _exp_program(input_tensor, output_tensor, num_tiles):
     return ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
 
 
-@skip_for_blackhole("Not tested / built for Blackhole")
 def test_generic_op_cache_keys_io_tensor_layouts(device):
     """generic_op keys each io tensor's TensorLayout (Alignment included) but not its shape (#59915): a
     differently shaped io tensor with the same layout reuses the cached program, while one whose padded
