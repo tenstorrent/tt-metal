@@ -1,4 +1,4 @@
-Status: current: prefill at 128 and 512 tokens, two faults fixed, proof on one build | started at: 2026-12-26T05:52:00Z | next: prefill on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: qualification of build ee330d86fab (prefill 128 + 512), then its server session | started at: 2026-12-26T06:30:00Z | next: prefill on by default, 16-user speed sweep, second sparse version, 2048-token chunks | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -181,3 +181,11 @@ device's weight formats against fp32, everything else fp32 (KL mean / p95 / top-
 The hand-written texts above gave 0.0106 / 0.057 / 97.0: they understate what the formats cost. Accuracy is judged on own_* from here on.
 Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives, of which the formats explain about 0.014; whether
 the device sampler adds the rest is to be checked on replies whose token ids were logged.
+
+## Stack of every kernel (2026-12-26 06:41Z, tools/stack_check.py, commit 6499be7ae6f)
+
+Worst-case stack depth over the linked code, firmware frames included, against each RISC's local memory: 413 variants of 95 kernels of 73fad0f51f3
+(same kernels as ee330d86fab), one user, 16 users, prefill at 128, 512 and 2048, verify pass. No overflow; least left 1220 B (u_w_c, trisc0).
+Overflows existed only in the second 16-user sparse version (HY41_SPARSE=2, never the default, never served) before 3de1564990d, by up to 1104 B,
+silently into the selection's notes; results of those builds are not used. Since then its u_k_b has 180 B left. Validated on the known fault of
+8c582356650 (1076 B). Not covered: an array written past its end; for 130 compute variants the buffer formats come from a build with other defines.
