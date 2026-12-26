@@ -102,6 +102,13 @@ inline void schedule(uint32_t addr) {
             counts[expert] = n + 1;
         }
     }
+#ifdef STAGE_TIMES
+    uint32_t touched = 0;
+    for (uint32_t e = 0; e < 128; e++) {
+        touched += counts[e] != 0;
+    }
+    words(get_write_ptr(36))[22] = touched;
+#endif
     uint32_t group = 0, used = 0, n = 0;
     auto w = plan + header;
 #ifdef WHOLE_EXPERTS

@@ -10,6 +10,7 @@ import torch
 
 import ttnn
 
+from . import prompt as prompt_module
 from .layer import KERNELS
 from .model import host_tensor
 
@@ -21,6 +22,11 @@ class Timeline:
         self.kinds = [layer["mode"] for layer in m.layers]
         self.records = ttnn.to_device(host_tensor(self.mesh, torch.zeros((192, 32), dtype=torch.int32)), self.mesh)
         self.op = ttnn.generic_op
+        self.expert_clocks = [
+            ttnn.to_device(host_tensor(self.mesh, torch.zeros((100, 32), dtype=torch.int32)), self.mesh)
+            for k in self.kinds
+            if k == "MOE"
+        ]
 
     def tick(self):
         core = ttnn.CoreCoord(0, 0)
@@ -36,7 +42,22 @@ class Timeline:
         )
         self.op([self.records, self.records], ttnn.ProgramDescriptor(cbs=[cb], kernels=[kernel]))
 
-    def warmup(self):
+    def with_expert_counts(self, forward):
+        stamps = iter(self.expert_clocks)
+        original = prompt_module.run
+
+        def measure(*args, **kwargs):
+            if kwargs.get("prompt_groups"):
+                kwargs["timing"] = next(stamps)
+            return original(*args, **kwargs)
+
+        with patch.object(prompt_module, "run", measure):
+            forward()
+        assert next(stamps, None) is None
+
+    def warmup(self, model):
+        for p in (model.prompt.bulk, model.prompt.wide):
+            self.with_expert_counts(p.warmup)
         self.index = 0
         self.tick()
         ttnn.synchronize_device(self.mesh)
@@ -62,7 +83,10 @@ class Timeline:
         try:
             self.tick()
             with patch.object(ttnn, "generic_op", timed):
-                run()
+                if prompt:
+                    self.with_expert_counts(run)
+                else:
+                    run()
             assert self.index == len(list(self.programs(prompt))) + 1
             for _ in range(16):
                 self.tick()
@@ -106,3 +130,24 @@ class Timeline:
         ttnn.execute_trace(self.mesh, m.traces["timed", size], cq_id=0, blocking=True)
         torch.testing.assert_close(m.read(32)[-1], expected, rtol=0, atol=0)
         self.report(1, start, size)
+        ids = []
+        slices = []
+        totals = []
+        for data in self.expert_clocks:
+            ranks = torch.stack([ttnn.to_torch(t).long() for t in ttnn.get_device_tensors(data)])
+            # T1024 has one independent tile per record. T128 shares
+            # token rows and records the number of slices separately.
+            count = 20 if size == 1024 else 21
+            for key in (count, 22):
+                assert ranks[:, 0, key].unique().numel() == 1
+            ids.append(int(ranks[0, 0, 22]))
+            slices.append(int(ranks[0, 0, count]))
+            totals.append((ranks[:, :84, 1:6] - ranks[:, :84, :5]) % 2**32)
+        assert all(6 <= n <= 128 and w >= n + 2 for n, w in zip(ids, slices))
+        cyc = torch.stack(totals).flatten(1, 2).median(1).values.sum(0)
+        print(
+            json.dumps(
+                dict(context=start, length=size, experts=ids, slices=slices, stages_us=(cyc / self.mhz).tolist())
+            ),
+            flush=True,
+        )

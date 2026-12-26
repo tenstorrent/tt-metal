@@ -18,6 +18,13 @@ inline void bucket(uint32_t addr) {
             ends[row[j]]++;
         }
     }
+#ifdef STAGE_TIMES
+    uint32_t touched = 0;
+    for (uint32_t e = 0; e < 128; e++) {
+        touched += ends[e] != 0;
+    }
+    words(get_write_ptr(36))[22] = touched;
+#endif
     uint32_t base = 512;
     uint32_t count = 0;
     for (uint32_t e = 0; e < 130; e++) {

@@ -51,7 +51,7 @@ def prepare(m, batches, append_guard, timeline=None):
         m.warmup(b)
     m.prompt.warmup()
     if timeline:
-        timeline.warmup()
+        timeline.warmup(m)
     for b in batches:
         if timeline:
             m.traces["route", b] = timeline.capture(lambda batch=b: m._forward(batch), False)
@@ -133,6 +133,7 @@ def run(mesh, options):
         timeline = Timeline(m, options.mhz) if options.breakdown else None
         if timeline:
             assert m.bulk and m.grouped
+        print(json.dumps(dict(mhz=options.mhz, storage=weight_tiles(m), breakdown=bool(timeline))), flush=True)
         routes = prepare(m, options.batch, options.length == 1048576, timeline)
         base = torch.arange(8192, dtype=torch.int32)
         timings = []
@@ -155,7 +156,10 @@ def run(mesh, options):
             save, through = (18, end - 128) if measure else ((19, end) if previous else (0, 0))
             start = time.perf_counter()
             last = m.prompt.prefill(tokens[pos:end], pos, 0, base, save=save, save_at=through)
-            elapsed += time.perf_counter() - start
+            chunk_seconds = time.perf_counter() - start
+            elapsed += chunk_seconds
+            if pos in (0, *SPEC["decode_contexts"]) or end == 1048576:
+                print(json.dumps(dict(context=pos, suffix=1024, seconds=chunk_seconds)), flush=True)
             assert last.isfinite().all()
             if point:
                 if timeline:

@@ -1,4 +1,4 @@
-Current item — two-hop exchange in packed expert programs | 2026-12-26T03:47:17Z | Next — evaluate server and kernel results | B1 32768 DRAM 57.96%
+Current item — prompt expert counts and suffix timings | 2026-12-26T03:49:31Z | Next — paired tests for faster first tokens | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -207,3 +207,5 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 * Packed-weight cross-check estimate 0.15 h, part of the 0.6 h precision probe. Up and down separately and together, compare each rank's partial against an independent CPU rounding implementation feeding BF16 weights into the same kernel. Compare the resulting branch to the full-precision golden as a separate check. Reordering BF16 expert columns is low priority. On 3889d169879 the best contiguous vs current stream rates for down were 379.63 vs 375.48 GB/s, up 384.36 vs 384.99 GB/s. At B1 the down difference would save only ~14 µs for all 23 layers.
 
 * Two-hop integration estimate 0.15 h. Test horizontal and vertical broadcasts in a live wave with DRAM traffic, for both projections at 128 and for down at 1024. From 4a44cfa2e4e, completely removing these payloads would save 8.82 ms across all layers at 128. Test every active output on all four chips against independent smaller waves before choosing an exchange strategy.
+
+* Prompt counters estimate 0.2 h. Measure unique routed expert IDs and executed expert slices in the normal order, summed phase times and independent 1024-token suffix latency at each eligible start. At maximum length time the final 1024 positions because an additional token would exceed the checkpoint limit. Collect counts in a separate marked replay, require equal logits, and leave all counters off for serving.
