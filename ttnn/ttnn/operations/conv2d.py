@@ -436,12 +436,20 @@ def _golden_function(
         pad_right = padding
 
     # this is done because torch doesn't support different padding for height and width (e.g. padding = (1, 2, 3, 4))
-    torch_padded_input = torch.nn.functional.pad(
-        input_tensor.float(),
-        (pad_left, pad_right, pad_top, pad_bottom),
-        mode="constant",
-        value=0,
-    )
+    padding_mode = getattr(conv_config, "padding_mode", None) if conv_config is not None else None
+    if padding_mode == PaddingMode.Replicate:
+        torch_padded_input = torch.nn.functional.pad(
+            input_tensor.float(),
+            (pad_left, pad_right, pad_top, pad_bottom),
+            mode="replicate",
+        )
+    else:
+        torch_padded_input = torch.nn.functional.pad(
+            input_tensor.float(),
+            (pad_left, pad_right, pad_top, pad_bottom),
+            mode="constant",
+            value=0,
+        )
 
     # padding is (0, 0) because the padding is already applied to the input tensor above
     output_tensor = torch.nn.functional.conv2d(
