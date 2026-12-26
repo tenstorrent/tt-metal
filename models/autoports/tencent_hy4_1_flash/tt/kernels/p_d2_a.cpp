@@ -2,6 +2,7 @@
 #include "p_d2.hpp"
 void kernel_main() {
     const uint32_t B = carg(A_B);
+    Clock clock(B, 0);  // 0 inputs and weights, 1 keys, 2 nothing to do, 5 waiting for scores, 6 looking at scores, 7 cuts, 8 telling the team
     W32(B + STAMP_A)[0] = get_timestamp_32b();
     noc_async_read(page(carg(A_CHUNK), T32, 0), B + CHUNK, 64);
     noc_async_read_barrier();
@@ -39,7 +40,8 @@ void kernel_main() {
     W32(B + STAMP_A)[3] = get_timestamp_32b();
     volatile uint16_t* pt = reinterpret_cast<volatile uint16_t*>(B + P_PT);
     const uint32_t blocks = (me.end + 255) >> 8, n = me.my_tiles(), all = me.tiles(), portions = me.q0() < me.q1() ? (all + PORT - 1) / PORT : 0;
-    Best best(me, B, 1);
+    Best best(me, B, 1, clock);
+    clock(0);
     bool go = false;
     for (uint32_t i = 0, p = 0; i < n || p < portions || !go;) {
         invalidate_l1_cache();
@@ -61,12 +63,15 @@ void kernel_main() {
             noc_async_read_barrier();
             push(H_KEY);
             ++i;
+            clock(1);
             continue;
         }
         const uint32_t stop = umin(p * PORT + PORT, all);
+        clock(2);
         if (p < portions && *W32(B + C_SC) >= stop) best.take(p++, stop);
     }
     best.finish();
     noc_async_full_barrier();
+    clock.end(8);
     W32(B + STAMP_A)[1] = get_timestamp_32b();
 }

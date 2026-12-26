@@ -16,6 +16,33 @@ enum : uint32_t { CHUNK = 0x80, C_IQ = 0x100, C_SC = 0x110, C_CHUNK = 0x120, C_C
 enum : uint32_t { A_B, A_QA, A_HW, A_WQ, A_ROPE, A_KEY, A_PT, A_SEL, A_CHUNK, A_ROW0 };
 enum : uint32_t { F8 = 0, F16 = 1, F32S = 2, F32D = 3, O16 = 4, O32 = 5, O8 = 6, H_IN = 7, H_W = 8, H_IQ = 9, H_GO = 10, H_L1 = 11, H_KEY = 12, H_SC = 13 };
 inline volatile uint32_t* W32(uint32_t a) { return reinterpret_cast<volatile uint32_t*>(a); }
+// where the time goes, if P_CNT (4 KB, only the tests give it) is defined: every processor adds the cycles since its last call to one of
+// its words 0 .. 19 and counts in words 20 .. 29; word 30: start, 31: end
+#ifdef P_CNT
+struct Clock {
+    volatile uint32_t* to;
+    uint32_t last;
+    static uint32_t now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
+    Clock(uint32_t base, uint32_t risc) : to(W32(base + P_CNT + risc * 128)), last(now()) {
+        for (uint32_t i = 0; i < 30; ++i) to[i] = 0;
+        to[30] = last;
+    }
+    void operator()(uint32_t i) {
+        const uint32_t t = now();
+        to[i] += t - last;
+        last = t;
+    }
+    void count(uint32_t i, uint32_t n) { to[i] += n; }
+    void end(uint32_t i) { (*this)(i), to[31] = last; }
+};
+#else
+struct Clock {
+    Clock(uint32_t, uint32_t) {}
+    void operator()(uint32_t) {}
+    void count(uint32_t, uint32_t) {}
+    void end(uint32_t) {}
+};
+#endif
 // the chunk page (start, end, slot, -) is read by NCRISC; the others wait for it
 inline uint32_t chunk(uint32_t b, uint32_t i) { return W32(b + CHUNK)[i]; }
 constexpr uint32_t umin(uint32_t a, uint32_t b) { return a < b ? a : b; }
@@ -95,7 +122,8 @@ inline uint32_t cut(const List* l, uint32_t lists, uint32_t k, uint32_t* a, uint
 }
 // the best PRIOR of (xy, xg)[0..m), in ascending groups, and of n further scores y of the groups g0, g0 + 1, ..; equal ones by the lower
 // group. Returns the new m; floor: a score that newcomers must exceed. a, ty, tg: room for PRIOR + n
-inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* xy, uint16_t* xg, uint32_t m, uint32_t& floor, uint32_t* a, uint32_t* ty, uint16_t* tg) {
+template <class C>
+inline uint32_t keep_best(C& clock, const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* xy, uint16_t* xg, uint32_t m, uint32_t& floor, uint32_t* a, uint32_t* ty, uint16_t* tg) {
     const bool full = m == PRIOR;  // those that are in have lower groups, so only a higher score gets in
     uint32_t t = m, g = 0;
     if (full) {
@@ -112,8 +140,10 @@ inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* 
         if (full && y[g] <= floor) continue;
         ty[t] = y[g], tg[t++] = g0 + g;
     }
+    clock(6), clock.count(20, n), clock.count(23, t - m);
     if (t <= PRIOR) {
         for (; m < t; ++m) xy[m] = ty[m], xg[m] = tg[m];
+        clock(7);
         return m;
     }
     if (t == m) return m;
@@ -130,6 +160,7 @@ inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* 
         }
         xy[m] = ty[c], xg[m++] = tg[c];
     }
+    clock(7), clock.count(21, t), clock.count(22, 1);
     floor = th;
     return m;
 }
@@ -148,11 +179,13 @@ struct Best {
     const Me& me;
     const uint32_t B, mine;
     const Half h;
+    Clock& clock;
     uint32_t count[PERQ] = {}, floor[PERQ] = {};
-    Best(const Me& m, uint32_t b, uint32_t which) : me(m), B(b), mine(b + P_EX + m.chip * PERQ * XS), h(m, which) {}
+    Best(const Me& m, uint32_t b, uint32_t which, Clock& t) : me(m), B(b), mine(b + P_EX + m.chip * PERQ * XS), h(m, which), clock(t) {}
     // portion p is here (scores of the tiles up to stop); the team hears of it when it is taken
     void take(uint32_t p, uint32_t stop) {
         wait_ge(B + C_SC, stop);
+        clock(5);  // waiting for the portion's scores
         invalidate_l1_cache();
         uint32_t* a = reinterpret_cast<uint32_t*>(B + h.scratch);  // scores, reordered
         uint32_t* ty = a + PRIOR + PORT * 32;                      // scores and groups of the candidates, ascending groups
@@ -160,9 +193,10 @@ struct Best {
         const uint32_t g0 = p * PORT * 32;
         for (uint32_t k = h.k0; k < h.k1; ++k) {
             const uint32_t x = mine + k * XS, lim = umin(me.mine(me.own(me.q0() + k)), stop * 32);
-            if (lim > g0) count[k] = keep_best(reinterpret_cast<const uint32_t*>(B + P_SCIN + k * PORT * 128), g0, lim - g0, reinterpret_cast<uint32_t*>(x + XY), reinterpret_cast<uint16_t*>(x + XG), count[k], floor[k], a, ty, tg);
+            if (lim > g0) count[k] = keep_best(clock, reinterpret_cast<const uint32_t*>(B + P_SCIN + k * PORT * 128), g0, lim - g0, reinterpret_cast<uint32_t*>(x + XY), reinterpret_cast<uint16_t*>(x + XG), count[k], floor[k], a, ty, tg);
         }
         for (uint32_t j = 0; j < TEAM; ++j) noc_semaphore_inc(at(me.r * TEAM + j, B + C_CR), 1);
+        clock(8);
     }
     void finish() {
         for (uint32_t k = h.k0; k < h.k1; ++k) {
