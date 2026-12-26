@@ -31,7 +31,8 @@ try:
         rt = ttnn.RuntimeArgs(); rt[0][0] = [res.buffer_address()]
         defs = [("EXP_SHORT", ex), ("EXP_MACRO", str(int(ex == "2"))), ("SCT", sct), ("DBG", "0"), ("TILES", str(TILES))]
         k = ttnn.KernelDescriptor(kernel_source=src, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=one, compile_time_args=[], defines=defs, runtime_args=rt, config=cc)
-        cbs = [ttnn.cb_descriptor_from_sharded_tensor(0, tx), ttnn.cb_descriptor_from_sharded_tensor(2, ty)]
+        cbs = [ttnn.cb_descriptor_from_sharded_tensor(0, tx), ttnn.cb_descriptor_from_sharded_tensor(2, ty),
+               ttnn.CBDescriptor(total_size=4096, core_ranges=one, format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=1, data_format=ttnn.float32, page_size=4096)])]
         ttnn.generic_op([tx, res, ty], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs)); ttnn.synchronize_device(mesh)
         out = [ttnn.to_torch(t).reshape(-1) for t in ttnn.get_device_tensors(ty)]
         cyc = [int(ttnn.to_torch(t).reshape(-1)[0]) for t in ttnn.get_device_tensors(res)]

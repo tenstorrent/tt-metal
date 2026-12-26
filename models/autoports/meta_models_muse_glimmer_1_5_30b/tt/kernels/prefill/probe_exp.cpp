@@ -10,7 +10,7 @@
 #include "api/compute/eltwise_unary/recip.h"
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
-constexpr uint32_t CB_X = 0, CB_Y = 1, CB_OUT = 2;
+constexpr uint32_t CB_X = 0, CB_TP = 1, CB_OUT = 2;
 #include "score_exp.hpp"
 void kernel_main() {
     [[maybe_unused]] volatile uint32_t* res = reinterpret_cast<volatile uint32_t*>(get_arg_val<uint32_t>(0));
@@ -19,6 +19,8 @@ void kernel_main() {
     [[maybe_unused]] uint32_t cycles = 0;
     for (uint32_t t = 0; t < TILES; t += SCT) {
         if (t % 8 == 0) {  // another user of the macros in between, as gate_sigmoid and merge_heads are: its state must not matter
+            // as before gate_sigmoid: the math thread's SFPU ops wait until the pack thread's exp is finished (packed() of compute.hpp)
+            cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); cb_wait_front(CB_TP, 1); cb_pop_front(CB_TP, 1);
             tile_regs_acquire();
             copy_tile(CB_X, t, 0);
             recip_tile_init();
