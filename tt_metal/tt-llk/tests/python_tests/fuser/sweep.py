@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import product
@@ -14,7 +15,12 @@ from helpers.logger import logger
 from helpers.tile_shape import reduce_dense_output_tile_dims
 
 from .arch_common import _get_parser
-from .config_parser import FUSER_CONFIG_DIR, ArchSupportSchema, FuserConfigSchema
+from .config_parser import (
+    ARCH_SUPPORT_KEYS,
+    FUSER_CONFIG_DIR,
+    ArchSupportSchema,
+    FuserConfigSchema,
+)
 from .format_inference import supported_operand_formats
 from .fuser_config import FuserConfig
 from .validator import SUPPORTED_TILE_SIZES
@@ -99,6 +105,86 @@ SWEEP_PARAMETERS: dict[str, dict[str, SweepParameter]] = {
         ),
     },
 }
+
+
+# Named variants of one scenario: each overlays the shared definition and appends
+# `_<name>` to the case name, e.g. the dest16 / dest32 points of one SFPU kernel.
+VARIANTS_KEY = "variants"
+_VARIANT_NAME = re.compile(r"[A-Za-z0-9]+(_[A-Za-z0-9]+)*")
+
+
+def _overlay(base, overlay, location: str):
+    """Dicts merge by key, lists of dicts merge by index, anything else is replaced."""
+    if isinstance(base, dict) and isinstance(overlay, dict):
+        merged = dict(base)
+        for key, value in overlay.items():
+            merged[key] = (
+                _overlay(base[key], value, f"{location}.{key}")
+                if key in base
+                else deepcopy(value)
+            )
+        return merged
+    if (
+        isinstance(base, list)
+        and isinstance(overlay, list)
+        and all(isinstance(item, dict) for item in base + overlay)
+    ):
+        if len(overlay) > len(base):
+            raise ValueError(f"{location}: overlay has more entries than the base")
+        return [
+            (
+                _overlay(item, overlay[index], f"{location}.{index}")
+                if index < len(overlay)
+                else deepcopy(item)
+            )
+            for index, item in enumerate(base)
+        ]
+    return deepcopy(overlay)
+
+
+def _apply_variant(definition: dict, name: str, overlay: dict) -> dict:
+    location = f"{VARIANTS_KEY}.{name}"
+    if not isinstance(overlay, dict):
+        raise ValueError(f"{location}: must be a mapping")
+    if not _VARIANT_NAME.fullmatch(name):
+        raise ValueError(f"{location}: name must be letters, digits and single '_'")
+    blocked = {VARIANTS_KEY, *ARCH_SUPPORT_KEYS} & set(overlay)
+    if blocked:
+        raise ValueError(f"{location}: cannot override {sorted(blocked)}")
+    overlay = dict(overlay)
+    # Operands are overridden by name, not by list position.
+    operand_overrides = overlay.pop("operands", {})
+    if not isinstance(operand_overrides, dict):
+        raise ValueError(f"{location}.operands: must map operand names to fields")
+    merged = _overlay(definition, overlay, location)
+    if "operands" not in merged:
+        return merged
+    names = [operand.get("name") for operand in merged.get("operands", [])]
+    unknown = set(operand_overrides) - set(names)
+    if unknown:
+        raise ValueError(f"{location}.operands: unknown operands {sorted(unknown)}")
+    merged["operands"] = [
+        (
+            _overlay(operand, operand_overrides[name], f"{location}.operands.{name}")
+            if name in operand_overrides
+            else deepcopy(operand)
+        )
+        for name, operand in zip(names, merged["operands"])
+    ]
+    return merged
+
+
+def iter_variants(test_name: str, definition: dict) -> Iterator[tuple[str, dict]]:
+    """Yield (case name prefix, definition) per variant; one entry without variants."""
+    variants = definition.get(VARIANTS_KEY)
+    if variants is None:
+        yield test_name, definition
+        return
+    if not isinstance(variants, dict) or not variants:
+        raise ValueError(f"{test_name}: '{VARIANTS_KEY}' must be a non-empty mapping")
+    shared = {k: v for k, v in definition.items() if k != VARIANTS_KEY}
+    for name, overlay in variants.items():
+        yield f"{test_name}_{name}", _apply_variant(shared, str(name), overlay)
 
 
 def _iter_nodes(definition: dict) -> Iterator[tuple[str, ConfigPath, str, dict]]:
@@ -227,6 +313,13 @@ def expand_fuser_configs(
 ) -> Iterator[tuple[str, dict]]:
     if parameters is None:
         parameters = SWEEP_PARAMETERS
+    for variant_name, variant in iter_variants(test_name, definition):
+        yield from _expand_variant(variant_name, variant, parameters)
+
+
+def _expand_variant(
+    test_name: str, definition: dict, parameters: SweepRegistry
+) -> Iterator[tuple[str, dict]]:
     axes = list(_iter_axes(definition, parameters))
     shape_axes = [
         axis
@@ -296,29 +389,36 @@ def validated_fuser_configs(
         )
         return
 
-    valid_count = 0
-    rejected_count = 0
-    has_sweep = any(_iter_axes(definition, SWEEP_PARAMETERS))
-    for case_name, config_dict in expand_fuser_configs(test_name, definition):
-        try:
-            config = FuserConfigSchema.load(case_name, config_dict)
-        except ValueError as error:
-            if not has_sweep:
-                raise
-            rejected_count += 1
-            logger.debug("REJECTED {}\n{}", case_name, error)
-            continue
-        valid_count += 1
-        yield case_name, config
+    # Each variant must keep at least one valid case.
+    for variant_name, variant in iter_variants(test_name, definition):
+        has_sweep = any(_iter_axes(variant, SWEEP_PARAMETERS))
+        valid_count = 0
+        rejected_count = 0
+        for case_name, config_dict in _expand_variant(
+            variant_name, variant, SWEEP_PARAMETERS
+        ):
+            try:
+                config = FuserConfigSchema.load(case_name, config_dict)
+            except ValueError as error:
+                if not has_sweep:
+                    raise
+                rejected_count += 1
+                logger.debug("REJECTED {}\n{}", case_name, error)
+                continue
+            valid_count += 1
+            yield case_name, config
 
-    if has_sweep:
-        logger.debug(
-            "SWEEP {}: {} valid, {} rejected", test_name, valid_count, rejected_count
-        )
-    if not valid_count:
-        raise ValueError(
-            f"Fuser sweep '{test_name}' has no valid cases ({rejected_count} rejected)"
-        )
+        if has_sweep:
+            logger.debug(
+                "SWEEP {}: {} valid, {} rejected",
+                variant_name,
+                valid_count,
+                rejected_count,
+            )
+        if not valid_count:
+            raise ValueError(
+                f"Fuser sweep '{variant_name}' has no valid cases ({rejected_count} rejected)"
+            )
 
 
 FUSER_LOG_FILE = "fuser_{time:YYYY-MM-DD_HH-mm-ss}.log"
@@ -345,8 +445,17 @@ def _log_fuser_to_file():
 def collect_fuser_cases(yaml_files):
     _log_fuser_to_file()
     cases = {}
+    sources = {}
     for yaml_path in yaml_files:
         test_name = str(yaml_path.relative_to(FUSER_CONFIG_DIR).with_suffix(""))
         definition = FuserConfigSchema.load_definition(test_name)
-        cases.update(validated_fuser_configs(test_name, definition))
+        # Variant `bar` of foo.yaml and the file foo_bar.yaml name their cases alike.
+        for case_name, config in validated_fuser_configs(test_name, definition):
+            if case_name in cases:
+                raise ValueError(
+                    f"Fuser case '{case_name}' from '{test_name}' "
+                    f"duplicates a case from '{sources[case_name]}'"
+                )
+            cases[case_name] = config
+            sources[case_name] = test_name
     return cases
