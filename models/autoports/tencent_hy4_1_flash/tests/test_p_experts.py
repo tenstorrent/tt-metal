@@ -140,6 +140,12 @@ def run(layer, T, text, cap, rounds):
     sys.exit(bool(fails))
 
 
+def w_noc():
+    from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
+
+    return [[n for _, n in bank] for bank in w_cores()]
+
+
 def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
     fails = []
     got = np.zeros((4, T, 1536), np.float32)
@@ -164,6 +170,11 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
     print(f"RES us, mean/max over cores and chips: ids sorted {f(us(sw[:, :, 1] - t0))}, task list {f(us(sw[:, :, 2] - t0))}, first slice {f(us(sw[:, :, 10] - t0))}, last slice used {f(us(sw[:, :, 12] - t0))},"
           f" readers done {f(us(sr[:, :, 16] - t0))}, adders done {f(us(sr[:, :, 18] - t0))}")  # fmt: skip
     print(f"RES   tasks {sw[0, 0, 6]}, per worker {sw[:, :, 4].min()}-{sw[:, :, 4].max()}, compute waits for weights {f(us(sw[:, :, 11]))}, gather {f(us(sw[:, :, 5]))}, send {f(us(sw[:, :, 9]))}; slices per reader {sr[:, :, 17].min()}-{sr[:, :, 17].max()}")
+    names = ("no request", "ring full", "DRAM only", "sending")
+    n1 = np.array([n for bank in w_noc() for n in bank])
+    for no in (0, 1):
+        q = sr[:, n1 == no]
+        print(f"RES   readers on NoC {no}, us: " + ", ".join(f"{a} {f(us(q[:, :, i]))}" for a, i in zip(names, (20, 21, 22, 24))) + f"; list to end {f(us(q[:, :, 16] - q[:, :, 23]))}")
     reads = sw[0, 0, 6] * 8 * EXPERT
     print(f"RES SUMMARY layer {layer} {text} T {T} cap {cap}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), {reads / end.max() / 1e3:.0f} GB/s read; error max {e_k.max():.1e}", flush=True)
     return fails

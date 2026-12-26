@@ -14,7 +14,14 @@ void kernel_main() {
     wait_eq(B + C_LIST, 1);
     invalidate_l1_cache();
     total = (W32(B + LIST)[0] + 3 - reader) / 4;
+    // where the time goes, cycles: 0 no request known and nothing under way, 1 ring full, 2 only waiting for DRAM
+    uint32_t spent[3] = {0, 0, 0}, last = get_timestamp_32b(), first = last;
     for (;;) {
+        const uint32_t t = get_timestamp_32b();
+        if (p == XB && fly == 0) spent[0] += t - last;
+        else if (p < XB && fly < FLY && !cb_pages_reservable_at_back(RB, fly + 1)) spent[1] += t - last;
+        else if (fly == FLY) spent[2] += t - last;
+        last = t;
         if (p < XB && fly < FLY && cb_pages_reservable_at_back(RB, fly + 1)) {
             const uint32_t size = p == XB - 1 ? LAST : BURST;
             if (size != len) {
@@ -64,4 +71,6 @@ void kernel_main() {
     cb_push_back(RB, 1);
     W32(B + STAMPS)[16] = get_timestamp_32b();
     W32(B + STAMPS)[17] = k;
+    for (uint32_t i = 0; i < 3; ++i) W32(B + STAMPS)[20 + i] = spent[i];
+    W32(B + STAMPS)[23] = first;
 }
