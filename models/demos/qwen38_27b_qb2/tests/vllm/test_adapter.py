@@ -5,11 +5,13 @@
 import os
 import unittest
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
+from models.common.sampling.sampling_params import SamplingParams
 from models.demos.qwen38_27b_qb2.tt import generator_vllm as adapter_module
 from models.demos.qwen38_27b_qb2.tt.generator import Qwen38Generator
 from models.demos.qwen38_27b_qb2.tt.generator_vllm import Qwen38ForCausalLM
@@ -99,9 +101,7 @@ class AdapterHostTests(unittest.TestCase):
         self.gen = FakeGenerator()
         self.adapter = Qwen38ForCausalLM(self.gen, 2, 128)
         self.adapter.cache = self.gen.cache
-        self.params = SimpleNamespace(
-            temperature=[0.0, 0.0], top_k=[1, 1], top_p=[1.0, 1.0], seed=[3, 5], enable_log_probs=None
-        )
+        self.params = SamplingParams(temperature=[0.0, 0.0], top_k=[1, 1], top_p=[1.0, 1.0], seed=[3, 5])
         # Enter steady decode without constructing hardware or staging host inputs.
         self.adapter._decode_bound = True
         self.adapter._sampling(self.params)
@@ -202,10 +202,16 @@ class AdapterHostTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "restart the model runner"):
                     call()
 
+    def test_a_grammar_sample_with_scalar_logprobs_is_rejected_before_sampler_state_changes(self):
+        self.assert_grammar_sample_rejects_logprobs(True)
+
     def test_a_grammar_sample_with_logprobs_is_rejected_before_sampler_state_changes(self):
+        self.assert_grammar_sample_rejects_logprobs([True, False])
+
+    def assert_grammar_sample_rejects_logprobs(self, enable_log_probs):
         self.adapter.enable_device_grammar()
         payload = self.deferred()
-        params = SimpleNamespace(**{**vars(self.params), "enable_log_probs": [True, False]})
+        params = replace(self.params, enable_log_probs=enable_log_probs)
         with self.assertRaisesRegex(ValueError, "does not return logprobs"):
             self.adapter.sample_deferred_decode(
                 payload, params, grammar_bitmask=torch.full((2, 4), -1, dtype=torch.int32)
