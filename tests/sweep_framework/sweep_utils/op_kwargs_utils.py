@@ -249,7 +249,7 @@ def _is_unary_with_param_dict(value: Any) -> bool:
 def _parse_unary_with_param(value: Any) -> Any:
     """Parse a UnaryWithParam dict to a ttnn.UnaryWithParam (the form eltwise
     ops' ``activations`` kwarg expects). Format:
-    ``UnaryWithParam(op_type=UnaryOpType::SILU)`` or with ``param=<float>``."""
+    ``UnaryWithParam(op_type=UnaryOpType::SILU)`` or with ``params=[0.1]``."""
     if not _is_unary_with_param_dict(value):
         return value
     import re as _re
@@ -262,10 +262,11 @@ def _parse_unary_with_param(value: Any) -> Any:
         import ttnn as _ttnn
 
         op = getattr(_ttnn.UnaryOpType, m.group(1))
-        pm = _re.search(r"param\s*[=:]\s*(-?\d+\.?\d*(?:[eE]-?\d+)?)", s)
-        if pm:
-            return _ttnn.UnaryWithParam(op, float(pm.group(1)))
-        return _ttnn.UnaryWithParam(op)
+        pm = _re.search(r"params?\s*[=:]\s*\[?([^\]\)]*)", s)
+        tokens = pm.group(1).split(",") if pm else []
+        # Keep integer literals as ints so INT32/UINT32 kernels get them exactly; "-0" is a float.
+        params = [int(t) if _re.fullmatch(r"\d+|-[1-9]\d*", t) else float(t) for t in map(str.strip, tokens)]
+        return _ttnn.UnaryWithParam(op, *params)
     except (ImportError, AttributeError, ValueError):
         return value
 

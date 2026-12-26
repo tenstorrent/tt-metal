@@ -16,6 +16,7 @@ from tests.sweep_framework.sweep_utils.mesh_tensor_utils import (
     get_model_traced_mesh_shape,
     mesh_tensor_to_torch,
 )
+from tests.sweep_framework.sweep_utils.op_kwargs_utils import _parse_unary_with_param
 from tests.ttnn.utils_for_testing import (
     check_with_pcc_without_tensor_printout,
     start_measuring_time,
@@ -175,12 +176,8 @@ _OUTPUT_LAYOUT_MAP = {
     "ROW_MAJOR": ttnn.ROW_MAJOR_LAYOUT,
 }
 
-_ACTIVATION_MAP = {
-    "RELU": ttnn.UnaryOpType.RELU,
-    "GELU": ttnn.UnaryOpType.GELU,
-    "SILU": ttnn.UnaryOpType.SILU,
-    "SIGMOID": ttnn.UnaryOpType.SIGMOID,
-}
+# Activations run() can apply to the golden output.
+_SUPPORTED_ACTIVATIONS = {"RELU", "GELU", "SILU", "SIGMOID"}
 
 
 def _parse_core_grid(value_str):
@@ -230,11 +227,9 @@ def _parse_conv_config(traced_conv_config):
         if ol_val:
             conv_config.output_layout = ol_val
 
-    act_m = re.search(r"activation=UnaryWithParam\(op_type=UnaryOpType::(\w+)", value_str)
-    if act_m:
-        act_op = _ACTIVATION_MAP.get(act_m.group(1))
-        if act_op:
-            conv_config.activation = ttnn.UnaryWithParam(act_op)
+    act_m = re.search(r"activation=(UnaryWithParam\(op_type=UnaryOpType::(\w+)[^)]*\))", value_str)
+    if act_m and act_m.group(2) in _SUPPORTED_ACTIVATIONS:
+        conv_config.activation = _parse_unary_with_param({"type": "UnaryWithParam", "value": act_m.group(1)})
 
     bool_attrs = {
         "deallocate_activation",
