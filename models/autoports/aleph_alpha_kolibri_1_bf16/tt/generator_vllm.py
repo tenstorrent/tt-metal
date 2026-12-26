@@ -200,8 +200,10 @@ class KolibriForCausalLM:
                 if key == "seed":
                     if positions[row] is not None and positions[row] < 0:
                         continue
-                    if self._sampling_seeds[slot] is None:
-                        self._sampling_seeds[slot] = secrets.randbelow(1000000) if raw[row] is None else raw[row]
+                    if raw[row] is not None:
+                        self._sampling_seeds[slot] = raw[row]
+                    elif self._sampling_seeds[slot] is None:
+                        self._sampling_seeds[slot] = secrets.randbelow(1000000)
                     values[key][slot] = self._sampling_seeds[slot]
                 else:
                     values[key][slot] = raw[row]
