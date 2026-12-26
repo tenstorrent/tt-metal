@@ -74,7 +74,7 @@ def run(
     line_exchange=None,
     sparse_exchange=0,
     lookahead=False,
-    local_moves=0,
+    local_moves=None,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -132,6 +132,8 @@ def run(
     specs.update({7: (12, ttnn.float32), 8: (1, ttnn.float32), 33: (1, ttnn.float32)})
     specs.update({49: (1, ttnn.bfloat16), 50: (1, ttnn.bfloat16)})
     long_prompt = prompt_groups and x.shape[-2] == 1024
+    if local_moves is None:
+        local_moves = 3 if long_prompt else 0
     if line_exchange is None:
         line_exchange = 4 if prompt_groups and push_wave and not sparse_exchange else 0
     if prompt_groups:
@@ -358,7 +360,7 @@ def run(
     writers = None
     if split is None:
         # Split both the DRAM load and column multicast across the NoCs.
-        mixed_prompt = prompt_groups and not long_prompt and line_exchange == 4
+        mixed_prompt = prompt_groups and line_exchange == 4
         split = int((mode == "LM_HEAD" or mixed_prompt or union_wave) and read_noc0)
     if split:
         # Each core still has a dedicated read NoC. Keep the paired BRISC

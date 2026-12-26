@@ -1,4 +1,4 @@
-Current item — B16 normalization and input transfer | 2026-12-26T04:32:11Z | Next — served timing and head precision | B1 32768 DRAM 59.61%
+Current item — split T1024 and retain common vocabulary rows | 2026-12-26T04:34:29Z | Next — mixed vocabulary replay and served timing | B1 32768 DRAM 59.61%
 
 ## Release gates
 
@@ -494,3 +494,6 @@ TP and residual include 22.72 µs to publish, 679.19 µs waiting, 136.91 µs to 
 Mean marker interval 0.914 µs.
 
 * B16 decode transfer estimate 0.2 h. Normalization through column delivery costs 1.59 ms in the 23 Mamba layers and 0.32 ms in the six attention layers. The NoC1 84-column probe took 32.81 µs pulling 1024 B, but only 10.54 µs sending complete tiles via the ring. Saving half the difference on 29 layers would be 0.32 ms, before the extra GQA projection exchange. Keep only exact rank outputs.
+
+* c57a960995b additional T128 network study. E1/E8 ms using the 4:3 multicast mix 1.760/1.667, alternating whole columns 6:4 2.035/1.961 or 5:5 2.231/2.116. Vertical ring 1.757/1.636 or 1.896/1.765, horizontal 1.740/1.606 or 1.740/1.647. A horizontal 6:4 ring promises ~0.94 ms. Stateful local moves with original 4:3 mix 1.758/1.661. T1024 mixed network E1 6.231 ms vs 8.637 on one read network. With local moves alone 6.230 ms, with moves and staggered tiles 5.883 ms. Identical-row stress 5.236/5.294/4.994 ms. Enable mixed networks with staggered staging at T1024, estimated joined saving 63.3 ms per chunk, well beyond the ~15 ms predicted. Per-rank checks exact. The final B1 standalone control stopped at the vocabulary layer because profile_layer incorrectly passed 32-row metadata to a head expecting 128 rows when metadata is present. Correct the caller and rerun the comparison.
+* c57a960995b compressed head only. Full cache hit 9.84 s. Short 125/128 mean/p95 .009097/.017883, agent 470/479 .015265/.018327, long 352/358 .002409/.000966. Cold equals cached. Agent 511–638 p95 .097893 exceeds .085, reject. Its top errors involve common token IDs and control delimiters. Retain one 64-worker wave of 32-token output tiles at the beginning of each shard at original precision, covering 2048 tokens per rank. Compared to full head compression, the extra 64 × 84 × 960 bytes on a chip cost at least 10.08 µs. Compared to original weights, the 15 remaining waves in BFP8_B could save ~151 µs. Estimate 0.45 h. A CPU splice of full and quantized logits gives short 124/128, agent 471/479, long 353/358 with worst p95 .082110. Require exact hardware replay vs those spliced logits.

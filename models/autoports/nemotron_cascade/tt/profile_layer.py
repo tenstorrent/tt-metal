@@ -64,6 +64,7 @@ def profile(
     meta[:batch, 1] = context
     args = dict(metadata=ttnn.to_device(host_tensor(mesh, meta.view(1, 32)), mesh))
     if idx == 52:
+        args.pop("metadata")  # Only partial 128-token head calls consume prompt metadata.
         gamma = upload(mesh, weights["backbone.norm_f.weight"].expand(32, -1))
         head = vocabulary(mesh, weights)
         out = upload(mesh, torch.zeros(4, 32, 32768), True)
