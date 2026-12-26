@@ -236,7 +236,7 @@ class Qwen3VLTextEncoder:
                 compute_kernel_config=self.ck_mm,
                 dtype=ttnn.bfloat16,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                fuse_swiglu=True,
+                swiglu_mode=ttnn.experimental.SwigluMode.Silu,
             )
             ttnn.deallocate(x2)
             d = self._linear(m, layer.w_down)

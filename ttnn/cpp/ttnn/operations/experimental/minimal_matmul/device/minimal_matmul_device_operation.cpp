@@ -265,23 +265,23 @@ void MinimalMatmulDeviceOperation::validate_on_program_cache_miss(
     // Validate fused SwiGLU constraints. The weight packs gate/up tile-pairs along N, so
     // its width must be an even number of tiles; the matmul output collapses each pair to
     // one tile (silu(gate)*up).
-    if (operation_attributes.fuse_swiglu) {
+    if (operation_attributes.swiglu_mode != SwigluMode::Off) {
         TT_FATAL(
             !operation_attributes.fused_activation.has_value(),
-            "minimal_matmul cannot combine fuse_swiglu with a unary fused_activation");
+            "minimal_matmul cannot combine swiglu_mode with a unary fused_activation");
         TT_FATAL(
             !operation_attributes.fused_ternary_scalar.has_value(),
-            "minimal_matmul cannot combine fuse_swiglu with fused ternary (addcmul)");
+            "minimal_matmul cannot combine swiglu_mode with fused ternary (addcmul)");
         TT_FATAL(
             N % (2 * tt::constants::TILE_WIDTH) == 0,
-            "minimal_matmul fuse_swiglu requires weight width N={} to be a multiple of 2*TILE_WIDTH={}",
+            "minimal_matmul swiglu_mode requires weight width N={} to be a multiple of 2*TILE_WIDTH={}",
             N,
             2 * tt::constants::TILE_WIDTH);
         // For chunked split each chunk must hold whole gate/up pairs, so the per-chunk weight
         // width must be a multiple of 2 tiles (the output per-chunk width is a multiple of 1 tile).
         TT_FATAL(
             (N / chunks) % (2 * tt::constants::TILE_WIDTH) == 0,
-            "minimal_matmul fuse_swiglu requires per-chunk weight width N/chunks={} to be a multiple of "
+            "minimal_matmul swiglu_mode requires per-chunk weight width N/chunks={} to be a multiple of "
             "2*TILE_WIDTH={}",
             N / chunks,
             2 * tt::constants::TILE_WIDTH);
@@ -410,7 +410,8 @@ MinimalMatmulDeviceOperation::spec_return_value_t MinimalMatmulDeviceOperation::
     const auto& in1_input_tensor_shape = in1_input_tensor.logical_shape();
     // For SwiGLU the weight is a [gate|up] matrix of width 2*N; the op emits silu(gate)*up
     // of width N, so the output along the last dim is half the weight width.
-    const uint32_t N = operation_attributes.fuse_swiglu ? (in1_input_tensor_shape[-1] / 2) : in1_input_tensor_shape[-1];
+    const uint32_t N = operation_attributes.swiglu_mode != SwigluMode::Off ? (in1_input_tensor_shape[-1] / 2)
+                                                                           : in1_input_tensor_shape[-1];
     const int32_t chunks = operation_attributes.chunks;
 
     const auto& memory_config = operation_attributes.output_mem_config.value_or(in0_input_tensor.memory_config());
@@ -464,7 +465,7 @@ std::vector<Tensor> minimal_matmul(
     std::optional<float> fused_ternary_scalar,
     const std::optional<Tensor>& fused_ternary_input_a,
     const std::optional<Tensor>& fused_ternary_input_b,
-    bool fuse_swiglu,
+    experimental::prim::SwigluMode swiglu_mode,
     const std::optional<Tensor>& optional_input_tensor) {
     using OperationType = experimental::prim::MinimalMatmulDeviceOperation;
     const auto arch = input_tensor.device()->arch();
@@ -487,7 +488,7 @@ std::vector<Tensor> minimal_matmul(
             .compute_kernel_config = kernel_config_val,
             .chunks = chunks,
             .dim = dim,
-            .fuse_swiglu = fuse_swiglu},
+            .swiglu_mode = swiglu_mode},
         OperationType::tensor_args_t{
             .input_tensor = input_tensor,
             .weight_tensor = weight_tensor,

@@ -694,7 +694,7 @@ class MultichipDecoder(OptimizedDecoder):
                 ),
                 self.minimal_gate_up,
                 config=self._minimal_config(normalized),
-                fuse_swiglu=True,
+                swiglu_mode=ttnn.experimental.SwigluMode.Silu,
                 compute_kernel_config=self.mm_ck["mlp.gate_up"],
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 dtype=(

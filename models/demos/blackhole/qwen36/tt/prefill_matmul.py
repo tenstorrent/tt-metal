@@ -251,5 +251,10 @@ def prefill_swiglu(x, w_gu, compute_kernel_config, memory_config=None):
     if not fp32_acc():
         compute_kernel_config = _no_fp32_cc(compute_kernel_config)
     return ttnn.experimental.minimal_matmul(
-        x, w_gu, config=cfg, compute_kernel_config=compute_kernel_config, fuse_swiglu=True, **kw
+        x,
+        w_gu,
+        config=cfg,
+        compute_kernel_config=compute_kernel_config,
+        swiglu_mode=ttnn.experimental.SwigluMode.Silu,
+        **kw,
     )
