@@ -112,6 +112,12 @@ def main():
             k = kl(ref, got)
             print(f"KL mean {k.mean():.3e} p95 {k.quantile(0.95):.3e} max {k.max():.3e} last {k[-1]:.3e}; "
                   f"top-1 {(ref.argmax(-1) == got.argmax(-1)).float().mean():.4f} over {len(k)} positions", flush=True)  # fmt: skip
+            top2, e = ref.topk(2, -1).values, (x[sel] - hid[sel]).float().norm(dim=-1) / hid[sel].float().norm(dim=-1)
+            for i in k.topk(min(8, len(k))).indices.tolist():
+                print(f"POS {m + i}: KL {k[i]:.2e} top-1 {bool(ref[i].argmax() == got[i].argmax())} margin of the reference {top2[i, 0] - top2[i, 1]:.3f} hidden rel err {e[i]:.2e}")
+            print(f"POS without the worst: KL mean {k.sort().values[:-1].mean():.3e}; median {k.median():.3e}; hidden rel err median {e.median():.2e} max {e.max():.2e}", flush=True)
+            if os.environ.get("PF_SAVE"):  # hidden states, to compare variants
+                torch.save({"x": x, "kl": k}, os.environ["PF_SAVE"])
     finally:
         close_mesh(mesh)
 
