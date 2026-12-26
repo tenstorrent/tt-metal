@@ -62,7 +62,8 @@ CHECKPOINT_FILE = "checkpoint.pkl"
 
 
 # HF repos not published by the model's author, pinned to a commit: their tokenizers load with trust_remote_code=True,
-# so an unpinned repo would run whatever code is pushed to it.
+# so an unpinned repo would run whatever code is pushed to it. Every load by Hub ID passes
+# revision=PINNED_REVISIONS.get(model_source), which is None for a local folder or an unlisted repo.
 PINNED_REVISIONS = {
     "unsloth/Llama-3.2-1B-Instruct": "5a8abab4a5d6f164389b1079fb721cfab8d7126c",
 }
@@ -188,7 +189,7 @@ def _build_llama(
 
     autograd_ctx = ttml.autograd.AutoContext.get_instance()
 
-    tokenizer = AutoTokenizer.from_pretrained(model_source)
+    tokenizer = AutoTokenizer.from_pretrained(model_source, revision=PINNED_REVISIONS.get(model_source))
     hf_path = resolve_model_source(model_source)
     llama_cfg = LlamaConfig.from_hf(
         hf_path,
@@ -227,10 +228,11 @@ def _build_qwen3(
 
     fsdp_enabled = resolve_batch_layout().fsdp_enabled
 
-    tokenizer = AutoTokenizer.from_pretrained(model_source, trust_remote_code=True)
+    revision = PINNED_REVISIONS.get(model_source)
+    tokenizer = AutoTokenizer.from_pretrained(model_source, revision=revision, trust_remote_code=True)
 
     max_seq_len = int(getattr(tf_config, "max_sequence_length", 2048) or 2048)
-    hf_config = AutoConfig.from_pretrained(model_source, trust_remote_code=True)
+    hf_config = AutoConfig.from_pretrained(model_source, revision=revision, trust_remote_code=True)
     runner_type = RunnerType.from_string(str(tf_config.runner_type))
     qwen_config = create_qwen3_config_from_hf(hf_config, max_seq_len, runner_type=runner_type)
     tie = bool(getattr(hf_config, "tie_word_embeddings", False))

@@ -39,7 +39,7 @@ from ttml.modules import RunMode
 
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
-from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
+from .grpo_ttml_model import CHECKPOINT_FILE, PINNED_REVISIONS, setup_ttml_model
 
 if TYPE_CHECKING:
     from .rollout_batch_source import RolloutBatchSource, ScoredRolloutBatch
@@ -1057,7 +1057,7 @@ def save_checkpoint(
         try:
             from transformers import AutoConfig
 
-            hf_config = AutoConfig.from_pretrained(model_source)
+            hf_config = AutoConfig.from_pretrained(model_source, revision=PINNED_REVISIONS.get(model_source))
             hf_config.save_pretrained(ckpt_dir)
         except Exception as exc:
             logging.warning("Could not save HF config for %s: %s", model_source, exc)
@@ -1318,7 +1318,9 @@ class GRPOTrainer:
                 if len(dataset) == 0:
                     raise ValueError(f"GRPOTrainer: rollout_backend={cfg.rollout_backend!r} needs a non-empty dataset.")
                 ttml.autograd.AutoContext.get_instance().initialize_distributed_context(*sys.argv)
-                self.tokenizer = AutoTokenizer.from_pretrained(self.model_source, trust_remote_code=True)
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    self.model_source, revision=PINNED_REVISIONS.get(self.model_source), trust_remote_code=True
+                )
                 num_devices = device_config.total_devices() if device_config.enable_ddp else 1
                 prompts, extra_columns, batch_prompts = self._prompt_batches(dataset, self.tokenizer, num_devices)
                 return AsyncRolloutServer(

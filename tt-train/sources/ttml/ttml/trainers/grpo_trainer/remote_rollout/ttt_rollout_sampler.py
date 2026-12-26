@@ -27,6 +27,7 @@ from models.tt_transformers.tt.model_config import ModelArgs
 from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import RolloutBatch, RolloutSampler
+from ..grpo_ttml_model import PINNED_REVISIONS
 from ..rollout_batch_source import pad_logprobs, validate_rollout_batch
 
 OptimizationsFn = Callable[[int, str], Any]
@@ -37,7 +38,29 @@ def _register_hub_config(model_source: str) -> None:
     model_name = model_source.strip("/").split("/")[-1]
     if model_name not in ModelArgs.LOCAL_HF_PARAMS:
         # Patch for SFT models: LOCAL_HF_PARAMS bundles configs only for the models that tt-transformers supports.
-        ModelArgs.LOCAL_HF_PARAMS[model_name] = snapshot_download(repo_id=model_source, allow_patterns=["config.json"])
+        ModelArgs.LOCAL_HF_PARAMS[model_name] = snapshot_download(
+            repo_id=model_source, revision=PINNED_REVISIONS.get(model_source), allow_patterns=["config.json"]
+        )
+
+
+def _prepare_hf_model(model_source: str, dummy_weights: bool) -> str:
+    """Fetch what ModelArgs reads for ``model_source``; return the value for ``HF_MODEL``."""
+    if dummy_weights:
+        _register_hub_config(model_source)
+        return model_source
+    if os.path.isdir(model_source):
+        return model_source
+    # ModelArgs reads the HF config with local_files_only=True under CI. CI does not have
+    # every model available locally, so download it as needed.
+    print(f"[TTTRolloutSampler] Downloading HuggingFace snapshot for {model_source}")
+    revision = PINNED_REVISIONS.get(model_source)
+    path = snapshot_download(
+        repo_id=model_source,
+        revision=revision,
+        allow_patterns=["*.safetensors", "*.bin", "*.json", "*.model", "*.txt"],
+    )
+    # ModelArgs loads a Hub ID at its latest commit, so a pinned repo loads from its snapshot folder instead.
+    return model_source if revision is None else path
 
 
 class TTTRolloutSampler(RolloutSampler):
@@ -86,17 +109,7 @@ class TTTRolloutSampler(RolloutSampler):
         self._max_batch_size_per_dp: int = int(max_batch_size)
         self._slots_per_call: int = self._max_batch_size_per_dp * self._data_parallel
 
-        os.environ["HF_MODEL"] = model_source  # ModelArgs reads HF_MODEL from env
-        if dummy_weights:
-            _register_hub_config(model_source)
-        elif not os.path.isdir(model_source):
-            # ModelArgs reads the HF config with local_files_only=True under CI. CI does not have
-            # every model available locally, so download it as needed.
-            print(f"[TTTRolloutSampler] Downloading HuggingFace snapshot for {model_source}")
-            snapshot_download(
-                repo_id=model_source,
-                allow_patterns=["*.safetensors", "*.bin", "*.json", "*.model", "*.txt"],
-            )
+        os.environ["HF_MODEL"] = _prepare_hf_model(model_source, dummy_weights)  # ModelArgs reads HF_MODEL from env
 
         # paged block-table sizing (per submesh), sized for worst-case prompt+decode
         required_blocks_per_user = (max_seq_len + paged_block_size - 1) // paged_block_size

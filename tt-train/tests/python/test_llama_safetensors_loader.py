@@ -1508,7 +1508,7 @@ def test_grpo_build_llama_passes_ranks(tmp_path, monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "transformers",
-        SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda src: [0] * 16)),
+        SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda src, revision=None: [0] * 16)),
     )
     grpo_model_mod._build_llama(
         SimpleNamespace(max_sequence_length=64, dropout_prob=0.0, runner_type="default"),
