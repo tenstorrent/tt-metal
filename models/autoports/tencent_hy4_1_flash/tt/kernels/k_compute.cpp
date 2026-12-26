@@ -21,10 +21,9 @@ inline void wait_eq(uint32_t a, uint32_t v) {
     } while (*W(a) != v);
 }
 inline void wait_rows(uint32_t t) {  // the 16 rows of partial sums, marked in their last word
-    for (uint32_t i = 0; i < 16; ++i) {
-        do {
-            ckernel::invalidate_data_cache();
-        } while (*W(t + i * 64 + 60) == 0);
+    for (uint32_t i = 0; i < 16;) {
+        ckernel::invalidate_data_cache();
+        while (i < 16 && *W(t + i * 64 + 60) != 0) ++i;
     }
 }
 inline void set_rd(uint32_t cb, uint32_t a) { get_local_cb_interface(cb).fifo_rd_ptr = a >> 4; }
@@ -162,7 +161,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < UNITS; ++i) {
             tile_regs_acquire();
             for (uint32_t j = 0; j < NROT + 16; ++j) {
-                const uint32_t n = j - NROT, q = j < NROT ? RQ[j] : (n >> 1) + 8 * (n & 1), l = j < NROT ? RL[j] : q;
+                const uint32_t n = j - NROT, q = j < NROT ? RQ[j] : (c0 + i + (n >> 1) + 8 * (n & 1)) & 15, l = j < NROT ? RL[j] : q;
                 UNPACK((wait_eq(Q + q * SLOT + 1024, seq)));
                 UNPACK((set_rd(CB_IN0, Q + q * SLOT)));
                 UNPACK((set_rd(CB_IN1, L + i * UNIT + l * LT)));
@@ -176,6 +175,7 @@ void kernel_main() {
             PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (P + (c0 + i) * SLOT) >> 4));
             pack_tile<true>(0, CB_OUT, 0);
             cb_push_back(SIG_B, 1);
+            if constexpr (SPREAD) cb_push_back(SIG_A, 1);
             PACK((get_local_cb_interface(CB_OUT).fifo_wr_ptr = (base + OFF_SUM + i * 1024) >> 4));
             pack_tile<true>(1, CB_OUT, 0);
             cb_push_back(SIG_A, 1);

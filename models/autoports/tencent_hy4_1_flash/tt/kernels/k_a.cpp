@@ -111,6 +111,13 @@ void kernel_main() {
         }
         // partial sums of the exponentials (one row of 16 heads as bf16 high, one low, per window unit)
         uint32_t bad = 0;
+        if constexpr (SPREAD) {  // the exponentials to the far half of the cores, k_b does the near half
+            cb_wait_front(SIG_A, 1);
+            const uint32_t a = base + OFF_P + me * SLOT;
+            *W(a + 1024) = seq;
+            to_groups(kcore, me, a, SLOT, 2, 4);
+            cb_pop_front(SIG_A, 1);
+        }
         for (uint32_t i = 0; i < UNITS; ++i) {
             cb_wait_front(SIG_A, 1);
             invalidate_l1_cache();

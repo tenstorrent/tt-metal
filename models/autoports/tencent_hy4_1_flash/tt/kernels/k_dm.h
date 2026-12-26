@@ -12,21 +12,23 @@ inline void wait_count(uint32_t a, uint32_t v) {
         invalidate_l1_cache();
     } while ((int32_t)(*W(a) - v) < 0);
 }
-// Writes of one size from this RISC's NoC, one packet each: only the registers that change are written per packet, and the
-// issue counters once at the end (end() before any barrier).
+// Writes of one size from this RISC's NoC, one packet each, alternating between two command buffers, so that the address of
+// one packet is written while the other one leaves. Packets may overtake each other: every receiver looks at the packet's own
+// last word. The issue counters are brought up to date once at the end (end() before any flush or barrier).
 struct Tx {
+    static constexpr uint32_t BUF[2] = {write_cmd_buf, write_reg_cmd_buf};
     uint32_t n = 0;
-    FORCE_INLINE void begin(uint32_t len) { noc_async_write_one_packet_set_state(get_noc_addr(0, 0, 0), len); }
     static FORCE_INLINE uint32_t core(uint32_t xy) { return (uint32_t)(at(xy, 0) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK; }
-    FORCE_INLINE void to(uint32_t core) {
-        while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
-        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_COORDINATE, core);
+    FORCE_INLINE void begin(uint32_t len) {
+        for (uint32_t b : BUF) ncrisc_noc_write_set_state<false, true>(noc_index, b, get_noc_addr(0, 0, 0), len, NOC_UNICAST_WRITE_VC);
     }
-    FORCE_INLINE void send(uint32_t src, uint32_t dst) {
-        while (!noc_cmd_buf_ready(noc_index, write_cmd_buf));
-        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_TARG_ADDR_LO, src);
-        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_RET_ADDR_LO, dst);
-        NOC_CMD_BUF_WRITE_REG(noc_index, write_cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
+    FORCE_INLINE void send(uint32_t core, uint32_t src, uint32_t dst) {
+        const uint32_t b = BUF[n & 1];
+        while (!noc_cmd_buf_ready(noc_index, b));
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_RET_ADDR_COORDINATE, core);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_TARG_ADDR_LO, src);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_RET_ADDR_LO, dst);
+        NOC_CMD_BUF_WRITE_REG(noc_index, b, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
         ++n;
     }
     FORCE_INLINE void end() {
@@ -56,9 +58,16 @@ inline void clear_q_tile(uint32_t a) {
 inline void to_others(const uint32_t* core, uint32_t me, uint32_t a, uint32_t len, uint32_t j0, uint32_t j1) {
     Tx tx;
     tx.begin(len);
-    for (uint32_t j = j0; j < j1; ++j) {
-        tx.to(core[(me - j) & (K - 1)]);
-        tx.send(a, a);
+    for (uint32_t j = j0; j < j1; ++j) tx.send(core[(me - j) & (K - 1)], a, a);
+    tx.end();
+}
+// The exponentials tile at `a` to the other cores of core groups g0..g1-1 before mine: a group of 4 cores sums the tiles
+// from its own first core on, so tile k is wanted first by the group of core k, then by the one before it, ...
+inline void to_groups(const uint32_t* core, uint32_t me, uint32_t a, uint32_t len, uint32_t g0, uint32_t g1) {
+    Tx tx;
+    tx.begin(len);
+    for (uint32_t g = g0; g < g1; ++g) {
+        for (uint32_t j = g == 0; j < 4; ++j) tx.send(core[((me - 4 * g) & 12) + ((me + j) & 3)], a, a);
     }
     tx.end();
 }
@@ -72,20 +81,17 @@ inline void send_out(const uint32_t* wcore, uint32_t h0, uint32_t src, uint32_t 
     if constexpr (SPREAD) {
         tx.begin(64);
         for (uint32_t h = h0; h < h0 + H / 2; ++h) {
-            for (uint32_t p = 0; p < 2; ++p) {
-                tx.to(wcore[2 * h + p]);
-                tx.send(src + h * 64, dst + d0 * 64);
-            }
+            for (uint32_t p = 0; p < 2; ++p) tx.send(wcore[2 * h + p], src + h * 64, dst + d0 * 64);
         }
         tx.end();
     } else {
         tx.begin(32);
         for (uint32_t h = h0; h < h0 + H / 2; ++h) {
             uint32_t s = src + d0 * 1024 + h * 32, d = dst + d0 * 1024 + user * 32;
-            tx.to(wcore[2 * h]);
+            const uint32_t to = wcore[2 * h];
             for (uint32_t t = 0; t < n; ++t) {
-                tx.send(s, d);
-                tx.send(s + 512, d + 512);
+                tx.send(to, s, d);
+                tx.send(to, s + 512, d + 512);
                 s += 1024;
                 d += 1024;
             }
