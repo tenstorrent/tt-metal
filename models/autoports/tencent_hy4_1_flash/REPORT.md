@@ -343,8 +343,11 @@ the token streams of rounds with 2 and 4 drafts are those of single rows, greedy
 10.42 / 13.54 / 20.31 ms for 1 / 2 / 4 / 8 rows at 2520 (4 rows were 11.88 before the K cores' multicasts became single writes); all 80 positions bit for bit the same
 for any number of rows (1226_140943). It is served only if it brings at least 10% at temperature 0.9.
 Those 160 tokens accepted less than the four texts do (host, 11,156 positions, at 0.9: 1.78 / 2.32 / 2.67 / 2.88 tokens a round with 1 / 2 / 3 / 4 drafts, the same past
-2048). With 2 drafts and the measured round of 12.27 ms that computes to about 189 tok/s; a timing run on a quiet setup is under way. The rise from 11.88 to 13.54 ms
-for 4 rows is not explained: the item that holds the single writes takes the same 177.1 us as before.
+2048). Measured rounds with the engram tables in RAM, as the server has them (1226_141631, from
+2315): 10.71 / 11.82 / 12.91 / 14.14 ms with 1 / 2 / 3 / 4 drafts, the pass alone 9.49 / 10.63 / 11.63 / 12.77 ms. With the four texts' acceptance that computes to 196 / 205
+/ 204 tok/s with 2 / 3 / 4 drafts at 0.9, about 28% over 160; the 160 tokens on the boards gave 168-171 at 0.9 and 189-196 greedy. The slower rounds above (12.27, 23.5 ms
+and 13.54 ms for 4 rows) had read those tables from disk. The K cores' single writes cost nothing: 10.94 ms for 4 rows at position 80 with and without them (1226_141923,
+1226_141932).
 
 **Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
 (found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
