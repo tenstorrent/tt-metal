@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_rows.hpp"
+#if defined(PARTIAL_PAGE) && (!defined(PARALLEL_BUCKET) || !defined(BATCH_ROUTER) || RETAIN_DOWN != 2)
+#error "Dynamic expert pages require the counted histogram and batched gate path"
+#endif
 
 namespace prompt_moe {
 #ifdef PARALLEL_BUCKET
