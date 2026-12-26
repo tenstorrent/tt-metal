@@ -3,7 +3,37 @@
 #pragma once
 #include "attention_common.hpp"
 
+#include "attention_dataflow.hpp"
+
 namespace cascade_attention {
+
+// The reader starts fetching K before the Q projection is complete.
+// After publishing Q and the last KV row, the writer owns V on the other NoC.
+// Both streams advance in leaf order with independent double buffers.
+inline void stream_values(uint32_t lane, uint32_t pages, uint32_t pos) {
+    const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 2048};
+    auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(30));
+    for (uint32_t leaf = lane * span(pages); leaf < stop(pages, lane); ++leaf) {
+        for (uint32_t page = leaf; page < pages; page += 96) {
+            const uint32_t n = page == pages - 1 ? (pos % 128 + 1) : 128;
+            cb_reserve_back(14, 16);
+            const uint32_t base = map[page] * 16;
+            const uint32_t dst = get_write_ptr(14);
+            for (uint32_t i = 0; i < 16; ++i) {
+                const uint32_t tr = i / 4;
+                if (n >= (tr + 1) * 32) {
+                    noc_async_read_page(base + i, values, dst + i * 2048);
+                } else {
+                    const uint32_t rows = n > tr * 32 ? n - tr * 32 : 0;
+                    read_tail(values, base + i, dst + i * 2048, rows);
+                }
+            }
+            noc_async_read_barrier();
+            cb_push_back(14, 16);
+        }
+    }
+}
+
 inline void clear_tiles(uint32_t base, uint32_t count) {
     constexpr uint32_t step = MEM_ZEROS_SIZE;
     for (uint32_t i = 0; i < count * 2048; i += step) {
@@ -101,6 +131,9 @@ inline void mixer(uint32_t core) {
     barrier(core);
     stamp(10);
     if (lane < n) {
+        if (split_kv(pages)) {
+            stream_values(lane, pages, pos);
+        }
         for (uint32_t stride = 1, level = 0; stride < n; stride *= 2, ++level) {
             const uint32_t signal = ready + level * 32;
             if (lane & stride) {

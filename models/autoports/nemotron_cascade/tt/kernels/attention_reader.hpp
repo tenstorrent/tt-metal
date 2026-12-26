@@ -3,25 +3,9 @@
 #pragma once
 #include "attention_common.hpp"
 
+#include "attention_dataflow.hpp"
+
 namespace cascade_attention {
-// Do not read any uninitialized cache values, even with a score mask. A NaN
-// in an unused V row would otherwise poison P @ V even with probability zero.
-inline void read_tail(const InterleavedAddrGen<true>& src, uint32_t id, uint32_t dst, uint32_t rows) {
-    for (uint32_t face = 0; face < 4; ++face) {
-        const uint32_t start = face / 2 * 16;
-        const uint32_t bytes = rows <= start ? 0 : rows >= start + 16 ? 512 : (rows - start) * 32;
-        if (bytes) {
-            noc_async_read(src.get_noc_addr(id, face * 512), dst + face * 512, bytes);
-        }
-        for (uint32_t i = bytes; i < 512; i += MEM_ZEROS_SIZE) {
-            const uint32_t remaining = 512 - i;
-            noc_async_read(
-                get_noc_addr(MEM_ZEROS_BASE),
-                dst + face * 512 + i,
-                remaining < MEM_ZEROS_SIZE ? remaining : MEM_ZEROS_SIZE);
-        }
-    }
-}
 
 inline void mask_tail(uint32_t rows) {
     cb_reserve_back(15, 4);
@@ -85,6 +69,7 @@ inline void mixer(uint32_t core) {
     auto* counters = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(36));
     uint32_t reads = 0, blocked = 0, reads_max = 0, blocked_max = 0, full = 0;
 #endif
+    const bool split = split_kv(pages);
     for (uint32_t leaf = lane * span(pages); leaf < stop(pages, lane); ++leaf) {
         for (uint32_t page = leaf; page < pages; page += 96) {
             const bool tail = page == pages - 1;
@@ -101,7 +86,9 @@ inline void mixer(uint32_t core) {
             const auto begin = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
 #endif
             cb_reserve_back(13, 16);
-            cb_reserve_back(14, 16);
+            if (!split) {
+                cb_reserve_back(14, 16);
+            }
 #ifdef STAGE_TIMES
             const auto issuing = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
 #endif
@@ -112,11 +99,15 @@ inline void mixer(uint32_t core) {
                 const auto v_dst = get_write_ptr(14) + i * 2048;
                 if (n >= (tr + 1) * 32) {
                     noc_async_read_page(base + i, keys, k_dst);
-                    noc_async_read_page(base + i, values, v_dst);
+                    if (!split) {
+                        noc_async_read_page(base + i, values, v_dst);
+                    }
                 } else {
                     const uint32_t rows = n > tr * 32 ? n - tr * 32 : 0;
                     read_tail(keys, base + i, k_dst, rows);
-                    read_tail(values, base + i, v_dst, rows);
+                    if (!split) {
+                        read_tail(values, base + i, v_dst, rows);
+                    }
                 }
             }
             noc_async_read_barrier();
@@ -131,7 +122,9 @@ inline void mixer(uint32_t core) {
             }
 #endif
             cb_push_back(13, 16);
-            cb_push_back(14, 16);
+            if (!split) {
+                cb_push_back(14, 16);
+            }
         }
     }
 #ifdef STAGE_TIMES
