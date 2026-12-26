@@ -40,7 +40,7 @@ def load_layer(mesh, weights, index, kind, capacity):
     gamma, w = weights.layer(index)
     args = dict(gamma=upload(mesh, gamma.expand(32, -1)), down=None)
     if kind == "E":
-        gate, *aux = moe.prepare(mesh, w)
+        gate, *aux = moe.prepare(mesh, w, snapshot=weights.path, index=index)
         args.update(mode="MOE", width=4, up=gate, aux=aux, extra_cbs=moe.cbs())
         return args
     if kind == "M":

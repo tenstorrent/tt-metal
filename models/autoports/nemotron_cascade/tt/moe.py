@@ -11,7 +11,7 @@ import ttnn
 from .layer import upload
 
 
-def prepare(mesh, state):
+def prepare(mesh, state, *, snapshot=None, index=None):
     gate = upload(mesh, state["gate.weight"].T)
     bias = state["gate.e_score_correction_bias"].float().expand(32, 128)
     bias = ttnn.from_torch(
@@ -26,7 +26,7 @@ def prepare(mesh, state):
     if precision not in ("bf16", "up", "down", "both"):
         raise ValueError(f"Unknown expert precision {precision}")
 
-    def packed(kind):
+    def matrix(kind):
         # Each rank owns 464 columns of each expert. Zero pad to 15 tiles.
         down = kind == "down"
         buf = torch.zeros((4, 130, 480, 2688), dtype=torch.bfloat16)
@@ -40,8 +40,15 @@ def prepare(mesh, state):
         w = state[f"shared_experts.{kind}_proj.weight"]
         for j, part in enumerate((w.T if down else w).chunk(2, dim=0)):
             copy(128 + j, part)
+        return buf if down else buf.transpose(-1, -2)
+
+    def packed(kind):
         dtype = ttnn.bfloat8_b if precision in (kind, "both") else ttnn.bfloat16
-        return upload(mesh, buf if down else buf.transpose(-1, -2), True, dtype=dtype)
+        if snapshot is None:
+            return upload(mesh, matrix(kind), True, dtype=dtype)
+        from .weight_cache import expert
+
+        return expert(mesh, snapshot, index, kind, dtype, lambda: matrix(kind))
 
     return gate, packed("up"), packed("down"), bias
 

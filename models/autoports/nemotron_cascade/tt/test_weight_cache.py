@@ -107,11 +107,37 @@ def measure(mesh, weights, layer, precision, root):
         path.unlink()
 
 
+def persistent(mesh, weights, index, precision):
+    """Require a real cache hit on a second lookup with assembly disabled."""
+    _, state = weights.layer(index)
+    with patch.dict(os.environ, CASCADE_EXPERT_PRECISION=precision):
+        baseline = moe.prepare(mesh, state)
+        ttnn.synchronize_device(mesh)
+        for attempt in (1, 2):
+            started = time.monotonic()
+            condition = dict(state)
+            if attempt == 2:
+                # Only the tiny router tensors should need host access.
+                condition = {k: v for k, v in state.items() if k.startswith("gate.")}
+            actual = moe.prepare(mesh, condition, snapshot=weights.path, index=index)
+            ttnn.synchronize_device(mesh)
+            print(
+                f"Persistent layer={index} {precision} attempt={attempt} elapsed={time.monotonic()-started:.4f}s",
+                flush=True,
+            )
+            for a, b in zip(actual, baseline, strict=True):
+                assert (a.shape, a.dtype) == (b.shape, b.dtype)
+                for sa, sb in zip(ttnn.get_device_tensors(a), ttnn.get_device_tensors(b), strict=True):
+                    assert torch.equal(ttnn.to_torch(sa), ttnn.to_torch(sb))
+            print("Persistent projection and router tensors exact on every chip", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--layer", type=int, default=1)
     parser.add_argument("--precision", nargs="+", choices=("bf16", "up", "down", "both"), default=("up",))
     parser.add_argument("--parent", type=Path, default=Path("/tmp/cascade-reference"))
+    parser.add_argument("--persistent", action="store_true")
     args = parser.parse_args()
     if shutil.disk_usage(args.parent).free < 12 * 2**30:
         raise RuntimeError("Insufficient space for a cache throughput sample")
@@ -125,7 +151,10 @@ def main():
     try:
         with tempfile.TemporaryDirectory(dir=args.parent) as tmp:
             for mode in args.precision:
-                measure(dev, weights, args.layer, mode, Path(tmp))
+                if args.persistent:
+                    persistent(dev, weights, args.layer, mode)
+                else:
+                    measure(dev, weights, args.layer, mode, Path(tmp))
     finally:
         ttnn.close_mesh_device(dev)
 
