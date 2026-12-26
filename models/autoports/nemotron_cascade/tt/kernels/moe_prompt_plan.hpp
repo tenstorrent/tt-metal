@@ -40,16 +40,40 @@ struct WaveOwners {
     uint32_t first = 0;
     bool held = false;
     uint32_t column(uint32_t core) const {
+#if PAGE_BALANCE == 3
+        // One complete 15-column slice on workers without down tiles.
+        if (core >= 84) {
+            return core < 99 ? core - 84 : 90;
+        }
+        return 15 + (core >= first ? core - first : 84 + core - first);
+#elif PAGE_BALANCE == 2
+        return core >= first ? core - first : 100 + core - first;
+#else
         if (core >= 90) {
             return 90;
         }
         const auto offset = first * 15;
         return core >= offset ? core - offset : 90 + core - offset;
+#endif
     }
     bool advance(Words wave, bool more) {
         const auto n = wave[0];
         held = more && wave[2 + n - 1] < 128 && wave[2 + n - 1] == wave[stride + 2];
-#if CARRY_EXPERT & 2
+#ifdef PAGE_BALANCE
+        // Keep the shared up columns in place across all tail blocks.
+        // Logical column indices and accumulation order never change.
+        if (more && wave[stride + 2] < 128) {
+#if PAGE_BALANCE == 3
+            first = (first + (n - 1) * 15) % 84;
+#elif PAGE_BALANCE == 2
+            first = (first + n * 15) % 100;
+#else
+            first = (first + n) % 6;
+#endif
+        } else {
+            first = 0;
+        }
+#elif CARRY_EXPERT & 2
         first = held ? (first + n - 1) % 6 : 0;
 #endif
         return held;

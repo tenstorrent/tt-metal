@@ -100,6 +100,7 @@ def run(
     peer_retire=False,
     launch_tiles=0,
     page_pack=0,
+    page_balance=0,
     overlap_prefix=0,
     share_up=0,
     shared_tail=0,
@@ -585,6 +586,13 @@ def run(
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
         if grouped_shared:
             defines.append(("GROUPED_SHARED", str(grouped_shared)))
+        if page_balance:
+            assert not long_prompt and page_balance in (1, 2, 3) and shared_tail == 3 and batch_router
+            assert ring_finish == 3 and line_exchange == 8 and relay_packet == 2 and not grouped_shared
+            assert not carry_expert and not lookahead
+            # Use explicit per-wave column owners, without skipping any
+            # transfer on repeated IDs (neither carry bit set).
+            defines.extend([("CARRY_EXPERT", "0"), ("PAGE_BALANCE", str(page_balance))])
         if page_pack:
             assert not long_prompt and page_pack in (1, 2, 3) and shared_tail == 3 and batch_router
             assert ring_finish == 3 and line_exchange == 8 and not grouped_shared and not lookahead

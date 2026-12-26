@@ -26,6 +26,7 @@ def test(
     joint=False,
     page=False,
     moves=False,
+    balance=False,
 ):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
@@ -58,7 +59,8 @@ def test(
                 early_scatter=int(joint and mask >= 2),
                 packed_rank=page or joint and mask == 3,
                 local_moves=1 if moves else None,
-                page_pack=mask if page else 0,
+                page_pack=mask if page and not balance else 0,
+                page_balance=mask if balance else 0,
                 ring_finish=3 if joint or page else mask if finish else 0,
                 grouped_shared=mask if grouped else 0,
                 relay_packet=2 if joint or page else mask + 3 if runs and mask else mask if packets else 0,
@@ -84,6 +86,10 @@ def test(
                         expected = actual
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     stats = ttnn.to_torch(ttnn.get_device_tensors(timings)[0]).long()[0]
+                    if balance:
+                        if mask == 0:
+                            original = stats[20:25].clone()
+                        torch.testing.assert_close(stats[20:25], original, atol=0, rtol=0)
                     if separate and mask:
                         assert stats[22] == active_experts
                         assert stats[23] == active_experts + 2
@@ -152,7 +158,12 @@ if __name__ == "__main__":
     parser.add_argument("--grouped", action="store_true")
     parser.add_argument("--page", action="store_true")
     parser.add_argument("--moves", action="store_true")
+    parser.add_argument("--balance", action="store_true")
     args = parser.parse_args()
+    if args.balance:
+        if args.page or args.moves:
+            parser.error("Compare worker assignments separately")
+        args.page = True
     if args.moves and not args.page:
         parser.error("Use --moves with --page")
     if args.page and any([args.carry, args.packets, args.grouped, args.runs, args.finish, args.joint, args.separate]):
@@ -189,6 +200,7 @@ if __name__ == "__main__":
             args.joint,
             args.page,
             args.moves,
+            args.balance,
         )
     finally:
         ttnn.close_mesh_device(dev)
