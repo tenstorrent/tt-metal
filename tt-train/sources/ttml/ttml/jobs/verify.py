@@ -332,10 +332,10 @@ def verify_model(
                 name=hf_dir,
                 max_sequence_length=max_sequence_length,
                 options=p_options,
-                model_type=p_tf.get("model_type", resolved_type),
-                runner_type=p_tf.get("runner_type", runner_type),
+                model_type=p_tf.get("model_type", model_type),
+                runner_type=p_tf.get("runner_type"),
                 lora=None,
-                embedding_placement=p_tf.get("embedding_placement", embedding_placement),
+                embedding_placement=p_tf.get("embedding_placement"),
             )
             check_model_options(p_settings)
             build_model_provider(p_settings, tp_mesh)
@@ -352,11 +352,17 @@ def verify_model(
 
         for p in covering:
             sft: dict[str, Any] = {"data": {"provider": "sst2"}}
+            preset_model = ((p.config.get("training_config") or {}).get("sft_config") or {}).get("model") or {}
+            model_block: dict[str, Any] = {}
             if p.model_provider is None and provider_name != "hf":
-                model_block: dict[str, Any] = {"provider": provider_name}
-                preset_model = ((p.config.get("training_config") or {}).get("sft_config") or {}).get("model") or {}
-                if "options" not in preset_model and provider_options:
-                    model_block["options"] = _thaw(provider_options)
+                model_block["provider"] = provider_name
+            if (
+                "options" not in preset_model
+                and provider_options
+                and (p.model_provider is None or p.model_provider == provider_name)
+            ):
+                model_block["options"] = _thaw(provider_options)
+            if model_block:
                 sft["model"] = model_block
             if p.method == "lora":
                 sft["lora"] = {"r": 8, "alpha": 16, "target_modules": list(resolved_lora_targets) or ["q_proj"]}
