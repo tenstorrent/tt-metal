@@ -192,7 +192,7 @@ FORCE_INLINE void zero_credit_counters(size_t block_addr) {
     }
 }
 
-__attribute__((noinline)) void init_txqs() {
+__attribute__((noinline, optimize("Os"))) void init_txqs() {
     eth_txq_reg_write(sender_txq_id, ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD, DEFAULT_NUM_ETH_TXQ_DATA_PACKET_ACCEPT_AHEAD);
     set_keepalive();
     set_link_settings();
@@ -331,7 +331,7 @@ struct RuntimeArgReader {
     }
 };
 
-__attribute__((noinline)) void read_runtime_args(RuntimeArgs& a) {
+__attribute__((noinline, optimize("Os"))) void read_runtime_args(RuntimeArgs& a) {
     RuntimeArgReader reader;
     tt::tt_fabric::walk_router_runtime_args(
         reader, a, router_shape, tt::tt_fabric::RouterRoles{is_sender_role, is_receiver_role});

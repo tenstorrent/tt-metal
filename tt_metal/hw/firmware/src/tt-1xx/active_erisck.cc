@@ -37,7 +37,9 @@ void _start() {
     }
 
     {
+#if !(defined(PROFILE_STREAMING) && defined(ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE))
         DeviceZoneScopedMainChildN("ERISC-KERNEL");
+#endif
         WAYPOINT("K");
         RiscvPmcBegin();
         kernel_main();

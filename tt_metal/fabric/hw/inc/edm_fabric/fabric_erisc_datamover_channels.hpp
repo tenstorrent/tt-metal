@@ -27,6 +27,20 @@
 #include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 
 namespace tt::tt_fabric {
+
+// Zeroes the first header_words words of each of `count` slots, `stride` bytes apart from `base`, with volatile 32-bit
+// stores in slot order. Out of line and never cloned, so every channel of a router lane shares one copy of the loop
+// instead of inlining its own (about 50 B per channel). Startup only.
+__attribute__((noinline, noclone)) inline void zero_slot_headers(
+    size_t base, uint32_t count, size_t stride, uint32_t header_words) {
+    for (uint32_t i = 0; i < count; i++) {
+#pragma GCC unroll 1
+        for (uint32_t j = 0; j < header_words; j++) {
+            reinterpret_cast<volatile uint32_t*>(base)[j] = 0;
+        }
+        base += stride;
+    }
+}
 /* Ethernet channel structure is as follows (for both sender and receiver):
               &header->  |----------------|\  <-  channel_base_address
                          |    header      | \
@@ -100,16 +114,12 @@ public:
         this->slot_addresses.init(channel_base_address, max_eth_payload_size_in_bytes);
         // A channel too deep to tabulate stores no per-slot address, so walk a cursor to zero
         // every header rather than reading one back.
-        size_t slot_addr = channel_base_address;
-        for (uint8_t i = 0; i < NUM_BUFFERS; i++) {
-// need to avoid unrolling to keep code size within limits
-#pragma GCC unroll 1
-            for (size_t j = 0; j < sizeof(HEADER_TYPE) / sizeof(uint32_t); j++) {
-                reinterpret_cast<volatile uint32_t*>(slot_addr)[j] = 0;
-            }
-            slot_addr += max_eth_payload_size_in_bytes;
-        }
         if constexpr (NUM_BUFFERS) {
+            zero_slot_headers(
+                channel_base_address,
+                NUM_BUFFERS,
+                max_eth_payload_size_in_bytes,
+                sizeof(HEADER_TYPE) / sizeof(uint32_t));
             cached_next_buffer_slot_addr = this->slot_addresses.base();
         }
     }
@@ -213,17 +223,12 @@ public:
         this->slot_addresses.init(channel_base_address, this->max_eth_payload_size_in_bytes);
         // A channel too deep to tabulate stores no per-slot address, so walk a cursor to zero
         // every header rather than reading one back.
-        size_t slot_addr = channel_base_address;
-        for (uint8_t i = 0; i < NUM_BUFFERS; i++) {
-// need to avoid unrolling to keep code size within limits
-#pragma GCC unroll 1
-            for (size_t j = 0; j < sizeof(HEADER_TYPE) / sizeof(uint32_t); j++) {
-                reinterpret_cast<volatile uint32_t*>(slot_addr)[j] = 0;
-            }
-            slot_addr += this->max_eth_payload_size_in_bytes;
-        }
-
         if constexpr (NUM_BUFFERS) {
+            zero_slot_headers(
+                channel_base_address,
+                NUM_BUFFERS,
+                this->max_eth_payload_size_in_bytes,
+                sizeof(HEADER_TYPE) / sizeof(uint32_t));
             set_cached_next_buffer_slot_addr_impl(this->slot_addresses.base());
         }
     }
