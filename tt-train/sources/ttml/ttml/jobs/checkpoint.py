@@ -7,7 +7,9 @@
 Checkpoints go to ``<training_config.checkpoint_dir>/ckpt-step-<N>``, every ``training_config.model_save_interval``
 steps, in the format ``checkpoint.format`` names: a PEFT adapter (``peft``, a LoRA run), a HuggingFace model directory
 (``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a ``trainer_state.json``: the step, its
-epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable).
+epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable);
+and a ``dataset_metadata.json`` with what the data provider records (the prompt template the data was rendered with,
+which a server applies at inference), when it records anything.
 
 A checkpoint with the dcp state (``state/``: every ``tt`` one, and a ``peft`` or ``hf`` one with ``resume_state``) is
 one a run resumes from. Its header records the strategy's ``resume_identity``: a run resumes from the newest such
@@ -35,12 +37,14 @@ from ttml.trainers import DcpCheckpointing, TrainerCallback
 if TYPE_CHECKING:
     from ttml.modules import LoraConfig
 
+    from .data import DatasetProvider
     from .model import BuiltModel, ModelProvider
 
 logger = logging.getLogger(__name__)
 
 STATE_DIR = "state"
 TRAINER_STATE = "trainer_state.json"
+DATASET_METADATA = "dataset_metadata.json"
 STEP_PREFIX = "ckpt-step-"
 IDENTITY = "job"  # the state header's record of resume_identity
 
@@ -270,6 +274,24 @@ def _apply_optimizer_config_scalars(optimizer: Any, scalars: dict[tuple[str, ...
         optimizer.set_state_dict(state)
 
 
+def _read_dataset_metadata(dataset: Any) -> Optional[dict[str, Any]]:
+    """Validate and return *dataset*'s JSON metadata dict, or ``None`` when it records none."""
+    meta_fn = getattr(dataset, "metadata", None)
+    if not callable(meta_fn):
+        return None
+    raw_meta = meta_fn()
+    if raw_meta is None:
+        return None
+    if not isinstance(raw_meta, Mapping):
+        raise ValueError(f"dataset provider metadata() must return a mapping or None, got {type(raw_meta).__name__}")
+    if not raw_meta:
+        return None
+    try:
+        return dcp.check_json("dataset_metadata", dict(raw_meta))
+    except dcp.CheckpointError as error:
+        raise ValueError(f"dataset_metadata is not valid JSON: {error}") from error
+
+
 class _RunLosses(TrainerCallback):
     """What the checkpoints record: the last step's train loss, the last validation and its step."""
 
@@ -290,7 +312,7 @@ class _RunLosses(TrainerCallback):
 class Checkpoints:
     """Strategy-agnostic checkpoint manager: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader``
     (``load``), and the state to resume from (``find_resume``). Made with no device open: it refuses a format the
-    model can't be saved in. ``built`` is set once the model is."""
+    model can't be saved in. ``built`` is set once the model is, and ``dataset`` to the data provider."""
 
     def __init__(
         self,
@@ -349,6 +371,7 @@ class Checkpoints:
         elif self.base_model is not None:
             validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
+        self.dataset: Optional["DatasetProvider"] = None
         self.losses = _RunLosses()
         self._dcp_io: Optional[DcpCheckpointing] = None
 
@@ -427,6 +450,10 @@ class Checkpoints:
             raise ValueError(f"checkpoint target {str(directory)!r} exists and is a file or symlink")
         if settings.format == "hf" and built.model is not built.base:
             raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
+        meta_path = directory / DATASET_METADATA
+        if meta_path.is_dir() and not meta_path.is_symlink():
+            raise ValueError(f"dataset metadata target {str(meta_path)!r} exists and is a directory")
+        checked_meta = _read_dataset_metadata(self.dataset)
         # Invalidate any prior commit marker before overwriting weights/state so a partial failure is never complete.
         state_marker = directory / TRAINER_STATE
         if state_marker.is_dir() and not state_marker.is_symlink():
@@ -464,6 +491,10 @@ class Checkpoints:
             "tt_metal_version": tt_metal_version(),
         }
         directory.mkdir(parents=True, exist_ok=True)
+        if checked_meta is not None:
+            _write_json_atomic(meta_path, checked_meta)
+        elif meta_path.is_symlink() or meta_path.is_file():
+            meta_path.unlink()
         _write_json_atomic(directory / TRAINER_STATE, state)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
