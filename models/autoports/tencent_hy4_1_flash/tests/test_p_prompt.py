@@ -41,7 +41,7 @@ def main(cases, sizes):
         blocks = max(256, max(n + k for _, n, k in cases) // 256 + 18)
         u = OneUser(m, W, tab, bail=300_000_000, pool_blocks=blocks, arena=arena, slots=16 if n else 1)
         six = SixteenUsers(u, bail=300_000_000) if n else None
-        u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks - 15))
+        u.d.write_table(0, 0, np.arange(1, u.d.pool_blocks - 15)[: u.d.table.shape[1]])
         for s in range(1, 16 if n else 0):
             u.d.write_table(s, 0, [u.d.pool_blocks - s])
         taken = lambda: ttnn.get_memory_view(m, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 8
