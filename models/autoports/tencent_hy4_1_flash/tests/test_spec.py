@@ -4,11 +4,14 @@
   python tests/test_spec.py 0-41 mixed4k,own_chem long ram [layers=N] [at=p,q]     several texts; layers: the N worst positions, or these, layer by layer
   python tests/test_spec.py 0-41 long32k far=32512 ram [stages]     pass times at this position, and KL there
   python tests/test_spec.py 0-41 score ram    two texts against the reference: passes of 8 rows, and the one-user program
+  python tests/test_spec.py 0-41 own ram      the served model's own four texts to their end, 4 and 5 rows a pass as served, against the serving bounds. The KL by
+                                              position goes to <work>/spec/own_pass.npz; tests/spec_pair.py pairs it with the one-user program's (no boards)
 
 Slots: 0 one row per pass; 1 passes of changing sizes; 2 passes whose last rows hold wrong tokens, which the next pass writes again; 3 the
 one-user program. 1 and 2 must equal 0 bit for bit; the one-user program computes in another order, so there the distributions are
 compared. long: the same around position 2048 and later, where the sparse layers choose; model: the same where that text has tokens of the model. time: ms per pass by rows. stages: where the time of an item goes."""
 import os, sys, time
+from pathlib import Path
 import numpy as np, torch, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -24,6 +27,7 @@ from models.autoports.tencent_hy4_1_flash.tt.spec.program import M as SM
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 ok = True
+WORK = Path("/home/ttuser/bringup-hy41-opus56/work")
 SIZES = (4, 8, 3, 1, 5, 2, 7, 6)
 
 
@@ -53,7 +57,7 @@ def main(layers, texts, a):
     ck = Checkpoint()
     tab = E.Tables() if "ram" in a else E.Tables(ram=False, populate=False, keep_warm=0)
     span = (2040, 2150) if "long" in a else (2440, 2520) if "model" in a else (0, 80)
-    blocks, rng = 12, np.random.default_rng(0)
+    blocks, rng = 17 if "own" in a else 12, np.random.default_rng(0)
     with mesh("FABRIC_1D_RING", trace=200_000_000) as m:
         t0 = time.time()
         far = [int(x[4:]) for x in a if x.startswith("far=")]
@@ -72,6 +76,10 @@ def main(layers, texts, a):
         if "score" in a:
             for name in ("reason", "code"):
                 score_text(one, v, Golden(name), name, 600)
+            one.close()
+            return
+        if "own" in a:
+            own_texts(v)
             one.close()
             return
         for text in texts:
@@ -324,6 +332,49 @@ def pool_diff(v, n, slots):
         for s, (lat, key) in list(zip(slots, state))[1:]:
             x, y = np.flatnonzero((lat != state[0][0]).any(1)), np.flatnonzero((key != state[0][1]).any(1))
             check(f"layer {l}, slot {s} against slot {slots[0]}: latents and pooled keys the same", not len(x) and not len(y), f"positions {len(x)} {x[:12].tolist()}, groups {len(y)} {y[:24].tolist()}, by first position mod 20 {np.bincount(y * 4 % 20, minlength=20).tolist()}")
+
+
+def own_texts(v):
+    """as test_step16 texts: the same positions and bounds, which hold for the four texts together"""
+    got = {}
+    for slot, name in enumerate(("own_chem", "own_quantum", "own_phys", "own_bio")):
+        g = Golden(name)
+        tok, n = np.r_[120002, 120002, np.asarray(g.tokens)].astype(int), len(g.tokens)
+        pos, rows = scored(g, n)
+        want, x, p, k, t0 = set(pos.tolist()), {}, 0, 0, time.time()
+        while p < n:
+            q = min((4, 5)[k % 2], n - p)
+            v.block(tok[p : p + q + 2], p, slot)
+            v.step()
+            if want & set(range(p, p + q)):
+                ttnn.synchronize_device(v.m)
+                z = v.read_logits()
+                x.update({p + i: z[i].copy() for i in range(q) if p + i in want})
+            if k == 0:
+                ttnn.synchronize_device(v.m)
+                if stuck(v, f"{name}, first pass"):
+                    return
+                if v.trace is None:
+                    v.capture()
+            p, k = p + q, k + 1
+        ttnn.synchronize_device(v.m)
+        print(f"RES {name}: {k} passes for {n} tokens, {time.time() - t0:.1f} s with the logits read", flush=True)
+        if stuck(v, f"{name}, passes"):
+            return
+        x = np.stack([x[int(i)] for i in pos])
+        check(f"{name}: logits finite, not all zero", np.isfinite(x).all() and (np.abs(x).max(1) > 0).all())
+        kl, top1 = (np.asarray(y) for y in metrics.compare(np.asarray(g.logits()[rows]), x))
+        got[name] = pos, kl, top1
+        for b, y in metrics.buckets(kl, top1, pos, [0, 512, 1024, 2048, 4096, 8192]):
+            if y.get("n", 1):
+                print("RES", name, b, y, flush=True)
+        np.savez(WORK / "spec" / "own_pass.npz", **{f"{t}_{w}": y for t, z in got.items() for w, y in zip(("pos", "kl", "top1"), z)})
+    pos, kl, top1 = (np.concatenate(y) for y in zip(*got.values()))
+    check("own_* together: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))
+    a, b = top1[pos < 2048].astype(float), top1[pos >= 2048].astype(float)
+    d, e = 100 * (b.mean() - a.mean()), 196 * np.sqrt(a.var() / len(a) + b.var() / len(b))
+    print(f"RES own_* together, KL below 2048 {kl[pos < 2048].mean():.4f}, from 2048 on {kl[pos >= 2048].mean():.4f}")
+    check("own_* together: top-1 from 2048 on at most 1 point worse than below", d >= -1, f"{100 * a.mean():.2f} of {len(a)}, {100 * b.mean():.2f} of {len(b)}; difference {d:+.2f} points, 95% interval {d - e:+.2f} to {d + e:+.2f}")
 
 
 def score_text(one, v, g, name, n):
