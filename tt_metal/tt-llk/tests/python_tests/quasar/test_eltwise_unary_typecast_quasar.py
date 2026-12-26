@@ -83,10 +83,10 @@ def test_eltwise_unary_typecast_quasar(
     )
 
 
-# Int32 is two's complement in L1 and in Dest (unpack-to-dest copies the bits),
-# so these pairs stage and read back Int32 as two's complement, with negative values. The Int16 pairs keep
-# their stimuli non-negative (the harness has one twos_complement switch for every integer operand and Quasar
-# Int16 stays sign-magnitude in L1), and so do the UInt16 pairs (a negative golden is unrepresentable there).
+# Int32 is two's complement in L1 and in Dest (unpack-to-dest copies the bits), while Quasar Int8 and Int16
+# stay sign-magnitude in L1. Passing twos_complement=frozenset({DataFormat.Int32}) stages and reads back each
+# endpoint in its native L1 encoding so every signed pair (including Int32 -> Int8 and Int32 <-> Int16) tests
+# negative values; UInt16 pairs stay non-negative (a negative golden is unrepresentable there).
 _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.Int32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Int32),
@@ -121,12 +121,13 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
         src_A, src_B, formats.input_format, formats.output_format
     )
     endpoints = (formats.input_format, formats.output_format)
-    if DataFormat.Int16 in endpoints or DataFormat.UInt16 in endpoints:
+    if DataFormat.UInt16 in endpoints:
         return values.abs()
     seeds = _INT32_SIGN_SEEDS
     if formats.input_format == DataFormat.Int32:
-        seeds += (_INT32_MIN,)
-    else:
+        if formats.output_format != DataFormat.Int16:
+            seeds += (_INT32_MIN,)
+    elif not formats.input_format.is_integer():
         seeds += _FLOAT_NEG_ZERO_SEEDS
     flat = values.flatten()
     flat[-len(seeds) :] = torch.tensor(seeds, dtype=flat.dtype)
@@ -218,7 +219,12 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
     golden_tensor = golden_values.to(format_dict[formats.output_format])
 
     res_from_L1 = _run_typecast_tiles(
-        variant, dest_sync, src_A, src_B, tile_cnt_A, twos_complement=True
+        variant,
+        dest_sync,
+        src_A,
+        src_B,
+        tile_cnt_A,
+        twos_complement=frozenset({DataFormat.Int32}),
     )
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(

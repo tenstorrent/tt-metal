@@ -105,7 +105,7 @@ class StimuliConfig:
         write_full_tiles: bool = False,
         use_dense_tile_dimensions: bool = False,
         operand_res_tile_size: int = None,
-        twos_complement: bool = False,
+        twos_complement: bool | frozenset[DataFormat] = False,
     ):
 
         # Fields init
@@ -147,6 +147,14 @@ class StimuliConfig:
         if self.srcs_layout_operands is not None:
             return operand in self.srcs_layout_operands
         return self.use_srcs
+
+    def _format_twos_complement(self, fmt: DataFormat) -> bool:
+        # Either one global flag (bool) or the set of integer DataFormats encoded as two's complement
+        # (e.g. frozenset({DataFormat.Int32}) on Quasar where Int32 is two's complement while Int8/Int16
+        # remain sign-magnitude).
+        if isinstance(self.twos_complement, bool):
+            return self.twos_complement
+        return fmt in self.twos_complement
 
     @staticmethod
     def _buf_addr_attr(name: str) -> str:
@@ -195,7 +203,7 @@ class StimuliConfig:
                 self.tile_dimensions,
                 location,
                 use_srcs=self._operand_use_srcs(name),
-                twos_complement=self.twos_complement,
+                twos_complement=self._format_twos_complement(op["format"]),
             )
         else:
             StimuliConfig.write_matrix(
@@ -203,7 +211,7 @@ class StimuliConfig:
                 location,
                 self.write_full_tiles,
                 use_srcs=self._operand_use_srcs(name),
-                twos_complement=self.twos_complement,
+                twos_complement=self._format_twos_complement(op["format"]),
             )
 
     def _calculate_tile_sizes(self):
@@ -699,7 +707,7 @@ class StimuliConfig:
             location,
             self.write_full_tiles,
             use_srcs=self._operand_use_srcs("A"),
-            twos_complement=self.twos_complement,
+            twos_complement=self._format_twos_complement(self.stimuli_A_format),
         )
 
         StimuliConfig.write_matrix(
@@ -713,7 +721,7 @@ class StimuliConfig:
             location,
             self.write_full_tiles,
             use_srcs=self._operand_use_srcs("B"),
-            twos_complement=self.twos_complement,
+            twos_complement=self._format_twos_complement(self.stimuli_B_format),
         )
 
         for op in self._active_optional_operands():
@@ -744,7 +752,7 @@ class StimuliConfig:
             self.tile_dimensions,
             location,
             use_srcs=self._operand_use_srcs("A"),
-            twos_complement=self.twos_complement,
+            twos_complement=self._format_twos_complement(self.stimuli_A_format),
         )
         StimuliConfig.write_matrix_w_tile_dimensions(
             self.buffer_B,
@@ -757,7 +765,7 @@ class StimuliConfig:
             self.tile_dimensions,
             location,
             use_srcs=self._operand_use_srcs("B"),
-            twos_complement=self.twos_complement,
+            twos_complement=self._format_twos_complement(self.stimuli_B_format),
         )
 
         for op in self._active_optional_operands():
@@ -817,7 +825,7 @@ class StimuliConfig:
             tile_stride_bytes=stride_bytes,
             use_srcs=use_srcs,
             dest_acc=self._srcs_32bit_mode,
-            twos_complement=self.twos_complement,
+            twos_complement=self._format_twos_complement(fmt),
         )
 
     def collect_results(self, location="0,0"):
