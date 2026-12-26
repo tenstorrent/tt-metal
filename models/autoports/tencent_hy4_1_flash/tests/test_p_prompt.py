@@ -1,11 +1,13 @@
 """A prompt read by prefill and continued by decode, against the same tokens forced through decode one by one, and against the goldens.
 
-  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
+  python tests/test_p_prompt.py text:prompt:more,... [sizes]   [loud] [stress=N]   (tools/djob.sh)   prompt: its length, more: forced tokens behind it; sizes: chunk sizes, 128,512
 
 Only the assistant's tokens are scored, as in test_model.py: in other text (mixed4k 128-189) both ways are 0.6 nats from fp32.
 Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
-as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit."""
+as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit.
+stress=N: then N chunks of every size, over texts and starts, for hangs that come once in many chunks (a watchdog has to end those);
+the first case's prompt must give the same logits before and behind them."""
 import sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
@@ -46,9 +48,42 @@ def main(cases, sizes):
         print(f"RES prefill captured in {time.time() - t0:.1f} s, traces {used() - was} bytes per chip; DRAM free {dram.total_bytes_free_per_bank * 8 / 1e6:.0f} MB per chip", flush=True)
         for text, n, more in cases:
             bad += [(text, n, w) for w in one(m, u, p, Golden(text), text, n, more, sizes)]
+        n = next((int(x[7:]) for x in sys.argv if x.startswith("stress=")), 0)
+        if n and not bad:
+            bad += stress(m, u, p, *cases[0][:2], sizes, n)
         u.close()
     print("RES", "FAIL" if bad else "PASS", bad)
     sys.exit(bool(bad))
+
+
+def stress(m, u, p, text, n, sizes, rounds):
+    texts = [np.r_[[120002, 120002], np.asarray(Golden(t).tokens)].astype(np.int32) for t in ("mixed4k", "reason", "code", "agentic")]
+
+    def first():
+        ids = texts[("mixed4k", "reason", "code", "agentic").index(text)]
+        for at in range(0, n - 1, sizes[-1]):
+            k = min(sizes[-1], n - 1 - at)
+            p.chunk(0, ids[at : at + k + 2], at, k)
+        u.force(ids[n - 1 : n + 2], n - 1)
+        u.step()
+        return u.d.read_logits()
+
+    a, t0 = first(), time.time()
+    for T in sizes:
+        t1 = time.time()
+        for i in range(rounds):
+            ids = texts[i % 4]
+            at = i // 4 * 256 % (len(ids) - 2 - T) // 256 * 256
+            k = T if i % 3 else T - 1 - i % (T // 2)  # every third chunk is part-filled
+            p.chunk(0, ids[at : at + k + 2], at, k)
+            if i % 25 == 24:
+                ttnn.synchronize_device(m)
+                print(f"stress: {T} tokens, {i + 1} chunks", flush=True)
+        ttnn.synchronize_device(m)
+        print(f"RES stress: {rounds} chunks of {T} tokens, {(time.time() - t1) / rounds * 1e3:.1f} ms each", flush=True)
+    same = np.array_equal(a, first())
+    print(f"RES stress: logits behind it {'equal' if same else 'DIFFERENT'}", flush=True)
+    return [] if same else [("stress", n, "repeat")]
 
 
 def one(m, u, p, g, text, n, more, sizes):
