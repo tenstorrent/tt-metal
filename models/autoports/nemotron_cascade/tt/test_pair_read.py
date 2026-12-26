@@ -15,7 +15,7 @@ from . import model
 from .timeline import Timeline
 
 
-def test(mesh, modes, compact, selective):
+def test(mesh, modes, compact, selective, norm=False):
     tokens = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["tokens"].int().flatten()
     m = model.Model(mesh, 16, 1048576, prefix_slots=128)
     original = model.run
@@ -27,7 +27,9 @@ def test(mesh, modes, compact, selective):
         m.warmup(1, sample=True)
         m._table(torch.tensor([[31]], dtype=torch.int32))
         configurations = [(0, None, 0)]
-        if selective:
+        if norm:
+            configurations = [(1, True, cfg) for cfg in modes]
+        elif selective:
             configurations = [(1, True, 0), (1, True, 1), (1, True, 2), (1, True, 3), (2, True, 3)]
         elif compact:
             configurations.extend((modes[0], True, c) for c in (0, 1, 2, 3))
@@ -35,6 +37,8 @@ def test(mesh, modes, compact, selective):
             configurations.extend((mode, True, 0) for mode in modes)
 
         def run(*args, **kwargs):
+            if norm:
+                return original(*args, **kwargs, norm_group=io)
             family = kwargs.get("mode", args[2] if len(args) > 2 else None)
             packed = 0 if selective and family in ("MAMBA", "LM_HEAD") else io
             return original(*args, **kwargs, pair_read=mode, early_collect=early, compact_io=packed)
@@ -78,7 +82,10 @@ if __name__ == "__main__":
     parser.add_argument("--modes", type=int, nargs="+", default=list(range(5)))
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--selective", action="store_true")
+    parser.add_argument("--norm", action="store_true")
     args = parser.parse_args()
+    if args.norm and not set(args.modes) <= set(range(4)):
+        parser.error("Use --norm --modes 0 1 2 3")
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     mesh = ttnn.open_mesh_device(
@@ -88,6 +95,6 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(mesh, args.modes, args.compact, args.selective)
+        test(mesh, args.modes, args.compact, args.selective, args.norm)
     finally:
         ttnn.close_mesh_device(mesh)

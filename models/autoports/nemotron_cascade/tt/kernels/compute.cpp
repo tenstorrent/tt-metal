@@ -44,6 +44,47 @@ inline void row_add(uint32_t lhs, uint32_t rhs, uint32_t out) {
     add_binary_tile<ckernel::DstRoundingMode::Default, true, active_iterations>(lhs, rhs, out, active_rows);
 }
 
+#ifdef NORM_GROUP
+// The row sum lives at column zero. A partial visit to face zero
+// covers this column in all live rows, through the last even vector.
+constexpr int norm_columns = active_iterations - 1;
+#ifdef TRISC_MATH
+namespace ckernel::sfpu {
+template <int n, int bands, bool squares>
+inline void cascade_norm_terms() {
+#pragma GCC unroll 4
+    for (uint32_t i = 0; i < bands; ++i) {
+        sfpi::vFloat sum = sfpi::dst_reg[0];
+#pragma GCC unroll 3
+        for (uint32_t j = 1; j <= n; ++j) {
+            const sfpi::vFloat x = sfpi::dst_reg[32 * j];
+            if constexpr (squares) {
+                // The absolute value is exact and prevents the compiler
+                // from contracting these two FP32 rounding points.
+                const sfpi::vFloat term = sfpi::abs(x * x);
+                sum += term;
+            } else {
+                sum += x;
+            }
+        }
+        sfpi::dst_reg[0] = sum;
+        sfpi::dst_reg++;
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+template <uint32_t cb, uint32_t n, bool squares>
+inline void norm_terms(uint32_t first) {
+    for (uint32_t j = 1; j <= n; ++j) {
+        copy_tile(cb, first + j - 1, j);
+    }
+    constexpr int bands = squares ? active_iterations : norm_columns;
+    constexpr auto visit = squares ? VectorMode::R : VectorMode::None;
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_norm_terms, (n, bands, squares), 0, visit));
+}
+#endif
+
 inline void normalize(uint32_t core) {
 #ifdef BATCH_ROUTER
     if (core < 48) {
@@ -58,6 +99,13 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(0);
 #endif
         copy_init(0);
+#if NORM_GROUP >= 3
+        copy_tile(0, 0, 0);
+        mul_binary_tile_init();
+        row_mul(0, 0, 0);
+        norm_terms<0, 3, true>(1);
+        norm_terms<0, 3, true>(4);
+#else
         for (uint32_t i = 0; i < 7; i++) {
             uint32_t dest = i != 0;
             copy_tile(0, i, dest);
@@ -68,6 +116,7 @@ inline void normalize(uint32_t core) {
                 row_add(0, 1, 0);
             }
         }
+#endif
 #ifdef PROJECTION_ONLY
         fixed_row_sum<32>();
 #else
@@ -97,16 +146,34 @@ inline void normalize(uint32_t core) {
         reconfig_data_format_srca(7);
         copy_init(7);
         copy_tile(7, 0, 0);
+#if NORM_GROUP >= 2
+        norm_terms<7, 3, false>(1);
+        norm_terms<7, 3, false>(4);
+        norm_terms<7, 3, false>(7);
+        norm_terms<7, 2, false>(10);
+#else
         add_binary_tile_init();
         for (uint32_t i = 1; i < 12; i++) {
             copy_tile(7, i, 1);
+#ifdef NORM_GROUP
+            add_binary_tile<ckernel::DstRoundingMode::Default, true, norm_columns>(0, 1, 0, VectorMode::None);
+#else
             row_add(0, 1, 0);
+#endif
         }
+#endif
         binop_with_scalar_tile_init();
+#ifdef NORM_GROUP
+        mul_unary_tile<true, norm_columns>(0, 0x39c30c31, VectorMode::None);
+        add_unary_tile<true, norm_columns>(0, 0x3727c5ac, VectorMode::None);
+        rsqrt_tile_init();
+        rsqrt_tile<RsqrtMode::Default, true, norm_columns>(0, VectorMode::None);
+#else
         mul_unary_tile(0, 0x39c30c31, VectorMode::C);
         add_unary_tile(0, 0x3727c5ac, VectorMode::C);
         rsqrt_tile_init();
         rsqrt_tile(0, VectorMode::C);
+#endif
 #ifdef BATCH_ROUTER
         tile_regs_commit();
         tile_regs_wait();

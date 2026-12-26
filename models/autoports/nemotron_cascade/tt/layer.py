@@ -108,6 +108,7 @@ def run(
     early_collect=None,
     pair_read=None,
     compact_io=None,
+    norm_group=0,
     shared_depth=48,
     decode_ring=None,
     ablation=None,
@@ -381,6 +382,9 @@ def run(
         else:
             assert mode in ("MAMBA", "ATTENTION") and not split and not prompt_groups
         defines.append(("DECODE_RING", "1"))
+    if norm_group:
+        assert norm_group in (1, 2, 3) and batch <= 16 and not prompt_groups and active_math
+        defines.append(("NORM_GROUP", str(norm_group)))
     if compact_io:
         assert batch == 1 and compact_io in (1, 2, 3) and mode in ("MAMBA", "MOE", "ATTENTION", "LM_HEAD")
         defines.append(("COMPACT_IO", str(compact_io)))
