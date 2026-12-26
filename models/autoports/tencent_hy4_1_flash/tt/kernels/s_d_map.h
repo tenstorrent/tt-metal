@@ -40,4 +40,8 @@ inline uint32_t part_end(uint32_t i, uint32_t n, M m) {
     return e;
 }
 constexpr uint32_t tag_of(uint32_t seq, uint32_t part) { return seq * 4 + part; }
+// The 16 B behind a tile at lin(n) or pin(n): tag, MARK. Between two batches the window layers' units and new latents (s.hpp KL2, KO, KTOKS) lie
+// over most of them, and a pair of bf16 there, (v, 0), can be any tag from 128 to 65535. MARK is two NaNs, which no data has: flags.md
+constexpr uint32_t MARK = 0xFFFFFFFF;
+constexpr bool is_here(uint32_t w0, uint32_t w1, uint32_t tag) { return w0 == tag && w1 == MARK; }
 }  // namespace dsa

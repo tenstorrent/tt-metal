@@ -61,6 +61,13 @@ inline uint32_t late_block(const Batch& J, uint32_t chip) {
     }
     return ~0u;
 }
+// behind the tile at a, before it is sent: it belongs to part `tag`. Read back: a NoC command could overtake the stores
+inline void sign_tile(uint32_t a, uint32_t tag) {
+    volatile tt_l1_ptr uint32_t* w = W(a + 2048);
+    w[1] = MARK;
+    w[0] = tag;
+    (void)w[0];
+}
 // ---- the units: read the selected groups of 4 tokens into tiles, pass the tiles to the column cores
 struct Units {
     uint32_t B, me, half, done, lat;  // half 0: slots 0-3 of a unit (DM a), 1: slots 4-7 (DM b)
@@ -116,7 +123,7 @@ struct Units {
             for (uint32_t n = me; n < n0; n += K) {
                 const uint32_t a = B + UNIT4 + n / K * UNIT;
                 for (uint32_t t = half * 8; t < half * 8 + 8; ++t) {
-                    *W(a + t * TS + 2048) = tag;
+                    sign_tile(a + t * TS, tag);
                     noc_async_write_one_packet(a + t * TS, kat(t, B + lin(n)), 2064);
                 }
             }
@@ -124,7 +131,7 @@ struct Units {
             for (uint32_t n = me; n < n0; n += K) {  // P of the same units, to the 17 column cores
                 cb_wait_front(cb, 1);
                 const uint32_t a = B + pin(n);
-                *W(a + 2048) = tag;
+                sign_tile(a, tag);
                 for (uint32_t t = half * 9; t < (half ? COLS : 9); ++t) {
                     if (t != me) noc_async_write_one_packet(a, kat(t, a), 2064);
                 }
