@@ -72,7 +72,7 @@ def embed_tensors(mesh, ck, rows=None):
 
 class Decode:
     def __init__(self, mesh, weights: list, post_w: torch.Tensor, *, kv=None, embed=None, head=None, tokens=None, ids=None, x_from=None,
-                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=640, kv_ring=10, window=4, dump=False):  # fmt: skip
+                 max_blocks=8192, rows=16, valid=16, fidelity="HiFi3", dtypes=("bfp8", "bfp8", "bfp8"), ring_kb=None, kv_ring=10, window=4, dump=False):  # fmt: skip
         """weights: per layer {"A": tensor, "M": tensor}, either alone for one half; post_w [halves, 6656]: the post norms' w in
         execution order; kv: per layer the KV tensor; ids: the layers' numbers; max_blocks: KV blocks per user;
         embed: (rows, scales) of embed_tensors() or None: start from set_x(), or with x_from (rows=1) from page 0 of that
@@ -81,6 +81,7 @@ class Decode:
         self.mesh, self.weights, self.rows, self.valid, self.kv = mesh, weights, rows, valid, kv
         self.fidelity, self.dtypes, self.window, self.kv_ring = fidelity, dtypes, window, kv_ring
         self.halves = ("A" in weights[0]) + 2 * ("M" in weights[0]) if weights else 0  # no layers: embedding or set_x, then the head
+        ring_kb = ring_kb or (1100 if rows == 1 else 620)  # what L1 has left below the generator's persistent buffers
         self.ring = ring_kb * 1024 // RING_UNIT * RING_UNIT
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
