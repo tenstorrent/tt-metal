@@ -192,7 +192,7 @@ Bounds: the exchanges keep their measured time and the links serve one exchange 
 every fourth tile row, 88 cores share it and none has more than 2 rows instead of 6: 1.6 ms less at 2048 (bound). It also cuts the room for the four chips' parts from
 432 to 144 KB, which the second overlap needs. Nothing in the kernels' notes ties a row to its neighbours; to be checked in the code before building.
 
-### 32,768 tokens through the server and without it (2026-12-26 20:45, from the served session of 0c4763cf7d0)
+### 32,768 tokens through the server and without it (2026-12-26 20:32, from the served session of 0c4763cf7d0)
 
 5.33 s in the server (random tokens, 19:49) against 5.04 s without it (long32k, p_late_host2). The served build has the queued calls. Of the 0.29 s:
 
@@ -222,7 +222,7 @@ The evals fix the build from 27.12. 04:00Z on; only what is measured and committ
 
 p_dsafresh2 came back the same evening as p_dsafresh3, on d16a5624f62 (the evals' candidate), whatever happens to the branch.
 
-### What decides whether pf-rel goes into the evals' build (set 20:50Z, before any of it ran; limit 01:30Z)
+### What decides whether pf-rel goes into the evals' build (set 20:35Z, before any of it ran; limit 01:30Z)
 
 pf-rel (80ce3b1addd) = today's build + empty lists + B + bfp8 outputs. P_OUT16=1 takes the bfp8 out again.
 
