@@ -16,7 +16,9 @@ from .model import host_tensor, load_layer
 from .sampler import Sampler
 
 
-def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=False, diagnose=False, down=False):
+def test(
+    mesh, batch=16, padding=False, transport=False, depth=False, shared=False, diagnose=False, down=False, balance=None
+):
     w = Weights()
     pattern = json.loads((w.path / "config.json").read_text())["hybrid_override_pattern"]
     ids = [i for i, c in enumerate(pattern) if c == "E"]
@@ -45,6 +47,8 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
         cases = [48, 60, 72, 84] if depth else list(range(5))
     if down:
         cases = [(i, 0) for i in range(5)] + [(0, 1), (0, 60), (0, 72), (1, 60)]
+    if balance:
+        cases = [(0, 0)] + [(1, cut) for cut in balance]
     if shared:
         assert batch > 1
         cases = [0, 1, 2, 3]
@@ -193,7 +197,7 @@ def test(mesh, batch=16, padding=False, transport=False, depth=False, shared=Fal
             ref = read()
             for trace, cfg in zip(traces, cases, strict=True):
                 samples = []
-                for _ in range(7):
+                for _ in range(21 if balance else 7):
                     start = time.perf_counter()
                     ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
                     samples.append((time.perf_counter() - start) * 1e3)
@@ -220,7 +224,10 @@ if __name__ == "__main__":
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--diagnose", action="store_true")
     parser.add_argument("--down", action="store_true")
+    parser.add_argument("--balance", type=int, nargs="+", choices=range(1, 101))
     args = parser.parse_args()
+    if args.balance:
+        args.down = True
     if args.down and (args.batch != 1 or args.padding or args.transport or args.depth or args.shared or args.diagnose):
         parser.error("Shared down study requires --batch 1 and no other options")
     if args.diagnose and (args.batch != 1 or args.padding or args.transport or args.depth or args.shared):
@@ -242,6 +249,16 @@ if __name__ == "__main__":
         trace_region_size=192000000,
     )
     try:
-        test(dev, args.batch, args.padding, args.transport, args.depth, args.shared, args.diagnose, args.down)
+        test(
+            dev,
+            args.batch,
+            args.padding,
+            args.transport,
+            args.depth,
+            args.shared,
+            args.diagnose,
+            args.down,
+            args.balance,
+        )
     finally:
         ttnn.close_mesh_device(dev)

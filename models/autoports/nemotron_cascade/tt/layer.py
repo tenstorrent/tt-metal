@@ -594,7 +594,7 @@ def run(
         # on the opposite NoC so the read and write counters stay private.
         assert read_noc0
         if split in (2, 3, 4, 5):
-            assert prompt_groups or union_wave
+            assert prompt_groups or union_wave or early_shared
             lanes = range(10)
             on_zero = {0, 2, 4, 5, 7, 9} if split in (2, 4) else set(lanes[::2])
             writers = [1 if (i % 10 if split < 4 else i // 10) in on_zero else 3 for i in range(100)]
