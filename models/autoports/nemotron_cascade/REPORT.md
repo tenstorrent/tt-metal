@@ -1,4 +1,4 @@
-Current item — overlap token packing with expert weights during Tau3 | 2026-12-26T14:21:21Z | Next — verify physical context and GPQA trial | B1 32768 DRAM 61.05%
+Current item — reduce synchronization during expert activation exchange | 2026-12-26T14:24:28Z | Next — verify physical context and GPQA trial | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1219,3 +1219,5 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * f501db147e7 accessed GPQA Diamond using datasets with its ordinary saved-login handling. All ten previously selected record IDs matched. Both 10 and 198 prompt sets frozen before running the first question. Test the latest integrated version 65950df9335 with GPQA-10 and short Pro, then fill in the previously inaccessible GPQA-10 for db4ecd5fea7, d6654d01b53 and 4a44cfa2e4e with the original trial settings. Estimate .25 h per short GPQA including JIT, refine after first smoke.
 * Long expert row packing estimate .4 h. ce940c4b019 E1 T1024 with five-worker ring spent 1609584 cycles preparing and sending the up inputs vs 811620 for the dense 256-record stress. At 320 records the difference after normalizing record counts is 594059 cycles, .440 ms per layer. The previous writer overlap trial was slower. Put the 6144 irregular BF16 rows per worker on the weight reader with its own NoC and fill six staging slots before up weights, after up weights, or one wave early before down weights. At 25% hidden, target 2.53 ms per T1024. Preserve FP32 update and record order. Check two layers against eight T128 pieces on all ranks, including identical routing.
+
+* Expert activation exchange estimate .3 h. At E1 T1024 the second exchange took 656230 cycles for 54 waves, 9.00 µs per wave. The initial scatter sends ten 2048 B tiles and the nine ring hops forward at most nine each, 4.31 µs minimum at 32 B/cycle single injection. Two five-worker rings need 20 initial sends and up to 4×18 forwarded tiles for a similar 4.36 µs but save five hop barriers. Target .7 µs/wave or .87 ms over 23 layers at 1024, .95 ms over the two exchanges per wave at 128. Keep completion barriers before signaling. Try caching the neighbor and packet length on the writer, unroll three transfers, then split the ring. Check eight live lengths at T128 and both routing extremes at T1024.

@@ -14,7 +14,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh, carry=False, repeat=False):
+def test(mesh, carry=False, repeat=False, packets=False):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
     out = upload(mesh, torch.zeros(4, 128, 2688), True)
@@ -35,7 +35,8 @@ def test(mesh, carry=False, repeat=False):
                 output=out,
                 metadata=meta,
                 prompt_groups=True,
-                shared_tail=3 if carry else mask,
+                shared_tail=3 if carry or packets else mask,
+                relay_packet=mask if packets else 0,
                 carry_expert=mask if carry else 0,
                 timing=stamps,
                 **layer,
@@ -67,7 +68,7 @@ def test(mesh, carry=False, repeat=False):
                             else:
                                 assert stats[which] == target
                     else:
-                        assert int(stats[21] - stats[23]) == (2 * ((n - 1) // 32) if mask & 1 else 0)
+                        assert int(stats[21] - stats[23]) == (2 * ((n - 1) // 32) if packets or mask & 1 else 0)
                     if n == 128:
                         step(mask)
                         ttnn.synchronize_device(mesh)
@@ -109,7 +110,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--carry", action="store_true")
     parser.add_argument("--repeat", action="store_true")
+    parser.add_argument("--packets", action="store_true")
     args = parser.parse_args()
+    if args.carry and args.packets:
+        parser.error("Test the two changes independently")
     torch.set_num_threads(4)
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
@@ -118,6 +122,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        test(dev, args.carry, args.repeat)
+        test(dev, args.carry, args.repeat, args.packets)
     finally:
         ttnn.close_mesh_device(dev)

@@ -97,6 +97,7 @@ def run(
     carry_expert=0,
     pipe_gather=0,
     reader_gather=0,
+    relay_packet=0,
     overlap_gate=None,
     buffer_wave=True,
     push_wave=True,
@@ -499,6 +500,9 @@ def run(
         if row_multicast:
             assert long_prompt and row_multicast in (1, 2)
             defines.append(("ROW_MULTICAST", str(row_multicast)))
+        if relay_packet:
+            assert line_exchange == 8 and split in (4, 5) and relay_packet in (1, 2, 3)
+            defines.append(("RELAY_PACKET", str(relay_packet)))
         if reader_gather:
             assert long_prompt and local_moves == 3 and not pipe_gather and reader_gather in (1, 2, 3)
             assert dense_tiles == 3 and ablation is None and batch_router

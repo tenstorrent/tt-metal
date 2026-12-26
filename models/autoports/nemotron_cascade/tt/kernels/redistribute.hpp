@@ -63,6 +63,43 @@ template <bool reverse, bool horizontal = false, uint32_t payload = 2048>
 inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t dst, uint32_t logical = 100) {
     static_assert(horizontal || payload == 2048);
     const uint32_t row = core / 10, col = core % 10;
+#ifdef RELAY_PACKET
+    static_assert(horizontal && !reverse && payload == 2048);
+    // A five-column ring duplicates the initial scatter on each half.
+    // The two rings have disjoint destination columns and sync counters.
+    constexpr uint32_t span = RELAY_PACKET == 3 ? 5 : 10;
+    const auto owner = logical == 100 ? core : logical;
+    if (owner < width) {
+        for (uint32_t i = 0; i < 10; ++i) {
+            for (uint32_t half = 0; half < 10; half += span) {
+                const uint32_t target = (row + i) % 10 * 10 + half + owner % span;
+                noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
+            }
+        }
+    }
+    barrier(core);
+    const uint32_t direction = noc_index == 1 ? span - 1 : 1;
+    const uint32_t adjacent = core - col % span + (col + direction) % span;
+    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(2));
+    const auto signal = peer_addr(adjacent, get_semaphore(2));
+    // Only the atomic command buffer is used by the semaphore increments.
+    // Keep the adjacent worker and transfer size in the write command buffer.
+    noc_async_write_one_packet_set_state(peer_addr(adjacent, 0), payload);
+    uint32_t sender = col % span;
+    for (uint32_t hop = 1; hop < span; hop++) {
+#if RELAY_PACKET >= 2
+#pragma GCC unroll 3
+#endif
+        for (uint32_t k = sender; k < width; k += span) {
+            const uint32_t p = dst + 2048 * k;
+            noc_async_write_one_packet_with_state(p, p);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(signal, 1);
+        noc_semaphore_wait_min(ready, hop);
+        sender = (sender + span - direction) % span;
+    }
+#else
     // A producer can retain a column whose logical K index moved.
     // Only the first scatter changes. Hops still use physical neighbors.
     const uint32_t owner = logical == 100 ? core : logical;
@@ -94,5 +131,6 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
         noc_semaphore_wait_min(ready, hop + 1);
         sender = (sender + 10 - direction) % 10;
     }
+#endif
     noc_semaphore_set(ready, 0);
 }
