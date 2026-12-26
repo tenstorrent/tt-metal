@@ -1,4 +1,4 @@
-Current item — expert precision and traffic | 2026-12-26T03:31:07Z | Next — per-stage bottlenecks on real prefixes | B1 32768 DRAM 52.17% synthetic
+Current item — row and column multicast | 2026-12-26T03:33:25Z | Next — overlap expert wave transfers | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -182,3 +182,4 @@ FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the 
 * 44713fc3bc2 resolved the attention buffer overlap. Joined FP32 T1024 including interior save took 420.68–433.96 ms versus 640.49–650.50 ms for eight 128-row chunks. Exact logits for both decompositions and the cache restart.
 * 72748bd7944 server trial stopped in warmup with 58560 B L1 overlap, before requests. This revision predates the 81920 B QKV alias fix. Recheck server on the new join.
 * Expert BFP8_B estimate 0.6 h. For each of up and down, 23 layers × 8 slices × 1260 tiles × 960 B savings reduces B1 compulsory traffic by 222.57 MB or 0.435 ms. At T128 with 127 expert slices and 23 layers, ~6.90 ms reduction per side at 512 GB/s before overlap. Test both separately, together, and combined with head rounding. CPU controls at b24810649ee support a trial. The all-rounded agentic KL mean/p95 was 0.006031/0.016711 with 475/479 top-1 matches versus BF16 0.008979/0.010257 and 475/479. Recompute actual floors when changing precision.
+* T128 two-hop exchange estimate 0.2 h. Direct NoC1 writes to 84 peers need 14.45 MB and 34.99 µs. On a single 32 B/cycle ingress the receive floor is 3.98 µs at 1350 MHz. Replicating a row then multicasting contiguous blocks of 10 tiles down the columns should cut bisection traffic, with a second synchronization. A 15 µs saving twice per wave across 31 waves × 23 layers is worth up to 21.4 ms before overlap. Probe both axes with multicast or unicast.

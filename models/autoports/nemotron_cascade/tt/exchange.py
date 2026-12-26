@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare all-gather patterns for the active rows on a 10-by-10 grid."""
 
+import argparse
 import statistics
 import time
 
@@ -53,6 +54,9 @@ def measure(mesh, arg, side, width, mode, size):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--lines", action="store_true")
+    args = parser.parse_args()
     dev = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=16000000)
     try:
         data = ttnn.allocate_tensor_on_device(
@@ -60,8 +64,8 @@ if __name__ == "__main__":
         )
         for side in range(2):
             for width in [84, 100]:
-                for mode in range(3):
-                    for size in [0, 32, 64, 544, 1024, 2048]:
+                for mode in [1, 3, 4, 5] if args.lines else range(3):
+                    for size in [2048] if args.lines else [0, 32, 64, 544, 1024, 2048]:
                         measure(dev, data, side, width, mode, size)
     finally:
         ttnn.close_mesh_device(dev)

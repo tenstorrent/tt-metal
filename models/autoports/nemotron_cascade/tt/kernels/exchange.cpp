@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #define PROJECTION_ONLY 1
 #include "fabric.hpp"
+#include "redistribute.hpp"
 
 // One source tile from each active worker to the same grid of consumers.
 // Payload values do not affect latency. Each destination has one producer.
@@ -47,7 +48,13 @@ void kernel_main() {
     auto dst = src + 2048;
     for (uint32_t n = 0; n < 20; n++) {
         barrier(core);
-        if (core < width && bytes) {
+        if (mode == 3) {
+            redistribute<true, true>(core, width, src, dst);
+        } else if (mode == 4) {
+            redistribute<false, true>(core, width, src, dst);
+        } else if (mode == 5) {
+            redistribute<true, false>(core, width, src, dst);
+        } else if (core < width && bytes) {
             if (mode == 0) {
                 if (bytes == 32) {
                     send<0, true>(core, width, src, dst, bytes);
