@@ -289,7 +289,9 @@ loop's state and its last 48 operations before it ends (HY41_TRIAGE: also a tria
 the same cores' histograms. List r counts as arrived when a word equals seq<<6 | r, and before it arrives that word holds two histogram counts. seq counts
 sparse layers since the program was loaded, so at seq 1024 (layer 9 of the 86th step) the counts (0, 1) are the flag. The user core then goes on without the
 list: groups missing in one selection, or a length of 65,536 words copied over its own L1. On the host, 68 places in 200 pairs of rows held the awaited flag, all
-at seq 1024 in layer 9. The server stopped about 85 steps after a program change. Next: a test that fails on this build, then the fix; all other programs are
+at seq 1024 in layer 9. The server stopped about 85 steps after a program change.
+**Reproduced (11:40Z, test_soak on this build, log 1226_113118_soak): the 16-user step with feed 5610 gave no tokens after about 5,500 steps in 4 minutes. The
+host loop had answered every feed (5609 of 5609, no error), so the chips stopped, not the host;** L1 words read while it hung: soak1.triage.1.npz. Next: a test that fails on this build, then the fix; all other programs are
 searched for flags that old data can equal.
 
 "batch_repeats: false" in the pair test of this session: the second run beside others started at a cached prefix (seats 300/0, then 300/256; the cache cannot
