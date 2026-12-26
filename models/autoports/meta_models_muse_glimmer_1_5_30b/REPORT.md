@@ -1,4 +1,4 @@
-**Status:** current item: serve build b5 (5c29791abac) with all short checks | started: 2026-12-26T09:16Z | next: prefill short exp, then accuracy at 131K and the long evals | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: the 8-row speculation lane accepts almost no drafts (served build b5) | started: 2026-12-26T09:30Z | next: serve the fixed build with all short checks | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -10,6 +10,7 @@ Work in progress; the gates table goes here.
 | b2 | 1827db0b410 | **21/22** | 8/10 [49.0, 94.3] | 2/2 raw, not valid (harness fault) | 70.2 tok/s, first token 45 ms | |
 | b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited; no request flagged | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed; wrong with several users beyond ~60 blocks per core, see Defects |
 | b4 | a4aa43b23a0 | not run | not run | not run | 100.1 tok/s, first token 48 ms | speculation on by default; **determinism probe failed** (2 of 9 batched requests differ from solo), stopped after the mixed load; not kept |
+| b5 | 5c29791abac | not run | not run | not run | **60.3 tok/s**, first token 40 ms | determinism probe passed, but mostly in the new 8-row lane, whose drafts are almost all wrong (1.02 tokens per cycle; the 16-row lane 3.2 to 6.1); texts right; not kept |
 
 b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
 one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
@@ -96,6 +97,19 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
   may mark a pending answer `host_answered`; no effect for other models). A request that arrives right after another one was cut off by
   `max_tokens` still waits up to 18 ms for that one's last cycle.
 
+## Accuracy up to 131K tokens (served path, 5c29791abac)
+tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in chunks of 4096 tokens, then decoded teacher-forced; against fp32.
+
+| positions | n | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| 8.9K-9.6K | 703 | 0.00065 | 0.00388 | 99.57 |
+| 17.1K-17.7K | 636 | 0.00148 | 0.00500 | 98.58 |
+| 32.0K-32.7K | 635 | 0.00154 | 0.00716 | 98.11 |
+| 65.1K-65.8K | 724 | 0.00098 | 0.00456 | 99.59 |
+| 100.9K-101.5K | 636 | 0.00230 | 0.01092 | 98.90 |
+| 131.1K-131.8K | 741 | 0.00165 | 0.00688 | 99.06 |
+| all | 4075 | 0.00142 | 0.00601 | 98.99 |
+
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
   reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
@@ -116,3 +130,4 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
 - current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z
 - current item: build b5: 8-row attention tiles, 8-row speculation lane | started: 2026-12-26T08:07Z
 - current item: serve build b5, all short checks | started: 2026-12-26T09:16Z
+- current item: the 8-row speculation lane accepts almost no drafts | started: 2026-12-26T09:30Z
