@@ -1157,3 +1157,93 @@ or 0.885 ms before full-model measurement. Reproduce with
 `CASCADE_LONG_TAILS=1` and `tt.test_mamba_prefill --layer 0
 --length 128 256 512 1024 --counted --prefix --compare-decay
 2 --benchmark`.
+
+#### B1 vector pulls, B16 striping and prompt overlap
+
+The combined job at 11b2e7e2a35 took 341.06 s after 0.15 h in
+the queue. The B1 trials compared all 128 rows to an exact
+output and cache baseline and checked FP32 and resumption from
+63 CPU-prefilled tokens. Each B16 trial matched 392 active rows
+against the solo run across all ranks, plus full final caches
+against the staggered baseline. Every prefill variant matched
+the unsplit oracle and passed FP32 checks. The earlier packed
+inverse and long-tail schedules are now enabled by default.
+Use `CASCADE_PROMPT_FACES=0` for unpacked control measurements.
+
+870e478a941 tests 544-byte pulls spanning two active 32-byte
+faces. Prior B1 group and final gathers took 1,454 and 2,626
+cycles, with 32-byte/cycle endpoint floors of 272 and 1,428
+cycles respectively. Target 1–2k cycles across both. Estimate
+0.13 h, active 0.03 h. Reproduce with `tt.test_mamba --steps 128
+--dump SOLO`, then `--steps 128 --against SOLO --face-gather-sweep
+--benchmark`. These are median µs before TP reduction.
+
+| 544-byte gather enabled | B/C separate reads | B/C two packets | B/C single span |
+|---|---:|---:|---:|
+| Neither | 58.358 | 58.229 | 58.075 |
+| Group | 58.153 | 58.027 | 57.866 |
+| Final | 58.568 | 58.327 | 58.207 |
+| Both | 58.292 | 58.261 | 58.046 |
+
+Even the best pre-TP improvement predicts only 0.0113 ms per
+step. Retain the current schedule pending stronger evidence.
+
+11b2e7e2a35 moves the six-user stripe among the 96 B16 workers.
+An earlier trace showed 18.5k waiting cycles. Target 5–10k
+by relieving the primary workers. Estimate 0.10 h, active
+0.03 h. The unchanged assignment took 118.469 µs. Rotating
+by one and two stripes took 122.811 and 120.640. Alternating
+by lanes, pairs and groups of eight took 122.532, 122.886
+and 122.515. All lost time. Reproduce with the same SOLO as
+above and `tt.test_mamba --batch 16 --steps 32 --stagger
+--solo SOLO --dump MULTI`. Replace `--dump MULTI` with
+`--against MULTI --partition-sweep --benchmark`.
+These benchmarks read nonzero live slots. Marker 10 follows
+the dt broadcast and 16 precedes the readout barrier.
+
+| Baseline workers | 10..16 median cycles | 10..16 max | 16..17 median barrier |
+|---|---:|---:|---:|
+| 0–31 | 39,684 | 53,018 | 16,033 |
+| 32–63 | 37,763 | 54,191 | 17,574 |
+| 64–95 | 40,186 | 57,895 | 14,862 |
+
+The first state update took 5,730–5,734 median cycles across
+all three groups. Later updates and writes needed up to 49,580
+cycles combined on a five-user worker. 32d310b52c2 tests
+rotating the first bank in each four-tile state read or write,
+then transferring one or two completed states at a time on
+the reader after it fetches the down projection. Per-rank
+writes are 8 MiB, 16.38 µs minimum. Overlapping them with
+arithmetic and balancing traffic could remove 5–10k cycles
+of waiting, 0.085–0.170 ms per step. Estimate 0.16 h,
+active 0.05 h. Reuse the two exact baselines above with
+`--bank-sweep` instead of `--partition-sweep`.
+
+The prompt sweep at 11b2e7e2a35 tests sending the next
+decay terms while carry math finishes, moving the SiLU
+gate to the convolution worker or both. From 5.6k cycles
+setup and 7.1k cycles readout, target 1.5–3k overlap.
+Estimate 0.20 h, active 0.05 h. Record layer 2 median µs
+with `tt.test_mamba_prefill --layer 2 --length 31 32 128
+256 512 1024 --compare-overlap 0 1 2 3 --benchmark`. Also
+check saved states and counted tails with `--layer 0
+--length 128 1024 --prefix --counted`.
+
+| Tokens | Control | Early decay | Early SiLU | Both |
+|---|---:|---:|---:|---:|
+| 31 | 24.734 | 24.717 | 25.127 | 25.376 |
+| 32 | 24.347 | 24.294 | 24.867 | 24.905 |
+| 128 | 58.289 | 58.218 | 60.306 | 60.045 |
+| 256 | 103.077 | 102.729 | 106.846 | 106.366 |
+| 512 | 192.915 | 192.998 | 200.328 | 199.877 |
+| 1024 | 373.191 | 373.465 | 387.642 | 386.542 |
+
+At 256, moving SiLU reduced readout from 7,091 to 5,682
+cycles but raised setup from 5,680 to 6,431 and final
+synchronization from 1,144 to 2,375. Early decay left
+setup at 5,612 cycles. Keep the baseline. In c5686da7d82
+release B/C, dt and optionally X producers at the first
+barrier after remote delivery. Test these switches alone
+and with early decay. Target 1–2k cycles of the 5.6k setup
+per block, 17–35 ms per 32,768-token prompt. Estimate 0.14 h,
+active 0.04 h.
