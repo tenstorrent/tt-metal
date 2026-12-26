@@ -75,3 +75,18 @@ rows bit for bit equal. Against fp32, KL mean / top-1: reason 0.0107 / 96.2, cod
 than 16 different users read): not yet a figure for the table of batch 16.
 Not covered by this run: 16 long texts at once (past position 2048 only the four copies of mixed4k were left, 123 scored positions)
 and sampling with temperature.
+
+## Decode, 16 users, by context (2026-12-26 04:25Z, tests/test_step16.py, commit 3931465b735, first sparse version)
+
+16 different texts, 3840 forced tokens each, then 100 traced steps per context, one run per point. From 32K on each user's page table
+repeats its own blocks, as for one user: times, not accuracy. The number of distinct experts per layer decides the floor: 181-194 on
+real routes of four texts (layers 1, 2, 5, 11), 140-154 in the last layer of these runs; the floor is given for 150 to 188.
+
+| Context | ms per step | tokens/s, all users | per user | Floor, ms | DRAM utilization |
+|---|---|---|---|---|---|
+| 4096 | 30.46 | 525 | 32.8 | 16.2-19.2 | 0.53-0.63 |
+| 32768 | 29.63 | 540 | 33.7 | 16.4-19.4 | 0.55-0.66 |
+| 131072 | 32.88 | 487 | 30.4 | 17.0-20.0 | 0.52-0.61 |
+| 1048576 | 117.5 | 136 | 8.5 | 22.5-25.5 | 0.19-0.22 |
+
+At 1M the first sparse version selects for one user after the other; 16 users at 1M do not fit in the KV pool anyway (1.5M tokens).
