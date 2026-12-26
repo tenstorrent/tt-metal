@@ -160,3 +160,11 @@ buffers, for all 42 layers at 128, 512 and 2048 tokens: no finding in the presen
 a kernel touches and which waits order them was modelled by reading, so an access missed there is not found.
 Open from the audit: a chip can receive a neighbour's first message of a chunk before its own memory for the chunk is loaded, if the host starts
 the chips far apart. Not seen; would mostly be a hang. In prefill the host now waits for all chips (73fad0f51f3); a handshake for prefill, and for decode if it needs one, is being designed.
+
+## Defect: rows written by the host after a change of program (found by reading 2026-12-26 06:20Z, not yet provoked; fix in work)
+
+After every decode step the host's engram thread writes the rows for a possible next step into the L1 of one core. A change to another program
+(one user, 16 users, prefill) waited for the chips, not for this thread, so rows could land in the data the next program had just loaded: at
+2048 tokens in the residual, at 512 and 128 in shuffle tables and counters. Can be silent. Fix: loading a program's L1 image also waits until the
+thread has answered the last step. Whether the switches between the one-user and the 16-user program were exposed too (servers of 05:05Z and
+05:37Z) is being worked out.
