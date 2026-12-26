@@ -10,6 +10,8 @@ if [ ! -d "$S" ]; then
   link() { for f in "$CK/$1"* "$CK/$1".[!.]*; do b=$(basename "$f"); [ -e "$f" ] && [ "$b" != .git ] && [ "$b" != "$2" ] && ln -s "$f" "$T/$1$b"; done; true; }
   link "" models; mkdir "$T/models"; link models/ autoports; mkdir "$T/models/autoports"; link models/autoports/ "$(basename "$M")"
   git -C "$CK" archive "$C" "$R" | tar -x -C "$T"
+  # the compiler looks for "models/..." in this checkout: point the kernels at the snapshot's own headers
+  find "$T/$R/tt/kernels" -type f -exec sed -i "s|#include \"$R/|#include \"$S/$R/|" {} +
   echo "$C" > "$T/SNAP_COMMIT"  # no .git: git must not take the links for a work tree
   mv "$T" "$S"
 fi
