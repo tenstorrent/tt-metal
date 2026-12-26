@@ -1,4 +1,4 @@
-Status: current: the server on 6ccbcdf5d03 stopped in a 16-user step after 18 min: cause (soak test with named waits) | started at: 2026-12-26T11:17:00Z | next: failing test and fix of the list flag (16 users), search for the same in all programs, qualification with the soak test, server session | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: server session on 9ce1b20a885, the build with the fix (speed, 22 API tests, SWE short, GPQA-10, calibration text) | started at: 2026-12-26T13:01:00Z | next: served 16-user speed sweep and mixed load, drafter, prefill past 2048 | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -307,6 +307,11 @@ bit-equal at 1000, 2060 and 3700.
 
 Two long rows alone (log 1226_120919_step16): long32k behind 32,768 beside a row at 24,000: KL 0.0183, top-1 95.56 over 383 positions (as beside 15 others
 before the fix); all 384 steps of both rows bit-equal when the program was loaded at another step, so sparse layers 1024 and 2048 fall elsewhere.
+
+Twelve pairs of long rows (log 1226_120923_step16): 3,840 of 3,840 rows bit-equal through sparse layers 1024 and 2048 after a load (two rows held infinities that
+the test itself had made by reading a block nobody had written; corrected). Texts (1226_120927): KL 0.0169, top-1 95.69 over 11,188 positions, 95.43 from 2048 on,
+every digit as on 6ccbcdf5d03. Speed (1226_120931): 23.33 / 21.64 / 22.39 / 32.89 ms per step at 4K / 32K / 128K / 1M, as before. Open: the speed test's checksums
+beyond 4K differ from the old build's; suspected is the test (its rows write blocks that they also read at older places), corrected and queued on both builds.
 
 **What the 32K accuracy stands on:** long32k's assistant turns are written by hand (ref/texts.py), not by the model. Behind about 4,200 tokens there is no figure
 on the model's own text yet. Coming: 640 own tokens behind 130,432 (own_131k, fp32 reference running) and the logs of the SWE tasks around 32K.
