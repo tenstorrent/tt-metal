@@ -78,8 +78,11 @@ inline void pack_explicit_geometry(
 // Pack data already in DEST using explicit face geometry, independent of the
 // output CB's logical tile shape. This is needed by tiny-tile SDPA reductions.
 // Does not reconfigure math/remap or reset destination synchronization.
-// face_r_dim must be 1..16; num_faces must be 1, 2, or 4. Block width must fit
-// the caller's acquired DEST capacity and divide full_ct_dim.
+// num_faces must be 1, 2, or 4. face_r_dim must be 1..16 for one and two faces,
+// and exactly FACE_R_DIM for four: the pack walks the second face pair with a
+// fixed 2 * FACE_R_DIM step in the DEST Y counter, so a shorter four-face tile
+// reads the wrong DEST rows. Block width must fit the caller's acquired DEST
+// capacity and divide full_ct_dim.
 // As with pack_untilize_dest, block-float output is unsupported.
 template <
     std::uint32_t block_ct_dim = 8,

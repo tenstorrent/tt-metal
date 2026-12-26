@@ -104,8 +104,9 @@ inline void set_packer_strides(const std::uint32_t pack_src_format, const std::u
     cfg::write<cfg::Access::TensixCfgUnit, Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
         hal::gpr<p_gpr_pack::TMP1>());
     // Channel-1 (L1 output) strides are zero for every pack mode: output placement comes from
-    // L1_Dest_addr and the packer's write pointer. Only the fast-untilize strided pack sets a
-    // channel-1 (Y) stride, in its own init.
+    // L1_Dest_addr and the packer's write pointer. The strided untilize packs (fast untilize and
+    // pack untilize) set a channel-1 (Y) stride in their own init, and this call clears it again:
+    // reconfiguring the packer between an untilize init and its pack undoes that init.
     cfg::write<cfg::Access::TensixCfgUnit, Ch1.Xstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
     cfg::write<cfg::Access::TensixCfgUnit, Ch1.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr::ZERO>());
     hal::nop::thread();

@@ -30,7 +30,11 @@ template <
     bool dense,
     bool configure_remap,
     bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
+ALWI void pack_untilize_dest_init_impl(
+    uint32_t ocb,
+    uint32_t call_line = __builtin_LINE(),
+    [[maybe_unused]] uint32_t icb = 0,
+    [[maybe_unused]] bool check_unpack_to_dest = false) {
     state_configure<Operand::PACK>(ocb, call_line);
 #ifndef ARCH_QUASAR
 #ifdef ARCH_BLACKHOLE
@@ -41,8 +45,37 @@ ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __buil
     }
 #endif
     PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
+#ifdef ARCH_BLACKHOLE
+    PACK(([&] {
+        if constexpr (is_fp32_dest_acc_en) {
+            if (check_unpack_to_dest) {
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
+                if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
+                    llk_pack_untilize_init<
+                        block_ct_dim,
+                        full_ct_dim,
+                        false /*diagonal*/,
+                        narrow_row,
+                        row_num_datums,
+                        dense,
+                        true /*unpack_to_dest*/>(ocb);
+                    return;
+                }
+            }
+        }
+        llk_pack_untilize_init<
+            block_ct_dim,
+            full_ct_dim,
+            false /*diagonal*/,
+            narrow_row,
+            row_num_datums,
+            dense,
+            false /*unpack_to_dest*/>(ocb);
+    }()));
+#else
     PACK((
         llk_pack_untilize_init<block_ct_dim, full_ct_dim, false /*diagonal*/, narrow_row, row_num_datums, dense>(ocb)));
+#endif
     PACK((llk_init_packer_dest_offset_registers<PackMode::Untilize, false /*diagonal*/>(ocb)));
 #else
     static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
@@ -82,7 +115,7 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
         TILE_C_DIM,
         false /*dense*/,
         configure_remap,
-        is_fp32_dest_acc_en>(ocb, call_line);
+        is_fp32_dest_acc_en>(ocb, call_line, icb, true /*check_unpack_to_dest*/);
 }
 
 }  // namespace pack_untilize_detail
@@ -112,6 +145,10 @@ ALWI void pack_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
  *
  * By default this init configures BH DEST remap. Pass `configure_remap = false` only when the caller has already
  * configured BH DEST remap and no intervening operation requires a different DEST remap state.
+ *
+ * NOTE: On Blackhole this init programs the packer strides that `pack_untilize_dest` walks: the DEST tile stride
+ * and the L1 row stride. `pack_reconfig_data_format` rewrites both, so call it before this init, never between
+ * this init and `pack_untilize_dest`.
  *
  * Return value: None
  *
@@ -148,7 +185,7 @@ ALWI void pack_untilize_dest_init(uint32_t ocb, uint32_t call_line = __builtin_L
         row_num_datums,
         dense,
         configure_remap,
-        is_fp32_dest_acc_en>(ocb, call_line);
+        is_fp32_dest_acc_en>(ocb, call_line, 0 /*icb*/, false /*check_unpack_to_dest*/);
 }
 
 // clang-format off
@@ -171,6 +208,9 @@ ALWI void pack_untilize_dest_init(uint32_t ocb, uint32_t call_line = __builtin_L
  *
  * This default init configures BH DEST remap. Use `pack_untilize_init_skip_remap` only when the caller has already
  * configured BH DEST remap and no intervening operation requires a different DEST remap state.
+ *
+ * NOTE: This function calls `pack_untilize_dest_init`, so the same ordering holds: on Blackhole call
+ * `pack_reconfig_data_format` before this init, never between this init and `pack_untilize_block`.
  *
  * Return value: None
  *
@@ -284,7 +324,36 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
         PACK((llk_packer_wait_for_math_done()));
+#ifdef ARCH_BLACKHOLE
+        PACK(([&] {
+            if constexpr (is_fp32_dest_acc_en) {
+                const std::uint32_t in_df = masked_data_format(unpack_src_format[icb]);
+                if ((in_df == to_underlying(DataFormat::Float32)) || (in_df == to_underlying(DataFormat::Int32))) {
+                    llk_pack_untilize<
+                        block_ct_dim,
+                        full_ct_dim,
+                        false /*diagonal*/,
+                        false /*narrow_row*/,
+                        TILE_C_DIM,
+                        0 /*tile_dst_ct_offset*/,
+                        false /*dense*/,
+                        true /*unpack_to_dest*/>(1 /*num_blocks*/, ocb, block_c_index);
+                    return;
+                }
+            }
+            llk_pack_untilize<
+                block_ct_dim,
+                full_ct_dim,
+                false /*diagonal*/,
+                false /*narrow_row*/,
+                TILE_C_DIM,
+                0 /*tile_dst_ct_offset*/,
+                false /*dense*/,
+                false /*unpack_to_dest*/>(1 /*num_blocks*/, ocb, block_c_index);
+        }()));
+#else
         PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
+#endif
         PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
