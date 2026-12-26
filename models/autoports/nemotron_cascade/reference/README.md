@@ -687,3 +687,37 @@ decoding at different positions. Both differ from the original
 HTTP run, whose prefill contained only the initial question.
 Neither the exact original sampled IDs nor the initial sampler
 draws were captured.
+
+#### Exact stream replay for new captures
+
+`reference.gpqa_stream` at f77c3fcddcb accepts only versioned
+GPQA captures with complete raw IDs and counts. Use it for a
+specific anomaly. Set `G` to the new GPQA run folder, `I` to
+the task index, `REV` to a revision containing this utility and
+the candidate under test, and `W` to the local original snapshot.
+Keep the same server precision settings in the job environment.
+
+```sh
+A=models.autoports.nemotron_cascade.reference.gpqa_stream
+F="/tmp/cascade-reference/diamond/stream-$I.pt"
+python -m "$A" "$G" "$F" --task "$I" --check
+nice -n19 python -m "$A" "$G" "$F" --task "$I" --weights "$W" --threads 2
+python models/autoports/nemotron_cascade/job.py --rev "$REV" --timeout 2400 --idle 180 -- \
+  python -m "$A" "$G" "$F" --task "$I" --adapter "$F.device"
+```
+
+The default selects the last 128 generated IDs. To score an
+earlier window, use the same zero-based `--start` and `--count`
+on all three commands. The versioned protocol validates both
+counts, full prompt and streaming options. The original prompt
+alone is prefilled. Decode consumes every logged predecessor
+including all preceding unscored IDs. Keep the stop-bearing
+chunk and append nothing. This is a single-user teacher replay
+and does not reproduce sampling randomness or a particular
+concurrent request schedule. The unversioned 65950df9335
+capture cannot establish the earlier sampled IDs.
+
+Estimate 0.12 h, active 0.04 h. CPU checks covered five synthetic
+windows including first ID, final stop and truncated final window,
+plus rejection of a dropped stop against the original count.
+No additional device run was made with the legacy capture.
