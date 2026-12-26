@@ -1016,6 +1016,14 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # SFPU column and row broadcast of a whole tile, ADD / SUB / MUL in fp32 (unpacked to dest,
+  # bit-exact) and bf16. The rows 0..15 and band forms skip on Quasar.
+  - filter: "SfpuBinaryBcastAllVariants/*"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Dropout after a datacopy and after an FPU add.
   - filter: "LLKMeshDeviceFixture.TensixComputeDropout:LLKMeshDeviceFixture.TensixComputeDropoutAfterFpuAdd"
     config: 1x3
