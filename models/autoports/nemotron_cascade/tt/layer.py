@@ -62,6 +62,7 @@ def run(
     ids=None,
     timing=None,
     embeddings=None,
+    route_union=False,
 ):
     def xy(x, y):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
@@ -72,6 +73,9 @@ def run(
     specs = {i: (n, ttnn.bfloat16) for i, n in enumerate(sizes)}
     if ids is not None:
         specs[9] = (1, ttnn.bfloat16)
+    if route_union:
+        assert mode == "MOE"
+        specs.update({17: (5, ttnn.bfloat16), 18: (1, ttnn.bfloat16), 19: (1, ttnn.float32)})
     if timing is not None:
         specs[36] = (1, ttnn.bfloat16)
     specs.update(extra_cbs or {})
@@ -97,6 +101,8 @@ def run(
         defines.append(("TP_REDUCE", "1"))
     if timing is not None:
         defines.append(("STAGE_TIMES", "1"))
+    if route_union:
+        defines.append(("ROUTE_UNION", "1"))
     configs = {
         "reader": ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default
@@ -112,6 +118,8 @@ def run(
     }
     modes = list(modes) if modes else [ttnn.UnpackToDestMode.Default] * 64
     modes[7] = modes[8] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if route_union:
+        modes[19] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(

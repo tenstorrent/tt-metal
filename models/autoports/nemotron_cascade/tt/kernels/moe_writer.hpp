@@ -20,7 +20,7 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     uint32_t vals[6] = {};
     for (uint32_t i = 0; i < 128; i++) {
         uint32_t index = (i / 32) * 1024 + ((i / 16) % 2) * 256 + i % 16;
-        uint32_t val = q24(raw[index + row * 16]);
+        uint32_t val = q24(raw[index + (row % 16) * 16 + (row / 16) * 512]);
         int32_t key = static_cast<int32_t>(val) + q24(corr[index]);
         if (key > best[5]) {
             uint32_t j = 5;
@@ -49,6 +49,9 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
     routes[14] = routes[15] = 0x3f80;
 }
 
+#ifdef ROUTE_UNION
+#include "moe_union.hpp"
+#else
 inline void expert_exchange(uint32_t core) {
     if (core == 0) {
         const InterleavedAddrGen<true> bias = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 4096};
@@ -112,3 +115,5 @@ inline void expert_exchange(uint32_t core) {
         cb_push_back(16, 1);
     }
 }
+
+#endif

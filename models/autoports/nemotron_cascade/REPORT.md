@@ -1,4 +1,4 @@
-Current item — joined layer timing and validation | 2026-12-26T01:59:46Z | Next — end-to-end accuracy and prompt parallelism | B1 32768 DRAM unmeasured
+Current item — batched expert reuse | 2026-12-26T02:04:10Z | Next — joined trace and fp32 comparison | B1 32768 DRAM unmeasured
 
 ## Starting point
 
@@ -19,3 +19,5 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * Joined decoder estimate 1.5 h. Use persistent row metadata, page tables and device traces, separate headless trace for prompt interiors. Prefill uses the recurrent fused programs one token at a time until prompt-parallel kernels pass goldens. Time full-rank logits and instrument every layer before capture.
 * 90818597ca0 isolated TP ring (including launch, synthetic input/output), B1 15.95 µs and B16 21.45 µs over 200 traced layers, exact on all ranks after correcting 171 halfway rounding ties. f5043519eb3 Mamba B16 passed eight steps. cac6c756c7c FP32 partial sums and inverse RMS lowered layer 19 error to 0.018495. All six real attention layers passed 128 tokens. At synthetic position 8192 attention stalled, triggering triage, kill and reset. Observed 1350 MHz during triage.
 * Layer profiling estimate 0.2 h. Replay ordinary traces, separately sample 32-bit wall-clock counters on writer cores. Report phase deltas from identical cores. Use two sites just as in consecutive layers. Gate initial optimization on the traced times.
+* First joined load bed9b79e22f stalled before any layer reported progress. Host RSS stuck at 500 MB with the 13 checkpoint mappings open through the watchdog interval. 5f6bb010289 bounds replicated transfers at 84 MiB, uses 64-byte aligned embedding pages and emits loading milestones.
+* Expert union, estimate 0.6 h. reference/routes.py on 128 fp32 golden tokens across 23 MoE layers sees 43.13 unique experts per 16 adjacent rows (24–72), 64.54 per 32, 107.26 per 128. With groups of eight including shared weights, predicted 6.09 groups vs 16 at B16, saving 62% of expert reads or up to 18.39 ms/step at nominal bandwidth across all layers. The first B16 group of layer 1 uses 72 experts, giving 10 groups, 37.5% fewer. This is a planning probe, not the served B16 union. Preserve an FP32 sum between groups.

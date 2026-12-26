@@ -40,7 +40,14 @@ inline void expert_math(uint32_t core) {
         tile_regs_release();
         pack_reconfig_data_format(6);
     }
-    for (uint32_t row = 0; row < BATCH_SIZE; row++) {
+#ifdef ROUTE_UNION
+    cb_wait_front(18, 1);
+    const auto groups = read_tile_value(18, 0, 0);
+    cb_pop_front(18, 1);
+#else
+    constexpr uint32_t groups = BATCH_SIZE;
+#endif
+    for (uint32_t row = 0; row < groups; row++) {
         for (uint32_t col = core; col < 120; col += 100) {
             product<2, 3, 84, 4>();
             relu_tile_init();
@@ -58,10 +65,36 @@ inline void expert_math(uint32_t core) {
         if (core < 84) {
             cb_wait_front(5, 120);
             product<5, 15, 120, 5>();
+#ifdef ROUTE_UNION
+            if (row > 0) {
+                cb_wait_front(19, 1);
+                reconfig_data_format_srca(19);
+                copy_init(19);
+                copy_tile(19, 0, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                cb_pop_front(19, 1);
+                reconfig_data_format<SrcOrder::Reverse>(2, 3);
+            }
+            if (row + 1 < groups) {
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format(19);
+                cb_reserve_back(19, 1);
+                pack_tile(0, 19);
+                cb_push_back(19, 1);
+                tile_regs_release();
+                pack_reconfig_data_format(6);
+            } else {
+                emit();
+            }
+#else
             emit();
+#endif
             cb_pop_front(5, 120);
         }
     }
+#ifndef ROUTE_UNION
     if (core < 84) {
         cb_wait_front(16, 1);
         tile_regs_acquire();
@@ -70,5 +103,6 @@ inline void expert_math(uint32_t core) {
         emit();
         cb_pop_front(16, 1);
     }
+#endif
     cb_pop_front(2, 84);
 }

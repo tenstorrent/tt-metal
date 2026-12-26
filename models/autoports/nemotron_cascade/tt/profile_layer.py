@@ -16,7 +16,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def profile(mesh, weights, source, idx, batch, reps):
+def profile(mesh, weights, source, idx, batch, reps, union):
     kind = {0: "M", 1: "E", 5: "*", 52: "head"}[idx]
     print("profile", idx, kind, "B", batch, flush=True)
     timing = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
@@ -34,7 +34,7 @@ def profile(mesh, weights, source, idx, batch, reps):
     else:
         args.update(load_layer(mesh, weights, idx, kind, batch))
         out = upload(mesh, torch.zeros(32, 2688))
-        args.update(collective=Collective(mesh, batch))
+        args.update(collective=Collective(mesh, batch), route_union=union and idx == 1)
         if kind == "*":
             table = torch.zeros((16, 8192), dtype=torch.int32)
             table[:, 0] = torch.arange(16)
@@ -91,6 +91,7 @@ if __name__ == "__main__":
     parser.add_argument("--layers", nargs="+", type=int, default=[1, 0, 5, 52])
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--reps", type=int, default=40)
+    parser.add_argument("--union", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(4)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -104,6 +105,6 @@ if __name__ == "__main__":
         source = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)
         weights = Weights()
         for i in opts.layers:
-            profile(dev, weights, source, i, opts.batch, opts.reps)
+            profile(dev, weights, source, i, opts.batch, opts.reps, opts.union)
     finally:
         ttnn.close_mesh_device(dev)
