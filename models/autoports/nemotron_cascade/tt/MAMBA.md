@@ -1060,3 +1060,50 @@ Aim to save 4–5k cycles per group or 0.69–0.86 ms/T1024.
 A host coverage check enumerated every source on all live
 rows and both CB halves for all three spans and eight groups.
 Estimate 0.15 h, active 0.05 h.
+
+#### Width-dependent relay schedule
+
+7e2a8ac21ca ran 146.04 s following 0.69 h queued. The new
+rounds passed the projection-only oracle, exact full tensor checks
+on all four ranks, timing launches and trace replay. Helper and
+sampler allocations remained resident.
+
+| DUAL, SPAN | T128 M | T128 GQA | T1024 M | T1024 GQA |
+|---|---:|---:|---:|---:|
+| 7, 21 | 71.728 | 59.081 | 454.455 | 415.280 |
+| 11, 21 | 74.927 | 63.016 | 431.660 | 408.478 |
+| 15, 21 | 68.716 | 58.764 | 425.486 | 406.021 |
+| 7, 14 | 83.696 | 69.797 | 548.442 | 501.264 |
+| 15, 14 | 78.464 | 65.488 | 494.883 | 461.460 |
+| 7, 28 | 66.626 | 55.569 | 418.552 | 373.418 |
+| 15, 28 | 64.998 | 56.205 | 404.624 | 385.628 |
+
+Medians in µs. Choose SPAN=28. Mamba with 81 projection
+columns uses DUAL=15 for five hops in one direction and four
+in the other. Attention with 40 columns keeps DUAL=7 for two
+simultaneous half-slice relays. The last T1024 gather dropped
+40,053 → 30,100 cycles for Mamba and 36,822 → 27,795 for GQA.
+Last-slab computation increased by about 1,870 cycles. Predicted
+savings 0.176 ms/T128 and 1.397 ms/T1024 across the model
+before accounting for embedding. At DUAL=15, changing the
+span 21 → 28 improved Mamba embedding from 106.597 → 104.419
+µs at T128 and 587.323 → 551.598 µs at T1024.
+
+Reproduce with `CASCADE_PROMPT_SPAN=21 CASCADE_PROMPT_DUAL=7
+CASCADE_PROMPT_PHASE=1 CASCADE_PROMPT_FACES=0` and
+`tt.test_prompt_projection --cases project --fp32 --benchmark
+--profile --length 128 --dual-relay 11 15 --span-sweep 14 28`.
+Also run `CASCADE_PROMPT_DUAL=15` with `--span-sweep 14 28`,
+then `--span-sweep 28 --embed`. Repeat all with `--length 1024`.
+`CASCADE_PROMPT_DUAL=0` selects the previous single-NoC relay.
+
+#### Packed row sum trial
+
+At the selected setting the second norm marker takes about 7k
+cycles. The four inverse workers gather 12 FP32 tiles of 4 KiB
+each, using only 128 B of each. Pack those vectors into disjoint
+four-row stripes in a single tile and add them in fixed sequence
+across even and odd columns. Expect to recover about 2.5k cycles
+or 0.43 ms/T1024. The shorter queue frees 44 KiB per core.
+Use `CASCADE_PROMPT_FACES=1` on RMS mode 5 only. Estimate 0.15 h,
+active 0.04 h.

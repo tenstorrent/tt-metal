@@ -192,11 +192,13 @@ def _run(
     span = 21
     dual = 0
     if not post and multicast in ("relay", "relay_unicast"):
-        dual = int(os.getenv("CASCADE_PROMPT_DUAL", "0"))
+        # The larger mixer projection uses whole tiles in opposite
+        # directions. Attention has fewer rows and favors half tiles.
+        dual = int(os.getenv("CASCADE_PROMPT_DUAL", "15" if width == 81 else "7"))
         if dual not in (0, 1, 2, 3, 6, 7, 11, 15):
             raise ValueError("Unsupported dual projection schedule")
     if dual:
-        span = int(os.getenv("CASCADE_PROMPT_SPAN", "21"))
+        span = int(os.getenv("CASCADE_PROMPT_SPAN", "28"))
         if span not in (14, 21, 28):
             raise ValueError("Expected 14, 21 or 28 K columns per relay round")
     cbs = [_cb(2, 128 if post else 8 * span), _cb(3, 32 if post else 84), _cb(6, 8), _cb(49, 4, fp_input and not post)]
