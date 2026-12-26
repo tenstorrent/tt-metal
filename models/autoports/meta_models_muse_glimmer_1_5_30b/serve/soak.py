@@ -8,7 +8,8 @@
 13 conversations grow by 8192 tokens per turn, up to 57K (two of them to 139K) tokens; each turn's prompt ends 5 to 150 tokens before a
 multiple of 8192 and its reply runs past it. The text between turns is scripted, not the reply, so both servers get the same prompts, and a
 later turn reads the blocks of the earlier ones from the prefix cache: a write into another request's block shows there too. Beside
-them 5 clients send short requests and one hangs up in the middle of its replies. Half of the requests are greedy, half sampled with a
+them 5 clients send short requests, one hangs up in the middle of its replies, and teams of 4 agents start within a second of each other with
+a long system prompt in common: one's prompt then has a prefix hit on blocks that another's is still writing. Half of the requests are greedy, half sampled with a
 seed. Arrival times differ from run to run; the token ids must not. Exit 1 on a difference, a short reply, or no token for --hang seconds.
 """
 from __future__ import annotations
@@ -45,7 +46,7 @@ def corpus(n):
 
 
 def plan(ids):
-    """-> clients: lists of (name, prompt, tokens to give, sampling, tokens after which the client hangs up or None)"""
+    """-> clients that start together (teams at their turn): lists of (name, prompt, tokens to give, sampling, tokens after which the client hangs up or None)"""
     rng, at, clients = random.Random(8192), 0, []
 
     def take(n):
@@ -66,11 +67,15 @@ def plan(ids):
     for c in range(5):
         clients.append([(f"short{c}.{i}", take(rng.randrange(100, 6000)), rng.randrange(50, 600), sampling(), None) for i in range(30)])
     clients.append([(f"cut{i}", take(rng.randrange(9000, 40000)), 2000, sampling(), rng.randrange(1, 400)) for i in range(20)])
-    return clients
+    teams = []
+    for t in range(15):
+        common = take(rng.randrange(4500, 12000))
+        teams.append([(f"team{t}.{i}", common + take(rng.randrange(20, 900)), rng.randrange(50, 300), sampling(), None) for i in range(4)])
+    return clients, teams
 
 
 async def run(a):
-    clients = plan(corpus(2_600_000))
+    clients, teams = plan(corpus(2_600_000))
     want = json.load(open(a.against)) if a.against else None
     got, bad, live, cached = {}, [], [], 0
     async with session() as http:
@@ -90,10 +95,10 @@ async def run(a):
                     print(f"HANG: no token for {a.hang} s with {len(live)} requests open", flush=True)
                     os._exit(1)
 
-        async def client(i, turns):
+        async def client(i, turns, within=20):
             nonlocal cached
             rng = random.Random(i)
-            await asyncio.sleep(rng.uniform(0, 20))
+            await asyncio.sleep(rng.uniform(0, within))
             for name, prompt, n, params, cut in turns:
                 r = Reply(time.perf_counter())
                 live.append(r)
@@ -115,8 +120,13 @@ async def run(a):
                 live.remove(r)
                 await asyncio.sleep(rng.uniform(0, 1.5))
 
+        async def teamwork():
+            await asyncio.sleep(10)
+            for t, team in enumerate(teams):
+                await asyncio.gather(*(client(1000 + 10 * t + i, [one], within=1) for i, one in enumerate(team)))
+
         dog, t0 = asyncio.create_task(watch()), time.perf_counter()
-        await asyncio.gather(*(client(i, t) for i, t in enumerate(clients)))
+        await asyncio.gather(teamwork(), *(client(i, t) for i, t in enumerate(clients)))
         dog.cancel()
         after = await metrics(http, a.base)
     tokens = sum(map(len, got.values()))

@@ -275,12 +275,12 @@ class Generator:
             assert r.start % self.prefill_align == 0 and r.start < r.end == len(r.tokens)
             assert len(r.blocks) == -(-r.end // self.block)
             assert (r.tokens >= 0).all() and (r.tokens < ref.VOCAB).all(), "placeholder token in a prefill"
-            self._read_back(r.blocks, r.start, r.tokens)
             self.checked["prefix_tokens"] += r.start
             self.checked["unaligned_ends"] += r.end % self.prefill_align != 0
             for b in r.blocks[r.start // self.block :]:
                 assert writing.setdefault(int(b), i) == i, f"block {b} written by two rows of one prefill"
-        for r in rows:
+        for r in rows:  # one after another, as tt/generator.py: a row finds what the rows before it wrote, and only that
+            self._read_back(r.blocks, r.start, r.tokens)
             h = state = 0
             if r.start:
                 cell = r.blocks[(r.start - 1) // self.block], (r.start - 1) % self.block
