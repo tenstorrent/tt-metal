@@ -2338,3 +2338,52 @@ the smaller batches regressed. Leave the receive layout unchanged.
   14,112 reuse dependencies across ranks, row slots, workers and
   groups. Eighteen Blackhole SFPI builds passed, including the
   grouped expert writer and both lengths.
+
+### Overlap TP result stores, 22:49 UTC
+
+Estimate 0.18 agent-hours for a paired isolated trial. Keep both
+changes off by default. The T1024 control spends about 1,200 cycles
+in the last pair's reduction and 700–950 more draining the output,
+roughly 1.5 µs per group. Starting each following group before this
+wait and write gives at most 7 × 52 × 1.5 µs = 0.546 ms per T1024,
+target 0.30–0.50 ms. T128 has one group. Publishing the expert's
+first tile three tile copies earlier targets 0.01–0.03 ms across
+the 23 experts there. `CASCADE_TP_STORE` bit 0 uses the independent
+four-tile FP32 queue CB52 to hold a completed group while publishing
+the next four BF16 partials from CB6. The writer drains CB52 before
+taking the new receive slots, and drains the final group before
+returning. Bit 1 allows each expert writer to publish as soon as its
+first partial is ready, with a cumulative wait before reading each
+further tile. Eighteen offline SFPI checks passed. The paired
+`tt.test_prompt_links` compares every rank with the unmodified
+schedule including counted expert tails. Five calls per timing
+interval, with rotating trial order after warmup.
+
+### Joined 12 timestamp audit
+
+Server job 20261226-223628-c6f141e3fee with tail compression,
+22:36 UTC. Estimated and spent 0.06 agent-hours on analysis. All 55,565 phase
+events reconciled. There were 150,722 computed, 150,400 cached
+and zero recomputed prompt tokens. The 127 intermediate chunks
+all produced asynchronous timing events. Chat, point, cache, packed, mixed
+and staggered probe had zero host steps out of 112, 762, 216, 864,
+2,185 and 37,491 respectively. All 22 API checks passed, with
+9,325 of 13,935 steps sampled on host (66.9178%, 407.358 s).
+The 204.314 s deterministic probe delivered 53,802 decode IDs,
+matching 865,837,312 KV position reads. No preemptions.
+
+* The five 128/128 repetitions averaged 229.644 t/s. TTFT
+  43.612 ms (42.904–44.502) splits into 4.376 ms client to adapter,
+  37.535 ms in adapter events and 1.702 ms adapter to client.
+  Earlier 4fd3de21cf2 took 51.352 ms = 7.245 + 41.880 + 2.227.
+  The device timer covered 37.523 ms, other prefill 1.858 ms,
+  queue 0.033 ms, other engine 1.514 ms and HTTP client 2.683 ms.
+  The decode interval was 4.355 ms at the client versus 4.333 ms
+  between ready events. Only the first step of each request showed
+  a positive gap, 0.637 ms each or 0.0051 ms per interval overall.
+  Median ready to client was 0.896 ms, maximum 5.374 ms.
+* Mixed 59.726 t/s per user, 938.722 total, minimum during prefill
+  17.376. Incoming TTFT 21.090 s = 16.788 s waiting for a free
+  slot plus 4.302 s. Staggered 47.701 t/s per user, 726.333 total,
+  minimum 15.606. Incoming TTFT 14.388 s = 8.365 s plus 6.023 s.
+  Maximum gaps were 148.25 ms and 190.10 ms respectively.

@@ -312,6 +312,11 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
         exchange_pair(core, pair, group);
         stamp(8 + 2 * pair);
     }
+#ifdef TP_DEFER_STORE
+    if (group + 1 < GROUPS) {
+        return;
+    }
+#endif
 #else
     for (uint32_t row = 0; row < 4; ++row) {
         exchange_row(core, row);

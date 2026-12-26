@@ -44,6 +44,19 @@ def _ring(
         if not worker_gates or sender_schedule != 2 or dual:
             raise ValueError("Packet admission requires worker pairs with early sends and one RISC")
         sender_flags = [("TP_LEAD", str(lead)), ("TP_BALANCE", str(balance))]
+    writer_flags = [("TP_LEAD", str(lead))] if lead else []
+    store = int(os.getenv("CASCADE_TP_STORE", "0"))
+    if store not in range(4):
+        raise ValueError("Unknown prompt TP store mode")
+    if store:
+        if not worker_gates or sender_schedule != 2:
+            raise ValueError("Store overlap requires worker pairs with early sends")
+        if store & 1 and groups > 1:
+            if "FP32_OUTPUT" not in dict(kernels[1].defines):
+                raise ValueError("Deferred TP stores require a separate FP32 output queue")
+            writer_flags.append(("TP_DEFER_STORE", "1"))
+        if store & 2 and expert_writers is not None:
+            writer_flags.append(("POST_GRANULE", "1"))
     all_cores = _workers().merge(_grid(10, 8 if worker_gates else 0, 10, 9 if pairs else 3))
     sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (0, 1, 2, 3, 4, 6, 7, 8)]
     base = pool.buf.buffer_address()
@@ -62,10 +75,10 @@ def _ring(
         # The expert program partitions BRISC traffic by row. Patch only
         # the runtime arguments of the descriptor that owns each worker.
         writer_ids = expert_writers or [1] * 84
-        if lead:
+        if writer_flags:
             writers = list(program.kernels)
             for j in set(writer_ids):
-                writers[j].defines = [*writers[j].defines, ("TP_LEAD", str(lead))]
+                writers[j].defines = [*writers[j].defines, *writer_flags]
             program.kernels = writers
         tables = {j: program.kernels[j].runtime_args for j in set(writer_ids)}
         alternate = 31 if expert_writers is not None else 15

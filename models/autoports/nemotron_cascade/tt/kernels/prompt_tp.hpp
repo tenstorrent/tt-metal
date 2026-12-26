@@ -45,6 +45,20 @@ inline void exchange_pair(uint32_t core, uint32_t pair, uint32_t group) {
 #ifndef EARLY_ROWS
         noc_semaphore_inc(helper(sender, get_semaphore(6)), 1);
 #endif
+#ifdef TP_DEFER_STORE
+        // CB52 holds four complete FP32 tiles. The current BF16
+        // partials are in a separate queue, so the writer can start
+        // their transfer before it drains the preceding output group.
+        if (group) {
+            const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 4096};
+            cb_wait_front(52, 4);
+            for (uint32_t i = 0; i < 4; ++i) {
+                noc_async_write_page(((group - 1) * 4 + i) * 84 + core, dst, get_read_ptr(52) + i * 4096);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(52, 4);
+        }
+#endif
     }
 #else
     cb_wait_front(6, 2);
