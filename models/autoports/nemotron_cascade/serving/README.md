@@ -1324,3 +1324,27 @@ generator, actual 0.376 h device shared with the main run ledger.
   matched, including 716 fallbacks. All 272 agentic and boundary
   rows also matched the FP64 oracle at the last replay position.
   Seven worker SFPI builds passed for 4, 6, 8 and 16 users.
+
+### Distributed exact count trial
+
+* 13:40:21–13:44:04 UTC, estimate 0.16 h including device, actual
+  0.062 h through host tests. `CASCADE_COUNT_KEYS=1` opts in at B4+,
+  superseding near-peak and row-table modes. Of 131,072 scores per
+  row, a 256-row agentic subsample averaged 34.54 outside the 4,096
+  BF16 values with magnitude at least 2^-10 and below 64, maximum
+  six per worker. Compute exact local counts for these keys. Workers
+  send 64 packets of 128 bytes each, 8 KiB or 256 NoC cycles per worker
+  before contention. Reduce one group of 64 adjacent keys per worker,
+  evaluating at most 64 Q40 weights plus the exact outliers instead
+  of 2,048 terms. Multiplication by a count preserves the Q40 sum.
+  Walk only the winning group at the root. An out-of-band threshold
+  or an extreme score triggers a full three-pass fallback unless
+  a single maximum has already met the exact threshold. Re-evaluate
+  individual weights only at or above the observed threshold to
+  retain ascending-ID truncation and the exact random draw. Expected
+  60–100 µs saved per lane, up to twice that for B16 if replicated
+  traffic and fallback costs stay low.
+* Seven worker and four sender SFPI builds passed. CPU differential
+  simulation matched the original in all 4,096 cases (779 fallback,
+  2,889 regular and 428 greedy/singleton). All 272 agentic and
+  boundary cases matched the FP64 oracle as well.

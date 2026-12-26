@@ -7,6 +7,10 @@
 #error "Near-peak selection requires one full row per rank and fused weights"
 #endif
 
+#if defined(COUNT_KEYS) && (!defined(FUSE_HISTOGRAM) || defined(SHARD_VOCAB) || defined(ROW_LUT) || defined(NEAR_PEAK))
+#error "Counted thresholds need one full row per rank and the general radix fallback"
+#endif
+
 namespace cascade_sample {
 #ifdef SHARD_VOCAB
 constexpr uint32_t N = 512;
@@ -31,6 +35,8 @@ struct alignas(32) Scratch {
     uint32_t tiles[16 * 512];
 #ifdef ROW_LUT
     uint64_t common[2560];
+#elif defined(COUNT_KEYS)
+    uint16_t counts[4096];
 #endif
 #ifdef SAMPLE_PROFILE
     uint32_t timing[32];
@@ -140,6 +146,10 @@ inline void share_weights(uint32_t core, volatile Scratch* s, int32_t max_q, uin
 }
 #endif
 
+#ifdef COUNT_KEYS
+#include "sample_counts.hpp"
+#endif
+
 inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const volatile uint16_t* data) {
 #ifdef SHARD_VOCAB
     const uint32_t rank = get_arg_val<uint32_t>(18);
@@ -233,7 +243,28 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     const uint32_t base = s->result.key > 63 ? s->result.key - 63 : 0;
     bool near_peak = true;
 #endif
-    for (uint32_t pass = 0; pass < 3;) {
+#ifdef COUNT_KEYS
+    counted_threshold(core, s, max_q, scale, p);
+    if (s->result.key == 65536) {
+        if (!core) {
+            s->ids[row] = s->result.token;
+        }
+        return;
+    }
+    const bool counted = s->result.key != 0;
+    if (counted) {
+        prefix = s->result.key;
+        need = s->result.mass;
+#ifdef SAMPLE_PROFILE
+        for (uint32_t i = 7; i <= 18; ++i) {
+            mark(s, i);
+        }
+#endif
+    }
+#else
+    constexpr bool counted = false;
+#endif
+    for (uint32_t pass = counted ? 3 : 0; pass < 3;) {
         const uint32_t shift = 10 - pass * 5;
         const uint32_t bins = pass == 0 ? 64 : 32;
         for (uint32_t i = 0; i < bins; ++i) {
@@ -373,6 +404,11 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
     {
         for (uint32_t i = 0; i < N; ++i) {
             uint32_t key = s->keys[i];
+#ifdef COUNT_KEYS
+            if (counted && key >= prefix) {
+                s->weight[i] = score(key);
+            }
+#endif
             if (key > prefix) {
                 mass += s->weight[i];
             }

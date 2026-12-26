@@ -83,6 +83,7 @@ class Sampler:
         self.histogram = histogram
         self.parallel_rows = parallel_rows
         self.row_lut = os.getenv("CASCADE_SAMPLER_ROW_LUT", "1") == "1" if row_lut is None else row_lut
+        self.counted = os.getenv("CASCADE_COUNT_KEYS", "0") == "1"
         self.near_peak = os.getenv("CASCADE_NEAR_PEAK", "0") == "1"
         self.narrow = os.getenv("CASCADE_NARROW_SAMPLER", "1") == "1"
         self.owner_only = owner_only
@@ -240,10 +241,14 @@ class Sampler:
             defines.append(("SCATTER_BINS", "1"))
         if self.histogram == "fused":
             defines.append(("FUSE_HISTOGRAM", "1"))
-            if self.near_peak and batch >= 4 and not sharded:
-                defines.append(("NEAR_PEAK", "1"))
-        if self.row_lut and batch in (4, 6, 8, 16):
-            defines.append(("ROW_LUT", "1"))
+        if batch in (4, 6, 8, 16):
+            if self.counted and not sharded and self.histogram == "fused":
+                defines.append(("COUNT_KEYS", "1"))
+            else:
+                if self.near_peak and not sharded and self.histogram == "fused":
+                    defines.append(("NEAR_PEAK", "1"))
+                if self.row_lut:
+                    defines.append(("ROW_LUT", "1"))
         if parallel:
             defines.append(("PARALLEL_ROWS", "1"))
         worker = ttnn.KernelDescriptor(
