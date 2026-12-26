@@ -114,7 +114,7 @@ class Plan:
     w_slots: int = 0
     in_slots: int = int(os.environ.get("PF_IN", 3))
     kv_half: int = 3  # half the KV ring, in blocks: three cores work on a head's blocks at a time, so 4 blocks in the ring stall them
-    limit: int = 1_250_000  # CB bytes, at most: Prefill passes less where the decode lanes' buffers leave less
+    limit: int = int(os.environ.get("PF_LIMIT", 1_250_000))  # CB bytes, at most: Prefill passes less where the decode lanes' buffers leave less (tests without the lanes: PF_LIMIT)
     regions: dict = field(default_factory=dict)
 
     def __post_init__(self):
@@ -232,7 +232,7 @@ class Prefill:
         self.max_pos, self.last = max_pos, last
         self.layers = sorted(weights) if layers is None else layers
         self.dtypes = dtypes or {l: {"A": "bfp8", "M": "bfp8"} for l in weights}
-        self.fid = {"QKVG": "HIFI3", "O": "HIFI3", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI3", "EXP": int(os.environ.get("PF_EXP", 0)), "DBG": int(os.environ.get("PF_DBG", 0))}
+        self.fid = {"QKVG": "HIFI3", "O": "HIFI3", "GU": "HIFI2", "D": "HIFI2", "ATT": "HIFI3", "EXP": int(os.environ.get("PF_EXP", 1)), "SCT": int(os.environ.get("PF_SCT", 4)), "DBG": int(os.environ.get("PF_DBG", 0))}
         self.fid |= dict(p.split("=") for p in os.environ.get("PF_FID", "").split(",") if p) | (fid or {})  # PF_FID: ATT=HIFI4,O=HIFI4
         rep = ttnn.ReplicateTensorToMesh(mesh)
         self.rep = rep
@@ -341,8 +341,8 @@ class Prefill:
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
         if self.draft is not None:
             d["TAP_MASK"] = f"{sum(1 << l for l in TAP_LAYERS)}ull"
-        d |= {"EXP_SHORT": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
-              "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
+        d |= {"EXP_SHORT": self.fid["EXP"], "SCT": self.fid["SCT"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
+              "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "SCT", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
         fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731

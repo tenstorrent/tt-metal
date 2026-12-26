@@ -1,4 +1,4 @@
-**Status:** current item: build b5 (8-row attention tiles, 8-row speculation lane): device checks, 32K accuracy | started: 2026-12-26T08:07Z | next: serve build b5 with all short checks | decode DRAM utilization (batch 1, 32K): 0.984 (14.35 ms, HiFi3)
+**Status:** current item: serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | started: 2026-12-26T10:28Z | next: the 8-row lane's wrong drafts, then the gated evals | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -10,6 +10,8 @@ Work in progress; the gates table goes here.
 | b2 | 1827db0b410 | **21/22** | 8/10 [49.0, 94.3] | 2/2 raw, not valid (harness fault) | 70.2 tok/s, first token 45 ms | |
 | b3 | 79feb21b193 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited; no request flagged | 70.3 tok/s, first token 31 ms | ring prefill, attention at HiFi3; determinism probe passed; wrong with several users beyond ~60 blocks per core, see Defects |
 | b4 | a4aa43b23a0 | not run | not run | not run | 100.1 tok/s, first token 48 ms | speculation on by default; **determinism probe failed** (2 of 9 batched requests differ from solo), stopped after the mixed load; not kept |
+| b5 | 5c29791abac | not run | not run | not run | **60.3 tok/s**, first token 40 ms | determinism probe passed, but mostly in the new 8-row lane, whose drafts are almost all wrong (1.02 tokens per cycle; the 16-row lane 3.2 to 6.1); texts right; not kept |
+| b6 | cdaa2eaae23 | **22/22** | not run yet | not run yet | **113.1 tok/s**, first token 38.9 ms (28.7 to 45.4) | 16-row speculation lane only; determinism probe passed, 14 of 14, with 4.7 tokens per cycle and request; mixed load: 15 users 21.6 tok/s each with one 32K arrival, 12 users 8.7 with four at once, worst 5 s 5.6 |
 
 b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
 one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
@@ -82,6 +84,39 @@ Expected cycle 22-23 ms (verify of 16 rows 19.5 measured, drafter 2.65 from its 
 "models/autoports/...hpp" took them from the working tree, so until 2af886df0f5 a job could mix a commit's kernels with later headers. Fixed in
 tools/snapshot.sh. Every number of the final tables is measured again on the final build from a sealed snapshot.
 
+## Decisions of build b5
+- **8-row attention tiles on** (sdpa8): 16 users 18.89 / 22.50 / 35.06 / 175.3 -> 16.59 / 20.10 / 31.26 / 151.0 ms per step at 4K / 32K / 131K / 1M; 1 user
+  unchanged up to 131K, 23.2 -> 21.7 at 1M. Accuracy at 32K (one text, 2080 positions): KL mean 0.00135 -> 0.00145, p95 0.00551 -> 0.00597, top-1
+  99.09 -> 99.09 %. The paired interval of the KL mean excludes 0, but three changes that only reorder sums move it by +0.00007 to +0.00019, so
+  this test cannot resolve less than about 0.0002, and a loss of that size cannot be ruled out. Short texts (5443 positions): 0.00258 -> 0.00240,
+  p95 0.00552 -> 0.00573, top-1 98.92 -> 98.97 %. The 32K bounds in DESIGN.md are the worst values of those three reorderings; they were written
+  after the measurement and are wider than the old code's own numbers.
+- **Second speculation lane of 8 rows: on in b5, off since b6** (cdaa2eaae23; its drafts are wrong after any cycle with live rows, the texts stay right; cause being traced): a cycle takes 17.8 / 17.9 / 20.0 / 36.0 ms at 4K / 32K / 131K / 1M against 20.1 / 20.6 / 25.0 / 56.0 with 16
+  rows; the speculator takes the lane that promised more tokens per ms by the last cycles. Texts equal plain decoding in 15 of 15 runs with random changes.
+- **First token with speculation:** 128 tokens take 24 ms on the device with and without it. vLLM submits the first decode step before it sends the
+  first token, and the adapter waited there for a whole cycle (about 22 ms); now it waits where the answer is read. This needs plugin commit 3022e08 (a model
+  may mark a pending answer `host_answered`; no effect for other models). Since b6 no cycle runs on after a reply cut off by
+  `max_tokens` (plugin commit 477313a: a model may ask where each request ends).
+
+## Accuracy up to 131K tokens (served path, 5c29791abac)
+tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in chunks of 4096 tokens, then decoded teacher-forced; against fp32.
+
+| positions | n | KL mean | KL p95 | top-1 % |
+|---|---|---|---|---|
+| 8.9K-9.6K | 703 | 0.00065 | 0.00388 | 99.57 |
+| 17.1K-17.7K | 636 | 0.00148 | 0.00500 | 98.58 |
+| 32.0K-32.7K | 635 | 0.00154 | 0.00716 | 98.11 |
+| 65.1K-65.8K | 724 | 0.00098 | 0.00456 | 99.59 |
+| 100.9K-101.5K | 636 | 0.00230 | 0.01092 | 98.90 |
+| 131.1K-131.8K | 741 | 0.00165 | 0.00688 | 99.06 |
+| all | 4075 | 0.00142 | 0.00601 | 98.99 |
+
+The attention before the 8-row tiles (f17f9e0fad7), same text and prefill: KL mean 0.00147, p95 0.00589, top-1 99.07 % over all 4075. The means are
+level; the p95 of the new code is higher in all six ranges (3 to 22 %). That is not evidence of a loss: the old code with its partial sums added in
+another order is higher than itself in five of the six ranges (0.00591 over all), and the new tiles with the exact exp also in five (0.00593). The old code's result
+lies on the low side of chance here. An exp ten times more exact at the same cost (quartic, 14 instructions) was built and not taken: level at 131K and 32K,
+but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611). These texts do not separate the exps; tables in DESIGN.md.
+
 ## Incidents
 - 2026-12-26, about 07:23 to 07:33Z: I stopped one of my own running device jobs (a stress test whose reference was wrong). The job runner then
   reset the boards as it does after an unclean exit; that `tt-smi -r` hung past its 300 s limit and device 3 dropped off PCIe. One more
@@ -101,3 +136,5 @@ tools/snapshot.sh. Every number of the final tables is measured again on the fin
 - current item: serve build b4 with speculation, all short checks | started: 2026-12-26T05:43Z
 - current item: wrong text in build b4 (speculation, 4 users far into their contexts) | started: 2026-12-26T06:03Z
 - current item: build b5: 8-row attention tiles, 8-row speculation lane | started: 2026-12-26T08:07Z
+- current item: serve build b5, all short checks | started: 2026-12-26T09:16Z
+- current item: the 8-row speculation lane accepts almost no drafts (served build b5) | started: 2026-12-26T09:30Z

@@ -3,6 +3,7 @@ full N          a cold prompt of N tokens from start to end, then the estimate f
 sample N        only the estimate: 512-token chunks at 17 starts (KV pool of N tokens), integrated over the starts
 suffix N        one chunk of 256 and of 512 tokens behind cached prefixes of 4096 .. N tokens, next to its floor
 stages N [RxNH] 4 layers (0-3) with stage stamps at several starts up to N: where the time goes; 1x1: the 128-token bucket
+gaps N          all layers, 512-token chunks at three starts: cycles of a chunk by its own stamps next to its wall time, traced, back to back
 The contents of the KV cache do not matter for the time: the token ids are made up."""
 import os, subprocess, sys, time
 import numpy as np, torch, ttnn
@@ -32,7 +33,7 @@ try:
     kv = {l: KV.allocate(mesh, blocks) for l in layers}
     last = ttnn.from_torch(torch.zeros(1, 1, 1, L.H), dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
                            memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))  # fmt: skip
-    pf = P.Prefill(mesh, ck, w, kv, embed=D.embed_tensors(mesh, ck), max_pos=N, last=None if mode == "stages" else last)
+    pf = P.Prefill(mesh, ck, w, kv, embed=D.embed_tensors(mesh, ck), max_pos=N, last=None if mode in ("stages", "gaps") else last)
     C, ids, table = pf.max_tokens, np.arange(pf.max_tokens) + 1000, np.random.default_rng(0).permutation(blocks)
     starts = sorted({min(N - 8 * C, round(N * i / 16 / C) * C) for i in range(17)})
     print("LONG loaded", flush=True)
@@ -45,6 +46,23 @@ try:
                     pf.run(prog, [(ids, s, table)]); ttnn.synchronize_device(mesh)
                 print("LONG stages at", s, flush=True)
                 P.print_profile(pf)
+    elif mode == "gaps":  # equal to the sampled clock: no time is lost between chunks
+        prog = pf.build(P.Plan(2, 2), prof=True)
+        pf.run(prog, []); ttnn.synchronize_device(mesh)
+        t = ttnn.begin_trace_capture(mesh, cq_id=0); pf.launch(prog); ttnn.end_trace_capture(mesh, t, cq_id=0)
+        for s in (0, 32768, N - 20 * C):
+            for _ in range(2):  # the second round is measured
+                ttnn.synchronize_device(mesh); t0 = time.time()
+                for i in range(20):
+                    pf.write(prog, [(ids, s + i * C, table)]); ttnn.execute_trace(mesh, t, cq_id=0, blocking=False)
+                ttnn.synchronize_device(mesh); t1 = time.time()
+            d = ttnn.to_torch(ttnn.get_device_tensors(pf.sync)[0]).to(torch.int64).reshape(110, 512) & 0xFFFFFFFF
+            d = d[d[:, 16] > 0]; n = int(d[0, 16]); d = d[:, 256 : 256 + 2 * n].reshape(len(d), n, 2)
+            at = ((d[:, :, 1] - d[:1, :1, 1] + 2**31) & 0xFFFFFFFF) - 2**31  # the stamps are the low words of the cycle counter
+            cyc, wall, steps = (at[:, -1].max() - at[:, 0].min()).item(), (t1 - t0) / 20, at.float().median(0).values.diff() / 1350
+            print(f"LONG gaps at {s}: last chunk {cyc / 1350e3:.2f} ms at 1350 MHz by its stamps ({n} of them), wall {wall * 1e3:.2f} ms per chunk = {cyc / wall / 1e6:.0f} MHz if nothing is lost, "
+                  f"sampled clock {clock(t0, t1):.0f} MHz; us per stamp step: {[round(x) for x in steps.tolist()]}", flush=True)
+        ttnn.release_trace(mesh, t)
     else:
         for tr in (False, True):
             pf.warmup(tr)

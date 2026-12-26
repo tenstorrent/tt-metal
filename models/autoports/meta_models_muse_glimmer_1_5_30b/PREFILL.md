@@ -55,6 +55,40 @@ starts, cycles / 1350 MHz. Floor = the part's own tile matmuls on 110 cores.
 
 Not explained by the parts: 15, 10, 4 and 1 % of the measured time.
 
+These parts are of 79feb21b193. Since then only the global attention has changed. Its row with the measured stage times put in (derived
+from the table above, not a new total; seconds at 1350 MHz):
+
+| global attention | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| 79feb21b193 | 0.011 | 0.52 | 7.99 | 502.8 |
+| now: ring of 6 blocks + overlap | 0.010 | 0.42 | 6.34 | 399.3 |
+| with the short exp (`PF_EXP=1`) | 0.009 | 0.35 | 5.14 | 322.2 |
+| sum of all parts, now | 0.33 | 3.10 | 17.5 | 490 |
+| sum of all parts, short exp | 0.33 | 3.02 | 16.3 | 413 |
+
+128 tokens: 23.6 ms in total (median of 5, 595defa5c5b) against 13.2 (DRAM); its parts are not measured yet.
+
+### What each remaining idea can gain at most
+
+Seconds at 1350 MHz, counted from the short exp: the part's time minus its floor on the cores that do it (104 for the matmuls with
+weights, 96 for the attention). Upper bounds, not forecasts; they overlap with the clock's line and none is built.
+
+| idea | 4096 | 32768 | 131072 | 1048576 |
+|---|---|---|---|---|
+| global attention at its FPU floor: 2988 -> 1600 cycles per block and row (two matmul inits, packs, exp not hidden) | 0.007 | 0.19 | 2.6 | 157 |
+| sliding attention at its floor (same code; the short exp's gain in it is not measured) | 0.008 | 0.14 | 0.84 | 7.4 |
+| down at its floor (two attempts failed, see Attempts) | 0.036 | 0.29 | 1.18 | 9.3 |
+| norms and all-reduce waits hidden completely | 0.037 | 0.29 | 1.18 | 9.3 |
+| o at its floor | 0.013 | 0.11 | 0.43 | 3.4 |
+| scatter hidden completely | 0.010 | 0.11 | 0.57 | 5.5 |
+| gate, up at the floor | 0.009 | 0.07 | 0.28 | 2.3 |
+| q, k, v, gate columns at the floor | 0.004 | 0.03 | 0.14 | 1.2 |
+| time the parts do not explain, 7-9 ms per 512-token chunk up to 32768 (`test_prefill_long.py gaps` will show whether it lies between chunks) | 0.075 | 0.45 | 1.0 | not resolved |
+| clock at 1350 MHz instead of the measured one (power limit: only less energy per chunk helps, see Clock) | 0.10 | 0.89 | 5.0 | 28 |
+
+The 32768 goal of 2.5 s: with every matmul at its floor on 104 cores and everything else hidden it is 1.78 s at 1350 MHz and 2.3 s at
+the 1043 MHz measured, so it needs nearly all of the lines above, or a higher clock.
+
 One chunk behind a cached prefix (agent turns), traced, median of 9 from an idle device, ms; floor = max(FPU at 1350 MHz, DRAM):
 
 | start | 256 tokens | floor | 512 tokens | floor |
@@ -140,14 +174,83 @@ Next, same bits. The exp in use is the in-tree bf16 one (`exp_21f`: `exp_packthr
 instructions per vector plus latency stalls; "exact exp" in this file means that one. Four of the 16 only clamp x / ln2 + 127 to
 0..255. |q| <= 3.87 and |k| <= sqrt(128), so |x| <= 43.8 and the clamps never act. Without them and with two vectors interleaved it
 is 12 instructions (masked tokens: next paragraph), as many as the cubic exp, so the bound is the cubic exp's measured time: 12.1 ms from 15.0 at 1048064, 1.53
-from 1.89 at 131072. Built behind `PF_EXP=1`; a numpy model of both bodies agrees on 20 million inputs; not run on the device yet.
+from 1.89 at 131072. Built behind `PF_EXP=1`; a numpy model of both bodies agrees on 20 million inputs.
+
+On the device (595defa5c5b, `PF_EXP=1`): 12.08 ms from 14.98 at 1048064, 1.53 from 1.89 at 131072. Same bits as the exp in use: the
+checksums of full prefills of 4796, 33468 and 131772 tokens (last hidden state; K, V of the suffix in 8 layers), and
+`test_prefill_suffix.py` and `test_prefill_stale.py` pass.
+On by default since then (`PF_EXP=0`: the in-tree form), after these with the served L1 limit (095cfb22727, 24 / 15 / 8 weight slots): the 14 texts'
+9216 hidden states and the checksums at 4796 and 33468 tokens equal bit for bit, test_generator passes (14 of 14 sure first tokens).
+
+| served L1 limit, ms | 128 | 256 | 512 | 4096 | 32768 | 32768 back to back | clock, MHz |
+|---|---|---|---|---|---|---|---|
+| in-tree exp | 24.5 | 36.0 | 63.2 | 523 | 4569 | 4557 | 1017 |
+| short exp | 25.5 | 34.4 | 60.6 | 510 | 4418 | 4415 | 1022 |
+| in-tree exp, old limit (24 / 16 / 9 slots, 595defa5c5b) | 23.6 | 34.0 | 60.1 | 500 | 4413 | 4444 | 1037 |
+
+One run each (medians of 5 up to 512 tokens, one prompt at 4096 and 32768), so differences of 1 ms at 128 tokens mean nothing.
 
 Scores of tokens that are masked afterwards, and what their K holds. Later tokens of a row's own block, padding included: every
 row of a call is rounded up to whole blocks, all 128 K rows of a block are computed in the same chunk (padding is token 0), and the
 broadcaster reads the block only after all 8 K / V cores have finished their DRAM writes. Tokens before the sliding window: real
 ones. Earlier blocks: complete, since a start is a multiple of 128 (asserted; generator_vllm.py rounds a start inside a block down
 and computes that block again). So no score meets old contents, provided the caller's prefix is valid.
-`tests/test_prefill_stale.py` fills every K, V outside the prefix with +-1e30 and compares bits; not run yet.
+`tests/test_prefill_stale.py` fills every K, V outside the prefix with +-1e30 and compares bits:
+passes with both exps (595defa5c5b), for a full prefill and for a suffix from token 4133 in chunks of 512, 256 and 128; the control sees the values.
+
+### From 2988 to 1600 cycles per block and row: bounds, written before building
+
+Model of one block with two rows (S scores 768, E exp on the pack thread, V value sums 768, W row sums 64 cycles per row): S, then E
+over S, E over V, V, 2 W, plus a rest. The two exps measured fix its numbers: 12 cycles per vector for the short exp and 17.6 for the
+in-tree one, and a rest of 1240 cycles per block for packs, inits, format changes and waits. 
+
+Correction (1b64942970f): this table leaves out the transport. Blocks only received, with no compute, already take 2350 cycles per
+row of a core (9.50 ms at 1048064), so no idea below gets under 2350 (253 s at 1048576, 4.04 at 131072) unless the broadcast gets faster
+too. Measured then: chains of up to 4 blocks in a ring of 8 receive in 5.82 ms (1440 cycles). Ablation with the short exp and the
+transport on, cycles per row: everything 2987, without exp 2410, without scores 2507, without value sums 2700, without row sums 2805,
+exp alone 2394, nothing but packs 2380, blocks only received 2350. All but the first are near the transport's floor, so they do not
+split the compute.
+
+Compute alone (no block is sent; 1b64942970f), cycles per row: everything 2982, in-tree exp 3700, without exp 2045, without scores 2471,
+without value sums 2691, without row sums 2798, exp alone 2076, packs and inits alone 558, loop alone 68. So:
+- the FPU side alone (products, packs, inits) takes 2045 for 1600 cycles of products: no room for a stall between MVMULs;
+- the exp side alone takes 2076 = 1518 (12.0 per vector minus what hides) + 558. The two sides overlap by about 560 of 2000;
+- idea a is worth 512 cycles if nothing else changes: 2470, or 2350 at best with today's transport. Row sums cost 184 for 64 of products.
+
+| idea, same bits | cycles per row | global attention at 1048576, s | at 131072, s |
+|---|---|---|---|
+| now, short exp | 2988 | 322 | 5.14 |
+| a: exp in 8 issue slots instead of 12 (SFPLOADMACRO carries one MAD, one simple operation, the rounding and the store) | 2476 | 267 | 4.26 |
+| b: scores and exp in halves of 2 tiles, value sums carried over to the next block, so that each exp half hides an FPU section | 2604 | 281 | 4.48 |
+| a + b | 2348 | 253 | 4.04 |
+| c: half of the rest gone | 2678 | 289 | 4.61 |
+| a + b + c | 2038 | 220 | 3.51 |
+| FPU alone | 1600 | 173 | 2.75 |
+
+b, the simple half of it, written before building: scores and exp in sections of 2 tiles (`PF_SCT=2`), order within a block unchanged. Exposed
+at a block's start are then 384 cycles of scores instead of 768: 192 cycles per row, 2982 -> 2790 (compute alone), 322 -> 301 s at
+1048576. Same products in the same order, so the same bits. a, after reading the in-tree users of SFPLOADMACRO: 9 slots, not 8, because
+SETEXP reads the register that a macro's load overwrites: about 300-380 cycles per row.
+
+Measured (05ccfcd0c44), cycles per block and row at 1048064, and ms per 256 tokens there and at 131072:
+
+| score tiles per section | cycles, with transport | compute alone | ms at 1048064 | ms at 131072 |
+|---|---|---|---|---|
+| 4 (before) | 2991 | 2985 | 12.10 | 1.529 |
+| 2 | 2816 | 2810 | 11.39 | 1.442 |
+| 1 | 2873 | 2866 | 11.62 | 1.471 |
+
+2 tiles: 175 cycles gained where 192 were expected, 6 %. The checksums at 4796 and 33468 tokens and `test_prefill_suffix.py` are bit-equal.
+
+Totals with the short exp and 4 tiles, served L1 limit (095cfb22727): 131072 tokens in 22.34 and 22.46 s at 1045 MHz (24.1-24.3 before), FPU
+utilization 37.6 % at 1350 MHz, 48.5 % at the measured clock.
+
+Carrying value sums over without the halves gives nothing: DEST has two banks, so an exp hides one FPU section wherever it stands.
+
+Decode's stall does not occur here, by LLK's order and by the ablation above (2045 cycles without the exp): an MVMUL waits when it adds to the DEST rows of the one
+before (8-row tiles meet the same rows every second MVMUL, decode's halves every fourth, which was enough). With 32-row tiles DEST
+moves on by 8 rows each time and meets the same rows after 8. The other two decode gains do not carry over directly: the block
+transport is already hidden, and inits are idea c.
 
 ## Design
 
@@ -323,12 +426,32 @@ GB/s per direction and link, one worker core per direction.
 One worker driving both directions gets ~18 GB/s each. Multicasting whole partials costs 3 units of traffic per link
 against 1.75 for reduce-scatter + all-gather, hence the choice above.
 
-## Clock (measured, `tests/test_prefill_clock.py`, commit 499432b1142, ring version)
+## Clock: the board power limit sets it (measured, `tests/test_prefill_power.py`, 1b64942970f)
 
-512-token chunks back to back, traced: device stamps against the host clock give 0.98-1.16 GHz by chip, the driver's readings
-931-1275 MHz, against 1350 at idle. Power samples 53-198 W with a stated maximum of 125 W, 60-66 C of 90. Probably the power
-limit; the cause is not proven. Decode runs at 1343 MHz and about 90 W (the lead's measurement). FPU floors in this file are at
-1350 MHz; at 1050 MHz they are 1.29x higher.
+512-token chunks at start 0 back to back, traced, 52 layers, short exp, driver readings every 10 ms (hwmon and tt_aiclk, the sources behind
+tt-smi's numbers). Limits per chip: 125 W, 500 A, 900 mV, 90 C. Ranges are the means of the four chips.
+
+| run | ms per 512 tokens | J per chunk, 4 chips | MHz | W | A | C |
+|---|---|---|---|---|---|---|
+| as built | 61.2 | 29.6 | 963-1022 | 114-125 | 161-174 | 67-72 |
+| 60 ms pause after every chunk | 54.6 while busy | 47.5 with the pauses | 1185-1210 | 99-107 | 128-141 | 65-70 |
+| half the chunk (2x1, 256 tokens) | 71.1 | 33.6 | 1037-1137 | 115-121 | 154-163 | 67-72 |
+| HiFi2 everywhere | 60.3 | 28.6 | 958-1041 | 116-124 | 163-172 | 68-73 |
+| no weight stream | 51.7 | 25.6 | 1020-1235 | 117-128 | 152-179 | 69-74 |
+| no weight products | 40.1 | 15.8 | 1346-1349 | 94-105 | 113-128 | 65-70 |
+| weight stream alone | 30.6 | 11.2 | 1349 | 87-98 | 106-119 | 64-69 |
+
+- Cause: power. The runs without pauses whose mean power is at 114-128 W, about the limit, clock at 960-1235 MHz; the two at 87-105 W stay
+  at 1346-1349. The paused run's 99-107 W include the pauses (samples 46-221 W), so it says nothing for or against. Current is at a third of its limit and temperature 17 C or more below. The firmware lowers voltage and clock together (about 715 mV against 830).
+- At the limit a chunk cannot be faster than its energy / 500 W: 29.6 J -> 59 ms, measured 61. So at short starts, where the clock is
+  low, hiding a wait gains only the static power of the time saved, and the clock then drops further. That fits the shorter exp giving nothing at 32768.
+- What the program can change is energy per chunk. The weight products and what goes with them (unpack, DEST, packs) are 13.8 of the
+  29.6 J, static power for 21 ms included; the fidelity hardly matters (HiFi2: -1.0 J); the weight stream is about 4 J, and the
+  program reads every weight twice per 512 tokens, once per half-chunk. Reading once would save at most half of that, about 2 J or 4 ms per
+  chunk (0.26 s at 32768): an estimate, not built.
+- Spreading the same work over time does not help: with pauses the busy part is 11 % faster and the whole takes about twice as long. Fewer
+  active cores in idle phases: not tested; waiting cores poll, and what that costs was not measured.
+- Earlier guess (499432b1142), power limit "not proven": now settled for this load.
 
 ## Where the error of a layer comes from (CPU simulation from the fp32 goldens, long text, first 2560 tokens)
 

@@ -329,7 +329,7 @@ void attend(bool glob) {
                         const int32_t e = static_cast<int32_t>(4 * b + t) - static_cast<int32_t>(w.pos[i]);
                         return e > 0 ? M_Z : e == 0 ? M_LT : (!glob && e == -64) ? M_UT : (!glob && e < -64) ? M_Z : 0;
                     };
-                    mm_init<ATT_FID>(CB_A16, CB_KV, 1, 4, 1, 4);
+                    mm_init<ATT_FID>(CB_A16, CB_KV, 1, SCT, 1, 4);
                     out_fmt(CB_A16);
                     pack_reconfig_l1_acc(0);
                     for (uint32_t i = 0; i < R; ++i)
@@ -339,12 +339,14 @@ void attend(bool glob) {
                         if (w.seg_of[i] != g || rel > 0 || (!glob && rel + 3 < -64)) continue;
                         live |= 1u << i;
                         for (uint32_t t = 0; t < 4; ++t) masked |= (mask(i, t) != 0) << i;
-                        tile_regs_acquire();
-                        if (!(DBG & 64)) mm<ATT_FID>(CB_A16, CB_KV, Q2 + i * 4, 0, 0, 4, 1, 4, 4, 4);
-                        to_pack();
-                        exp_tiles(4);
-                        for (uint32_t t = 0; t < 4; ++t) put(t, CB_A16, P4 + i * 4 + t);
-                        tile_regs_release();
+                        for (uint32_t c = 0; c < 4; c += SCT) {  // SCT 2: the exp starts after half a row's scores and hides more of the FPU's work
+                            tile_regs_acquire();
+                            if (!(DBG & 64)) mm<ATT_FID>(CB_A16, CB_KV, Q2 + i * 4, c, 0, SCT, 1, 4, 4, 4);
+                            to_pack();
+                            exp_tiles(SCT);
+                            for (uint32_t t = 0; t < SCT; ++t) put(t, CB_A16, P4 + i * 4 + c + t);
+                            tile_regs_release();
+                        }
                         if (by_row) { cb_reserve_back(CB_TP, 1); cb_push_back(CB_TP, 1); }
                     }
                     if (masked) {
