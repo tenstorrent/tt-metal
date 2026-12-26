@@ -42,6 +42,10 @@ def stuck(d, what):
     return bool(seen)
 
 
+def rel(a, b):
+    return float(np.abs(a - b).max() / np.abs(b).max())  # 0: bit for bit
+
+
 def main(layers, n, ram):
     whole = layers == list(range(42))
     ck, g = Checkpoint(), [Golden(t) for t in TEXTS]
@@ -78,7 +82,7 @@ def main(layers, n, ram):
                 x = six.read_logits()
                 for u in range(16):
                     if p[u] >= 0 and (p[u] in keep[text[u]] or p[u] < 40 or p[u] % 64 == 63):
-                        got[u][int(p[u])] = x[u] if u < 4 or p[u] not in got[u % 4] else bool((x[u].view(np.uint32) == got[u % 4][int(p[u])].view(np.uint32)).all())
+                        got[u][int(p[u])] = x[u] if u < 4 or p[u] not in got[u % 4] else rel(x[u], got[u % 4][int(p[u])])
             if k == 1:
                 six.capture()
             if k % 256 == 255:
@@ -88,7 +92,10 @@ def main(layers, n, ram):
         if stuck(six.d, "forced steps"):
             return one, six
         same = [v for u in range(4, 16) for v in got[u].values()]
-        check("copies in other rows and slots, later steps: logits bit for bit", len(same) and all(v is True for v in same), f"{sum(v is True for v in same)} of {len(same)} rows")
+        check("copies in other rows and slots, later steps: logits bit for bit", len(same) and all(v == 0.0 for v in same), f"{sum(v == 0.0 for v in same)} of {len(same)} rows")
+        if any(v != 0.0 for v in same):
+            for u in range(4, 16):
+                print(f"RES   row {u}: largest difference by position", {q: float(f"{v:.1e}") for q, v in list(got[u].items())[:12]})
         fin = [np.isfinite(v).all() and np.abs(v).max() > 0 for u in range(4) for v in got[u].values()]
         check("logits finite and not all zero", all(fin))
         if whole:
