@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_div_int32_floor.h"
 #include "sfpi.h"
@@ -207,10 +208,50 @@ sfpi_inline void calculate_remainder_uint32_body(
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
 }
 
-template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b) {
+// One row of calculate_sfpu_binary_remainder: result = remainder(a, b), not yet stored. The row's store is issued
+// by the next row, or by the caller after the last row. The order of the instructions leaves none of them waiting
+// for an SFPMAD result.
+//
+// An instruction that reads an SFPMAD/SFPADD/SFPMUL result in the very next cycle is held for one cycle; one that
+// does not read it uses the cycle. So:
+//   - the reciprocal is sfpu_reciprocal_iter<2>, written out here. The store of the row before sits behind t, the
+//     load of a behind y1, and the t < 0 check behind the first SFPMAD of the second Newton-Raphson step. That
+//     SFPMAD is issued for every lane instead of only under t < 0: it writes a temporary that only the conditional
+//     SFPMAD behind it reads, so no result changes. The first Newton-Raphson step is the helper's. The second one
+//     has its negation in the first multiply-add instead of the second (P0 is vConstFloatPrgm0 = 2.0):
+//       here:   neg_t2 = P0 - b * y1;   y = y1 * neg_t2 + neg_zero
+//       helper: t = x * y1 - P0;        y = y1 * -t - 0.0f
+//     Both give the same bits. SFPMAD rounds the magnitude of its sum once, to nearest even, so negating the
+//     product and the addend negates the result exactly unless the sum is exactly zero. In the lanes where t < 0,
+//     b * y is in [0, 2), so b * y1 = b * y * (2 - b * y) is at most 1 up to rounding and never 2: the sum is not
+//     zero there, and the other lanes do not take y from this step. sfpi 8.7.0 emits the helper's second step as
+//     the same two SFPMADs (negated VA in the first, no negation in the second);
+//   - floor + 1 sits between a_rel and q, and next (which reads a_rel and floor + 1) between q and diff.
+// The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; b is
+// loaded before it, from one row ahead, and a after it.
+// neg_zero is the -0.0 addend of the Newton-Raphson steps. FIRST_ROW loads it, behind the first SFPMAD, and it
+// stays in its LREG for the whole call (LREG4-7: _floor_body_ uses LREG0-3).
+template <bool is_fp32_dest_acc_en, bool FIRST_ROW>
+sfpi_inline void _binary_remainder_row_(
+    const uint off_in0, const uint off_in1, const uint off_out, sfpi::vFloat& result, sfpi::vFloat& neg_zero) {
+    constexpr uint ahead = FIRST_ROW ? 0 : 1;
+    sfpi::vFloat b = sfpi::dst_reg[off_in1 + ahead];
+    sfpi::vFloat y = sfpi::approx_recip(b);
+    // See sfpu_reciprocal_iter for the negated t and the t < 0 check (t is NaN for b = 0 or b = inf).
+    sfpi::vFloat t = b * y - sfpi::vConstFloatPrgm0;
+    if constexpr (FIRST_ROW) {
+        neg_zero = -0.0f;
+    } else {
+        sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
+    }
+    sfpi::vFloat y1 = y * -t + neg_zero;
+    sfpi::vFloat a = sfpi::dst_reg[off_in0];
+    sfpi::vFloat neg_t2 = sfpi::vConstFloatPrgm0 - b * y1;
+    v_if(t < 0) { y = y1 * neg_t2 + neg_zero; }
+    v_endif;
+
     // remainder(a, b) = a - floor(a/b) * b, sign of b
-    sfpi::vFloat div_result = a * sfpu_reciprocal_iter<2>(b);
+    sfpi::vFloat div_result = a * y;
     sfpi::vFloat floor_div = _floor_body_(div_result);
 
     // q = (a - floor_div * b) * sign(b); SFPMAD/SFPMUL flush -0 to +0, so the q < 0
@@ -218,7 +259,11 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b)
     sfpi::vFloat sign_b = sfpi::copysgn(sfpi::vFloat(1.0f), b);
     sfpi::vFloat b_abs = sfpi::abs(b);
     sfpi::vFloat a_rel = a * sign_b;
+    // For `next` below.
+    sfpi::vFloat floor_plus_1 = floor_div + 1.0f;
     sfpi::vFloat q = a_rel - floor_div * b_abs;
+    // The remainder for the next quotient, see the magnitude correction.
+    const sfpi::vFloat next = a_rel - floor_plus_1 * b_abs;
     // Taken before the sign correction: where that correction fires (q < 0),
     // diff is negative either way and the magnitude correction doesn't apply.
     sfpi::vFloat diff = q - b_abs;
@@ -233,12 +278,11 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b)
     // (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26). Those lanes only correct when the remainder for the next
     // quotient, computed from a, is not negative. As sign bits: diff >= 0 and (a_rel >= 0 or next >= 0); SFPMAD and
     // SFPMUL give +0, never -0, for all three.
-    const sfpi::vFloat next = a_rel - (floor_div + 1.0f) * b_abs;
     const sfpi::vInt gate = sfpi::as<sfpi::vInt>(diff) | (sfpi::as<sfpi::vInt>(a_rel) & sfpi::as<sfpi::vInt>(next));
     v_if(gate >= 0) { q = diff; }
     v_endif;
 
-    sfpi::vFloat result = q * sign_b;
+    result = q * sign_b;
 
     // Handle division by zero - return NaN
     v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }
@@ -247,8 +291,6 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b)
     if constexpr (!is_fp32_dest_acc_en) {
         result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
     }
-
-    return result;
 }
 
 // Force inlining so the scheduled reciprocal callbacks do not make SFPI outline
@@ -278,18 +320,24 @@ sfpi_inline void calculate_remainder_uint32(
 template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_sfpu_binary_remainder(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    static_assert(
+        ITERATIONS >= 1, "calculate_sfpu_binary_remainder handles the first row and the last store outside the loop");
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
+    const uint off_in0 = dst_index_in0 * dst_tile_size_sfpi;
+    const uint off_in1 = dst_index_in1 * dst_tile_size_sfpi;
+    const uint off_out = dst_index_out * dst_tile_size_sfpi;
+    // Rows are rotated by one store: row d's result is stored while row d + 1 is computed, and the last row's
+    // result after the loop.
+    sfpi::vFloat result;
+    sfpi::vFloat neg_zero;
+    _binary_remainder_row_<is_fp32_dest_acc_en, true /*FIRST_ROW*/>(off_in0, off_in1, off_out, result, neg_zero);
+    // ITERATIONS = 8 is 7 trips: sfpi 8.7.0 emits one peeled row and a 2-copy loop of 3 trips (4 row bodies in all).
 #pragma GCC unroll 2
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-
-        sfpi::vFloat result = _sfpu_binary_remainder_<is_fp32_dest_acc_en>(in0, in1);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-        sfpi::dst_reg++;
+    for (int d = 1; d < ITERATIONS; d++) {
+        _binary_remainder_row_<is_fp32_dest_acc_en, false /*FIRST_ROW*/>(off_in0, off_in1, off_out, result, neg_zero);
     }
+    sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
 }
 
 template <bool APPROXIMATION_MODE>
