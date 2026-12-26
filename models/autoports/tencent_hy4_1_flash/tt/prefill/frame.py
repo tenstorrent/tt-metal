@@ -9,6 +9,8 @@
   shuffle 2  each quarter of the inputs of `post` to the chip that has them; glue 4 adds the four parts
   matmul 2   sums -> output (post); matmul 3: shared y -> added to it (shared_down)
   glue 5     output to bf16"""
+import os
+
 import numpy as np, torch, ttnn
 
 from ...tools.probes.common import crs, noc
@@ -595,6 +597,8 @@ class Mlp:
         end = max(self.xcb["Y"] + 4 * 2048, self.rring + 16 * PAGE)
         f.region("experts' tables", X, XIMG, 3, 5); f.region("experts' ids, weights, rows", X + XIMG, PACC - XIMG, 4, 5); f.region("experts", X + PACC, end - PACC, 5, 5)  # fmt: skip
         self.xdefs = dict(PT=T, PCAP=f.cap, PNI=NI, PW=len(self.workers), PSLOTS=f.slots, PXH=XH, PACC=PACC, PINB=PINB, PRING=PACC)
+        if os.environ.get("P_TICKET_UNCHECKED"):  # tests only
+            self.xdefs["P_TICKET_UNCHECKED"] = 1
         # shuffle 1 lands behind the rows: routed inputs [48 bf16], keys and scores [16 fp32 each] of tile row r on core r
         self.u = X + PACC
         ukey, usc, urow = self.u + 48 * 2048, self.u + 48 * 2048 + 65536, self.u + 48 * 2048 + 131072

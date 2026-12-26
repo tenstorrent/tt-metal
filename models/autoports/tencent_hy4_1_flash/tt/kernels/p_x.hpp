@@ -39,18 +39,22 @@ inline void wait_eq(uint32_t a, uint32_t v) {
 // answers were counted; the word can still be the old one then (a worker took its last ticket again, the new task was lost).
 constexpr uint32_t NOT_YET = 0xffffffff;
 inline void fetch_add(uint64_t to, uint32_t ret) {
+#ifndef P_TICKET_UNCHECKED  // as it was, for tests of what the mark is good for
     *W32(ret) = NOT_YET;
     invalidate_l1_cache();
     (void)*W32(ret);  // the mark is in L1 before the request leaves
+#endif
     noc_fast_atomic_increment<noc_mode, true>(noc_index, write_at_cmd_buf, to, NOC_UNICAST_WRITE_VC, 1, 31, false, false, ret);
 }
 inline uint32_t fetched(uint32_t ret, uint32_t& late) {  // late: counts values that were not there at the first look
     invalidate_l1_cache();
     uint32_t v = *W32(ret);
+#ifndef P_TICKET_UNCHECKED
     if (v == NOT_YET) {
         ++late;
         while ((v = *W32(ret)) == NOT_YET) invalidate_l1_cache();
     }
+#endif
     return v;
 }
 inline void fetch_add_end() {

@@ -113,13 +113,15 @@ void kernel_main() {
                 h[1] = 0; (void)h[1]; h[0] = taken + 1;
             } else {
                 tick[taken % HDRS] = t;
+                st[33 + taken % 31] = t;  // for tests/p_dump.py: the tickets, how many, slices asked for
+                st[15] = taken + 1;
                 task[taken++ % HDRS] = list[4 + t];
             }
         }
         if (q < taken * 8 && q - freed < PSLOTS) {
             // the first bank follows from the task, not from the worker: the slices' bf16 sums depend on their order
             mail((q + tick[(q >> 3) % HDRS]) & 7, tick[(q >> 3) % HDRS] & 3, task[(q >> 3) % HDRS] & 0x1ff, q % PSLOTS, q + 1);
-            ++q;
+            st[14] = ++q;
             continue;
         }
         if (g < taken) {

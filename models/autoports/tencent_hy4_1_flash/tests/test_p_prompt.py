@@ -6,9 +6,10 @@ Only the assistant's tokens are scored, as in test_model.py: in other text (mixe
 Passes if the prefilled run is within 0.05 nats of the forced one and not more than 0.01 further from the golden than that one is.
 Prefill comes first, when the state holds what the captures left (pad tokens), so a part of the state that it does not write shows
 as a difference; then the forced run, which overwrites it; then prefill again: the logits must be the first ones bit for bit.
-stress=N: then N chunks of every size, over texts and starts, for hangs that come once in many chunks (a watchdog has to end those);
-the first case's prompt must give the same logits before and behind them."""
-import sys, time
+stress=N: then N chunks of mixed sizes, texts, starts and lengths with decode steps between some, for hangs that come once in many
+chunks. After 40 s without progress tests/p_dump.py prints what the experts stage holds; the job's watchdog has to end the hang. The
+first case's prompt must give the same logits before and behind them."""
+import json, os, subprocess, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -57,10 +58,18 @@ def main(cases, sizes):
 
 
 def stress(m, u, p, text, n, sizes, rounds):
-    texts = [np.r_[[120002, 120002], np.asarray(Golden(t).tokens)].astype(np.int32) for t in ("mixed4k", "reason", "code", "agentic")]
+    names, rng = ("mixed4k", "reason", "code", "agentic"), np.random.default_rng(0)
+    texts = [np.r_[[120002, 120002], np.asarray(Golden(t).tokens)].astype(np.int32) for t in names]
+    c = p.chains[sizes[-1]]
+    beat = os.environ.get("P_BEAT") or f"/tmp/p_beat_{os.getpid()}"
+    say = lambda line: open(beat, "w").write(line)
+    say("start")
+    what = json.dumps(dict(xdefs=c.mlp.xdefs, readers=c.mlp.readers, workers=c.mlp.workers))
+    here = os.path.dirname(os.path.abspath(__file__))
+    dump = subprocess.Popen([sys.executable, "-u", here + "/p_dump.py", beat, "40", hex(u.d.arena.l1.buffer_address()), beat + ".npz", what])
 
     def first():
-        ids = texts[("mixed4k", "reason", "code", "agentic").index(text)]
+        ids = texts[names.index(text)]
         for at in range(0, n - 1, sizes[-1]):
             k = min(sizes[-1], n - 1 - at)
             p.chunk(0, ids[at : at + k + 2], at, k)
@@ -68,21 +77,28 @@ def stress(m, u, p, text, n, sizes, rounds):
         u.step()
         return u.d.read_logits()
 
-    a, t0 = first(), time.time()
-    for T in sizes:
-        t1 = time.time()
-        for i in range(rounds):
-            ids = texts[i % 4]
-            at = i // 4 * 256 % (len(ids) - 2 - T) // 256 * 256
-            k = T if i % 3 else T - 1 - i % (T // 2)  # every third chunk is part-filled
-            p.chunk(0, ids[at : at + k + 2], at, k)
-            if i % 25 == 24:
-                ttnn.synchronize_device(m)
-                print(f"stress: {T} tokens, {i + 1} chunks", flush=True)
-        ttnn.synchronize_device(m)
-        print(f"RES stress: {rounds} chunks of {T} tokens, {(time.time() - t1) / rounds * 1e3:.1f} ms each", flush=True)
+    a, t0, count = first(), time.time(), dict.fromkeys(sizes, 0)
+    for i in range(rounds):
+        T, w = int(rng.choice(sizes)), int(rng.integers(4))
+        ids = texts[w]
+        at = int(rng.integers((len(ids) - 6 - T) // 256 + 1)) * 256
+        k = T if rng.random() < 0.5 else int(rng.integers(max(sizes[sizes.index(T) - 1] if sizes.index(T) else 0, 0) + 1, T + 1))
+        steps = int(rng.integers(1, 5)) if rng.random() < 0.3 else 0
+        line = f"chunk {i}: {names[w]} {at} to {at + k}, {T} tokens, {steps} decode steps behind it"
+        count[T] += 1
+        p.chunk(0, ids[at : at + k + 2], at, k)
+        for q in range(at + k, at + k + steps):
+            u.force(ids[q : q + 3], q)
+            u.step()
+        if rng.random() < 0.5:  # the others follow each other without the host waiting, as chunks of a long prompt do
+            ttnn.synchronize_device(m)
+            say(line)
+        if i % 50 == 49:
+            print(f"stress: {i + 1} chunks, {time.time() - t0:.0f} s; {line}", flush=True)
+    ttnn.synchronize_device(m)
     same = np.array_equal(a, first())
-    print(f"RES stress: logits behind it {'equal' if same else 'DIFFERENT'}", flush=True)
+    dump.kill()
+    print(f"RES stress: {count} chunks of so many tokens in {time.time() - t0:.0f} s, no hang; logits behind them {'equal' if same else 'DIFFERENT'}", flush=True)
     return [] if same else [("stress", n, "repeat")]
 
 
