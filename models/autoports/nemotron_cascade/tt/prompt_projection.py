@@ -215,6 +215,11 @@ def _run(
                 raise ValueError("Unsupported dual projection schedule")
             if dual:
                 flags.append(("PROMPT_DUAL", str(dual)))
+        phase = int(os.getenv("CASCADE_PROMPT_PHASE", "0"))
+        if phase not in range(8):
+            raise ValueError("Unsupported prompt weight schedule")
+        if phase:
+            flags.append(("PROMPT_PHASE", str(phase)))
         norm_mode = int(os.getenv("CASCADE_PROMPT_NORM", "5"))
         if norm_mode not in range(8):
             raise ValueError("Unknown prompt RMS schedule")
@@ -355,6 +360,8 @@ def _run(
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, _workers(), 0)
             for i in ((0, 1, 2, 3, 4, 5) if dual & 2 else (0, 1, 4))
         ]
+        if phase & 2:
+            sem.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, _workers(), 0))
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
     ttnn.generic_op([a for a in args if isinstance(a, ttnn.Tensor) and a is not output] + [output], desc)
     return output

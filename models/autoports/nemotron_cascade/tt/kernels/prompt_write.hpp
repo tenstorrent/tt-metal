@@ -28,7 +28,7 @@ inline void norm_column(uint32_t tile, uint32_t flat, bool sending) {
 }
 #endif
 
-inline void normalize(uint32_t core) {
+inline void normalize(uint32_t core, uint32_t group) {
 #if PROMPT_NORM & 3
     const uint32_t packed = get_write_ptr(37);
     const uint32_t scalars = packed + 128;
@@ -42,7 +42,18 @@ inline void normalize(uint32_t core) {
     if (core < 84) {
         cb_wait_front(49, 4);
     }
+#if PROMPT_PHASE & 2
+    if (!group && core < 84) {
+        cb_wait_front(1, 1);
+    }
+#endif
     barrier(core);
+#if PROMPT_PHASE & 2
+    if (!group && core < WIDTH) {
+        // Keep every gamma transfer ahead of the first weight burst.
+        noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6)), 1);
+    }
+#endif
     stamp(1);
     // Preserve the decoder's 12 groups of 7 feature tiles per row.
     if (core < 48) {
@@ -311,7 +322,7 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
     }
 #endif
 #else
-    normalize(core);
+    normalize(core, group);
 #ifdef PROMPT_DUAL
     prompt_relay::gather<false>(core, group, get_write_ptr(2));
 #else

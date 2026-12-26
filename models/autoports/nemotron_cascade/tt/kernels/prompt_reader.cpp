@@ -37,11 +37,35 @@ void kernel_main() {
 #endif
 #else
         if (core < 84) {
+#if PROMPT_PHASE & 1
+            if (!group) {
+                // The first residual read barrier also retires gamma.
+                const InterleavedAddrGen<true> scale = {
+                    .bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
+                cb_reserve_back(1, 1);
+                noc_async_read_page(core, scale, get_write_ptr(1));
+            }
+#endif
             input(49, core, group);
             if (!group) {
+#if PROMPT_PHASE & 1
+                cb_push_back(1, 1);
+#else
                 column(1, get_arg_val<uint32_t>(3), core, 84, 1);
+#endif
                 if (core < WIDTH) {
+#if PROMPT_PHASE & 2
+                    auto* ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
+                    noc_semaphore_wait(ready, 1);
+                    noc_semaphore_set(ready, 0);
+#endif
+#if PROMPT_PHASE & 4
+                    for (uint32_t k = 0; k < 84; k += 21) {
+                        column(3, get_arg_val<uint32_t>(2), core + k * WIDTH, WIDTH, 21);
+                    }
+#else
                     column(3, get_arg_val<uint32_t>(2), core, WIDTH, 84);
+#endif
                 }
             }
         }

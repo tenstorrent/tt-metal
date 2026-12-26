@@ -42,7 +42,9 @@ inline void project_columns(uint32_t core) {
     emit<6, 4>();
     cb_pop_front(2, 4);
 #else
+#if !(PROMPT_PHASE & 4) || defined(UNICAST_INPUT)
     cb_wait_front(3, ktiles);
+#endif
     reconfig_data_format<SrcOrder::Reverse>(2, 3);
     matmul_init(2, 3);
 #ifdef POST_GRANULE
@@ -75,6 +77,9 @@ inline void project_columns(uint32_t core) {
     // K-major activations. Four output tiles accumulate concurrently,
     // sharing the weights read from DRAM by this output-column worker.
     for (uint32_t k0 = 0; k0 < ktiles; k0 += depth) {
+#if PROMPT_PHASE & 4
+        cb_wait_front(3, k0 + depth);
+#endif
         cb_wait_front(2, depth * 4);
         for (uint32_t k = 0; k < depth; ++k) {
             for (uint32_t r = 0; r < 4; ++r) {
