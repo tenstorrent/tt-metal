@@ -87,18 +87,21 @@ IN0_START_TILE = 3
 
 # The shapes (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the Blackhole
 # test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same width.
+# The face test uses the shapes, the map and the stimuli too.
 DEEPSEEK_SHAPES = [
     (1, 256, 64),  #  8x2
     (1, 896, 32),  # 28x1
     (1, 256, 224),  #  8x7
     (1, 1792, 32),  # 56x1
 ]
-_BFP_CODE_TO_MX = {
+BFP_CODE_TO_MX = {
     FMT_CODE["bfp8"]: DataFormat.MxInt8,
     FMT_CODE["bfp4"]: DataFormat.MxInt4,
     FMT_CODE["bfp2"]: DataFormat.MxInt2,
     FMT_CODE["bfp0"]: ZERO_TILE,
 }
+# Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
+DEEPSEEK_STIMULI_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
 
 # The packed inputs are written to L1 as they are. StimuliConfig only reserves their space, counted in
 # Float16_b tiles of the output shape (2 * M * 16 datums).
@@ -280,7 +283,6 @@ def test_compressed_custom_mm_quasar_deepseek(shape):
         N // TILE_DIM,
         K // TILE_DIM,
         M,
-        [_BFP_CODE_TO_MX[code] for code in codes],
-        # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
-        spec=StimuliSpec.uniform(low=-1.0, high=1.0),
+        [BFP_CODE_TO_MX[code] for code in codes],
+        spec=DEEPSEEK_STIMULI_SPEC,
     )

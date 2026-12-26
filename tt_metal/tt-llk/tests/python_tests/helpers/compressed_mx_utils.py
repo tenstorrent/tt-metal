@@ -14,9 +14,9 @@ import numpy as np
 import torch
 
 from .format_config import QUASAR_DATA_FORMAT_ENUM_VALUES, DataFormat
-from .golden_generators import TILE_DIM
+from .golden_generators import FACE_DIM, TILE_DIM
 from .pack import pack_mxint2, pack_mxint4, pack_mxint8
-from .tile_constants import FACE_C_DIM
+from .tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
 from .tilize_untilize import tilize_block, untilize_block
 from .unpack import unpack_mxint2, unpack_mxint4, unpack_mxint8
 
@@ -52,8 +52,6 @@ _ZERO_TILE_ENTRY = 0
 ZERO_FRACTION = 0.25
 _ASSIGNMENT_SEED = 0
 
-FACE_DIM = FACE_C_DIM
-FACES_PER_TILE_SIDE = TILE_DIM // FACE_DIM
 # The shared face of zeros is stored in the smallest format.
 _ZERO_FACE_FORMAT = DataFormat.MxInt2
 
@@ -100,6 +98,11 @@ def _pack_tile(tile, data_format):
     return packed, dequant
 
 
+def face_grid(kt_dim, ct_dim):
+    """Rows and columns of the grid of 16x16 faces of a kt_dim x ct_dim weight grid."""
+    return MAX_NUM_FACES_R_DIM * kt_dim, MAX_NUM_FACES_C_DIM * ct_dim
+
+
 def _pack_face(face, data_format):
     """Pack one row-major 16x16 face as a tile of one face; returns (L1 bytes, the face after MX quantization)."""
     packed = bytes(
@@ -107,6 +110,42 @@ def _pack_face(face, data_format):
     )
     dequant = _UNPACKERS[data_format](packed, num_faces=1, face_r_dim=FACE_DIM)
     return packed, dequant.reshape(FACE_DIM, FACE_DIM)
+
+
+def _pack_units(in1, units, unit_dim, pack_unit, zero_entry, stream):
+    """Append the stored units of in1, its tiles or its faces, to the stream and build the metadata.
+
+    Args:
+        in1: Row-major weights.
+        units: (row, column, assignment entry) of every unit in the order of the metadata, the row
+            and the column counted in units.
+        unit_dim: Side of a unit in datums.
+        pack_unit: _pack_tile or _pack_face.
+        zero_entry: Metadata word of a zero unit.
+        stream: What the stream holds in front of the stored units.
+
+    Returns:
+        (stream, metadata, in1_dequant), what the two packing functions below return.
+    """
+    entries = []
+    in1_dequant = torch.zeros_like(in1, dtype=torch.bfloat16)
+
+    for row, col, data_format in units:
+        # ZERO_FACE is the same entry.
+        if data_format is ZERO_TILE:
+            entries.append(zero_entry)
+            continue
+
+        rows = slice(row * unit_dim, (row + 1) * unit_dim)
+        cols = slice(col * unit_dim, (col + 1) * unit_dim)
+        packed, dequant = pack_unit(in1[rows, cols], data_format)
+
+        entries.append(_metadata_entry(data_format, len(stream)))
+        stream += packed
+        in1_dequant[rows, cols] = dequant
+
+    metadata = np.array(entries, dtype=np.uint32).tobytes()
+    return bytes(stream), metadata, in1_dequant
 
 
 def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):
@@ -123,27 +162,12 @@ def pack_compressed_in1(in1, kt_dim, ct_dim, assignment):
     """
     assert len(assignment) == kt_dim * ct_dim, "one assignment entry per weight tile"
 
-    stream = bytearray()
-    entries = []
-    in1_dequant = torch.zeros_like(in1, dtype=torch.bfloat16)
-
-    for k in range(kt_dim):
-        for c in range(ct_dim):
-            data_format = assignment[k * ct_dim + c]
-            if data_format is ZERO_TILE:
-                entries.append(_ZERO_TILE_ENTRY)
-                continue
-
-            rows = slice(k * TILE_DIM, (k + 1) * TILE_DIM)
-            cols = slice(c * TILE_DIM, (c + 1) * TILE_DIM)
-            packed, dequant = _pack_tile(in1[rows, cols], data_format)
-
-            entries.append(_metadata_entry(data_format, len(stream)))
-            stream += packed
-            in1_dequant[rows, cols] = dequant
-
-    metadata = np.array(entries, dtype=np.uint32).tobytes()
-    return bytes(stream), metadata, in1_dequant
+    tiles = [
+        (k, c, assignment[k * ct_dim + c]) for k in range(kt_dim) for c in range(ct_dim)
+    ]
+    return _pack_units(
+        in1, tiles, TILE_DIM, _pack_tile, _ZERO_TILE_ENTRY, stream=bytearray()
+    )
 
 
 def pack_face_compressed_in1(in1, kt_dim, ct_dim, assignment):
@@ -159,41 +183,24 @@ def pack_face_compressed_in1(in1, kt_dim, ct_dim, assignment):
         (stream, metadata, in1_dequant): the L1 bytes of the stream and of the metadata, and in1
         after MX quantization, which is what the golden multiplies.
     """
-    face_rows = FACES_PER_TILE_SIDE * kt_dim
-    face_cols = FACES_PER_TILE_SIDE * ct_dim
+    face_rows, face_cols = face_grid(kt_dim, ct_dim)
     assert (
         len(assignment) == face_rows * face_cols
     ), "one assignment entry per weight face"
 
-    # The stream starts with the face of zeros, so the word of every zero face has offset 0.
+    # The stream starts with the face of zeros, which the word of every zero face points at.
+    stream = bytearray()
+    zero_entry = _metadata_entry(_ZERO_FACE_FORMAT, len(stream))
     zero_face, _ = _pack_face(torch.zeros(FACE_DIM, FACE_DIM), _ZERO_FACE_FORMAT)
-    zero_entry = _metadata_entry(_ZERO_FACE_FORMAT, 0)
-    stream = bytearray(zero_face)
-    entries = []
-    in1_dequant = torch.zeros_like(in1, dtype=torch.bfloat16)
+    stream += zero_face
 
-    for k in range(kt_dim):
-        for c in range(ct_dim):
-            # The faces of tile (k, c) in the order the device unpacks them: top left, top right,
-            # bottom left, bottom right.
-            for face_row in range(
-                FACES_PER_TILE_SIDE * k, FACES_PER_TILE_SIDE * (k + 1)
-            ):
-                for face_col in range(
-                    FACES_PER_TILE_SIDE * c, FACES_PER_TILE_SIDE * (c + 1)
-                ):
-                    data_format = assignment[face_row * face_cols + face_col]
-                    if data_format is ZERO_FACE:
-                        entries.append(zero_entry)
-                        continue
-
-                    rows = slice(face_row * FACE_DIM, (face_row + 1) * FACE_DIM)
-                    cols = slice(face_col * FACE_DIM, (face_col + 1) * FACE_DIM)
-                    packed, dequant = _pack_face(in1[rows, cols], data_format)
-
-                    entries.append(_metadata_entry(data_format, len(stream)))
-                    stream += packed
-                    in1_dequant[rows, cols] = dequant
-
-    metadata = np.array(entries, dtype=np.uint32).tobytes()
-    return bytes(stream), metadata, in1_dequant
+    # Tile by tile, and the faces of a tile in the order the device unpacks them: top left, top
+    # right, bottom left, bottom right.
+    faces = [
+        (face_row, face_col, assignment[face_row * face_cols + face_col])
+        for k in range(kt_dim)
+        for c in range(ct_dim)
+        for face_row in range(MAX_NUM_FACES_R_DIM * k, MAX_NUM_FACES_R_DIM * (k + 1))
+        for face_col in range(MAX_NUM_FACES_C_DIM * c, MAX_NUM_FACES_C_DIM * (c + 1))
+    ]
+    return _pack_units(in1, faces, FACE_DIM, _pack_face, zero_entry, stream)

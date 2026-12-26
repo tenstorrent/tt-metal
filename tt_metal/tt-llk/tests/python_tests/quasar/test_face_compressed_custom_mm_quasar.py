@@ -15,30 +15,30 @@ unpack kernel differ.
 
 import pytest
 from helpers.compressed_mx_utils import (
-    FACES_PER_TILE_SIDE,
-    ZERO_FACE,
     assign_random,
     assign_uniform,
     assign_with_zero_rows,
+    face_grid,
     pack_face_compressed_in1,
 )
 from helpers.compressed_utils import (
     DEEPSEEK_T420,
-    FMT_CODE,
     expand_tiles_to_faces,
     generate_refined_face_assignment,
 )
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM
 from helpers.param_config import parametrize, runtime
-from helpers.stimuli_generator import StimuliSpec
 from helpers.test_variant_parameters import COMPRESSED_MM_PER_FACE
 from quasar.test_compressed_custom_mm_quasar import (
+    BFP_CODE_TO_MX,
     CT_KT_ROWS,
     DEEPSEEK_SHAPES,
+    DEEPSEEK_STIMULI_SPEC,
     IN0_START_TILE,
     run_compressed_custom_mm,
 )
+from test_matmul_face_compressed import FACE_SWITCH_MULTS
 
 # Quasar ttsim models neither the unpacker ARG FIFO nor the vector unit of the RISC-V. A build with the
 # vector extension stops there at its first vector instruction, so the op cannot run on ttsim.
@@ -59,11 +59,6 @@ FACE_KERNEL = dict(
 )
 
 
-def _face_grid(kt_dim, ct_dim):
-    """Rows and columns of the face grid of a kt_dim x ct_dim weight grid."""
-    return FACES_PER_TILE_SIDE * kt_dim, FACES_PER_TILE_SIDE * ct_dim
-
-
 def _assign_tile_matched(kt_dim, ct_dim):
     """The zero_rows mix of the tile test, every face in the format of its tile."""
     tiles = assign_with_zero_rows(kt_dim, ct_dim)
@@ -77,11 +72,11 @@ def _assign_tile_matched(kt_dim, ct_dim):
 # a mix where every odd face row is zero (the lower half of every tile), and a mix where whole tiles
 # and whole k-rows are zero. The generators of the tile test are run on the face grid here.
 WEIGHT_ASSIGNMENTS = {
-    "mxint8": lambda kt, ct: assign_uniform(*_face_grid(kt, ct), DataFormat.MxInt8),
-    "mxint4": lambda kt, ct: assign_uniform(*_face_grid(kt, ct), DataFormat.MxInt4),
-    "mxint2": lambda kt, ct: assign_uniform(*_face_grid(kt, ct), DataFormat.MxInt2),
-    "mixed": lambda kt, ct: assign_random(*_face_grid(kt, ct)),
-    "zero_rows": lambda kt, ct: assign_with_zero_rows(*_face_grid(kt, ct)),
+    "mxint8": lambda kt, ct: assign_uniform(*face_grid(kt, ct), DataFormat.MxInt8),
+    "mxint4": lambda kt, ct: assign_uniform(*face_grid(kt, ct), DataFormat.MxInt4),
+    "mxint2": lambda kt, ct: assign_uniform(*face_grid(kt, ct), DataFormat.MxInt2),
+    "mixed": lambda kt, ct: assign_random(*face_grid(kt, ct)),
+    "zero_rows": lambda kt, ct: assign_with_zero_rows(*face_grid(kt, ct)),
     "tile_matched": _assign_tile_matched,
 }
 
@@ -95,17 +90,6 @@ TAIL_SHAPES = [
     (5, 1, 4),  #  5
     (7, 2, 8),  # 8 + 6
 ]
-
-# The DEEPSEEK_T420 weight mix of the Blackhole test_matmul_face_compressed_deepseek at the same three
-# densities of format changes inside a tile (1.0 is none: every face has the format of its tile), each
-# BFP format mapped to the MX format of the same width.
-FACE_SWITCH_MULTS = [1.0, 2.0, 3.0]
-_BFP_CODE_TO_MX = {
-    FMT_CODE["bfp8"]: DataFormat.MxInt8,
-    FMT_CODE["bfp4"]: DataFormat.MxInt4,
-    FMT_CODE["bfp2"]: DataFormat.MxInt2,
-    FMT_CODE["bfp0"]: ZERO_FACE,
-}
 
 
 @pytest.mark.quasar
@@ -126,6 +110,9 @@ def test_face_compressed_custom_mm_quasar(weight_assignment, ct_kt_rows):
     )
 
 
+# The DEEPSEEK_T420 weight mix of the Blackhole test_matmul_face_compressed_deepseek at its three
+# densities of format changes inside a tile, FACE_SWITCH_MULTS (1.0 is none: every face has the format
+# of its tile). Each BFP format is mapped to the MX format of the same width, as in the tile test.
 @pytest.mark.quasar
 @parametrize(
     shape=runtime(DEEPSEEK_SHAPES),
@@ -140,8 +127,7 @@ def test_face_compressed_custom_mm_quasar_deepseek(shape, switch_mult):
         N // TILE_DIM,
         K // TILE_DIM,
         M,
-        [_BFP_CODE_TO_MX[code] for code in codes],
-        # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
-        spec=StimuliSpec.uniform(low=-1.0, high=1.0),
+        [BFP_CODE_TO_MX[code] for code in codes],
+        spec=DEEPSEEK_STIMULI_SPEC,
         **FACE_KERNEL,
     )
