@@ -23,11 +23,11 @@ def err(x, r):
 class Rig:
     """the drafter's inputs without a target program"""
 
-    def __init__(self, mesh, ck, head=True):
+    def __init__(self, mesh, ck, head=True, dtypes=("bfp8",) * 3):
         self.mesh = mesh
         cache = os.environ["MUSE_TT_CACHE"]
-        self.w = DR.load_weights(mesh, ck.get("norm.weight"), cache)
-        self.head = L.upload(mesh, lambda: L.head_tensor(ck), "bfp8", f"{cache}/head") if head else None
+        self.dtypes = dtypes; self.w = DR.load_weights(mesh, ck.get("norm.weight"), cache, dtypes[:2])
+        self.head = L.upload(mesh, lambda: L.head_tensor(ck), dtypes[2], f"{cache}/head") if head else None
         rep = dict(device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh), layout=ttnn.ROW_MAJOR_LAYOUT)
         self.rows = ttnn.from_torch(ck.get("embed_tokens.weight")[None, None].to(torch.bfloat16), dtype=ttnn.bfloat16, **rep)
         st = [D.place()["streams"][s] for s in range(26)]
@@ -50,7 +50,7 @@ class Rig:
         stages = "".join(c for c in cfg if c in "AB"); rest = cfg[len(stages):]
         return DR.Draft(self.mesh, self.w, taps=self.taps, pos=self.pos, state=self.state, table=self.table, table_width=PT, kv=self.kv, record=self.record, tokens=self.tokens,
                         embed_rows=self.rows, head=self.head if rest.endswith("H") else None, stages=stages, layers=int(rest[0]) if rest else 5,
-                        halves=1 if rest.endswith("h") else 3, **kw)
+                        halves=1 if rest.endswith("h") else 3, dtypes=self.dtypes, **kw)
 
     def load(self, g, ctx, feats, complete):
         """inputs of a case; complete: the cache also holds the rows the last verify committed (stage B alone)"""

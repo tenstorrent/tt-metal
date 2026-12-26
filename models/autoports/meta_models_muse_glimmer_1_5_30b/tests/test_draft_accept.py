@@ -1,0 +1,53 @@
+"""Tokens per step of the device's drafts on the texts of reference/draft_accept.py. args: file of texts, tag to save under, K,.. [weights: bfp8 or
+bfp8,bfp4,bfp8 for the rest, the feed-forward and the head]. The context K, V are the program's own (stage A, 16 tokens a launch, fp32 taps); then
+one draft per start position. Compare with: reference/draft_accept.py report --variants raw --skip 300 --ks 3 7 15 --file F --tag TAG"""
+import json, os, sys, time
+import numpy as np, torch, ttnn
+from safetensors.torch import load_file, save_file
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tests.test_draft import PT, REF, Rig
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import draft as DR
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import layout as L
+from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
+
+
+def inputs(rig, vpos, npos, lead, tok):
+    i32 = lambda x: torch.tensor(x, dtype=torch.int32)
+    D.l1_sharded(rig.mesh, rig.all, torch.cat([i32(vpos), i32([0] * 32)]).expand(1, len(rig.all), 1, 48), ttnn.uint32, into=rig.pos)
+    D.l1_sharded(rig.mesh, [D.HUBS[1]], torch.cat([i32(npos), i32(lead)]).reshape(1, 1, 1, 32), ttnn.uint32, into=rig.state)
+    rec = torch.zeros(1, 1, 1, 128, dtype=torch.int32); rec[..., 32:48] = i32(npos); rec[..., 48:64] = i32(tok)
+    D.l1_sharded(rig.mesh, [DR.WALK], rec, ttnn.uint32, into=rig.record)
+
+
+def run(mesh, file, tag, ks, dtypes):
+    ck = L.Checkpoint(); rig = Rig(mesh, ck, dtypes=dtypes); A, B = rig.draft("A"), rig.draft("B5H"); (out := f"{REF}{tag}") and os.makedirs(out, exist_ok=True); same = [0, 0]
+    t = torch.zeros(1, 1, 64, 16 * PT, dtype=torch.int32)  # every row: block j at physical block j
+    for u in range(16):
+        for j in range(128): t[0, 0, (j + 4 * u) % 64, u * PT + j // 64] = j
+    ttnn.copy_host_to_device_tensor(ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh)), rig.table)
+    A.set_starts([0] * 16); B.set_starts([0] * 16)
+    for text in json.load(open(REF + file)):
+        name = text["name"]; ref = f"{REF}d_fp32/{name}.safetensors"
+        if not os.path.exists(ref): continue
+        t0 = time.time(); r = load_file(ref); f = load_file(f"{REF}fp32/{name}.safetensors"); feats, ids = f["feats"].float(), f["ids"].long(); T = len(ids); starts = r["starts"].tolist(); assert T <= 16384
+        for p in range(0, T, 16):
+            v = [q if q < T else -1 for q in range(p, p + 16)]; x = torch.zeros(16, feats.shape[1]); x[: T - p] = feats[p : p + 16]
+            D.l1_sharded(mesh, rig.st, x.reshape(16, 5, 26, 256).permute(2, 1, 0, 3).reshape(1, 26, 80, 256), ttnn.bfloat16, ttnn.Tile((16, 32)), into=rig.taps)
+            inputs(rig, v, list(range(p + 16, p + 32)), [0] * 16, [0] * 16); A.run()
+        ttnn.synchronize_device(mesh); t1 = time.time(); res = dict(r); line = []
+        for K in ks:
+            n, G = K + 1, 16 // (K + 1); w = torch.zeros(len(starts), K, dtype=torch.int64)
+            for i in range(0, len(starts), G):
+                s = (starts[i : i + G] + [starts[-1]] * G)[:G]; npos = [q + j for q in s for j in range(n)]
+                inputs(rig, [-1] * 16, npos, [g * n for g in range(G) for _ in range(n)], [int(ids[q]) if j == 0 else 201818 for q in s for j in range(n)]); B.run()
+                rec = ttnn.to_torch(ttnn.get_device_tensors(rig.record)[0]).reshape(-1)[48:64].reshape(G, n)[:, 1:].long(); w[i : i + G] = rec[: len(starts) - i]
+            res[f"walk_raw_{K}"] = w; act = ids[torch.tensor(starts)[:, None] + torch.arange(1, K + 1)]
+            acc = lambda x: 1 + (x == act).long().cumprod(-1).sum(-1).float().mean(); line.append(f"K {K}: {acc(w):.3f} (fp32 {acc(r[f'walk_raw_{K}']):.3f}), drafts equal {float((w == r[f'walk_raw_{K}']).float().mean()):.3f}")
+        save_file(res, f"{out}/{name}.safetensors"); print(f"OUT {name}: {T} tokens, {len(starts)} starts, {t1 - t0:.0f} + {time.time() - t1:.0f} s; " + "; ".join(line), flush=True)
+
+
+if __name__ == "__main__":
+    mesh = open_mesh()
+    try: run(mesh, sys.argv[1], sys.argv[2], [int(k) for k in sys.argv[3].split(",")], tuple((sys.argv[4].split(",") * 3)[:3]) if len(sys.argv) > 4 else ("bfp8",) * 3)
+    finally: close_mesh(mesh)
+    print("OUT done")

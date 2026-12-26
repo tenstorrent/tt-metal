@@ -53,7 +53,9 @@ def phases(w: dict, name: str, c: int) -> list:
     if name[0] == "A":
         q = slice(c * 1024, (c + 1) * 1024)
         qkv = torch.cat([w[a + "q_proj"].T[:, q]] + [w[a + p].T[:, h] for p in ("k_proj", "v_proj") for h in kv], 1)
-        conv = [_conv_kernels(w[f"layers.{name[1:]}.{n}_conv.kernel_projection"]) for n in ("attention", "mlp")]
+        # of the normed input, so with the norm's gain folded in: the program multiplies the raw residual, and 1 / rms afterwards
+        conv = [_conv_kernels(w[f"layers.{name[1:]}.{n}_conv.kernel_projection"] * w[f"layers.{name[1:]}.{g}_layernorm"])
+                for n, g in (("attention", "input"), ("mlp", "post_attention"))]  # fmt: skip
         return [(conv[0], 2, 26), (L.tiles_of(qkv), 2, 24), (L.tiles_of(w[a + "o_proj"].T[q]), 8, 26), (conv[1], 2, 26)]
     f = slice(c * L.FFN // 4, (c + 1) * L.FFN // 4)
     return [(L.tiles_of(w[m + "gate_proj"].T[:, f]), 6, 26), (L.tiles_of(w[m + "up_proj"].T[:, f]), 6, 26), (L.tiles_of(w[m + "down_proj"].T[f]), 8, 26)]
