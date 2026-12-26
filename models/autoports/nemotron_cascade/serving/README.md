@@ -1464,3 +1464,36 @@ generator, actual 0.376 h device shared with the main run ledger.
   scales. Differential CPU simulation passed 4,096 randomized
   and 272 agentic and boundary rows, including 214 agentic
   upper-bound exits. All 96 descriptors and 25 SFPI builds passed.
+
+### Near-limit admission and accounting
+
+* 14:25:28–14:27:41 UTC, estimate 0.06 h, actual 0.037 h host.
+  The 3:1 CPU scheduler repeated `--capacity --sweep` with all
+  staggered, queue-pressure and cancellation cases passing. P131072
+  plus 128 outputs at 16 clients reached two active requests and
+  2,048 prompt calls. Sixteen distinct P1048448 plus 128 outputs
+  reached one active at a time, with 16,384 prompt calls and 2,032
+  decode steps. P1048575 plus one output took 1,024 calls. HTTP
+  schema, online renderer and serialization checks again preserved
+  inputs exactly. The two near-limit bodies were 5,976,479 and
+  5,977,197 bytes, 137 and 139 ms preparation on this CPU. Growing
+  each of 1,024 histories with int32 gathers, snapshot checks and
+  page padding took 0.460 s total on the last warm CPU run.
+* At e73883c7051 a T1024 attention mixer grew from 0.948 ms to
+  178.146 ms at the final chunk. A linear ramp × 6 layers and
+  0.135–0.190 s of other work per chunk suggests 688–745 s for
+  one million tokens. At B16 this gives 3.06–3.31 h wall, mean
+  first-token wait 1.63–1.76 h. All 18 near-limit prompts plus
+  631 s for earlier lengths and 370 s for startup and decode give
+  3.72–4.00 h, retaining a 4.4 h reserve and the 23,400 s watchdog.
+  These are estimates until the full server sweep.
+* `serving.summary` keeps the original per-user and aggregate rates.
+  Aggregate counts all post-first intervals over the span from the
+  first client's first token through the last finish, including
+  queue gaps. The added `active_tps_total` uses the union of client
+  decode intervals. `between_decode_s` makes serial admissions
+  explicit and `tps_with_prefill` counts all output tokens over the
+  entire wall. A single first-token draw has no decode rate. The
+  summary checks every sweep request's cold prefix and token counts.
+  Loopback repeated the complete raw-HTTP suite and verified the
+  interval union on disjoint, overlapping and abutting clients.

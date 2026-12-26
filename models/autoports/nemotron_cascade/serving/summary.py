@@ -130,6 +130,39 @@ def replay_floors(log, cases, point_result, tiles, mhz):
     )
 
 
+def wave(rows):
+    """Report offered latency, gaps without any decode client, and active throughput."""
+    spans = []
+    count = 0
+    first = []
+    for row in rows:
+        tokens = row["tokens"]
+        times = row["times"]
+        assert len(times) == len(tokens) == row["requested"] > 0
+        assert row["cached"] in (None, 0), "Sweep requires a cold prompt for each client"
+        assert times == sorted(times) and times[0] >= row["start"]
+        spans.append((times[0], times[-1]))
+        count += len(tokens) - 1
+        first.append(1000 * (times[0] - row["start"]))
+    spans.sort()
+    start, end = spans[0]
+    occupied = 0
+    for begin, stop in spans[1:]:
+        if begin > end:
+            occupied += end - start
+            start = begin
+        end = max(end, stop)
+    occupied += end - start
+    return dict(
+        ttft_min_ms=min(first),
+        ttft_max_ms=max(first),
+        decode_intervals=count,
+        active_decode_s=occupied,
+        between_decode_s=max(0, end - spans[0][0] - occupied),
+        active_tps_total=count / occupied if occupied else None,
+    )
+
+
 def report(path, tiles, mhz, point_log=None):
     with path.open() as source:
         rows = [json.loads(line) for line in source]
@@ -148,6 +181,7 @@ def report(path, tiles, mhz, point_log=None):
             key: r[key]
             for key in (
                 "name",
+                "clients",
                 "host",
                 "steps",
                 "ttft_ms",
@@ -156,11 +190,13 @@ def report(path, tiles, mhz, point_log=None):
                 "min_tps",
                 "preemptions",
                 "wall_s",
+                "tps_with_prefill",
                 "peak_decoding",
                 "mean_decoding",
                 "delivered_per_step",
             )
         }
+        metrics.update(wave(r["rows"]))
         if len(r["rows"]) == 1:
             metrics.update(floors(r["rows"][0]["prompt"], tiles, mhz))
             if r["tps_per_user"] is not None:

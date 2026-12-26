@@ -173,7 +173,7 @@ def check(directory, server):
         assert "error" in lookup["B16-P1536"]
         assert len(lookup["B16-P1408-near-limit"]["rows"]) == 16
         assert lookup["B1-P1535-one-output"]["tps_per_user"] is None
-        from .summary import report
+        from .summary import report, wave
 
         seed = sweep[0]["seed"]
         quick = case("quick-sweep", "quick", "--prompt-seed", str(seed))
@@ -184,6 +184,17 @@ def check(directory, server):
         assert [r["name"] for r in quick] == ["warmup", *(["128x128"] * 5), "B16-P128"]
         data = list(report(directory / "sweep.jsonl", {}, 1350))
         assert data[0]["name"] == "128x128" and data[-1]["host"] == 0
+        one = next(r for r in data if r["name"] == "B1-P1535-one-output")
+        assert one["active_tps_total"] is None and one["decode_intervals"] == 0
+        many = next(r for r in data if r["name"] == "B16-P1408-near-limit")
+        assert many["decode_intervals"] == 16 * 127 and many["active_tps_total"] >= many["tps_total"] - 1e-10
+        fixture = [
+            dict(start=0, times=[a, b], tokens=[9, 8], requested=2, cached=0)
+            for a, b in ((8, 11), (1, 4), (2, 3), (4, 5))
+        ]
+        timing = wave(fixture)
+        assert timing["active_decode_s"] == 7 and timing["between_decode_s"] == 3
+        assert timing["active_tps_total"] == 4 / 7 and timing["ttft_max_ms"] == 8000
     try:
         measure.compare([dict(tokens=[4, 2])], [dict(tokens=[4, 3])])
     except AssertionError as exc:
