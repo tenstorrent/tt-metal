@@ -85,12 +85,16 @@ rings of 1024 positions per slot; the partial group. Formats follow the k_* file
 
 ## Order of work and hours
 
+Priorities (set by the lead session): 128 tokens under about 200 ms for all 42 layers, correct; then 2048-token chunks; then the
+speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by the agent of decode's DSA stage.
+
+
 | Item | Estimated h | Actual h | Expected gain | Measured |
 |---|---|---|---|---|
 | Floors, route statistics, design | 0.5 | 0.2 | | |
 | P0 probe: NoC writes that add into L1 | 0.2 | 0.1 | no adder cores | hung, dropped |
-| P1 experts stage (scheme C) on layer 2, real routes | 3 | | 1.6 ms per layer at 2048 | |
-| P2 2D matmul engine reading the decode image; router, pre, post, shared, dense MLP | 3 | | 85 % of FPU floor | |
+| P1 experts stage (scheme C) on layer 2, real routes | 3 | 0.6 | 1.43 ms simulated at 2048, 0.86 at 128 | 1.77 ms, 0.96 ms |
+| P2 2D matmul engine reading the decode image; router, pre, shared gate and up done, post, down, o_proj, dense MLP open | 3 | 0.4 so far | 85 % of FPU floor | 81 % attention set, 54 % MLP set |
 | P3 boundary (hyper-connections, norms), gather and reduce over the ring | 2 | | | |
 | P4 SWA attention and its rings | 3 | | | |
 | P5 DSA index, selection, attention, state | 4 | | | |
@@ -107,11 +111,21 @@ rings of 1024 positions per slot; the partial group. Formats follow the k_* file
 | same, HiFi3 | 2048 | 419 us | FPU 353 | aff36a2a8c9 | the same |
 | same, HiFi2 | 2048 | 385 us | FPU 236 | aff36a2a8c9 | 3e-3 to 3.6e-3 mean |
 
+| Experts, 32-row units, NoC 0 readers forward on NoC 0 | 128 | 1196 us, 350 GB/s | DRAM 815 | 0b9432bb6c6 | 3.6e-3 mean, 4.4e-3 max |
+| same | 2048 | 1971 us, 322 GB/s | DRAM 995 | 0b9432bb6c6 | 4.7e-3 max |
+| + forwarding NoC per reader from the link-load model | 128 | 962 us, 435 GB/s | DRAM 815 | fe70c606db9 | 4.5e-3 max |
+| same | 2048 | 1878 us, 338 GB/s | DRAM 995 | fe70c606db9 | 4.8e-3 max |
+| + next unit's gate, up during this unit's activation (p_x_c2) | 2048 | 1771 us, 358 GB/s | DRAM 995 | fe70c606db9 | 4.7e-3 max |
+| 2D matmul: router, pre, shared gate and up, HiFi3 | 2048 | 148 us | FPU 79 | 62356b2dc5c | at most 1.9e-3 mean |
+
 Errors are against the same product on the dequantised weights. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
 
 What the simulation and I got wrong:
 - Unequal work per reader (75-131 slices) looked like the reason for 1115 instead of 864 us at 128 tokens. With equal work
-  (104-105) it became 1232 us, so it was not. Cause open; the readers now record where their time goes.
+  (104-105) it became 1232 us, so it was not. Six weight slots per worker instead of three changed nothing either (1280 against
+  1275 us). The cause was four readers in one grid column forwarding on NoC 1: they sent at half the rate of the others, and as
+  every expert needs all 8 banks, all waited for them. Fixed by choosing the forwarding NoC per reader (tt/prefill/place.py).
+  The link model behind it explains the measured sending times only in part (correlation 0.5-0.6).
 - 4.5 us per slice and 16 tokens was too low, it is about 7: at 2048 tokens the workers are limited by compute, not by DRAM.
