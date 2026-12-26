@@ -144,13 +144,20 @@ def run(
         specs[49] = (1, ttnn.float32)
     if fp32_output:
         specs[52] = (1, ttnn.float32)
+    # Every QKV producer has retired its normalized input before the
+    # grid barrier in collect<6, WIDTH, 4>. CB4 is filled just once.
+    reuse_qkv = mode == "ATTENTION"
     cbs = []
     for i, (n, dtype) in specs.items():
+        if reuse_qkv and i == 4:
+            continue
         if (prompt_groups or reuse_up) and i == 5:
             continue
         size = 2048 if dtype == ttnn.bfloat16 else 4096
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
+        if reuse_qkv and i == 2:
+            formats.append(ttnn.CBFormatDescriptor(buffer_index=4, data_format=dtype, page_size=size))
         if (prompt_groups or reuse_up) and i == 2:
             # The all-producer barrier retires the packed inputs before
             # selected expert activations arrive at the same addresses.

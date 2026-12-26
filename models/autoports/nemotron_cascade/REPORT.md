@@ -1,4 +1,4 @@
-Current item — all-layer golden replay | 2026-12-26T03:22:28Z | Next — grouped prompt timing and server checks | B1 32768 DRAM 52.17% synthetic
+Current item — attention L1 overlap | 2026-12-26T03:23:39Z | Next — integrated prompt replay | B1 32768 DRAM 52.17% synthetic
 
 ## Release gates
 
@@ -174,3 +174,4 @@ Full weights in BF16 on device, FP32 reference from original checkpoint, HiFi4, 
 | BF16 72748bd7944 | 33023–33140 | 118 | 0.003906 | 0.001130 | 99.15% |
 
 FP32 residuals improve p95 in the two sensitive agent buckets. In aggregate the BF16 trial matched 124/128, 472/479 and 355/358 vs 124/128, 471/479 and 353/358 with FP32 residuals. Long top-1 and p95 remain inside the measured short range. Compare speed on both and check maximum context before finalizing precision.
+* 9bac52b8a51 joined FP32 T1024 test stopped at B1 decode warmup under TT_THROW. Static CB end 1219584 exceeded live buffer base 1204160 by 15424 B with sampler and collective present. Estimate 0.1 h. Alias the 40-tile QKV gather with the 84-tile normalized input after all QKV producers finish. Reclaims 81920 B without reducing the weight window. Verify with full buffers.
