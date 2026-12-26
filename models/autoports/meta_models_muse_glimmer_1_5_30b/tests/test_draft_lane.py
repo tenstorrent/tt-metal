@@ -2,8 +2,11 @@
 context K, V the cycles stored against those that prefill stores for the same text, and the drafts of every cycle against those of stage B
 alone. Texts cannot show a fault here: wrong drafts only cost tokens per cycle. Then stage B of 8 rows alone from one position, after a
 prefill and again after one decode step with live rows: what decode leaves in the cores must not reach it (kernels/draft/clear_rows.hpp).
-Exit code 1 unless all K, V agree, the 8-row lane commits at least 0.8 of what the 16-row one would have with 7 drafts, the drafts after
-the decode step are those before it and the keys' rows 8-31 are zeros. args: [prompt tokens] [cycles]"""
+Decode and prefill round differently, and at some positions the model makes 1 % at layer 20 into 100 % at layer 40, the same for both against
+fp32 (DESIGN.md, K, V of decode and prefill). So a position is wrong if its context is off by more than 0.1 + twice what the model's own K, V are
+there, in the layers behind the taps; none may be. The prompt of 8180 tokens takes the cycles across 8192.
+Exit code 1 unless all K, V agree, those of both lanes bit for bit, the 8-row lane commits at least 0.8 of what the 16-row one would have with
+7 drafts, the drafts after the decode step are those before it and the keys' rows 8-31 are zeros. args: [prompt tokens] [cycles]"""
 import json, os, sys
 from types import SimpleNamespace
 W = os.path.expanduser("~/bringup-muse-opus56/work/"); os.environ["MUSE_SPECULATE"] = os.environ["MUSE_DRAFTER"] = "1"; os.environ.setdefault("MUSE_TT_CACHE", W + "tt_cache")
@@ -12,7 +15,7 @@ from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import decode as D, dr
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.device import open_mesh, close_mesh
 from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.prefill import TAP_LAYERS
 
-N, CYCLES = int((sys.argv[1:] + ["9000"])[0]), int((sys.argv[2:] + ["16"])[0])
+N, CYCLES = int((sys.argv[1:] + ["8180"])[0]), int((sys.argv[2:] + ["16"])[0])
 MASK = G.MASK_TOKEN
 
 
@@ -84,9 +87,10 @@ if __name__ == "__main__":
             stored[R], model = (cache(x, a, N, end) for x in both)
             print(f"OUT {R} rows: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
             fill(g, text, b); e, m = (compare(f"{R} rows, {n} the cycles stored", x, cache(y, b, N, end)) for n, x, y in zip(("context", "the model's own K, V"), (stored[R], model), both))
-            top = e.argsort(descending=True)[:8].tolist(); print(f"OUT {R} rows: positions with the largest errors, context (model's own): " + ", ".join(f"{N + i}: {e[i]:.2f} ({m[i]:.2f}) token {text[N + i]}" for i in top), flush=True)
-            ok &= not differ
-        same = all(torch.equal(x[: len(y)], y[: len(x)]) for u, v in zip(*stored.values()) for x, y in zip(u, v)); print(f"OUT the lanes stored the same context: {same}", flush=True)
+            top, wrong = (e - 2 * m).argsort(descending=True)[:4].tolist() + e.argsort(descending=True)[:4].tolist(), (N + (e > 0.1 + 2 * m).nonzero().flatten()).tolist()
+            print(f"OUT {R} rows: {len(wrong)} of {len(e)} positions from {N} on are wrong {wrong[:24]}; {int((m < 0.1).sum())} have own errors under 0.1; nearest to wrong, then largest, context (own): " + ", ".join(f"{N + i}: {e[i]:.2f} ({m[i]:.2f})" for i in top), flush=True)
+            ok &= not wrong and not differ and bool((m < 0.1).float().mean() > 0.5)
+        same = all(torch.equal(x[: len(y)], y[: len(x)]) for u, v in zip(*stored.values()) for x, y in zip(u, v)); print(f"OUT the lanes stored the same context: {same}", flush=True); ok &= same
         lane = g.spec_by_rows[8]; fill(g, ids[:300], spare); before = begin(g, 8, text[N], N, b, False); lane.dec.run(); after = begin(g, 8, text[N], N, b, False); low = low_rows(lane)
         right = next((i for i, (x, y) in enumerate(zip(after, text[N + 1 :])) if x != y), 7)
         print(f"OUT 8 rows from {N}: drafts after a prefill {before}, after a decode step {after} ({right} right); {low} values in the keys' rows 8-31", flush=True)

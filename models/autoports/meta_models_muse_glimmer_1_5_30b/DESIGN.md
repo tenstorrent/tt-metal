@@ -353,6 +353,26 @@ Whole cycles as in the table above (tests/test_lanes.py, b54c29d340d):
 The 2.35 ms outside the layers came from taking layer 1's 381 us for all 52. Timeline of 00c3ee43468 at 32 rows: a sliding-window layer 352 us, a full-attention one 377, DRAM idle 107 us per layer (178 before), 0.82 of the floor. 1 / rms
 reaches the strips 17 to 21 us after the sums at the first and third norm (3 at the others), behind the activations' multicasts; the products that need it end later, so nothing waits for it.
 
+The collectors' order, after a review: strip 0 got the last counter of a gather before strip 1's data had left the collector, so a stream could in
+principle have overwritten a slice on its way; only timing prevented it. Now both strips' data leaves first (cast_all, 9ad07ba5d52; the drafter had it
+since c56f955f4ed). Expected up to 0.05 ms per step; measured on plain lanes 15.82 ms at 16 rows (15.85 before), 14.73 at 8 (14.73), same logits.
+0.1 hours.
+
+**K, V of decode and prefill.** tests/test_draft_lane.py found positions (3 of 95 at 9000 tokens, 7 at 8180) where the drafter's context differs by
+more than 50 % between the two, and the model's own K, V as much. No fault: against fp32 (long32k, positions 8100 to 8299 and 30000 to 30199, the
+13 full-attention layers, one token per step against prefill) both are equally far off, at mostly the same positions:
+
+| against fp32 | median K / V | mean | positions with a layer over 0.5 | mean in layer 3 / 27 / 51 |
+|---|---|---|---|---|
+| 8100: decode | 0.017 / 0.020 | 0.056 | 25 of 200 | 0.012 / 0.050 / 0.128 |
+| 8100: prefill | 0.016 / 0.019 | 0.051 | 25 of 200 | 0.011 / 0.038 / 0.123 |
+| 30000: decode | 0.023 / 0.030 | 0.098 | 57 of 200 | 0.014 / 0.063 / 0.246 |
+| 30000: prefill | 0.021 / 0.028 | 0.094 | 55 of 200 | 0.012 / 0.060 / 0.230 |
+
+The error starts at 1 % and grows from about layer 20 on at these positions, the norm of K, V there is ordinary (0.7 to 1.2 of the median), and nothing
+changes at 8192 (15 of 92 positions before, 10 of 108 after, on both paths). Prefill gives the same bits in every chunking tried. Decode is
+the worse one by 5 to 10 % in the mean. The test's bound follows from this: the context may be off by 0.1 + twice the model's own difference. 0.5 hours.
+
 **A fault in the storing of K, V**, found by tests/test_verify.py 32, there since the rows of a unit share their blocks (34d0fe80ae8, 2026-12-26 04:37Z). When a unit crossed a multiple of 64 blocks, the core of the block before it took the page
 of its next entry, 64 blocks further on. Up to 16 rows this needs a full-attention layer and a group that starts in block 64 or later: 16384, 24576, .. tokens. Up to 3 rows were not stored, and the write went where the entry pointed: block 0 if
 empty, but the host's table kept the blocks of a longer request that had had the rows before, so it could be a block of another request. In the lane of 32 rows the entry was not even read at multiples of 131072: a write anywhere, then NaN in
