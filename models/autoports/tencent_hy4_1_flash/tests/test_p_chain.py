@@ -1,6 +1,6 @@
 """Prefill, a run of layers with their attentions: from the golden residual (or the token ids, from layer 0 on) to the residual behind each layer.
   python -m ...tests.test_p_chain first last T text      (tools/djob.sh)"""
-import sys, time
+import os, sys, time
 import numpy as np
 
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -57,11 +57,11 @@ def main(first, last, T, text):
         c = C.Chain(m, C.Fixed(m, ck, W, ls), W, T, st.l1, SIZE, att, page)
         f = c.start.f
         mem = np.zeros((4, 110, SIZE // 4), np.uint32)
+        gr, n = S.groups(R)
         if first:
             s0 = g.resid_in(first)[:T].numpy()
             if first in L.ENGRAM:
                 s0 = s0 + g.stage(first, "engram_add")[:T].float().numpy()
-            gr, n = S.groups(R)
             s4, by = np.stack([tiles(s0[:, i]) for i in range(4)]), mem.view(np.uint8)
             for r in range(R):
                 for j, core in enumerate(gr[r % (R // 4)]):
@@ -80,25 +80,50 @@ def main(first, last, T, text):
             if not np.isfinite(got).all():
                 bad.append((l, what))
 
+        stages = {l for l in ls if os.path.exists(f"{g.dir}/stage_{l:02d}.safetensors")}
+
+        def bf16_rows(y, at, n, chips):
+            """[T, 32 n (times chips)]: bf16 tiles k < n of every tile row, side by side over the chips"""
+            return np.concatenate([np.concatenate([tile(y, h, *at(r, j), False) for h in chips for j in range(n)], 1) for r in range(R)])
+
+        def post(y):
+            """[T, 4]: weights of the next update, from the first core of every tile row"""
+            out = []
+            for r in range(R):
+                v = np.ascontiguousarray(y[r // (R // 4), gr[r % (R // 4)][0], f.pp + 4096 : f.pp + 8192]).view(np.float32).reshape(4, 16, 16)
+                out.append(np.stack([v[:, q // 2 * 4 : q // 2 * 4 + 4, q % 2] for q in range(8)], 1).reshape(4, 32).T)
+            return np.concatenate(out)
+
         def each(l, name):
+            """behind every program: what it left, against the golden's stage where there is one"""
             k = c.kind(l)
             x = lambda: st.read().view(np.uint8).reshape(4, 110, -1)
             gold = lambda n: g.stage(l, n)[:T].float().numpy()
+            if name == "boundary":
+                seen[l] = seen.get(l, 0) + 1
+            last = 3 if l == first else 2  # boundaries of a layer: behind attention and MLP (the first layer has the start's too)
+            if name == "boundary" and seen[l] == last:
+                report("residual behind the MLP", l, residual(x(), f, R), g.resid_in(l + 1)[:T].numpy())
+            to = l if l == first and seen.get(l) == 1 else l + 1  # whose attention input a shuffle brings
+            if name == "shuffle in" and to in stages and (to == l or seen[l] >= last) and to <= ls[-1]:
+                report("attention input", to, bf16_rows(x(), S.mm_home(R, 6, c.A[c.kind(to)].home), 96, [0]), g.stage(to, "attn_in")[:T].float().numpy())
+            if l not in stages:
+                return
+            A, O = c.A[k].m, c.O[k]
             if name == "attention matmul":
-                A = c.A[k].m
-                at, y = S.mm_out(R, A.P, A.cols, "q_a", A.out), x()
+                y = x()
+                report("post weights before the attention", l, post(y), gold("attn_hc_post_w"))
+                at = S.mm_out(R, A.P, A.cols, "q_a", A.out, 4096)
                 report("q_a", l, np.concatenate([np.concatenate([tile(y, 0, *at(r, j), True) for j in range(32)], 1) for r in range(R)]), gold("q_a"))
             elif name == {"swa": "swa", "dsa": "sum of parts"}[k]:
-                at, y, n = S.mm_home(R, 8, c.att[k].home), x(), 128 if k == "swa" else 64
-                got = np.concatenate([np.concatenate([tile(y, h, *at(r, j), False) for h in range(4) for j in range(n)], 1) for r in range(R)])
-                report("gate x values", l, got, (gold("attn_gate") * gold("attn_heads")).reshape(T, -1))
-            elif name == "boundary":
-                seen[l] = seen.get(l, 0) + 1
-                last = 3 if l == first else 2  # behind the MLP (the first layer has the start's boundary too)
-                if seen[l] == last - 1:
-                    report("residual behind the attention", l, residual(x(), f, R), g.stage(l, "resid_mid")[:T].float().numpy())
-                elif seen[l] == last:
-                    report("residual behind the MLP", l, residual(x(), f, R), g.resid_in(l + 1)[:T].numpy())
+                y = x()
+                report("gate x values", l, bf16_rows(y, S.mm_home(R, 8, c.att[k].home), 128 if k == "swa" else 64, range(4)), (gold("attn_gate") * gold("attn_heads")).reshape(T, -1))
+                report("post weights behind the attention", l, post(y), gold("attn_hc_post_w"))
+            elif name == "o_proj to bf16":
+                y = x()
+                report("o_proj", l, sum(bf16_rows(y, O.out_at, 96, [h]) for h in range(4)), gold("o_proj"))
+            elif name == "boundary" and seen[l] == last - 1:
+                report("residual behind the attention", l, residual(x(), f, R), gold("resid_mid"))
 
         st.fill(mem)
         c.run(each)
