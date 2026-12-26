@@ -114,6 +114,9 @@ static_assert(
 // call_unary_sfpu_operation's own fill_const_value default; passed only to reach vector_mode.
 constexpr float FILL_CONST_VALUE = 5.0f;
 
+// Dest tile an out-of-place run (SFPU_INPUT_OFFSET != 0) writes.
+constexpr std::uint32_t OUT_OF_PLACE_TILE = 2;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -241,6 +244,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_eltwise_unary_datacopy_<data_copy_type, dest_sync, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
                             block_tile, formats.math, formats.math);
 
+                        // Out of place, the op runs once, when the whole block is in Dest.
+                        if (SFPU_INPUT_OFFSET != 0 && block_tile != block_tiles - 1)
+                        {
+                            continue;
+                        }
+
                         test_utils::call_unary_sfpu_operation<
                             dest_sync,
                             is_fp32_dest_acc_en,
@@ -253,7 +262,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             CLAMP_NEGATIVE,
                             DataFormat::Invalid /* TYPECAST_IN */,
                             DataFormat::Invalid /* TYPECAST_OUT */,
-                            FUSED_SORT>(block_tile, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
+                            FUSED_SORT>(SFPU_INPUT_OFFSET == 0 ? block_tile : OUT_OF_PLACE_TILE, formats.math, FILL_CONST_VALUE, VECTOR_MODE);
                     }
 
                     _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
