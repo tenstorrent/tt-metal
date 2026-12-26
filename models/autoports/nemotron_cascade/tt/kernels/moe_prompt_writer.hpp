@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "moe_prompt_plan.hpp"
+#ifdef SPARSE_EXCHANGE
+#include "moe_sparse.hpp"
+#endif
 #ifdef LINE_EXCHANGE
 #include "redistribute.hpp"
 inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t output) {
@@ -386,6 +389,13 @@ inline void prompt_writer(uint32_t core) {
     if (core == 0) {
         schedule(addr);
     }
+#if SPARSE_EXCHANGE & 1
+    // All inactive lanes start at zero. Subsequent waves can only
+    // inherit finite activations, which are discarded by zero gates.
+    if (core < 90) {
+        clear(get_write_ptr(2), 90 * 2048);
+    }
+#endif
     if (core < 84) {
         cb_reserve_back(16, 4);
         clear(get_write_ptr(16), 4 * 4096);
@@ -420,7 +430,9 @@ inline void prompt_writer(uint32_t core) {
             cb_reserve_back(19, 1);
             rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
             cb_push_back(19, 1);
-#if defined(PUSH_WAVE) && !defined(LINE_EXCHANGE)
+#if SPARSE_EXCHANGE & 1
+            send_input(core, wave);
+#elif defined(PUSH_WAVE) && !defined(LINE_EXCHANGE)
             push_column(core, get_write_ptr(22), width, get_write_ptr(2));
 #endif
         }
@@ -449,6 +461,14 @@ inline void prompt_writer(uint32_t core) {
             }
             cb_wait_front(21, 1);
         }
+#if SPARSE_EXCHANGE & 2
+        // This worker's up projection has consumed the aliased storage.
+        // Before any sender publishes its nonzero rows, clear all slots
+        // the down projection will read.
+        if (core < 84) {
+            clear(get_write_ptr(5), width * 2048);
+        }
+#endif
         barrier(core);
         if (core < 84) {
             if (!g) {
@@ -458,7 +478,11 @@ inline void prompt_writer(uint32_t core) {
         }
 #ifdef PUSH_WAVE
         // The barrier above protects the alias of up and down inputs.
-#ifdef LINE_EXCHANGE
+#if SPARSE_EXCHANGE & 2
+        if (core < width) {
+            send_activation(core, wave);
+        }
+#elif defined(LINE_EXCHANGE)
         share_tiles(core, width, get_read_ptr(21), get_write_ptr(5));
 #else
         if (core < width) {

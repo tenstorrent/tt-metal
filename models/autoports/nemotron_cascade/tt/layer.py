@@ -72,6 +72,7 @@ def run(
     partial_layout=0,
     whole_experts=None,
     line_exchange=0,
+    sparse_exchange=0,
     buffer_wave=True,
     push_wave=True,
     pair_shared=True,
@@ -246,6 +247,10 @@ def run(
         defines.append(("EARLY_SHARED", "1"))
     if prompt_groups:
         defines.append(("GROUP_PROMPT", "1"))
+        if sparse_exchange:
+            assert push_wave and not line_exchange and not long_prompt and sparse_exchange in (1, 2, 3)
+            assert ablation is None
+            defines.append(("SPARSE_EXCHANGE", str(sparse_exchange)))
         if line_exchange:
             assert push_wave and line_exchange in (3, 4, 5)
             defines.append(("LINE_EXCHANGE", str(line_exchange)))

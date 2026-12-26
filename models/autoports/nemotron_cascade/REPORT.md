@@ -1,4 +1,4 @@
-Current item — integrate ordered expert placement | 2026-12-26T03:58:57Z | Next — activation traffic and served precision | B1 32768 DRAM 57.92%
+Current item — sparse activation exchange | 2026-12-26T04:00:57Z | Next — combined accuracy and latency | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -328,3 +328,6 @@ Mean marker interval 0.901 µs.
 * be89bf34c3b long GQA on separate K and V NoCs. At 1048576 cached tokens, per layer B1 2169→1385 µs and B16 33060→21160 µs. Error against fp32 at position 1048575 relative L2 0.001776 and every B4/B8/B16 row matches B1 exactly. B16 after 32768 1112→858 µs. Use split for long batches, leaving B1 32768 unsplit at ~176 µs.
 
 * a96dcedd84c exact T128 across all ranks vs four independent T32 calls. Layers 1/8/22/51 active slices 143/127/130/138 → 133/120/117/131. Median layer ms 2.474/2.393/2.339/2.430 → 2.368/2.280/2.245/2.331. Mean time saving times 23 layers is 2.36 ms, matching the predicted 2.36 ms. Enable bounded whole-slice placement for 128 rows.
+
+* ecea95d6b9d expert compression, layer 1. BF16, packed up, packed down, packed both respectively, µs per call excluding TP. B1 122.38/107.46/108.00/92.79. B16 1597/1386/1335/1127, prior eight-slice program. T128 2494/2479/2482/2458. Every rank exactly matched BF16 weights rounded by the CPU block-float simulator. Biggest relative error vs original full-precision reference was 0.00297. The two-sided B1 saving is ~0.68 ms across layers, less than the 0.87 ms reduction in DRAM floor. The T128 saving is only 0.83 ms, since weight reads overlap with activations. First combined adapter trial uses compressed up and vocabulary with FP32 residuals, based on the CPU comparisons.
+* T128 sparse activation exchange estimate 0.35 h. Each wave currently sends a full 2048 B tile per producer/consumer pair twice. With 1024 active row assignments across ~119 slices, a mean of just 8.6 rows per tile is needed. Send nonzero-gate spans within each 16-row face, clearing the destination when full down products would consume stale rows. Probe input only, gated activations only, or both. With no activation transfers the measured BF16 gain limit is ~8.8 ms for 23 layers, or ~38 ms if weight reads also become negligible. Target half the BF16 opportunity.
