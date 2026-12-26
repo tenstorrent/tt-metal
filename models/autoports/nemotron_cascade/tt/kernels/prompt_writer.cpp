@@ -90,7 +90,33 @@ inline void gather(uint32_t core) {
     }
     barrier(core);
     stamp(4);
-#ifdef MULTICAST_INPUT
+#ifdef UNICAST_INPUT
+    // All producers send one 32-token tile per phase. Stagger the
+    // starting receiver to avoid sending all 84 tiles to one endpoint.
+    const uint32_t buffer = get_write_ptr(2);
+    for (uint32_t row = 0; row < 4; ++row) {
+        if (core < WIDTH) {
+            cb_reserve_back(2, cols);
+        }
+        barrier(core);
+        if (core < cols) {
+            const uint32_t src = get_read_ptr(cb) + row * 2048;
+            const uint32_t dest = buffer + ((row % (cols == 84 ? 2 : 4)) * cols + core) * 2048;
+            const uint32_t first = core % WIDTH;
+            for (uint32_t i = 0; i < WIDTH; ++i) {
+                uint32_t target = i + first;
+                if (target >= WIDTH) {
+                    target -= WIDTH;
+                }
+                noc_async_write(src, peer_addr(target, dest), 2048);
+            }
+        }
+        barrier(core);
+        if (core < WIDTH) {
+            cb_push_back(2, cols);
+        }
+    }
+#elif defined(MULTICAST_INPUT)
     constexpr uint32_t depth = cols == 84 ? 21 : 32;
     const uint32_t buffer = get_write_ptr(2);
     for (uint32_t base = 0; base < cols; base += depth) {

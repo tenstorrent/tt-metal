@@ -163,3 +163,44 @@ program also sums the TP partials and adds the residual in FP32 with
 ties rounded to even. It holds one pair of fabric connections for all
 four row groups, alternating receive slots 0, 1, 0 and 1. Direct
 partial mode also accepts MoE results.
+
+* Initial implementation took 0.19 h. At 66c9153146c, the T128
+  standalone projections matched four T32 launches exactly. Mamba input,
+  attention input, Mamba post, attention post and direct MoE partial
+  reduction took 335.017, 162.754, 258.637, 258.655 and 95.363 µs in
+  traced loops. The memory budget for the resident sampler and ring
+  helpers motivated double buffering 21 columns instead of storing all
+  84. Estimated 0.1 h, actual 0.03 h, 344064 bytes saved per worker.
+  At 3aab5a7f670 with both helper and sampler buffers live, the same order
+  gave 419.578, 183.173, 257.214, 259.076, 96.433 µs, with all checks
+  passing. Embedding input cost 464.885 µs in the first Mamba layer.
+* The T128 Mamba input distributes 688128 bytes per worker. At 32
+  bytes per cycle, a per-link lower bound is 21504 cycles versus
+  433358 cycles measured for the peer gathers at 018aeec8946. Grid
+  multicast was estimated to remove up to 0.30 ms here. Estimate
+  0.1 h, actual 0.04 h. Measured 273755 cycles and 419.663 → 258.956 µs
+  per program, Mamba post 262.827 → 184.820 µs. Attention projection
+  regressed from 181.234 to 247.592 µs while attention post improved
+  from 258.811 to 184.946 µs. The lower cost of gathering to 40
+  attention projection workers motivates measuring alternatives by
+  projection shape.
+* FP32 residual T128 support, estimate 0.16 h, actual 0.05 h, including
+  shared commit wait. Follow x and y dtypes, retain BF16 coefficient
+  GEMMs and TP partials. Additional traffic per input or output tensor
+  is 688128 bytes per rank, or 1.344 µs at peak. At e4345295df4 all
+  grouped projection rows matched T32 exactly. Direct MoE TP reduction
+  matched the CPU sum exactly. With NoC0 reads and full multicast, the
+  corresponding five program times were 253.329, 241.246, 190.144,
+  190.444 and 99.463 µs.
+* T1024, estimate 0.3–0.5 h, actual 0.03 h to code, 0.11 h to first
+  device check including queue. Reuse each weight column for eight
+  successive groups in a single program. The Mamba input weight read
+  floor falls by 7 × 27.216 µs compared with eight separate launches.
+  Useful matmul work gives a 93.84 µs FPU floor, receiving all eight
+  groups at 32 bytes per cycle takes 127.43 µs. At 5252ae1d168,
+  `--length 1024 --fp32 --embed --read-noc0 --multicast --benchmark`
+  passed every row against T32, TP equality, exact direct reduction
+  and trace reproducibility, including a different row ordering in
+  every group. Program times in the same order were 1872.078,
+  1831.526, 1436.146, 1441.426 and 711.658 µs. Each post kept the
+  two fabric connections open for 32 alternating TP exchanges.

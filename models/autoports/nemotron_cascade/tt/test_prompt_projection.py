@@ -71,18 +71,19 @@ def exercise(mesh, args):
     def sweep(fn, tensor, reference, label):
         if not args.sweep:
             return
-        saved = args.read_noc0, args.multicast, args.striped
+        saved = args.read_noc0, args.multicast, args.striped, args.unicast
         try:
             for args.read_noc0 in (False, True):
-                for mode in ("direct", "grid", "striped"):
+                for mode in ("direct", "grid", "striped", "unicast"):
                     args.multicast = mode == "grid"
                     args.striped = mode == "striped"
+                    args.unicast = mode == "unicast"
                     name = f"{label} reader={int(not args.read_noc0)} mode={mode}"
                     print(name, flush=True)
                     benchmark(mesh, fn, name, length)
                     torch.testing.assert_close(shards(tensor), reference, rtol=0, atol=0)
         finally:
-            args.read_noc0, args.multicast, args.striped = saved
+            args.read_noc0, args.multicast, args.striped, args.unicast = saved
 
     embeddings = []
 
@@ -119,7 +120,7 @@ def exercise(mesh, args):
                     layer,
                     projected,
                     timing=timing,
-                    multicast="striped" if args.striped else args.multicast,
+                    multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
                 )
@@ -165,7 +166,7 @@ def exercise(mesh, args):
                     residual,
                     collective,
                     timing=timing,
-                    multicast="striped" if args.striped else args.multicast,
+                    multicast="unicast" if args.unicast else "striped" if args.striped else args.multicast,
                     read_noc0=args.read_noc0,
                     **embed,
                 )
@@ -202,6 +203,7 @@ if __name__ == "__main__":
     parser.add_argument("--profile", action="store_true")
     parser.add_argument("--multicast", action="store_true")
     parser.add_argument("--striped", action="store_true")
+    parser.add_argument("--unicast", action="store_true")
     parser.add_argument("--read-noc0", action="store_true")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--length", type=int, default=128)
