@@ -9,9 +9,11 @@ At each length P the same 64 tokens go through: single rows (twice), 4 rows at a
 differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   repeated: the page table repeats the 32 blocks of a prompt of 8192 tokens, as in test_spec_end: every group's score occurs once per copy
   text:     the 1,048,576 tokens of real text of test_long.py, read once
+  forks:    the tokens that the one-user program wrote behind each fork of test_long.py's 1M text go through passes of 4 rows; their logits to W/long/long1m/pass_P.npy, for
+            its `score`: the pass against fp32 on model-written tokens
   most=P:   with text: no length beyond P
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
-import os, sys, time
+import json, os, sys, time
 import numpy as np, ttnn
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
@@ -32,7 +34,7 @@ def main(what):
     share = np.zeros(2, np.int64)  # of the passes of 4 rows, layers 25 to 41, chips: in parts, all
     os.environ.setdefault("HY41_SPEC", "3")
     os.environ.setdefault("HY41_SIXTEEN", "0")
-    os.environ["HY41_POOL_TOKENS"] = str(1 << 20 if "text" not in what else (1 << 20) + 8192)
+    os.environ["HY41_POOL_TOKENS"] = str((1 << 20) + 8192 if {"text", "forks"} & set(what) else 1 << 20)
     with mesh("FABRIC_1D_RING", trace=300_000_000) as m:
         plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
         b = DeviceBackend(m, SNAP, None, plan)
@@ -44,12 +46,12 @@ def main(what):
             a = [ttnn.to_torch(t).numpy().reshape(-1, 8, v.d.lists.shape[-1])[:4, :5] for t in ttnn.get_device_tensors(v.d.lists)]
             return np.stack(a).astype(np.int64)  # chip, row, layer, words
 
-        def passes(seq, P, slot, sizes, wrong=False):
+        def passes(seq, P, slot, sizes, wrong=False, count=N):
             """logits and lists of every position; sizes: rows of the passes, the last one goes on"""
             b.snapshot_load(1, slot, P)
             x, l, i, sizes = [], [], 0, list(sizes)
-            while i < N:
-                n = min(sizes[0], N - i)
+            while i < count:
+                n = min(sizes[0], count - i)
                 sizes = sizes[1:] or sizes
                 t = [int(q) for q in seq[i : i + n + 2]]
                 if wrong:
@@ -151,6 +153,23 @@ def main(what):
                 print(f"RES       text {P}: {share[0] - before[0]} of {share[1] - before[1]} batches in parts", flush=True)
                 if "rounds" in what:
                     rounds("text", P, ids[P:], 3)
+        if "forks" in what:
+            d = "/home/ttuser/bringup-hy41-opus56/work/long/long1m"
+            ids, table, at = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"]].astype(np.int32), np.arange(1, 4097), 0
+            b.write_pages(2, 0, table)
+            for i, f in enumerate(json.load(open(f"{d}/meta.json"))["forks"]):
+                P, first, n = f["P"], f["first"], f["n"]
+                while at < P:
+                    e = min(P, at + 2048)
+                    b.prefill(2, ids[at : e + 2], at, e, "none", None)
+                    at = e
+                b.snapshot_save(2, P, 1)
+                b.write_pages(3, 0, np.r_[table[: P // 256], 4097 + 3 * i + np.arange(3), 0][:4096])
+                seq, before = np.load(f"{d}/fork_{P}.npz")["ids"], share.copy()
+                x, _ = passes(seq, P, 3, [4], count=first + n)
+                np.save(f"{d}/pass_{P}.npy", x[first:])
+                kl, top = metrics.compare(np.load(f"{d}/dev_{P}.npy", mmap_mode="r")[: n - 1], x[first : first + n - 1])
+                print(f"RES fork {P}: {n - 1} model-written positions, one-user program || pass of 4 rows: KL {np.mean(kl):.5f} max {np.max(kl):.3f}, top-1 {100 * np.mean(top):.2f}; {share[0] - before[0]} of {share[1] - before[1]} batches in parts [{time.time() - t0:.0f} s]", flush=True)
         print(f"RES batches in parts (more than {NU} units on the chip): {share[0]} of {share[1]}", flush=True)
         stuck = v.d.stuck(v.d.read())
         print("RES waits that gave up:", stuck[:4], flush=True)

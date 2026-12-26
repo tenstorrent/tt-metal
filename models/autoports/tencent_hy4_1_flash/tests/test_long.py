@@ -156,7 +156,10 @@ def score(names):
             if g is not None:
                 row = {int(p): i for i, p in enumerate(g.logit_positions())}
                 x["full"] = g.logits()[[row[P + first + int(i)] for i in keep]]
+            if os.path.exists(f"{WORK}/{name}/pass_{P}.npy"):  # tests/test_spec_far.py forks
+                x["pass"] = load(f"pass_{P}")
             pairs = [("h", "dev"), ("a", "dev"), ("a", "h"), ("h", "e")] + ([("full", "dev"), ("full", "h"), ("full", "e")] if g is not None else [])
+            pairs += [("h", "pass"), ("dev", "pass")] if "pass" in x else []
             for p, q in pairs:
                 k, t = kl_top(*(x[w] if w == "full" else x[w][keep] for w in (p, q)))
                 res[f"{name}/{P}/{p}-{q}"] = np.stack([k, t])
