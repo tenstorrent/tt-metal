@@ -33,6 +33,20 @@ struct CopyDeviceOperation {
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output);
+
+        // The ring of the program that moves whole rows in batches and not page by page. rows_per_batch is 0
+        // where the copy keeps the page-by-page kernels: off Quasar, for sharded tensors, when the data type
+        // changes, when a row does not fit a batch, and when the two-batch ring does not fit the L1 that is free
+        // for program buffers right now. The L1 condition changes with what lives in L1 while the tensor specs
+        // stay the same, so the program hash includes rows_per_batch.
+        struct WholeRowPlan {
+            std::uint32_t entry_bytes = 0;
+            std::uint32_t rows_per_batch = 0;
+        };
+        static WholeRowPlan whole_row_plan(
+            const Tensor& input,
+            const tt::tt_metal::MemoryConfig& output_memory_config,
+            tt::tt_metal::DataType output_dtype);
     };
 
     struct DefaultTilized {
@@ -51,6 +65,9 @@ struct CopyDeviceOperation {
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
     static spec_return_value_t compute_output_specs(
+        const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
+
+    static ttsl::hash::hash_t compute_program_hash(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
     static tt::tt_metal::operation::OpPerformanceModelGeneral<std::vector<Tensor>> create_op_performance_model(
