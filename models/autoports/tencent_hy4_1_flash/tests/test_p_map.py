@@ -44,3 +44,33 @@ for T in [int(a) for a in sys.argv[1:]] or [128, 512, 2048]:
             stage(f"edge from the {n} attention to the experts", lambda f: F.Edge(f, O.out_at, O.end, M.m1.home, 60, [(F.IMG, F.MIMG), (M.bias, F.PAGE)]))
     d, _ = stage("dense MLP", lambda f: F.Dense(f, I.offsets(0), 50), True)
     stage("engram", lambda f: F.Engram(f, 1, o1, 11), True)
+
+# the whole chain, with the sliding attention's own map for both kinds
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
+from models.autoports.tencent_hy4_1_flash.tt.prefill import swa
+
+
+class Stub:
+    def __init__(self, R):
+        d, end = swa.l1_map(R, 18, F.IMG)
+        self.home, self.end = F.IMG + d["P_HOME"], F.IMG + end
+        self.control = lambda P: np.zeros((110, 1024), np.uint32)
+
+    def programs(self, layer):
+        return [("attention", None, [])]
+
+
+C.dram = F.dram
+for T in [int(a) for a in sys.argv[1:]] or [128, 512]:
+    W = MagicMock(off={l: I.offsets(l) for l in range(42)})
+    a = Stub(T // 32)
+    print(f"RES T {T}: attention's block ends at {a.end >> 10} KB, output at {a.home >> 10} KB")
+    try:
+        c = C.Chain(MagicMock(), Checkpoint(), W, T, MagicMock(), 0x15A000, dict(swa=a, dsa=a))
+        n = [sum(1 for l, *_ in c.progs if l == k) for k in (0, 1, 2)]
+        print(f"RES T {T} chain: fits; {len(c.progs)} programs, layers 0, 1, 2 have {n}")
+        print("RES   layer 2:", ", ".join(p[1] for p in c.progs if p[0] == 2))
+    except AssertionError as e:
+        where = [(x.filename.split("/")[-1], x.lineno) for x in traceback.extract_tb(e.__traceback__)]
+        print(f"RES T {T} chain: DOES NOT FIT {str(e)[:230]} {where[-3:]}")

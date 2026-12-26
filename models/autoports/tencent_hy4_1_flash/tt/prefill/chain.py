@@ -36,7 +36,6 @@ class Chain:
             f = frame()
             A = self.A[k] = F.AttnIn(f, l, W.off[l], a.control, 2)
             O = self.O[k] = F.Oproj(f, l, W.off[l], 5, home=a.home, tables=f.top - 4 * F.PAGE - 65536 - F.MIMG, t0=1)
-            f.region("attention's output", a.home, 4096, 3, 4)
             for d in ([False] if self.dense and k == "dsa" else []) + [True] * bool(self.mlp):
                 h = (self.mlp if d else self.dense).m1.home
                 loads = [(F.IMG, F.MIMG)] + ([(self.mlp.bias, F.PAGE)] if d else [])
@@ -57,7 +56,7 @@ class Chain:
             if s:
                 self.after_mlp[n, None] = F.Edge(frame(), s.out_at, s.end, None, 60)
         f = frame()
-        self.start_edge = F.Edge(f, None, F.IMG + 2 * F.MIMG + 65536, self.A[kind(self.layers[0])].home, 2)
+        self.start_edge = F.Edge(f, None, 0x96000, self.A[kind(self.layers[0])].home, 2)
         self.start = F.Start(f, self.start_edge, W.embedding(), 1)
         self.park = F.Park(f) if frame(True).parked else None
         self.oimg = {k: f.image(o.m.image) for k, o in self.O.items()}
