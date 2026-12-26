@@ -1,4 +1,4 @@
-Current item — prompt expert counts and suffix timings | 2026-12-26T03:49:31Z | Next — paired tests for faster first tokens | B1 32768 DRAM 57.96%
+Current item — clean vLLM shutdown and device recovery | 2026-12-26T03:51:13Z | Next — validate expert precision and exchange timing | B1 32768 DRAM 57.96%
 
 ## Release gates
 
@@ -6,7 +6,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
-| API parameter suite | 22/22 | 15 passes, 1 failure, 6 unfinished on a diagnostic B16-only server | Missed | 36e17092431 |
+| API parameter suite | 22/22 | 22/22, 497.18 s | Met in trial, final check pending | 4a44cfa2e4e |
 | DRAM, B1 at 32768 | ≥50% | 57.96% real prefix, 5.988 ms | Met in trial, final check pending | 4a44cfa2e4e |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 173.53 tokens/s | Missed | 4a44cfa2e4e |
 | Served first token, same point | ≤56 ms | 100.13 ms | Missed | 4a44cfa2e4e |
@@ -209,3 +209,6 @@ Prefill including host logits took 84.25 ms at 128, 1.653 s at 4096 (41.90 ms FP
 * Two-hop integration estimate 0.15 h. Test horizontal and vertical broadcasts in a live wave with DRAM traffic, for both projections at 128 and for down at 1024. From 4a44cfa2e4e, completely removing these payloads would save 8.82 ms across all layers at 128. Test every active output on all four chips against independent smaller waves before choosing an exchange strategy.
 
 * Prompt counters estimate 0.2 h. Measure unique routed expert IDs and executed expert slices in the normal order, summed phase times and independent 1024-token suffix latency at each eligible start. At maximum length time the final 1024 positions because an additional token would exceed the checkpoint limit. Collect counts in a separate marked replay, require equal logits, and leave all counters off for serving.
+
+* 4a44cfa2e4e API 22/22 passing with request-only thinking override, elapsed 497.18 s. Thinking, final answer and native tool call passed with the server default. No API failures on this build. Full trial including API, chats, prefix checks and points sampled 7447/15083 decode steps on the host. Tier FUNCTIONAL, missing COMPLETE on first-token time and the explicit 174 tokens/s gate by 0.4733 tokens/s.
+* Shutdown estimate 0.15 h. API parent exited 0 but logged a forced EngineCore kill at 03:49:39 with a zero-second shutdown timeout. The following 3687fad2eb7 precision job failed before loading weights. At 03:50:06 device 3 timed out opening Ethernet 22-25. The runner reset after TT_THROW with allocation and board-user checks. Detect this specific forced worker exit even if the outer command returns 0. Add a grace period on subsequent serving builds and require clean worker shutdown.

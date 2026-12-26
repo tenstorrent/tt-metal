@@ -33,6 +33,20 @@ def check():
         raise RuntimeError("Check board users before proceeding")
 
 
+def unclean(rc, log):
+    # The vLLM parent can exit normally after SIGKILL of its TT worker.
+    # Require the process-manager message, not its generic shutdown banner.
+    if rc < 0:
+        return True
+    with log.open("rb") as stream:
+        for line in stream:
+            if b"[shutdown] Process manager: force killing remaining process EngineCore pid " in line:
+                return True
+            if rc and any(w in line for w in (b"TT_FATAL", b"TT_THROW", b"TT_ASSERT")):
+                return True
+    return False
+
+
 def main():
     os.chdir(ROOT)
     p = argparse.ArgumentParser()
@@ -90,7 +104,10 @@ def main():
             print("exit", rc, "elapsed", time.time() - start, file=f)
         sp.run(["tail", "-30", log])
         check()
-        if rc and (rc < 0 or any(w in log.read_bytes() for w in (b"TT_FATAL", b"TT_THROW", b"TT_ASSERT"))):
+        if unclean(rc, log):
+            with log.open("a") as f:
+                print("Unclean TT exit. Resetting after allocation and board-user checks.", file=f)
+            rc = rc or 1
             sp.run(["tt-smi", "-r"], check=True)
             time.sleep(60)
         raise SystemExit(rc)
