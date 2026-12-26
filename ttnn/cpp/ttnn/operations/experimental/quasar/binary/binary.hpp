@@ -211,7 +211,7 @@ Tensor eq(
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 Tensor eq(
-    float lhs,
+    operations::unary::ScalarVariant lhs,
     const Tensor& rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
@@ -229,7 +229,7 @@ Tensor ne(
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 Tensor ne(
-    float lhs,
+    operations::unary::ScalarVariant lhs,
     const Tensor& rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
@@ -247,7 +247,7 @@ Tensor ge(
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 Tensor ge(
-    float lhs,
+    operations::unary::ScalarVariant lhs,
     const Tensor& rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
@@ -265,7 +265,7 @@ Tensor gt(
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 Tensor gt(
-    float lhs,
+    operations::unary::ScalarVariant lhs,
     const Tensor& rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
@@ -283,7 +283,7 @@ Tensor le(
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 Tensor le(
-    float lhs,
+    operations::unary::ScalarVariant lhs,
     const Tensor& rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
@@ -301,7 +301,7 @@ Tensor lt(
     const std::optional<CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::SubDeviceId>& sub_device_id = std::nullopt);
 Tensor lt(
-    float lhs,
+    operations::unary::ScalarVariant lhs,
     const Tensor& rhs,
     const std::optional<const DataType>& dtype = std::nullopt,
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
