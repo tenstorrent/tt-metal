@@ -30,3 +30,5 @@
 | Selection for 16 users (v_*): floor on paper, design, first version, checked in a host simulation of the data-movement kernels (subagent) | 1.5 | 0.65 | list of the certain groups 5.5 / 13.1 / 39 us at 4K / 32K / 128K tokens per user (floor) | lists exact in the simulation in 11 cases (4K-256K, ties, cuts outside the histogram); board run waiting in the queue |
 | Selection for 16 users: probable scores noted while scoring, only they are looked at after the cut (subagent) | 0.3 | 0.1 | the scan of all scores after the cut leaves the critical path | exact in the simulation, all scores needed again only with ties or few cases; board run waiting |
 | Selection for 16 users: new tokens' keys and pooled keys on the spare K cores (subagent) | 0.5 | 0.1 | off the critical path | compiles; board run waiting |
+| Prefill, whole model at 128 tokens (three agents) | 8 | about 9 | first token about 0.1 s instead of 0.87 s | correct: 88 ms, 96 ms with the first token from decode; KL against the same prompt forced through decode 0.004 |
+| Prefill at 128 tokens served | 0.3 | 0.3 | first token 0.87 s -> 0.1 s | 98 ms, 157 tokens/s, determinism probe passes: on by default |

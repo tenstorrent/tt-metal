@@ -1,4 +1,4 @@
-Status: current: API parameter tests and determinism on the first server build | started at: 2026-12-26T02:46:00Z | next: 16-user program, prefill, gates | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: 16-user program, prefill at 512 and 2048 tokens, repeat of the 32K run | started at: 2026-12-26T03:41:00Z | next: GPQA-10 and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -59,3 +59,9 @@ Accuracy at 32K against fp32 (the assistant's tokens):
 
 22 of 22 passed in 533 s, none waived (suite commit b823d3c0b83b, thinking off in the test requests only; 16-user steps run row by
 row, prompts through decode). To be repeated on the final build. Log: work/serve/8000/api_first_build.log.
+
+## Served 128 in / 128 out, one user, with prefill at 128 tokens (2026-12-26 03:40Z, commit f50a6c64a34)
+
+157.3 tokens/s, first token 97.6 ms (means of five requests): tier COMPLETE (>= 49.5 tokens/s and first token <= about 278 ms).
+The determinism probe passes on the same server: 7 requests alone and together, and two sessions continued from the prefix cache
+against a cold prefill, no differing token. Longer prompts still go mostly through decode until 512 and 2048 tokens are in.

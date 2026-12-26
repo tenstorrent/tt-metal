@@ -102,10 +102,11 @@ class DeviceBackend(Backend):
             from models.autoports.tencent_hy4_1_flash.tt.decode16.users import SixteenUsers
 
             self.sixteen = SixteenUsers(self.u)
-        if os.environ.get("HY41_PREFILL", ""):  # chunk sizes
+        sizes = os.environ.get("HY41_PREFILL", "128")  # chunk sizes; empty: prompts through decode
+        if sizes:
             from models.autoports.tencent_hy4_1_flash.tt.prefill.prefill import Prefill
 
-            self.pre = Prefill(self.m, self.ck, self.weights, self.tables, self.u.d, self.arena, sizes=tuple(int(v) for v in os.environ["HY41_PREFILL"].split(",")))
+            self.pre = Prefill(self.m, self.ck, self.weights, self.tables, self.u.d, self.arena, sizes=tuple(int(v) for v in sizes.split(",")))
 
     def warmup(self, trace):
         if trace:  # decode's captures run nothing; the prefill's runs each chunk size once, in slot 0
