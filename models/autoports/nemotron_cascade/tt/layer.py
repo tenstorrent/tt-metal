@@ -77,7 +77,7 @@ def run(
     batch_router=None,
     partial_layout=0,
     whole_experts=None,
-    schedule_workers=1,
+    schedule_workers=None,
     line_exchange=None,
     sparse_exchange=0,
     lookahead=False,
@@ -407,6 +407,8 @@ def run(
             defines.append(("LINE_EXCHANGE", str(line_exchange)))
         if whole_experts is None:
             whole_experts = pair_shared and not long_prompt
+        if schedule_workers is None:
+            schedule_workers = 4 if whole_experts and batch_router else 1
         if schedule_workers != 1:
             assert whole_experts and batch_router and schedule_workers in (2, 4)
             defines.append(("SCHEDULE_WORKERS", str(schedule_workers)))
