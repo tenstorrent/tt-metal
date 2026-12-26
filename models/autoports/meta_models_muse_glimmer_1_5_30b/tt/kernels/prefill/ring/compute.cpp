@@ -146,23 +146,18 @@ ALWI uint32_t groups_left() {
 // tile index of group g behind the read pointer
 ALWI uint32_t at_group(uint32_t g, uint32_t left) { return g * 24 - (g >= left ? W_SLOTS * 24 : 0); }
 
-// Ring blocks added up in DEST before the fp32 pack: packing with L1 accumulation costs about as much as the product
-// of one 6 to 8 K-tile block. BB blocks at a time; IN_SLOTS and the blocks of every stage are multiples of it, so a batch never wraps.
-struct Blk { uint32_t in, k; };  // first activation tile; first K-tile counted from the weight CB's read pointer
-
-// sum over the batch of [R, ks] x [ks, cols], weight groups from the read pointer on; added up in P + base
+// [R, ks] x [ks, cols] of the front ring block, weights from K-tile k0 behind the weight CB's read pointer on; added up in
+// P + base
 template <ckernel::MathFidelity F>
-ALWI void mm_batch(uint32_t ks, uint32_t cols, const Blk (&blk)[BB], uint32_t left, uint32_t base) {
-    const uint32_t ct = cols == 8 ? 4 : 3, kg = 24 / cols;
+ALWI void mm_block(uint32_t ks, uint32_t cols, uint32_t k0, uint32_t base) {
+    const uint32_t ct = cols == 8 ? 4 : 3, kg = 24 / cols, left = groups_left();
     for (uint32_t i = 0; i < R; ++i) {
         for (uint32_t c = 0; c < cols; c += ct) {
             tile_regs_acquire();
-            if (!(DBG & 1)) for (const Blk& q : blk) {  // DBG: bounds for PREFILL.md, 1 no products, 2 no weight stream
-                for (uint32_t k = 0; k < ks;) {
-                    const uint32_t kk = q.k + k, o = kk % kg, n = kg - o < ks - k ? kg - o : ks - k;
-                    mm<F>(CB_IN, CB_W, q.in + i * ks + k, at_group(kk / kg, left) + o * cols + c, 0, ct, 1, ks, n, cols);
-                    k += n;
-                }
+            for (uint32_t k = 0; k < ks && !(DBG & 1);) {  // DBG: bounds for PREFILL.md, 1 no products, 2 no weight stream
+                const uint32_t kk = k0 + k, o = kk % kg, n = kg - o < ks - k ? kg - o : ks - k;
+                mm<F>(CB_IN, CB_W, i * ks + k, at_group(kk / kg, left) + o * cols + c, 0, ct, 1, ks, n, cols);
+                k += n;
             }
             to_pack();
             for (uint32_t t = 0; t < ct; ++t) put(t, CB_A32, P + base + i * cols + c + t);
@@ -170,26 +165,25 @@ ALWI void mm_batch(uint32_t ks, uint32_t cols, const Blk (&blk)[BB], uint32_t le
         }
     }
 }
+ALWI void w_wait(uint32_t groups) { if (!(DBG & 2)) cb_wait_front(CB_W, groups * 24); }
+ALWI void w_pop(uint32_t groups) { if (!(DBG & 2)) cb_pop_front(CB_W, groups * 24); }
 // Matmul over the activation ring: 26 blocks of ks K-tiles; `sets` weight matrices of `cols` columns share them, their
 // groups interleaved block by block (weights.cpp).
 template <ckernel::MathFidelity F>
 void mm_ring(uint32_t ks, uint32_t cols, uint32_t sets) {
-    const uint32_t gb = ks * cols / 24, kg = 24 / cols;  // groups per block and matrix, K-tiles per group
+    const uint32_t gb = ks * cols / 24;  // groups per block and matrix
     mm_init<F>(CB_IN, CB_W, 0, cols == 8 ? 4 : 3, 1, ks);
     out_fmt(CB_A32);
     pack_reconfig_l1_acc(0);
-    for (uint32_t b = 0; b < 26; b += BB) {
-        cb_wait_front(CB_IN, BB * 8 * R);
-        if (!(DBG & 2)) cb_wait_front(CB_W, BB * sets * gb * 24);
-        const uint32_t left = groups_left();
+    for (uint32_t b = 0; b < 26; ++b) {
+        cb_wait_front(CB_IN, 8 * R);
         for (uint32_t m = 0; m < sets; ++m) {
-            Blk blk[BB];
-            for (uint32_t q = 0; q < BB; ++q) blk[q] = {q * 8 * R, (q * sets + m) * gb * kg};
-            mm_batch<F>(ks, cols, blk, left, m * cols * R);
+            w_wait(gb);
+            mm_block<F>(ks, cols, 0, m * cols * R);
+            w_pop(gb);
         }
         if (b == 0) pack_reconfig_l1_acc(1);
-        cb_pop_front(CB_IN, BB * 8 * R);
-        if (!(DBG & 2)) cb_pop_front(CB_W, BB * sets * gb * 24);
+        cb_pop_front(CB_IN, 8 * R);
     }
     pack_reconfig_l1_acc(0);
 }
@@ -201,21 +195,15 @@ void mm_o() {
     out_fmt(CB_A32);
     pack_reconfig_l1_acc(0);
     uint32_t k = (4 * h0) % 3, popped = 0;  // K position in the group sequence
-    for (uint32_t b = 0; b < 8; b += BB) {
-        Blk blk[BB];
-        uint32_t need = 0;
-        for (uint32_t q = 0; q < BB; ++q) {
-            blk[q] = {q * 8 * R, k - 3 * popped};
-            need = (k + 4 + 2) / 3 - popped;
-            k += (h0 + b + q) % 8 == 7 ? 5 : 4;
-        }
-        cb_wait_front(CB_IN, BB * 8 * R);
-        if (!(DBG & 2)) cb_wait_front(CB_W, need * 24);
-        mm_batch<F>(4, 8, blk, groups_left(), 0);
+    for (uint32_t b = 0; b < 8; ++b) {
+        cb_wait_front(CB_IN, 8 * R);
+        w_wait((k + 4 + 2) / 3 - popped);
+        mm_block<F>(4, 8, k - 3 * popped, 0);
         if (b == 0) pack_reconfig_l1_acc(1);
-        const uint32_t full = b + BB == 8 ? n : k / 3;
-        cb_pop_front(CB_IN, BB * 8 * R);
-        if (!(DBG & 2)) cb_pop_front(CB_W, (full - popped) * 24);
+        k += (h0 + b) % 8 == 7 ? 5 : 4;
+        const uint32_t full = b == 7 ? n : k / 3;
+        cb_pop_front(CB_IN, 8 * R);
+        w_pop(full - popped);
         popped = full;
     }
     pack_reconfig_l1_acc(0);

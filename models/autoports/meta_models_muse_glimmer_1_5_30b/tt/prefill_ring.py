@@ -110,7 +110,7 @@ class Plan:
     R: int  # tile rows per core of a half-chunk of 128 R tokens
     NH: int = 1  # half-chunks in flight: the all-reduce of one runs under the matmuls of the other
     w_slots: int = 0
-    in_slots: int = 4  # even: compute takes the ring blocks in pairs
+    in_slots: int = int(os.environ.get("PF_IN", 3))
     kv_half: int = 2
     limit: int = 1_250_000  # CB bytes: leaves 200 KB at the top of L1 to decode and the sampler
     regions: dict = field(default_factory=dict)
@@ -129,7 +129,7 @@ class Plan:
         self.regions, self.arena = off, o
         rest = lambda: self.limit - (o + self.in_slots * 8 * R * T16 + 2 * self.kv_half * KV_BYTES + 4 * R * 1088 + 4096)  # noqa: E731
         self.w_slots = self.w_slots or min(40, rest() // (24 * 1088))
-        assert self.w_slots >= 9, (R, N, rest())
+        assert self.w_slots >= 4, (R, N, rest())
 
     @property
     def ctrl_bytes(self):
@@ -260,7 +260,7 @@ class Prefill:
         d |= {f"CB_{k}": v for k, v in CB.items()} | {f"SEM_{k}": v for k, v in SEM.items()}
         d |= {f"O_{k}": v for k, v in plan.regions.items()}
         d |= {"EXP_FAST": self.fid["EXP"], "DBG": self.fid["DBG"], "W_TRIDS": int(os.environ.get("PF_TRIDS", 4)), "W_VC": int(os.environ.get("PF_VC", 0)),
-              "W_FWD": int(os.environ.get("PF_FWD", 1)), "BB": int(os.environ.get("PF_BB", 2))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
+              "W_FWD": int(os.environ.get("PF_FWD", 1))} | {f"{k}_FID": v for k, v in self.fid.items() if k not in ("EXP", "DBG")}
         defs = [(k, str(v)) for k, v in d.items()]
         grid = ttnn.CoreRangeSet([ttnn.CoreRange(CC(0, 0), CC(10, 9))])
         fmt = lambda n, dt, pg: ttnn.CBFormatDescriptor(CB[n], dt, pg)  # noqa: E731
