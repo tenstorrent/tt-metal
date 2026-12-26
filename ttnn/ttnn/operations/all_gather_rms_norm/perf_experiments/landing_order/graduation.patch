@@ -1,0 +1,219 @@
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/all_gather_rms_norm_program_descriptor.py
+@@ -64,6 +64,7 @@
+ EX2PE_PAGES = 8  # stock's im4_t
+ PORT_CB_BYTES = 112 * 1024  # port chunk CB budget (fabric_all_gather: 4 chunks per batch best)
+ COUNTER_WORDS = 256  # landing-counter words per core in the persistent scratch: rows_per_stats * G must fit
++LANDING_LAG_ROWS = 4  # landing-order pacing: rows a gated port lags its upstream port (measured best of 1..8)
+ 
+ 
+ def build_groups(mesh_shape, cluster_axis):
+@@ -257,7 +258,9 @@
+     free = sorted(allowed - port_union, key=lambda c: (abs(c[0] - cx) + abs(c[1] - cy), c[1], c[0]))
+     hub = free[0]
+     workers = sorted(allowed - port_union - {hub}, key=lambda c: (c[1], c[0]))
+-    result = dict(chips=chips, G=G, num_links=num_links, hub=hub, workers=workers, grid=(grid.x, grid.y))
++    result = dict(
++        chips=chips, G=G, num_links=num_links, hub=hub, workers=workers, grid=(grid.x, grid.y), cluster_axis=cluster_axis
++    )
+     _PLAN_CACHE[key] = (mesh_device, result)
+     return result
+ 
+@@ -306,6 +309,32 @@
+     return total
+ 
+ 
++def _port_rows(Mt, Wt, num_banks, link, num_links):
++    """Rows in which one port has at least one chunk (replica of for_each_own_chunk's class dealing)."""
++    nj = min(Wt, num_banks)
++    cls, rows = 0, 0
++    for _ in range(Mt):
++        mine = False
++        for _ in range(nj):
++            mine = mine or cls == link
++            cls = (cls + 1) % num_links
++        rows += int(mine)
++    return rows
++
++
++def _pacing(G, p, d):
++    """Landing-order pacing roles of chip p's port in direction d (group-local index, line schedule).
++
++    Every receiver wants the slices in column order. Measured on a 1x4 line: east, the slice injected at the last
++    hop (E_{G-2}) gets a fair share and lands early, E_0 dominates E_1 (wanted); west, W_1 gets a fair share at the
++    last hop (wanted), the far-end slice W_{G-1} starves W_{G-2}. So E_p (p >= 2) lags E_{p-1} and W_p (p >= 3)
++    lags W_{p-1}; gating E_1 or W_2 measured slower (W_2's signal would ride the starved E_1). Returns
++    (gate, sig: signal next fwd, relay: forward sibling's progress to next bwd, up: report to sibling fwd)."""
++    if d == "fwd":
++        return (p >= 2, 1 <= p and p + 1 <= G - 2, 2 <= p <= G - 2, False)
++    return (p >= 3, False, False, 2 <= p <= G - 2)
++
++
+ def _f32_bits(x):
+     return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+ 
+@@ -503,6 +532,8 @@
+         for k in range(w["norm_rows"]):
+             targets[w["norm_row0"] + k].append((wv[wi].x << 16) | (wv[wi].y << 8) | k)
+ 
++    grp_of = {c: grp for grp in build_groups(tuple(mesh_device.shape), pl["cluster_axis"]) for c in grp}
++    port_xy = lambda c, dd, l: (lambda v: (v.x << 16) | v.y)(virt(chips[c]["ports"][(dd, l)]))
+     mesh_desc = ttnn.MeshProgramDescriptor()
+     for coord, ch in chips.items():
+         p = ch["p"]
+@@ -553,6 +584,12 @@
+             ready_target = ready_bwd_addr if d == "fwd" else ready_fwd_addr
+             args = [out_addr, Mt, GWt, Wt, p, l, num_links, total, int(pn.chip_id), int(pn.mesh_id)] + hops
+             args += [int(l == 0), ready_target, hv.x, hv.y, counters_addr, rps, n_stats] + stats_coords
++            gate, sig, relay, up = _pacing(G, p, d)
++            nxt = grp_of[coord][p + 1] if p + 1 < G else None
++            args += [LANDING_LAG_ROWS, _port_rows(Mt, Wt, num_banks, l, num_links), int(gate)]
++            args += [int(sig), port_xy(nxt, "fwd", l) if sig else 0]
++            args += [int(relay), port_xy(nxt, "bwd", l) if relay else 0]
++            args += [int(up), port_xy(coord, "fwd", l) if up else 0]
+             rt_counts[("s", cx, cy)] = len(args)
+             args += list(
+                 ttnn.setup_fabric_connection(
+--- a/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
++++ b/ttnn/ttnn/operations/all_gather_rms_norm/kernels/all_gather_rms_norm_port_sender.cpp
+@@ -11,6 +11,16 @@
+ //   go    : wait until the hub says every chip in my direction has started this call;
+ //   data  : the chunks the port reader stages (own slice), into the same output pages of every chip in range; the
+ //           link's last chunk of row r is a fused write + increment of counter[slot(r)][p] on row r's stats core.
++//   order : landing-order pacing. The routers favour forwarded traffic over a chip's own injection, so on the
++//           busiest links the slices would land out of column order (east: the slice injected at the last hop lands
++//           first; west: the far-end slice starves the next one), leaving whole slices of the last row for the
++//           statistics chain after the last landing. A gated port sends its k-th row only once its upstream
++//           same-direction port has finished min(k + lag, R) rows (R = rows with chunks on this link), so it lands
++//           `lag` rows behind. Progress arrives as increments of a gate word in this port core's persistent
++//           scratch: a forward port signals the next chip's forward port with a 1-hop header-only packet after each
++//           row; a backward port's progress has to travel east, so it increments its sibling forward port's relay
++//           word (local NoC) and that port forwards each increment to the next chip's backward port. The words are
++//           re-armed by decrement at the end (zero at every call boundary; the ready fence orders calls).
+ 
+ #include <cstdint>
+ 
+@@ -49,7 +59,7 @@
+     constexpr uint32_t sem_go = get_compile_time_arg_val(6);
+     constexpr auto out_args = TensorAccessorArgs<7>();
+     constexpr uint32_t chunk_bytes = run_pages * page_bytes;
+-    constexpr uint32_t num_headers = group + 1;  // data ring + the ready header
++    constexpr uint32_t num_headers = group + 3;  // data ring + the ready header + 2 pacing-signal headers
+ 
+     size_t a = 0;
+     const uint32_t out_addr = get_arg_val<uint32_t>(a++);
+@@ -75,6 +85,16 @@
+     const uint32_t n_stats = get_arg_val<uint32_t>(a++);
+     const uint32_t stats_idx = a;  // n_stats x (x << 16 | y): stats core of rows [s*rps, (s+1)*rps)
+     a += n_stats;
++    // landing-order pacing (scratch words on this port core: 0 gate, 1 relay)
++    const uint32_t lag_rows = get_arg_val<uint32_t>(a++);   // rows the upstream port must be ahead
++    const uint32_t link_rows = get_arg_val<uint32_t>(a++);  // R: rows with chunks on this link (same upstream)
++    const uint32_t gate_en = get_arg_val<uint32_t>(a++);    // wait on my gate word before each row
++    const uint32_t sig_en = get_arg_val<uint32_t>(a++);     // after each row: +1 on the next chip's fwd gate word
++    const uint32_t sig_xy = get_arg_val<uint32_t>(a++);
++    const uint32_t relay_en = get_arg_val<uint32_t>(a++);   // forward my relay word's increments: next chip's bwd gate
++    const uint32_t relay_xy = get_arg_val<uint32_t>(a++);
++    const uint32_t up_en = get_arg_val<uint32_t>(a++);      // after each row: +1 on my sibling fwd port's relay word
++    const uint32_t up_xy = get_arg_val<uint32_t>(a++);
+ 
+     const auto out = TensorAccessor(out_args, out_addr, page_bytes);
+     auto conn = WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(a);  // appended last
+@@ -83,6 +103,35 @@
+         hdrs[h] = PacketHeaderPool::allocate_header();
+         route_mcast(hdrs[h], dst_chip_id, dst_mesh_id, hops);
+     }
++    // 1-hop signal headers with constant targets: sent non-blocking (a resend while the previous copy is still being
++    // read sends the same bytes)
++    volatile tt_l1_ptr PACKET_HEADER_TYPE* sig_hdr = hdrs[group + 1];
++    volatile tt_l1_ptr PACKET_HEADER_TYPE* relay_hdr = hdrs[group + 2];
++    {
++        uint16_t hops1[4];
++        for (uint32_t i = 0; i < 4; ++i) {
++            hops1[i] = hops[i] != 0 ? 1 : 0;  // the first-hop neighbour only
++        }
++        route_mcast(sig_hdr, dst_chip_id, dst_mesh_id, hops1);
++        route_mcast(relay_hdr, dst_chip_id, dst_mesh_id, hops1);
++        sig_hdr->to_noc_unicast_atomic_inc(
++            NocUnicastAtomicIncCommandHeader{get_noc_addr(sig_xy >> 16, sig_xy & 0xffff, counters), 1, true});
++        relay_hdr->to_noc_unicast_atomic_inc(
++            NocUnicastAtomicIncCommandHeader{get_noc_addr(relay_xy >> 16, relay_xy & 0xffff, counters), 1, true});
++    }
++    volatile tt_l1_ptr uint32_t* gate_word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counters);
++    volatile tt_l1_ptr uint32_t* relay_word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counters + 4);
++    uint32_t relayed = 0;
++    auto send_hdr = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* sh) {
++        conn.wait_for_empty_write_slot();
++        conn.send_payload_flush_non_blocking_from_address(reinterpret_cast<uint32_t>(sh), sizeof(PACKET_HEADER_TYPE));
++    };
++    auto pump_relay = [&]() {
++        while (relayed < *relay_word) {
++            send_hdr(relay_hdr);
++            ++relayed;
++        }
++    };
+     conn.open();
+     {
+         MaybeDeviceZoneScope("AGR-PS-FENCE");
+@@ -99,6 +148,7 @@
+         MaybeDeviceZoneScope("AGR-PS-DATA");
+         uint32_t chunks_left = total;
+         uint32_t h = 0, unflushed = 0;
++        uint32_t k_rows = 0, cur_row = 0xffffffffu;
+         for_each_own_chunk(
+             rows,
+             GWt,
+@@ -109,6 +159,21 @@
+             link,
+             num_links,
+             [&](uint32_t r, uint32_t, uint32_t out_page, uint32_t n, bool last_of_row) {
++                if (relay_en) {
++                    pump_relay();
++                }
++                if (r != cur_row) {  // first chunk of my k-th row
++                    cur_row = r;
++                    if (gate_en) {
++                        const uint32_t need_up = k_rows + lag_rows < link_rows ? k_rows + lag_rows : link_rows;
++                        while (*gate_word < need_up) {
++                            if (relay_en) {
++                                pump_relay();
++                            }
++                        }
++                    }
++                    ++k_rows;
++                }
+                 cb_wait_front(cb, run_pages * (unflushed + 1));
+                 const uint32_t src = get_read_ptr(cb) + unflushed * chunk_bytes;
+                 const uint32_t bytes = n * page_bytes;
+@@ -143,6 +208,14 @@
+                 conn.wait_for_empty_write_slot();
+                 conn.send_current_slot_non_blocking(src, bytes, reinterpret_cast<uint32_t>(hdr));
+ #endif
++                if (last_of_row) {
++                    if (sig_en) {
++                        send_hdr(sig_hdr);
++                    }
++                    if (up_en) {
++                        noc_semaphore_inc(get_noc_addr(up_xy >> 16, up_xy & 0xffff, counters + 4), 1);
++                    }
++                }
+                 --chunks_left;
+                 if (++unflushed == group || chunks_left == 0) {
+                     noc_async_writes_flushed();
+@@ -151,6 +224,16 @@
+                 }
+             });
+     }
++    if (relay_en) {  // my sibling's rows may outlast mine
++        while (relayed < link_rows) {
++            pump_relay();
++        }
++        noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(relay_word)), 0u - link_rows);
++    }
++    if (gate_en) {  // re-arm
++        noc_semaphore_wait_min(gate_word, link_rows);
++        noc_semaphore_inc(get_noc_addr(reinterpret_cast<uint32_t>(gate_word)), 0u - link_rows);
++    }
+     conn.close();
+     noc_async_write_barrier();
+     noc_async_atomic_barrier();

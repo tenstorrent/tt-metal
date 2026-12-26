@@ -867,7 +867,30 @@
     "note": "One family: the order is as reliable as that family's ranking."
    },
    "calculator": "b7fbc535c06dac99",
-   "measurements": []
+   "measurements": [
+    {
+     "group": "current_batch4",
+     "measured_ns": 20600.0,
+     "measured_at": "2026-12-26T07:28:23+00:00",
+     "recorded_utc": "2026-12-26T07:28:38.968494+00:00",
+     "estimate_ns": 22349.629629629628,
+     "error_pct": 8.49334771664867,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    },
+    {
+     "group": "stats_reader batch=16",
+     "measured_ns": 10736.0,
+     "measured_at": "2026-12-26T07:27:35+00:00",
+     "recorded_utc": "2026-12-26T07:28:39.057449+00:00",
+     "estimate_ns": 17503.703703703704,
+     "error_pct": 63.03747861124911,
+     "frozen_first": true,
+     "verdict": "recorded: estimates rank schedules only; compare the measured candidates' order with the estimated order",
+     "note": ""
+    }
+   ]
   }
  ]
 }

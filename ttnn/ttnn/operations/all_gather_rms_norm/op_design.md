@@ -46,6 +46,7 @@ accumulated over the full row in stock's block order on one core — so the full
 | Stock path replaced | 222.4 µs (all_gather 123-132 + rms_norm 90.6) | feature_spec |
 | Earlier pilot (norm-first, not bit-exact) | 155.2 µs fastest chip | its verification report |
 | **Measured, Phase 0** | **fastest chip 176,985 ns, slowest 178,630 ns** (4.91x SOL; vs roofline 112.6 µs +64 µs: the tail after the last in-order landing) | `perf_focus_measure.py` (eval/ccl_perf protocol, 5 experiments; the golden `perf_measure.py` collects nothing on this 4x1 system mesh) |
+| **Measured, Perf 1** | **fastest chip 149,292 ns, slowest 150,932 ns** (4.14x SOL; stats chain in DEST + FPU square, resident rows L1->L1 normalize, packed scatter packets: changelog Perf 1) | `perf_focus_measure.py` (eval/ccl_perf, 5 experiments) |
 
 Calculator notes. `pipeline_spec.py --sweep` refuses (`tensor x: axis w has 44 tiles per chip, pipeline.axes says
 None`: no all-gather of a replicated output; the schema has no multicast pattern) — `pipeline_spec.json` keeps the
