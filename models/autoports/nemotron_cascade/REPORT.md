@@ -1,4 +1,4 @@
-Current item — recurrent placement and prompt transfer results | 2026-12-26T16:39:39Z | Next — verify physical floors on 65950df9335 | B1 32768 DRAM 61.34%
+Current item — 128-token expert grouping by distinct rows | 2026-12-26T16:46:05Z | Next — verify physical floors on 65950df9335 | B1 32768 DRAM 61.34%
 
 ## Release gates
 
@@ -1317,3 +1317,9 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * f0d5b1d131a queued the two ring waits together and separately. The shared storage between CB2 and CB5 rules out removing the two product retirement barriers.
 
 * b3b280dd4f4 recurrent placement, 65.015 s, all 13 configurations agreed on all 16777216 logits. Control 4.53458 ms. At 0/12/24/36 input K tiles on writer, ms with 4:3 interleaved reader assignment 4.51666/4.50905/4.52929/4.56498, contiguous 48 workers 4.59306/4.58678/4.58658/4.64362, contiguous 60 workers 4.51508/4.51238/4.51934/4.55049. Use 4:3 and 12 tiles on B1 for integration. Marked Mamba 1569.66→1535.39 µs. Net 25.53 µs vs 50 expected.
+
+* ab1dfa2d42f packed independent prompts, 126.025 s. All 9,175,040 logits and 1,120,059,392 bytes of state matched serial prefill including seeded continuations. T128 B2/B4/B8 86.602/173.761/346.385→63.700/90.700/135.316 ms. Include in the next server trial.
+* 85c7df926ca, 50.012 s, exact, reject contiguous ring packets. E1/8 at T128 1.63077/1.52639 ms baseline, nine tiles 1.64837/1.56778, balanced 1.63613/1.55814, two half rings 1.76104/1.75051. T1024 3.31478/3.39140, 3.36256/3.44789, 3.36735/3.44910, 3.65252/3.73120. No .5 ms saving.
+* 4ba23e660ea, 23.004 s, exact. Grouping the shared projections and pulling their activations hurt E1/8/51 from 1.63205/1.52962/1.61059 to 1.72517/1.61483/1.69605 ms, pairing those pulls 1.73933/1.62664/1.71473, pushing the input 1.68651/1.57747/1.66466. All slower on identical tokens too. Reject, ~1.2 ms slower at best vs .30–.55 ms expected gain.
+* 637bf7b8f26, 19.003 s, exact. T128 Mamba output µs default 94.699, one tile as soon as ready 87.448, two 90.059, four again 95.381. With embedding 94.050/87.909/89.801/93.945. Attention output 94.853/87.308/89.686/94.700. Projected 23×7.251+6×7.545 = 212 µs vs 80–120 expected, exceeding isolated compute overlap. One tile default for T128. Keep the grouped pipeline for longer lengths.
+* Try independent expert row lists on T128. Estimate .45 h. Four scheduler workers need ~31 waves to fit the union of activated rows in 32 slots at each wave. Separate ascending lists pack ~90 routed experts plus 8 shared records and any overflows into ~17 waves. At 60 µs/wave from T1024 and ~115 µs startup, predict 1.135 ms/layer vs ~1.58. DRAM limits this to at least .927 ms for 92 experts, assuming perfect reuse. Target 5–9 ms overall. Test each shortened tail including 1 token with untouched rows required to remain equal as well. Use only if exact, including accumulation order and TP.

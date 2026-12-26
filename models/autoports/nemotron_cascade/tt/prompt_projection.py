@@ -254,7 +254,7 @@ def _run(
     if sender_schedule >= 2:
         flags.append(("EARLY_ROWS", "1"))
         if groups == 1 and weight is not None and fp_output and scan is None and multicast != "unicast":
-            granule = int(os.getenv("CASCADE_POST_GRANULE", "4"))
+            granule = int(os.getenv("CASCADE_POST_GRANULE", "1"))
             if granule not in (1, 2, 4):
                 raise ValueError("Unknown T128 post projection granularity")
             if granule < 4:
