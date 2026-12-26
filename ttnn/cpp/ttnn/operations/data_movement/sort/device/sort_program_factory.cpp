@@ -886,7 +886,7 @@ ttnn::device_operation::ProgramArtifacts SortProgramFactoryCrossCoreDataExchange
     // UINT16 inputs are excluded from this factory by
     // SortDeviceOperation::select_program_factory: any UINT16 above the SingleCore
     // threshold is routed to SortProgramFactorySingleRowMultiCore
-    // (`!is_uint16 && Wt <= total_number_of_tiles_for_hybrid_approach`) because the
+    // (the `!is_uint16` term of its CrossCore condition) because the
     // CrossCore factory has no UInt16 <-> Float32 conversion DFBs.  Guard with
     // TT_FATAL (not TT_ASSERT — which compiles out in release builds) so a broken
     // routing invariant fails loudly instead of silently sorting UINT16 keys in
