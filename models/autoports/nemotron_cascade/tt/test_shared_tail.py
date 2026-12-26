@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare cached shared weights and contiguous-row moves at all four shared wave counts."""
 
+import argparse
 import statistics
 import time
 
@@ -13,7 +14,7 @@ from .layer import Weights, run, upload
 from .model import host_tensor, load_layer
 
 
-def test(mesh):
+def test(mesh, carry=False, repeat=False):
     hidden = torch.load("/tmp/cascade-reference/short.pt", weights_only=True, mmap=True)["hidden"]
     weights = Weights()
     out = upload(mesh, torch.zeros(4, 128, 2688), True)
@@ -21,10 +22,24 @@ def test(mesh):
     timings = ttnn.to_device(host_tensor(mesh, torch.zeros(100, 32, dtype=torch.int32)), mesh)
     for i in (1, 8, 51):
         layer = load_layer(mesh, weights, i, "E", 16)
-        x = upload(mesh, hidden[i].float().reshape(128, 2688), dtype=ttnn.float32)
+        values = hidden[i].float().reshape(128, 2688)
+        if repeat:
+            values = values[0:1].repeat(128, 1)
+        x = upload(mesh, values, dtype=ttnn.float32)
 
         def step(mask, stamps=None):
-            run(mesh, 32, x=x, output=out, metadata=meta, prompt_groups=True, shared_tail=mask, timing=stamps, **layer)
+            run(
+                mesh,
+                32,
+                x=x,
+                output=out,
+                metadata=meta,
+                prompt_groups=True,
+                shared_tail=3 if carry else mask,
+                carry_expert=mask if carry else 0,
+                timing=stamps,
+                **layer,
+            )
 
         def read():
             return torch.stack([ttnn.to_torch(t).clone() for t in ttnn.get_device_tensors(out)])
@@ -43,7 +58,16 @@ def test(mesh):
                         expected = actual
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                     stats = ttnn.to_torch(ttnn.get_device_tensors(timings)[0]).long()[0]
-                    assert int(stats[21] - stats[23]) == (2 * ((n - 1) // 32) if mask & 1 else 0)
+                    if carry:
+                        if mask == 0:
+                            target = stats[21] - 2 * ((n - 1) // 32)
+                        for which, flag in ((23, 1), (24, 2)):
+                            if mask & flag:
+                                assert stats[22] + 2 <= stats[which] <= target
+                            else:
+                                assert stats[which] == target
+                    else:
+                        assert int(stats[21] - stats[23]) == (2 * ((n - 1) // 32) if mask & 1 else 0)
                     if n == 128:
                         step(mask)
                         ttnn.synchronize_device(mesh)
@@ -69,6 +93,8 @@ def test(mesh):
                             "slices",
                             int(stats[21]),
                             int(stats[23]),
+                            int(stats[24]),
+                            int(stats[22]),
                             "ms",
                             round(statistics.median(samples), 5),
                             flush=True,
@@ -80,6 +106,10 @@ def test(mesh):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--carry", action="store_true")
+    parser.add_argument("--repeat", action="store_true")
+    args = parser.parse_args()
     torch.set_num_threads(4)
     dev = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
@@ -88,6 +118,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        test(dev)
+        test(dev, args.carry, args.repeat)
     finally:
         ttnn.close_mesh_device(dev)

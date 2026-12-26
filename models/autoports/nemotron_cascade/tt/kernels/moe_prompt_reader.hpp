@@ -135,6 +135,9 @@ inline void prompt_reader(uint32_t core) {
 #if SHARED_TAIL & 1
     uint32_t issued = 0;
 #endif
+#ifdef CARRY_EXPERT
+    WaveOwners owners;
+#endif
     for (uint32_t g = 0; g < plan[0]; ++g) {
         auto wave = plan + header + g * stride;
 #if SHARED_TAIL & 1
@@ -148,14 +151,25 @@ inline void prompt_reader(uint32_t core) {
         }
         issued += wave[0];
 #endif
-        if (core < wave[0] * 15) {
-            const uint32_t first = wave[2 + core / 15] * 1260 + core % 15;
+#ifdef CARRY_EXPERT
+        const auto column = owners.column(core);
+        const auto skip_up = (CARRY_EXPERT & 2) && owners.held && column < 15;
+        const uint32_t skip_down = (CARRY_EXPERT & 1) && owners.held;
+        issued -= skip_down;
+        owners.advance(wave, g + 1 < plan[0]);
+#else
+        const auto column = core;
+        constexpr bool skip_up = false;
+        constexpr uint32_t skip_down = 0;
+#endif
+        if (column < wave[0] * 15 && !skip_up) {
+            const uint32_t first = wave[2 + column / 15] * 1260 + column % 15;
             for (uint32_t k = 0; k < 84; k += 12) {
                 fetch<expert_up_bytes>(expert_up, get_arg_val<uint32_t>(16), first + k * 15, 12, 15);
             }
         }
         if (core < 84) {
-            for (uint32_t i = 0; i < wave[0]; ++i) {
+            for (uint32_t i = skip_down; i < wave[0]; ++i) {
                 fetch<expert_down_bytes>(15, get_arg_val<uint32_t>(17), wave[2 + i] * 1260 + core, 15, 84);
             }
         }

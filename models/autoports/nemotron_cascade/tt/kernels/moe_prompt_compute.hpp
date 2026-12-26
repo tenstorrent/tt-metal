@@ -52,10 +52,21 @@ inline void prompt_compute(uint32_t core) {
         const uint32_t width = steps * 15;
 #else
         constexpr uint32_t steps = 1;
+#ifdef CARRY_EXPERT
+        const auto descriptor = read_tile_value(18, 0, g + 1);
+        const auto width = (descriptor & 7) * 15;
+        const auto column = descriptor >> 8;
+        const bool repeat = descriptor & 8;
+#else
         const auto width = read_tile_value(18, 0, g + 1) * 15;
+#endif
         const auto ktiles = width;
 #endif
+#ifdef CARRY_EXPERT
+        if (column < width) {
+#else
         if (core < width) {
+#endif
             cb_wait_front(2, 90);
             reconfig_data_format<SrcOrder::Reverse>(2, expert_up);
 #ifdef ABLATE_EXPERT
@@ -82,7 +93,10 @@ inline void prompt_compute(uint32_t core) {
             {
 #if (DENSE_TILES & 2) || (SHARED_TAIL & 1)
 #if SHARED_TAIL & 1
-                const bool hold = g >= shared_start && g + 1 < groups;
+                bool hold = g >= shared_start && g + 1 < groups;
+#if CARRY_EXPERT & 2
+                hold |= repeat && column >= width - 15;
+#endif
 #else
                 const auto hold = read_tile_value(18, 0, 96 + g);
 #endif
@@ -165,16 +179,28 @@ inline void prompt_compute(uint32_t core) {
                     }
                 } else
 #endif
-                    for (uint32_t k = 0; k < ktiles; k += 5) {
-                        cb_wait_front(15, 5);
-#ifdef ABLATE_EXPERT
-                        if (!(get_arg_val<uint32_t>(19) & 4))
-#endif
-                            for (uint32_t j = 0; j < 5; ++j) {
-                                matmul_tiles(5, 15, s * 15 + k + j, j, 0);
-                            }
-                        cb_pop_front(15, 5);
+#if CARRY_EXPERT & 1
+                    for (uint32_t k = 0; k < ktiles; k += 15) {
+                        cb_wait_front(15, 15);
+                        for (uint32_t j = 0; j < 15; j++) {
+                            matmul_tiles(5, 15, k + j, j, 0);
+                        }
+                        if (k + 15 < ktiles || !repeat) {
+                            cb_pop_front(15, 15);
+                        }
                     }
+#else
+                for (uint32_t k = 0; k < ktiles; k += 5) {
+                    cb_wait_front(15, 5);
+#ifdef ABLATE_EXPERT
+                    if (!(get_arg_val<uint32_t>(19) & 4))
+#endif
+                        for (uint32_t j = 0; j < 5; ++j) {
+                            matmul_tiles(5, 15, s * 15 + k + j, j, 0);
+                        }
+                    cb_pop_front(15, 5);
+                }
+#endif
 #endif
 
                 tile_regs_commit();

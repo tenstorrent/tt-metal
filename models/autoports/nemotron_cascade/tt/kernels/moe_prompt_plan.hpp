@@ -25,6 +25,30 @@ inline void clear(uint32_t p, uint32_t size) {
     noc_async_read_barrier();
 }
 inline uint32_t offset(uint32_t t) { return (t >> 5) * 1024 + ((t >> 4) & 1) * 512 + (t & 15) * 16; }
+#ifdef CARRY_EXPERT
+// Maps a contiguous sequence of logical slices onto a circular set of
+// six worker groups. When a routed slice crosses a 32-row boundary, its
+// final worker becomes the initial worker of the next wave.
+struct WaveOwners {
+    uint32_t first = 0;
+    bool held = false;
+    uint32_t column(uint32_t core) const {
+        if (core >= 90) {
+            return 90;
+        }
+        const auto offset = first * 15;
+        return core >= offset ? core - offset : 90 + core - offset;
+    }
+    bool advance(Words wave, bool more) {
+        const auto n = wave[0];
+        held = more && wave[2 + n - 1] < 128 && wave[2 + n - 1] == wave[stride + 2];
+#if CARRY_EXPERT & 2
+        first = held ? (first + n - 1) % 6 : 0;
+#endif
+        return held;
+    }
+};
+#endif
 #ifdef SHARE_UP
 // Records of one expert are contiguous. Count partners from the start
 // of each run, ignoring any columns still resident at this wave.

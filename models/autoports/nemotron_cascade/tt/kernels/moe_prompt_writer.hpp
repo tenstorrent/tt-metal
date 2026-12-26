@@ -7,7 +7,7 @@
 #endif
 #ifdef LINE_EXCHANGE
 #include "redistribute.hpp"
-inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t output) {
+inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t output, uint32_t logical = 100) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 2) {
         barrier(core);
@@ -15,7 +15,7 @@ inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t 
     }
 #endif
 #if LINE_EXCHANGE >= 6
-    relay_tiles<LINE_EXCHANGE == 7, LINE_EXCHANGE == 8>(core, width, input, output);
+    relay_tiles<LINE_EXCHANGE == 7, LINE_EXCHANGE == 8>(core, width, input, output, logical);
 #else
     redistribute<LINE_EXCHANGE != 4, LINE_EXCHANGE != 5>(core, width, input, output);
 #endif
@@ -681,27 +681,54 @@ inline void prompt_writer(uint32_t core) {
     list[96] = plan[0];
     list[97] = 0;
 #endif
+#ifdef CARRY_EXPERT
+    WaveOwners owners;
+    uint32_t repeats = 0;
+#endif
     for (uint32_t g = 0; g < plan[0]; ++g) {
         list[g + 1] = plan[header + g * stride];
 #if SHARED_TAIL & 1
         if (plan[header + g * stride + 2] == 128 && list[96] == plan[0]) {
             list[96] = g;
+#if CARRY_EXPERT & 1
+            list[97] = (slices - repeats) % 6 == 5;
+#else
             list[97] = slices % 6 == 5;
+#endif
         }
         if (g <= list[96])
 #endif
             issued += list[g + 1];
         slices += list[g + 1];
+#ifdef CARRY_EXPERT
+        const uint32_t col = owners.column(core);
+        const bool next = owners.advance(plan + header + g * stride, g + 1 < plan[0]);
+        repeats += next;
+        // Low bits hold the original slice count. Compute and writer
+        // share this row's physical-to-logical mapping.
+        list[g + 1] |= (next << 3) | (col << 8);
+#endif
     }
 #ifdef STAGE_TIMES
     words(get_write_ptr(36))[21] = slices;
     words(get_write_ptr(36))[23] = issued;
     words(get_write_ptr(36))[24] = issued;
+#if CARRY_EXPERT & 1
+    words(get_write_ptr(36))[23] = issued - repeats;
+#endif
+#if CARRY_EXPERT & 2
+    words(get_write_ptr(36))[24] = issued - repeats;
+#endif
 #endif
     cb_push_back(18, 1);
     for (uint32_t g = 0; g < plan[0]; ++g) {
         auto wave = plan + header + stride * g;
         const uint32_t width = wave[0] * 15;
+#ifdef CARRY_EXPERT
+        const auto column = list[g + 1] >> 8;
+#else
+        const auto column = core;
+#endif
         if (!g) {
             stamp(6);
         }
@@ -716,7 +743,7 @@ inline void prompt_writer(uint32_t core) {
         if (!g) {
             stamp(7);
         }
-        if (core < width) {
+        if (column < width) {
             cb_reserve_back(2, 90);
 #ifndef PUSH_WAVE
             pull_columns(core, get_write_ptr(22), 84, get_write_ptr(2));
@@ -724,7 +751,7 @@ inline void prompt_writer(uint32_t core) {
             cb_push_back(2, 90);
             cb_reserve_back(13, 1);
             auto gate = halves(get_write_ptr(13));
-            auto values = reinterpret_cast<Halves>(wave + 40) + 32 * (core / 15);
+            auto values = reinterpret_cast<Halves>(wave + 40) + 32 * (column / 15);
             for (uint32_t r = 0; r < 32; ++r) {
                 gate[offset(r)] = values[r];
             }
@@ -738,7 +765,7 @@ inline void prompt_writer(uint32_t core) {
             rearrange(wave, get_write_ptr(16), get_write_ptr(19), 4, false);
             cb_push_back(19, 1);
         }
-        if (core < width) {
+        if (column < width) {
             cb_wait_front(21, 1);
         }
 #if SPARSE_EXCHANGE & 2
@@ -761,13 +788,13 @@ inline void prompt_writer(uint32_t core) {
 #ifdef PUSH_WAVE
         // The barrier above protects the alias of up and down inputs.
 #if SPARSE_EXCHANGE & 2
-        if (core < width) {
+        if (column < width) {
             send_activation(core, wave);
         }
 #elif defined(LINE_EXCHANGE)
-        share_tiles(core, width, get_read_ptr(21), get_write_ptr(5));
+        share_tiles(core, width, get_read_ptr(21), get_write_ptr(5), column);
 #else
-        if (core < width) {
+        if (column < width) {
             push_column(core, get_read_ptr(21), 84, get_write_ptr(5));
         }
 #endif
@@ -788,7 +815,7 @@ inline void prompt_writer(uint32_t core) {
         if (g + 1 < plan[0]) {
             distribute_input(core, wave + stride);
         }
-        if (core < width) {
+        if (column < width) {
             cb_pop_front(21, 1);
         }
 #endif
@@ -802,7 +829,7 @@ inline void prompt_writer(uint32_t core) {
         }
 #ifndef LOOKAHEAD
         barrier(core);
-        if (core < width) {
+        if (column < width) {
             cb_pop_front(21, 1);
         }
 #endif

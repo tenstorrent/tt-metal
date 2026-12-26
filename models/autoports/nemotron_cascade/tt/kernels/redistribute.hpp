@@ -60,13 +60,16 @@ inline void redistribute(uint32_t core, uint32_t width, uint32_t src, uint32_t d
 // to the next worker in the vertical ring. Each hop writes a different
 // K range. Wait for data acknowledgement before notifying the receiver.
 template <bool reverse, bool horizontal = false, uint32_t payload = 2048>
-inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t dst) {
+inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t dst, uint32_t logical = 100) {
     static_assert(horizontal || payload == 2048);
     const uint32_t row = core / 10, col = core % 10;
-    if (core < width) {
+    // A producer can retain a column whose logical K index moved.
+    // Only the first scatter changes. Hops still use physical neighbors.
+    const uint32_t owner = logical == 100 ? core : logical;
+    if (owner < width) {
         for (uint32_t i = 0; i < 10; ++i) {
-            const uint32_t target = horizontal ? (row + i) % 10 * 10 + col : row * 10 + (col + i) % 10;
-            noc_async_write(src, peer_addr(target, dst + 2048 * core), payload);
+            const uint32_t target = horizontal ? (row + i) % 10 * 10 + owner % 10 : row * 10 + (col + i) % 10;
+            noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
         }
     }
     barrier(core);

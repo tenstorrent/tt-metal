@@ -94,6 +94,7 @@ def run(
     local_relay=0,
     share_up=0,
     shared_tail=0,
+    carry_expert=0,
     pipe_gather=0,
     overlap_gate=None,
     buffer_wave=True,
@@ -472,6 +473,10 @@ def run(
         if overlap_gate:
             assert long_prompt and batch_router and overlap_gate in (1, 2)
             defines.append(("OVERLAP_GATE", str(overlap_gate)))
+        if carry_expert:
+            assert not long_prompt and shared_tail & 1 and carry_expert in (1, 2, 3)
+            assert line_exchange == 8 and not lookahead and ablation is None
+            defines.append(("CARRY_EXPERT", str(carry_expert)))
         if shared_tail:
             assert not long_prompt and buffer_wave and pair_shared and not sparse_exchange and shared_tail in (1, 2, 3)
             defines.append(("SHARED_TAIL", str(shared_tail)))
