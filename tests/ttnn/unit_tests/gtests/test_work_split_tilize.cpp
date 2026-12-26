@@ -62,5 +62,12 @@ TEST(WorkSplitTilizeTest, ThrowingWrapperPreservesInvalidLimitDiagnostic) {
     }
 }
 
+// A one-core grid has no block size that leaves a core free; the split must then be one block, not one per tile.
+TEST(WorkSplitTilizeTest, OneCoreGridGetsOneBlock) {
+    const auto result =
+        work_split::compute_ncores_wh(/*grid_area=*/1, /*nblocks=*/128, /*width_tiles=*/64, /*height_tiles=*/2);
+    EXPECT_EQ(result.ncores, 1u);
+}
+
 }  // namespace
 }  // namespace ttnn
