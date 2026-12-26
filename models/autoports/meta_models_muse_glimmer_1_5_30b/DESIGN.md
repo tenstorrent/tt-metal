@@ -284,6 +284,17 @@ as a record arrives. tests/test_speculator.py on the boards, without a drafter: 
 host-sampled requests, greedy and sampled) all equal their plain text; the first run differed in 11 of 38 because the accepted anchor was not
 left where the verify reads it (accept.cpp). Host step = device cycle: 19.3 / 19.0 / 18.8 ms at 1 / 2 / 4 users, so the host adds nothing.
 
+**5 to 8 users (8c24fca0156): 8 groups of 2 rows, one draft each.** Verify step, ms, 8 groups of 2 / 4 groups of 4: 18.33 / 17.80 at 4K, 19.40 / 18.31 at 32K, 27.24 / 22.30 at 131K, 93.7 / 57.3 at 1M (8 users' KV); the drafter
+adds about 2.4. Same bits as one-row steps at all positions tried, up to 1M (tests/test_verify.py). On GPQA replies 1.82 tokens per cycle and user (8 replies, 1.76 to 1.89), so per token and user, against
+8 plain rows (expected above 4K):
+
+| ms per token | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| plain, 8 rows | 15.4 | 17.1 | 22.7 | 79.9 |
+| with one draft | 10.9 | 12.0 | 16.3 | 52.8 |
+
+More than 8 users decode plainly: 16 rows is the widest program.
+
 Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
 rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read
 once and four rows attend to it. Units of 16 would need 160 KB for the rows' partial sums and gain nothing: without any KV read the step takes

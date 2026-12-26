@@ -46,6 +46,9 @@ Class: the test asks more than the API promises on this text. It still counts as
 1 / 2 / 4 users 5.13 / 4.31 / 3.21 tokens per step (after the first 300 tokens 4.34 / 3.83 / 3.03; the fp32 drafter on other replies 4.07 / 3.53 / 2.78),
 21.9 / 21.6 / 21.6 ms per step, so 4.28 / 5.02 / 6.73 ms per token and user against 14.2 / ~15 / ~15 of plain decoding.
 
+**5 to 8 users (8c24fca0156, after b8):** 8 groups of 2 rows with one draft each. Expected 85 tokens/s per user against 65 plain, from the acceptance; measured on the same prompts 1.82 tokens per cycle of 19.8 ms, 10.9 ms per token: 92 tokens/s per user. Bit-equal
+to plain decoding (DESIGN.md). Estimated 1 h, took 0.4 h.
+
 ## Long evals
 | eval | build | result [95 %] | gate | card | wall time | output tokens/s, all users | steps sampled on the host |
 |---|---|---|---|---|---|---|---|
