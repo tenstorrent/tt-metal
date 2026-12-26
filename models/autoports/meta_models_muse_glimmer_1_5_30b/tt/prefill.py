@@ -114,7 +114,7 @@ class Plan:
     w_slots: int = 0
     in_slots: int = int(os.environ.get("PF_IN", 3))
     kv_half: int = 3  # half the KV ring, in blocks: three cores work on a head's blocks at a time, so 4 blocks in the ring stall them
-    limit: int = 1_250_000  # CB bytes, at most: Prefill passes less where the decode lanes' buffers leave less
+    limit: int = int(os.environ.get("PF_LIMIT", 1_250_000))  # CB bytes, at most: Prefill passes less where the decode lanes' buffers leave less (tests without the lanes: PF_LIMIT)
     regions: dict = field(default_factory=dict)
 
     def __post_init__(self):
