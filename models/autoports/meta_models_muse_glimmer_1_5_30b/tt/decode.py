@@ -288,6 +288,7 @@ class Decode:
             defs.append(("STALL", "1"))
         if os.environ.get("MUSE_MARKS"):  # tests: stage times of one layer
             defs.append(("MARKL", os.environ["MUSE_MARKS"]))
+        defs += [tuple(d.split("=")) for d in os.environ.get("MUSE_DEFS", "").split(",") if d and self.groups]  # tests: switches of single causes
         if os.environ.get("MUSE_NOKV"):  # tests: the attention's compute without its DRAM reads (sdpa_b.cpp)
             defs.append(("NOKV", "1"))
         rb, rn, rc, hb, hn, hc, cn, pn, pc, sb, sn, sc = (ttnn.RuntimeArgs() for _ in range(12))

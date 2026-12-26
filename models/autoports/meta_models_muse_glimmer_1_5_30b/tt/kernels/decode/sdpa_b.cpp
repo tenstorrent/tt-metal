@@ -52,7 +52,9 @@ void kernel_main() {
                 *get_cb_tiles_received_ptr(d::KRING) += d::KVB / 64;
                 continue;
 #endif
+#if !defined(T_ONE_NOC)
                 other ^= 1;
+#endif
                 s.block(p % 8, get_arg_val<uint32_t>(kv + l) + p / 8 * d::KVB, d::KVB, other);
             }
         }

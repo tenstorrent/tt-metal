@@ -79,6 +79,10 @@ struct Stream {
         pend_skip = 0;
         pos += len;
         ++n_issued;
+#if defined(T_CMD_WAIT)
+        while (!noc_cmd_buf_ready(x, read_cmd_buf)) {
+        }
+#endif
         while (retire()) {
         }
     }
