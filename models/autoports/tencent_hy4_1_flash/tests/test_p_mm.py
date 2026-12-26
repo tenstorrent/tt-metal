@@ -110,8 +110,9 @@ def main(layer, T, text, which, fid):
         s = f"RES {seg}: against the dequantised weights mean {e.mean():.2e} max {e.max():.2e}; chips equal {same}"
         if gold:
             gd = g.stage(layer, gold)[:T].float().numpy().reshape(T, -1)
+            f = (lambda v: 1 / (1 + np.exp(-v))) if seg == "gate" else (lambda v: v)  # this golden is behind the sigmoid
             if gd.shape == want.shape:
-                s += f"; against the golden {rel(full_out, gd).mean():.2e}, weights alone {rel(want, gd).mean():.2e}"
+                s += f"; against the golden {rel(f(full_out), gd).mean():.2e}, weights alone {rel(f(want), gd).mean():.2e}"
         print(s)
         if not (np.isfinite(full_out).all() and e.max() < 2e-2 and same):
             fails.append(seg)
