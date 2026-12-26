@@ -104,8 +104,8 @@ inline void llk_pack_untilize(
         local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].wr_entry_idx * l1_index_per_entry;
 
     for (std::uint32_t block_rt = 0; block_rt < block_rt_dim; block_rt++) {
-        const std::uint32_t dest_idx = block_rt * block_ct_dim + tile_dst_rt_offset;
-        const std::uint32_t l1_tile_idx = base_l1 + block_rt * y_stride + block_c_index * block_ct_dim;
+        const std::uint32_t dest_idx = (block_rt * block_ct_dim) + tile_dst_rt_offset;
+        const std::uint32_t l1_tile_idx = base_l1 + (block_rt * y_stride) + (block_c_index * block_ct_dim);
         _llk_pack_untilize_(dest_idx, l1_tile_idx, tensor_shape);
     }
 }

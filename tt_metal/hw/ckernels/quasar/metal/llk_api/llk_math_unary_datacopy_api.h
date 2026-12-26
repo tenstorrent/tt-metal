@@ -176,7 +176,7 @@ inline void llk_math_eltwise_unary_datacopy_block_route(
     const std::uint32_t start_dst_index, const std::uint32_t ntiles, const std::uint32_t operand) {
     if constexpr (src_b_bcast_type != BroadcastType::NONE) {
         // Broadcast (from SrcB or from DEST): one per-tile broadcast, pairing the unpack block's per-tile loop.
-        for (std::uint32_t dst_index = start_dst_index; dst_index < start_dst_index + ntiles; dst_index++) {
+        for (std::uint32_t dst_index = start_dst_index; dst_index < (start_dst_index + ntiles); dst_index++) {
             llk_math_eltwise_unary_datacopy<type, EN_32BIT_DEST, src_b_bcast_type, unpack_to_dest>(dst_index, operand);
         }
     } else if constexpr (!unpack_to_dest) {
@@ -184,7 +184,7 @@ inline void llk_math_eltwise_unary_datacopy_block_route(
         LLK_ASSERT(
             (start_dst_index + ntiles <= get_dest_max_tiles<DST_SYNC_MODE, EN_32BIT_DEST>()),
             "llk_math_eltwise_unary_datacopy_block: dst range exceeds dest capacity");
-        for (std::uint32_t dst_index = start_dst_index; dst_index < start_dst_index + ntiles; dst_index++) {
+        for (std::uint32_t dst_index = start_dst_index; dst_index < (start_dst_index + ntiles); dst_index++) {
             _llk_math_eltwise_unary_datacopy_(dst_index);
         }
     }

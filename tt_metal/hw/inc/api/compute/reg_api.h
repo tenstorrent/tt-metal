@@ -126,7 +126,7 @@ enum class DstClient : std::uint8_t {
 template <DstClient FROM, DstClient TO>
 ALWI void tile_regs_borrow() {
 #ifdef ARCH_QUASAR
-    if constexpr (TO != DstClient::UNPACK || UnpackToDestEn) {
+    if constexpr ((TO != DstClient::UNPACK) || UnpackToDestEn) {
         _llk_tile_regs_borrow_<FROM, TO>();
     }
 #endif
@@ -140,7 +140,7 @@ ALWI void tile_regs_borrow() {
 template <DstClient FROM, DstClient TO>
 ALWI void tile_regs_return() {
 #ifdef ARCH_QUASAR
-    if constexpr (TO != DstClient::UNPACK || UnpackToDestEn) {
+    if constexpr ((TO != DstClient::UNPACK) || UnpackToDestEn) {
         _llk_tile_regs_return_<FROM, TO>();
     }
 #endif

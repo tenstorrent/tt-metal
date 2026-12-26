@@ -235,7 +235,7 @@ inline void llk_unpack_tilizeA_B(
         SCALE_DATUM_SIZE(unpack_src_format[operandA_id], ckernel::trisc::FACE_C_DIM) >> 4;
     const std::uint32_t l1_index_per_entry =  // l1_index steps per entry
         entry_size_16B / (face_row_16B * tensor_shape_A.num_faces_c_dim);
-    const std::uint32_t l1_index_a = rd_entry_idx_a * l1_index_per_entry + tile_index_a;
+    const std::uint32_t l1_index_a = (rd_entry_idx_a * l1_index_per_entry) + tile_index_a;
 
     const std::uint32_t l1_index_b = dfb_ring_entry(
         local_dfb_interface_b,

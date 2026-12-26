@@ -367,8 +367,8 @@ ALWI void matmul_block_k(
             llk_unpack_AB_matmul(
                 in0_cb_id,
                 in1_cb_id,
-                in0_tile_index + k * in0_k_stride,
-                in1_tile_index + k * in1_k_stride,
+                in0_tile_index + (k * in0_k_stride),
+                in1_tile_index + (k * in1_k_stride),
                 ct_dim,
                 rt_dim,
                 kt_dim);
@@ -386,8 +386,8 @@ ALWI void matmul_block_k(
         matmul_block<row_mop>(
             in0_cb_id,
             in1_cb_id,
-            in0_tile_index + k * in0_k_stride,
-            in1_tile_index + k * in1_k_stride,
+            in0_tile_index + (k * in0_k_stride),
+            in1_tile_index + (k * in1_k_stride),
             idst,
             transpose,
             ct_dim,

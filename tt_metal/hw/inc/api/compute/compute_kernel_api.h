@@ -810,8 +810,8 @@ ALWI void silu_tile_init_pack() { PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init,
 #ifdef ARCH_QUASAR
 #define SFPU_REDUCE_SUPPORTED_FORMATS "Float32, Float16_b, Float16, Int32"
 constexpr bool sfpu_reduce_format_supported(DataFormat format) {
-    return format == DataFormat::Float32 || format == DataFormat::Float16_b || format == DataFormat::Float16 ||
-           format == DataFormat::Int32;
+    return (format == DataFormat::Float32) || (format == DataFormat::Float16_b) || (format == DataFormat::Float16) ||
+           (format == DataFormat::Int32);
 }
 #define SFPU_REDUCE_PROD_SUPPORTED_FORMATS "Float32, Float16_b, Float16"
 constexpr bool sfpu_reduce_prod_format_supported(DataFormat format) {
