@@ -231,9 +231,13 @@ class Model:
         self._copy(ids, self.ids)
         self._copy(meta.view(1, 32), self.meta)
 
-    def read(self, batch):
+    def read(self, batch, *, first=0):
+        # Take the requested rows from each shard before concatenating
+        # and converting. Full-tile consumers can still request 32 rows.
+        if first < 0 or batch < 1 or first + batch > 32:
+            raise ValueError("Logit window outside the final tile")
         return torch.cat(
-            [ttnn.to_torch(t).view(32, -1)[:batch] for t in ttnn.get_device_tensors(self.logits)], dim=1
+            [ttnn.to_torch(t).view(32, -1)[first : first + batch] for t in ttnn.get_device_tensors(self.logits)], dim=1
         ).float()
 
     def decode_device(self, tokens, start_pos, slots, page_table, *, reload_inputs, reload_page_table):

@@ -194,7 +194,7 @@ class Prompt:
             self.wide.inputs(tokens, pos, slot, restore=restore, save=save)
             ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
             index = (n - 1) % 32
-            return m.read(32)[index] if readout is None else readout(index)
+            return m.read(1, first=index)[0] if readout is None else readout(index)
         for group in (self.bulk, *self.intermediate, self.wide):
             if group is None or n < group.length or pos % 128:
                 continue
@@ -216,7 +216,7 @@ class Prompt:
                 )
                 ttnn.execute_trace(m.mesh, last if start + size == n else middle, cq_id=0, blocking=False)
             if n == stop:
-                return m.read(32)[-1] if readout is None else readout(31)
+                return m.read(1, first=31)[0] if readout is None else readout(31)
             return self.prefill(
                 tokens[stop:],
                 pos + stop,
@@ -241,4 +241,4 @@ class Prompt:
             trace = last if start + 32 >= n else middle
             ttnn.execute_trace(m.mesh, trace, cq_id=0, blocking=False)
         index = (n - 1) % 32
-        return m.read(32)[index] if readout is None else readout(index)
+        return m.read(1, first=index)[0] if readout is None else readout(index)

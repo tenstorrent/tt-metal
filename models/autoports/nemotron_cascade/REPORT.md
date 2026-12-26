@@ -1,4 +1,4 @@
-Current item — measure narrow inverse RMS and batched square sums | 2026-12-26T13:03:28Z | Next — verify pinned db4ecd5fea7 under vLLM | B1 32768 DRAM 61.05%
+Current item — restrict host prefill conversion to requested logits | 2026-12-26T13:05:33Z | Next — review multi-user overlap and server trial | B1 32768 DRAM 61.05%
 
 ## Release gates
 
@@ -1127,3 +1127,18 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 
 * db4ecd5fea7 replay of the five d6654 adapter fixtures. Exact across 508559360 logits including cached cases. In particular all 488 SWE-full cold targets see unchanged logits with 12693 input tokens. The HTTP response must now agree with this cold result.
 * RMS dispatch estimate 0.35 h. 33c22b0785f B1 after 4096 norm and gather measured 804.57/95.11/457.21/14.65 µs for Mamba/attention/experts/head including overlapped reads. The 12 inverse inputs use just the first column. At B1 a 1-vector visit suffices instead of 4 per intermediate add and 16 for rsqrt. Copying three terms per SFPU call eliminates 7 of the 11 add dispatches on this path, plus 10 of 13 on the first seven squares. At 50 cycles per dispatch this is 667 ns per layer across 53 layers, plus 15 fewer reciprocal vectors at ~30 cycles each. Target a net 30 µs per step allowing for weight overlap. Require unchanged recurrent logits and all layer checks.
+
+### Joint trial db4ecd5fea7
+
+253.07 s for accuracy, layer and batch tests. Solo, padded solo, 16 full and 3 mixed rows were all bit-identical. Adapter accuracy matched d6654 before and after history restoration. Short, agent, long top-1 counts were 124/128, 471/479 and 353/358. The two independent SWE lengths were 472/488 and 481/488.
+
+| Pass | Family | Layers | Min residual PCC | Max residual rel L2 | Min branch PCC | Max branch rel L2 | Worst branch layer | Worst branch gain |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| prompt | MAMBA | 23 | 0.9999939 | 0.0033536 | 0.9999534 | 0.0096531 | 21 | 1.0000743 |
+| prompt | MOE | 23 | 0.9999568 | 0.0093734 | 0.9997141 | 0.0239900 | 22 | 0.9995975 |
+| prompt | ATTENTION | 6 | 0.9999567 | 0.0095004 | 0.9998167 | 0.0191723 | 19 | 1.0000632 |
+| decode | MAMBA | 23 | 0.9999946 | 0.0033228 | 0.9999614 | 0.0088748 | 28 | 1.0005597 |
+| decode | MOE | 23 | 0.9999568 | 0.0093734 | 0.9997141 | 0.0239900 | 22 | 0.9995975 |
+| decode | ATTENTION | 6 | 0.9999567 | 0.0095003 | 0.9998168 | 0.0191723 | 19 | 1.0000629 |
+
+* Last prompt row conversion, estimate .1 h. The direct host logits path was joining all 32 output rows before converting them to FP32 and returning one row. Full-width storage 16 MiB vs 512 KiB. On 60 comparisons of four BF16 shards of [32,32768], CPU only, six threads median/p95 in ms 2.845/5.284→.021/.038, one thread 7.551/10.291→.026/.140. Move row selection ahead of host concatenation. Still read the same four device outputs. The device sampler is unaffected. Keep full-row checks in the independent comparison. Target ~2 ms improvement for direct prompt calls under CPU load.
