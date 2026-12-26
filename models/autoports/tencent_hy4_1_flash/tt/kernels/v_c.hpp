@@ -1,5 +1,6 @@
 // K core, compute: the scores of its batches (as score_batches in d_c.hpp) and the buckets they fall into
 #pragma once
+#include <utility>
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/bnd_compute.hpp"
 #include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_map.h"
 #ifndef V_GIVE_UP
@@ -37,14 +38,10 @@ inline void fold() {
     TTI_SFPNOP;
     TTI_SFPSTORE(p_sfpu::LREG1, FP, ADDR_MOD_7, T);
 }
-// two blocks (tiles 2P, 2P + 1) -> plane P of the first four rows: 32 scores + 96; the same place of tile 1: OFFB + 2 x bucket
+// the four folds of two blocks (tiles 2P, 2P + 1) -> plane P of the first four rows: 32 scores + 96; the same place of tile 1: OFFB + 2 x bucket
 template <uint32_t P>
 inline void pair() {
     constexpr uint32_t T = 128 * P;
-    fold<T, T + 16>();
-    fold<T + 2, T + 20>();
-    fold<T + 64, T + 24>();
-    fold<T + 66, T + 28>();
     TTI_SFPLOAD(p_sfpu::LREG0, FP, ADDR_MOD_7, T + 16);
     TTI_SFPLOAD(p_sfpu::LREG1, FP, ADDR_MOD_7, T + 20);
     TTI_SFPLOAD(p_sfpu::LREG2, FP, ADDR_MOD_7, T + 24);
@@ -75,7 +72,52 @@ inline void bucket() {
     TTI_SFPIADD(0, p_sfpu::LREG1, p_sfpu::LREG0, 4);
     TTI_SFPSTORE(p_sfpu::LREG0, FP, ADDR_MOD_7, 64 + 2 * P);
 }
-inline void scores() { pair<0>(); pair<1>(); bucket<0>(); bucket<1>(); }
+// The FPU waits for the unpacker for two thirds of the time (a key tile of [32 x 16] is used once: 16 cycles of products, about 47 of
+// unpacking). So the scores of a batch are made between the products of the next one, in the other half of DEST. Its 16 pieces:
+template <uint32_t J>
+inline void piece() {
+    constexpr uint32_t P = J / 6, k = J % 6, T = 128 * P;
+    if constexpr (P < 2 && k < 4) fold<T + (k >> 1) * 64 + (k & 1) * 2, T + 16 + k * 4>();
+    else if constexpr (P < 2 && k == 4) pair<P>();
+    else if constexpr (P < 2) bucket<P>();
+    else if constexpr (J == 12) set_math_semaphores();  // to the packer, which has the last three products' time to clear this half
+}
+template <uint32_t J>
+inline void step(uint32_t now, uint32_t before, bool mm, bool sfpu) {
+    if (mm) {  // key tile J % 4 of step J / 4 (llk_math_matmul with ct_dim 4)
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, now + (J & 3) * 64);
+        ckernel_template::run();
+        if constexpr ((J & 3) == 3) TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD_F);
+    }
+    if constexpr (J < 13) {
+        if (sfpu) {
+            TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_SFPU, p_stall::MATH);
+            TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, before);
+            piece<J>();
+            TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_MATH, p_stall::SFPU1);
+        }
+    }
+}
+template <int... J>
+inline void steps(uint32_t now, uint32_t before, bool mm, bool sfpu, std::integer_sequence<int, J...>) { (step<J>(now, before, mm, sfpu), ...); }
+// the packer gets a half only when the one before is packed: at most one waits
+inline void one_waits(bool on) {
+    tensix_sync();
+    while (semaphore_read(semaphore::MATH_PACK) > 0) {}
+    if (on) TTI_SEMINIT(1, 0, p_stall::SEMAPHORE_1); else TTI_SEMINIT(2, 0, p_stall::SEMAPHORE_1);
+}
+__attribute__((noinline)) void batches(uint32_t n) {
+    one_waits(true);
+    const uint32_t base = get_dest_buffer_base();
+    for (uint32_t i = 0; i <= n; ++i) {
+        const uint32_t x = i & 1 ? DEST_REGISTER_HALF_SIZE - base : base;
+        if (i < n) math_dest_wait();
+        steps(x, DEST_REGISTER_HALF_SIZE - x, i < n, i > 0, std::make_integer_sequence<int, 16>{});
+    }
+    one_waits(false);
+    if (n & 1) update_dest_offset_id();
+    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, get_dest_buffer_base());
+}
 }  // namespace vscore
 #define VSFPU(...) MATH((_llk_math_eltwise_unary_sfpu_params_(__VA_ARGS__)))
 #else
@@ -112,17 +154,14 @@ void item(uint32_t seq) {
             pack_reconfig_data_format<true>(C_S);
             UNPACK((llk_unpack_AB_matmul_init(C_Q, C_KEY, 1, 4, 1, 4), _llk_unpack_AB_matmul_set_in1_column_stride_(544 >> 4, 4)));
             MATH((llk_math_matmul_init<MathFidelity::HiFi4>(C_Q, C_KEY, 0, 4, 1)));
+            MATH((vscore::batches(nb)));
             for (uint32_t i = 0; i < nb; ++i) {
                 cb_wait_front(KR, 4);
-                tile_regs_acquire();
                 for (uint32_t k = 0; k < 4; ++k) {  // the query against 4 pages at once (d_c.hpp)
                     rd_at(C_Q, q + k * 1024);
                     rd_at(C_KEY, B + KRING + ring * KEYPAGE + k * 544);
                     UNPACK((llk_unpack_AB_matmul(C_Q, C_KEY, 0, 0, 4, 1, 4)));
-                    MATH((llk_math_matmul<MathFidelity::HiFi4>(0, 4, 1)));
                 }
-                VSFPU(vscore::scores, 0, VectorMode::RC_custom);
-                tile_regs_commit();
                 cb_reserve_back(VSB, 1);
                 tile_regs_wait();
                 wr_at(C_S, o);
