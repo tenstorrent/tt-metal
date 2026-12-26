@@ -69,6 +69,12 @@ def run(g, R, first, blocks, ids, traced):
             print(f"OUT   cycle {c}: {n} tokens; drafts {drafts}; stage B alone {alone}", flush=True)
             for r in (24 - R, R):
                 print(f"OUT     the {r}-row lane started there: {begin(g, r, text[-1], len(text) - 1, blocks, traced)}", flush=True)
+            if c == 0:
+                try8 = lambda name: print(f"OUT     8 rows {name}: {begin(g, 8, text[-1], len(text) - 1, blocks, traced)}", flush=True)  # noqa: E731,B023
+                k = cache(g, blocks, 8960, 9088); n0 = len(text) - 1 - 8960
+                print(f"OUT     largest |k|, |v| per layer before the anchor {[[round(float(x[:n0].norm(dim=-1).max()), 1) for x in l] for l in k]}, from it on {[[round(float(x[n0:].norm(dim=-1).max()), 1) for x in l] for l in k]}", flush=True)
+                try8("again"); fill(g, ids[:300], SPARE); try8("after a prefill elsewhere"); scrub(g, [(x, y) for x in range(D.GRID[0]) for y in range(D.GRID[1])], seed=0); try8("after zeros")
+                fill(g, text + [text[-1]] * 100, blocks); try8("after a prefill of the text and 100 tokens more, here")
     return text, hist, differ
 
 
@@ -112,7 +118,7 @@ if __name__ == "__main__":
     ids = [i for t in json.load(open(W + "ref/draft/texts_gpqa.json")) for i in t["ids"]][:N]; mesh = open_mesh(); ok = True
     try:
         g = G.Generator.build(None, mesh, max_batch=16, max_seq_len=1 << 20); nb = (N + 17 * CYCLES + 16) // 128 + 1; g.allocate_kv(-(-5 * nb // 8) * 8 + 8, 128, 8192)
-        sets = [list(range(1 + i * nb, 1 + i * nb + nb)) for i in range(5)]; b, mean = sets.pop(), {}  # every run in blocks no other run has filled
+        sets = [list(range(1 + i * nb, 1 + i * nb + nb)) for i in range(5)]; b, SPARE, mean = sets.pop(), sets.pop(0), {}  # every run in blocks no other run has filled
         g.warmup_prefill(False); g.warmup_decode(False)
         for traced in (False,) if MORE else (True,):
             if traced:
@@ -122,7 +128,6 @@ if __name__ == "__main__":
                 if MORE:  # the last cycle's A + B once more, now after a program of the drafter
                     lane = g.spec_by_rows[R]; rec = record(lane); lo = len(text) - 1 - hist[-1]; again(lane, rec, lane.drafter.run); twice = cache(g, a, lo, len(text) - 1)
                 fill(g, text, b)
-                if MORE and R == 16: probe(g, ids, text, b, sets[0])
                 want = cache(g, b, N, len(text) - 1)
                 print(f"OUT {R} rows, {'traced' if traced else 'untraced'}: tokens per cycle {hist}, {mean[R]:.2f} counting at most 8; cycles whose drafts differ from stage B's alone: {differ}", flush=True)
                 off = compare(f"{R} rows, context the cycles stored", got, want); ok &= off < 0.1
