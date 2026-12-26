@@ -48,6 +48,6 @@ def cbs():
         12: (4, ttnn.float32),
         13: (1, ttnn.bfloat16),
         14: (1, ttnn.bfloat16),
-        15: (20, ttnn.bfloat16),
+        15: (30, ttnn.bfloat16),
         16: (1, ttnn.bfloat16),
     }

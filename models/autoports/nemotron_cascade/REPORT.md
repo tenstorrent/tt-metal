@@ -1,4 +1,5 @@
-Current item — precompile before capture | 2026-12-26T02:23:34Z | Next — decode sweep and weight overlap | B1 32768 DRAM unmeasured
+Current item — burst weight streams | 2026-12-26T02:23:56Z | Next — prompt tails and router | B1 32768 DRAM unmeasured
+
 
 
 
@@ -44,3 +45,6 @@ QB2 host qb2-120-p04t04, 4 Blackhole nodes 0–3, firmware 19.17.0.0, 217 GiB RA
 * 99cc6e4345b shared two-site ring passed exact TP across 200 alternating layers, B1/B16/B32 16.10/21.31/31.37 µs including test IO. Earlier snapshots cd19cbb174c and d4f23cf26ea failed import while the new pool class was pending. Joined 99cc6e4345b prompt took 304.77, 308.82, 300.16, 297.88 ms at T128, including transfer of all 32 final logits. 9.3× vs 128 position-zero decode steps. All 128 teacher-forced positions mean KL 0.006239 p95 0.019258, 124/128 matches. Last 32 with handoff at 96 mean KL 0.001655, p95 0.006594, 31/32. Four resets exact. Enable for every full block, keep short tails on recurrent programs until the partially filled tile has a validated state update. 752e4ea084e isolated Mamba SSD direct reads cut T128 from 632 to 145.89 µs and T256 from 1246 to 270.91 µs.
 * Sweep estimate 0.7 h. Initial sizing with synthetic paged history and measured active experts, separately verify accuracy with a full prompt. At 1M, use reserved append pages after the full cache in the probe only. vLLM admissions remain capped at the specified maximum including the completion.
 * 3abba96fe29 vLLM with on-device sampling and trace allocation tracking failed before serving the first request. Trace tracker caught a live generic-op cache buffer (1730) created after the headless trace and before replay. Estimate 0.15 h. Compile the superset including LM head, sampler and every bucket before capture. Use a private Mamba slot and an extra KV page for prompt warmup. Enable union routing at B>1 based on layer timing and joined B32 checks. Check batch invariance separately.
+
+* 261d172ecd6 direct activation pulls B1 position zero. Traced MoE 263.98 µs, Mamba 160.45 µs, GQA 148.35 µs and head 911.37 µs. Combined savings vs 09a7ed38d2f about 10.7 ms, including Mamba mixer improvement. Full head norm exchange regressed to 222540 cycles vs ~36k. Restore one multicast per seven-tile stripe when all rows are needed.
+* Weight bursts estimate 0.25 h. MoE critical up and down intervals 157136/85080 cycles vs 54432/54432 at peak. Mamba first projection and exchange 85895 vs 36742. Increase the number of outstanding reads before a fence from 4/5 to 12/15, two full groups buffered. Recovering half of these MoE and Mamba gaps would save 1.56 ms per step. Also expect ~0.14 ms from undoing the full head exchange regression.

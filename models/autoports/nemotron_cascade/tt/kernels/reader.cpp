@@ -75,8 +75,8 @@ void kernel_main() {
         fetch(1, get_arg_val<uint32_t>(2), 7 * core, 7);
     }
     for (uint32_t col = core; col < WIDTH; col += 100) {
-        for (uint32_t k = 0; k < 84; k += 4) {
-            fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 4, WIDTH);
+        for (uint32_t k = 0; k < 84; k += 12) {
+            fetch(3, get_arg_val<uint32_t>(3), k * WIDTH + col, 12, WIDTH);
         }
     }
 #endif
@@ -91,9 +91,10 @@ void kernel_main() {
     mixer(core);
 #endif
     if (core < 84) {
-        for (uint32_t k = 0; k < 32; k += 4) {
-            fetch(3, get_arg_val<uint32_t>(4), k * 84 + core, 4, 84);
+        for (uint32_t k = 0; k < 24; k += 12) {
+            fetch(3, get_arg_val<uint32_t>(4), k * 84 + core, 12, 84);
         }
+        fetch(3, get_arg_val<uint32_t>(4), 24 * 84 + core, 8, 84);
     }
 #endif
 #ifdef TP_REDUCE

@@ -26,6 +26,20 @@ inline void pull(uint32_t worker, uint32_t source, uint32_t target) {
 template <uint32_t N>
 inline void collect(uint32_t core, uint32_t active, uint32_t dst, uint32_t base) {
     cb_reserve_back(dst, active * N);
+#if BATCH_SIZE > 16 || defined(PROJECTION_ONLY) || defined(LM_HEAD)
+    if constexpr (N == 7) {
+        // A full normalized stripe serves the entire grid. Send it once.
+        if (core < active) {
+            cb_wait_front(6, N);
+            exchange(core, get_read_ptr(6), get_write_ptr(dst) + core * N * 2048, N * 2048);
+            noc_async_write_barrier();
+            cb_pop_front(6, N);
+        }
+        barrier(core);
+        cb_push_back(dst, active * N);
+        return;
+    }
+#endif
     if (core < active) {
         cb_wait_front(6, N);
     }
