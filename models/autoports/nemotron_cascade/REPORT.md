@@ -1,4 +1,4 @@
-Current item — account for served expert traffic with mixed weights | 2026-12-26T19:36:05Z | Next — joined BF16 and tail comparisons | B1 32768 DRAM 66.17%
+Current item — validate the five-layer precision choice and single-page scheduler | 2026-12-26T19:46:09Z | Next — joint expert and QKV settings | B1 32768 DRAM 64.01%
 
 ## Release gates
 
@@ -1417,3 +1417,19 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 
 * 0105a236663 461.116 s. With TP readback and optimized sampling, residual handoff through worker L1 exactly matched all 160169984 logits and 4992 sampled IDs and a separate 96-step persistent trace. B1 C32768 5.03812→4.93083 ms, B6 12.89256→12.71465, B16 21.74964→21.61520. Use mode 1 for joint validation. Unused rows need no transfer, the full-row mode lost time. The observer reads DRAM in layer-only checks, requiring exact joined comparisons as a separate check. 6aac47bfbe8 offsets in attention prefill reduced 1M last-block time from 155.275→147.087 ms per attention program with exact arithmetic, 49.13 ms for all six. Integrated as ac02ec19264.
 * Traffic instrumentation estimate .24 h plus .07 h device. d8af9ab2355 served 212.48 t/s with route counters vs 212.91 without, a .2% delta across independent trials. The counters extend the existing asynchronous read by 1472 bytes, without new host copies of logits or synchronizations. Enable these in the profiler for the final speed and eval runs to measure the true per-step DRAM floor, including staggered batches. The prior diagnostic only covers the path reading shared matrices before routing. Add a separate checked count for experts in the combined schedule. Its final two shared slices are unconditional and must be excluded from routed counts. Check every count against the measured router IDs for the actual precision in the physical prefix run. Keep the same flags for every final served measurement.
+
+### Paired compression and integrated BF16 checks
+
+* 20261226-193842-4fd3de21cf2. Exact all 508559360 logits over five fixtures, nine cold and restored sequences. Top-1 124/128 short, 471/479 agent and 353/358 long, worst bucket KL p95 .0821100. 240.059 s including per-layer and batch checks vs .075 h expected. Both prefill and decode passed all 52 layer fixtures, as did solo, padded, full and mixed batch cases. Retain projection setting 7, packet reads, grouped prompt support, TP readback and the optimized sampler for the following tests. Await HTTP and short evals.
+
+| Pass | Family | Layers | Residual PCC min | Residual rel. L2 max | Branch PCC min | Branch rel. L2 max | Worst branch layer | Branch gain there |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| prompt | MAMBA | 23 | 0.9999939 | 0.0033536 | 0.9999534 | 0.0096531 | 21 | 1.0000743 |
+| prompt | MOE | 23 | 0.9999568 | 0.0093734 | 0.9997141 | 0.0239900 | 22 | 0.9995975 |
+| prompt | ATTENTION | 6 | 0.9999567 | 0.0095004 | 0.9998167 | 0.0191723 | 19 | 1.0000632 |
+| decode | MAMBA | 23 | 0.9999946 | 0.0033228 | 0.9999614 | 0.0088748 | 28 | 1.0005597 |
+| decode | MOE | 23 | 0.9999568 | 0.0093734 | 0.9997141 | 0.0239900 | 22 | 0.9995975 |
+| decode | ATTENTION | 6 | 0.9999567 | 0.0095003 | 0.9998168 | 0.0191723 | 19 | 1.0000629 |
+
+* [7e453b5b89d paired physical measurements](measurements/7e453b5b89d.md). 20261226-194243, 170.032 s with BFP8_B up and down only at 43/45/47/49/51. B1 at 4096 4.7023→4.5570 ms, at 32768 5.0162→4.8903 ms, gains .1453/.1259 vs .148 estimated. B16 20.5078→18.9866 and 23.2736→21.8797 ms. 32768 B1 bytes on each rank fell by 96768000 and utilization fell from 66.17% to 64.01%. The smaller read floor explains the drop in utilization despite faster steps. Prefill in seconds 128 .046098→.043481, 4096 .542292→.535091, 32768 4.722551→4.653047. Keep for served validation against same-precision controls. At maximum context the accuracy requirement still applies.
+* 24bf08ffbbd physical comparison queued with L1 handoff mode 1 and all five 4fd3de21cf2 switches plus CASCADE_PACK_PADDING=3,6,7 and CASCADE_PROFILE_DECODE=1. Expect up to .08 ms in earlier changes plus .055 ms for QKV plus .107 ms for handoff relative to 4.8903 at B1 C32768, before counter overhead. Estimate .07 h. T128 and T1024 independent expert trials in the queue separately.
