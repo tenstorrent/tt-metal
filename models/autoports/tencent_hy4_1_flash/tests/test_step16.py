@@ -7,6 +7,7 @@ different times.
   python tests/test_step16.py 0-41 speed ram   16 different texts of 3840 tokens, then the time per step at contexts of 4K to 1M tokens per user
   python tests/test_step16.py 0-41 texts ram   16 different texts to 4237 tokens; KL and top-1 on five of them, four the served model's own replies (judged together)
   python tests/test_step16.py 0-41 texts long ram   then long32k in row 0, filled by the one-user step, scored at 32768-33151; the others go on there
+  python tests/test_step16.py 0-41 swe ram     own_swe32k, 36864 tokens of an agent's run, in two rows from different steps on, beside 14 rows of other texts: KL and top-1 from 8K to 36K
   python tests/test_step16.py 0-41 few ram     two long rows alone on the chips (more than three K cores each): long32k behind 32768 against the reference, twice
   python tests/test_step16.py 0-41 repeat 24 ram   16 different texts: the same steps again and again, every logit of every row compared between rounds
   python tests/test_step16.py 0-41 600 [ram]   all layers: also KL and top-1 on the assistant's tokens (written by hand, ref/texts.py), then a free run for the time per
@@ -410,6 +411,96 @@ def texts(layers, ram, long):
         one.close()
 
 
+def swe(layers, ram):
+    """own_swe32k token by token in rows 2 and 11, the second 37 steps behind the first, in slots of their own. The other rows read one text after the other, each from position 0.
+    Row 2 is scored; row 11 must have the same logits bit for bit, whatever stands beside it. HY41_SAVE: both rows' KL and top-1 per position"""
+    from concurrent.futures import ThreadPoolExecutor
+    A, B, LATE, blocks = 2, 11, 37, 24
+    ck, tab, g = Checkpoint(), tables(ram), Golden("own_swe32k")
+    N, lblocks, (pos, rrows) = len(g.tokens), -(-len(g.tokens) // 256), scored(g, 1 << 20)
+    row, ref, ids = dict(zip(pos.tolist(), rrows.tolist())), g.logits(), np.array(json.load(open(Path(ROOT).parent / "own/own_131k_prompt.json"))["ids"])
+    short = [Golden(t).tokens for t in ("own_chem", "own_quantum", "own_phys", "own_bio", "mixed4k", "reason", "code", "agentic")]
+    short = [np.asarray(t)[: blocks * 256] for t in short] + [ids[6000 * i : 6000 * i + 4300 + 97 * i] for i in range(20)]
+    long, slot = np.r_[120002, 120002, g.tokens], np.random.default_rng(7).permutation(16).tolist()
+    texts, others = [np.r_[120002, 120002, t] for t in short], [u for u in range(16) if u not in (A, B)]
+    at = {u: [61 * i, i] for i, u in enumerate(others)}  # the step a row's present text begins at, and which it is
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m, ThreadPoolExecutor(1) as pool:
+        t0 = time.time()
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=2 * lblocks + 14 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        for i, u in enumerate((A, B)):
+            one.d.write_table(slot[u], 0, 1 + i * lblocks + np.arange(lblocks))
+        for i, u in enumerate(others):
+            one.d.write_table(slot[u], 0, 1 + 2 * lblocks + i * blocks + np.arange(blocks))
+        one.force(long[:3], 0, slot[A])
+        one.step()
+        if one.d.stuck_report():
+            return check("one user's first step", False)
+        print(f"RES loaded in {time.time() - t0:.1f} s; {N} tokens, {len(pos)} scored, rows {A} and {B} in slots {slot[A]} and {slot[B]}", flush=True)
+        t0, held, batch, jobs, differ, compared, bad = time.time(), {}, [], [], [], 0, 0
+
+        def flush():
+            for j in jobs[:-3]:  # not more than four batches of logits in memory
+                j.result()
+            if batch:
+                p, x = [b[0] for b in batch], np.stack([b[1] for b in batch])
+                jobs.append(pool.submit(lambda: (p, *metrics.compare(np.stack([np.asarray(ref[row[v]]) for v in p]), x))))
+                batch.clear()
+
+        for k in range(N + LATE):
+            p, feed = np.full(16, -1), [[PAD_ID] * 3] * 16
+            for u, v in ((A, k), (B, k - LATE)):
+                if 0 <= v < N:
+                    p[u], feed[u] = v, long[v : v + 3]
+            for u in others:
+                v = k - at[u][0]
+                if v >= len(texts[at[u][1] % len(texts)]) - 2:
+                    at[u], v = [k, at[u][1] + 14], 0
+                if v >= 0:
+                    p[u], feed[u] = v, texts[at[u][1] % len(texts)][v : v + 3]
+            six.force(feed, p.tolist(), slot, [GREEDY] * 16)
+            six.step()
+            if k == 0:
+                if stuck(six.d, "step 0"):
+                    return
+                one.capture()
+                six.capture()
+            if k in row or k - LATE in row:
+                x = six.read_logits()
+                if k in row:
+                    held[k] = x[A].copy()
+                    bad += not (np.isfinite(held[k]).all() and np.abs(held[k]).max() > 0)
+                    batch.append((k, held[k]))
+                    if len(batch) == 128:
+                        flush()
+                if k - LATE in row:
+                    compared += 1
+                    if (x[B] != (y := held.pop(k - LATE))).any():
+                        differ.append((k - LATE, float(np.abs(x[B] - y).max()), x[B].copy() if len(differ) < 512 else None))
+            if k % 1024 == 1023:
+                print(f"RES step {k + 1}, {time.time() - t0:.1f} s, {len(differ)} of {compared} positions differ between the rows", flush=True)
+        ttnn.synchronize_device(m)
+        flush()
+        print(f"RES forced {k + 1} steps in {time.time() - t0:.1f} s", flush=True)
+        if stuck(six.d, "forced steps"):
+            return
+        out = [j.result() for j in jobs]
+        p, kl, top1 = np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out]), np.concatenate([o[2] for o in out])
+        check("every scored position there once, in both rows", (p == pos).all() and compared == len(pos), f"{len(p)} and {compared} of {len(pos)}")
+        check("logits are numbers and not all zero", bad == 0)
+        for b, s in metrics.buckets(kl, top1, p, [0, 8192, 16384, 24576, 30720]):
+            print("RES own_swe32k", b, s, flush=True)
+        check(f"row {B}, {LATE} steps later, in another slot, beside other neighbours: every logit as in row {A}", not differ, f"{len(differ)} of {compared} positions differ; first {[d[:2] for d in differ[:5]]}")
+        kb, tb = kl.copy(), top1.copy()
+        if d := [d for d in differ if d[2] is not None]:
+            i = np.searchsorted(p, [v[0] for v in d])
+            kb[i], tb[i] = metrics.compare(np.stack([np.asarray(ref[row[v[0]]]) for v in d]), np.stack([v[2] for v in d]))
+        if os.environ.get("HY41_SAVE"):
+            np.savez(os.environ["HY41_SAVE"], own_swe32k_kl=kl, own_swe32k_top1=top1, own_swe32k_pos=p, row11_kl=kb, row11_top1=tb, differ=np.array([d[0] for d in differ], np.int64))
+        check("own_swe32k: KL mean at most 0.020, top-1 at least 95.0", kl.mean() <= 0.020 and top1.mean() >= 0.95, str(metrics.summary(kl, top1)))
+        one.close()
+
+
 def main(layers, n, ram):
     whole = layers == list(range(42))
     ck, g = Checkpoint(), [Golden(t) for t in TEXTS]
@@ -538,6 +629,8 @@ if __name__ == "__main__":
         few(layers, "ram" in sys.argv)
     elif sys.argv[2] == "repeat":
         repeat(layers, "ram" in sys.argv, int(sys.argv[3]))
+    elif sys.argv[2] == "swe":
+        swe(layers, "ram" in sys.argv)
     elif sys.argv[2] == "texts":
         texts(layers, "ram" in sys.argv, "long" in sys.argv)
     else:
