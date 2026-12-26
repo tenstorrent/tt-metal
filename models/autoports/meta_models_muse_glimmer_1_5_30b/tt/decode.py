@@ -205,7 +205,10 @@ class Decode:
             rest = [c for c in self.cores if c not in sc]
             pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
             hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
-            q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc), prep(), sdpa([c for c in sd if c not in sc])
+            q32(54, -(-n // 8) * 40, sd), private(), act(2, 208, sc)
+            inner = [c for c in sd if c not in sc]
+            if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
+                sdpa(inner)
             tail = off[2] + WIDE * 8 * t16
             for at in {end.get(c, 0) for c in rest}:
                 assert at <= tail
@@ -214,6 +217,9 @@ class Decode:
             act(2, 208 - WIDE * 8, rest)
             assert off[2] == tail
             off.update(keep)
+            prep()
+            if self.rows != 16:
+                sdpa(inner)
             act(4, 208, hub), act(21, 208, hub), tok(16, h0), f32(17, 1, h0)
             act(22, 32, sc), act_f(st)
             hring(0), pad(156 * t16, [c for c in strip if c not in helpers[0]])
