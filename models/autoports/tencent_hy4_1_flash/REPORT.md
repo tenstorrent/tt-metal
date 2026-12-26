@@ -379,6 +379,8 @@ One text only; the acceptance here (2.62 and 2.70 tokens a round with 3 drafts) 
 | 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
 | verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2; back in 4b7b9495a55) | formats alone give 1.6e-2 to 2.7e-2 there |
 | verify pass (not served), mixed4k 2040-2149, KL | 0.02 | 0.283, top-1 92.7: FAILS | b82f47fe6f0 (not judged; back in e7ba3874d17) | output of a tool, where fp32 itself is wrong by 7.3 nats a token |
+| verify pass (not served), mixed4k 0-79, KL against the one-user program | 0.02 | 0.044: FAILS | not judged before | open; against fp32 the pass is 0.021 worse with a standard error of 0.022 |
+| drafter against fp32, anchors in the prompt at 96-211, drafts 1 / 3 / 4, KL | 0.021 to 0.049 | 0.031 / 0.067 / 0.041: FAILS | new | open; can only cost acceptance, the pass decides every token; anchors in the model's own text pass (0.001-0.004) |
 | verify pass (not served), reason 0-79, KL | 0.02 | 0.0212: FAILS | not judged in log 1226_103137, whose PASS is therefore wrong | open |
 
 Never run until now: for a sparse item alone, test_dec16 returned before "streams after" (5e-3), "next input" (1e-2) and "next input identical on all cores"
