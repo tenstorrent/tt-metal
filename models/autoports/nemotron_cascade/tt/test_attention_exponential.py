@@ -76,7 +76,7 @@ def inline_delta(target, data):
     return data[:before] + data[after:]
 
 
-def early_product(data):
+def early_product(data, clear_last):
     # Launch output head zero while PACK exponentiates the last head.
     data = data.replace(
         "namespace cascade_prefill {",
@@ -107,6 +107,22 @@ constexpr uint32_t score_batch = (early_pv ? 2 : 4) * heads;""",
 """
         + data[b:]
     )
+    if clear_last:
+        # unchanged_group accumulates its second PV into the upper
+        # four tiles. At the final head the most recent probabilities
+        # still occupy those tiles, so retire that half after packing.
+        fence = "            tile_regs_wait();"
+        assert data.count(fence) == 1
+        data = data.replace(
+            fence,
+            """
+            if (early_pv && h + 1 == heads) {
+                PACK(TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::PACK));
+                PACK(TT_ZEROACC(p_zeroacc::CLR_HALF, 1, 0, ADDR_MOD_1, curr / 4));
+            }
+"""
+            + fence,
+        )
     a = data.index("        pack_tile<true>(curr, next + 1, h);")
     return (
         data[:a]
@@ -191,7 +207,7 @@ def direct_pack(original, mode):
     overlap = directory / "attention_prefill_overlap.hpp"
     src = overlap.read_text()
     if mode in ("early", "combined", "fixed_early"):
-        src = early_product(src)
+        src = early_product(src, flags["all_pv"])
         update = update.replace("    cb_wait_front(v, 16);", "    if (!early_pv) { cb_wait_front(v, 16); }")
         begin = update.index("        reconfig_data_format(v, scores);")
         end = update.index("        if (!initial &&", begin)

@@ -48,15 +48,23 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        default=["group", "delta", "combined"],
-        choices=["late", "group", "add", "delta", "early", "combined"],
+        default=None,
+        choices=["late", "group", "add", "delta", "early", "combined", "fixed", "fixed_early", "indexed_once"],
     )
+    parser.add_argument("--legacy", action="store_true", help="Keep exp(0) exactly equal to the prior LLK")
     parser.add_argument("--reps", type=int, default=1)
     args = parser.parse_args()
     torch.manual_seed(8336)
     torch.set_num_threads(4)
     original = attention_prefill.KERNELS
-    variants = {name: corrected(original, name) for name in ["control", *args.modes]}
+    legacy = ["indexed_once", "fixed", "fixed_early"]
+    modes = args.modes or (legacy if args.legacy else ["group", "delta", "combined"])
+    if any((mode in legacy) != args.legacy for mode in modes):
+        parser.error("Do not mix corrected and original exponential controls")
+    if args.legacy:
+        variants = {"control": original, **{name: direct_pack(original, name) for name in modes}}
+    else:
+        variants = {name: corrected(original, name) for name in ["control", *modes]}
     control = variants["control"]
     mesh = ttnn.open_mesh_device(
         mesh_shape=ttnn.MeshShape(1, 4),
