@@ -11,21 +11,21 @@ BODY = """
 static inline uint32_t clk() { return *reinterpret_cast<volatile uint32_t*>(0xFFB121F0); }
 template <int N> inline void nops() { asm volatile(".rept %0\\n nop\\n .endr" :: "i"(N)); }
 void kernel_main() {
-#if MODE
-    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(L1);
+#if POLL_MODE
+    volatile uint32_t* p = reinterpret_cast<volatile uint32_t*>(POLL_ADDR);
     uint32_t t0 = clk(), done = 0;
     while (done < TICKS) {
-#if MODE != 4
-#ifdef DM
+#if POLL_MODE != 4
+#ifdef POLL_DM
         invalidate_l1_cache();
 #endif
         if (*p == 0xdeadbeef) break;
 #endif
-#if MODE == 2
+#if POLL_MODE == 2
         nops<32>();
-#elif MODE == 3
+#elif POLL_MODE == 3
         nops<256>();
-#elif MODE == 5
+#elif POLL_MODE == 5
         uint32_t x = 0xfffffff1, y = 3;
         for (int i = 0; i < 8; ++i) asm volatile("divu %0, %0, %1" : "+r"(x) : "r"(y));
 #endif
@@ -50,9 +50,9 @@ try:
         name, dm, tr = v.split(":")
 
         def kernel(cfg, mode, where, src_dm):
-            head = '#include "api/dataflow/dataflow_api.h"\n#define DM 1\n' if src_dm else '#include "api/compute/common.h"\n'
+            head = '#include "api/dataflow/dataflow_api.h"\n#define POLL_DM 1\n' if src_dm else '#include "api/compute/common.h"\n'
             return ttnn.KernelDescriptor(kernel_source=head + BODY, source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE, core_ranges=where, compile_time_args=[],
-                                         defines=[("MODE", str(mode)), ("L1", str(io.buffer_address())), ("TICKS", str(ticks))], runtime_args=ttnn.RuntimeArgs(), config=cfg)  # fmt: skip
+                                         defines=[("POLL_MODE", str(mode)), ("POLL_ADDR", str(io.buffer_address())), ("TICKS", str(ticks))], runtime_args=ttnn.RuntimeArgs(), config=cfg)  # fmt: skip
 
         ks = [kernel(ttnn.ReaderConfigDescriptor(), dm, grid, True), kernel(ttnn.WriterConfigDescriptor(), dm, grid, True), kernel(ttnn.ComputeConfigDescriptor(), tr, grid, False)]
         if dm == tr == "0":  # one core keeps the program, and so the clock, going
