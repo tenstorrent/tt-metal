@@ -8,6 +8,9 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_trigonometry.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/atanh.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -192,7 +195,13 @@ ALWI void asinh_tile(uint32_t idst) {
  * Please refer to documentation for any_init.
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
-ALWI void atanh_tile_init() { MATH(SFPU_UNARY_INIT_FN(atanh, ckernel::sfpu::init_atanh, (APPROX, is_fp32_dest_acc_en))); }
+ALWI void atanh_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Atanh::init<APPROX, is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b>()));
+#else
+    MATH(SFPU_UNARY_INIT_FN(atanh, ckernel::sfpu::init_atanh, (APPROX, is_fp32_dest_acc_en)));
+#endif
+}
 
 // clang-format off
 /**
@@ -210,6 +219,13 @@ ALWI void atanh_tile_init() { MATH(SFPU_UNARY_INIT_FN(atanh, ckernel::sfpu::init
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void atanh_tile(uint32_t idst) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Atanh::execute<
+          APPROX,
+          is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst)));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
@@ -217,6 +233,7 @@ ALWI void atanh_tile(uint32_t idst) {
         (APPROX, is_fp32_dest_acc_en, 8 /*ITERATIONS*/),
         idst,
         VectorMode::RC));
+#endif
 }
 
 // clang-format off
