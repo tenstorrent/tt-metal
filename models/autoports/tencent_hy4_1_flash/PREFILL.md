@@ -205,6 +205,26 @@ scores over 0.1. The first basis of the 0.1 was one run of 128 tokens (0.098). T
 1.02 against 1.11, the formats' error 2.1 % of it against 2.0 %. In every run the choice is exactly that of the device's own scores
 where they can be read (not behind long contexts).
 
+## Formats of the sparse attention's index: stay at bfp8, and when to change them
+Condition: if the KL of the whole model on the served path at 32K or 131K misses its bound, the first thing to try is the query
+projection and the keys at bf16: about +17 us per decoded token at 32K, +196 us at 1M. Not built: no KL gain shown at 4K.
+Host only. Error: rms in % of the scores' standard deviation; groups: mean number of 511 that differ from fp32.
+
+| Change | Layer 0 | Layer 1 | Layer 5 | Layer 5 behind 122,880 made-up tokens | Decode, per chip and layer | Prefill, per chip, layer and pass |
+|---|---|---|---|---|---|---|
+| today: weights and keys bfp8 | 1.5 %, 2.0 | 2.5 %, 2.5 | 2.0 %, 2.2 | 1.9 %, 9.2 | | |
+| query projection bf16 | 1.0 %, 1.7 | 1.5 %, 2.3 | 1.5 %, 2.0 | 1.5 %, 8.2 | +0.96 us | +3.8 us |
+| token-key, head-weight projections bf16 | 1.6 %, 2.0 | 2.6 %, 2.4 | 1.9 %, 2.0 | 1.9 %, 9.3 | +0.8 us | not worked out |
+| keys bf16 | 1.3 %, 1.3 | 2.2 %, 1.5 | 1.4 %, 1.2 | 1.4 %, 4.9 | +0.06 / 0.5 / 1.9 / 15 us at 4K / 32K / 128K / 1M | at least as decode |
+| query projection and keys bf16 | 0.6 %, 0.8 | 0.8 %, 1.0 | 0.7 %, 0.8 | 0.6 %, 2.7 | the two together | the two together |
+| all bf16 | 0.5 %, 0.8 | 0.7 %, 0.9 | 0.6 %, 0.7 | 0.6 %, 2.6 | all three together | |
+
+Costs are bytes at 512 GB/s, no overheads, not measured. Keys at bf16 take 768 instead of 408 bytes per token (latents: 13,824).
+HiFi3 or HiFi4 for the query makes no difference. KL of the fp32 model with only the index in device formats, `mixed4k`, tokens
+2044-4095: 0.0009 today and 0.0009 at bf16 on the assistant's 123 tokens; 0.0069 and 0.0027 on the 140 scored ones, the difference
+from the 17 others; 0.18 and 0.14 over all, where rounding noise alone moves the mean by up to 0.045 (seen before token 2044).
+Not measured at 32K.
+
 ## Timeline of a traced layer without attention, and what to change
 
 Layer 2, 2048 tokens (mixed4k), traced, device profiler, slowest chip; one run (work/ptime/first.csv, tests/test_p_time.py). The chips
