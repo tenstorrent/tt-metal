@@ -28,6 +28,8 @@ void kernel_main() {
                 invalidate_l1_cache();
             }
         }
+        d::mark_layer(it / 4);
+        d::mark(sync, 2 * (it % 4));
         cb_reserve_back(d::T_SUM, 1);
         cb_push_back(d::T_SUM, 1);
         cb_wait_front(d::INV_OUT, 1);
@@ -44,6 +46,7 @@ void kernel_main() {
             noc_semaphore_set_multicast(f, rect[r] | f, r < 2 ? 30 : 16);
         }
         noc_async_writes_flushed();
+        d::mark(sync, 2 * (it % 4) + 1);
         cb_pop_front(d::INV_OUT, 1);
     }
     noc_async_full_barrier();

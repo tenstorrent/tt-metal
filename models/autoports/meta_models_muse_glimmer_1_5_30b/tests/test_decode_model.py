@@ -68,10 +68,12 @@ def timeline(dec):
     raw = D.read_sharded(dec.sync, dec.cores).to(torch.int64)[0, :, 0, 1024 : 1024 + 192] & 0xFFFFFFFF
     at = lambda cs: raw[[dec.cores.index(c) for c in cs]]  # noqa: E731
     t0 = at(dec.st)[:, 64 + 11].min()
-    n = len(dec.ids); t = at(dec.st)[:, 128:].double().mean(0) / 1350; per = t[1 : n + 1] - t[:n]; full = torch.tensor([L.is_global(l) for l in dec.ids])
-    print(f"MARK step: embedding {t[0] - t[60]:.0f}, sliding-window layers {per[~full].mean():.1f}, full-attention {per[full].mean():.1f} us, head {t[61] - t[n]:.0f}, all {t[61] - t[60]:.0f}", flush=True)
-    kinds = [("stream n", dec.st, 64, {11: "h out", 12: "h in", 20: "partials in", 13: "qkvg out", 14: "o in", 15: "o part out", 16: "landed", 17: "inv", 1: "h2 out", 2: "h2 in",
+    t = at(dec.st)[:, 64 + 40 : 64 + 45].double().mean(0) / 1350; g = sum(L.is_global(l) for l in dec.ids); s = len(dec.ids) - g
+    print(f"MARK step: start {t[1] - t[0]:.0f}, sliding-window layers {(t[2] - t[1] - t[4]) / max(s, 1):.1f}, full-attention {t[4] / max(g, 1):.1f}, head {t[3] - t[2]:.0f}, all {t[3] - t[0]:.0f} us", flush=True)
+    kinds = [("stream n", dec.st, 64, {11: "h out", 12: "h in", 20: "partials in", 13: "qkvg out", 14: "o in", 15: "o part out", 16: "landed", 17: "inv", 1: "h2 out", 2: "h2 in", 21: "w in",
                                        3: "inv2", 4: "f out", 5: "f in", 6: "down out", 7: "landed", 8: "sums", 9: "inv", 63: "next layer"}),
+             ("stream c", dec.st, 128, {11: "inv", 12: "o", 13: "summed", 14: "x", 1: "gates", 2: "f", 3: "down", 4: "summed", 5: "x"}),
+             ("root n", D.HUBS[:1], 64, {i: ("sums " if i % 2 == 0 else "inv ") + str(i // 2) for i in range(8)}),
              ("prep n", D.PREP[: dec.valid], 64, {1: "qkvg in", 5: "Q ready", 2: "Q sent", 3: "sums in", 4: "row out"}),
              ("sdpa n", dec.sd, 64, {0: "first Q", 1: "last Q", 2: "last sum out", 3: "leader in", 4: "leader out"})]
     if dec.help:

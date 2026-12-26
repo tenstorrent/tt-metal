@@ -180,7 +180,7 @@ constexpr uint32_t F_POS = 153;   // launches whose positions and tokens have la
 constexpr uint32_t F_GH = 160;    // stream cores: + part: partial sums delivered
 constexpr uint32_t F_SEEN = 154;  // + RISC: launches this RISC has started
 constexpr uint32_t P_STATE = 48;  // counters kept across launches, 8 words per RISC: BRISC 48.., NCRISC 56..
-constexpr uint32_t MARKS = 4096;  // byte offset of the timestamps: BRISC, NCRISC, starts of all layers, x 64 words
+constexpr uint32_t MARKS = 4096;  // byte offset of the timestamps: 3 RISC groups x 64 words
 constexpr uint32_t EMPTY = 0xFFFFFFFF;
 // 32 rows: some buffers lie in others whose data are used up by then (decode.py, _cbs): the first tile of R1 and R1_S in ACT_H's place
 // (behind Q), of GH behind LAND; byte offset of EROW behind GH
@@ -221,8 +221,23 @@ FORCE_INLINE void check(uint32_t cb, uint32_t addr) {
 }
 #if defined(MARKL)  // tests: only the marks of layer MARKL, and mark 63 when the next one starts
 static bool marking = false;
-FORCE_INLINE void stamp(uint32_t i) {
-    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SYNC + MARKS)[128 + i] = static_cast<uint32_t>(get_timestamp());
+// the step: words 40 its start, 41 the first layer's, 42 the end of the last, 43 the kernel's, 44 time in full-attention layers
+FORCE_INLINE void stamp(uint32_t i, uint32_t l = 0) {
+    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(SYNC + MARKS) + MARK0;
+    static uint32_t before;
+    const uint32_t now = static_cast<uint32_t>(get_timestamp());
+    if (i == 40) {
+        m[44] = 0;
+    } else if (i == 42 && l && is_global(l - 1)) {
+        m[44] = m[44] + now - before;
+    }
+    before = now;
+    if (i != 42 || l == LAYERS) {
+        m[i] = now;
+    }
+    if (i == 42 && !l) {
+        m[41] = now;
+    }
 }
 FORCE_INLINE void mark_layer(uint32_t l) {
     marking = l == MARKL;
@@ -231,7 +246,7 @@ FORCE_INLINE void mark_layer(uint32_t l) {
     }
 }
 #else
-FORCE_INLINE void stamp(uint32_t) {}
+FORCE_INLINE void stamp(uint32_t, uint32_t = 0) {}
 FORCE_INLINE void mark_layer(uint32_t) {}
 constexpr bool marking = true;
 #endif

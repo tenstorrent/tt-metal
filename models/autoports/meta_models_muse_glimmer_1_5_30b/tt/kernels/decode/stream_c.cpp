@@ -23,7 +23,11 @@ namespace {
 uint32_t me, sync, n_ar;
 constexpr VectorMode TOP = d::TWO ? VectorMode::RC : VectorMode::R;  // all rows of a tile: faces 0 and 1 hold 16
 
+bool marking = true;
 FORCE_INLINE void mark(uint32_t i) {
+    if (!marking) {
+        return;
+    }
     PACK((reinterpret_cast<volatile uint32_t*>(sync + d::MARKS)[128 + i] = (uint32_t)ckernel::read_wall_clock()));
 }
 FORCE_INLINE void token(uint32_t t) {
@@ -381,6 +385,9 @@ void kernel_main() {
     mark(0);
     emit_x();
     for (uint32_t l = 0; l < LAYERS; ++l) {
+#if defined(MARKL)
+        marking = l == MARKL;
+#endif
         if constexpr (HALVES & 1) {
             attention<d::WA, UA>();
             reduce_chips();
