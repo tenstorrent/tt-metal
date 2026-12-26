@@ -1519,6 +1519,19 @@ def test_grpo_build_llama_passes_ranks(tmp_path, monkeypatch):
     assert seen_ranks == [[TTML_RANK]]
 
 
+def test_load_from_safetensors_passes_ranks_on_to_hf_load(monkeypatch):
+    """``ranks=`` reaches ``ttml.formats.hf.load``: GRPO's remote rollout scopes the load to the trainer rank with it,
+    and without it the load would wait for the rollout rank, which never loads."""
+    calls = []
+    monkeypatch.setattr(
+        hf_format, "load", lambda model, path, **kwargs: calls.append((model, path, kwargs)) or "loaded"
+    )
+    model, path = object(), "unused/path"
+    for ranks in ([0], None):
+        assert load_from_safetensors(model, path, ranks=ranks) == "loaded"
+    assert calls == [(model, path, {"ranks": [0]}), (model, path, {"ranks": None})]
+
+
 class TestWrite:
     """Device-free: validation, error paths, and per-file replacement rolled back on error in ``hf.write``."""
 

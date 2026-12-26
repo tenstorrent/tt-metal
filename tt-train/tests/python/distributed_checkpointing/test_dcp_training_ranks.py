@@ -7,8 +7,10 @@
 Three ranks on one Blackhole host (``bh_three_ranks_two_meshes.textproto``): rank 0 alone on a ``[1, 2]`` mesh, ranks
 1 and 2 sharing a ``[1, 4]`` mesh, two devices each. The listed ranks save and load among themselves while the others
 do something else, as the rollout ranks of an asynchronous GRPO run do; their per-rank state is keyed by position in
-the list, so a group on other world ranks, and of another size, restores it. The last test trains, saves and trains on,
-for ``test_dcp_training_ranks_restore`` to resume in other worlds. Launch on one Blackhole host:
+the list, so a group on other world ranks, and of another size, restores it. The pair also assigns canonical arrays
+(``assign_canonical``) and loads an HF checkpoint (``ttml.formats.hf.load``) with ``ranks=``, and a list holding half
+of a mesh is refused before any device work. The last test trains, saves and trains on, for
+``test_dcp_training_ranks_restore`` to resume in other worlds. Launch on one Blackhole host:
 
     tt-run --mesh-graph-descriptor \\
         tt-train/tests/python/distributed_checkpointing/bh_three_ranks_two_meshes.textproto \\
@@ -24,8 +26,10 @@ runs it.
 import os
 import traceback
 
+import numpy as np
 import pytest
 import ttnn
+from safetensors.numpy import save_file
 
 # ranks_in_lockstep is an autouse fixture: importing it applies it to this module's tests.
 from dcp_harness import rank_world, ranks_in_lockstep
@@ -34,6 +38,8 @@ from dcp_resume import RESUME_DIR, fresh_model, save_and_train_on, seeded_pair_m
 from dcp_shards import assert_same_shards, assert_some_differ, model_shards
 
 import ttml.distributed_checkpointing as dcp
+from ttml.formats import WeightRule
+from ttml.formats.hf import HfSpec, load
 from ttml.distributed_checkpointing._state_dict import local_coords, mesh_id
 
 pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
@@ -41,6 +47,7 @@ pytestmark = [pytest.mark.requires_device, pytest.mark.timeout(1800)]
 MESHES = {0: (1, 2), 1: (1, 4), 2: (1, 4)}  # each rank's view of its mesh
 PAIR = [1, 2]  # the two ranks of mesh 1, which hold it whole
 NOTES = {0: b"rank 0 is left out", 2: b"rank 2 is listed"}  # sent to rank 1 on the world communicator, tag 0
+READY_TAG = 7  # ranks 1 <-> 2 on the world communicator: whether each got as far as the pair's next collective
 
 
 @pytest.fixture(scope="module")
@@ -71,9 +78,10 @@ def pair_checkpoint(three_ranks):
 
 
 def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_work(three_ranks, expect_error):
-    """Rank 1 holds half of mesh 1, whose other half is rank 2's: a save or load listing rank 1 without rank 2 is
-    refused on every listed rank before any device work (the models are placeholders, which nothing touches) and before
-    anything is written. Rank 2 takes no part."""
+    """Rank 1 holds half of mesh 1, whose other half is rank 2's: a save, load, assign_canonical,
+    assign_canonical_stream or ``ttml.formats.hf.load`` listing rank 1 without rank 2 is refused on every listed rank
+    before any device work (the models are placeholders, which nothing touches) and before any file is read or written
+    (*path* does not exist, so a load that looked at it first would fail differently). Rank 2 takes no part."""
     rank, root = three_ranks
     path = os.path.join(root, "refused")
     refusal = r"^the listed ranks hold only part of their meshes \(mesh 1: 2 of its 4 devices\): every rank that shares"
@@ -82,6 +90,17 @@ def test_a_rank_whose_mesh_an_unlisted_rank_shares_is_refused_before_any_device_
             dcp.save(path, model=object(), ranks=[0, 1])
         with expect_error(dcp.CheckpointError, refusal):
             dcp.load(path, model=object(), ranks=[0, 1])
+        arr = np.zeros((1, 1, 32, 32), dtype=np.float32)
+        with expect_error(dcp.CheckpointError, refusal):
+            dcp.assign_canonical(object(), {"w": arr}, ranks=[0, 1])
+        with expect_error(dcp.CheckpointError, refusal):
+            dcp.assign_canonical_stream(
+                object(),
+                lambda _s: dcp.CanonicalAssignPlan(target_names=("w",), stream=lambda: iter([("w", arr)])),
+                ranks=[0, 1],
+            )
+        with expect_error(dcp.CheckpointError, refusal):
+            load(object(), path, ranks=[0, 1])
     if rank == 1:  # after the pair's collectives, so a failure here leaves no other rank waiting in one
         with expect_error(dcp.CheckpointError, refusal):
             dcp.save(path, model=object(), ranks=[1])
@@ -169,6 +188,100 @@ def test_a_group_of_one_restores_the_state_at_its_position_on_another_mesh(three
     assert index.world["group_size"] == 1 and [r["world_rank"] for r in index.world["ranks"]] == [0]
     assert {f.world_rank for f in index.files} == {0}, "files are named by world rank"
     assert sorted(state["rng"]["ranks"]) == ["0"], "the generators are stored for position 0"
+
+
+def _pair_reference(rank, pair_checkpoint):
+    """What the pair saved in ``pair_checkpoint`` (seed 11, one model over mesh 1): this rank's shards, rebuilt from the
+    seeds, and the canonical arrays, read back on the host."""
+    path, failure = pair_checkpoint
+    if failure is not None:
+        pytest.fail(f"the pair's save failed:\n{failure}")
+    _, params, _, _ = seeded_pair_model(rank)
+    return model_shards(params, local_coords()), dict(dcp.iter_canonical(path))
+
+
+def _peer_ready(rank, ready):
+    """Ranks 1 and 2 tell each other whether they got as far as the pair's next collective, so a member that failed
+    alone before it does not leave the other waiting in it. Rank 1 sends first and rank 2 receives first, so neither
+    waits on the other whether or not the byte goes out eagerly."""
+    other, mine = 3 - rank, b"y" if ready else b"n"
+    if rank == 1:
+        ttnn.distributed_context_send_bytes(mine, other, READY_TAG)
+        return ttnn.distributed_context_recv_bytes(1, other, READY_TAG) == b"y"
+    theirs = ttnn.distributed_context_recv_bytes(1, other, READY_TAG)
+    ttnn.distributed_context_send_bytes(mine, other, READY_TAG)
+    return theirs == b"y"
+
+
+def test_the_pair_assigns_canonical_arrays_while_rank_0_takes_no_part(three_ranks, pair_checkpoint):
+    """Ranks 1 and 2 assign the arrays they saved to a fresh model with ``ranks=PAIR`` and get the shards they saved,
+    while rank 0 makes no DCP call and keeps a tag-0 message to rank 1 outstanding on the world communicator."""
+    rank, _ = three_ranks
+    if rank == 0:
+        ttnn.distributed_context_send_bytes(NOTES[0], 1, 0)  # outstanding until after the pair's assign
+        return
+    received = None
+    try:
+        ready = False
+        try:
+            before, arrays = _pair_reference(rank, pair_checkpoint)
+            model2, params2, _, _ = fresh_model()
+            fresh = model_shards(params2, local_coords())
+            ready = True
+        finally:
+            peer_ready = _peer_ready(rank, ready)
+        assert peer_ready, f"rank {3 - rank} failed before the assign"
+        dcp.assign_canonical(model2, arrays, ranks=PAIR)
+        # Checked once both members are past the collective.
+        assert_some_differ(fresh, before)
+        assert_same_shards(model_shards(params2, local_coords()), before, "parameters after assign_canonical")
+    finally:
+        if rank == 1:
+            received = ttnn.distributed_context_recv_bytes(len(NOTES[0]), 0, 0)
+    if rank == 1:
+        assert received == NOTES[0]
+
+
+def test_the_pair_loads_an_hf_checkpoint_while_rank_0_takes_no_part(three_ranks, pair_checkpoint):
+    """Rank 1 writes the arrays the pair saved as an HF checkpoint; ranks 1 and 2 load it into a fresh model with
+    ``ttml.formats.hf.load(..., ranks=PAIR)`` and get the shards they saved, while rank 0 makes no DCP call and keeps
+    a tag-0 message to rank 1 outstanding."""
+    rank, root = three_ranks
+    if rank == 0:
+        ttnn.distributed_context_send_bytes(NOTES[0], 1, 0)
+        return
+    received = None
+    try:
+        ready = False
+        try:
+            before, arrays = _pair_reference(rank, pair_checkpoint)
+            hf_dir = os.path.join(root, "hf")
+            rules, tensors = [], {}
+            for name, arr in sorted(arrays.items()):
+                shape = arr.shape
+                while len(shape) > 1 and shape[0] == 1:
+                    shape = shape[1:]
+                hf_name = name.replace("/", ".")
+                rules.append(WeightRule.one_to_one(name, hf_name, shape))
+                tensors[hf_name] = np.ascontiguousarray(arr.astype(np.float32).reshape(shape))  # bf16 -> f32 is exact
+            if rank == 1:  # the one writer: the exchange below tells rank 2 the file is there
+                os.makedirs(hf_dir, exist_ok=True)
+                save_file(tensors, os.path.join(hf_dir, "model.safetensors"))
+            model2, params2, _, _ = fresh_model()
+            fresh = model_shards(params2, local_coords())
+            ready = True
+        finally:
+            peer_ready = _peer_ready(rank, ready)
+        assert peer_ready, f"rank {3 - rank} failed before the load"
+        result = load(model2, hf_dir, spec=HfSpec(rules=tuple(rules)), ranks=PAIR)
+        assert_some_differ(fresh, before)
+        assert sorted(result.loaded) == sorted(arrays) and result.unused == ()
+        assert_same_shards(model_shards(params2, local_coords()), before, "parameters after hf.load")
+    finally:
+        if rank == 1:
+            received = ttnn.distributed_context_recv_bytes(len(NOTES[0]), 0, 0)
+    if rank == 1:
+        assert received == NOTES[0]
 
 
 def test_the_pair_trains_saves_and_trains_on(three_ranks):
