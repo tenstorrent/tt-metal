@@ -44,6 +44,7 @@ def test_ttnn_bge_model(device, inputs, model_location_generator):
         token_type_ids=token_type_ids,
         position_ids=position_ids,
         attention_mask=attention_mask,
+        pooling="cls",
     )
 
     # Preprocess model parameters for TTNN
@@ -77,6 +78,8 @@ def test_ttnn_bge_model(device, inputs, model_location_generator):
 
     # Convert to PyTorch for comparison
     ttnn_out = ttnn.to_torch(ttnn_out[0])
+    norms = torch.linalg.vector_norm(ttnn_out.float(), dim=-1)
+    torch.testing.assert_close(norms, torch.ones_like(norms), rtol=0, atol=0.01)
 
     # Validate with PCC (BGE-large may have slightly lower PCC due to larger model)
     assert_with_pcc(reference_out.post_processed_output, ttnn_out, 0.94)
