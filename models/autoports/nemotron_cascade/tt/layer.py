@@ -46,7 +46,7 @@ def run(
     mesh, batch, mode, width, x, gamma, up, down, output, metadata=None, pages=None, aux=(), extra_cbs=None, modes=None
 ):
     def xy(x, y):
-        c = mesh.get_device(0).worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+        c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
         return c.x + c.y * 256
 
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 9))])
