@@ -2,9 +2,11 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import ttnn
 import torch
 from loguru import logger
+from tt_py_test_utils_common.utility_functions import is_quasar
 
 
 def test_unsqueeze_to_4D(device):
@@ -167,6 +169,21 @@ def test_scatter_add(device):
     # Perform scatter_add operation (adds source values to input at specified indices)
     output = ttnn.scatter_add(input_ttnn, dim, index_ttnn, source_ttnn)
     logger.debug(f"Scatter add operation result: {output}")
+
+
+# The ttnn.tosa_gather docstring says the op is not supported on Quasar.
+@pytest.mark.skipif(
+    is_quasar() and "Not supported on Quasar" in ttnn.tosa_gather.__doc__,
+    reason="ttnn.tosa_gather doesn't run on Quasar",
+)
+def test_tosa_gather(device):
+    # Values in [N, K, C] = [1, 4, 2] format, and the indices of three of their rows in [N, W] = [1, 3] format
+    input_tensor = ttnn.from_torch(torch.arange(8, dtype=torch.bfloat16).reshape(1, 4, 2), device=device)
+    index = ttnn.from_torch(torch.tensor([[3, 0, 3]], dtype=torch.int32), dtype=ttnn.uint32, device=device)
+
+    # Each output row is the input row its index names
+    output = ttnn.tosa_gather(input_tensor, index)
+    logger.debug(f"Gathered tensor: {ttnn.to_torch(output).tolist()}")  # [[[6.0, 7.0], [0.0, 1.0], [6.0, 7.0]]]
 
 
 def test_roll(device):
