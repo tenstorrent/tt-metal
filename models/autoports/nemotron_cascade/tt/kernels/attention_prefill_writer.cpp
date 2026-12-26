@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "fabric.hpp"
-#include "attention_prefill_common.hpp"
+#include "attention_prefill_dataflow.hpp"
 
 inline void prefill_barrier(uint32_t core) {
     if constexpr (cascade_prefill::worker_count == 100) {
@@ -41,7 +41,9 @@ void kernel_main() {
     noc_async_read_barrier();
     const auto start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info)[1];
     const uint32_t valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info)[2];
-    const uint32_t length = valid_length(get_arg_val<uint32_t>(9), valid);
+    const uint32_t dynamic = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(info)[6];
+    const uint32_t capacity = get_arg_val<uint32_t>(9);
+    const uint32_t length = valid_length(capacity, valid, dynamic);
     const auto pages = (start + length + 127) / 128;
     noc_async_read(table.get_noc_addr(0), map_base, ((pages + 15) / 16) * 64);
     noc_async_read_barrier();
@@ -79,6 +81,19 @@ void kernel_main() {
     }
     prefill_barrier(core);
     cb_push_back(0, 1);
+
+    // The output projection always reads all 128 rows on this trace.
+    // Erase inactive whole tiles while the active queries are computing.
+    const bool tail = capacity == 128 && length < 128;
+    if (tail) {
+        const uint32_t tile = ((length + 31) / 32) * 32 + core;
+        if (tile < 128) {
+            zero_after(buf, 0);
+            noc_async_read_barrier();
+            noc_async_write_page(tile, out, buf);
+            noc_async_write_barrier();
+        }
+    }
 
     const uint32_t total = count(length);
     for (uint32_t work = core; core < wave && work < total * lanes; work += wave) {
@@ -142,6 +157,12 @@ void kernel_main() {
         const auto src = get_read_ptr(8);
         const uint32_t tile = task(i, total) * heads * 4;
         const uint32_t valid_tiles = minimum(heads * 4, ((length + 31) / 32) * 32 - tile);
+        if (tail && (length % 32) && tile / 32 == length / 32) {
+            for (uint32_t j = 0; j < valid_tiles; ++j) {
+                zero_after(src + j * 2048, length % 32);
+            }
+            noc_async_read_barrier();
+        }
         for (uint32_t j = 0; j < valid_tiles; ++j) {
             noc_async_write_page(tile + j, out, src + j * 2048);
         }

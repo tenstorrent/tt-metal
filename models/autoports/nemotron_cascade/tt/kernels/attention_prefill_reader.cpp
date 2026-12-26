@@ -1,19 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
-#include "attention_prefill_common.hpp"
+#include "attention_prefill_dataflow.hpp"
 
 namespace cascade_prefill {
-inline void zero_after(uint32_t tile, uint32_t rows) {
-    for (uint32_t f = 0; f < 4; ++f) {
-        const uint32_t base = f / 2 * 16;
-        const uint32_t used = rows > base ? minimum(rows - base, 16) : 0;
-        for (uint32_t i = 32 * used; i < 512; i += MEM_ZEROS_SIZE) {
-            noc_async_read(get_noc_addr(MEM_ZEROS_BASE), tile + f * 512 + i, minimum(MEM_ZEROS_SIZE, 512 - i));
-        }
-    }
-}
-
 inline void make_mask(uint32_t base, uint32_t first, uint32_t end, uint32_t page) {
     auto* mask = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     for (uint32_t t = 0; t < 4; ++t) {
@@ -58,7 +48,9 @@ void kernel_main() {
     cb_wait_front(0, 1);
     const uint32_t start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[1];
     const uint32_t valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[2];
-    const uint32_t length = valid_length(get_arg_val<uint32_t>(9), valid);
+    const uint32_t dynamic = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[6];
+    const uint32_t capacity = get_arg_val<uint32_t>(9);
+    const uint32_t length = valid_length(capacity, valid, dynamic);
     auto* map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(1));
     cb_pop_front(0, 1);
     cb_reserve_back(3, 1);

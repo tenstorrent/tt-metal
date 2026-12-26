@@ -14,10 +14,11 @@ constexpr uint32_t worker_count = PREFILL_WORKERS;
 // Keep the same rank within a group when a worker advances a wave.
 constexpr uint32_t wave = lanes > 1 ? 96 : worker_count;
 static_assert(wave % lanes == 0);
-// A traced single tile can be partially filled. Preserve the static
-// length for larger chunks and for untraced partial dispatches.
-constexpr uint32_t valid_length(uint32_t length, uint32_t valid) {
-    return length == 32 && valid > 0 && valid < 32 ? valid : length;
+// A traced T32 uses metadata[2] directly. A traced T128 opts in
+// with metadata[6] so existing call sites keep their static extent.
+constexpr uint32_t valid_length(uint32_t length, uint32_t valid, uint32_t dynamic) {
+    const bool tail = length == 32 || (length == 128 && dynamic == 1);
+    return tail && valid > 0 && valid <= length ? valid : length;
 }
 constexpr uint32_t count(uint32_t length) { return (((length + 31) / 32) * 8 + heads - 1) / heads; }
 constexpr uint32_t first_row(uint32_t item) { return item * heads / 8 * 32; }

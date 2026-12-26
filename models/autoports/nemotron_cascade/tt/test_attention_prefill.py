@@ -95,10 +95,10 @@ def sweep(mesh, reps, lengths):
             layer.check(targets[0][rows], expected)
 
 
-def test(mesh, start, length, reps, real=None):
-    print(f"Attention prefill start={start} length={length} real={real}", flush=True)
+def test(mesh, start, length, reps, real=None, tail=None):
+    print(f"Attention prefill start={start} length={length} real={real} tail={tail}", flush=True)
     total = start + length
-    padded = (length + 31) // 32 * 32
+    padded = 128 if tail is not None else (length + 31) // 32 * 32
     if real is not None:
         assert (start, length) == (0, 128)
         hidden = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)["hidden"]
@@ -117,42 +117,52 @@ def test(mesh, start, length, reps, real=None):
     pos[0, :2] = torch.tensor([11, start])
     if padded == 32:
         pos[0, 2] = length
+    if tail is not None:
+        pos[0, 2], pos[0, 6] = tail
     uploaded = layer.upload(mesh, qkv, real is not None)
-    out = layer.upload(mesh, torch.zeros(padded, 1024))
+    out = layer.upload(mesh, torch.full((padded, 1024), float("nan")))
     prior = torch.randn(2, pages * 128, 128, dtype=torch.bfloat16)
-    prior[:, start:] = float("nan")
+    prior[:, start:] = -42 if tail is not None else float("nan")
     cache = [layer.upload(mesh, z.view(pages, 128, 128)[order.argsort()]) for z in prior]
 
     meta = metadata(mesh, pos)
     block_table = metadata(mesh, table)
 
     def step():
-        attention_prefill.run(mesh, uploaded, out, cache, meta, block_table, max(length, 32))
+        attention_prefill.run(
+            mesh, uploaded, out, cache, meta, block_table, 128 if tail is not None else max(length, 32)
+        )
 
     measure(mesh, step, reps)
     result = torch.stack([ttnn.to_torch(t).view(padded, 1024).float() for t in ttnn.get_device_tensors(out)])
     assert torch.isfinite(result).all()
-    if length == 1024 and real is None:
-        # Compare the full resident program with eight separately launched
-        # T128 programs on a fresh shuffled cache. This includes ranks and
+    if tail is not None:
+        assert torch.count_nonzero(result[:, length:]) == 0
+    if (length == 1024 and real is None) or tail is not None:
+        stride = 32 if tail is not None else 128
+        # Compare the resident program with separately launched
+        # shorter programs on a fresh shuffled cache. This includes ranks and
         # rows omitted by the long FP32 sample.
         short_cache = [layer.upload(mesh, z.view(pages, 128, 128)[order.argsort()]) for z in prior]
-        for i in range(0, length, 128):
+        for i in range(0, length, stride):
+            valid = min(stride, length - i)
             pos[0, 1] = start + i
-            short = layer.upload(mesh, qkv[i : i + 128])
-            target = layer.upload(mesh, torch.zeros(128, 1024))
-            attention_prefill.run(mesh, short, target, short_cache, metadata(mesh, pos), block_table, 128)
+            pos[0, 2] = valid
+            pos[0, 6] = 0
+            short = layer.upload(mesh, qkv[i : i + stride])
+            target = layer.upload(mesh, torch.zeros(stride, 1024))
+            attention_prefill.run(mesh, short, target, short_cache, metadata(mesh, pos), block_table, stride)
             for rank, t in enumerate(ttnn.get_device_tensors(target)):
-                expected = ttnn.to_torch(t).view(128, 1024)
-                assert torch.equal(result[rank, i : i + 128], expected)
-                bits = result[rank, i : i + 128].bfloat16().view(torch.int16)
+                expected = ttnn.to_torch(t).view(stride, 1024)[:valid]
+                assert torch.equal(result[rank, i : i + valid], expected)
+                bits = result[rank, i : i + valid].bfloat16().view(torch.int16)
                 assert torch.equal(bits, expected.view(torch.int16))
         for full, short in zip(cache, short_cache, strict=True):
             for x, y in zip(ttnn.get_device_tensors(full), ttnn.get_device_tensors(short), strict=True):
                 a, b = ttnn.to_torch(x), ttnn.to_torch(y)
                 torch.testing.assert_close(a, b, atol=0, rtol=0, equal_nan=True)
                 assert torch.equal(a.view(torch.int16), b.view(torch.int16))
-        print("All 1024 output and KV rows exactly match eight T128 launches on four ranks", flush=True)
+        print(f"All {length} output rows and full KV exactly match T{stride} launches on four ranks", flush=True)
     sample_count = min(length, max(16, 16000000 // total))
     rows = torch.linspace(0, length - 1, sample_count).round().long()
     for rank, y in enumerate(result):
@@ -176,6 +186,7 @@ def test(mesh, start, length, reps, real=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", nargs="*", default=["0,128", "127,129", "3141,31", "0,1536", "0,4096", "32768,4096"])
+    parser.add_argument("--tails", action="store_true")
     parser.add_argument("--layers", type=int, nargs="*", default=[5, 12, 19, 26, 33, 42])
     parser.add_argument("--sweep-lengths", nargs="+", type=int)
     parser.add_argument("--reps", type=int, default=5)
@@ -191,6 +202,12 @@ if __name__ == "__main__":
     try:
         if args.sweep_lengths:
             sweep(mesh, args.reps, args.sweep_lengths)
+        if args.tails:
+            for i, length in enumerate((1, 17, 32, 33, 63, 64, 65, 80, 95, 96, 97, 117, 127, 128)):
+                start = (0, 127, 128, 4096, 32768, 3173)[i % 6]
+                test(mesh, start, length, args.reps, tail=(length, 1))
+            for length, flag in [(0, 1), (129, 1), (65, 0), (31, 2)]:
+                test(mesh, 127, 128, args.reps, tail=(length, flag))
         for case in args.cases:
             start, length = map(int, case.split(","))
             test(mesh, start, length, args.reps)
