@@ -108,6 +108,71 @@ def head(tok):
     sys.exit(not ok)
 
 
+def layers(a, b, tok, reps):
+    """whole layers a..b chained from the golden input of a, against the golden input of layer b + 1; `reps` passes for the time"""
+    global ok
+    g, ck = Golden("reason"), Checkpoint()
+    hc = D.Hc(ck)
+    s, x, post = g.resid_in(a)[tok].numpy(), g.stage(a, "attn_in")[tok].numpy(), g.stage(a, "attn_hc_post_w")[tok].numpy()
+    s1 = g.resid_in(b + 1)[tok].numpy()
+    items = D.half_layers(range(a, b + 1))
+    assert all(k in (D.SWA, D.MOE) for k, _ in items)
+    first = max(0, tok - 1023)
+    past = {l: [g.stage(l, n)[first : tok + 1].numpy() for n in ("latent", "k_rot")] for k, l in items if k == D.SWA}
+    with mesh("FABRIC_1D_RING") as m:
+        d = D.Decode(m, ck, items, bail=30_000_000)
+        r = d.r
+        for k, c in enumerate(r.own):
+            for j in range(2):
+                d.put([c], M.V + j * 4096, D.tile(s[:, 64 * k + 32 * j : 64 * k + 32 * j + 32]))
+        d.put(D.GRID, M.X, D.bf16(x))
+        d.put(D.GRID, M.S_X, np.array([1], np.uint32))
+        d.put(D.GRID, M.HDR, np.array([tok], np.uint32))
+        inv = 1e4 ** (-np.arange(0, 64, 2) / 64) * tok
+        d.put(D.GRID, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
+        for i in range(4):
+            d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
+        for l, (lat, kr) in past.items():
+            d.fill_ring(l, 0, first, lat[:-1], kr[:-1])
+        d.upload()
+        d.run()
+        got = d.read()
+        stuck(d, got)
+        ring = ttnn.to_torch(ttnn.get_device_tensors(d.ring)[0]).numpy().reshape(len(past), 32, -1).astype(np.int64).astype(np.uint32)
+        d.upload()
+        n = reps * len(items)
+        d.run(n)
+        tm = d.read()
+        stuck(d, tm)
+    f = lambda c, off, n, dt=np.float32: got[:, d.ix[c]].copy().view(dt)[:, off // np.dtype(dt).itemsize :][:, :n]
+    for i, (l, (lat, kr)) in enumerate(past.items()):  # the row each layer wrote for this token, from its page
+        page = ring[i, tok % 1024 // 32].copy().view(np.uint16).reshape(20, 2, 2, 16, 16).transpose(1, 3, 0, 2, 4).reshape(32, 640)
+        row = (page[tok % 32].astype(np.uint32) << 16).view(np.float32)
+        rep(f"layer {l}: latent written", np.repeat(row[None, :512], 4, 0), lat[-1], 0.1)
+    v = np.zeros((4, 4, 3072), np.float32)
+    for k, c in enumerate(r.own):
+        for j in range(2):
+            v[:, :, 64 * k + 32 * j :][:, :, :32] = f(c, M.V + j * 4096, 1024).reshape(4, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(4, 32, 32)[:, :4]
+    rep(f"streams after layer {b}", v, s1, 0.1)
+    xs = got[:, :, M.X // 4 : M.X // 4 + 1536]
+    same = bool((xs == xs[:1, :1]).all())
+    ok &= same
+    print("RES next input identical on all cores and chips:", same)
+    S = lambda cs, who, it, k: tm[:, [d.ix[c] for c in cs], (M.STAMPS + who * 256 + (it % 4) * 64) // 4 + k].astype(np.int64)
+    t = (S([r.root], 0, n - 1, 7)[:, 0] - S(r.W, 2, n - 4, 0).min(1)) / 1350
+    print(f"RES the last two layers of {reps} passes: {np.round(t / 2, 2)} us per layer (attention + MoE)")
+    for it in (n - 4, n - 2):
+        z = S(r.W, 2, it, 0).min(1)
+        us = lambda cs, who, k: np.round((S(cs, who, it, k).max(1) - z) / 1350, 2).tolist()
+        print(f"RES attention of layer {items[it % len(items)][1]}, us after its input: window read {us(r.k, 0, 0)}, gate done {us(r.W, 2, 3)}, o here {us(r.W, 2, 4)}, item {np.round((S(r.W, 2, it + 1, 0).min(1) - z) / 1350, 2).tolist()}")
+    print("RES last attention item")
+    times(d, tm, n - 1, D.SWA)
+    print("RES last MoE item")
+    times(d, tm, n, D.MOE)
+    print("RES", "PASS" if ok else "FAIL")
+    sys.exit(not ok)
+
+
 def main(l, what, tok, chain):
     global ok
     g, ck = Golden("reason"), Checkpoint()
@@ -269,4 +334,6 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a[1] == "head":
         head(int(a[2]) if len(a) > 2 else 1000)
+    if a[1] == "layers":  # 2-4 layers [token] [passes]
+        layers(*map(int, a[0].split("-")), int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 3)
     main(int(a[0]), a[1], int(a[2]) if len(a) > 2 else 1000, int(a[3]) if len(a) > 3 else 8)
