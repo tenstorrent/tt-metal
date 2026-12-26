@@ -229,10 +229,10 @@ class Generator:
             drafter = None
             if os.environ.get("MUSE_DRAFTER", "0") == "1":  # without: cycles of one token (tests)
                 c = cache_dir()
-                dw = DR.load_weights(mesh, self.ck.get("norm.weight").float(), f"{c}/spec")
+                dw = DR.load_weights(mesh, self.ck.get("norm.weight").float(), c)
                 cache = [[KV.allocate(mesh, -(-num_blocks // L.BANKS) * L.BANKS) for _ in range(2)] for _ in range(DR.LAYERS)]
                 context = draft_weights(mesh, f"{c}/draft_ctx") | {"cache": cache}
-                drafter = lambda lane: DR.Draft(mesh, dw, taps=lane.dec.taps, pos=lane.dec.pos, state=lane.dec.state, table=lane.dec.table,  # noqa: E731
+                drafter = lambda lane: DR.Drafter(mesh, dw, taps=lane.dec.taps, pos=lane.dec.pos, state=lane.dec.state, table=lane.dec.table,  # noqa: E731
                                                 table_width=lane.dec.pt_w, kv=cache, record=lane.accept.record, tokens=lane.sampler.tokens,
                                                 embed_rows=self.w["embed"][0], head=self.w["head"])  # fmt: skip
             self.spec = SpecLane(mesh, self.lanes[self.max_batch].sampler, drafter, **kw)
