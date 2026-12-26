@@ -72,6 +72,7 @@ def run(
     union_gate=None,
     union_shared=0,
     union_log=None,
+    combined_union_log=None,
     decode_cut=None,
     omit_padding=False,
     read_noc0=True,
@@ -397,6 +398,12 @@ def run(
     if routes is not None:
         assert mode == "MOE" and len(args) == 18
         args += [routes]
+    if combined_union_log is not None:
+        assert union_log is None and route_union and not union_shared and trim_union and omit_padding
+        assert decode_cut is None and union_wave == 2 and mode == "MOE"
+        log, page = combined_union_log
+        assert len(args) in (18, 19) and 1 <= page <= 23 and tuple(log.shape) == (24, 16)
+        args += [0] * (19 - len(args)) + [log, page]
     if union_log is not None:
         assert union_shared and trim_union and omit_padding and decode_cut is None
         log, page = union_log
@@ -474,6 +481,8 @@ def run(
         defines.append(("OMIT_PADDING", "1"))
     if decode_cut is not None:
         defines.append(("DECODE_CUT", "1"))
+    if combined_union_log is not None:
+        defines.append(("COMBINED_UNION_LOG", "1"))
     if union_log is not None:
         defines.append(("UNION_LOG", "1"))
     if union_shared:

@@ -134,12 +134,21 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
                 mask ^= 1u << bit;
             }
         }
-#ifdef UNION_LOG
+#if defined(UNION_LOG) || defined(COMBINED_UNION_LOG)
         // The scratch range after the 576-byte schedule and before the
         // slot metadata at +1024 is dead. Commit the unpadded union on
         // the same NoC as the schedule, before its completion barrier.
         const InterleavedAddrGen<true> log = {.bank_base_address = get_arg_val<uint32_t>(20), .page_size = 64};
+#ifdef COMBINED_UNION_LOG
+#if defined(UNION_SHARED) || !defined(OMIT_PADDING) || defined(UNION_LOG)
+#error "A combined union must include both unconditional shared slices."
+#endif
+        // Word four starts at 3, even on a completely padded capture.
+        // Keep the read count independent of shared scheduling policy.
+        out[160] = count - 2;
+#else
         out[160] = count;
+#endif
         noc_async_write(scratch + 640, log.get_noc_addr(get_arg_val<uint32_t>(21)), 4);
 #endif
         out[0] = (count + union_slices - 1) / union_slices;

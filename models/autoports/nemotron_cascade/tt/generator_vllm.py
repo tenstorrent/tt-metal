@@ -91,7 +91,7 @@ class CascadeForCausalLM:
             event_api = None
             if os.getenv("CASCADE_PROFILE_PREFILL_EVENTS") == "1":
                 import ttnn as event_api
-            self.recorder = Recorder(path, event_api, unions=os.getenv("CASCADE_PROFILE_UNIONS") == "1")
+            self.recorder = Recorder(path, event_api, unions=os.getenv("CASCADE_PROFILE_UNIONS", "1") == "1")
         if path and os.getenv("CASCADE_PROFILE_PREFILL") == "1":
             self.timing = Path(path).with_name("prefill_timing.bin").open("wb", buffering=0)
             from ..serving.step_timing import PrefillCounter

@@ -123,7 +123,8 @@ class Model:
         # bandwidth study, one additional page per MoE travels with the
         # same output copy, with no new host synchronization.
         self.shared_bfp8 = os.getenv("CASCADE_SHARED_BFP8") == "1"
-        self.id_pages = 24 if os.getenv("CASCADE_PROFILE_UNIONS") == "1" else 1
+        profile_unions = os.getenv("CASCADE_PROFILE_UNIONS", os.getenv("CASCADE_PROFILE_DECODE", "0"))
+        self.id_pages = 24 if profile_unions == "1" else 1
         self.ids = ttnn.to_device(host_tensor(self.mesh, torch.zeros(self.id_pages, 16, dtype=torch.int32)), self.mesh)
         self.meta = ttnn.to_device(host_tensor(self.mesh, torch.full((1, 32), -1, dtype=torch.int32)), self.mesh)
         self.table = ttnn.to_device(host_tensor(self.mesh, torch.zeros(16, 8192, dtype=torch.int32)), self.mesh)
@@ -154,6 +155,7 @@ class Model:
             shared = batched_experts and args["aux"][0].dtype == args["aux"][1].dtype == ttnn.bfloat16
             if batched_experts and self.shared_bfp8:
                 shared |= args["aux"][0].dtype == args["aux"][1].dtype == ttnn.bfloat8_b
+            log = (self.ids, page) if self.id_pages > 1 and batched_experts else None
             run(
                 self.mesh,
                 batch,
@@ -170,7 +172,8 @@ class Model:
                 route_union=batch > 1 and args["mode"] == "MOE",
                 omit_padding=batched_experts,
                 union_shared=int(shared),
-                union_log=(self.ids, page) if self.id_pages > 1 and batched_experts else None,
+                union_log=log if shared else None,
+                combined_union_log=None if shared else log,
                 **args,
             )
             x = y
