@@ -723,7 +723,7 @@ def test_run_shell_command_rejects_a_string_before_running_it(monkeypatch):
 def test_the_variant_directory_carries_no_shell_metacharacters():
     """Why ``lcov --directory <variant>`` never sees a bracket.
 
-    Variant dirs are ``<artefact key>/<variant id>``: the id is a sha256 digest,
+    Variant dirs are ``<artifact key>/<variant id>``: the id is a sha256 digest,
     and a driver path that is not already a plain token is sanitized and
     disambiguated by a digest. Parametrised test ids never reach the path.
     """

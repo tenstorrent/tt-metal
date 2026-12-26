@@ -101,7 +101,7 @@ comparison.
   Sqrt kernel; do not pair the two on `approx_mode`.
 - `quasar_variant` is a run-level setting (chosen by the environment, the same
   for every id in a run). It is recorded in the `quasar_variant` CSV column and
-  in the compile-artefact suffix (`TestConfig._quasar_variant_suffix`), and is
+  in the compile-artifact suffix (`TestConfig._quasar_variant_suffix`), and is
   deliberately not part of the pytest ids, which stay stable across variants.
 - A `tile_cnt` accounting change makes rows incomparable without a version
   bump. When `tile_cnt` counts both operand tiles of a two-operand kernel,

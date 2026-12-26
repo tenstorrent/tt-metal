@@ -148,7 +148,7 @@ jobs:
             echo "Duration file not found or not enabled, using default splitting"
           fi
 
-          echo "Compiling artefacts"
+          echo "Compiling artifacts"
           pytest $SPEED_OF_LIGHT_FLAG $COVERAGE_FLAG --compile-producer -n 10 \
                 -m "${{ inputs.pytest_markers }}" \
                 ${{ inputs.random_order && '--random-order-bucket=global' || '' }} \
@@ -266,7 +266,7 @@ jobs:
         with:
           pattern: code-coverage-${{ env.CHIP_ARCH }}*
           path: ./merged_coverage_files
-      - name: Unzip artefacts, merge coverage data, and generate HTML report
+      - name: Unzip artifacts, merge coverage data, and generate HTML report
         shell: bash
         run: |
           # Get first file with full path

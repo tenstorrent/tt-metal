@@ -2080,7 +2080,7 @@ def _assert_replay_below_fpu_slots(configuration):
         / "math.elf"
     ).resolve()
     objdump = Path(TestConfig.OBJDUMP).resolve()
-    # Both paths come from the harness; refuse anything outside the artefacts tree or not an objdump binary.
+    # Both paths come from the harness; refuse anything outside the artifacts tree or not an objdump binary.
     assert (
         elf.is_relative_to(artefacts) and elf.is_file()
     ), f"unexpected math ELF path {elf}"

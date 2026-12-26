@@ -4,7 +4,7 @@ This document explains, in great detail, what happens when one calls `configurat
 
 | | |
 |:----|:----|
-| 1 | [File and artefact paths](#file-and-artefact-paths) |
+| 1 | [File and artifact paths](#file-and-artifact-paths) |
 | 2 | [TestConfig object](#testconfig-object) |
 | 3 | [L1 memory layouts](#l1-memory-layouts) |
 | 4 | [Kernel compilation](#kernel-compilation) |
@@ -12,12 +12,12 @@ This document explains, in great detail, what happens when one calls `configurat
 | 6 | [Data processing](#data-processing) |
 ---
 
-# File and artefact paths
+# File and artifact paths
 These static variables of the TestConfig class abstract the usage of file paths used in the testing infrastructure:
 ```python
 class TestConfig:
 
-	# Paths in the tmpfs as to where all build and runtime artefacts end up
+	# Paths in the tmpfs as to where all build and runtime artifacts end up
 	DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = Path(f"/tmp/tt-llk-build-{os.getuid()}/")
     ARTEFACTS_DIR: ClassVar[Path]
     SHARED_DIR: ClassVar[str]

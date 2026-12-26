@@ -76,7 +76,7 @@ def test_out_of_tree_contract_fixture_passes():
     and the compile wiring, none of which needs silicon, so this behaves the
     same in the compile and run passes and on every runner.
 
-    The child gets its **own artefact tree**, and this is not optional. A
+    The child gets its **own artifact tree**, and this is not optional. A
     producer-mode session wipes ``ARTEFACTS_DIR`` on startup
     (``TestConfig.setup_mode``), which is safe for a normal run — the xdist
     controller does it before workers spawn — but lethal here: this test runs
@@ -203,7 +203,7 @@ def _run_fixture(
         "PYTEST_ADDOPTS",
     ):
         env.pop(leaked, None)
-    # Private artefact tree, locks and stimuli cache included — see the
+    # Private artifact tree, locks and stimuli cache included — see the
     # docstring. Both names matter: RUNNER_TEMP wins when it is set.
     env["RUNNER_TEMP"] = child_temp
     env["TMPDIR"] = child_temp

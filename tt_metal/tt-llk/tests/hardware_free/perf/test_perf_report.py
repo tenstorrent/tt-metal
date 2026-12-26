@@ -560,7 +560,7 @@ def _one_run_events(seed: int) -> pd.DataFrame:
 def _run_hw_free(monkeypatch, run_types, run_count):
     """Run PerfConfig.run() end-to-end with no chip; return the produced frame."""
     # Class-level execution config: execute-only (skip build, don't pytest.skip),
-    # counters off, artefacts dir unused (get_elf_text_size is stubbed).
+    # counters off, artifacts dir unused (get_elf_text_size is stubbed).
     monkeypatch.setattr(TestConfig, "BUILD_MODE", BuildMode.CONSUME)
     monkeypatch.setattr(TestConfig, "SPEED_OF_LIGHT", False)
     monkeypatch.setattr(TestConfig, "ENABLE_PERF_COUNTERS", False)
@@ -573,7 +573,7 @@ def _run_hw_free(monkeypatch, run_types, run_count):
     # perf_report fixture reads to decide whether to write a CSV. This module
     # carries no perf marker and runs in the host-only session started by
     # tests/run_hardware_free.sh; restore the counter on teardown so we do not
-    # leave empty perf_data artefacts for every later module on the worker
+    # leave empty perf_data artifacts for every later module on the worker
     # (register it with monkeypatch to auto-restore).
     monkeypatch.setattr(PerfConfig, "TEST_COUNTER", PerfConfig.TEST_COUNTER)
 

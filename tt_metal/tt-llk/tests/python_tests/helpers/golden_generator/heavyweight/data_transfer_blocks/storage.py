@@ -68,7 +68,7 @@ def truncate_mantissa(values: torch.Tensor, keep_bits: int) -> torch.Tensor:
     This truncates rather than rounds, because every narrowing on the register
     paths drops the low bits. Non-finite values pass through unchanged: masking
     a NaN's mantissa can leave the infinity pattern behind (``0x7F800001``
-    does, at every width here), and that would be an artefact of the mask, not
+    does, at every width here), and that would be an artifact of the mask, not
     measured behaviour.
     """
     wide = values.to(torch.float32)
