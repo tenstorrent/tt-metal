@@ -167,6 +167,19 @@ Built, 16 rows, ms per step without the sampler, blocks of every row contiguous 
 | partial sums in strips of 8 x 16: 9 copies for 8 members, not 40 | 17.9 | 21.5 | 34.0 | 166.2 | 17.6 | 18.3 | 21.0 | 48.4 | same |
 | one multicast of all queries (16 x 2 followed each other for up to 25 us) and KV packets over the freer NoC, 8 in flight | 16.6 | 20.1 | 31.3 | 150.1 | | | | | same |
 
+| before -> after, ms per step (floor) | 4K | 32K | 131K | 1M |
+|---|---|---|---|---|
+| 1 row | 14.15 -> 14.13 (13.9) | 14.34 -> 14.33 (14.1) | 15.06 -> 15.01 (14.8) | 23.2 -> 21.7 (21.1) |
+| 4 rows | 14.99 -> 14.46 (14.1) | 15.94 -> 15.30 (14.9) | 19.37 -> 18.92 (17.6) | 51.4 -> 44.8 (43.0) |
+| 8 rows | 15.64 -> 15.43 (14.4) | 17.48 -> 17.07 (16.0) | 23.90 -> 22.71 (21.4) | 95.2 -> 79.9 (72.1) |
+| 16 rows | 18.89 -> 16.58 (15.0) | 22.50 -> 20.10 (18.2) | 35.06 -> 31.28 (29.0) | 175.3 -> 149.9 (130.4) |
+| 16 rows, blocks in random order (before: with the 8-row tiles) | 18.22 -> 16.89 | 22.10 -> 20.34 | 34.90 -> 32.68 | 153.0 -> 143.3 |
+| speculation, 1 request of 16 rows, KV ring of 5 (after only) | 16.9 | 17.7 | 20.8 | 48.8 |
+
+Accuracy, before -> after, same 5443 positions (test_decode_model.py acc, 2048 steps): KL mean 0.00258 -> 0.00240, p95 0.00552 -> 0.00573, top-1
+98.92 -> 98.97 %; served (test_served_accuracy.py, 2790 positions): 0.00206 -> 0.00210, 0.00397 -> 0.00395, 99.18 -> 99.25 %. p95 is a little
+above the 0.0055 of the program before; resampled over the text, the difference is within the noise.
+
 KV reads alone (tests/probe/kv_seq.py: 64 cores, 16 users, the program's order), GB/s with contiguous / random blocks: NoC0 only 371 / 387;
 every second block over NoC1, 4 packets in flight (as before) 424 / 444, 8 in flight 402 / 441; the NoC with fewer in flight, 4 packets
 472 / 456, 8 packets 502 / 470, 12 packets 499 / 475. A fixed share holds NoC0 to the pace of NoC1. Packets of 8.5 or 11.4 KB gain nothing.
