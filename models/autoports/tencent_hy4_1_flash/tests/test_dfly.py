@@ -118,6 +118,7 @@ def run(text, a):
                 s.stop()
                 ttnn.synchronize_device(m)
                 same = next((i for i in range(n) if got[i] != want[i]), n)
+                s.stop()
                 print(f"RES {sampling.temperature}, {k} drafts: {'ok' if same == n else f'WRONG from token {same}'}: {n} tokens as by single rows; {s.given / s.rounds:.2f} tokens a round, {1e3 / ms:.0f} tokens/s", flush=True)
         gave_up("loop")
         v.close()

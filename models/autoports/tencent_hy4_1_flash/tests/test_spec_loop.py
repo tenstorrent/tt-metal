@@ -156,6 +156,54 @@ def run(i, break_rule=None):
     return bad + d.wrong, pos - start, s
 
 
+def threads(runs):
+    """steps from one thread, results read by another, as the plugin may do it; lines take real time"""
+    import queue
+    import threading
+    import time
+
+    bad = 0
+    for i in range(runs):
+        rng, seed = random.Random(i), 5 + i
+        want = text([1, 2, 3, 4], 1300, seed)
+        d = Device(rng, 0.75, 0.0, seed)
+        lock, slow = threading.Lock(), d.line
+
+        def line(feed, timeout_s):
+            if timeout_s:
+                time.sleep(rng.random() * 2e-4)
+            with lock:
+                return slow(feed, timeout_s)
+
+        one = d.round
+
+        def submit():
+            with lock:
+                return one()
+
+        d.line, d.round, d.blocks = line, submit, 6
+        for q in range(3):
+            d.write(q, want[q])
+        s, todo, got, room = L.Stream(d), queue.Queue(), [], threading.Semaphore(2)
+
+        def reader():
+            while (q := todo.get()) is not None:
+                got.append((q[1], s.token(q)))
+                room.release()
+
+        r = threading.Thread(target=reader)
+        r.start()
+        s.start(want[1:4], 3, 0, blocks=6)
+        for _ in range(1200):
+            room.acquire()
+            todo.put(s.step())
+        todo.put(None)
+        r.join(60)
+        bad += len(got) != 1200 or any(want[q] != t for q, t in got) or bool(d.wrong)
+    print(f"RES {'WRONG' if bad else 'ok   '} two threads: {runs} runs of 1200 tokens, {bad} with mistakes", flush=True)
+    return bad
+
+
 def main(runs):
     bad = tokens = rounds = 0
     for i in range(runs):
@@ -171,8 +219,8 @@ def main(runs):
     for name in ("keys", "pages"):
 
         def broken(s, name=name):
-            def submit(most=L.AHEAD):
-                while len(s.way) < most:
+            def submit():
+                while len(s.way) < L.AHEAD:
                     top = s.anchor + (s.k + 1) * len(s.way)
                     if not ((name == "pages" or top < s.limit) and (name == "keys" or top + s.k <= 4 * (s.v // 4) + 15)):
                         return
@@ -182,6 +230,7 @@ def main(runs):
 
         seen[name] = sum(bool(run(i, broken)[0]) for i in range(60))
         print(f"RES {'ok   ' if seen[name] else 'WRONG'} without the rule about {name}: {seen[name]} of 60 runs with mistakes", flush=True)
+    bad += threads(8)
     raise SystemExit(bool(bad or not all(seen.values())))
 
 
