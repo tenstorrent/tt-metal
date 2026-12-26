@@ -15,6 +15,7 @@ unpack kernel differ.
 
 import pytest
 from helpers.compressed_mx_utils import (
+    ZERO_FACE,
     assign_random,
     assign_uniform,
     assign_with_zero_rows,
@@ -69,8 +70,9 @@ def _assign_tile_matched(kt_dim, ct_dim):
 
 
 # How the weight faces get their formats: one format for all of them, a random mix with zero faces,
-# a mix where every odd face row is zero (the lower half of every tile), and a mix where whole tiles
-# and whole k-rows are zero. The generators of the tile test are run on the face grid here.
+# a mix where every odd face row is zero (the lower half of every tile), a mix where whole tiles and
+# whole k-rows are zero, and zero faces only, where the stream is the shared face of zeros and nothing
+# else. The generators of the tile test are run on the face grid here.
 WEIGHT_ASSIGNMENTS = {
     "mxint8": lambda kt, ct: assign_uniform(*face_grid(kt, ct), DataFormat.MxInt8),
     "mxint4": lambda kt, ct: assign_uniform(*face_grid(kt, ct), DataFormat.MxInt4),
@@ -78,6 +80,7 @@ WEIGHT_ASSIGNMENTS = {
     "mixed": lambda kt, ct: assign_random(*face_grid(kt, ct)),
     "zero_rows": lambda kt, ct: assign_with_zero_rows(*face_grid(kt, ct)),
     "tile_matched": _assign_tile_matched,
+    "all_zero": lambda kt, ct: assign_uniform(*face_grid(kt, ct), ZERO_FACE),
 }
 
 # (ct_dim, kt_dim, M) on top of the shapes of the tile test. The face kernel takes tiles in groups of
