@@ -7,6 +7,8 @@
 // RUN: %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/valid.cpp
 // RUN: %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} -DENABLE_LLK_ASSERT %t/valid.cpp
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/mutex-acquire.cpp 2>&1 | FileCheck %s --check-prefix=INVALID
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/mutex-acquire-empty.cpp 2>&1 | FileCheck %s --check-prefix=MISSING_SELECTOR
+// RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/mutex-release-empty.cpp 2>&1 | FileCheck %s --check-prefix=MISSING_SELECTOR
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/post-selector.cpp 2>&1 | FileCheck %s --check-prefix=INVALID
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/init-initial.cpp 2>&1 | FileCheck %s --check-prefix=INVALID
 // RUN: not %{blackhole_tensix_diagnose} %{blackhole_unpack_thread} %t/init-maximum.cpp 2>&1 | FileCheck %s --check-prefix=INVALID
@@ -20,6 +22,7 @@
 // clang-format on
 
 // INVALID: error: {{.*}}__builtin_trap(){{.*}} is not a constant expression
+// MISSING_SELECTOR: error: no matching function for call to 'hal::sync::Mutex{{Acquire|Release}}::Mutex{{Acquire|Release}}({{.*}})'
 // INVALID-SELECTOR: static assertion failed: Semaphore index must be in [0, 7]
 // EMPTY: error: no matching function for call to {{.*}}get<>()
 
@@ -88,6 +91,16 @@ static_assert(hs::wait::semaphore_operation<hs::StallTarget::Math, hs::Semaphore
 #include "common.h"
 
 constexpr auto invalid = hs::MutexAcquire {static_cast<hs::Mutex>(1)}.operation();
+
+//--- mutex-acquire-empty.cpp
+#include "common.h"
+
+constexpr hs::MutexAcquire missing {};
+
+//--- mutex-release-empty.cpp
+#include "common.h"
+
+constexpr hs::MutexRelease missing {};
 
 //--- post-selector.cpp
 #include "common.h"
