@@ -1095,8 +1095,8 @@ The sampler already sends only to owning ranks above B4. The optional
 CASCADE_NARROW_SAMPLER=1 also uses owner delivery for B4, since all
 four ranks receive one row then. For B6/B8 it gives the second row on
 a rank to NCRISC, expected to remove ~0.2 ms from two serial draws.
-B2 must keep all-rank delivery to avoid skipping a rank in the completion
-protocol. Ten SFPI builds passed. The standalone
+This control uses all-rank delivery for B2 to include all four ranks in
+the completion protocol. Ten SFPI builds passed. The standalone
 `tt.sampler --small-batches` tests fully populated, nearly full,
 singleton and empty intermediate buckets with twenty trace repeats.
 
@@ -1141,7 +1141,7 @@ singleton and empty intermediate buckets with twenty trace repeats.
   explicitly empty. For the sampler keep CASCADE_NARROW_SAMPLER=1
   and CASCADE_SAMPLER_ROW_LUT=1. Both can be set to 0 for controls.
   The CPU reload test covers both sets of declared shapes. B1 uses
-  its existing sharded sampler. B2 retains all-rank delivery.
+  its existing sharded sampler. At that commit B2 retained all-rank delivery.
   B4 dispatches one row to each rank. B6 and B8 overlap both RISCs
   like B16. All widths from B4 use the shared Q40 lookups.
 
@@ -1180,7 +1180,7 @@ These are sampler-only effects. Recheck integrated under real requests.
   requires every peer to send phase k+1, after reading k. The expected
   latency is 180–230 µs, a 0.18–0.23 ms gain at B2 or approximately
   4 s Pro, 7 s Terminal and 24 s Tau at the first trial histogram.
-  CASCADE_SHARD_PAIR=1 opts in, default off. The CPU mock checked 96
+  CASCADE_SHARD_PAIR=1 opted in at this stage. The CPU mock checked 96
   rank descriptors, gate addresses, worker lanes, receiver offsets
   and helpers. Five SFPI builds passed. The hardware test is
   `tt.sampler --small-batches`, including independent padding, greedy,
@@ -1379,3 +1379,21 @@ generator, actual 0.376 h device shared with the main run ledger.
   Profiled and normal descriptor checks passed in 96 rank scenarios,
   a sender model covered 5,616 payload wakeups plus terminal markers,
   and 14 worker and sender SFPI builds succeeded.
+* 13:55 UTC, enable `CASCADE_SHARD_PAIR=1` by default after
+  ec156f0a4d8. Set 0 for the prior B2 control. Both lanes perform
+  identical max, histogram and tie reductions on all four ranks,
+  reaching the same token without a final broadcast. Relative to
+  the single-row sampler this uses two more global gates on x0..7,
+  y0..7, 128 KiB of worker scratch for each lane and the existing
+  16 KiB receiver split into two disjoint regions. No persistent
+  tensor changed shape. The CPU check repeated all 96 descriptor
+  cases at the new defaults.
+* 13:55:03–13:55:38 UTC, 79f73597e89, 0.010 h device after 0.16 h
+  queue. Distributed counts passed all ID and metadata comparisons.
+  Agentic means 265.86→218.91, 300.40→242.40, 331.99→254.76 and
+  571.92→461.10 µs at B4/B6/B8/B16. Repeated natural logits
+  370.37→313.41, 403.09→356.48, 420.95→348.37, 793.53→655.19.
+  The stress mix includes a tied uniform row and a pair of scores at
+  +100. These both force the general radix fallback, taking the four
+  times from 387.56/407.25/452.72/775.52 to 595.70/646.89/647.51/
+  910.47 µs. Test an exact out-of-band tie shortcut before choosing.

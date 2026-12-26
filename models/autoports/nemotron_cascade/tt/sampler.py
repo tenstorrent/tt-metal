@@ -3,7 +3,8 @@
 """Full-vocabulary TP4 nucleus sampling on the device.
 
 One 8x8 worker grid per chip. At B1, each worker scores 512 local IDs and
-the ranks exchange only reduction results. With multiple users each worker
+the ranks exchange only reduction results. At B2 both processors sample
+one row in parallel over the same local shards. At larger widths each worker
 scores 2,048 contiguous token IDs. Two fabric links replicate active logits
 and each rank draws one quarter of the rows with a counter-based RNG and
 stable ID ordering, then multicasts the selected IDs. The next decode cannot multicast
@@ -106,7 +107,7 @@ class Sampler:
         self.shard_vocab = shard_vocab
         self.fast_peak = fast_peak
         self.alt_sem = ttnn.create_global_semaphore(mesh, self.workers, 0) if shard_vocab else None
-        self.shard_pair = shard_vocab and parallel_rows and os.getenv("CASCADE_SHARD_PAIR", "0") == "1"
+        self.shard_pair = shard_vocab and parallel_rows and os.getenv("CASCADE_SHARD_PAIR", "1") == "1"
         self.sharded_batches = set()
         if shard_vocab and parallel_rows:
             self.sharded_batches = {int(b) for b in os.getenv("CASCADE_SHARD_ROWS", "").split(",") if b}
