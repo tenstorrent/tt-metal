@@ -51,6 +51,37 @@ def layer(i, T, pos, ph):
     return f, (by + kv) / BW
 
 
+def parts(T, pos=0, ph=3):
+    """floor of every program of a layer with experts, us: {program: (sliding-window layer, sparse layer, what sets it)}. FPU as in layer();
+    links: 26 GB/s per link and direction, PREFILL.md P3; tiles: every tile once through the unpacker, 64 bytes per cycle, on all cores"""
+    r = T / 32
+    fpu = lambda tiles, phases: tiles * phases * r * 16 / CHIPS / CORES / HZ * 1e6
+    tiles = lambda n, bytes_: n * bytes_ / 64 / CORES / HZ * 1e6
+    link = lambda us: us * T / 2048
+    s, d = layer(2, T, pos, ph)[0], layer(5, T, pos, ph)[0]
+    heads = lambda H: 96 * 32 + 96 * 18 + 96 * H * 8  # q_a, kv_a, gate
+    x = {
+        "attention matmul": (fpu(heads(64), ph), fpu(heads(32) + 96 * 5, ph), "FPU"),
+        "attention": (s["attention"] * 1e6 + fpu(32 * 64 * 8 + 16 * 64 * 14, ph), (d["attention"] + d["index"]) * 1e6 + fpu(32 * 32 * 8 + 32 * 64, ph), "FPU"),
+        "o_proj": (fpu(64 * 8 * 96, ph), fpu(32 * 8 * 96, ph), "FPU"),
+        "shuffle out": (link(121),) * 2 + ("links",),
+        # 96 hidden tiles x (about 30 products and sums of tiles, 4 phases) per tile row of the chip's quarter; constants 16 KB per hidden tile
+        "boundary": (max(fpu(96 * 30, 4), 96 * 16384 / BW * 1e6),) * 2 + ("FPU, about",),
+        "shuffle in": (link(91),) * 2 + ("links",),
+        "matmul 1": (fpu(96 * 16 + 3 * 96 * 48, ph),) * 2 + ("FPU",),
+        "shuffle 1": (link(106),) * 2 + ("links",),
+        # 512 keys per token in fp32: read once, three SFPU cycles per 32 keys; the sort itself is not counted
+        "glue 2": (max(tiles(r * 16, 4096), r * 16 * 32 * 3 / CORES / HZ * 1e6),) * 2 + ("SFPU, without the sort",),
+        "experts": (max(s["experts"] * 1e6, DISTINCT.get(T, 512) * EXPERT / BW * 1e6),) * 2 + ("DRAM or FPU",),
+        "shuffle 2": (link(61),) * 2 + ("links",),
+        "matmul 2": (fpu(96 * 48, ph),) * 2 + ("FPU",),
+        "matmul 3": (fpu(96 * 48, ph),) * 2 + ("FPU",),
+    }
+    for n, k in {"o_proj to bf16": 96, "glue 1": 48 + 32, "sums to bf16": 48, "tilize": 48, "add parts": 48, "glue 5": 96}.items():
+        x[n] = (tiles(r * k, 4096),) * 2 + ("tiles",)
+    return x
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("--dense", type=float, default=3)
@@ -64,6 +95,8 @@ if __name__ == "__main__":
         t = [(sum(f.values()), d) for f, d in x]
         print(f"{T:6d}    {s}   {sum(f for f, _ in t) * 1e3:6.1f} {sum(d for _, d in t) * 1e3:6.1f} {sum(max(p) for p in t) * 1e3:6.1f}")
     print("parts of the FPU floor, chunk 2048:", {n: {k: round(v * 1e6) for k, v in layer(i, 2048, p, a.dense)[0].items()} for n, i, p in (("SWA+MoE", 2, 0), ("DSA+MoE at 32K", 5, 30720), ("DSA+MoE at 1M", 5, 1 << 20))})
+    for T in (128, 512, 2048):
+        print(f"by program, chunk {T} at 0, us: sliding / sparse: " + ", ".join(f"{n} {a:.1f} / {b:.1f} ({w})" for n, (a, b, w) in parts(T, 0, a.dense).items()))
     print("whole prompts, seconds: FPU floor, DRAM floor, sum over layers and chunks of the larger")
     for C in (1024, 2048, 4096):
         for L in (128, 4096, 32768, 131072, 1048576):

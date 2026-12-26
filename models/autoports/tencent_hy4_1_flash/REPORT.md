@@ -1,4 +1,4 @@
-Status: current: prefill at 128 and 512 tokens, two faults fixed, proof on one build | started at: 2026-12-26T05:52:00Z | next: prefill on, API tests and two short SWE-bench Pro tasks with 16 users; accuracy on the model's own replies | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: server session with prefill at 128 + 512 (build ee330d86fab) | started at: 2026-12-26T07:06:30Z | next: 16-user speed sweep and mixed load, second sparse version, 2048-token chunks | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -179,5 +179,53 @@ Four texts from GPQA-10 (gpqa10_a), 12,050 tokens, 11,188 of them written by the
 device's weight formats against fp32, everything else fp32 (KL mean / p95 / top-1): own_chem 0.0143 / 0.056 / 95.8, own_quantum 0.0181 / 0.074 /
 95.2, own_phys 0.0121 / 0.056 / 96.7, own_bio 0.0296 / 0.142 / 94.6; all 0.0169 / 0.069 / 95.6, before 2048 0.0178, behind it 0.0155.
 The hand-written texts above gave 0.0106 / 0.057 / 97.0: they understate what the formats cost. Accuracy is judged on own_* from here on.
-Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives, of which the formats explain about 0.014; whether
-the device sampler adds the rest is to be checked on replies whose token ids were logged.
+
+On the boards, one-user program, all 42 layers (0e1ebf65a21, log 1226_062929_model), KL mean / p95 / top-1:
+
+| Text | Boards | Host simulation of the formats |
+|---|---|---|
+| own_chem | 0.0143 / 0.056 / 95.8 | 0.0143 / 0.056 / 95.8 |
+| own_quantum | 0.0178 / 0.073 / 95.3 | 0.0181 / 0.074 / 95.2 |
+| own_phys | 0.0121 / 0.057 / 96.6 | 0.0121 / 0.056 / 96.7 |
+| own_bio | 0.0298 / 0.141 / 94.6 | 0.0296 / 0.142 / 94.6 |
+| all 11,188 tokens | 0.0168 / - / 95.6 | 0.0169 / 0.069 / 95.6 |
+
+Behind position 2048 (4,424 tokens): KL 0.0155, top-1 95.4. The program adds no measurable error to that of the weight formats.
+Bounds from here on, over the four texts together: KL mean at most 0.020, top-1 at least 95.0, and behind 2048 no worse than before it by more than
+1 point of top-1. They hold for every program (one user, 16 users, prefill) and every change of precision.
+
+Open: the served tokens are 0.032 +- 0.008 nats more surprising than fp32 sampling at 0.9 gives. Of this the weight formats explain 0.015 (device
+logits), the sampler's arithmetic nothing (-0.0003 +- 0.0005, host copy, 2.9 million draws; the same test on the boards is queued). Unassigned:
+0.017 +- 0.008 (2.1 standard errors): retokenised ids, the 16-user program that served most of these tokens, or chance. To be repeated on replies
+logged with their ids.
+
+## Stack of every kernel (2026-12-26 06:41Z, tools/stack_check.py, commit 6499be7ae6f)
+
+Worst-case stack depth over the linked code, firmware frames included, against each RISC's local memory: 413 variants of 95 kernels of 73fad0f51f3
+(same kernels as ee330d86fab), one user, 16 users, prefill at 128, 512 and 2048, verify pass. No overflow; least left 1220 B (u_w_c, trisc0).
+Overflows existed only in the second 16-user sparse version (HY41_SPARSE=2, never the default, never served) before 3de1564990d, by up to 1104 B,
+silently into the selection's notes; results of those builds are not used. Since then its u_k_b has 180 B left. Validated on the known fault of
+8c582356650 (1076 B). Not covered: an array written past its end; for 130 compute variants the buffer formats come from a build with other defines.
+
+## Prefill at 128 and 512 tokens, qualified (2026-12-26 07:06Z, build ee330d86fab; kernel jobs on 73fad0f51f3, same kernels)
+
+| Prompt | Prefill ms | With first token ms | KL to forced decode | KL to fp32: prefilled / forced |
+|---|---|---|---|---|
+| code 129 | 87.1 | 95.1 | 0.0043 | 0.0317 / 0.0299 |
+| reason 300 | 136.9 | 147.2 | 0.0010 | 0.0072 / 0.0085 |
+| code 513 | 138.9 | 146.7 | 0.0002 | 0.0068 / 0.0058 |
+| code 641 | 224.1 | 232.7 | 0.0008 | 0.0040 / 0.0052 |
+| agentic 1500 | 417.7 | 425.5 | 0.0021 | 0.0132 / 0.0119 |
+
+KL over the 101 or 151 assistant tokens behind each prompt. Experts and weights right for every token in 24 cases (layers 2, 5, 11; 4 texts); six-layer
+chains 13.09 ms (128) and 19.96 ms (512), 53,952 expert tasks without a wrong sum, same bits on used memory. Soak: 600 mixed chunks in 76 s with
+1-user and 16-user steps between them, no stop; a fixed prompt directly behind a 16-user step has the same bits all 13 times. A sum falsified on
+purpose ends in an exception after 31.9 s. Memory per chip 684 MB with traces.
+Not shown by this: the same soak was not run on the old counter, so its rate of hangs is unknown; 76 s is short against hours of serving; the 16
+users sat at position 50, long contexts in all slots are the next soak.
+
+## Second 16-user sparse version, 42 layers to 4096 positions (6cf56eb5ccf, log 1226_062535_step16)
+
+PASS, 12559 of 12559 rows bit for bit. KL mean / top-1: reason 0.0106 / 96.4, code 0.0095 / 98.2, agentic 0.0136 / 96.9, mixed4k 0.0352 / 94.1
+(version 1: 0.0107 / 96.2, 0.0097 / 98.1, 0.0134 / 97.2, 0.0389 / 93.0). Not the default yet: times with 16 different texts, more text beyond
+position 2048 and 32K come first.

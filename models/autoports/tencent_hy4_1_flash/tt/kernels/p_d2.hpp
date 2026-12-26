@@ -36,7 +36,9 @@ struct Me {
 #include "api/dataflow/dataflow_api.h"
 inline uint32_t carg(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
 inline void wait_ge(uint32_t a, uint32_t v) {
-    while ((int32_t)(*W32(a) - v) < 0) invalidate_l1_cache();
+    do {
+        invalidate_l1_cache();  // also when the count is there at once: what is read next must not come from old lines
+    } while ((int32_t)(*W32(a) - v) < 0);
 }
 inline uint64_t page(uint32_t addr, uint32_t size, uint32_t i, uint32_t off = 0) { return get_noc_addr_from_bank_id<true>(i & 7, addr + (i >> 3) * size + off); }
 inline uint64_t at(uint32_t core, uint32_t a) { const uint32_t c = W32(carg(A_B) + XYS)[core]; return get_noc_addr(c & 0xffff, c >> 16, a); }
@@ -136,7 +138,8 @@ inline uint32_t keep_best(const uint32_t* y, uint32_t g0, uint32_t n, uint32_t* 
 struct Half {
     uint32_t k0, k1, scratch;
     Half(const Me& me, uint32_t which) {
-        const uint32_t n = me.q0() < me.q1() ? me.q1() - me.q0() : 0, h = (n + 1) / 2;
+        // tokens behind the end of the chunk are left out: nobody reads their lists, and their equal scores would take longest
+        const uint32_t q1 = umin(me.q1(), me.end - (me.start + me.r * 32)), n = me.q0() < q1 ? q1 - me.q0() : 0, h = (n + 1) / 2;
         k0 = which ? h : 0, k1 = which ? n : h, scratch = P_SORT + which * SORT;
     }
 };

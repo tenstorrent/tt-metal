@@ -34,7 +34,7 @@ def l1_map(R, reach, pages=1, rows_all=None):
 
     ring = lay(4096, [("P_RING", 2 * half * BT * T16)])
     a = lay(ring, [("P_W", WP * WPAGE), ("P_QN", 32 * T16), ("P_ROPE", 2 * T32), ("P_ONES", T16), ("P_Q", 6 * T16), ("P_QV", 18 * T16), ("P_E", half * T16), ("P_N", 17 * T32)])
-    s = lay(ring, [("S_PT", 8192), ("S_MASK", groups * 4), ("S_LISTS", 32 * LISTPAGE), ("S_ZERO", 128), ("S_JOIN", 2 * d["S_JOINB"])])
+    s = lay(ring, [("S_PT", 8192), ("S_MASK", groups * 4), ("S_LISTS", 32 * LISTPAGE), ("S_ZERO", 128), ("S_JOIN", 3 * d["S_JOINB"])])
     # the shuffle starts when all chips have entered it: what it needs and what arrives lies over the first program's buffers
     c = lay(4096, [("P_GATE", 16 * T16), ("P_REC", T32), ("P_TMP", T32), ("P_SHUF", pages * 16384 + 16 * 4096), ("P_SUM", per * 4 * PART)]
             + ([] if several else [("P_HOME", per * 8 * T16)]))

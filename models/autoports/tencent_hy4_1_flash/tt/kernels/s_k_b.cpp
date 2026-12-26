@@ -1,7 +1,7 @@
 // K core, data movement B (NoC 1): announces the query to the unpacker, sends o of heads 8-15. Args: user
 #include "s_k_dm.hpp"
 #if HAS_DSA
-#include "d_b.hpp"
+#include "s_d_b.hpp"
 #endif
 #ifndef K_SPARSE_ONLY
 #define K_SPARSE_ONLY 0
@@ -42,7 +42,7 @@ void kernel_main() {
         if (me == 0) {  // the next job's inputs may come when all cores are done: each has room for one
             wait_for(B + S_KJ, 2 * dsa::K * j.seq);
             for (uint32_t w = 0; w < WS; ++w) noc_semaphore_inc(at(dsa::arg(dsa::A_WXY + w), B + S_GO), 1);
-            for (uint32_t k = 0; k < U; ++k) noc_semaphore_inc(dsa::kat(k, B + S_GO), 1);
+            for (uint32_t k = 0; k < dsa::K; ++k) noc_semaphore_inc(dsa::kat(k, B + S_GO), 1);
         }
 #endif
     });

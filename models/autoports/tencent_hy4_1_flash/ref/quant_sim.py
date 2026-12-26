@@ -157,6 +157,7 @@ def main():
     ap.add_argument("--texts", default="reason,code,agentic")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--save", action="store_true", help="also the logits, <goldens>/<text>/quant_<variant>_logits.npy (483 KB per row)")
     ap.add_argument("--report", action="store_true", help="table from the saved results")
     a = ap.parse_args()
     torch.set_num_threads(a.threads)
@@ -194,6 +195,8 @@ def main():
                 tg = np.append(g.tokens[1:], 0)[pos]
                 loss = metrics.nll(lg, tg)[m].mean()
                 np.savez(f"{ROOT}/{g.text}/quant_{v}.npz", kl=kl, top1=top1)
+                if a.save:
+                    np.save(f"{ROOT}/{g.text}/quant_{v}_logits.npy", lg.numpy())
                 pool.append((kl[m], top1[m]))
                 print(json.dumps({"variant": v, "text": g.text, "nll": round(float(loss), 4),
                                   **metrics.summary(kl[m], top1[m])}), flush=True)  # fmt: skip

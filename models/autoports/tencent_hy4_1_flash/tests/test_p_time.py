@@ -1,10 +1,15 @@
 """Prefill: timeline of a layer's trace, program by program, from the device profiler; nothing in the kernels is changed for it.
   TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=work/ptime python -m ...tests.test_p_time layer:T:text ...      (tools/djob.sh)
   python -m ...tests.test_p_time read file.csv layer:T:text ...   (host; the cases in the order in which they ran)
+  TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=2000 (and the two above) python -m ...tests.test_p_time chain T text     (tools/djob.sh)
+  python -m ...tests.test_p_time readchain file.csv file.json T      (host)
+chain: layers 0-5 with their attentions (tests/test_p_chain.py), time by kind of layer and program, and from it the time of 42 layers
+(layer 0 is the dense one; the last layer only writes its state and is not counted).
 Each case is tests/test_p_layer.py as it is (from gate x values on), all under one mesh. The table is of the last replay of the trace."""
 import contextlib, gc, os, sys
 import numpy as np
 
+SPARSE = ("keys and state", "scores", "lists", "choice", "sparse attention", "parts", "sum of parts")
 EDGE = ["shuffle out", "boundary", "shuffle in"]
 MLP = ["matmul 1", "glue 1", "shuffle 1", "glue 2", "experts", "sums to bf16", "tilize", "shuffle 2", "add parts", "matmul 2", "matmul 3", "glue 5"]
 
@@ -51,6 +56,81 @@ def read(path, cases):
         table(c, ev[t], mhz)
 
 
+def chain(T, text):
+    import json
+    from models.autoports.tencent_hy4_1_flash.tests import test_p_chain
+    from models.autoports.tencent_hy4_1_flash.tt.prefill import chain as C
+
+    d, real = os.environ["TT_METAL_PROFILER_DIR"], C.Chain.trace
+
+    def trace(self):
+        json.dump([(l, n) for l, n, _, _ in self.progs], open(d + "/chain.json", "w"))
+        real(self)
+
+    C.Chain.trace, rc = trace, 0
+    try:
+        test_p_chain.main(0, 5, T, text)
+    except SystemExit as e:
+        rc = int(e.code or 0)
+    readchain(d + "/.logs/profile_log_device.csv", d + "/chain.json", T)
+    sys.exit(rc)
+
+
+def readchain(path, names_, T):
+    """each program's time is from the first core's start to the first core's start of the next, so the parts add up to the whole"""
+    import json
+    from models.autoports.tencent_hy4_1_flash.tools.prefill_floor import parts as floors
+    from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
+
+    lab = [tuple(x) for x in json.load(open(names_))]
+    f = open(path)
+    mhz = float(f.readline().split("CHIP_FREQ[MHz]:")[1].split(",")[0])
+    f.readline()
+    ev = {}  # (chip, replay, program) -> [start, end]
+    for l in f:
+        v = l.split(",")
+        if len(v) < 12 or not v[9].strip() or not v[10].endswith("KERNEL"):
+            continue
+        z, t = ev.setdefault((int(v[0]), int(v[9]), int(v[7]) // 1024), [1 << 62, 0]), int(v[5])
+        z[0], z[1] = min(z[0], t), max(z[1], t)
+    chips, replay = sorted({k[0] for k in ev}), max(k[1] for k in ev)
+    ids = sorted({k[2] for k in ev if k[1] == replay})
+    assert len(ids) == len(lab), (len(ids), len(lab))
+    t = np.array([[ev[c, replay, i] for i in ids] for c in chips]).astype(float) / mhz
+    t -= t[:, :1, :1]
+    c = int(np.argmax(t[:, -1, 1]))
+    span, busy = np.r_[np.diff(t[c, :, 0]), t[c, -1, 1] - t[c, -1, 0]], t[c, :, 1] - t[c, :, 0]
+    print(f"RES replay {replay}, chip {chips[c]}: {t[c, -1, 1] / 1e3:.2f} ms for {len(ids)} programs, gaps {(span - busy).sum():.0f} us (ends of the chips {(t[:, -1, 1] / 1e3).round(2).tolist()} ms)")
+    kind, parts, part, seen = {}, {}, "start", {}
+    for b, (l, n) in enumerate(lab):
+        if n.startswith("engram"):
+            part = "engram"
+        elif part == "engram" and n not in ("boundary", "shuffle in"):
+            part = None
+        elif part == "start" and n == "attention matmul":
+            part = None
+        # programs in front of a layer carry the number of the layer before
+        k = part or ("dense" if l == 0 else "sparse" if l in L.DSA else "sliding")
+        i = seen[k, l, n] = seen.get((k, l, n), 0) + 1
+        parts.setdefault(k, {}).setdefault(n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in")), {}).setdefault(l, 0)
+        parts[k][n + f" {i}" * (n in ("shuffle out", "boundary", "shuffle in"))][l] += span[b]
+    floor, low, att = floors(T), {}, ("swa", *SPARSE)
+    n, total, rows = {"start": 1, "dense": 1, "engram": len(L.ENGRAM), "sparse": len(L.DSA) - 2, "sliding": 42 - len(L.DSA)}, 0, {}
+    for k, q in parts.items():
+        print(f"RES -- {k} ({n[k]} in the model): " + "; ".join(f"{a} {'/'.join(f'{v:.0f}' for v in x.values())}" for a, x in q.items()))
+        for a, x in q.items():
+            v = n[k] * np.mean(list(x.values())) / 1e3
+            a = a if a[-2:] not in (" 1", " 2", " 3") or not a.startswith(("shuffle out", "shuffle in", "boundary")) else a[:-2]
+            a = "attention" if a in att else a
+            rows[a], total = rows.get(a, 0) + v, total + v
+            if a in floor and a != "attention" and k in ("sliding", "sparse"):
+                low[a] = low.get(a, 0) + n[k] * floor[a][k == "sparse"] / 1e3
+    low["attention"] = (n["sliding"] * floor["attention"][0] + (n["sparse"] + 1) * floor["attention"][1]) / 1e3
+    print(f"RES SUMMARY 42 layers from layers 0-5: {total:.1f} ms; by program, time / floor / gap, ms (floors: tools/prefill_floor.py; none for the start, the engram layers and layer 0's MLP):")
+    for a, v in sorted(rows.items(), key=lambda x: low.get(x[0], 0) - x[1]):
+        print(f"RES   {a:18s} {v:6.1f} {low[a] if a in low else float('nan'):6.1f} {v - low.get(a, 0):6.1f}")
+
+
 def table(case, ev, mhz):
     """the slowest chip and, per program, its cores' first start, last end and the end of the median core"""
     layer, T, text = case.split(":")
@@ -90,5 +170,9 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if a[0] == "read":
         read(a[1], a[2:])
+    elif a[0] == "readchain":
+        readchain(a[1], a[2], int(a[3]))
+    elif a[0] == "chain":
+        chain(int(a[1]), a[2])
     else:
         run(a)

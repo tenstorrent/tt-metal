@@ -1,6 +1,9 @@
 // hub, data movement (NoC 1): the only sender of multicasts on the chip, the step header, the last stage of sampling.
 // Args: grid corners, number of cores, lane 0
 #include "u_dm.hpp"
+#if HAS_DSA == 2
+#include "u_dsa.hpp"
+#endif
 #include "bnd.hpp"
 #include "engram_loop.hpp"
 using namespace d16;
@@ -132,6 +135,9 @@ void kernel_main() {
                 }
                 uni[32] = n;
                 (void)uni[32];
+#if HAS_DSA == 2
+                L(B + ULOG)[it % ntab] = n;  // for the tests: distinct experts of every layer in the last step
+#endif
                 bcast(UNI, UNI_BYTES, S_ID, moe);
                 stamp(B, DM0, it, 1);
                 wait_for(B + S_WTS, U * moe);
@@ -160,6 +166,9 @@ void kernel_main() {
         wait_for(B + S_XG, xg += OWN);
         stamp(B, DM0, it, 4);
         bcast(X, 96 * H16, S_X, it + 2);
+#if HAS_DSA == 2
+        L(B + ULOG + 512)[it % ntab] = get_timestamp_32b();  // and when the next item could start
+#endif
         stamp(B, DM0, it, 7);
     }
     noc_async_full_barrier();

@@ -5,6 +5,7 @@ void kernel_main() {
     const uint32_t B = carg(A_B), chip = get_arg_val<uint32_t>(1);
     const Role me(get_arg_val<uint32_t>(0));
     if (!me.sends()) return;
+    Clock clock(B, 0);  // 0 start, 1 waiting for lists, 2 making blocks, 3 waiting for reads, 4 for credits, 5 sending
     W32(B + STAMP_A)[0] = get_timestamp_32b();
     const uint32_t set = me.s() / SENDERS, mine = me.s() % SENDERS;
     noc_async_read(page(carg(A_CHUNK), 4096, 0), B + CHUNK, 64);
@@ -27,10 +28,11 @@ void kernel_main() {
         for (uint32_t b = 0; b < boxes; ++b) noc_async_write_multicast(from, to[b] | dst, n, dests);
     };
     uint32_t N = 0, made = 0, credit = 0;
+    clock(0);
     for (uint32_t i = 0; i < rows_of(set); ++i) {
         const uint32_t r = set + i * SETS, p0 = start + r * 32, own0 = p0 / 16, nq = p0 >= end ? 0 : umin(end - p0, 32), join = B + S_JOIN + (i & 1) * JOIN;
-        cb_wait_front(H_LIST, 1);
-        invalidate_l1_cache();
+        wait_ge(B + F_JOIN + (i & 1) * 16, i + 1);
+        clock(1);
         const uint32_t groups = W32(join)[0], blocks = groups ? (groups + 7) / 8 : 1, halves = (blocks + HALF - 1) / HALF;
         const uint32_t* jm = reinterpret_cast<const uint32_t*>(join + JM);
         const uint16_t* jg = reinterpret_cast<const uint16_t*>(join + JG);
@@ -38,6 +40,7 @@ void kernel_main() {
             if (N % SENDERS != mine) continue;
             const uint32_t nb = umin(HALF, blocks - n * HALF), base = B + P_RING + (made++ & 1) * HALF * BLOCK;
             noc_async_writes_flushed();  // the half before the last one has left this buffer
+            clock(5);
             uint32_t k = n * HALF * 8;
             for (uint32_t b = 0; b < nb; ++b) {
                 const uint32_t blk = base + b * BLOCK;
@@ -74,8 +77,11 @@ void kernel_main() {
                 }
                 (void)*reinterpret_cast<volatile uint32_t*>(mt + 511);
             }
+            clock(2);
             noc_async_read_barrier();
+            clock(3);
             if (N >= 2) wait_ge(B + C_CR, credit += 32);  // all have used half N - 2
+            clock(4);
             const uint32_t f = B + F_SRC + (made & 1) * 32;
             if (n == 0) {
                 W32(f)[0] = i + 1;
@@ -87,9 +93,11 @@ void kernel_main() {
             W32(f)[4] = N + 1;
             (void)W32(f)[4];
             spread(f + 16, B + F_HALF + (N & 1) * 16, 16);
+            clock(5);
         }
-        cb_pop_front(H_LIST, 1);
+        if (i + 2 < rows_of(set)) noc_semaphore_inc(at(sender_core(set, (i + 2) % SENDERS), B + C_JOIN), 1);  // its place is free
     }
     noc_async_full_barrier();
+    clock.end(5);
     W32(B + STAMP_A)[1] = get_timestamp_32b();
 }

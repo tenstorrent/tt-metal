@@ -129,7 +129,7 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | P4 SWA attention and its rings | 3 | 3.7 (0.8 of them waiting for the boards) | | correct at 128, 512, 2048 tokens; 92-130, 177-200, 556-565 us |
 | P5 DSA index, selection, attention, state | 4 | 4.1 so far (01:31-05:40, more than one of them waiting for the boards) | floors in the table below | correct at 128, 512, 2048 tokens; choice of groups up to 1M tokens before the chunk; 3 to 9 times the floor |
 | P6a MLP half, o_proj, edges, engram, start and layer 0 chained in one L1 block | 2 | 0.6 | under 4.7 ms per layer (200 ms / 42) | layer 2 without attention 1.81 ms as a trace, correct |
-| P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 so far (02:36-03:34, 128 tokens) | about 48 ms estimated at 128, target 200 | 88.3 ms at 128 tokens, correct |
+| P6b all 42 layers, chunk sizes, entry point for the generator | 3 | 1.0 for 128 tokens (02:36-03:34); then 3.5 (03:34-07:06, much of it waiting for the boards) for the stop, the clearing bug, 512 tokens and the soak | about 48 ms estimated at 128, target 200 | 87.1 ms at 128 tokens, 138.9 at 512, correct (ee330d86fab) |
 
 ## Measured (layer 2, mixed4k, all 4 chips; slowest core and chip; no fabric traffic beside it)
 
@@ -181,12 +181,23 @@ speed of the experts stage. P4 is built by the agent of decode's K stage, P5 by 
 | same; layer 1, 3072-3584 | 512 | 1762 us (1864 before) | about 320 | same | 1.1e-2 max against fp64 on the device's choice; 2.77 groups |
 | same; layer 5, 2048-4096, four passes | 2048 | 6769 us (7341 before) | about 1300 | same | 1.90 groups |
 | HiFi3 instead of HiFi4 in the stream of latents | 512 | 1855 us against 1864 | | not kept | the same error, no gain: the FPU is not what stage 3 waits for |
+| Sparse attention, a chip's four senders share the joining of the lists; layer 5, 2048-4096, four passes | 2048 | 6714 us (6709-6722) against 6896 (6837-6957), six traced runs each, alternating | about 1300 | dsa-wip d6fc919a24d | errors and choices the same |
+| same; layer 1, 3072-3584 | 512 | 1740 against 1773 us, two runs each | about 320 | same | the same |
+| same, and no lists for tokens behind the end of the chunk; layer 1, 1792-2245 | 512 | 1408 against 1736 us, two runs each | | same | the same |
+| One scoring team in four reads the query weights and passes them on to three (dsa-wip ac2e7c08a21), on top of the senders sharing the joining | 2048 / 512 / 128 | 6686 / 1750 / 701 us against 6717 / 1733 / 679, one run each | | dropped, no gain shown | errors and choices the same |
 
 Errors are against the same product on the dequantised weights unless the row says otherwise, for the boundary against fp32 on golden inputs. Most of the
 boundary's time is the wait for its constants (norms and F, 16 KB per core and hidden tile, read again by every tile row: 25 MB at
 2048 tokens): to be multicast later. The shuffle's lane cores wait for a flush every two packets. Against the golden moe_sum the experts give 11 % at 128 tokens and
 10.6 % at 2048, and the dequantised bfp4 weights alone give the same: that part is the weights' precision, not the kernels.
 HiFi3 is the choice for the dense matmuls. One run each; the spread between runs is not measured yet.
+
+Split of the sparse attention at 2048 tokens before those two changes (layer 5, 2048-4096, traced, 6877 us, one run; differences between
+traces of the first k programs; the four passes in brackets):
+
+| Keys, state | Scores | Lists over the ring | Choice | Attention | Parts over the ring | Sum of the chips' parts |
+|---|---|---|---|---|---|---|
+| 129 | 706 (161 144 180 221) | 503 | 479 | 3834 (862 909 994 1069) | 955 | 271 |
 
 ## Known miss: scores of the sparse attention's index, more than 0.1 off (tests/test_p_dsa2.py prints FAIL)
 The test allows a score 0.1 against fp32. The number formats alone (bf16 query inputs, bfp8 query weights, bfp8 keys, bf16 query)
@@ -274,6 +285,19 @@ Changes by gain per hour (branch prefill-fast; bounds from the table, not result
 | o_proj, matmul 1: all weights asked for at once | 65 + 56; at 512 tokens about 200 | 0.4 | written, compiled, not run |
 | Experts stage nearer to its DRAM floor | 809 | open | after the fix of the counters |
 
+Expected from merging prefill-fast, written before it was measured in the chain (512 tokens; from one layer's times above; the
+measured column comes from the chain of layers 0-5 on both builds, tests/test_p_time.py chain):
+
+| Stage | Now, ms of 42 layers | Expected, ms | Why this much | Measured |
+|---|---|---|---|---|
+| Choice of 16 experts | 10.9 | 1 | 110 cores with three threads each instead of 32 cores with one | |
+| o_proj | 12.0 | 4 | reads from all banks at once instead of one: 244 of 293 us were its reads | |
+| Matmul 1 | 5.0 | 2.5 | the same change; half of the gap assumed | |
+| Shuffles between the layers | 12.1 | 8 | half of the gap to the links assumed | |
+| Shuffles inside the MLP | 7.3 | 4.5 | the same | |
+| Boundaries | 3.2 | 1.5 | constants come during the shuffle before; half assumed | |
+| Together | 50.5 | 21.5 | 138.9 ms would become about 110 | |
+
 ## The chain (tt/prefill/chain.py, prefill.py)
 
 One trace per chunk size: 924 programs at 128 and 512 tokens, 1,086 at 2048. What differs per chunk (ids, engram rows, start, end, slot,
@@ -295,6 +319,31 @@ order in which rows reach an adder core (fixed by a grid of 2^-21, as in decode)
 slices of an expert in bf16, which followed from the worker instead of the task. That was all: the whole model
 gives the same logits bit for bit in four runs (128 tokens).
 
+### Whole model at 128 and 512 tokens (ee330d86fab, tests/test_p_prompt.py)
+
+Prefill reads all of the prompt but its last token; first token: with the decode step behind it. KL over the assistant's tokens behind
+the prompt (101 or 151), mean. Every prompt was read four times (the best time is given), the logits had the same bits each time.
+
+| Prompt | Chunks | Prefill, ms | First token, ms | KL prefilled against forced decode | against the golden: prefilled / forced |
+|---|---|---|---|---|---|
+| code 129 | 128 | 87.1 | 95.1 | 0.0043 | 0.0317 / 0.0299 |
+| reason 300 | 512, 299 of it used | 136.9 | 147.2 | 0.0010 | 0.0072 / 0.0085 |
+| code 513 | 512 | 138.9 | 146.7 | 0.0002 | 0.0068 / 0.0058 |
+| code 641 | 512 + 128 | 224.1 | 232.7 | 0.0008 | 0.0040 / 0.0052 |
+| agentic 1500 | 512 + 512 + 512, 475 of it used | 417.7 | 425.5 | 0.0021 | 0.0132 / 0.0119 |
+
+| Chunk | Measured, ms | FPU floor, ms | FPU utilization | Larger floor per layer (mostly DRAM), ms | Measured / that floor |
+|---|---|---|---|---|---|
+| 128 | 87.1 | 3.0 | 3.4 % | 34.8 | 2.5 |
+| 512 | 138.9 | 12.1 | 8.7 % | 42.3 | 3.3 |
+
+Soak: 600 chunks (283 of 128 tokens, 317 of 512) of four texts at mixed starts and lengths in 76 s, decode steps for one user or 16
+between some; no stop, no failed check of the experts' tickets. Before them and after every 50, code 513 directly behind a 16-user
+step: 13 times the same bits, and the 16-user step's tokens the same. Not covered: the same soak with the counter in its old place,
+hours of running, 16 users with long contexts.
+
+DRAM per chip: 672 MB, and 11.9 MB of traces. The wait for all chips behind the L1 load costs 8.4 us per switch (medians of 200).
+
 ### Glue 2 cleared the experts' inboxes while its scores still lay there (fixed in 7d3d05222f9)
 
 `p_g_zero.cpp` cleared the trailers of the experts' inboxes in the same program in which `p_g_topk.cpp` still read keys and scores
@@ -310,6 +359,7 @@ agentic, each case once, counted over 4 chips (the chips agree, so a token count
 |---|---|---|
 | 128 tokens, wrong experts | 336 of 6,144, in all 12 cases: 2 to 11 of the 128 tokens, only tokens 0-7 and 32-39 | 0 of 6,144 |
 | 512 tokens, wrong experts | none: the sets are as often the golden ones as with the fix | 0 of 24,576 |
+| 512 tokens, weights not those of the scores that had arrived | 972 of 24,576, in all 12 cases: 13 to 28 of the 512 tokens | 0 of 24,576 (73fad0f51f3; at 128 tokens 0 of 6,144) |
 | 512 tokens, worst error of a token's weights against the golden | 0.29 to 0.66 | 4.4e-4 to 1.5e-3 |
 | 512 tokens, worst token of the MLP's output | 0.62 | 0.18 |
 
@@ -376,6 +426,10 @@ No other kernel of prefill uses the value an atomic returns.
 Check that stays: every worker adds up its tickets and their squares; reader 0 compares with the sums for 0 .. n - 1 and holds the stage if
 they differ. A count would not do, it is right when one task is done twice and one never. The adders need none: each takes slots
 0 .. n - 1 one after the other, so a slot number given twice leaves another slot empty and the adder waits.
+
+What the host sees when the check fails (tests/test_p_chain.py with P_BAD_SUM=1, one worker's sum made wrong, one layer at 512 tokens,
+no server): with TT_METAL_OPERATION_TIMEOUT_SECONDS=30 a RuntimeError 31.9 s after the first program, "TIMEOUT: device timeout, potential
+hang detected, the device is unrecoverable" (cq_backing.cpp:299). The chips have to be reset after it.
 
 Were wrong tokens possible before the fix? Yes. The stage could end with wrong sums if the task done twice (a) and the one never done (b)
 needed the same reader (a = b mod 4) and had the same number of tokens for each of the 32 adders. On the real routes of four texts

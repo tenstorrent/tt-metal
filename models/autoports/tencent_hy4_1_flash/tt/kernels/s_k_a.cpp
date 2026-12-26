@@ -2,7 +2,7 @@
 // heads 0-7. The latents of the rows before it in the same pass go into the window too. Args: row
 #include "s_k_dm.hpp"
 #if HAS_DSA
-#include "d_a.hpp"
+#include "s_d_a.hpp"
 #endif
 #ifndef K_SPARSE_ONLY
 #define K_SPARSE_ONLY 0
