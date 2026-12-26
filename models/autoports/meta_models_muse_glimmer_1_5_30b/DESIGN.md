@@ -334,11 +334,19 @@ Second round for the 32-row cycle, from 2026-12-26 19:55Z. Bounds from the timel
 
 | attempt | expected at 4K, ms per cycle | measured | hours |
 |---|---|---|---|
-| 26bd5bde1a6: a collector's data and its counter on one linked path, so no wait for the data to leave before the counter goes | up to 1, less at 16 rows | - | 0.1 |
-| 65c8ee3627c: pairs of rows (4 in full-attention layers from 64 blocks on) share their KV reads in every layer, blocks end to end over the cores | 0.8 to 1.0 | - | 0.15 |
-| the same commit: the queries of the two users of a prep core in two flights, and Q, K, V of both before the gates | 0.5 | - | |
-| c56f955f4ed: one drafter launch of 32 rows in place of two (DRAFT.md) | 1.2 to 1.5 (first bound 2.3, from bfp8 times) | - | 0.3 |
-| outside the layers: 2.35 ms where 0.6 were expected | 1.1 not explained yet | - | |
+| 26bd5bde1a6: a collector's data and its counter on one linked path, so no wait for the data to leave before the counter goes | up to 1, less at 16 rows | the three together: 22.05 -> 19.69 ms per step at 32 rows, 16 rows 16.35 -> 16.32 (without sampler) | 0.1 |
+| 65c8ee3627c: pairs of rows (4 in full-attention layers from 64 blocks on) share their KV reads in every layer, blocks end to end over the cores | 0.8 to 1.0 | | 0.15, and 0.2 for its fault (below) |
+| the same commit: the queries of the two users of a prep core in two flights, and Q, K, V of both before the gates | 0.5 | | |
+| c56f955f4ed: one drafter launch of 32 rows in place of two (DRAFT.md) | 1.2 to 1.5 (first bound 2.3, from bfp8 times) | whole cycle, all attempts: 16 x 2 27.60 -> 23.46 ms, 8 x 4 27.65 -> 23.13; about 1.8 to 2.2 of it is this one, by subtraction | 0.3 |
+| outside the layers: 2.35 ms where 0.6 were expected | 1.1 not explained yet | not built: 0.95 ms at 16 and at 32 rows, about 0.7 of it the head's own DRAM time | 0.05 |
+
+The 2.35 ms outside the layers came from taking layer 1's 381 us for all 52. Timeline of 00c3ee43468 at 32 rows: a sliding-window layer 352 us, a full-attention one 377, DRAM idle 107 us per layer (178 before), 0.82 of the floor. 1 / rms
+reaches the strips 17 to 21 us after the sums at the first and third norm (3 at the others), behind the activations' multicasts; the products that need it end later, so nothing waits for it.
+
+**A fault in the storing of K, V**, found by tests/test_verify.py 32, there since the rows of a unit share their blocks (34d0fe80ae8, 2026-12-26 04:37Z). When a unit crossed a multiple of 64 blocks, the core of the block before it took the page
+of its next entry, 64 blocks further on. Up to 16 rows this needs a full-attention layer and a group that starts in block 64 or later: 16384, 24576, .. tokens. Up to 3 rows were not stored, and the write went where the entry pointed: block 0 if
+empty, but the host's table kept the blocks of a longer request that had had the rows before, so it could be a block of another request. In the lane of 32 rows the entry was not even read at multiples of 131072: a write anywhere, then NaN in
+every row. Fixed in 11b3b1d6cbb (a5e089cf685 on bringup: the store takes its own block's entry) and 629768a6370 (a lane starts with an empty table). The tests had missed it: the right K, V of the run before were still there, and no text ran past 16384.
 
 Long contexts, 2026-12-26 05:10Z. The 16 rows of a verify each read their request's KV blocks: 16 times the same bytes. Since 4bd35e30766 the
 rows of a group share the reads in units of 4 in full-attention layers from 64 blocks (8192 tokens) on: a unit has one core order, each block is read
