@@ -76,9 +76,10 @@ def run(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
             math_approx_mode=False,
-            **({"unpack_to_dest_mode": modes} if modes else {}),
         ),
     }
+    if modes:
+        configs["compute"].unpack_to_dest_mode = modes
     kernels = [
         ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / (name + ".cpp")),
