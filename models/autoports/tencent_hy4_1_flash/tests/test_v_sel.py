@@ -6,7 +6,7 @@ Context 4096: every user reads the golden text mixed4k at a position of its own.
 with its blocks in an order of its own. ties: 40 different keys only. wide: scores 6 times as large (the cut lies outside the first
 histogram). near: scores 1/50 (all of them in a few buckets).
 keys (context 4096): one item, then the new tokens' keys and the pooled keys of finished groups against the goldens.
-slow: a K core that has no batches in item 3 has a compute thread that comes 30 us late to it.
+slow: a K core that has no batches in item 3 has a compute thread that comes 100 us late to it.
 miss, copy, list (context 40960): two rows only, chosen by the host's own count so that a word of L1 that is awaited as the end of a message
 holds that value already, from other data. miss: two counts of a histogram (0, 1) equal the number of a core's list at item 1024, the 86th
 step after the counters began; its groups would be missing. copy: the same, and what would be taken for the list's length is 65536 or more.
