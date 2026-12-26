@@ -791,6 +791,28 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     assert bad_loss["its presets apply to a job"].ok is False
     assert "unregistered_loss_xyz" in bad_loss["its presets apply to a job"].detail
 
+    # Preset declaring an invalid LoRA target module in limits.model.lora.target_modules is caught pre-device.
+    presets_mod = importlib.import_module("ttml.jobs.presets")
+    presets_mod._PRESETS.pop("tiny/bad-opt", None)
+    presets_mod._PRESETS.pop("tiny/bad-loss", None)
+    register_preset(
+        {
+            "preset": {
+                "name": "tiny/bad-lora-targets",
+                "model": str(hf_dir),
+                "method": "lora",
+            },
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {
+                "general": {"max_sequence_length": 64},
+                "model": {"lora": {"target_modules": ["q_proj", "nonexistent_proj"]}},
+            },
+        }
+    )
+    bad_lora = _by_name(verify_model(hf_dir, preset="tiny/bad-lora-targets", max_sequence_length=32))
+    assert bad_lora["its presets apply to a job"].ok is False
+    assert "nonexistent_proj" in bad_lora["its presets apply to a job"].detail
+
     # A second run that fails (e.g. leaked device state) is reported as FAIL and still cleans up.
     events.clear()
 
