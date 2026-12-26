@@ -1,4 +1,4 @@
-Current item — share identical expert columns across adjacent long-prompt lanes | 2026-12-26T06:13:36Z | Next — check kernel scheduling and shared-slice occupancy | B1 32768 DRAM 59.93%
+Current item — fuse grouped expert residual and TP into the expert program | 2026-12-26T06:16:29Z | Next — test paired 128 and 1024-token reductions and exact output | B1 32768 DRAM 59.93%
 
 ## Release gates
 
@@ -967,3 +967,6 @@ Short SWE-bench Pro, server d6654d01b53 and harness bf5e5444f77. Raw and audited
 * Results audit through d6654d01b53. The raw B16 32768 rate rounds to 70.53%, corrected from 70.54% in the table above. Other step medians and ratios reproduced. Original and cached replays agree on every saved score in the three bounded fixtures and the two SWE probes.
 
 * Paired up reads estimate 0.5 h. T1024 E1 has 320 records for at most 130 matrices. Existing six-lane retention covers long identical runs, including 52/64 shared records, leaving up to 138 redundant 2.58 MB reads or 695 µs at peak. Match adjacent equal experts that would both load an up column. Two cores split the 84 DRAM tiles evenly and send their 42-tile halves to each other. At 32 B/cycle and 1350 MHz this costs 1.99 µs per sender in NoC traffic vs 5.04 µs saved on each paired matrix at peak DRAM. Overlap traffic with other reads. On 50 pairs/layer saving a net 1.5 µs per pair would recover 1.73 ms per 1024 tokens. Verify input grouping, exact T128 equivalence, trace repeated use and all-equal expert decisions.
+
+* 5ffae393714 split-column reads, 3 variants compiled offline for both data engines. Exhaustive C++ enumeration covered every equal-expert pattern over the prior and current waves up to 12 records with tails, 4095 configurations per variant. No asymmetric transfers. Device timing queued.
+* Expert TP fusion estimate 0.9 h. d6654d01b53 E reduction including residual takes 2.017 ms at T128 and 13.682 ms at T1024. Keep 32-bit residual input and final output. Remove the two BF16 partial traversals, 23×2×2688×2 bytes per row. At 512 GB/s this represents 62 µs and 495 µs respectively plus 23 dispatches at ~0.90 µs apiece. Actual overlap and fabric launch savings unknown. T1024 estimate 439 BF16 tiles per core (899072 bytes) including expert and reduction FIFOs, no extra TP inbox. First fuse the existing four-row exchange on the same cores after E accumulation. Keep the original accumulation order, narrow each partial to BF16 before summation, test against a separately timed post program.

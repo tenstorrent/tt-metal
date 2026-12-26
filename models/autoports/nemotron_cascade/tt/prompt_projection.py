@@ -24,7 +24,9 @@ def _cb(index, count, fp=False):
     return ttnn.CBDescriptor(total_size=count * size, core_ranges=_workers(), format_descriptors=[desc])
 
 
-def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule):
+def _ring(
+    collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_gates, sender_schedule, *, expert_writers=None
+):
     if collective.batch != 32:
         raise ValueError("Prompt TP requires the full-tile ring")
     pool = collective.pool
@@ -45,17 +47,21 @@ def _ring(collective, kernels, cbs, groups, overlap_rows, stripe_pairs, worker_g
     desc = ttnn.MeshProgramDescriptor()
     for rank in range(4):
         program = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
-        rt = program.kernels[1].runtime_args
+        # The expert program partitions BRISC traffic by row. Patch only
+        # the runtime arguments of the descriptor that owns each worker.
+        writer_ids = expert_writers or [1] * 84
+        tables = {j: program.kernels[j].runtime_args for j in set(writer_ids)}
+        alternate = 31 if expert_writers is not None else 15
         for i in range(84):
-            row = rt[i % 10][i // 10]
+            row = tables[writer_ids[i]][i % 10][i // 10]
             row[10] = base
             row[11], row[12] = coords[:2]
             row[13] = rank
-            row[15], row[16] = coords[2:4]
+            row[alternate], row[alternate + 1] = coords[2:4]
             if pairs:
                 for index, coord in enumerate(coords[4:]):
                     row[25 + index] = coord
-        corners = list(rt[0][0])[6:8]
+        corners = list(tables[writer_ids[0]][0][0])[6:8]
         for helper, core in enumerate(pool.helpers):
             link = helper % 2
             sender = helper >= 8 if pairs else helper < 2

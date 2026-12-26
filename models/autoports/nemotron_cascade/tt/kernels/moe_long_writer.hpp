@@ -497,6 +497,9 @@ inline void long_writer(uint32_t core) {
     stamp(4);
     if (core < 84) {
         cb_push_back(16, blocks);
+#ifdef EXPERT_TP
+        reduce_experts(core);
+#else
         const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
         for (uint32_t i = 0; i < blocks; i++) {
             cb_wait_front(6, 1);
@@ -504,6 +507,7 @@ inline void long_writer(uint32_t core) {
             noc_async_write_barrier();
             cb_pop_front(6, 1);
         }
+#endif
     }
     stamp(5);
     flush_stamps(core);

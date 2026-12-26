@@ -192,7 +192,7 @@ inline void project(uint32_t input, uint32_t kt) {
 #include "moe_compute.hpp"
 #endif
 
-#ifdef TP_REDUCE
+#if defined(TP_REDUCE) || defined(EXPERT_TP)
 #include "collective_compute.hpp"
 #endif
 #ifdef GROUP_PROMPT

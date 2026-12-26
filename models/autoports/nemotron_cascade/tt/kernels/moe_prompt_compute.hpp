@@ -161,6 +161,17 @@ inline void prompt_compute(uint32_t core) {
             tile_regs_acquire();
             copy_tile(16, i, 0);
             emit();
+#ifdef EXPERT_TP
+            if ((i & 3) == 3) {
+                for (uint32_t r = 0; r < 4; ++r) {
+                    collective_sum(core);
+                }
+                // The source and destination now both hold FP32 data.
+                reconfig_data_format_srca(16);
+                pack_reconfig_data_format(6);
+                copy_init(16);
+            }
+#endif
         }
         cb_pop_front(16, blocks);
     }

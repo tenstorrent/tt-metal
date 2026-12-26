@@ -73,6 +73,7 @@ def run(
     omit_padding=False,
     read_noc0=True,
     prompt_groups=False,
+    prompt_tp=None,
     route_pipeline=True,
     batch_router=None,
     partial_layout=0,
@@ -262,6 +263,11 @@ def run(
         specs[3] = (84, ttnn.bfloat16)
     if fp32_output:
         specs[52] = (1, ttnn.float32)
+    if prompt_tp is not None:
+        assert prompt_groups and fp32_input and output.dtype == ttnn.float32 and not share_up
+        assert prompt_tp.pool.prompt_pairs and not prompt_tp.pool.worker_gates
+        fp32_output = True
+        specs.update({6: (4, ttnn.bfloat16), 34: (4, ttnn.bfloat16), 35: (4, ttnn.float32), 52: (4, ttnn.float32)})
     # Every QKV producer has retired its normalized input before the
     # grid barrier in collect<6, WIDTH, 4>. CB4 is filled just once.
     reuse_qkv = mode == "ATTENTION"
@@ -303,6 +309,8 @@ def run(
     if embeddings is not None:
         assert len(args) < 30
         args += [0] * (29 - len(args)) + embeddings
+    if prompt_tp is not None:
+        args += [0] * (32 - len(args))
     addresses = [0 if t is None else (t if isinstance(t, int) else t.buffer_address()) for t in args]
     rt = ttnn.RuntimeArgs()
     for i in range(100):
@@ -380,6 +388,10 @@ def run(
         if split_gate:
             defines.append(("SPLIT_GATE", "1"))
     if prompt_groups:
+        if prompt_tp is not None:
+            defines.extend([("EXPERT_TP", "1"), ("PAIRED", "1"), ("OVERLAP_ROWS", "1")])
+            if prompt_tp.pool.partner_sem is not None:
+                defines.append(("STRIPE_PAIRS", "1"))
         defines.append(("GROUP_PROMPT", "1"))
         if batch_router:
             defines.append(("BATCH_ROUTER", "1"))
@@ -472,7 +484,7 @@ def run(
         modes[19] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if fp32_input:
         modes[0] = modes[49] = ttnn.UnpackToDestMode.UnpackToDestFp32
-        if collective is not None:
+        if collective is not None or prompt_tp is not None:
             modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
 
@@ -530,6 +542,20 @@ def run(
     else:
         kernels = [descriptor(name, config, cores, rt) for name, config in configs.items()]
     desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
+    if prompt_tp is not None:
+        from .prompt_projection import _ring
+
+        desc = _ring(
+            prompt_tp,
+            kernels,
+            cbs,
+            x.shape[-2] // 128,
+            True,
+            prompt_tp.pool.partner_sem is not None,
+            [],
+            0,
+            expert_writers=writers or [1] * 100,
+        )
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
     if collective is not None:
         desc = collective.program(desc, site, fp32_input=fp32_input, writers=writers)

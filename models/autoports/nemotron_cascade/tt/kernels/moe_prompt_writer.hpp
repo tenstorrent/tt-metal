@@ -22,6 +22,26 @@ inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t 
 }
 #endif
 
+#ifdef EXPERT_TP
+#include "prompt_tp.hpp"
+
+inline void reduce_experts(uint32_t core) {
+    const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 4096};
+    for (uint32_t group = 0; group < prompt_moe::blocks / 4; ++group) {
+        cb_wait_front(6, 4);
+        for (uint32_t pair = 0; pair < 2; ++pair) {
+            exchange_pair(core, pair, group);
+        }
+        cb_wait_front(52, 4);
+        for (uint32_t r = 0; r < 4; ++r) {
+            noc_async_write_page((group * 4 + r) * 84 + core, out, get_read_ptr(52) + r * 4096);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(52, 4);
+    }
+}
+#endif
+
 namespace prompt_moe {
 #ifdef WHOLE_EXPERTS
 // An expert is loaded once per complete 32 rows plus its final tail.
@@ -771,6 +791,9 @@ inline void prompt_writer(uint32_t core) {
     stamp(4);
     if (core < 84) {
         cb_push_back(16, 4);
+#ifdef EXPERT_TP
+        reduce_experts(core);
+#else
         const InterleavedAddrGen<true> dst = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 2048};
         for (uint32_t i = 0; i < 4; ++i) {
             cb_wait_front(6, 1);
@@ -778,6 +801,7 @@ inline void prompt_writer(uint32_t core) {
             noc_async_write_barrier();
             cb_pop_front(6, 1);
         }
+#endif
     }
     stamp(5);
     flush_stamps(core);

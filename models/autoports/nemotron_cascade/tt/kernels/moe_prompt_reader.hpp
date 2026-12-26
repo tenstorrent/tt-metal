@@ -141,4 +141,11 @@ inline void prompt_reader(uint32_t core) {
     }
 #endif
     cb_pop_front(14, 18);
+#ifdef EXPERT_TP
+    if (core < 84) {
+        for (uint32_t r = 0; r < blocks; r += 4) {
+            fetch<4096>(35, get_arg_val<uint32_t>(1), r * 84 + core, 4, 84);
+        }
+    }
+#endif
 }
