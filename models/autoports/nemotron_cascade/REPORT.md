@@ -1,4 +1,4 @@
-Current item — measure combined BF16 candidate and expert precision | 2026-12-26T17:26:55Z | Next — GPQA Diamond on 65950df9335 | B1 32768 DRAM 65.56%
+Current item — GPQA Diamond on 65950df9335 | 2026-12-26T17:27:56Z | Next — prompt exchange, QKV and expert precision comparisons | B1 32768 DRAM 66.17%
 
 ## Release gates
 
@@ -1365,3 +1365,8 @@ Prefill share divides prefill time by the sum of prefill and decode times. 3939/
 * 32447b0de75, 142.029 s. The single-packet path saved .925 µs on a recurrent step, ~21.3 µs across Mamba. Dual input projection setting 7 saved 7.913/8.527 µs for Mamba/attention at T128, 71.678/78.572 at T1024. Projected .23 ms and 2.12 ms. Exact in isolation. See [reference](reference/README.md).
 * 7e453b5b89d isolated shared expert reads, 121.022 s, all outputs exact. All compressed B6 5.3946→5.4974 ms, B16 9.2899→9.5204 ms over 24 expert programs. With five compressed layers B16 14.4135→14.1514, but 19 programs in that comparison use BF16 weights. The BF16 optimization is already on. The all-compressed trial isolates the incremental cost more closely, about 48 µs lost over five layers vs 30 µs expected saving. Leave compressed shared prefetch off. The diagnostic union counter requires shared prefetch and stays off in the shipping configuration.
 * Integrated BF16-expert candidate 4fd3de21cf2. Set CASCADE_PACK_PROMPTS=1, CASCADE_TP_READBACK=1, CASCADE_FAST_SAMPLER=1, CASCADE_MAMBA_PACKET=1 and CASCADE_PROMPT_DUAL=7. Same seed 1798290881678920142 for warm points. Expect ~.08 ms saved B1 vs 65950df9335 and ~.55 ms TTFT excluding any concurrency benefit. Estimate .075 h adapter accuracy and isolated layers, .43 h HTTP validation including API, .40 h short evals and .12 h replay. No untested optimization enters this cut. The dual-projection and grouped transfer changes still require exact end-to-end tests.
+
+### First GPQA Diamond and BF16 control
+
+* 20261226-172516-7e453b5b89d BF16 experts, 159.027 s or .0442 h. At 4096, B1 4.7023 ms (66.93%), B16 20.5078 (75.52%). At 32768, B1 5.0162 (66.17%), B16 23.2736 (75.51%). Standalone 128/4096/32768 with final logits .046098/.542292/4.722551 s or 2.83/7.73/8.70% FPU utilization. This is the matching precision control for the five-layer BFP8_B trial. It precedes the combined 4fd3de21cf2 trial.
+* 20261226-172756-65950df9335 with harness d3996274d7d started at 17:27:56. Estimate 1.5–2.4 h for the full 198-question default reasoning run including startup. The 14 concurrent clients allow the 65536-token per-problem output cap without shrinking the context of the server. Keep the scored list fixed, do not stop on intermediate accuracy. The release run will use the selected final build with the same task order.
