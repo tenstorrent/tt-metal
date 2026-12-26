@@ -22,7 +22,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
     # maintaining enough independent work to fill the grid.
     # A 4096-row chunk has 1024 query tiles. Five per traversal leaves
     # 205 traversals for two waves on the full 110-core worker grid.
-    heads = 5 if length == 4096 else 4 if tiles >= 96 else 2 if tiles >= 48 else 1
+    heads = 5 if length == 4096 else 4 if tiles >= 96 or length == 128 else 2 if tiles >= 48 else 1
     width = 11 if heads == 5 else 10
     # Small prompt tiles have too few independent queries to fill the grid.
     # Stripe their KV traversal and combine partial online states in L1.
@@ -33,7 +33,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length):
     fp = {9: 4 * n, 10: n, 11: n, 12: 4 * n, 13: n, 14: n, 15: 4 * n, 16: n}
     if lanes > 1:
         bf.update({21: 1, 22: 1})
-        fp.update({17: 1, 18: 1, 19: 4, 20: 1})
+        fp.update({17: n, 18: n, 19: 4 * n, 20: n})
     cbs = []
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for mapping, dtype, size in ((bf, ttnn.bfloat16, 2048), (fp, ttnn.float32, 4096)):

@@ -5,7 +5,7 @@
 namespace cascade_prefill {
 constexpr uint32_t heads = Q_HEADS;
 constexpr uint32_t lanes = KV_LANES;
-static_assert(lanes <= 12 && (lanes == 1 || heads == 1));
+static_assert(lanes <= 12 && (lanes == 1 || heads <= 4));
 // The first page of each stripe must have a valid key for every query.
 // Otherwise a row with all scores masked starts its max at -infinity.
 constexpr uint32_t active(uint32_t first) { return first / 128 + 1 < lanes ? first / 128 + 1 : lanes; }

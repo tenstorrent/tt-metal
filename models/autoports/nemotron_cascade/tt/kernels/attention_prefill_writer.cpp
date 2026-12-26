@@ -108,16 +108,17 @@ void kernel_main() {
                     }
                     const uint32_t state = steps % 2 ? 13 : 10;
                     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(signal), 1);
-                    cb_reserve_back(17, 1);
-                    cb_reserve_back(18, 1);
-                    cb_reserve_back(19, 4);
-                    noc_async_read(peer_addr(core + stride, get_read_ptr(state)), get_write_ptr(17), 4096);
-                    noc_async_read(peer_addr(core + stride, get_read_ptr(state + 1)), get_write_ptr(18), 4096);
-                    noc_async_read(peer_addr(core + stride, get_read_ptr(state + 2)), get_write_ptr(19), 4 * 4096);
+                    cb_reserve_back(17, heads);
+                    cb_reserve_back(18, heads);
+                    cb_reserve_back(19, heads * 4);
+                    noc_async_read(peer_addr(core + stride, get_read_ptr(state)), get_write_ptr(17), heads * 4096);
+                    noc_async_read(peer_addr(core + stride, get_read_ptr(state + 1)), get_write_ptr(18), heads * 4096);
+                    noc_async_read(
+                        peer_addr(core + stride, get_read_ptr(state + 2)), get_write_ptr(19), 4 * heads * 4096);
                     noc_async_read_barrier();
-                    cb_push_back(17, 1);
-                    cb_push_back(18, 1);
-                    cb_push_back(19, 4);
+                    cb_push_back(17, heads);
+                    cb_push_back(18, heads);
+                    cb_push_back(19, heads * 4);
                 }
             }
             if (lane) {

@@ -76,15 +76,15 @@ void kernel_main() {
                 if (lane + stride < n) {
                     reconfig_data_format_srca(state);
                     pack_reconfig_data_format(next);
-                    max_block<VectorMode::C>(state, child_m, next, 1);
-                    sub_exp_block<scale>(state, next, f, 1);
-                    sub_exp_block<scale>(child_m, next, child_f, 1);
-                    online_mul_add_fp32<1, 1, false, false>(state + 1, f, next + 1);
-                    online_mul_add_fp32<1, 1, true, false>(child_l, child_f, next + 1);
-                    online_mul_add_fp32<1, 4, false, true>(state + 2, f, next + 2);
-                    online_mul_add_fp32<1, 4, true, true>(child_o, child_f, next + 2);
-                    cb_pop_front(state, 1);
-                    cb_pop_front(child_m, 1);
+                    max_block<VectorMode::C>(state, child_m, next, heads);
+                    sub_exp_block<scale>(state, next, f, heads);
+                    sub_exp_block<scale>(child_m, next, child_f, heads);
+                    online_mul_add_fp32<heads, 1, false, false>(state + 1, f, next + 1);
+                    online_mul_add_fp32<heads, 1, true, false>(child_l, child_f, next + 1);
+                    online_mul_add_fp32<heads, 4, false, true>(state + 2, f, next + 2);
+                    online_mul_add_fp32<heads, 4, true, true>(child_o, child_f, next + 2);
+                    cb_pop_front(state, heads);
+                    cb_pop_front(child_m, heads);
                     uint32_t last = state;
                     state = next;
                     next = last;
