@@ -14,6 +14,8 @@ why the check is worth a test even though the fix is one argument. The gate is r
 so every non-gated model's existing cache stays valid: only K3 sets `USE_OUTPUT_GATE`.
 """
 
+import inspect
+
 import pytest
 
 import ttnn
@@ -32,6 +34,7 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.weights import (
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
 @pytest.mark.parametrize(
@@ -148,6 +151,13 @@ def test_runtime_preflight_rejects_a_legacy_kda_cache(tmp_path):
     assert not TtKimiK3Transformer.check_cache_complete(tmp_path, num_layers=2, model_cfg=KimiK3Config)
 
 
+def test_preflight_takes_every_argument_the_runtime_passes():
+    """TtPrefillRuntime._build_model calls MODEL_CLS.check_cache_complete with one argument list for every model."""
+    shared = inspect.signature(TtPrefillTransformer.check_cache_complete).parameters
+    own = inspect.signature(TtKimiK3Transformer.check_cache_complete).parameters
+    assert not set(shared) - set(own)
+
+
 def test_stale_layer_loads_only_its_kda_weights(monkeypatch, tmp_path):
     """Rebuild the KDA weights from the attention weights, not the layer's ~59 GB of experts."""
     mark_layer_cached(tmp_path, _KDA_LAYER)
@@ -230,6 +240,145 @@ def test_stale_k31_attention_layer_loads_only_its_attention_weights(monkeypatch,
     assert set(state) == {"mla_weights"}
     assert TtIndexer.has_host_weights(state["mla_weights"])
     assert requested["indexer.k_norm_bias.weight"] == f"model.layers.{_MLA_LAYER}.self_attn.indexer.k_norm.bias"
+
+
+# --- Which MoE built the layer --------------------------------------------------------------
+#
+# A marker does not record it, and the MoE block writes only the routed experts: TtMoe on such a layer would load
+# `torch.empty` placeholders for its router, shared expert and latent projections.
+
+
+def _write_ttmoe_cache(root, layer_idx):
+    """The files TtMoe writes besides the routed experts; returns their names."""
+    stems = ["gate.weight", "gate.e_score_correction_bias", "latent_proj.norm_weight"]
+    stems += [f"shared_expert.{proj}" for proj in ("gate_proj", "up_proj", "down_proj")]
+    stems += [f"latent_proj.{proj}" for proj in ("down_proj", "up_proj")]
+    names = [f"layer_{layer_idx}.{stem}_dtype_BFLOAT8_B_layout_TILE.tensorbin" for stem in stems]
+    for name in names:
+        (root / name).touch()
+    return names
+
+
+@pytest.mark.parametrize("moe_impl, cached", [("ttmoe", False), ("block", True), (None, True)])
+def test_block_built_layer_is_cached_for_the_block_only(tmp_path, moe_impl, cached):
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    assert layer_is_cached(tmp_path, _MLA_LAYER, moe_impl=moe_impl) is cached
+    preflight = dict(first_layer_idx=_MLA_LAYER, num_layers=1, model_cfg=KimiK3Config)
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, moe_impl=moe_impl) is cached
+
+
+def test_ttmoe_needs_each_of_its_own_files(tmp_path):
+    """The layer is TtMoe's with every file and not without any one, exactly as TtMoe's own component checks say."""
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_latent_proj import TtLatentMoeProjections
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGatePrefill
+    from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import TtSharedExpert
+    from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker
+
+    prefix = f"layer_{_MLA_LAYER}"
+
+    def components():
+        init_checker(tmp_path)
+        return (
+            TtMoEGatePrefill.check_cache_complete(tmp_path, f"{prefix}.gate")
+            and TtSharedExpert.check_cache_complete(tmp_path, f"{prefix}.shared_expert")
+            and TtLatentMoeProjections.check_cache_complete(tmp_path, f"{prefix}.latent_proj")
+        )
+
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    names = _write_ttmoe_cache(tmp_path, _MLA_LAYER)
+    assert components() and layer_is_cached(tmp_path, _MLA_LAYER, moe_impl="ttmoe")
+    for name in names:
+        (tmp_path / name).unlink()
+        assert not components(), name
+        assert not layer_is_cached(tmp_path, _MLA_LAYER, moe_impl="ttmoe"), name
+        (tmp_path / name).touch()
+
+
+def test_ttmoe_reads_a_block_built_layer_from_the_checkpoint(monkeypatch, tmp_path):
+    """The whole layer, also when its attention files are stale; the block still takes it from the cache."""
+    monkeypatch.setattr(kimi_k3_weights, "load_layer_state_dict", lambda *a, **k: {"gate_weights": "gate"})
+    monkeypatch.setattr(kimi_k3_weights, "load_routed_expert_weights", lambda *a, **k: "experts")
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    whole = {"gate_weights": "gate", "routed_expert_weights": "experts"}
+    load = lambda cfg, impl: load_layer_state_dict_cached(  # noqa: E731
+        tmp_path, _MLA_LAYER, tmp_path, model_cfg=cfg, moe_impl=impl
+    )
+    assert load(KimiK3Config, None) == {}
+    assert load(KimiK3Config, "ttmoe") == whole
+    assert layer_is_stale(tmp_path, _MLA_LAYER, KimiK31Config)
+    assert load(KimiK31Config, "ttmoe") == whole
+
+
+def test_bf8_experts_are_looked_for_and_read_alone(monkeypatch, tmp_path):
+    """A marker does not record the experts' precision: a layer built at bfp4 is incomplete for bfp8, and gets only its
+    experts from the checkpoint."""
+    monkeypatch.setattr(kimi_k3_weights, "load_layer_state_dict", lambda *a, **k: pytest.fail("read the whole layer"))
+    monkeypatch.setattr(kimi_k3_weights, "load_routed_expert_weights", lambda *a, **k: "experts")
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    preflight = dict(first_layer_idx=_MLA_LAYER, num_layers=1, model_cfg=KimiK3Config, experts_per_chip=2)
+    bf8 = dict(routed_expert_weights_dtype=ttnn.bfloat8_b)
+    load = lambda: load_layer_state_dict_cached(tmp_path, _MLA_LAYER, tmp_path, experts_per_chip=2, **bf8)  # noqa: E731
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, routed_expert_weights_dtype=ttnn.bfloat4_b)
+    names = [
+        f"layer_{_MLA_LAYER}.routed_expert.local_{le}_{proj}_dtype_BFLOAT8_B_layout_TILE.tensorbin"
+        for le in range(2)
+        for proj in ("gate", "up", "down")
+    ]
+    for name in names:
+        assert not TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, **bf8)
+        assert load() == {"routed_expert_weights": "experts"}
+        (tmp_path / name).touch()
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight, **bf8)
+    assert load() == {}
+
+
+@pytest.mark.parametrize("dtype", [None, ttnn.bfloat4_b], ids=["default", "bf4"])
+def test_a_layer_built_only_at_bf8_is_incomplete_at_the_default(monkeypatch, tmp_path, dtype):
+    """The marker of a bfp8 build does not vouch for bfp4 files: they are looked for, and only the experts are read."""
+    monkeypatch.setattr(kimi_k3_weights, "load_layer_state_dict", lambda *a, **k: pytest.fail("read the whole layer"))
+    monkeypatch.setattr(kimi_k3_weights, "load_routed_expert_weights", lambda *a, **k: "experts")
+    names = lambda tag: [  # noqa: E731
+        f"layer_{_MLA_LAYER}.routed_expert.local_{le}_{proj}_dtype_{tag}_layout_TILE.tensorbin"
+        for le in range(2)
+        for proj in ("gate", "up", "down")
+    ]
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    for name in names("BFLOAT8_B"):
+        (tmp_path / name).touch()
+    kw = dict(experts_per_chip=2, routed_expert_weights_dtype=dtype)
+    preflight = dict(first_layer_idx=_MLA_LAYER, num_layers=1, model_cfg=KimiK3Config, **kw)
+    load = lambda: load_layer_state_dict_cached(tmp_path, _MLA_LAYER, tmp_path, **kw)  # noqa: E731
+    for name in names("BFLOAT4_B"):
+        assert not TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight)
+        assert load() == {"routed_expert_weights": "experts"}
+        (tmp_path / name).touch()
+    assert TtKimiK3Transformer.check_cache_complete(tmp_path, **preflight)
+    assert load() == {}
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+def test_an_expert_without_any_file_does_not_hide_the_others(tmp_path, missing):
+    """At the default precision, a layer with bfp8 files needs the bfp4 files of every expert, also when one expert has
+    no file at either precision."""
+    mark_layer_cached(tmp_path, _MLA_LAYER)
+    name = f"layer_{_MLA_LAYER}.routed_expert.local_{{}}_{{}}_dtype_{{}}_layout_TILE.tensorbin"
+    projections = ("gate", "up", "down")
+
+    def touch(experts, tag):
+        for le in experts:
+            for proj in projections:
+                (tmp_path / name.format(le, proj, tag)).touch()
+
+    cached = lambda n: layer_is_cached(tmp_path, _MLA_LAYER, experts_per_chip=n)  # noqa: E731
+    present = [le for le in range(3) if le != missing]
+    assert cached(3)  # no bfp8 file: the marker is enough
+    touch(present, "BFLOAT8_B")
+    assert not cached(3)
+    touch(present, "BFLOAT4_B")
+    assert not cached(3)
+    touch([missing], "BFLOAT4_B")
+    assert cached(3)
+    assert not cached(0)  # the number of experts is not known, so the files cannot vouch for all of them
 
 
 # --- One directory listing per check ---------------------------------------------------------

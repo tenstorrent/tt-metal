@@ -194,6 +194,7 @@ def run_model(
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
             model_cfg=variant.model_config,
+            moe_impl="ttmoe",  # (what this file builds)
         )
         if effective_cache_path
         else False
@@ -344,6 +345,7 @@ def run_model(
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
                 gate_fallback_mode=gate_fallback_mode,
+                moe_impl="ttmoe",  # (what this file builds)
             )
 
             # state_dict is always None (cache built to disk)
@@ -1013,6 +1015,7 @@ def test_glm_build_ttnn_cache(
             experts_per_chip,
             first_k_dense=variant.model_config.NUM_DENSE_LAYERS,
             model_cfg=variant.model_config,
+            moe_impl="ttmoe",  # (what this file builds)
         )
 
     if _cache_complete():
@@ -1043,6 +1046,7 @@ def test_glm_build_ttnn_cache(
         sp_axis=sp_axis,
         tp_axis=1 - sp_axis,
         gate_fallback_mode=gate_fallback_mode,
+        moe_impl="ttmoe",  # (what this file builds)
     )
 
     assert _cache_complete(), f"TTNN cache still incomplete for {num_layers} layers at {effective_cache_path}"
