@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import torch
 
-from ..tt.generator import Generator
+from ..tt.generator import DeviceGenerator, Generator
 from ..tt.generator_vllm import DeviceCascadeForCausalLM
 
 
@@ -30,7 +30,30 @@ class MockModel:
         return "resident"
 
 
+def check_warmup():
+    for use_bulk in (False, True):
+        calls = []
+
+        def prompt(length):
+            return SimpleNamespace(length=length, trace=lambda head: calls.append((length, head)))
+
+        primary = prompt(32)
+        primary.wide = prompt(128)
+        primary.bulk = prompt(1024) if use_bulk else None
+        primary.warmup = lambda: calls.append("warm prompts")
+        model = SimpleNamespace(
+            prompt=primary,
+            traces={},
+            warmup=lambda batch, sample: calls.append(("warm decode", batch, sample)),
+        )
+        DeviceGenerator(model, 16, 1048576).prepare_traces((1, 16), True)
+        assert calls[:3] == [("warm decode", 1, True), ("warm decode", 16, True), "warm prompts"]
+        expected = [32, 128, 1024] if use_bulk else [32, 128]
+        assert calls[3:] == [(n, head) for n in expected for head in (False, True)]
+
+
 def main():
+    check_warmup()
     model = MockModel()
     adapter = DeviceCascadeForCausalLM(Generator(model, 2, 1048576))
     cache = adapter.allocate_kv_cache((8208, 1, 128, 128), None, 6)

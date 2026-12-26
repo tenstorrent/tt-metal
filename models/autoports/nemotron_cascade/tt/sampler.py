@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Full-vocabulary TP4 nucleus sampling on the device.
 
-One 8x8 worker grid per chip, 2,048 contiguous token IDs per worker. Two
-fabric links replicate active logits. Each rank draws one quarter of the rows with
-a counter-based RNG and stable ID ordering, then multicasts the selected IDs. The next decode cannot multicast
+One 8x8 worker grid per chip. At B1, each worker scores 512 local IDs and
+the ranks exchange only reduction results. With multiple users each worker
+scores 2,048 contiguous token IDs. Two fabric links replicate active logits
+and each rank draws one quarter of the rows with a counter-based RNG and
+stable ID ordering, then multicasts the selected IDs. The next decode cannot multicast
 new logits into the receiver until its preceding layers have synchronized all
 four ranks. Standalone tests synchronize after each launch for the same reason.
 """
@@ -53,7 +55,7 @@ def _params(temperature, top_p, seeds):
 
 
 class Sampler:
-    def __init__(self, mesh, *, shard_vocab=False):
+    def __init__(self, mesh, *, shard_vocab=True):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
         self.mesh = mesh
@@ -205,7 +207,7 @@ def oracle(logits, temp, p, seed, pos):
     return torch.searchsorted(prob.cumsum(0), target, right=True).item()
 
 
-def probe(mesh, repeat=False, shard_vocab=False):
+def probe(mesh, repeat=False, shard_vocab=True):
     sampler = Sampler(mesh, shard_vocab=shard_vocab)
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
@@ -329,7 +331,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--shard-vocab", action="store_true")
+    parser.add_argument("--shard-vocab", action=argparse.BooleanOptionalAction, default=True)
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

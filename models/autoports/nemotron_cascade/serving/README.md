@@ -237,3 +237,17 @@ retained even when later checks succeed.
   pending, in 31 bursts of 12. All six CPU checks had zero preemptions.
   The no-argument serving launcher now selects asynchronous decode with prefix
   caching and device sampling. Host-only sampling remains a diagnostic option.
+* 03:10:34–03:10:52, 6bebca19eaf, B1 collective 14.47 µs including test
+  IO vs 16.10 µs, 1.63 µs saved per layer vs 1.2 expected. B16/B32 measured
+  25.94/31.80 vs 21.31/31.37 µs. Every output on all ranks matched before
+  and after 200 alternating layers. Elapsed 0.105 h including the device queue.
+  B1 sharded sampler passed every rank against the FP64 oracle before and
+  after 20 trace replays. Uniform-logit tie-boundary checks selected IDs
+  776, 57,495, 92,027 and 107,428 across the four owners. Greedy 60.16 µs,
+  nucleus 422.79 µs vs 649.81, saving 227.02 µs (less than estimated).
+  Repeated seed 0 and temperature 0.9 gave 59.66/427.51 µs. B16 343.91
+  and 2,465.88 µs, all active/padded cases passed. Elapsed 0.16 h including
+  verification and queue. Select the sharded B1 algorithm by default.
+* 03:11:08, estimate 0.07 h. After warming all decode buckets and prompt
+  variants, pre-capture the intermediate and final traces for each enabled
+  prompt length. This moves lazy capture out of the first live request.

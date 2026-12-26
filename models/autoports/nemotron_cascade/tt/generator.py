@@ -100,7 +100,15 @@ class DeviceGenerator(Generator):
             raise RuntimeError("Eager preparation must precede capture")
         for batch in batches:
             self.model.warmup(batch, sample=sample)
-        self.model.prompt.warmup()
+        prompt = self.model.prompt
+        prompt.warmup()
+        # Every decode and prefill kernel is now compiled and its backing
+        # storage allocated. Capture both chunk endings before live traffic.
+        for variant in (prompt, prompt.wide, getattr(prompt, "bulk", None)):
+            if variant is not None:
+                print(f"Cascade capturing prompt length {variant.length}", flush=True)
+                for head in (False, True):
+                    variant.trace(head)
 
 
 def build_generator(mesh_device, hf_config, batch_size, context):
