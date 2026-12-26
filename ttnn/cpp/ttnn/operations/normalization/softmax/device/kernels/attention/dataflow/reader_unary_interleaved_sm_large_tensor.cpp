@@ -9,6 +9,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
 #include "ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 #include "experimental/kernel_args.h"
+#include "mask_padded_tile.hpp"
 
 void kernel_main() {
     const std::uint32_t blk = get_arg(args::blk);
@@ -17,6 +18,8 @@ void kernel_main() {
     const std::uint32_t Wt = get_arg(args::Wt);
     // Capacity shared by the streamed CBs; a partial last pass is padded up to it.
     constexpr std::uint32_t dfb_length_t = get_arg(args::dfb_length);
+    constexpr std::uint32_t num_datum_padded = get_arg(args::num_datum_padded);
+    constexpr std::uint32_t tile_hw = get_arg(args::tile_hw);
 
     constexpr std::uint32_t dfb_id_in0 = dfb::in0;
 
@@ -131,6 +134,10 @@ void kernel_main() {
 #endif
                 }
                 noc.async_read_barrier();
+                if (wt + rem == Wt) {
+                    zero_padded_columns<num_datum_padded, tile_hw, get_dataformat(dfb_id_in0)>(
+                        dfb_id_in0_obj.get_write_ptr() + (rem - 1) * src0_tile_bytes);
+                }
                 dfb_id_in0_obj.push_back(static_cast<uint16_t>(rem));
 #ifdef FUSED_SCALE_MASK
                 dfb_id_attn_obj.push_back(rem);

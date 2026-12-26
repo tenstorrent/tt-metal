@@ -123,6 +123,10 @@ void kernel_main() {
 #ifdef MASK_PADDED_DATA
     // The padding mask goes after the reduce scalers.
     push_mask_padded_tile<num_datum_padded, tile_hw, true>(dfb_mask_padded_obj);
+#ifdef PAD_KEEP
+    DataflowBuffer dfb_pad_keep_obj(dfb::pad_keep);
+    push_pad_keep_tile<num_datum_padded, tile_hw>(dfb_pad_keep_obj);
+#endif
 #endif
 #endif
 }
