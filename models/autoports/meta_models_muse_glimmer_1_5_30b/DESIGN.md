@@ -113,3 +113,24 @@ waiting for a tail block that could not land in a ring shorter than the user's b
 Served path (prefill 60 % of each reference text in scheduler chunks, teacher-forced decode of the rest at 16 rows,
 tests/test_served_accuracy.py): KL mean 0.0025, p95 0.0041, top-1 99.25 % over 2790 positions. Greedy and seeded text of 16
 rows equals the same requests alone in the 1-row lane, token for token (tests/test_generator_decode.py).
+
+### Decode at 16 users: attempts after the first served build (ms per step without the sampler; hours estimated / actual)
+| change | expected | measured, 16 rows at 128 / 4096 / 32K / 131K | hours | kept |
+|---|---|---|---|---|
+| start | - | 22.42 / - / 26.74 / 42.2 (HiFi4) | - | - |
+| users rotated over the SDPA cores (block j of user u on core (j + 4u) % 64), last blocks no longer on the same cores | -2 | 20.31 / 21.63 / 25.76 / 42.58 | 0.5 / 0.3 | yes, same bits |
+| helpers: 18 of 52 groups of gate and up are read and multiplied on 52 SDPA cores while the DRAM waits for the attention | -2.3 | 17.95 / 19.22 / 23.84 / 40.61 | 3 / 0.6 | yes; the three-part sum is used at every batch size |
+| weight ring from the L1 that is really free (707 KB) | -0.3 | 17.61 / 18.88 / 23.54 / 40.27 | 0.2 / 0.2 | yes |
+| every second KV block over NoC1 (probe: 377 -> 468 GB/s) | -1 / -4 | - / - / 22.55 / 37.47 | 0.5 / 0.5 | yes |
+| attention chunk of half the KV ring, so that reads and compute overlap | -2 at 131K | 17.59 / 18.87 / 22.54 / 35.0 | 0.2 / 0.1 | yes |
+| other KV bank orders (bank hash), windows of 6 and 8 | - | mixed: 22.9 / 36.7 and 22.8 / 35.9 | 0.2 / 0.1 | no |
+| helpers for QKVG as well, reads as soon as the streams are idle | -1.2 | 20.7 / 21.9 / 25.3 / 38.0 | 1 / 0.4 | no: reads during the down matmul and the all-reduce slow the fabric's traffic (landing 16 -> 47 us) |
+| the same, reads after the all-reduce | -1 | 19.2 / 20.4 / 24.0 / 36.6; without the QKVG part 18.9 / 20.1 / 23.7 / 36.3 | 0.3 / 0.2 | no: they slow the KV reads and the query hand-off; QKVG is not bound by DRAM (its weights wait in the ring, 7 us of matmul) |
+
+Batch 1 after these: 14.07 / 14.18 / 14.34 / 15.08 / 23.17 ms at 128 / 4K / 32K / 131K / 1M (0.984 / 0.981 / 0.985 / 0.981 / 0.912 of
+the floor). Batch 8: 15.4 at 128, 18.3 at 32K. The generator has lanes of 1, 4, 8 and 16 rows with identical logits bits.
+The chips keep their clock in decode (1343 of 1350 MHz mean at 16 rows, ~90 W per chip; tools/clocks.py).
+
+Timeline of a middle layer at 16 rows, context 128 (us after the layer's activations leave the stream cores; test_decode_model.py with
+MUSE_MARKS=24): activations gathered 18, QKVG out 24, queries ready 35, sums done 56 (latest 94), attention output gathered 104,
+all-reduce landed 134, post norm 149, activations gathered 174, gate and up out 227, gathered 245, down out 287, landed 301, end 324.
