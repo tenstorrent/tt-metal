@@ -25,6 +25,9 @@ struct alignas(32) Scratch {
     uint32_t lut[4096];
     uint32_t params[16][4], meta[32], ids[16];
     uint32_t tiles[16 * 512];
+#ifdef SAMPLE_PROFILE
+    uint32_t timing[32];
+#endif
 };
 static_assert(sizeof(Scratch) <= 128 * 1024);
 static_assert(__builtin_offsetof(Scratch, hist) % 32 == 0);
@@ -38,6 +41,12 @@ inline uint32_t y(uint32_t i) { return get_arg_val<uint32_t>(8 + i / 8) >> 8; }
 inline uint64_t peer(uint32_t i, uint32_t offset) { return get_noc_addr(x(i), y(i), offset); }
 inline uint64_t multicast(uint32_t offset) { return get_noc_multicast_addr(x(0), y(0), x(63), y(63), offset); }
 inline uint32_t addr(const volatile void* p) { return reinterpret_cast<uint32_t>(p); }
+
+inline void mark(volatile Scratch* s, uint32_t stage) {
+#ifdef SAMPLE_PROFILE
+    s->timing[stage] = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
+#endif
+}
 
 inline void barrier(uint32_t core) {
     noc_async_write_barrier();
@@ -103,6 +112,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
 #else
     constexpr uint32_t offset = 0;
 #endif
+    mark(s, 3);
     uint32_t best = 0, token = 0;
     for (uint32_t i = 0; i < N; ++i) {
 #ifdef SHARD_VOCAB
@@ -118,6 +128,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             token = i;
         }
     }
+    mark(s, 4);
     s->here.key = best;
     s->here.token = offset + core * N + token;
     send_root(core, s);
@@ -135,6 +146,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
 #endif
     }
     broadcast(core, s);
+    mark(s, 5);
     const uint32_t scale = s->params[row][0];
     const uint32_t p = s->params[row][1];
     if (!scale) {
@@ -148,6 +160,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         s->weight[i] = weight(s->keys[i], max_q, scale, s->lut);
     }
 
+    mark(s, 6);
     // Find the nucleus boundary in three radix passes (6,5,5). Every worker
     // owns one histogram column and independently sums it over all 64 ranges.
     uint32_t prefix = 0, mask = 0;
@@ -165,8 +178,10 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
                 s->hist[bin] += s->weight[i];
             }
         }
+        mark(s, 7 + pass * 4);
         noc_async_write_multicast_loopback_src(addr(s->hist), multicast(addr(s->merged[core])), bins * 8, 64);
         barrier(core);
+        mark(s, 8 + pass * 4);
         uint64_t local = 0;
         if (core < bins) {
             for (uint32_t i = 0; i < 64; ++i) {
@@ -175,6 +190,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         }
         s->here.mass = local;
         send_root(core, s);
+        mark(s, 9 + pass * 4);
         if (!core) {
 #ifdef SHARD_VOCAB
             reduce_histogram(pass, bins, s);
@@ -196,6 +212,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             }
         }
         broadcast(core, s);
+        mark(s, 10 + pass * 4);
         prefix = s->result.key;
         mask |= (bins - 1) << shift;
     }
@@ -210,9 +227,11 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
             ++ties;
         }
     }
+    mark(s, 19);
     s->here.mass = mass;
     s->here.count = ties;
     send_root(core, s);
+    mark(s, 20);
     if (!core) {
         const uint64_t w = weight(prefix, max_q, scale, s->lut);
         // Keep the smallest number of tied IDs that covers the remaining mass.
@@ -258,6 +277,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
 #endif
     }
     broadcast(core, s);
+    mark(s, 21);
     if (core == s->result.owner) {
         uint64_t draw_mass = s->result.mass;
         uint32_t take = s->result.count;
@@ -278,6 +298,7 @@ inline void row_sample(uint32_t core, uint32_t row, volatile Scratch* s, const v
         }
     }
     barrier(core);
+    mark(s, 22);
     if (!core) {
 #ifdef SHARD_VOCAB
         const uint32_t base = exchange(5, &s->result, sizeof(Packet));
@@ -293,7 +314,9 @@ void kernel_main() {
     using namespace cascade_sample;
     uint32_t core = get_arg_val<uint32_t>(0);
     auto* s = reinterpret_cast<volatile tt_l1_ptr Scratch*>(get_write_ptr(1));
+    mark(s, 0);
     relay(core, s);
+    mark(s, 1);
     const InterleavedAddrGen<true> ids = {.bank_base_address = get_arg_val<uint32_t>(2), .page_size = 64};
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 128};
     const InterleavedAddrGen<true> params = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 256};
@@ -314,6 +337,7 @@ void kernel_main() {
     // this program before its helper can send the ID completion packet.
     barrier(core);
 #endif
+    mark(s, 2);
     const auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_arg_val<uint32_t>(6));
     for (uint32_t row = 0; row < BATCH_SIZE; ++row) {
         if (s->meta[2 * row + 1] != 0xffffffffu) {
@@ -325,6 +349,7 @@ void kernel_main() {
             s->ids[row] = 0;
         }
     }
+    mark(s, 23);
     if (!core) {
         if constexpr (BATCH_SIZE == 1) {
             noc_async_write_page(0, ids, addr(s->ids));
@@ -338,4 +363,16 @@ void kernel_main() {
         noc_async_write_page(0, meta, addr(s->meta));
         noc_async_write_barrier();
     }
+#ifdef SAMPLE_PROFILE
+    mark(s, 24);
+    constexpr uint32_t stage_arg =
+#ifdef SHARD_VOCAB
+        20;
+#else
+        19;
+#endif
+    const InterleavedAddrGen<true> timing = {.bank_base_address = get_arg_val<uint32_t>(stage_arg), .page_size = 128};
+    noc_async_write_page(core, timing, addr(s->timing));
+    noc_async_write_barrier();
+#endif
 }

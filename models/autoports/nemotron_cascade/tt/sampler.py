@@ -55,7 +55,7 @@ def _params(temperature, top_p, seeds):
 
 
 class Sampler:
-    def __init__(self, mesh, *, shard_vocab=True):
+    def __init__(self, mesh, *, shard_vocab=True, profile=False):
         if tuple(mesh.shape) != (1, 4) or ttnn.get_tt_fabric_max_payload_size_bytes() < 4096:
             raise ValueError("Expected TP4 ring with at least 4096-byte packets")
         self.mesh = mesh
@@ -77,6 +77,7 @@ class Sampler:
             memory_config=mem,
         )
         self.sem = ttnn.create_global_semaphore(mesh, self.workers, 0)
+        self.timing = ttnn.to_device(_host(mesh, torch.zeros(64, 32, dtype=torch.int32)), mesh) if profile else None
         self.shard_vocab = shard_vocab
         self.alt_sem = ttnn.create_global_semaphore(mesh, self.workers, 0) if shard_vocab else None
         self.params = ttnn.to_device(_host(mesh, _params([0.0] * 16, [1.0] * 16, [0] * 16)), mesh)
@@ -146,6 +147,8 @@ class Sampler:
         defines = [("BATCH_SIZE", str(batch))]
         if sharded:
             defines.append(("SHARD_VOCAB", "1"))
+        if self.timing is not None:
+            defines.append(("SAMPLE_PROFILE", "1"))
         worker = ttnn.KernelDescriptor(
             kernel_source=str(KERNELS / "sample_worker.hpp"),
             core_ranges=self.workers,
@@ -162,6 +165,8 @@ class Sampler:
                     program.kernels[0].runtime_args[i % 8][i // 8].append(
                         ttnn.get_global_semaphore_address(self.alt_sem)
                     )
+                if self.timing is not None:
+                    program.kernels[0].runtime_args[i % 8][i // 8].append(self.timing.buffer_address())
             for link in range(1 if sharded else 2):
                 self._sender(program, rank, link, batch, ids)
             coord = ttnn.MeshCoordinate(0, rank)
@@ -207,8 +212,26 @@ def oracle(logits, temp, p, seed, pos):
     return torch.searchsorted(prob.cumsum(0), target, right=True).item()
 
 
-def probe(mesh, repeat=False, shard_vocab=True):
-    sampler = Sampler(mesh, shard_vocab=shard_vocab)
+def profile_steps(sampler, batch):
+    # Each rank keeps the final sampled row on that rank. Index 2..3 includes
+    # the first three rows when all 16 users are active. The final exchange
+    # and the ID write execute only on core 0, the local root.
+    stamps = torch.stack([ttnn.to_torch(d).long() for d in ttnn.get_device_tensors(sampler.timing)])
+    labels = ["load", "ready", "prior", "find_max", "reduce_max", "weights"]
+    for i in range(3):
+        labels.extend(f"{name}_{i}" for name in ("hist", "multicast", "sum", "merge"))
+    labels.extend(["count", "gather", "owner", "select", "token", "write"])
+    delta = stamps[:, :, :25].diff(dim=2) % (1 << 32)
+    for r in range(4):
+        print(f"B{batch} root {r} cycles", dict(zip(labels, delta[r, 0].tolist(), strict=True)))
+    print(
+        f"B{batch} median worker cycles",
+        dict(zip(labels, delta.flatten(0, 1).median(dim=0).values.tolist(), strict=True)),
+    )
+
+
+def probe(mesh, repeat=False, shard_vocab=True, profile=False):
+    sampler = Sampler(mesh, shard_vocab=shard_vocab, profile=profile)
     reference = torch.load("/tmp/cascade-reference/short.pt", mmap=True, weights_only=True)
     scores = reference["logits"].bfloat16()
     by_peak = scores.float().softmax(-1).amax(-1).argsort()
@@ -290,6 +313,8 @@ def probe(mesh, repeat=False, shard_vocab=True):
                 f"B{batch} active={active} greedy={greedy} blocking replay us={(time.perf_counter()-start)*50000:.2f}"
             )
             check(20)
+            if profile and not greedy and active == batch:
+                profile_steps(sampler, batch)
             ttnn.release_trace(mesh, trace)
 
     if shard_vocab and not repeat:
@@ -332,6 +357,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--shard-vocab", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--profile", action="store_true")
     opts = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -342,8 +368,8 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        probe(mesh, shard_vocab=opts.shard_vocab)
+        probe(mesh, shard_vocab=opts.shard_vocab, profile=opts.profile)
         print("Identical seed, position, and logits across every active row")
-        probe(mesh, repeat=True, shard_vocab=opts.shard_vocab)
+        probe(mesh, repeat=True, shard_vocab=opts.shard_vocab, profile=opts.profile)
     finally:
         ttnn.close_mesh_device(mesh)
