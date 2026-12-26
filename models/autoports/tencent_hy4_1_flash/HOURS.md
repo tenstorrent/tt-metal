@@ -19,4 +19,4 @@
 | Drafter (DFly2.1) bound for one user, on the CPU reference (subagent) | 1.5 | | maybe 2x tokens/s for one user | running |
 | Weights: host tensors made in the reader threads | 0.2 | 0.2 | 2.0 s -> about 0.5 s per layer when the files are in memory | 3 layers in 5.7 s, bytes checked on the devices (tests/test_weights.py); with the CPU shared by the reference jobs the whole load still took 270 s |
 | Sliding-window and global attention mixed in one program | 0.3 | 0.1 | | layers 4-6 PASS, 132 us per layer |
-| Whole model, first runs | 0.5 | 0.6 so far | | first step hangs; layers 4-6 do not |
+| Whole model, first runs | 0.5 | 0.6 so far | | hang found: at positions below 12 chips without tokens deliver their sums before their part of the query, and the lane left the item; fixed. Layers 0-3 with embedding and head run traced |
