@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Diagnose empty simulated-user replies using previously recorded, user-only histories."""
+
+import argparse
+import copy
+import json
+import signal
+import socket
+import subprocess
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+
+
+def simulated_user(payload):
+    first = payload["messages"][0]
+    return first["role"] == "system" and first["content"].strip().startswith("# User Simulation Guidelines")
+
+
+class UserHistory:
+    """Only replay a user's own previous thoughts on the exact same task transcript."""
+
+    def __init__(self):
+        self.sessions = {}
+
+    @staticmethod
+    def key(messages):
+        def clean(message):
+            return {k: v for k, v in message.items() if v is not None and k not in ("reasoning", "reasoning_content")}
+
+        return json.dumps(list(map(clean, messages)), sort_keys=True)
+
+    def restore(self, task, payload):
+        if not simulated_user(payload):
+            return 0
+        history = payload["messages"]
+        if all(m["role"] != "assistant" for m in history):
+            self.sessions[task] = {}
+        session = self.sessions.get(task, {})
+        restored = 0
+        for i, message in enumerate(history):
+            if message["role"] != "assistant" or message.get("reasoning") or message.get("reasoning_content"):
+                continue
+            reasoning = session.get(self.key(history[: i + 1]))
+            if reasoning:
+                message["reasoning"] = reasoning
+                restored += 1
+        return restored
+
+    def save(self, task, payload, message):
+        if not simulated_user(payload):
+            return
+        reasoning = message.get("reasoning") or message.get("reasoning_content")
+        if not reasoning:
+            return
+        answer = {k: message[k] for k in ("role", "content", "tool_calls") if message.get(k)}
+        self.sessions.setdefault(task, {})[self.key(payload["messages"] + [answer])] = reasoning
+
+
+def cases(path):
+    history = UserHistory()
+    selected = {}
+    with path.open() as source:
+        for line in source:
+            row = json.loads(line)
+            request = row["request"]
+            if row["task"] == "probe" or not simulated_user(request):
+                continue
+            task = row["task"]
+            full = copy.deepcopy(request)
+            n = history.restore(task, full)
+            message = row["message"]
+            if n and not message.get("content") and not message.get("tool_calls"):
+                selected.setdefault(task, (request, full))
+            history.save(task, full, message)
+    if not selected:
+        raise ValueError("No empty simulated user replies with matched histories")
+    return [
+        (task, variant, source | {"temperature": temp, "return_token_ids": True})
+        for task, (request, full) in sorted(selected.items(), key=lambda p: int(p[0]))
+        for variant, source, temp in [
+            ("native0", request, 0.0),
+            ("native1", request, 1.0),
+            ("full0", full, 0.0),
+            ("full1", full, 1.0),
+        ]
+    ]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--offline", action="store_true")
+    args = parser.parse_args()
+    probes = cases(args.file)
+    print("Probe tasks", [task for task, arm, _ in probes if arm == "native0"])
+    assert all("chat_template_kwargs" not in q and q["top_p"] == 0.95 for _, _, q in probes)
+    if args.offline:
+        return
+    port = 8394
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+    server = subprocess.Popen(["bash", "models/autoports/nemotron_cascade/serving/serve.sh", "--prefix"])
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=600) as client:
+            while True:
+                if server.poll() is not None:
+                    raise RuntimeError("Server exited before probe")
+                try:
+                    if client.get("/health", timeout=3).is_success:
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(1)
+
+            def run(item):
+                task, variant, payload = item
+                result = client.post("/v1/chat/completions", json=payload).raise_for_status().json()
+                choice = result["choices"][0]
+                reply = choice["message"]
+                ids = choice["token_ids"]
+                valid = bool(reply.get("content") or reply.get("tool_calls"))
+                return dict(
+                    task=task,
+                    variant=variant,
+                    valid=valid,
+                    prompt=result["usage"]["prompt_tokens"],
+                    generated=len(ids),
+                    first=ids[0],
+                    finish=choice["finish_reason"],
+                )
+
+            with ThreadPoolExecutor(max_workers=6) as pool, Path("user_probe.jsonl").open("w") as log:
+                counts = Counter()
+                for row in pool.map(run, probes):
+                    print("Probe", row)
+                    print(json.dumps(row), file=log, flush=True)
+                    counts[row["variant"], row["valid"]] += 1
+                print("Summary", sorted(counts.items()))
+    finally:
+        if server.poll() is None:
+            server.send_signal(signal.SIGINT)
+        if server.wait(timeout=120) not in (0, 130):
+            raise RuntimeError("Server exited uncleanly")
+
+
+if __name__ == "__main__":
+    main()
