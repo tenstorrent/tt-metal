@@ -84,7 +84,7 @@ def run(
     head_workers=64,
     head_depth=168,
     dual_expert=None,
-    split_gate=False,
+    split_gate=True,
     ablation=None,
     full_cache=False,
     routes=None,

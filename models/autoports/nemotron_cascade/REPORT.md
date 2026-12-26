@@ -1,4 +1,4 @@
-Current item — adapter precision qualification | 2026-12-26T04:16:17Z | Next — joined latency and session checks | B1 32768 DRAM 57.92%
+Current item — qualify defaults and session tails | 2026-12-26T04:18:13Z | Next — assess grouped overlap and live speed | B1 32768 DRAM 57.92%
 
 ## Release gates
 
@@ -359,3 +359,8 @@ Use the original BF16 weights and FP32 residuals on e4345295df4 as the best-prec
 | 1048576 | 96% | .016 | .020 |
 
 An additional per-bucket p95 ceiling of .085 applies, based on the worst control bucket .082106, including predictions within the assistant role marker. See reference/README.md for CPU rounding controls.
+
+* Replays against the criteria in 3ffd0e81b56. e4345295df4 passed short, agent and 32768. 72748bd7944 failed agent mean .018333 and worst bucket p95 .136974 with BF16 residuals. b9dbda30537 compressed expert up matrices and head with FP32 residuals. Short mean/p95 .004140/.009670, 124/128. Agent .015783/.021603, 472/479, worst bucket p95 .167860. Long .004337/.001198, 355/358. Restores were exact. Drop up compression because of agent p95 and long mean KL. Use original BF16 experts and FP32 residuals by default. Test the head alone in the same way. CPU rounding of the residual or input RMS on its own also reproduced elevated errors at assistant role markers, see the reference notes.
+* 49076b6eb01 sparse input / activation / both, exact T128 E1/E8 at 2.239/2.151, 2.233/2.189, 2.165/2.066 ms. Maximum observed gain with both ~4.8 ms across 23 layers on one read network. Keep the faster two-network dense default at 1.771 ms E1.
+* a21ea23df9e B1 router E1/22/51. Cycles for gate plus selection 19902/19565/20240→16670/16279/16836, total layer excluding TP 116.26/116.16/116.76→113.58/113.90/114.07 µs. Matched routes, weights and outputs including all-equal ties. Enable on B1 for ~58.5 µs expected over 23 layers vs 85 predicted.
+* 48fb555de5c prompt attention valid-row test passed 18 cases. Full KV including untouched positions and active output match T32 for all ranks. Cases cover starts through 32768, row-count boundaries and disabled metadata.

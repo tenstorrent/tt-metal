@@ -74,7 +74,7 @@ class Model:
             bulk = os.environ.get("CASCADE_BULK", "1") == "1"
         self.bulk = grouped and bulk
         if fp32_residual is None:
-            fp32_residual = os.environ.get("CASCADE_FP32_RESIDUAL", "0") == "1"
+            fp32_residual = os.environ.get("CASCADE_FP32_RESIDUAL", "1") == "1"
         self.residual_dtype = ttnn.float32 if fp32_residual else ttnn.bfloat16
         print("Cascade residual", self.residual_dtype, "grouped", grouped, flush=True)
         self.capacity = batch_size
