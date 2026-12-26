@@ -1,8 +1,8 @@
-// K core, data movement A (NoC 0): its part of the batches, their page table entries, their key pages; the odd batches of shared users (v_count.hpp)
+// K core, data movement A (NoC 0): its part of the batches, their page table entries, their key pages
 #pragma once
-#include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_count.hpp"
+#include "models/autoports/tencent_hy4_1_flash/tt/kernels/v_dm.h"
 namespace vs {
-static uint32_t a_ring = 0, a_out = 0;  // key pages, bucket tiles: from 0 in every launch like their CBs
+static uint32_t a_ring = 0;  // from 0 in every launch like its CB
 void item(const Job& J) {
     constexpr uint32_t FLY = 8;
     const uint32_t me = get_arg_val<uint32_t>(0), B = arg(A_VB), chip = arg(A_CHIP), key = arg(A_KEY) + J.sub * arg(A_KEYS);
@@ -19,10 +19,9 @@ void item(const Job& J) {
             if (a < e) {
                 volatile tt_l1_ptr uint32_t* s = W(B + SEG + ns++ * 32);
                 const uint32_t b0 = a - p, off = b0 * 8, len = ((off & 63) + (e - a) * 8 + 63) & ~63u;
-                uint32_t j = me, z = me;
+                uint32_t j = me;
                 while (core_begin(n, j) > p) --j;
-                while (core_begin(n, z + 1) < p + b) ++z;
-                s[S_U] = v, s[S_B0] = b0, s[S_NB] = e - a, s[S_PT] = ptab + (off & 63), s[S_N] = groups_of(pos >> 2, chip), s[S_TWO] = shared(n, z - j + 1), s[S_REL] = n < K ? b0 : me - j;  // fewer batches than cores: one each, some cores have none
+                s[S_U] = v, s[S_B0] = b0, s[S_NB] = e - a, s[S_PT] = ptab + (off & 63), s[S_N] = groups_of(pos >> 2, chip), s[S_REL] = n < K ? b0 : me - j;  // fewer batches than cores: one each, some cores have none
                 noc_async_read(pt_at(J.slot[v], off & ~63u), ptab, len);
                 ptab += len;
             }
@@ -30,18 +29,12 @@ void item(const Job& J) {
         }
         noc_async_read_barrier();
         invalidate_l1_cache();
-        volatile tt_l1_ptr uint32_t* y = W(B + BUSY);
-        y[0] = 1, y[3] = 0;
+        W(B + BUSY)[0] = 1;
         h[0] = ns, h[1] = u == U;
         (void)h[1];
         h[3] = tag(J.seq, pass);
         uint32_t head = 1, tail = 1, fly = 0, s = 0, k = 0;  // segment, block in it
-        // the counting: batch c of the pass, ci of user cs
-        const uint32_t total = hi - lo;
-        uint32_t c = 0, cs = 0, ci = 0, used = 0, before[U], todo = 0;
-        bool base = false;
-        Short q[U];
-        while (s < ns || fly || c < total) {
+        while (s < ns || fly) {
             if (s < ns && fly < FLY && cb_pages_reservable_at_back(KR, fly + 1)) {
                 volatile tt_l1_ptr uint32_t* g = W(B + SEG + s * 32);
                 if ((g[S_B0] * 4 + k) * 16 < g[S_N]) {  // else: behind the user's last block, the scores are computed for 4 at a time
@@ -57,38 +50,11 @@ void item(const Job& J) {
                 tail = tail == FLY ? 1 : tail + 1;
                 --fly;
                 cb_push_back(KR, 1);
-            } else if (c < total) {
-                invalidate_l1_cache();
-                if (!base && y[2] != tag(J.seq, pass)) continue;
-                base = true;
-                if (((*get_cb_tiles_received_ptr(VSB) - y[1]) & 0xFFFF) <= c) continue;
-                const Mine m = mine(B, cs, c - ci);
-                if (!ci) before[cs] = c, q[cs] = Short{used, 0, m.two, WANT2};
-                if (m.two && m.odd(ci)) count(m, ci, B + ADR + a_out * 256, q[cs]);
-                a_out = (a_out + 1) % ADRP;
-                y[3] = ++c;
-                if (++ci < m.nb) continue;
-                if (m.two) {
-                    send_hist(m, B + HS + 1024, m.rel * 2 + 1, tag(J.seq, 0));
-                    q[cs].compact();
-                    used += q[cs].n;
-                    todo |= 1u << cs;
-                }
-                ++cs, ci = 0;
             }
         }
         noc_async_read_set_trid(0);
-        st[1] = clock();
-        for (s = 0; todo; s = s + 1 == ns ? 0 : s + 1) {  // lists of users whose first cut is the last one
-            Cut c;
-            const Mine m = mine(B, s, before[s]);
-            if (!(todo >> s & 1) || !cut_here(B, m.u, tag(J.seq, 1), c, st[1])) continue;
-            todo &= ~(1u << s);
-            if (c.fin && !c.tie) lists(m, c, q[s], reaches(q[s], c), 1, B + LO2, B + NTMP2, m.rel * 2 + 1, tag(J.seq, m.rel * 2 + 1));
-        }
-        noc_async_writes_flushed();
-        st[2] = clock();
         if (u == U) break;
     }
+    st[1] = clock();
 }
 }  // namespace vs

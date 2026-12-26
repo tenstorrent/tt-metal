@@ -164,13 +164,13 @@ Scores: the FPU waits for the unpacker most of the time (a key tile is used for 
 measured), so the FPU term of the floor above is too low by that factor; relu, weights and buckets of a batch run on the SFPU between the
 products of the next batch, in the other half of DEST.
 
-Counting (v_count.hpp): both data-movement RISCs of a K core work on a user who lies on at most 7 cores in a pass of at least 48 batches: B on its
-even batches, A (which reads the keys) on the odd ones, each with a histogram, notes and a list packet of its own; else B works alone. A list has
-first the groups of the user's even batches, then those of the odd ones, then the chosen candidates by value, then the own group, so it is the same
-either way. Every score is counted. Scores from a rising threshold on (100 scores of this RISC from there on, 170 if it works alone; a chip's
-share of the best 511 is about 128) are noted in the RISC's own memory with their bucket: after a first cut that is the last one, the bucket says
-what is certain, and only scores in the cut's bucket are looked up. If the cut lies below the threshold or the notes did not fit, the scores are
-read again. More rounds of histograms and choices among equal scores are made by B alone from all scores.
+Counting (v_b.hpp): data movement B counts every score. For a user with more than 5 batches on the core, scores from a rising threshold on (170 of
+the core's scores from there on; a chip's share of the best 511 is about 128) are noted in the RISC's own memory with their bucket. If the first cut
+is the last one, as it nearly always is, the list comes straight from the notes: the bucket says what is certain, and only scores in the cut's
+bucket are looked up. For more rounds and among equal scores the notes become entries (score, group) in L1 first. If the cut lies below the
+threshold or the notes did not fit, all scores are read again.
+Tried and dropped: counting on both data-movement RISCs (even batches on B, odd ones on A). A counts only when it has no key page to ask for, so
+nothing was counted earlier at 4K and 32K tokens, and at 128K the key reads fell behind (95.5 to 100 us).
 
 New tokens' keys (v_kb.hpp, v_kc.hpp): K core 16 + layer % 8 of the owner chip of a user's group norms the token's key, writes it to the slot's
 list, and with a group's last token pools the four and writes the pooled key into the index page, after the selection of the same layer.
