@@ -263,6 +263,31 @@ void check_router_stream_registers(const std::vector<RouterEntry>& routers) {
     }
 }
 
+// Each edge into a sibling router is told the landing sender channel's own ring: its slots and base. Channels of one
+// VC may have different rings, so a router can't assume its own.
+void check_edge_landing_rings(const manifest::ManifestFacts& facts, const std::vector<RouterEntry>& routers) {
+    for (const auto& entry : routers) {
+        for (const auto& router_vc : entry.router->vcs) {
+            for (const auto& edge : router_vc.intra_chip_downstream_edges) {
+                if (edge.through_tensix_mux) {
+                    continue;
+                }
+                const auto& landing = edge.downstream_channel;
+                const auto* sibling = manifest::find_router(facts, landing.router);
+                ASSERT_NE(sibling, nullptr) << entry.path << " edge" << edge.number;
+                const auto& ring = sibling->vcs.at(landing.vc).senders.at(landing.channel).ring_buffer;
+                ASSERT_TRUE(ring.has_value()) << entry.path << " edge" << edge.number;
+                EXPECT_EQ(edge.landing_num_slots, ring->num_elements) << entry.path << " edge" << edge.number;
+                for (const auto& fields : edge.fields) {
+                    if (fields.landing_ring_buffer_base.has_value()) {
+                        EXPECT_EQ(*fields.landing_ring_buffer_base, ring->address) << entry.path;
+                    }
+                }
+            }
+        }
+    }
+}
+
 // soft_reset has a reset mask for each physical ERISC: one on Wormhole, two on Blackhole. Each router ERISC runs on the
 // physical ERISC of its processor, except in Blackhole single-ERISC mode, where base firmware keeps ERISC0 and the one
 // processor runs on ERISC1.
@@ -288,6 +313,7 @@ const FixtureCheck k_live_checks[] = {
     {"ChipZPortRole", [](const FixtureManifest& m) { check_chip_z_port_role(m.facts); }},
     {"ChipHostRanks", [](const FixtureManifest& m) { check_chip_host_ranks(m.facts); }},
     {"RouterLink", [](const FixtureManifest& m) { check_router_link(m.facts, m.routers); }},
+    {"EdgeLandingRings", [](const FixtureManifest& m) { check_edge_landing_rings(m.facts, m.routers); }},
     {"Arch", [](const FixtureManifest& m) { check_arch(m.facts); }},
     {"RouterStreamRegisters", [](const FixtureManifest& m) { check_router_stream_registers(m.routers); }},
     {"ArchCoreRegisters", [](const FixtureManifest& m) { check_arch_core_registers(m.facts, m.routers); }},

@@ -2915,22 +2915,23 @@ void ControlPlane::write_routing_info_to_devices(
     this->cluster_.get().l1_barrier(physical_chip_id);
 }
 
-// Write connection info to Tensix cores' L1 on a specific chip
-void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, ChipId chip_id) const {
-    if (this->fabric_context_ == nullptr) {
-        log_warning(
-            tt::LogFabric,
-            "ControlPlane: Fabric context is not set, cannot write fabric connections to Tensix cores for M{}D{}",
-            *mesh_id,
-            chip_id);
-        return;
-    }
-    FabricNodeId src_fabric_node_id{mesh_id, static_cast<uint32_t>(chip_id)};
-    auto physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
-
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_worker_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_dispatcher_connections = {};
-    tt::tt_fabric::tensix_fabric_connections_l1_info_t fabric_tensix_connections = {};
+// The connection info a chip's Tensix cores get: computed only, written by write_worker_connection_tables_to_all_chips
+ControlPlane::WorkerConnectionTables ControlPlane::compute_worker_connection_table(
+    const FabricNodeId& fabric_node_id) const {
+    TT_FATAL(
+        this->fabric_context_ != nullptr,
+        "ControlPlane: no fabric context, no fabric connections for {}",
+        fabric_node_id);
+    const auto& src_fabric_node_id = fabric_node_id;
+    const auto mesh_id = fabric_node_id.mesh_id;
+    const auto chip_id = fabric_node_id.chip_id;
+    WorkerConnectionTables tables;
+    tables.node = fabric_node_id;
+    tables.physical_chip_id = this->logical_mesh_chip_id_to_physical_chip_id_mapping_.at(src_fabric_node_id);
+    const auto physical_chip_id = tables.physical_chip_id;
+    auto& fabric_worker_connections = tables.worker;
+    auto& fabric_dispatcher_connections = tables.dispatcher;
+    auto& fabric_tensix_connections = tables.tensix;
 
     // Get all physically connected ethernet channels directly from the cluster
     const auto& cluster = this->cluster_.get();
@@ -2941,6 +2942,11 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
          this->router_port_directions_to_physical_eth_chan_map_.at(src_fabric_node_id)) {
         for (auto eth_channel_id : eth_chans) {
             eth_chan_directions router_direction = this->routing_direction_to_eth_direction(direction);
+            const auto* layout = this->fabric_context_->get_builder_context().find_router_channel_layout(
+                src_fabric_node_id, eth_channel_id);
+            if (layout != nullptr && !layout->worker_sender.has_value()) {
+                continue;  // no worker writes into this router: no entry
+            }
             if (num_eth_endpoint >= tt::tt_fabric::tensix_fabric_connections_l1_info_t::MAX_FABRIC_ENDPOINTS) {
                 log_warning(
                     tt::LogFabric,
@@ -2968,6 +2974,7 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
                 worker_connection_info,
                 dispatcher_connection_info,
                 tensix_connection_info,
+                src_fabric_node_id,
                 physical_chip_id,
                 eth_channel_id);
 
@@ -2978,25 +2985,67 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
             num_eth_endpoint++;
         }
     }
+    return tables;
+}
 
-    const auto& fabric_tensix_config = this->get_fabric_tensix_config();
-    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
-        // UDM mode: use per-worker connections
-        this->write_udm_fabric_connections_to_tensix_cores(
-            physical_chip_id, fabric_worker_connections, fabric_dispatcher_connections);
-    } else {
-        // Non UDM mode: same connection info for all workers
-        write_to_worker_or_fabric_tensix_cores(
-            *this,
-            this->cluster_,
-            this->hal_,
-            &fabric_worker_connections,      // worker_data - goes to mux cores
-            &fabric_dispatcher_connections,  // dispatcher_data - goes to dispatcher cores
-            &fabric_tensix_connections,      // tensix_extension_data - goes to worker cores
-            sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
-            tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
-            physical_chip_id);
+std::vector<FabricNodeId> ControlPlane::local_user_fabric_nodes(MeshId mesh_id) const {
+    std::vector<FabricNodeId> out;
+    for (const auto& mesh_coord : this->get_coord_range(mesh_id, MeshScope::LOCAL)) {
+        out.emplace_back(mesh_id, this->mesh_graph_->coordinate_to_chip(mesh_id, mesh_coord));
     }
+    return out;
+}
+
+std::vector<ControlPlane::WorkerConnectionTables> ControlPlane::compute_worker_connection_tables() const {
+    std::vector<WorkerConnectionTables> out;
+    if (this->fabric_uses_flat_addressing()) {
+        return out;  // flat addressing: Tensix cores reach other chips over the NoC, no router connections
+    }
+    for (auto mesh_id : this->get_user_physical_mesh_ids()) {
+        for (const auto& node : this->local_user_fabric_nodes(mesh_id)) {
+            if (this->fabric_context_ == nullptr) {
+                log_warning(
+                    tt::LogFabric,
+                    "ControlPlane: Fabric context is not set, cannot write fabric connections to Tensix cores for "
+                    "M{}D{}",
+                    *node.mesh_id,
+                    node.chip_id);
+                continue;
+            }
+            out.push_back(this->compute_worker_connection_table(node));
+        }
+    }
+    return out;
+}
+
+void ControlPlane::write_worker_connection_tables_to_all_chips() const {
+    const auto all_tables = this->compute_worker_connection_tables();
+    for (const auto& tables : all_tables) {
+        const auto physical_chip_id = tables.physical_chip_id;
+        const auto& fabric_worker_connections = tables.worker;
+        const auto& fabric_dispatcher_connections = tables.dispatcher;
+        const auto& fabric_tensix_connections = tables.tensix;
+        const auto& fabric_tensix_config = this->get_fabric_tensix_config();
+        if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::UDM) {
+            // UDM mode: use per-worker connections
+            this->write_udm_fabric_connections_to_tensix_cores(
+                physical_chip_id, fabric_worker_connections, fabric_dispatcher_connections);
+        } else {
+            // Non UDM mode: same connection info for all workers
+            write_to_worker_or_fabric_tensix_cores(
+                *this,
+                this->cluster_,
+                this->hal_,
+                &fabric_worker_connections,      // worker_data - goes to mux cores
+                &fabric_dispatcher_connections,  // dispatcher_data - goes to dispatcher cores
+                &fabric_tensix_connections,      // tensix_extension_data - goes to worker cores
+                sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
+                tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
+                physical_chip_id);
+        }
+        this->cluster_.get().l1_barrier(physical_chip_id);
+    }
+    log_info(tt::LogFabric, "Fabric worker connection tables written on {} chips", all_tables.size());
 }
 
 std::vector<chan_id_t> ControlPlane::get_active_fabric_eth_routing_planes_in_direction(
@@ -3137,10 +3186,7 @@ void ControlPlane::write_routing_tables_for_fabric_ethernet_() const {
             action_vectors_2d = this->compute_2d_routing_action_vectors(mesh_id, mesh_shape, intra_mesh_routing_table);
         }
 
-        const auto& local_mesh_coord_range = this->get_coord_range(mesh_id, MeshScope::LOCAL);
-        for (const auto& mesh_coord : local_mesh_coord_range) {
-            auto fabric_chip_id = this->mesh_graph_->coordinate_to_chip(mesh_id, mesh_coord);
-            auto fabric_node_id = FabricNodeId(mesh_id, fabric_chip_id);
+        for (const auto& fabric_node_id : this->local_user_fabric_nodes(mesh_id)) {
             TT_ASSERT(
                 this->inter_mesh_routing_tables_.contains(fabric_node_id),
                 "Intra mesh routing tables keys mismatch with inter mesh routing tables");
@@ -3151,7 +3197,7 @@ void ControlPlane::write_routing_tables_for_fabric_ethernet_() const {
                 intra_mesh_routing_table,
                 inter_mesh_routing_table,
                 action_vectors_2d ? &*action_vectors_2d : nullptr);
-            this->write_fabric_connections_to_tensix_cores(fabric_node_id.mesh_id, fabric_node_id.chip_id);
+            // the worker connection table is written later, once the routers' layouts are resolved
             this->write_fabric_telemetry_to_all_chips(fabric_node_id);
         }
     }
@@ -3477,28 +3523,35 @@ ControlPlane::get_global_logical_bindings() const {
     return global_logical_bindings_;
 }
 
-// Helper function to fill connection info with common fields for fabric router configs
+// The worker channel of the layout every router of a config starts from: what a router has until it is built.
+RouterChannelLayout::Channel config_worker_channel(const FabricEriscDatamoverConfig& config) {
+    const auto* allocator =
+        dynamic_cast<const tt::tt_fabric::FabricStaticSizedChannelsAllocator*>(config.channel_allocator.get());
+    TT_FATAL(allocator != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
+    return {
+        .base_address = static_cast<uint32_t>(allocator->get_sender_channel_base_address(0)),
+        .num_slots = static_cast<uint32_t>(allocator->get_sender_channel_number_of_slots(0)),
+        .credit_register = tt::tt_fabric::connection_interface::sender_channel_0_free_slots_stream_id};
+}
+
+// Helper function to fill connection info with common fields for fabric router configs: a router's sender channel and
+// the words its config keeps for that channel index
 void fill_connection_info_fields(
     tt::tt_fabric::fabric_connection_info_t& connection_info,
     const tt::tt_metal::CoreCoord& virtual_core,
     const FabricEriscDatamoverConfig& config,
     uint32_t sender_channel,
-    uint16_t worker_free_slots_stream_id) {
-    auto* channel_allocator = config.channel_allocator.get();
-    auto* const static_channel_allocator =
-        dynamic_cast<tt::tt_fabric::FabricStaticSizedChannelsAllocator*>(channel_allocator);
-    TT_FATAL(static_channel_allocator != nullptr, "Channel allocator must be a FabricStaticSizedChannelsAllocator.");
+    const RouterChannelLayout::Channel& channel) {
     connection_info.edm_noc_x = static_cast<uint8_t>(virtual_core.x);
     connection_info.edm_noc_y = static_cast<uint8_t>(virtual_core.y);
-    connection_info.edm_buffer_base_addr = static_channel_allocator->get_sender_channel_base_address(sender_channel);
-    connection_info.num_buffers_per_channel =
-        static_channel_allocator->get_sender_channel_number_of_slots(sender_channel);
+    connection_info.edm_buffer_base_addr = channel.base_address;
+    connection_info.num_buffers_per_channel = channel.num_slots;
     connection_info.edm_connection_handshake_addr = config.sender_channels_connection_semaphore_address[sender_channel];
     connection_info.edm_worker_location_info_addr =
         config.sender_channels_worker_conn_info_base_address[sender_channel];
     connection_info.buffer_size_bytes = config.channel_buffer_size_bytes;
     connection_info.buffer_index_semaphore_id = config.sender_channels_buffer_index_semaphore_address[sender_channel];
-    connection_info.worker_free_slots_stream_id = worker_free_slots_stream_id;
+    connection_info.worker_free_slots_stream_id = static_cast<uint16_t>(channel.credit_register);
 }
 
 // Helper function to fill tensix connection info with tensix-specific configuration
@@ -3526,17 +3579,26 @@ void ControlPlane::populate_fabric_connection_info(
     tt::tt_fabric::fabric_connection_info_t& worker_connection_info,
     tt::tt_fabric::fabric_connection_info_t& dispatcher_connection_info,
     tt::tt_fabric::fabric_connection_info_t& tensix_connection_info,
+    const FabricNodeId& fabric_node_id,
     ChipId physical_chip_id,
     chan_id_t eth_channel_id) const {
-    constexpr uint16_t WORKER_FREE_SLOTS_STREAM_ID =
-        tt::tt_fabric::connection_interface::sender_channel_0_free_slots_stream_id;
     const auto& cluster = this->cluster_.get();
     const auto& fabric_context = this->get_fabric_context();
     const auto& builder_context = fabric_context.get_builder_context();
+    const auto& fabric_tensix_config = this->get_fabric_tensix_config();
+    if (fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::DISABLED &&
+        builder_context.find_router_channel_layout(fabric_node_id, eth_channel_id) != nullptr) {
+        const auto direction = worker_connection_info.edm_direction;
+        worker_connection_info = this->get_worker_connection_info(fabric_node_id, eth_channel_id);
+        worker_connection_info.edm_direction = direction;
+        dispatcher_connection_info = worker_connection_info;
+        return;
+    }
+    // A mux fabric's cores take the shared configs; so does the entry of a chip this launch did not build, whose
+    // routers don't run.
     // Sender channel 0 is always for local worker in the new design
     const auto sender_channel = 0;
 
-    const auto& fabric_tensix_config = this->get_fabric_tensix_config();
     // Always populate fabric router config for normal workers
     const auto& edm_config = builder_context.get_fabric_router_config(
         fabric_tensix_config, static_cast<eth_chan_directions>(sender_channel));
@@ -3544,7 +3606,11 @@ void ControlPlane::populate_fabric_connection_info(
         cluster.get_virtual_eth_core_from_channel(physical_chip_id, eth_channel_id);
 
     fill_connection_info_fields(
-        worker_connection_info, fabric_router_virtual_core, edm_config, sender_channel, WORKER_FREE_SLOTS_STREAM_ID);
+        worker_connection_info,
+        fabric_router_virtual_core,
+        edm_config,
+        sender_channel,
+        config_worker_channel(edm_config));
 
     // Check if fabric tensix config is enabled, if so populate different configs for dispatcher and tensix
     if (fabric_tensix_config != tt::tt_fabric::FabricTensixConfig::DISABLED) {
@@ -3555,7 +3621,7 @@ void ControlPlane::populate_fabric_connection_info(
             fabric_router_virtual_core,
             default_edm_config,
             sender_channel,
-            WORKER_FREE_SLOTS_STREAM_ID);
+            config_worker_channel(default_edm_config));
 
         const auto& tensix_config = builder_context.get_tensix_config();
         tt::tt_metal::CoreCoord mux_core_logical = tensix_config.get_core_for_channel(physical_chip_id, eth_channel_id);
@@ -3591,19 +3657,14 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info
         this->cluster_.get().get_virtual_eth_core_from_channel(physical_chip_id, eth_chan),
         builder_context.get_fabric_router_config(),
         sender_channel,
-        builder_context.get_stream_assignment(fabric_node_id.mesh_id)
-            .id(StreamRole::SENDER_FREE_SLOTS, 0, sender_channel));
+        vc0[sender_channel]);
     TT_FATAL(
-        info.edm_buffer_base_addr == vc0[sender_channel].base_address &&
-            info.num_buffers_per_channel == vc0[sender_channel].num_slots && info.num_buffers_per_channel > 0,
-        "Router {} eth chan {} sender channel {}: {} slots at {:#x}, but its layout has {} slots at {:#x}",
+        info.num_buffers_per_channel > 0 && info.num_buffers_per_channel == vc0[sender_channel].num_slots,
+        "Router {} eth chan {} sender channel {} has {} slots, not 1 to 255",
         fabric_node_id,
         eth_chan,
         sender_channel,
-        info.num_buffers_per_channel,
-        info.edm_buffer_base_addr,
-        vc0[sender_channel].num_slots,
-        vc0[sender_channel].base_address);
+        vc0[sender_channel].num_slots);
     TT_FATAL(
         info.edm_worker_location_info_addr != 0 && info.edm_connection_handshake_addr != 0,
         "Router {} eth chan {}: the router config set aside no connection words for sender channel {}",
@@ -3611,6 +3672,14 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_router_connection_info
         eth_chan,
         sender_channel);
     return info;
+}
+
+tt::tt_fabric::fabric_connection_info_t ControlPlane::get_worker_connection_info(
+    FabricNodeId fabric_node_id, chan_id_t eth_chan) const {
+    const auto& layout =
+        this->get_fabric_context().get_builder_context().get_router_channel_layout(fabric_node_id, eth_chan);
+    TT_FATAL(layout.worker_sender.has_value(), "Router {} eth chan {} has no worker channel", fabric_node_id, eth_chan);
+    return this->get_router_connection_info(fabric_node_id, eth_chan, *layout.worker_sender);
 }
 
 tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_info(
@@ -3627,12 +3696,12 @@ tt::tt_fabric::fabric_connection_info_t ControlPlane::get_host_rdma_connection_i
         eth_chan);
     const uint32_t sender_channel = *layout.host_rdma_sender;
     TT_FATAL(
-        sender_channel != get_worker_connected_sender_channel(),
+        layout.worker_sender != sender_channel,
         "Router {} eth chan {}: the host_rdma channel must not be the worker channel ({})",
         fabric_node_id,
         eth_chan,
         sender_channel);
-    auto info = get_router_connection_info(fabric_node_id, eth_chan, sender_channel);
+    auto info = this->get_router_connection_info(fabric_node_id, eth_chan, sender_channel);
     // an inter-domain perimeter router has no fabric link: it faces its port's direction
     const auto& ports = builder_context.get_inter_domain_ports();
     const auto port = std::find_if(ports.begin(), ports.end(), [&](const internal::InterDomainPort& p) {

@@ -4,14 +4,15 @@
 
 #pragma once
 
+#include "tt_metal/fabric/builder/downstream_ring_sizes.hpp"
 #include "tt_metal/fabric/builder/fabric_builder_config.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "tt_metal/fabric/builder/fabric_static_sized_channels_allocator.hpp"
 #include "tt_metal/fabric/builder/router_runtime_args.hpp"
 #include "tt_metal/hostdevcommon/api/hostdevcommon/fabric_common.h"
+#include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace tt::tt_fabric {
@@ -39,6 +40,8 @@ struct SenderWorkerAdapterSpec {
     size_t buffer_size_bytes = 0;
     size_t buffer_index_semaphore_id = 0;  // the semaphore ID on the EDM, not the worker
     eth_chan_directions edm_direction = eth_chan_directions::EAST;
+    // The channel's free-slots stream register, where the producer is a router (it takes it at compile time)
+    std::optional<uint32_t> free_slots_register = std::nullopt;
 };
 
 /*
@@ -71,7 +74,7 @@ public:
     virtual void fill_downstream_block(uint32_t vc_idx, RouterDownstreamBlockValues& block) const = 0;
     // Fills the relay block of the router's runtime args (UDM). Not present when no relay is connected.
     virtual void fill_relay_block(RouterRelay& relay) const = 0;
-    // Each VC's downstream sender channel slot count, as VC{v}_DOWNSTREAM_SENDER_NUM_BUFFERS named CT args.
+    // Each downstream entry's sender channel slot count, per VC, as DOWNSTREAM_VC{v}_SENDER_NUM_BUFFERS named CT args.
     virtual void emit_ct_args(std::unordered_map<std::string, uint32_t>& named_args) const = 0;
 
     // Add connection to local tensix (relay in UDM mode)
@@ -92,6 +95,10 @@ public:
     // its downstream free-slots registers through these (DOWNSTREAM_VC<n>_SENDER_POSITIONS).
     virtual uint32_t get_packed_downstream_sender_fabric_positions(
         uint32_t vc_idx, uint32_t vc_fabric_position_start) const = 0;
+
+    // The free-slots register of the sender channel a downstream entry forwards into; none where the entry has no
+    // downstream router (a Tensix mux, or nothing).
+    virtual std::optional<uint32_t> get_downstream_free_slots_register(uint32_t vc_idx, size_t entry) const = 0;
 
     // Every downstream connection of a VC represented as downstream router's (direction, NoC x/y), in the
     // order they were added.
@@ -155,6 +162,9 @@ public:
     uint32_t get_packed_downstream_sender_channel_ids(uint32_t vc_idx) const override;
     uint32_t get_packed_downstream_sender_fabric_positions(
         uint32_t vc_idx, uint32_t vc_fabric_position_start) const override;
+    std::optional<uint32_t> get_downstream_free_slots_register(uint32_t vc_idx, size_t entry) const override {
+        return downstream_free_slots_registers.at(vc_idx).at(entry);
+    }
 
     const std::vector<std::pair<eth_chan_directions, tt::tt_metal::CoreCoord>>& get_downstream_connections(
         uint32_t vc_idx) const override {
@@ -173,8 +183,6 @@ private:
 
     void emit_ct_args(std::unordered_map<std::string, uint32_t>& named_args) const override;
 
-    std::unordered_set<uint32_t> downstream_edms_connected_by_vc_set;
-
     // holds which downstream cores a given receiver/inbound channel VC can feed into
     std::array<std::vector<std::pair<eth_chan_directions, tt::tt_metal::CoreCoord>>, builder_config::num_max_receiver_channels>
         downstream_edms_connected_by_vc = {};
@@ -182,9 +190,8 @@ private:
     // holds the number of buffer slots per downstream sender channel
     std::array<std::optional<size_t>, builder_config::num_max_sender_channels> sender_channels_num_buffers = {};
 
-    // holds the number of buffer slots per downstream VC. i.e. if forwarding to VC 0, use index 0 in the
-    // array, if forwarding to VC 1, use index 1 in the array
-    std::array<size_t, builder_config::num_max_receiver_channels> downstream_sender_channels_num_buffers = {};
+    // The slots of the downstream sender channel each entry forwards into, per VC.
+    DownstreamRingSizes downstream_ring_sizes;
 
     // For VC0: holds base addresses for up to 3 downstream EDMs (indexed by compact index)
     std::array<
@@ -206,6 +213,10 @@ private:
         std::array<std::optional<size_t>, builder_config::max_downstream_edms>,
         builder_config::num_max_receiver_channels>
         downstream_sender_vc_relative_channel_ids = {};
+    std::array<
+        std::array<std::optional<uint32_t>, builder_config::max_downstream_edms>,
+        builder_config::num_max_receiver_channels>
+        downstream_free_slots_registers = {};
 
     std::array<
         std::array<std::optional<size_t>, builder_config::max_downstream_edms>,

@@ -62,7 +62,7 @@ bool reports_runtime_arg(const std::string& report, std::string_view label) {
 RouterFieldIndices make_two_sender_indices() {
     return {
         .vcs = {{.vc = 0}},
-        .senders = {{.compact = 0, .fabric_position = 0}, {.compact = 1, .fabric_position = 1, .channel = 1}},
+        .senders = {{.compact = 0}, {.compact = 1, .channel = 1}},
         .receivers = {{.compact = 0}},
     };
 }
@@ -79,7 +79,6 @@ TEST(ManifestPadding, ChannelArgsPastTheRouterArePadding) {
         "RX_CH_1_NUM_TRIDS",
         "IS_RECEIVER_CHANNEL_1_SERVICED",
         "TO_RECEIVER_2_PKTS_SENT_ID",
-        "VC1_DOWNSTREAM_SENDER_NUM_BUFFERS",
         "OPEN_DOWNSTREAM_VC1_CONNECTIONS",
         "VC1_DOWNSTREAM_EDM_SIZE",
     };
@@ -87,7 +86,6 @@ TEST(ManifestPadding, ChannelArgsPastTheRouterArePadding) {
         "SENDER_CH_0_IS_INJECTION",
         "SENDER_CH_1_IS_INJECTION",
         "RX_CH_0_NUM_TRIDS",
-        "VC0_DOWNSTREAM_SENDER_NUM_BUFFERS",
         "OPEN_DOWNSTREAM_VC0_CONNECTIONS",
         "VC0_DOWNSTREAM_EDM_SIZE"};
     fed.insert(fed.end(), past_the_router.begin(), past_the_router.end());
@@ -98,7 +96,6 @@ TEST(ManifestPadding, ChannelArgsPastTheRouterArePadding) {
     args.read_router_arg("SENDER_CH_0_IS_INJECTION");
     args.read_router_arg("SENDER_CH_1_IS_INJECTION");
     args.read_router_arg("RX_CH_0_NUM_TRIDS");
-    args.read_router_arg("VC0_DOWNSTREAM_SENDER_NUM_BUFFERS");
     args.read_router_arg("OPEN_DOWNSTREAM_VC0_CONNECTIONS");
     args.read_router_arg("VC0_DOWNSTREAM_EDM_SIZE");
 
@@ -151,7 +148,7 @@ TEST(ManifestPadding, SenderRuntimeWordsArePaddedToTheMaximum) {
         << report;
 }
 
-// Padding is only what lies past the router's own VCs, edges and fabric positions: the router's own are left for
+// Padding is only what lies past the router's own VCs, edges and channels: the router's own are left for
 // describe_router to read, so an own one it doesn't read still fails.
 TEST(ManifestPadding, ClaimsNothingAtTheRoutersOwnIndices) {
     const std::vector<std::string> own = {
@@ -161,7 +158,7 @@ TEST(ManifestPadding, ClaimsNothingAtTheRoutersOwnIndices) {
         "VC1_DOWNSTREAM_EDM_SIZE",
         "VC0_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID",
         "VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_2_STREAM_ID",
-        "SENDER_CHANNEL_3_FREE_SLOTS_STREAM_ID",
+        "SENDER_CH_3_FREE_SLOTS_STREAM_ID",
     };
     const std::vector<std::string> padding = {
         "DISABLE_RX_CH2_FORWARDING",
@@ -169,18 +166,18 @@ TEST(ManifestPadding, ClaimsNothingAtTheRoutersOwnIndices) {
         "VC0_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_2_STREAM_ID",
         "VC1_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID",
         "VC2_FREE_SLOTS_FROM_DOWNSTREAM_EDGE_1_STREAM_ID",
-        "SENDER_CHANNEL_0_FREE_SLOTS_STREAM_ID",
+        "SENDER_CH_0_FREE_SLOTS_STREAM_ID",
     };
     std::vector<std::string> fed = own;
     fed.insert(fed.end(), padding.begin(), padding.end());
     const auto inputs = make_inputs(fed);
     RouterArgs args(inputs);
 
-    // Two VCs, one sender at fabric position 3, and one edge on each VC: VC0's edge 1 and VC1's edge 2.
+    // Two VCs, one sender at index 3, and one edge on each VC: VC0's edge 1 and VC1's edge 2.
     claim_router_padding(
         args,
         {.vcs = {{.vc = 0}, {.vc = 1}},
-         .senders = {{.compact = 0, .fabric_position = 3}},
+         .senders = {{.compact = 3}},
          .receivers = {{.compact = 0}},
          .edges = {{.vc = 0, .edge = 1}, {.vc = 1, .edge = 2}}});
 

@@ -43,8 +43,6 @@ enum class ArgIndex : uint8_t {
     COMPACT,
     // The channel's VC, for an argument the builder emits once per VC.
     VC,
-    // Over the fabric's maximum counts, as the free-slots stream table is indexed (StreamAssignment).
-    FABRIC_POSITION,
     // The edge's VC in the first {}, and its edge number in the second.
     VC_AND_EDGE,
 };
@@ -56,8 +54,6 @@ enum class ArgIndex : uint8_t {
 struct FieldIndex {
     // A channel's index over this router's own channel counts, as most per-channel tables are indexed.
     uint32_t compact = 0;
-    // A sender channel's index over the fabric's maximum counts, as the free-slots stream table is indexed.
-    uint32_t fabric_position = 0;
     uint32_t vc = 0;
     // A channel's index within its VC.
     uint32_t channel = 0;
@@ -129,7 +125,6 @@ std::string format_arg_name(const Arg& arg, const FieldIndex& index) {
         case ArgIndex::NONE: return std::string(arg.name);
         case ArgIndex::COMPACT: return fill(index.compact);
         case ArgIndex::VC: return fill(index.vc);
-        case ArgIndex::FABRIC_POSITION: return fill(index.fabric_position);
         case ArgIndex::VC_AND_EDGE: return fill(index.vc, index.edge);
     }
     TT_THROW("Fabric manifest: argument {} has an unknown index {}", arg.name, static_cast<int>(arg.index));
@@ -175,9 +170,8 @@ struct MemberSource {
 };
 
 // What one set of a source table's fields belongs to. It decides how the table's arguments are indexed: the router's
-// take no index, a VC's take ArgIndex::VC, a channel's take ArgIndex::COMPACT (and ArgIndex::FABRIC_POSITION for
-// senders), and an edge's take ArgIndex::VC_AND_EDGE. Its lower_enum_name is the fields' key in the manifest's
-// field_categories.
+// take no index, a VC's take ArgIndex::VC, a channel's take ArgIndex::COMPACT, and an edge's take
+// ArgIndex::VC_AND_EDGE. Its lower_enum_name is the fields' key in the manifest's field_categories.
 enum class FieldsOwner : uint8_t { ROUTER, VC, SENDER_CHANNEL, RECEIVER_CHANNEL, DOWNSTREAM_EDGE };
 
 // A typed fields struct's source table:
@@ -628,12 +622,6 @@ struct SourceTable<RouterVcFields> {
                 .source = CompileTimeArg{"DISABLE_RX_CH{}_FORWARDING", ArgIndex::VC},
                 .category = KERNEL_PARAMS,
             },
-            // Fed once per VC (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY).
-            {
-                .member = "downstream_sender_num_slots",
-                .source = CompileTimeArg{"VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", ArgIndex::VC},
-                .category = FLOW_CONTROL,
-            },
             {
                 .member = "opens_downstream_connections",
                 .source = CompileTimeArg{"OPEN_DOWNSTREAM_VC{}_CONNECTIONS", ArgIndex::VC, OptionalArg{}},
@@ -662,7 +650,7 @@ struct SourceTable<SenderChannelFields> {
             },
             {
                 .member = "free_slots",
-                .source = CompileTimeArg{"SENDER_CHANNEL_{}_FREE_SLOTS_STREAM_ID", ArgIndex::FABRIC_POSITION},
+                .source = CompileTimeArg{"SENDER_CH_{}_FREE_SLOTS_STREAM_ID", ArgIndex::COMPACT},
                 .category = FLOW_CONTROL,
                 .role = StreamRole::SENDER_FREE_SLOTS,
             },
@@ -836,8 +824,7 @@ constexpr size_t num_placeholders(ArgIndex index) {
     switch (index) {
         case ArgIndex::NONE: return 0;
         case ArgIndex::COMPACT:
-        case ArgIndex::VC:
-        case ArgIndex::FABRIC_POSITION: return 1;
+        case ArgIndex::VC: return 1;
         case ArgIndex::VC_AND_EDGE: return 2;
     }
     return 0;
@@ -865,10 +852,7 @@ constexpr bool sources_match_indexing(SourceTableRows sources, FieldsOwner owner
                 switch (owner) {
                     case FieldsOwner::ROUTER: return !is_runtime_arg && arg.index == ArgIndex::NONE;
                     case FieldsOwner::VC: return !is_runtime_arg && arg.index == ArgIndex::VC;
-                    case FieldsOwner::SENDER_CHANNEL:
-                        return is_runtime_arg
-                                   ? arg.index == ArgIndex::COMPACT
-                                   : (arg.index == ArgIndex::COMPACT || arg.index == ArgIndex::FABRIC_POSITION);
+                    case FieldsOwner::SENDER_CHANNEL: return arg.index == ArgIndex::COMPACT;
                     case FieldsOwner::RECEIVER_CHANNEL: return !is_runtime_arg && arg.index == ArgIndex::COMPACT;
                     case FieldsOwner::DOWNSTREAM_EDGE: return arg.index == ArgIndex::VC_AND_EDGE;
                 }
@@ -1003,8 +987,15 @@ inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>
      "The number of channel allocation entries. Each channel records its own entry's slots as its ring buffer, and "
      "the entries no channel uses are claimed through the sender positions that point at them."},
     {"REMOTE_ALLOC_NUM_ENTRIES",
-     "The number of the link peer's receiver allocation entries, one per receiver channel. Each receiver channel "
-     "records the peer's at its index as its peer_receiver_slots."},
+     "The number of the link peer's receiver allocation entries, one per VC the router has senders on. Each receiver "
+     "channel records the peer's on its VC as its peer_receiver_slots."},
+    {"VC{}_FABRIC_POSITION_START",
+     "Where the VC's senders start in the stream-credit tables (TO_SENDER_<p>_PKTS_*), which no VC uses: every VC's "
+     "credits are counters."},
+    {"RECEIVER_CHANNEL_OF_VC{}", "The VC's receiver channel. The manifest lists each VC's receivers."},
+    {"EDM_TO_DOWNSTREAM_NOC", "VC0's receiver's forward_noc, which each receiver records."},
+    {"EDM_LOCAL_WRITE_NOC", "VC0's receiver's local_write_noc, which each receiver records."},
+    {"EDM_LOCAL_WRITE_CMD_BUF", "VC0's receiver's local_write_cmd_buf, which each receiver records."},
 
     // The same on every router
     {"MAX_NUM_VCS", "builder_config::MAX_NUM_VCS."},
@@ -1032,6 +1023,11 @@ inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>
 
     // Not yet described
     {"MY_ETH_CHANNEL", k_not_yet_described},
+    {"VC{}_REMOTE_RECEIVER_PKTS_SENT_ID", k_not_yet_described},
+    {"VC{}_DOWNSTREAM_EDGE_{}_REMOTE_FREE_SLOTS_STREAM_ID", k_not_yet_described},
+    {"INTER_DOMAIN_RELAY_REMOTE_FREE_SLOTS_STREAM_ID", k_not_yet_described},
+    {"INTER_DOMAIN_RX_RELAY_REMOTE_STREAM_ID", k_not_yet_described},
+    {"INTER_DOMAIN_RELAY_TRID", k_not_yet_described},
     {"NUM_DS_OR_LOCAL_TENSIX_CONNECTIONS", k_not_yet_described},
     {"LOCAL_RELAY_NUM_BUFFERS", k_not_yet_described},
     {"TENSIX_RELAY_LOCAL_FREE_SLOTS_STREAM_ID", k_not_yet_described},

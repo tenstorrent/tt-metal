@@ -207,9 +207,16 @@ TEST(FabricStaticSizedChannelsAllocatorTest, RouterFromLayout) {
     }
     EXPECT_EQ(from_layout.get_channel_buffers_end_address(), router.get_channel_buffers_end_address());
 
+    // fewer receivers than the fabric's: a VC whose receiver holds no storage (an inter-domain router
+    // without VC0's receiver) has none; more than the fabric's is refused
     auto missing_receiver = layout;
     missing_receiver.receivers[1].clear();
-    EXPECT_ANY_THROW(FabricStaticSizedChannelsAllocator(fabric, missing_receiver));
+    const FabricStaticSizedChannelsAllocator without_vc1(fabric, missing_receiver);
+    EXPECT_EQ(without_vc1.get_num_receiver_channels(1), 0u);
+    EXPECT_EQ(without_vc1.get_num_receiver_channels(0), 1u);
+    auto extra_receiver = layout;
+    extra_receiver.receivers[1].push_back(layout.receivers[1][0]);
+    EXPECT_ANY_THROW(FabricStaticSizedChannelsAllocator(fabric, extra_receiver));
 
     auto past_l1 = layout;
     past_l1.receivers[0][0].base_address = 0xF0000000;
@@ -328,45 +335,120 @@ TEST(FabricStaticSizedChannelsAllocatorTest, ChannelAllocationArgsRejectKernelCo
     EXPECT_ANY_THROW(router.emit_channel_allocations_ct_args(args, router_senders, 9, 3));
 }
 
-// The link peer's receivers, which the router's senders write into: one entry each, receiver channel c on entry c, no
-// senders. A peer whose receivers don't match the router's is rejected.
-TEST(FabricStaticSizedChannelsAllocatorTest, PeerReceiverAllocationArgs) {
-    constexpr size_t channel_buffer_size = 14432;
-    constexpr size_t available_space = 360800;
-    constexpr std::array<size_t, builder_config::MAX_NUM_VCS> fabric_senders = {5, 4, 0};
-    constexpr std::array<size_t, builder_config::MAX_NUM_VCS> receiver_channels = {1, 1, 0};
-    constexpr size_t kernel_receivers = 2;
+// The link peer's receiver each sender VC writes into, resolved from the peer's own layout (one endpoint per sender
+// VC): the peer's receiver of that VC with its own base and slots, wherever it sits on the peer.
+class PeerReceiversBySenderVcTest : public ::testing::Test {
+protected:
+    static constexpr size_t channel_buffer_size = 14432;
+    static constexpr size_t available_space = 360800;
     const std::vector<MemoryRegion> memory_regions = {{0x1000, available_space}};
-    const FabricStaticSizedChannelsAllocator fabric(
-        Topology::Mesh,
-        silicon_options(),
-        fabric_senders,
-        receiver_channels,
-        channel_buffer_size,
-        available_space,
-        memory_regions);
-    const FabricStaticSizedChannelsAllocator router(fabric, {5, 4, 0});
-    // A peer with fewer senders, so its receivers sit lower than this router's
-    const RouterChannelLayout peer_layout = FabricStaticSizedChannelsAllocator(fabric, {4, 3, 0}).get_layout();
-    const auto peer_receivers = in_kernel_order(peer_layout.receivers);
-    ASSERT_EQ(peer_receivers.size(), kernel_receivers);
-    ASSERT_NE(peer_receivers[0].base_address, router.get_receiver_channel_base_address(0, 0));
+    const FabricStaticSizedChannelsAllocator fabric{
+        Topology::Mesh, silicon_options(), {5, 4, 0}, {1, 1, 0}, channel_buffer_size, available_space, memory_regions};
 
-    std::unordered_map<std::string, uint32_t> args;
-    emit_peer_receiver_allocations_ct_args(args, peer_layout, router, kernel_receivers);
-    EXPECT_EQ(named_arg(args, "REMOTE_ALLOC_NUM_ENTRIES"), kernel_receivers);
-    for (size_t c = 0; c < kernel_receivers; ++c) {
-        EXPECT_EQ(named_arg(args, fmt::format("REMOTE_RECEIVER_CH_{}_ALLOC_ENTRY", c)), c);
-        EXPECT_EQ(named_arg(args, fmt::format("REMOTE_ALLOC_ENTRY_{}_BASE", c)), peer_receivers[c].base_address);
-        EXPECT_EQ(named_arg(args, fmt::format("REMOTE_ALLOC_ENTRY_{}_SLOTS", c)), peer_receivers[c].num_slots);
+    static std::unordered_map<std::string, uint32_t> emit(const PeerReceiversBySenderVc& receivers) {
+        std::unordered_map<std::string, uint32_t> args;
+        emit_peer_receiver_allocations_ct_args(args, receivers);
+        return args;
     }
-    // The count, two entries of two args, a map arg per receiver
-    EXPECT_EQ(args.size(), 1 + kernel_receivers * 2 + kernel_receivers);
+};
 
-    auto peer_missing_receiver = peer_layout;
-    peer_missing_receiver.receivers[1].clear();
-    std::unordered_map<std::string, uint32_t> rejected;
-    EXPECT_ANY_THROW(emit_peer_receiver_allocations_ct_args(rejected, peer_missing_receiver, router, kernel_receivers));
+// A router that sends only on VC0 but receives VC0 + VC1. Its peer's VC1
+// receiver is unused, so the peer may have one or not; before, the router was refused when the peer had none.
+TEST_F(PeerReceiversBySenderVcTest, AnAbsentUnusedReceiverIsAllowed) {
+    const std::array<size_t, builder_config::MAX_NUM_VCS> sends = {5, 0, 0};
+    auto peer = fabric.get_layout();
+    const auto with_vc1 = resolve_peer_receivers(peer, sends, false);
+    peer.receivers[1].clear();
+    const auto without_vc1 = resolve_peer_receivers(peer, sends, false);
+    for (const auto& r : {with_vc1, without_vc1}) {
+        ASSERT_TRUE(r[0].has_value());
+        EXPECT_EQ(r[0]->base_address, peer.receivers[0][0].base_address);
+        EXPECT_FALSE(r[1].has_value()) << "no VC1 senders: no VC1 endpoint";
+        EXPECT_FALSE(r[2].has_value());
+    }
+    const auto args = emit(without_vc1);
+    EXPECT_EQ(named_arg(args, "REMOTE_ALLOC_NUM_ENTRIES"), 1u);
+    EXPECT_EQ(named_arg(args, "REMOTE_RECEIVER_VC_0_ALLOC_ENTRY"), 0u);
+    EXPECT_EQ(named_arg(args, "REMOTE_RECEIVER_VC_1_ALLOC_ENTRY"), kNoRemoteReceiver);
+    EXPECT_EQ(named_arg(args, "REMOTE_RECEIVER_VC_2_ALLOC_ENTRY"), kNoRemoteReceiver);
+    EXPECT_EQ(named_arg(args, "REMOTE_ALLOC_ENTRY_0_BASE"), peer.receivers[0][0].base_address);
+    EXPECT_EQ(named_arg(args, "REMOTE_ALLOC_ENTRY_0_SLOTS"), peer.receivers[0][0].num_slots);
+    EXPECT_EQ(args.size(), 1u + 2u + 3u) << "the count, one entry of two args, one map arg per VC";
+}
+
+// A VC whose senders have no receiver of that VC on the peer, or two, is refused.
+TEST_F(PeerReceiversBySenderVcTest, AMissingOrAmbiguousRequiredReceiverIsRefused) {
+    auto peer = fabric.get_layout();
+    auto no_vc0 = peer;
+    no_vc0.receivers[0].clear();
+    EXPECT_ANY_THROW(resolve_peer_receivers(no_vc0, {5, 0, 0}, false));
+    EXPECT_ANY_THROW(resolve_peer_receivers(no_vc0, {5, 4, 0}, false));
+    auto no_vc1 = peer;
+    no_vc1.receivers[1].clear();
+    EXPECT_ANY_THROW(resolve_peer_receivers(no_vc1, {5, 4, 0}, false)) << "VC1 senders need the peer's VC1 receiver";
+    auto two_vc0 = peer;
+    two_vc0.receivers[0].push_back(two_vc0.receivers[0][0]);
+    EXPECT_ANY_THROW(resolve_peer_receivers(two_vc0, {5, 0, 0}, false));
+    EXPECT_ANY_THROW(resolve_peer_receivers(peer, {0, 0, 1}, false)) << "VC2 senders, no VC2 receiver on the peer";
+}
+
+// The peer's receivers at other bases, depths and positions than this router's: each sender VC takes the peer's own
+// values for its VC, never the entry at this router's receiver position.
+TEST_F(PeerReceiversBySenderVcTest, EachSenderVcTakesThePeersOwnReceiver) {
+    const FabricStaticSizedChannelsAllocator router(fabric, {5, 4, 0});
+    // a peer with fewer senders, so its receivers sit lower, and a VC2 receiver this router lacks (unused)
+    auto peer = FabricStaticSizedChannelsAllocator(fabric, {4, 3, 0}).get_layout();
+    ASSERT_NE(peer.receivers[0][0].base_address, router.get_receiver_channel_base_address(0, 0));
+    peer.receivers[0][0].num_slots = 3;
+    peer.receivers[2].push_back({.base_address = 0x9000, .num_slots = 2});
+    const auto r = resolve_peer_receivers(peer, {5, 4, 0}, false);
+    for (size_t vc = 0; vc < 2; ++vc) {
+        ASSERT_TRUE(r[vc].has_value());
+        EXPECT_EQ(r[vc]->base_address, peer.receivers[vc][0].base_address) << "VC" << vc;
+        EXPECT_EQ(r[vc]->num_slots, peer.receivers[vc][0].num_slots) << "VC" << vc;
+    }
+    EXPECT_FALSE(r[2].has_value()) << "the peer's VC2 receiver is unused here";
+    const auto args = emit(r);
+    EXPECT_EQ(named_arg(args, "REMOTE_ALLOC_NUM_ENTRIES"), 2u);
+    for (uint32_t vc = 0; vc < 2; ++vc) {
+        const uint32_t e = named_arg(args, fmt::format("REMOTE_RECEIVER_VC_{}_ALLOC_ENTRY", vc));
+        EXPECT_EQ(named_arg(args, fmt::format("REMOTE_ALLOC_ENTRY_{}_BASE", e)), peer.receivers[vc][0].base_address);
+        EXPECT_EQ(named_arg(args, fmt::format("REMOTE_ALLOC_ENTRY_{}_SLOTS", e)), peer.receivers[vc][0].num_slots);
+    }
+    // a router that sends on VC1 only, receiving VC0 + VC1 (its VC1 receiver is its channel 1), and a peer with only a
+    // VC1 receiver (the peer's channel 0): the VC1 senders take the peer's VC1 receiver, at whatever position
+    auto vc1_only = peer;
+    vc1_only.receivers[0].clear();
+    vc1_only.receivers[2].clear();
+    const auto v = resolve_peer_receivers(vc1_only, {0, 4, 0}, false);
+    ASSERT_TRUE(v[1].has_value());
+    EXPECT_EQ(v[1]->base_address, vc1_only.receivers[1][0].base_address);
+    EXPECT_FALSE(v[0].has_value());
+    const auto vargs = emit(v);
+    EXPECT_EQ(named_arg(vargs, "REMOTE_ALLOC_NUM_ENTRIES"), 1u);
+    EXPECT_EQ(named_arg(vargs, "REMOTE_RECEIVER_VC_1_ALLOC_ENTRY"), 0u);
+}
+
+// An inter-domain router writes every VC into the peer domain's VC2 receiver, whose values come at connect: the
+// layout's VC2 receiver is a stand-in where present (each VC its own entry), and none is never refused.
+TEST_F(PeerReceiversBySenderVcTest, InterDomainStandInsAreNeverRequired) {
+    auto own = fabric.get_layout();
+    EXPECT_NO_THROW({
+        const auto r = resolve_peer_receivers(own, {5, 4, 0}, true);
+        EXPECT_FALSE(r[0].has_value());
+        EXPECT_FALSE(r[1].has_value());
+    });
+    own.receivers[2].push_back({.base_address = 0x9000, .num_slots = 3});
+    const auto r = resolve_peer_receivers(own, {5, 0, 1}, true);
+    ASSERT_TRUE(r[0].has_value());
+    ASSERT_TRUE(r[2].has_value());
+    EXPECT_EQ(r[0]->base_address, 0x9000u);
+    EXPECT_EQ(r[2]->base_address, 0x9000u);
+    EXPECT_FALSE(r[1].has_value()) << "no VC1 senders";
+    const auto args = emit(r);
+    EXPECT_EQ(named_arg(args, "REMOTE_ALLOC_NUM_ENTRIES"), 2u);
+    EXPECT_NE(named_arg(args, "REMOTE_RECEIVER_VC_0_ALLOC_ENTRY"), named_arg(args, "REMOTE_RECEIVER_VC_2_ALLOC_ENTRY"))
+        << "one entry per sender VC, so the projection can set each from its own plan record";
 }
 
 }  // namespace

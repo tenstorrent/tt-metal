@@ -238,12 +238,20 @@ FabricStaticSizedChannelsAllocator::FabricStaticSizedChannelsAllocator(
         end = std::max(end, base + size);
     };
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        // the layout's receivers: the fabric's, or fewer where a VC's receiver holds no storage (an inter-domain
+        // router without a VC0 receiver)
         TT_FATAL(
-            layout.receivers[vc].size() == num_used_receiver_channels_per_vc[vc],
-            "Layout has {} VC{} receivers, the fabric {}",
+            layout.receivers[vc].size() <= num_used_receiver_channels_per_vc[vc],
+            "Layout has {} VC{} receivers, more than the fabric's {}",
             layout.receivers[vc].size(),
             vc,
             num_used_receiver_channels_per_vc[vc]);
+        num_used_receiver_channels_per_vc[vc] = layout.receivers[vc].size();
+        for (size_t i = layout.receivers[vc].size(); i < receiver_channels_num_buffers[vc].size(); ++i) {
+            receiver_channels_base_address[vc][i] = 0;
+            receiver_channels_num_buffers[vc][i] = 0;
+            receiver_channels_size_bytes[vc][i] = 0;
+        }
         for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
             place(
                 layout.senders[vc][i],
@@ -943,30 +951,53 @@ void FabricStaticSizedChannelsAllocator::emit_channel_allocations_ct_args(
     emit_allocation_block(named_args, "LOCAL_ALLOC_", "", entries, sender_channel_entries, receiver_channel_entries);
 }
 
-void emit_peer_receiver_allocations_ct_args(
-    std::unordered_map<std::string, uint32_t>& named_args,
+PeerReceiversBySenderVc resolve_peer_receivers(
     const RouterChannelLayout& peer_layout,
-    const FabricStaticSizedChannelsAllocator& local_allocator,
-    size_t num_kernel_receiver_channels) {
-    std::vector<std::pair<uint32_t, uint32_t>> entries;
+    const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_channels_per_vc,
+    bool inter_domain) {
+    PeerReceiversBySenderVc out{};
     for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
-        const auto& receivers = peer_layout.receivers[vc];
-        TT_FATAL(
-            receivers.size() == local_allocator.get_num_receiver_channels(vc),
-            "The link peer has {} VC{} receiver channels, this router {}",
-            receivers.size(),
-            vc,
-            local_allocator.get_num_receiver_channels(vc));
-        for (const auto& receiver : receivers) {
-            entries.emplace_back(receiver.base_address, receiver.num_slots);
+        if (sender_channels_per_vc[vc] == 0) {
+            continue;  // no senders on the VC: whatever the peer has there is unused
         }
+        const size_t peer_vc = inter_domain ? 2 : vc;
+        const auto& receivers = peer_layout.receivers[peer_vc];
+        if (inter_domain) {
+            if (!receivers.empty()) {
+                out[vc] = receivers.front();  // a stand-in: the peer domain's own values come at connect
+            }
+            continue;
+        }
+        TT_FATAL(
+            !receivers.empty(),
+            "The link peer has no VC{} receiver channel, which this router's {} VC{} sender channel(s) write into",
+            peer_vc,
+            sender_channels_per_vc[vc],
+            vc);
+        TT_FATAL(
+            receivers.size() == 1,
+            "The link peer has {} VC{} receiver channels; this router's VC{} senders write into exactly one",
+            receivers.size(),
+            peer_vc,
+            vc);
+        out[vc] = receivers.front();
     }
-    // Receiver channel c uses entry c
-    std::vector<uint32_t> receiver_channel_entries(num_kernel_receiver_channels);
-    for (size_t i = 0; i < num_kernel_receiver_channels; ++i) {
-        receiver_channel_entries[i] = static_cast<uint32_t>(i);
+    return out;
+}
+
+void emit_peer_receiver_allocations_ct_args(
+    std::unordered_map<std::string, uint32_t>& named_args, const PeerReceiversBySenderVc& receivers) {
+    uint32_t entries = 0;
+    for (size_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        uint32_t entry = kNoRemoteReceiver;
+        if (receivers[vc].has_value()) {
+            entry = entries++;
+            named_args[fmt::format("REMOTE_ALLOC_ENTRY_{}_BASE", entry)] = receivers[vc]->base_address;
+            named_args[fmt::format("REMOTE_ALLOC_ENTRY_{}_SLOTS", entry)] = receivers[vc]->num_slots;
+        }
+        named_args[fmt::format("REMOTE_RECEIVER_VC_{}_ALLOC_ENTRY", vc)] = entry;
     }
-    emit_allocation_block(named_args, "REMOTE_ALLOC_", "REMOTE_", entries, {}, receiver_channel_entries);
+    named_args["REMOTE_ALLOC_NUM_ENTRIES"] = entries;
 }
 
 };  // namespace tt::tt_fabric

@@ -42,6 +42,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_router_channel_layouts.cpp
     fabric_router/test_fabric_host_sync.cpp
     fabric_router/test_router_layouts_mock.cpp
+    fabric_router/test_downstream_ring_sizes.cpp
     fabric_router/test_fabric_slot_and_trid_allocators.cpp
     disaggregation/test_kv_chunk_address_table_protobuf.cpp
     fabric_data_movement/test_basic_fabric_apis.cpp
@@ -51,6 +52,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_data_movement/test_basic_fabric_mux.cpp
     fabric_data_movement/test_basic_fabric_mux_v2.cpp
     fabric_data_movement/test_host_rdma.cpp
+    fabric_data_movement/test_worker_connection_table.cpp
     fabric_data_movement/test_host_rdma_completions.cpp
     fabric_data_movement/test_host_rdma_services.cpp
     fabric_data_movement/test_fabric_traffic_generator_kernel.cpp
@@ -66,6 +68,7 @@ set(UNIT_TESTS_FABRIC_SRC
     fabric_router/test_physical_node_id.cpp
     fabric_router/test_physical_system_descriptor_diff.cpp
     fabric_router/test_link_health.cpp
+    graph/test_inter_domain_record.cpp
     graph/test_logical_graph_lowering.cpp
     graph/test_graph_fabric_mock_compile.cpp
     inter_domain/test_domain_protocol.cpp

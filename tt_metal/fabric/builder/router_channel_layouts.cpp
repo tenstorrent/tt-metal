@@ -3,7 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "tt_metal/fabric/builder/router_channel_layouts.hpp"
+#include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
 
+#include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/span.hpp>
 #include <tt-logger/tt-logger.hpp>
@@ -11,9 +13,25 @@
 
 #include <algorithm>
 #include <exception>
+#include <iterator>
 #include <map>
 
 namespace tt::tt_fabric {
+
+void assign_registers_by_position(RouterChannelLayout& layout, const StreamAssignment& registers) {
+    uint32_t receiver_channel = 0;
+    for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+        for (uint32_t i = 0; i < layout.senders[vc].size(); ++i) {
+            layout.senders[vc][i].credit_register = registers.sender_free_slots(vc, i);
+        }
+        for (auto& receiver : layout.receivers[vc]) {
+            receiver.credit_register = registers.receiver_packets_received(receiver_channel++);
+        }
+    }
+    if (!layout.senders[0].empty()) {
+        layout.worker_sender = 0;
+    }
+}
 
 void RouterChannelLayouts::begin_launch() {
     std::lock_guard lock(mutex_);
@@ -34,7 +52,8 @@ std::vector<RouterChannelLayouts::Record> RouterChannelLayouts::pack(const Map& 
         for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
             for (const auto& channel : layout.receivers[vc]) {
                 TT_FATAL(record.num_receivers < record.receivers.size(), "Router {} has too many receivers", key.first);
-                record.receivers[record.num_receivers++] = {vc, channel.base_address, channel.num_slots};
+                record.receivers[record.num_receivers++] = {
+                    vc, channel.base_address, channel.num_slots, channel.credit_register};
             }
         }
         records.push_back(record);
@@ -68,7 +87,8 @@ void RouterChannelLayouts::merge(
             RouterChannelLayout layout;
             for (uint32_t r = 0; r < record.num_receivers; ++r) {
                 const auto& receiver = record.receivers[r];
-                layout.receivers[receiver.vc].push_back({receiver.base_address, receiver.num_slots});
+                layout.receivers[receiver.vc].push_back(
+                    {receiver.base_address, receiver.num_slots, receiver.credit_register});
             }
             layouts.emplace(key, std::move(layout));
         }
@@ -149,6 +169,53 @@ PeerLayout RouterChannelLayouts::peer(FabricNodeId node, chan_id_t eth_chan) con
         node,
         eth_chan);
     return NullPeerLayout{};
+}
+
+std::vector<std::string> RouterChannelLayouts::link_problems() const {
+    std::map<Key, RouterChannelLayout> local;
+    {
+        std::lock_guard lock(mutex_);
+        std::copy_if(layouts_.begin(), layouts_.end(), std::inserter(local, local.end()), [](const auto& entry) {
+            return entry.second.link_peer.has_value();
+        });
+    }
+    std::vector<std::string> problems;
+    for (const auto& [key, layout] : local) {
+        const auto& [peer_node, peer_chan] = *layout.link_peer;
+        const auto* far = this->find(peer_node, peer_chan);
+        const bool chip_built = far != nullptr || this->built(peer_node);
+        for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS && chip_built; ++vc) {
+            if (layout.senders[vc].empty()) {
+                continue;
+            }
+            const auto fail = [&](const std::string& what) {
+                problems.push_back(fmt::format(
+                    "router {} channel {}: its VC{} senders write into {} channel {}, which {}",
+                    key.first,
+                    key.second,
+                    vc,
+                    peer_node,
+                    peer_chan,
+                    what));
+            };
+            if (far == nullptr) {
+                fail("was not built, though its chip was");
+            } else if (far->receivers[vc].size() != 1) {
+                fail(fmt::format("has {} receivers of that VC", far->receivers[vc].size()));
+            } else if (far->receivers[vc][0].num_slots == 0) {
+                fail("gives that receiver no slots");
+            } else if (far->receivers[vc][0].credit_register == k_unused_stream_id) {
+                fail("gives that receiver no register");
+            }
+        }
+    }
+    return problems;
+}
+
+bool RouterChannelLayouts::built(FabricNodeId node) const {
+    std::lock_guard lock(mutex_);
+    const auto first = layouts_.lower_bound({node, chan_id_t{0}});
+    return first != layouts_.end() && first->first.first == node;
 }
 
 const RouterChannelLayout& RouterChannelLayouts::get(FabricNodeId node, chan_id_t eth_chan) const {

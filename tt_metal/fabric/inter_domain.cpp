@@ -15,6 +15,10 @@
 #include "erisc_datamover_builder.hpp"
 #include "fabric_builder_context.hpp"
 #include "fabric_context.hpp"
+#include "builder/fabric_stream_assignment.hpp"
+#include <hostdevcommon/fabric_inter_domain_peer.h>
+#include <fmt/format.h>
+#include <fmt/ranges.h>
 #include "impl/context/metal_context.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "llrt/hal.hpp"
@@ -163,14 +167,51 @@ uint64_t get_inter_domain_port_asic(const InterDomainPort& port) {
     return *fabric_context(port).get_control_plane().get_asic_id_from_fabric_node_id(port.node);
 }
 
+std::vector<std::string> inter_domain_peer_problems(const InterDomainLocalEnd& local, const InterDomainMetadata& peer) {
+    std::vector<std::string> out;
+    if (local.peer_asic != 0 && (peer.endpoint_asic != local.peer_asic || peer.endpoint_chan != local.peer_chan)) {
+        out.push_back(fmt::format(
+            "it describes ASIC {:#x} channel {}, not this port's peer (ASIC {:#x} channel {})",
+            peer.endpoint_asic,
+            peer.endpoint_chan,
+            local.peer_asic,
+            local.peer_chan));
+    }
+    if (peer.vc2_receiver_channel_slots == 0 || peer.vc2_receiver_channel_addr == 0) {
+        out.push_back("it has no VC2 receiver");
+        return out;
+    }
+    if (!inter_domain_peer::encodable(
+            peer.vc2_receiver_channel_addr, peer.vc2_receiver_channel_slots, peer.max_packet_size_bytes)) {
+        out.push_back(fmt::format(
+            "its VC2 receiver ({} slots of {} B from {:#x}) is past what the device's progress word holds",
+            peer.vc2_receiver_channel_slots,
+            peer.max_packet_size_bytes,
+            peer.vc2_receiver_channel_addr));
+    }
+    if (peer.vc2_receiver_register != local.register_bumped) {
+        out.push_back(fmt::format(
+            "its VC2 receiver counts packets on register {}, but this router bumps register {}: the link would stall",
+            peer.vc2_receiver_register,
+            local.register_bumped));
+    }
+    return out;
+}
+
 InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint32_t domain_id) {
-    const auto& vc2_rx = layout_of(port).receivers[2].at(0);
-    return InterDomainMetadata{
+    InterDomainMetadata m{
         .domain_id = domain_id,
-        .vc2_receiver_channel_addr = vc2_rx.base_address,
-        .vc2_receiver_channel_slots = vc2_rx.num_slots,
         .max_packet_size_bytes = static_cast<uint32_t>(router_config(port).channel_buffer_size_bytes),
-        .layout_fingerprint = layout_fingerprint(port)};
+        .layout_fingerprint = layout_fingerprint(port),
+        .endpoint_chan = port.eth_chan,
+        .endpoint_asic = get_inter_domain_port_asic(port)};
+    // a router whose link is down may have no VC2 receiver to offer: it relays
+    if (const auto& vc2 = layout_of(port).receivers[2]; !vc2.empty()) {
+        m.vc2_receiver_channel_addr = vc2.front().base_address;
+        m.vc2_receiver_channel_slots = vc2.front().num_slots;
+        m.vc2_receiver_register = vc2.front().credit_register;
+    }
+    return m;
 }
 
 InterDomainState get_inter_domain_state(const InterDomainPort& port) { return read_control(port).state; }
@@ -200,6 +241,19 @@ void connect_inter_domain(
         port.node,
         port.eth_chan,
         peer.domain_id);
+    // the register this router's senders bump on the peer's VC2 receiver: its own VC2 receiver's
+    const auto& vc2 = layout_of(port).receivers[2];
+    TT_FATAL(!vc2.empty(), "inter-domain: {} eth channel {}: its router has no VC2 receiver", port.node, port.eth_chan);
+    const uint32_t register_bumped = vc2.front().credit_register;
+    const auto problems = inter_domain_peer_problems(
+        {.register_bumped = register_bumped, .peer_asic = port.peer_asic, .peer_chan = port.peer_chan}, peer);
+    TT_FATAL(
+        problems.empty(),
+        "inter-domain: {} eth channel {}: refusing domain {}'s record: {}",
+        port.node,
+        port.eth_chan,
+        peer.domain_id,
+        fmt::format("{}", fmt::join(problems, "; ")));
     const auto before = read_control(port);
     TT_FATAL(
         before.state == InterDomainState::DRAIN && before.command == InterDomainCommand::NONE,
@@ -329,9 +383,9 @@ void append_inter_domain_connection_rt_args(
     const tt::tt_metal::CoreCoord& worker_core,
     std::vector<uint32_t>& rt_args) {
     const auto& control_plane = fabric_context(port).get_control_plane();
-    auto info = control_plane.get_router_connection_info(port.node, port.eth_chan, 0);
-    info.edm_direction = control_plane.routing_direction_to_eth_direction(port.direction);
     const auto router = router_core(port);
+    auto info = control_plane.get_worker_connection_info(port.node, port.eth_chan);
+    info.edm_direction = control_plane.routing_direction_to_eth_direction(port.direction);
 
     const auto& cluster = fabric_context(port).get_cluster();
     const auto worker =

@@ -412,7 +412,6 @@ struct RouterVcFields {
     // How many free slots the peer's receiver must have before an injection channel sends.
     std::optional<uint32_t> injection_min_free_slots;
     bool forwarding_disabled = false;
-    uint32_t downstream_sender_num_slots = 0;
     // Fed for every VC with a downstream array (VC0, VC1, and forwarding VC2); null on non-forwarding VC2.
     std::optional<bool> opens_downstream_connections;
     std::optional<uint32_t> downstream_edm_size;
@@ -472,9 +471,9 @@ struct ReceiverChannel {
     std::vector<std::optional<uint32_t>> forwards_on_vc;
     // Null when the channel has no slots.
     std::optional<RingBuffer> ring_buffer;
-    // The peer's receiver channel at the same index, which the senders writing over Ethernet on its VC fill. Plain
-    // numbers, not a region: the slots are in the peer's L1.
-    std::vector<RouterChannelLayout::Channel> peer_receiver_slots;
+    // The peer's receiver channel on the same VC, which this router's senders on that VC fill over Ethernet. Plain
+    // numbers, not a region: the slots are in the peer's L1. Null when the router has no senders on the VC.
+    std::vector<std::optional<RouterChannelLayout::Channel>> peer_receiver_slots;
     // What each ERISC is fed for the channel.
     std::vector<ReceiverChannelFields> fields;
 };
@@ -503,6 +502,8 @@ struct DownstreamEdge {
     // The sibling's sender channel the edge lands on, on the edge's VC.
     SenderChannelRef downstream_channel;
     bool through_tensix_mux = false;
+    // The landing channel's slots, as this router is told: the ring its receivers wrap at.
+    uint32_t landing_num_slots = 0;
     std::vector<DownstreamEdgeFields> fields;
 };
 
