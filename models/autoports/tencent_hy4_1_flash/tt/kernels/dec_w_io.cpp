@@ -19,6 +19,16 @@ void kernel_main() {
         write_and_count(
             n, [&](uint32_t i) { noc_async_write(B + src + 256 * o(i), owner(o(i), IN + 256 * w), 256); }, [&](uint32_t i) { return owner(o(i), S_IN); });
     };
+    // the layer's output, while the matmul makes it: an event per 4 tiles, those of two owners
+    auto stream_owners = [&](uint32_t it) {
+        for (uint32_t o = 0; o < OWNERS; o += 2) {
+            take(H);
+            if (o == 0) stamp(B, DM1, it, 2);
+            write_and_count(
+                2, [&](uint32_t i) { noc_async_write(B + OOP + 256 * (o + i), owner(o + i, IN + 256 * w), 256); }, [&](uint32_t i) { return owner(o + i, S_IN); });
+        }
+        stamp(B, DM1, it, 3);
+    };
     for (uint32_t it = item0; it < item0 + items; ++it) {
         const uint32_t kind = entry(B, it, ntab)[T_KIND];
         if (kind == START) continue;
@@ -68,8 +78,7 @@ void kernel_main() {
                 [&](uint32_t j) { return owner(3 * w + j >> 1, S_IN2); });
             stamp(B, DM1, it, 3);
         } else if (kind == DENSE) {
-            take(H);
-            to_owners(OWNERS, OOP);
+            stream_owners(it);
         } else {
             take(H);
             noc_async_write(B + OQA, at(root, B + QIN + 128 * w), 128);
@@ -101,10 +110,7 @@ void kernel_main() {
                 for (uint32_t i = 0; i < 8; ++i) noc_async_write_one_packet(B + OQV + i * 32, at(lane, dst + ((r & 1) * 8 + i) * 256), 32);
                 count_up(at(lane, LB + dsa::L_OWN + 16));
                 stamp(B, DM1, it, 1);
-                take(H);
-                stamp(B, DM1, it, 2);
-                to_owners(OWNERS, OOP);
-                stamp(B, DM1, it, 3);
+                stream_owners(it);
                 noc_async_writes_flushed();
                 wait_for(B + S_X, it + 2);
                 stamp(B, DM1, it, 4);
@@ -139,10 +145,7 @@ void kernel_main() {
             take(H);
             for (uint32_t t = 0; t < 8; ++t) to_k(OQV + 64 * t, 8 * (w & 1) + t, 8 * (w & 1) + t);
             stamp(B, DM1, it, 1);
-            take(H);
-            stamp(B, DM1, it, 2);
-            to_owners(OWNERS, OOP);
-            stamp(B, DM1, it, 3);
+            stream_owners(it);
         }
         noc_async_writes_flushed();
         wait_for(B + S_X, it + 2);

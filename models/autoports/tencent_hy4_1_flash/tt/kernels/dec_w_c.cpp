@@ -172,8 +172,8 @@ struct Static {  // position in the static stream
 
 #if HAS_SPARSE
 // [1 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns. A program with all kinds of layers does not fit the kernel buffer with a
-// copy for every shape
-__attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W, uint32_t TB, uint32_t cb, uint32_t in, uint32_t out) {
+// copy for every shape. each: an event for the data-movement kernel after every block
+__attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W, uint32_t TB, uint32_t cb, uint32_t in, uint32_t out, bool each) {
     reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
     pack_reconfig_data_format<true>(cb);
     rd(CIN, B + in);
@@ -192,15 +192,16 @@ __attribute__((noinline, noclone)) void mm_any(uint32_t NR, uint32_t NC, uint32_
         tile_regs_wait();
         for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, cb, c + j);
         tile_regs_release();
+        if (each) ready();
     }
     const uint32_t pad = -(NR * NC * TB) & 63;
     if (pad) { S.need(pad); S.adv(pad); }
 }
-template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT>
-inline void mm(uint32_t in, uint32_t out) { mm_any(NR, NC, CT, W, TB, OUT, in, out); }
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, bool EACH = false>
+inline void mm(uint32_t in, uint32_t out) { mm_any(NR, NC, CT, W, TB, OUT, in, out, EACH); }
 #else
 // [1 x 32 NR] @ [32 NR x 32 NC], blocks of CT columns
-template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT>
+template <uint32_t NR, uint32_t NC, uint32_t CT, uint32_t W = W8, uint32_t TB = 1088, uint32_t OUT = ::OUT, bool EACH = false>  // EACH: an event for the data-movement kernel after every block
 void mm(uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CIN, W);
     pack_reconfig_data_format<true>(OUT);
@@ -220,12 +221,13 @@ void mm(uint32_t in, uint32_t out) {
         tile_regs_wait();
         for (uint32_t j = 0; j < cc; ++j) pack_tile<true>(j, OUT, c + j);
         tile_regs_release();
+        if constexpr (EACH) ready();
     }
     constexpr uint32_t n = NR * NC * TB, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
 }
 #endif
-// [1 x 16 NR] @ [16 NR x 32 NC], half tiles, inputs as 16x16 tiles with the user in row 0
+// [1 x 16 NR] @ [16 NR x 32 NC], half tiles, inputs as 16x16 tiles with the user in row 0; an event after every block
 template <uint32_t NR, uint32_t NC, uint32_t CT>
 void mm_half(uint32_t in, uint32_t out) {
     reconfig_full_operand<SrcOrder::Reverse>(CHALF, W8F);
@@ -245,6 +247,7 @@ void mm_half(uint32_t in, uint32_t out) {
         tile_regs_wait();
         for (uint32_t j = 0; j < CT; ++j) pack_tile<true>(j, OUT, c + j);
         tile_regs_release();
+        ready();
     }
     constexpr uint32_t n = NR * NC * 544, pad = (n + 63) / 64 * 64 - n;
     if constexpr (pad > 0) { S.need(pad); S.adv(pad); }
@@ -466,8 +469,7 @@ void kernel_main() {
             pack_tile<true>(1, B16, 0);
             tile_regs_release();
             readback();
-            mm<4, 96, 4>(AO, OOP);
-            ready();
+            mm<4, 96, 4, W8, 1088, OUT, true>(AO, OOP);
             STAMP_P(5);
             ++att;
 #if HAS_SPARSE
@@ -543,8 +545,7 @@ void kernel_main() {
             pack_tile<true>(1, B16, 0);
             tile_regs_release();
             readback();
-            mm<2, 96, 4>(AO, OOP);
-            ready();
+            mm<2, 96, 4, W8, 1088, OUT, true>(AO, OOP);
             STAMP_P(5);
             ++att;
 #endif
@@ -569,7 +570,6 @@ void kernel_main() {
             tile_regs_release();
             readback();
             mm_half<7, 96, 4>(DGI, OOP);
-            ready();
         } else if (kind == HEAD) {
             mm<96, 30, 3>(X, OHD);
             sfpu_begin(D32);
