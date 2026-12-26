@@ -35,6 +35,9 @@ void kernel_main() {
     }, [&]([[maybe_unused]] const KJob& j) {
 #if HAS_DSA
         dsa::item(dsa::Job{j.seq, (uint32_t)j.pos, j.slot, j.layer, 0});
+        // Done means that nothing of this job can arrive any more: the window layers use the same space. A short text needs no selection, so
+        // nobody has waited for the index query and the head weights
+        for (uint32_t c : {dsa::C_W, dsa::C_ROW, dsa::C_QI, dsa::C_QI + 16, dsa::C_QV, dsa::C_QV + 16}) wait_for(B + DBLK + c, j.seq);
         noc_semaphore_inc(dsa::kat(0, B + S_KJ), 1);
         if (me == 0) {  // the next job's inputs may come when all cores are done: each has room for one
             wait_for(B + S_KJ, 2 * dsa::K * j.seq);
