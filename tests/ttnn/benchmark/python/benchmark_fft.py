@@ -265,9 +265,7 @@ def _compute_energy_ratio(wh_energy_j: Optional[float], cpu_energy_j: Optional[f
 
 
 def _open_device():
-    device = ttnn.open_device(device_id=0)
-    device.enable_program_cache()
-    return device
+    return ttnn.open_device(device_id=0)
 
 
 def _upload(x_np: np.ndarray, device, tt_dtype, B: int) -> ttnn.Tensor:

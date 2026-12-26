@@ -57,15 +57,20 @@ TEST_F(InterleavedToShardedPartialDramOutputTest, HeightShardedDramOutputMatches
     const MemoryConfig output_mem_config{TensorMemoryLayout::HEIGHT_SHARDED, BufferType::DRAM};
     const auto grid = device_->compute_with_storage_grid_size();
 
-    const auto cache_entries_before = device_->num_program_cache_entries();
+    auto run_slice = [&](uint32_t slice_index) {
+        return ttnn::prim::interleaved_to_sharded_partial(
+            input, grid, shard_spec, num_slices, slice_index, output_mem_config, DataType::BFLOAT16);
+    };
     std::vector<Tensor> outputs;
     outputs.reserve(num_slices);
-for (uint32_t slice_index = 0; slice_index < num_slices; ++slice_index) {
-        outputs.push_back(ttnn::prim::interleaved_to_sharded_partial(
-            input, grid, shard_spec, num_slices, slice_index, output_mem_config, DataType::BFLOAT16));
+    outputs.push_back(run_slice(0));
+    {
+        // One program serves every slice, so the later slices run on the cache-hit path.
+        const auto forbid = forbid_program_cache_misses(*device_);
+        for (uint32_t slice_index = 1; slice_index < num_slices; ++slice_index) {
+            outputs.push_back(run_slice(slice_index));
+        }
     }
-    // One program serves every slice, so slice 1 ran on the cache-hit path.
-    EXPECT_EQ(device_->num_program_cache_entries() - cache_entries_before, 1u);
     ASSERT_NE(outputs[0].mesh_buffer().address(), outputs[1].mesh_buffer().address());
 
     for (uint32_t slice_index = 0; slice_index < num_slices; ++slice_index) {

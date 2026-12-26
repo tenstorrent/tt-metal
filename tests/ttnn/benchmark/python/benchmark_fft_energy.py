@@ -311,7 +311,6 @@ def benchmark_ttnn(x_np: np.ndarray, warmup: int, iters: int, dtype: str, mode: 
     import ttnn
 
     device = ttnn.open_device(device_id=device_id)
-    device.enable_program_cache()
     try:
         tt_re = _upload_real(x_np, device, _tt_dtype(dtype))
 
@@ -380,7 +379,6 @@ def check_accuracy(x_np: np.ndarray, dtype: str, mode: str, device_id: int) -> d
     ref = ref_re + 1j * ref_im  # shape (batch, n)
 
     device = ttnn.open_device(device_id=device_id)
-    device.enable_program_cache()
     try:
         tt_re_in = _upload_real(x_np, device, _tt_dtype(dtype))
         tt_im_in = _upload_real(x_im_np, device, _tt_dtype(dtype))
