@@ -95,6 +95,9 @@ class Device:
             self.lines[x[1]] = line
 
 
+table = lambda n: [5] * n + [0] * (8 - n)  # a slot's row as the adapter writes it
+
+
 def text(first, n, seed):
     h, t = 7, list(first)
     for q in range(n):
@@ -110,7 +113,7 @@ def run(i, break_rule=None):
     n = start + rng.randrange(300, 1200)
     want = text([rng.randrange(VOCAB) for _ in range(start)], n + 40, seed)
     d = Device(rng, rng.choice([0.0, 0.5, 0.75, 1.0]), rng.choice([0.0, 0.5, 1.0]), seed)
-    s = L.Stream(d, drafts=rng.choice([1, 2, 4, 4]))
+    s = L.Stream(d, 1, 8, drafts=rng.choice([1, 2, 4, 4]))
     bad = []
     grow = lambda pos: pos // L.BLOCK + 1  # the plugin allocates when it schedules the step that writes there
     for q in range(start - 1):
@@ -126,14 +129,15 @@ def run(i, break_rule=None):
                 if t != want[pos]:
                     bad.append(f"ordinary token {pos}")
             d.blocks = grow(pos)
-            s.start([want[pos - 2], want[pos - 1], want[pos]], pos, 0, Sampling(0.9, 1), blocks=d.blocks)
+            s.pages(0, 0, table(d.blocks))
+            s.start([want[pos - 2], want[pos - 1], want[pos]], pos, 0, Sampling(0.9, 1))
             if break_rule:
                 break_rule(s.run)
         stay = rng.choice([1, 2, 5, 30, 400])
         for _ in range(min(stay, n - pos)):
             if grow(pos) > d.blocks:
                 d.blocks = grow(pos)
-                s.blocks(0, d.blocks)
+                s.pages(0, 0, table(d.blocks))
             open_.append(s.step())
             pos += 1
             if len(open_) > rng.choice([0, 1, 1]):  # async: the token of the step before is read after this one is submitted
@@ -153,7 +157,7 @@ def run(i, break_rule=None):
             if s.token(q) != want[q[1]]:
                 bad.append(f"late token {q[1]}")
     d.drain()
-    return bad + d.wrong, pos - start, s
+    return bad + d.wrong, pos - start, s.counts()
 
 
 def threads(runs):
@@ -184,7 +188,7 @@ def threads(runs):
         d.line, d.round, d.blocks = line, submit, 6
         for q in range(3):
             d.write(q, want[q])
-        s, todo, got, room = L.Stream(d), queue.Queue(), [], threading.Semaphore(2)
+        s, todo, got, room = L.Stream(d, 1, 8), queue.Queue(), [], threading.Semaphore(2)
 
         def reader():
             while (q := todo.get()) is not None:
@@ -193,7 +197,8 @@ def threads(runs):
 
         r = threading.Thread(target=reader)
         r.start()
-        s.start(want[1:4], 3, 0, blocks=6)
+        s.pages(0, 0, table(6))
+        s.start(want[1:4], 3, 0)
         for _ in range(1200):
             room.acquire()
             todo.put(s.step())
@@ -208,7 +213,7 @@ def main(runs):
     bad = tokens = rounds = 0
     for i in range(runs):
         b, n, s = run(i)
-        tokens, rounds = tokens + n, rounds + s.rounds
+        tokens, rounds = tokens + n, rounds + s["spec_rounds_read"]
         if b:
             bad += 1
             if bad < 5:

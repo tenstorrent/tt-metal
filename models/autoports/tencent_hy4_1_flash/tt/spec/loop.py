@@ -12,6 +12,8 @@ The device behind it (`dev`): tt/spec/program.py Verify, or the stand-in of test
   line(feed, timeout_s) -> 16 ids                      the published line; timeout_s 0: None if it is not there yet"""
 import threading
 
+import numpy as np
+
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY
 
 DRAFTS, NONE, BLOCK, AHEAD = 4, 0x1FFFF, 256, 2
@@ -20,7 +22,8 @@ DRAFTS, NONE, BLOCK, AHEAD = 4, 0x1FFFF, 256, 2
 class Run:
     """from one start() to its stop()"""
 
-    def __init__(self, dev, k, last3, pos, slot, sampling, blocks):
+    def __init__(self, dev, k, last3, pos, slot, sampling, blocks, log):
+        self.log = log  # called with (feed, anchor known then, rounds under way before it) for every round
         self.dev, self.k, self.slot, self.lock = dev, k, slot, threading.Lock()
         self.v = self.anchor = pos  # v: the position that the plugin's next step consumes
         self.limit = BLOCK * blocks
@@ -62,7 +65,9 @@ class Run:
                     if not self.way and self.v > self.anchor:
                         raise RuntimeError(f"no round may run: v {self.v}, anchor {self.anchor}, limit {self.limit}")
                     return
-                self.way.append(self.dev.round())
+                feed = self.dev.round()
+                self.log(feed, self.anchor, len(self.way))
+                self.way.append(feed)
 
     def read(self, timeout_s):
         """the oldest round's line; the lock is not held while it is waited for. False: not there yet"""
@@ -91,32 +96,74 @@ class Run:
 
 
 class Stream:
-    def __init__(self, dev, drafts=DRAFTS):
-        self.dev, self.k, self.run, self.rounds, self.given = dev, drafts, None, 0, 0
+    """what a backend calls (tt/backend.py; tests/spec_backend.py for the stand-in)"""
 
-    def start(self, last3, pos, slot, sampling=GREEDY, blocks=1):
-        """the ordinary step's reload: last3[2] is consumed at pos. blocks: how many of the slot's page table are valid"""
+    def __init__(self, dev, slots, columns, drafts=DRAFTS, log=lambda *a: None):
+        """columns: width of a slot's page table"""
+        self.dev, self.k, self.run, self.log = dev, drafts, None, log
+        self.table = np.zeros((slots, columns), np.int32)
+        self.stats = dict.fromkeys(("spec_starts", "spec_rounds_read", "spec_tokens_read", "spec_tokens_given", "spec_tokens_dropped", "spec_rounds_unread"), 0)
+
+    def pages(self, slot, first_col, blocks):
+        """write_pages: a round writes ahead of the plugin, so it needs to know where the slot's blocks end. The adapter writes a request's whole
+        row, zeros (the null block) behind its blocks included, wherever it differs from the row before (generator_vllm.py _write_pages)"""
+        self.table[slot, first_col : first_col + len(blocks)] = blocks
+        r = self.run
+        if r and r.slot == slot:
+            limit = BLOCK * self.columns(slot)
+            if limit != r.limit:
+                r.limit = limit
+                self.dev.raise_limit(limit)
+
+    def columns(self, slot):
+        free = np.flatnonzero(self.table[slot] == 0)
+        return int(free[0]) if len(free) else self.table.shape[1]
+
+    def decode(self, step):
+        """-> a ticket, or None if the step is to go the ordinary way; then no stream runs any more"""
+        r = step.reload
+        if step.bucket != 1 or step.want != "token" or (r is None and self.run is None) or (r is not None and r.position[0] < 0):
+            self.stop()
+            return None
+        if r is not None:
+            self.start([int(t) for t in r.last3[0]], int(r.position[0]), int(r.slot_index[0]), r.sampling[0])
+        return self.step()
+
+    def start(self, last3, pos, slot, sampling=GREEDY):
+        """last3[2] is consumed at pos"""
         self.stop()
-        self.run = Run(self.dev, self.k, last3, pos, slot, sampling, blocks)
+        self.stats["spec_starts"] += 1
+        self.run = Run(self.dev, self.k, last3, pos, slot, sampling, self.columns(slot), self.log)
+
+    def step(self):
+        """one token more is wanted: -> its ticket"""
+        self.stats["spec_tokens_given"] += 1
+        return self.run, self.run.step()
+
+    def token(self, ticket, timeout_s=10.0):
+        """tickets of a run are asked for in order"""
+        return ticket[0].token(ticket[1], timeout_s)
 
     def stop(self):
         """drops what has not been handed out. What is under way still runs and writes only behind the last token handed out; the next program
         waits for it (Arena.load) and starts from a reload"""
         r, self.run = self.run, None
         if r:
-            self.rounds, self.given = self.rounds + r.rounds, self.given + r.given
+            with r.lock:
+                for k, n in self._read(r).items():
+                    self.stats[k] += n
+                self.stats["spec_tokens_dropped"] += max(0, r.anchor - r.v)
+                self.stats["spec_rounds_unread"] += len(r.way)
 
-    def blocks(self, slot, n):
-        """the slot's page table has n valid entries now"""
-        r = self.run
-        if r and r.slot == slot and BLOCK * n != r.limit:
-            r.limit = BLOCK * n
-            self.dev.raise_limit(r.limit)
+    def release(self, slot):
+        if self.run and self.run.slot == slot:
+            self.stop()
 
-    def step(self):
-        """one token more is wanted: -> its ticket"""
-        return self.run, self.run.step()
+    @staticmethod
+    def _read(r):
+        return dict(spec_rounds_read=r.rounds, spec_tokens_read=r.given)
 
-    def token(self, ticket, timeout_s=10.0):
-        """tickets of a run are asked for in order"""
-        return ticket[0].token(ticket[1], timeout_s)
+    def counts(self):
+        """acceptance: spec_tokens_read / spec_rounds_read tokens a round. Waste: dropped tokens, and rounds nobody waited for"""
+        now = self._read(self.run) if self.run else {}
+        return {k: n + now.get(k, 0) for k, n in self.stats.items()}

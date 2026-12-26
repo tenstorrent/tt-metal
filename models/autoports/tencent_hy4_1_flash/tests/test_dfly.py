@@ -106,8 +106,9 @@ def run(text, a):
             v.block(last, at, 0, sampling)
             want = [v.tokens(v.step())[0] for _ in range(n)]
             for k in (4, 2):
-                s, got = Stream(v, drafts=k), []
-                s.start(last, at, 0, sampling, blocks=12)
+                s, got = Stream(v, 4, 14, drafts=k), []
+                s.pages(0, 0, 1 + np.arange(12))
+                s.start(last, at, 0, sampling)
                 q = s.step()
                 for i in range(n):  # the next step is submitted before the token is read, as by the plugin
                     if i == 16:
@@ -119,7 +120,7 @@ def run(text, a):
                 ttnn.synchronize_device(m)
                 same = next((i for i in range(n) if got[i] != want[i]), n)
                 s.stop()
-                print(f"RES {sampling.temperature}, {k} drafts: {'ok' if same == n else f'WRONG from token {same}'}: {n} tokens as by single rows; {s.given / s.rounds:.2f} tokens a round, {1e3 / ms:.0f} tokens/s", flush=True)
+                print(f"RES {sampling.temperature}, {k} drafts: {'ok' if same == n else f'WRONG from token {same}'}: {n} tokens as by single rows; {s.counts()['spec_tokens_read'] / s.counts()['spec_rounds_read']:.2f} tokens a round, {1e3 / ms:.0f} tokens/s", flush=True)
         gave_up("loop")
         v.close()
         one.close()
