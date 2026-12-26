@@ -360,7 +360,7 @@ class Decode:
             cs = [c for c in r.W if r.noc[c] == n]
             add("dec_read.cpp", cs, lambda c: [r.W.index(c) // 4, r.W.index(c) % 4], dm(n, 1 - n), ct=[self.fly, *self.slots, APRON])
             add("dec_w_io.cpp", cs, lambda c: [r.W.index(c)] + own + [self.xy(p) for p in r.W[r.W.index(c) // 4 * 4 :][:4]] + kl, dm(1 - n, n))
-        add("dec_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], getattr(ttnn.MathFidelity, os.environ.get("HY41_W_FID", "HiFi4"))), ct=[*self.slots, APRON])
+        add("dec_w_c.cpp", r.W, lambda c: [r.W.index(c)], cc([13, 14], getattr(ttnn.MathFidelity, os.environ.get("HY41_W_FID", "HiFi3"))), ct=[*self.slots, APRON])
         add("dec_own_dm.cpp", r.own, lambda c: [r.own.index(c), self.xy(r.lanes[r.own.index(c) & 1])], dm(1, 0))
         add("dec_own_prep.cpp", r.own, lambda c: [], dm(0, 1))
         add("dec_own_c.cpp", r.own, lambda c: [r.own.index(c)], cc([0, 12]))

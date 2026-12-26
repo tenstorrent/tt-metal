@@ -11,3 +11,6 @@
 | Boundary: chips' packets as lane multicasts, product sums at half size, owners' message built in the SFPU | 0.5 | 0.15 | 8-10 us per item | attention item 94.5 -> 82 us, MoE item 71.5 -> 68.5 us; chips' exchange 7.7 -> 1.3 us, root's part 6 -> 3.5 us |
 | Engram rows to the root by plain writes instead of host multicasts | 0.1 | 0.1 | removes a NoC deadlock | see test_step eng |
 | Ring snapshots, serving backend on the one-user program | 0.5 | 0.1 | prefix reuse | copies exact (test_snapshots.py) |
+| Attention over the latents, one user, in the decode program (subagent) | 2 | 1.4 | ~3 us stage | 4.1 us; off the critical path (the gate's matmul ends 8 us later); all decode tests pass |
+| Whole sliding-window layers chained (3 layers, values checked) | 0.5 | 0.4 | near the DRAM floor, 124 us | 134 us per layer; a lane counting bug (deadlock from step 2 with engram) found and fixed |
+| W cores' matmuls at three fidelity phases | 0.1 | 0.05 | 6-8 us per layer | 134 -> 130 us, same error; two phases: 126 us, to be judged on the whole model |
