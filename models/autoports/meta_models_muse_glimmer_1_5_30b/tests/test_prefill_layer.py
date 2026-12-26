@@ -14,7 +14,8 @@ def rel(a, b):
 
 
 def golden(text, l, key):
-    return safe_open(f"{WORK}/ref/goldens/{text}/layer_{l:02d}.safetensors", "pt").get_tensor(key)
+    root = os.environ.get("PF_GOLD", f"{WORK}/ref/goldens/{text}")  # PF_GOLD: a directory with other layers' fp32 states
+    return safe_open(f"{root}/layer_{l:02d}.safetensors", "pt").get_tensor(key)
 
 
 def kv_tensor(mesh, blocks):
