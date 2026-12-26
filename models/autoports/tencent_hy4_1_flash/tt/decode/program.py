@@ -279,7 +279,12 @@ class Decode:
     def stuck_report(self):
         k = self.stuck(self.read())
         if k:
-            print(f"RES STUCK {len(k)} waits; first 12: {k[:12]}")
+            seen = {}
+            for ch, c, role, who, *w in k:  # one line per kind of core, RISC and wait
+                seen.setdefault((role.rstrip("0123456789"), who, *w), []).append(f"{ch}:{role}")
+            print(f"RES STUCK {len(k)} waits")
+            for (role, who, name, want, had), cs in sorted(seen.items(), key=lambda x: str(x[0])):
+                print(f"RES   {role:5s} {who} {name} wanted {want} had {had}: {len(cs)} cores, {cs[:6]}")
         return bool(k)
 
     def stuck(self, mem):
