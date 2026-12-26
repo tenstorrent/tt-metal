@@ -1,4 +1,4 @@
-**Status:** current item: serve build b7 (both speculation lanes, first-token fix), all short checks | started: 2026-12-26T11:01Z | next: the gated evals | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
+**Status:** current item: long evals on build b7: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300) | started: 2026-12-26T11:33Z | next: accuracy at 262K, speed sweep, prefill at long prompts | decode DRAM utilization (batch 1, 32K): 0.985 (14.32 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 Work in progress; the gates table goes here.
@@ -12,6 +12,7 @@ Work in progress; the gates table goes here.
 | b4 | a4aa43b23a0 | not run | not run | not run | 100.1 tok/s, first token 48 ms | speculation on by default; **determinism probe failed** (2 of 9 batched requests differ from solo), stopped after the mixed load; not kept |
 | b5 | 5c29791abac | not run | not run | not run | **60.3 tok/s**, first token 40 ms | determinism probe passed, but mostly in the new 8-row lane, whose drafts are almost all wrong (1.02 tokens per cycle; the 16-row lane 3.2 to 6.1); texts right; not kept |
 | b6 | cdaa2eaae23 | **22/22** | not run yet | not run yet | **113.1 tok/s**, first token 38.9 ms (28.7 to 45.4) | 16-row speculation lane only; determinism probe passed, 14 of 14, with 4.7 tokens per cycle and request; mixed load: 15 users 21.6 tok/s each with one 32K arrival, 12 users 8.7 with four at once, worst 5 s 5.6 |
+| b7 | 91acb4cd8a9 | **22/22** | 9/10 [59.6, 98.2]; one flag read: a Russian phrase the model quotes on purpose | 2/2 [34.2, 100], audited; no request flagged | **123.2 tok/s, first token 30.2 ms** (28.5 to 31.3) | both speculation lanes; determinism probe passed; cold first token 0.26 / 1.08 / 4.63 s at 2K / 8K / 32K; mixed load as b6 (worst 5 s 5.6 tok/s); SWE tasks in 11 min |
 
 b3, 1 user, nothing cached: first token at 2048 / 8192 / 32768 tokens in 256 ms / 1.06 s / 4.69 s. Mixed load, 32768-token prompts arriving:
 one at a time beside 15 users: 20.5 tokens/s per running user, worst 5 s 5.6, longest gap 0.70 s, first token of the arrivals 5.3 s; four at
@@ -146,3 +147,4 @@ but the worst of five versions on the short texts (KL mean 0.00302, p95 0.00611)
 - current item: serve build b5, all short checks | started: 2026-12-26T09:16Z
 - current item: the 8-row speculation lane accepts almost no drafts (served build b5) | started: 2026-12-26T09:30Z
 - current item: serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | started: 2026-12-26T10:28Z
+- current item: serve build b7 (both speculation lanes, first-token fix), all short checks | started: 2026-12-26T11:01Z
