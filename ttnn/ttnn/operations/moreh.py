@@ -337,13 +337,20 @@ ttnn.attach_golden_function(
 )
 
 
-def _golden_nll_loss(input_tensor, target_tensor, reduction, *_, weight_tensor=None, ignore_index=-100, **__):
+def _golden_nll_loss(
+    input_tensor, target_tensor, reduction, *_, weight_tensor=None, output_tensor=None, ignore_index=-100, **__
+):
     import torch
 
     output = torch.nn.functional.nll_loss(
         input_tensor, target_tensor.long(), weight=weight_tensor, reduction=reduction, ignore_index=ignore_index
     )
-    return output if reduction == "none" else output.reshape(1)
+    if reduction == "none":
+        if output_tensor is not None:
+            return output.reshape(tuple(output_tensor.shape))
+        # The op allocates [1, N] for a 2-D input.
+        return output.reshape(1, -1) if input_tensor.ndim == 2 else output
+    return output.reshape(1)
 
 
 ttnn.attach_golden_function(ttnn.moreh_nll_loss, golden_function=_golden_nll_loss)
