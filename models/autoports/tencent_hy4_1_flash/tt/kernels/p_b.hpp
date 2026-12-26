@@ -48,6 +48,11 @@ sfpi_inline vFloat sigmoid32(vFloat z) {
     y = y * (2.0f - x * y);
     return y;
 }
+// rounded to bf16, held as fp32: a vFloat16b assigned to dst_reg is stored in 16-bit mode, which hits other rows of a 32-bit DST
+sfpi_inline vFloat nearest16(vFloat x) {
+    vFloat y = convert<vFloat16b>(x, RoundMode::Nearest);
+    return y;
+}
 constexpr int row_of(int p) { return p % 8 / 2 + p / 16 * 4; }  // token group of plane p of a tile
 template <template <int> class F, int... p>
 sfpi_inline void each(std::integer_sequence<int, p...>) { (F<p>::run(), ...); }
@@ -99,7 +104,7 @@ template <int p> struct update_ { static sfpi_inline void run() {
 } };
 PLANES(update, 32)
 // fp32 -> bf16 to nearest, so that the packer has nothing left to round
-template <int p> struct to_bf16_ { static sfpi_inline void run() { dst_reg[p] = convert<vFloat16b>(vFloat(dst_reg[p]), RoundMode::Nearest); } };
+template <int p> struct to_bf16_ { static sfpi_inline void run() { dst_reg[p] = nearest16(dst_reg[p]); } };
 PLANES(to_bf16, 128)
 // tile 0 = the products with F in columns 0-7, tile 1 = squares -> planes 0-15 of tile 2: columns 0-7 products, 8-15 the squares' sum
 template <int r> struct mix_message_ { static sfpi_inline void run() {
@@ -168,7 +173,7 @@ template <int p> struct collapse_ { static sfpi_inline void run() {
 } };
 PLANES(collapse, 32)
 // 0 = x w, 1 = scale -> bf16
-template <int p> struct finish_ { static sfpi_inline void run() { dst_reg[p] = convert<vFloat16b>(vFloat(vFloat(dst_reg[p]) * dst_reg[32 + row_of(p)]), RoundMode::Nearest); } };
+template <int p> struct finish_ { static sfpi_inline void run() { dst_reg[p] = nearest16(vFloat(dst_reg[p]) * dst_reg[32 + row_of(p)]); } };
 PLANES(finish, 32)
 }  // namespace ckernel::sfpu
 #endif
