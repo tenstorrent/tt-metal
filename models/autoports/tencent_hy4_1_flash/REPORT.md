@@ -245,7 +245,10 @@ chunks' blocks, no value that is not finite; per token against fp64 on the devic
 Prefill branch pf-rel (empty lists skipped, change B, shuffled outputs in bf8), against today's build: without bf8 bit equal in all 19 prompts, 0.7 to 2.2 ms a 2048 chunk (3 asked for). With bf8: KL to fp32 paired over
 11,619 positions +0.00006 (95% -0.00019 to +0.00033; allowed +0.001), top-1 -0.06 points; the whole branch 6.9 ms a chunk faster at 32K, bf8 alone 4.7 to 6.1 ms by prompt, one run each, where 5 ms measured in the chain were
 asked for. The branch's garbage-first test passed (1226_*_p_dsabfr_b, chunks of 2048 and 512, 16 runs, 0 words differ; same prefill code as the prepared merge ccccd422a21). bf8 alone in the chain of layers 0 to 5, both forms alternating 150 times in one opening
-(1226_223109_p_rel_ab; conversion and bar committed before the run, d8e990d87e0): 6.71 ms a chunk (95% 5.82 to 8.51), 5.00 asked for. So the branch goes into the first round's build; the prefill paths are run again on it.
+(1226_223109_p_rel_ab; conversion and bar committed before the run, d8e990d87e0): 6.71 ms a chunk (95% 5.82 to 8.51), 5.00 asked for. So the branch goes into the first round's build
+(d5da20123ad); the prefill paths are run again on it. Whole prompts showed less for bf8 alone, 4.7 to 6.1 ms; why the chain shows more is not known, so read it as 5 to 7. Whole branch, without the server: 32,768 tokens
+5.01 -> 4.90 s, 131,072 tokens 24.46 -> 23.96 s. Uneven edges (1226_*_p_dsaedge3, 8 sequences of chunks of 2048, 512 and 128, one of them with a single token behind 2048, up to position 4,096): 0 words differ; it passed two
+minutes after the merge, which should have waited for it.
 
 ## Changes outside the model folder
 
