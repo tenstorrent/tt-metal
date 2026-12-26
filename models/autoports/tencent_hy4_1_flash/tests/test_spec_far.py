@@ -16,6 +16,9 @@ differ, the groups that the layers 25, 29, .. 41 chose are compared, too.
   pages:    the same text, 700 tokens by rounds while the slot's table gets a block only when the step that writes its first position is submitted, as under vLLM: the
             rounds stop ahead of every edge and go on behind it
   times=N:  edge (and its rounds) N times in one process
+  exact:    with text: in the last sparse layer the 511 best groups, chosen on the host from the scores that the device computed (lower group first among equals), against the
+            device's lists: every row of the 64 positions in passes of 4 rows, and every 8th position of the one-user program. HY41_SPEC_FIRST=1: save and against take the
+            lists of the first five sparse layers; the first one's input does not depend on the window HY41_SPEC_YLO, so its groups must not either
   most=P:   with text: no length beyond P
   save=F, against=F: the logits of the single rows to a file, or compared with those of another run (HY41_SPEC_UNITS and HY41_SPEC_YLO must not change them)
   rounds:   with text: 200 tokens by rounds at 0.9 against single rows, at each length"""
@@ -26,6 +29,7 @@ from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
+from models.autoports.tencent_hy4_1_flash.tt.spec.program import SB
 from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, DecodeStep, Reload, Sampling
 
 LONG = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz"
@@ -98,6 +102,64 @@ def main(what):
             looked[:] += p, c[0], c[1]
             print(f"RES       {name} {P}: {c[0]} of {c[1]} cuts outside the first window of scores; further parts on the device {p}", flush=True)
 
+        def best(sc, own, slot, l):
+            """sc: chip, core, words of scores; l: the device's list by chip, pool numbers. -> groups of the exact choice that the list lacks, their scores' distance from the cut, the cut"""
+            ids, val, pool, K = [], [], [], 24
+            for c in range(4):
+                n = own + 3 - c >> 2
+                for me in range(K):
+                    nb = n + 15 >> 4
+                    k = (-(-(nb - me) // K) if nb > me else 0) + 3 >> 2
+                    i, w = np.divmod(np.arange(64 * k), 64)
+                    g = (me + ((i << 2) + ((w & 1) << 1) + (w >> 5)) * K << 4) + (w & 14) + (w >> 4 & 1)
+                    ok = g < n
+                    ids.append(4 * g[ok] + c), val.append(sc[c, me, : 64 * k][ok]), pool.append(b.u.d.table[slot][g[ok] >> 4] * 16 + (g[ok] & 15))
+            ids, val, pool = (np.concatenate(q).astype(np.int64) for q in (ids, val, pool))
+            assert len(ids) == own and (np.sort(ids) == np.arange(own)).all()
+            order = np.lexsort((ids, -val))
+            top, cut, f = order[:511], val[order[510]], lambda q: np.asarray(q, np.uint32).view(np.float32).astype(np.float64)
+            miss, away = 0, 0.0
+            for c in range(4):
+                want, got = np.unique(pool[top[ids[top] % 4 == c]], return_counts=True), np.unique(l[c], return_counts=True)
+                want, got = dict(zip(*want)), dict(zip(*got))
+                lack = [q for q in want for _ in range(want[q] - min(want[q], got.get(q, 0)))]
+                miss += len(lack)
+                here = {int(q): v for q, v in zip(pool[ids % 4 == c], val[ids % 4 == c])}
+                away = max([away] + [abs(float(f([here[int(q)]])[0] - f([cut])[0])) for q in lack])
+                miss += max(0, sum(got.values()) - sum(want.values()))
+            return miss, away, float(f([cut])[0]) - 96, int((val == cut).sum())
+
+        def exact(name, P, seq, slot):
+            d, res = v.d, {"pass": [], "one-user program": []}
+            b.snapshot_load(1, slot, P)
+            for i in range(0, N, 4):
+                v.block([int(q) for q in seq[i : i + 6]], P + i, slot, GREEDY)
+                v.tokens(v.step())
+                ttnn.synchronize_device(m)
+                mem = d.read()
+                base, K = SB.DBLK // 4, [d.ix[c] for c in d.r.d]
+                for r in range(4):
+                    own = P + i + r >> 2
+                    h = mem[:, K[0], base + (SB.fb(r) + SB.FHDR) // 4 :][:, : 4 + 512].astype(np.int64)
+                    at = b.u.d.table[slot][own >> 6] * 16 + (own >> 2 & 15)  # the row's own group, the last one of its chip's list
+                    l = [h[c, 4 : 4 + h[c, 0] - (c == own % 4)] for c in range(4)]
+                    assert h[own % 4, 3 + h[own % 4, 0]] == at
+                    res["pass"].append(best(mem[:, K, base + (SB.SCO + r * SB.SCO1) // 4 :][:, :, : SB.SCO1 // 4], own, slot, l))
+            b.snapshot_load(1, slot, P)
+            d, K = u.d, [u.d.ix[c] for c in u.d.r.d]
+            for i in range(N):
+                u.force([int(q) for q in seq[i : i + 3]], P + i, slot, GREEDY)
+                u.step()
+                if i % 8 == 0:
+                    ttnn.synchronize_device(m)
+                    mem, own = d.read(), P + i >> 2
+                    h, l = (mem[:, K[0], (SB.DBLK + q) // 4 :][:, :512].astype(np.int64) for q in (SB.HDR2, SB.LST))
+                    res["one-user program"].append(best(mem[:, K, (SB.DBLK + SB.SCORES) // 4 :][:, :, : SB.SCO1 // 4], own, slot, [l[c, : h[c, 0] - (c == own % 4)] for c in range(4)]))
+            for who, r in res.items():
+                miss, away, cut, same = (np.array(q) for q in zip(*r))
+                print(f"RES {'WRONG' if miss.any() else 'ok   '} {name} {P}: {who}, last sparse layer: {int((miss > 0).sum())} of {len(r)} lists are not the 511 best of the device's scores, {int(miss.sum())} groups, at most {away:.4f} from the cut; cut at {cut.min():.2f} to {cut.max():.2f} (first window -16 to 16), up to {same.max()} groups with its score [{time.time() - t0:.0f} s]", flush=True)
+                bad.extend([(name, P, who, "exact choice")] if miss.any() else [])
+
         def ordinary(seq, P, slot, count=N):
             b.snapshot_load(1, slot, P)
             x = []
@@ -126,6 +188,8 @@ def main(what):
                     order = np.array([len(p) != len(q) or (p != q).any() for p, q in zip(a, c)])
                     at = [tuple(int(v) for v in np.unravel_index(i, l1.shape[:3])) for i in np.flatnonzero(sets)[:4]]
                     print(f"RES {'WRONG' if sets.any() else 'ok   '} {name} {P}: lists against the other run's: {int(sets.sum())} of {len(sets)} hold other groups, (chip, position, layer of 5) {at}; {int((order & ~sets).sum())} the same groups in another order", flush=True)
+                    far_ = np.array([len(np.setdiff1d(p, q)) for p, q in zip(a, c)]).reshape(l1.shape[:3]).sum(0)
+                    print(f"RES       {name} {P}: by layer, positions of {N} with other groups {(far_ > 0).sum(0).tolist()}, groups of 512 mean {far_.mean(0).round(1).tolist()}, most {far_.max(0).tolist()}; lists of the first of them: {int((order & ~sets).reshape(l1.shape[:3])[:, :, 0].sum())} in another order", flush=True)
                     bad.extend([(name, P, "against, groups")] if sets.any() else [])
             far = np.arange(N) + P >> 2 > 511  # these choose 511 groups, and have their own one
             for what_, l in {"single rows": l1, **{k: v[1] for k, v in runs.items()}}.items():
@@ -235,6 +299,8 @@ def main(what):
                 print(f"RES {P} tokens of text read [{time.time() - t0:.0f} s]", flush=True)
                 before = share.copy()
                 compare("text", P, ids[P:], 3)
+                if "exact" in what:
+                    exact("text", P, ids[P:], 3)
                 print(f"RES       text {P}: {share[0] - before[0]} of {share[1] - before[1]} batches in parts", flush=True)
                 if "rounds" in what:
                     rounds("text", P, ids[P:], 3)

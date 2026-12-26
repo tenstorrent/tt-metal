@@ -110,6 +110,7 @@ class Program:
         self.defs = [("U_BAIL", str(bail)), ("DEC_BAIL", str(bail))] if bail else []
         self.defs += [("SV_NU", os.environ["HY41_SPEC_UNITS"])] if "HY41_SPEC_UNITS" in os.environ else []  # tests of a batch in parts
         self.defs += [("SV_YLO", os.environ["HY41_SPEC_YLO"])] if "HY41_SPEC_YLO" in os.environ else []  # tests of scores outside the first histogram
+        self.defs += [("SV_FIRST", "1")] if os.environ.get("HY41_SPEC_FIRST") else []  # tests: the lists of the first five sparse layers are kept, not the drafter's
         self.defs += [("SV_LOOPS", "1")] if "HY41_SPEC_LOOPS" in os.environ else []  # stamps in the choice of the groups (tests/test_spec.py stages)
         self.defs += [("HAS_DSA", str(int(any(k == DSA for k, _ in items))))]
         assert M.RINGS + sum(slots) * BURST + APRON <= M.HIGH and len(items) <= 128

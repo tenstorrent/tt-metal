@@ -487,11 +487,15 @@ void item(const Batch& J) {
         mark(5);
     }
 #ifndef DFLY
+#ifdef SV_FIRST  // tests: those of the first five sparse layers in their place, nothing for a drafter
+    if (J.sub < 5)
+#else
     if (J.sub >= FSUB)  // for the drafter: the final lists
+#endif
         for (uint32_t i = 0; i < J.n; ++i)
             if (me == hub_of(i)) {
                 wait_for(B + C_L2 + 4 * i, seq);
-                noc_async_write(B + fb(i) + FHDR, list_page(J.sub - FSUB, J.first + i), 16 + 2048);
+                noc_async_write(B + fb(i) + FHDR, list_page(J.sub - LIST0, J.first + i), 16 + 2048);
             }
 #endif
     Units u{B, me, 1, DONE_B, lat, J};

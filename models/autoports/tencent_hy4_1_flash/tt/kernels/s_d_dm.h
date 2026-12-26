@@ -71,6 +71,11 @@ inline uint32_t late_block(const Batch& J, uint32_t chip) {
 }
 // The drafter's layers (sub 12-16) read the pools of the target's layers 25, 29, 33, 37, 41 (sub 7-11) at the groups these chose for the last right token
 constexpr uint32_t LSUB = 12, FSUB = 7, A_FSEL = A_WXY + 32;  // A_FSEL: the lists' buffer
+#ifdef SV_FIRST
+constexpr uint32_t LIST0 = 0;
+#else
+constexpr uint32_t LIST0 = FSUB;
+#endif
 #ifdef DFLY
 inline uint32_t pool_of(uint32_t sub) { return sub - LSUB + FSUB; }
 #else
