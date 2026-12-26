@@ -37,7 +37,7 @@ excludeAgent: "cloud-agent"
 
 ## 🟢 SUGGESTION
 
-- When a legacy test kernel is only used by tests, move it from `tt_metal/kernels/` to `tests/`. Production kernel directories should not hold test-only code.
+- When a legacy test kernel is only used by tests, move it under `tests/`. Production kernel directories should not hold test-only code.
 - Consider `always_inline` for very small firmware helper functions (cache invalidation, register reads) that are called in tight loops on device.
 - When asserting or early-returning in firmware init paths, add a comment explaining what invariant is being checked and what external state could violate it.
 - Use `enchantum::values_generator` with care — ensure all enum values, including sentinel/host-only values like `NONE`, are handled or excluded explicitly.

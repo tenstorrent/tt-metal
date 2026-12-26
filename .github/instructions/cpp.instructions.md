@@ -9,7 +9,7 @@ excludeAgent: "cloud-agent"
 > **Scope**: These rules apply to **host-side C++20 code only** — code that runs on
 > the CPU and compiles with the standard host toolchain.
 > They do **not** apply to device kernel sources (files under `kernels/` directories,
-> `tt_metal/kernels/`, `tt_metal/hw/ckernels/`, or `tt_metal/programming_examples/**/kernels/`).
+> `tt_metal/hw/ckernels/`, or `tt_metal/programming_examples/**/kernels/`).
 > Kernel code runs on Tenstorrent hardware, cannot use the STL, exceptions, or
 > dynamic allocation, and is covered by separate kernel-specific instructions.
 
