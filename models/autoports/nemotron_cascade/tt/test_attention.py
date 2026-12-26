@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""Run as a device job with python -m models.autoports.nemotron_cascade.tt.test_attention."""
+
+import argparse
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+
+def pack_weights(w):
+    q = w["q_proj.weight"].view(4, 1024, 2688)
+    k, v = (w[f"{name}_proj.weight"].view(2, 128, 2688).repeat_interleave(2, 0) for name in "kv")
+    return torch.cat([q, k, v], 1).transpose(1, 2), w["o_proj.weight"].T.reshape(4, 1024, 2688)
+
+
+def project(mesh, weights, x, pos, table, cache):
+    import ttnn
+
+    from . import attention, layer
+
+    def metadata(value):
+        return ttnn.from_torch(
+            value,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+            device=mesh,
+        )
+
+    b = len(pos)
+    meta = torch.full((1, 32), -1, dtype=torch.int32)
+    meta[0, : 2 * b : 2] = torch.arange(b).flip(0)
+    meta[0, 1 : 2 * b : 2] = torch.tensor(pos)
+    out = layer.upload(mesh, torch.zeros(4, 32, 2688), True)
+    src = layer.upload(mesh, F.pad(x, (0, 0, 0, 32 - b)))
+    layer.run(
+        mesh,
+        b,
+        "ATTENTION",
+        40,
+        src,
+        *weights,
+        out,
+        metadata(meta),
+        metadata(table),
+        cache,
+        attention.cbs(),
+        attention.unpack_modes(),
+    )
+    return torch.stack([ttnn.to_torch(t).view(32, -1)[:b].float() for t in ttnn.get_device_tensors(out)])
+
+
+def real_layer(mesh, index, goldens, tokens):
+    from . import attention, layer
+
+    print(f"Real attention {index} positions 0..{tokens-1}", flush=True)
+    hidden = torch.load(goldens, mmap=True, weights_only=True)["hidden"]
+    x = hidden[index, :tokens]
+    residual = hidden[index + 1, :tokens] - x
+    gamma, w = layer.Weights().layer(index)
+    up, down = pack_weights(w)
+    weights = (layer.upload(mesh, gamma.expand(32, -1)), layer.upload(mesh, up, True), layer.upload(mesh, down, True))
+    cache = attention.prepare(mesh, (tokens + 127) // 128 + 1, 128)
+    table = torch.zeros(1, 8192, dtype=torch.int32)
+    table[0, : (tokens + 127) // 128] = torch.arange((tokens + 127) // 128, 0, -1)
+    outputs = []
+    for i in range(tokens):
+        y = project(mesh, weights, x[i : i + 1], [i], table, cache).sum(0)
+        if i in (0, 1, 15, 16, 31, 32, 63, tokens - 1):
+            print(f"position={i} y={y[0,:4]} ref={residual[i,:4]}", flush=True)
+        outputs.append(y)
+    y = torch.cat(outputs)
+    layer.check(y, residual)
+    layer.check(y + x, hidden[index + 1, :tokens])
+
+
+def synthetic(mesh, batch, position):
+    import ttnn
+
+    from . import layer
+
+    print(f"Synthetic B={batch}, max position={position}", flush=True)
+    # Exact one-hot projections isolate attention from quantization of
+    # projection weights and RMSNorm. ±1 inputs have unit RMS.
+    x = torch.randint(0, 2, (batch, 2688)).float() * 2 - 1
+    up = torch.eye(2688, 1280).expand(4, -1, -1)
+    down = torch.eye(1024, 2688).expand(4, -1, -1)
+    weights = (layer.upload(mesh, torch.ones(32, 2688)), layer.upload(mesh, up, True), layer.upload(mesh, down, True))
+    positions = [max(0, position - 17 * i) for i in range(batch)]
+    lengths = [p // 128 + 1 for p in positions]
+    pages = sum(lengths)
+    if pages > 8224:
+        raise ValueError("Synthetic test exceeds the 1M shared cache budget")
+    order = torch.randperm(pages)
+    table = torch.zeros(batch, 8192, dtype=torch.int32)
+    for i, ids in enumerate(order.split(lengths)):
+        table[i, : len(ids)] = ids
+    cache = [torch.randn(pages, 128, 128, dtype=torch.bfloat16) for _ in range(2)]
+    gold = []
+    for i, p in enumerate(positions):
+        for c in cache:
+            c[table[i, p // 128], p % 128 :] = float("nan")
+        q = x[i, :1024].view(8, 128)
+        k, v = [
+            torch.cat([c[table[i, : lengths[i]]].flatten(0, 1)[:p].float(), x[i, offset : offset + 128].view(1, 128)])
+            for c, offset in zip(cache, (1024, 1152), strict=True)
+        ]
+        gold.append(F.scaled_dot_product_attention(q, k, v).flatten())
+    kv = [layer.upload(mesh, c) for c in cache]
+    result = project(mesh, weights, x, positions, table, kv)
+    for rank in result:
+        layer.check(rank[:, :1024], torch.stack(gold))
+        assert not rank[:, 1024:].count_nonzero()
+    for buf, offset in zip(kv, (1024, 1152), strict=True):
+        host = ttnn.to_torch(ttnn.get_device_tensors(buf)[0])
+        for i, p in enumerate(positions):
+            torch.testing.assert_close(
+                host[table[i, p // 128], p % 128].float(), x[i, offset : offset + 128], rtol=0, atol=0
+            )
+
+
+def main():
+    import ttnn
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--layers", nargs="*", type=int, default=[5])
+    parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--goldens", type=Path, default=Path("/tmp/cascade-reference/short.pt"))
+    parser.add_argument("--positions", nargs="*", type=int, default=[128, 379, 8192, 32768])
+    parser.add_argument("--batch", type=int, default=1)
+    args = parser.parse_args()
+    torch.set_num_threads(2)
+    torch.manual_seed(794)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=16000000)
+    try:
+        for index in args.layers:
+            real_layer(mesh, index, args.goldens, args.tokens)
+        for position in args.positions:
+            synthetic(mesh, args.batch, position)
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+if __name__ == "__main__":
+    main()
