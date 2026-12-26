@@ -147,6 +147,9 @@ only (`reasoning_effort: no_think`, a switch the model's own template has); the 
 | 16 users, streams after chained layers | 0.1 | 4.6e-2: passes | was 0.15, one user has 0.1 | |
 | 16 users, first sparse version (never served), kv_a's rope part | 1e-2 | 3.9 to 9.9: FAILS | 44f7ec7247d (dropped, no cause written down) | unknown; that version was deleted in a2d7cad1571 (the default's 32 kernel binaries are unchanged by it) |
 | 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
+| 16 users, layer 5 on mixed4k, experts chosen as the reference | 15 of 16 users | 14: FAILS (1226_164154, _164829) | first run of this case 16:42Z; the same with every setting | the two users: gap of 16th and 17th expert 1.05e-4 with scores off by -1.8e-4 / +9.1e-5, and gap 1.6e-5: ties within the scores' error |
+| the same run, sum of the experts and streams behind it | 2e-1, 5e-2 | 2.5e-1 (median 1.1e-1), 5.4e-2 (median 1.8e-2): FAILS | as above | open; suspected: one of these two users, whose other expert changes the sum |
+| 16 users, layer 11, shared expert | 1e-2 | reason 1.3e-2, mixed4k 1.4e-2 (median 1.2e-2): FAILS (1226_164159, _164203) | first run of these cases 16:42Z; the same with every setting | open; the median is over the limit, so it is the layer, not one user; the weights' format is looked at first |
 | verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2; back in 4b7b9495a55) | formats alone give 1.6e-2 to 2.7e-2 there |
 | verify pass (not served), mixed4k 2040-2149, KL | 0.02 | 0.283, top-1 92.7: FAILS | b82f47fe6f0 (not judged; back in e7ba3874d17) | output of a tool, where fp32 itself is wrong by 7.3 nats a token |
 | verify pass (not served), mixed4k 0-79, KL against the one-user program | 0.02 | 0.044: FAILS | not judged before | open; against fp32 the pass is 0.021 worse with a standard error of 0.022 |
@@ -208,8 +211,9 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   written by decode from position 0, KL to fp32 is above 1 in 5 of 11,188. Fault or precision on such text: being decided with crossed states and fp32. The drafter's default stays off until then.
 - Drafter: its replies part from the one-user program's as often as the two programs' logits predict (2.7 % a step measured at 0.9, 3.5 % predicted, 95 % interval 2.7-4.3); every sampled token
   is the host's draw from the program's own logits (14,400 single steps, 1,280 rows of passes).
-- 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed; 15 in five runs before). The one more is a near tie,
-  but the routing scores' error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44). The same question for the choice of token groups is being measured.
+- 16 users, shorter partial sums (HY41_SUM=1): the layer 2 check "experts chosen as the reference" gave 14 of 16 users and FAILED (15 needed). The one more was a near tie, but the routing scores'
+  error had grown in all six comparisons (rms 8.0e-5 to 1.07e-4, 186 users), so those sums are exact again (e0426d59f44): scores and choices bit for bit as before, the check passes. The same
+  question for the choice of token groups is being measured.
 - Sums per head and others in the table above fail at their first limits.
 - Better rounding of the bfp4 experts (same size and speed; KL 0.0169 -> 0.0125 in a test fit): fit for shipping waits for the references' CPUs; it changes accuracy only.
 
