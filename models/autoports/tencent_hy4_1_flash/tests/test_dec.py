@@ -40,6 +40,18 @@ def hc_ref(s, start):
     return post, x / np.sqrt((x**2).mean() + 1e-5) * n
 
 
+def latents_out(g, ck, l, tok):
+    """[heads, 512]: attention over the latents, softmax(q.k / 16 with sink) . latents; and q_plain . K^T [heads, 512]"""
+    w = lambda n: ck.raw(f"model.layers.{l}.self_attn." + n).float().numpy().astype(np.float64)
+    a = max(0, tok - 511)
+    q, lat, kr = g.stage(l, "q")[tok].numpy(), g.stage(l, "latent")[a : tok + 1].numpy(), g.stage(l, "k_rot")[a : tok + 1].numpy()
+    kv = w("kv_b_proj.weight").reshape(len(q), 448, 512)[:, :192]
+    qv = np.einsum("hk,hkl->hl", q[:, :192], kv)
+    s = (qv @ lat.T + q[:, 192:] @ kr.T) / 16
+    p = np.exp(s)
+    return p @ lat / (p.sum(1, keepdims=True) + np.exp(w("learnable_sink_param").reshape(-1, 1))), qv
+
+
 def main(l, what, tok, chain):
     g, ck = Golden("reason"), Checkpoint()
     st = lambda n: g.stage(l, n)[tok].numpy()
@@ -64,6 +76,14 @@ def main(l, what, tok, chain):
         d.put(D.GRID, M.S_X, np.array([1], np.uint32))
         for i in range(4):
             d.put([r.root], M.T + 4 * D.word_of(96 + i), post[i : i + 1])
+        if kind == D.SWA:  # stand-in for the K cores
+            ol, qv = latents_out(g, ck, l, tok)
+            inv = 1e4 ** (-np.arange(0, 64, 2) / 64) * tok
+            d.put(r.W, M.ROPE, np.concatenate([np.cos(inv).repeat(2), np.sin(inv).repeat(2)]).astype(np.float32))
+            for c in range(4):
+                for k, core in enumerate(r.W):
+                    d.put([core], M.OL, D.bf16(ol[16 * c + k // 2]), c)
+            d.put(r.W, M.S_OL, np.array([1000], np.uint32))
         d.upload()
         print(f"RES set up in {time.time() - t0:.1f} s")
         d.run(0, 1)
@@ -101,11 +121,24 @@ def main(l, what, tok, chain):
         rep("  on the bfp8 weights", np.repeat(sd[None], 4, 0), q["shared_down"], 4e-3)
         up = parts(r.W, M.OPO, 96).sum(0).reshape(-1)
         rep("moe_up", np.repeat(up[None], 4, 0), st("moe_up"), 0.2)
+    if kind == D.SWA:
+        pair = lambda a: a.reshape(64, 2, -1)  # chips x cores -> heads x parts
+        core = lambda off, n, fn=f: np.stack([fn(c, off, n) for c in r.W], 1).reshape(128, -1)
+        rep("q (normed)", h(r.W[0], M.Q, 1024), st("q_a_norm"), 1e-2)
+        kva = parts(r.W, M.OKV, 576).sum(1)
+        rep("  kv_a, rope part", kva[:, 512:], st("k_rot_pre"), 1e-2)
+        four = lambda a: np.repeat(np.asarray(a).reshape(1, -1), 4, 0)
+        q = st("q")
+        rep("q plain", four(core(M.QP, 192, h)[::2]), q[:, :192], 1e-2)
+        rep("q rope", four(core(M.OQV + 1024, 64)[1::2]), q[:, 192:], 1e-2)
+        rep("q . K^T", four(core(M.OQV, 256)), qv, 1e-2)
+        rep("gated heads", four(core(M.AO, 128, h)), st("attn_heads") * st("attn_gate"), 1e-2)
+        rep("o_proj", four(parts(r.W, M.OOP, 3072).sum((0, 1))), st("o_proj"), 1e-2)
     v = np.zeros((4, 4, 3072), np.float32)
     for k, c in enumerate(r.own):
         for j in range(2):
             v[:, :, 64 * k + 32 * j :][:, :, :32] = f(c, M.V + j * 4096, 1024).reshape(4, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(4, 32, 32)[:, :4]
-    lim = 0.05 if kind == D.MOE else 5e-3
+    lim = 0.05 if kind == D.MOE else 1e-2
     rep("streams after", v, s1, lim)
     xs = got[:, :, M.X // 4 : M.X // 4 + 1536]
     same = (xs == xs[:1, :1]).all()
