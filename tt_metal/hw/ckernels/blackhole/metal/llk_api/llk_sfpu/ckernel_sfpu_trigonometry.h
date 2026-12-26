@@ -176,77 +176,155 @@ inline void calculate_tangent() {
     }
 }
 
+// 1.5 * 2^23 and its negation, used by calculate_sine and calculate_cosine to round to the nearest integer: adding
+// the first to a float leaves the rounded integer in the mantissa bits, adding the second turns it back into a float.
+inline constexpr float TRIG_ROUNDING_BIAS = 0x1.8p23f;
+inline constexpr float TRIG_NEG_ROUNDING_BIAS = -TRIG_ROUNDING_BIAS;
+
+// Four-stage Cody-Waite reduction for two rows at once: a = v + j * (P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1).
+// P0 is representable as bf16 and P1 as fp16: one SFPLOADI each, shared by both rows.
+sfpi_inline void _sfpu_cody_waite_x2_(
+    sfpi::vFloat& a0,
+    sfpi::vFloat& a1,
+    sfpi::vFloat v0,
+    sfpi::vFloat v1,
+    sfpi::vFloat j0,
+    sfpi::vFloat j1,
+    float P0,
+    float P1) {
+    sfpi::vFloat p0 = P0;
+    a0 = v0 + j0 * p0;
+    a1 = v1 + j1 * p0;
+    sfpi::vFloat p1 = P1;
+    a0 = a0 + j0 * p1;
+    a1 = a1 + j1 * p1;
+    a0 = a0 + j0 * sfpi::vConstFloatPrgm0;
+    a1 = a1 + j1 * sfpi::vConstFloatPrgm0;
+    a0 = a0 + j0 * sfpi::vConstFloatPrgm1;
+    a1 = a1 + j1 * sfpi::vConstFloatPrgm1;
+}
+
+// Coefficients of sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2], chosen per destination
+// precision (a 16-bit destination uses the three-term form with C2 as the highest coefficient).
+struct SinPoly {
+    static constexpr float FP32_C3 = 0x1.5dc908p-19f;
+    static constexpr float FP32_C2 = -0x1.9f70fp-13f;
+    static constexpr float FP32_C1 = 0x1.110edap-7f;
+    static constexpr float FP32_C0 = -0x1.55554cp-3f;
+    static constexpr float BF16_C2 = -0x1.8b10a4p-13f;
+    static constexpr float BF16_C1 = 0x1.10c2a2p-7f;
+    static constexpr float BF16_C0 = -0x1.5554a4p-3f;
+
+    template <bool is_fp32_dest_acc_en>
+    static constexpr float TOP = is_fp32_dest_acc_en ? FP32_C3 : BF16_C2;
+};
+
+// sin(a) with the quadrant sign folded in, for two rows at once. a0/a1 are the reduced arguments and q0/q1 hold
+// the sign to apply in bit 31. c_top is SinPoly::TOP, which the caller keeps in an LReg for the whole call; the
+// other coefficients are an SFPLOADI pair each, loaded once per row pair into a short-lived local.
+// A 16-bit destination gets its results rounded to bf16 here.
+template <bool is_fp32_dest_acc_en>
+sfpi_inline void _sfpu_sine_poly_x2_(
+    sfpi::vFloat& r0,
+    sfpi::vFloat& r1,
+    sfpi::vFloat a0,
+    sfpi::vFloat a1,
+    sfpi::vInt q0,
+    sfpi::vInt q1,
+    sfpi::vFloat c_top) {
+    sfpi::vFloat s0 = a0 * a0;
+    sfpi::vFloat s1 = a1 * a1;
+    // q is the first operand so that the result takes q's LReg: with a first, sfpi 8.7.0 copies a row of
+    // calculate_cosine to another LReg (one SFPMOV per row pair).
+    a0 = sfpi::as<sfpi::vFloat>(q0 ^ sfpi::as<sfpi::vInt>(a0));
+    a1 = sfpi::as<sfpi::vFloat>(q1 ^ sfpi::as<sfpi::vInt>(a1));
+
+    if constexpr (is_fp32_dest_acc_en) {
+        sfpi::vFloat c2 = SinPoly::FP32_C2;
+        r0 = c_top * s0 + c2;
+        r1 = c_top * s1 + c2;
+        sfpi::vFloat c1 = SinPoly::FP32_C1;
+        r0 = r0 * s0 + c1;
+        r1 = r1 * s1 + c1;
+        sfpi::vFloat c0 = SinPoly::FP32_C0;
+        r0 = r0 * s0 + c0;
+        r1 = r1 * s1 + c0;
+    } else {
+        sfpi::vFloat c1 = SinPoly::BF16_C1;
+        r0 = c_top * s0 + c1;
+        r1 = c_top * s1 + c1;
+        sfpi::vFloat c0 = SinPoly::BF16_C0;
+        r0 = r0 * s0 + c0;
+        r1 = r1 * s1 + c0;
+    }
+
+    // a^3, written over a^2.
+    s0 = a0 * s0;
+    s1 = a1 * s1;
+    r0 = r0 * s0 + a0;
+    r1 = r1 * s1 + a1;
+
+    if constexpr (!is_fp32_dest_acc_en) {
+        r0 = sfpi::convert<sfpi::vFloat16b>(r0, sfpi::RoundMode::Nearest);
+        r1 = sfpi::convert<sfpi::vFloat16b>(r1, sfpi::RoundMode::Nearest);
+    }
+}
+
+// The row loops of calculate_sine and calculate_cosine take two rows per iteration and issue every instruction
+// once for each row, alternating. The rows are independent, so each row gets the same instructions with the same
+// operands as when it is computed alone. An SFPMAD, SFPMUL or SFPADDI result is then read two instructions
+// later (the other row's instruction sits in between) and no instruction has to wait for it; one row at a time,
+// five to seven instructions per row read the result of the instruction right before them.
+// Six LRegs hold the two rows, one holds SinPoly::TOP and one the constant of the current step: all eight are
+// in use, and sfpi never spills.
+// Both stores advance Dest through ADDR_MOD_6 (dest += 2), so the second one addresses the second row at
+// offset 0 and the loop needs no counter instruction.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sine() {
     // 1. Reduce argument using a four-stage Cody-Waite reduction to the interval [-PI/2, PI/2].
     // 2. Use odd symmetry (sin(-x) = -sin(x)) via quadrant/sign tracking.
     // 3. Evaluate sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2].
+    static_assert(ITERATIONS % 2 == 0, "calculate_sine processes rows in pairs");
 
     // Constants for four-stage Cody-Waite reduction with -PI = P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1
     const float P0 = -0x1.92p+1f;   // representable as bf16
     const float P1 = -0x1.fbp-11f;  // representable as fp16
 
-    sfpi::vFloat C3, C2, C1, C0;
+    sfpi::vFloat c_top = SinPoly::TOP<is_fp32_dest_acc_en>;
 
-    // Coefficients are chosen per destination precision target for sin(a) on [0, PI/2].
-    if (is_fp32_dest_acc_en) {
-        C3 = 0x1.5dc908p-19f;
-        C2 = -0x1.9f70fp-13f;
-        C1 = 0x1.110edap-7f;
-        C0 = -0x1.55554cp-3f;
-    } else {
-        C2 = -0x1.8b10a4p-13f;
-        C1 = 0x1.10c2a2p-7f;
-        C0 = -0x1.5554a4p-3f;
-    }
-
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        sfpi::vFloat v0 = sfpi::dst_reg[0];
+        sfpi::vFloat v1 = sfpi::dst_reg[1];
 
         // Workaround for SFPI's insistence on generating SFPADDI+SFPMUL instead of SFPLOADI+SFPMAD here.
         // See tenstorrent/tt-metal#67160.
-        sfpi::vFloat rounding_bias = sfpi::sFloat16b(0x1.8p23f);
+        sfpi::vFloat rounding_bias = sfpi::sFloat16b(TRIG_ROUNDING_BIAS);
         sfpi::vFloat inv_pi = sfpi::vConstFloatPrgm2;
 
         // Compute j = round(v / PI).
         // First, j = v * (1 / PI) + 1.5*2^23 shifts the mantissa bits to give round-to-nearest.
-        sfpi::vFloat j =
-            __builtin_rvtt_sfpmad(v.get(), inv_pi.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        sfpi::vFloat j0 =
+            __builtin_rvtt_sfpmad(v0.get(), inv_pi.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        sfpi::vFloat j1 =
+            __builtin_rvtt_sfpmad(v1.get(), inv_pi.get(), rounding_bias.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
         // At this point, the mantissa bits of j contain the integer.
-        // Store for later; the LSB determines the sign of the result.
-        sfpi::vInt q = sfpi::as<sfpi::vInt>(j);
+        // Its LSB determines the sign of the result: move it to bit 31 (one SFPSHFT that copies and shifts).
+        sfpi::vInt q0 = sfpi::as<sfpi::vInt>(j0) << 31;
+        sfpi::vInt q1 = sfpi::as<sfpi::vInt>(j1) << 31;
         // Shift mantissa bits back; j is now round(v / PI) in fp32.
-        j = j - rounding_bias;
+        j0 = j0 + TRIG_NEG_ROUNDING_BIAS;
+        j1 = j1 + TRIG_NEG_ROUNDING_BIAS;
 
         // Four-stage Cody-Waite reduction; a = v + j * -PI.
-        // P0 representable as bf16; generates a single SFPLOADI, filling NOP slot from previous SFPADDI.
-        sfpi::vFloat a = v + j * P0;
-        // P1 representable as fp16; generates a single SFPLOADI, filling NOP slot from previous SFPMAD.
-        a = a + j * P1;
-        a = a + j * sfpi::vConstFloatPrgm0;
-        a = a + j * sfpi::vConstFloatPrgm1;
+        sfpi::vFloat a0, a1;
+        _sfpu_cody_waite_x2_(a0, a1, v0, v1, j0, j1, P0, P1);
 
-        q <<= 31;
-        sfpi::vFloat s = a * a;
-        a = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a) ^ q);
+        sfpi::vFloat r0, r1;
+        _sfpu_sine_poly_x2_<is_fp32_dest_acc_en>(r0, r1, a0, a1, q0, q1, c_top);
 
-        sfpi::vFloat r;
-        if (is_fp32_dest_acc_en) {
-            r = C3 * s + C2;
-            r = r * s + C1;
-            sfpi::vFloat c = a * s;
-            r = r * s + C0;
-            r = r * c + a;
-        } else {
-            r = C2 * s + C1;
-            sfpi::vFloat c = a * s;
-            r = r * s + C0;
-            r = r * c + a;
-            r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
-        }
-        sfpi::dst_reg[0] = r;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = r0;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = r1;
     }
 }
 
@@ -255,30 +333,18 @@ inline void calculate_cosine() {
     // 1. Build an odd quadrant index j for PI/2-based reduction.
     // 2. Reduce to a in [-PI/2, PI/2] and fold sign from the quadrant parity.
     // 3. Evaluate sin(a) polynomial and use identity cos(x) = sin(x + PI/2).
+    // The loop takes two rows per iteration; see the comment above calculate_sine.
+    static_assert(ITERATIONS % 2 == 0, "calculate_cosine processes rows in pairs");
 
     // Constants for four-stage Cody-Waite reduction with -PI/2 = P0 + P1 + vConstFloatPrgm0 + vConstFloatPrgm1
     const float P0 = -0x1.92p+0f;   // representable as bf16
     const float P1 = -0x1.fbp-12f;  // representable as fp16
 
-    sfpi::vFloat C3, C2, C1, C0;
+    sfpi::vFloat c_top = SinPoly::TOP<is_fp32_dest_acc_en>;
 
-    if constexpr (is_fp32_dest_acc_en) {
-        // Constants for sin(a) = a + a^3 (C0 + a^2 (C1 + a^2 (C2 + a^2 C3))) on [0, PI/2].
-        C3 = 0x1.5dc908p-19f;
-        C2 = -0x1.9f70fp-13f;
-        C1 = 0x1.110edap-7f;
-        C0 = -0x1.55554cp-3f;
-    } else {
-        C2 = -0x1.8b10a4p-13f;
-        C1 = 0x1.10c2a2p-7f;
-        C0 = -0x1.5554a4p-3f;
-    }
-
-    const float ROUNDING_BIAS = 12582912.0f;
-    const float NEG_ROUNDING_BIAS = -12582912.0f;
-
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
+    for (int d = 0; d < ITERATIONS / 2; d++) {
+        sfpi::vFloat v0 = sfpi::dst_reg[0];
+        sfpi::vFloat v1 = sfpi::dst_reg[1];
 
         // Force v * (1/PI) + 0.5 to compile as a single SFPMAD sequence for consistent instruction scheduling.
         sfpi::vFloat half = sfpi::sFloat16b(0.5f);
@@ -286,48 +352,34 @@ inline void calculate_cosine() {
         sfpi::vFloat neg_one = -1.0f;
 
         // Start from j = v * (1 / PI) + 0.5; after bias-round and 2*j - 1, j is an odd quadrant index.
-        // ROUNDING_BIAS shifts mantissa bits to perform round-to-nearest.
-        sfpi::vFloat j = __builtin_rvtt_sfpmad(v.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        // TRIG_ROUNDING_BIAS shifts mantissa bits to perform round-to-nearest.
+        sfpi::vFloat j0 = __builtin_rvtt_sfpmad(v0.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        sfpi::vFloat j1 = __builtin_rvtt_sfpmad(v1.get(), inv_pi.get(), half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
-        j = j + ROUNDING_BIAS;
+        j0 = j0 + TRIG_ROUNDING_BIAS;
+        j1 = j1 + TRIG_ROUNDING_BIAS;
 
         // At this point, the mantissa bits of j contain the rounded integer.
-        // Store for later; the LSB tracks quadrant parity for sign selection.
-        sfpi::vInt q = sfpi::as<sfpi::vInt>(j);
+        // Its LSB tracks quadrant parity for sign selection: move it to bit 31 (one SFPSHFT that copies and shifts).
+        sfpi::vInt q0 = sfpi::as<sfpi::vInt>(j0) << 31;
+        sfpi::vInt q1 = sfpi::as<sfpi::vInt>(j1) << 31;
 
-        j = j + NEG_ROUNDING_BIAS;
+        j0 = j0 + TRIG_NEG_ROUNDING_BIAS;
+        j1 = j1 + TRIG_NEG_ROUNDING_BIAS;
 
         sfpi::vFloat two = sfpi::sFloat16b(2.0f);
-        j = __builtin_rvtt_sfpmad(j.get(), two.get(), neg_one.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        j0 = __builtin_rvtt_sfpmad(j0.get(), two.get(), neg_one.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        j1 = __builtin_rvtt_sfpmad(j1.get(), two.get(), neg_one.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
         // Four-stage Cody-Waite reduction; a = v + j * -PI / 2.
-        // P0 representable as bf16; generates a single SFPLOADI, filling NOP slot from previous SFPADDI.
-        sfpi::vFloat a = v + j * P0;
-        // P1 representable as fp16; generates a single SFPLOADI, filling NOP slot from previous SFPMAD.
-        a = a + j * P1;
-        a = a + j * sfpi::vConstFloatPrgm0;
-        a = a + j * sfpi::vConstFloatPrgm1;
+        sfpi::vFloat a0, a1;
+        _sfpu_cody_waite_x2_(a0, a1, v0, v1, j0, j1, P0, P1);
 
-        q <<= 31;
-        sfpi::vFloat s = a * a;
-        a = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a) ^ q);
+        sfpi::vFloat r0, r1;
+        _sfpu_sine_poly_x2_<is_fp32_dest_acc_en>(r0, r1, a0, a1, q0, q1, c_top);
 
-        sfpi::vFloat r;
-        if constexpr (is_fp32_dest_acc_en) {
-            r = C3 * s + C2;
-            r = r * s + C1;
-            sfpi::vFloat c = a * s;
-            r = r * s + C0;
-            r = r * c + a;
-        } else {
-            r = C2 * s + C1;
-            sfpi::vFloat c = a * s;
-            r = r * s + C0;
-            r = r * c + a;
-            r = sfpi::convert<sfpi::vFloat16b>(r, sfpi::RoundMode::Nearest);
-        }
-        sfpi::dst_reg[0] = r;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = r0;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = r1;
     }
 }
 
