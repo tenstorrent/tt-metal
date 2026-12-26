@@ -275,6 +275,10 @@ def rings_after(d, r, t, act):
     check("rings in DRAM: the new rows and nothing else", not any(bad), f"{bad} words differ")
 
 
+def rel_worst(a, b):
+    return (np.linalg.norm(a - b, axis=1) / np.linalg.norm(b, axis=1)).max()
+
+
 def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
     W = d.r.W
     if kind == D.DSA:
@@ -306,6 +310,15 @@ def compare(d, r, g, ck, l, kind, t, x, s1, nxt, st, OL, sp=None):
         print("RES   divisors, heads 0-3, by chip", got[1][0, :, :4].round(2).tolist(), "reference", den[:4].round(2).tolist())
         ol = h(M.OL, 512)
         check("the four W cores of a head hold the same o", (ol == ol[:, ::4].repeat(4, 1)).all())
+        o1, oref = flat(ol[:, ::4]).reshape(16, 32, 512), sp.o(d, t)
+        if rel_worst(o1.reshape(16, -1), oref.reshape(16, -1)) > 1e-2:
+            sink = np.exp(d.hc.w(f"model.layers.{l}.self_attn.learnable_sink_param").reshape(-1))
+            c = [np.corrcoef(o1[u, i], oref[u, i])[0, 1] for i in range(8)]
+            k = [(o1[u, i] @ oref[u, i]) / (oref[u, i] @ oref[u, i]) for i in range(8)]
+            print("RES   last user, heads 0-7: device / reference", np.round(k, 3).tolist(), "correlation", np.round(c, 3).tolist())
+            print("RES   divisor", den[:8].round(2).tolist(), "sink", sink[:8].round(2).tolist())
+            print("RES   head 0 device", o1[u, 0, :20].round(3).tolist())
+            print("RES   head 0 reference", oref[u, 0, :20].round(3).tolist(), "sums", num[0, :20].round(3).tolist())
         rep("o over the latents", flat(ol[:, ::4]), sp.o(d, t).reshape(16, -1), 1e-2)
         rep("gated heads", flat(h(M.AO, 64)), (st("attn_heads", t) * st("attn_gate", t)).reshape(16, -1), 1e-2)
         rep("o_proj", r.parts(W, M.OOP, 3072).sum((0, 1)), st("o_proj", t), 1e-2)
