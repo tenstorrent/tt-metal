@@ -22,6 +22,9 @@ class MockModel:
     def allocate_cache(self, pages, block):
         self.pages = pages
 
+    def prefill(self, tokens, pos, slot, table):
+        return torch.zeros(8)
+
     def decode_device(self, tokens, positions, slots, table, **kwargs):
         self.calls.append((slots, kwargs))
         return "resident"
@@ -58,6 +61,16 @@ def main():
     assert model.calls[-1][0] == [1, 0]
     adapter.release_request(1)
     assert adapter.streams[0] is None
+
+    def reject_stale():
+        try:
+            run([0, 0], reload_inputs=False)
+        except ValueError as error:
+            assert "Steady decode" in str(error)
+        else:
+            raise AssertionError("Resident inputs were reused across a session change")
+
+    reject_stale()
     params.top_k[0] = 1
     params.top_p[0] = 0.0
     run([126, -1], reload_sampling_params=True, reset_sampling_state=True)
@@ -69,7 +82,14 @@ def main():
         assert "reload" in str(error)
     else:
         raise AssertionError("Legacy reset_batch was accepted")
-    print("Reload commands, row ownership, padding and signed 64-bit seed preservation passed")
+    assert adapter.streams[0] is None
+    adapter.prefill_forward(torch.ones((1, 3), dtype=torch.int32), [0], [3], table[:1], cache, empty_slots=[1])
+    reject_stale()
+    run([127, 3], reload_sampling_params=True, reset_sampling_state=True)
+    assert adapter.generator.ends == [4, 128]
+    assert adapter.streams[0] is not None
+    assert model.sampling[-1][2][0] == (1 << 62) + 7
+    print("Reload, compaction, cancellation, new owner, padding and signed 64-bit seeds passed")
 
 
 if __name__ == "__main__":

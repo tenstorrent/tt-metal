@@ -21,7 +21,7 @@ class Server(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Completion)
         self.prefixes = {}
         self.lock = threading.Lock()
-        self.arrived = threading.Event()
+        self.arrivals = {}
         self.staggered = threading.Barrier(10)
         self.active = self.peak = self.mixed_at = 0
         self.calls = 0
@@ -30,12 +30,13 @@ class Server(ThreadingHTTPServer):
         p = payload["prompt"]
         salt = payload.get("cache_salt")
         with self.lock:
+            self.arrivals.setdefault(salt, threading.Event())
             self.calls += 1
             self.active += 1
             self.peak = max(self.active, self.peak)
             if len(p) == 32768:
                 self.mixed_at = self.active - 1
-                self.arrived.set()
+                self.arrivals[salt].set()
             snapshots = self.prefixes.setdefault(salt, [])
             hit = max((len(k) for k in snapshots if p[: len(k)] == k), default=0)
             n = (len(p) - 1) // 128 * 128
@@ -83,8 +84,10 @@ class Completion(BaseHTTPRequestHandler):
             token = (prompt[-1] + j + 1) % 131072
             self.event(json.dumps({"choices": [{"token_ids": [token]}]}).encode())
             if j == 0:
-                if n == 1024 and len(prompt) == 128:
-                    assert self.server.arrived.wait(timeout=20), "No long prompt joined the 16 decoders"
+                if n in (512, 1024) and len(prompt) == 128:
+                    assert self.server.arrivals[payload["cache_salt"]].wait(
+                        timeout=20
+                    ), "No long prompt joined the 16 decoders"
                 elif stagger:
                     assert payload["temperature"] == 0
                     self.server.staggered.wait(timeout=20)
@@ -116,7 +119,10 @@ def check(directory, server):
     case("probe", "repeat", "--baseline", str(directory / "first.jsonl"))
     rows = case("cache", "cache")
     assert rows[1]["rows"][0]["cached"] == 4224
-    (mixed,) = case("mixed", "mixed")
+    mixed, stagger = case("mixed", "mixed")
+    assert stagger["active_on_arrival"] == 16
+    assert stagger["rows"][0]["requested"] == 512
+    assert len(stagger["tps_while_prompt_pending_after_finish"]) == 16
     assert mixed["active_on_arrival"] == server.mixed_at == 16
     assert len(mixed["rows"]) == 17 and mixed["rows"][-1]["prompt"] == 32768
     assert len(mixed["tps_after_arrival"]) == 16

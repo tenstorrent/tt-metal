@@ -42,6 +42,7 @@ class CascadeForCausalLM:
         self.tt_supported_decode_batch_sizes = tuple(sorted({1, generator.batch_size}))
         if os.getenv("CASCADE_DIAG_B16") == "1":
             self.tt_supported_decode_batch_sizes = (generator.batch_size,)
+        self.resident = None
         self.host_steps = 0
         self.total_steps = 0
         path = os.environ.get("CASCADE_SAMPLING_COUNTS")
@@ -93,6 +94,9 @@ class CascadeForCausalLM:
             if not 0 <= pos < end <= row.numel():
                 raise ValueError("Invalid prefill history")
             chunks.append(row[pos : int(end)])
+        # Prompt execution overwrites the same metadata used by resident decode.
+        # The plugin issues an explicit reload even if slot ownership did not change.
+        self.resident = None
         return self.generator.prefill(
             chunks,
             positions,
@@ -176,9 +180,10 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
     def __init__(self, generator):
         super().__init__(generator)
         self.streams = [None] * generator.batch_size
-        self.resident = None
 
     def release_request(self, slot):
+        if self.resident is not None and slot < len(self.resident[1]) and self.resident[1][slot]:
+            self.resident = None
         self.streams[self.physical[slot]] = None
         super().release_request(slot)
 
@@ -243,6 +248,11 @@ class DeviceCascadeForCausalLM(CascadeForCausalLM):
             seeds = []
             ps = []
             for i, slot in enumerate(slots):
+                if not active[i]:
+                    temperatures.append(0.0)
+                    ps.append(1.0)
+                    seeds.append(0)
+                    continue
                 t = sampling_params.temperature[i]
                 k = sampling_params.top_k[i]
                 if t > 0 and k not in (-1, 0, 1, 131072):

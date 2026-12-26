@@ -1,0 +1,160 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only scheduler probe. Refuse all TT runtime imports in this process."""
+
+import os
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    # Isolate the CPU platform and the runtime import guard to this CLI.
+    sys.modules["ttnn"] = None
+    sys.modules["tt_metal"] = None
+    os.environ.update(VLLM_PLUGINS="", HF_HUB_OFFLINE="1", OMP_NUM_THREADS="2")
+
+    import torch
+    import vllm.platforms
+    from vllm.platforms.cpu import CpuPlatform
+
+    vllm.platforms.current_platform = CpuPlatform()
+    from vllm.config import CacheConfig, DeviceConfig, ModelConfig, ParallelConfig, SchedulerConfig, VllmConfig
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+    from vllm.v1.kv_cache_layout import KVCacheLayout
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import Request, RequestStatus
+    from vllm.v1.structured_output import StructuredOutputManager
+    from vllm_tt_plugin.scheduler import TTScheduler
+
+    def scheduler():
+        root = Path(os.environ.get("TT_METAL_HOME") or Path(__file__).resolve().parents[4])
+        default = (
+            root.parent
+            / "hf/hub/models--nvidia--Nemotron-Labs-Cascade-3-30B-A3B/snapshots/382ac0c782af4bf77e1648df08cbfd219b99dcf1"
+        )
+        checkpoint = Path(os.environ.get("CASCADE_CHECKPOINT", default))
+        model = ModelConfig(
+            model=str(checkpoint), dtype="bfloat16", skip_tokenizer_init=True, seed=42, trust_remote_code=True
+        )
+        model.max_model_len = 1048576
+        settings = SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=4096,
+            max_model_len=1048576,
+            enable_chunked_prefill=True,
+            async_scheduling=True,
+            is_encoder_decoder=False,
+        )
+        cache = CacheConfig(block_size=128, enable_prefix_caching=True)
+        v = VllmConfig(
+            model_config=model,
+            scheduler_config=settings,
+            cache_config=cache,
+            parallel_config=ParallelConfig(),
+            device_config=DeviceConfig(device="cpu"),
+            additional_config={"tt": {"prefill_chunk_alignment": 128}},
+        )
+        # The CPU platform turns async off. Restore the TT scheduler's live settings.
+        v.scheduler_config.async_scheduling = True
+        cache.kv_cache_layout = KVCacheLayout.LBNHC.name
+        cache.num_gpu_blocks = 8208
+        cache.mamba_cache_mode = "none"
+        cache.mamba_block_size = 1048576
+        pages = KVCacheConfig(
+            num_blocks=8208,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                KVCacheGroupSpec(
+                    [f"layer{i}" for i in range(6)],
+                    FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=torch.bfloat16),
+                )
+            ],
+        )
+        return TTScheduler(
+            vllm_config=v,
+            kv_cache_config=pages,
+            block_size=128,
+            log_stats=True,
+            structured_output_manager=StructuredOutputManager(v),
+        )
+
+    def request(i, prompt, limit):
+        params = SamplingParams(max_tokens=limit, ignore_eos=True)
+        params.update_from_generation_config({}, eos_token_id=2)
+        return Request(
+            request_id=str(i),
+            prompt_token_ids=[1000 + i] * prompt,
+            sampling_params=params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(128, sha256),
+        )
+
+    def probe(s, mode):
+        init_none_hash(sha256)
+        for i in range(16):
+            s.add_request(request(i, 128, 512 if i == 0 and mode == "stagger" else 1024))
+        peak = 0
+        prefill = []
+        late_decodes = []
+        interrupted = 0
+        for t in range(1400):
+            if t == 1:
+                s.add_request(request(16, 32768, 128))
+            out = s.schedule()
+            step = out.num_scheduled_tokens
+            rows = list(step)
+            peak = max(peak, len(s.running))
+            assert len(s.running) <= 16
+            if out.preempted_req_ids:
+                raise AssertionError(f"Unexpected preemption at {t}: {out.preempted_req_ids}")
+            if "16" in rows and step["16"] > 1:
+                prefill.append((t, step["16"]))
+                assert len(rows) == 1
+            if prefill and sum(n for _, n in prefill) < 32768 and len(rows) > 1:
+                late_decodes.append(t)
+            ids = [[] if s.requests[r].is_prefill_chunk else [42] for r in rows]
+            result = ModelRunnerOutput(
+                req_ids=rows,
+                req_id_to_index={r: i for i, r in enumerate(rows)},
+                sampled_token_ids=ids,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            )
+            if mode == "cancel" and t == 5:
+                assert "8" in rows
+                s.finish_requests(["8"], RequestStatus.FINISHED_ABORTED)
+                interrupted += 1
+            s.update_from_output(out, result)
+            if t == 1:
+                print(mode, "arrival", len(rows), "waiting", len(s.waiting), "active", len(s.running))
+            if not s.running and not s.waiting:
+                break
+        else:
+            raise AssertionError("No scheduler progress")
+        expected_start = {"full": 1024, "stagger": 512, "cancel": 6}[mode]
+        assert peak == 16
+        assert prefill[0][0] == expected_start
+        assert [n for _, n in prefill] == [4096] * 8
+        assert late_decodes == ([] if mode == "full" else [expected_start + i for i in (2, 5, 8)])
+        print(
+            mode,
+            "prefill",
+            prefill,
+            "interleaved",
+            late_decodes,
+            "peak",
+            peak,
+            "steps",
+            t + 1,
+            "interrupts",
+            interrupted,
+        )
+
+    for mode in ("full", "stagger", "cancel"):
+        s = scheduler()
+        assert s.max_num_running_reqs == s.max_num_active_reqs == 16
+        assert s.scheduler_config.async_scheduling and s.scheduler_config.max_num_batched_tokens == 4096
+        probe(s, mode)

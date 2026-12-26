@@ -176,3 +176,21 @@ retained even when later checks succeed.
   output count and presence times output membership. Preserve FP32 adjusted scores
   through selection. Estimate 0.8 h to implement, 0.3 h to check. The card uses
   none of these penalties, bounding the expected card-speed gain at zero.
+* 02:49:12–02:53:38, CPU admission and lifecycle audit, estimate 0.12 h, actual
+  0.074 h. `python_env/bin/python -m models.autoports.nemotron_cascade.serving.check_scheduler`
+  runs the plugin's TTScheduler with simulated model outputs and the live capacities,
+  including async scheduling, the 16-row cap and 1,050,624 tokens of KV. After 16
+  users enter decode, user 17 waits until a running slot frees. Equal 1,024-token
+  outputs admitted the incoming 32k at step 1,024. One 512-token output admitted
+  it at step 512 with 15 users still decoding, at steps 514, 517 and 520 among
+  eight 4,096-token chunks. Aborting an in-flight row at step 5 admitted it at 6.
+  All scenarios peaked at 16 active, no preemptions. The mixed client runs both
+  the equal and staggered finish patterns and records the observed interval to
+  the first finish separately from the rest of incoming TTFT.
+* Only vLLM owns the adapter. Its serial forward path updates the full physical
+  slot permutation at submission, while asynchronous readback operates on an
+  independent host copy ordered on CQ0. A client cancellation releases the
+  current owner and the plugin drops late output. The adapter invalidates resident
+  inputs on prompt execution and active-row release, complementing the plugin's
+  mandatory reload. Padding no longer allocates random streams. The adapter
+  should not be called directly by multiple independent submission threads.

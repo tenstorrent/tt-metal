@@ -164,13 +164,30 @@ def main():
             before = counters(args.directory)
             if args.mode in ("probe", "mixed", "cache"):
                 opts.setdefault("salt", f"cascade-{seed}")
+            if opts.get("mixed"):
+                opts["salt"] = f"cascade-{seed}-{name}"
             rows = submit(model, cases, **opts)
             after = counters(args.directory)
             delta = {k: after[k] - before[k] for k in before}
             result = dict(name=name, model=model, seed=seed, **delta, **summarize(rows[: len(cases)]))
             if opts.get("mixed"):
                 result["arrival"] = summarize(rows[-1:])
+                if rows[-1]["cached"] not in (0, None):
+                    raise AssertionError("The incoming 32k prompt must be cold")
                 arrival = rows[-1]["start"]
+                slot_free = min(r["times"][-1] for r in rows[:-1])
+                new_first = rows[-1]["times"][0]
+                # Client-observed endpoints, not scheduler timestamps. The
+                # original 16 requests already occupy the admission limit.
+                result["first_finish_after_arrival_ms"] = (slot_free - arrival) * 1000
+                result["new_first_after_finish_ms"] = (new_first - slot_free) * 1000
+                result["tps_while_prompt_pending_after_finish"] = []
+                for r in rows[:-1]:
+                    stop = min(new_first, r["times"][-1])
+                    n = sum(slot_free < t <= stop for t in r["times"])
+                    result["tps_while_prompt_pending_after_finish"].append(
+                        n / (stop - slot_free) if stop > slot_free else None
+                    )
                 result["tps_after_arrival"] = [
                     (
                         sum(t >= arrival for t in r["times"]) / (r["times"][-1] - arrival)
@@ -226,6 +243,9 @@ def main():
                     )
         elif args.mode == "mixed":
             record("mixed", [(prompt(128, seed + i), 1024) for i in range(16)], mixed=True)
+            record(
+                "mixed-stagger", [(prompt(128, seed + 100 + i), 512 if i == 0 else 1024) for i in range(16)], mixed=True
+            )
         elif args.mode == "cache":
             cases = [(prompt(4225, seed), 24)]
             cold = record("cold", cases, greedy=True)
